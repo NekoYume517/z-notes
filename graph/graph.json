@@ -85,7 +85,7 @@
       "id": "N3",
       "title": "三栏 shell 与面板持久化",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "实现可拖拽调宽、可折叠、状态持久化的三栏应用外壳",
       "contract": "三栏布局；拖拽调宽；折叠；宽度与折叠状态持久化；120-240ms cubic-bezier(0.2,0,0,1)；全键盘可达",
       "files": [
@@ -100,8 +100,8 @@
         "N2"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell",
-      "commit": "",
-      "note": "复核：复核·N3-c（新独立 claude 实例）；要求浏览器实测侧边栏折叠 computed width≈0",
+      "commit": "c4797e6",
+      "note": "复核通过：实测三栏折叠均0px(inert/aria/可恢复)；拖拽+键盘调宽；持久化；动效+reduced-motion；38测试；check0；build；5文件",
       "parent": "N2"
     },
     {
@@ -802,7 +802,7 @@
       "id": "N34",
       "title": "批量导出与导入（整树 ↔ Markdown）",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "整棵树无损导出为 Markdown+附件；md 目录导入为树；单笔记导出与进度",
       "contract": "整树导出：目录=树结构，每笔记=md（属性写 frontmatter），附件复制 assets/；导入 md 目录重建树；导出/导入有进度事件；往返保真",
       "files": [
@@ -824,7 +824,7 @@
       ],
       "accept": "cargo test -p znotes-core --test export",
       "commit": "",
-      "note": ""
+      "note": "已派发执行代理：执行·N34（默认模型），主工作树"
     },
     {
       "id": "N35",
