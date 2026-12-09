@@ -742,27 +742,33 @@ describe('AppShell compact sidebar contract', () => {
 });
 
 describe('AppShell compact nav highlight width', () => {
-  it('tightens the rail inset to ≤8px so the active highlight spans the track', () => {
+  it('keeps the rail inset ≤4px so the item box is at least 48px wide', () => {
     // Exact `.compact .navigation` rule (the negative lookahead skips the
     // `.compact .navigation :global(...)` descendant rules further down).
     const rail = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation(?! :global)/);
     const inset = rail.match(/padding-inline:\s*([^;]+);/)?.[1]?.trim() ?? '';
-    // An 8px step or smaller keeps the 64px rail's content box at ≥48px.
-    const insetPx = inset === 'var(--space-2)' || inset === '8px' ? 8 : Number.parseFloat(inset);
+    const insetPx = inset === 'var(--space-1)' || inset === '4px' ? 4 : Number.parseFloat(inset);
     expect(Number.isNaN(insetPx)).toBe(false);
-    expect(insetPx).toBeLessThanOrEqual(8);
+    expect(insetPx).toBeLessThanOrEqual(4);
+
+    // The rail is exactly 64px with a 1px hairline border; subtracting both
+    // horizontal insets must leave ≥48px of usable item width.
+    const railWidth = 64;
+    const borderPx = 1;
+    expect(railWidth - borderPx - 2 * insetPx).toBeGreaterThanOrEqual(48);
   });
 
-  it('makes compact nav buttons ≥48px wide (fill the 48px content box)', () => {
+  it('lets the button fill the computed ≥48px item box', () => {
     const item = cssRuleBody(
       APP_SHELL_SOURCE,
       /\.compact \.navigation :global\(\.icon-label\)/,
     );
     const width = item.match(/width:\s*([^;]+);/)?.[1]?.trim() ?? '';
-    // `100%` of the 48px content box, or an explicit width of at least 48px.
+    // `100%` of the item box, or an explicit width of at least 48px.
     const explicitPx = Number.parseFloat(width);
     const wideEnough = width === '100%' || (!Number.isNaN(explicitPx) && explicitPx >= 48);
     expect(wideEnough).toBe(true);
+    expect(item).toMatch(/justify-content:\s*center/);
   });
 });
 
