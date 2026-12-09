@@ -461,7 +461,7 @@
       "id": "N18",
       "title": "标签系统与交叉筛选",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "实现 frontmatter 标签读写、层级标签树与标签×文件夹交叉筛选",
       "contract": "frontmatter 标签读写；层级标签 a/b/c；颜色存 tags.json；标签×文件夹交叉筛选；1000 标签筛选 ≤50ms",
       "files": [
@@ -481,7 +481,7 @@
       ],
       "accept": "cargo test -p znotes-core --test tags",
       "commit": "",
-      "note": "并行执行·会话 n18-tags（main）",
+      "note": "复核：复核会话 n18-check",
       "parent": "N10"
     },
     {
@@ -596,7 +596,7 @@
       "id": "N24",
       "title": "思维导图",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "实现标题/列表生成导图、编辑回写 Markdown 与 SVG/PNG 导出",
       "contract": "标题层级/无序列表生成树；Buchheim 布局；增删改/拖拽换父回写 PM transaction；折叠；SVG/PNG 导出；500 节点≥55fps",
       "files": [
@@ -608,7 +608,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/mindmap",
       "commit": "",
-      "note": "并行执行·会话 n24-mindmap（worktree）",
+      "note": "复核：复核会话 n24-check",
       "parent": "N13"
     },
     {
@@ -656,7 +656,7 @@
       "id": "N27",
       "title": "可选模块：KaTeX 与 Mermaid",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "实现公式与图表模块的首次使用时动态加载与降级",
       "contract": "KaTeX/Mermaid 首次使用时动态加载并提示体积；加载失败降级为原文；不进入首屏与编辑器首载",
       "files": [
@@ -671,14 +671,14 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/optional",
       "commit": "",
-      "note": "并行执行·会话 n27-optional（worktree）",
+      "note": "复核：复核会话 n27-check",
       "parent": "N13"
     },
     {
       "id": "N28",
       "title": "同步协议与 CRDT 核心",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "实现基于 yrs 的文档管理、增量更新、离线队列与合并收敛测试",
       "contract": "yrs 文档管理；增量更新与状态向量；postcard 编解码；离线操作队列；proptest 合并收敛且不丢更新；默认构建不含网络栈",
       "files": [
@@ -694,8 +694,8 @@
         "N6"
       ],
       "accept": "cargo test -p znotes-sync",
-      "commit": "",
-      "note": "复核：复核会话 n28-check",
+      "commit": "37463e6",
+      "note": "复核通过：5/5；cargo test znotes-sync 11+doctest；无网络栈",
       "parent": "N6"
     },
     {
@@ -972,7 +972,7 @@
       "id": "N41",
       "title": "左上角菜单与侧边栏图标模式",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "完成左上角菜单图标侧栏与笔记列表交互：侧栏模式刷新后正确恢复、笔记条目可点击选中、列表最小宽度适配窄窗；左侧导航承载最近/目录/收藏，笔记行左对齐且文字垂直居中",
       "contract": "左上角汉堡菜单为唯一侧栏模式入口；展开态图标+文字约240px，紧凑态仅图标约64px且刷新恢复；展开态侧栏最小宽度由180px下调到120px以便拖得更窄；正确迁移旧 sidebarCollapsed 状态字段为 sidebarCompactPreference；移除右上隐藏按钮；列表最小宽度176px并适配窄窗；笔记项为可聚焦按钮，点击有选中态并持久化；笔记行文字左对齐、行内垂直居中；最近/目录/收藏为左侧主导航项，不放笔记列表顶部；紧凑模式下导航项与选中高亮的宽度不得过窄——按钮至少48px、轨内边距不超过8px；panel统一8px节奏、左边线、图标基线与行高；沿用N40 tokens；键盘与ARIA可访问",
       "files": [
@@ -987,8 +987,8 @@
         "N39"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell && pnpm --filter @znotes/desktop check && pnpm --filter @znotes/desktop exec vite build",
-      "commit": "",
-      "note": "复核：复核会话 n41-check2"
+      "commit": "40e731c",
+      "note": "复核通过：紧凑48px、刷新保持展开；vitest64/check/build 0"
     }
   ]
 }
