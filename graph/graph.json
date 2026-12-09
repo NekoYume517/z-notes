@@ -967,7 +967,7 @@
       "id": "N41",
       "title": "左上角菜单与侧边栏图标模式",
       "type": "task",
-      "status": "review",
+      "status": "doing",
       "goal": "完成左上角菜单图标侧栏与笔记列表交互：侧栏模式刷新后正确恢复、笔记条目可点击选中、列表最小宽度适配窄窗；左侧导航承载最近/目录/收藏，笔记行左对齐且文字垂直居中",
       "contract": "左上角汉堡菜单为唯一侧栏模式入口；展开态图标+文字约240px，紧凑态仅图标约64px且刷新恢复；展开态侧栏最小宽度由180px下调到120px以便拖得更窄；正确迁移旧 sidebarCollapsed 状态字段为 sidebarCompactPreference；移除右上隐藏按钮；列表最小宽度176px并适配窄窗；笔记项为可聚焦按钮，点击有选中态并持久化；笔记行文字左对齐、行内垂直居中；最近/目录/收藏为左侧主导航项，不放笔记列表顶部；紧凑模式下导航项与选中高亮的宽度不得过窄——按钮至少48px、轨内边距不超过8px；panel统一8px节奏、左边线、图标基线与行高；沿用N40 tokens；键盘与ARIA可访问",
       "files": [
@@ -983,7 +983,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell && pnpm --filter @znotes/desktop check && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": "复核：复核会话 n41-check；重点验紧凑导航加宽、侧栏最小120、刷新恢复、点击选中、左导航、行对齐"
+      "note": "返工：修正紧凑导航按钮可用宽度至≥48px"
     }
   ]
 }
