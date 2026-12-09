@@ -957,7 +957,7 @@
       "id": "N41",
       "title": "左上角菜单与侧边栏图标模式",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "左上角菜单切换展开文字导航与64px图标侧栏；同步梳理三栏 panel 的视觉层级与对齐，让界面清爽、现代、不杂乱",
       "contract": "左上角汉堡菜单为唯一侧栏模式入口；展开态图标+文字约240px，紧凑态仅图标约64px并悬停/聚焦显示文字；切换持久化；移除右上角隐藏/显示侧栏按钮；三栏 panel 共用8px间距节奏、统一顶栏/面板左边线和导航图标基线、统一行高与分组间距、标题/正文/辅助信息层级清晰；沿用 N40 深色 tokens/skin，无硬编码新颜色；键盘可达与 aria-expanded；小窗口适配",
       "files": [
@@ -973,7 +973,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell && pnpm --filter @znotes/desktop check",
       "commit": "",
-      "note": "执行代理接手左上角菜单与64px图标侧栏；保留列表/编辑器控制与持久化兼容"
+      "note": "复核：复核-N41（独立实例，只读）；重点核查菜单模式、持久化、面板对齐"
     }
   ]
 }
