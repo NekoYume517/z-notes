@@ -14,12 +14,18 @@ export interface LayoutState {
   sidebarWidth: number;
   /** Width of the middle note-list column in CSS pixels. */
   listWidth: number;
-  /** User preference for a compact icon rail; expanded width is kept. */
-  sidebarCollapsed: boolean;
+  /**
+   * User preference for the compact icon rail (≈64px) versus the expanded
+   * sidebar (icon + text). Persisted under the `sidebarCompactPreference` key;
+   * the legacy `sidebarCollapsed` value is migrated to it on read.
+   */
+  sidebarCompactPreference: boolean;
   /** Whether the note-list column is collapsed. */
   listCollapsed: boolean;
   /** Whether the editor column is collapsed (width collapses to 0, value is kept). */
   editorCollapsed: boolean;
+  /** Currently selected note in the list, or null when nothing is chosen yet. */
+  selectedNoteId: string | null;
 }
 
 export interface LayoutStorage {
@@ -41,7 +47,7 @@ export const SIDEBAR_COMPACT_WIDTH = 64;
 /** Below this viewport width, use a rail without persisting the adaptation. */
 export const SIDEBAR_COMPACT_BREAKPOINT = 960;
 
-export const LIST_MIN_WIDTH = 220;
+export const LIST_MIN_WIDTH = 176;
 export const LIST_MAX_WIDTH = 480;
 export const LIST_DEFAULT_WIDTH = 300;
 
@@ -51,9 +57,10 @@ export const WIDTH_STEP = 16;
 export const DEFAULT_LAYOUT: LayoutState = {
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
   listWidth: LIST_DEFAULT_WIDTH,
-  sidebarCollapsed: false,
+  sidebarCompactPreference: false,
   listCollapsed: false,
   editorCollapsed: false,
+  selectedNoteId: null,
 };
 
 /* --------------------------------------------------------------------------
@@ -98,18 +105,39 @@ function coerceBoolean(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
 
-/** Coerce arbitrary parsed JSON into a valid, clamped layout state. */
+function coerceStringOrNull(value: unknown, fallback: string | null): string | null {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (value === null) {
+    return null;
+  }
+  return fallback;
+}
+
+/**
+ * Coerce arbitrary parsed JSON into a valid, clamped layout state.
+ *
+ * Legacy payloads stored the compact preference as a boolean `sidebarCollapsed`.
+ * When the new `sidebarCompactPreference` key is absent we read the old key so a
+ * `true` value keeps opening the rail after the field was renamed.
+ */
 export function normalizeLayout(raw: unknown): LayoutState {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_LAYOUT };
   }
   const source = raw as Record<string, unknown>;
+  const sidebarCompactPreference = coerceBoolean(
+    source.sidebarCompactPreference,
+    coerceBoolean(source.sidebarCollapsed, DEFAULT_LAYOUT.sidebarCompactPreference),
+  );
   return {
     sidebarWidth: clampSidebarWidth(coerceNumber(source.sidebarWidth, SIDEBAR_DEFAULT_WIDTH)),
     listWidth: clampListWidth(coerceNumber(source.listWidth, LIST_DEFAULT_WIDTH)),
-    sidebarCollapsed: coerceBoolean(source.sidebarCollapsed, DEFAULT_LAYOUT.sidebarCollapsed),
+    sidebarCompactPreference,
     listCollapsed: coerceBoolean(source.listCollapsed, DEFAULT_LAYOUT.listCollapsed),
     editorCollapsed: coerceBoolean(source.editorCollapsed, DEFAULT_LAYOUT.editorCollapsed),
+    selectedNoteId: coerceStringOrNull(source.selectedNoteId, DEFAULT_LAYOUT.selectedNoteId),
   };
 }
 
@@ -130,9 +158,10 @@ export function serializeLayout(state: LayoutState): string {
   return JSON.stringify({
     sidebarWidth: state.sidebarWidth,
     listWidth: state.listWidth,
-    sidebarCollapsed: state.sidebarCollapsed,
+    sidebarCompactPreference: state.sidebarCompactPreference,
     listCollapsed: state.listCollapsed,
     editorCollapsed: state.editorCollapsed,
+    selectedNoteId: state.selectedNoteId,
   });
 }
 
@@ -159,6 +188,28 @@ export function writeLayout(storage: LayoutStorage | null, state: LayoutState): 
   }
 }
 
+/**
+ * True when a stored payload still uses the legacy `sidebarCollapsed` key and
+ * has not been rewritten under `sidebarCompactPreference` yet. Used by the
+ * store constructor to persist the migrated shape exactly once.
+ */
+export function hasLegacySidebarField(serialized: string | null): boolean {
+  if (!serialized) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(serialized);
+    return (
+      !!parsed &&
+      typeof parsed === 'object' &&
+      'sidebarCollapsed' in parsed &&
+      !('sidebarCompactPreference' in parsed)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function defaultLayoutStorage(): LayoutStorage | null {
   if (typeof window === 'undefined') {
     return null;
@@ -177,14 +228,15 @@ function defaultLayoutStorage(): LayoutStorage | null {
 export class LayoutStore {
   sidebarWidth = $state(DEFAULT_LAYOUT.sidebarWidth);
   listWidth = $state(DEFAULT_LAYOUT.listWidth);
-  sidebarCollapsed = $state(DEFAULT_LAYOUT.sidebarCollapsed);
+  sidebarCompactPreference = $state(DEFAULT_LAYOUT.sidebarCompactPreference);
   listCollapsed = $state(DEFAULT_LAYOUT.listCollapsed);
   editorCollapsed = $state(DEFAULT_LAYOUT.editorCollapsed);
+  selectedNoteId = $state<string | null>(DEFAULT_LAYOUT.selectedNoteId);
 
   /** Transient viewport constraint, deliberately absent from snapshot/storage. */
   viewportWidth = $state(Number.POSITIVE_INFINITY);
   autoCompact = $state(false);
-  sidebarCompact = $derived(this.sidebarCollapsed || this.autoCompact);
+  sidebarCompact = $derived(this.sidebarCompactPreference || this.autoCompact);
   visibleSidebarWidth = $derived(
     this.sidebarCompact ? SIDEBAR_COMPACT_WIDTH : this.sidebarWidth,
   );
@@ -193,12 +245,29 @@ export class LayoutStore {
 
   constructor(storage: LayoutStorage | null = defaultLayoutStorage()) {
     this.#storage = storage;
-    const restored = readLayout(storage);
+    const raw = this.#readRaw();
+    const restored = parseLayout(raw);
     this.sidebarWidth = restored.sidebarWidth;
     this.listWidth = restored.listWidth;
-    this.sidebarCollapsed = restored.sidebarCollapsed;
+    this.sidebarCompactPreference = restored.sidebarCompactPreference;
     this.listCollapsed = restored.listCollapsed;
     this.editorCollapsed = restored.editorCollapsed;
+    this.selectedNoteId = restored.selectedNoteId;
+    // Migrate legacy `sidebarCollapsed` payloads to the new field once.
+    if (hasLegacySidebarField(raw)) {
+      this.persist();
+    }
+  }
+
+  #readRaw(): string | null {
+    if (!this.#storage) {
+      return null;
+    }
+    try {
+      return this.#storage.getItem(LAYOUT_STORAGE_KEY);
+    } catch {
+      return null;
+    }
   }
 
   /** Plain, non-reactive snapshot of the current state. */
@@ -206,9 +275,10 @@ export class LayoutStore {
     return {
       sidebarWidth: this.sidebarWidth,
       listWidth: this.listWidth,
-      sidebarCollapsed: this.sidebarCollapsed,
+      sidebarCompactPreference: this.sidebarCompactPreference,
       listCollapsed: this.listCollapsed,
       editorCollapsed: this.editorCollapsed,
+      selectedNoteId: this.selectedNoteId,
     };
   }
 
@@ -252,8 +322,9 @@ export class LayoutStore {
     );
   }
 
-  setSidebarCollapsed(collapsed: boolean, options: PersistOptions = {}): void {
-    this.sidebarCollapsed = collapsed;
+  /** Set the explicit compact-rail preference (clears any transient auto rail). */
+  setSidebarCompactPreference(compact: boolean, options: PersistOptions = {}): void {
+    this.sidebarCompactPreference = compact;
     if (options.persist !== false) {
       this.persist();
     }
@@ -273,10 +344,18 @@ export class LayoutStore {
     }
   }
 
+  selectNote(id: string | null, options: PersistOptions = {}): void {
+    this.selectedNoteId = id;
+    if (options.persist !== false) {
+      this.persist();
+    }
+  }
+
+  /** The single sidebar-mode entry: flip compact (icon rail) / expanded. */
   toggleSidebar(options: PersistOptions = {}): void {
-    const collapsed = !this.sidebarCompact;
+    const next = !this.sidebarCompact;
     this.autoCompact = false;
-    this.setSidebarCollapsed(collapsed, options);
+    this.setSidebarCompactPreference(next, options);
   }
 
   toggleList(options: PersistOptions = {}): void {
@@ -291,9 +370,10 @@ export class LayoutStore {
   reset(): void {
     this.sidebarWidth = DEFAULT_LAYOUT.sidebarWidth;
     this.listWidth = DEFAULT_LAYOUT.listWidth;
-    this.sidebarCollapsed = DEFAULT_LAYOUT.sidebarCollapsed;
+    this.sidebarCompactPreference = DEFAULT_LAYOUT.sidebarCompactPreference;
     this.listCollapsed = DEFAULT_LAYOUT.listCollapsed;
     this.editorCollapsed = DEFAULT_LAYOUT.editorCollapsed;
+    this.selectedNoteId = DEFAULT_LAYOUT.selectedNoteId;
     this.persist();
   }
 }

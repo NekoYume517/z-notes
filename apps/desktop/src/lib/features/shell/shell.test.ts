@@ -18,6 +18,7 @@ import {
   clamp,
   clampListWidth,
   clampSidebarWidth,
+  hasLegacySidebarField,
   normalizeLayout,
   parseLayout,
   readLayout,
@@ -85,6 +86,11 @@ describe('column width boundaries', () => {
     expect(clampListWidth(LIST_MAX_WIDTH + 100)).toBe(LIST_MAX_WIDTH);
     expect(clampListWidth(LIST_DEFAULT_WIDTH)).toBe(LIST_DEFAULT_WIDTH);
   });
+
+  it('pins the note-list minimum width at 176px', () => {
+    expect(LIST_MIN_WIDTH).toBe(176);
+    expect(LIST_MIN_WIDTH).toBeLessThan(LIST_DEFAULT_WIDTH);
+  });
 });
 
 /* --------------------------------------------------------------------------
@@ -124,13 +130,25 @@ describe('normalizeLayout', () => {
     const result = normalizeLayout({
       sidebarWidth: 10_000,
       listWidth: 1,
-      sidebarCollapsed: true,
+      sidebarCompactPreference: true,
       listCollapsed: 'yes',
     });
     expect(result.sidebarWidth).toBe(SIDEBAR_MAX_WIDTH);
     expect(result.listWidth).toBe(LIST_MIN_WIDTH);
-    expect(result.sidebarCollapsed).toBe(true);
+    expect(result.sidebarCompactPreference).toBe(true);
     expect(result.listCollapsed).toBe(false);
+  });
+
+  it('migrates the legacy sidebarCollapsed field to sidebarCompactPreference', () => {
+    expect(normalizeLayout({ sidebarCollapsed: true }).sidebarCompactPreference).toBe(true);
+    expect(normalizeLayout({ sidebarCollapsed: false }).sidebarCompactPreference).toBe(false);
+  });
+
+  it('prefers the new field when both old and new are present', () => {
+    expect(
+      normalizeLayout({ sidebarCollapsed: true, sidebarCompactPreference: false })
+        .sidebarCompactPreference,
+    ).toBe(false);
   });
 
   it('returns defaults for non-object input', () => {
@@ -142,7 +160,12 @@ describe('normalizeLayout', () => {
 
 describe('parse / serialize', () => {
   it('round-trips a layout through serialization', () => {
-    const state = layout({ sidebarWidth: 300, listWidth: 360, listCollapsed: true });
+    const state = layout({
+      sidebarWidth: 300,
+      listWidth: 360,
+      sidebarCompactPreference: true,
+      selectedNoteId: 'm0',
+    });
     expect(parseLayout(serializeLayout(state))).toEqual(state);
   });
 
@@ -152,18 +175,26 @@ describe('parse / serialize', () => {
     expect(parseLayout('')).toEqual(DEFAULT_LAYOUT);
   });
 
-  it('serializes only the persisted fields', () => {
+  it('serializes the renamed compact field and never the legacy one', () => {
     const parsed = JSON.parse(serializeLayout(layout()));
     expect(Object.keys(parsed).sort()).toEqual(
-      ['editorCollapsed', 'listCollapsed', 'listWidth', 'sidebarCollapsed', 'sidebarWidth'].sort(),
+      [
+        'editorCollapsed',
+        'listCollapsed',
+        'listWidth',
+        'selectedNoteId',
+        'sidebarCompactPreference',
+        'sidebarWidth',
+      ].sort(),
     );
+    expect(Object.prototype.hasOwnProperty.call(parsed, 'sidebarCollapsed')).toBe(false);
   });
 });
 
 describe('readLayout / writeLayout', () => {
   it('writes under the documented key and reads it back', () => {
     const storage = createStorage();
-    const state = layout({ sidebarWidth: 300, sidebarCollapsed: true });
+    const state = layout({ sidebarWidth: 300, sidebarCompactPreference: true });
 
     writeLayout(storage, state);
 
@@ -188,6 +219,22 @@ describe('readLayout / writeLayout', () => {
   });
 });
 
+describe('hasLegacySidebarField', () => {
+  it('detects an un-migrated sidebarCollapsed payload only', () => {
+    expect(hasLegacySidebarField(JSON.stringify({ sidebarCollapsed: true }))).toBe(true);
+    expect(
+      hasLegacySidebarField(JSON.stringify({ sidebarCompactPreference: true })),
+    ).toBe(false);
+    expect(
+      hasLegacySidebarField(
+        JSON.stringify({ sidebarCollapsed: true, sidebarCompactPreference: true }),
+      ),
+    ).toBe(false);
+    expect(hasLegacySidebarField(null)).toBe(false);
+    expect(hasLegacySidebarField('{ not json')).toBe(false);
+  });
+});
+
 /* --------------------------------------------------------------------------
  * Reactive store
  * ---------------------------------------------------------------------- */
@@ -203,7 +250,7 @@ describe('LayoutStore', () => {
       [LAYOUT_STORAGE_KEY]: JSON.stringify({
         sidebarWidth: 300,
         listWidth: 380,
-        sidebarCollapsed: true,
+        sidebarCompactPreference: true,
         listCollapsed: false,
       }),
     });
@@ -211,7 +258,7 @@ describe('LayoutStore', () => {
     const store = new LayoutStore(storage);
     expect(store.sidebarWidth).toBe(300);
     expect(store.listWidth).toBe(380);
-    expect(store.sidebarCollapsed).toBe(true);
+    expect(store.sidebarCompactPreference).toBe(true);
     expect(store.listCollapsed).toBe(false);
   });
 
@@ -221,15 +268,17 @@ describe('LayoutStore', () => {
 
     store.setSidebarWidth(300);
     store.setListWidth(400);
-    store.setSidebarCollapsed(true);
+    store.setSidebarCompactPreference(true);
+    store.selectNote('m0');
 
     const restored = new LayoutStore(storage);
     expect(restored.snapshot()).toEqual({
       sidebarWidth: 300,
       listWidth: 400,
-      sidebarCollapsed: true,
+      sidebarCompactPreference: true,
       listCollapsed: false,
       editorCollapsed: false,
+      selectedNoteId: 'm0',
     });
   });
 
@@ -260,13 +309,13 @@ describe('LayoutStore', () => {
 
     store.toggleSidebar();
     store.toggleList();
-    expect(store.sidebarCollapsed).toBe(true);
+    expect(store.sidebarCompactPreference).toBe(true);
     expect(store.listCollapsed).toBe(true);
     expect(store.sidebarWidth).toBe(260);
     expect(store.listWidth).toBe(320);
 
     const restored = new LayoutStore(storage);
-    expect(restored.sidebarCollapsed).toBe(true);
+    expect(restored.sidebarCompactPreference).toBe(true);
     expect(restored.listCollapsed).toBe(true);
     expect(restored.sidebarWidth).toBe(260);
     expect(restored.listWidth).toBe(320);
@@ -309,6 +358,7 @@ describe('LayoutStore', () => {
     store.setListWidth(470);
     store.toggleSidebar();
     store.toggleList();
+    store.selectNote('m0');
 
     store.reset();
     expect(store.snapshot()).toEqual(DEFAULT_LAYOUT);
@@ -321,7 +371,146 @@ describe('LayoutStore', () => {
     expect(() => {
       store.setSidebarWidth(300);
       store.toggleSidebar();
+      store.selectNote('welcome');
     }).not.toThrow();
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * Legacy field migration + compact-mode persistence across refreshes
+ * ---------------------------------------------------------------------- */
+
+describe('compact preference persistence', () => {
+  it('migrates a legacy sidebarCollapsed payload and rewrites the new field', () => {
+    const storage = createStorage({
+      [LAYOUT_STORAGE_KEY]: JSON.stringify({ sidebarWidth: 272, sidebarCollapsed: true }),
+    });
+
+    const store = new LayoutStore(storage);
+
+    expect(store.sidebarCompactPreference).toBe(true);
+    expect(store.sidebarCompact).toBe(true);
+    expect(store.visibleSidebarWidth).toBe(SIDEBAR_COMPACT_WIDTH);
+    expect(store.sidebarWidth).toBe(272);
+
+    const rewritten = JSON.parse(storage.data.get(LAYOUT_STORAGE_KEY) ?? '{}');
+    expect(rewritten.sidebarCompactPreference).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(rewritten, 'sidebarCollapsed')).toBe(false);
+    expect(rewritten.sidebarWidth).toBe(272);
+  });
+
+  it('does not rewrite storage when the new field is already present', () => {
+    const storage = createStorage({
+      [LAYOUT_STORAGE_KEY]: JSON.stringify({ sidebarCompactPreference: false }),
+    });
+    const store = new LayoutStore(storage);
+    expect(store.sidebarCompactPreference).toBe(false);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('restores the compact rail across a fresh LayoutStore (refresh)', () => {
+    const storage = createStorage();
+    const first = new LayoutStore(storage);
+    expect(first.sidebarCompact).toBe(false);
+
+    first.toggleSidebar();
+    expect(first.sidebarCompact).toBe(true);
+
+    const afterRefresh = new LayoutStore(storage);
+    expect(afterRefresh.sidebarCompactPreference).toBe(true);
+    expect(afterRefresh.sidebarCompact).toBe(true);
+    expect(afterRefresh.visibleSidebarWidth).toBe(SIDEBAR_COMPACT_WIDTH);
+  });
+
+  it('restores the expanded mode across a fresh LayoutStore after toggling back', () => {
+    const storage = createStorage();
+    const first = new LayoutStore(storage);
+    first.toggleSidebar(); // compact
+    first.toggleSidebar(); // expanded
+
+    const afterRefresh = new LayoutStore(storage);
+    expect(afterRefresh.sidebarCompact).toBe(false);
+    expect(afterRefresh.visibleSidebarWidth).toBe(SIDEBAR_DEFAULT_WIDTH);
+  });
+
+  it('keeps snapshot, serialize and readLayout consistent for the new field', () => {
+    const storage = createStorage();
+    const store = new LayoutStore(storage);
+    store.setSidebarCompactPreference(true);
+    store.selectNote('shortcuts');
+
+    const snapshot = store.snapshot();
+    expect(parseLayout(serializeLayout(snapshot))).toEqual(snapshot);
+    expect(readLayout(storage)).toEqual(snapshot);
+    expect(JSON.parse(serializeLayout(snapshot))).toHaveProperty('sidebarCompactPreference', true);
+  });
+});
+
+describe('responsive compact adaptation', () => {
+  it('automatically compacts narrow windows without persisting over the preference', () => {
+    const storage = createStorage();
+    const store = new LayoutStore(storage);
+    store.setSidebarWidth(264);
+    storage.setItem.mockClear();
+    store.setViewportWidth(SIDEBAR_COMPACT_BREAKPOINT - 1);
+    expect(store.sidebarCompact).toBe(true);
+    expect(store.sidebarCompactPreference).toBe(false);
+    expect(store.visibleSidebarWidth).toBe(SIDEBAR_COMPACT_WIDTH);
+    store.setListWidth(320);
+    expect(readLayout(storage).sidebarCompactPreference).toBe(false);
+    store.setViewportWidth(SIDEBAR_COMPACT_BREAKPOINT);
+    expect(store.visibleSidebarWidth).toBe(264);
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an explicit compact preference after growing the window', () => {
+    const store = new LayoutStore(createStorage());
+    store.setSidebarCompactPreference(true);
+    store.setViewportWidth(640);
+    store.setViewportWidth(1280);
+    expect(store.sidebarCompact).toBe(true);
+  });
+
+  it('allows the menu to expand an automatically compacted rail in a narrow window', () => {
+    const storage = createStorage();
+    const store = new LayoutStore(storage);
+    store.setViewportWidth(640);
+    store.toggleSidebar();
+    expect(store.sidebarCompact).toBe(false);
+    expect(readLayout(storage).sidebarCompactPreference).toBe(false);
+    store.setViewportWidth(650);
+    expect(store.sidebarCompact).toBe(false);
+    store.setViewportWidth(1280);
+    store.setViewportWidth(640);
+    expect(store.sidebarCompact).toBe(true);
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * Note selection persistence
+ * ---------------------------------------------------------------------- */
+
+describe('note selection', () => {
+  it('defaults to no selection and persists a chosen note', () => {
+    const storage = createStorage();
+    const store = new LayoutStore(storage);
+    expect(store.selectedNoteId).toBeNull();
+
+    store.selectNote('m0');
+    expect(store.selectedNoteId).toBe('m0');
+
+    const restored = new LayoutStore(storage);
+    expect(restored.selectedNoteId).toBe('m0');
+  });
+
+  it('does not persist transient selection updates', () => {
+    const storage = createStorage();
+    const store = new LayoutStore(storage);
+    storage.setItem.mockClear();
+
+    store.selectNote('welcome', { persist: false });
+    expect(store.selectedNoteId).toBe('welcome');
+    expect(storage.setItem).not.toHaveBeenCalled();
   });
 });
 
@@ -377,7 +566,7 @@ describe('editor pane collapse', () => {
     store.toggleList();
     store.toggleEditor();
 
-    expect(store.sidebarCollapsed).toBe(true);
+    expect(store.sidebarCompactPreference).toBe(true);
     expect(store.listCollapsed).toBe(true);
     expect(store.editorCollapsed).toBe(true);
     // Collapsing keeps each column's remembered width.
@@ -388,15 +577,16 @@ describe('editor pane collapse', () => {
     expect(restored.snapshot()).toEqual({
       sidebarWidth: 260,
       listWidth: 320,
-      sidebarCollapsed: true,
+      sidebarCompactPreference: true,
       listCollapsed: true,
       editorCollapsed: true,
+      selectedNoteId: null,
     });
 
     // Expanding only the editor leaves the other two columns collapsed.
     restored.toggleEditor();
     expect(restored.editorCollapsed).toBe(false);
-    expect(restored.sidebarCollapsed).toBe(true);
+    expect(restored.sidebarCompactPreference).toBe(true);
     expect(restored.listCollapsed).toBe(true);
   });
 
@@ -423,11 +613,8 @@ describe('editor pane collapse', () => {
  *
  * This Vitest setup compiles Svelte components for the client while `svelte`
  * resolves to the server runtime, so neither `mount` nor `render` can run the
- * shell here (that mismatch needs bundler config outside this task's scope).
- * Instead we assert the structural contract of AppShell.svelte directly from
- * source, the same file-reading approach theme.test.ts uses. A native <button>
- * is inherently keyboard reachable (it sits in the tab order), and the editor
- * pane is wired to inert + aria-hidden + the list-fills modifier.
+ * shell here. Instead we assert the structural contract of AppShell.svelte
+ * directly from source, the same file-reading approach theme.test.ts uses.
  * ---------------------------------------------------------------------- */
 
 function readShellSource(file = 'AppShell.svelte'): string {
@@ -442,6 +629,7 @@ function readShellSource(file = 'AppShell.svelte'): string {
 }
 
 const APP_SHELL_SOURCE = readShellSource();
+const MENU_SOURCE = readShellSource('MenuButton.svelte');
 
 /** Return the opening-tag text of an element by its tag name (first match). */
 function openingTag(source: string, tag: string): string {
@@ -449,10 +637,30 @@ function openingTag(source: string, tag: string): string {
   return afterOpen.split('>')[0];
 }
 
-describe('AppShell editor toggle markup', () => {
+/** Return the declaration block body of the first rule whose selector matches. */
+function cssRuleBody(source: string, selector: RegExp): string {
+  const match = source.match(new RegExp(`${selector.source}[^{]*\\{([^}]*)\\}`));
+  if (!match) {
+    throw new Error(`Could not find CSS rule matching ${selector}`);
+  }
+  return match[1];
+}
+
+describe('AppShell sidebar mode entry', () => {
+  it('makes the top-left MenuButton the only sidebar-mode control', () => {
+    const toolbar = APP_SHELL_SOURCE.split('<header class="shell-toolbar">')[1].split('</header>')[0];
+    // No raw toolbar button exists; the menu is the sole sidebar entry.
+    expect(toolbar).not.toContain('<button');
+    expect(toolbar).toContain('<MenuButton');
+    expect(toolbar).toContain('expanded={!layout.sidebarCompact}');
+    expect(toolbar).toContain('onclick={() => layout.toggleSidebar()}');
+    // Exactly one toggle-wiring for the sidebar across the component.
+    expect(APP_SHELL_SOURCE.match(/layout\.toggleSidebar\(/g) ?? []).toHaveLength(1);
+    // No legacy hide/show sidebar toolbar control.
+    expect(APP_SHELL_SOURCE).not.toMatch(/隐藏侧(边)?栏|显示侧(边)?栏|隐藏侧栏|显示侧栏/);
+  });
+
   it('keeps list/editor collapse keyboard accessible without toolbar toggle buttons', () => {
-    expect(APP_SHELL_SOURCE).not.toContain('<button');
-    expect(APP_SHELL_SOURCE).toContain('<MenuButton');
     expect(APP_SHELL_SOURCE).toContain('event.ctrlKey');
     expect(APP_SHELL_SOURCE).toContain('event.altKey');
     expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyL'");
@@ -462,7 +670,9 @@ describe('AppShell editor toggle markup', () => {
     expect(APP_SHELL_SOURCE).toContain('aria-keyshortcuts="Control+Alt+E"');
     expect(APP_SHELL_SOURCE).toContain('aria-keyshortcuts="Control+Alt+L"');
   });
+});
 
+describe('AppShell pane semantics', () => {
   it('marks the editor pane inert + aria-hidden when collapsed', () => {
     const editorTag = openingTag(APP_SHELL_SOURCE, 'main');
     expect(editorTag).toContain('class:collapsed={layout.editorCollapsed}');
@@ -473,20 +683,17 @@ describe('AppShell editor toggle markup', () => {
   it('lets the note list fill the freed space only while the editor is collapsed', () => {
     const listTag = openingTag(APP_SHELL_SOURCE, 'section');
     expect(listTag).toContain('class:fill={layout.editorCollapsed && !layout.listCollapsed}');
+    expect(listTag).toContain('aria-keyshortcuts="Control+Alt+L"');
+  });
+
+  it('passes LIST_MIN_WIDTH to the note-list splitter', () => {
+    expect(APP_SHELL_SOURCE).toContain('min={LIST_MIN_WIDTH}');
+    expect(APP_SHELL_SOURCE).toContain('import {\n    LIST_MAX_WIDTH,\n    LIST_MIN_WIDTH,');
   });
 });
 
 /* N41 replaces N3's zero-width sidebar with an interactive 64px rail.
  * Legacy sidebar box contributors still need explicit resets. */
-
-/** Return the declaration block body of the first rule whose selector matches. */
-function cssRuleBody(source: string, selector: RegExp): string {
-  const match = source.match(new RegExp(`${selector.source}[^{]*\\{([^}]*)\\}`));
-  if (!match) {
-    throw new Error(`Could not find CSS rule matching ${selector}`);
-  }
-  return match[1];
-}
 
 describe('AppShell compact sidebar contract', () => {
   it('keeps the rail visible, accessible and exactly 64px wide', () => {
@@ -505,14 +712,12 @@ describe('AppShell compact sidebar contract', () => {
   });
 
   it('uses the shared SVG menu and exposes the effective expanded state', () => {
-    const menu = readShellSource('MenuButton.svelte');
-    expect(menu).toContain('type="button"');
-    expect(menu).toContain('aria-expanded={expanded}');
-    expect(menu).toContain('aria-controls={controls}');
-    expect(menu).toContain('ICONS.menu.paths');
-    expect(menu).toContain('aria-hidden="true"');
+    expect(MENU_SOURCE).toContain('type="button"');
+    expect(MENU_SOURCE).toContain('aria-expanded={expanded}');
+    expect(MENU_SOURCE).toContain('aria-controls={controls}');
+    expect(MENU_SOURCE).toContain('ICONS.menu.paths');
+    expect(MENU_SOURCE).toContain('aria-hidden="true"');
     expect(APP_SHELL_SOURCE).toContain('expanded={!layout.sidebarCompact}');
-    expect(APP_SHELL_SOURCE).toContain('onclick={() => layout.toggleSidebar()}');
   });
 
   it('reuses IconLabel for clickable navigation and unclipped hover/focus labels', () => {
@@ -524,68 +729,71 @@ describe('AppShell compact sidebar contract', () => {
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.sidebar-inner/)).toContain('overflow: visible');
     expect(APP_SHELL_SOURCE).toContain('{#if !layout.sidebarCompact}');
   });
+});
 
+describe('AppShell left navigation', () => {
+  it('carries only 最近 / 目录 / 收藏 as primary navigation', () => {
+    expect(APP_SHELL_SOURCE).toContain("{ label: '最近', icon: 'calendar' }");
+    expect(APP_SHELL_SOURCE).toContain("{ label: '目录', icon: 'folder' }");
+    expect(APP_SHELL_SOURCE).toContain("{ label: '收藏', icon: 'star' }");
+    // The old secondary nav set must not creep back in.
+    expect(APP_SHELL_SOURCE).not.toContain("label: '收件箱'");
+    expect(APP_SHELL_SOURCE).not.toContain("label: '项目'");
+    expect(APP_SHELL_SOURCE).not.toContain("label: '归档'");
+  });
+
+  it('does not duplicate the navigation tabs at the top of the note list', () => {
+    // The list region is the pane-inner of the list section; it renders the
+    // note list and, critically, no second copy of the navigation tabs.
+    const listSection = APP_SHELL_SOURCE.split('aria-label="笔记列表"')[1].split('</section>')[0];
+    expect(listSection).not.toContain('<IconLabel');
+    expect(listSection).not.toContain('class="navigation"');
+    expect(listSection).not.toContain('role="tablist"');
+  });
+});
+
+describe('AppShell note list interactions', () => {
+  it('renders each note as a focusable button with aria-selected state', () => {
+    expect(APP_SHELL_SOURCE).toContain('<button');
+    expect(APP_SHELL_SOURCE).toContain('type="button"');
+    expect(APP_SHELL_SOURCE).toContain('class="note-item"');
+    expect(APP_SHELL_SOURCE).toContain('role="option"');
+    expect(APP_SHELL_SOURCE).toContain('role="listbox"');
+    expect(APP_SHELL_SOURCE).toContain('aria-selected={note.id === selectedNoteId}');
+    expect(APP_SHELL_SOURCE).toContain('onclick={() => selectNote(note.id)}');
+  });
+
+  it('persists the selection through the layout store', () => {
+    expect(APP_SHELL_SOURCE).toContain('function selectNote(id: string): void {');
+    expect(APP_SHELL_SOURCE).toContain('layout.selectNote(id)');
+    expect(APP_SHELL_SOURCE).toContain('layout.selectedNoteId ?? notes[0].id');
+  });
+
+  it('overrides the global .note-item column rule with a specific row layout', () => {
+    // A descendant selector (.note-items .note-item) out-specifies app.css's
+    // bare .note-item rule.
+    expect(APP_SHELL_SOURCE).toContain('.note-items .note-item');
+    const body = cssRuleBody(APP_SHELL_SOURCE, /\.note-items \.note-item\s/);
+    expect(body).toMatch(/flex-direction:\s*row/);
+    expect(body).toMatch(/align-items:\s*center/);
+    expect(body).toMatch(/justify-content:\s*flex-start/);
+    expect(body).toMatch(/text-align:\s*left/);
+    expect(body).not.toMatch(/flex-direction:\s*column/);
+  });
+});
+
+describe('AppShell panel alignment tokens', () => {
   it('aligns shell chrome on shared token spacing and navigation row heights', () => {
     expect(APP_SHELL_SOURCE).toContain('--shell-inset: var(--space-4)');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation\s/)).toContain('gap: var(--space-2)');
-    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation :global\(\.icon-label\)/))
-      .toContain('min-height: var(--control-height-lg)');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation :global\(\.icon-label\)/)).toContain(
+      'min-height: var(--control-height-lg)',
+    );
     expect(APP_SHELL_SOURCE).toContain('padding-inline: var(--shell-inset)');
+    // Unified hairline borders come from tokens, not literal colors.
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.shell-toolbar\s/)).toContain(
+      'border-bottom: var(--border-width) solid var(--color-border)',
+    );
     expect(APP_SHELL_SOURCE).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
   });
 });
-
-describe('compact layout persistence and responsive adaptation', () => {
-  it('remembers the expanded width and restores a legacy collapsed preference as a rail', () => {
-    const storage = createStorage({
-      [LAYOUT_STORAGE_KEY]: JSON.stringify({ sidebarWidth: 272, sidebarCollapsed: true }),
-    });
-    const store = new LayoutStore(storage);
-    expect(store.visibleSidebarWidth).toBe(SIDEBAR_COMPACT_WIDTH);
-    expect(store.sidebarWidth).toBe(272);
-    store.toggleSidebar();
-    expect(store.visibleSidebarWidth).toBe(272);
-    store.toggleSidebar();
-    expect(new LayoutStore(storage).visibleSidebarWidth).toBe(64);
-    expect(readLayout(storage).sidebarWidth).toBe(272);
-  });
-
-  it('automatically compacts narrow windows without persisting over the user preference', () => {
-    const storage = createStorage();
-    const store = new LayoutStore(storage);
-    store.setSidebarWidth(264);
-    storage.setItem.mockClear();
-    store.setViewportWidth(SIDEBAR_COMPACT_BREAKPOINT - 1);
-    expect(store.sidebarCompact).toBe(true);
-    expect(store.sidebarCollapsed).toBe(false);
-    expect(store.visibleSidebarWidth).toBe(64);
-    store.setListWidth(320);
-    expect(readLayout(storage).sidebarCollapsed).toBe(false);
-    store.setViewportWidth(SIDEBAR_COMPACT_BREAKPOINT);
-    expect(store.visibleSidebarWidth).toBe(264);
-    expect(storage.setItem).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps an explicit compact preference after growing the window', () => {
-    const store = new LayoutStore(createStorage());
-    store.setSidebarCollapsed(true);
-    store.setViewportWidth(640);
-    store.setViewportWidth(1280);
-    expect(store.sidebarCompact).toBe(true);
-  });
-
-  it('allows the menu to expand an automatically compacted rail in a narrow window', () => {
-    const storage = createStorage();
-    const store = new LayoutStore(storage);
-    store.setViewportWidth(640);
-    store.toggleSidebar();
-    expect(store.sidebarCompact).toBe(false);
-    expect(readLayout(storage).sidebarCollapsed).toBe(false);
-    store.setViewportWidth(650);
-    expect(store.sidebarCompact).toBe(false);
-    store.setViewportWidth(1280);
-    store.setViewportWidth(640);
-    expect(store.sidebarCompact).toBe(true);
-  });
-});
-
