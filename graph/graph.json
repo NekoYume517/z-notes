@@ -774,7 +774,7 @@
       "id": "N33",
       "title": "属性系统与多视图（表格/看板/日历）",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "实现类 Bases 的属性定义与多视图：表格/看板/日历/列表，筛选排序分组",
       "contract": "属性类型 text/number/date/select/multiselect/checkbox/url/relation；视图类型 table/board/calendar/list；筛选/排序/分组；视图定义存 DB",
       "files": [
@@ -794,8 +794,8 @@
         "N10"
       ],
       "accept": "cargo test -p znotes-core --test views && pnpm --filter @znotes/desktop exec vitest run src/lib/features/views",
-      "commit": "",
-      "note": "复核：复核·N33（独立 claude 实例，只读）；证据 .graph/evidence/N33",
+      "commit": "72eda8c",
+      "note": "复核通过：6/6；core 11 + 前端 18 测试；gen:bindings 无漂移；check 0；build 0；非阻塞：非法filter静默、NaN/日期边界",
       "parent": "N10"
     },
     {
