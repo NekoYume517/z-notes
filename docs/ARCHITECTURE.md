@@ -1,0 +1,535 @@
+# Z-Notes 架构设计
+
+> 状态：v0.1（计划阶段）· 日期：2026-12-09
+> 目标平台：Windows 10 1809+ / Windows 11（x64），后续可扩展 macOS/Linux
+> 关联文档：[TECH-SELECTION.md](./TECH-SELECTION.md) · [MILESTONES.md](./MILESTONES.md) · [BENCHMARK.md](./BENCHMARK.md)
+
+---
+
+## 1. 总览
+
+Z-Notes 是一个 **local-first、文件即数据** 的桌面笔记应用。它由两个进程组成：
+
+- **Rust 主进程（Tauri）**：拥有全部真实能力——文件系统、SQLite 索引、附件、监听、同步客户端。负责一切 I/O 与重计算。
+- **WebView2 渲染进程**：只负责渲染与交互。不直接接触文件系统，所有数据通过强类型 IPC 获取。
+
+服务端（M4）是可选组件，独立 crate 与二进制，不参与客户端运行。
+
+### 1.1 设计不变量（违反即架构缺陷）
+
+| # | 不变量 | 落地手段 |
+|---|---|---|
+| I1 | Markdown 文件是唯一事实来源 | 索引库可整库删除重建；任何 UI 元数据不得成为数据存在的前提 |
+| I2 | 断网 100% 可用 | 客户端无任何启动期网络请求；同步模块默认不编译/不启动 |
+| I3 | 写盘不产生半截文件 | 临时文件 + fsync + 原子替换（见 §14.1） |
+| I4 | UI 线程不做 I/O | 所有 `#[tauri::command]` 内部走 `spawn_blocking` 或独立线程池 |
+| I5 | 索引落后可接受，丢数据不可接受 | 索引更新是幂等的、可重放的；写文件先于更新索引 |
+| I6 | 首屏不加载编辑器 | 编辑器（ProseMirror 全套）走动态 `import()`，只在打开笔记时载入 |
+| I7 | 用户文件不被私有格式包裹 | frontmatter 只用 YAML 标量子集；标签、别名写在文件里 |
+
+### 1.2 进程与模块分层
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Renderer (Svelte 5 + TS, strict)                             │
+│  shell / explorer / notelist / editor / search / palette     │
+│  stores(runes) ── ipc(tauri-specta generated) ──┐            │
+└─────────────────────────────────────────────────┼────────────┘
+                                                  │ postMessage / IPC
+┌─────────────────────────────────────────────────┼────────────┐
+│ Tauri 2 main process                            ▼            │
+│  commands/  ← 薄适配层：参数校验、错误映射、事件发射          │
+│  ────────────────────────────────────────────────────────    │
+│  znotes-core：vault · note · md · index · search · attach    │
+│               trash · watcher · atomic                       │
+│  znotes-sync（feature = "sync"）：CRDT · 协议 · 加密          │
+│  ────────────────────────────────────────────────────────    │
+│  platform: std::fs · rusqlite(bundled) · notify · blake3     │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**依赖方向强制单向**：`commands → znotes-core`；`znotes-core` 不得依赖 Tauri 类型（以便单测、复用、服务端共享协议）。CI 用 `cargo deny` + 自定义脚本检查依赖图。
+
+---
+
+## 2. 工作区（Vault）磁盘布局
+
+```
+<vault>/
+├─ inbox/                     # 收件箱（迷你捕获窗口默认落点，可配置）
+├─ notes/                     # 用户笔记，任意深度目录（与磁盘真实目录 1:1）
+│  ├─ 项目/
+│  │  ├─ 路线图.md
+│  │  └─ assets/              # 笔记同级附件目录（需求 3.4）
+│  │     └─ 架构图-3f9a1c2b.png
+│  └─ 日记/
+├─ assets/                    # 根级附件（跨目录引用时的回退位置）
+└─ .znotes/                   # 应用私有元数据（可删除，除 trash 外均可重建）
+   ├─ index.db                # SQLite + FTS5（可重建）
+   ├─ config.toml             # 工作区设置
+   ├─ tags.json               # 标签颜色/层级等纯 UI 元数据
+   ├─ trash/                  # 软删除（30 天清理）
+   │  └─ <ts>__<原相对路径>.json + 文件本体
+   ├─ cache/
+   │  ├─ thumbs/              # 缩略图（M3）
+   │  └─ autosave/            # 崩溃恢复快照
+   └─ sync/                   # M4：同步状态库
+```
+
+**规则**
+
+- `.znotes/` 之外的任何文件都属于用户；应用不得写入未声明的隐藏文件。
+- 附件引用一律使用 **相对路径**（相对包含它的 `.md` 文件），保证整个 vault 可整体搬移/Git。
+- 删除文件一律进 `.znotes/trash/`，30 天后由启动期后台任务清理。
+- 外部程序（Git、VS Code、Obsidian）修改文件后，watcher 在 ≤2s 内触发增量索引。
+
+---
+
+## 3. 数据流
+
+### 3.1 打开 vault（冷启动关键路径）
+
+```
+Rust boot ──► 读 config.toml（同步、<1ms）
+           ──► 打开 index.db；检查 schema_version，必要时迁移
+           ──► 启动 watcher 线程
+           ──► emit("app:ready")
+Frontend   ──► 渲染骨架（HTML 内联关键 CSS，见 §10.1）
+           ──► invoke list_notes({limit:120, sort:"updated"})
+           ──► 渲染首屏列表 → 可交互
+```
+
+首屏数据只取 **120 条元数据 + 总数**，绝不把 10k 条一次过 IPC。
+
+### 3.2 编辑与保存
+
+```
+ProseMirror transaction
+  ├─ 本地视图更新（<16ms）
+  ├─ 派生：outline / 字数 / dirty 标记（同步、微秒级）
+  └─ 防抖 500ms
+       └─ serialize to Markdown（自研 serializer）
+            └─ invoke write_note(path, content, expected_mtime)
+                 └─ Rust：原子写（temp+fsync+replace）
+                      └─ 更新 mtime 缓存 → emit("note:saved", id)
+                           └─ watcher 触发索引更新（幂等）
+```
+
+- **冲突检测**：`write_note` 携带打开时的 `mtime`；若磁盘 mtime 已变（外部编辑），返回 `Conflict`，前端提示"文件已被外部修改：重新载入 / 覆盖"。
+- **崩溃恢复**：每 5s 将编辑器文档快照写入 `.znotes/cache/autosave/<id>.md`；启动时若快照 mtime > 文件 mtime，则询问恢复。
+
+### 3.3 索引更新（增量）
+
+```
+fs event (debounce 200ms) 或 写后主动提交
+  └─ 快筛：mtime + size 与 files 表一致 → 跳过
+       └─ 读取文件（>5MB 只索引前 256KB 正文 + 全文标题）
+            └─ 解析 frontmatter / 标题 / [[links]] / 标签
+                 └─ 单事务：upsert files、fts、links、file_tags
+```
+
+索引更新队列为单写者（专用线程 + 有界 channel），避免 SQLite 写锁竞争。读取使用 WAL 模式，读写并发。
+
+### 3.4 搜索
+
+```
+用户输入 ──► 100ms 防抖 ──► invoke search(q, filters, cursor)
+  Rust：自研查询解析器 → FTS5 MATCH + 结构化 WHERE
+      → 分页（50 条）→ 命中片段（snippet()）+ 高亮区间
+```
+
+查询解析在 Rust 完成，避免语法演进时前后端双份实现。
+
+---
+
+## 4. 索引与搜索设计
+
+### 4.1 Schema（v1）
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE files (
+  id         INTEGER PRIMARY KEY,
+  path       TEXT NOT NULL UNIQUE,      -- vault 相对路径，'/' 分隔
+  title      TEXT NOT NULL,             -- 文件名去扩展名 / frontmatter title
+  ext        TEXT NOT NULL,
+  size       INTEGER NOT NULL,
+  mtime_ms   INTEGER NOT NULL,
+  content_hash TEXT,                    -- blake3，变化时才计算
+  created_ms INTEGER,
+  updated_ms INTEGER,
+  is_deleted INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_files_mtime ON files(mtime_ms DESC);
+CREATE INDEX idx_files_ext   ON files(ext);
+
+-- 词级索引：英文/数字/空格分词中文（配合 trigram 补足）
+CREATE VIRTUAL TABLE fts_notes USING fts5(
+  title, body, tags,
+  content='',                            -- external content，由 files+辅助表维护
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+-- 子串索引：中文/任意子串（≥3 字符）
+CREATE VIRTUAL TABLE fts_trigram USING fts5(
+  body,
+  content='',
+  tokenize='trigram'
+);
+
+CREATE TABLE tags (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,             -- 'project/z-notes'
+  parent_id INTEGER REFERENCES tags(id)
+);
+
+CREATE TABLE file_tags (
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  tag_id  INTEGER NOT NULL REFERENCES tags(id)  ON DELETE CASCADE,
+  PRIMARY KEY (file_id, tag_id)
+);
+
+CREATE TABLE links (
+  src_id      INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  target_text TEXT NOT NULL,             -- [[target]] 原文（未解析也能展示）
+  dst_id      INTEGER REFERENCES files(id) ON DELETE SET NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('link','embed')),
+  block_id    TEXT
+);
+CREATE INDEX idx_links_dst ON links(dst_id);
+CREATE INDEX idx_links_src ON links(src_id);
+```
+
+**为什么双 FTS**：`unicode61` 对中文按"连续汉字串"切分，`中文搜索` 可命中，但 `搜索` 单独查不到；`trigram` 支持任意 ≥3 字符子串，但对 1–2 字查询无效。双索引并存，查询时按查询串长度路由：≥3 字符走 trigram，否则走 unicode61。索引体积约为正文的 1.8–2.5 倍，10k 篇 × 2KB 正文 ≈ 40–60MB，可接受（可重建）。
+
+### 4.2 搜索语法
+
+| 语法 | 含义 |
+|---|---|
+| `foo bar` | 全文 AND |
+| `"exact phrase"` | 短语 |
+| `tag:#work` / `tag:work/2026` | 标签（含子标签） |
+| `path:项目/` | 路径前缀 |
+| `ext:pdf` | 文件类型 |
+| `title:路线` | 仅标题 |
+| `-word` | 排除 |
+| `OR` / `|` | 或（M2 起） |
+
+解析器为手写递归下降（~250 行），输出 `QueryAst`，再编译为 FTS5 MATCH 字符串 + SQL 谓词。非法语法降级为纯文本搜索并提示。
+
+### 4.3 反向链接
+
+`links` 表按 `dst_id` 建索引；未解析链接（`dst_id IS NULL`）按 `target_text` 归一化（小写、去空格）与 `files.title` 匹配。解析在索引时进行，标题重命名时用 `UPDATE links SET dst_id = ?` 批量修复，无需全库重扫。
+
+---
+
+## 5. 编辑器设计
+
+### 5.1 选型理由（详见 TECH-SELECTION.md §3）
+
+ProseMirror 原生（非 Tiptap）+ 自研 schema 与 Markdown 序列化。核心原因：
+
+1. 首屏体积：ProseMirror 核心 gzip ≈ 58–65KB，Tiptap 额外 +25–35KB；
+2. Markdown 往返必须可控：自研 serializer 决定"未知语法原样保留"，Tiptap 的 HTML-first 模型会引入不可控转换；
+3. 表格、任务列表、附件卡片、块引用都需要自定义 NodeView，Tiptap 的封装在这里反而增加抽象成本。
+
+### 5.2 Schema 节点
+
+```
+doc
+├─ heading(level:1..6)
+├─ paragraph
+├─ bullet_list / ordered_list / task_list
+├─ list_item / task_item(checked)
+├─ blockquote
+├─ code_block(language)          # 高亮按需加载
+├─ table / table_row / table_cell
+├─ horizontal_rule
+├─ image(src, alt, title)
+├─ attachment(src, name, size, mime)   # 卡片视图
+├─ math_block / math_inline       # 按需模块
+├─ footnote_ref / footnote_def
+├─ html_block                     # 无法识别的语法原样保留
+└─ marks: strong em strike code link
+```
+
+**未知语法策略**：Markdown 中解析器不认识的块/行内语法，序列化为 `html_block`/原样文本节点，保存时逐字节还原。这是"文件不被应用改写"的最后防线。
+
+### 5.3 输入路径性能
+
+- 所有快捷键/工具栏命令都编译为 ProseMirror `Transaction`，不做 DOM 操作。
+- 列表虚拟化与编辑器解耦；编辑器只渲染可视区域（浏览器原生 contenteditable 已做行级布局）。
+- 大文档（>1MB 或 >5000 行）打开时提示并默认切到 CodeMirror 源码模式。
+- 语法高亮：`code_block` 的 NodeView 在进入视口后才 `import()` 对应语言包（Shiki 全量不可接受；采用 `@lezer/highlight` 或 `highlight.js/lib/core` + 按语言 chunk，M2 定版）。
+
+### 5.4 Markdown 往返
+
+- 解析：`prosemirror-markdown` + `markdown-it`（仅打开时加载）。
+- 序列化：自研 `serializeDoc(doc): string`，规则表驱动，单测覆盖 100+ 往返样例（含表格、任务列表、脚注、嵌套引用、代码块围栏）。
+- 往返测试作为 CI 门禁：`fixtures/md/*.md → parse → serialize → 逐字节比较`。
+
+---
+
+## 6. 附件与回收站
+
+### 6.1 附件导入
+
+```
+拖拽/粘贴 → 读取字节 → blake3 全文哈希
+  ├─ 已存在同哈希附件 → 直接复用相对路径
+  └─ 否则写入 <笔记目录>/assets/<slug>-<hash8>.<ext>
+       └─ 插入 attachment/image 节点（相对路径）
+```
+
+- 文件名为原始名 slug 化 + 哈希后缀，避免重名与特殊字符问题。
+- 图片内联预览用 Tauri `asset:` 协议（capabilities 限定 vault 目录）。
+- 孤儿扫描：对比 `links`(kind=embed) + 正文引用与 `assets/` 实际文件，M2 提供清理入口（默认只报告不删除）。
+
+### 6.2 回收站
+
+- 删除 = 移动到 `.znotes/trash/<epoch_ms>__<相对路径>`，同名冲突加序号。
+- 元数据 JSON 记录原路径、删除时间、大小。
+- 恢复：目标路径被占用时追加 ` (restored)`；跨盘不可能（同一 vault）。
+- 清理：启动后延迟 10s 的后台任务删除 >30 天条目。
+
+---
+
+## 7. 思维导图与关系图
+
+### 7.1 思维导图（M3）
+
+- **数据源**：当前笔记的标题层级树，或顶层无序列表树（工具栏切换）。
+- **布局**：Buchheim 线性时间 tidy tree（自研 ~300 行），横向布局，节点尺寸由文本测量后缓存。
+- **渲染**：SVG；节点 ≤300 全量渲染，>300 按视口裁剪 + 折叠默认展开 3 层。
+- **回写**：导图是派生视图。所有编辑（新增/删除/改文字/拖拽换父）编译为 ProseMirror transaction 并立即应用到编辑器文档；Markdown 仍是唯一来源。拖拽排序用 `tr.findChildIndex` 计算目标位置。
+- **导出**：SVG 直接序列化；PNG 走 `svg → Image → canvas → toBlob`，无第三方库。
+- **节点样式**：颜色/图标存于节点文本的 frontmatter 扩展？否——存于 `.znotes/tags.json` 的映射（按节点路径哈希），保证 Markdown 干净。
+
+### 7.2 关系图（M3，可选）
+
+- 数据来自 `links` 表；10k 节点时按度数采样（默认保留 top 2000 + 当前笔记邻居），力导向用自研 Verlet（~150 行）或按需加载 `d3-force`（gzip ~12KB）。
+- Canvas 渲染，暂停不可见时停止 ticker。
+
+---
+
+## 8. IPC 契约与类型绑定
+
+- **生成**：`tauri-specta` 2 + `specta` 2，从 Rust 类型自动生成 `src/lib/ipc/bindings.ts`。CI 校验生成文件与提交一致（`pnpm gen:bindings && git diff --exit-code`）。
+- **命名**：命令用动词_名词（`list_notes`、`write_note`、`import_attachment`）。
+- **错误**：统一 `AppError { code, message, detail? }`，`code` 为稳定字符串枚举（`NOT_FOUND`、`CONFLICT`、`IO`、`INVALID_QUERY`…），前端按 code 分支，不解析 message。
+- **事件**：`note:saved`、`note:external-change`、`index:progress`、`sync:status`。事件只携带 id 与轻量元数据，前端收到后按需拉取。
+- **批量**：列表/搜索接口一律支持 `cursor + limit`，禁止"返回全部"。
+
+首批命令（M1）：
+
+```
+vault_open(path) -> VaultInfo
+vault_list_folders() -> FolderNode[]
+list_notes(filter, cursor, limit) -> Page<NoteMeta>
+read_note(id) -> NoteContent
+write_note(id, content, expected_mtime_ms) -> WriteResult
+create_note(parent_path, title) -> NoteMeta
+rename_note(id, new_title) -> NoteMeta
+move_note(id, new_parent_path) -> NoteMeta
+trash_note(id) / restore_note(id)
+search(q, cursor, limit) -> Page<SearchHit>
+```
+
+---
+
+## 9. 安全模型
+
+- **Tauri capabilities 最小化**：仅 `core:event`、`dialog:open`、`clipboard-manager`、`fs` 的运行时 scope（vault 目录）、`asset` 协议（vault 目录）。不使用 shell 插件。
+- **CSP**：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost blob: data:; connect-src 'self' ipc: http://ipc.localhost`
+- **路径穿越防护**：所有接受路径的命令先 `canonicalize` 并校验前缀在 vault 内；拒绝 `..`、符号链接逃逸。
+- **同步（M4）**：E2EE 密钥由用户口令经 Argon2id 派生，仅内存保存；服务端只见密文与文档 ID。
+
+---
+
+## 10. 性能架构
+
+### 10.1 启动序列（目标 ≤400ms 可交互）
+
+1. **HTML 内联关键 CSS + 主题变量**（构建期注入，消除 FOUC；`prefers-color-scheme` 用内联脚本在首帧前设 `data-theme`）。
+2. 前端入口只加载 shell 与列表逻辑（目标 gzip ≤65KB）；编辑器、搜索高亮、导图全部动态导入。
+3. Rust 端在 `setup` 中同步打开 SQLite（WAL、`mmap_size=64MB`、`cache_size=-8000`），索引重建/迁移放后台线程，不阻塞首屏。
+4. 首屏查询限 120 条 + 总数（`COUNT(*)` 走覆盖索引，10k 行 <2ms）。
+
+### 10.2 列表虚拟化
+
+自研窗口化列表（固定行高 56/64px，分组头吸顶）；滚动时只渲染可视 + 上下各 8 行；数据分页游标加载。
+
+### 10.3 内存控制
+
+- SQLite 页缓存上限 8MB；`mmap_size` 64MB（映射不计入私有提交？需在 BENCHMARK 中按口径测量）。
+- WebView2：启动参数限制渲染进程数，禁用不需要的特性（`--disable-features=...`，M0 实测后按需）。
+- 前端不保留全量笔记正文：打开过的笔记 LRU 缓存 ≤20 篇，正文 >256KB 不缓存。
+- 空闲后主动释放：关闭编辑器时置空 ProseMirror state。
+
+### 10.4 输入延迟
+
+- ProseMirror 事务在 `requestAnimationFrame` 内批处理；NodeView 更新不重建 DOM。
+- 输入期间暂停非关键派生计算（大纲 >200 标题时降频到 150ms）。
+- 自动保存序列化延迟到 `requestIdleCallback`（有降级）。
+
+---
+
+## 11. 同步架构（M4 预留，不影响 M0–M3 编译）
+
+- **文档粒度**：每篇笔记一个 Yjs doc（yrs 服务端 / y-crdt）；附件按内容哈希独立对象存储。
+- **客户端状态**：`.znotes/sync/state.db` 记录 doc 的 `sv`（state vector）、待上传队列、最后同步时间。
+- **协议**：`hello → auth → subscribe(doc_ids) → sync_step1/2 → update* → ack`，WebSocket 二进制帧（postcard 序列化）。
+- **冲突**：CRDT 合并保证不丢更新；Markdown 投影由确定性 serializer 生成。外部编辑与 CRDT 并发时，以文件 watcher 事件构造等价 Yjs 操作注入（通过保存基线 diff 重建），失败则降级为"文件版本存档 + 提示"。
+- **E2EE**：XChaCha20-Poly1305，按 doc 派生密钥；服务端零知识。
+- **编译隔离**：`znotes-sync` 为独立 crate，客户端以 `--features sync` 启用；默认构建不包含网络栈依赖（体积与攻击面）。
+
+---
+
+## 12. 目录骨架
+
+```
+z-notes/
+├─ Cargo.toml                    # workspace
+├─ pnpm-workspace.yaml
+├─ rust-toolchain.toml
+├─ docs/
+├─ apps/
+│  ├─ desktop/
+│  │  ├─ index.html
+│  │  ├─ vite.config.ts
+│  │  ├─ src/
+│  │  │  ├─ main.ts
+│  │  │  ├─ lib/
+│  │  │  │  ├─ ipc/              # bindings.ts（生成）+ client.ts
+│  │  │  │  ├─ stores/           # runes 状态
+│  │  │  │  ├─ design/           # tokens.css、primitives
+│  │  │  │  └─ features/
+│  │  │  │     ├─ shell/         # 三栏、splitter、快捷键
+│  │  │  │     ├─ explorer/      # 文件夹树 / 标签树
+│  │  │  │     ├─ notelist/      # 虚拟列表
+│  │  │  │     ├─ editor/        # PM schema、NodeView、serializer
+│  │  │  │     ├─ search/
+│  │  │  │     ├─ palette/       # 命令面板 / 快速切换
+│  │  │  │     ├─ mindmap/
+│  │  │  │     └─ settings/
+│  │  │  └─ styles/
+│  │  └─ src-tauri/
+│  │     ├─ Cargo.toml
+│  │     ├─ tauri.conf.json
+│  │     ├─ capabilities/default.json
+│  │     └─ src/
+│  │        ├─ main.rs
+│  │        ├─ state.rs
+│  │        ├─ commands/
+│  │        └─ bindings.rs       # specta export
+│  └─ server/                    # M4
+├─ crates/
+│  ├─ znotes-core/src/
+│  │  ├─ lib.rs
+│  │  ├─ vault.rs
+│  │  ├─ note.rs
+│  │  ├─ md/{frontmatter,links,outline,serialize}.rs
+│  │  ├─ index/{db,schema,upsert,query}.rs
+│  │  ├─ search/parser.rs
+│  │  ├─ attachments.rs
+│  │  ├─ trash.rs
+│  │  ├─ watcher.rs
+│  │  └─ atomic.rs
+│  └─ znotes-sync/               # M4
+├─ scripts/
+│  ├─ bench-size.mjs             # 安装包/产物尺寸
+│  ├─ bench-startup.ps1          # 冷启动测量
+│  └─ bench-mem.ps1              # 工作集/私有字节
+└─ .github/workflows/ci.yml
+```
+
+---
+
+## 13. 关键接口（Rust，节选）
+
+```rust
+// crates/znotes-core/src/atomic.rs
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+/// 原子替换写入：同目录临时文件 → fsync → 原子 rename。
+/// Windows 下 std::fs::rename 不能覆盖已存在目标，使用 ReplaceFileW 语义。
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    #[cfg(windows)]
+    {
+        // 目标存在时用 ReplaceFileW；否则直接 persist
+        if path.exists() {
+            use std::os::windows::ffi::OsStrExt;
+            // 具体 FFI 封装见实现；失败回退到 backup+rename
+        }
+    }
+    tmp.persist(path)?; // 非 Windows / 目标不存在
+    // 目录项持久化（Windows 上为 no-op）
+    Ok(())
+}
+```
+
+> 实现阶段会封装 `replace_file_w` 并写集成测试（模拟目标已存在、文件被占用、磁盘满三种情况）。
+
+```rust
+// crates/znotes-core/src/index/query.rs
+pub struct ListFilter {
+    pub folder: Option<String>,
+    pub tags: Vec<String>,
+    pub ext: Option<String>,
+    pub sort: Sort,          // UpdatedDesc | TitleAsc | CreatedDesc
+}
+pub fn list_notes(db: &Connection, f: &ListFilter, cursor: Option<i64>, limit: u32)
+    -> Result<(Vec<NoteMeta>, Option<i64>)>;
+```
+
+---
+
+## 14. 关键决策与风险
+
+### 14.1 已定决策
+
+| 决策 | 理由 |
+|---|---|
+| Tauri 2 而非 Electron | 安装包 ~3.2MB vs ~60MB；复用系统 WebView2 |
+| Svelte 5 而非 Solid | runtime 差距 <5KB gzip，生态与编译器成熟度更高；runes 满足 signals 要求 |
+| ProseMirror 原生而非 Tiptap | 省 25–35KB gzip，Markdown 往返完全可控 |
+| SQLite FTS5 双索引 | 中文子串检索刚需；索引可重建，代价可接受 |
+| 索引库与文件分离 | 满足 I1；支持 Git/外部编辑器 |
+| 自研 tidy tree | 无重型依赖，完全掌控回写映射 |
+| 前端不直连 fs | 安全边界清晰；所有写操作可审计、可测 |
+
+### 14.2 风险与对策
+
+| 风险 | 概率 | 影响 | 对策 |
+|---|---|---|---|
+| 空闲内存 60MB 难达标（WebView2 多进程） | 中 | 指标 | M0 建立测量口径；限制进程/特性；若仍超标，如实报告并给出"含 WebView2 进程/仅主进程"两套口径 |
+| 中文分词/查询质量 | 中 | 检索体验 | trigram + unicode61 双路；M1 用真实中文语料做召回率评估 |
+| Windows 原子替换语义 | 中 | 数据安全 | 封装 ReplaceFileW + 三场景集成测试 |
+| ProseMirror 往返破坏未知语法 | 中 | 数据 | raw 节点保留 + 100+ fixtures 门禁 |
+| 启动 ≤400ms（冷 WebView2） | 中 | 指标 | 代码分割、内联首帧、DB 异步预热；用 5 次冷启动取中位数 |
+| 同步与外部编辑并发 | 高（M4） | 数据 | 基线 diff 注入 + 冲突存档兜底；属性测试覆盖 |
+| 10k 笔记列表/搜索 | 低 | 性能 | 游标分页 + 覆盖索引；基准脚本纳入 CI |
+
+---
+
+## 15. 验证方式
+
+```powershell
+# 每个里程碑结束执行
+pnpm bench:size        # 安装包与前端产物体积
+pnpm bench:startup     # 5 次冷启动取中位数
+pnpm bench:mem         # 空闲 60s 后的工作集/私有字节
+pnpm test              # Vitest + cargo test
+pnpm lint              # eslint + clippy -D warnings
+```
