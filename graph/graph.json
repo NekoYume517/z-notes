@@ -419,30 +419,34 @@
       "id": "N16",
       "title": "附件导入与相对路径引用",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
+        "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/attachments.rs",
+        "crates/znotes-core/tests/attachments.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
         "apps/desktop/src-tauri/src/commands/attachments.rs",
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts",
         "apps/desktop/src/lib/features/editor/attachment.ts",
-        "apps/desktop/src/lib/features/editor/attachment.test.ts",
-        "crates/znotes-core/tests/attachments.rs"
+        "apps/desktop/src/lib/features/editor/attachment.test.ts"
       ],
       "readonly": [],
       "deps": [
         "N13"
       ],
-      "accept": "cargo test -p znotes-core --test attachments",
+      "accept": "cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/attachment",
       "commit": "",
-      "note": "",
+      "note": "并行执行·会话 n16-attachments（main）",
       "parent": "N13"
     },
     {
       "id": "N17",
       "title": "双链、反向链接与悬停预览",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "实现 [[标题]] 补全、反链面板、未解析链接与懒加载预览",
       "contract": "[[标题]] 自动补全；别名 [[标题|显示名]]；反链与未解析链接；悬停预览懒加载；重命名批量修复 dst_id",
       "files": [
@@ -462,8 +466,8 @@
         "N13"
       ],
       "accept": "cargo test -p znotes-core --test backlinks && pnpm --filter @znotes/desktop exec vitest run src/lib/features/links",
-      "commit": "",
-      "note": "复核：复核会话 n17-check",
+      "commit": "3f5c520",
+      "note": "复核通过：7/7；core6+vitest11；check/build 0；index/mod.rs 为注册必需",
       "parent": "N10"
     },
     {
@@ -895,7 +899,7 @@
       "id": "N37",
       "title": "附件 OCR（可选）",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "图片/PDF 文本提取并写入 FTS，供全文检索",
       "contract": "图片/PDF OCR；结果写入 FTS 索引；feature-gated 可选模块，默认不打包重型 OCR；失败降级",
       "files": [
@@ -916,7 +920,7 @@
       ],
       "accept": "cargo test -p znotes-core --test ocr --features ocr",
       "commit": "",
-      "note": "并行执行·会话 n37-ocr（main）",
+      "note": "复核：复核会话 n37-check",
       "parent": "N10"
     },
     {
@@ -1004,6 +1008,26 @@
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell && pnpm --filter @znotes/desktop check && pnpm --filter @znotes/desktop exec vite build",
       "commit": "40e731c",
       "note": "复核通过：紧凑48px、刷新保持展开；vitest64/check/build 0"
+    },
+    {
+      "id": "N42",
+      "title": "打包与 CI 修复：default-run 与 ubuntu 依赖",
+      "type": "task",
+      "status": "align",
+      "goal": "修复 src-tauri Cargo.toml 缺 default-run 导致 NSIS 打包失败；补 ci.yml ubuntu 的 Tauri 系统依赖",
+      "contract": "src-tauri/Cargo.toml 增加 default-run=znotes-desktop 使 tauri build 可产出安装包；ci.yml ubuntu job 安装 libwebkit2gtk/appindicator/patchelf 等 Tauri 依赖；不改业务代码",
+      "files": [
+        "apps/desktop/src-tauri/Cargo.toml",
+        ".github/workflows/ci.yml"
+      ],
+      "readonly": [],
+      "deps": [
+        "N1",
+        "N5"
+      ],
+      "accept": "cargo metadata --no-deps --format-version 1 >/dev/null && pnpm --filter @znotes/desktop exec vite build",
+      "commit": "",
+      "note": ""
     }
   ]
 }
