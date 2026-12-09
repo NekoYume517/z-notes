@@ -802,7 +802,7 @@
       "id": "N34",
       "title": "批量导出与导入（整树 ↔ Markdown）",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "整棵树无损导出为 Markdown+附件；md 目录导入为树；单笔记导出与进度",
       "contract": "整树导出：目录=树结构，每笔记=md（属性写 frontmatter），附件复制 assets/；导入 md 目录重建树；导出/导入有进度事件；往返保真",
       "files": [
@@ -823,8 +823,8 @@
         "N12"
       ],
       "accept": "cargo test -p znotes-core --test export",
-      "commit": "",
-      "note": "复核：复核·N34（独立 claude 实例，只读）"
+      "commit": "635badc",
+      "note": "复核通过：5/5；export8；全量core测试；bindings无漂移；check0；9文件无越界；非阻塞为附件同名覆盖边界"
     },
     {
       "id": "N35",
