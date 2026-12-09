@@ -1,0 +1,226 @@
+/**
+ * Z-Notes editor schema (node N13).
+ *
+ * An independent, self-contained ProseMirror schema for the live editor. It is
+ * modelled on the N12 markdown schema (`./md/parse.ts`) but deliberately kept
+ * apart so the editor can evolve without touching the byte-exact markdown
+ * round-trip contract. Where the two overlap the node/mark names match, so a
+ * future adapter can move documents between them; where the editor needs more
+ * (task lists, tables, attachments) only this schema grows.
+ *
+ * Every node carries a `toDOM` so the editor can render before any custom node
+ * view is installed; `parseDOM` is omitted because the editor initialises from
+ * a ProseMirror document rather than from pasted DOM.
+ *
+ * Module boundary: this module is imported only by the lazily-loaded editor
+ * (`createEditor` / `Editor.svelte`), never by the first-paint bundle.
+ */
+import {
+  Schema,
+  type DOMOutputSpec,
+  type MarkSpec,
+  type NodeSpec,
+} from 'prosemirror-model';
+
+/* -------------------------------------------------------------------------- */
+/* Node specs                                                                  */
+/* -------------------------------------------------------------------------- */
+
+const nodes: Record<string, NodeSpec> = {
+  doc: {
+    content: 'block+',
+    toDOM: (): DOMOutputSpec => ['div', 0],
+  },
+
+  paragraph: {
+    content: 'inline*',
+    group: 'block',
+    toDOM: (): DOMOutputSpec => ['p', 0],
+  },
+
+  heading: {
+    attrs: { level: { default: 1 } },
+    content: 'inline*',
+    group: 'block',
+    defining: true,
+    toDOM: (node): DOMOutputSpec => [`h${Number(node.attrs.level) || 1}`, 0],
+  },
+
+  text: {
+    group: 'inline',
+  },
+
+  hard_break: {
+    inline: true,
+    group: 'inline',
+    selectable: false,
+    toDOM: (): DOMOutputSpec => ['br'],
+  },
+
+  blockquote: {
+    content: 'block+',
+    group: 'block',
+    defining: true,
+    toDOM: (): DOMOutputSpec => ['blockquote', 0],
+  },
+
+  bullet_list: {
+    content: 'list_item+',
+    group: 'block',
+    toDOM: (): DOMOutputSpec => ['ul', 0],
+  },
+
+  ordered_list: {
+    attrs: { start: { default: 1 } },
+    content: 'list_item+',
+    group: 'block',
+    toDOM: (node): DOMOutputSpec => ['ol', { start: Number(node.attrs.start) || 1 }, 0],
+  },
+
+  list_item: {
+    content: 'paragraph block*',
+    group: 'block',
+    defining: true,
+    toDOM: (): DOMOutputSpec => ['li', 0],
+  },
+
+  task_list: {
+    content: 'task_item+',
+    group: 'block',
+    defining: true,
+    toDOM: (): DOMOutputSpec => ['ul', { class: 'znote-task-list' }, 0],
+  },
+
+  task_item: {
+    attrs: { checked: { default: false } },
+    content: 'paragraph block*',
+    group: 'block',
+    defining: true,
+    toDOM: (node): DOMOutputSpec => [
+      'li',
+      { class: 'znote-task-item', 'data-checked': String(node.attrs.checked === true) },
+      0,
+    ],
+  },
+
+  code_block: {
+    attrs: { params: { default: '' } },
+    content: 'text*',
+    marks: '',
+    group: 'block',
+    code: true,
+    defining: true,
+    toDOM: (node): DOMOutputSpec => {
+      const params = String(node.attrs.params ?? '').trim();
+      const codeAttrs: Record<string, string> = params.length
+        ? { class: `language-${params.split(/\s+/)[0]}` }
+        : {};
+      return ['pre', ['code', codeAttrs, 0]];
+    },
+  },
+
+  table: {
+    content: 'table_row+',
+    group: 'block',
+    isolating: true,
+    toDOM: (): DOMOutputSpec => ['table', ['tbody', 0]],
+  },
+
+  table_row: {
+    content: '(table_header | table_cell)+',
+    toDOM: (): DOMOutputSpec => ['tr', 0],
+  },
+
+  table_header: {
+    content: 'block+',
+    defining: true,
+    toDOM: (): DOMOutputSpec => ['th', 0],
+  },
+
+  table_cell: {
+    content: 'block+',
+    defining: true,
+    toDOM: (): DOMOutputSpec => ['td', 0],
+  },
+
+  hr: {
+    group: 'block',
+    toDOM: (): DOMOutputSpec => ['hr'],
+  },
+
+  image: {
+    inline: true,
+    group: 'inline',
+    draggable: true,
+    attrs: { src: {}, alt: { default: '' }, title: { default: null } },
+    toDOM: (node): DOMOutputSpec => [
+      'img',
+      {
+        src: String(node.attrs.src ?? ''),
+        alt: String(node.attrs.alt ?? ''),
+        title: node.attrs.title == null ? null : String(node.attrs.title),
+      },
+    ],
+  },
+
+  attachment: {
+    inline: true,
+    group: 'inline',
+    atom: true,
+    draggable: true,
+    attrs: {
+      href: { default: '' },
+      filename: { default: '' },
+      mime: { default: '' },
+      size: { default: null },
+    },
+    toDOM: (node): DOMOutputSpec => [
+      'span',
+      { class: 'znote-attachment', 'data-filename': String(node.attrs.filename ?? '') },
+      String(node.attrs.filename ?? ''),
+    ],
+  },
+};
+
+/* -------------------------------------------------------------------------- */
+/* Mark specs                                                                  */
+/* -------------------------------------------------------------------------- */
+
+const marks: Record<string, MarkSpec> = {
+  strong: {
+    toDOM: (): DOMOutputSpec => ['strong', 0],
+  },
+  em: {
+    toDOM: (): DOMOutputSpec => ['em', 0],
+  },
+  strike: {
+    toDOM: (): DOMOutputSpec => ['s', 0],
+  },
+  code: {
+    code: true,
+    toDOM: (): DOMOutputSpec => ['code', 0],
+  },
+  link: {
+    attrs: { href: {}, title: { default: null } },
+    inclusive: false,
+    toDOM: (mark): DOMOutputSpec => [
+      'a',
+      {
+        href: String(mark.attrs.href ?? ''),
+        title: mark.attrs.title == null ? null : String(mark.attrs.title),
+      },
+      0,
+    ],
+  },
+};
+
+/**
+ * The editor's ProseMirror schema. Extended beyond N12's markdown schema with
+ * `task_list` / `task_item`, `table` (header/cell/row), and `attachment`.
+ */
+export const editorSchema = new Schema({ nodes, marks });
+
+/** A fresh, valid empty document: a single empty paragraph. */
+export function createEmptyDoc(): ReturnType<typeof editorSchema.node> {
+  return editorSchema.node('doc', null, [editorSchema.node('paragraph')]);
+}
