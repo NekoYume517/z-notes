@@ -85,7 +85,7 @@
       "id": "N3",
       "title": "三栏 shell 与面板持久化",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "实现可拖拽调宽、可折叠、状态持久化的三栏应用外壳",
       "contract": "三栏布局；拖拽调宽；折叠；宽度与折叠状态持久化；120-240ms cubic-bezier(0.2,0,0,1)；全键盘可达",
       "files": [
@@ -101,7 +101,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell",
       "commit": "",
-      "note": "返工派发：执行·N3-b（新实例）；工作树 D:/code/z-notes-N3",
+      "note": "复核：复核·N3-b（新独立 claude 实例，只读）；重点验编辑器栏折叠",
       "parent": "N2"
     },
     {
@@ -774,7 +774,7 @@
       "id": "N33",
       "title": "属性系统与多视图（表格/看板/日历）",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "实现类 Bases 的属性定义与多视图：表格/看板/日历/列表，筛选排序分组",
       "contract": "属性类型 text/number/date/select/multiselect/checkbox/url/relation；视图类型 table/board/calendar/list；筛选/排序/分组；视图定义存 DB",
       "files": [
@@ -793,7 +793,7 @@
       ],
       "accept": "cargo test -p znotes-core --test views && pnpm --filter @znotes/desktop exec vitest run src/lib/features/views",
       "commit": "",
-      "note": "",
+      "note": "已派发执行代理：执行·N33（默认模型），主工作树",
       "parent": "N10"
     },
     {
@@ -921,6 +921,27 @@
         "N2"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/design/IconLabel",
+      "commit": "",
+      "note": "",
+      "parent": "N2"
+    },
+    {
+      "id": "N40",
+      "title": "现代卡片感视觉升级（tokens & skin）",
+      "type": "task",
+      "status": "todo",
+      "goal": "把设计 tokens 升级为 AFFiNE/SiYuan 式现代卡片风格：更大圆角、柔和分层阴影、克制毛玻璃/渐变、图标+文字导航；全局经 CSS 变量生效",
+      "contract": "圆角 12/16；卡片分层阴影；克制毛玻璃 backdrop-filter（reduced-transparency 降级）；柔和渐变强调（单一强调色保持）；图标+文字导航样式（配 N39）；全部走 CSS 变量，N3/N33 自动继承；对比度 WCAG AA；prefers-reduced-motion/transparency 降级",
+      "files": [
+        "apps/desktop/src/lib/design/tokens.css",
+        "apps/desktop/src/lib/design/skin.css",
+        "apps/desktop/src/lib/design/skin.test.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N2"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/design/skin",
       "commit": "",
       "note": "",
       "parent": "N2"
