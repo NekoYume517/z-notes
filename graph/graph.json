@@ -419,7 +419,7 @@
       "id": "N16",
       "title": "附件导入与相对路径引用",
       "type": "task",
-      "status": "doing",
+      "status": "todo",
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
@@ -439,7 +439,7 @@
       ],
       "accept": "cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/attachment",
       "commit": "",
-      "note": "并行执行·会话 n16-attachments（main）",
+      "note": "defer: 子会话启动达上限；返工：子会话启动达上限，待用户确认后重派",
       "parent": "N13"
     },
     {
