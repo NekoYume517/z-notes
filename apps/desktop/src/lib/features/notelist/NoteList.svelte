@@ -1,41 +1,136 @@
 <script lang="ts">
-  // Cursor-paginated note list bound to `list_notes`.
+  // Virtualized, cursor-paginated note list (N9).
   //
-  // Items are selectable and expose rename / delete; the footer loads the next
-  // page while the backend reports more rows. Sorting switches between
-  // updated / title / created, ascending or descending.
+  // The list is a fixed-row-height windowed scroller: only the rows that
+  // intersect the viewport (plus an overscan buffer) are ever mounted, so a
+  // vault with thousands of notes scrolls smoothly. The first screen requests
+  // ~120 rows together with the vault-wide total; scrolling near the end pulls
+  // the next page. See `virtualList.ts` for the pure window math.
   import { onMount } from 'svelte';
 
-  import type { NoteSummaryDto } from '../../ipc/bindings';
-  import {
-    NotesStore,
-    type NoteSortKey,
-  } from '../../stores/notes.svelte';
+  import type { NoteCursorDto, NoteSummaryDto } from '../../ipc/bindings';
+  import { noteListApi, type NoteListApi } from './listApi';
+  import { computeVirtualWindow, OVERSCAN, ROW_HEIGHT } from './virtualList';
+
+  type SortKey = 'updated' | 'title' | 'created';
 
   interface Props {
     dbPath: string;
     onselect?: (noteId: number) => void;
+    /** Injectable for tests; defaults to the real Tauri commands. */
+    api?: NoteListApi;
   }
 
-  let { dbPath, onselect }: Props = $props();
+  let { dbPath, onselect, api = noteListApi }: Props = $props();
 
-  const store = new NotesStore();
+  /** First-screen page size: ~120 rows + total. */
+  const PAGE_SIZE = 120;
 
-  const sortOptions: { value: NoteSortKey; label: string }[] = [
+  const sortOptions: { value: SortKey; label: string }[] = [
     { value: 'updated', label: '最近更新' },
     { value: 'title', label: '标题' },
     { value: 'created', label: '创建时间' },
   ];
 
-  onMount(() => {
-    void store.setDbPath(dbPath);
-  });
+  let items = $state<NoteSummaryDto[]>([]);
+  let total = $state(0);
+  let cursor = $state<NoteCursorDto | null>(null);
+  let hasMore = $state(false);
+  let loading = $state(false);
+  let error = $state<string | null>(null);
+
+  let sort = $state<SortKey>('updated');
+  let desc = $state(true);
+  let selectedId = $state<number | null>(null);
+
+  let scrollTop = $state(0);
+  let viewportHeight = $state(0);
+  let viewportEl = $state<HTMLDivElement>();
+
+  const win = $derived(
+    computeVirtualWindow({
+      scrollTop,
+      viewportHeight,
+      rowHeight: ROW_HEIGHT,
+      itemCount: items.length,
+      overscan: OVERSCAN,
+    }),
+  );
+  const visible = $derived(items.slice(win.start, win.end));
+
+  function describeError(cause: unknown): string {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+
+  async function loadPage(reset: boolean): Promise<void> {
+    if (loading) {
+      return;
+    }
+    loading = true;
+    error = null;
+    if (reset) {
+      items = [];
+      cursor = null;
+      hasMore = false;
+      scrollTop = 0;
+      if (viewportEl) {
+        viewportEl.scrollTop = 0;
+      }
+    }
+    try {
+      const page = await api.listNotes(dbPath, {
+        filter: { sort, desc },
+        cursor: reset ? null : cursor,
+        limit: PAGE_SIZE,
+      });
+      const incoming: NoteSummaryDto[] = page.items;
+      items = reset ? incoming : items.concat(incoming);
+      total = page.total;
+      cursor = page.next_cursor ?? null;
+      hasMore = page.next_cursor != null;
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      loading = false;
+    }
+  }
+
+  function reload(): Promise<void> {
+    return loadPage(true);
+  }
+
+  function measure(): void {
+    if (viewportEl) {
+      viewportHeight = viewportEl.clientHeight;
+    }
+  }
+
+  function handleScroll(event: Event): void {
+    const el = event.currentTarget as HTMLDivElement;
+    scrollTop = el.scrollTop;
+    viewportHeight = el.clientHeight;
+    if (!hasMore || loading) {
+      return;
+    }
+    // Pull the next page when the viewport nears the end of what is loaded.
+    if (el.scrollTop + el.clientHeight >= items.length * ROW_HEIGHT - ROW_HEIGHT * 6) {
+      void loadPage(false);
+    }
+  }
 
   function select(note: NoteSummaryDto): void {
-    void store.openNote(note.id);
-    if (onselect) {
-      onselect(note.id);
-    }
+    selectedId = note.id;
+    onselect?.(note.id);
+  }
+
+  function changeSort(event: Event): void {
+    sort = (event.currentTarget as HTMLSelectElement).value as SortKey;
+    void reload();
+  }
+
+  function toggleDirection(): void {
+    desc = !desc;
+    void reload();
   }
 
   async function createNote(): Promise<void> {
@@ -43,9 +138,11 @@
     if (title === null || title.trim() === '') {
       return;
     }
-    const note = await store.createNote(null, title.trim());
-    if (note && onselect) {
-      onselect(note.node.id);
+    try {
+      await api.createNote(dbPath, null, title.trim(), null);
+      await reload();
+    } catch (cause) {
+      error = describeError(cause);
     }
   }
 
@@ -54,79 +151,96 @@
     if (title === null || title.trim() === '') {
       return;
     }
-    await store.updateNoteTitle(note.id, title.trim());
+    try {
+      await api.updateNoteTitle(dbPath, note.id, title.trim());
+      await reload();
+    } catch (cause) {
+      error = describeError(cause);
+    }
   }
 
   async function deleteNote(note: NoteSummaryDto): Promise<void> {
     if (!window.confirm(`删除「${note.title || '未命名'}」？`)) {
       return;
     }
-    await store.deleteNode(note.id);
-  }
-
-  function changeSort(event: Event): void {
-    const value = (event.currentTarget as HTMLSelectElement).value as NoteSortKey;
-    void store.setSort(value, store.desc);
-  }
-
-  function toggleDirection(): void {
-    void store.setSort(store.sort, !store.desc);
+    try {
+      await api.deleteNode(dbPath, note.id);
+      if (selectedId === note.id) {
+        selectedId = null;
+      }
+      await reload();
+    } catch (cause) {
+      error = describeError(cause);
+    }
   }
 
   function formatDate(iso: string): string {
     return iso.slice(0, 10);
   }
+
+  onMount(() => {
+    measure();
+    const el = viewportEl;
+    let observer: ResizeObserver | undefined;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => measure());
+      observer.observe(el);
+    }
+    void reload();
+    return () => observer?.disconnect();
+  });
 </script>
 
 <div class="note-list">
   <div class="controls">
-    <select value={store.sort} onchange={changeSort} aria-label="排序字段">
+    <select value={sort} onchange={changeSort} aria-label="排序字段">
       {#each sortOptions as option (option.value)}
         <option value={option.value}>{option.label}</option>
       {/each}
     </select>
     <button type="button" onclick={toggleDirection} aria-label="切换排序方向">
-      {store.desc ? '降序' : '升序'}
+      {desc ? '降序' : '升序'}
     </button>
     <button type="button" onclick={() => void createNote()}>新建</button>
+    <span class="count" aria-live="polite">共 {total} 条</span>
   </div>
 
-  {#if store.error}
-    <p class="error" role="alert">{store.error}</p>
+  {#if error}
+    <p class="error" role="alert">{error}</p>
   {/if}
 
-  <ul class="items" role="listbox" aria-label="笔记列表">
-    {#each store.notes as note (note.id)}
-      <li role="presentation">
-        <button
-          type="button"
-          class="item"
-          class:selected={store.selectedNoteId === note.id}
-          role="option"
-          aria-selected={store.selectedNoteId === note.id}
-          onclick={() => select(note)}
-        >
-          <span class="title">{note.title || '未命名'}</span>
-          <span class="meta">{formatDate(note.updated_at)}</span>
-        </button>
-        <span class="actions">
-          <button type="button" onclick={() => void renameNote(note)}>改名</button>
-          <button type="button" onclick={() => void deleteNote(note)}>删除</button>
-        </span>
-      </li>
-    {/each}
-  </ul>
+  <div class="viewport" bind:this={viewportEl} onscroll={handleScroll}>
+    {#if items.length === 0 && !loading}
+      <p class="empty">暂无笔记</p>
+    {:else}
+      <div class="canvas" style="height: {win.totalHeight}px">
+        {#each visible as note, index (note.id)}
+          <div
+            class="row"
+            style="transform: translateY({(win.start + index) * ROW_HEIGHT}px); height: {ROW_HEIGHT}px"
+          >
+            <button
+              type="button"
+              class="item"
+              class:selected={selectedId === note.id}
+              onclick={() => select(note)}
+            >
+              <span class="title">{note.title || '未命名'}</span>
+              <span class="meta">{formatDate(note.updated_at)}</span>
+            </button>
+            <span class="actions">
+              <button type="button" onclick={() => void renameNote(note)}>改名</button>
+              <button type="button" onclick={() => void deleteNote(note)}>删除</button>
+            </span>
+          </div>
+        {/each}
+      </div>
+    {/if}
 
-  {#if store.hasMore}
-    <button
-      type="button"
-      class="more"
-      disabled={store.loadingNotes}
-      onclick={() => void store.loadMore()}
-    >
-      {store.loadingNotes ? '加载中…' : '加载更多'}
-    </button>
-  {/if}
+    {#if loading}
+      <p class="loading">加载中…</p>
+    {/if}
+  </div>
 </div>
 
 <style>
@@ -141,6 +255,7 @@
   .controls {
     display: flex;
     flex: none;
+    align-items: center;
     gap: var(--space-2);
     padding: var(--space-2) var(--space-2) var(--space-1);
   }
@@ -160,6 +275,13 @@
     flex: 1 1 auto;
   }
 
+  .count {
+    flex: none;
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
   .error {
     flex: none;
     margin: 0;
@@ -168,28 +290,40 @@
     font-size: var(--text-xs);
   }
 
-  .items {
+  .viewport {
+    position: relative;
     flex: 1 1 auto;
-    margin: 0;
-    padding: var(--space-2);
+    min-height: 0;
     overflow-y: auto;
-    list-style: none;
+    padding: 0 var(--space-2);
   }
 
-  .items li {
+  .canvas {
+    position: relative;
+    width: 100%;
+  }
+
+  .row {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
     display: flex;
     align-items: center;
     gap: var(--space-1);
+    box-sizing: border-box;
+    padding: 0 var(--space-2);
   }
 
   .item {
     display: flex;
     flex: 1 1 auto;
     min-width: 0;
+    height: calc(100% - var(--space-1));
     align-items: center;
     justify-content: space-between;
     gap: var(--space-2);
-    padding: var(--space-2);
+    padding: 0 var(--space-2);
     border: var(--border-width) solid transparent;
     border-radius: var(--radius-control);
     background: transparent;
@@ -228,7 +362,7 @@
     gap: var(--space-1);
   }
 
-  .items li:hover .actions {
+  .row:hover .actions {
     visibility: visible;
   }
 
@@ -241,15 +375,11 @@
     cursor: pointer;
   }
 
-  .more {
-    flex: none;
-    margin: var(--space-2);
-    padding: var(--space-2);
-    border: var(--border-width) solid var(--color-border);
-    border-radius: var(--radius-control);
-    background: var(--color-surface);
-    color: var(--color-text);
+  .empty,
+  .loading {
+    margin: 0;
+    padding: var(--space-3) var(--space-2);
+    color: var(--color-text-muted);
     font-size: var(--text-sm);
-    cursor: pointer;
   }
 </style>

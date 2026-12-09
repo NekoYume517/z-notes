@@ -10,6 +10,7 @@ pub mod atomic;
 pub mod db;
 pub mod export;
 pub mod import;
+pub mod index;
 pub mod md;
 pub mod note;
 pub mod tags;

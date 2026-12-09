@@ -33,6 +33,8 @@ export const commands = {
 	updateNoteTitle: (dbPath: string, id: number, title: string, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("update_note_title", { dbPath, id, title }, options)),
 	/** List one page of notes, ordered by `sort` and continued from `cursor`. */
 	listNotes: (dbPath: string, page: ListNotesInputDto_Deserialize, options?: InvokeOptions) => typedError<NotePageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes", { dbPath, page }, options)),
+	/** List one page of notes with the vault-wide total, ordered per `filter`. */
+	listNotesPage: (dbPath: string, page: ListNotesPageInputDto_Deserialize, options?: InvokeOptions) => typedError<NoteListPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes_page", { dbPath, page }, options)),
 	/** List every saved view. */
 	listViews: (dbPath: string, options?: InvokeOptions) => typedError<ViewDto[], AppError_Serialize>(__TAURI_INVOKE("list_views", { dbPath }, options)),
 	/** Create a saved view and return the stored definition. */
@@ -218,6 +220,29 @@ export type ListNotesInputDto_Serialize = {
 	cursor: NoteCursorDto | null,
 };
 
+/**  The input for one paged note-list request. */
+export type ListNotesPageInputDto = ListNotesPageInputDto_Serialize | ListNotesPageInputDto_Deserialize;
+
+/**  The input for one paged note-list request. */
+export type ListNotesPageInputDto_Deserialize = {
+	/**  Sort column plus direction. */
+	filter: NoteListFilterDto,
+	/**  Cursor from the previous page; omit to start at the beginning. */
+	cursor?: NoteCursorDto | null,
+	/**  Maximum rows to return (0 falls back to [`core_list::DEFAULT_PAGE_SIZE`]). */
+	limit: number,
+};
+
+/**  The input for one paged note-list request. */
+export type ListNotesPageInputDto_Serialize = {
+	/**  Sort column plus direction. */
+	filter: NoteListFilterDto,
+	/**  Cursor from the previous page; omit to start at the beginning. */
+	cursor: NoteCursorDto | null,
+	/**  Maximum rows to return (0 falls back to [`core_list::DEFAULT_PAGE_SIZE`]). */
+	limit: number,
+};
+
 /**  A node as exposed through a view query. */
 export type NodeDto = NodeDto_Serialize | NodeDto_Deserialize;
 
@@ -277,6 +302,37 @@ export type NoteDto_Deserialize = {
 export type NoteDto_Serialize = {
 	node: NodeDto_Serialize,
 	blocks: NoteBlockDto[],
+};
+
+/**  The sort configuration for a paged note-list request. */
+export type NoteListFilterDto = {
+	/**  `updated` | `title` | `created` (blank defaults to `updated`). */
+	sort: string,
+	/**  Descending order when `true`. */
+	desc: boolean,
+};
+
+/**  One page of the note list plus the total note count. */
+export type NoteListPageDto = NoteListPageDto_Serialize | NoteListPageDto_Deserialize;
+
+/**  One page of the note list plus the total note count. */
+export type NoteListPageDto_Deserialize = {
+	/**  Rows on this page, in the requested order. */
+	items: NoteSummaryDto_Deserialize[],
+	/**  Total number of notes in the vault (across all pages). */
+	total: number,
+	/**  Cursor to request the following page, or `null` on the last page. */
+	next_cursor?: NoteCursorDto | null,
+};
+
+/**  One page of the note list plus the total note count. */
+export type NoteListPageDto_Serialize = {
+	/**  Rows on this page, in the requested order. */
+	items: NoteSummaryDto_Serialize[],
+	/**  Total number of notes in the vault (across all pages). */
+	total: number,
+	/**  Cursor to request the following page, or `null` on the last page. */
+	next_cursor: NoteCursorDto | null,
 };
 
 /**  One page of the note list. */
