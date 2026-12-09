@@ -22,7 +22,7 @@
       "id": "N1",
       "title": "项目骨架与 Tauri 空窗口",
       "type": "task",
-      "status": "todo",
+      "status": "done",
       "goal": "建立可安装、可构建的 Tauri 2 + Vite 7 + Svelte 5 + TS strict 最小工程",
       "contract": "pnpm install 可完成；Vite 构建产出 apps/desktop/dist；Tauri debug 构建产出 exe；tsconfig strict 通过；启动期无网络请求",
       "files": [
@@ -30,32 +30,38 @@
         "pnpm-workspace.yaml",
         "pnpm-lock.yaml",
         "Cargo.toml",
+        "Cargo.lock",
         "rust-toolchain.toml",
         ".gitignore",
+        "apps/desktop/package.json",
         "apps/desktop/index.html",
         "apps/desktop/vite.config.ts",
+        "apps/desktop/svelte.config.js",
         "apps/desktop/tsconfig.json",
         "apps/desktop/src/main.ts",
+        "apps/desktop/src/App.svelte",
         "apps/desktop/src/app.css",
+        "apps/desktop/src/vite-env.d.ts",
         "apps/desktop/src-tauri/Cargo.toml",
         "apps/desktop/src-tauri/build.rs",
         "apps/desktop/src-tauri/tauri.conf.json",
         "apps/desktop/src-tauri/src/main.rs",
         "apps/desktop/src-tauri/src/lib.rs",
-        "apps/desktop/src-tauri/capabilities/default.json"
+        "apps/desktop/src-tauri/capabilities/default.json",
+        "apps/desktop/src-tauri/icons/**"
       ],
       "readonly": [],
       "deps": [],
       "accept": "pnpm install && pnpm build && pnpm tauri build --debug",
-      "commit": "",
-      "note": "",
+      "commit": "5918a41",
+      "note": "复核通过：复核·N1 独立重跑 install/build/tauri build 退出 0；28 文件在允许范围；CSP/capabilities/产物核验通过；证据 .graph/evidence/N1",
       "parent": "R0"
     },
     {
       "id": "N2",
       "title": "设计系统与主题",
       "type": "task",
-      "status": "align",
+      "status": "done",
       "goal": "建立中性灰阶+单强调色的 tokens、深浅主题与首帧无闪白注入",
       "contract": "灰阶+单强调色 tokens；8pt 栅格；圆角 6/10；深浅主题变量；首帧前注入 data-theme 无闪白；prefers-reduced-motion 生效",
       "files": [
@@ -70,16 +76,16 @@
       "deps": [
         "N1"
       ],
-      "accept": "pnpm vitest run src/lib/design",
-      "commit": "",
-      "note": "",
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/design",
+      "commit": "b0304b4",
+      "note": "复核通过：契约1-5全过；vitest 25/25 exit0；svelte-check 0错误；生产 index.html 内联 data-theme 脚本先于样式表；6文件在范围",
       "parent": "N1"
     },
     {
       "id": "N3",
       "title": "三栏 shell 与面板持久化",
       "type": "task",
-      "status": "align",
+      "status": "todo",
       "goal": "实现可拖拽调宽、可折叠、状态持久化的三栏应用外壳",
       "contract": "三栏布局；拖拽调宽；折叠；宽度与折叠状态持久化；120-240ms cubic-bezier(0.2,0,0,1)；全键盘可达",
       "files": [
@@ -93,7 +99,7 @@
       "deps": [
         "N2"
       ],
-      "accept": "pnpm vitest run src/lib/features/shell",
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell",
       "commit": "",
       "note": "",
       "parent": "N2"
@@ -102,7 +108,7 @@
       "id": "N4",
       "title": "IPC 类型绑定基座",
       "type": "task",
-      "status": "align",
+      "status": "todo",
       "goal": "用 tauri-specta 生成强类型 bindings 并跑通 ping 命令与统一错误结构",
       "contract": "tauri-specta 生成 bindings；ping 端到端返回；错误结构 AppError{code,message}；生成脚本幂等；前端不手写重复类型",
       "files": [
@@ -153,10 +159,12 @@
       "id": "N6",
       "title": "原子写与 vault 基础",
       "type": "task",
-      "status": "align",
+      "status": "done",
       "goal": "实现 Windows 安全的原子写、vault 打开校验与 config 读写",
       "contract": "write_atomic 临时文件+fsync+原子替换，Windows 可覆盖已存在目标；vault 打开/校验目录/拒绝路径穿越；config.toml 读写；失败场景有集成测试",
       "files": [
+        "Cargo.toml",
+        "Cargo.lock",
         "crates/znotes-core/Cargo.toml",
         "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/atomic.rs",
@@ -169,18 +177,19 @@
         "N1"
       ],
       "accept": "cargo test -p znotes-core --test atomic --test vault",
-      "commit": "",
-      "note": "",
+      "commit": "7ff52aa",
+      "note": "复核通过：契约 1-4 全过；18 tests exit=0；clippy 0；8 文件在范围；无 Tauri 依赖；非阻塞提示已记入证据",
       "parent": "N1"
     },
     {
       "id": "N7",
       "title": "Markdown 元数据解析",
       "type": "task",
-      "status": "align",
+      "status": "review",
       "goal": "解析 frontmatter、双链引用与标题大纲，保留未知语法",
       "contract": "解析 YAML 标量子集 tags/aliases/title/created；提取 [[link]]、![[embed]] 与别名；提取标题层级与位置；未知字段原样保留",
       "files": [
+        "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/md/mod.rs",
         "crates/znotes-core/src/md/frontmatter.rs",
         "crates/znotes-core/src/md/links.rs",
@@ -193,31 +202,32 @@
       ],
       "accept": "cargo test -p znotes-core --test md_parse",
       "commit": "",
-      "note": "",
+      "note": "复核：复核·N7（独立 claude 实例，只读）；证据 .graph/evidence/N7",
       "parent": "N6"
     },
     {
       "id": "N8",
-      "title": "文件夹树与笔记 CRUD",
+      "title": "树形结构与笔记 CRUD（数据库）",
       "type": "task",
       "status": "align",
-      "goal": "实现与磁盘 1:1 的无限层级文件夹和笔记新建/重命名/移动/删除",
-      "contract": "文件夹与磁盘目录一一映射；新建/重命名/移动/删除；列表分页游标；路径校验；外部改名后索引与 UI 一致",
+      "goal": "基于 DB 的无限层级树与笔记 CRUD、移动、排序、多类型节点",
+      "contract": "无限层级树；新建/重命名/移动/排序/删除；游标分页；不映射磁盘目录（DB 为源）；外部导入通过 N34",
       "files": [
+        "crates/znotes-core/src/tree.rs",
         "crates/znotes-core/src/note.rs",
         "apps/desktop/src-tauri/src/commands/notes.rs",
-        "apps/desktop/src-tauri/src/commands/folders.rs",
+        "apps/desktop/src-tauri/src/commands/tree.rs",
         "apps/desktop/src/lib/features/explorer/**",
         "apps/desktop/src/lib/features/notelist/NoteList.svelte",
         "apps/desktop/src/lib/stores/notes.svelte.ts",
-        "crates/znotes-core/tests/notes_crud.rs"
+        "crates/znotes-core/tests/tree_crud.rs"
       ],
       "readonly": [],
       "deps": [
         "N3",
-        "N6"
+        "N10"
       ],
-      "accept": "cargo test -p znotes-core --test notes_crud && pnpm vitest run src/lib/features/explorer",
+      "accept": "cargo test -p znotes-core --test tree_crud && pnpm --filter @znotes/desktop exec vitest run src/lib/features/explorer",
       "commit": "",
       "note": "",
       "parent": "N3"
@@ -246,26 +256,28 @@
     },
     {
       "id": "N10",
-      "title": "SQLite 索引与增量更新",
+      "title": "核心数据库 schema 与迁移",
       "type": "task",
       "status": "align",
-      "goal": "建立可重建的 SQLite 索引、WAL、快筛与 watcher 增量更新队列",
-      "contract": "SQLite WAL；schema v1 与版本迁移；mtime+size 快筛；单写者队列；watcher debounce 200ms；删除索引库可全量重建",
+      "goal": "定义 SQLite 主库 schema：树、块级模型、属性、关系、视图、附件元数据；版本迁移与事务边界",
+      "contract": "SQLite WAL 主库；schema 含 nodes(树)/blocks(块树)/attributes/views/relations/links/attachments；版本化迁移；事务边界清晰；块级 id 稳定供引用",
       "files": [
-        "crates/znotes-core/src/index/db.rs",
-        "crates/znotes-core/src/index/schema.rs",
-        "crates/znotes-core/src/index/upsert.rs",
-        "crates/znotes-core/src/watcher.rs",
-        "crates/znotes-core/tests/index_incremental.rs"
+        "crates/znotes-core/src/db/mod.rs",
+        "crates/znotes-core/src/db/schema.rs",
+        "crates/znotes-core/src/db/migrate.rs",
+        "crates/znotes-core/src/db/block.rs",
+        "crates/znotes-core/src/db/attr.rs",
+        "crates/znotes-core/src/lib.rs",
+        "crates/znotes-core/tests/db_schema.rs"
       ],
       "readonly": [],
       "deps": [
-        "N7"
+        "N6"
       ],
-      "accept": "cargo test -p znotes-core --test index_incremental",
+      "accept": "cargo test -p znotes-core --test db_schema",
       "commit": "",
       "note": "",
-      "parent": "N7"
+      "parent": "N6"
     },
     {
       "id": "N11",
@@ -296,10 +308,12 @@
       "id": "N12",
       "title": "Markdown 往返序列化与 fixtures",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现 Markdown 与 ProseMirror 文档的双向转换，未知语法逐字节保留",
       "contract": "markdown-it 解析为 PM doc；自研 serializer；未知语法原样保留；100+ fixtures 逐字节往返；仅在打开笔记时加载",
       "files": [
+        "apps/desktop/package.json",
+        "pnpm-lock.yaml",
         "apps/desktop/src/lib/features/editor/md/parse.ts",
         "apps/desktop/src/lib/features/editor/md/serialize.ts",
         "apps/desktop/src/lib/features/editor/md/roundtrip.test.ts",
@@ -309,9 +323,9 @@
       "deps": [
         "N1"
       ],
-      "accept": "pnpm vitest run src/lib/features/editor/md",
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md",
       "commit": "",
-      "note": "",
+      "note": "并行派发：执行·N12；工作树 D:/code/z-notes-N12 分支 task/N12；人工确认与 N2 文件无交集、无共享导出符号",
       "parent": "N1"
     },
     {
@@ -749,6 +763,114 @@
       "commit": "",
       "note": "",
       "parent": "N30"
+    },
+    {
+      "id": "N33",
+      "title": "属性系统与多视图（表格/看板/日历）",
+      "type": "task",
+      "status": "align",
+      "goal": "实现类 Bases 的属性定义与多视图：表格/看板/日历/列表，筛选排序分组",
+      "contract": "属性类型 text/number/date/select/multiselect/checkbox/url/relation；视图类型 table/board/calendar/list；筛选/排序/分组；视图定义存 DB",
+      "files": [
+        "crates/znotes-core/src/db/view.rs",
+        "apps/desktop/src-tauri/src/commands/views.rs",
+        "apps/desktop/src/lib/features/views/**",
+        "crates/znotes-core/tests/views.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N10"
+      ],
+      "accept": "cargo test -p znotes-core --test views && pnpm --filter @znotes/desktop exec vitest run src/lib/features/views",
+      "commit": "",
+      "note": "",
+      "parent": "N10"
+    },
+    {
+      "id": "N34",
+      "title": "批量导出与导入（整树 ↔ Markdown）",
+      "type": "task",
+      "status": "align",
+      "goal": "整棵树无损导出为 Markdown+附件；md 目录导入为树；单笔记导出与进度",
+      "contract": "整树导出：目录=树结构，每笔记=md（属性写 frontmatter），附件复制 assets/；导入 md 目录重建树；导出/导入有进度事件；往返保真",
+      "files": [
+        "crates/znotes-core/src/export.rs",
+        "crates/znotes-core/src/import.rs",
+        "apps/desktop/src-tauri/src/commands/export.rs",
+        "apps/desktop/src/lib/features/export/**",
+        "crates/znotes-core/tests/export.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N10",
+        "N12"
+      ],
+      "accept": "cargo test -p znotes-core --test export",
+      "commit": "",
+      "note": ""
+    },
+    {
+      "id": "N35",
+      "title": "无限白板（文档+画布合一）",
+      "type": "task",
+      "status": "align",
+      "goal": "页面在文档/白板间切换；白板含便签/图片/形状/连线，本地优先",
+      "contract": "文档/白板视图切换；白板元素 CRUD 与连线；数据存 DB；缩放平移/虚拟化；导出 SVG/PNG",
+      "files": [
+        "crates/znotes-core/src/db/whiteboard.rs",
+        "apps/desktop/src/lib/features/whiteboard/**",
+        "crates/znotes-core/tests/whiteboard.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N10",
+        "N13"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/whiteboard",
+      "commit": "",
+      "note": ""
+    },
+    {
+      "id": "N36",
+      "title": "多类型笔记与类型切换",
+      "type": "task",
+      "status": "align",
+      "goal": "节点类型 doc/table/board/canvas/mindmap 及渲染器挂载与切换",
+      "contract": "节点类型枚举与切换；按类型挂载对应编辑器/视图；切换不丢内容；类型存 DB",
+      "files": [
+        "crates/znotes-core/src/db/node_type.rs",
+        "apps/desktop/src/lib/features/notetypes/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N8",
+        "N13"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/notetypes",
+      "commit": "",
+      "note": ""
+    },
+    {
+      "id": "N37",
+      "title": "附件 OCR（可选）",
+      "type": "task",
+      "status": "align",
+      "goal": "图片/PDF 文本提取并写入 FTS，供全文检索",
+      "contract": "图片/PDF OCR；结果写入 FTS 索引；feature-gated 可选模块，默认不打包重型 OCR；失败降级",
+      "files": [
+        "crates/znotes-core/src/ocr.rs",
+        "apps/desktop/src-tauri/src/commands/ocr.rs",
+        "apps/desktop/src/lib/features/attachments/ocr.ts",
+        "crates/znotes-core/tests/ocr.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N10"
+      ],
+      "accept": "cargo test -p znotes-core --test ocr --features ocr",
+      "commit": "",
+      "note": "",
+      "parent": "N10"
     }
   ]
 }

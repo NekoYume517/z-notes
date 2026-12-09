@@ -2,7 +2,7 @@
 
 | 文档 | 内容 | 状态 |
 |---|---|---|
-| [../PROJECT_PROMPT.md](../PROJECT_PROMPT.md) | 产品需求与硬性指标（需求方原文） | 已冻结 |
+| [../graph/graph.prg](../graph/graph.prg) | 任务图：功能范围与验收的权威来源 | 随状态同步 |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | 分层、数据流、索引 schema、IPC 契约、目录骨架、风险 | v0.1 |
 | [TECH-SELECTION.md](./TECH-SELECTION.md) | 选型矩阵、体积/内存/启动测算、依赖准入、否决方案 | v0.1 |
 | [MILESTONES.md](./MILESTONES.md) | M0–M4 范围、验收标准、验证命令 | v0.1 |
@@ -10,7 +10,7 @@
 
 ## 阅读顺序
 
-1. 先读 `PROJECT_PROMPT.md` 了解目标与不可妥协项；
+1. 功能范围与验收以 `graph/graph.json` / `graph.prg` 为权威来源；
 2. `ARCHITECTURE.md` §1 的不变量与 §13 的关键接口是后续所有实现的约束；
 3. `TECH-SELECTION.md` §6 是依赖准入的唯一登记处；
 4. 每个里程碑开始前，按 `MILESTONES.md` 的验收表建立对应基准用例。
