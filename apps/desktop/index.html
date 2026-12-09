@@ -3,7 +3,71 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>Z-Notes</title>
+    <!--
+      First-paint theme bootstrap. Must stay inline and before the stylesheet:
+      it sets data-theme on <html> so the very first styled frame is already
+      correct and no light flash occurs in dark mode.
+    -->
+    <script>
+      (function () {
+        var key = 'znotes.theme';
+        var root = document.documentElement;
+        var media = null;
+
+        function systemTheme() {
+          try {
+            media = media || window.matchMedia('(prefers-color-scheme: dark)');
+            return media.matches ? 'dark' : 'light';
+          } catch (error) {
+            return 'light';
+          }
+        }
+
+        function readPreference() {
+          try {
+            var stored = window.localStorage.getItem(key);
+            return stored === 'light' || stored === 'dark' ? stored : 'system';
+          } catch (error) {
+            return 'system';
+          }
+        }
+
+        function apply(preference) {
+          var resolved = preference === 'system' ? systemTheme() : preference;
+          root.setAttribute('data-theme', resolved);
+          root.setAttribute('data-theme-preference', preference);
+          root.style.colorScheme = resolved;
+        }
+
+        var preference = readPreference();
+        apply(preference);
+
+        if (preference === 'system' && media) {
+          var onSystemChange = function () {
+            apply('system');
+          };
+          if (typeof media.addEventListener === 'function') {
+            media.addEventListener('change', onSystemChange);
+          } else if (typeof media.addListener === 'function') {
+            media.addListener(onSystemChange);
+          }
+        }
+      })();
+    </script>
+    <!-- Critical background only, to avoid a white flash before CSS loads. -->
+    <style>
+      html {
+        background: #f7f8f9;
+        color-scheme: light;
+      }
+      html[data-theme='dark'] {
+        background: #17191c;
+        color-scheme: dark;
+      }
+    </style>
+    <link rel="stylesheet" href="/src/styles/global.css" />
   </head>
   <body>
     <div id="app"></div>

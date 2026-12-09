@@ -1,0 +1,256 @@
+/*
+ * Z-Notes design tokens.
+ *
+ * Design language: neutral grayscale + one accent hue (blue), 8pt grid,
+ * radius 6/10, motion 120–240ms with cubic-bezier(0.2, 0, 0, 1).
+ * Every foreground/background pairing used by the shell meets WCAG AA.
+ *
+ * The inline theme bootstrap in index.html sets data-theme before the first
+ * paint. These rules are intentionally attribute-led (html[data-theme='…'])
+ * so an explicit light/dark choice wins over the system media query.
+ */
+
+/* --------------------------------------------------------------------------
+ * Raw scales
+ * ---------------------------------------------------------------------- */
+
+:root {
+  color-scheme: light;
+
+  /* Neutral grayscale (no brand hue, very slight cool cast). */
+  --gray-0: #ffffff;
+  --gray-25: #fcfcfd;
+  --gray-50: #f7f8f9;
+  --gray-100: #eef0f3;
+  --gray-150: #e7eaee;
+  --gray-200: #d9dde2;
+  --gray-300: #c3c9d1;
+  --gray-400: #a4abb5;
+  --gray-500: #868e99;
+  --gray-600: #68707b;
+  --gray-700: #4c535d;
+  --gray-800: #343a42;
+  --gray-850: #282d34;
+  --gray-900: #1e2126;
+  --gray-950: #17191c;
+  --gray-1000: #101215;
+
+  /* Single accent hue (blue) as a tonal scale. */
+  --accent-50: #eef4ff;
+  --accent-100: #e6edfd;
+  --accent-200: #b9d0fc;
+  --accent-300: #8fb3fb;
+  --accent-400: #5b8bf3;
+  --accent-500: #2563eb;
+  --accent-600: #1d4ed8;
+  --accent-700: #1e40af;
+  --accent-800: #1e3a8a;
+  --accent-900: #172554;
+
+  /* ------------------------------------------------------------------------
+   * Semantic light theme
+   * -------------------------------------------------------------------- */
+
+  --color-bg: var(--gray-50);
+  --color-surface: var(--gray-0);
+  --color-surface-muted: var(--gray-100);
+  --color-surface-raised: var(--gray-0);
+  --color-border: var(--gray-200);
+  --color-border-strong: var(--gray-300);
+
+  --color-text: var(--gray-900);
+  --color-text-muted: #5c636d;
+  --color-text-subtle: #6f7782;
+
+  --color-accent: var(--accent-500);
+  --color-accent-strong: var(--accent-600);
+  --color-accent-hover: var(--accent-700);
+  --color-accent-soft: var(--accent-100);
+  --color-accent-contrast: #ffffff;
+  --color-focus-ring: var(--accent-600);
+
+  --color-danger: #b42318;
+  --color-success: #067647;
+  --color-warning: #b54708;
+
+  --shadow-sm: 0 1px 2px rgb(16 24 40 / 6%);
+  --shadow-md: 0 4px 12px rgb(16 24 40 / 10%);
+
+  /* ------------------------------------------------------------------------
+   * Spacing: 8pt grid, with a 4px half-step for tight chrome
+   * -------------------------------------------------------------------- */
+
+  --grid-unit: 8px;
+  --space-0: 0px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 40px;
+  --space-8: 48px;
+  --space-9: 64px;
+  --space-10: 80px;
+
+  /* Control and row sizing on the same grid. */
+  --control-height-sm: 24px;
+  --control-height-md: 32px;
+  --control-height-lg: 40px;
+  --row-height: 56px;
+
+  /* ------------------------------------------------------------------------
+   * Radius: 6 / 10
+   * -------------------------------------------------------------------- */
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-pill: 999px;
+
+  /* ------------------------------------------------------------------------
+   * Typography: system stacks only, no downloaded fonts
+   * -------------------------------------------------------------------- */
+
+  --font-sans:
+    'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui,
+    sans-serif;
+  --font-mono: 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+  --font-serif: 'Georgia', 'Times New Roman', 'Songti SC', 'SimSun', serif;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 30px;
+
+  --line-tight: 1.2;
+  --line-normal: 1.5;
+  --line-relaxed: 1.75;
+
+  --weight-normal: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+
+  /* ------------------------------------------------------------------------
+   * Motion: 120–240ms, one shared easing curve
+   * -------------------------------------------------------------------- */
+
+  --duration-fast: 120ms;
+  --duration-base: 160ms;
+  --duration-slow: 240ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+
+  /* ------------------------------------------------------------------------
+   * Layering
+   * -------------------------------------------------------------------- */
+
+  --z-base: 0;
+  --z-sticky: 10;
+  --z-overlay: 100;
+  --z-modal: 1000;
+  --z-toast: 1100;
+}
+
+/* --------------------------------------------------------------------------
+ * Semantic dark theme
+ * ---------------------------------------------------------------------- */
+
+html[data-theme='dark'] {
+  color-scheme: dark;
+
+  --color-bg: var(--gray-950);
+  --color-surface: var(--gray-900);
+  --color-surface-muted: #23262c;
+  --color-surface-raised: #262a30;
+  --color-border: #33383f;
+  --color-border-strong: #454c55;
+
+  --color-text: #e8eaed;
+  --color-text-muted: #a4abb5;
+  --color-text-subtle: #8d95a0;
+
+  --color-accent: #7aa7ff;
+  --color-accent-strong: #9cc0ff;
+  --color-accent-hover: #b4d0ff;
+  --color-accent-soft: #22314d;
+  --color-accent-contrast: #0b1220;
+  --color-focus-ring: #9cc0ff;
+
+  --color-danger: #ff9b91;
+  --color-success: #7ce2a6;
+  --color-warning: #ffc46b;
+
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 35%);
+  --shadow-md: 0 4px 12px rgb(0 0 0 / 45%);
+}
+
+/* If the inline bootstrap cannot run (JS disabled), still honor the OS. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+
+    --color-bg: var(--gray-950);
+    --color-surface: var(--gray-900);
+    --color-surface-muted: #23262c;
+    --color-surface-raised: #262a30;
+    --color-border: #33383f;
+    --color-border-strong: #454c55;
+
+    --color-text: #e8eaed;
+    --color-text-muted: #a4abb5;
+    --color-text-subtle: #8d95a0;
+
+    --color-accent: #7aa7ff;
+    --color-accent-strong: #9cc0ff;
+    --color-accent-hover: #b4d0ff;
+    --color-accent-soft: #22314d;
+    --color-accent-contrast: #0b1220;
+    --color-focus-ring: #9cc0ff;
+
+    --color-danger: #ff9b91;
+    --color-success: #7ce2a6;
+    --color-warning: #ffc46b;
+
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 35%);
+    --shadow-md: 0 4px 12px rgb(0 0 0 / 45%);
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Compatibility bridge for the existing shell (src/app.css).
+ *
+ * These aliases are scoped to html[data-theme] so they also win over
+ * app.css's :root declarations regardless of stylesheet order.
+ * ---------------------------------------------------------------------- */
+
+html[data-theme='light'],
+html[data-theme='dark'] {
+  --bg: var(--color-bg);
+  --surface: var(--color-surface);
+  --surface-muted: var(--color-surface-muted);
+  --surface-raised: var(--color-surface-raised);
+  --border: var(--color-border);
+  --text: var(--color-text);
+  --text-muted: var(--color-text-muted);
+  --accent: var(--color-accent-strong);
+  --accent-soft: var(--color-accent-soft);
+  --accent-contrast: var(--color-accent-contrast);
+  --shadow: var(--shadow-sm);
+}
+
+/* --------------------------------------------------------------------------
+ * Reduced motion: tokens collapse so consumers cannot animate.
+ * global.css additionally neutralizes any hard-coded transitions.
+ * ---------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-fast: 0ms;
+    --duration-base: 0ms;
+    --duration-slow: 0ms;
+  }
+}
