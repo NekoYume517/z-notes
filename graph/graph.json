@@ -806,9 +806,14 @@
       "goal": "整棵树无损导出为 Markdown+附件；md 目录导入为树；单笔记导出与进度",
       "contract": "整树导出：目录=树结构，每笔记=md（属性写 frontmatter），附件复制 assets/；导入 md 目录重建树；导出/导入有进度事件；往返保真",
       "files": [
+        "Cargo.lock",
+        "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/export.rs",
         "crates/znotes-core/src/import.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
         "apps/desktop/src-tauri/src/commands/export.rs",
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts",
         "apps/desktop/src/lib/features/export/**",
         "crates/znotes-core/tests/export.rs"
       ],
@@ -910,7 +915,7 @@
       "id": "N39",
       "title": "图标系统与自适应标签组件（Icon + Label）",
       "type": "task",
-      "status": "todo",
+      "status": "done",
       "goal": "SVG 图标 + 文字左右排列的通用组件；窄容器/小窗口仅显示图标、悬停显示文字 tooltip，界面现代化",
       "contract": "内联 SVG 图标集（按需提取，无外部图标库/无网络）；IconLabel：图标+文字横向排列；容器或窗口变窄时自动只显图标，悬停/聚焦显示文字（tooltip + aria-label）；键盘与读屏可访问；动效与 tokens 一致",
       "files": [
@@ -923,8 +928,8 @@
         "N2"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/design/IconLabel",
-      "commit": "",
-      "note": "",
+      "commit": "be71364",
+      "note": "复核通过：4/4；21 图标 currentColor 无外部；IconLabel aria/tooltip/compact；11 测试；check 0；3 文件无越界",
       "parent": "N2"
     },
     {
