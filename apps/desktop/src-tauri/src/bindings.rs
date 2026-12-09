@@ -16,6 +16,16 @@ pub fn builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
             crate::commands::ping::ping,
+            crate::commands::tree::list_tree,
+            crate::commands::tree::create_node,
+            crate::commands::tree::rename_node,
+            crate::commands::tree::move_node,
+            crate::commands::tree::reorder_node,
+            crate::commands::tree::delete_node,
+            crate::commands::notes::create_note,
+            crate::commands::notes::get_note,
+            crate::commands::notes::update_note_title,
+            crate::commands::notes::list_notes,
             crate::commands::views::list_views,
             crate::commands::views::create_view,
             crate::commands::views::update_view,

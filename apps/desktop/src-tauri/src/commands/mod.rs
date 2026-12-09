@@ -6,7 +6,9 @@
 //! `message`.
 
 pub mod export;
+pub mod notes;
 pub mod ping;
+pub mod tree;
 pub mod views;
 
 use serde::{Deserialize, Serialize};

@@ -13,6 +13,26 @@ export const commands = {
 	 * [`ErrorCode::InvalidQuery`] so the unified error path can be exercised.
 	 */
 	ping: (name: string | null, options?: InvokeOptions) => typedError<PingResponse, AppError_Serialize>(__TAURI_INVOKE("ping", { name }, options)),
+	/** List the whole non-deleted tree in depth-first order with each node's depth. */
+	listTree: (dbPath: string, options?: InvokeOptions) => typedError<TreeEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_tree", { dbPath }, options)),
+	/** Create a node under `parent_id` (`None` for a root) and return it. */
+	createNode: (dbPath: string, parentId: number | null, nodeType: string, title: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_node", { dbPath, parentId, nodeType, title }, options)),
+	/** Rename a node and return the updated row. */
+	renameNode: (dbPath: string, id: number, title: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("rename_node", { dbPath, id, title }, options)),
+	/** Move a node under a new parent (`None` for the root) and return it. */
+	moveNode: (dbPath: string, id: number, newParentId: number | null, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("move_node", { dbPath, id, newParentId }, options)),
+	/** Set a node's sort position among its siblings and return it. */
+	reorderNode: (dbPath: string, id: number, newSort: number, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("reorder_node", { dbPath, id, newSort }, options)),
+	/** Delete a node and its whole subtree. Returns whether a row was removed. */
+	deleteNode: (dbPath: string, id: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("delete_node", { dbPath, id }, options)),
+	/** Create a note under `parent_id` (`None` for a root) and return it. */
+	createNote: (dbPath: string, parentId: number | null, title: string, content: string | null, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_note", { dbPath, parentId, title, content }, options)),
+	/** Read a note together with its blocks. */
+	getNote: (dbPath: string, id: number, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("get_note", { dbPath, id }, options)),
+	/** Rename a note and return the updated note. */
+	updateNoteTitle: (dbPath: string, id: number, title: string, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("update_note_title", { dbPath, id, title }, options)),
+	/** List one page of notes, ordered by `sort` and continued from `cursor`. */
+	listNotes: (dbPath: string, page: ListNotesInputDto_Deserialize, options?: InvokeOptions) => typedError<NotePageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes", { dbPath, page }, options)),
 	/** List every saved view. */
 	listViews: (dbPath: string, options?: InvokeOptions) => typedError<ViewDto[], AppError_Serialize>(__TAURI_INVOKE("list_views", { dbPath }, options)),
 	/** Create a saved view and return the stored definition. */
@@ -151,6 +171,29 @@ export type ImportStatsDto = {
 	assets: number,
 };
 
+/**  The input for one note-list page request. */
+export type ListNotesInputDto = ListNotesInputDto_Serialize | ListNotesInputDto_Deserialize;
+
+/**  The input for one note-list page request. */
+export type ListNotesInputDto_Deserialize = {
+	/**  `updated` | `title` | `created` (blank defaults to `updated`). */
+	sort: string,
+	desc: boolean,
+	limit: number,
+	/**  Cursor from the previous page; omit to start at the beginning. */
+	cursor?: NoteCursorDto | null,
+};
+
+/**  The input for one note-list page request. */
+export type ListNotesInputDto_Serialize = {
+	/**  `updated` | `title` | `created` (blank defaults to `updated`). */
+	sort: string,
+	desc: boolean,
+	limit: number,
+	/**  Cursor from the previous page; omit to start at the beginning. */
+	cursor: NoteCursorDto | null,
+};
+
 /**  A node as exposed through a view query. */
 export type NodeDto = NodeDto_Serialize | NodeDto_Deserialize;
 
@@ -182,12 +225,101 @@ export type NodeDto_Serialize = {
 	deleted: boolean,
 };
 
+/**  One content block of a note as exposed to the UI. */
+export type NoteBlockDto = {
+	id: number,
+	uid: string,
+	block_type: string,
+	sort: number,
+	content: string,
+};
+
+/**  Opaque pagination cursor echoed back by the frontend. */
+export type NoteCursorDto = {
+	sort_value: string,
+	id: number,
+};
+
+/**  A note: its node plus ordered blocks. */
+export type NoteDto = NoteDto_Serialize | NoteDto_Deserialize;
+
+/**  A note: its node plus ordered blocks. */
+export type NoteDto_Deserialize = {
+	node: NodeDto_Deserialize,
+	blocks: NoteBlockDto[],
+};
+
+/**  A note: its node plus ordered blocks. */
+export type NoteDto_Serialize = {
+	node: NodeDto_Serialize,
+	blocks: NoteBlockDto[],
+};
+
+/**  One page of the note list. */
+export type NotePageDto = NotePageDto_Serialize | NotePageDto_Deserialize;
+
+/**  One page of the note list. */
+export type NotePageDto_Deserialize = {
+	notes: NoteSummaryDto_Deserialize[],
+	next_cursor?: NoteCursorDto | null,
+	has_more: boolean,
+};
+
+/**  One page of the note list. */
+export type NotePageDto_Serialize = {
+	notes: NoteSummaryDto_Serialize[],
+	next_cursor: NoteCursorDto | null,
+	has_more: boolean,
+};
+
+/**  A note-list row. */
+export type NoteSummaryDto = NoteSummaryDto_Serialize | NoteSummaryDto_Deserialize;
+
+/**  A note-list row. */
+export type NoteSummaryDto_Deserialize = {
+	id: number,
+	uid: string,
+	parent_id?: number | null,
+	title: string,
+	sort: number,
+	created_at: string,
+	updated_at: string,
+};
+
+/**  A note-list row. */
+export type NoteSummaryDto_Serialize = {
+	id: number,
+	uid: string,
+	parent_id: number | null,
+	title: string,
+	sort: number,
+	created_at: string,
+	updated_at: string,
+};
+
 /**  Structured result returned by [`ping`]. */
 export type PingResponse = {
 	/**  Echoes back a human-readable `pong: <name>` message. */
 	message: string,
 	/**  Number of pings handled since the app started. */
 	count: number,
+};
+
+/**  One node in a flattened, depth-first tree listing. */
+export type TreeEntryDto = TreeEntryDto_Serialize | TreeEntryDto_Deserialize;
+
+/**  One node in a flattened, depth-first tree listing. */
+export type TreeEntryDto_Deserialize = {
+	node: NodeDto_Deserialize,
+	/**  Nesting level (`0` for a root), for indentation in the frontend. */
+	depth: number,
+};
+
+/**  One node in a flattened, depth-first tree listing. */
+export type TreeEntryDto_Serialize = {
+	node: NodeDto_Serialize,
+	/**  Nesting level (`0` for a root), for indentation in the frontend. */
+	depth: number,
 };
 
 /**  One attribute value within a query row. */

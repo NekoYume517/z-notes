@@ -1,0 +1,145 @@
+//! Tauri commands for the database-backed page tree (N8).
+//!
+//! Thin wrappers over `znotes_core::tree`: each opens the vault's index
+//! database by path, runs the core operation, and translates
+//! [`znotes_core::tree::TreeError`] onto the shared [`AppError`] contract.
+//!
+//! Wire types live here (not in the Tauri-free core crate) because they need
+//! `specta::Type` for binding generation.
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+use znotes_core::db::{open_db, DbError};
+use znotes_core::tree::{self as core_tree, TreeEntry, TreeError};
+
+use super::views::NodeDto;
+use super::{AppError, ErrorCode};
+
+/* -------------------------------------------------------------------------- */
+/* Wire types                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/// One node in a flattened, depth-first tree listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct TreeEntryDto {
+    pub node: NodeDto,
+    /// Nesting level (`0` for a root), for indentation in the frontend.
+    pub depth: i32,
+}
+
+impl From<TreeEntry> for TreeEntryDto {
+    fn from(entry: TreeEntry) -> Self {
+        Self {
+            node: NodeDto::from(entry.node),
+            depth: entry.depth,
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Error mapping                                                               */
+/* -------------------------------------------------------------------------- */
+
+/// Map a core [`TreeError`] onto the shared [`AppError`] contract.
+pub(crate) fn map_tree_error(error: TreeError) -> AppError {
+    match error {
+        TreeError::Invalid(message) => AppError::new(ErrorCode::InvalidQuery, message),
+        TreeError::NotFound(what) => AppError::new(ErrorCode::NotFound, format!("{what} not found")),
+        TreeError::Sqlite(error) => {
+            AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
+        }
+        TreeError::Db(error) => map_db_error(error),
+    }
+}
+
+pub(crate) fn map_db_error(error: DbError) -> AppError {
+    match error {
+        DbError::Io(io) => AppError::with_detail(ErrorCode::Io, "database I/O error", io.to_string()),
+        other => AppError::with_detail(ErrorCode::Internal, "database error", other.to_string()),
+    }
+}
+
+pub(crate) fn map_open_error(error: DbError) -> AppError {
+    AppError::with_detail(
+        ErrorCode::Io,
+        "failed to open the index database",
+        error.to_string(),
+    )
+}
+
+/* -------------------------------------------------------------------------- */
+/* Commands                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/// List the whole non-deleted tree in depth-first order with each node's depth.
+#[tauri::command]
+pub fn list_tree(db_path: String) -> Result<Vec<TreeEntryDto>, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let entries = core_tree::list_tree(&conn).map_err(map_tree_error)?;
+    Ok(entries.into_iter().map(TreeEntryDto::from).collect())
+}
+
+/// Create a node under `parent_id` (`None` for a root) and return it.
+#[tauri::command]
+pub fn create_node(
+    db_path: String,
+    parent_id: Option<i32>,
+    node_type: String,
+    title: String,
+) -> Result<NodeDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_tree::create_node(&conn, parent_id.map(i64::from), &node_type, &title)
+        .map(NodeDto::from)
+        .map_err(map_tree_error)
+}
+
+/// Rename a node and return the updated row.
+#[tauri::command]
+pub fn rename_node(db_path: String, id: i32, title: String) -> Result<NodeDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_tree::rename_node(&conn, i64::from(id), &title)
+        .map(NodeDto::from)
+        .map_err(map_tree_error)
+}
+
+/// Move a node under a new parent (`None` for the root) and return it.
+#[tauri::command]
+pub fn move_node(
+    db_path: String,
+    id: i32,
+    new_parent_id: Option<i32>,
+) -> Result<NodeDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_tree::move_node(&conn, i64::from(id), new_parent_id.map(i64::from))
+        .map(NodeDto::from)
+        .map_err(map_tree_error)
+}
+
+/// Set a node's sort position among its siblings and return it.
+#[tauri::command]
+pub fn reorder_node(db_path: String, id: i32, new_sort: i32) -> Result<NodeDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_tree::reorder_node(&conn, i64::from(id), i64::from(new_sort))
+        .map(NodeDto::from)
+        .map_err(map_tree_error)
+}
+
+/// Delete a node and its whole subtree. Returns whether a row was removed.
+#[tauri::command]
+pub fn delete_node(db_path: String, id: i32) -> Result<bool, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_tree::delete_node(&conn, i64::from(id)).map_err(map_tree_error)
+}
+
+/// Collects the tree commands for the shared tauri-specta builder.
+pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
+    tauri_specta::collect_commands![
+        list_tree,
+        create_node,
+        rename_node,
+        move_node,
+        reorder_node,
+        delete_node
+    ]
+}

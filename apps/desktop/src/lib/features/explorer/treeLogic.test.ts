@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest';
+
+import type { TreeEntryDto } from '../../ipc/bindings';
+import {
+  buildForest,
+  canMove,
+  childrenOf,
+  isDescendant,
+  nextSortFor,
+  sortEntries,
+  subtreeIds,
+  visibleEntries,
+} from './treeLogic';
+
+function entry(
+  id: number,
+  parentId: number | null,
+  sort: number,
+  title = `n${id}`,
+  nodeType = 'folder',
+): TreeEntryDto {
+  return {
+    depth: 0,
+    node: {
+      id,
+      uid: `uid-${id}`,
+      parent_id: parentId,
+      node_type: nodeType,
+      title,
+      icon: null,
+      sort,
+      created_at: '2024-01-01T00:00:00.000Z',
+      updated_at: '2024-01-01T00:00:00.000Z',
+      deleted: false,
+    },
+  };
+}
+
+// A
+// ├── B
+// │   └── D
+// └── C
+const entries: TreeEntryDto[] = [
+  entry(1, null, 0, 'A'),
+  entry(2, 1, 0, 'B'),
+  entry(4, 2, 0, 'D'),
+  entry(3, 1, 1, 'C'),
+];
+
+describe('childrenOf / sortEntries', () => {
+  it('returns sorted direct children only', () => {
+    expect(childrenOf(entries, 1).map((e) => e.node.id)).toEqual([2, 3]);
+    expect(childrenOf(entries, 2).map((e) => e.node.id)).toEqual([4]);
+    expect(childrenOf(entries, 99)).toEqual([]);
+  });
+
+  it('orders roots by (sort, id) without mutating input', () => {
+    const shuffled = [entry(7, null, 1), entry(6, null, 0)];
+    expect(sortEntries(shuffled).map((e) => e.node.id)).toEqual([6, 7]);
+    expect(shuffled.map((e) => e.node.id)).toEqual([7, 6]);
+  });
+});
+
+describe('subtreeIds / isDescendant', () => {
+  it('collects a root and all descendants depth-first', () => {
+    expect(subtreeIds(entries, 1)).toEqual([1, 2, 4, 3]);
+    expect(subtreeIds(entries, 5)).toEqual([5]);
+  });
+
+  it('detects ancestry including self', () => {
+    expect(isDescendant(entries, 1, 4)).toBe(true);
+    expect(isDescendant(entries, 1, 1)).toBe(true);
+    expect(isDescendant(entries, 2, 1)).toBe(false);
+    expect(isDescendant(entries, 4, 3)).toBe(false);
+  });
+});
+
+describe('canMove', () => {
+  it('allows moving to root', () => {
+    expect(canMove(entries, 4, null)).toEqual({ ok: true });
+  });
+
+  it('rejects moving into itself', () => {
+    expect(canMove(entries, 1, 1)).toEqual({ ok: false, reason: 'self' });
+  });
+
+  it('rejects moving into a descendant', () => {
+    expect(canMove(entries, 1, 4)).toEqual({ ok: false, reason: 'descendant' });
+  });
+
+  it('allows moving into an unrelated branch', () => {
+    expect(canMove(entries, 4, 3)).toEqual({ ok: true });
+  });
+});
+
+describe('nextSortFor', () => {
+  it('appends after the largest sibling sort', () => {
+    expect(nextSortFor(entries, 1)).toBe(2);
+    expect(nextSortFor(entries, 2)).toBe(1);
+    expect(nextSortFor(entries, 3)).toBe(0);
+    expect(nextSortFor(entries, null)).toBe(1);
+  });
+});
+
+describe('buildForest', () => {
+  it('nests children under their parents', () => {
+    const forest = buildForest(entries);
+    expect(forest).toHaveLength(1);
+    expect(forest[0].entry.node.id).toBe(1);
+    expect(forest[0].children.map((node) => node.entry.node.id)).toEqual([2, 3]);
+    const b = forest[0].children[0];
+    expect(b.children.map((node) => node.entry.node.id)).toEqual([4]);
+  });
+});
+
+describe('visibleEntries', () => {
+  it('returns everything when nothing is collapsed', () => {
+    expect(visibleEntries(entries, new Set()).map((e) => e.node.id)).toEqual([1, 2, 4, 3]);
+  });
+
+  it('hides descendants of a collapsed node', () => {
+    expect(visibleEntries(entries, new Set([1])).map((e) => e.node.id)).toEqual([1]);
+    expect(visibleEntries(entries, new Set([2])).map((e) => e.node.id)).toEqual([1, 2, 3]);
+  });
+});

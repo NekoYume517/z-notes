@@ -1,0 +1,294 @@
+//! Integration tests for the DB-backed tree and note service (N8).
+//!
+//! Every test runs against a freshly migrated, file-backed database so the WAL
+//! and foreign-key settings (and therefore the `ON DELETE CASCADE` behaviour)
+//! match production.
+
+use rusqlite::{params, Connection};
+use tempfile::tempdir;
+use znotes_core::db::open_db;
+use znotes_core::note;
+use znotes_core::tree::{self, TreeError};
+
+fn temp_db() -> (tempfile::TempDir, Connection) {
+    let dir = tempdir().unwrap();
+    let conn = open_db(dir.path().join(".znotes").join("index.db")).unwrap();
+    (dir, conn)
+}
+
+fn count(conn: &Connection, sql: &str, id: i64) -> i64 {
+    conn.query_row(sql, [id], |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn builds_an_unbounded_depth_first_tree() {
+    let (_dir, conn) = temp_db();
+
+    let a = tree::create_node(&conn, None, "folder", "A").unwrap();
+    let root_note = note::create_note(&conn, None, "根笔记", None).unwrap();
+    let b = tree::create_node(&conn, Some(a.id), "folder", "B").unwrap();
+    let deep = note::create_note(&conn, Some(b.id), "深层笔记", Some("正文")).unwrap();
+
+    // Sibling sorts are appended in creation order.
+    assert_eq!(a.sort, 0);
+    assert_eq!(root_note.node.sort, 1);
+    assert_eq!(b.sort, 0);
+
+    let entries = tree::list_tree(&conn).unwrap();
+    let shape: Vec<(String, i32)> = entries
+        .iter()
+        .map(|entry| (entry.node.title.clone(), entry.depth))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            ("A".to_string(), 0),
+            ("B".to_string(), 1),
+            ("深层笔记".to_string(), 2),
+            ("根笔记".to_string(), 0),
+        ]
+    );
+    assert_eq!(entries[2].node.id, deep.node.id);
+}
+
+#[test]
+fn moves_nodes_and_rejects_cycles() {
+    let (_dir, conn) = temp_db();
+    let a = tree::create_node(&conn, None, "folder", "A").unwrap();
+    let b = tree::create_node(&conn, Some(a.id), "folder", "B").unwrap();
+
+    // A node cannot be moved into its own descendant.
+    match tree::move_node(&conn, a.id, Some(b.id)) {
+        Err(TreeError::Invalid(message)) => assert!(message.contains("descendant")),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    // Move B to the root; it is appended after existing roots.
+    let moved = tree::move_node(&conn, b.id, None).unwrap();
+    assert_eq!(moved.parent_id, None);
+
+    let roots: Vec<i64> = tree::list_tree(&conn)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.depth == 0)
+        .map(|entry| entry.node.id)
+        .collect();
+    assert!(roots.contains(&b.id));
+    assert!(roots.contains(&a.id));
+
+    // Moving a node into itself is rejected.
+    assert!(matches!(
+        tree::move_node(&conn, a.id, Some(a.id)),
+        Err(TreeError::Invalid(_))
+    ));
+}
+
+#[test]
+fn reorders_siblings() {
+    let (_dir, conn) = temp_db();
+    let x = tree::create_node(&conn, None, "folder", "X").unwrap();
+    let y = tree::create_node(&conn, None, "folder", "Y").unwrap();
+    let z = tree::create_node(&conn, None, "folder", "Z").unwrap();
+    assert_eq!((x.sort, y.sort, z.sort), (0, 1, 2));
+
+    let reordered = tree::reorder_node(&conn, z.id, -1).unwrap();
+    assert_eq!(reordered.sort, -1);
+
+    let order: Vec<String> = tree::list_tree(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.node.title)
+        .collect();
+    assert_eq!(order, vec!["Z", "X", "Y"]);
+}
+
+#[test]
+fn delete_cascades_through_the_subtree_and_blocks() {
+    let (_dir, conn) = temp_db();
+    let a = tree::create_node(&conn, None, "folder", "A").unwrap();
+    let b = tree::create_node(&conn, Some(a.id), "folder", "B").unwrap();
+    let deep = note::create_note(&conn, Some(b.id), "深层", Some("要删掉的正文")).unwrap();
+    let other = note::create_note(&conn, None, "保留", None).unwrap();
+
+    let nodes_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(nodes_before, 4);
+
+    assert!(tree::delete_node(&conn, a.id).unwrap());
+
+    // A, B and the deep note are gone; the unrelated note survives.
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM nodes WHERE id = ?1", a.id), 0);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM nodes WHERE id = ?1", b.id), 0);
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM nodes WHERE id = ?1", deep.node.id),
+        0
+    );
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM nodes WHERE id = ?1", other.node.id),
+        1
+    );
+    // The deep note's block was cascaded away by the nodes -> blocks FK.
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM blocks WHERE node_id = ?1",
+            deep.node.id
+        ),
+        0
+    );
+}
+
+#[test]
+fn paginates_notes_with_an_exclusive_cursor() {
+    let (_dir, conn) = temp_db();
+    for index in 1..=5 {
+        note::create_note(&conn, None, &format!("n{index}"), None).unwrap();
+    }
+
+    // Forward (title ASC), two at a time.
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = note::list_notes(
+            &conn,
+            &note::NoteQuery {
+                sort: note::NoteSort::Title,
+                desc: false,
+                limit: 2,
+                cursor: cursor.clone(),
+            },
+        )
+        .unwrap();
+        seen.extend(page.notes.iter().map(|summary| summary.title.clone()));
+        pages += 1;
+        match page.next_cursor {
+            Some(next) => {
+                assert!(page.has_more);
+                cursor = Some(next);
+            }
+            None => {
+                assert!(!page.has_more);
+                break;
+            }
+        }
+        assert!(pages < 10, "pagination did not terminate");
+    }
+    assert_eq!(seen, vec!["n1", "n2", "n3", "n4", "n5"]);
+    assert_eq!(pages, 3);
+
+    // Backward (title DESC): the cursor uses `<` and starts at the end.
+    let first = note::list_notes(
+        &conn,
+        &note::NoteQuery {
+            sort: note::NoteSort::Title,
+            desc: true,
+            limit: 2,
+            cursor: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        first.notes.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(),
+        vec!["n5", "n4"]
+    );
+    let second = note::list_notes(
+        &conn,
+        &note::NoteQuery {
+            sort: note::NoteSort::Title,
+            desc: true,
+            limit: 2,
+            cursor: first.next_cursor,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        second.notes.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(),
+        vec!["n3", "n2"]
+    );
+}
+
+#[test]
+fn sorts_notes_by_updated_and_created() {
+    let (_dir, conn) = temp_db();
+    let a = note::create_note(&conn, None, "a", None).unwrap();
+    let b = note::create_note(&conn, None, "b", None).unwrap();
+    let c = note::create_note(&conn, None, "c", None).unwrap();
+
+    // Created order a < b < c; updated order inverted c < b < a.
+    let stamp = |node: i64, created: &str, updated: &str| {
+        conn.execute(
+            "UPDATE nodes SET created_at = ?1, updated_at = ?2 WHERE id = ?3",
+            params![created, updated, node],
+        )
+        .unwrap();
+    };
+    stamp(a.node.id, "2024-01-01T00:00:00.000Z", "2024-03-01T00:00:00.000Z");
+    stamp(b.node.id, "2024-01-02T00:00:00.000Z", "2024-02-01T00:00:00.000Z");
+    stamp(c.node.id, "2024-01-03T00:00:00.000Z", "2024-01-15T00:00:00.000Z");
+
+    let titles = |sort: note::NoteSort, desc: bool| -> Vec<String> {
+        note::list_notes(
+            &conn,
+            &note::NoteQuery {
+                sort,
+                desc,
+                limit: 10,
+                cursor: None,
+            },
+        )
+        .unwrap()
+        .notes
+        .into_iter()
+        .map(|summary| summary.title)
+        .collect()
+    };
+
+    assert_eq!(titles(note::NoteSort::Created, false), vec!["a", "b", "c"]);
+    assert_eq!(titles(note::NoteSort::Updated, false), vec!["c", "b", "a"]);
+    assert_eq!(titles(note::NoteSort::Updated, true), vec!["a", "b", "c"]);
+}
+
+#[test]
+fn rejects_zero_limit() {
+    let (_dir, conn) = temp_db();
+    match note::list_notes(
+        &conn,
+        &note::NoteQuery {
+            sort: note::NoteSort::Updated,
+            desc: true,
+            limit: 0,
+            cursor: None,
+        },
+    ) {
+        Err(TreeError::Invalid(message)) => assert!(message.contains("limit")),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+#[test]
+fn creates_reads_and_renames_notes_and_nodes() {
+    let (_dir, conn) = temp_db();
+    let created = note::create_note(&conn, None, "初稿", Some("第一段")).unwrap();
+    assert_eq!(created.node.node_type, "note");
+    assert_eq!(created.blocks.len(), 1);
+    assert_eq!(created.blocks[0].content, "第一段");
+
+    let fetched = note::get_note(&conn, created.node.id).unwrap();
+    assert_eq!(fetched.node.title, "初稿");
+
+    let renamed = note::update_note_title(&conn, created.node.id, "改过的标题").unwrap();
+    assert_eq!(renamed.node.title, "改过的标题");
+
+    // Renaming a node (folder) works too.
+    let folder = tree::create_node(&conn, None, "folder", "旧名").unwrap();
+    let renamed_folder = tree::rename_node(&conn, folder.id, "新名").unwrap();
+    assert_eq!(renamed_folder.title, "新名");
+
+    // A non-note id is not a note.
+    assert!(matches!(
+        note::get_note(&conn, folder.id),
+        Err(TreeError::NotFound(_))
+    ));
+}

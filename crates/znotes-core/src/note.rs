@@ -1,0 +1,267 @@
+//! Database-backed note CRUD and cursor-paginated listing (N8).
+//!
+//! A note is a `nodes` row with `type = 'note'`; its body is the ordered set of
+//! `blocks` rows that reference it. This module owns the write path the schema
+//! layer left open:
+//!
+//! * [`create_note`] — insert a node plus its first paragraph block atomically.
+//! * [`get_note`] — read a note together with its blocks.
+//! * [`update_note_title`] — rename the node.
+//! * [`list_notes`] — cursor-paginated summaries ordered by `updated`, `title`
+//!   or `created`.
+//!
+//! There is deliberately no Markdown import/export here (that is N34) and no
+//! disk mapping: the database is the single source of truth.
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{self, Block, Node};
+use crate::tree::{TreeError, TreeResult};
+
+/// A note and its ordered content blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub node: Node,
+    pub blocks: Vec<Block>,
+}
+
+/// The lightweight projection used by the note list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteSummary {
+    pub id: i64,
+    pub uid: String,
+    pub parent_id: Option<i64>,
+    pub title: String,
+    pub sort: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Which column the note list is ordered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteSort {
+    /// Most-recently edited first (the default list order).
+    Updated,
+    /// Alphabetical by title.
+    Title,
+    /// Creation order.
+    Created,
+}
+
+impl NoteSort {
+    /// Parse the wire spelling (`updated`, `title`, `created`).
+    pub fn parse(raw: &str) -> TreeResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "updated" => Ok(NoteSort::Updated),
+            "title" => Ok(NoteSort::Title),
+            "created" => Ok(NoteSort::Created),
+            other => Err(TreeError::Invalid(format!(
+                "unsupported note sort `{other}` (expected updated, title or created)"
+            ))),
+        }
+    }
+
+    fn column(self) -> &'static str {
+        match self {
+            NoteSort::Updated => "updated_at",
+            NoteSort::Title => "title",
+            NoteSort::Created => "created_at",
+        }
+    }
+}
+
+/// A stable pagination cursor: the sort value and id of the last row already
+/// returned. Requesting the next page passes this back unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteCursor {
+    pub sort_value: String,
+    pub id: i64,
+}
+
+/// The parameters of one note-list page request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteQuery {
+    pub sort: NoteSort,
+    /// Descending order (newest / reverse-alphabetical first) when `true`.
+    pub desc: bool,
+    /// Maximum rows to return (must be `1..=MAX_LIMIT`).
+    pub limit: u32,
+    /// Resume point from a previous page; `None` starts at the beginning.
+    pub cursor: Option<NoteCursor>,
+}
+
+/// The largest page size [`list_notes`] honours.
+pub const MAX_LIMIT: u32 = 200;
+
+/// One page of the note list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotePage {
+    pub notes: Vec<NoteSummary>,
+    /// Cursor to request the following page, or `None` at the end.
+    pub next_cursor: Option<NoteCursor>,
+    pub has_more: bool,
+}
+
+/// Create a note under `parent_id` with an initial paragraph block.
+///
+/// The node and its first block are inserted inside one transaction so a
+/// failure cannot leave a note without a body. A blank title is rejected.
+pub fn create_note(
+    conn: &Connection,
+    parent_id: Option<i64>,
+    title: &str,
+    content: Option<&str>,
+) -> TreeResult<Note> {
+    if let Some(parent) = parent_id {
+        crate::tree::get_node(conn, parent)?;
+    }
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(TreeError::Invalid("note title must not be empty".into()));
+    }
+    let sort = next_note_sort(conn, parent_id)?;
+    let node_uid = db::new_uid();
+    let block_uid = db::new_uid();
+    let body = content.unwrap_or("");
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO nodes (uid, parent_id, type, title, sort) \
+         VALUES (?1, ?2, 'note', ?3, ?4)",
+        params![node_uid, parent_id, title, sort],
+    )?;
+    let node_id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO blocks (uid, node_id, parent_block_id, type, sort, content, props) \
+         VALUES (?1, ?2, NULL, 'paragraph', 0, ?3, '{}')",
+        params![block_uid, node_id, body],
+    )?;
+    tx.commit()?;
+
+    get_note(conn, node_id)
+}
+
+/// Read a note (its node plus blocks). Yields [`TreeError::NotFound`] when the
+/// id is missing, soft-deleted, or not a note.
+pub fn get_note(conn: &Connection, id: i64) -> TreeResult<Note> {
+    let node = crate::tree::get_node(conn, id)?;
+    if node.node_type != "note" {
+        return Err(TreeError::NotFound(format!("note {id}")));
+    }
+    let blocks = db::block::blocks_for_node(conn, id)?;
+    Ok(Note { node, blocks })
+}
+
+/// Rename a note's node, stamping `updated_at`. Returns the full note.
+pub fn update_note_title(conn: &Connection, id: i64, title: &str) -> TreeResult<Note> {
+    get_note(conn, id)?;
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(TreeError::Invalid("note title must not be empty".into()));
+    }
+    conn.execute(
+        "UPDATE nodes SET title = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ?2",
+        params![title, id],
+    )?;
+    get_note(conn, id)
+}
+
+/// List one page of notes.
+///
+/// Ordering is by the chosen column and then id (the tie-breaker that makes the
+/// cursor stable), in the requested direction. The cursor is exclusive: the
+/// next page continues immediately after the last row of the previous page.
+pub fn list_notes(conn: &Connection, query: &NoteQuery) -> TreeResult<NotePage> {
+    if query.limit == 0 {
+        return Err(TreeError::Invalid("limit must be greater than 0".into()));
+    }
+    if query.limit > MAX_LIMIT {
+        return Err(TreeError::Invalid(format!(
+            "limit must not exceed {MAX_LIMIT}"
+        )));
+    }
+
+    let column = query.sort.column();
+    let direction = if query.desc { "DESC" } else { "ASC" };
+    let comparison = if query.desc { "<" } else { ">" };
+    let fetch = i64::from(query.limit) + 1;
+
+    let base = "SELECT id, uid, parent_id, title, sort, created_at, updated_at \
+                FROM nodes WHERE deleted = 0 AND type = 'note'";
+
+    let notes: Vec<NoteSummary> = match &query.cursor {
+        Some(cursor) => {
+            let sql = format!(
+                "{base} AND ({column} {comparison} ?1 OR ({column} = ?1 AND id {comparison} ?2)) \
+                 ORDER BY {column} {direction}, id {direction} LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![cursor.sort_value, cursor.id, fetch], map_summary)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        }
+        None => {
+            let sql =
+                format!("{base} ORDER BY {column} {direction}, id {direction} LIMIT ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![fetch], map_summary)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        }
+    };
+
+    let has_more = notes.len() > query.limit as usize;
+    let mut notes = notes;
+    if has_more {
+        notes.truncate(query.limit as usize);
+    }
+    let next_cursor = if has_more {
+        notes.last().map(|summary| NoteCursor {
+            sort_value: sort_value(query.sort, summary),
+            id: summary.id,
+        })
+    } else {
+        None
+    };
+
+    Ok(NotePage {
+        notes,
+        next_cursor,
+        has_more,
+    })
+}
+
+fn sort_value(sort: NoteSort, summary: &NoteSummary) -> String {
+    match sort {
+        NoteSort::Updated => summary.updated_at.clone(),
+        NoteSort::Title => summary.title.clone(),
+        NoteSort::Created => summary.created_at.clone(),
+    }
+}
+
+fn map_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSummary> {
+    Ok(NoteSummary {
+        id: row.get(0)?,
+        uid: row.get(1)?,
+        parent_id: row.get(2)?,
+        title: row.get(3)?,
+        sort: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+/// Next sort value for a note created under `parent_id`.
+fn next_note_sort(conn: &Connection, parent_id: Option<i64>) -> TreeResult<i64> {
+    let next: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(sort), -1) + 1 FROM nodes WHERE parent_id IS ?1",
+        [parent_id],
+        |row| row.get(0),
+    )?;
+    Ok(next)
+}

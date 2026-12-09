@@ -1,0 +1,278 @@
+// Reactive explorer + note-list store.
+//
+// Owns the loaded tree, the current note page, selection, and the async
+// operations the explorer and note list drive. The IPC surface is injected
+// (`ExplorerApi`) so this store is exercised by tests with a fake backend — no
+// WebView or real `invoke` required.
+//
+// Pure transforms (move validation, sibling ordering) live in
+// `features/explorer/treeLogic.ts`; this module keeps only the mutable state.
+
+import type {
+  ListNotesInputDto_Deserialize,
+  NodeDto,
+  NoteCursorDto,
+  NoteDto,
+  NoteSummaryDto,
+  TreeEntryDto,
+} from '../ipc/bindings';
+import {
+  explorerApi,
+  type ExplorerApi,
+} from '../features/explorer/treeApi';
+import { canMove } from '../features/explorer/treeLogic';
+
+/** The columns the note list can be ordered by. */
+export type NoteSortKey = 'updated' | 'title' | 'created';
+
+/** Default page size for the note list. */
+export const DEFAULT_PAGE_SIZE = 50;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export class NotesStore {
+  /** The vault index database this store operates on. */
+  dbPath = $state<string | null>(null);
+  /** Flattened depth-first tree, exactly as the backend returns it. */
+  tree = $state<TreeEntryDto[]>([]);
+  /** Loaded note summaries (one or more pages). */
+  notes = $state<NoteSummaryDto[]>([]);
+  /** The fully loaded note currently open in the editor. */
+  activeNote = $state<NoteDto | null>(null);
+  /** Tree row selected in the explorer. */
+  selectedNodeId = $state<number | null>(null);
+  /** Note selected in the list. */
+  selectedNoteId = $state<number | null>(null);
+
+  sort = $state<NoteSortKey>('updated');
+  desc = $state(true);
+  limit = $state(DEFAULT_PAGE_SIZE);
+  cursor = $state<NoteCursorDto | null>(null);
+  hasMore = $state(false);
+  loadingTree = $state(false);
+  loadingNotes = $state(false);
+  error = $state<string | null>(null);
+
+  #api: ExplorerApi;
+
+  constructor(api: ExplorerApi = explorerApi) {
+    this.#api = api;
+  }
+
+  /** The selected row in `notes`, if any. */
+  get selectedNote(): NoteSummaryDto | null {
+    return this.notes.find((note) => note.id === this.selectedNoteId) ?? null;
+  }
+
+  /** Point the store at a database and load its tree and first note page. */
+  async setDbPath(dbPath: string): Promise<void> {
+    this.dbPath = dbPath;
+    await Promise.all([this.refreshTree(), this.reloadNotes()]);
+  }
+
+  /** Reload the whole tree. */
+  async refreshTree(): Promise<void> {
+    const dbPath = this.dbPath;
+    if (!dbPath) {
+      return;
+    }
+    this.loadingTree = true;
+    this.error = null;
+    try {
+      this.tree = await this.#api.listTree(dbPath);
+    } catch (error) {
+      this.error = errorMessage(error);
+    } finally {
+      this.loadingTree = false;
+    }
+  }
+
+  private async loadPage(reset: boolean): Promise<void> {
+    const dbPath = this.dbPath;
+    if (!dbPath) {
+      return;
+    }
+    if (reset) {
+      this.notes = [];
+      this.cursor = null;
+      this.hasMore = false;
+    }
+    this.loadingNotes = true;
+    this.error = null;
+    try {
+      const page: ListNotesInputDto_Deserialize = {
+        sort: this.sort,
+        desc: this.desc,
+        limit: this.limit,
+        cursor: this.cursor,
+      };
+      const result = await this.#api.listNotes(dbPath, page);
+      this.notes = reset ? result.notes : [...this.notes, ...result.notes];
+      this.cursor = result.next_cursor ?? null;
+      this.hasMore = result.has_more;
+    } catch (error) {
+      this.error = errorMessage(error);
+    } finally {
+      this.loadingNotes = false;
+    }
+  }
+
+  /** Reload the first note page. */
+  async reloadNotes(): Promise<void> {
+    await this.loadPage(true);
+  }
+
+  /** Append the next note page, if there is one. */
+  async loadMore(): Promise<void> {
+    if (!this.hasMore || this.loadingNotes) {
+      return;
+    }
+    await this.loadPage(false);
+  }
+
+  /** Change the list ordering and reload from the top. */
+  async setSort(sort: NoteSortKey, desc: boolean): Promise<void> {
+    this.sort = sort;
+    this.desc = desc;
+    await this.reloadNotes();
+  }
+
+  selectNode(id: number | null): void {
+    this.selectedNodeId = id;
+  }
+
+  /** Load a note into the editor and mark it selected. */
+  async openNote(id: number): Promise<NoteDto | null> {
+    const dbPath = this.#requirePath();
+    this.selectedNoteId = id;
+    try {
+      const note = await this.#api.getNote(dbPath, id);
+      this.activeNote = note;
+      return note;
+    } catch (error) {
+      this.error = errorMessage(error);
+      return null;
+    }
+  }
+
+  /** Create a node (folder or page) and select it. */
+  async createNode(
+    parentId: number | null,
+    nodeType: string,
+    title: string,
+  ): Promise<NodeDto | null> {
+    const dbPath = this.#requirePath();
+    try {
+      const node = await this.#api.createNode(dbPath, parentId, nodeType, title);
+      await this.refreshTree();
+      this.selectedNodeId = node.id;
+      return node;
+    } catch (error) {
+      this.error = errorMessage(error);
+      return null;
+    }
+  }
+
+  /** Create a note, refresh both panes, and open it. */
+  async createNote(parentId: number | null, title: string): Promise<NoteDto | null> {
+    const dbPath = this.#requirePath();
+    try {
+      const note = await this.#api.createNote(dbPath, parentId, title, null);
+      await Promise.all([this.refreshTree(), this.reloadNotes()]);
+      this.selectedNoteId = note.node.id;
+      this.activeNote = note;
+      return note;
+    } catch (error) {
+      this.error = errorMessage(error);
+      return null;
+    }
+  }
+
+  /** Rename a tree node (or a note's node). */
+  async renameNode(id: number, title: string): Promise<void> {
+    const dbPath = this.#requirePath();
+    try {
+      const node = await this.#api.renameNode(dbPath, id, title);
+      await this.refreshTree();
+      if (this.activeNote && this.activeNote.node.id === id) {
+        this.activeNote = { ...this.activeNote, node };
+      }
+      if (this.selectedNoteId === id) {
+        this.patchSummaryTitle(id, title);
+      }
+    } catch (error) {
+      this.error = errorMessage(error);
+    }
+  }
+
+  /** Move a node, rejecting self/descendant moves before hitting the backend. */
+  async moveNode(id: number, newParentId: number | null): Promise<boolean> {
+    const check = canMove(this.tree, id, newParentId);
+    if (!check.ok) {
+      this.error = check.reason === 'self' ? '不能把节点移动到自身' : '不能把节点移动到它的子节点';
+      return false;
+    }
+    const dbPath = this.#requirePath();
+    try {
+      await this.#api.moveNode(dbPath, id, newParentId);
+      await this.refreshTree();
+      return true;
+    } catch (error) {
+      this.error = errorMessage(error);
+      return false;
+    }
+  }
+
+  /** Delete a node and its subtree, clearing selection if it points inside. */
+  async deleteNode(id: number): Promise<boolean> {
+    const dbPath = this.#requirePath();
+    try {
+      const removed = await this.#api.deleteNode(dbPath, id);
+      await Promise.all([this.refreshTree(), this.reloadNotes()]);
+      if (this.selectedNodeId === id) {
+        this.selectedNodeId = null;
+      }
+      if (this.selectedNoteId === id) {
+        this.selectedNoteId = null;
+        this.activeNote = null;
+      }
+      return removed;
+    } catch (error) {
+      this.error = errorMessage(error);
+      return false;
+    }
+  }
+
+  /** Update a note's title, keeping the list and open note in sync. */
+  async updateNoteTitle(id: number, title: string): Promise<void> {
+    const dbPath = this.#requirePath();
+    try {
+      const note = await this.#api.updateNoteTitle(dbPath, id, title);
+      this.activeNote = note;
+      this.patchSummaryTitle(id, note.node.title);
+      await this.refreshTree();
+    } catch (error) {
+      this.error = errorMessage(error);
+    }
+  }
+
+  private patchSummaryTitle(id: number, title: string): void {
+    this.notes = this.notes.map((note) =>
+      note.id === id ? { ...note, title } : note,
+    );
+  }
+
+  #requirePath(): string {
+    if (!this.dbPath) {
+      throw new Error('没有选择数据库');
+    }
+    return this.dbPath;
+  }
+}
+
+/** Construct a `NotesStore`, optionally over a fake API for tests. */
+export function createNotesStore(api?: ExplorerApi): NotesStore {
+  return new NotesStore(api);
+}

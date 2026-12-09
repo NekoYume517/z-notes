@@ -1,0 +1,204 @@
+//! Tauri commands for note CRUD and cursor-paginated listing (N8).
+//!
+//! Thin wrappers over `znotes_core::note`. Errors reuse the tree error mapping
+//! because both modules share [`znotes_core::tree::TreeError`].
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+use znotes_core::db::{open_db, Block};
+use znotes_core::note::{self as core_note, Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
+
+use super::tree::{map_open_error, map_tree_error};
+use super::views::NodeDto;
+use super::AppError;
+
+/* -------------------------------------------------------------------------- */
+/* Wire types                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/// One content block of a note as exposed to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NoteBlockDto {
+    pub id: i32,
+    pub uid: String,
+    pub block_type: String,
+    pub sort: i32,
+    pub content: String,
+}
+
+impl From<Block> for NoteBlockDto {
+    fn from(block: Block) -> Self {
+        Self {
+            id: block.id as i32,
+            uid: block.uid,
+            block_type: block.block_type,
+            sort: block.sort as i32,
+            content: block.content,
+        }
+    }
+}
+
+/// A note: its node plus ordered blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NoteDto {
+    pub node: NodeDto,
+    pub blocks: Vec<NoteBlockDto>,
+}
+
+impl From<Note> for NoteDto {
+    fn from(note: Note) -> Self {
+        Self {
+            node: NodeDto::from(note.node),
+            blocks: note.blocks.into_iter().map(NoteBlockDto::from).collect(),
+        }
+    }
+}
+
+/// A note-list row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NoteSummaryDto {
+    pub id: i32,
+    pub uid: String,
+    pub parent_id: Option<i32>,
+    pub title: String,
+    pub sort: i32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<NoteSummary> for NoteSummaryDto {
+    fn from(summary: NoteSummary) -> Self {
+        Self {
+            id: summary.id as i32,
+            uid: summary.uid,
+            parent_id: summary.parent_id.map(|parent| parent as i32),
+            title: summary.title,
+            sort: summary.sort as i32,
+            created_at: summary.created_at,
+            updated_at: summary.updated_at,
+        }
+    }
+}
+
+/// Opaque pagination cursor echoed back by the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NoteCursorDto {
+    pub sort_value: String,
+    pub id: i32,
+}
+
+impl From<NoteCursor> for NoteCursorDto {
+    fn from(cursor: NoteCursor) -> Self {
+        Self {
+            sort_value: cursor.sort_value,
+            id: cursor.id as i32,
+        }
+    }
+}
+
+impl From<&NoteCursorDto> for NoteCursor {
+    fn from(dto: &NoteCursorDto) -> Self {
+        Self {
+            sort_value: dto.sort_value.clone(),
+            id: i64::from(dto.id),
+        }
+    }
+}
+
+/// One page of the note list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NotePageDto {
+    pub notes: Vec<NoteSummaryDto>,
+    pub next_cursor: Option<NoteCursorDto>,
+    pub has_more: bool,
+}
+
+impl From<NotePage> for NotePageDto {
+    fn from(page: NotePage) -> Self {
+        Self {
+            notes: page.notes.into_iter().map(NoteSummaryDto::from).collect(),
+            next_cursor: page.next_cursor.map(NoteCursorDto::from),
+            has_more: page.has_more,
+        }
+    }
+}
+
+/// The input for one note-list page request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ListNotesInputDto {
+    /// `updated` | `title` | `created` (blank defaults to `updated`).
+    pub sort: String,
+    pub desc: bool,
+    pub limit: u32,
+    /// Cursor from the previous page; omit to start at the beginning.
+    pub cursor: Option<NoteCursorDto>,
+}
+
+impl ListNotesInputDto {
+    fn to_query(&self) -> Result<NoteQuery, AppError> {
+        let sort = NoteSort::parse(&self.sort).map_err(map_tree_error)?;
+        Ok(NoteQuery {
+            sort,
+            desc: self.desc,
+            limit: self.limit,
+            cursor: self.cursor.as_ref().map(NoteCursor::from),
+        })
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Commands                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/// Create a note under `parent_id` (`None` for a root) and return it.
+#[tauri::command]
+pub fn create_note(
+    db_path: String,
+    parent_id: Option<i32>,
+    title: String,
+    content: Option<String>,
+) -> Result<NoteDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_note::create_note(
+        &conn,
+        parent_id.map(i64::from),
+        &title,
+        content.as_deref(),
+    )
+    .map(NoteDto::from)
+    .map_err(map_tree_error)
+}
+
+/// Read a note together with its blocks.
+#[tauri::command]
+pub fn get_note(db_path: String, id: i32) -> Result<NoteDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_note::get_note(&conn, i64::from(id))
+        .map(NoteDto::from)
+        .map_err(map_tree_error)
+}
+
+/// Rename a note and return the updated note.
+#[tauri::command]
+pub fn update_note_title(db_path: String, id: i32, title: String) -> Result<NoteDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_note::update_note_title(&conn, i64::from(id), &title)
+        .map(NoteDto::from)
+        .map_err(map_tree_error)
+}
+
+/// List one page of notes, ordered by `sort` and continued from `cursor`.
+#[tauri::command]
+pub fn list_notes(db_path: String, page: ListNotesInputDto) -> Result<NotePageDto, AppError> {
+    let query = page.to_query()?;
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_note::list_notes(&conn, &query)
+        .map(NotePageDto::from)
+        .map_err(map_tree_error)
+}
+
+/// Collects the note commands for the shared tauri-specta builder.
+pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
+    tauri_specta::collect_commands![create_note, get_note, update_note_title, list_notes]
+}
