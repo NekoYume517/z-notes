@@ -1,0 +1,485 @@
+/**
+ * Markdown -> ProseMirror document parser for Z-Notes (node N12).
+ *
+ * Module boundary: this module (and ./serialize) is intentionally NOT imported
+ * by the first-paint bundle. It must only be imported lazily when a note is
+ * opened. Importing it has no side effects beyond building an immutable schema
+ * and a reusable markdown-it instance.
+ *
+ * Parsing strategy
+ * ----------------
+ * `markdown-it` tokenises the whole document. A block-level converter walks the
+ * flat token stream (using the open/close nesting and `token.map` source
+ * offsets) and builds ProseMirror nodes for the constructs the schema models.
+ * Anything the schema cannot faithfully model (GFM tables and any future block
+ * extension) is captured byte-for-byte as a `raw_block` node so the serializer
+ * can reproduce the original source exactly.
+ *
+ * Two extra fidelity measures keep the round-trip byte-exact:
+ *  - `blankBefore` is recorded on every block from the source line map so the
+ *    serializer restores the exact number of blank lines between siblings
+ *    (including inside block quotes).
+ *  - footnote definitions (`[^id]: ...`) are masked out before markdown-it runs
+ *    and re-attached as `raw_block` nodes, because markdown-it otherwise
+ *    misreads a space-less definition body as a link-reference definition and
+ *    silently rewrites inline `[^id]` references into links.
+ */
+import MarkdownIt, { type Token } from 'markdown-it';
+import { Schema, type Mark, type Node as PMNode, type NodeSpec, type MarkSpec } from 'prosemirror-model';
+
+/* -------------------------------------------------------------------------- */
+/* Minimal, reusable ProseMirror schema                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Every block records whether a blank line preceded it in the source. The
+ * default is `true` so blocks authored programmatically (e.g. by the N13 editor)
+ * are separated by the conventional blank line; the parser always overrides it
+ * with the value observed in the source.
+ */
+const blankBefore = { default: true } as const;
+
+const nodes: Record<string, NodeSpec> = {
+  // `eol` records the source line-ending policy so a save restores CRLF/LF
+  // exactly as the note was opened (see the round-trip contract).
+  doc: { attrs: { eol: { default: '\n' } }, content: 'block+' },
+
+  paragraph: { attrs: { blankBefore }, content: 'inline*', group: 'block' },
+
+  heading: {
+    attrs: { level: { default: 1 }, blankBefore },
+    content: 'inline*',
+    group: 'block',
+    defining: true,
+  },
+
+  text: { group: 'inline' },
+
+  hard_break: { inline: true, group: 'inline', selectable: false },
+
+  blockquote: { attrs: { blankBefore }, content: 'block+', group: 'block', defining: true },
+
+  bullet_list: {
+    attrs: { marker: { default: '-' }, blankBefore },
+    content: 'list_item+',
+    group: 'block',
+  },
+
+  ordered_list: {
+    attrs: { start: { default: 1 }, delimiter: { default: '.' }, blankBefore },
+    content: 'list_item+',
+    group: 'block',
+  },
+
+  list_item: { content: 'paragraph block*', group: 'block', defining: true },
+
+  code_block: {
+    attrs: { params: { default: '' }, fence: { default: '```' }, blankBefore },
+    content: 'text*',
+    marks: '',
+    group: 'block',
+    code: true,
+    defining: true,
+  },
+
+  hr: { attrs: { blankBefore }, group: 'block' },
+
+  image: {
+    inline: true,
+    attrs: { src: {}, alt: { default: '' }, title: { default: null } },
+    group: 'inline',
+    draggable: true,
+  },
+
+  /** Raw HTML block captured verbatim from markdown-it `html_block`. */
+  html_block: { attrs: { value: { default: '' }, blankBefore }, group: 'block', atom: true },
+
+  /** Any other block the schema does not model; preserved byte-for-byte. */
+  raw_block: { attrs: { value: { default: '' }, blankBefore }, group: 'block', atom: true },
+};
+
+const marks: Record<string, MarkSpec> = {
+  strong: {},
+  em: {},
+  strikethrough: {},
+  code: { code: true },
+  link: { attrs: { href: {}, title: { default: null } }, inclusive: false },
+};
+
+/** Shared schema consumed by the parser/serializer and reusable by N13. */
+export const mdSchema = new Schema({ nodes, marks });
+
+/* -------------------------------------------------------------------------- */
+/* markdown-it instance                                                        */
+/* -------------------------------------------------------------------------- */
+
+const md = new MarkdownIt({
+  html: true,
+  linkify: false,
+  typographer: false,
+});
+
+/* -------------------------------------------------------------------------- */
+/* Token helpers                                                               */
+/* -------------------------------------------------------------------------- */
+
+function getAttr(token: Token, name: string): string | null {
+  if (!token.attrs) return null;
+  for (const [key, value] of token.attrs) {
+    if (key === name) return value === null || value === undefined ? null : String(value);
+  }
+  return null;
+}
+
+/** Index of the matching close token for the open token at `openIndex`. */
+function findClosing(tokens: Token[], openIndex: number): number {
+  let depth = 0;
+  for (let i = openIndex; i < tokens.length; i += 1) {
+    const nesting = tokens[i].nesting;
+    if (nesting === 1) depth += 1;
+    else if (nesting === -1) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return tokens.length - 1;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Footnote-definition masking                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Replace single-line footnote definitions with inert placeholder paragraphs so
+ * markdown-it cannot consume them as link-reference definitions. Returns the
+ * masked source lines plus a marker -> original text map. Line count is
+ * preserved so every token `map` still points at the real source lines.
+ */
+function maskFootnoteDefinitions(lines: string[]): { lines: string[]; raw: Map<string, string> } {
+  const out: string[] = [];
+  const raw = new Map<string, string>();
+  for (const line of lines) {
+    if (/^\[\^[^\]]+\]:/.test(line)) {
+      const marker = `ZNOTESFOOTDEF${raw.size}Z`;
+      raw.set(marker, line);
+      out.push(marker);
+    } else {
+      out.push(line);
+    }
+  }
+  return { lines: out, raw };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Inline conversion                                                           */
+/* -------------------------------------------------------------------------- */
+
+function markFor(name: string, attrs?: Record<string, unknown>): Mark {
+  return mdSchema.marks[name].create(attrs ?? null);
+}
+
+function sameMarks(a: readonly Mark[], b: readonly Mark[]): boolean {
+  if (a.length !== b.length) return false;
+  return b.every((m) => a.some((x) => x.eq(m)));
+}
+
+function appendText(out: PMNode[], text: string, active: Mark[]): void {
+  if (text.length === 0) return;
+  const last = out[out.length - 1];
+  if (last && last.isText && sameMarks(last.marks, active)) {
+    out[out.length - 1] = mdSchema.text(last.text + text, active.slice());
+  } else {
+    out.push(mdSchema.text(text, active.slice()));
+  }
+}
+
+function convertInline(children: Token[] | null): PMNode[] {
+  const out: PMNode[] = [];
+  if (!children) return out;
+  const active: Mark[] = [];
+
+  const pushMark = (mark: Mark): void => {
+    active.push(mark);
+  };
+  const popMark = (predicate: (m: Mark) => boolean): void => {
+    for (let i = active.length - 1; i >= 0; i -= 1) {
+      if (predicate(active[i])) {
+        active.splice(i, 1);
+        return;
+      }
+    }
+  };
+
+  for (const token of children) {
+    switch (token.type) {
+      case 'text':
+        appendText(out, token.content, active);
+        break;
+      case 'softbreak':
+        appendText(out, '\n', active);
+        break;
+      case 'hardbreak':
+        out.push(mdSchema.nodes.hard_break.create());
+        break;
+      case 'code_inline':
+        out.push(mdSchema.text(token.content, [...active, markFor('code')]));
+        break;
+      case 'html_inline':
+        appendText(out, token.content, active);
+        break;
+      case 'strong_open':
+        pushMark(markFor('strong'));
+        break;
+      case 'strong_close':
+        popMark((m) => m.type === mdSchema.marks.strong);
+        break;
+      case 'em_open':
+        pushMark(markFor('em'));
+        break;
+      case 'em_close':
+        popMark((m) => m.type === mdSchema.marks.em);
+        break;
+      case 's_open':
+        pushMark(markFor('strikethrough'));
+        break;
+      case 's_close':
+        popMark((m) => m.type === mdSchema.marks.strikethrough);
+        break;
+      case 'link_open':
+        pushMark(
+          markFor('link', {
+            href: getAttr(token, 'href') ?? '',
+            title: getAttr(token, 'title'),
+          }),
+        );
+        break;
+      case 'link_close':
+        popMark((m) => m.type === mdSchema.marks.link);
+        break;
+      case 'image':
+        out.push(
+          mdSchema.nodes.image.create({
+            src: getAttr(token, 'src') ?? '',
+            alt: token.content,
+            title: getAttr(token, 'title'),
+          }),
+        );
+        break;
+      default:
+        // Unknown inline token: keep its textual content to avoid data loss.
+        if (token.content) appendText(out, token.content, active);
+        break;
+    }
+  }
+  return out;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Block conversion                                                            */
+/* -------------------------------------------------------------------------- */
+
+function inlineTokenAt(tokens: Token[], index: number): Token | null {
+  const token = tokens[index];
+  if (token && token.type === 'inline') return token;
+  return null;
+}
+
+interface BuildContext {
+  tokens: Token[];
+  sourceLines: string[];
+}
+
+function buildList(ctx: BuildContext, openIndex: number, closeIndex: number, ordered: boolean, blank: boolean): PMNode {
+  const open = ctx.tokens[openIndex];
+  const items: PMNode[] = [];
+  let i = openIndex + 1;
+  while (i < closeIndex) {
+    const token = ctx.tokens[i];
+    if (token.type === 'list_item_open') {
+      const itemClose = findClosing(ctx.tokens, i);
+      const children = buildBlocks(ctx, i + 1, itemClose);
+      if (children.length === 0 || children[0].type.name !== 'paragraph') {
+        children.unshift(mdSchema.nodes.paragraph.create());
+      }
+      items.push(mdSchema.nodes.list_item.create(null, children));
+      i = itemClose + 1;
+    } else {
+      i += 1;
+    }
+  }
+
+  if (ordered) {
+    const startAttr = getAttr(open, 'start');
+    const delimiter = open.markup === ')' ? ')' : '.';
+    return mdSchema.nodes.ordered_list.create(
+      { start: startAttr ? Number(startAttr) : 1, delimiter, blankBefore: blank },
+      items,
+    );
+  }
+  const marker = open.markup === '*' || open.markup === '+' ? open.markup : '-';
+  return mdSchema.nodes.bullet_list.create({ marker, blankBefore: blank }, items);
+}
+
+function rawFromMap(ctx: BuildContext, start: number, end: number): string {
+  return ctx.sourceLines.slice(start, end).join('\n');
+}
+
+/** A line is "blank" once block-quote markers and whitespace are stripped. */
+function isBlankQuoteLine(line: string): boolean {
+  return line.replace(/>/g, '').trim() === '';
+}
+
+function buildBlocks(ctx: BuildContext, start: number, end: number): PMNode[] {
+  const out: PMNode[] = [];
+  let i = start;
+
+  while (i < end) {
+    const token = ctx.tokens[i];
+    const mapStart = token.map ? token.map[0] : undefined;
+    const blank =
+      mapStart !== undefined && mapStart > 0 && isBlankQuoteLine(ctx.sourceLines[mapStart - 1]);
+
+    switch (token.type) {
+      case 'heading_open': {
+        const level = Number(token.tag.replace('h', '')) || 1;
+        const inline = inlineTokenAt(ctx.tokens, i + 1);
+        out.push(
+          mdSchema.nodes.heading.create(
+            { level, blankBefore: blank },
+            inline ? convertInline(inline.children) : [],
+          ),
+        );
+        i += 3; // open, inline, close
+        break;
+      }
+      case 'paragraph_open': {
+        const inline = inlineTokenAt(ctx.tokens, i + 1);
+        out.push(
+          mdSchema.nodes.paragraph.create(
+            { blankBefore: blank },
+            inline ? convertInline(inline.children) : [],
+          ),
+        );
+        i += 3;
+        break;
+      }
+      case 'blockquote_open': {
+        const close = findClosing(ctx.tokens, i);
+        const inner = buildBlocks(ctx, i + 1, close);
+        out.push(
+          mdSchema.nodes.blockquote.create(
+            { blankBefore: blank },
+            inner.length ? inner : [mdSchema.nodes.paragraph.create()],
+          ),
+        );
+        i = close + 1;
+        break;
+      }
+      case 'bullet_list_open': {
+        const close = findClosing(ctx.tokens, i);
+        out.push(buildList(ctx, i, close, false, blank));
+        i = close + 1;
+        break;
+      }
+      case 'ordered_list_open': {
+        const close = findClosing(ctx.tokens, i);
+        out.push(buildList(ctx, i, close, true, blank));
+        i = close + 1;
+        break;
+      }
+      case 'fence': {
+        out.push(
+          mdSchema.nodes.code_block.create(
+            { params: token.info, fence: token.markup || '```', blankBefore: blank },
+            token.content ? mdSchema.text(token.content) : undefined,
+          ),
+        );
+        i += 1;
+        break;
+      }
+      case 'code_block': {
+        out.push(
+          mdSchema.nodes.code_block.create(
+            { params: '', fence: '```', blankBefore: blank },
+            token.content ? mdSchema.text(token.content) : undefined,
+          ),
+        );
+        i += 1;
+        break;
+      }
+      case 'hr': {
+        out.push(mdSchema.nodes.hr.create({ blankBefore: blank }));
+        i += 1;
+        break;
+      }
+      case 'html_block': {
+        out.push(
+          mdSchema.nodes.html_block.create({
+            value: token.content.replace(/\n$/, ''),
+            blankBefore: blank,
+          }),
+        );
+        i += 1;
+        break;
+      }
+      default: {
+        // Unmodelled block (e.g. GFM table): preserve its exact source slice.
+        const close = token.nesting === 1 ? findClosing(ctx.tokens, i) : i;
+        if (token.map) {
+          out.push(
+            mdSchema.nodes.raw_block.create({
+              value: rawFromMap(ctx, token.map[0], token.map[1]),
+              blankBefore: blank,
+            }),
+          );
+        }
+        i = close + 1;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Public API                                                                  */
+/* -------------------------------------------------------------------------- */
+
+function detectEol(source: string): string {
+  if (source.indexOf('\r\n') !== -1) return '\r\n';
+  if (source.indexOf('\r') !== -1) return '\r';
+  return '\n';
+}
+
+/**
+ * Parse a Markdown string into a ProseMirror document using {@link mdSchema}.
+ * Constructs outside the schema are kept verbatim as `raw_block` / `html_block`
+ * nodes so a later serialization can restore the original bytes.
+ */
+export function parseMarkdown(source: string): PMNode {
+  const eol = detectEol(source);
+  const normalized = source.replace(/\r\n?/g, '\n');
+  const masked = maskFootnoteDefinitions(normalized.split('\n'));
+  const maskedSource = masked.lines.join('\n');
+
+  const env = {};
+  const tokens = md.parse(maskedSource, env);
+  const ctx: BuildContext = { tokens, sourceLines: masked.lines };
+
+  const built = buildBlocks(ctx, 0, tokens.length);
+  // Re-attach masked footnote definitions as raw blocks (order preserved).
+  const blocks = built.map((node) => {
+    if (node.type.name === 'paragraph' && masked.raw.has(node.textContent)) {
+      return mdSchema.nodes.raw_block.create({
+        value: masked.raw.get(node.textContent) ?? '',
+        blankBefore: node.attrs.blankBefore === true,
+      });
+    }
+    return node;
+  });
+
+  return mdSchema.nodes.doc.create(
+    { eol },
+    blocks.length ? blocks : [mdSchema.nodes.paragraph.create()],
+  );
+}

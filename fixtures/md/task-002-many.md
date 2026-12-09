@@ -1,0 +1,3 @@
+- [ ] task A
+- [ ] task B
+- [x] task C

@@ -1,0 +1,2 @@
+- item with **bold**
+- item with *em*

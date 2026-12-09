@@ -1,0 +1,247 @@
+/**
+ * ProseMirror document -> Markdown serializer for Z-Notes (node N12).
+ *
+ * Rule-table driven. Every node/mark type has a serializer entry, so extending
+ * the schema (e.g. in N13) means adding a rule instead of editing control flow.
+ *
+ * Byte-for-byte round-trip
+ * -------------------------
+ * Blocks are serialized without a trailing newline and joined using each block's
+ * recorded `blankBefore` spacing; the document appends exactly one trailing
+ * newline. `raw_block` and `html_block` nodes emit their stored source verbatim,
+ * so unknown syntax is restored exactly.
+ *
+ * Module boundary: like ./parse, this module must only be loaded when a note is
+ * opened and never imported from the first-paint bundle.
+ */
+import type { Mark, Node as PMNode } from 'prosemirror-model';
+
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                     */
+/* -------------------------------------------------------------------------- */
+
+function trimOneTrailingNewline(value: string): string {
+  return value.endsWith('\n') ? value.slice(0, -1) : value;
+}
+
+function prefixQuoteLines(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => (line.length === 0 ? '>' : `> ${line}`))
+    .join('\n');
+}
+
+function indentLines(text: string, pad: string): string {
+  return text
+    .split('\n')
+    .map((line) => (line.length === 0 ? line : pad + line))
+    .join('\n');
+}
+
+/**
+ * Join sibling blocks, reproducing the source's blank-line spacing via the
+ * `blankBefore` attribute recorded during parsing.
+ */
+function joinBlocks(children: PMNode[]): string {
+  let out = '';
+  children.forEach((child, index) => {
+    if (index > 0) out += child.attrs.blankBefore === true ? '\n\n' : '\n';
+    out += serializeBlock(child);
+  });
+  return out;
+}
+
+function joinChildBlocks(node: PMNode): string {
+  const children: PMNode[] = [];
+  node.forEach((child) => children.push(child));
+  return joinBlocks(children);
+}
+
+function codeSpan(text: string): string {
+  let ticks = '`';
+  while (text.includes(ticks)) ticks += '`';
+  const padded = text.startsWith('`') || text.endsWith('`') ? ` ${text} ` : text;
+  return `${ticks}${padded}${ticks}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Inline serialization                                                        */
+/* -------------------------------------------------------------------------- */
+
+/** Outer-to-inner ordering used when opening/closing marks. */
+const MARK_ORDER = ['link', 'strong', 'em', 'strikethrough'];
+
+function markRank(mark: Mark): number {
+  const idx = MARK_ORDER.indexOf(mark.type.name);
+  return idx === -1 ? MARK_ORDER.length : idx;
+}
+
+interface ActiveMark {
+  mark: Mark;
+  open: string;
+  close: string;
+}
+
+function markOpenClose(mark: Mark): { open: string; close: string } {
+  switch (mark.type.name) {
+    case 'strong':
+      return { open: '**', close: '**' };
+    case 'em':
+      return { open: '*', close: '*' };
+    case 'strikethrough':
+      return { open: '~~', close: '~~' };
+    case 'link': {
+      const href = String(mark.attrs.href ?? '');
+      const title = mark.attrs.title;
+      const suffix = title === null || title === undefined || title === '' ? '' : ` "${String(title)}"`;
+      return { open: '[', close: `](${href}${suffix})` };
+    }
+    default:
+      return { open: '', close: '' };
+  }
+}
+
+function serializeInline(node: PMNode): string {
+  let out = '';
+  const active: ActiveMark[] = [];
+
+  const closeFrom = (from: number): void => {
+    for (let i = active.length - 1; i >= from; i -= 1) out += active[i].close;
+    active.length = from;
+  };
+
+  const reconcile = (desired: Mark[]): void => {
+    let common = 0;
+    while (
+      common < active.length &&
+      common < desired.length &&
+      active[common].mark.eq(desired[common])
+    ) {
+      common += 1;
+    }
+    closeFrom(common);
+    for (let i = common; i < desired.length; i += 1) {
+      const { open, close } = markOpenClose(desired[i]);
+      out += open;
+      active.push({ mark: desired[i], open, close });
+    }
+  };
+
+  const serializeText = (textNode: PMNode): void => {
+    const codeMark = textNode.marks.find((m) => m.type.name === 'code');
+    const wrappingMarks = textNode.marks
+      .filter((m) => m.type.name !== 'code')
+      .slice()
+      .sort((a, b) => markRank(a) - markRank(b));
+    reconcile(wrappingMarks);
+    out += codeMark ? codeSpan(textNode.text ?? '') : (textNode.text ?? '');
+  };
+
+  const serializeImage = (imageNode: PMNode): void => {
+    closeFrom(0);
+    const src = String(imageNode.attrs.src ?? '');
+    const alt = String(imageNode.attrs.alt ?? '');
+    const title = imageNode.attrs.title;
+    const suffix = title === null || title === undefined || title === '' ? '' : ` "${String(title)}"`;
+    out += `![${alt}](${src}${suffix})`;
+  };
+
+  node.forEach((child) => {
+    if (child.isText) {
+      serializeText(child);
+    } else if (child.type.name === 'hard_break') {
+      closeFrom(0);
+      out += '  \n';
+    } else if (child.type.name === 'image') {
+      serializeImage(child);
+    } else {
+      closeFrom(0);
+    }
+  });
+  closeFrom(0);
+  return out;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Block serialization                                                         */
+/* -------------------------------------------------------------------------- */
+
+function serializeListItem(item: PMNode, marker: string): string {
+  const pad = ' '.repeat(marker.length + 1);
+  const parts: string[] = [];
+  item.forEach((child) => {
+    parts.push(serializeBlock(child));
+  });
+  if (parts.length === 0) return marker;
+
+  const firstNode = item.child(0);
+  const firstLines = parts[0].split('\n');
+  let out: string;
+  if (firstNode.type.name === 'paragraph') {
+    out = `${marker} ${firstLines[0]}`;
+    for (let i = 1; i < firstLines.length; i += 1) out += `\n${pad}${firstLines[i]}`;
+  } else {
+    out = marker;
+    out += `\n${indentLines(parts[0], pad)}`;
+  }
+  for (let i = 1; i < parts.length; i += 1) {
+    out += `\n${indentLines(parts[i], pad)}`;
+  }
+  return out;
+}
+
+function serializeList(node: PMNode, ordered: boolean): string {
+  const items: string[] = [];
+  let index = ordered ? Number(node.attrs.start ?? 1) : 0;
+  const delimiter = String(node.attrs.delimiter ?? '.');
+  const bullet = String(node.attrs.marker ?? '-');
+  node.forEach((item) => {
+    const marker = ordered ? `${index}${delimiter}` : bullet;
+    index += 1;
+    items.push(serializeListItem(item, marker));
+  });
+  return items.join('\n');
+}
+
+function serializeBlock(node: PMNode): string {
+  switch (node.type.name) {
+    case 'paragraph':
+      return serializeInline(node);
+    case 'heading':
+      return `${'#'.repeat(Number(node.attrs.level ?? 1))} ${serializeInline(node)}`;
+    case 'blockquote':
+      return prefixQuoteLines(joinChildBlocks(node));
+    case 'bullet_list':
+      return serializeList(node, false);
+    case 'ordered_list':
+      return serializeList(node, true);
+    case 'code_block': {
+      const fence = String(node.attrs.fence ?? '```');
+      const params = String(node.attrs.params ?? '');
+      let content = node.textContent;
+      if (!content.endsWith('\n')) content += '\n';
+      return `${fence}${params}\n${content}${fence}`;
+    }
+    case 'hr':
+      return '---';
+    case 'html_block':
+      return trimOneTrailingNewline(String(node.attrs.value ?? ''));
+    case 'raw_block':
+      return trimOneTrailingNewline(String(node.attrs.value ?? ''));
+    default:
+      return '';
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Public API                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Serialize a ProseMirror document back to Markdown, restoring raw nodes. */
+export function serializeMarkdown(doc: PMNode): string {
+  const children: PMNode[] = [];
+  doc.forEach((child) => children.push(child));
+  if (children.length === 0) return '';
+  const eol = typeof doc.attrs.eol === 'string' ? doc.attrs.eol : '\n';
+  return `${joinBlocks(children)}\n`.replace(/\n/g, eol);
+}
