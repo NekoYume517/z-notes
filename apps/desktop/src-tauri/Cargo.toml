@@ -20,3 +20,4 @@ specta-typescript = "=0.0.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+znotes-core = { path = "../../../crates/znotes-core" }

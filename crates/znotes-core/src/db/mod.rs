@@ -16,6 +16,7 @@ pub mod attr;
 pub mod block;
 pub mod migrate;
 pub mod schema;
+pub mod view;
 
 use std::path::Path;
 

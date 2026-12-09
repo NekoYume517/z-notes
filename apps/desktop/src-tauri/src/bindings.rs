@@ -4,9 +4,7 @@
 //! (`bin/export_bindings.rs`) build the same [`Builder`], so the exported
 //! TypeScript can never drift from what the app actually registers.
 
-use tauri_specta::{Builder, ErrorHandlingMode};
-
-use crate::commands::ping;
+use tauri_specta::{collect_commands, Builder, ErrorHandlingMode};
 
 /// Builds the shared tauri-specta [`Builder`].
 ///
@@ -16,6 +14,13 @@ use crate::commands::ping;
 /// unified [`crate::commands::AppError`] shape in the generated bindings.
 pub fn builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
-        .commands(ping::collect())
+        .commands(collect_commands![
+            crate::commands::ping::ping,
+            crate::commands::views::list_views,
+            crate::commands::views::create_view,
+            crate::commands::views::update_view,
+            crate::commands::views::delete_view,
+            crate::commands::views::query_view,
+        ])
         .error_handling(ErrorHandlingMode::Result)
 }

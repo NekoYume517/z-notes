@@ -6,6 +6,7 @@
 //! `message`.
 
 pub mod ping;
+pub mod views;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;

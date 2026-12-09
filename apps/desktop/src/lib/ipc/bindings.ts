@@ -13,6 +13,16 @@ export const commands = {
 	 * [`ErrorCode::InvalidQuery`] so the unified error path can be exercised.
 	 */
 	ping: (name: string | null, options?: InvokeOptions) => typedError<PingResponse, AppError_Serialize>(__TAURI_INVOKE("ping", { name }, options)),
+	/** List every saved view. */
+	listViews: (dbPath: string, options?: InvokeOptions) => typedError<ViewDto[], AppError_Serialize>(__TAURI_INVOKE("list_views", { dbPath }, options)),
+	/** Create a saved view and return the stored definition. */
+	createView: (dbPath: string, input: ViewInputDto_Deserialize, options?: InvokeOptions) => typedError<ViewDto, AppError_Serialize>(__TAURI_INVOKE("create_view", { dbPath, input }, options)),
+	/** Replace a saved view's definition. */
+	updateView: (dbPath: string, id: number, input: ViewInputDto_Deserialize, options?: InvokeOptions) => typedError<ViewDto, AppError_Serialize>(__TAURI_INVOKE("update_view", { dbPath, id, input }, options)),
+	/** Delete a saved view. Returns whether a row was removed. */
+	deleteView: (dbPath: string, id: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("delete_view", { dbPath, id }, options)),
+	/** Execute a saved view: apply its filter/sort/group and return the rows. */
+	queryView: (dbPath: string, viewId: number, options?: InvokeOptions) => typedError<ViewQueryDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("query_view", { dbPath, viewId }, options)),
 };
 
 /** Built-in Tauri events */
@@ -90,6 +100,21 @@ export type AppError_Serialize = {
 	detail?: string,
 };
 
+/**  An attribute (property) definition. */
+export type AttributeDto = {
+	id: number,
+	uid: string,
+	name: string,
+	/**
+	 *  One of `text`, `number`, `date`, `select`, `multiselect`, `checkbox`,
+	 *  `url`, `relation`.
+	 */
+	attr_type: string,
+	/**  JSON array of options for enumerated types. */
+	options: string,
+	created_at: string,
+};
+
 /**
  *  Stable, machine-readable error categories shared with the frontend.
  * 
@@ -99,12 +124,139 @@ export type AppError_Serialize = {
  */
 export type ErrorCode = "NOT_FOUND" | "CONFLICT" | "IO" | "INVALID_QUERY" | "INTERNAL";
 
+/**  A node as exposed through a view query. */
+export type NodeDto = NodeDto_Serialize | NodeDto_Deserialize;
+
+/**  A node as exposed through a view query. */
+export type NodeDto_Deserialize = {
+	id: number,
+	uid: string,
+	parent_id?: number | null,
+	node_type: string,
+	title: string,
+	icon?: string | null,
+	sort: number,
+	created_at: string,
+	updated_at: string,
+	deleted: boolean,
+};
+
+/**  A node as exposed through a view query. */
+export type NodeDto_Serialize = {
+	id: number,
+	uid: string,
+	parent_id: number | null,
+	node_type: string,
+	title: string,
+	icon: string | null,
+	sort: number,
+	created_at: string,
+	updated_at: string,
+	deleted: boolean,
+};
+
 /**  Structured result returned by [`ping`]. */
 export type PingResponse = {
 	/**  Echoes back a human-readable `pong: <name>` message. */
 	message: string,
 	/**  Number of pings handled since the app started. */
 	count: number,
+};
+
+/**  One attribute value within a query row. */
+export type ViewAttrValueDto = ViewAttrValueDto_Serialize | ViewAttrValueDto_Deserialize;
+
+/**  One attribute value within a query row. */
+export type ViewAttrValueDto_Deserialize = {
+	attribute_id: number,
+	value?: string | null,
+};
+
+/**  One attribute value within a query row. */
+export type ViewAttrValueDto_Serialize = {
+	attribute_id: number,
+	value: string | null,
+};
+
+/**  A saved-view definition. */
+export type ViewDto = {
+	id: number,
+	uid: string,
+	name: string,
+	/**  One of `table`, `board`, `calendar`, `list`. */
+	view_type: string,
+	/**  JSON filter document. */
+	filter: string,
+	/**  JSON sort document. */
+	sort: string,
+	/**  JSON grouping document. */
+	group_by: string,
+	created_at: string,
+	updated_at: string,
+};
+
+/**
+ *  Input for creating or updating a view. Omitted JSON documents fall back to
+ *  the empty defaults (`{}` / `[]` / `{}`).
+ */
+export type ViewInputDto = ViewInputDto_Serialize | ViewInputDto_Deserialize;
+
+/**
+ *  Input for creating or updating a view. Omitted JSON documents fall back to
+ *  the empty defaults (`{}` / `[]` / `{}`).
+ */
+export type ViewInputDto_Deserialize = {
+	name: string,
+	view_type: string,
+	filter?: string | null,
+	sort?: string | null,
+	group_by?: string | null,
+};
+
+/**
+ *  Input for creating or updating a view. Omitted JSON documents fall back to
+ *  the empty defaults (`{}` / `[]` / `{}`).
+ */
+export type ViewInputDto_Serialize = {
+	name: string,
+	view_type: string,
+	filter: string | null,
+	sort: string | null,
+	group_by: string | null,
+};
+
+/**  The result of executing a saved view. */
+export type ViewQueryDto = ViewQueryDto_Serialize | ViewQueryDto_Deserialize;
+
+/**  The result of executing a saved view. */
+export type ViewQueryDto_Deserialize = {
+	view: ViewDto,
+	columns: AttributeDto[],
+	rows: ViewRowDto_Deserialize[],
+};
+
+/**  The result of executing a saved view. */
+export type ViewQueryDto_Serialize = {
+	view: ViewDto,
+	columns: AttributeDto[],
+	rows: ViewRowDto_Serialize[],
+};
+
+/**  One row of a view query: the node, its attribute values, and its group key. */
+export type ViewRowDto = ViewRowDto_Serialize | ViewRowDto_Deserialize;
+
+/**  One row of a view query: the node, its attribute values, and its group key. */
+export type ViewRowDto_Deserialize = {
+	node: NodeDto_Deserialize,
+	values: ViewAttrValueDto_Deserialize[],
+	group?: string | null,
+};
+
+/**  One row of a view query: the node, its attribute values, and its group key. */
+export type ViewRowDto_Serialize = {
+	node: NodeDto_Serialize,
+	values: ViewAttrValueDto_Serialize[],
+	group: string | null,
 };
 
 /* Tauri Specta runtime */
