@@ -1,0 +1,133 @@
+// Unit tests for the wiki-link pure logic (N17): trigger detection,
+// completion insertion, backlink grouping, alias display and excerpts.
+
+import { describe, expect, it } from 'vitest';
+import type { BacklinkDto, LinkCompletionDto } from '../../ipc/bindings';
+import {
+  applyCompletion,
+  countLabel,
+  displayLinkText,
+  excerpt,
+  findLinkTrigger,
+  groupBacklinks,
+  rankCompletions,
+  unresolvedSummary,
+} from './linkLogic';
+
+function backlink(noteId: number, title: string, target: string): BacklinkDto {
+  return { note_id: noteId, note_title: title, target };
+}
+
+describe('findLinkTrigger', () => {
+  it('detects an open [[ fragment at the caret', () => {
+    const text = '参见 [[项目';
+    expect(findLinkTrigger(text, text.length)).toEqual({ start: 3, query: '项目' });
+  });
+
+  it('works inside an embed and with an empty query', () => {
+    const text = '前文 ![[';
+    expect(findLinkTrigger(text, text.length)).toEqual({ start: 4, query: '' });
+  });
+
+  it('ignores closed links, newlines and missing brackets', () => {
+    const closed = '参见 [[项目]] 之后';
+    expect(findLinkTrigger(closed, closed.length)).toBeNull();
+    const nextLine = '[[项目\n普通文本';
+    expect(findLinkTrigger(nextLine, nextLine.length)).toBeNull();
+    expect(findLinkTrigger('没有链接', 4)).toBeNull();
+  });
+});
+
+describe('applyCompletion', () => {
+  it('replaces the open fragment and places the caret after it', () => {
+    const text = '参见 [[项';
+    const trigger = findLinkTrigger(text, text.length);
+    const result = applyCompletion(text, text.length, trigger, '项目计划');
+    expect(result.text).toBe('参见 [[项目计划]]');
+    expect(result.caret).toBe(result.text.length);
+  });
+
+  it('keeps trailing text intact', () => {
+    const text = '[[项]] 尾巴';
+    // Caret right after "[[项" — a `]]` follows but is outside the caret.
+    const trigger = findLinkTrigger(text, 3);
+    const result = applyCompletion(text, 3, trigger, '项目');
+    expect(result.text).toBe('[[项目]]]] 尾巴');
+  });
+
+  it('is a no-op without a trigger', () => {
+    const text = '纯文本';
+    expect(applyCompletion(text, text.length, null, '项目')).toEqual({
+      text,
+      caret: text.length,
+    });
+  });
+});
+
+describe('backlink panel helpers', () => {
+  it('groups rows by source note and dedupes targets', () => {
+    const groups = groupBacklinks([
+      backlink(1, '来源甲', '目标'),
+      backlink(1, '来源甲', '目标'),
+      backlink(1, '来源甲', '别名目标'),
+      backlink(2, '来源乙', '目标'),
+    ]);
+    expect(groups).toHaveLength(2);
+    expect(groups[0]).toEqual({
+      noteId: 1,
+      noteTitle: '来源甲',
+      targets: ['目标', '别名目标'],
+    });
+    expect(groups[1].noteTitle).toBe('来源乙');
+  });
+
+  it('formats counts and unresolved summaries', () => {
+    expect(countLabel(0)).toBe('0');
+    expect(countLabel(7)).toBe('7');
+    expect(countLabel(120)).toBe('99+');
+    expect(unresolvedSummary([])).toBeNull();
+    expect(
+      unresolvedSummary([{ target: '尚未创建', block_uid: 'b1' }]),
+    ).toBe('1 个未解析链接：尚未创建');
+    expect(
+      unresolvedSummary([
+        { target: '甲', block_uid: 'b1' },
+        { target: '乙', block_uid: 'b2' },
+      ]),
+    ).toBe('2 个未解析链接');
+  });
+});
+
+describe('alias display and excerpts', () => {
+  it('prefers the alias but falls back to the target', () => {
+    expect(displayLinkText('原始标题', '显示名')).toBe('显示名');
+    expect(displayLinkText('原始标题', '  ')).toBe('原始标题');
+    expect(displayLinkText('原始标题', null)).toBe('原始标题');
+  });
+
+  it('collapses whitespace and truncates long text', () => {
+    expect(excerpt('  第一行\n\n第二行  ')).toBe('第一行 第二行');
+    const long = '字'.repeat(200);
+    const short = excerpt(long, 20);
+    expect(short.length).toBeLessThanOrEqual(20);
+    expect(short.endsWith('…')).toBe(true);
+  });
+});
+
+describe('rankCompletions', () => {
+  it('orders exact, prefix and substring matches before fuzzy ones', () => {
+    const items: LinkCompletionDto[] = [
+      { note_id: 4, title: '年度项目总结' },
+      { note_id: 1, title: '项目' },
+      { note_id: 2, title: '项目计划' },
+      { note_id: 3, title: '其他' },
+    ];
+    const ranked = rankCompletions(items, '项目');
+    expect(ranked.map((item) => item.title)).toEqual([
+      '项目',
+      '项目计划',
+      '年度项目总结',
+      '其他',
+    ]);
+  });
+});

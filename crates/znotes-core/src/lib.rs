@@ -18,6 +18,7 @@ pub mod tree;
 pub mod vault;
 
 pub use atomic::{write_atomic, write_atomic_with};
+pub use index::backlinks::{Backlink, BacklinkReport, LinkCompletion, UnresolvedLink};
 pub use md::{parse_document, Frontmatter, Heading, Link, ParsedDocument};
 pub use note::{Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
 pub use tags::{TagDef, TagEntry, TagError, TagNode, TagRegistry, TagResult};

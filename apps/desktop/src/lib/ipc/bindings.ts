@@ -35,6 +35,18 @@ export const commands = {
 	listNotes: (dbPath: string, page: ListNotesInputDto_Deserialize, options?: InvokeOptions) => typedError<NotePageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes", { dbPath, page }, options)),
 	/** List one page of notes with the vault-wide total, ordered per `filter`. */
 	listNotesPage: (dbPath: string, page: ListNotesPageInputDto_Deserialize, options?: InvokeOptions) => typedError<NoteListPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes_page", { dbPath, page }, options)),
+	/** List notes whose resolved links point at `note_id`. */
+	listBacklinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<BacklinkDto[], AppError_Serialize>(__TAURI_INVOKE("list_backlinks", { dbPath, noteId }, options)),
+	/** List outgoing links of `note_id` that do not resolve to a note yet. */
+	listUnresolvedLinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<UnresolvedLinkDto[], AppError_Serialize>(__TAURI_INVOKE("list_unresolved_links", { dbPath, noteId }, options)),
+	/** Fuzzy-match note titles for the `[[` autocomplete popup. */
+	completeLinks: (dbPath: string, query: string, limit: number, options?: InvokeOptions) => typedError<LinkCompletionDto[], AppError_Serialize>(__TAURI_INVOKE("complete_links", { dbPath, query, limit }, options)),
+	/**
+	 * Repair links that still spell `old_title` after a note was renamed.
+	 * 
+	 * Returns the number of link rows rewritten.
+	 */
+	retargetLinks: (dbPath: string, noteId: number, oldTitle: string, options?: InvokeOptions) => typedError<number, AppError_Serialize>(__TAURI_INVOKE("retarget_links", { dbPath, noteId, oldTitle }, options)),
 	/** List every saved view. */
 	listViews: (dbPath: string, options?: InvokeOptions) => typedError<ViewDto[], AppError_Serialize>(__TAURI_INVOKE("list_views", { dbPath }, options)),
 	/** Create a saved view and return the stored definition. */
@@ -172,6 +184,14 @@ export type AttributeDto = {
 	created_at: string,
 };
 
+/**  One note that links to the queried note. */
+export type BacklinkDto = {
+	note_id: number,
+	note_title: string,
+	/**  Raw `[[target]]` text used by the source link. */
+	target: string,
+};
+
 /**
  *  Stable, machine-readable error categories shared with the frontend.
  * 
@@ -195,6 +215,12 @@ export type ImportStatsDto = {
 	files: number,
 	blocks: number,
 	assets: number,
+};
+
+/**  A `[[` completion candidate. */
+export type LinkCompletionDto = {
+	note_id: number,
+	title: string,
 };
 
 /**  The input for one note-list page request. */
@@ -431,6 +457,12 @@ export type TreeEntryDto_Serialize = {
 	node: NodeDto_Serialize,
 	/**  Nesting level (`0` for a root), for indentation in the frontend. */
 	depth: number,
+};
+
+/**  An outgoing link whose target does not resolve to any note. */
+export type UnresolvedLinkDto = {
+	target: string,
+	block_uid: string,
 };
 
 /**  One attribute value within a query row. */

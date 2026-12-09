@@ -1,0 +1,182 @@
+//! Integration tests for N17 backlinks, unresolved links, completion and
+//! rename repair.
+//!
+//! Every case runs against a freshly migrated, file-backed database so the
+//! schema (indexes, foreign keys, `UNIQUE(src_block_id, target)`) matches
+//! production. Links are produced through [`backlinks::reindex_block`], which
+//! is the same path the editor uses, rather than by hand-inserting rows.
+
+use rusqlite::Connection;
+use tempfile::tempdir;
+use znotes_core::db::open_db;
+use znotes_core::index::backlinks;
+use znotes_core::md;
+use znotes_core::note;
+
+fn temp_db() -> (tempfile::TempDir, Connection) {
+    let dir = tempdir().unwrap();
+    let conn = open_db(dir.path().join(".znotes").join("index.db")).unwrap();
+    (dir, conn)
+}
+
+/// Create a note and index its first block's body, returning the note id.
+fn note_with_body(conn: &Connection, title: &str, body: &str) -> i64 {
+    let note = note::create_note(conn, None, title, Some(body)).unwrap();
+    let block_id = note.blocks[0].id;
+    backlinks::reindex_block(conn, block_id, body).unwrap();
+    note.node.id
+}
+
+#[test]
+fn backlinks_list_sources_that_resolve_to_the_note() {
+    let (_dir, conn) = temp_db();
+    let target = note_with_body(&conn, "目标笔记", "正文");
+    let source = note_with_body(&conn, "来源笔记", "参见 [[目标笔记]] 与 [[目标笔记|显示名]]。");
+    // A note that only points elsewhere must not appear.
+    note_with_body(&conn, "无关笔记", "[[别的笔记]]");
+
+    let links = backlinks::backlinks(&conn, target).unwrap();
+    assert_eq!(links.len(), 1, "one distinct source note");
+    assert_eq!(links[0].note_id, source);
+    assert_eq!(links[0].note_title, "来源笔记");
+    assert_eq!(links[0].target, "目标笔记");
+
+    // A non-existent destination has no backlinks.
+    assert!(backlinks::backlinks(&conn, 9999).unwrap().is_empty());
+}
+
+#[test]
+fn unresolved_links_separate_out_unknown_targets() {
+    let (_dir, conn) = temp_db();
+    let exists = note_with_body(&conn, "已存在", "正文");
+    let source = note_with_body(
+        &conn,
+        "混合链接",
+        "[[已存在]] 和 [[尚未创建]] 以及 [[尚未创建]]。",
+    );
+
+    // The resolved link gives the destination a backlink.
+    assert_eq!(backlinks::backlinks(&conn, exists).unwrap().len(), 1);
+
+    let unresolved = backlinks::unresolved_links(&conn, source).unwrap();
+    assert_eq!(unresolved.len(), 1, "duplicate targets collapse");
+    assert_eq!(unresolved[0].target, "尚未创建");
+
+    let report = backlinks::report(&conn, source).unwrap();
+    assert_eq!(report.note_id, source);
+    assert_eq!(report.unresolved.len(), 1);
+
+    // The resolved destination itself has no unresolved outgoing links.
+    assert!(backlinks::unresolved_links(&conn, exists).unwrap().is_empty());
+}
+
+#[test]
+fn renaming_a_note_repairs_links_in_bulk() {
+    let (_dir, conn) = temp_db();
+    let old = note::create_note(&conn, None, "旧标题", Some("正文")).unwrap();
+    let _source = note_with_body(&conn, "引用者", "[[旧标题]] 与 [[旧标题#小节]]，另见 [[无关]]");
+    // The heading variant shares the same target, so the two collapse into one
+    // distinct row.
+    assert_eq!(backlinks::retarget(&conn, "旧标题", old.node.id).unwrap(), 1);
+    assert_eq!(backlinks::backlinks(&conn, old.node.id).unwrap().len(), 1);
+
+    // Rename the note, then a later note still spells the old title and so
+    // lands in the unresolved bucket.
+    note::update_note_title(&conn, old.node.id, "新标题").unwrap();
+    let later = note_with_body(&conn, "后来者", "[[旧标题]]");
+    assert_eq!(backlinks::unresolved_links(&conn, later).unwrap().len(), 1);
+    assert_eq!(backlinks::backlinks(&conn, old.node.id).unwrap().len(), 1);
+
+    let repaired = backlinks::retarget(&conn, "旧标题", old.node.id).unwrap();
+    assert_eq!(repaired, 2, "both the original and the later link are rewritten");
+    // No dangling rows left for that title, and both sources now resolve.
+    let still_unresolved: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM links WHERE target = '旧标题' AND dst_node_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_unresolved, 0);
+    assert!(backlinks::unresolved_links(&conn, later).unwrap().is_empty());
+    assert_eq!(backlinks::backlinks(&conn, old.node.id).unwrap().len(), 2);
+
+    // An empty title is rejected rather than wiping every link.
+    assert!(backlinks::retarget(&conn, "  ", old.node.id).is_err());
+}
+
+#[test]
+fn aliases_are_parsed_and_still_resolve_to_the_target() {
+    let (_dir, conn) = temp_db();
+    let target = note_with_body(&conn, "原始标题", "正文");
+    let source_body = "跳转到 [[原始标题|显示名称]]。";
+    let source = note_with_body(&conn, "别名引用", source_body);
+
+    // N7 parse keeps the display alias separate from the target.
+    let doc = md::parse_document(source_body);
+    assert_eq!(doc.links.len(), 1);
+    assert_eq!(doc.links[0].target, "原始标题");
+    assert_eq!(doc.links[0].alias.as_deref(), Some("显示名称"));
+
+    // The link resolves by target, so it still contributes a backlink.
+    let links = backlinks::backlinks(&conn, target).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].note_id, source);
+    assert_eq!(links[0].target, "原始标题");
+
+    // No unresolved rows: the target matched despite the alias.
+    assert!(backlinks::unresolved_links(&conn, source).unwrap().is_empty());
+}
+
+#[test]
+fn completion_ranks_exact_prefix_and_fuzzy_matches() {
+    let (_dir, conn) = temp_db();
+    for title in ["项目计划", "项目", "年度项目总结", "其他"] {
+        note::create_note(&conn, None, title, None).unwrap();
+    }
+
+    // Exact match wins; prefix and substring follow.
+    let hits = backlinks::complete(&conn, "项目", 10).unwrap();
+    let titles: Vec<&str> = hits.iter().map(|hit| hit.title.as_str()).collect();
+    assert_eq!(titles[0], "项目");
+    assert!(titles.contains(&"项目计划"));
+    assert!(titles.contains(&"年度项目总结"));
+    assert!(!titles.contains(&"其他"));
+
+    // A fuzzy subsequence still finds the longer title.
+    let fuzzy = backlinks::complete(&conn, "项总", 10).unwrap();
+    assert!(fuzzy.iter().any(|hit| hit.title == "年度项目总结"));
+
+    // Empty query lists recent notes; limit is honoured.
+    assert_eq!(backlinks::complete(&conn, "", 2).unwrap().len(), 2);
+
+    // Score tiers are ordered as documented.
+    assert_eq!(backlinks::score_title("项目", "项目"), Some(0));
+    assert_eq!(backlinks::score_title("项目计划", "项目"), Some(1));
+    assert_eq!(backlinks::score_title("年度项目", "项目"), Some(2));
+    assert_eq!(backlinks::score_title("立项总结", "项结"), Some(3));
+    assert_eq!(backlinks::score_title("无关", "项目"), None);
+}
+
+#[test]
+fn reindexing_a_block_replaces_its_links() {
+    let (_dir, conn) = temp_db();
+    note::create_note(&conn, None, "甲", None).unwrap();
+    let note = note::create_note(&conn, None, "乙", Some("[[甲]]")).unwrap();
+    let block = note.blocks[0].id;
+
+    assert_eq!(backlinks::reindex_block(&conn, block, "[[甲]]").unwrap(), 1);
+    // Rewriting the body drops the stale edge.
+    assert_eq!(
+        backlinks::reindex_block(&conn, block, "没有链接了").unwrap(),
+        0
+    );
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM links WHERE src_block_id = ?1",
+            [block],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
