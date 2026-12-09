@@ -1,0 +1,19 @@
+[package]
+name = "znotes-sync"
+version = "0.1.0"
+description = "Z-Notes sync core: yrs-backed CRDT documents, incremental updates, and an offline operation queue"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "znotes_sync"
+path = "src/lib.rs"
+
+[dependencies]
+yrs = "0.28"
+postcard = { version = "1.2", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+proptest = "1.12"

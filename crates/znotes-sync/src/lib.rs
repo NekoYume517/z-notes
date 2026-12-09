@@ -1,0 +1,45 @@
+//! Z-Notes sync core: CRDT documents, incremental updates and the sync wire
+//! protocol.
+//!
+//! This crate is the pure-logic foundation of Z-Notes synchronisation. It is
+//! built on [`yrs`] (the Rust port of Yjs) and intentionally contains **no
+//! network stack** — no async runtime, no WebSocket, no HTTP. Transport is a
+//! layer above this crate; here we only model the state that must be
+//! transferred and how to encode it.
+//!
+//! # Building blocks
+//!
+//! * [`doc::DocRegistry`] — owns named `yrs` replicas and exposes create/get,
+//!   [`apply_update`](doc::DocRegistry::apply_update),
+//!   [`state_vector`](doc::DocRegistry::state_vector) and
+//!   [`missing_update`](doc::DocRegistry::missing_update).
+//! * [`doc::OfflineQueue`] — FIFO cache of local updates awaiting upload while
+//!   a peer is offline.
+//! * [`protocol`] — [`protocol::SyncMessage`] (hello / subscribe / update / ack
+//!   / ping / pong) encoded with `postcard`.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use znotes_sync::DocRegistry;
+//!
+//! let mut reg = DocRegistry::new();
+//! reg.create_with_client_id("note-1", 1);
+//! let edit = reg.append_text("note-1", "hello").unwrap();
+//!
+//! // A fresh peer bootstraps from the full history:
+//! reg.create_with_client_id("note-1", 2);
+//! let full = reg.full_update("note-1").unwrap();
+//! reg.apply_update("note-1", &full).unwrap();
+//!
+//! let _ = edit;
+//! ```
+
+pub mod doc;
+pub mod protocol;
+
+pub use doc::{DocError, DocRegistry, OfflineQueue, QueuedUpdate, DEFAULT_TEXT_FIELD};
+pub use protocol::{
+    decode, decode_frame, encode, encode_frame, Ack, Hello, ProtocolError, Subscribe, SyncMessage,
+    UpdateMessage, PROTOCOL_VERSION,
+};
