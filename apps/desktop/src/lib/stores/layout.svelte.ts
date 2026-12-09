@@ -40,7 +40,7 @@ export interface PersistOptions {
 
 export const LAYOUT_STORAGE_KEY = 'znotes.layout';
 
-export const SIDEBAR_MIN_WIDTH = 180;
+export const SIDEBAR_MIN_WIDTH = 120;
 export const SIDEBAR_MAX_WIDTH = 420;
 export const SIDEBAR_DEFAULT_WIDTH = 240;
 export const SIDEBAR_COMPACT_WIDTH = 64;

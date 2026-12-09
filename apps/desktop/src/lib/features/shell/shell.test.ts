@@ -91,6 +91,11 @@ describe('column width boundaries', () => {
     expect(LIST_MIN_WIDTH).toBe(176);
     expect(LIST_MIN_WIDTH).toBeLessThan(LIST_DEFAULT_WIDTH);
   });
+
+  it('lowers the expanded sidebar minimum width to 120px', () => {
+    expect(SIDEBAR_MIN_WIDTH).toBe(120);
+    expect(SIDEBAR_MIN_WIDTH).toBeLessThan(SIDEBAR_DEFAULT_WIDTH);
+  });
 });
 
 /* --------------------------------------------------------------------------
@@ -690,6 +695,11 @@ describe('AppShell pane semantics', () => {
     expect(APP_SHELL_SOURCE).toContain('min={LIST_MIN_WIDTH}');
     expect(APP_SHELL_SOURCE).toContain('import {\n    LIST_MAX_WIDTH,\n    LIST_MIN_WIDTH,');
   });
+
+  it('passes SIDEBAR_MIN_WIDTH (120px) to the sidebar splitter', () => {
+    expect(SIDEBAR_MIN_WIDTH).toBe(120);
+    expect(APP_SHELL_SOURCE).toContain('min={SIDEBAR_MIN_WIDTH}');
+  });
 });
 
 /* N41 replaces N3's zero-width sidebar with an interactive 64px rail.
@@ -728,6 +738,31 @@ describe('AppShell compact sidebar contract', () => {
     expect(APP_SHELL_SOURCE).toContain('.icon-label:focus-visible .icon-label__text');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.sidebar-inner/)).toContain('overflow: visible');
     expect(APP_SHELL_SOURCE).toContain('{#if !layout.sidebarCompact}');
+  });
+});
+
+describe('AppShell compact nav highlight width', () => {
+  it('tightens the rail inset to ≤8px so the active highlight spans the track', () => {
+    // Exact `.compact .navigation` rule (the negative lookahead skips the
+    // `.compact .navigation :global(...)` descendant rules further down).
+    const rail = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation(?! :global)/);
+    const inset = rail.match(/padding-inline:\s*([^;]+);/)?.[1]?.trim() ?? '';
+    // An 8px step or smaller keeps the 64px rail's content box at ≥48px.
+    const insetPx = inset === 'var(--space-2)' || inset === '8px' ? 8 : Number.parseFloat(inset);
+    expect(Number.isNaN(insetPx)).toBe(false);
+    expect(insetPx).toBeLessThanOrEqual(8);
+  });
+
+  it('makes compact nav buttons ≥48px wide (fill the 48px content box)', () => {
+    const item = cssRuleBody(
+      APP_SHELL_SOURCE,
+      /\.compact \.navigation :global\(\.icon-label\)/,
+    );
+    const width = item.match(/width:\s*([^;]+);/)?.[1]?.trim() ?? '';
+    // `100%` of the 48px content box, or an explicit width of at least 48px.
+    const explicitPx = Number.parseFloat(width);
+    const wideEnough = width === '100%' || (!Number.isNaN(explicitPx) && explicitPx >= 48);
+    expect(wideEnough).toBe(true);
   });
 });
 

@@ -403,14 +403,20 @@
     margin-inline: 0;
   }
 
+  /* Tighter horizontal inset than the expanded rail so the 64px rail's
+   * content box is 48px wide; the buttons below fill it, letting the active
+   * highlight span the rail instead of a narrow 32px pill. */
   .compact .navigation {
     align-items: center;
-    padding-inline: var(--shell-inset);
+    padding-inline: var(--space-2);
   }
 
+  /* Fill the 48px content box (rail 64px − 2×8px inset) while keeping the
+   * 40px row height and a centred icon, so the focusable hit area stays a
+   * comfortable 48×40 target. */
   .compact .navigation :global(.icon-label) {
     flex: none;
-    width: var(--control-height-md);
+    width: 100%;
     justify-content: center;
     padding: 0;
     gap: 0;
