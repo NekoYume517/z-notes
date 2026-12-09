@@ -442,7 +442,7 @@
       "id": "N17",
       "title": "双链、反向链接与悬停预览",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "实现 [[标题]] 补全、反链面板、未解析链接与懒加载预览",
       "contract": "[[标题]] 自动补全；别名 [[标题|显示名]]；反链与未解析链接；悬停预览懒加载；重命名批量修复 dst_id",
       "files": [
@@ -463,7 +463,7 @@
       ],
       "accept": "cargo test -p znotes-core --test backlinks && pnpm --filter @znotes/desktop exec vitest run src/lib/features/links",
       "commit": "",
-      "note": "并行执行·会话 n17-links（main）",
+      "note": "复核：复核会话 n17-check",
       "parent": "N10"
     },
     {
@@ -899,10 +899,16 @@
       "goal": "图片/PDF 文本提取并写入 FTS，供全文检索",
       "contract": "图片/PDF OCR；结果写入 FTS 索引；feature-gated 可选模块，默认不打包重型 OCR；失败降级",
       "files": [
+        "Cargo.lock",
+        "crates/znotes-core/Cargo.toml",
+        "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/ocr.rs",
+        "crates/znotes-core/tests/ocr.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
         "apps/desktop/src-tauri/src/commands/ocr.rs",
-        "apps/desktop/src/lib/features/attachments/ocr.ts",
-        "crates/znotes-core/tests/ocr.rs"
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts",
+        "apps/desktop/src/lib/features/attachments/ocr.ts"
       ],
       "readonly": [],
       "deps": [
