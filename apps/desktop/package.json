@@ -22,7 +22,8 @@
     "prosemirror-model": "^1.25.13",
     "prosemirror-schema-list": "^1.5.1",
     "prosemirror-state": "^1.4.3",
-    "prosemirror-view": "^1.38.1"
+    "prosemirror-view": "^1.38.1",
+    "simple-mind-map": "0.14.0-fix.3"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^6.2.4",
