@@ -258,7 +258,7 @@
       "id": "N10",
       "title": "核心数据库 schema 与迁移",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "定义 SQLite 主库 schema：树、块级模型、属性、关系、视图、附件元数据；版本迁移与事务边界",
       "contract": "SQLite WAL 主库；schema 含 nodes(树)/blocks(块树)/attributes/views/relations/links/attachments；版本化迁移；事务边界清晰；块级 id 稳定供引用",
       "files": [
@@ -278,7 +278,7 @@
       ],
       "accept": "cargo test -p znotes-core --test db_schema",
       "commit": "",
-      "note": "已派发执行代理：执行·N10（默认模型），主工作树串行",
+      "note": "复核：复核·N10（独立 claude 实例，只读）；证据 .graph/evidence/N10",
       "parent": "N6"
     },
     {
