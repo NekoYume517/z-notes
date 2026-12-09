@@ -895,7 +895,7 @@
       "id": "N37",
       "title": "附件 OCR（可选）",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "图片/PDF 文本提取并写入 FTS，供全文检索",
       "contract": "图片/PDF OCR；结果写入 FTS 索引；feature-gated 可选模块，默认不打包重型 OCR；失败降级",
       "files": [
@@ -916,7 +916,7 @@
       ],
       "accept": "cargo test -p znotes-core --test ocr --features ocr",
       "commit": "",
-      "note": "",
+      "note": "并行执行·会话 n37-ocr（main）",
       "parent": "N10"
     },
     {
