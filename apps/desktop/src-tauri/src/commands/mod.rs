@@ -8,6 +8,7 @@
 pub mod export;
 pub mod notes;
 pub mod ping;
+pub mod tags;
 pub mod tree;
 pub mod views;
 

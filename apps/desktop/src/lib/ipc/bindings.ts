@@ -43,6 +43,30 @@ export const commands = {
 	deleteView: (dbPath: string, id: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("delete_view", { dbPath, id }, options)),
 	/** Execute a saved view: apply its filter/sort/group and return the rows. */
 	queryView: (dbPath: string, viewId: number, options?: InvokeOptions) => typedError<ViewQueryDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("query_view", { dbPath, viewId }, options)),
+	/** List the whole tag tree in depth-first order with per-tag note counts. */
+	listTags: (dbPath: string, options?: InvokeOptions) => typedError<TagEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_tags", { dbPath }, options)),
+	/** Define a new tag (optionally coloured) and return the updated tree. */
+	createTag: (dbPath: string, path: string, color: string | null, options?: InvokeOptions) => typedError<TagEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("create_tag", { dbPath, path, color }, options)),
+	/** Rename a tag (and its descendants), rewriting stored assignments. */
+	renameTag: (dbPath: string, oldPath: string, newPath: string, options?: InvokeOptions) => typedError<TagEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("rename_tag", { dbPath, oldPath, newPath }, options)),
+	/** Delete a tag and its descendants, removing them from every note. */
+	deleteTag: (dbPath: string, path: string, options?: InvokeOptions) => typedError<TagEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("delete_tag", { dbPath, path }, options)),
+	/**
+	 * Assign a tag to a note (creating the tag definition if needed). Returns the
+	 * note's updated tag set.
+	 */
+	assignTag: (dbPath: string, noteId: number, tag: string, options?: InvokeOptions) => typedError<string[], AppError_Serialize>(__TAURI_INVOKE("assign_tag", { dbPath, noteId, tag }, options)),
+	/** Remove a tag from a note. Returns the note's updated tag set. */
+	unassignTag: (dbPath: string, noteId: number, tag: string, options?: InvokeOptions) => typedError<string[], AppError_Serialize>(__TAURI_INVOKE("unassign_tag", { dbPath, noteId, tag }, options)),
+	/** Read the tags assigned to one note. */
+	listNoteTags: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<string[], AppError_Serialize>(__TAURI_INVOKE("list_note_tags", { dbPath, noteId }, options)),
+	/**
+	 * Intersect a tag selection with a folder subtree and return matching note ids.
+	 * 
+	 * `node_id` limits the search to that node's subtree; omit it to search the
+	 * whole vault. A selected tag also matches its descendants.
+	 */
+	crossFilterTags: (dbPath: string, tags: string[], nodeId: number | null, options?: InvokeOptions) => typedError<number[], AppError_Serialize>(__TAURI_INVOKE("cross_filter_tags", { dbPath, tags, nodeId }, options)),
 	/**
 	 * Export the whole tree to `dest` as Markdown + `assets/`.
 	 * 
@@ -302,6 +326,37 @@ export type PingResponse = {
 	/**  Echoes back a human-readable `pong: <name>` message. */
 	message: string,
 	/**  Number of pings handled since the app started. */
+	count: number,
+};
+
+/**  One flattened tag-tree row, depth-first with an indentation depth. */
+export type TagEntryDto = TagEntryDto_Serialize | TagEntryDto_Deserialize;
+
+/**  One flattened tag-tree row, depth-first with an indentation depth. */
+export type TagEntryDto_Deserialize = {
+	/**  Canonical hierarchical path (`work/projects`). */
+	path: string,
+	/**  Last path segment, for display. */
+	name: string,
+	/**  Nesting level (`0` for a root). */
+	depth: number,
+	/**  Optional `#rrggbb` colour from `tags.json`. */
+	color?: string | null,
+	/**  Number of notes tagged with this tag or any descendant. */
+	count: number,
+};
+
+/**  One flattened tag-tree row, depth-first with an indentation depth. */
+export type TagEntryDto_Serialize = {
+	/**  Canonical hierarchical path (`work/projects`). */
+	path: string,
+	/**  Last path segment, for display. */
+	name: string,
+	/**  Nesting level (`0` for a root). */
+	depth: number,
+	/**  Optional `#rrggbb` colour from `tags.json`. */
+	color: string | null,
+	/**  Number of notes tagged with this tag or any descendant. */
 	count: number,
 };
 

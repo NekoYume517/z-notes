@@ -12,11 +12,13 @@ pub mod export;
 pub mod import;
 pub mod md;
 pub mod note;
+pub mod tags;
 pub mod tree;
 pub mod vault;
 
 pub use atomic::{write_atomic, write_atomic_with};
 pub use md::{parse_document, Frontmatter, Heading, Link, ParsedDocument};
 pub use note::{Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
+pub use tags::{TagDef, TagEntry, TagError, TagNode, TagRegistry, TagResult};
 pub use tree::{TreeEntry, TreeError, TreeResult};
 pub use vault::{Config, Vault, VaultError};
