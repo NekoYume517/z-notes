@@ -1,0 +1,268 @@
+/*
+ * N40 dashboard skin — structural base classes for the dark modern theme.
+ *
+ * Every color, radius, border width, spacing and duration comes from tokens.css
+ * (no literal colors here). The classes are framework-agnostic and also respond
+ * to ARIA state (aria-current / aria-selected) so N39 navigation and the shell
+ * pick them up without extra JS.
+ *
+ * Layers:
+ *   .zskin-card      card surface (layered bg + hairline border, no heavy shadow)
+ *   .zskin-panel     generic 1px-bordered container
+ *   .zskin-divider   hairline rule
+ *   .zskin-nav-item  icon + text navigation item (pairs with N39)
+ *   .zskin-tabs/.zskin-tab   top tab strip + selected state
+ *   .zskin-pill      status pill (+ accent / pink / success / muted variants)
+ *   .zskin-glass     translucent surface (opaque fallback when reduced)
+ */
+
+/* --------------------------------------------------------------------------
+ * Cards and bordered containers
+ * ---------------------------------------------------------------------- */
+
+.zskin-card {
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--bg-card);
+  color: var(--text);
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.zskin-card:hover {
+  background: var(--bg-card-hover);
+}
+
+/* Interactive cards get a pointer affordance only when asked for it. */
+.zskin-card--interactive {
+  cursor: pointer;
+}
+
+.zskin-panel {
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--bg-card);
+  color: var(--text);
+}
+
+/* A lighter container meant to sit inside a card. */
+.zskin-inset {
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg-card-hover);
+  color: var(--text);
+}
+
+.zskin-divider {
+  height: 0;
+  border: 0;
+  border-top: var(--border-width) solid var(--border);
+}
+
+/* --------------------------------------------------------------------------
+ * Icon + text navigation item (pairs with N39)
+ * ---------------------------------------------------------------------- */
+
+.zskin-nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.zskin-nav-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--control-height-md);
+  padding: 0 var(--space-2);
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  line-height: var(--line-tight);
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.zskin-nav-item:hover {
+  background: var(--bg-card-hover);
+  color: var(--text);
+}
+
+.zskin-nav-item:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.zskin-nav-item.is-active,
+.zskin-nav-item[aria-current='page'],
+.zskin-nav-item[aria-current='true'] {
+  border-color: var(--border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.zskin-nav-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--text-lg);
+  height: var(--text-lg);
+  color: currentColor;
+}
+
+.zskin-nav-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --------------------------------------------------------------------------
+ * Top tab strip + selected state
+ * ---------------------------------------------------------------------- */
+
+.zskin-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1);
+  border-bottom: var(--border-width) solid var(--border);
+}
+
+.zskin-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height-md);
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-control) var(--radius-control) 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  line-height: var(--line-tight);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.zskin-tab:hover {
+  background: var(--bg-card-hover);
+  color: var(--text);
+}
+
+.zskin-tab:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.zskin-tab.is-active,
+.zskin-tab[aria-selected='true'] {
+  color: var(--text);
+}
+
+.zskin-tab.is-active::after,
+.zskin-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  right: var(--space-2);
+  bottom: calc(var(--border-width) * -1);
+  left: var(--space-2);
+  height: var(--focus-ring-width);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+/* --------------------------------------------------------------------------
+ * Status pills
+ * ---------------------------------------------------------------------- */
+
+.zskin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--text-xl);
+  padding: 0 var(--space-2);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-card-hover);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.zskin-pill--accent {
+  border-color: var(--accent-soft);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.zskin-pill--pink {
+  border-color: var(--data-pink-soft);
+  background: var(--data-pink-soft);
+  color: var(--data-pink);
+}
+
+.zskin-pill--success {
+  border-color: var(--success-soft);
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.zskin-pill--muted {
+  color: var(--text-dim);
+}
+
+/* --------------------------------------------------------------------------
+ * Frosted glass surface
+ * ---------------------------------------------------------------------- */
+
+.zskin-glass {
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--glass-bg);
+  color: var(--text);
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  backdrop-filter: blur(var(--glass-blur));
+}
+
+/* --------------------------------------------------------------------------
+ * Accessibility / preference degradation
+ * ---------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .zskin-card,
+  .zskin-nav-item,
+  .zskin-tab {
+    transition: none;
+  }
+}
+
+/* No translucent chrome when the viewer asks for reduced transparency:
+ * frosted surfaces become flat opaque cards. */
+@media (prefers-reduced-transparency: reduce) {
+  .zskin-glass {
+    background: var(--bg-card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
