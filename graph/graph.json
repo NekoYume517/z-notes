@@ -85,7 +85,7 @@
       "id": "N3",
       "title": "三栏 shell 与面板持久化",
       "type": "task",
-      "status": "todo",
+      "status": "review",
       "goal": "实现可拖拽调宽、可折叠、状态持久化的三栏应用外壳",
       "contract": "三栏布局；拖拽调宽；折叠；宽度与折叠状态持久化；120-240ms cubic-bezier(0.2,0,0,1)；全键盘可达",
       "files": [
@@ -101,23 +101,25 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell",
       "commit": "",
-      "note": "",
+      "note": "复核：复核·N3（独立 claude 实例，只读）；工作树 D:/code/z-notes-N3；证据 .graph/evidence/N3",
       "parent": "N2"
     },
     {
       "id": "N4",
       "title": "IPC 类型绑定基座",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "用 tauri-specta 生成强类型 bindings 并跑通 ping 命令与统一错误结构",
       "contract": "tauri-specta 生成 bindings；ping 端到端返回；错误结构 AppError{code,message}；生成脚本幂等；前端不手写重复类型",
       "files": [
         "Cargo.lock",
         "apps/desktop/src-tauri/Cargo.toml",
+        "apps/desktop/src-tauri/src/lib.rs",
         "apps/desktop/src-tauri/src/bindings.rs",
         "apps/desktop/src-tauri/src/state.rs",
         "apps/desktop/src-tauri/src/commands/mod.rs",
         "apps/desktop/src-tauri/src/commands/ping.rs",
+        "apps/desktop/src-tauri/src/bin/export_bindings.rs",
         "apps/desktop/src/lib/ipc/bindings.ts",
         "apps/desktop/src/lib/ipc/client.ts",
         "apps/desktop/src/lib/ipc/ipc.test.ts",
@@ -129,7 +131,7 @@
       ],
       "accept": "pnpm gen:bindings && pnpm vitest run src/lib/ipc",
       "commit": "",
-      "note": "",
+      "note": "并行派发：执行·N4；主工作树",
       "parent": "N1"
     },
     {
@@ -687,7 +689,7 @@
       "type": "task",
       "status": "align",
       "goal": "实现 axum WebSocket 同步服务端、持久化、健康检查与 compose 部署",
-      "contract": "axum WebSocket；subscribe/update/ack 协议；SQLite/Postgres 持久化；健康检查；docker compose 可起且迁移自动执行",
+      "contract": "axum WebSocket（实时）；subscribe/update/ack 协议；SQLite/Postgres 持久化；健康检查；docker compose 可起且迁移自动执行；分享端点：匿名 token 访问（无需登录）、默认服务器承载、share token 校验与权限/有效期强制",
       "files": [
         "apps/server/Cargo.toml",
         "apps/server/src/main.rs",
@@ -752,7 +754,7 @@
       "type": "task",
       "status": "align",
       "goal": "实现单篇分享链接、多人光标、评论与权限控制",
-      "contract": "分享链接只读/可编辑与有效期；多人光标；评论；服务端权限校验；分享撤销立即生效",
+      "contract": "WebSocket 实时协作；多人光标；评论；断线重连；协作状态与服务端一致",
       "files": [
         "crates/znotes-sync/src/collab.rs",
         "apps/server/src/collab.rs",
@@ -875,6 +877,28 @@
       "commit": "",
       "note": "",
       "parent": "N10"
+    },
+    {
+      "id": "N38",
+      "title": "分享链接：匿名访问与权限管理",
+      "type": "task",
+      "status": "align",
+      "goal": "生成只读/可编辑分享链接，支持匿名（免登录）访问、有效期与权限随时修改、随时取消；走默认服务器",
+      "contract": "只读/编辑两种链接；匿名访问免登录（token 认证）；有效期可设置/修改；权限可随时改；撤销立即生效；服务端强制校验；默认服务器承载",
+      "files": [
+        "crates/znotes-sync/src/share.rs",
+        "apps/server/src/share.rs",
+        "apps/desktop/src/lib/features/share/**",
+        "crates/znotes-sync/tests/share.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N29",
+        "N30"
+      ],
+      "accept": "cargo test -p znotes-sync --features share && pnpm --filter @znotes/desktop exec vitest run src/lib/features/share",
+      "commit": "",
+      "note": ""
     }
   ]
 }
