@@ -108,7 +108,7 @@
       "id": "N4",
       "title": "IPC 类型绑定基座",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "用 tauri-specta 生成强类型 bindings 并跑通 ping 命令与统一错误结构",
       "contract": "tauri-specta 生成 bindings；ping 端到端返回；错误结构 AppError{code,message}；生成脚本幂等；前端不手写重复类型",
       "files": [
@@ -130,8 +130,8 @@
         "N1"
       ],
       "accept": "pnpm gen:bindings && pnpm vitest run src/lib/ipc",
-      "commit": "",
-      "note": "复核：复核·N4（独立 claude 实例，只读）；证据 .graph/evidence/N4",
+      "commit": "2341b5f",
+      "note": "复核通过：5/5；gen:bindings 幂等；vitest 9；check 0 错误；cargo check 0；12 文件无越界",
       "parent": "N1"
     },
     {
@@ -778,9 +778,13 @@
       "goal": "实现类 Bases 的属性定义与多视图：表格/看板/日历/列表，筛选排序分组",
       "contract": "属性类型 text/number/date/select/multiselect/checkbox/url/relation；视图类型 table/board/calendar/list；筛选/排序/分组；视图定义存 DB",
       "files": [
+        "crates/znotes-core/src/db/mod.rs",
         "crates/znotes-core/src/db/view.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
         "apps/desktop/src-tauri/src/commands/views.rs",
+        "apps/desktop/src-tauri/src/bindings.rs",
         "apps/desktop/src/lib/features/views/**",
+        "apps/desktop/src/lib/ipc/bindings.ts",
         "crates/znotes-core/tests/views.rs"
       ],
       "readonly": [],
