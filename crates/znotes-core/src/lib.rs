@@ -7,6 +7,7 @@
 //! and no Tauri types).
 
 pub mod atomic;
+pub mod db;
 pub mod md;
 pub mod vault;
 
