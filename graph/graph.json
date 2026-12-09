@@ -310,7 +310,7 @@
       "id": "N12",
       "title": "Markdown 往返序列化与 fixtures",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "实现 Markdown 与 ProseMirror 文档的双向转换，未知语法逐字节保留",
       "contract": "markdown-it 解析为 PM doc；自研 serializer；未知语法原样保留；100+ fixtures 逐字节往返；仅在打开笔记时加载",
       "files": [
@@ -326,8 +326,8 @@
         "N1"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md",
-      "commit": "",
-      "note": "复核：复核·N12（独立 claude 实例，只读）；工作树 D:/code/z-notes-N12；证据 .graph/evidence/N12",
+      "commit": "7cca7e9",
+      "note": "复核通过：5/5 契约；144 测试 exit0；tsc exit0；138 fixtures 逐字节；143 文件在范围；prosemirror-markdown 已移除",
       "parent": "N1"
     },
     {
