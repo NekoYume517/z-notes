@@ -591,7 +591,7 @@
       "id": "N24",
       "title": "思维导图",
       "type": "task",
-      "status": "doing",
+      "status": "todo",
       "goal": "实现标题/列表生成导图、编辑回写 Markdown 与 SVG/PNG 导出",
       "contract": "标题层级/无序列表生成树；Buchheim 布局；增删改/拖拽换父回写 PM transaction；折叠；SVG/PNG 导出；500 节点≥55fps",
       "files": [
@@ -604,7 +604,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/mindmap",
       "commit": "",
-      "note": "并行执行·会话 n24-mindmap（worktree）",
+      "note": "defer: 等 N13 合并后重派；返工：依赖 N13 需先合并进 main 再派（worktree 基线需含编辑器）",
       "parent": "N13"
     },
     {
@@ -652,7 +652,7 @@
       "id": "N27",
       "title": "可选模块：KaTeX 与 Mermaid",
       "type": "task",
-      "status": "doing",
+      "status": "todo",
       "goal": "实现公式与图表模块的首次使用时动态加载与降级",
       "contract": "KaTeX/Mermaid 首次使用时动态加载并提示体积；加载失败降级为原文；不进入首屏与编辑器首载",
       "files": [
@@ -667,7 +667,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/optional",
       "commit": "",
-      "note": "并行执行·会话 n27-optional（worktree）",
+      "note": "defer: 等 N13 合并后重派；返工：依赖 N13 需先合并进 main 再派",
       "parent": "N13"
     },
     {
