@@ -476,18 +476,36 @@ describe('responsive compact adaptation', () => {
     expect(store.sidebarCompact).toBe(true);
   });
 
-  it('allows the menu to expand an automatically compacted rail in a narrow window', () => {
+  it('respects an explicit expansion across a refresh even in a narrow window', () => {
+    const storage = createStorage();
+    const before = new LayoutStore(storage);
+    before.setSidebarWidth(300);
+    before.setSidebarCompactPreference(true); // explicit icon mode
+    before.toggleSidebar(); // explicit expand
+    expect(before.sidebarCompact).toBe(false);
+
+    // Simulate a page refresh: rebuild the store from the same storage.
+    const afterRefresh = new LayoutStore(storage);
+    afterRefresh.setViewportWidth(SIDEBAR_COMPACT_BREAKPOINT - 1); // narrow
+    expect(afterRefresh.sidebarCompactPreference).toBe(false);
+    expect(afterRefresh.sidebarCompact).toBe(false); // never auto-collapsed
+    expect(afterRefresh.visibleSidebarWidth).toBe(300); // saved width restored
+  });
+
+  it('keeps the user’s explicit expansion when a narrow window returns', () => {
     const storage = createStorage();
     const store = new LayoutStore(storage);
-    store.setViewportWidth(640);
-    store.toggleSidebar();
+    store.setViewportWidth(640); // narrow → auto compact (no explicit choice yet)
+    expect(store.sidebarCompact).toBe(true);
+    store.toggleSidebar(); // explicit expand
     expect(store.sidebarCompact).toBe(false);
     expect(readLayout(storage).sidebarCompactPreference).toBe(false);
-    store.setViewportWidth(650);
+    store.setViewportWidth(650); // still narrow
     expect(store.sidebarCompact).toBe(false);
-    store.setViewportWidth(1280);
-    store.setViewportWidth(640);
-    expect(store.sidebarCompact).toBe(true);
+    store.setViewportWidth(1280); // wide
+    store.setViewportWidth(640); // narrow again
+    // The explicit expansion is honoured even though the window narrowed again.
+    expect(store.sidebarCompact).toBe(false);
   });
 });
 
@@ -742,33 +760,24 @@ describe('AppShell compact sidebar contract', () => {
 });
 
 describe('AppShell compact nav highlight width', () => {
-  it('keeps the rail inset ≤4px so the item box is at least 48px wide', () => {
+  it('makes each compact nav button a fixed 48px block centred in the rail', () => {
     // Exact `.compact .navigation` rule (the negative lookahead skips the
     // `.compact .navigation :global(...)` descendant rules further down).
     const rail = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation(?! :global)/);
     const inset = rail.match(/padding-inline:\s*([^;]+);/)?.[1]?.trim() ?? '';
-    const insetPx = inset === 'var(--space-1)' || inset === '4px' ? 4 : Number.parseFloat(inset);
+    const insetPx = inset === '0' || inset === '0px' ? 0 : Number.parseFloat(inset);
     expect(Number.isNaN(insetPx)).toBe(false);
-    expect(insetPx).toBeLessThanOrEqual(4);
+    expect(insetPx).toBe(0);
 
-    // The rail is exactly 64px with a 1px hairline border; subtracting both
-    // horizontal insets must leave ≥48px of usable item width.
-    const railWidth = 64;
-    const borderPx = 1;
-    expect(railWidth - borderPx - 2 * insetPx).toBeGreaterThanOrEqual(48);
-  });
-
-  it('lets the button fill the computed ≥48px item box', () => {
-    const item = cssRuleBody(
-      APP_SHELL_SOURCE,
-      /\.compact \.navigation :global\(\.icon-label\)/,
-    );
+    const item = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation :global\(\.icon-label\)/);
     const width = item.match(/width:\s*([^;]+);/)?.[1]?.trim() ?? '';
-    // `100%` of the item box, or an explicit width of at least 48px.
-    const explicitPx = Number.parseFloat(width);
-    const wideEnough = width === '100%' || (!Number.isNaN(explicitPx) && explicitPx >= 48);
-    expect(wideEnough).toBe(true);
+    const widthPx = width === '48px' ? 48 : Number.parseFloat(width);
+    expect(widthPx).toBe(48);
+    expect(widthPx).toBeGreaterThanOrEqual(48); // ≥48px acceptance floor
+    // A fixed 48px block centred in the 64px rail, not stretched to fill it.
+    expect(item).toMatch(/margin-inline:\s*auto/);
     expect(item).toMatch(/justify-content:\s*center/);
+    expect(item).not.toMatch(/width:\s*100%/);
   });
 });
 

@@ -40,6 +40,14 @@ export interface PersistOptions {
 
 export const LAYOUT_STORAGE_KEY = 'znotes.layout';
 
+/**
+ * Separately persisted marker recording that the user has made an explicit
+ * sidebar-mode choice (icon rail vs expanded). While absent, a narrow window
+ * may auto-compact; once present, the user's saved choice always wins so a
+ * refresh never silently re-collapses an explicit expansion.
+ */
+export const SIDEBAR_MODE_STORAGE_KEY = 'znotes.sidebarModeExplicit';
+
 export const SIDEBAR_MIN_WIDTH = 120;
 export const SIDEBAR_MAX_WIDTH = 420;
 export const SIDEBAR_DEFAULT_WIDTH = 240;
@@ -236,7 +244,16 @@ export class LayoutStore {
   /** Transient viewport constraint, deliberately absent from snapshot/storage. */
   viewportWidth = $state(Number.POSITIVE_INFINITY);
   autoCompact = $state(false);
-  sidebarCompact = $derived(this.sidebarCompactPreference || this.autoCompact);
+  /**
+   * True once the user has explicitly picked a sidebar mode. Persisted under
+   * {@link SIDEBAR_MODE_STORAGE_KEY} and deliberately kept out of
+   * {@link LayoutState} / `snapshot()` so the serialized layout shape is
+   * unchanged. The narrow-window auto rail is ignored while this is true.
+   */
+  sidebarModeExplicit = $state(false);
+  sidebarCompact = $derived(
+    this.sidebarCompactPreference || (this.autoCompact && !this.sidebarModeExplicit),
+  );
   visibleSidebarWidth = $derived(
     this.sidebarCompact ? SIDEBAR_COMPACT_WIDTH : this.sidebarWidth,
   );
@@ -253,6 +270,9 @@ export class LayoutStore {
     this.listCollapsed = restored.listCollapsed;
     this.editorCollapsed = restored.editorCollapsed;
     this.selectedNoteId = restored.selectedNoteId;
+    // Restore the explicit-mode marker so a refresh honours the saved choice
+    // instead of letting a narrow window auto-collapse it again.
+    this.sidebarModeExplicit = this.#readSidebarModeExplicit();
     // Migrate legacy `sidebarCollapsed` payloads to the new field once.
     if (hasLegacySidebarField(raw)) {
       this.persist();
@@ -267,6 +287,28 @@ export class LayoutStore {
       return this.#storage.getItem(LAYOUT_STORAGE_KEY);
     } catch {
       return null;
+    }
+  }
+
+  #readSidebarModeExplicit(): boolean {
+    if (!this.#storage) {
+      return false;
+    }
+    try {
+      return this.#storage.getItem(SIDEBAR_MODE_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  #writeSidebarModeExplicit(explicit: boolean): void {
+    if (!this.#storage) {
+      return;
+    }
+    try {
+      this.#storage.setItem(SIDEBAR_MODE_STORAGE_KEY, explicit ? 'true' : 'false');
+    } catch {
+      // Storage may be unavailable; the in-memory flag still applies.
     }
   }
 
@@ -325,9 +367,14 @@ export class LayoutStore {
   /** Set the explicit compact-rail preference (clears any transient auto rail). */
   setSidebarCompactPreference(compact: boolean, options: PersistOptions = {}): void {
     this.sidebarCompactPreference = compact;
-    if (options.persist !== false) {
-      this.persist();
+    if (options.persist === false) {
+      return;
     }
+    // The user has now chosen a mode; persist that fact so auto-compaction on
+    // a narrow window (including after a refresh) can never override it.
+    this.sidebarModeExplicit = true;
+    this.persist();
+    this.#writeSidebarModeExplicit(true);
   }
 
   setListCollapsed(collapsed: boolean, options: PersistOptions = {}): void {
@@ -374,6 +421,10 @@ export class LayoutStore {
     this.listCollapsed = DEFAULT_LAYOUT.listCollapsed;
     this.editorCollapsed = DEFAULT_LAYOUT.editorCollapsed;
     this.selectedNoteId = DEFAULT_LAYOUT.selectedNoteId;
+    // Reset forgets the explicit choice so a narrow window may auto-compact
+    // again; clear the persisted marker to match.
+    this.sidebarModeExplicit = false;
     this.persist();
+    this.#writeSidebarModeExplicit(false);
   }
 }

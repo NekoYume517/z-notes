@@ -403,20 +403,21 @@
     margin-inline: 0;
   }
 
-  /* A 4px horizontal inset keeps the 64px rail's item box at ~55px
-   * (64 − 1px hairline border − 2×4px), comfortably above the 48px minimum
-   * while still leaving the active highlight to span the rail. */
+  /* No horizontal inset: each nav item is a fixed 48px block horizontally
+   * centred in the 64px rail (via margin-inline: auto), so the active
+   * highlight is exactly 48px rather than stretching to fill the track. */
   .compact .navigation {
     align-items: center;
-    padding-inline: var(--space-1);
+    padding-inline: 0;
   }
 
-  /* Fill the ~55px item box (rail 64px − 1px border − 2×4px inset) while
-   * keeping the 40px row height and a centred icon, so the focusable hit
-   * area stays a comfortable 55×40 target. */
+  /* Fixed 48px width, centred in the rail, 40px row height with a centred
+   * icon — a comfortable 48×40 focusable target that still clears the
+   * ≥48px acceptance floor. */
   .compact .navigation :global(.icon-label) {
     flex: none;
-    width: 100%;
+    width: 48px;
+    margin-inline: auto;
     justify-content: center;
     padding: 0;
     gap: 0;
