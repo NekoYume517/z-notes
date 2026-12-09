@@ -213,7 +213,7 @@
       "id": "N8",
       "title": "树形结构与笔记 CRUD（数据库）",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "基于 DB 的无限层级树与笔记 CRUD、移动、排序、多类型节点",
       "contract": "无限层级树；新建/重命名/移动/排序/删除；游标分页；不映射磁盘目录（DB为源）；树与笔记经 commands/AppError 暴露",
       "files": [
@@ -240,7 +240,7 @@
       ],
       "accept": "cargo test -p znotes-core --test tree_crud && pnpm --filter @znotes/desktop exec vitest run src/lib/features/explorer",
       "commit": "",
-      "note": "并行执行·会话 n8-tree",
+      "note": "复核：复核会话 n8-check",
       "parent": "N3"
     },
     {
@@ -345,7 +345,7 @@
       "id": "N13",
       "title": "ProseMirror 编辑器内核",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "实现自研 schema、NodeView、工具栏与快捷键映射的所见即所得编辑器",
       "contract": "PM schema 覆盖标题/列表/任务/表格/代码块/引用/图片/附件；工具栏与快捷键映射；编辑器动态 import 不进首屏；输入 p95<16ms",
       "files": [
@@ -364,7 +364,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "",
-      "note": "并行执行·会话 n13-editor（worktree）",
+      "note": "复核：复核会话 n13-check",
       "parent": "N12"
     },
     {
