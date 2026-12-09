@@ -85,7 +85,7 @@
       "id": "N3",
       "title": "三栏 shell 与面板持久化",
       "type": "task",
-      "status": "review",
+      "status": "doing",
       "goal": "实现可拖拽调宽、可折叠、状态持久化的三栏应用外壳",
       "contract": "三栏布局；拖拽调宽；折叠；宽度与折叠状态持久化；120-240ms cubic-bezier(0.2,0,0,1)；全键盘可达",
       "files": [
@@ -101,7 +101,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell",
       "commit": "",
-      "note": "复核：复核·N3（独立 claude 实例，只读）；工作树 D:/code/z-notes-N3；证据 .graph/evidence/N3",
+      "note": "返工派发：执行·N3-b（新实例）；工作树 D:/code/z-notes-N3",
       "parent": "N2"
     },
     {
