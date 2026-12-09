@@ -18,6 +18,9 @@ apps/desktop/src-tauri/gen/
 .env.*
 !.env.example
 
+# local tooling (preview config)
+.claude/
+
 # editor / os
 .vscode/
 .idea/
