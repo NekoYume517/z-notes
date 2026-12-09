@@ -927,11 +927,11 @@
     },
     {
       "id": "N40",
-      "title": "现代卡片感视觉升级（tokens & skin）",
+      "title": "深色现代仪表盘主题（tokens & skin，参考 magpie 面板）",
       "type": "task",
       "status": "todo",
-      "goal": "把设计 tokens 升级为 AFFiNE/SiYuan 式现代卡片风格：更大圆角、柔和分层阴影、克制毛玻璃/渐变、图标+文字导航；全局经 CSS 变量生效",
-      "contract": "圆角 12/16；卡片分层阴影；克制毛玻璃 backdrop-filter（reduced-transparency 降级）；柔和渐变强调（单一强调色保持）；图标+文字导航样式（配 N39）；全部走 CSS 变量，N3/N33 自动继承；对比度 WCAG AA；prefers-reduced-motion/transparency 降级",
+      "goal": "深色优先的现代界面：近黑分层背景、细边框卡片、蓝紫强调、粉/绿数据色、紧凑密度、图标+文字导航；保留浅色主题",
+      "contract": "深色主色板：bg #0d0d0f / sidebar #0f0f11 / card #161618 / card-hover #1b1b1f / border #2a2a2e / text #e6e6e8 / text-muted #8a8a90 / text-dim #5a5a60 / accent #3b82f6 / accent-2 #7c5cff / data-pink #ec4899 / success #22c55e / heatmap #1e3a8a→#60a5fa；圆角 卡片10/控件6/胶囊999；1px 半透明边框、暗色靠层次少阴影；字号 正文13-14/KPI24-28/标签11-12；间距 4/8/12/16；图标+文字导航（配 N39）；深色为主保留浅色；对比度 WCAG AA；reduced-motion/transparency 降级",
       "files": [
         "apps/desktop/src/lib/design/tokens.css",
         "apps/desktop/src/lib/design/skin.css",
