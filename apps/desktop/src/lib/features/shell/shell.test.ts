@@ -10,6 +10,8 @@ import {
   LIST_MIN_WIDTH,
   LayoutStore,
   SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_COMPACT_WIDTH,
+  SIDEBAR_COMPACT_BREAKPOINT,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   WIDTH_STEP,
@@ -428,8 +430,8 @@ describe('editor pane collapse', () => {
  * pane is wired to inert + aria-hidden + the list-fills modifier.
  * ---------------------------------------------------------------------- */
 
-function readShellSource(): string {
-  const relativePath = 'src/lib/features/shell/AppShell.svelte';
+function readShellSource(file = 'AppShell.svelte'): string {
+  const relativePath = `src/lib/features/shell/${file}`;
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
@@ -448,18 +450,17 @@ function openingTag(source: string, tag: string): string {
 }
 
 describe('AppShell editor toggle markup', () => {
-  it('provides the editor toggle as a third native button that flips aria-pressed', () => {
-    // Split on <button so each chunk is one toolbar control. A native button is
-    // focusable with Tab by default, so this is the keyboard-reachable entry.
-    const buttons = APP_SHELL_SOURCE.split('<button').slice(1);
-    expect(buttons).toHaveLength(3);
-
-    const editorToggle = buttons.find((chunk) => chunk.includes('layout.toggleEditor()'));
-    expect(editorToggle).toBeDefined();
-    expect(editorToggle).toContain('type="button"');
-    expect(editorToggle).toContain('aria-pressed={!layout.editorCollapsed}');
-    expect(editorToggle).toContain('onclick={() => layout.toggleEditor()}');
-    expect(editorToggle).toContain('aria-label={layout.editorCollapsed ? \'展开编辑器\' : \'折叠编辑器\'}');
+  it('keeps list/editor collapse keyboard accessible without toolbar toggle buttons', () => {
+    expect(APP_SHELL_SOURCE).not.toContain('<button');
+    expect(APP_SHELL_SOURCE).toContain('<MenuButton');
+    expect(APP_SHELL_SOURCE).toContain('event.ctrlKey');
+    expect(APP_SHELL_SOURCE).toContain('event.altKey');
+    expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyL'");
+    expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyE'");
+    expect(APP_SHELL_SOURCE).toContain('layout.toggleEditor()');
+    expect(APP_SHELL_SOURCE).toContain('layout.toggleList()');
+    expect(APP_SHELL_SOURCE).toContain('aria-keyshortcuts="Control+Alt+E"');
+    expect(APP_SHELL_SOURCE).toContain('aria-keyshortcuts="Control+Alt+L"');
   });
 
   it('marks the editor pane inert + aria-hidden when collapsed', () => {
@@ -475,16 +476,8 @@ describe('AppShell editor toggle markup', () => {
   });
 });
 
-/* --------------------------------------------------------------------------
- * Sidebar collapse must reduce the pane to a true zero width.
- *
- * The legacy global stylesheet (src/app.css) still defines a bare `.sidebar`
- * with `padding: 16px 12px` and a 1px right border. Under border-box sizing a
- * `width: 0` sidebar is therefore floored at 25px (12 + 12 padding + 1 border).
- * The shell therefore needs a more specific `.pane.sidebar.collapsed` rule that
- * zeroes padding and the right border, otherwise the collapsed sidebar leaves a
- * 25px vertical sliver. These assertions lock that contract into the source.
- * ---------------------------------------------------------------------- */
+/* N41 replaces N3's zero-width sidebar with an interactive 64px rail.
+ * Legacy sidebar box contributors still need explicit resets. */
 
 /** Return the declaration block body of the first rule whose selector matches. */
 function cssRuleBody(source: string, selector: RegExp): string {
@@ -495,28 +488,104 @@ function cssRuleBody(source: string, selector: RegExp): string {
   return match[1];
 }
 
-describe('AppShell sidebar collapse zeroes its box', () => {
-  it('declares a sidebar collapsed class selector in the component styles', () => {
-    // The collapse modifier is bound on the aside and styled by a dedicated rule.
-    expect(APP_SHELL_SOURCE).toMatch(/class:collapsed=\{layout\.sidebarCollapsed\}/);
-    expect(APP_SHELL_SOURCE).toMatch(/\.sidebar\.collapsed/);
+describe('AppShell compact sidebar contract', () => {
+  it('keeps the rail visible, accessible and exactly 64px wide', () => {
+    const aside = openingTag(APP_SHELL_SOURCE, 'aside');
+    expect(aside).toContain('class:compact={layout.sidebarCompact}');
+    expect(aside).toContain('layout.visibleSidebarWidth');
+    expect(aside).not.toContain('inert');
+    expect(aside).not.toContain('aria-hidden');
+    const reset = cssRuleBody(APP_SHELL_SOURCE, /\.pane\.sidebar\s/);
+    expect(reset).toMatch(/padding:\s*0/);
+    expect(reset).toMatch(/border:\s*0/);
+    const rail = cssRuleBody(APP_SHELL_SOURCE, /\.pane\.sidebar\.compact/);
+    expect(rail).toMatch(/width:\s*64px/);
+    expect(rail).toMatch(/min-width:\s*64px/);
+    expect(rail).toMatch(/opacity:\s*1/);
   });
 
-  it('zeroes the padding and right border that the legacy .sidebar rule adds', () => {
-    const body = cssRuleBody(APP_SHELL_SOURCE, /\.pane\.sidebar\.collapsed/);
-
-    // padding-inline/padding-block flatten the legacy `padding: 16px 12px`.
-    expect(body).toMatch(/padding-inline:\s*0/);
-    expect(body).toMatch(/padding-block:\s*0/);
-    // border-right-width zeroes the legacy `border-right: 1px solid`.
-    expect(body).toMatch(/border-right-width:\s*0/);
+  it('uses the shared SVG menu and exposes the effective expanded state', () => {
+    const menu = readShellSource('MenuButton.svelte');
+    expect(menu).toContain('type="button"');
+    expect(menu).toContain('aria-expanded={expanded}');
+    expect(menu).toContain('aria-controls={controls}');
+    expect(menu).toContain('ICONS.menu.paths');
+    expect(menu).toContain('aria-hidden="true"');
+    expect(APP_SHELL_SOURCE).toContain('expanded={!layout.sidebarCompact}');
+    expect(APP_SHELL_SOURCE).toContain('onclick={() => layout.toggleSidebar()}');
   });
 
-  it('pins width, min-width and opacity so the collapsed pane measures zero', () => {
-    const body = cssRuleBody(APP_SHELL_SOURCE, /\.pane\.sidebar\.collapsed/);
-    expect(body).toMatch(/width:\s*0/);
-    expect(body).toMatch(/min-width:\s*0/);
-    expect(body).toMatch(/opacity:\s*0/);
+  it('reuses IconLabel for clickable navigation and unclipped hover/focus labels', () => {
+    expect(APP_SHELL_SOURCE).toContain('<IconLabel');
+    expect(APP_SHELL_SOURCE).toContain('compact={layout.sidebarCompact}');
+    expect(APP_SHELL_SOURCE).toContain('onclick={() => (activeNavigation = item.label)}');
+    expect(APP_SHELL_SOURCE).toContain('{@render sidebar(layout.sidebarCompact)}');
+    expect(APP_SHELL_SOURCE).toContain('.icon-label:focus-visible .icon-label__text');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.sidebar-inner/)).toContain('overflow: visible');
+    expect(APP_SHELL_SOURCE).toContain('{#if !layout.sidebarCompact}');
+  });
+
+  it('aligns shell chrome on shared token spacing and navigation row heights', () => {
+    expect(APP_SHELL_SOURCE).toContain('--shell-inset: var(--space-4)');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation\s/)).toContain('gap: var(--space-2)');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation :global\(\.icon-label\)/))
+      .toContain('min-height: var(--control-height-lg)');
+    expect(APP_SHELL_SOURCE).toContain('padding-inline: var(--shell-inset)');
+    expect(APP_SHELL_SOURCE).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
+  });
+});
+
+describe('compact layout persistence and responsive adaptation', () => {
+  it('remembers the expanded width and restores a legacy collapsed preference as a rail', () => {
+    const storage = createStorage({
+      [LAYOUT_STORAGE_KEY]: JSON.stringify({ sidebarWidth: 272, sidebarCollapsed: true }),
+    });
+    const store = new LayoutStore(storage);
+    expect(store.visibleSidebarWidth).toBe(SIDEBAR_COMPACT_WIDTH);
+    expect(store.sidebarWidth).toBe(272);
+    store.toggleSidebar();
+    expect(store.visibleSidebarWidth).toBe(272);
+    store.toggleSidebar();
+    expect(new LayoutStore(storage).visibleSidebarWidth).toBe(64);
+    expect(readLayout(storage).sidebarWidth).toBe(272);
+  });
+
+  it('automatically compacts narrow windows without persisting over the user preference', () => {
+    const storage = createStorage();
+    const store = new LayoutStore(storage);
+    store.setSidebarWidth(264);
+    storage.setItem.mockClear();
+    store.setViewportWidth(SIDEBAR_COMPACT_BREAKPOINT - 1);
+    expect(store.sidebarCompact).toBe(true);
+    expect(store.sidebarCollapsed).toBe(false);
+    expect(store.visibleSidebarWidth).toBe(64);
+    store.setListWidth(320);
+    expect(readLayout(storage).sidebarCollapsed).toBe(false);
+    store.setViewportWidth(SIDEBAR_COMPACT_BREAKPOINT);
+    expect(store.visibleSidebarWidth).toBe(264);
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an explicit compact preference after growing the window', () => {
+    const store = new LayoutStore(createStorage());
+    store.setSidebarCollapsed(true);
+    store.setViewportWidth(640);
+    store.setViewportWidth(1280);
+    expect(store.sidebarCompact).toBe(true);
+  });
+
+  it('allows the menu to expand an automatically compacted rail in a narrow window', () => {
+    const storage = createStorage();
+    const store = new LayoutStore(storage);
+    store.setViewportWidth(640);
+    store.toggleSidebar();
+    expect(store.sidebarCompact).toBe(false);
+    expect(readLayout(storage).sidebarCollapsed).toBe(false);
+    store.setViewportWidth(650);
+    expect(store.sidebarCompact).toBe(false);
+    store.setViewportWidth(1280);
+    store.setViewportWidth(640);
+    expect(store.sidebarCompact).toBe(true);
   });
 });
 

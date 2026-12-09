@@ -10,11 +10,11 @@
  */
 
 export interface LayoutState {
-  /** Width of the left sidebar in CSS pixels. */
+  /** Remembered expanded width of the left sidebar in CSS pixels. */
   sidebarWidth: number;
   /** Width of the middle note-list column in CSS pixels. */
   listWidth: number;
-  /** Whether the sidebar is collapsed (width collapses to 0, value is kept). */
+  /** User preference for a compact icon rail; expanded width is kept. */
   sidebarCollapsed: boolean;
   /** Whether the note-list column is collapsed. */
   listCollapsed: boolean;
@@ -36,7 +36,10 @@ export const LAYOUT_STORAGE_KEY = 'znotes.layout';
 
 export const SIDEBAR_MIN_WIDTH = 180;
 export const SIDEBAR_MAX_WIDTH = 420;
-export const SIDEBAR_DEFAULT_WIDTH = 232;
+export const SIDEBAR_DEFAULT_WIDTH = 240;
+export const SIDEBAR_COMPACT_WIDTH = 64;
+/** Below this viewport width, use a rail without persisting the adaptation. */
+export const SIDEBAR_COMPACT_BREAKPOINT = 960;
 
 export const LIST_MIN_WIDTH = 220;
 export const LIST_MAX_WIDTH = 480;
@@ -178,6 +181,14 @@ export class LayoutStore {
   listCollapsed = $state(DEFAULT_LAYOUT.listCollapsed);
   editorCollapsed = $state(DEFAULT_LAYOUT.editorCollapsed);
 
+  /** Transient viewport constraint, deliberately absent from snapshot/storage. */
+  viewportWidth = $state(Number.POSITIVE_INFINITY);
+  autoCompact = $state(false);
+  sidebarCompact = $derived(this.sidebarCollapsed || this.autoCompact);
+  visibleSidebarWidth = $derived(
+    this.sidebarCompact ? SIDEBAR_COMPACT_WIDTH : this.sidebarWidth,
+  );
+
   #storage: LayoutStorage | null;
 
   constructor(storage: LayoutStorage | null = defaultLayoutStorage()) {
@@ -203,6 +214,14 @@ export class LayoutStore {
 
   persist(): void {
     writeLayout(this.#storage, this.snapshot());
+  }
+
+  setViewportWidth(width: number): void {
+    const narrow = width < SIDEBAR_COMPACT_BREAKPOINT;
+    if (narrow !== (this.viewportWidth < SIDEBAR_COMPACT_BREAKPOINT)) {
+      this.autoCompact = narrow;
+    }
+    this.viewportWidth = width;
   }
 
   setSidebarWidth(width: number, options: PersistOptions = {}): void {
@@ -255,7 +274,9 @@ export class LayoutStore {
   }
 
   toggleSidebar(options: PersistOptions = {}): void {
-    this.setSidebarCollapsed(!this.sidebarCollapsed, options);
+    const collapsed = !this.sidebarCompact;
+    this.autoCompact = false;
+    this.setSidebarCollapsed(collapsed, options);
   }
 
   toggleList(options: PersistOptions = {}): void {
