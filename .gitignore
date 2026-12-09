@@ -1,5 +1,5 @@
-# evidence
-.graph/evidence/
+# tool artifacts (evidence, code-intel, snapshots)
+.graph/
 
 # dependencies
 node_modules/
