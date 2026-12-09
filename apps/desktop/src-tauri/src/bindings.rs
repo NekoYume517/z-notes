@@ -21,6 +21,9 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::views::update_view,
             crate::commands::views::delete_view,
             crate::commands::views::query_view,
+            crate::commands::export::export_tree_zip_or_dir,
+            crate::commands::export::import_tree,
+            crate::commands::export::cancel_transfer,
         ])
         .error_handling(ErrorHandlingMode::Result)
 }

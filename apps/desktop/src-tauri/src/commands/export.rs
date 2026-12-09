@@ -1,0 +1,205 @@
+//! Tauri commands for whole-tree Markdown export and import (N34).
+//!
+//! These commands are thin wrappers over the Tauri-free core in
+//! [`znotes_core::export`] and [`znotes_core::import`]. They open the vault's
+//! index database by path, run the core operation, and translate its typed
+//! errors onto the shared [`AppError`] contract.
+//!
+//! Progress is reported to the frontend as a `export:progress` Tauri event
+//! carrying `{ phase, processed, total }`. Both directions run synchronously on
+//! the command thread; [`cancel_transfer`] flips a process-wide flag that the
+//! running walk observes, which makes the core return a `Cancelled` error.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tauri::{AppHandle, Emitter};
+
+use znotes_core::db::open_db;
+use znotes_core::export::{export_tree_with_cancel, ExportError, ExportStats};
+use znotes_core::import::{import_tree_with_cancel, ImportError, ImportStats};
+
+use super::{AppError, ErrorCode};
+
+/// Frontend event name for both export and import progress.
+const PROGRESS_EVENT: &str = "export:progress";
+
+static EXPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
+static IMPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/* -------------------------------------------------------------------------- */
+/* Wire types                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/// Result summary of a tree export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ExportStatsDto {
+    pub nodes: i32,
+    pub files: i32,
+    pub assets: i32,
+    pub skipped: i32,
+}
+
+impl From<ExportStats> for ExportStatsDto {
+    fn from(stats: ExportStats) -> Self {
+        Self {
+            nodes: stats.nodes as i32,
+            files: stats.files as i32,
+            assets: stats.assets as i32,
+            skipped: stats.skipped as i32,
+        }
+    }
+}
+
+/// Result summary of a tree import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ImportStatsDto {
+    pub nodes: i32,
+    pub files: i32,
+    pub blocks: i32,
+    pub assets: i32,
+}
+
+impl From<ImportStats> for ImportStatsDto {
+    fn from(stats: ImportStats) -> Self {
+        Self {
+            nodes: stats.nodes as i32,
+            files: stats.files as i32,
+            blocks: stats.blocks as i32,
+            assets: stats.assets as i32,
+        }
+    }
+}
+
+/// Payload of a `export:progress` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ExportProgressEvent {
+    /// `"export"` or `"import"`.
+    pub phase: String,
+    /// Items finished so far.
+    pub processed: i32,
+    /// Total items to process.
+    pub total: i32,
+}
+
+/* -------------------------------------------------------------------------- */
+/* Error mapping                                                               */
+/* -------------------------------------------------------------------------- */
+
+fn map_open_error(error: znotes_core::db::DbError) -> AppError {
+    AppError::with_detail(
+        ErrorCode::Io,
+        "failed to open the index database",
+        error.to_string(),
+    )
+}
+
+fn map_export_error(error: ExportError) -> AppError {
+    match error {
+        ExportError::Cancelled => AppError::new(ErrorCode::Internal, "export cancelled"),
+        ExportError::NotADirectory(path) => AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "export destination is not a directory",
+            path.display().to_string(),
+        ),
+        ExportError::Db(error) => {
+            AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
+        }
+        ExportError::Sqlite(error) => {
+            AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
+        }
+        ExportError::Io(error) => {
+            AppError::with_detail(ErrorCode::Io, "export I/O error", error.to_string())
+        }
+    }
+}
+
+fn map_import_error(error: ImportError) -> AppError {
+    match error {
+        ImportError::Cancelled => AppError::new(ErrorCode::Internal, "import cancelled"),
+        ImportError::NotADirectory(path) => AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "import source is not a directory",
+            path.display().to_string(),
+        ),
+        ImportError::Db(error) => {
+            AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
+        }
+        ImportError::Sqlite(error) => {
+            AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
+        }
+        ImportError::Io(error) => {
+            AppError::with_detail(ErrorCode::Io, "import I/O error", error.to_string())
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Commands                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/// Emit a progress event, ignoring a failure to reach the frontend.
+fn emit_progress(app: &AppHandle, phase: &str, processed: usize, total: usize) {
+    let _ = app.emit(
+        PROGRESS_EVENT,
+        ExportProgressEvent {
+            phase: phase.to_string(),
+            processed: processed as i32,
+            total: total as i32,
+        },
+    );
+}
+
+/// Export the whole tree to `dest` as Markdown + `assets/`.
+///
+/// `dest` must be a directory path; zip archives are not supported by this
+/// build (no zip dependency), so a `.zip` destination is rejected up front.
+#[tauri::command]
+pub fn export_tree_zip_or_dir(
+    app: AppHandle,
+    db_path: String,
+    dest: String,
+) -> Result<ExportStatsDto, AppError> {
+    if dest.trim().to_ascii_lowercase().ends_with(".zip") {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "zip export is not supported; choose a directory destination",
+        ));
+    }
+    EXPORT_CANCELLED.store(false, Ordering::SeqCst);
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let stats = export_tree_with_cancel(&conn, Path::new(&dest), |processed, total| {
+        emit_progress(&app, "export", processed, total);
+        !EXPORT_CANCELLED.load(Ordering::SeqCst)
+    })
+    .map_err(map_export_error)?;
+    Ok(stats.into())
+}
+
+/// Import a Markdown directory into the tree.
+#[tauri::command]
+pub fn import_tree(app: AppHandle, db_path: String, src: String) -> Result<ImportStatsDto, AppError> {
+    IMPORT_CANCELLED.store(false, Ordering::SeqCst);
+    let mut conn = open_db(&db_path).map_err(map_open_error)?;
+    let stats = import_tree_with_cancel(&mut conn, Path::new(&src), |processed, total| {
+        emit_progress(&app, "import", processed, total);
+        !IMPORT_CANCELLED.load(Ordering::SeqCst)
+    })
+    .map_err(map_import_error)?;
+    Ok(stats.into())
+}
+
+/// Request cancellation of a running export or import.
+#[tauri::command]
+pub fn cancel_transfer() -> Result<bool, AppError> {
+    EXPORT_CANCELLED.store(true, Ordering::SeqCst);
+    IMPORT_CANCELLED.store(true, Ordering::SeqCst);
+    Ok(true)
+}
+
+/// Collects the export/import commands for the shared tauri-specta builder.
+pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
+    tauri_specta::collect_commands![export_tree_zip_or_dir, import_tree, cancel_transfer]
+}

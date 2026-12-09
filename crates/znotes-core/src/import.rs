@@ -1,0 +1,589 @@
+//! Import a Markdown directory back into the database tree.
+//!
+//! [`import_tree`] walks a directory produced by [`crate::export::export_tree`]
+//! (or any similar hand-written Markdown folder) and rebuilds the `nodes` tree:
+//!
+//! * a directory becomes a folder node — its title and sort come from the
+//!   `<sort>-<title>` name, unless the directory contains an `_index.md`, in
+//!   which case that file describes the node itself (preserving its real type,
+//!   uid and attributes);
+//! * a `.md` file becomes a note node; its frontmatter supplies `title`,
+//!   `type`, `uid`, `sort` and attribute values, and its body becomes a block;
+//! * referenced images (`![alt](relative/path)` and `![[file]]`) are registered
+//!   as attachments with a content hash and size where the file can be found.
+//!
+//! The frontmatter reader here is a tiny, dedicated `key: value` parser (not
+//! YAML) that pairs with the writer in `export` so a round-trip is byte-stable.
+//! The parser understands `---`-delimited blocks and treats unrecognised keys
+//! as attributes, which is exactly what export writes.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection};
+use thiserror::Error;
+
+use crate::db::{self, attr, DbError};
+
+/// Errors produced while importing a tree.
+#[derive(Debug, Error)]
+pub enum ImportError {
+    /// Underlying database failure.
+    #[error("database error: {0}")]
+    Db(#[from] DbError),
+    /// Underlying SQLite failure from a raw query.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// Filesystem failure while reading the source tree.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The source path is not a directory.
+    #[error("import source is not a directory: {0}")]
+    NotADirectory(PathBuf),
+    /// The caller cancelled the import through the progress callback.
+    #[error("import cancelled")]
+    Cancelled,
+}
+
+/// Summary of what an [`import_tree`] call produced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportStats {
+    /// Nodes created (folders + notes).
+    pub nodes: usize,
+    /// Markdown files consumed.
+    pub files: usize,
+    /// Blocks created (non-empty bodies).
+    pub blocks: usize,
+    /// Attachments registered.
+    pub assets: usize,
+}
+
+/// Import the Markdown tree rooted at `src` into the database.
+///
+/// `progress` is called once per Markdown file with `(processed, total)`.
+pub fn import_tree<F>(conn: &mut Connection, src: &Path, progress: F) -> Result<ImportStats, ImportError>
+where
+    F: Fn(usize, usize),
+{
+    let mut wrapper = |processed: usize, total: usize| {
+        progress(processed, total);
+        true
+    };
+    import_tree_with_cancel(conn, src, &mut wrapper)
+}
+
+/// Like [`import_tree`], but the progress callback returns `false` to cancel.
+pub fn import_tree_with_cancel<F>(
+    conn: &mut Connection,
+    src: &Path,
+    mut progress: F,
+) -> Result<ImportStats, ImportError>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    if !src.is_dir() {
+        return Err(ImportError::NotADirectory(src.to_path_buf()));
+    }
+    let total = count_markdown_files(src)?;
+    let mut state = ImportState {
+        conn,
+        root: src.to_path_buf(),
+        total,
+        processed: 0,
+        stats: ImportStats::default(),
+    };
+    import_dir(&mut state, &mut progress, src, None, true)?;
+    Ok(state.stats)
+}
+
+/// Mutable state threaded through the recursive walk.
+struct ImportState<'a> {
+    conn: &'a mut Connection,
+    root: PathBuf,
+    total: usize,
+    processed: usize,
+    stats: ImportStats,
+}
+
+/// Walk one directory, creating its node (unless it is the root) and then its
+/// children. Returns the id of the node created for `dir` (or `None` at root).
+fn import_dir(
+    state: &mut ImportState<'_>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+    dir: &Path,
+    parent: Option<i64>,
+    is_root: bool,
+) -> Result<Option<i64>, ImportError> {
+    let self_id = if is_root {
+        None
+    } else {
+        let index = dir.join("_index.md");
+        let id = if index.is_file() {
+            import_note_file(state, progress, &index, parent)?
+        } else {
+            create_folder_node(state, dir, parent)?
+        };
+        Some(id)
+    };
+
+    let mut entries = list_entries(dir)?;
+    entries.sort();
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if entry.is_dir() {
+            if name == "assets" {
+                continue;
+            }
+            import_dir(state, progress, &entry, self_id, false)?;
+        } else if name.ends_with(".md") && name != "_index.md" {
+            import_note_file(state, progress, &entry, self_id)?;
+        }
+    }
+    Ok(self_id)
+}
+
+/// Read a `.md` file and create a node + block + attachment rows for it.
+fn import_note_file(
+    state: &mut ImportState<'_>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+    path: &Path,
+    parent: Option<i64>,
+) -> Result<i64, ImportError> {
+    state.processed += 1;
+    if !progress(state.processed, state.total) {
+        return Err(ImportError::Cancelled);
+    }
+
+    let text = fs::read_to_string(path)?;
+    let (pairs, body) = split_frontmatter(&text);
+
+    let title = pair_value(&pairs, "title").unwrap_or_else(|| fallback_title(path));
+    let node_type = pair_value(&pairs, "type").unwrap_or_else(|| "page".to_string());
+    let uid = pair_value(&pairs, "uid");
+    let sort = pair_value(&pairs, "sort")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or_else(|| sort_from_name(path));
+
+    let node_id = insert_node(state.conn, parent, &node_type, &title, sort, uid.as_deref())?;
+    state.stats.nodes += 1;
+    state.stats.files += 1;
+
+    for (key, value) in &pairs {
+        if is_reserved(key) {
+            continue;
+        }
+        set_attribute(state.conn, node_id, key, value)?;
+    }
+
+    let trimmed = body.trim_end_matches('\n');
+    if !trimmed.trim().is_empty() {
+        insert_block(state.conn, node_id, trimmed)?;
+        state.stats.blocks += 1;
+    }
+
+    for target in image_targets(body) {
+        if register_attachment(state, node_id, path, &target)? {
+            state.stats.assets += 1;
+        }
+    }
+
+    Ok(node_id)
+}
+
+/// Create a folder node named after `dir` (the `<sort>-<title>` convention).
+fn create_folder_node(
+    state: &mut ImportState<'_>,
+    dir: &Path,
+    parent: Option<i64>,
+) -> Result<i64, ImportError> {
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (sort, title) = parse_prefixed_name(&name);
+    let sort = sort.unwrap_or(0);
+    let title = if title.is_empty() { "untitled".to_string() } else { title };
+    let node_id = insert_node(state.conn, parent, "folder", &title, sort, None)?;
+    state.stats.nodes += 1;
+    Ok(node_id)
+}
+
+/// Insert a node, reusing the supplied `uid` when present (and falling back to a
+/// fresh uid if it collides).
+fn insert_node(
+    conn: &Connection,
+    parent: Option<i64>,
+    node_type: &str,
+    title: &str,
+    sort: i64,
+    uid: Option<&str>,
+) -> Result<i64, ImportError> {
+    let uid = uid
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(db::new_uid);
+    let result = conn.execute(
+        "INSERT INTO nodes (uid, parent_id, type, title, sort) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![uid, parent, node_type, title, sort],
+    );
+    match result {
+        Ok(_) => Ok(conn.last_insert_rowid()),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            let fresh = db::new_uid();
+            conn.execute(
+                "INSERT INTO nodes (uid, parent_id, type, title, sort) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![fresh, parent, node_type, title, sort],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }
+        Err(err) => Err(ImportError::Sqlite(err)),
+    }
+}
+
+/// Insert a single paragraph block holding the note body.
+fn insert_block(conn: &Connection, node_id: i64, content: &str) -> Result<(), ImportError> {
+    conn.execute(
+        "INSERT INTO blocks (uid, node_id, parent_block_id, type, sort, content, props) \
+         VALUES (?1, ?2, NULL, 'paragraph', 0, ?3, '{}')",
+        params![db::new_uid(), node_id, content],
+    )?;
+    Ok(())
+}
+
+/// Upsert an attribute value, creating the attribute definition (as `text`)
+/// if it does not exist yet.
+fn set_attribute(
+    conn: &Connection,
+    node_id: i64,
+    name: &str,
+    value: &str,
+) -> Result<(), ImportError> {
+    let attribute_id = match attr::get_attribute_by_name(conn, name)? {
+        Some(attribute) => attribute.id,
+        None => {
+            conn.execute(
+                "INSERT INTO attributes (uid, name, type, options) VALUES (?1, ?2, 'text', '[]')",
+                params![db::new_uid(), name],
+            )?;
+            conn.last_insert_rowid()
+        }
+    };
+    conn.execute(
+        "INSERT INTO node_attr_values (node_id, attribute_id, value) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(node_id, attribute_id) DO UPDATE SET value = excluded.value",
+        params![node_id, attribute_id, value],
+    )?;
+    Ok(())
+}
+
+/// Register an attachment for an image reference found in `body`.
+///
+/// `target` is resolved relative to the note's directory (falling back to the
+/// import root). Returns `true` when a new row was inserted.
+fn register_attachment(
+    state: &mut ImportState<'_>,
+    node_id: i64,
+    note_path: &Path,
+    target: &str,
+) -> Result<bool, ImportError> {
+    let normalized = normalize_target(target);
+    if normalized.is_empty() {
+        return Ok(false);
+    }
+
+    let note_dir = note_path.parent().unwrap_or(&state.root);
+    let candidates = [note_dir.join(&normalized), state.root.join(&normalized)];
+    let Some(source) = candidates.iter().find(|candidate| candidate.is_file()) else {
+        return Ok(false);
+    };
+
+    // Skip a duplicate reference to the same path on the same node.
+    let existing: i64 = state.conn.query_row(
+        "SELECT COUNT(*) FROM attachments WHERE node_id = ?1 AND path = ?2",
+        params![node_id, normalized],
+        |row| row.get(0),
+    )?;
+    if existing > 0 {
+        return Ok(false);
+    }
+
+    let bytes = fs::read(source)?;
+    let hash = content_hash(&bytes);
+    let size = bytes.len() as i64;
+    let mime = mime_for(&normalized);
+    state.conn.execute(
+        "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![db::new_uid(), node_id, hash, mime, size, normalized],
+    )?;
+    Ok(true)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Frontmatter parsing                                                         */
+/* -------------------------------------------------------------------------- */
+
+/// Split a document into `(key, value)` frontmatter pairs and the body slice.
+///
+/// Returns no pairs and the whole text as the body when there is no
+/// `---`-delimited block (or it is unterminated).
+fn split_frontmatter(text: &str) -> (Vec<(String, String)>, &str) {
+    let scan = if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let rest = &text[scan..];
+
+    let (first, after_first) = match next_line(rest, 0) {
+        Some(value) => value,
+        None => return (Vec::new(), text),
+    };
+    if first.trim_end() != "---" {
+        return (Vec::new(), text);
+    }
+
+    let mut pairs = Vec::new();
+    let mut cursor = after_first;
+    while let Some((line, next)) = next_line(rest, cursor) {
+        let marker = line.trim_end();
+        if marker == "---" || marker == "..." {
+            let body_start = scan + next;
+            return (pairs, &text[body_start..]);
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some(colon) = line.find(':') {
+                let key = line[..colon].trim();
+                if !key.is_empty() {
+                    let value = unquote(line[colon + 1..].trim());
+                    pairs.push((key.to_string(), value));
+                }
+            }
+        }
+        cursor = next;
+    }
+
+    // Unterminated block: treat the whole file as body.
+    (Vec::new(), text)
+}
+
+/// Return `(line_without_terminator, offset_of_next_line)` starting at `pos`.
+fn next_line(text: &str, pos: usize) -> Option<(&str, usize)> {
+    if pos >= text.len() {
+        return None;
+    }
+    match text[pos..].find('\n') {
+        Some(rel) => {
+            let end = pos + rel;
+            let line = text[pos..end].strip_suffix('\r').unwrap_or(&text[pos..end]);
+            Some((line, end + 1))
+        }
+        None => {
+            let line = text[pos..].strip_suffix('\r').unwrap_or(&text[pos..]);
+            Some((line, text.len()))
+        }
+    }
+}
+
+/// Strip one pair of matching surrounding quotes from a scalar.
+fn unquote(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn pair_value(pairs: &[(String, String)], key: &str) -> Option<String> {
+    pairs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+}
+
+fn is_reserved(key: &str) -> bool {
+    matches!(key, "title" | "type" | "uid" | "sort")
+}
+
+/* -------------------------------------------------------------------------- */
+/* Image scanning & helpers                                                    */
+/* -------------------------------------------------------------------------- */
+
+/// Collect the targets of Markdown image links (`![alt](target ...)`) and wiki
+/// embeds (`![[target]]`) found in `body`.
+fn image_targets(body: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 1 < len {
+        if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            // Markdown image: ![...](target)
+            if let Some(close) = body[i + 2..].find("](") {
+                let rel_start = i + 2 + close + 2;
+                if let Some(paren) = body[rel_start..].find(')') {
+                    let inner = &body[rel_start..rel_start + paren];
+                    if let Some(target) = first_token(inner) {
+                        targets.push(target);
+                    }
+                    i = rel_start + paren + 1;
+                    continue;
+                }
+            }
+            // Wiki embed: ![[target]]
+            if i + 2 < len && bytes[i + 2] == b'[' {
+                if let Some(rel) = body[i + 3..].find("]]") {
+                    let inner = &body[i + 3..i + 3 + rel];
+                    let target = inner.split('|').next().unwrap_or(inner);
+                    let target = target.split('#').next().unwrap_or(target).trim();
+                    if !target.is_empty() {
+                        targets.push(target.to_string());
+                    }
+                    i = i + 3 + rel + 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+/// Take the target out of `alt "title"` style link contents.
+fn first_token(inner: &str) -> Option<String> {
+    let inner = inner.trim();
+    let inner = inner.strip_prefix('<').and_then(|rest| rest.split('>').next()).unwrap_or(inner);
+    let token = inner.split_whitespace().next().unwrap_or("").trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// Normalise an image reference into a relative path, or return empty string
+/// for external / absolute references we should not register.
+fn normalize_target(target: &str) -> String {
+    let target = target.trim();
+    if target.is_empty()
+        || target.starts_with('#')
+        || target.starts_with("//")
+        || target.starts_with("data:")
+        || target.starts_with("mailto:")
+    {
+        return String::new();
+    }
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return String::new();
+    }
+    target.strip_prefix("./").unwrap_or(target).to_string()
+}
+
+/// A tiny, dependency-free content hash (FNV-1a, 64-bit) rendered as hex.
+fn content_hash(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    format!("fnv1a:{hash:016x}")
+}
+
+/// Best-effort MIME type from a file extension.
+fn mime_for(path: &str) -> Option<String> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        "json" => "application/json",
+        _ => return None,
+    };
+    Some(mime.to_string())
+}
+
+/// List directory entries, ignoring unreadable ones.
+fn list_entries(dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        out.push(entry.path());
+    }
+    Ok(out)
+}
+
+/// Count `.md` files under `dir`, skipping any `assets/` subtree.
+fn count_markdown_files(dir: &Path) -> Result<usize, ImportError> {
+    let mut count = 0;
+    for entry in list_entries(dir)? {
+        let name = entry
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if entry.is_dir() {
+            if name != "assets" {
+                count += count_markdown_files(&entry)?;
+            }
+        } else if name.ends_with(".md") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Fallback title for a note without frontmatter: the filename stem, minus any
+/// `<sort>-` prefix.
+fn fallback_title(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (_, title) = parse_prefixed_name(&stem);
+    if title.is_empty() {
+        "untitled".to_string()
+    } else {
+        title
+    }
+}
+
+/// Sort value encoded in a `<sort>-<title>` filename, if present.
+fn sort_from_name(path: &Path) -> i64 {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    parse_prefixed_name(&stem).0.unwrap_or(0)
+}
+
+/// Decode a `<sort>-<title>` name into `(Some(sort), title)` or `(None, name)`.
+fn parse_prefixed_name(name: &str) -> (Option<i64>, String) {
+    if let Some((prefix, rest)) = name.split_once('-') {
+        if !prefix.is_empty() && prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+            if let Ok(sort) = prefix.parse::<i64>() {
+                return (Some(sort), rest.to_string());
+            }
+        }
+    }
+    (None, name.to_string())
+}

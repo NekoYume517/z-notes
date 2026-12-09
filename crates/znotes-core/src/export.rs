@@ -1,0 +1,330 @@
+//! Whole-tree export to a Markdown directory + `assets/` mirror.
+//!
+//! The export format deliberately maps the database tree onto the filesystem
+//! so the result is editable by any Markdown tool and re-importable by
+//! [`crate::import`]:
+//!
+//! * a **folder** node becomes a directory (`<sort>-<title>`);
+//! * a **leaf note** becomes a `.md` file whose frontmatter carries `title`,
+//!   `type`, `uid`, `sort` and every attribute value, and whose body is the
+//!   node's blocks joined in document order;
+//! * a node that is a folder *or* is a non-folder with children gets an
+//!   `_index.md` describing the node itself, so its type, uid, attributes and
+//!   body survive the round-trip;
+//! * attachments are copied next to the note into an `assets/` directory and
+//!   are referenced by the relative paths already present in the note body.
+//!
+//! The file and directory names carry a zero-padded sort prefix so a plain
+//! directory listing preserves sibling order. Titles are sanitised only for the
+//! on-disk name — the authoritative title always lives in the frontmatter (for
+//! notes) or in the directory name after the sort prefix (for folders).
+//!
+//! Writing goes through [`crate::atomic::write_atomic`] (N6) so a crash mid
+//! export never leaves a half-written note in the destination.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use thiserror::Error;
+
+use crate::atomic::write_atomic;
+use crate::db::{self, attr, block, Block, DbError, Node};
+
+/// Errors produced while exporting a tree.
+#[derive(Debug, Error)]
+pub enum ExportError {
+    /// Underlying database failure.
+    #[error("database error: {0}")]
+    Db(#[from] DbError),
+    /// Underlying SQLite failure from a raw query.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// Filesystem failure while writing the export.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The destination exists but is not a directory.
+    #[error("export destination is not a directory: {0}")]
+    NotADirectory(PathBuf),
+    /// The caller cancelled the export through the progress callback.
+    #[error("export cancelled")]
+    Cancelled,
+}
+
+/// Summary of what an [`export_tree`] call produced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportStats {
+    /// Nodes visited (folders + notes).
+    pub nodes: usize,
+    /// Markdown files written.
+    pub files: usize,
+    /// Attachment files copied into `assets/`.
+    pub assets: usize,
+    /// Attachments whose source bytes could not be read (skipped, not fatal).
+    pub skipped: usize,
+}
+
+/// Export the whole tree under `dest` as Markdown + `assets/`.
+///
+/// `progress` is called once per node with `(processed, total)` so the command
+/// layer can surface a progress event. Use [`export_tree_with_cancel`] to stop
+/// mid-way.
+pub fn export_tree<F>(conn: &Connection, dest: &Path, progress: F) -> Result<ExportStats, ExportError>
+where
+    F: Fn(usize, usize),
+{
+    let mut wrapper = |processed: usize, total: usize| {
+        progress(processed, total);
+        true
+    };
+    export_tree_with_cancel(conn, dest, &mut wrapper)
+}
+
+/// Like [`export_tree`], but the progress callback returns `false` to cancel.
+///
+/// Returning `false` stops the walk and yields [`ExportError::Cancelled`]; the
+/// files written so far remain on disk.
+pub fn export_tree_with_cancel<F>(
+    conn: &Connection,
+    dest: &Path,
+    mut progress: F,
+) -> Result<ExportStats, ExportError>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    if dest.exists() && !dest.is_dir() {
+        return Err(ExportError::NotADirectory(dest.to_path_buf()));
+    }
+    fs::create_dir_all(dest)?;
+
+    let total = count_active_nodes(conn)?;
+    let mut state = ExportState {
+        conn,
+        total,
+        processed: 0,
+        stats: ExportStats::default(),
+    };
+    export_children(&mut state, &mut progress, None, dest)?;
+    Ok(state.stats)
+}
+
+/// Mutable state threaded through the recursive walk.
+struct ExportState<'a> {
+    conn: &'a Connection,
+    total: usize,
+    processed: usize,
+    stats: ExportStats,
+}
+
+/// Recurse into the children of `parent`, writing them under `dir`.
+fn export_children(
+    state: &mut ExportState<'_>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+    parent: Option<i64>,
+    dir: &Path,
+) -> Result<(), ExportError> {
+    let mut children = db::child_nodes(state.conn, parent)?;
+    children.retain(|node| !node.deleted);
+
+    for node in &children {
+        state.processed += 1;
+        if !progress(state.processed, state.total) {
+            return Err(ExportError::Cancelled);
+        }
+        state.stats.nodes += 1;
+        export_node(state, progress, node, dir)?;
+    }
+    Ok(())
+}
+
+/// Export a single node (and, recursively, its subtree) into `dir`.
+fn export_node(
+    state: &mut ExportState<'_>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+    node: &Node,
+    dir: &Path,
+) -> Result<(), ExportError> {
+    let blocks = block::blocks_for_node(state.conn, node.id)?;
+    let body = join_blocks(&blocks);
+    let attrs = node_attributes(state.conn, node.id)?;
+    let has_children = active_child_count(state.conn, node.id)? > 0;
+    let is_folder = node.node_type == "folder";
+
+    if is_folder {
+        // A folder always becomes a directory; a sidecar `_index.md` is only
+        // written when there is content/metadata to preserve.
+        let node_dir = dir.join(dir_name_for(node));
+        fs::create_dir_all(&node_dir)?;
+        copy_attachments(state, node, &node_dir)?;
+        if !body.is_empty() || !attrs.is_empty() {
+            write_note(state, node, &node_dir.join("_index.md"), &body, &attrs)?;
+        }
+        export_children(state, progress, Some(node.id), &node_dir)?;
+    } else if !has_children {
+        // Plain leaf note: a single `.md` file next to its assets.
+        copy_attachments(state, node, dir)?;
+        write_note(state, node, &dir.join(file_name_for(node)), &body, &attrs)?;
+    } else {
+        // A note that also has children: represent it as a directory with an
+        // `_index.md` describing the node, plus its children alongside.
+        let node_dir = dir.join(dir_name_for(node));
+        fs::create_dir_all(&node_dir)?;
+        copy_attachments(state, node, &node_dir)?;
+        write_note(state, node, &node_dir.join("_index.md"), &body, &attrs)?;
+        export_children(state, progress, Some(node.id), &node_dir)?;
+    }
+    Ok(())
+}
+
+/// Render `node` to a Markdown string and write it atomically to `path`.
+fn write_note(
+    state: &mut ExportState<'_>,
+    node: &Node,
+    path: &Path,
+    body: &str,
+    attrs: &[(String, String)],
+) -> Result<(), ExportError> {
+    let content = render_markdown(node, body, attrs);
+    write_atomic(path, content.as_bytes())?;
+    state.stats.files += 1;
+    Ok(())
+}
+
+/// Build the on-disk Markdown for a node: a frontmatter block followed by the
+/// joined body. The file always ends with exactly one newline.
+fn render_markdown(node: &Node, body: &str, attrs: &[(String, String)]) -> String {
+    let mut out = String::from("---\n");
+    out.push_str(&format!("title: {}\n", one_line(&node.title)));
+    out.push_str(&format!("type: {}\n", one_line(&node.node_type)));
+    out.push_str(&format!("uid: {}\n", node.uid));
+    out.push_str(&format!("sort: {}\n", node.sort));
+    for (name, value) in attrs {
+        out.push_str(&format!("{}: {}\n", one_line(name), one_line(value)));
+    }
+    out.push_str("---\n");
+
+    let trimmed = body.trim_end_matches('\n');
+    if !trimmed.is_empty() {
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    out
+}
+
+/// Copy every attachment of `node` into `<base_dir>/assets/`, reading bytes
+/// from the recorded vault-relative (or absolute) source path.
+fn copy_attachments(
+    state: &mut ExportState<'_>,
+    node: &Node,
+    base_dir: &Path,
+) -> Result<(), ExportError> {
+    let attachments = db::attachments_for_node(state.conn, node.id)?;
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let assets_dir = base_dir.join("assets");
+    fs::create_dir_all(&assets_dir)?;
+
+    for attachment in attachments {
+        let source = PathBuf::from(&attachment.path);
+        let bytes = match fs::read(&source) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                // A missing source file is not fatal; record it and continue.
+                state.stats.skipped += 1;
+                continue;
+            }
+        };
+        let name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("{}.bin", attachment.uid));
+        write_atomic(&assets_dir.join(name), &bytes)?;
+        state.stats.assets += 1;
+    }
+    Ok(())
+}
+
+/// Every `(name, value)` attribute pair of a node, ordered by attribute name.
+fn node_attributes(conn: &Connection, node_id: i64) -> Result<Vec<(String, String)>, ExportError> {
+    let values = attr::attribute_values(conn, node_id)?;
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(raw) = value.value else {
+            continue;
+        };
+        if let Some(attribute) = attr::get_attribute(conn, value.attribute_id)? {
+            out.push((attribute.name, raw));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Join block contents in document order with blank lines between blocks.
+fn join_blocks(blocks: &[Block]) -> String {
+    let mut parts = Vec::new();
+    for block in blocks {
+        let content = block.content.trim_end_matches('\n');
+        if !content.trim().is_empty() {
+            parts.push(content.to_string());
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn count_active_nodes(conn: &Connection) -> Result<usize, ExportError> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM nodes WHERE deleted = 0", [], |row| {
+        row.get(0)
+    })?;
+    Ok(count as usize)
+}
+
+fn active_child_count(conn: &Connection, id: i64) -> Result<usize, ExportError> {
+    let mut children = db::child_nodes(conn, Some(id))?;
+    children.retain(|node| !node.deleted);
+    Ok(children.len())
+}
+
+/// On-disk file name for a leaf note, including its sort prefix.
+fn file_name_for(node: &Node) -> String {
+    format!("{}-{}.md", sort_prefix(node.sort), sanitize(&node.title))
+}
+
+/// On-disk directory name for a folder / node with children.
+fn dir_name_for(node: &Node) -> String {
+    format!("{}-{}", sort_prefix(node.sort), sanitize(&node.title))
+}
+
+/// Zero-padded sort prefix so alphabetical listing preserves sibling order.
+fn sort_prefix(sort: i64) -> String {
+    if sort < 0 {
+        format!("n{}", sort.unsigned_abs().min(9999))
+    } else {
+        format!("{:04}", sort.min(9999))
+    }
+}
+
+/// Make a title safe for use as a single path segment.
+fn sanitize(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    for ch in title.chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "untitled".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Collapse a value to a single line so it fits a simple `key: value` entry.
+fn one_line(value: &str) -> String {
+    value.replace(['\n', '\r'], " ").trim().to_string()
+}

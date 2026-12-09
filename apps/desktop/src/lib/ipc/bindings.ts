@@ -23,6 +23,17 @@ export const commands = {
 	deleteView: (dbPath: string, id: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("delete_view", { dbPath, id }, options)),
 	/** Execute a saved view: apply its filter/sort/group and return the rows. */
 	queryView: (dbPath: string, viewId: number, options?: InvokeOptions) => typedError<ViewQueryDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("query_view", { dbPath, viewId }, options)),
+	/**
+	 * Export the whole tree to `dest` as Markdown + `assets/`.
+	 * 
+	 * `dest` must be a directory path; zip archives are not supported by this
+	 * build (no zip dependency), so a `.zip` destination is rejected up front.
+	 */
+	exportTreeZipOrDir: (dbPath: string, dest: string, options?: InvokeOptions) => typedError<ExportStatsDto, AppError_Serialize>(__TAURI_INVOKE("export_tree_zip_or_dir", { dbPath, dest }, options)),
+	/** Import a Markdown directory into the tree. */
+	importTree: (dbPath: string, src: string, options?: InvokeOptions) => typedError<ImportStatsDto, AppError_Serialize>(__TAURI_INVOKE("import_tree", { dbPath, src }, options)),
+	/** Request cancellation of a running export or import. */
+	cancelTransfer: (options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("cancel_transfer", undefined, options)),
 };
 
 /** Built-in Tauri events */
@@ -123,6 +134,22 @@ export type AttributeDto = {
  *  if the Rust variant names are ever refactored.
  */
 export type ErrorCode = "NOT_FOUND" | "CONFLICT" | "IO" | "INVALID_QUERY" | "INTERNAL";
+
+/**  Result summary of a tree export. */
+export type ExportStatsDto = {
+	nodes: number,
+	files: number,
+	assets: number,
+	skipped: number,
+};
+
+/**  Result summary of a tree import. */
+export type ImportStatsDto = {
+	nodes: number,
+	files: number,
+	blocks: number,
+	assets: number,
+};
 
 /**  A node as exposed through a view query. */
 export type NodeDto = NodeDto_Serialize | NodeDto_Deserialize;
