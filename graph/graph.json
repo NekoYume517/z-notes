@@ -213,18 +213,25 @@
       "id": "N8",
       "title": "树形结构与笔记 CRUD（数据库）",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "基于 DB 的无限层级树与笔记 CRUD、移动、排序、多类型节点",
-      "contract": "无限层级树；新建/重命名/移动/排序/删除；游标分页；不映射磁盘目录（DB 为源）；外部导入通过 N34",
+      "contract": "无限层级树；新建/重命名/移动/排序/删除；游标分页；不映射磁盘目录（DB为源）；树与笔记经 commands/AppError 暴露",
       "files": [
+        "Cargo.lock",
+        "crates/znotes-core/Cargo.toml",
+        "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/tree.rs",
         "crates/znotes-core/src/note.rs",
+        "crates/znotes-core/tests/tree_crud.rs",
+        "apps/desktop/src-tauri/Cargo.toml",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
         "apps/desktop/src-tauri/src/commands/notes.rs",
         "apps/desktop/src-tauri/src/commands/tree.rs",
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts",
         "apps/desktop/src/lib/features/explorer/**",
         "apps/desktop/src/lib/features/notelist/NoteList.svelte",
-        "apps/desktop/src/lib/stores/notes.svelte.ts",
-        "crates/znotes-core/tests/tree_crud.rs"
+        "apps/desktop/src/lib/stores/notes.svelte.ts"
       ],
       "readonly": [],
       "deps": [
@@ -233,7 +240,7 @@
       ],
       "accept": "cargo test -p znotes-core --test tree_crud && pnpm --filter @znotes/desktop exec vitest run src/lib/features/explorer",
       "commit": "",
-      "note": "",
+      "note": "并行执行·会话 n8-tree",
       "parent": "N3"
     },
     {
@@ -338,10 +345,12 @@
       "id": "N13",
       "title": "ProseMirror 编辑器内核",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现自研 schema、NodeView、工具栏与快捷键映射的所见即所得编辑器",
-      "contract": "schema 覆盖标题/列表/任务/表格/代码块/引用/图片/附件；工具栏与全部快捷键映射为 transaction；编辑器动态 import 不进首屏；输入 p95 <16ms",
+      "contract": "PM schema 覆盖标题/列表/任务/表格/代码块/引用/图片/附件；工具栏与快捷键映射；编辑器动态 import 不进首屏；输入 p95<16ms",
       "files": [
+        "apps/desktop/package.json",
+        "pnpm-lock.yaml",
         "apps/desktop/src/lib/features/editor/schema.ts",
         "apps/desktop/src/lib/features/editor/Editor.svelte",
         "apps/desktop/src/lib/features/editor/nodeviews/**",
@@ -353,9 +362,9 @@
         "N3",
         "N12"
       ],
-      "accept": "pnpm vitest run src/lib/features/editor",
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "",
-      "note": "",
+      "note": "并行执行·会话 n13-editor（worktree）",
       "parent": "N12"
     },
     {
