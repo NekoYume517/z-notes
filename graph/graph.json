@@ -899,6 +899,27 @@
       "accept": "cargo test -p znotes-sync --features share && pnpm --filter @znotes/desktop exec vitest run src/lib/features/share",
       "commit": "",
       "note": ""
+    },
+    {
+      "id": "N39",
+      "title": "图标系统与自适应标签组件（Icon + Label）",
+      "type": "task",
+      "status": "todo",
+      "goal": "SVG 图标 + 文字左右排列的通用组件；窄容器/小窗口仅显示图标、悬停显示文字 tooltip，界面现代化",
+      "contract": "内联 SVG 图标集（按需提取，无外部图标库/无网络）；IconLabel：图标+文字横向排列；容器或窗口变窄时自动只显图标，悬停/聚焦显示文字（tooltip + aria-label）；键盘与读屏可访问；动效与 tokens 一致",
+      "files": [
+        "apps/desktop/src/lib/design/icon/**",
+        "apps/desktop/src/lib/design/IconLabel.svelte",
+        "apps/desktop/src/lib/design/IconLabel.test.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N2"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/design/IconLabel",
+      "commit": "",
+      "note": "",
+      "parent": "N2"
     }
   ]
 }
