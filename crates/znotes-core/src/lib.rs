@@ -7,7 +7,9 @@
 //! and no Tauri types).
 
 pub mod atomic;
+pub mod md;
 pub mod vault;
 
 pub use atomic::{write_atomic, write_atomic_with};
+pub use md::{parse_document, Frontmatter, Heading, Link, ParsedDocument};
 pub use vault::{Config, Vault, VaultError};
