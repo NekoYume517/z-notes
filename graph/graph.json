@@ -461,7 +461,7 @@
       "id": "N18",
       "title": "标签系统与交叉筛选",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "实现 frontmatter 标签读写、层级标签树与标签×文件夹交叉筛选",
       "contract": "frontmatter 标签读写；层级标签 a/b/c；颜色存 tags.json；标签×文件夹交叉筛选；1000 标签筛选 ≤50ms",
       "files": [
@@ -480,8 +480,8 @@
         "N10"
       ],
       "accept": "cargo test -p znotes-core --test tags",
-      "commit": "",
-      "note": "复核：复核会话 n18-check",
+      "commit": "77a3143",
+      "note": "复核通过：5/5；cargo test tags 8+vitest7；check/build 0；11 文件在范围",
       "parent": "N10"
     },
     {
@@ -596,7 +596,7 @@
       "id": "N24",
       "title": "思维导图",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "实现标题/列表生成导图、编辑回写 Markdown 与 SVG/PNG 导出",
       "contract": "标题层级/无序列表生成树；Buchheim 布局；增删改/拖拽换父回写 PM transaction；折叠；SVG/PNG 导出；500 节点≥55fps",
       "files": [
@@ -607,8 +607,8 @@
         "N13"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/mindmap",
-      "commit": "",
-      "note": "复核：复核会话 n24-check",
+      "commit": "4368874",
+      "note": "复核通过：真用 simple-mind-map@0.14.0-fix.3，无自研；vitest20；check/build 0",
       "parent": "N13"
     },
     {
@@ -656,7 +656,7 @@
       "id": "N27",
       "title": "可选模块：KaTeX 与 Mermaid",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "实现公式与图表模块的首次使用时动态加载与降级",
       "contract": "KaTeX/Mermaid 首次使用时动态加载并提示体积；加载失败降级为原文；不进入首屏与编辑器首载",
       "files": [
@@ -670,8 +670,8 @@
         "N13"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/optional",
-      "commit": "",
-      "note": "复核：复核会话 n27-check",
+      "commit": "b279773",
+      "note": "复核通过：5/5；vitest14；check/build 0；10 文件在范围",
       "parent": "N13"
     },
     {
