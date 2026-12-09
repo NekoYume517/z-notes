@@ -10,6 +10,7 @@
     "dev": "pnpm --filter @znotes/desktop dev",
     "build": "pnpm --filter @znotes/desktop build",
     "check": "pnpm --filter @znotes/desktop check",
+    "gen:bindings": "cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml --bin export_bindings",
     "tauri": "pnpm --filter @znotes/desktop exec tauri"
   },
   "pnpm": {
