@@ -13,6 +13,11 @@ pub mod import;
 pub mod index;
 pub mod md;
 pub mod note;
+/// Optional attachment OCR module (image/PDF text extraction + FTS indexing).
+/// Compiled only when the `ocr` Cargo feature is enabled; the default build
+/// never includes it.
+#[cfg(feature = "ocr")]
+pub mod ocr;
 pub mod tags;
 pub mod tree;
 pub mod vault;
@@ -24,3 +29,54 @@ pub use note::{Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
 pub use tags::{TagDef, TagEntry, TagError, TagNode, TagRegistry, TagResult};
 pub use tree::{TreeEntry, TreeError, TreeResult};
 pub use vault::{Config, Vault, VaultError};
+
+/// Summary of an OCR indexing pass.
+///
+/// Defined unconditionally (independent of the `ocr` feature) so the Tauri
+/// command layer can name it in any build; only the OCR-enabled build ever
+/// produces a non-empty result.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OcrSummary {
+    /// Number of extracted characters (`0` when nothing was recognised).
+    pub chars: usize,
+    /// Whether non-empty text was written to the attachment full-text index.
+    pub indexed: bool,
+}
+
+/// Whether this build includes the optional OCR module.
+///
+/// `false` in the default build, which lets the desktop command return a
+/// "not enabled" error without any compile-time feature checks of its own.
+pub const fn ocr_available() -> bool {
+    cfg!(feature = "ocr")
+}
+
+/// Extract text from `file_path` and, when the `ocr` feature is enabled, write
+/// it into the attachment full-text index on `conn`.
+///
+/// Returns `None` when the build has no OCR support, so callers can surface a
+/// "not enabled" error without naming the feature-gated module. When OCR is
+/// enabled, extraction failures degrade to an empty, un-indexed summary rather
+/// than panicking.
+pub fn ocr_index_attachment(
+    conn: &rusqlite::Connection,
+    attachment_uid: &str,
+    file_path: &std::path::Path,
+) -> Option<Result<OcrSummary, String>> {
+    #[cfg(feature = "ocr")]
+    {
+        Some(
+            ocr::extract_and_index(conn, attachment_uid, file_path)
+                .map(|summary| OcrSummary {
+                    chars: summary.chars,
+                    indexed: summary.indexed,
+                })
+                .map_err(|err| err.to_string()),
+        )
+    }
+    #[cfg(not(feature = "ocr"))]
+    {
+        let _ = (conn, attachment_uid, file_path);
+        None
+    }
+}

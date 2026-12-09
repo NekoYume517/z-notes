@@ -92,6 +92,15 @@ export const commands = {
 	importTree: (dbPath: string, src: string, options?: InvokeOptions) => typedError<ImportStatsDto, AppError_Serialize>(__TAURI_INVOKE("import_tree", { dbPath, src }, options)),
 	/** Request cancellation of a running export or import. */
 	cancelTransfer: (options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("cancel_transfer", undefined, options)),
+	/**
+	 * Extract text from an attachment and index it for full-text search.
+	 * 
+	 * Returns a "not enabled" error when this build lacks the `ocr` feature, a
+	 * `NOT_FOUND` error when the attachment row is missing, and otherwise the
+	 * extraction summary. Extraction failures degrade to `{ indexed: false }`
+	 * rather than erroring, matching the core module's contract.
+	 */
+	ocrAttachment: (dbPath: string, attachmentId: number, options?: InvokeOptions) => typedError<OcrResultDto, AppError_Serialize>(__TAURI_INVOKE("ocr_attachment", { dbPath, attachmentId }, options)),
 };
 
 /** Built-in Tauri events */
@@ -401,6 +410,16 @@ export type NoteSummaryDto_Serialize = {
 	sort: number,
 	created_at: string,
 	updated_at: string,
+};
+
+/**  Result of an OCR pass over one attachment. */
+export type OcrResultDto = {
+	/**  The attachment that was processed. */
+	attachment_id: number,
+	/**  Number of characters extracted (and indexed) from the attachment. */
+	chars: number,
+	/**  Whether non-empty text was written to the full-text index. */
+	indexed: boolean,
 };
 
 /**  Structured result returned by [`ping`]. */

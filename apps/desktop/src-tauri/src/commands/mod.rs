@@ -9,6 +9,7 @@ pub mod export;
 pub mod links;
 pub mod list;
 pub mod notes;
+pub mod ocr;
 pub mod ping;
 pub mod tags;
 pub mod tree;

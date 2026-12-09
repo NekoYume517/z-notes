@@ -47,6 +47,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::export::export_tree_zip_or_dir,
             crate::commands::export::import_tree,
             crate::commands::export::cancel_transfer,
+            crate::commands::ocr::ocr_attachment,
         ])
         .error_handling(ErrorHandlingMode::Result)
 }
