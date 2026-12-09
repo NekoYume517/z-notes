@@ -185,7 +185,7 @@
       "id": "N7",
       "title": "Markdown 元数据解析",
       "type": "task",
-      "status": "review",
+      "status": "done",
       "goal": "解析 frontmatter、双链引用与标题大纲，保留未知语法",
       "contract": "解析 YAML 标量子集 tags/aliases/title/created；提取 [[link]]、![[embed]] 与别名；提取标题层级与位置；未知字段原样保留",
       "files": [
@@ -201,8 +201,8 @@
         "N6"
       ],
       "accept": "cargo test -p znotes-core --test md_parse",
-      "commit": "",
-      "note": "复核：复核·N7（独立 claude 实例，只读）；证据 .graph/evidence/N7",
+      "commit": "19a9438",
+      "note": "复核通过：4/4 契约；19 测试 exit0；clippy 0；6 文件无越界无新增依赖；多字节/CRLF 经探针验证",
       "parent": "N6"
     },
     {
@@ -258,16 +258,18 @@
       "id": "N10",
       "title": "核心数据库 schema 与迁移",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "定义 SQLite 主库 schema：树、块级模型、属性、关系、视图、附件元数据；版本迁移与事务边界",
       "contract": "SQLite WAL 主库；schema 含 nodes(树)/blocks(块树)/attributes/views/relations/links/attachments；版本化迁移；事务边界清晰；块级 id 稳定供引用",
       "files": [
+        "Cargo.lock",
+        "crates/znotes-core/Cargo.toml",
+        "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/db/mod.rs",
         "crates/znotes-core/src/db/schema.rs",
         "crates/znotes-core/src/db/migrate.rs",
         "crates/znotes-core/src/db/block.rs",
         "crates/znotes-core/src/db/attr.rs",
-        "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/tests/db_schema.rs"
       ],
       "readonly": [],
@@ -276,7 +278,7 @@
       ],
       "accept": "cargo test -p znotes-core --test db_schema",
       "commit": "",
-      "note": "",
+      "note": "已派发执行代理：执行·N10（默认模型），主工作树串行",
       "parent": "N6"
     },
     {
@@ -308,7 +310,7 @@
       "id": "N12",
       "title": "Markdown 往返序列化与 fixtures",
       "type": "task",
-      "status": "check",
+      "status": "review",
       "goal": "实现 Markdown 与 ProseMirror 文档的双向转换，未知语法逐字节保留",
       "contract": "markdown-it 解析为 PM doc；自研 serializer；未知语法原样保留；100+ fixtures 逐字节往返；仅在打开笔记时加载",
       "files": [
@@ -325,7 +327,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md",
       "commit": "",
-      "note": "执行：执行·N12；提交 7cca7e9（分支 task/N12）；144 测试通过；证据待采",
+      "note": "复核：复核·N12（独立 claude 实例，只读）；工作树 D:/code/z-notes-N12；证据 .graph/evidence/N12",
       "parent": "N1"
     },
     {
