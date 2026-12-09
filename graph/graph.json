@@ -138,7 +138,7 @@
       "id": "N5",
       "title": "基准脚本、NSIS 打包与 CI 门禁",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "建立体积/启动/内存基准脚本、NSIS 打包配置与 CI 四连门禁",
       "contract": "NSIS 安装包可产出；size 脚本统计首屏 gzip 与 installer 并门禁；startup 5次取中位数；mem 双口径；CI lint/test/build/size",
       "files": [
@@ -156,7 +156,7 @@
       ],
       "accept": "pnpm bench:size",
       "commit": "",
-      "note": "并行执行·会话 n5-bench（worktree）",
+      "note": "复核：复核会话 n5-check",
       "parent": "N4"
     },
     {
@@ -247,7 +247,7 @@
       "id": "N9",
       "title": "笔记列表虚拟化与分页",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "实现固定行高窗口化列表与游标分页，10k 笔记首屏 ≤1s",
       "contract": "固定行高虚拟化；只渲染可视+缓冲；游标分页加载；排序 updated/title/created；首屏只取120条+总数",
       "files": [
@@ -266,7 +266,7 @@
       ],
       "accept": "cargo test -p znotes-core --test list_query && pnpm --filter @znotes/desktop exec vitest run src/lib/features/notelist",
       "commit": "",
-      "note": "并行执行·会话 n9-list（main）",
+      "note": "复核：复核会话 n9-check",
       "parent": "N8"
     },
     {
@@ -442,23 +442,28 @@
       "id": "N17",
       "title": "双链、反向链接与悬停预览",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现 [[标题]] 补全、反链面板、未解析链接与懒加载预览",
       "contract": "[[标题]] 自动补全；别名 [[标题|显示名]]；反链与未解析链接；悬停预览懒加载；重命名批量修复 dst_id",
       "files": [
+        "Cargo.lock",
+        "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/index/backlinks.rs",
+        "crates/znotes-core/tests/backlinks.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
         "apps/desktop/src-tauri/src/commands/links.rs",
-        "apps/desktop/src/lib/features/links/**",
-        "crates/znotes-core/tests/backlinks.rs"
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts",
+        "apps/desktop/src/lib/features/links/**"
       ],
       "readonly": [],
       "deps": [
         "N10",
         "N13"
       ],
-      "accept": "cargo test -p znotes-core --test backlinks && pnpm vitest run src/lib/features/links",
+      "accept": "cargo test -p znotes-core --test backlinks && pnpm --filter @znotes/desktop exec vitest run src/lib/features/links",
       "commit": "",
-      "note": "",
+      "note": "并行执行·会话 n17-links（main）",
       "parent": "N10"
     },
     {
