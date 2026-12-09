@@ -11,7 +11,10 @@
     "build": "pnpm --filter @znotes/desktop build",
     "check": "pnpm --filter @znotes/desktop check",
     "gen:bindings": "cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml --bin export_bindings",
-    "tauri": "pnpm --filter @znotes/desktop exec tauri"
+    "tauri": "pnpm --filter @znotes/desktop exec tauri",
+    "bench:size": "node scripts/bench-size.mjs",
+    "bench:startup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-startup.ps1",
+    "bench:mem": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-mem.ps1"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
