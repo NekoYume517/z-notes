@@ -1,0 +1,20 @@
+{
+  "name": "z-notes",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.34.6",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @znotes/desktop dev",
+    "build": "pnpm --filter @znotes/desktop build",
+    "check": "pnpm --filter @znotes/desktop check",
+    "tauri": "pnpm --filter @znotes/desktop exec tauri"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

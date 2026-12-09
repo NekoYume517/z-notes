@@ -1,1 +1,25 @@
+# evidence
 .graph/evidence/
+
+# dependencies
+node_modules/
+
+# frontend build output
+apps/desktop/dist/
+apps/desktop/.svelte-kit/
+
+# rust build output and generated tauri schemas
+target/
+apps/desktop/src-tauri/gen/
+
+# logs and local env
+*.log
+.env
+.env.*
+!.env.example
+
+# editor / os
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
