@@ -678,7 +678,7 @@
       "id": "N28",
       "title": "同步协议与 CRDT 核心",
       "type": "task",
-      "status": "doing",
+      "status": "review",
       "goal": "实现基于 yrs 的文档管理、增量更新、离线队列与合并收敛测试",
       "contract": "yrs 文档管理；增量更新与状态向量；postcard 编解码；离线操作队列；proptest 合并收敛且不丢更新；默认构建不含网络栈",
       "files": [
@@ -695,7 +695,7 @@
       ],
       "accept": "cargo test -p znotes-sync",
       "commit": "",
-      "note": "并行执行·会话 n28-sync（worktree，Cargo.lock 合并时统一再生）",
+      "note": "复核：复核会话 n28-check",
       "parent": "N6"
     },
     {
