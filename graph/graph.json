@@ -1206,6 +1206,28 @@
       "accept": "node scripts/bench-size.mjs --bundle target/release-measure/release/bundle/nsis --require-installer",
       "commit": "",
       "note": "派发：递归查找与 require 模式"
+    },
+    {
+      "id": "N50",
+      "title": "内存预算口径与优化",
+      "type": "task",
+      "status": "align",
+      "goal": "确定空闲内存的验收口径并压到预算内，或正式修订预算",
+      "contract": "实测应用口径 WorkingSet 95.15MB 超 60MB 预算、Private 33.84MB 在预算内；需决定门禁口径（WorkingSet vs Private）并写入 BENCHMARK.md；若坚持 WorkingSet≤60MB，给出可行优化（如 WebView2 启动参数、renderer 预热策略、减少首屏常驻 JS）并实测对比；全进程口径 379MB 必须继续按“记录偏差”报告",
+      "files": [
+        "docs/BENCHMARK.md",
+        "scripts/bench-mem.ps1",
+        "apps/desktop/src-tauri/tauri.conf.json",
+        "apps/desktop/src-tauri/src/lib.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N5"
+      ],
+      "accept": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-mem.ps1 -ExePath target/release-measure/release/znotes-desktop.exe -IdleSeconds 45",
+      "commit": "",
+      "note": "图外任务（N5）",
+      "parent": "N5"
     }
   ]
 }

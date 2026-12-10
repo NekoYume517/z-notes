@@ -102,7 +102,13 @@ jobs:
 | 日期 | 里程碑 | 安装包 | 首屏 JS | 冷启动中位数 | 空闲内存（应用/全进程） | 搜索 p95 | 输入 p95 |
 |---|---|---:|---:|---:|---|---:|---:|
 | — | M0 目标 | ≤6 MB | ≤150 KB | ≤400 ms | ≤60 MB / 记录 | ≤30 ms | <16 ms |
-| — | 实测 | | | | | | |
+| 2026-12-10 | M0 实测（release，空闲 45s） | 2.11 MiB（2,215,426 B） | 20.65 KB gzip | 未测 | 95.15 MB WS / 33.84 MB Private ｜ 379.42 MB WS / 191.29 MB Private | 未测 | 未测 |
+
+内存实测说明（`scripts/bench-mem.ps1`，WebView2 158.0.4370.61，Windows 11）：
+
+- 应用口径 2 个进程：Rust 主进程 WorkingSet 30.0 MB / Private 6.7 MB；renderer 65.1 MB / 27.2 MB。
+- 全进程口径 7 个进程：含 WebView2 browser 121.8 MB、GPU 77.5 MB、network 41.3 MB、storage 21.9 MB、crashpad 21.8 MB。
+- **应用口径 WorkingSet 95.15 MB 超出 ≤60 MB 预算**；Private 33.84 MB 在预算内。主因是 WebView2 renderer 的共享 DLL 页计入 WorkingSet。是否改用 Private 作为门禁口径，需在 M1 前明确（见 N50）。
 
 ---
 
