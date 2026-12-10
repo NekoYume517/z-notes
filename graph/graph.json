@@ -399,7 +399,7 @@
       "id": "N15",
       "title": "源码模式、大纲与字数",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "按需加载 CodeMirror 6 源码模式，并提供大纲跳转与字数统计",
       "contract": "CodeMirror6 懒加载源码模式；切换保持内容一致；大纲提取与点击跳转；中英文混合字数统计",
       "files": [
@@ -412,7 +412,7 @@
       ],
       "accept": "pnpm vitest run src/lib/features/editor/source src/lib/features/editor/outline",
       "commit": "",
-      "note": "并行派发（与 N55 无文件重叠）",
+      "note": "提交 648f1e7：源码模式（共享 doc、未改动不降级）、大纲、中英文与代码块分开计数；source+outline 86 passed、editor 回归 466 passed",
       "parent": "N13"
     },
     {
