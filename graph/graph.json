@@ -1537,7 +1537,7 @@
       "id": "N63",
       "title": "结构化块的内容加载（嵌套与顺序）",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让编辑器能正确加载带父子关系的结构化块，不再压平与错序",
       "contract": "按 parent_block_id 重建块树并按 sort 排序，转成编辑器文档时保留嵌套（列表项内段落、引用内列表、表格等）；markdownFromBlocks 补齐单测（扁平、嵌套、错序输入、父块缺失）；若某类结构无法无损表达，明确降级并在 issues 中报告；与 write_note 的单 paragraph 存储路径保持兼容",
       "files": [
@@ -1553,7 +1553,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/blocks && cargo test -p znotes-core --test note_save",
       "commit": "",
-      "note": "并行派发"
+      "note": "提交 60f7c14：新建 blocks.ts 按父子关系重建块树、保留 props、父块缺失/成环降级并记录；blocks 13 passed、shell 90 passed"
     },
     {
       "id": "N64",
