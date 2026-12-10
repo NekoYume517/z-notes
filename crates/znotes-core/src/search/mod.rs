@@ -73,6 +73,7 @@
 //! proves the tier is exhausted.
 
 pub mod bigram;
+pub mod parser;
 pub mod route;
 
 use std::collections::{HashMap, HashSet};
@@ -83,7 +84,11 @@ use serde::{Deserialize, Serialize};
 use crate::db::view::{parse_json, Json};
 use crate::tree::{TreeError, TreeResult};
 
-pub use route::{route_query, RoutedQuery, SearchMode, MIN_SUBSTRING_CHARS};
+pub use parser::ParsedQuery;
+pub use route::{route_query, route_terms, RoutedQuery, SearchMode, MIN_SUBSTRING_CHARS};
+
+/// Candidate over-fetch multiplier when structured filters post-prune the page.
+const FILTER_OVERFETCH: usize = 8;
 
 /// Hits returned when the caller passes `limit = 0`.
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -212,27 +217,58 @@ pub fn search(
     };
     let offset = parse_cursor(cursor)?;
 
-    let routed = match route_query(query) {
-        Some(routed) => routed,
-        None => {
-            return Ok(SearchPage {
-                hits: Vec::new(),
-                next_cursor: None,
-                has_more: false,
-                mode: SearchMode::Prefix,
-            })
-        }
-    };
+    // N23: split the query into free terms and structured filters. Free terms
+    // still drive the FTS routing unchanged; filters prune the result set.
+    let parsed = parser::parse(query);
+    if parsed.is_empty() {
+        return Ok(empty_page());
+    }
+    let allow = resolve_allow_set(conn, &parsed)?;
+    let deny = resolve_excludes(conn, &parsed)?;
+    let filtered = allow.is_some() || !deny.is_empty();
 
-    let (title_table, body_table) = tables(routed.mode);
-    let need = offset + limit as usize + 1;
-    let multi_term = routed.terms.len() > 1;
-    let collected = if multi_term {
-        // Multi-term queries are AND over the whole note, not over one field.
-        collect_multi_term_hits(conn, title_table, body_table, &routed.terms)?
-    } else {
-        collect_single_term_hits(conn, title_table, body_table, &routed, need)?
-    };
+    let routed = route_terms(&parsed.terms);
+
+    let (mode, terms, mut collected, multi_term): (SearchMode, Vec<String>, Vec<Candidate>, bool) =
+        match routed {
+            Some(routed) => {
+                let (title_table, body_table) = tables(routed.mode);
+                let base_need = offset + limit as usize + 1;
+                let need = if filtered {
+                    base_need.saturating_mul(FILTER_OVERFETCH)
+                } else {
+                    base_need
+                };
+                let multi_term = routed.terms.len() > 1;
+                let collected = if multi_term {
+                    // Multi-term queries are AND over the whole note, not over one field.
+                    collect_multi_term_hits(conn, title_table, body_table, &routed.terms)?
+                } else {
+                    collect_single_term_hits(conn, title_table, body_table, &routed, need)?
+                };
+                (routed.mode, routed.terms, collected, multi_term)
+            }
+            None => {
+                // Filter-only query (`tag:工作` with no free text): browse the
+                // notes the structured filters allow.
+                let collected = match allow.as_ref() {
+                    Some(set) => filter_only_candidates(conn, set, &deny, &parsed)?,
+                    None => Vec::new(),
+                };
+                (SearchMode::Prefix, Vec::new(), collected, false)
+            }
+        };
+
+    // Post-prune with the structured constraints. Because `need` is over-fetched
+    // when filters are present, the page still fills for ordinary queries.
+    if filtered {
+        collected.retain(|candidate| {
+            !deny.contains(&candidate.node_id)
+                && allow
+                    .as_ref()
+                    .map_or(true, |set| set.contains(&candidate.node_id))
+        });
+    }
 
     let next_offset = offset + limit as usize;
     // A cursor that would exceed the supported depth is not handed out.
@@ -248,7 +284,11 @@ pub fn search(
         // every uid/title it will discard.
         fill_hit_metadata(conn, &mut page)?;
     }
-    fill_snippets(conn, &routed.terms, routed.mode, &mut page)?;
+    // Filter-only candidates already carry their own snippet; only the text
+    // search needs to render one.
+    if !terms.is_empty() {
+        fill_snippets(conn, &terms, mode, &mut page)?;
+    }
 
     Ok(SearchPage {
         hits: page.into_iter().map(SearchHit::from).collect(),
@@ -258,9 +298,296 @@ pub fn search(
             None
         },
         has_more,
-        mode: routed.mode,
+        mode,
     })
 }
+
+/// An empty page (blank query, punctuation only, or nothing matched).
+fn empty_page() -> SearchPage {
+    SearchPage {
+        hits: Vec::new(),
+        next_cursor: None,
+        has_more: false,
+        mode: SearchMode::Prefix,
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Structured filters (N23)                                                   */
+/* -------------------------------------------------------------------------- */
+
+/// One row of `nodes`, kept for path resolution.
+struct NodeRow {
+    parent: Option<i64>,
+    title: String,
+    node_type: String,
+    deleted: bool,
+}
+
+/// The set of notes allowed by the positive filters, or `None` when there are
+/// none (so every note is allowed).
+fn resolve_allow_set(
+    conn: &Connection,
+    parsed: &ParsedQuery,
+) -> TreeResult<Option<HashSet<i64>>> {
+    let mut allow: Option<HashSet<i64>> = None;
+    for tag in &parsed.tags {
+        intersect_sets(&mut allow, nodes_with_tag(conn, tag)?);
+    }
+    if !parsed.paths.is_empty() {
+        let nodes = load_nodes(conn)?;
+        for path in &parsed.paths {
+            intersect_sets(&mut allow, nodes_under_path(&nodes, path));
+        }
+    }
+    for ext in &parsed.exts {
+        intersect_sets(&mut allow, nodes_with_extension(conn, ext)?);
+    }
+    Ok(allow)
+}
+
+/// Keep only ids present in `set`; the first set seeds the slot.
+fn intersect_sets(slot: &mut Option<HashSet<i64>>, set: HashSet<i64>) {
+    match slot {
+        None => *slot = Some(set),
+        Some(existing) => existing.retain(|id| set.contains(id)),
+    }
+}
+
+/// The notes that must be subtracted for every `-` term.
+fn resolve_excludes(conn: &Connection, parsed: &ParsedQuery) -> TreeResult<HashSet<i64>> {
+    let mut deny = HashSet::new();
+    for term in &parsed.excludes {
+        collect_term_node_ids(conn, term, &mut deny)?;
+    }
+    Ok(deny)
+}
+
+/// Every live note id whose title, tags or body matches `term`.
+fn collect_term_node_ids(
+    conn: &Connection,
+    term: &str,
+    out: &mut HashSet<i64>,
+) -> TreeResult<()> {
+    let Some(routed) = route_query(term) else {
+        return Ok(());
+    };
+    let (title_table, body_table) = tables(routed.mode);
+
+    let sql = format!("SELECT rowid FROM {title_table} WHERE {title_table} MATCH ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![routed.match_expr], |row| row.get::<_, i64>(0))?;
+    for row in rows {
+        out.insert(row?);
+    }
+
+    let sql = format!("SELECT rowid FROM {body_table} WHERE {body_table} MATCH ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![routed.match_expr], |row| row.get::<_, i64>(0))?;
+    let block_ids: Vec<i64> = rows.collect::<rusqlite::Result<_>>()?;
+    for chunk in block_ids.chunks(METADATA_CHUNK) {
+        let placeholders = placeholders(chunk.len());
+        let sql = format!("SELECT node_id FROM blocks WHERE id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| row.get::<_, i64>(0))?;
+        for row in rows {
+            out.insert(row?);
+        }
+    }
+
+    if let Some(attribute_id) = tags_attribute_id(conn)? {
+        let pattern = format!("%{}%", escape_like(term));
+        let mut stmt = conn.prepare(
+            "SELECT node_id FROM node_attr_values \
+             WHERE attribute_id = ?1 AND value LIKE ?2 ESCAPE '\\'",
+        )?;
+        let rows = stmt.query_map(params![attribute_id, pattern], |row| row.get::<_, i64>(0))?;
+        for row in rows {
+            out.insert(row?);
+        }
+    }
+    Ok(())
+}
+
+/// Live notes carrying `tag` (exact or a descendant of it).
+fn nodes_with_tag(conn: &Connection, tag: &str) -> TreeResult<HashSet<i64>> {
+    let Some(attribute_id) = tags_attribute_id(conn)? else {
+        return Ok(HashSet::new());
+    };
+    let lowered = tag.to_lowercase();
+    let prefixed = format!("{lowered}/");
+    let mut stmt =
+        conn.prepare("SELECT node_id, value FROM node_attr_values WHERE attribute_id = ?1")?;
+    let rows = stmt.query_map(params![attribute_id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut out = HashSet::new();
+    for row in rows {
+        let (node_id, value) = row?;
+        let Some(raw) = value else { continue };
+        if parse_tags(&raw)
+            .into_iter()
+            .any(|candidate| {
+                let lowered_candidate = candidate.to_lowercase();
+                lowered_candidate == lowered || lowered_candidate.starts_with(&prefixed)
+            })
+        {
+            out.insert(node_id);
+        }
+    }
+    Ok(out)
+}
+
+/// Live notes whose ancestor folder path matches `want`.
+fn nodes_under_path(nodes: &HashMap<i64, NodeRow>, want: &str) -> HashSet<i64> {
+    let lowered = want.to_lowercase();
+    let prefixed = format!("{lowered}/");
+    let mut out = HashSet::new();
+    for (&id, row) in nodes {
+        if row.deleted || row.node_type != "note" {
+            continue;
+        }
+        let path = ancestor_path(nodes, id).to_lowercase();
+        if path == lowered || path.starts_with(&prefixed) {
+            out.insert(id);
+        }
+    }
+    out
+}
+
+/// Live notes with an attachment whose stored path ends in `.ext`.
+fn nodes_with_extension(conn: &Connection, ext: &str) -> TreeResult<HashSet<i64>> {
+    let suffix = format!(".{}", ext.to_lowercase());
+    let mut stmt = conn.prepare("SELECT node_id, path FROM attachments")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = HashSet::new();
+    for row in rows {
+        let (node_id, path) = row?;
+        if path.to_lowercase().ends_with(&suffix) {
+            out.insert(node_id);
+        }
+    }
+    Ok(out)
+}
+
+/// Load every node into a map for ancestor-path resolution.
+fn load_nodes(conn: &Connection) -> TreeResult<HashMap<i64, NodeRow>> {
+    let mut stmt = conn.prepare("SELECT id, parent_id, title, type, deleted FROM nodes")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (id, parent, title, node_type, deleted) = row?;
+        map.insert(
+            id,
+            NodeRow {
+                parent,
+                title,
+                node_type,
+                deleted: deleted != 0,
+            },
+        );
+    }
+    Ok(map)
+}
+
+/// The root-first `/`-joined titles of a node's ancestors (empty at the root).
+fn ancestor_path(nodes: &HashMap<i64, NodeRow>, id: i64) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cursor = nodes.get(&id).and_then(|row| row.parent);
+    let mut depth = 0;
+    while let Some(parent) = cursor {
+        depth += 1;
+        // Guard against a corrupted (cyclic) parent chain.
+        if depth > 256 {
+            break;
+        }
+        let Some(row) = nodes.get(&parent) else { break };
+        parts.push(row.title.as_str());
+        cursor = row.parent;
+    }
+    parts.reverse();
+    parts.join("/")
+}
+
+/// Decode a `node_attr_values` tags value (a JSON array of strings).
+fn parse_tags(raw: &str) -> Vec<String> {
+    parse_json(raw)
+        .ok()
+        .and_then(|value| match value {
+            Json::Array(items) => Some(
+                items
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Candidates for a filter-only query, ordered by note id.
+fn filter_only_candidates(
+    conn: &Connection,
+    allowed: &HashSet<i64>,
+    deny: &HashSet<i64>,
+    parsed: &ParsedQuery,
+) -> TreeResult<Vec<Candidate>> {
+    let mut ids: Vec<i64> = allowed
+        .iter()
+        .copied()
+        .filter(|id| !deny.contains(id))
+        .collect();
+    ids.sort_unstable();
+    let metadata = node_metadata(conn, &ids)?;
+    let tag_snippet = if parsed.tags.is_empty() {
+        String::new()
+    } else {
+        parsed
+            .tags
+            .iter()
+            .map(|tag| format!("#{tag}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let matched = if parsed.tags.is_empty() {
+        MatchKind::Body
+    } else {
+        MatchKind::Tag
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some((uid, title, live)) = metadata.get(&id) else {
+            continue;
+        };
+        if !live {
+            continue;
+        }
+        out.push(Candidate {
+            node_id: id,
+            uid: uid.clone(),
+            title: title.clone(),
+            matched,
+            rank: 0.0,
+            rowid: 0,
+            tag_snippet: Some(tag_snippet.clone()),
+        });
+    }
+    Ok(out)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Single-term collection                                                       */
+/* -------------------------------------------------------------------------- */
 
 /// The single-term tiered collection: title, then tag, then body.
 fn collect_single_term_hits(

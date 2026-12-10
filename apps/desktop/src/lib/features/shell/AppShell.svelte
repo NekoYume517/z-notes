@@ -53,7 +53,7 @@
     type SaveState,
   } from '../editor/autosave';
   import { commands } from '../../ipc/bindings';
-  import type { NodeDto, NoteDto } from '../../ipc/bindings';
+  import type { NodeDto, NoteDto, SearchHitDto } from '../../ipc/bindings';
   // N63: rebuild the block tree (parent_block_id + sort) before spelling the
   // blocks as Markdown. The previous flat join emitted every top-level block
   // first and pushed all children to the end of the note.
@@ -169,6 +169,9 @@
   let OutlinePanelComponent = $state<Component<any> | null>(null);
   let WordCountComponent = $state<Component<any> | null>(null);
   let GraphViewComponent = $state<Component<any> | null>(null);
+  // N23: full-text search panel, loaded on first open (never first paint).
+  let SearchPanelComponent = $state<Component<any> | null>(null);
+  let searchOpen = $state(false);
   // N75 detail drawer panels and the mind-map view. Every one of them enters
   // through `import()`; none is part of the first-paint chunk.
   let BacklinksPanelComponent = $state<Component<any> | null>(null);
@@ -361,6 +364,17 @@
       GraphViewComponent = module.default;
     } catch (error) {
       lazyError = `关系图加载失败：${errorMessage(error)}`;
+    }
+  }
+
+  /** N23: the search panel is its own lazy chunk. */
+  async function ensureSearchPanel(): Promise<void> {
+    if (SearchPanelComponent) return;
+    try {
+      const module = await import('../search/SearchPanel.svelte');
+      SearchPanelComponent = module.default;
+    } catch (error) {
+      lazyError = `搜索面板加载失败：${errorMessage(error)}`;
     }
   }
 
@@ -900,6 +914,64 @@
     await openNoteById(noteId);
   }
 
+  /* ---------------------------------------------------------------------- */
+  /* Full-text search (N23)                                                 */
+  /* ---------------------------------------------------------------------- */
+
+  async function openSearch(): Promise<void> {
+    if (!notes.dbPath) {
+      setNotice('尚未打开笔记库，无法搜索。');
+      return;
+    }
+    await ensureSearchPanel();
+    if (SearchPanelComponent) searchOpen = true;
+  }
+
+  /** Open a search hit, then try to scroll the editor to the matched block. */
+  async function handleSearchOpen(hit: SearchHitDto): Promise<void> {
+    searchOpen = false;
+    await openNoteById(hit.node_id);
+    if (hit.matched === 'body') {
+      await locateSearchHit(hit.snippet);
+    }
+  }
+
+  /**
+   * Best-effort scroll to the body text of a hit (N23).
+   *
+   * The editor only exposes a ProseMirror position API, not a block lookup, so
+   * this locates the first highlighted span in the rendered body and scrolls it
+   * into view. Failure is harmless: the note is already open either way.
+   */
+  async function locateSearchHit(markedSnippet: string): Promise<void> {
+    const needle = /\[([^\]]+)\]/.exec(markedSnippet)?.[1]?.trim();
+    if (!needle) return;
+    await tick();
+    const root = document.querySelector('.editor-body');
+    if (!root) return;
+    try {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node) {
+        const text = node.nodeValue ?? '';
+        const index = text.indexOf(needle);
+        if (index >= 0) {
+          const range = document.createRange();
+          range.setStart(node, index);
+          range.setEnd(node, index + needle.length);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+          (node.parentElement ?? root).scrollIntoView({ block: 'center' });
+          return;
+        }
+        node = walker.nextNode();
+      }
+    } catch {
+      // Locating the block is best-effort; opening the note is the contract.
+    }
+  }
+
   async function newNote(): Promise<void> {
     if (!notes.dbPath) {
       setNotice('尚未打开笔记库，无法新建笔记。');
@@ -1100,6 +1172,14 @@
   // Keep both pane-collapse actions keyboard accessible without duplicate
   // toolbar controls; the sidebar has its own single entry (the MenuButton).
   function handleKeydown(event: KeyboardEvent): void {
+    // N23: Ctrl+Shift+F opens full-text search.
+    if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+      if (event.code === 'KeyF' && !event.repeat) {
+        event.preventDefault();
+        void openSearch();
+      }
+      return;
+    }
     if (!event.ctrlKey || !event.altKey || event.metaKey || event.shiftKey || event.repeat) return;
     if (event.code === 'KeyL') {
       event.preventDefault();
@@ -1281,6 +1361,15 @@
     />
   {/if}
 
+  {#if searchOpen && SearchPanelComponent && dbPath}
+    <SearchPanelComponent
+      dbPath={dbPath}
+      tree={notes.tree}
+      onopen={(hit: SearchHitDto) => void handleSearchOpen(hit)}
+      onclose={() => (searchOpen = false)}
+    />
+  {/if}
+
   <div class="panes" class:dragging class:editor-collapsed={layout.editorCollapsed}>
     <aside
       id={navigationId}
@@ -1322,6 +1411,13 @@
             compact={layout.sidebarCompact}
             active={viewMode === 'graph'}
             onclick={() => void enterPanel('graph')}
+          />
+          <IconLabel
+            icon="search"
+            label="搜索"
+            compact={layout.sidebarCompact}
+            active={searchOpen}
+            onclick={() => void openSearch()}
           />
         </nav>
       </div>

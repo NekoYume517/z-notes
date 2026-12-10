@@ -105,6 +105,22 @@ pub fn route_query(raw: &str) -> Option<RoutedQuery> {
     }
 
     let terms = tokenize(raw);
+    route_terms(&terms)
+}
+
+/// Route an already-tokenised term list (N23).
+///
+/// This is [`route_query`]'s second half, exposed so the syntax parser can hand
+/// over its free-text terms (quoted phrases kept as a single term) without
+/// re-tokenising them. Terms that carry nothing a tokenizer can index are
+/// dropped; if none survive the query is blank.
+pub fn route_terms(terms: &[String]) -> Option<RoutedQuery> {
+    let terms: Vec<String> = terms
+        .iter()
+        .map(|term| term.trim())
+        .filter(|term| is_searchable(term))
+        .map(str::to_string)
+        .collect();
     if terms.is_empty() {
         return None;
     }

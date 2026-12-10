@@ -1157,3 +1157,37 @@ describe('AppShell read-only mind map guard (N75 rework)', () => {
     expect(exit).toContain('void autosave?.flush()');
   });
 });
+
+/* --------------------------------------------------------------------------
+ * N23 — full-text search entry + panel hand-off
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell full-text search entry (N23)', () => {
+  it('adds a sidebar entry and a Ctrl+Shift+F shortcut', () => {
+    expect(APP_SHELL_SOURCE).toContain('label="搜索"');
+    expect(APP_SHELL_SOURCE).toContain('icon="search"');
+    expect(APP_SHELL_SOURCE).toContain('onclick={() => void openSearch()}');
+    expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyF'");
+    expect(APP_SHELL_SOURCE).toContain('event.shiftKey');
+    expect(APP_SHELL_SOURCE).toContain('async function openSearch()');
+  });
+
+  it('loads the panel on demand, never from the first-paint chunk', () => {
+    expect(APP_SHELL_SOURCE).toContain("await import('../search/SearchPanel.svelte')");
+    expect(APP_SHELL_SOURCE).toContain('function ensureSearchPanel');
+    expect(APP_SHELL_SOURCE).toContain('<SearchPanelComponent');
+    // No static import of any search module in the shell.
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/search\//);
+  });
+
+  it('opens a hit in the editor and tries to locate the matched block', () => {
+    expect(APP_SHELL_SOURCE).toContain('function handleSearchOpen');
+    expect(APP_SHELL_SOURCE).toContain('await openNoteById(hit.node_id)');
+    expect(APP_SHELL_SOURCE).toContain("hit.matched === 'body'");
+    expect(APP_SHELL_SOURCE).toContain('function locateSearchHit');
+    expect(APP_SHELL_SOURCE).toContain(
+      'onopen={(hit: SearchHitDto) => void handleSearchOpen(hit)}',
+    );
+    expect(APP_SHELL_SOURCE).toContain('onclose={() => (searchOpen = false)}');
+  });
+});
