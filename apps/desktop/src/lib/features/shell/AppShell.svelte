@@ -193,6 +193,15 @@
   let mindmapOpen = $state(false);
   /** Markdown snapshot handed to the map when it opened (never re-synced). */
   let mindmapMarkdown = $state('');
+  /**
+   * Whether the open map is a read-only outline view.
+   *
+   * `fromNote` only captures headings/lists, so writing that tree back would
+   * erase every paragraph, list, quote, code block and table in the body. When
+   * the note has any block beyond its headings the map opens read-only with a
+   * notice; only pure-outline notes keep the editable write-back path.
+   */
+  let mindmapReadonly = $state(false);
 
   let currentDoc = $state.raw<PMNode | null>(null);
   let showedNoteId = $state<number | null>(null);
@@ -444,37 +453,50 @@
   }
 
   function handleTagFilter(ids: number[]): void {
-    tagFilterIds = ids;
+    // The cross-filter returns every note in the vault for an empty selection,
+    // so "cleared" is not simply `ids.length === 0`. Treat a result that covers
+    // the whole note set (or an empty list) as "no filter": the badge
+    // disappears and the list is no longer narrowed.
+    const noteIds = notes.tree
+      .filter((entry) => entry.node.node_type === 'note')
+      .map((entry) => entry.node.id);
+    const idSet = new Set(ids);
+    const coversEverything =
+      ids.length === noteIds.length && noteIds.every((id) => idSet.has(id));
+    const next = ids.length === 0 || coversEverything ? null : ids;
+    tagFilterIds = next;
+    notes.setFilterNoteIds(next);
   }
 
   /**
    * Enter the mind-map view for the open note.
    *
-   * The source session (if any) is left through its save gate first: the map
-   * reads the shared editor document, which only exists in rich mode. A >5 MB
-   * note still holds the empty placeholder until this point, so its stored
-   * Markdown is parsed once here (never saved by the parse itself).
+   * A >5 MB note is refused: it holds the empty placeholder document until it
+   * is parsed, and rendering/writing the map would bypass the N59 placeholder
+   * protection. Notes with body content open read-only (the map only knows
+   * headings/lists); pure-outline notes stay editable with write-back.
    */
   async function enterMindMap(): Promise<void> {
     if (!editorHost || !currentDoc) return;
+    if (largeDocLevel === 'huge') {
+      setNotice('笔记超过 5 MB，为避免破坏占位保护，无法打开思维导图。');
+      return;
+    }
     if (!(await exitSourceModeIfNeeded())) return;
     if (!MindMapComponent) await ensureMindMap();
     if (!MindMapComponent) {
       setNotice(lazyError ?? '思维导图尚不可用');
       return;
     }
-    let markdown: string;
-    if (hugePlaceholderDoc) {
-      markdown = largeDocMarkdown;
-      try {
-        currentDoc = editorHost.markdownToEditorDoc(markdown).doc;
-        hugePlaceholderDoc = false;
-      } catch (error) {
-        setNotice(`无法解析笔记内容：${errorMessage(error)}`);
-        return;
-      }
-    } else {
-      markdown = editorHost.editorDocToMarkdown(currentDoc).markdown;
+    const markdown = editorHost.editorDocToMarkdown(currentDoc).markdown;
+    // Detect body content lazily (never a static import: the mindmap chunk must
+    // stay out of the first-paint bundle).
+    try {
+      const { hasBodyBeyondHeadings } = await import('../mindmap/fromNote');
+      mindmapReadonly = hasBodyBeyondHeadings(markdown);
+    } catch {
+      // If the guard module cannot load, be conservative and keep it read-only.
+      mindmapReadonly = true;
     }
     mindmapMarkdown = markdown;
     mindmapOpen = true;
@@ -483,6 +505,9 @@
 
   function exitMindMap(): void {
     mindmapOpen = false;
+    // Persist any pending map edit immediately instead of waiting for the
+    // debounce; a read-only map has nothing pending, so this is a no-op there.
+    void autosave?.flush();
   }
 
   async function toggleMindMap(): Promise<void> {
@@ -517,6 +542,7 @@
 
   function closeMindMap(): void {
     mindmapOpen = false;
+    mindmapReadonly = false;
     mindmapMarkdown = '';
   }
 
@@ -1347,7 +1373,12 @@
                   type="button"
                   class="editor-action"
                   aria-pressed={mindmapOpen}
-                  title={mindmapOpen ? '返回编辑' : '以思维导图查看当前笔记'}
+                  disabled={!mindmapOpen && largeDocLevel === 'huge'}
+                  title={largeDocLevel === 'huge'
+                    ? '笔记超过 5 MB，无法打开思维导图（会破坏占位保护）'
+                    : mindmapOpen
+                      ? '返回编辑'
+                      : '以思维导图查看当前笔记'}
                   onclick={() => void toggleMindMap()}
                 >
                   导图
@@ -1392,7 +1423,20 @@
               <div class="editor-body">
                 {#if mindmapOpen}
                   {#if MindMapComponent}
-                    <MindMapComponent markdown={mindmapMarkdown} onchange={handleMindMapChange} />
+                    <div class="mindmap-host">
+                      {#if mindmapReadonly}
+                        <div class="mindmap-readonly" role="status">
+                          这篇笔记含正文，导图仅用于查看大纲，编辑请在正文中进行
+                        </div>
+                      {/if}
+                      <div class="mindmap-host-body">
+                        <MindMapComponent
+                          markdown={mindmapMarkdown}
+                          readonly={mindmapReadonly}
+                          onchange={mindmapReadonly ? undefined : handleMindMapChange}
+                        />
+                      </div>
+                    </div>
                   {:else}
                     <p class="editor-empty" role="status">
                       {lazyError ?? '正在加载思维导图…'}
@@ -1970,6 +2014,30 @@
     flex: 1 1 auto;
     min-width: 0;
     min-height: 0;
+  }
+
+  .mindmap-host {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .mindmap-host-body {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .mindmap-readonly {
+    flex: none;
+    padding: var(--space-2) var(--space-3);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-accent-soft);
+    color: var(--color-text);
+    font-size: var(--text-sm);
   }
 
   .editor-aside {

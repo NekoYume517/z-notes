@@ -11,8 +11,23 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
+import type { NoteSummaryDto } from '../../ipc/bindings';
+import { filterNotes, normalizeFilterIds, NotesStore } from '../../stores/notes.svelte';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(resolve(here, 'NoteList.svelte'), 'utf8');
+
+function summary(id: number, title = `note-${id}`): NoteSummaryDto {
+  return {
+    id,
+    uid: `uid-${id}`,
+    parent_id: null,
+    title,
+    sort: 0,
+    created_at: '2024-01-01T00:00:00.000Z',
+    updated_at: '2024-01-02T00:00:00.000Z',
+  };
+}
 
 describe('NoteList list semantics', () => {
   it('renders a listbox with a labelled, focusable container', () => {
@@ -31,7 +46,7 @@ describe('NoteList list semantics', () => {
 
   it('moves the cursor with the arrow keys over the loaded page', () => {
     expect(source).toContain('navigationKey(event.key)');
-    expect(source).toContain('nextSelectedIndex(current, store.notes.length, key)');
+    expect(source).toContain('nextSelectedIndex(current, listNotes.length, key)');
     expect(source).toContain('scrollRowIntoView(next)');
   });
 
@@ -47,5 +62,87 @@ describe('NoteList list semantics', () => {
     const option = source.split('role="option"')[1].split('</button>')[0];
     expect(option).not.toContain('renameNote');
     expect(option).not.toContain('deleteNote');
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N75 rework — the tag cross-filter must actually narrow the rendered rows.
+ * ---------------------------------------------------------------------- */
+
+describe('NoteList tag filtering', () => {
+  it('filters the loaded page by the store filter set and keeps load-more', () => {
+    expect(source).toContain('store.filteredNotes');
+    expect(source).toContain('const listNotes = $derived(store.filteredNotes)');
+    // The virtual window and the row slice run over the filtered list, not the
+    // raw store page.
+    expect(source).toContain('itemCount: listNotes.length');
+    expect(source).toContain('listNotes.slice(win.start, win.end)');
+    // "Load more" still works: scroll triggers it and an explicit button covers
+    // the filtered-shorter-than-viewport case.
+    expect(source).toContain('store.loadMore()');
+    expect(source).toContain('加载更多');
+  });
+
+  it('explains the filtered count instead of hiding rows silently', () => {
+    expect(source).toContain('store.filterActive');
+    expect(source).toContain('已加载 {store.notes.length} 条中 {listNotes.length} 条匹配');
+    expect(source).toContain("store.filterActive ? '没有匹配此标签的笔记' : '暂无笔记'");
+  });
+});
+
+describe('normalizeFilterIds / filterNotes (pure)', () => {
+  it('treats null, undefined and empty collections as "no filter"', () => {
+    expect(normalizeFilterIds(null)).toBeNull();
+    expect(normalizeFilterIds(undefined)).toBeNull();
+    expect(normalizeFilterIds([])).toBeNull();
+    expect(normalizeFilterIds(new Set<number>())).toBeNull();
+  });
+
+  it('builds a membership set from an id list', () => {
+    const set = normalizeFilterIds([2, 3, 3]);
+    expect(set).not.toBeNull();
+    expect([...(set as Set<number>)].sort()).toEqual([2, 3]);
+  });
+
+  it('returns the same array reference when unfiltered', () => {
+    const notes = [summary(1), summary(2)];
+    expect(filterNotes(notes, null)).toBe(notes);
+  });
+
+  it('keeps only matching loaded rows and drops the rest', () => {
+    const notes = [summary(2), summary(3), summary(5)];
+    expect(filterNotes(notes, new Set([3, 5])).map((n) => n.id)).toEqual([3, 5]);
+    expect(filterNotes(notes, new Set([99]))).toEqual([]);
+  });
+});
+
+describe('NotesStore filter state', () => {
+  it('sets and clears the filter, normalizing empty to null', () => {
+    const store = new NotesStore();
+    expect(store.filterNoteIds).toBeNull();
+    expect(store.filterActive).toBe(false);
+
+    store.setFilterNoteIds([2, 3]);
+    expect(store.filterActive).toBe(true);
+    expect(store.filterNoteIds?.has(3)).toBe(true);
+
+    store.setFilterNoteIds([]);
+    expect(store.filterNoteIds).toBeNull();
+    expect(store.filterActive).toBe(false);
+
+    store.setFilterNoteIds([2]);
+    store.setFilterNoteIds(null);
+    expect(store.filterNoteIds).toBeNull();
+  });
+
+  it('exposes filteredNotes over the loaded page and nothing when cleared', () => {
+    const store = new NotesStore();
+    store.notes = [summary(1), summary(2), summary(3)];
+
+    store.setFilterNoteIds([1, 3]);
+    expect(store.filteredNotes.map((n) => n.id)).toEqual([1, 3]);
+
+    store.setFilterNoteIds(null);
+    expect(store.filteredNotes.map((n) => n.id)).toEqual([1, 2, 3]);
   });
 });

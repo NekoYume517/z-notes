@@ -1064,14 +1064,17 @@ describe('AppShell mind map view (N75)', () => {
   it('offers a toolbar entry that mirrors recycle-bin / graph styling', () => {
     expect(APP_SHELL_SOURCE).toContain('aria-pressed={mindmapOpen}');
     expect(APP_SHELL_SOURCE).toContain('onclick={() => void toggleMindMap()}');
-    expect(APP_SHELL_SOURCE).toContain("title={mindmapOpen ? '返回编辑' : '以思维导图查看当前笔记'}");
+    // The title now also explains why a >5 MB note cannot open the map.
+    expect(APP_SHELL_SOURCE).toContain("'以思维导图查看当前笔记'");
     expect(APP_SHELL_SOURCE).toContain('class="editor-action"');
   });
 
   it('renders the map in the editor area with the open note’s Markdown', () => {
     expect(APP_SHELL_SOURCE).toContain('<MindMapComponent');
     expect(APP_SHELL_SOURCE).toContain('markdown={mindmapMarkdown}');
-    expect(APP_SHELL_SOURCE).toContain('onchange={handleMindMapChange}');
+    // Write-back is only wired for editable (pure-outline) notes; a body note
+    // opens read-only and passes no onchange.
+    expect(APP_SHELL_SOURCE).toContain('onchange={mindmapReadonly ? undefined : handleMindMapChange}');
     expect(APP_SHELL_SOURCE).toContain('mindmapMarkdown = markdown');
     expect(APP_SHELL_SOURCE).toContain('{#if mindmapOpen}');
   });
@@ -1100,5 +1103,57 @@ describe('AppShell link preview hand-off (N76)', () => {
     expect(APP_SHELL_SOURCE).toContain(
       'onopenlink={(noteId: number) => void openNoteById(noteId)}',
     );
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N75 rework — real tag filtering + read-only mind-map guard
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell real tag filtering (N75 rework)', () => {
+  it('drives the shared store filter instead of only badge counts', () => {
+    const body = APP_SHELL_SOURCE.split('function handleTagFilter')[1].split(
+      'async function enterMindMap',
+    )[0];
+    expect(body).toContain('notes.setFilterNoteIds(next)');
+    // An empty selection (or one covering the whole vault) clears to null.
+    expect(body).toContain('coversEverything');
+    expect(body).toContain('ids.length === 0 || coversEverything ? null : ids');
+    // The badge is bound to the same value, so "清除筛选" removes it.
+    expect(APP_SHELL_SOURCE).toContain('{#if tagFilterIds !== null}');
+    expect(APP_SHELL_SOURCE).toContain('标签筛选 {tagFilterIds.length}');
+  });
+
+  it('keeps list filtering in the shared store, not a local array copy', () => {
+    expect(APP_SHELL_SOURCE).toContain('<NoteList store={notes}');
+  });
+});
+
+describe('AppShell read-only mind map guard (N75 rework)', () => {
+  it('detects body content lazily and opens the map read-only with a notice', () => {
+    expect(APP_SHELL_SOURCE).toContain("await import('../mindmap/fromNote')");
+    expect(APP_SHELL_SOURCE).toContain('hasBodyBeyondHeadings(markdown)');
+    expect(APP_SHELL_SOURCE).toContain('mindmapReadonly');
+    expect(APP_SHELL_SOURCE).toContain('这篇笔记含正文，导图仅用于查看大纲，编辑请在正文中进行');
+    // The map gets the readonly flag; onchange is withheld in that mode.
+    expect(APP_SHELL_SOURCE).toContain('readonly={mindmapReadonly}');
+    expect(APP_SHELL_SOURCE).toContain('onchange={mindmapReadonly ? undefined : handleMindMapChange}');
+  });
+
+  it('blocks entering the map for >5 MB notes and disables the button', () => {
+    const enter = APP_SHELL_SOURCE.split('async function enterMindMap')[1].split(
+      'function exitMindMap',
+    )[0];
+    expect(enter).toContain("largeDocLevel === 'huge'");
+    expect(enter).toContain('无法打开思维导图');
+    expect(APP_SHELL_SOURCE).toContain("disabled={!mindmapOpen && largeDocLevel === 'huge'}");
+    expect(APP_SHELL_SOURCE).toContain('笔记超过 5 MB');
+  });
+
+  it('flushes pending edits when leaving the map', () => {
+    const exit = APP_SHELL_SOURCE.split('function exitMindMap')[1].split(
+      'async function toggleMindMap',
+    )[0];
+    expect(exit).toContain('void autosave?.flush()');
   });
 });

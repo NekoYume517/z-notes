@@ -59,16 +59,27 @@
     request?.resolve(value);
   }
 
+  /**
+   * The rows actually rendered: the loaded page narrowed by the active tag
+   * cross-filter. `filteredNotes` returns the same array reference when no
+   * filter is set, so pagination and selection stay cheap in the common case.
+   *
+   * Only the loaded page is filtered — "load more" keeps appending new pages to
+   * `store.notes` (and this re-derives), so a tag match beyond the first page
+   * is never lost.
+   */
+  const listNotes = $derived(store.filteredNotes);
+
   const win = $derived(
     computeVirtualWindow({
       scrollTop,
       viewportHeight,
       rowHeight: ROW_HEIGHT,
-      itemCount: store.notes.length,
+      itemCount: listNotes.length,
       overscan: OVERSCAN,
     }),
   );
-  const visible = $derived(store.notes.slice(win.start, win.end));
+  const visible = $derived(listNotes.slice(win.start, win.end));
 
   /**
    * The id for `aria-activedescendant`, only while that row is rendered.
@@ -81,7 +92,7 @@
   const activeDescendant = $derived.by(() => {
     const id = store.selectedNoteId;
     if (id === null) return undefined;
-    const index = store.notes.findIndex((note) => note.id === id);
+    const index = listNotes.findIndex((note) => note.id === id);
     if (index < 0 || index < win.start || index >= win.end) return undefined;
     return `note-option-${id}`;
   });
@@ -96,7 +107,7 @@
   /** Keep the keyboard cursor (and any restored selection) inside the window. */
   $effect(() => {
     const id = store.selectedNoteId;
-    const index = id === null ? -1 : store.notes.findIndex((note) => note.id === id);
+    const index = id === null ? -1 : listNotes.findIndex((note) => note.id === id);
     if (id === null) {
       scrolledSelection = null;
       return;
@@ -121,7 +132,10 @@
       return;
     }
     // Pull the next page when the viewport nears the end of what is loaded.
-    if (el.scrollTop + el.clientHeight >= store.notes.length * ROW_HEIGHT - ROW_HEIGHT * 6) {
+    // Counted over the rendered rows (the filtered slice when a tag filter is
+    // active); "加载更多" below covers the case where the filtered page is
+    // shorter than the viewport and cannot scroll at all.
+    if (el.scrollTop + el.clientHeight >= listNotes.length * ROW_HEIGHT - ROW_HEIGHT * 6) {
       void store.loadMore();
     }
   }
@@ -155,10 +169,10 @@
     const current =
       store.selectedNoteId === null
         ? -1
-        : store.notes.findIndex((note) => note.id === store.selectedNoteId);
-    const next = nextSelectedIndex(current, store.notes.length, key);
+        : listNotes.findIndex((note) => note.id === store.selectedNoteId);
+    const next = nextSelectedIndex(current, listNotes.length, key);
     if (next === null) return;
-    const note = store.notes[next];
+    const note = listNotes[next];
     if (!note) return;
     event.preventDefault();
     select(note);
@@ -245,9 +259,15 @@
       {store.desc ? '降序' : '升序'}
     </button>
     <button type="button" onclick={() => void createNote()}>新建</button>
-    <span class="count" aria-live="polite">
-      共 {store.notes.length}{store.hasMore ? '+' : ''} 条
-    </span>
+    {#if store.filterActive}
+      <span class="count" aria-live="polite">
+        已加载 {store.notes.length} 条中 {listNotes.length} 条匹配
+      </span>
+    {:else}
+      <span class="count" aria-live="polite">
+        共 {store.notes.length}{store.hasMore ? '+' : ''} 条
+      </span>
+    {/if}
   </div>
 
   {#if store.error}
@@ -255,8 +275,8 @@
   {/if}
 
   <div class="viewport" bind:this={viewportEl} onscroll={handleScroll}>
-    {#if store.notes.length === 0 && !store.loadingNotes}
-      <p class="empty">暂无笔记</p>
+    {#if listNotes.length === 0 && !store.loadingNotes}
+      <p class="empty">{store.filterActive ? '没有匹配此标签的笔记' : '暂无笔记'}</p>
     {:else}
       <div
         class="canvas"
@@ -297,6 +317,17 @@
       <p class="loading">加载中…</p>
     {/if}
   </div>
+
+  {#if store.hasMore}
+    <button
+      type="button"
+      class="load-more"
+      onclick={() => void store.loadMore()}
+      disabled={store.loadingNotes}
+    >
+      加载更多
+    </button>
+  {/if}
 </div>
 
 {#if promptRequest}
@@ -445,5 +476,26 @@
     padding: var(--space-3) var(--space-2);
     color: var(--color-text-muted);
     font-size: var(--text-sm);
+  }
+
+  .load-more {
+    flex: none;
+    margin: 0 var(--space-2) var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-size: var(--text-xs);
+    cursor: pointer;
+  }
+
+  .load-more:hover:not(:disabled) {
+    background: var(--color-surface-muted);
+  }
+
+  .load-more:disabled {
+    color: var(--color-text-muted);
+    cursor: not-allowed;
   }
 </style>

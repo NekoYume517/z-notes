@@ -28,6 +28,39 @@ export type NoteSortKey = 'updated' | 'title' | 'created';
 /** Default page size for the note list. */
 export const DEFAULT_PAGE_SIZE = 50;
 
+/**
+ * Normalize a tag cross-filter result into the store's filter shape.
+ *
+ * * `null` / `undefined` / an empty collection means "no filter" (`null`), so
+ *   clearing a selection returns the list to its unfiltered state.
+ * * A non-empty id collection becomes a membership `Set` for O(1) filtering.
+ *
+ * Pure and exported so the note-list tests can pin the semantics without a
+ * reactive store.
+ */
+export function normalizeFilterIds(
+  ids: Iterable<number> | null | undefined,
+): Set<number> | null {
+  if (!ids) return null;
+  const set = ids instanceof Set ? ids : new Set(ids);
+  return set.size === 0 ? null : set;
+}
+
+/**
+ * Keep only the loaded notes whose id is in the filter set.
+ *
+ * `null` means no filter, so the same array reference is returned (the caller
+ * relies on that to avoid needless re-renders). Only the already-loaded page is
+ * filtered; "load more" still appends to `notes` and this is re-evaluated.
+ */
+export function filterNotes(
+  notes: NoteSummaryDto[],
+  filter: Set<number> | null,
+): NoteSummaryDto[] {
+  if (!filter) return notes;
+  return notes.filter((note) => filter.has(note.id));
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -45,6 +78,15 @@ export class NotesStore {
   selectedNodeId = $state<number | null>(null);
   /** Note selected in the list. */
   selectedNoteId = $state<number | null>(null);
+  /**
+   * Tag cross-filter applied to the loaded note page (N75 rework).
+   *
+   * `null` means "no filter". A non-null set is the exact id allow-list the
+   * tags panel returned; the note list renders only matching loaded rows. Kept
+   * as a `Set` for cheap membership tests and so clearing is a single `null`
+   * assignment (never an empty set that would show "0 matches" forever).
+   */
+  filterNoteIds = $state<Set<number> | null>(null);
 
   sort = $state<NoteSortKey>('updated');
   desc = $state(true);
@@ -70,6 +112,33 @@ export class NotesStore {
   /** The selected row in `notes`, if any. */
   get selectedNote(): NoteSummaryDto | null {
     return this.notes.find((note) => note.id === this.selectedNoteId) ?? null;
+  }
+
+  /** Whether a tag filter is currently narrowing the loaded page. */
+  get filterActive(): boolean {
+    return this.filterNoteIds !== null;
+  }
+
+  /**
+   * The loaded notes after applying the tag filter.
+   *
+   * Returns `notes` unchanged when no filter is set, so the list keeps its
+   * single source of truth; only the already-loaded page is filtered, and
+   * `loadMore` continues to append pages underneath.
+   */
+  get filteredNotes(): NoteSummaryDto[] {
+    return filterNotes(this.notes, this.filterNoteIds);
+  }
+
+  /**
+   * Set (or clear) the tag filter that narrows the loaded note page.
+   *
+   * Passing `null`, `undefined` or an empty collection clears the filter back
+   * to "no filter" so the badge disappears; any non-empty id list becomes the
+   * allow-list. Normalization lives in {@link normalizeFilterIds}.
+   */
+  setFilterNoteIds(ids: Iterable<number> | null | undefined): void {
+    this.filterNoteIds = normalizeFilterIds(ids);
   }
 
   /** Point the store at a database and load its tree and first note page. */

@@ -167,3 +167,35 @@ export function fromNote(markdown: string, options: FromNoteOptions = {}): MindM
   }
   return buildFromHeadings(collectHeadings(lines), options.title);
 }
+
+/**
+ * Whether the note contains any block other than ATX headings.
+ *
+ * The mind-map tree only captures headings (and list items), so writing it back
+ * would drop paragraphs, quotes, lists, tables and code blocks. The host uses
+ * this to decide the entry mode:
+ *
+ * * `false` — a pure outline (only `#`…`######` headings and blank lines): the
+ *   map may stay editable and write back.
+ * * `true` — the note has body content: open the map read-only so the body is
+ *   never rewritten to a heading-only skeleton.
+ *
+ * A fenced code block counts as body content even when empty (its fence lines
+ * are not headings).
+ */
+export function hasBodyBeyondHeadings(markdown: string): boolean {
+  let inFence = false;
+  let sawFence = false;
+  for (const line of splitLines(markdown)) {
+    if (FENCE_RE.test(line)) {
+      sawFence = true;
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) return true; // any line inside a code fence is body
+    if (line.trim() === '') continue;
+    if (HEADING_RE.test(line)) continue;
+    return true; // paragraph / list / quote / table / rule / …
+  }
+  return sawFence;
+}

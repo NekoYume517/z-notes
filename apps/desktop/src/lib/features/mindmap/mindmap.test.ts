@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-import { detectNoteMode, fromNote } from './fromNote';
+import { detectNoteMode, fromNote, hasBodyBeyondHeadings } from './fromNote';
 import { toNote } from './toNote';
 import { buildThemeConfig, type ThemeTokens } from './theme';
 import type { MindMapNode } from './types';
@@ -78,6 +78,34 @@ describe('fromNote fallbacks', () => {
     expect(fromNote('').data.text).toBe('思维导图');
     expect(fromNote('', { title: '未命名' }).data.text).toBe('未命名');
     expect(fromNote('   \n\n').children).toEqual([]);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* hasBodyBeyondHeadings: guard that keeps editing safe (N75 rework)           */
+/* -------------------------------------------------------------------------- */
+
+describe('hasBodyBeyondHeadings', () => {
+  it('treats a pure heading outline as editable (no body)', () => {
+    expect(hasBodyBeyondHeadings('# 项目\n## 目标\n### 关键结果\n')).toBe(false);
+    expect(hasBodyBeyondHeadings('# 只有标题\n\n## 二级\n')).toBe(false);
+    expect(hasBodyBeyondHeadings('')).toBe(false);
+    expect(hasBodyBeyondHeadings('   \n\n')).toBe(false);
+  });
+
+  it('flags a note with prose under a heading', () => {
+    expect(hasBodyBeyondHeadings('# 标题\n\n这里是正文段落。\n')).toBe(true);
+  });
+
+  it('flags lists, quotes and tables as body content', () => {
+    expect(hasBodyBeyondHeadings('# 清单\n- 项目一\n- 项目二\n')).toBe(true);
+    expect(hasBodyBeyondHeadings('# 引用\n> 一句引用\n')).toBe(true);
+    expect(hasBodyBeyondHeadings('# 表格\n| a | b |\n| - | - |\n| 1 | 2 |\n')).toBe(true);
+  });
+
+  it('flags fenced code as body even when empty', () => {
+    expect(hasBodyBeyondHeadings('# 代码\n```\nconst x = 1;\n```\n')).toBe(true);
+    expect(hasBodyBeyondHeadings('# 空代码块\n```\n```\n')).toBe(true);
   });
 });
 
@@ -159,6 +187,21 @@ describe('buildThemeConfig', () => {
     expect(config.root.color).toBe('#ffffff');
     expect(config.second.fillColor).toBe('#161618');
     expect(config.second.borderColor).toBe('#2a2a2e');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Read-only guard: the map must be able to refuse edits (N75 rework)          */
+/* -------------------------------------------------------------------------- */
+
+describe('MindMap readonly mode', () => {
+  const componentSource = readFileSync(join(here, 'MindMap.svelte'), 'utf8');
+
+  it('accepts a readonly prop and forwards it to the library', () => {
+    expect(componentSource).toContain('readonly');
+    expect(componentSource).toContain('readonly: readonly');
+    // It must not hard-disable readonly: editable outline notes still write back.
+    expect(componentSource).not.toContain('readonly: false');
   });
 });
 

@@ -26,9 +26,15 @@
     markdown: string;
     /** Called with regenerated Markdown after the user edits the map. */
     onchange?: (markdown: string) => void;
+    /**
+     * Read-only outline mode. The map is shown but the library refuses edits,
+     * so a note whose body the tree cannot represent is never rewritten down to
+     * just its headings. The host still passes no `onchange` in this mode.
+     */
+    readonly?: boolean;
   }
 
-  let { markdown, onchange }: Props = $props();
+  let { markdown, onchange, readonly = false }: Props = $props();
 
   const THEME_NAME = 'znotes';
   const TOKEN_FALLBACKS: ThemeTokens = {
@@ -113,7 +119,7 @@
         data: fromNote(currentMarkdown),
         theme: THEME_NAME,
         layout: 'mindMap',
-        readonly: false,
+        readonly: readonly,
       }) as MindMapInstance;
 
       instance.on('data_change', () => {
