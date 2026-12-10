@@ -1160,7 +1160,7 @@
       "id": "N48",
       "title": "笔记目录命令与附件 Markdown 往返",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "为编辑器提供 noteDir，并让附件节点能保存进 Markdown 不丢失",
       "contract": "提供返回笔记 vault 相对目录（note_directory）的命令或字段，与 attachments.rs 的 note_directory 规则一致（slugify 规则统一）；附件节点在 Markdown 有稳定表示并能往返（parse/serialize 对称，未知语法保留）；补往返 fixtures 与目录一致性测试",
       "files": [
@@ -1186,8 +1186,8 @@
         "N8"
       ],
       "accept": "cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
-      "commit": "",
-      "note": "返工2提交 4a449a3：仅空白与不平衡括号用尖括号、平衡括号与 <> 裸写、空白+<> 降级 %20；editor 332 passed、md_parse 19、md_roundtrip 7"
+      "commit": "4a449a3",
+      "note": "复核通过（三轮）：note_directory 命令 + 标准 Markdown 往返 + 尖括号规则；caption 与 editor schema 桥接留后续"
     },
     {
       "id": "N49",
@@ -1295,6 +1295,30 @@
       "commit": "",
       "note": "图外任务（N52）",
       "parent": "N52"
+    },
+    {
+      "id": "N54",
+      "title": "附件 caption 与编辑器 schema 桥接",
+      "type": "task",
+      "status": "align",
+      "goal": "让 caption 在编辑器 schema 与 UI 中生效，而不是只在 md 层",
+      "contract": "editor/schema.ts 的 attachment 增加 caption 属性（默认空）；md→editor 适配保留 caption；nodeview 显示 caption 且可编辑（或明确只读展示）；mime 与 caption 同时存在时的序列化规则在两侧一致；补适配器往返测试（md→editor→md 保留 caption）",
+      "files": [
+        "apps/desktop/src/lib/features/editor/schema.ts",
+        "apps/desktop/src/lib/features/editor/nodeviews/attachment.ts",
+        "apps/desktop/src/lib/features/editor/md/parse.ts",
+        "apps/desktop/src/lib/features/editor/md/serialize.ts",
+        "apps/desktop/src/lib/features/editor/attachment.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N48",
+        "N13",
+        "N45"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
+      "commit": "",
+      "note": "图外任务（N48）"
     }
   ]
 }
