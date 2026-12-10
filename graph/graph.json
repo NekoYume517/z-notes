@@ -1832,7 +1832,7 @@
       "id": "N76",
       "title": "编辑器内双链补全与悬停预览",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "输入 [[ 弹出标题补全，悬停链接显示笔记预览",
       "contract": "编辑器中输入 [[ 触发候选浮层（复用 linkLogic 的 findLinkTrigger/rankCompletions，候选来自 completeLinks），上下键选择、回车插入 [[标题]]、Esc 关闭；鼠标悬停已有双链显示 NoteHoverPreview 卡片（延迟 300ms 显示，移开关闭，卡片内可点击跳转）；补全浮层与预览卡片都可键盘操作且有可见 focus；不影响普通输入延迟（p95 <16ms）",
       "files": [
@@ -1847,7 +1847,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor src/lib/features/links && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "提交 361eb08：[[ 补全（防抖 110ms、序列号丢弃过期、IME 不拦截）、悬停预览 300ms 显示并可跳转；620 定向 / 1072 全量通过；插件 2.17KB gzip 独立 chunk"
+      "note": "返工：悬停改命中测试"
     },
     {
       "id": "N77",
