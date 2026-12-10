@@ -228,6 +228,8 @@
   let hoverKey: string | null = null;
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   let hoverCloseTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Trailing hit test owed at the end of the current throttle window. */
+  let hoverMoveTrailing: ReturnType<typeof setTimeout> | undefined;
   let hoverToken = 0;
   let lastPointer = { x: 0, y: 0 };
 
@@ -501,12 +503,26 @@
     }
   }
 
-  /** Close the card after a grace period (the card itself can cancel it). */
+  function cancelHoverMoveTrailing(): void {
+    if (hoverMoveTrailing !== undefined) {
+      clearTimeout(hoverMoveTrailing);
+      hoverMoveTrailing = undefined;
+    }
+  }
+
+  /**
+   * Close the card after a grace period (the card itself can cancel it).
+   *
+   * A miss starts the countdown once. Further misses while it runs must not
+   * re-arm it: the pointer moving off a link and continuing to move within the
+   * paragraph would otherwise postpone the close indefinitely.
+   */
   function scheduleHoverClose(delay = HOVER_CLOSE_DELAY): void {
+    // A pending dwell can no longer open the card once the pointer has left.
     cancelHoverOpen();
     // Invalidate a pending "open" so a slow lookup cannot show a stale card.
     hoverToken += 1;
-    cancelHoverClose();
+    if (hoverCloseTimer !== undefined) return;
     hoverCloseTimer = setTimeout(() => {
       hoverCloseTimer = undefined;
       hover = null;
@@ -521,13 +537,20 @@
   /** Arm the 300 ms dwell timer for a link under the pointer. */
   function armHover(hit: WikiLinkHit): void {
     const key = `${hit.from}:${hit.title}`;
+    const sameLink = hoverKey === key;
     cancelHoverClose();
     // Moving inside the same link must neither restart the dwell timer nor
     // replace the card that is already showing.
-    if (hoverKey === key && (hover !== null || hoverTimer !== undefined)) {
+    if (sameLink && (hover !== null || hoverTimer !== undefined)) {
       return;
     }
     cancelHoverOpen();
+    // Switching links (or arming a fresh one after a close) drops the old card
+    // immediately, so it cannot linger while the new link's dwell runs.
+    if (!sameLink) {
+      hover = null;
+      hoverKey = null;
+    }
     const token = ++hoverToken;
     hoverKey = key;
     hoverTimer = setTimeout(() => {
@@ -536,12 +559,37 @@
     }, HOVER_OPEN_DELAY);
   }
 
+  /**
+   * Whether the pointer is still over the link `hit` describes.
+   *
+   * Used right before showing a card: between arming the dwell and the lookup
+   * resolving, the pointer may have moved (or the surface scrolled), and a card
+   * for an abandoned link must not pop.
+   */
+  function pointerStillOnLink(hit: WikiLinkHit): boolean {
+    const v = view;
+    const kit = linkKit;
+    if (!v || !kit) return true;
+    try {
+      const coords = v.posAtCoords({ left: lastPointer.x, top: lastPointer.y });
+      if (!coords || coords.inside < 0) return false;
+      const current = kit.wikiLinkAt(v.state, coords.pos);
+      return current !== null && current.from === hit.from && current.title === hit.title;
+    } catch {
+      // No layout (jsdom) — trust the armed hit.
+      return true;
+    }
+  }
+
   async function showHover(hit: WikiLinkHit, token: number): Promise<void> {
     const v = view;
     const controller = linkController;
     if (!v || !controller || !dbPath) return;
     const noteId = await controller.resolveTitle(hit.title);
     if (noteId === null || token !== hoverToken) return;
+    // Re-check the pointer after the async lookup: a throttled trailing miss
+    // may only be processed later, and a card for a left link is wrong.
+    if (!pointerStillOnLink(hit)) return;
     let card = HoverPreview;
     if (!card) {
       try {
@@ -566,27 +614,25 @@
   }
 
   /**
-   * Wiki links are plain text, not wrapped in an element, so `mouseover` only
-   * fires when the pointer crosses a block boundary — moving horizontally
-   * inside one paragraph produces none. The pointer is therefore hit-tested
-   * from a throttled `mousemove` instead (no document/decoration changes).
+   * Hit-test the pointer and arm / close the card accordingly.
+   *
+   * `posAtCoords().inside` is negative when the coordinates land on whitespace
+   * outside the document content (the returned `pos` is only the nearest
+   * position). Treating that as a hit would pop a card for a link merely near
+   * the pointer, so it counts as a miss.
    */
-  function onSurfaceMouseMove(event: MouseEvent): void {
-    lastPointer = { x: event.clientX, y: event.clientY };
-    const now = Date.now();
-    if (now - lastHitTestAt < HOVER_MOVE_THROTTLE) return;
+  function hitTestHover(clientX: number, clientY: number): void {
     const v = view;
     const kit = linkKit;
     if (!v || !kit) return;
-    lastHitTestAt = now;
-    let pos: number | null = null;
+    let coords: { pos: number; inside: number } | null = null;
     try {
-      pos = v.posAtCoords({ left: event.clientX, top: event.clientY })?.pos ?? null;
+      coords = v.posAtCoords({ left: clientX, top: clientY });
     } catch {
       // No layout engine (jsdom) — nothing to hover.
       return;
     }
-    const hit = pos === null ? null : kit.wikiLinkAt(v.state, pos);
+    const hit = coords && coords.inside >= 0 ? kit.wikiLinkAt(v.state, coords.pos) : null;
     if (hit) {
       armHover(hit);
       return;
@@ -598,16 +644,51 @@
     }
   }
 
+  /**
+   * Wiki links are plain text, not wrapped in an element, so `mouseover` only
+   * fires when the pointer crosses a block boundary — moving horizontally
+   * inside one paragraph produces none. The pointer is therefore hit-tested
+   * from a throttled `mousemove` instead (no document/decoration changes).
+   *
+   * Leading call runs immediately; a move that arrives inside the throttle
+   * window schedules a trailing call for the end of the window, so the final
+   * position (typically the one that leaves a link) is never dropped.
+   */
+  function onSurfaceMouseMove(event: MouseEvent): void {
+    lastPointer = { x: event.clientX, y: event.clientY };
+    const now = Date.now();
+    const elapsed = now - lastHitTestAt;
+    if (elapsed < HOVER_MOVE_THROTTLE) {
+      if (hoverMoveTrailing !== undefined) clearTimeout(hoverMoveTrailing);
+      hoverMoveTrailing = setTimeout(() => {
+        hoverMoveTrailing = undefined;
+        lastHitTestAt = Date.now();
+        hitTestHover(lastPointer.x, lastPointer.y);
+      }, HOVER_MOVE_THROTTLE - elapsed);
+      return;
+    }
+    lastHitTestAt = now;
+    cancelHoverMoveTrailing();
+    hitTestHover(event.clientX, event.clientY);
+  }
+
   /** Leaving the surface (e.g. onto the card) starts the close grace. */
   function onSurfaceMouseLeave(): void {
+    // A trailing hit test would otherwise fire after the pointer is gone.
+    cancelHoverMoveTrailing();
     if (hover !== null || hoverTimer !== undefined || hoverKey !== null) {
       scheduleHoverClose();
     }
   }
 
   function onSurfaceScroll(): void {
-    if (hover === null) return;
+    // Cancel whatever is showing *or still pending*: a scroll under a waiting
+    // pointer must not let a stale dwell pop a card, and the card's fixed
+    // anchor is stale as soon as the surface scrolls.
+    if (hover === null && hoverTimer === undefined && hoverKey === null) return;
+    cancelHoverMoveTrailing();
     cancelHoverClose();
+    cancelHoverOpen();
     hover = null;
     hoverKey = null;
     hoverToken += 1;
@@ -853,6 +934,7 @@
       }
       cancelHoverOpen();
       cancelHoverClose();
+      cancelHoverMoveTrailing();
       hoverToken += 1;
       hover = null;
       hoverKey = null;

@@ -240,6 +240,20 @@ describe('wikiLinkSpan / linkTarget', () => {
     expect(wikiLinkSpan('前 [[项目]] 后', 0)).toBeNull();
     expect(wikiLinkSpan('a [[x\ny]]', 4)).toBeNull();
   });
+
+  it('does not match the offsets immediately adjacent to a span', () => {
+    // `见 [[项目计划]] 尾`: span covers offsets [4, 8] (payload), start 2, end 10.
+    const text = '见 [[项目计划]] 尾';
+    const span = wikiLinkSpan(text, 6)!;
+    expect(span).toEqual({ inner: '项目计划', start: 2, end: 10 });
+    // Just before the opener and the character right after the closer are not
+    // part of the link (the character at `start - 1` is a space, `end` is a
+    // space as well).
+    expect(wikiLinkSpan(text, span.start - 1)).toBeNull();
+    expect(wikiLinkSpan(text, span.end)).toBeNull();
+    // Positive control: an offset inside the payload is a hit.
+    expect(wikiLinkSpan(text, span.start + 2)).not.toBeNull();
+  });
 });
 
 describe('wikiLinkAt', () => {
@@ -253,6 +267,19 @@ describe('wikiLinkAt', () => {
     const state = stateAt('见 [[项目计划]] 尾');
     expect(wikiLinkAt(state, 1)).toBeNull();
     expect(wikiLinkAt(state, state.doc.content.size)).toBeNull();
+  });
+
+  it('does not match at document positions adjacent to the span boundaries', () => {
+    const text = '见 [[项目计划]] 尾';
+    const state = stateAt(text);
+    const span = wikiLinkSpan(text, 6)!;
+    expect(span).toEqual({ inner: '项目计划', start: 2, end: 10 });
+    // Paragraph content starts at document position 1, so a textblock offset `o`
+    // maps to document position `1 + o`.
+    expect(wikiLinkAt(state, 1 + (span.start - 1))).toBeNull(); // one before the opener
+    expect(wikiLinkAt(state, 1 + span.end)).toBeNull(); // just past the closer
+    // Positive control: a position within the payload resolves to the link.
+    expect(wikiLinkAt(state, 1 + span.start + 2)).not.toBeNull();
   });
 });
 
@@ -560,10 +587,12 @@ const PLAIN_POS = 1;
 
 describe('Editor hover preview', () => {
   // jsdom has no layout engine, so `posAtCoords` cannot resolve an element from
-  // coordinates. The pointer's document position is therefore supplied by the
-  // test; everything after that (mousemove wiring, hit test, timers, card and
-  // its handlers) is the real code under a real mounted Editor.
+  // coordinates. The pointer's document position (and its `inside` flag) are
+  // therefore supplied by the test; everything after that (mousemove wiring,
+  // hit test, timers, card and its handlers) is the real code under a real
+  // mounted Editor.
   let pointerPos = PLAIN_POS;
+  let pointerInside = PLAIN_POS;
   let posSpy: { mockRestore(): void } | null = null;
 
   function hoverApi(onopenlink?: (noteId: number) => void) {
@@ -577,11 +606,20 @@ describe('Editor hover preview', () => {
     return { api, onopenlink };
   }
 
-  async function mountHoverEditor(options: { withOpenLink?: boolean } = {}) {
+  async function mountHoverEditor(
+    options: {
+      withOpenLink?: boolean;
+      /** Custom one-paragraph text (defaults to HOVER_DOC). */
+      text?: string;
+      /** Override the links backend. */
+      api?: LinksApi;
+    } = {},
+  ) {
     pointerPos = PLAIN_POS;
+    pointerInside = PLAIN_POS;
     posSpy = vi.spyOn(EditorView.prototype, 'posAtCoords').mockImplementation(() => ({
       pos: pointerPos,
-      inside: -1,
+      inside: pointerInside,
       affinity: 0,
     }));
     cleanup.push(() => {
@@ -590,12 +628,13 @@ describe('Editor hover preview', () => {
     });
 
     const opened: number[] = [];
-    const { api } = hoverApi();
+    const api = options.api ?? hoverApi().api;
+    const text = options.text ?? HOVER_DOC;
     const target = document.createElement('div');
     document.body.appendChild(target);
     const props: Record<string, unknown> = {
       initialDoc: editorSchema.node('doc', null, [
-        editorSchema.node('paragraph', null, [editorSchema.text(HOVER_DOC)]),
+        editorSchema.node('paragraph', null, [editorSchema.text(text)]),
       ]),
       dbPath: '/vault.db',
       linkApi: api,
@@ -618,9 +657,16 @@ describe('Editor hover preview', () => {
     return { target, surface: surface!, opened };
   }
 
-  /** A real mousemove over the surface, resolving to `pos` via the stub. */
-  function move(surface: HTMLElement, pos: number): void {
+  /**
+   * A real mousemove over the surface, resolving to `pos` via the stub.
+   *
+   * `inside` mirrors `posAtCoords`' `inside` field: a non-negative value means
+   * the coordinates fall within a node of the document; `-1` means they land on
+   * whitespace outside the content.
+   */
+  function move(surface: HTMLElement, pos: number, inside: number = pos): void {
     pointerPos = pos;
+    pointerInside = inside;
     surface.dispatchEvent(
       new MouseEvent('mousemove', { bubbles: true, clientX: 10, clientY: 10 }),
     );
@@ -628,6 +674,11 @@ describe('Editor hover preview', () => {
 
   function hoverCard(target: HTMLElement): Element | null {
     return target.querySelector('.znote-link-hover');
+  }
+
+  /** Title currently rendered inside the hover card, if any. */
+  function hoverTitle(target: HTMLElement): string | null {
+    return target.querySelector('.znote-link-hover .title')?.textContent ?? null;
   }
 
   async function openHover(target: HTMLElement, surface: HTMLElement): Promise<Element> {
@@ -706,6 +757,98 @@ describe('Editor hover preview', () => {
     flushSync();
 
     expect(opened).toEqual([9]);
+    expect(hoverCard(target)).toBeNull();
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* N80: timing races around the hover close/dwell timers                  */
+  /* ---------------------------------------------------------------------- */
+
+  it('keeps a single 200 ms close countdown while the pointer keeps moving off the link', async () => {
+    const { target, surface } = await mountHoverEditor();
+    await openHover(target, surface);
+
+    // Move off the link repeatedly, never resting long enough for a fresh
+    // countdown: each miss must NOT restart the timer, so the card still closes
+    // ~200 ms after the pointer first left the link.
+    for (let i = 0; i < 5; i += 1) {
+      move(surface, PLAIN_POS);
+      await new Promise((resolve) => setTimeout(resolve, 90));
+    }
+    flushSync();
+    expect(hoverCard(target)).toBeNull();
+  });
+
+  it('clears the old card immediately when the pointer moves from one link to another', async () => {
+    const completeLinks = vi.fn(async (_dbPath: string, query: string) => {
+      if (query === 'A') return [{ note_id: 101, title: 'A' }];
+      if (query === 'B') return [{ note_id: 102, title: 'B' }];
+      return [];
+    });
+    const notePreview = vi.fn(async (_dbPath: string, noteId: number) => ({
+      id: noteId,
+      title: noteId === 101 ? '笔记A' : '笔记B',
+      excerpt: '',
+    }));
+    const api = linksApiStub({ completeLinks, notePreview });
+
+    // `[[A]] 和 [[B]]`: A payload begins at text offset 2, B at offset 10.
+    const { target, surface } = await mountHoverEditor({ text: '[[A]] 和 [[B]]', api });
+
+    move(surface, 1 + 2); // inside A
+    await vi.waitFor(() => expect(hoverTitle(target)).toBe('笔记A'), { timeout: 3000 });
+
+    move(surface, 1 + 10); // inside B
+    flushSync();
+    // The A card must not linger while B's dwell runs; right after the switch
+    // it is already gone (or replaced), never stale.
+    expect(hoverTitle(target)).not.toBe('笔记A');
+
+    await vi.waitFor(() => expect(hoverTitle(target)).toBe('笔记B'), { timeout: 3000 });
+  });
+
+  it('does not open for a link the pointer has already left (trailing move wins)', async () => {
+    const { target, surface } = await mountHoverEditor();
+
+    // The first move lands on the link and arms the dwell; the very next move
+    // off the link arrives inside the 80 ms throttle window. If that final
+    // move were dropped, the dwell would pop a card for the abandoned link.
+    move(surface, LINK_POS);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    move(surface, PLAIN_POS);
+
+    // Wait past the 300 ms dwell: no card may appear.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    flushSync();
+    expect(hoverCard(target)).toBeNull();
+  });
+
+  it('does not treat a pointer outside the text block as a link hit', async () => {
+    const { target, surface } = await mountHoverEditor();
+
+    // The coordinates clamp to a position inside the link, but `posAtCoords`
+    // reports `inside === -1` (whitespace just outside the text). That must be
+    // a miss, not a hover.
+    move(surface, LINK_POS, -1);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    flushSync();
+    expect(hoverCard(target)).toBeNull();
+  });
+
+  it('cancels a pending dwell when the surface scrolls before it opens', async () => {
+    const { target, surface } = await mountHoverEditor();
+
+    move(surface, LINK_POS); // arms the 300 ms dwell; no card yet
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    flushSync();
+    expect(hoverCard(target)).toBeNull();
+
+    const section = target.querySelector<HTMLElement>('.znote-surface');
+    section!.dispatchEvent(new Event('scroll'));
+
+    // The pending dwell must be cancelled, so no card pops afterwards.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    flushSync();
     expect(hoverCard(target)).toBeNull();
   });
 });
