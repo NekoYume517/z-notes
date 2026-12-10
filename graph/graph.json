@@ -720,7 +720,7 @@
       "id": "N29",
       "title": "同步服务端与 Docker 部署",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现 axum WebSocket 同步服务端、持久化、健康检查与 compose 部署",
       "contract": "axum WebSocket（实时）；subscribe/update/ack 协议；SQLite/Postgres 持久化；健康检查；docker compose 可起且迁移自动执行；分享端点：匿名 token 访问（无需登录）、默认服务器承载、share token 校验与权限/有效期强制",
       "files": [
@@ -739,7 +739,7 @@
       ],
       "accept": "cargo test -p znotes-server && docker compose -f deploy/docker-compose.yml config",
       "commit": "",
-      "note": "派发子代理执行（独立 crate）",
+      "note": "提交 c6ae417：axum WS、分享 token 哈希与常量时间校验、SQLite 迁移、compose config 通过；cargo test 19 passed；docker build 未执行",
       "parent": "N28"
     },
     {
@@ -906,7 +906,7 @@
       "id": "N37",
       "title": "附件 OCR（可选）",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "图片/PDF 文本提取并写入 FTS，供全文检索",
       "contract": "feature ocr（默认关闭）提供可注入的 OcrEngine trait 与 extract_text 管线；成功文本写入 FTS 供检索；引擎失败/缺失时降级且不阻塞笔记保存；真实识别实现放独立 feature（如 ocr-ocrs，需外部模型），验收不依赖它；测试用假引擎证明入库、可检索与降级三条路径",
       "files": [
@@ -927,7 +927,7 @@
       ],
       "accept": "cargo test -p znotes-core --test ocr --features ocr",
       "commit": "",
-      "note": "暂缓返工派发（等 N16 返工完成再排）；返工：排期：等 N16 返工完成后再派，避免 bindings 并发写",
+      "note": "返工派发：可注入 OcrEngine + FTS 入库 + 降级三路径测试",
       "parent": "N10"
     },
     {
