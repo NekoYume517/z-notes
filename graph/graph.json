@@ -1233,7 +1233,7 @@
       "id": "N51",
       "title": "脚本测试接入 CI 与基准文档同步",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "让 bench-size 与 bench 脚本测试在 CI 自动运行，并修正 BENCHMARK.md 与实现不一致处",
       "contract": "CI 增加 node --test scripts/*.test.mjs 步骤；根 package.json 增加 test:scripts 脚本；BENCHMARK.md 更新 bench-size 输入路径、--require-installer 语义、递归查找与深度上限、setup|installer 优先规则、本地与 CI 口径差异",
       "files": [
@@ -1246,9 +1246,9 @@
         "N49",
         "N5"
       ],
-      "accept": "node --test scripts/bench-size.test.mjs && python -c \"import yaml;yaml.safe_load(open('.github/workflows/ci.yml'))\"",
-      "commit": "",
-      "note": "提交 0618efe：test:scripts + CI 步骤 + BENCHMARK 同步；6 tests 通过"
+      "accept": "pnpm test:scripts && PYTHONUTF8=1 python -c \"import yaml;yaml.safe_load(open('.github/workflows/ci.yml'))\"",
+      "commit": "59f4738",
+      "note": "复核通过；收口修复 59f4738（文档归因 + 显式测试路径，缺文件时 node --test exit 1）"
     },
     {
       "id": "N52",
