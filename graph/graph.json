@@ -580,12 +580,12 @@
       "id": "N22",
       "title": "多选批量、右键菜单与拖拽排序",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现侧边栏与列表的多选、批量操作、右键菜单与拖拽移动排序",
-      "contract": "多选与批量移动/标签/删除；右键菜单；树与列表拖拽移动与排序；拖拽视觉反馈；操作可撤销",
+      "contract": "侧边栏与笔记列表支持多选（Ctrl/Shift 点选、Ctrl+A 全选、Esc 清除）；选中多项时可批量删除（走回收站）、移动、加标签；右键菜单提供打开/重命名/移动/删除/复制链接；树与列表可拖拽移动与同级排序，有拖拽落点视觉反馈；批量操作可一次撤销（或在完成后提供撤销提示）",
       "files": [
-        "apps/desktop/src/lib/features/explorer/dnd/**",
-        "apps/desktop/src/lib/features/notelist/selection/**",
+        "apps/desktop/src/lib/features/explorer/**",
+        "apps/desktop/src/lib/features/notelist/**",
         "apps/desktop/src/lib/components/ContextMenu.svelte"
       ],
       "readonly": [],
@@ -595,19 +595,21 @@
       ],
       "accept": "pnpm vitest run src/lib/features/explorer/dnd src/lib/features/notelist/selection",
       "commit": "",
-      "note": "",
+      "note": "并行派发",
       "parent": "N9"
     },
     {
       "id": "N23",
       "title": "搜索语法扩展与结果高亮",
       "type": "task",
-      "status": "align",
+      "status": "todo",
       "goal": "实现 tag:/path:/ext:/短语/排除语法与命中高亮跳转",
-      "contract": "tag:/path:/ext:/精确短语/-排除；结果高亮区间；跳转定位；非法语法降级为纯文本；500 条 fuzz 无 panic",
+      "contract": "搜索语法：tag:/path:/ext:/精确短语/-排除，非法语法降级为纯文本而非报错，500 条 fuzz 无 panic；**并补全文搜索界面**：侧栏或工具栏搜索入口，输入即搜（防抖），结果列表显示标题+高亮片段+所属目录，回车打开笔记并定位到命中位置，Esc 关闭；空结果给出可操作提示；语法帮助以一行示例呈现",
       "files": [
         "crates/znotes-core/src/search/parser.rs",
-        "apps/desktop/src/lib/features/search/highlight/**",
+        "crates/znotes-core/src/search/**",
+        "apps/desktop/src/lib/features/search/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
         "crates/znotes-core/tests/search_syntax.rs"
       ],
       "readonly": [],
