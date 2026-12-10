@@ -602,7 +602,7 @@
       "id": "N23",
       "title": "搜索语法扩展与结果高亮",
       "type": "task",
-      "status": "check",
+      "status": "todo",
       "goal": "实现 tag:/path:/ext:/短语/排除语法与命中高亮跳转",
       "contract": "搜索语法：tag:/path:/ext:/精确短语/-排除，非法语法降级为纯文本而非报错，500 条 fuzz 无 panic；**并补全文搜索界面**：侧栏或工具栏搜索入口，输入即搜（防抖），结果列表显示标题+高亮片段+所属目录，回车打开笔记并定位到命中位置，Esc 关闭；空结果给出可操作提示；语法帮助以一行示例呈现",
       "files": [
@@ -618,7 +618,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_syntax",
       "commit": "",
-      "note": "提交 39a8aa8：语法解析（tag/path/ext/短语/排除，非法降级、fuzz 不 panic）+ 搜索面板（300ms 防抖、高亮、目录、↑↓回车打开定位、独立 chunk 7.65KB）；search_syntax 10 / 全量 1297 / 主 chunk 43.91KB",
+      "note": "提交 39a8aa8：语法解析（tag/path/ext/短语/排除，非法降级、fuzz 不 panic）+ 搜索面板（300ms 防抖、高亮、目录、↑↓回车打开定位、独立 chunk 7.65KB）；search_syntax 10 / 全量 1297 / 主 chunk 43.91KB；返工：复核不通过：①自由词+过滤条件时结果被静默截断且 has_more=false（1050 命中打标签，limit50 只得 41），单词路径 8 倍放大不足且无重试；②snippet 的 [ ] 标记与正文里字面括号冲突，渲染时吞掉用户括号并错误高亮；③回车定位取 snippet 第一个 [..] 当 needle，遇到字面括号/链接会滚错或滚不到；④Esc 关闭后焦点不归还（无 activeElement 保存/恢复）",
       "parent": "N11"
     },
     {
@@ -1486,7 +1486,7 @@
       "id": "N60",
       "title": "源码模式边角修正与文案校准",
       "type": "task",
-      "status": "check",
+      "status": "todo",
       "goal": "修源码桥接的窄边界与不准确的尺寸提示/注释",
       "contract": "单元格内「反斜杠紧跟竖线」与字面 <br> 的往返稳定；SOURCE_MODE_SIZE_HINT 与 SOURCE_EDITOR_SIZE_HINT 按真实 gzip 校准（约 97.6/137.4 KB）；SourceMode 与 convert 的过时注释更新；SourceMode 提示文案与 lossy_roundtrip 的实际行为一致（保留原文而非降级）",
       "files": [
@@ -1500,7 +1500,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/source",
       "commit": "",
-      "note": "提交 3a326fa：单元格 a\\|b 与字面 <br> 往返稳定（2r+1 反斜杠方案）、SIZE_HINT 按真实 gzip 校准（≈137/98KB）、过时注释更新、lossy 文案与行为一致；source+md 390 / 全量 1321 通过",
+      "note": "提交 3a326fa：单元格 a\\|b 与字面 <br> 往返稳定（2r+1 反斜杠方案）、SIZE_HINT 按真实 gzip 校准（≈137/98KB）、过时注释更新、lossy 文案与行为一致；source+md 390 / 全量 1321 通过；返工：复核核心通过但两处缺项：①行内代码 span 里的字面 <br> 不保真（往返多出一个反斜杠）；②lossy 兜底在「正常打开→首次进源码」路径不可达（sourceByDoc 只被 sourceMarkdownToEditorDoc 填充），真正有损序列化不告警——需修或明确登记",
       "parent": "N15"
     },
     {
