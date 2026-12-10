@@ -41,6 +41,19 @@ describe('SourceMode component', () => {
     expect(source).toContain('onDocChange?.(result.doc)');
   });
 
+  it('bridges debounced source edits to autosave without leaving source mode', () => {
+    expect(source).toContain('onDraftChange?: (doc: PMNode) => void');
+    expect(source).toContain('DRAFT_DEBOUNCE_MS');
+    expect(source).toContain('session.preview()');
+    // The bridge is a preview: the session is only exited by `exitSource`.
+    const inputHandler = source.split('function handleInput')[1].split('function toggle')[0];
+    expect(inputHandler).toContain('session.update(next)');
+    expect(inputHandler).toContain('onDraftChange?.');
+    expect(inputHandler).not.toContain('session.exit()');
+    // The host can also save the raw draft verbatim while the source is open.
+    expect(source).toContain('export function currentMarkdown(): string | null');
+  });
+
   it('renders the source editor only in source mode', () => {
     expect(source).toMatch(/\{#if sourceMode\}[\s\S]*<SourceEditor/);
     expect(source).toMatch(/\{:else if rich\}/);

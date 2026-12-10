@@ -3,5 +3,16 @@
   "identifier": "default",
   "description": "Default capability for the main window",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "opener:default",
+    {
+      "identifier": "opener:allow-open-path",
+      "allow": [
+        { "path": "$APPDATA/vault/**" },
+        { "path": "$DOCUMENT/Z-Notes/**" },
+        { "path": "$HOME/Z-Notes/**" }
+      ]
+    }
+  ]
 }

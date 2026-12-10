@@ -277,6 +277,37 @@ export class NotesStore {
     }
   }
 
+  /**
+   * Apply the new `updated_at` a successful save returned.
+   *
+   * The list summary is loaded page by page and must not be refetched on every
+   * keystroke save: refetching would reset pagination and scroll position. We
+   * patch just the saved row, re-apply the `updated` ordering in memory, and
+   * bump `revision` so derived caches (the backlink graph) still invalidate.
+   */
+  patchSavedNote(id: number, updatedAt: string): void {
+    let changed = false;
+    this.notes = this.notes.map((note) => {
+      if (note.id !== id || note.updated_at === updatedAt) return note;
+      changed = true;
+      return { ...note, updated_at: updatedAt };
+    });
+    if (!changed) return;
+    if (this.sort === 'updated') {
+      const direction = this.desc ? -1 : 1;
+      this.notes = [...this.notes].sort(
+        (a, b) => direction * a.updated_at.localeCompare(b.updated_at),
+      );
+    }
+    if (this.activeNote && this.activeNote.node.id === id) {
+      this.activeNote = {
+        ...this.activeNote,
+        node: { ...this.activeNote.node, updated_at: updatedAt },
+      };
+    }
+    this.revision += 1;
+  }
+
   private patchSummaryTitle(id: number, title: string): void {
     this.notes = this.notes.map((note) =>
       note.id === id ? { ...note, title } : note,

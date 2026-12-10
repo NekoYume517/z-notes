@@ -10,6 +10,7 @@
 
   import type { NoteSummaryDto } from '../../ipc/bindings';
   import type { NotesStore } from '../../stores/notes.svelte';
+  import { navigationKey, nextSelectedIndex } from './listSelection';
   import { computeVirtualWindow, OVERSCAN, ROW_HEIGHT } from './virtualList';
 
   type SortKey = 'updated' | 'title' | 'created';
@@ -66,6 +67,40 @@
   function select(note: NoteSummaryDto): void {
     store.selectNote(note.id);
     onselect?.(note.id);
+  }
+
+  /** Keep the selected row inside the scroller as the keyboard cursor moves. */
+  function scrollRowIntoView(index: number): void {
+    const el = viewportEl;
+    if (!el) return;
+    const top = index * ROW_HEIGHT;
+    const bottom = top + ROW_HEIGHT;
+    if (top < el.scrollTop) {
+      el.scrollTop = top;
+    } else if (bottom > el.scrollTop + el.clientHeight) {
+      el.scrollTop = bottom - el.clientHeight;
+    }
+  }
+
+  /**
+   * Listbox keyboard cursor. Works over the full loaded page, not just the
+   * mounted window, and opens the row the same way a click does so the editor
+   * never disagrees with the highlight.
+   */
+  function handleListKeydown(event: KeyboardEvent): void {
+    const key = navigationKey(event.key);
+    if (key === null) return;
+    const current =
+      store.selectedNoteId === null
+        ? -1
+        : store.notes.findIndex((note) => note.id === store.selectedNoteId);
+    const next = nextSelectedIndex(current, store.notes.length, key);
+    if (next === null) return;
+    const note = store.notes[next];
+    if (!note) return;
+    event.preventDefault();
+    select(note);
+    scrollRowIntoView(next);
   }
 
   function changeSort(event: Event): void {
@@ -151,7 +186,17 @@
     {#if store.notes.length === 0 && !store.loadingNotes}
       <p class="empty">暂无笔记</p>
     {:else}
-      <div class="canvas" style="height: {win.totalHeight}px">
+      <div
+        class="canvas"
+        style="height: {win.totalHeight}px"
+        role="listbox"
+        aria-label="笔记列表"
+        aria-activedescendant={store.selectedNoteId === null
+          ? undefined
+          : `note-option-${store.selectedNoteId}`}
+        tabindex="0"
+        onkeydown={handleListKeydown}
+      >
         {#each visible as note, index (note.id)}
           <div
             class="row"
@@ -159,6 +204,9 @@
           >
             <button
               type="button"
+              id={`note-option-${note.id}`}
+              role="option"
+              aria-selected={store.selectedNoteId === note.id}
               class="item"
               class:selected={store.selectedNoteId === note.id}
               onclick={() => select(note)}

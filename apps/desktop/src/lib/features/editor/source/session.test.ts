@@ -61,6 +61,23 @@ describe('createSourceSession', () => {
     expect(session.doc).toBe(result.doc);
   });
 
+  it('previews the current draft without leaving source mode', () => {
+    const session = createSourceSession();
+    session.enter(doc);
+    const untouched = session.preview();
+    expect(untouched).toBe(doc);
+    expect(session.mode).toBe('source');
+
+    session.update('# Title\n\nkept typing\n');
+    const preview = session.preview();
+    expect(preview).not.toBe(doc);
+    expect(preview.textContent).toBe('Titlekept typing');
+    // The preview must not consume the session: the mode and dirty flag stay.
+    expect(session.mode).toBe('source');
+    expect(session.dirty).toBe(true);
+    expect(session.preview()).toBe(preview);
+  });
+
   it('returns the untouched document when nothing was typed', () => {
     const session = createSourceSession();
     session.enter(doc);

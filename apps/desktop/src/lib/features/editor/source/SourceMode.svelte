@@ -10,7 +10,7 @@
    * This component is loaded through `./lazy` (`import('./SourceMode.svelte')`),
    * so neither it nor the textarea enters the first-paint bundle.
    */
-  import { onMount, type Snippet } from 'svelte';
+  import { onDestroy, onMount, type Snippet } from 'svelte';
   import type { Node as PMNode } from 'prosemirror-model';
 
   import type { SourceIssue } from './convert';
@@ -22,6 +22,14 @@
     doc: PMNode;
     /** Receives the document parsed from the source text on the way back. */
     onDocChange?: (doc: PMNode) => void;
+    /**
+     * Debounced draft notification while still in source mode.
+     *
+     * Autosave and crash snapshots read the host's `currentDoc`; without this
+     * bridge they would keep serving the document from before source mode was
+     * entered until the user leaves it. The session itself is not exited.
+     */
+    onDraftChange?: (doc: PMNode) => void;
     /** The rich editing surface, rendered while in rich-text mode. */
     rich?: Snippet;
     ariaLabel?: string;
@@ -34,11 +42,16 @@
   let {
     doc,
     onDocChange,
+    onDraftChange,
     rich,
     ariaLabel = '编辑器',
     initialSource = false,
     onModeChange,
   }: Props = $props();
+
+  /** Quiet period after the last source keystroke before the draft is parsed. */
+  const DRAFT_DEBOUNCE_MS = 300;
+  let draftTimer: ReturnType<typeof setTimeout> | undefined;
 
   // One session owns the mode transition. It records the serialized baseline on
   // enter, so leaving without edits returns the *same* document object instead
@@ -58,6 +71,10 @@
   }
 
   function exitSource(): void {
+    if (draftTimer !== undefined) {
+      clearTimeout(draftTimer);
+      draftTimer = undefined;
+    }
     const result = session.exit();
     markdown = session.markdown;
     issues = result.issues;
@@ -69,6 +86,12 @@
   function handleInput(next: string): void {
     markdown = next;
     session.update(next);
+    if (!onDraftChange) return;
+    if (draftTimer !== undefined) clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => {
+      draftTimer = undefined;
+      if (sourceMode) onDraftChange?.(session.preview());
+    }, DRAFT_DEBOUNCE_MS);
   }
 
   function toggle(): void {
@@ -81,8 +104,27 @@
     toggle();
   }
 
+  /**
+   * The raw source draft, or null while in rich mode.
+   *
+   * The host saves this verbatim while the source view is open, so a close or
+   * crash cannot lose text that has not yet passed the debounced preview.
+   */
+  export function currentMarkdown(): string | null {
+    return sourceMode ? markdown : null;
+  }
+
   onMount(() => {
     if (initialSource) enterSource();
+  });
+
+  onDestroy(() => {
+    // Timers never outlive the component. The host exits source mode before
+    // flushing on its own unmount/switch paths, so this is cleanup only.
+    if (draftTimer !== undefined) {
+      clearTimeout(draftTimer);
+      draftTimer = undefined;
+    }
   });
 </script>
 

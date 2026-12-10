@@ -169,7 +169,7 @@ describe('parse / serialize', () => {
       sidebarWidth: 300,
       listWidth: 360,
       sidebarCompactPreference: true,
-      selectedNoteId: 'm0',
+      selectedNoteId: 42,
     });
     expect(parseLayout(serializeLayout(state))).toEqual(state);
   });
@@ -274,7 +274,7 @@ describe('LayoutStore', () => {
     store.setSidebarWidth(300);
     store.setListWidth(400);
     store.setSidebarCompactPreference(true);
-    store.selectNote('m0');
+    store.selectNote(42);
 
     const restored = new LayoutStore(storage);
     expect(restored.snapshot()).toEqual({
@@ -283,7 +283,7 @@ describe('LayoutStore', () => {
       sidebarCompactPreference: true,
       listCollapsed: false,
       editorCollapsed: false,
-      selectedNoteId: 'm0',
+      selectedNoteId: 42,
     });
   });
 
@@ -363,7 +363,7 @@ describe('LayoutStore', () => {
     store.setListWidth(470);
     store.toggleSidebar();
     store.toggleList();
-    store.selectNote('m0');
+    store.selectNote(42);
 
     store.reset();
     expect(store.snapshot()).toEqual(DEFAULT_LAYOUT);
@@ -376,7 +376,7 @@ describe('LayoutStore', () => {
     expect(() => {
       store.setSidebarWidth(300);
       store.toggleSidebar();
-      store.selectNote('welcome');
+      store.selectNote(7);
     }).not.toThrow();
   });
 });
@@ -442,7 +442,7 @@ describe('compact preference persistence', () => {
     const storage = createStorage();
     const store = new LayoutStore(storage);
     store.setSidebarCompactPreference(true);
-    store.selectNote('shortcuts');
+    store.selectNote(9);
 
     const snapshot = store.snapshot();
     expect(parseLayout(serializeLayout(snapshot))).toEqual(snapshot);
@@ -519,11 +519,11 @@ describe('note selection', () => {
     const store = new LayoutStore(storage);
     expect(store.selectedNoteId).toBeNull();
 
-    store.selectNote('m0');
-    expect(store.selectedNoteId).toBe('m0');
+    store.selectNote(42);
+    expect(store.selectedNoteId).toBe(42);
 
     const restored = new LayoutStore(storage);
-    expect(restored.selectedNoteId).toBe('m0');
+    expect(restored.selectedNoteId).toBe(42);
   });
 
   it('does not persist transient selection updates', () => {
@@ -531,9 +531,23 @@ describe('note selection', () => {
     const store = new LayoutStore(storage);
     storage.setItem.mockClear();
 
-    store.selectNote('welcome', { persist: false });
-    expect(store.selectedNoteId).toBe('welcome');
+    store.selectNote(7, { persist: false });
+    expect(store.selectedNoteId).toBe(7);
     expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('migrates a numeric-string id from older payloads', () => {
+    const storage = createStorage({
+      [LAYOUT_STORAGE_KEY]: JSON.stringify({ selectedNoteId: '42' }),
+    });
+    expect(new LayoutStore(storage).selectedNoteId).toBe(42);
+  });
+
+  it('drops a non-numeric id so startup never restores garbage', () => {
+    const storage = createStorage({
+      [LAYOUT_STORAGE_KEY]: JSON.stringify({ selectedNoteId: 'm0' }),
+    });
+    expect(new LayoutStore(storage).selectedNoteId).toBeNull();
   });
 });
 
@@ -869,5 +883,39 @@ describe('AppShell panel alignment tokens', () => {
       'border-bottom: var(--border-width) solid var(--color-border)',
     );
     expect(APP_SHELL_SOURCE).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
+  });
+});
+
+describe('AppShell N43 rework contracts', () => {
+  it('opens attachment cards through the Tauri opener plugin, not window.open', () => {
+    expect(APP_SHELL_SOURCE).toContain("from './openExternal'");
+    const handler = APP_SHELL_SOURCE.split('async function handleOpenUrl')[1].split(
+      'function jumpToHeading',
+    )[0];
+    expect(handler).toContain('await openExternal(url)');
+    // Tauri 2 denies new windows by default, so `window.open` must not be the
+    // opener anymore (it silently does nothing in the packaged app).
+    expect(handler).not.toMatch(/window\.open\s*\(/);
+  });
+
+  it('persists the open note and restores it on the next launch', () => {
+    expect(APP_SHELL_SOURCE).toContain('layout.selectNote(noteId)');
+    expect(APP_SHELL_SOURCE).toContain('restoreLastNote()');
+    expect(APP_SHELL_SOURCE).toContain('layout.selectedNoteId');
+    expect(APP_SHELL_SOURCE).toContain('layout.selectNote(null)');
+  });
+
+  it('bridges source-mode drafts to autosave before flushing on teardown', () => {
+    expect(APP_SHELL_SOURCE).toContain('onDraftChange={handleSourceDraftChange}');
+    expect(APP_SHELL_SOURCE).toContain('function handleSourceDraftChange');
+    expect(APP_SHELL_SOURCE).toContain('sourceModeRef?.currentMarkdown?.()');
+    expect(APP_SHELL_SOURCE).toContain('controller.flush().finally(() => controller.dispose())');
+    // The unmount/close path leaves source mode before the flush.
+    expect(APP_SHELL_SOURCE).toContain('if (sourceView) sourceModeRef?.toggleSource?.();');
+  });
+
+  it('surfaces a failed editor/markdown load instead of the empty placeholder', () => {
+    expect(APP_SHELL_SOURCE).toContain('class="editor-error" role="alert"');
+    expect(APP_SHELL_SOURCE).toContain('retryOpenNote');
   });
 });

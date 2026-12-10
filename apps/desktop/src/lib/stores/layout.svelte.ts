@@ -25,7 +25,7 @@ export interface LayoutState {
   /** Whether the editor column is collapsed (width collapses to 0, value is kept). */
   editorCollapsed: boolean;
   /** Currently selected note in the list, or null when nothing is chosen yet. */
-  selectedNoteId: string | null;
+  selectedNoteId: number | null;
 }
 
 export interface LayoutStorage {
@@ -113,9 +113,20 @@ function coerceBoolean(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
 
-function coerceStringOrNull(value: unknown, fallback: string | null): string | null {
-  if (typeof value === 'string') {
+/**
+ * Coerce a persisted note id to a number.
+ *
+ * Notes are addressed by numeric ids. Older payloads may carry a numeric
+ * string (or a now-meaningless symbolic id); numeric strings are migrated and
+ * anything else falls back to `null` so a corrupt value never blocks startup.
+ */
+function coerceNoteIdOrNull(value: unknown, fallback: number | null): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value)) {
     return value;
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed) && Number.isInteger(parsed)) return parsed;
   }
   if (value === null) {
     return null;
@@ -145,7 +156,7 @@ export function normalizeLayout(raw: unknown): LayoutState {
     sidebarCompactPreference,
     listCollapsed: coerceBoolean(source.listCollapsed, DEFAULT_LAYOUT.listCollapsed),
     editorCollapsed: coerceBoolean(source.editorCollapsed, DEFAULT_LAYOUT.editorCollapsed),
-    selectedNoteId: coerceStringOrNull(source.selectedNoteId, DEFAULT_LAYOUT.selectedNoteId),
+    selectedNoteId: coerceNoteIdOrNull(source.selectedNoteId, DEFAULT_LAYOUT.selectedNoteId),
   };
 }
 
@@ -239,7 +250,7 @@ export class LayoutStore {
   sidebarCompactPreference = $state(DEFAULT_LAYOUT.sidebarCompactPreference);
   listCollapsed = $state(DEFAULT_LAYOUT.listCollapsed);
   editorCollapsed = $state(DEFAULT_LAYOUT.editorCollapsed);
-  selectedNoteId = $state<string | null>(DEFAULT_LAYOUT.selectedNoteId);
+  selectedNoteId = $state<number | null>(DEFAULT_LAYOUT.selectedNoteId);
 
   /** Transient viewport constraint, deliberately absent from snapshot/storage. */
   viewportWidth = $state(Number.POSITIVE_INFINITY);
@@ -391,7 +402,7 @@ export class LayoutStore {
     }
   }
 
-  selectNote(id: string | null, options: PersistOptions = {}): void {
+  selectNote(id: number | null, options: PersistOptions = {}): void {
     this.selectedNoteId = id;
     if (options.persist !== false) {
       this.persist();

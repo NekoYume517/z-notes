@@ -38,6 +38,7 @@
   import TrashPanel from '../trash/TrashPanel.svelte';
   import { createTrashApi } from '../trash/trashApi';
   import { installCommandPalette, type PaletteController } from '../palette';
+  import { openExternal } from './openExternal';
   import { CommandRegistry, createDefaultCommands } from '../../commands/registry';
   import {
     CONFLICT_ACTIONS,
@@ -248,6 +249,8 @@
       await notes.setDbPath(info.db_path);
       if (generation !== initGeneration) return;
       initState = 'ready';
+      // Return to the note that was open when the app was last closed.
+      await restoreLastNote();
     } catch (error) {
       if (generation !== initGeneration) return;
       initState = 'error';
@@ -327,6 +330,11 @@
     const wasSaved = saveState.status === 'saved';
     saveState = next;
     if (next.status === 'saved' && !wasSaved) {
+      // Keep the list summary (updated-at ordering) in step with the save;
+      // `mtime` is the note's `updated_at` stamp.
+      if (showedNoteId !== null && next.version) {
+        notes.patchSavedNote(showedNoteId, next.version);
+      }
       void invalidateGraphCache();
     }
   }
@@ -344,6 +352,13 @@
       backend: createTauriAutosaveBackend(path, noteId),
       version: note.node.updated_at,
       getContent: () => {
+        // While the source view is open its raw text is authoritative: it is
+        // what the user sees, including keystrokes newer than the debounced
+        // preview document.
+        if (sourceView) {
+          const draft = sourceModeRef?.currentMarkdown?.();
+          if (typeof draft === 'string') return draft;
+        }
         if (!editorHost || !currentDoc) return '';
         return editorHost.editorDocToMarkdown(currentDoc).markdown;
       },
@@ -395,6 +410,20 @@
     currentDoc = doc;
     editorKey += 1;
     if (!same) autosave?.change();
+  }
+
+  /**
+   * Debounced draft parsed from the source text while still in source mode.
+   *
+   * Without this the crash snapshot and the debounced autosave both read the
+   * stale `currentDoc` until the user leaves source mode, so a window close or
+   * crash could lose the last source edits. The document is mirrored only; the
+   * rich surface is not remounted until the session actually exits.
+   */
+  function handleSourceDraftChange(doc: PMNode): void {
+    if (currentDoc?.eq(doc)) return;
+    currentDoc = doc;
+    autosave?.change();
   }
 
   function handleSourceModeChange(active: boolean): void {
@@ -456,6 +485,11 @@
     void ensureEditorPanels();
   }
 
+  function retryOpenNote(): void {
+    const note = activeNote;
+    if (note) void loadNoteDocument(note);
+  }
+
   async function openNoteById(noteId: number): Promise<void> {
     if (showedNoteId === noteId && currentDoc) {
       viewMode = 'note';
@@ -486,6 +520,27 @@
       setNotice(notes.error ?? '无法打开这条笔记');
       return;
     }
+    // Persist only after the note actually loaded, so a stale id never wins
+    // over a valid previous selection on the next launch.
+    layout.selectNote(noteId);
+    await loadNoteDocument(note);
+  }
+
+  /** Re-open the note persisted by the previous session, if it still exists. */
+  async function restoreLastNote(): Promise<void> {
+    const last = layout.selectedNoteId;
+    // The user may have picked a note while the vault was still bootstrapping.
+    if (last === null || showedNoteId !== null) return;
+    const note = await notes.openNote(last);
+    if (!note) {
+      // The note was deleted (or the vault changed) since last time.
+      layout.selectNote(null);
+      notes.selectNote(null);
+      return;
+    }
+    notes.selectNode(last);
+    notes.selectNote(last);
+    viewMode = 'note';
     await loadNoteDocument(note);
   }
 
@@ -531,13 +586,14 @@
     viewMode = 'note';
   }
 
-  function handleOpenUrl(url: string): void {
+  async function handleOpenUrl(url: string): Promise<void> {
     if (!url) return;
     try {
-      // The attachment card already resolved this to an `asset:` URL or an
-      // http(s) link. Handing it to the OS/browser is the only opener available
-      // without a shell plugin; WebView2 routes it to the default program.
-      window.open(url, '_blank');
+      // The attachment card resolved this to an `asset:` URL or an http(s)
+      // link. `openExternal` sends it to the OS default program through
+      // tauri-plugin-opener; `window.open` is NOT an option here because
+      // Tauri's `OnNewWindow` handler denies it in the packaged app.
+      await openExternal(url);
     } catch (error) {
       setNotice(`无法打开文件：${errorMessage(error)}`);
     }
@@ -655,6 +711,8 @@
 
   function handleBeforeUnload(): void {
     // Commit any edit still sitting in the source session before flushing.
+    // `beforeunload` cannot await: exit is synchronous and the flush is merely
+    // kicked off (the crash snapshot already covers the 500 ms gap).
     if (sourceView) sourceModeRef?.toggleSource?.();
     void autosave?.flush();
   }
@@ -684,6 +742,7 @@
       sourceView = false;
       saveState = initialSaveState();
       editorSessionKey += 1;
+      layout.selectNote(null);
     }
   });
 
@@ -705,10 +764,16 @@
       palette?.destroy();
       palette = null;
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      // Unmount path: leaving source mode parses the draft back into
+      // `currentDoc` synchronously, then the last content is flushed. Dispose
+      // only after the flush settles, otherwise `dispose()` would make the
+      // in-flight `flush()` a no-op and drop the final edit.
+      if (sourceView) sourceModeRef?.toggleSource?.();
       const controller = autosave;
       autosave = null;
-      void controller?.flush();
-      controller?.dispose();
+      if (controller) {
+        void controller.flush().finally(() => controller.dispose());
+      }
       if (noticeTimer !== undefined) clearTimeout(noticeTimer);
     };
   });
@@ -976,6 +1041,7 @@
                       doc={currentDoc}
                       ariaLabel={activeNote.node.title || '笔记'}
                       onDocChange={handleSourceDocChange}
+                      onDraftChange={handleSourceDraftChange}
                       onModeChange={handleSourceModeChange}
                       rich={richEditor}
                     />
@@ -1005,7 +1071,16 @@
           <p class="editor-empty">正在打开笔记库…</p>
         {:else}
           <div class="editor-placeholder">
-            <p>选择笔记开始编辑</p>
+            {#if lazyError}
+              <p class="editor-error" role="alert">{lazyError}</p>
+              {#if activeNote}
+                <button type="button" class="editor-retry" onclick={retryOpenNote}>
+                  重试打开
+                </button>
+              {/if}
+            {:else}
+              <p>选择笔记开始编辑</p>
+            {/if}
             {#if vaultPath}
               <p class="editor-hint">笔记库：{vaultPath}</p>
               <p class="editor-hint">笔记目录：{notesDir || 'notes'}</p>
@@ -1506,6 +1581,32 @@
 
   .editor-placeholder p {
     margin: 0;
+  }
+
+  .editor-placeholder .editor-error {
+    color: var(--color-danger);
+    font-size: var(--text-sm);
+  }
+
+  .editor-retry {
+    align-self: flex-start;
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .editor-retry:hover {
+    background: var(--color-surface-muted);
+  }
+
+  .editor-retry:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .editor-hint {

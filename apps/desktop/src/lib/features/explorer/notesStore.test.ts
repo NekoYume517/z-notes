@@ -212,6 +212,39 @@ describe('NotesStore mutations', () => {
     expect(calls).toContain('listTree');
   });
 
+  it('patches a saved note summary and re-applies the updated ordering', async () => {
+    const { api } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    await store.openNote(2);
+    store.notes = [
+      { ...summary(2, 'Note'), updated_at: '2024-01-02T00:00:00.000Z' },
+      { ...summary(5, 'Other'), updated_at: '2024-01-03T00:00:00.000Z' },
+    ];
+    store.sort = 'updated';
+    store.desc = true;
+    const before = store.revision;
+
+    store.patchSavedNote(2, '2024-01-04T00:00:00.000Z');
+
+    expect(store.notes.map((note) => note.id)).toEqual([2, 5]);
+    expect(store.notes[0].updated_at).toBe('2024-01-04T00:00:00.000Z');
+    expect(store.activeNote?.node.updated_at).toBe('2024-01-04T00:00:00.000Z');
+    expect(store.revision).toBe(before + 1);
+  });
+
+  it('does not bump revision when the stamp is unchanged', async () => {
+    const { api } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    const stamp = store.notes[0].updated_at;
+    const before = store.revision;
+
+    store.patchSavedNote(store.notes[0].id, stamp);
+
+    expect(store.revision).toBe(before);
+  });
+
   it('clears selection when the selected note is deleted', async () => {
     const { api } = makeApi();
     const store = new NotesStore(api);

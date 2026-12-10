@@ -40,6 +40,15 @@ export interface SourceSession {
   readonly doc: PMNode | null;
   enter(doc: PMNode): { markdown: string; issues: SourceIssue[] };
   update(markdown: string): void;
+  /**
+   * Parse the current draft without leaving source mode.
+   *
+   * Hosts use this for the debounced autosave bridge: the editor document can
+   * mirror the draft while the user is still typing in the source view. The
+   * session state is untouched, so the normal `exit()` round-trip (and its
+   * no-loss rule for an unchanged draft) still applies.
+   */
+  preview(): PMNode;
   exit(): { doc: PMNode; issues: SourceIssue[] };
   cancel(): void;
 }
@@ -51,6 +60,8 @@ export function createSourceSession(): SourceSession {
   let baseline = '';
   let issues: SourceIssue[] = [];
   let doc: PMNode | null = null;
+  let previewMarkdown: string | null = null;
+  let previewDoc: PMNode | null = null;
 
   return {
     get mode() {
@@ -81,6 +92,14 @@ export function createSourceSession(): SourceSession {
       if (mode !== 'source') return;
       markdown = next;
     },
+    preview() {
+      if (markdown === baseline && doc !== null) return doc;
+      if (previewDoc !== null && previewMarkdown === markdown) return previewDoc;
+      const result = sourceMarkdownToEditorDoc(markdown);
+      previewMarkdown = markdown;
+      previewDoc = result.doc;
+      return result.doc;
+    },
     exit() {
       // Viewing the source must never change the document: when the draft is
       // untouched, hand back the exact document that was entered.
@@ -94,12 +113,16 @@ export function createSourceSession(): SourceSession {
       issues = result.issues;
       mode = 'rich';
       baseline = markdown;
+      previewMarkdown = null;
+      previewDoc = null;
       return result;
     },
     cancel() {
       markdown = baseline;
       issues = [];
       mode = 'rich';
+      previewMarkdown = null;
+      previewDoc = null;
     },
   };
 }
