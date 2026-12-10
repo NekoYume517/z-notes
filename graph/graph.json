@@ -1797,7 +1797,7 @@
       "id": "N74",
       "title": "Markdown 剩余边角收口",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "记录并修掉反复返工中确认的既有边角",
       "contract": "列表项内部的脚注定义（- item / 缩进 [^1]: def）不被 markdown-it 当链接定义吃掉；缩进代码块保存后不被归一化成围栏（或明确接受并文档化）；空文档规范为单个换行是既定契约需在文档写明；补对应 fixture",
       "files": [
@@ -1811,7 +1811,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 8869fd7：列表内脚注定义可掩码回填（含守卫用例防误判正文）、缩进代码归一化为围栏并钉死、ARCHITECTURE 补往返契约与有损清单；md 390 / 全量 1297 通过",
       "parent": "N58"
     },
     {
