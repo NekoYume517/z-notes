@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use znotes_core::db::block::BlockInput;
 use znotes_core::db::{open_db, Block};
 use znotes_core::note::{self as core_note, Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
 
@@ -42,6 +43,43 @@ impl From<Block> for NoteBlockDto {
             block_type: block.block_type,
             sort: block.sort as i32,
             content: block.content,
+        }
+    }
+}
+
+/// One block supplied to [`save_note`].
+///
+/// This is deliberately not [`NoteBlockDto`]: a save describes the desired
+/// document, so `sort` and `props` may be omitted (the array index and `{}`
+/// stand in) and `id` is advisory because a wholesale replace allocates new
+/// rowids. Pass the existing `uid` to keep a block's identity (links reference
+/// it); omit it for a block the backend should mint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SaveBlockDto {
+    /// Rowid of the stored block this row replaces, if any (ids are re-assigned).
+    pub id: Option<i32>,
+    /// Stable uid to keep; omit to let the backend allocate one.
+    pub uid: Option<String>,
+    pub block_type: String,
+    /// Position within the note; omit to use the array index.
+    pub sort: Option<i32>,
+    pub content: String,
+    /// JSON object of block-specific properties; omit for `{}`.
+    pub props: Option<String>,
+    /// Rowid of the parent block within the same note.
+    pub parent_block_id: Option<i32>,
+}
+
+impl SaveBlockDto {
+    /// Convert to the core input, defaulting `sort` to `index` and props to `{}`.
+    fn into_input(self, index: usize) -> BlockInput {
+        BlockInput {
+            uid: self.uid,
+            parent_block_id: self.parent_block_id.map(i64::from),
+            block_type: self.block_type,
+            sort: self.sort.map(i64::from).unwrap_or(index as i64),
+            content: self.content,
+            props: self.props.unwrap_or_else(|| "{}".to_string()),
         }
     }
 }
@@ -186,6 +224,25 @@ pub fn get_note(db_path: String, id: i32) -> Result<NoteDto, AppError> {
         .map_err(map_tree_error)
 }
 
+/// Replace a note's whole block set and return the stored note.
+///
+/// The replace runs in one transaction: on any error the previous body is left
+/// untouched. `sort` defaults to the array position, `props` to `{}`; an input
+/// `uid` is kept so wiki links survive the save. The node's `updated_at` is
+/// advanced, which is the stamp the N14 versioned save expects back.
+#[tauri::command]
+pub fn save_note(db_path: String, id: i32, blocks: Vec<SaveBlockDto>) -> Result<NoteDto, AppError> {
+    let inputs: Vec<BlockInput> = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(index, block)| block.into_input(index))
+        .collect();
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_note::save_note(&conn, i64::from(id), &inputs)
+        .map(NoteDto::from)
+        .map_err(map_tree_error)
+}
+
 /// Rename a note and return the updated note.
 #[tauri::command]
 pub fn update_note_title(db_path: String, id: i32, title: String) -> Result<NoteDto, AppError> {
@@ -231,6 +288,7 @@ pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
     tauri_specta::collect_commands![
         create_note,
         get_note,
+        save_note,
         update_note_title,
         list_notes,
         note_directory

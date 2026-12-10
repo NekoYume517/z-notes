@@ -29,6 +29,15 @@ export const commands = {
 	createNote: (dbPath: string, parentId: number | null, title: string, content: string | null, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_note", { dbPath, parentId, title, content }, options)),
 	/** Read a note together with its blocks. */
 	getNote: (dbPath: string, id: number, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("get_note", { dbPath, id }, options)),
+	/**
+	 * Replace a note's whole block set and return the stored note.
+	 * 
+	 * The replace runs in one transaction: on any error the previous body is left
+	 * untouched. `sort` defaults to the array position, `props` to `{}`; an input
+	 * `uid` is kept so wiki links survive the save. The node's `updated_at` is
+	 * advanced, which is the stamp the N14 versioned save expects back.
+	 */
+	saveNote: (dbPath: string, id: number, blocks: SaveBlockDto_Deserialize[], options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("save_note", { dbPath, id, blocks }, options)),
 	/** Rename a note and return the updated note. */
 	updateNoteTitle: (dbPath: string, id: number, title: string, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("update_note_title", { dbPath, id, title }, options)),
 	/** List one page of notes, ordered by `sort` and continued from `cursor`. */
@@ -188,6 +197,16 @@ export const commands = {
 	 * page.
 	 */
 	search: (dbPath: string, query: string, limit: number, cursor: string | null, options?: InvokeOptions) => typedError<SearchPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("search", { dbPath, query, limit, cursor }, options)),
+	/**
+	 * Open `path` (or the app-data default vault), initialise it if missing, and
+	 * make it the current vault.
+	 * 
+	 * Steps: resolve the directory → `create_dir_all` → [`Vault::open_or_create`]
+	 * → [`open_db`] on `<vault>/.znotes/index.db` (runs pending migrations) →
+	 * load `config.toml` (falling back to defaults) → remember the layout in
+	 * [`AppState`]. Repeated calls for the same directory are idempotent.
+	 */
+	openVault: (path: string | null, options?: InvokeOptions) => typedError<VaultInfoDto, AppError_Serialize>(__TAURI_INVOKE("open_vault", { path }, options)),
 	/** List every recoverable item, newest deletion first. */
 	listTrash: (dbPath: string, options?: InvokeOptions) => typedError<TrashEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_trash", { dbPath }, options)),
 	/** Soft-delete a node and its subtree into `.znotes/trash`. */
@@ -899,6 +918,65 @@ export type PurgeReportDto = {
 	purged: number,
 };
 
+/**
+ *  One block supplied to [`save_note`].
+ * 
+ *  This is deliberately not [`NoteBlockDto`]: a save describes the desired
+ *  document, so `sort` and `props` may be omitted (the array index and `{}`
+ *  stand in) and `id` is advisory because a wholesale replace allocates new
+ *  rowids. Pass the existing `uid` to keep a block's identity (links reference
+ *  it); omit it for a block the backend should mint.
+ */
+export type SaveBlockDto = SaveBlockDto_Serialize | SaveBlockDto_Deserialize;
+
+/**
+ *  One block supplied to [`save_note`].
+ * 
+ *  This is deliberately not [`NoteBlockDto`]: a save describes the desired
+ *  document, so `sort` and `props` may be omitted (the array index and `{}`
+ *  stand in) and `id` is advisory because a wholesale replace allocates new
+ *  rowids. Pass the existing `uid` to keep a block's identity (links reference
+ *  it); omit it for a block the backend should mint.
+ */
+export type SaveBlockDto_Deserialize = {
+	/**  Rowid of the stored block this row replaces, if any (ids are re-assigned). */
+	id?: number | null,
+	/**  Stable uid to keep; omit to let the backend allocate one. */
+	uid?: string | null,
+	block_type: string,
+	/**  Position within the note; omit to use the array index. */
+	sort?: number | null,
+	content: string,
+	/**  JSON object of block-specific properties; omit for `{}`. */
+	props?: string | null,
+	/**  Rowid of the parent block within the same note. */
+	parent_block_id?: number | null,
+};
+
+/**
+ *  One block supplied to [`save_note`].
+ * 
+ *  This is deliberately not [`NoteBlockDto`]: a save describes the desired
+ *  document, so `sort` and `props` may be omitted (the array index and `{}`
+ *  stand in) and `id` is advisory because a wholesale replace allocates new
+ *  rowids. Pass the existing `uid` to keep a block's identity (links reference
+ *  it); omit it for a block the backend should mint.
+ */
+export type SaveBlockDto_Serialize = {
+	/**  Rowid of the stored block this row replaces, if any (ids are re-assigned). */
+	id: number | null,
+	/**  Stable uid to keep; omit to let the backend allocate one. */
+	uid: string | null,
+	block_type: string,
+	/**  Position within the note; omit to use the array index. */
+	sort: number | null,
+	content: string,
+	/**  JSON object of block-specific properties; omit for `{}`. */
+	props: string | null,
+	/**  Rowid of the parent block within the same note. */
+	parent_block_id: number | null,
+};
+
 /**  Which part of a note matched (`title` | `tag` | `body`). */
 export type SearchHitDto = {
 	/**  Note id. */
@@ -1039,6 +1117,24 @@ export type UntrackedFileDto = {
 	path: string,
 	/**  Size in bytes (saturates at `i32::MAX`, far above any imported file). */
 	size: number,
+};
+
+/**
+ *  The layout of the currently open vault.
+ * 
+ *  `notes_dir` and `capture_dir` are the vault-relative directories from
+ *  `config.toml` (defaults `notes` and `inbox`), not absolute paths: they are
+ *  what the frontend joins onto `vault_path` when it writes Markdown.
+ */
+export type VaultInfoDto = {
+	/**  Canonical vault root directory. */
+	vault_path: string,
+	/**  Absolute path to the index database (`<vault>/.znotes/index.db`). */
+	db_path: string,
+	/**  Default directory for user notes, relative to the vault. */
+	notes_dir: string,
+	/**  Quick-capture directory, relative to the vault. */
+	capture_dir: string,
 };
 
 /**  One attribute value within a query row. */

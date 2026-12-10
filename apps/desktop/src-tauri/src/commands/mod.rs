@@ -16,6 +16,7 @@ pub mod search;
 pub mod tags;
 pub mod trash;
 pub mod tree;
+pub mod vault;
 pub mod views;
 pub mod write;
 

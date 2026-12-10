@@ -17,6 +17,8 @@ use crate::atomic::write_atomic;
 pub const CONFIG_DIR: &str = ".znotes";
 /// Config file name, relative to [`CONFIG_DIR`].
 pub const CONFIG_FILE: &str = "config.toml";
+/// Index database file name, relative to [`CONFIG_DIR`].
+pub const DB_FILE: &str = "index.db";
 
 /// Errors produced while opening a vault or reading/writing its config.
 #[derive(Debug, Error)]
@@ -174,6 +176,14 @@ impl Vault {
     /// Absolute path to `config.toml`.
     pub fn config_path(&self) -> PathBuf {
         self.root.join(CONFIG_DIR).join(CONFIG_FILE)
+    }
+
+    /// Absolute path to the index database (`<vault>/.znotes/index.db`).
+    ///
+    /// The parent directory is not created here; [`crate::db::open_db`] does
+    /// that when it opens the database.
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join(CONFIG_DIR).join(DB_FILE)
     }
 
     /// Load the config, falling back to [`Config::default`] when the file does

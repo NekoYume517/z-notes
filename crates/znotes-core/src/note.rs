@@ -6,6 +6,7 @@
 //!
 //! * [`create_note`] — insert a node plus its first paragraph block atomically.
 //! * [`get_note`] — read a note together with its blocks.
+//! * [`save_note`] — replace a note's whole block set in one transaction.
 //! * [`update_note_title`] — rename the node.
 //! * [`list_notes`] — cursor-paginated summaries ordered by `updated`, `title`
 //!   or `created`.
@@ -16,6 +17,7 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use crate::db::block::{replace_blocks, BlockInput, SaveBlocksError};
 use crate::db::{self, Block, Node};
 use crate::tree::{TreeError, TreeResult};
 
@@ -152,6 +154,60 @@ pub fn get_note(conn: &Connection, id: i64) -> TreeResult<Note> {
     }
     let blocks = db::block::blocks_for_node(conn, id)?;
     Ok(Note { node, blocks })
+}
+
+/// Replace a note's whole block set with `blocks`, in array order.
+///
+/// The editor saves a document as a whole, so this is a wholesale replace: all
+/// existing blocks of `id` are deleted and the supplied rows inserted inside one
+/// transaction. `type`, `content`, `props`, `sort` and `parent_block_id` are kept
+/// as given, and an input `uid` is reused so wiki links keep resolving (see
+/// [`replace_blocks`] for the parent-id mapping).
+///
+/// The node's `updated_at` is advanced with the same SQLite stamp shape
+/// [`crate::recovery::save_note_body`] writes, and strictly past its previous
+/// value, so the N14 version check (`expected_mtime` vs `nodes.updated_at`)
+/// still detects a stale editor after a block save.
+///
+/// A missing, soft-deleted or non-note id is [`TreeError::NotFound`]; a block
+/// tree that cannot be stored (parent outside the note, duplicate uid) is
+/// [`TreeError::Invalid`].
+pub fn save_note(conn: &Connection, id: i64, blocks: &[BlockInput]) -> TreeResult<Note> {
+    // Validates existence, `type = 'note'` and the soft-delete flag.
+    get_note(conn, id)?;
+
+    let tx = conn.unchecked_transaction()?;
+
+    let current: String =
+        tx.query_row("SELECT updated_at FROM nodes WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })?;
+    // Strictly increasing, same `%Y-%m-%dT%H:%M:%fZ` shape as recovery.rs.
+    let next: String = tx.query_row(
+        "SELECT CASE \
+             WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > ?1 \
+             THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             ELSE strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '+0.001 seconds') \
+         END",
+        [&current],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "UPDATE nodes SET updated_at = ?1 WHERE id = ?2",
+        params![next, id],
+    )?;
+
+    replace_blocks(&tx, id, blocks).map_err(map_save_blocks_error)?;
+
+    tx.commit()?;
+    get_note(conn, id)
+}
+
+fn map_save_blocks_error(error: SaveBlocksError) -> TreeError {
+    match error {
+        SaveBlocksError::Invalid(message) => TreeError::Invalid(message),
+        SaveBlocksError::Sqlite(error) => TreeError::Sqlite(error),
+    }
 }
 
 /// Rename a note's node, stamping `updated_at`. Returns the full note.
