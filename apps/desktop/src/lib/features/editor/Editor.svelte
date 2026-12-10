@@ -89,9 +89,15 @@
   import { keymap } from 'prosemirror-keymap';
   import type { Node as PMNode } from 'prosemirror-model';
 
+  import Dialog from '../../components/Dialog.svelte';
+  import {
+    resolvePromptConfig,
+    type PromptDialogConfig,
+    type ResolvedPromptConfig,
+  } from '../../components/promptDialog';
   import { createEmptyDoc, editorSchema } from './schema';
   import { buildKeymap } from './commands/keymap';
-  import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode, applyLink, removeLink, isSelectionInLink } from './commands/marks';
+  import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode, removeLink, isSelectionInLink } from './commands/marks';
   import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
   import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
   import { createNodeViews } from './nodeviews';
@@ -144,6 +150,25 @@
   let active = $state<Record<string, boolean>>({});
   let notice = $state<ImportNotice | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** The link prompt currently on screen, or `null`; the caller awaits it. */
+  let linkRequest = $state<{
+    config: ResolvedPromptConfig;
+    resolve: (values: string[] | null) => void;
+  } | null>(null);
+
+  /** Open the in-app dialog and resolve with one value per field. */
+  function askPrompt(config: PromptDialogConfig): Promise<string[] | null> {
+    return new Promise((resolve) => {
+      linkRequest = { config: resolvePromptConfig(config), resolve };
+    });
+  }
+
+  function settlePrompt(values: string[] | null): void {
+    const request = linkRequest;
+    linkRequest = null;
+    request?.resolve(values);
+  }
 
   /** Resolve stored hrefs to `asset:` URLs for the open vault. */
   let assetResolver = $derived.by(
@@ -317,15 +342,51 @@
     };
   }
 
-  function runLink(): void {
+  async function runLink(): Promise<void> {
     const v = view;
     if (!v) return;
     if (isSelectionInLink(v.state, editorSchema)) {
       exec(removeLink(editorSchema));
       return;
     }
-    const href = typeof window === 'undefined' ? null : window.prompt('链接地址', 'https://');
-    if (href) exec(applyLink(editorSchema, href));
+    const { from, to, empty } = v.state.selection;
+    const selectedText = empty ? '' : v.state.doc.textBetween(from, to, ' ');
+    const values = await askPrompt({
+      title: '插入链接',
+      label: '链接地址',
+      initialValue: 'https://',
+      placeholder: 'https://example.com',
+      confirmLabel: '插入',
+      fields: [
+        {
+          label: '显示文字',
+          initialValue: selectedText,
+          placeholder: '留空则使用链接地址',
+          optional: true,
+        },
+      ],
+    });
+    if (values === null) return;
+    const href = (values[0] ?? '').trim();
+    if (href.length === 0) return;
+    const text = (values[1] ?? '').trim() || href;
+    insertLink(href, text);
+  }
+
+  /** Replace the selection (or the caret) with `text` linked to `href`. */
+  function insertLink(href: string, text: string): void {
+    const v = view;
+    if (!v) return;
+    const { from, to } = v.state.selection;
+    // Keep the selected text (and its inline marks) when the user accepted the
+    // prefilled display text; otherwise the edit replaces the selection.
+    const replace = from === to || text !== v.state.doc.textBetween(from, to, ' ');
+    const tr = replace ? v.state.tr.insertText(text, from, to) : v.state.tr;
+    const end = replace ? from + text.length : to;
+    tr.addMark(from, end, editorSchema.marks.link.create({ href }));
+    tr.setSelection(TextSelection.create(tr.doc, from, end));
+    v.dispatch(tr);
+    v.focus();
   }
 
   const toolbarGroups: ToolbarItem[][] = [
@@ -509,6 +570,14 @@
   {/if}
 
   <section class="znote-surface" bind:this={mountEl} aria-label={ariaLabel}></section>
+
+  {#if linkRequest}
+    <Dialog
+      config={linkRequest.config}
+      onconfirm={(value, extra) => settlePrompt([value, ...extra])}
+      oncancel={() => settlePrompt(null)}
+    />
+  {/if}
 </div>
 
 <style>

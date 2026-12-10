@@ -10,10 +10,12 @@ import { describe, expect, it } from 'vitest';
 import type { TreeEntryDto } from '../ipc/bindings';
 import {
   buildMoveOptions,
+  createPromptFormRequest,
   createPromptRequest,
   DEFAULT_CANCEL_LABEL,
   DEFAULT_CONFIRM_LABEL,
   isPromptSubmittable,
+  isPromptValuesSubmittable,
   parseMoveTarget,
   promptKeyAction,
   resolvePromptConfig,
@@ -92,6 +94,41 @@ describe('resolvePromptConfig', () => {
     });
     expect(config.initialValue).toBe('1');
   });
+
+  it('resolves extra text fields with their own defaults', () => {
+    const config = resolvePromptConfig({
+      title: '插入链接',
+      initialValue: 'https://',
+      fields: [
+        { label: '显示文字', initialValue: '所选文字', optional: true },
+        { label: '备注' },
+      ],
+    });
+    expect(config.control).toBe('text');
+    expect(config.fields).toEqual([
+      { label: '显示文字', initialValue: '所选文字', placeholder: null, optional: true },
+      { label: '备注', initialValue: '', placeholder: null, optional: false },
+    ]);
+  });
+
+  it('uses swatches when a palette is supplied', () => {
+    const config = resolvePromptConfig({
+      title: '设置标签颜色',
+      swatches: ['#111111', '#222222'],
+    });
+    expect(config.control).toBe('swatch');
+    expect(config.swatches).toEqual(['#111111', '#222222']);
+    expect(config.initialValue).toBe('');
+  });
+
+  it('falls back to "no colour" for a swatch prefill outside the palette', () => {
+    const config = resolvePromptConfig({
+      title: '设置标签颜色',
+      initialValue: '#ffffff',
+      swatches: ['#111111'],
+    });
+    expect(config.initialValue).toBe('');
+  });
 });
 
 describe('isPromptSubmittable', () => {
@@ -120,6 +157,39 @@ describe('isPromptSubmittable', () => {
     expect(isPromptSubmittable(select, '2')).toBe(true);
     expect(isPromptSubmittable(select, '3')).toBe(false);
   });
+
+  it('accepts "no colour" or a palette entry for a swatch prompt', () => {
+    const swatch = resolvePromptConfig({
+      title: '颜色',
+      swatches: ['#111111', '#222222'],
+    });
+    expect(isPromptSubmittable(swatch, '')).toBe(true);
+    expect(isPromptSubmittable(swatch, '#111111')).toBe(true);
+    expect(isPromptSubmittable(swatch, '#333333')).toBe(false);
+  });
+});
+
+describe('isPromptValuesSubmittable', () => {
+  it('requires the primary value plus every required extra field', () => {
+    const required = resolvePromptConfig({
+      title: '链接',
+      initialValue: 'https://a',
+      fields: [{ label: '显示文字' }],
+    });
+    expect(isPromptValuesSubmittable(required, ['https://a', '文字'])).toBe(true);
+    expect(isPromptValuesSubmittable(required, ['https://a', '  '])).toBe(false);
+    expect(isPromptValuesSubmittable(required, ['', '文字'])).toBe(false);
+  });
+
+  it('lets optional extra fields stay empty', () => {
+    const optional = resolvePromptConfig({
+      title: '链接',
+      initialValue: 'https://a',
+      fields: [{ label: '显示文字', optional: true }],
+    });
+    expect(isPromptValuesSubmittable(optional, ['https://a', ''])).toBe(true);
+    expect(isPromptValuesSubmittable(optional, ['https://a'])).toBe(true);
+  });
 });
 
 describe('promptKeyAction', () => {
@@ -143,6 +213,24 @@ describe('createPromptRequest', () => {
     request.resolve(null);
     request.resolve('草稿');
     expect(values).toEqual([null, '草稿']);
+  });
+});
+
+describe('createPromptFormRequest', () => {
+  it('settles every field value or null', () => {
+    const settled: (string[] | null)[] = [];
+    const request = createPromptFormRequest(
+      {
+        title: '插入链接',
+        initialValue: 'https://',
+        fields: [{ label: '显示文字', optional: true }],
+      },
+      (values) => settled.push(values),
+    );
+    request.resolve(['https://example.com', '示例']);
+    request.resolve(null);
+    expect(settled).toEqual([['https://example.com', '示例'], null]);
+    expect(request.config.fields).toHaveLength(1);
   });
 });
 

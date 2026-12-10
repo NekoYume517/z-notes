@@ -1,12 +1,10 @@
 /**
  * Dialog contract (N62).
  *
- * As elsewhere in this project, the Vitest setup resolves `svelte` to its
- * server build, so components cannot be mounted and driven through the DOM
- * (see `features/notelist/NoteList.test.ts` for the same note). The component
- * is therefore pinned structurally, while every rule that can be decided
- * without a DOM — defaults, validation, keyboard mapping, move targets — is
- * covered behaviourally in `promptDialog.test.ts`.
+ * Structural checks over `Dialog.svelte`: accessibility wiring, IME guard,
+ * backdrop dismissal and the prompt call sites. The behaviour that needs a
+ * live DOM (mounting, real key events, focus) is covered in
+ * `Dialog.dom.test.ts`; the framework-free rules live in `promptDialog.test.ts`.
  */
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -30,18 +28,22 @@ describe('Dialog accessibility contract', () => {
     expect(source).toContain('pointer-events: none');
   });
 
-  it('traps Tab inside the panel', () => {
+  it('traps Tab inside the panel, including when the panel itself has focus', () => {
     expect(source).toContain("event.key === 'Tab'");
     expect(source).toContain('trapFocus(event)');
+    expect(source).toContain('active === first || active === panel');
+    expect(source).toContain('active === last || active === panel');
     expect(source).toContain('first.focus()');
     expect(source).toContain('last.focus()');
   });
 });
 
 describe('Dialog focus contract', () => {
-  it('focuses the field and selects the prefill on open', () => {
-    expect(source).toContain('field?.focus()');
-    expect(source).toContain('field.select()');
+  it('focuses the first control and selects the prefill on open', () => {
+    expect(source).toContain('const first = controls[0]');
+    expect(source).toContain('first?.focus()');
+    expect(source).toContain('first instanceof HTMLInputElement');
+    expect(source).toContain('first.select()');
   });
 
   it('returns focus to the element that opened it', () => {
@@ -49,13 +51,18 @@ describe('Dialog focus contract', () => {
     expect(source).toContain('previous?.isConnected');
     expect(source).toContain('previous.focus()');
   });
+
+  it('registers the Escape listener only for the dialog lifetime', () => {
+    expect(source).toContain("document.addEventListener('keydown', onDocumentKeydown)");
+    expect(source).toContain("document.removeEventListener('keydown', onDocumentKeydown)");
+  });
 });
 
 describe('Dialog value and keyboard contract', () => {
   it('disables confirm until the value is submittable', () => {
-    expect(source).toContain('const submittable = $derived(isPromptSubmittable(config, value))');
+    expect(source).toContain('const submittable = $derived(isPromptValuesSubmittable(config, values))');
     expect(source).toContain('disabled={!submittable}');
-    expect(source).toContain('if (!submittable)');
+    expect(source).toContain('!submittable');
   });
 
   it('routes Enter to confirm and Escape to cancel', () => {
@@ -67,15 +74,32 @@ describe('Dialog value and keyboard contract', () => {
 
   it('does not confirm while an IME composition is active', () => {
     expect(source).toContain('event.isComposing');
+    expect(source).toContain('event.keyCode === 229');
+    expect(source).toContain('compositionGraceActive()');
+  });
+
+  it('tracks composition start/end and keeps a grace window for WebKit', () => {
+    expect(source).toContain('oncompositionstart={handleCompositionStart}');
+    expect(source).toContain('oncompositionend={handleCompositionEnd}');
+    expect(source).toContain('COMPOSITION_GRACE_MS');
+    expect(source).toContain('ignoreEnterUntil = Date.now() + COMPOSITION_GRACE_MS');
+  });
+
+  it('re-checks the composition state inside submit()', () => {
+    const submitBody = source.slice(source.indexOf('function submit()'), source.indexOf('function focusables()'));
+    expect(submitBody).toContain('compositionGraceActive()');
   });
 
   it('leaves Enter on a select to the native popup / implicit submission', () => {
     expect(source).toContain('event.target instanceof HTMLSelectElement');
   });
 
-  it('cancels only for clicks on the layer itself', () => {
-    expect(source).toContain('event.target === event.currentTarget');
-    expect(source).toContain('onclick={handleBackdrop}');
+  it('cancels only when both press and release happen on the layer', () => {
+    expect(source).toContain('onpointerdown={handleLayerPointerDown}');
+    expect(source).toContain('onpointerup={handleLayerPointerUp}');
+    expect(source).toContain('pressStartedOnLayer = event.target === event.currentTarget');
+    expect(source).toContain('const releasedOnLayer = event.target === event.currentTarget');
+    expect(source).toContain('if (pressedOnLayer && releasedOnLayer)');
   });
 
   it('renders the confirm label verbatim as the action', () => {
@@ -90,6 +114,17 @@ describe('Dialog field rendering', () => {
     expect(source).toContain('<select');
     expect(source).toContain('<input');
     expect(source).toContain('bind:value');
+  });
+
+  it('renders extra fields under the primary control', () => {
+    expect(source).toContain('{#each config.fields as extra, index (index)}');
+    expect(source).toContain('bind:value={values[index + 1]}');
+  });
+
+  it('renders a colour palette instead of a free-form colour input', () => {
+    expect(source).toContain("config.control === 'swatch'");
+    expect(source).toContain('class="dialog-swatches"');
+    expect(source).toContain('aria-pressed={values[0] === swatch}');
   });
 });
 
@@ -109,6 +144,8 @@ describe('prompt call sites', () => {
   const files = [
     resolve(here, '../features/explorer/ExplorerTree.svelte'),
     resolve(here, '../features/notelist/NoteList.svelte'),
+    resolve(here, '../features/editor/Editor.svelte'),
+    resolve(here, '../features/tags/TagsPanel.svelte'),
   ];
 
   it('no longer uses the native window.prompt', () => {
@@ -122,16 +159,23 @@ describe('prompt call sites', () => {
     for (const file of files) {
       const text = readFileSync(file, 'utf8');
       expect(text).toContain("from '../../components/Dialog.svelte'");
-      expect(text).toContain('createPromptRequest');
       expect(text).toContain('<Dialog');
       expect(text).toContain('oncancel={() => settlePrompt(null)}');
+    }
+    // The hosts either use the shared request builder or the form variant.
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8');
+      expect(text).toMatch(/createPromptRequest|resolvePromptConfig/);
     }
   });
 
   it('passes an imperative confirm label at every call site', () => {
-    const explorer = readFileSync(files[0], 'utf8');
-    const notelist = readFileSync(files[1], 'utf8');
+    const [explorer, notelist, editor, tags] = files.map((file) =>
+      readFileSync(file, 'utf8'),
+    );
     expect(explorer.match(/confirmLabel:/g)?.length).toBe(4);
     expect(notelist.match(/confirmLabel:/g)?.length).toBe(2);
+    expect(editor.match(/confirmLabel:/g)?.length).toBe(1);
+    expect(tags.match(/confirmLabel:/g)?.length).toBe(3);
   });
 });

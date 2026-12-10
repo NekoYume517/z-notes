@@ -3,24 +3,32 @@
   //
   // Replaces `window.prompt`, which in a desktop webview shows a native OS box
   // ("localhost:1420 显示") outside the design system. The caller renders this
-  // while a request is open and receives the value through `onconfirm`, or
+  // while a request is open and receives the values through `onconfirm`, or
   // `oncancel` for Escape / backdrop / the cancel button. Everything purely
   // logical (defaults, validation, key mapping) lives in `promptDialog.ts`.
   //
-  // Behaviour: focus enters the field and selects the prefill on open; Enter
-  // confirms; Escape cancels; confirm is disabled while the value is empty;
-  // Tab is trapped inside the panel; focus returns to the trigger on close.
+  // Behaviour: focus enters the first control and selects the prefill on open;
+  // Enter confirms; Escape cancels (also when focus has left the panel);
+  // confirm is disabled while a required value is empty; Tab is trapped inside
+  // the panel; focus returns to the trigger on close.
+  //
+  // IME: WebKit can end a composition and report the very next Enter with
+  // `isComposing === false`, which would commit bare pinyin. The component
+  // therefore tracks `compositionstart` / `compositionend`, ignores Enter for a
+  // short grace period after composition ends, honours the legacy keyCode 229
+  // signal, and re-checks the composition state inside `submit()`.
   import { onMount } from 'svelte';
 
   import {
-    isPromptSubmittable,
+    isPromptValuesSubmittable,
     promptKeyAction,
     type ResolvedPromptConfig,
   } from './promptDialog';
 
   interface Props {
     config: ResolvedPromptConfig;
-    onconfirm: (value: string) => void;
+    /** Primary value plus one entry per `config.fields`, in order. */
+    onconfirm: (value: string, extra: string[]) => void;
     oncancel: () => void;
   }
 
@@ -29,24 +37,64 @@
   const dialogId = $props.id();
   const titleId = `${dialogId}-title`;
   const fieldId = `${dialogId}-field`;
+  const labelId = `${dialogId}-label`;
   const hintId = `${dialogId}-hint`;
+
+  /** How long after `compositionend` an Enter still belongs to the IME. */
+  const COMPOSITION_GRACE_MS = 50;
 
   // The host mounts a fresh Dialog per request, so the prefill is meant to be
   // read once; later config changes do not rewrite what the user is typing.
   // svelte-ignore state_referenced_locally
-  let value = $state(config.initialValue);
-  let field = $state<HTMLInputElement | HTMLSelectElement | null>(null);
-  let panel = $state<HTMLDivElement | null>(null);
+  let values = $state<string[]>([
+    config.initialValue,
+    ...config.fields.map((field) => field.initialValue),
+  ]);
+  let composing = $state(false);
+  let ignoreEnterUntil = 0;
+  let pressStartedOnLayer = false;
 
-  const submittable = $derived(isPromptSubmittable(config, value));
+  let panel = $state<HTMLDivElement | null>(null);
+  /** Focus targets in DOM order: primary control, extra fields, actions. */
+  let controls = $state<(HTMLInputElement | HTMLSelectElement | HTMLButtonElement | null)[]>([]);
+
+  const submittable = $derived(isPromptValuesSubmittable(config, values));
+
+  function compositionGraceActive(): boolean {
+    return composing || Date.now() < ignoreEnterUntil;
+  }
+
+  function extraFieldId(index: number): string {
+    return `${fieldId}-${index + 1}`;
+  }
+
+  function pickPrimary(next: string): void {
+    values[0] = next;
+  }
 
   onMount(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    field?.focus();
-    if (field instanceof HTMLInputElement) {
-      field.select();
+    const first = controls[0];
+    first?.focus();
+    if (first instanceof HTMLInputElement) {
+      first.select();
     }
+    // Escape must work even when focus is not inside the panel (the panel
+    // itself can hold focus, or a click may have moved it); register only for
+    // the lifetime of the dialog and let the panel handler win when it ran.
+    const onDocumentKeydown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      if (promptKeyAction(event.key) !== 'cancel') {
+        return;
+      }
+      event.preventDefault();
+      oncancel();
+    };
+    document.addEventListener('keydown', onDocumentKeydown);
     return () => {
+      document.removeEventListener('keydown', onDocumentKeydown);
       // The row/button that opened the prompt can be gone (renamed notes are
       // re-sorted); only restore focus when the trigger still exists.
       if (previous?.isConnected) {
@@ -56,10 +104,12 @@
   });
 
   function submit(): void {
-    if (!submittable) {
+    // A form submit (implicit Enter or the button) can still land while the
+    // IME is deciding; never commit the draft pinyin.
+    if (compositionGraceActive() || !submittable) {
       return;
     }
-    onconfirm(value);
+    onconfirm(values[0], values.slice(1));
   }
 
   function focusables(): HTMLElement[] {
@@ -81,17 +131,24 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    if (!event.shiftKey && active === last) {
+    // The panel itself has tabindex="-1" and takes focus when the user clicks
+    // empty space inside it. Treat that as both ends so Tab cannot escape to
+    // the page behind the dialog.
+    const atStart = active === first || active === panel;
+    const atEnd = active === last || active === panel;
+    if (!event.shiftKey && atEnd) {
       event.preventDefault();
       first.focus();
-    } else if (event.shiftKey && active === first) {
+    } else if (event.shiftKey && atStart) {
       event.preventDefault();
       last.focus();
     }
   }
 
   function handleKeydown(event: KeyboardEvent): void {
-    if (event.isComposing) {
+    // keyCode 229 is the legacy IME signal: the key belongs to the input
+    // method even when `isComposing` is missing or stale.
+    if (event.isComposing || event.keyCode === 229) {
       return;
     }
     const action = promptKeyAction(event.key);
@@ -101,6 +158,11 @@
       return;
     }
     if (action === 'confirm') {
+      if (compositionGraceActive()) {
+        // Keep Enter from reaching the form's implicit submission below.
+        event.preventDefault();
+        return;
+      }
       // Native controls know Enter better than we do: a focused button
       // activates itself, and on a select Enter may be choosing an option in
       // an open popup — the form's implicit submission covers the closed case.
@@ -119,8 +181,27 @@
     }
   }
 
-  function handleBackdrop(event: MouseEvent): void {
-    if (event.target === event.currentTarget) {
+  function handleCompositionStart(): void {
+    composing = true;
+  }
+
+  function handleCompositionEnd(): void {
+    composing = false;
+    ignoreEnterUntil = Date.now() + COMPOSITION_GRACE_MS;
+  }
+
+  function handleLayerPointerDown(event: PointerEvent): void {
+    // Only a press that starts on the backdrop may dismiss. A drag that starts
+    // inside the panel (selecting text) and ends on the backdrop keeps the
+    // draft; requiring both ends makes that decision.
+    pressStartedOnLayer = event.target === event.currentTarget;
+  }
+
+  function handleLayerPointerUp(event: PointerEvent): void {
+    const releasedOnLayer = event.target === event.currentTarget;
+    const pressedOnLayer = pressStartedOnLayer;
+    pressStartedOnLayer = false;
+    if (pressedOnLayer && releasedOnLayer) {
       oncancel();
     }
   }
@@ -131,7 +212,13 @@
   }
 </script>
 
-<div class="dialog-layer" role="presentation" onclick={handleBackdrop}>
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="dialog-layer"
+  role="presentation"
+  onpointerdown={handleLayerPointerDown}
+  onpointerup={handleLayerPointerUp}
+>
   <div class="dialog-scrim" aria-hidden="true"></div>
   <div
     class="dialog"
@@ -142,32 +229,83 @@
     tabindex="-1"
     bind:this={panel}
     onkeydown={handleKeydown}
+    oncompositionstart={handleCompositionStart}
+    oncompositionend={handleCompositionEnd}
   >
     <form class="dialog-form" onsubmit={handleSubmit}>
       <h2 class="dialog-title" id={titleId}>{config.title}</h2>
 
-      {#if config.label}
-        <label class="dialog-label" for={fieldId}>{config.label}</label>
-      {/if}
-
-      {#if config.control === 'select'}
-        <select id={fieldId} class="dialog-field" bind:this={field} bind:value>
+      {#if config.control === 'swatch'}
+        {#if config.label}
+          <span class="dialog-label" id={labelId}>{config.label}</span>
+        {/if}
+        <div
+          class="dialog-swatches"
+          role="group"
+          aria-labelledby={config.label ? labelId : undefined}
+          aria-label={config.label ? undefined : '颜色'}
+        >
+          <button
+            type="button"
+            class="dialog-swatch dialog-swatch--none"
+            class:selected={values[0] === ''}
+            aria-pressed={values[0] === ''}
+            aria-label="无颜色"
+            title="无颜色"
+            bind:this={controls[0]}
+            onclick={() => pickPrimary('')}
+          ></button>
+          {#each config.swatches ?? [] as swatch (swatch)}
+            <button
+              type="button"
+              class="dialog-swatch"
+              class:selected={values[0] === swatch}
+              style:background={swatch}
+              aria-pressed={values[0] === swatch}
+              aria-label={swatch}
+              title={swatch}
+              onclick={() => pickPrimary(swatch)}
+            ></button>
+          {/each}
+        </div>
+      {:else if config.control === 'select'}
+        {#if config.label}
+          <label class="dialog-label" for={fieldId}>{config.label}</label>
+        {/if}
+        <select id={fieldId} class="dialog-field" bind:this={controls[0]} bind:value={values[0]}>
           {#each config.options ?? [] as option (option.value)}
             <option value={option.value}>{option.label}</option>
           {/each}
         </select>
       {:else}
+        {#if config.label}
+          <label class="dialog-label" for={fieldId}>{config.label}</label>
+        {/if}
         <input
           id={fieldId}
           class="dialog-field"
           type="text"
-          bind:this={field}
-          bind:value
+          bind:this={controls[0]}
+          bind:value={values[0]}
           autocomplete="off"
           spellcheck="false"
           placeholder={config.placeholder ?? undefined}
         />
       {/if}
+
+      {#each config.fields as extra, index (index)}
+        <label class="dialog-label" for={extraFieldId(index)}>{extra.label}</label>
+        <input
+          id={extraFieldId(index)}
+          class="dialog-field"
+          type="text"
+          bind:this={controls[index + 1]}
+          bind:value={values[index + 1]}
+          autocomplete="off"
+          spellcheck="false"
+          placeholder={extra.placeholder ?? undefined}
+        />
+      {/each}
 
       {#if config.hint}
         <p class="dialog-hint" id={hintId}>{config.hint}</p>
@@ -201,7 +339,8 @@
     background: var(--glass-bg);
     -webkit-backdrop-filter: blur(var(--glass-blur));
     backdrop-filter: blur(var(--glass-blur));
-    /* Purely decorative: clicks fall through to the layer, which cancels. */
+    /* Purely decorative: pointer presses fall through to the layer, which
+       dismisses only when they both start and end there. */
     pointer-events: none;
   }
 
@@ -280,6 +419,43 @@
 
   .dialog-field:focus-visible {
     border-color: var(--color-accent);
+    outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset, 2px);
+  }
+
+  .dialog-swatches {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2, 8px);
+  }
+
+  .dialog-swatch {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: var(--border-width, 1px) solid var(--color-border-strong);
+    border-radius: var(--radius-pill, 999px);
+    background: var(--color-surface);
+    cursor: pointer;
+  }
+
+  .dialog-swatch--none {
+    /* Diagonal slash marks "no colour" without inventing a colour value. */
+    background: linear-gradient(
+      to top right,
+      transparent calc(50% - 1px),
+      var(--color-text-subtle) calc(50% - 1px),
+      var(--color-text-subtle) calc(50% + 1px),
+      transparent calc(50% + 1px)
+    );
+  }
+
+  .dialog-swatch.selected {
+    outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset, 2px);
+  }
+
+  .dialog-swatch:focus-visible {
     outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring);
     outline-offset: var(--focus-ring-offset, 2px);
   }

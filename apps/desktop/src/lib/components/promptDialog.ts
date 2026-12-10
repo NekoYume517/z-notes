@@ -10,13 +10,33 @@
 
 import type { TreeEntryDto } from '../ipc/bindings';
 
-/** Text field (names, titles) or a choice list (`select`). */
-export type PromptControl = 'text' | 'select';
+/**
+ * Text field (names, titles), a choice list (`select`), or a colour swatch
+ * grid (`swatch` — a fixed palette, never a free-form value).
+ */
+export type PromptControl = 'text' | 'select' | 'swatch';
 
 /** One row of a `select` prompt. Values are strings, like native option values. */
 export interface PromptOption {
   value: string;
   label: string;
+}
+
+/** An additional text field after the primary one (e.g. link display text). */
+export interface PromptFieldConfig {
+  label?: string;
+  initialValue?: string;
+  placeholder?: string;
+  /** Optional fields may stay empty; required ones block confirm. */
+  optional?: boolean;
+}
+
+/** One additional field with every optional setting filled in. */
+export interface ResolvedPromptField {
+  label: string | null;
+  initialValue: string;
+  placeholder: string | null;
+  optional: boolean;
 }
 
 /** What a caller hands to {@link createPromptRequest}. */
@@ -35,6 +55,13 @@ export interface PromptDialogConfig {
   hint?: string;
   /** Present => render a `select`; absent => render a text input. */
   options?: PromptOption[];
+  /** Extra text fields rendered under the primary one (link address + text). */
+  fields?: PromptFieldConfig[];
+  /**
+   * Fixed colour palette. Present => render swatches instead of a text input;
+   * the empty string is the "no colour" choice.
+   */
+  swatches?: string[];
 }
 
 /** Config with every optional field filled in, as `Dialog.svelte` consumes it. */
@@ -48,6 +75,8 @@ export interface ResolvedPromptConfig {
   hint: string | null;
   options: PromptOption[] | null;
   control: PromptControl;
+  fields: ResolvedPromptField[];
+  swatches: string[] | null;
 }
 
 /**
@@ -65,10 +94,11 @@ export const DEFAULT_CANCEL_LABEL = '取消';
 /** Root option of the move prompt; `''` is the "no parent" sentinel. */
 export const ROOT_OPTION_LABEL = '根节点（顶层）';
 
-/** Fill defaults and pick the control kind (options => select). */
+/** Fill defaults and pick the control kind (options => select, swatches => swatch). */
 export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptConfig {
   const options = config.options ?? null;
-  const control: PromptControl = options ? 'select' : 'text';
+  const swatches = config.swatches ?? null;
+  const control: PromptControl = options ? 'select' : swatches ? 'swatch' : 'text';
   let initialValue = config.initialValue ?? '';
   if (options) {
     const values = options.map((option) => option.value);
@@ -77,6 +107,10 @@ export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptC
       // the user cannot see; fall back to the first option instead.
       initialValue = values[0] ?? '';
     }
+  }
+  if (swatches && initialValue !== '' && !swatches.includes(initialValue)) {
+    // Same for swatches: only a palette entry (or "no colour") can be marked.
+    initialValue = '';
   }
   return {
     title: config.title,
@@ -88,21 +122,49 @@ export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptC
     hint: config.hint ?? null,
     options,
     control,
+    fields: (config.fields ?? []).map((field) => ({
+      label: field.label ?? null,
+      initialValue: field.initialValue ?? '',
+      placeholder: field.placeholder ?? null,
+      optional: field.optional ?? false,
+    })),
+    swatches,
   };
 }
 
 /**
  * Whether the confirm button may fire. Text prompts reject an empty or
- * whitespace-only value; select prompts reject values outside `options`.
+ * whitespace-only value; select prompts reject values outside `options`;
+ * swatch prompts accept the empty string ("no colour") or a palette entry.
  */
 export function isPromptSubmittable(
-  config: Pick<ResolvedPromptConfig, 'control' | 'options'>,
+  config: Pick<ResolvedPromptConfig, 'control' | 'options' | 'swatches'>,
   value: string,
 ): boolean {
   if (config.control === 'select') {
     return (config.options ?? []).some((option) => option.value === value);
   }
+  if (config.control === 'swatch') {
+    return value === '' || (config.swatches ?? []).includes(value);
+  }
   return value.trim().length > 0;
+}
+
+/**
+ * Validation over the whole field list (`values[0]` is the primary value and
+ * `values[1..]` line up with `config.fields`). Required extra fields behave
+ * like the primary text field; optional ones may stay empty.
+ */
+export function isPromptValuesSubmittable(
+  config: Pick<ResolvedPromptConfig, 'control' | 'options' | 'swatches' | 'fields'>,
+  values: readonly string[],
+): boolean {
+  if (!isPromptSubmittable(config, values[0] ?? '')) {
+    return false;
+  }
+  return config.fields.every(
+    (field, index) => field.optional || (values[index + 1] ?? '').trim().length > 0,
+  );
 }
 
 /** Keyboard contract: Enter submits, Escape cancels, nothing else is ours. */
@@ -119,6 +181,24 @@ export function createPromptRequest(
   config: PromptDialogConfig,
   resolve: (value: string | null) => void,
 ): PromptDialogRequest {
+  return { config: resolvePromptConfig(config), resolve };
+}
+
+/**
+ * Request for a prompt with extra fields: the host receives every submitted
+ * value (`[primary, ...extra]`) or `null` on cancel. Same rendering contract as
+ * {@link PromptDialogRequest}, only the settled value is wider.
+ */
+export interface PromptFormRequest {
+  config: ResolvedPromptConfig;
+  resolve: (values: string[] | null) => void;
+}
+
+/** Build the awaitable request for a multi-field prompt. */
+export function createPromptFormRequest(
+  config: PromptDialogConfig,
+  resolve: (values: string[] | null) => void,
+): PromptFormRequest {
   return { config: resolvePromptConfig(config), resolve };
 }
 

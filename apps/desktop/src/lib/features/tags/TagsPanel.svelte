@@ -6,6 +6,12 @@
   // `noteId` is supplied, each row can also tag the current note.
   import { onMount } from 'svelte';
 
+  import Dialog from '../../components/Dialog.svelte';
+  import {
+    createPromptRequest,
+    type PromptDialogConfig,
+    type PromptDialogRequest,
+  } from '../../components/promptDialog';
   import type { TagEntryDto } from '../../ipc/bindings';
   import {
     hasActiveSelection,
@@ -31,6 +37,36 @@
   let matchCount = $state<number | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(true);
+
+  /**
+   * Fixed palette for tag colours. These are user data (stored as #rrggbb),
+   * so they are concrete values rather than theme tokens.
+   */
+  const TAG_COLOR_SWATCHES = [
+    '#e5534b',
+    '#d29922',
+    '#3fb950',
+    '#2f81f7',
+    '#a371f7',
+    '#db61a2',
+    '#8b949e',
+  ];
+
+  /** The prompt currently on screen, or `null`. The caller awaits its value. */
+  let promptRequest = $state<PromptDialogRequest | null>(null);
+
+  /** Open the in-app dialog and resolve with the submitted value. */
+  function askPrompt(config: PromptDialogConfig): Promise<string | null> {
+    return new Promise((resolve) => {
+      promptRequest = createPromptRequest(config, resolve);
+    });
+  }
+
+  function settlePrompt(value: string | null): void {
+    const request = promptRequest;
+    promptRequest = null;
+    request?.resolve(value);
+  }
 
   const visible = $derived(visibleTagEntries(entries, collapsed));
   const collapsible = $derived(pathsWithChildren(entries));
@@ -80,11 +116,24 @@
   }
 
   async function createTag(): Promise<void> {
-    const raw = window.prompt('新标签路径（层级用 / 分隔，如 work/projects）');
+    const raw = await askPrompt({
+      title: '新建标签',
+      label: '标签路径',
+      placeholder: 'work/projects',
+      hint: '层级用 / 分隔，如 work/projects',
+      confirmLabel: '下一步',
+    });
     if (raw === null || raw.trim() === '') {
       return;
     }
-    const color = window.prompt('颜色（#rrggbb，可留空）')?.trim() || null;
+    // Cancelling the colour step mirrors the old native prompt's result: the
+    // tag is still created, just without a colour.
+    const color = (await askPrompt({
+      title: '设置标签颜色',
+      label: '颜色',
+      swatches: TAG_COLOR_SWATCHES,
+      confirmLabel: '应用',
+    }))?.trim() || null;
     try {
       entries = await tagsApi.createTag(dbPath, raw.trim(), color);
       error = null;
@@ -94,7 +143,12 @@
   }
 
   async function renameTag(path: string): Promise<void> {
-    const next = window.prompt('新的标签路径', path);
+    const next = await askPrompt({
+      title: '重命名标签',
+      label: '新的标签路径',
+      initialValue: path,
+      confirmLabel: '重命名',
+    });
     if (next === null || next.trim() === '' || next.trim() === path) {
       return;
     }
@@ -223,6 +277,14 @@
     </ul>
   {/if}
 </div>
+
+{#if promptRequest}
+  <Dialog
+    config={promptRequest.config}
+    onconfirm={(value) => settlePrompt(value)}
+    oncancel={() => settlePrompt(null)}
+  />
+{/if}
 
 <style>
   .tags {
