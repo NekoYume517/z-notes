@@ -300,7 +300,7 @@
       "id": "N11",
       "title": "FTS5 搜索与查询语法",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现 unicode61+trigram 双索引检索、查询解析与分页结果",
       "contract": "FTS5 unicode61+trigram 双索引；按查询长度路由；标题/正文/标签检索；分页与 snippet；10k 笔记 p95 ≤30ms",
       "files": [
@@ -318,7 +318,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "并行派发（与 N55 无文件重叠）",
+      "note": "提交 fa44581：双索引+触发器+路由纯函数、10k 实测 p95 5.2-5.8ms、分页与跨页去重；search_fts 14 passed、core 19 套件全绿",
       "parent": "N10"
     },
     {
