@@ -766,9 +766,9 @@
       "id": "N30",
       "title": "客户端同步状态机与状态 UI",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现离线队列、重连退避与已同步/待上传/冲突状态可视化",
-      "contract": "同步状态机；离线队列持久化；重连指数退避；状态 UI 与实际一致；断网 24h 后重连增量正确",
+      "contract": "客户端同步状态机：idle/connecting/syncing/offline/error 五态与迁移；离线队列持久化并在重连后按序补传；状态 UI 显示当前状态、待传数量与最近一次同步时间；冲突/失败给出可操作提示；补测试：状态迁移、队列持久化与补传、断开重连、错误恢复",
       "files": [
         "apps/desktop/src/lib/features/sync/**",
         "apps/desktop/src-tauri/src/commands/sync.rs",
@@ -778,16 +778,16 @@
       "deps": [
         "N28"
       ],
-      "accept": "pnpm vitest run src/lib/features/sync",
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync && cargo test -p znotes-core --test sync_state",
       "commit": "",
-      "note": "",
+      "note": "并行派发",
       "parent": "N28"
     },
     {
       "id": "N31",
       "title": "端到端加密",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现 Argon2id 密钥派生与 XChaCha20-Poly1305 文档加密",
       "contract": "Argon2id 派生；XChaCha20-Poly1305 按 doc 加密；服务端零明文；密钥仅内存；关闭开关时行为与未启用一致",
       "files": [
@@ -803,7 +803,7 @@
       ],
       "accept": "cargo test -p znotes-sync --features crypto",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 c598031：MasterKey→HKDF→加密/MAC/会话密钥、XChaCha20-Poly1305、X25519 密钥信封、Envelope 自描述、篡改必失败、密钥零化；crypto 13 passed、sync 25 passed",
       "parent": "N28"
     },
     {
@@ -1486,7 +1486,7 @@
       "id": "N60",
       "title": "源码模式边角修正与文案校准",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "修源码桥接的窄边界与不准确的尺寸提示/注释",
       "contract": "单元格内「反斜杠紧跟竖线」与字面 <br> 的往返稳定；SOURCE_MODE_SIZE_HINT 与 SOURCE_EDITOR_SIZE_HINT 按真实 gzip 校准（约 97.6/137.4 KB）；SourceMode 与 convert 的过时注释更新；SourceMode 提示文案与 lossy_roundtrip 的实际行为一致（保留原文而非降级）",
       "files": [
@@ -1500,7 +1500,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/source",
       "commit": "",
-      "note": "图外任务（N15）",
+      "note": "并行派发",
       "parent": "N15"
     },
     {
