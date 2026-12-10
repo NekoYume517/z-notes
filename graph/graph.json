@@ -1514,15 +1514,15 @@
       "id": "N62",
       "title": "替换原生弹窗为应用内对话框",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "新建/重命名/移动不再弹浏览器原生输入框，改为应用内对话框",
-      "contract": "用应用内对话框替换全部 window.prompt（新建文件夹/新建笔记/重命名/移动节点，共 6 处）；对话框标题为问题本身、按钮写具体动作、支持默认值预填与回车确认、Esc 取消、空输入时按钮禁用；焦点进入输入框且可见 focus 环；样式使用现有设计令牌",
+      "contract": "用应用内对话框替换全部 window.prompt（新建文件夹/新建笔记/重命名/移动，以及编辑器插入链接、标签新建/改名/颜色，共 10 处）；对话框标题为问题本身、按钮写具体动作、支持默认值预填与回车确认、Esc 与遮罩取消、空输入禁用确认；中文输入法组合期间回车不得提交（含 WebKit 下 compositionend 后立刻回车的兜底）；遮罩按下与松开都在面板外才取消（面板内拖选到遮罩上松开不得关闭）；Tab 焦点锁在面板内、焦点落在面板自身时按首尾处理、关闭后焦点回到触发元素；样式用现有设计令牌",
       "files": [
+        "apps/desktop/src/lib/components/**",
         "apps/desktop/src/lib/features/explorer/ExplorerTree.svelte",
         "apps/desktop/src/lib/features/notelist/NoteList.svelte",
-        "apps/desktop/src/lib/components/Dialog.svelte",
-        "apps/desktop/src/lib/components/promptDialog.ts",
-        "apps/desktop/src/lib/components/*.test.ts"
+        "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/tags/TagsPanel.svelte"
       ],
       "readonly": [],
       "deps": [
@@ -1530,7 +1530,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/components && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "提交 10b0bf6：Dialog 组件 + 六处替换（移动改为文件夹选择器）；components/explorer/notelist 69 passed、svelte-check 0",
+      "note": "返工：剩余 4 处 + IME/遮罩/焦点 + DOM 测试",
       "parent": "N43"
     },
     {
