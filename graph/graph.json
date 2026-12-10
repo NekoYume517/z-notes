@@ -375,7 +375,7 @@
       "id": "N14",
       "title": "自动保存、冲突检测与崩溃恢复",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现 500ms 防抖保存、mtime 冲突检测与 5s 崩溃快照恢复",
       "contract": "500ms 防抖保存；携带 expected_mtime 检测外部修改返回 CONFLICT；5s 快照；启动时提示恢复；保存状态事件驱动微反馈",
       "files": [
@@ -391,20 +391,22 @@
         "N6"
       ],
       "accept": "cargo test -p znotes-core --test autosave_recovery && pnpm vitest run src/lib/features/editor/autosave",
-      "commit": "",
-      "note": "提交 556c9c4：500ms 防抖+保存中排队、CAS 版本冲突、5s 原子草稿、启动恢复、状态机；autosave_recovery 18 passed、core 155 passed（干净 worktree）",
+      "commit": "556c9c4",
+      "note": "复核通过：18/155/27 测试全绿；三处中低风险（BUSY_SNAPSHOT 未映射 CONFLICT、后端无条件删草稿、跨连接无测试）转 N56",
       "parent": "N13"
     },
     {
       "id": "N15",
       "title": "源码模式、大纲与字数",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "按需加载 CodeMirror 6 源码模式，并提供大纲跳转与字数统计",
-      "contract": "CodeMirror6 懒加载源码模式；切换保持内容一致；大纲提取与点击跳转；中英文混合字数统计",
+      "contract": "CodeMirror 6 懒加载源码模式（@codemirror/state、view、lang-markdown，独立 chunk，不进首屏）；SourceMode 必须经 createSourceSession：未改动退出返回同一 doc，编辑后退出才重建；切换往返无损：列表项多段落、内容含反引号围栏的代码块、表格单元格内行内代码与引号标题、图片 alt 转义方括号均需保持；大纲提取与点击跳转（pos 过期需校验）；中英文混合字数统计与代码块单列；补上述失败用例的回归测试",
       "files": [
         "apps/desktop/src/lib/features/editor/source/**",
-        "apps/desktop/src/lib/features/editor/outline/**"
+        "apps/desktop/src/lib/features/editor/outline/**",
+        "apps/desktop/package.json",
+        "pnpm-lock.yaml"
       ],
       "readonly": [],
       "deps": [
@@ -412,7 +414,7 @@
       ],
       "accept": "pnpm vitest run src/lib/features/editor/source src/lib/features/editor/outline",
       "commit": "",
-      "note": "提交 648f1e7：源码模式（共享 doc、未改动不降级）、大纲、中英文与代码块分开计数；source+outline 86 passed、editor 回归 466 passed",
+      "note": "返工：CodeMirror 6 + session 接入 + 往返无损",
       "parent": "N13"
     },
     {
@@ -1354,6 +1356,29 @@
       "accept": "cargo test -p znotes-core --test note_save && cargo test -p znotes-core --test trash && cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
       "note": "执行代理按规则停止：N21 未合入（trash 代码不在工作树）、bindings 正被 N11/N14/N19 并发写，未写任何文件；返工：阻塞解除前不派：需先合并 N21，并等 N11/N14/N19 提交、工作树干净后重派"
+    },
+    {
+      "id": "N56",
+      "title": "自动保存健壮性：IMMEDIATE 事务、条件删草稿、跨连接测试",
+      "type": "task",
+      "status": "align",
+      "goal": "把复核发现的三处中低风险修掉，让冲突与草稿在并发下也安全",
+      "contract": "CAS 改用 begin_immediate（或 unchecked_transaction_with_behavior(Immediate)），使并发写锁升级返回 CONFLICT 而不是 Internal/BUSY_SNAPSHOT；write_note 仅在草稿 saved_at <= 新 stamp 时删草稿；补跨连接 CAS 测试（两连接真实 SQLite，断言 CONFLICT 且数据未覆盖）、保存与草稿并发顺序测试、flush 在 error/conflict 态的行为测试",
+      "files": [
+        "crates/znotes-core/src/recovery.rs",
+        "crates/znotes-core/src/db/mod.rs",
+        "crates/znotes-core/src/db/block.rs",
+        "apps/desktop/src-tauri/src/commands/write.rs",
+        "crates/znotes-core/tests/autosave_recovery.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N14"
+      ],
+      "accept": "cargo test -p znotes-core --test autosave_recovery && cargo test -p znotes-core",
+      "commit": "",
+      "note": "图外任务（N14）",
+      "parent": "N14"
     }
   ]
 }
