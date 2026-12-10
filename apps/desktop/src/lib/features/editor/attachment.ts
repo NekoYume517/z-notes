@@ -1,5 +1,5 @@
 /**
- * Attachment import for the editor (N16).
+ * Attachment import for the editor (N16, editor wiring N45).
  *
  * Paste and drag/drop both end here:
  *
@@ -17,10 +17,20 @@
  * * PDF / audio / video (and everything else) become `attachment` cards that
  *   carry the MIME type and size for the node view.
  *
+ * N45 adds the pieces the editor needs to make that path visible:
+ *
+ * * {@link pasteIntent} / {@link dropIntent} decide whether an event imports
+ *   files or stays a normal ProseMirror paste/drag;
+ * * {@link noticeForResults} turns a batch of results into the status message
+ *   the editor shows (oversized and failed imports are never silent);
+ * * {@link createAssetResolver} maps stored relative hrefs to vault-scoped
+ *   `asset:` URLs, refusing anything that would escape the vault.
+ *
  * Every function that talks over IPC never throws: failures are returned as an
  * {@link ImportResult} with `ok: false`, so a bad paste cannot break editing.
  */
 
+import { convertFileSrc } from '@tauri-apps/api/core';
 import type { Node as PMNode, Schema } from 'prosemirror-model';
 import type { EditorState, Transaction } from 'prosemirror-state';
 
@@ -149,8 +159,9 @@ export function normalizeKind(raw: string | null | undefined): AttachmentKind {
 }
 
 /** Human-readable byte size (e.g. `1.5 MB`, `820 B`). */
-export function formatBytes(bytes: number): string {
-  const value = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+export function formatBytes(bytes: number | null | undefined): string {
+  const value =
+    typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
   if (value < 1024) return `${Math.round(value)} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / (1024 * 1024)).toFixed(1)} MB`;
@@ -173,6 +184,104 @@ export function suggestFileName(
   const ext = EXTENSION_BY_MIME[type] ?? 'bin';
   const kind = kindFor(type, `pasted.${ext}`);
   return `pasted-${kind}.${ext}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Asset URLs (display only)                                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Converts an absolute file path to a URL the webview may load.
+ *
+ * Defaults to Tauri's `convertFileSrc` (the `asset:` protocol); tests inject a
+ * stub so path construction is verified without a Tauri host.
+ */
+export type FileUrlConverter = (filePath: string) => string;
+
+/** Scheme prefixes that are already displayable and need no conversion. */
+const DISPLAYABLE_SCHEME = /^(?:https?|data|blob|asset|tauri):/i;
+
+/** A Windows drive path (`C:\…`) or a POSIX-style absolute path. */
+function isAbsolutePath(value: string): boolean {
+  return (
+    value.startsWith('/') ||
+    value.startsWith('\\') ||
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    DISPLAYABLE_SCHEME.test(value)
+  );
+}
+
+/**
+ * Normalize a vault/note-relative reference for safe joining.
+ *
+ * Returns `null` for absolute references, empty references and any reference
+ * containing a `..` segment. This is the front-end half of the vault
+ * containment rule: even though attachment hrefs come from the backend, the
+ * editor never asks the asset protocol for a path outside the vault.
+ */
+export function safeRelativeHref(href: string | null | undefined): string | null {
+  const raw = (href ?? '').trim();
+  if (raw.length === 0 || raw.includes('\0')) return null;
+  if (isAbsolutePath(raw)) return null;
+  const segments = raw.split(/[\\/]+/).filter((segment) => segment.length > 0 && segment !== '.');
+  if (segments.length === 0 || segments.includes('..')) return null;
+  return segments.join('/');
+}
+
+/** Join a base directory and a relative path, keeping the base's separator style. */
+export function joinVaultPath(base: string, relative: string): string {
+  const trimmedBase = base.trim().replace(/[\\/]+$/, '');
+  const trimmedRelative = relative.replace(/^[\\/]+/, '');
+  if (trimmedBase.length === 0) return trimmedRelative;
+  if (trimmedRelative.length === 0) return trimmedBase;
+  const separator = trimmedBase.includes('\\') && !trimmedBase.includes('/') ? '\\' : '/';
+  return `${trimmedBase}${separator}${trimmedRelative}`;
+}
+
+/**
+ * The vault root that owns a database file.
+ *
+ * The database lives at `<vault>/.znotes/index.db`, so the root is two levels
+ * up. Mirrors the backend's `vault_root` helper.
+ */
+export function vaultRootOf(dbPath: string): string {
+  let current = dbPath.trim().replace(/[\\/]+$/, '');
+  for (let depth = 0; depth < 2; depth += 1) {
+    const cut = Math.max(current.lastIndexOf('/'), current.lastIndexOf('\\'));
+    if (cut <= 0) return '';
+    current = current.slice(0, cut);
+  }
+  return current;
+}
+
+/**
+ * Build an href → `asset:` URL resolver for the open note.
+ *
+ * * `dbPath` locates the vault root;
+ * * `noteDir` (vault-relative, optional) is the directory of the open note,
+ *   because attachment `href`s are relative to the note;
+ * * `convert` defaults to `convertFileSrc` and is injectable for tests.
+ *
+ * References that would escape the base directory resolve to `null`, so a bad
+ * href renders as a broken/missing card instead of a request outside the vault.
+ */
+export function createAssetResolver(
+  dbPath: string,
+  noteDir?: string | null,
+  convert: FileUrlConverter = convertFileSrc,
+): (href: string | null | undefined) => string | null {
+  const root = vaultRootOf(dbPath);
+  const safeNoteDir = noteDir ? safeRelativeHref(noteDir) : null;
+  const base = safeNoteDir ? joinVaultPath(root, safeNoteDir) : root;
+  return (href) => {
+    const raw = (href ?? '').trim();
+    if (raw.length === 0) return null;
+    if (DISPLAYABLE_SCHEME.test(raw)) return raw;
+    if (base.length === 0) return null;
+    const relative = safeRelativeHref(raw);
+    if (relative === null) return null;
+    return convert(joinVaultPath(base, relative));
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -218,6 +327,147 @@ export type ImportResult =
       size: number | null;
       maxBytes: number | null;
     };
+
+/** The clipboard/drag payload this module reads (a DOM `DataTransfer` subset). */
+export interface FileCarrier {
+  files?: ArrayLike<AttachmentFile> | null;
+}
+
+/** The files carried by a paste or drop, or an empty array when there are none. */
+export function filesOf(carrier: FileCarrier | null | undefined): AttachmentFile[] {
+  const files = carrier?.files;
+  if (!files) return [];
+  return Array.from(files).filter((file): file is AttachmentFile => file != null);
+}
+
+/** A point in window coordinates (Tauri reports native drag positions in physical pixels). */
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+/** The subset of `DOMRect` hit-testing needs. */
+export interface Rect2D {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/**
+ * Whether a native drag position falls on an element's rectangle.
+ *
+ * Tauri reports physical pixels; divide by the device pixel ratio before
+ * comparing with the CSS-pixel rectangle `getBoundingClientRect` returns.
+ */
+export function isPointInsideRect(
+  position: Point2D | null | undefined,
+  rect: Rect2D,
+  devicePixelRatio = 1,
+): boolean {
+  if (!position) return false;
+  const scale = devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const x = position.x / scale;
+  const y = position.y / scale;
+  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+}
+
+/** A user-visible import summary shown by the editor. */
+export interface ImportNotice {
+  severity: 'error' | 'success';
+  message: string;
+}
+
+/**
+ * Collapse a batch of import results into one visible message.
+ *
+ * The editor shows this in a status bar so an oversized paste or a backend
+ * failure is never silent (N45). Returns `null` for an empty batch.
+ */
+export function noticeForResults(results: readonly ImportResult[]): ImportNotice | null {
+  if (results.length === 0) return null;
+
+  const tooLarge = results.filter(
+    (result): result is Extract<ImportResult, { ok: false }> =>
+      !result.ok && result.reason === 'too_large',
+  );
+  const failed = results.filter(
+    (result): result is Extract<ImportResult, { ok: false }> =>
+      !result.ok && result.reason !== 'too_large',
+  );
+
+  if (tooLarge.length > 0) {
+    const extra = failed.length > 0 ? `，另有 ${failed.length} 个导入失败` : '';
+    return {
+      severity: 'error',
+      message: `文件过大，未导入 ${tooLarge.length} 个文件（上限 ${formatBytes(MAX_ATTACHMENT_BYTES)}）${extra}`,
+    };
+  }
+  if (failed.length > 0) {
+    return { severity: 'error', message: `附件导入失败：${failed[0].message}` };
+  }
+
+  const imported = results.filter((result) => result.ok).length;
+  return { severity: 'success', message: `已添加 ${imported} 个附件` };
+}
+
+/**
+ * What a paste/drop event should do: either import these files, or let
+ * ProseMirror handle the event normally (text paste, block move, …).
+ */
+export interface AttachmentIntent {
+  handled: boolean;
+  files: AttachmentFile[];
+  /** Caret position in CSS pixels, when the event carries one. */
+  point: Point2D | null;
+}
+
+/**
+ * Decide what a paste does.
+ *
+ * A paste with files (an image from the clipboard) imports them; a paste
+ * without files stays a text paste. This is the whole dispatch rule, kept pure
+ * so `handlePaste` is a two-line wrapper and the decision is unit-testable.
+ */
+export function pasteIntent(carrier: FileCarrier | null | undefined): AttachmentIntent {
+  const files = filesOf(carrier);
+  return { handled: files.length > 0, files, point: null };
+}
+
+/**
+ * Decide what a drop does.
+ *
+ * A drop with files imports them at the pointer; a drop without files is left
+ * to ProseMirror (dragging a node inside the document). The pointer is
+ * converted from physical to CSS pixels so it can be handed to
+ * `EditorView.posAtCoords`.
+ */
+export function dropIntent(
+  carrier: FileCarrier | null | undefined,
+  position: Point2D | null | undefined,
+  devicePixelRatio = 1,
+): AttachmentIntent {
+  const files = filesOf(carrier);
+  if (files.length === 0) return { handled: false, files, point: null };
+  const scale = devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const point =
+    position && Number.isFinite(position.x) && Number.isFinite(position.y)
+      ? { x: position.x / scale, y: position.y / scale }
+      : null;
+  return { handled: true, files, point };
+}
+
+/** The open note an import targets. */
+export interface AttachmentTarget {
+  dbPath: string;
+  noteId: number;
+}
+
+/** One import batch plus the notice the editor should show for it. */
+export interface AttachmentImportBatch {
+  results: ImportResult[];
+  notice: ImportNotice | null;
+}
 
 const invokeBytes: ImportBytesInvoker = (dbPath, noteId, fileName, bytes) =>
   commands.importAttachment(dbPath, noteId, fileName, bytes) as Promise<ImportEnvelope>;
@@ -416,6 +666,50 @@ export async function importPathsAndInsert(
   return results;
 }
 
+/**
+ * Import pasted/dropped files and return the notice the editor should show.
+ *
+ * This is the single entry point behind `handlePaste` / `handleDrop`, so the
+ * dispatch decision (files present → import, otherwise let ProseMirror handle
+ * the event) and the visible feedback stay testable outside a mounted editor.
+ */
+export async function importFilesWithNotice(
+  view: EditorLike,
+  schema: Schema,
+  target: AttachmentTarget,
+  files: ArrayLike<AttachmentFile>,
+  invoke: ImportBytesInvoker = invokeBytes,
+): Promise<AttachmentImportBatch> {
+  const results = await importFilesAndInsert(
+    view,
+    schema,
+    target.dbPath,
+    target.noteId,
+    files,
+    invoke,
+  );
+  return { results, notice: noticeForResults(results) };
+}
+
+/** Import native drag/drop paths and return the notice the editor should show. */
+export async function importPathsWithNotice(
+  view: EditorLike,
+  schema: Schema,
+  target: AttachmentTarget,
+  paths: readonly string[],
+  invoke: ImportPathInvoker = invokePath,
+): Promise<AttachmentImportBatch> {
+  const results = await importPathsAndInsert(
+    view,
+    schema,
+    target.dbPath,
+    target.noteId,
+    paths,
+    invoke,
+  );
+  return { results, notice: noticeForResults(results) };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Card metadata                                                               */
 /* -------------------------------------------------------------------------- */
@@ -435,9 +729,27 @@ const KIND_LABEL: Record<AttachmentKind, string> = {
   file: '文件',
 };
 
+/**
+ * The card-relevant fields of an attachment.
+ *
+ * An imported `AttachmentDto` satisfies this directly; a node view builds it
+ * from node attributes, where only `filename` / `mime` / `size` exist (and the
+ * kind is derived from the MIME type).
+ */
+export interface AttachmentCardInput {
+  filename: string;
+  mime?: string | null;
+  size?: number | null;
+  kind?: string | null;
+  href?: string;
+}
+
 /** Card text for an imported attachment (images still render inline). */
-export function cardMeta(attachment: AttachmentDto): AttachmentCardMeta {
-  const kind = normalizeKind(attachment.kind);
+export function cardMeta(attachment: AttachmentCardInput): AttachmentCardMeta {
+  const kind =
+    attachment.kind == null || attachment.kind === ''
+      ? kindFor(attachment.mime, attachment.filename)
+      : normalizeKind(attachment.kind);
   const size = formatBytes(attachment.size);
   return {
     kind,

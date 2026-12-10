@@ -10,7 +10,7 @@
    * of the first-paint bundle. Nothing here imports it eagerly.
    */
   import { onMount } from 'svelte';
-  import { EditorState, type Command } from 'prosemirror-state';
+  import { EditorState, TextSelection, type Command } from 'prosemirror-state';
   import { EditorView } from 'prosemirror-view';
   import { history, undo, redo } from 'prosemirror-history';
   import { keymap } from 'prosemirror-keymap';
@@ -21,21 +21,162 @@
   import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode, applyLink, removeLink, isSelectionInLink } from './commands/marks';
   import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
   import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
-  import { nodeViews } from './nodeviews';
+  import { createNodeViews } from './nodeviews';
+  import {
+    createAssetResolver,
+    dropIntent,
+    importFilesWithNotice,
+    importPathsWithNotice,
+    isPointInsideRect,
+    pasteIntent,
+    type AttachmentFile,
+    type AttachmentTarget,
+    type ImportNotice,
+  } from './attachment';
+  import { tauriEvents } from '../../ipc/bindings';
 
   interface Props {
     /** Optional starting document; the editor defaults to one empty paragraph. */
     initialDoc?: PMNode;
     /** Accessible label for the editing surface. */
     ariaLabel?: string;
+    /** Path of the vault's index database; enables attachment import. */
+    dbPath?: string;
+    /** Numeric id of the open note; enables attachment import. */
+    noteId?: number;
+    /** Vault-relative directory of the open note (attachment hrefs are relative to it). */
+    noteDir?: string;
+    /** Override asset URL resolution (tests, previews). */
+    resolveAssetUrl?: (href: string | null | undefined) => string | null;
   }
 
-  let { initialDoc, ariaLabel = '笔记正文' }: Props = $props();
+  let {
+    initialDoc,
+    ariaLabel = '笔记正文',
+    dbPath,
+    noteId,
+    noteDir,
+    resolveAssetUrl,
+  }: Props = $props();
 
   let mountEl: HTMLElement | undefined;
+  let fileInput: HTMLInputElement | undefined;
   let view: EditorView | null = null;
 
   let active = $state<Record<string, boolean>>({});
+  let notice = $state<ImportNotice | null>(null);
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Resolve stored hrefs to `asset:` URLs for the open vault. */
+  let assetResolver = $derived.by(
+    (): ((href: string | null | undefined) => string | null) => {
+      if (resolveAssetUrl) return resolveAssetUrl;
+      if (dbPath) return createAssetResolver(dbPath, noteDir);
+      return (href) => {
+        const raw = (href ?? '').trim();
+        return raw.length > 0 ? raw : null;
+      };
+    },
+  );
+
+  function showNotice(next: ImportNotice | null): void {
+    if (noticeTimer !== undefined) {
+      clearTimeout(noticeTimer);
+      noticeTimer = undefined;
+    }
+    notice = next;
+    if (next === null) return;
+    noticeTimer = setTimeout(
+      () => {
+        notice = null;
+        noticeTimer = undefined;
+      },
+      next.severity === 'success' ? 2600 : 6000,
+    );
+  }
+
+  function attachmentTarget(): AttachmentTarget | null {
+    const path = dbPath?.trim() ?? '';
+    if (path.length === 0) return null;
+    if (noteId === undefined || noteId === null || !Number.isFinite(noteId)) return null;
+    return { dbPath: path, noteId };
+  }
+
+  async function runFiles(files: ArrayLike<AttachmentFile>): Promise<void> {
+    const v = view;
+    if (!v || files.length === 0) return;
+    const target = attachmentTarget();
+    if (target === null) {
+      showNotice({ severity: 'error', message: '尚未打开笔记，无法添加附件' });
+      return;
+    }
+    try {
+      const batch = await importFilesWithNotice(v, editorSchema, target, files);
+      showNotice(batch.notice);
+    } catch (cause) {
+      showNotice({
+        severity: 'error',
+        message: `附件导入失败：${cause instanceof Error ? cause.message : String(cause)}`,
+      });
+    }
+  }
+
+  async function runPaths(paths: readonly string[]): Promise<void> {
+    const v = view;
+    if (!v || paths.length === 0) return;
+    const target = attachmentTarget();
+    if (target === null) {
+      showNotice({ severity: 'error', message: '尚未打开笔记，无法添加附件' });
+      return;
+    }
+    try {
+      const batch = await importPathsWithNotice(v, editorSchema, target, paths);
+      showNotice(batch.notice);
+    } catch (cause) {
+      showNotice({
+        severity: 'error',
+        message: `附件导入失败：${cause instanceof Error ? cause.message : String(cause)}`,
+      });
+    }
+  }
+
+  /** Put the caret where the user dropped, so attachments land at the pointer. */
+  function placeCaretAt(editorView: EditorView, clientX: number, clientY: number): void {
+    const coords = editorView.posAtCoords({ left: clientX, top: clientY });
+    if (!coords) return;
+    const selection = TextSelection.near(editorView.state.doc.resolve(coords.pos));
+    editorView.dispatch(editorView.state.tr.setSelection(selection));
+  }
+
+  function handlePaste(_editorView: EditorView, event: ClipboardEvent): boolean {
+    const intent = pasteIntent(event.clipboardData);
+    if (!intent.handled) return false;
+    event.preventDefault();
+    void runFiles(intent.files);
+    return true;
+  }
+
+  function handleDrop(editorView: EditorView, event: DragEvent): boolean {
+    // DOM drag events report CSS pixels, so no device-ratio conversion here.
+    const intent = dropIntent(event.dataTransfer, { x: event.clientX, y: event.clientY });
+    if (!intent.handled) return false;
+    event.preventDefault();
+    if (intent.point) placeCaretAt(editorView, intent.point.x, intent.point.y);
+    void runFiles(intent.files);
+    return true;
+  }
+
+  function pickAttachment(): void {
+    fileInput?.click();
+  }
+
+  function onFileInput(event: Event): void {
+    const input = event.currentTarget;
+    if (!(input instanceof HTMLInputElement)) return;
+    const files = input.files;
+    input.value = '';
+    if (files && files.length > 0) void runFiles(files);
+  }
 
   interface ToolbarItem {
     key: string;
@@ -106,19 +247,6 @@
     if (href) exec(applyLink(editorSchema, href));
   }
 
-  function insertAttachment(): void {
-    const v = view;
-    if (!v) return;
-    const node = editorSchema.nodes.attachment.create({
-      href: '',
-      filename: '附件',
-      mime: '',
-      size: null,
-    });
-    v.dispatch(v.state.tr.replaceSelectionWith(node));
-    v.focus();
-  }
-
   const toolbarGroups: ToolbarItem[][] = [
     [
       { key: 'undo', glyph: '↶', label: '撤销 (Ctrl+Z)', run: () => exec(undo) },
@@ -148,7 +276,7 @@
       { key: 'table', glyph: '▦', label: '表格', run: () => exec(insertTable(editorSchema)) },
       { key: 'hr', glyph: '—', label: '分割线', run: () => exec(insertHr(editorSchema)) },
       { key: 'link', glyph: '🔗', label: '链接 (Ctrl+K)', run: runLink, active: () => active.link === true },
-      { key: 'attachment', glyph: '📎', label: '附件', run: insertAttachment },
+      { key: 'attachment', glyph: '📎', label: '附件', run: pickAttachment },
     ],
   ];
 
@@ -165,7 +293,17 @@
       { mount: mountEl },
       {
         state: startState,
-        nodeViews,
+        nodeViews: createNodeViews({ resolveAsset: (href) => assetResolver(href) }),
+        handlePaste,
+        handleDrop,
+        handleDOMEvents: {
+          dragover(_view, event) {
+            // Make the DOM a valid drop target in the browser dev server; the
+            // Tauri build normally reports native drops through drag-drop.
+            if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+            return false;
+          },
+        },
         dispatchTransaction(tr) {
           const v = editorView;
           if (!v) return;
@@ -179,7 +317,43 @@
     view = editorView;
     refresh(startState);
 
+    // Native OS drag/drop arrives as `tauri://drag-drop`; only import when the
+    // drop lands on the editing surface. Physical pixels → CSS pixels via DPR.
+    let disposed = false;
+    let unlistenDragDrop: (() => void) | null = null;
+    try {
+      void tauriEvents.dragDrop
+        .listen((event) => {
+          const payload = event.payload;
+          if (!payload || !Array.isArray(payload.paths) || payload.paths.length === 0) return;
+          const surface = mountEl;
+          const v = view;
+          if (!surface || !v) return;
+          const ratio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1;
+          if (!isPointInsideRect(payload.position, surface.getBoundingClientRect(), ratio)) return;
+          placeCaretAt(v, payload.position.x / ratio, payload.position.y / ratio);
+          void runPaths(payload.paths);
+        })
+        .then((unlisten) => {
+          if (disposed) unlisten();
+          else unlistenDragDrop = unlisten;
+        })
+        .catch(() => {
+          unlistenDragDrop = null;
+        });
+    } catch {
+      // No Tauri host (browser dev server): DOM paste/drop still work.
+      unlistenDragDrop = null;
+    }
+
     return () => {
+      disposed = true;
+      unlistenDragDrop?.();
+      unlistenDragDrop = null;
+      if (noticeTimer !== undefined) {
+        clearTimeout(noticeTimer);
+        noticeTimer = undefined;
+      }
       editorView?.destroy();
       view = null;
     };
@@ -206,6 +380,34 @@
       {/each}
     {/each}
   </div>
+
+  <input
+    bind:this={fileInput}
+    class="znote-file-input"
+    type="file"
+    multiple
+    tabindex="-1"
+    aria-hidden="true"
+    onchange={onFileInput}
+  />
+
+  {#if notice}
+    <div
+      class="znote-notice"
+      class:znote-notice-error={notice.severity === 'error'}
+      data-severity={notice.severity}
+      role="status"
+      aria-live="polite"
+    >
+      <span class="znote-notice-text">{notice.message}</span>
+      <button
+        type="button"
+        class="znote-notice-dismiss"
+        aria-label="关闭提示"
+        onclick={() => showNotice(null)}
+      >×</button>
+    </div>
+  {/if}
 
   <section class="znote-surface" bind:this={mountEl} aria-label={ariaLabel}></section>
 </div>
@@ -436,21 +638,165 @@
     text-decoration: line-through;
   }
 
-  .znote-surface :global(.znote-attachment) {
+  .znote-surface :global(.znote-image) {
+    display: inline-flex;
+    max-width: 100%;
+    vertical-align: middle;
+  }
+
+  .znote-surface :global(.znote-image-el) {
+    max-width: 100%;
+    border-radius: var(--radius-card);
+  }
+
+  .znote-surface :global(.znote-image-missing) {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
-    height: var(--control-height-sm);
+    min-height: var(--control-height-sm);
     padding: 0 var(--space-2);
-    border: var(--border-width) solid var(--color-border);
-    border-radius: var(--radius-pill);
-    background: var(--color-surface-muted);
-    color: var(--color-accent);
+    border: var(--border-width) dashed var(--color-border-strong);
+    border-radius: var(--radius-control);
+    color: var(--color-text-muted);
     font-size: var(--text-sm);
-    line-height: 1;
+  }
+
+  .znote-surface :global(.znote-attachment) {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    max-width: 100%;
+    min-height: var(--control-height-sm);
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-card);
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    vertical-align: middle;
+  }
+
+  .znote-surface :global(.znote-attachment[data-kind='audio']),
+  .znote-surface :global(.znote-attachment[data-kind='video']),
+  .znote-surface :global(.znote-attachment[data-kind='pdf']) {
+    display: flex;
+    width: 100%;
   }
 
   .znote-surface :global(.znote-attachment-icon) {
+    flex: 0 0 auto;
+    font-size: var(--text-md);
+  }
+
+  .znote-surface :global(.znote-attachment-body) {
+    display: inline-flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .znote-surface :global(.znote-attachment-name) {
+    overflow: hidden;
+    max-width: 36ch;
+    color: var(--color-text);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .znote-surface :global(.znote-attachment-meta) {
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  .znote-surface :global(.znote-attachment-open) {
+    flex: 0 0 auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--color-accent);
+    font-family: var(--font-sans);
     font-size: var(--text-sm);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
+  .znote-surface :global(.znote-attachment-preview) {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .znote-surface :global(.znote-attachment-pdf) {
+    display: block;
+    width: 100%;
+    height: 320px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+  }
+
+  .znote-surface :global(.znote-attachment-audio) {
+    flex: 1 1 240px;
+    min-width: 180px;
+    max-width: 420px;
+  }
+
+  .znote-surface :global(.znote-attachment-video) {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 560px;
+    border-radius: var(--radius-sm);
+    background: #000;
+  }
+
+  .znote-file-input {
+    display: none;
+  }
+
+  .znote-notice {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-accent-soft);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .znote-notice-error {
+    background: var(--color-surface-muted);
+    border-left: 3px solid var(--color-danger);
+  }
+
+  .znote-notice-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .znote-notice-dismiss {
+    flex: 0 0 auto;
+    min-width: var(--control-height-sm);
+    height: var(--control-height-sm);
+    padding: 0 var(--space-1);
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--color-text-muted);
+    font-size: var(--text-md);
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .znote-notice-dismiss:hover {
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+
+  .znote-notice-dismiss:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 </style>

@@ -1,15 +1,18 @@
 /**
- * Node-view registry for the Z-Notes editor (N13).
+ * Node-view registry for the Z-Notes editor (N13, asset-aware from N45).
  *
  * Maps node type names to ProseMirror node-view constructors. Editor.svelte
- * passes this straight into `new EditorView({ nodeViews })`. Nodes without a
- * custom view fall back to the schema's `toDOM`.
+ * calls {@link createNodeViews} with an asset resolver bound to the open vault;
+ * `nodeViews` remains the resolver-free default for static rendering and the
+ * existing structural tests.
  */
 import type { Node as PMNode } from 'prosemirror-model';
 import type { EditorView, NodeView, NodeViewConstructor } from 'prosemirror-view';
 
 import { createAttachmentNodeView } from './attachment';
+import { createImageNodeView } from './image';
 import { createTaskItemNodeView } from './taskItem';
+import type { NodeViewAssetOptions } from './assets';
 
 export type EditorNodeViewConstructor = (
   node: PMNode,
@@ -17,9 +20,26 @@ export type EditorNodeViewConstructor = (
   getPos: () => number | undefined,
 ) => NodeView;
 
-export const nodeViews: Record<string, NodeViewConstructor> = {
-  task_item: createTaskItemNodeView,
-  attachment: createAttachmentNodeView,
-};
+export interface NodeViewOptions extends NodeViewAssetOptions {
+  /** Custom "open" handler for attachment cards; defaults to a plain anchor. */
+  openUrl?: (url: string) => void;
+}
 
-export { createAttachmentNodeView, createTaskItemNodeView };
+/** Build a registry whose attachment/image views resolve `asset:` URLs. */
+export function createNodeViews(options: NodeViewOptions = {}): Record<string, NodeViewConstructor> {
+  return {
+    task_item: createTaskItemNodeView,
+    attachment: (node, view, getPos) =>
+      createAttachmentNodeView(node, view, getPos, options),
+    image: (node, view, getPos) => createImageNodeView(node, view, getPos, options),
+  };
+}
+
+/** Resolver-free default registry (relative hrefs render as-is). */
+export const nodeViews: Record<string, NodeViewConstructor> = createNodeViews();
+
+export {
+  createAttachmentNodeView,
+  createImageNodeView,
+  createTaskItemNodeView,
+};

@@ -1,53 +1,163 @@
 /**
- * Node view for `attachment` (N13).
+ * Node view for `attachment` (N13, media cards N45).
  *
- * An atom node rendered as a compact file chip (icon + filename). No content
- * hole: the node carries its metadata in attributes. Styling lives in
- * Editor.svelte behind `.znote-attachment`.
+ * The node is an inline atom carrying `href` / `filename` / `mime` / `size`.
+ * The view derives the card kind from those attributes (via `cardMeta`) and
+ * renders:
+ *
+ * * PDF   — an `<embed type="application/pdf">` preview plus an "打开" link;
+ * * audio — a native `<audio controls>` element;
+ * * video — a native `<video controls>` element;
+ * * other — the compact file chip used before N45.
+ *
+ * The stored `href` stays relative; only the rendered element gets the resolved
+ * `asset:` URL. Styling lives in Editor.svelte behind `.znote-attachment`.
  */
 import type { Node as PMNode } from 'prosemirror-model';
 import type { NodeView } from 'prosemirror-view';
 
-function render(dom: HTMLElement, icon: HTMLElement, name: HTMLElement, node: PMNode): void {
-  const filename = String(node.attrs.filename ?? '') || '附件';
-  const href = String(node.attrs.href ?? '');
-  name.textContent = filename;
-  dom.setAttribute('data-filename', filename);
-  if (href) {
-    dom.setAttribute('data-href', href);
-  } else {
-    dom.removeAttribute('data-href');
-  }
-  dom.title = filename;
-  icon.setAttribute('aria-hidden', 'true');
+import { cardMeta, type AttachmentKind } from '../attachment';
+import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
+
+export interface AttachmentNodeViewOptions extends NodeViewAssetOptions {
+  /** Custom "open" handler; the default is a plain anchor. */
+  openUrl?: (url: string) => void;
 }
 
-export function createAttachmentNodeView(node: PMNode): NodeView {
+const KIND_ICON: Record<AttachmentKind, string> = {
+  image: '\u{1F5BC}',
+  pdf: '\u{1F4C4}',
+  audio: '\u{1F3B5}',
+  video: '\u{1F3AC}',
+  file: '\u{1F4CE}',
+};
+
+function mediaElement(kind: AttachmentKind, url: string | null): HTMLElement | null {
+  if (kind === 'pdf') {
+    const preview = document.createElement('span');
+    preview.className = 'znote-attachment-preview';
+    const embed = document.createElement('embed');
+    embed.className = 'znote-attachment-pdf';
+    embed.setAttribute('type', 'application/pdf');
+    if (url !== null) embed.setAttribute('src', url);
+    preview.appendChild(embed);
+    return preview;
+  }
+  if (kind === 'audio') {
+    const audio = document.createElement('audio');
+    audio.className = 'znote-attachment-audio';
+    audio.controls = true;
+    audio.preload = 'metadata';
+    if (url !== null) audio.setAttribute('src', url);
+    return audio;
+  }
+  if (kind === 'video') {
+    const video = document.createElement('video');
+    video.className = 'znote-attachment-video';
+    video.controls = true;
+    video.preload = 'metadata';
+    if (url !== null) video.setAttribute('src', url);
+    return video;
+  }
+  return null;
+}
+
+function openAction(
+  url: string,
+  title: string,
+  options: AttachmentNodeViewOptions,
+): HTMLElement {
+  if (options.openUrl) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'znote-attachment-open';
+    button.textContent = '打开';
+    button.setAttribute('aria-label', `打开 ${title}`);
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      options.openUrl?.(url);
+    });
+    return button;
+  }
+  const link = document.createElement('a');
+  link.className = 'znote-attachment-open';
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = '打开';
+  link.setAttribute('aria-label', `打开 ${title}`);
+  return link;
+}
+
+export function createAttachmentNodeView(
+  node: PMNode,
+  _view: unknown,
+  _getPos: unknown,
+  options: AttachmentNodeViewOptions = {},
+): NodeView {
   let current = node;
+
   const dom = document.createElement('span');
   dom.className = 'znote-attachment';
 
-  const icon = document.createElement('span');
-  icon.className = 'znote-attachment-icon';
-  icon.textContent = '\u{1F4CE}';
+  const render = (next: PMNode): void => {
+    const filename = String(next.attrs.filename ?? '') || '附件';
+    const mime = String(next.attrs.mime ?? '');
+    const href = String(next.attrs.href ?? '');
+    const rawSize = next.attrs.size;
+    const size = typeof rawSize === 'number' ? rawSize : null;
+    const meta = cardMeta({ filename, mime, size, href });
+    const url = resolveAssetSrc(options.resolveAsset, href);
 
-  const name = document.createElement('span');
-  name.className = 'znote-attachment-name';
+    dom.dataset.kind = meta.kind;
+    dom.dataset.filename = filename;
+    dom.title = filename;
 
-  dom.appendChild(icon);
-  dom.appendChild(name);
-  render(dom, icon, name, current);
+    const icon = document.createElement('span');
+    icon.className = 'znote-attachment-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = KIND_ICON[meta.kind];
+
+    const body = document.createElement('span');
+    body.className = 'znote-attachment-body';
+
+    const name = document.createElement('span');
+    name.className = 'znote-attachment-name';
+    name.textContent = meta.title;
+
+    const subtitle = document.createElement('span');
+    subtitle.className = 'znote-attachment-meta';
+    subtitle.textContent = meta.subtitle;
+
+    body.append(name, subtitle);
+
+    const children: Node[] = [icon, body];
+    const media = mediaElement(meta.kind, url);
+    if (media !== null) children.push(media);
+    if (url !== null) children.push(openAction(url, meta.title, options));
+
+    dom.replaceChildren(...children);
+  };
+
+  render(current);
 
   return {
     dom,
     update(updated: PMNode): boolean {
       if (updated.type !== current.type) return false;
       current = updated;
-      render(dom, icon, name, updated);
+      render(updated);
       return true;
     },
     ignoreMutation(): boolean {
       return true;
+    },
+    stopEvent(event: Event): boolean {
+      // Let the media controls and the open link receive clicks instead of
+      // ProseMirror turning them into a node selection.
+      const target = event.target;
+      if (!(target instanceof Element)) return false;
+      return target.closest('a, audio, video, embed') !== null;
     },
   };
 }
