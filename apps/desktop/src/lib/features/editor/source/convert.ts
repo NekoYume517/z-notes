@@ -40,8 +40,9 @@
  * Known normalisations (content preserved, spelling not): block spacing becomes
  * one blank line, list markers become `-` / `.`, fences become ``````, and a
  * table's alignment row becomes `---` because the editor schema stores no
- * alignment. Raw HTML and footnote definitions come back as text paragraphs;
- * both are reported in `issues`.
+ * alignment. Raw HTML is carried as an opaque `html_block` in both directions,
+ * so it survives the switch byte-for-byte; footnote definitions come back as
+ * text paragraphs and are reported in `issues`.
  *
  * Module boundary: imported only by the source-mode feature (itself lazily
  * loaded), never by the first-paint bundle.
@@ -60,6 +61,10 @@ export type SourceIssueKind =
   | 'unknown_node'
   | 'unknown_mark'
   | 'raw_block'
+  /**
+   * Kept for callers that still distinguish raw HTML; the bridge now carries
+   * `html_block` in both directions and no longer reports it as a degradation.
+   */
   | 'html_block'
   /**
    * The shared N12 serializer produced Markdown that does not re-parse to the
@@ -226,6 +231,12 @@ function toMdBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
       return [mdSchema.nodes.hr.create()];
     case 'table':
       return [mdSchema.nodes.raw_block.create({ value: tableToGfm(node) })];
+    case 'html_block':
+      // Carried verbatim (N54): the editor keeps raw HTML as an opaque node,
+      // and the serializer writes its stored source byte-for-byte. Falling
+      // through to the default branch would emit an empty paragraph and drop
+      // the HTML from the source view.
+      return [mdSchema.nodes.html_block.create({ value: String(node.attrs.value ?? '') })];
     default: {
       // Unknown block: keep its text rather than dropping it silently.
       issues.push({ kind: 'unknown_node', name: node.type.name, text: node.textContent });
@@ -379,7 +390,9 @@ function cellToMarkdown(cell: PMNode): string {
     if (block.type.name === 'paragraph') {
       const paragraph = mdSchema.nodes.paragraph.create(null, inlineOf(block));
       const doc = mdSchema.nodes.doc.create(null, [paragraph]);
-      parts.push(serializeMarkdown(doc).replace(/\n$/, ''));
+      // Inline context: the cell's text does not start a block, so `# foo` or
+      // `1. foo` must stay literal instead of gaining a block escape.
+      parts.push(serializeMarkdown(doc, { inline: true }).replace(/\n$/, ''));
     } else {
       parts.push(block.textContent);
     }
@@ -532,11 +545,15 @@ function toEditorBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
       issues.push({ kind: 'raw_block', name: 'raw_block', text: value });
       return [paragraphOfLines(value)];
     }
-    case 'html_block': {
-      const value = String(node.attrs.value ?? '');
-      issues.push({ kind: 'html_block', name: 'html_block', text: value });
-      return [paragraphOfLines(value)];
-    }
+    case 'html_block':
+      // The editor schema carries an opaque html_block (N54), so the source
+      // and the rich view hold the same raw HTML instead of degrading it to a
+      // paragraph. It is not editable, but it is never lost.
+      return [
+        editorSchema.nodes.html_block.create({
+          value: String(node.attrs.value ?? ''),
+        }),
+      ];
     default: {
       issues.push({ kind: 'unknown_node', name: node.type.name, text: node.textContent });
       return node.textContent.length > 0 ? [paragraphOfLines(node.textContent)] : [];

@@ -124,6 +124,50 @@ describe('table cells escape only what a cell needs', () => {
     expect(once).toContain(`a${bs()}|b`);
     expect(markdownOf(once)).toBe(once);
   });
+
+  it('does not escape block markers inside a cell', () => {
+    // A cell is an inline context: `# foo` and `1. foo` are literal text
+    // there, not a heading or a list, so block escaping would corrupt them.
+    const input = `| # foo | 1. foo |\n| --- | --- |\n`;
+    const parsed = sourceMarkdownToEditorDoc(input);
+    expect(parsed.issues).toEqual([]);
+
+    const result = editorDocToSourceMarkdown(parsed.doc);
+    expect(result.issues).toEqual([]);
+    expect(result.markdown).toBe(input);
+    expect(result.markdown).not.toContain(bs());
+    expect(markdownOf(input)).toBe(input);
+    expect(markdownOf(markdownOf(input))).toBe(input);
+  });
+
+  it('keeps a manually built cell literal', () => {
+    const header = (text: string): PMNode =>
+      editorSchema.nodes.table_header.create(null, [
+        editorSchema.nodes.paragraph.create(null, [editorSchema.text(text)]),
+      ]);
+    const doc = editorSchema.nodes.doc.create(null, [
+      editorSchema.nodes.table.create(null, [
+        editorSchema.nodes.table_row.create(null, [header('# foo'), header('1. foo')]),
+      ]),
+    ]);
+    const text = editorDocToSourceMarkdown(doc).markdown;
+    expect(text).toBe(`| # foo | 1. foo |\n| --- | --- |\n`);
+    expect(sourceMarkdownToEditorDoc(text).doc.eq(doc)).toBe(true);
+  });
+});
+
+describe('raw HTML survives the source bridge', () => {
+  it('writes an html block back verbatim instead of dropping it', () => {
+    const input = `<div class="note">\n  <p>Hello</p>\n</div>\n`;
+    const doc = docOf(input);
+    expect(doc.firstChild?.type.name).toBe('html_block');
+
+    const result = editorDocToSourceMarkdown(doc);
+    expect(result.issues).toEqual([]);
+    expect(result.markdown).toBe(input);
+    expect(markdownOf(input)).toBe(input);
+    expect(markdownOf(markdownOf(input))).toBe(input);
+  });
 });
 
 describe('image alt text is a fixed point', () => {

@@ -411,9 +411,9 @@ describe('unknown nodes', () => {
     expect(markdown).toContain('\\# b');
     expect(markdown).toContain('\\- c');
     expect(markdown).toContain('\\> d');
-    // The backslash goes at the line start, so the marker is escaped as a
-    // whole: `\1. e` is a paragraph, not an ordered item.
-    expect(markdown).toContain('\\1. e');
+    // An ordered marker is escaped at its delimiter, the only CommonMark
+    // escape: `1\.` reads back as `1.`, while `\1.` would show a backslash.
+    expect(markdown).toContain('1\\. e');
 
     const reparsed = parseMarkdown(markdown);
     expect(reparsed.firstChild?.type.name).toBe('paragraph');
@@ -440,10 +440,40 @@ describe('unknown nodes', () => {
       current = editorDocToMarkdown(doc).markdown;
       expect(current, `pass ${pass}`).toBe(first);
     }
-    // Every marker the contract lists is escaped at its line start.
+    // Every marker the contract lists is escaped; an ordered item is escaped
+    // at its delimiter (`1\.`), never at its digit.
     expect(first).toBe(
-      'a\n\\# b\n\\- c\n\\+ c\n\\* c\n\\> d\n\\1. e\n\\1) f\n\\```\n\\~~~\n',
+      'a\n\\# b\n\\- c\n\\+ c\n\\* c\n\\> d\n1\\. e\n1\\) f\n\\```\n\\~~~\n',
     );
+  });
+
+  it('escapes an ordered-list delimiter, not its digit, across five saves', () => {
+    // A paragraph the user typed as `1. e` must stay a paragraph with exactly
+    // that visible text. Escaping the digit (`\1. e`) is not a CommonMark
+    // escape, so the backslash would leak into the note; the delimiter escape
+    // (`1\. e`) is consumed on the next parse and the spelling repeats.
+    for (const [text, escaped] of [
+      ['1. e', '1\\. e'],
+      ['1) f', '1\\) f'],
+      ['10. g', '10\\. g'],
+    ] as const) {
+      let current = roundtripMdDoc(
+        mdSchema.nodes.doc.create(null, [
+          mdSchema.nodes.paragraph.create(null, [mdSchema.text(text)]),
+        ]),
+      );
+      expect(current, text).toBe(`${escaped}\n`);
+
+      for (let pass = 0; pass < 5; pass += 1) {
+        const { doc: editorDoc } = markdownToEditorDoc(current);
+        expect(editorDoc.childCount, `${text} pass ${pass}`).toBe(1);
+        expect(editorDoc.firstChild?.type.name, `${text} pass ${pass}`).toBe('paragraph');
+        expect(editorDoc.textContent, `${text} pass ${pass}`).toBe(text);
+        expect(editorDoc.textContent, `${text} pass ${pass}`).not.toContain('\\');
+        current = editorDocToMarkdown(editorDoc).markdown;
+        expect(current, `${text} pass ${pass}`).toBe(`${escaped}\n`);
+      }
+    }
   });
 
   it('escapes block markers behind 0-3 leading spaces without becoming blocks', () => {

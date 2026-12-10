@@ -88,12 +88,14 @@ describe('createSourceSession', () => {
     expect(session.doc).toBe(doc);
   });
 
-  it('reports conversion issues from both directions', () => {
+  it('carries raw HTML back without reporting a degradation', () => {
     const session = createSourceSession();
     session.enter(doc);
     session.update('<div>raw</div>\n');
     const result = session.exit();
-    expect(result.issues.some((issue) => issue.kind === 'html_block')).toBe(true);
+    expect(result.issues).toEqual([]);
+    expect(result.doc.firstChild?.type.name).toBe('html_block');
+    expect(result.doc.firstChild?.attrs.value).toBe('<div>raw</div>');
     expect(session.issues).toBe(result.issues);
   });
 });

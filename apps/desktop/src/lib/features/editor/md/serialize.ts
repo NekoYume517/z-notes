@@ -15,7 +15,9 @@
  * text would re-open a heading, list, block quote or fence is backslash-escaped
  * (see {@link escapeBlockStarts}). That keeps an unknown block that was degraded
  * to a paragraph a paragraph, without touching `raw_block` / `html_block`
- * content, which is written byte-for-byte.
+ * content, which is written byte-for-byte. An inline context (a GFM table cell)
+ * passes `{ inline: true }`: its text does not start a block, so escaping it
+ * would corrupt the visible text (`| 1. foo |` must not become `| 1\. foo |`).
  *
  * Module boundary: like ./parse, this module must only be loaded when a note is
  * opened and never imported from the first-paint bundle.
@@ -48,23 +50,32 @@ function indentLines(text: string, pad: string): string {
     .join('\n');
 }
 
+interface SerializeContext {
+  /**
+   * Whether a paragraph line that would re-open a block is backslash-escaped.
+   * False in an inline context (a table cell) whose text is embedded in a
+   * larger line instead of starting a block.
+   */
+  escapeBlocks: boolean;
+}
+
 /**
  * Join sibling blocks, reproducing the source's blank-line spacing via the
  * `blankBefore` attribute recorded during parsing.
  */
-function joinBlocks(children: PMNode[]): string {
+function joinBlocks(children: PMNode[], ctx: SerializeContext): string {
   let out = '';
   children.forEach((child, index) => {
     if (index > 0) out += child.attrs.blankBefore === true ? '\n\n' : '\n';
-    out += serializeBlock(child);
+    out += serializeBlock(child, ctx);
   });
   return out;
 }
 
-function joinChildBlocks(node: PMNode): string {
+function joinChildBlocks(node: PMNode, ctx: SerializeContext): string {
   const children: PMNode[] = [];
   node.forEach((child) => children.push(child));
-  return joinBlocks(children);
+  return joinBlocks(children, ctx);
 }
 
 /**
@@ -86,6 +97,9 @@ const BLOCK_START_AFTER_INDENT =
 /** The indent CommonMark allows before a block marker. */
 const BLOCK_START_INDENT = /^ {0,3}/;
 
+/** An ordered-list marker at the start of the line: digits + `.` / `)`. */
+const ORDERED_MARKER = /^(\d{1,9})([.)])(?=[ \t]|$)/;
+
 /**
  * Escape every paragraph line that would otherwise open a new block.
  *
@@ -94,12 +108,16 @@ const BLOCK_START_INDENT = /^ {0,3}/;
  * node or text the user typed. The backslash is inserted after the indent and
  * immediately before the marker, so `  # b` becomes `  \# b`.
  *
- * Escaping is a fixed point across saves: markdown-it consumes a backslash in
- * front of punctuation (`\#` -> `#`), so the next save escapes that line again
- * and the bytes repeat. A backslash in front of a digit is not a CommonMark
- * escape, so `\1. e` keeps the backslash in its text; the line no longer
- * starts with a list marker, and later saves leave it unchanged — the bytes
- * are stable either way.
+ * An ordered-list marker is escaped at its *delimiter* instead: CommonMark only
+ * lets a backslash escape ASCII punctuation, so `1.` becomes `1\.` and `1)`
+ * becomes `1\)`. Escaping the digit (`\1.`) is not an escape at all and leaves
+ * a visible backslash in the text. A backslash in front of `=` / `-` is a real
+ * escape (`\===` reads back as `===`); escaping a lone `===` is redundant but
+ * harmless, and keeping the rule simple avoids false positives on real text.
+ *
+ * Escaping is a fixed point across saves: markdown-it consumes the backslash in
+ * front of punctuation, so the next save escapes that line again and the bytes
+ * repeat; the visible text never changes.
  */
 function escapeBlockStarts(text: string): string {
   return text
@@ -107,6 +125,10 @@ function escapeBlockStarts(text: string): string {
     .map((line) => {
       const indent = BLOCK_START_INDENT.exec(line)?.[0] ?? '';
       const rest = line.slice(indent.length);
+      const ordered = ORDERED_MARKER.exec(rest);
+      if (ordered) {
+        return `${indent}${ordered[1]}\\${ordered[2]}${rest.slice(ordered[0].length)}`;
+      }
       return BLOCK_START_AFTER_INDENT.test(rest) ? `${indent}\\${rest}` : line;
     })
     .join('\n');
@@ -295,11 +317,11 @@ function filenameOf(href: string): string {
 /* Block serialization                                                         */
 /* -------------------------------------------------------------------------- */
 
-function serializeListItem(item: PMNode, marker: string): string {
+function serializeListItem(item: PMNode, marker: string, ctx: SerializeContext): string {
   const pad = ' '.repeat(marker.length + 1);
   const parts: string[] = [];
   item.forEach((child) => {
-    parts.push(serializeBlock(child));
+    parts.push(serializeBlock(child, ctx));
   });
   if (parts.length === 0) return marker;
 
@@ -319,7 +341,7 @@ function serializeListItem(item: PMNode, marker: string): string {
   return out;
 }
 
-function serializeList(node: PMNode, ordered: boolean): string {
+function serializeList(node: PMNode, ordered: boolean, ctx: SerializeContext): string {
   const items: string[] = [];
   let index = ordered ? Number(node.attrs.start ?? 1) : 0;
   const delimiter = String(node.attrs.delimiter ?? '.');
@@ -327,23 +349,25 @@ function serializeList(node: PMNode, ordered: boolean): string {
   node.forEach((item) => {
     const marker = ordered ? `${index}${delimiter}` : bullet;
     index += 1;
-    items.push(serializeListItem(item, marker));
+    items.push(serializeListItem(item, marker, ctx));
   });
   return items.join('\n');
 }
 
-function serializeBlock(node: PMNode): string {
+function serializeBlock(node: PMNode, ctx: SerializeContext): string {
   switch (node.type.name) {
-    case 'paragraph':
-      return escapeBlockStarts(serializeInline(node));
+    case 'paragraph': {
+      const text = serializeInline(node);
+      return ctx.escapeBlocks ? escapeBlockStarts(text) : text;
+    }
     case 'heading':
       return `${'#'.repeat(Number(node.attrs.level ?? 1))} ${serializeInline(node)}`;
     case 'blockquote':
-      return prefixQuoteLines(joinChildBlocks(node));
+      return prefixQuoteLines(joinChildBlocks(node, ctx));
     case 'bullet_list':
-      return serializeList(node, false);
+      return serializeList(node, false, ctx);
     case 'ordered_list':
-      return serializeList(node, true);
+      return serializeList(node, true, ctx);
     case 'code_block': {
       const params = String(node.attrs.params ?? '');
       let content = node.textContent;
@@ -368,11 +392,21 @@ function serializeBlock(node: PMNode): string {
 /* Public API                                                                  */
 /* -------------------------------------------------------------------------- */
 
+export interface SerializeOptions {
+  /**
+   * Serialize an inline context (a table cell): the text is embedded in a
+   * larger line, so block-start escaping must not apply. Only the caller's own
+   * delimiters (e.g. GFM's `|`) need escaping there.
+   */
+  inline?: boolean;
+}
+
 /** Serialize a ProseMirror document back to Markdown, restoring raw nodes. */
-export function serializeMarkdown(doc: PMNode): string {
+export function serializeMarkdown(doc: PMNode, options: SerializeOptions = {}): string {
   const children: PMNode[] = [];
   doc.forEach((child) => children.push(child));
   if (children.length === 0) return '';
   const eol = typeof doc.attrs.eol === 'string' ? doc.attrs.eol : '\n';
-  return `${joinBlocks(children)}\n`.replace(/\n/g, eol);
+  const ctx: SerializeContext = { escapeBlocks: options.inline !== true };
+  return `${joinBlocks(children, ctx)}\n`.replace(/\n/g, eol);
 }

@@ -204,13 +204,15 @@ describe('N48 attachment and link rules are shared with the save path', () => {
 });
 
 describe('known degradations are reported', () => {
-  it('turns a raw HTML block into text paragraphs and records an issue', () => {
+  it('keeps a raw HTML block as an opaque node instead of degrading it', () => {
     const input = '<div class="note">\n  <p>Hello</p>\n</div>\n';
     const result = sourceMarkdownToEditorDoc(input);
-    expect(result.issues.some((issue) => issue.kind === 'html_block')).toBe(true);
+    expect(result.issues).toEqual([]);
+    expect(result.doc.firstChild?.type.name).toBe('html_block');
+
     const text = editorDocToSourceMarkdown(result.doc).markdown;
-    expect(text).toContain('<div class="note">');
-    expect(sourceMarkdownToEditorDoc(text).issues.length).toBeGreaterThan(0);
+    expect(text).toBe(input);
+    expect(sourceMarkdownToEditorDoc(text).doc.eq(result.doc)).toBe(true);
   });
 
   it('keeps a footnote definition as text and stable', () => {
