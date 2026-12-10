@@ -51,7 +51,11 @@
     type SaveState,
   } from '../editor/autosave';
   import { commands } from '../../ipc/bindings';
-  import type { NodeDto, NoteBlockDto, NoteDto } from '../../ipc/bindings';
+  import type { NodeDto, NoteDto } from '../../ipc/bindings';
+  // N63: rebuild the block tree (parent_block_id + sort) before spelling the
+  // blocks as Markdown. The previous flat join emitted every top-level block
+  // first and pushed all children to the end of the note.
+  import { blocksToMarkdown as markdownFromBlocks } from '../editor/blocks';
   import {
     classifyDoc,
     measureDoc,
@@ -168,77 +172,6 @@
         noticeTimer = undefined;
       }, 7000);
     }
-  }
-
-  function propsObject(raw: string): Record<string, unknown> {
-    try {
-      const parsed: unknown = JSON.parse(raw || '{}');
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      // A corrupt props blob degrades to an empty object, not a crash.
-    }
-    return {};
-  }
-
-  /** Render one stored block as its Markdown spelling. */
-  function blockToMarkdown(block: NoteBlockDto): string {
-    const content = block.content ?? '';
-    const props = propsObject(block.props);
-    switch (block.block_type) {
-      case 'heading': {
-        const level = Math.min(6, Math.max(1, Number(props.level) || 1));
-        return `${'#'.repeat(level)} ${content}`;
-      }
-      case 'code': {
-        const language =
-          typeof props.language === 'string'
-            ? props.language
-            : typeof props.lang === 'string'
-              ? props.lang
-              : '';
-        return `\`\`\`${language}\n${content}\n\`\`\``;
-      }
-      case 'quote':
-      case 'blockquote':
-        return content
-          .split('\n')
-          .map((line) => `> ${line}`)
-          .join('\n');
-      case 'task':
-        return `- [${props.checked === true ? 'x' : ' '}] ${content}`;
-      case 'bullet':
-      case 'bullet_list':
-      case 'list_item':
-        return content
-          .split('\n')
-          .map((line) => `- ${line}`)
-          .join('\n');
-      case 'ordered':
-      case 'ordered_list':
-        return content
-          .split('\n')
-          .map((line, index) => `${index + 1}. ${line}`)
-          .join('\n');
-      default:
-        return content;
-    }
-  }
-
-  /**
-   * Reconstruct a note body from its blocks.
-   *
-   * A save through the editor stores the whole Markdown body in one paragraph,
-   * so the common case is already Markdown. Structured blocks (heading / task /
-   * code, from `save_note`) are spelled back into Markdown before parsing, which
-   * keeps content recoverable instead of showing a wall of text.
-   */
-  function markdownFromBlocks(blocks: readonly NoteBlockDto[]): string {
-    return blocks
-      .map(blockToMarkdown)
-      .filter((part) => part.trim().length > 0)
-      .join('\n\n');
   }
 
   /* ---------------------------------------------------------------------- */
