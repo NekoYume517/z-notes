@@ -130,6 +130,21 @@ export function largeDocMessage(level: LargeDocLevel, size: DocSize): string {
   return `这篇笔记很大（${largeDocSummary(size)}），打开和编辑可能变慢`;
 }
 
+/**
+ * Search-scope sentence for a >5 MiB body (N59).
+ *
+ * The index truncation guard (`crates/znotes-core/src/index/body.rs`) only
+ * feeds the first 256 KiB of an oversized body to the FTS mirrors. Search
+ * surfaces use this sentence when a result set is empty or when such a note is
+ * returned, so "not found" is not mistaken for "not in the document".
+ */
+export const SEARCH_TRUNCATION_HINT = '该笔记正文超过 5MB，仅前 256KB 可搜索';
+
+/** The search-scope hint for a guard level (`''` below the huge threshold). */
+export function searchTruncationHint(level: LargeDocLevel): string {
+  return level === 'huge' ? SEARCH_TRUNCATION_HINT : '';
+}
+
 /* -------------------------------------------------------------------------- */
 /* Per-session dismissal                                                      */
 /* -------------------------------------------------------------------------- */

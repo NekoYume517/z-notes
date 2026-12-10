@@ -15,13 +15,15 @@
 //! `src/index/body.rs`; here the markers are placed just inside and just
 //! outside the 256 KB window.
 
+use std::sync::{Arc, Barrier};
+use std::thread;
+
 use rusqlite::Connection;
 use tempfile::tempdir;
 use znotes_core::db::block::BlockInput;
 use znotes_core::db::open_db;
-use znotes_core::index::body::{
-    indexable_body, INDEXED_BODY_PREFIX_BYTES, OVERSIZED_BODY_BYTES,
-};
+use znotes_core::index::body::{indexable_body, INDEXED_BODY_PREFIX_BYTES, OVERSIZED_BODY_BYTES};
+use znotes_core::recovery;
 use znotes_core::search::{self, MatchKind};
 use znotes_core::{note, TreeError};
 
@@ -276,6 +278,159 @@ fn cjk_oversized_body_keeps_prefix_bigrams_only() {
         hit_ids(&search::search(&conn, "中文", 10, None).unwrap()),
         vec![created.node.id]
     );
+}
+
+/* -------------------------------------------------------------------------- */
+/* The real editor save path (recovery::save_note_body)                        */
+/* -------------------------------------------------------------------------- */
+
+/// Insert a note row and one small block without going through
+/// `note::create_note`, i.e. without installing the N59 guard. This is the
+/// state of a vault whose notes were never created from inside the app.
+fn seed_note_without_guard(conn: &Connection, title: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO nodes (uid, parent_id, type, title, sort) \
+         VALUES (lower(hex(randomblob(16))), NULL, 'note', ?1, 0)",
+        [title],
+    )
+    .unwrap();
+    let note_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO blocks (uid, node_id, parent_block_id, type, sort, content, props) \
+         VALUES (lower(hex(randomblob(16))), ?1, NULL, 'paragraph', 0, 'seed body', '{}')",
+        [note_id],
+    )
+    .unwrap();
+    note_id
+}
+
+#[test]
+fn recovery_save_body_applies_the_truncation_guard() {
+    let (_dir, conn) = temp_db();
+    let note_id = seed_note_without_guard(&conn, "Never created in the app");
+
+    // No `note::create_note` / `note::save_note` runs here: the editor's
+    // versioned save is the only write path, and it used to index the whole
+    // 6 MB body because the guard was installed only by those other two.
+    let body = huge_body(
+        "recoveryhead",
+        "recoverybeyond",
+        "recoverytail",
+        "fillerword",
+    );
+    let outcome = recovery::save_note_body(&conn, note_id, &body, None).unwrap();
+    assert!(!outcome.version.is_empty());
+
+    assert_eq!(
+        hit_ids(&search::search(&conn, "recoveryhead", 10, None).unwrap()),
+        vec![note_id],
+        "the prefix of a huge body must be searchable after a recovery save"
+    );
+    assert!(
+        search::search(&conn, "recoverybeyond", 10, None)
+            .unwrap()
+            .hits
+            .is_empty(),
+        "content past 256 KB must not be indexed by the real save path"
+    );
+    assert!(search::search(&conn, "recoverytail", 10, None)
+        .unwrap()
+        .hits
+        .is_empty());
+
+    // The guard must not touch the stored body.
+    let stored: String = conn
+        .query_row(
+            "SELECT content FROM blocks WHERE node_id = ?1",
+            [note_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored.len(), body.len());
+    assert!(stored.ends_with("recoverytail"));
+
+    // The truncating triggers are installed exactly once.
+    let guards: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master \
+             WHERE type = 'trigger' AND sql LIKE '%znotes_truncating_triggers_v1%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(guards, 6, "three pairs of truncating triggers");
+}
+
+#[test]
+fn concurrent_first_calls_install_the_guard_once() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join(".znotes").join("index.db");
+
+    // A pre-existing oversized row is indexed in full by the migration's old
+    // triggers. Both connections below will observe the same missing marker;
+    // only the first may replay the full text with an FTS5 `'delete'`.
+    {
+        let conn = open_db(&db_path).unwrap();
+        let note_id = seed_note_without_guard(&conn, "Raced note");
+        conn.execute("DELETE FROM blocks WHERE node_id = ?1", [note_id])
+            .unwrap();
+        let body = huge_body("racehead", "racebeyond", "racetail", "fillerword");
+        conn.execute(
+            "INSERT INTO blocks (uid, node_id, parent_block_id, type, sort, content, props) \
+             VALUES (lower(hex(randomblob(16))), ?1, NULL, 'paragraph', 0, ?2, '{}')",
+            rusqlite::params![note_id, body],
+        )
+        .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let path = db_path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let conn = open_db(&path).unwrap();
+            barrier.wait();
+            znotes_core::index::body::ensure_index_truncation(&conn).unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let conn = open_db(&db_path).unwrap();
+    // The first call rewrote the row to its prefix; the second found the
+    // marker inside its own IMMEDIATE transaction and replayed nothing.
+    assert_eq!(
+        hit_ids(&search::search(&conn, "racehead", 10, None).unwrap()).len(),
+        1
+    );
+    assert!(search::search(&conn, "racebeyond", 10, None)
+        .unwrap()
+        .hits
+        .is_empty());
+    assert!(search::search(&conn, "racetail", 10, None)
+        .unwrap()
+        .hits
+        .is_empty());
+
+    // The index is still writable and consistent afterwards.
+    let extra = note::create_note(&conn, None, "After the race", Some("afterrace marker")).unwrap();
+    assert_eq!(
+        hit_ids(&search::search(&conn, "afterrace", 10, None).unwrap()),
+        vec![extra.node.id]
+    );
+
+    // Deleting the rewritten row must replay exactly the indexed prefix.
+    conn.execute(
+        "DELETE FROM nodes WHERE type = 'note' AND title = 'Raced note'",
+        [],
+    )
+    .unwrap();
+    assert!(search::search(&conn, "racehead", 10, None)
+        .unwrap()
+        .hits
+        .is_empty());
 }
 
 /* -------------------------------------------------------------------------- */

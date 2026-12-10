@@ -29,9 +29,12 @@
 //!   the prefix, before the new triggers take over.
 //!
 //! [`ensure_index_truncation`] performs that migration lazily, inside one
-//! transaction, from the note write paths ([`crate::note::create_note`] and
-//! [`crate::note::save_note`]). It is idempotent: a marker comment in
-//! `sqlite_master` makes later calls a single read.
+//! `BEGIN IMMEDIATE` transaction, from every note write path
+//! ([`crate::note::create_note`], [`crate::note::save_note`] and the editor's
+//! [`crate::recovery::save_note_body`]). It is idempotent: a marker comment in
+//! `sqlite_master` makes later calls a single read, and the marker is checked
+//! again *after* the write lock is taken so two connections racing on their
+//! first call cannot both replay the old full text into the index.
 //!
 //! A future schema migration that runs FTS5's `'rebuild'` on the body mirrors
 //! would re-index the full text behind these triggers' back. Such a migration
@@ -161,12 +164,25 @@ fn take_chars(text: &str, count: usize) -> &str {
 /// Call this from a write path before blocks are inserted, deleted or updated.
 /// It is a cheap no-op (one `sqlite_master` read) after the first call on a
 /// database.
+///
+/// The transaction is `IMMEDIATE`: the write lock is taken before the marker is
+/// checked for the second time, so two connections that both observed the old
+/// triggers cannot both replay the full text with an FTS5 `'delete'`. The loser
+/// waits for the lock, re-reads the now-installed marker inside its own
+/// transaction and returns without touching the index (see the module docs for
+/// why a double replay corrupts it).
 pub fn ensure_index_truncation(conn: &Connection) -> TreeResult<()> {
     if truncating_triggers_installed(conn)? {
         return Ok(());
     }
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::db::begin_immediate_unchecked(conn)?;
+    // The check above ran outside the write lock; another connection may have
+    // installed the triggers while this one waited for `BEGIN IMMEDIATE`.
+    // Re-check inside the transaction before replaying any `'delete'`.
+    if truncating_triggers_installed(&tx)? {
+        return Ok(());
+    }
     trim_existing_oversized_bodies(&tx)?;
     tx.execute_batch(&trigger_ddl())?;
     tx.commit()?;

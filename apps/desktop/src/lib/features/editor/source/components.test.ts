@@ -32,7 +32,7 @@ describe('SourceMode component', () => {
     expect(source).toContain('createSourceSession');
     expect(source).toContain('session.enter(doc)');
     expect(source).toContain('session.update(next)');
-    expect(source).toContain('session.exit()');
+    expect(source).toContain('session.exit(forceParse)');
     expect(source).not.toContain('docToSourceMarkdown(doc)');
     expect(source).not.toContain('sourceMarkdownToEditorDoc(markdown)');
   });
@@ -71,10 +71,13 @@ describe('SourceMode component', () => {
     const toggleBody = source.split('async function toggle')[1].split('export function toggleSource')[0];
     expect(toggleBody).toContain('await requestExit()');
     const requestBody = source.split('async function requestExit')[1].split('async function toggle')[0];
+    expect(requestBody).toContain('await confirmRichText()');
     expect(requestBody).toContain('await onBeforeExit?.()');
-    expect(requestBody).toContain('exitSource()');
-    // Host-owned exits skip the gate; lifecycle path stays synchronous.
+    expect(requestBody).toContain('exitSource(largeDoc !== null)');
+    // Host-owned exits skip the gate; lifecycle path stays synchronous and
+    // never parses a huge body (`exitSource(false)`).
     expect(source).toContain('export function exitSourceNow(): void');
+    expect(source).toContain('if (sourceMode) exitSource(false);');
   });
 
   it('works around a missing rich snippet instead of crashing', () => {

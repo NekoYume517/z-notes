@@ -76,6 +76,13 @@ import { sourceMarkdownToEditorDoc } from './convert';
 async function mountSourceMode(options: {
   onBeforeExit?: () => boolean | Promise<boolean>;
   initialMarkdown?: string;
+  /** Raw Markdown for a session that starts without a document (N59). */
+  sourceMarkdown?: string;
+  /** Present when the host opened a >5 MB note directly in source mode. */
+  largeDoc?: { noteId: number; size: { bytes: number; lines: number } };
+  confirmRichSwitch?: () => boolean | Promise<boolean>;
+  /** What `onDocChange` receives (used to assert a %5 MB parse was skipped). */
+  onDocChange?: (doc: any) => void;
 }) {
   const target = document.createElement('div');
   document.body.appendChild(target);
@@ -86,6 +93,7 @@ async function mountSourceMode(options: {
     target,
     calls,
     gateCalls: 0,
+    confirmCalls: 0,
     get view() {
       return view;
     },
@@ -96,8 +104,17 @@ async function mountSourceMode(options: {
     props: {
       doc,
       initialSource: true,
+      initialMarkdown: options.sourceMarkdown,
+      largeDoc: options.largeDoc ?? null,
+      confirmRichSwitch: async () => {
+        ctx.confirmCalls += 1;
+        return options.confirmRichSwitch ? await options.confirmRichSwitch() : true;
+      },
       onModeChange: (active: boolean) => calls.push(active ? 'source' : 'rich'),
-      onDocChange: () => calls.push('doc'),
+      onDocChange: (next: any) => {
+        calls.push('doc');
+        options.onDocChange?.(next);
+      },
       onBeforeExit: async () => {
         ctx.gateCalls += 1;
         calls.push('gate');
@@ -190,5 +207,88 @@ describe('SourceMode component-owned exit', () => {
     expect(ctx.calls).not.toContain('rich');
     expect(ctx.view.currentMarkdown()).toBe('* item\n\n');
     expect(ctx.target.querySelector('textarea')?.value).toBe('* item\n\n');
+  });
+});
+
+describe('huge-note exit (N59)', () => {
+  const huge = { noteId: 42, size: { bytes: 6 * 1024 * 1024, lines: 40_000 } };
+  const source = '# Huge\n\nbody\n';
+
+  it('never parses when the rich-switch confirmation is declined', async () => {
+    const ctx = await mountSourceMode({
+      sourceMarkdown: source,
+      largeDoc: huge,
+      confirmRichSwitch: () => false,
+    });
+    cleanup = () => {
+      unmount(ctx.view);
+      ctx.target.remove();
+    };
+
+    clickToolbarToggle(ctx);
+    await tick();
+    await Promise.resolve();
+
+    expect(ctx.confirmCalls).toBe(1);
+    // The confirmation runs before the save gate, so a declined switch never
+    // flushes or exits.
+    expect(ctx.calls).not.toContain('gate');
+    expect(ctx.calls).not.toContain('doc');
+    expect(ctx.calls).not.toContain('rich');
+    expect(ctx.view.currentMarkdown()).toBe(source);
+  });
+
+  it('parses and reports the document only after the user confirms', async () => {
+    let changed: any = null;
+    const ctx = await mountSourceMode({
+      sourceMarkdown: source,
+      largeDoc: huge,
+      confirmRichSwitch: () => true,
+      onDocChange: (doc) => {
+        changed = doc;
+      },
+    });
+    cleanup = () => {
+      unmount(ctx.view);
+      ctx.target.remove();
+    };
+
+    typeInSource(ctx, '# Huge\n\n**edited**\n');
+    clickToolbarToggle(ctx);
+
+    await vi.waitFor(() => expect(ctx.calls).toContain('rich'));
+
+    expect(ctx.confirmCalls).toBe(1);
+    expect(ctx.gateCalls).toBe(1);
+    expect(ctx.calls).toEqual(['source', 'gate', 'doc', 'rich']);
+    expect(changed).not.toBeNull();
+    expect(changed.textContent).toBe('Hugeedited');
+    expect(ctx.view.currentMarkdown()).toBeNull();
+  });
+
+  it('does not parse a huge note on an implicit exit', async () => {
+    let changed = false;
+    const ctx = await mountSourceMode({
+      sourceMarkdown: source,
+      largeDoc: huge,
+      onDocChange: () => {
+        changed = true;
+      },
+    });
+    cleanup = () => {
+      unmount(ctx.view);
+      ctx.target.remove();
+    };
+
+    typeInSource(ctx, '# Huge\n\nunsaved draft\n');
+    // The host's close/switch/unmount path, which already flushed the raw
+    // draft, must not parse the 5 MB body.
+    ctx.view.exitSourceNow();
+    await tick();
+
+    expect(changed).toBe(false);
+    expect(ctx.calls).not.toContain('doc');
+    expect(ctx.calls).toContain('rich');
+    expect(ctx.view.currentMarkdown()).toBeNull();
   });
 });

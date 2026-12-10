@@ -10,13 +10,14 @@
    * This component is loaded through `./lazy` (`import('./SourceMode.svelte')`),
    * so neither it nor the textarea enters the first-paint bundle.
    */
-  import { onDestroy, onMount, type Snippet } from 'svelte';
+  import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
   import type { Node as PMNode } from 'prosemirror-model';
 
   import type { SourceIssue } from './convert';
   import { createSourceSession } from './session';
   import SourceEditor from './SourceEditor.svelte';
   import {
+    SEARCH_TRUNCATION_HINT,
     dismissLargeDocNotice,
     isLargeDocNoticeDismissed,
     largeDocMessage,
@@ -69,6 +70,16 @@
      * use {@link exitSourceNow} instead, which does not call this gate.
      */
     onBeforeExit?: () => boolean | Promise<boolean>;
+    /**
+     * Confirmation before leaving source mode for rich text on a >5 MB note
+     * (N59).
+     *
+     * Switching back requires parsing the whole body into ProseMirror, which
+     * is the ~1 s freeze the source-only guard exists to avoid. The host (or
+     * the default `window.confirm`) must ask the user; returning `false` keeps
+     * the source view open. Implicit exits never call this: they never parse.
+     */
+    confirmRichSwitch?: () => boolean | Promise<boolean>;
   }
 
   let {
@@ -82,6 +93,7 @@
     largeDoc = null,
     onModeChange,
     onBeforeExit,
+    confirmRichSwitch,
   }: Props = $props();
 
   let largeDismissed = $state(false);
@@ -107,6 +119,12 @@
   const session = createSourceSession();
 
   let sourceMode = $state(false);
+  /**
+   * True between mount and the `onMount` entry for a host that opens straight
+   * in source mode (N59 >5 MB). The rich fallback must not mount the empty
+   * placeholder in that window.
+   */
+  let initialPending = $state(untrack(() => initialSource));
   let markdown = $state('');
   let issues = $state<SourceIssue[]>([]);
 
@@ -115,6 +133,7 @@
     markdown = result.markdown;
     issues = result.issues;
     sourceMode = true;
+    initialPending = false;
     onModeChange?.(true);
   }
 
@@ -129,19 +148,45 @@
     markdown = result.markdown;
     issues = result.issues;
     sourceMode = true;
+    initialPending = false;
     onModeChange?.(true);
   }
 
-  function exitSource(): void {
+  /**
+   * Close the session.
+   *
+   * `forceParse` is the explicit "switch to rich text" decision. Without it,
+   * a session seeded from raw Markdown (a >5 MB note) returns `doc: null` and
+   * the host skips the document replacement — this is what keeps implicit
+   * exits (note switch, window close, unmount) free of a 5 MB parse/dirty
+   * flag on the placeholder document.
+   */
+  function exitSource(forceParse: boolean): void {
     if (draftTimer !== undefined) {
       clearTimeout(draftTimer);
       draftTimer = undefined;
     }
-    const result = session.exit();
+    if (largeDoc !== null && !forceParse) {
+      // Implicit exit of a >5 MB note (note switch, window close, unmount):
+      // the host already flushed the raw draft and the crash snapshot, so
+      // drop the session without parsing or reporting a document. Parsing
+      // here would freeze the window and would also replace the note with the
+      // canonical serialization on the next save.
+      session.cancel();
+      markdown = session.markdown;
+      issues = [];
+      sourceMode = false;
+      onModeChange?.(false);
+      return;
+    }
+    const result = session.exit(forceParse);
     markdown = session.markdown;
     issues = result.issues;
     sourceMode = false;
-    onDocChange?.(result.doc);
+    // `null` means "no document was produced" (untouched huge note); the
+    // host must keep its original text instead of replacing it with the
+    // empty placeholder document.
+    if (result.doc !== null) onDocChange?.(result.doc);
     onModeChange?.(false);
   }
 
@@ -164,18 +209,39 @@
   }
 
   /**
+   * Ask before paying for a 5 MB parse.
+   *
+   * Ordinary notes and hosts without a large-note guard switch immediately.
+   * The default uses `window.confirm`; a host can replace it (tests, or a
+   * design-system dialog).
+   */
+  async function confirmRichText(): Promise<boolean> {
+    if (largeDoc === null) return true;
+    if (confirmRichSwitch) return await confirmRichSwitch();
+    if (typeof window === 'undefined' || typeof window.confirm !== 'function') {
+      return false;
+    }
+    return window.confirm(
+      `${largeDocMessage('huge', largeDoc.size)}。切换到富文本需要解析全文，可能短暂卡顿。确定切换吗？`,
+    );
+  }
+
+  /**
    * Leave source mode only after the host gate allows it.
    *
    * The gate runs while the session is still open, so the host can read
    * `currentMarkdown()` and flush the raw draft. A refused exit (save failed)
-   * leaves everything untouched and the user keeps their text on screen.
+   * leaves everything untouched and the user keeps their text on screen. A
+   * huge note is parsed only when the user explicitly confirms rich text
+   * *and* the save gate allowed the exit.
    */
   async function requestExit(): Promise<void> {
     if (!sourceMode) return;
+    if (!(await confirmRichText())) return;
     const allowed = (await onBeforeExit?.()) ?? true;
     // The gate may have exited the session itself, or refused the exit.
     if (!allowed || !sourceMode) return;
-    exitSource();
+    exitSource(largeDoc !== null);
   }
 
   async function toggle(): Promise<void> {
@@ -193,9 +259,11 @@
    *
    * For hosts that already awaited their own save, and for lifecycle paths
    * (`beforeunload`, unmount) that must close the session synchronously.
+   * Never parses a huge note: the raw draft is already saved, and an implicit
+   * exit must not freeze on a multi-megabyte conversion.
    */
   export function exitSourceNow(): void {
-    if (sourceMode) exitSource();
+    if (sourceMode) exitSource(false);
   }
 
   /**
@@ -228,7 +296,7 @@
   {#if showLargeDocNotice && largeDoc}
     <div class="large-doc-notice" role="status" aria-live="polite" data-level="huge">
       <span class="large-doc-text">
-        {largeDocMessage('huge', largeDoc.size)}，已自动切换到源码模式
+        {largeDocMessage('huge', largeDoc.size)}，已自动切换到源码模式。{SEARCH_TRUNCATION_HINT}
       </span>
       <button
         type="button"
@@ -261,6 +329,11 @@
         ariaLabel={`${ariaLabel} · Markdown 源码`}
         oninput={handleInput}
       />
+    {:else if initialPending}
+      <!-- The host opened this note directly in source mode (>5 MB). `onMount`
+           enters the session; until then the rich surface must not mount the
+           empty placeholder document it was given (N59). -->
+      <p class="empty" role="status">正在进入源码模式…</p>
     {:else if rich}
       {@render rich()}
     {:else}

@@ -26,6 +26,8 @@ import {
   largeDocSummary,
   measureDoc,
   resetLargeDocNoticeDismissals,
+  searchTruncationHint,
+  SEARCH_TRUNCATION_HINT,
   shouldOpenInSourceMode,
   shouldPromptLargeDoc,
   utf8ByteLength,
@@ -105,6 +107,13 @@ describe('banner copy', () => {
       '这篇笔记很大（6.0 MB / 40000 行），打开和编辑可能变慢',
     );
     expect(largeDocMessage('none', size(10, 1))).toBe('');
+  });
+
+  it('states the search scope only above the 5 MiB guard', () => {
+    expect(SEARCH_TRUNCATION_HINT).toBe('该笔记正文超过 5MB，仅前 256KB 可搜索');
+    expect(searchTruncationHint('huge')).toBe(SEARCH_TRUNCATION_HINT);
+    expect(searchTruncationHint('large')).toBe('');
+    expect(searchTruncationHint('none')).toBe('');
   });
 });
 

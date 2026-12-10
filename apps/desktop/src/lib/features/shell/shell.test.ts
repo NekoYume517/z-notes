@@ -913,7 +913,7 @@ describe('AppShell N43 rework contracts', () => {
     // trigger is text ≠ last saved text, never document equality alone.
     expect(APP_SHELL_SOURCE).toContain('controller.lastSavedContent');
     expect(APP_SHELL_SOURCE).toContain('controller.change()');
-    expect(APP_SHELL_SOURCE).toContain('initialContent: markdownFromBlocks(note.blocks)');
+    expect(APP_SHELL_SOURCE).toContain('initialContent: noteMarkdown');
     expect(APP_SHELL_SOURCE).toContain('controller.flush().finally(() => controller.dispose())');
     // The unmount/close path saves a dirty source draft while its raw text is
     // still authoritative, then leaves source mode.
@@ -951,5 +951,26 @@ describe('AppShell N43 rework contracts', () => {
   it('surfaces a failed editor/markdown load instead of the empty placeholder', () => {
     expect(APP_SHELL_SOURCE).toContain('class="editor-error" role="alert"');
     expect(APP_SHELL_SOURCE).toContain('retryOpenNote');
+  });
+
+  it('never serializes the placeholder while source mode has no draft (N59)', () => {
+    // A huge note opens straight in source mode; until the lazy chunk mounts
+    // its editor, `currentMarkdown()` is null. Falling back to `currentDoc`
+    // would save the empty placeholder over the whole body.
+    expect(APP_SHELL_SOURCE).toContain('return controller?.lastSavedContent ?? noteMarkdown');
+    expect(APP_SHELL_SOURCE).toContain('if (hugePlaceholderDoc)');
+    expect(APP_SHELL_SOURCE).toContain('function warnSourceDraftMissing()');
+    expect(APP_SHELL_SOURCE).toContain('warnSourceDraftMissing();');
+    // The fallback is read-only, so there is nothing to save from it either.
+    expect(APP_SHELL_SOURCE).toContain('{#if sourceView && !SourceModeComponent}');
+    expect(APP_SHELL_SOURCE).toContain('正在加载源码视图…');
+  });
+
+  it('routes the shell toggle through the component session (N59 huge confirm)', () => {
+    const body = APP_SHELL_SOURCE.split('async function toggleSourceView')[1].split(
+      '/* Reset the editing surface',
+    )[0];
+    expect(body).toContain('sourceModeRef?.toggleSource?.()');
+    expect(body).not.toContain('exitSourceModeIfNeeded');
   });
 });

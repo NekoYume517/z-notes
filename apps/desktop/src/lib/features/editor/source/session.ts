@@ -21,6 +21,13 @@
  *   layer cannot spell (e.g. an empty task list) therefore cannot degrade just
  *   by looking at the source.
  *
+ * A session started with {@link SourceSession.enterMarkdown} (N59 huge notes)
+ * has no backing document at all. Leaving it untouched must not parse the
+ * multi-megabyte text: `exit()` reports `doc: null` so the host can skip the
+ * document replacement (and therefore the autosave dirty flag). Only an
+ * explicit `exit(true)` — the user confirmed switching to rich text — pays for
+ * the parse.
+ *
  * `cancel()` discards the draft and returns to the untouched document.
  */
 import type { Node as PMNode } from 'prosemirror-model';
@@ -58,7 +65,16 @@ export interface SourceSession {
    * no-loss rule for an unchanged draft) still applies.
    */
   preview(): PMNode;
-  exit(): { doc: PMNode; issues: SourceIssue[] };
+  /**
+   * Leave source mode.
+   *
+   * Returns `doc: null` when the session was entered with
+   * {@link enterMarkdown} and `forceParse` is false: there is no document to
+   * hand back and a huge note must not be parsed just because the host is
+   * closing, switching note, or unmounting. Pass `forceParse: true` only after
+   * an explicit "switch to rich text" confirmation.
+   */
+  exit(forceParse?: boolean): { doc: PMNode | null; issues: SourceIssue[] };
   cancel(): void;
 }
 
@@ -69,6 +85,14 @@ export function createSourceSession(): SourceSession {
   let baseline = '';
   let issues: SourceIssue[] = [];
   let doc: PMNode | null = null;
+  /**
+   * True for a session seeded with raw Markdown instead of a document.
+   *
+   * N59 uses it for >5 MB notes: the host has the text but deliberately never
+   * builds a ProseMirror document. While this remains true and the text is
+   * untouched, `exit()` returns `doc: null` and does not parse.
+   */
+  let enteredWithoutDoc = false;
   let previewMarkdown: string | null = null;
   let previewDoc: PMNode | null = null;
 
@@ -90,6 +114,7 @@ export function createSourceSession(): SourceSession {
     },
     enter(next) {
       doc = next;
+      enteredWithoutDoc = false;
       const result = docToSourceMarkdown(next);
       markdown = result.markdown;
       baseline = markdown;
@@ -99,8 +124,10 @@ export function createSourceSession(): SourceSession {
     },
     enterMarkdown(next) {
       // No document is produced here on purpose: a 5 MB note must not be
-      // parsed just to show its source. The first edit/exit parses normally.
+      // parsed just to show its source. The first edit/exit parses normally,
+      // except that an untouched exit (see below) refuses to parse at all.
       doc = null;
+      enteredWithoutDoc = true;
       markdown = next;
       baseline = markdown;
       issues = [];
@@ -121,16 +148,27 @@ export function createSourceSession(): SourceSession {
       previewDoc = result.doc;
       return result.doc;
     },
-    exit() {
-      // Viewing the source must never change the document: when the draft is
-      // untouched, hand back the exact document that was entered.
-      if (markdown === baseline && doc !== null) {
+    exit(forceParse = false) {
+      // A session seeded from raw Markdown (N59 >5 MB notes) has no document
+      // and must never be parsed by an implicit exit — closing the window,
+      // switching note or unmounting. The host has already saved/flushed the
+      // raw draft; `forceParse` is only set after the user explicitly
+      // confirmed switching to rich text.
+      if (enteredWithoutDoc && !forceParse) {
         mode = 'rich';
         issues = [];
-        return { doc, issues: [] };
+        return { doc: null, issues: [] };
+      }
+      // Viewing the source must never change the document: when the draft is
+      // untouched, hand back the exact document that was entered.
+      if (markdown === baseline) {
+        mode = 'rich';
+        issues = [];
+        if (doc !== null) return { doc, issues: [] };
       }
       const result = sourceMarkdownToEditorDoc(markdown);
       doc = result.doc;
+      enteredWithoutDoc = false;
       issues = result.issues;
       mode = 'rich';
       baseline = markdown;

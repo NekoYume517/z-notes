@@ -51,9 +51,10 @@ describe('createSourceSession', () => {
     expect(session.mode).toBe('rich');
     expect(session.dirty).toBe(false);
     expect(result.doc).not.toBe(doc);
-    expect(result.doc.textContent).toBe('Titleedited body');
+    const resultDoc = result.doc!;
+    expect(resultDoc.textContent).toBe('Titleedited body');
     const marks: string[] = [];
-    result.doc.descendants((node) => {
+    resultDoc.descendants((node) => {
       for (const mark of node.marks) marks.push(mark.type.name);
       return true;
     });
@@ -111,8 +112,54 @@ describe('createSourceSession', () => {
     session.update('<div>raw</div>\n');
     const result = session.exit();
     expect(result.issues).toEqual([]);
-    expect(result.doc.firstChild?.type.name).toBe('html_block');
-    expect(result.doc.firstChild?.attrs.value).toBe('<div>raw</div>');
+    const resultDoc = result.doc!;
+    expect(resultDoc.firstChild?.type.name).toBe('html_block');
+    expect(resultDoc.firstChild?.attrs.value).toBe('<div>raw</div>');
     expect(session.issues).toBe(result.issues);
+  });
+});
+
+describe('enterMarkdown sessions (N59 huge notes)', () => {
+  const markdown = '# Huge\n\nbody\n';
+
+  it('leaves an untouched session without parsing or producing a document', () => {
+    const session = createSourceSession();
+    session.enterMarkdown(markdown);
+    expect(session.doc).toBeNull();
+    const result = session.exit();
+    expect(result.doc).toBeNull();
+    expect(result.issues).toEqual([]);
+    expect(session.mode).toBe('rich');
+    expect(session.markdown).toBe(markdown);
+  });
+
+  it('also refuses to parse edited text on an implicit exit', () => {
+    // Closing, switching note or unmounting must not synchronously parse a
+    // multi-megabyte draft; the host has already flushed the raw text.
+    const session = createSourceSession();
+    session.enterMarkdown(markdown);
+    session.update(`${markdown}edited\n`);
+    const result = session.exit();
+    expect(result.doc).toBeNull();
+    expect(session.mode).toBe('rich');
+  });
+
+  it('parses when the user explicitly asks for rich text', () => {
+    const session = createSourceSession();
+    session.enterMarkdown(markdown);
+    session.update('# Huge\n\n**edited**\n');
+    const result = session.exit(true);
+    expect(result.doc).not.toBeNull();
+    expect(result.doc!.textContent).toBe('Hugeedited');
+    expect(session.mode).toBe('rich');
+    expect(session.doc).toBe(result.doc);
+  });
+
+  it('parses an unchanged draft only when explicitly forced', () => {
+    const session = createSourceSession();
+    session.enterMarkdown(markdown);
+    const result = session.exit(true);
+    expect(result.doc).not.toBeNull();
+    expect(result.doc!.textContent).toBe('Hugebody');
   });
 });

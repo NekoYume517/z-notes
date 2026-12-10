@@ -103,6 +103,12 @@
   let viewMode = $state<ViewMode>('note');
   let notice = $state<string | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Whether the current note already warned that source mode has no draft yet
+   * (N59). One notice per open note is enough; repeating it on every save
+   * attempt would be noise.
+   */
+  let sourceDraftMissingWarned = false;
 
   /* ---------------------------------------------------------------------- */
   /* Editor document + autosave                                             */
@@ -133,6 +139,14 @@
   let docSize = $state<DocSize>({ bytes: 0, lines: 0 });
   let largeDocLevel = $state<LargeDocLevel>('none');
   let largeDocMarkdown = $state('');
+  /**
+   * True while `currentDoc` is the empty placeholder built for a >5 MB note.
+   *
+   * The real body lives in the source session (and on disk) until the user
+   * explicitly switches to rich text. Serializing this placeholder would
+   * overwrite the note with an empty body (N59).
+   */
+  let hugePlaceholderDoc = false;
   let showOutline = $state(true);
   let lazyError = $state<string | null>(null);
   let documentGeneration = 0;
@@ -172,6 +186,17 @@
         noticeTimer = undefined;
       }, 7000);
     }
+  }
+
+  /**
+   * Tell the user that a save was skipped because the source view has not
+   * produced its draft yet (N59). The placeholder document must never be
+   * serialized: for a >5 MB note it is empty.
+   */
+  function warnSourceDraftMissing(): void {
+    if (sourceDraftMissingWarned) return;
+    sourceDraftMissingWarned = true;
+    setNotice('源码视图尚未就绪，已暂停保存；笔记原文未被覆盖。');
   }
 
   /* ---------------------------------------------------------------------- */
@@ -296,13 +321,18 @@
       return;
     }
     const noteId = note.node.id;
-    const controller = createAutosave({
+    const noteMarkdown = markdownFromBlocks(note.blocks);
+    // A missing source draft is recovered into this text. It never falls back
+    // to `currentDoc`: for a >5 MB note that document is an empty placeholder,
+    // and serializing it would overwrite the whole body (N59).
+    let controller: Autosave | null = null;
+    const created = createAutosave({
       backend: createTauriAutosaveBackend(path, noteId),
       version: note.node.updated_at,
       // The baseline the source-mode draft is compared against: a draft that
       // differs from the text on disk is a change even when it parses to the
       // same document (blank lines, `*` vs `-`, table alignment).
-      initialContent: markdownFromBlocks(note.blocks),
+      initialContent: noteMarkdown,
       getContent: () => {
         // While the source view is open its raw text is authoritative: it is
         // what the user sees, including keystrokes newer than the debounced
@@ -310,6 +340,20 @@
         if (sourceView) {
           const draft = sourceModeRef?.currentMarkdown?.();
           if (typeof draft === 'string') return draft;
+          // Source mode was requested (a huge note auto-opens in it) but the
+          // chunk has not produced a draft yet, or failed to load. Returning
+          // the placeholder document here would save an empty/short body over
+          // the multi-megabyte original, so the save is refused and the user
+          // is told. The renderer also shows a read-only placeholder instead
+          // of the editable fallback.
+          warnSourceDraftMissing();
+          return controller?.lastSavedContent ?? noteMarkdown;
+        }
+        if (hugePlaceholderDoc) {
+          // The source view was left without producing a document (implicit
+          // note switch/close) and `currentDoc` is still the empty placeholder
+          // for a >5 MB note. Refuse to serialize it (N59).
+          return controller?.lastSavedContent ?? noteMarkdown;
         }
         if (!editorHost || !currentDoc) return '';
         return editorHost.editorDocToMarkdown(currentDoc).markdown;
@@ -325,8 +369,9 @@
         };
       },
     });
-    autosave = controller;
-    saveState = controller.state;
+    controller = created;
+    autosave = created;
+    saveState = created.state;
   }
 
   /**
@@ -342,9 +387,17 @@
     if (!sourceView) return true;
     const controller = autosave;
     const draft = sourceModeRef?.currentMarkdown?.();
-    if (!controller || typeof draft !== 'string' || draft === controller.lastSavedContent) {
+    if (!controller) return true;
+    if (typeof draft !== 'string') {
+      // The source chunk has not mounted its editor yet, or failed to load.
+      // There is no raw draft to save, and the editable fallback is replaced
+      // by a read-only placeholder (and `getContent` refuses to serialize the
+      // placeholder), so nothing can overwrite the original body. Tell the
+      // user once instead of blocking navigation on a broken chunk.
+      warnSourceDraftMissing();
       return true;
     }
+    if (draft === controller.lastSavedContent) return true;
     controller.change();
     await controller.flush();
     if (saveState.status === 'conflict' || saveState.status === 'error') {
@@ -411,8 +464,16 @@
   function handleSourceDocChange(doc: PMNode): void {
     const same = currentDoc?.eq(doc) ?? false;
     currentDoc = doc;
+    // From here on `currentDoc` is the real parsed body, not the placeholder.
+    hugePlaceholderDoc = false;
     editorKey += 1;
-    if (!same) autosave?.change();
+    // A >5 MB note reached this point only through an explicit
+    // "switch to rich text" confirmation, and `saveSourceDraftBeforeExit`
+    // already wrote the raw Markdown. Marking the parsed normalization dirty
+    // would immediately serialize it again and overwrite that exact text
+    // (blank lines, list markers, table alignment). Keep the saved raw draft;
+    // the first real rich edit goes through `handleEditorChange` (N59).
+    if (!same && largeDocLevel !== 'huge') autosave?.change();
   }
 
   /**
@@ -458,6 +519,7 @@
     const noteId = note.node.id;
     showedNoteId = noteId;
     sourceView = false;
+    sourceDraftMissingWarned = false;
     lazyError = null;
     // A fresh document also means a fresh source session; the keyed block
     // remounts SourceMode in rich mode instead of leaving a stale session.
@@ -475,6 +537,7 @@
     // tiny placeholder document below reaches ProseMirror.
     const huge = largeDocLevel === 'huge';
     largeDocMarkdown = huge ? markdown : '';
+    hugePlaceholderDoc = huge;
     sourceView = huge;
     try {
       currentDoc = editorHost!.markdownToEditorDoc(huge ? '' : markdown).doc;
@@ -746,12 +809,11 @@
       setNotice(lazyError ?? '源码视图尚不可用');
       return;
     }
-    // The component mounts in rich mode when the chunk first resolves; wait one
-    // tick so its exported toggle exists. Leaving source mode saves a dirty
-    // draft while its raw text is still authoritative.
+    // Both directions go through the component's own session: entering from
+    // rich text, and leaving through its save gate. Leaving a >5 MB note asks
+    // for confirmation inside that path before parsing the body (N59).
     await tick();
-    if (sourceView) await exitSourceModeIfNeeded();
-    else await sourceModeRef?.toggleSource?.();
+    await sourceModeRef?.toggleSource?.();
   }
 
   /* Reset the editing surface when the open note disappears (delete). */
@@ -1064,7 +1126,15 @@
               {/if}
 
               <div class="editor-body">
-                {#if SourceModeComponent && currentDoc}
+                {#if sourceView && !SourceModeComponent}
+                  <!-- A >5 MB note opens in source mode before the lazy chunk
+                       resolves. Never show the editable rich fallback here:
+                       `currentDoc` is an empty placeholder and typing in it
+                       could be mistaken for the note body (N59). -->
+                  <p class="editor-empty" role="status">
+                    {lazyError ?? '正在加载源码视图…'}
+                  </p>
+                {:else if SourceModeComponent && currentDoc}
                   {#key editorSessionKey}
                     <SourceModeComponent
                       bind:this={sourceModeRef}

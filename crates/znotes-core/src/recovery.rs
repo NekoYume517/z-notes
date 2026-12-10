@@ -93,6 +93,9 @@ pub enum RecoveryError {
     /// Underlying database-layer failure.
     #[error(transparent)]
     Db(#[from] DbError),
+    /// Search-index maintenance failed (the N59 truncation guard).
+    #[error(transparent)]
+    Tree(#[from] crate::tree::TreeError),
     /// Filesystem failure while reading or writing a draft.
     #[error("io error: {0}")]
     Io(#[from] io::Error),
@@ -381,12 +384,20 @@ fn note_meta(conn: &Connection, note_id: i64) -> rusqlite::Result<Option<(String
 /// The wiki-link index of the new block is refreshed best-effort after commit:
 /// the save itself is already durable, so an indexing hiccup must not be
 /// reported as a failed save (the UI would retry and then see a conflict).
+///
+/// This is the editor's real save path ([`crate::note::save_note`] is the
+/// block-set path used elsewhere), so it must install the N59 body-index
+/// truncation guard itself: a vault that never created a note through
+/// [`crate::note::create_note`] would otherwise index a multi-megabyte body in
+/// full.
 pub fn save_note_body(
     conn: &Connection,
     note_id: i64,
     content: &str,
     expected: Option<&str>,
 ) -> Result<SaveOutcome, RecoveryError> {
+    crate::index::body::ensure_index_truncation(conn)?;
+
     let tx = db::begin_immediate_unchecked(conn)?;
 
     let current: Option<String> = tx

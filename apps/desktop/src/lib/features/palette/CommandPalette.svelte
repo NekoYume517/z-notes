@@ -13,6 +13,7 @@
   import { onMount } from 'svelte';
 
   import { ICONS } from '../../design/icon/icons';
+  import { SEARCH_TRUNCATION_HINT } from '../editor/large-doc';
   import type { PaletteOverlayProps } from './overlay';
   import {
     commandItems,
@@ -204,6 +205,11 @@
           还没有笔记
         {:else}
           没有可用命令
+        {/if}
+        {#if mode === 'notes'}
+          <!-- N59: an empty search must not imply "the text is absent";
+               >5 MB bodies only index their first 256 KB. -->
+          <span class="palette-hint">{SEARCH_TRUNCATION_HINT}</span>
         {/if}
       </p>
     {:else}
@@ -438,6 +444,13 @@
 
   .palette-status--error {
     color: var(--color-danger, #ef4444);
+  }
+
+  .palette-hint {
+    display: block;
+    margin-top: var(--space-1, 4px);
+    color: var(--color-text-subtle, #5a5a60);
+    font-size: var(--text-xs, 11px);
   }
 
   .palette-hints {

@@ -29,7 +29,7 @@ use specta::Type;
 use znotes_core::db::open_db;
 use znotes_core::recovery::{self, Draft, DraftSummary, RecoveryError};
 
-use super::tree::{map_db_error, map_open_error};
+use super::tree::{map_db_error, map_open_error, map_tree_error};
 use super::{AppError, ErrorCode};
 
 /* -------------------------------------------------------------------------- */
@@ -133,6 +133,10 @@ fn map_recovery_error(error: RecoveryError) -> AppError {
             AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
         }
         RecoveryError::Db(error) => map_db_error(error),
+        // The N59 truncation guard failure is an index-maintenance problem;
+        // map it like the other tree/index commands so the UI sees the same
+        // typed error codes.
+        RecoveryError::Tree(error) => map_tree_error(error),
         RecoveryError::Io(error) => {
             AppError::with_detail(ErrorCode::Io, "draft I/O error", error.to_string())
         }
