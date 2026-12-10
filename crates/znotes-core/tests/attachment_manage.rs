@@ -535,8 +535,10 @@ fn rejects_a_notes_dir_that_would_scan_the_whole_vault() {
     let fx = fixture();
     note::create_note(&fx.conn, None, "Inbox", None).unwrap();
 
-    let mut config = Config::default();
-    config.notes_dir = ".".to_string();
+    let mut config = Config {
+        notes_dir: ".".to_string(),
+        ..Default::default()
+    };
     Vault::open(&fx.vault).unwrap().save_config(&config).unwrap();
 
     let error = find_orphan_attachments(&fx.conn, &fx.vault).unwrap_err();

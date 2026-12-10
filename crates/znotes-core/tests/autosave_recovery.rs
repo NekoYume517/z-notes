@@ -405,7 +405,7 @@ fn vault_root_is_derived_from_the_index_path() {
     let vault = Vault::new();
     assert_eq!(recovery::vault_root_for_db(&vault.db_path), vault.root);
     assert_eq!(
-        recovery::vault_root_for_db(&vault.root.join("elsewhere.db")),
+        recovery::vault_root_for_db(vault.root.join("elsewhere.db")),
         vault.root
     );
     assert_eq!(

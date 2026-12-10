@@ -188,6 +188,14 @@ export const commands = {
 	 * page.
 	 */
 	search: (dbPath: string, query: string, limit: number, cursor: string | null, options?: InvokeOptions) => typedError<SearchPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("search", { dbPath, query, limit, cursor }, options)),
+	/** List every recoverable item, newest deletion first. */
+	listTrash: (dbPath: string, options?: InvokeOptions) => typedError<TrashEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_trash", { dbPath }, options)),
+	/** Soft-delete a node and its subtree into `.znotes/trash`. */
+	trashNode: (dbPath: string, id: number, options?: InvokeOptions) => typedError<TrashEntryDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("trash_node", { dbPath, id }, options)),
+	/** Restore a trashed item by its `uid`; a title conflict gets a ` (n)` suffix. */
+	restoreTrash: (dbPath: string, uid: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("restore_trash", { dbPath, uid }, options)),
+	/** Run the retention sweep now. `retention_days` defaults to 30. */
+	purgeTrash: (dbPath: string, retentionDays: number | null, options?: InvokeOptions) => typedError<PurgeReportDto, AppError_Serialize>(__TAURI_INVOKE("purge_trash", { dbPath, retentionDays }, options)),
 };
 
 /** Built-in Tauri events */
@@ -885,6 +893,12 @@ export type PingResponse = {
 	count: number,
 };
 
+/**  The outcome of one retention sweep. */
+export type PurgeReportDto = {
+	scanned: number,
+	purged: number,
+};
+
 /**  Which part of a note matched (`title` | `tag` | `body`). */
 export type SearchHitDto = {
 	/**  Note id. */
@@ -896,7 +910,10 @@ export type SearchHitDto = {
 	matched: string,
 	/**  Snippet around the matched span; matched text is wrapped in `[` `]`. */
 	snippet: string,
-	/**  BM25 score (lower is better); `0` for tag hits. */
+	/**
+	 *  BM25 score (lower is better); `0` for tag hits and for multi-term hits
+	 *  (which are ordered by tier and note id).
+	 */
 	rank: number | null,
 };
 
@@ -956,6 +973,41 @@ export type TagEntryDto_Serialize = {
 	color: string | null,
 	/**  Number of notes tagged with this tag or any descendant. */
 	count: number,
+};
+
+/**  One recoverable trash item. */
+export type TrashEntryDto = TrashEntryDto_Serialize | TrashEntryDto_Deserialize;
+
+/**  One recoverable trash item. */
+export type TrashEntryDto_Deserialize = {
+	/**  Stable id of the deleted node (also the snapshot file name). */
+	uid: string,
+	node_id: number,
+	title: string,
+	node_type: string,
+	original_parent_id?: number | null,
+	original_sort: number,
+	/**  Tree path at deletion time (`项目 / 路线图`). */
+	original_path: string,
+	deleted_at: string,
+	node_count: number,
+	block_count: number,
+};
+
+/**  One recoverable trash item. */
+export type TrashEntryDto_Serialize = {
+	/**  Stable id of the deleted node (also the snapshot file name). */
+	uid: string,
+	node_id: number,
+	title: string,
+	node_type: string,
+	original_parent_id: number | null,
+	original_sort: number,
+	/**  Tree path at deletion time (`项目 / 路线图`). */
+	original_path: string,
+	deleted_at: string,
+	node_count: number,
+	block_count: number,
 };
 
 /**  One node in a flattened, depth-first tree listing. */

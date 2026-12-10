@@ -10,6 +10,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState::default())
+        .setup(|_app| {
+            // N21: sweep trash older than 30 days in the background.
+            commands::trash::spawn_startup_cleanup_from_env();
+            Ok(())
+        })
         .invoke_handler(builder.invoke_handler())
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

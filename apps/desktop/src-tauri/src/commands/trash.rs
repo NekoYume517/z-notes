@@ -1,0 +1,186 @@
+//! Tauri commands for the trash, restore and 30-day retention (N21).
+//!
+//! Thin wrappers over [`znotes_core::trash`]. Every command opens the vault's
+//! index database by path (except the filesystem-only listing) and maps
+//! [`znotes_core::trash::TrashError`] onto the shared [`AppError`] contract.
+//!
+//! The retention sweep runs on startup through
+//! [`spawn_startup_cleanup_from_env`] (wired into `run`'s setup hook). The
+//! backend does not persist the vault path yet, so the hook takes it from the
+//! `ZNOTES_DB_PATH` environment variable when set; the frontend can also invoke
+//! [`purge_trash`] right after it opens a vault. Both paths call the same core
+//! sweep.
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+use znotes_core::db::open_db;
+use znotes_core::trash::{self as core_trash, PurgeReport, TrashEntry, TrashError};
+
+use super::tree::{map_db_error, map_open_error};
+use super::views::NodeDto;
+use super::{AppError, ErrorCode};
+
+/// Environment variable naming the index database the startup sweep cleans.
+///
+/// Unset (a normal desktop launch) means no environment-driven sweep; the
+/// frontend triggers one through [`purge_trash`] once it knows the vault path.
+pub const STARTUP_DB_ENV: &str = "ZNOTES_DB_PATH";
+
+/* -------------------------------------------------------------------------- */
+/* Wire types                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/// One recoverable trash item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct TrashEntryDto {
+    /// Stable id of the deleted node (also the snapshot file name).
+    pub uid: String,
+    pub node_id: i32,
+    pub title: String,
+    pub node_type: String,
+    pub original_parent_id: Option<i32>,
+    pub original_sort: i32,
+    /// Tree path at deletion time (`项目 / 路线图`).
+    pub original_path: String,
+    pub deleted_at: String,
+    pub node_count: i32,
+    pub block_count: i32,
+}
+
+impl From<TrashEntry> for TrashEntryDto {
+    fn from(entry: TrashEntry) -> Self {
+        Self {
+            uid: entry.uid,
+            node_id: entry.node_id as i32,
+            title: entry.title,
+            node_type: entry.node_type,
+            original_parent_id: entry.original_parent_id.map(|parent| parent as i32),
+            original_sort: entry.original_sort as i32,
+            original_path: entry.original_path,
+            deleted_at: entry.deleted_at,
+            node_count: entry.node_count as i32,
+            block_count: entry.block_count as i32,
+        }
+    }
+}
+
+/// The outcome of one retention sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PurgeReportDto {
+    pub scanned: i32,
+    pub purged: i32,
+}
+
+impl From<PurgeReport> for PurgeReportDto {
+    fn from(report: PurgeReport) -> Self {
+        Self {
+            scanned: report.scanned as i32,
+            purged: report.purged as i32,
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Error mapping                                                               */
+/* -------------------------------------------------------------------------- */
+
+/// Map a core [`TrashError`] onto the shared [`AppError`] contract.
+pub(crate) fn map_trash_error(error: TrashError) -> AppError {
+    match error {
+        TrashError::Invalid(message) => AppError::new(ErrorCode::InvalidQuery, message),
+        TrashError::NotFound(what) => {
+            AppError::new(ErrorCode::NotFound, format!("{what} not found"))
+        }
+        TrashError::Sqlite(error) => {
+            AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
+        }
+        TrashError::Db(error) => map_db_error(error),
+        TrashError::Io(error) => {
+            AppError::with_detail(ErrorCode::Io, "trash I/O error", error.to_string())
+        }
+        TrashError::Record(message) => {
+            AppError::with_detail(ErrorCode::Internal, "invalid trash record", message)
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Commands                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/// List every recoverable item, newest deletion first.
+#[tauri::command]
+pub fn list_trash(db_path: String) -> Result<Vec<TrashEntryDto>, AppError> {
+    core_trash::list_trash(&db_path)
+        .map(|entries| entries.into_iter().map(TrashEntryDto::from).collect())
+        .map_err(map_trash_error)
+}
+
+/// Soft-delete a node and its subtree into `.znotes/trash`.
+#[tauri::command]
+pub fn trash_node(db_path: String, id: i32) -> Result<TrashEntryDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_trash::trash_node(&conn, &db_path, i64::from(id))
+        .map(TrashEntryDto::from)
+        .map_err(map_trash_error)
+}
+
+/// Restore a trashed item by its `uid`; a title conflict gets a ` (n)` suffix.
+#[tauri::command]
+pub fn restore_trash(db_path: String, uid: String) -> Result<NodeDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_trash::restore_node(&conn, &db_path, &uid)
+        .map(NodeDto::from)
+        .map_err(map_trash_error)
+}
+
+/// Run the retention sweep now. `retention_days` defaults to 30.
+#[tauri::command]
+pub fn purge_trash(
+    db_path: String,
+    retention_days: Option<i32>,
+) -> Result<PurgeReportDto, AppError> {
+    let days = retention_days
+        .map(i64::from)
+        .unwrap_or(core_trash::RETENTION_DAYS);
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_trash::purge_expired(&conn, &db_path, days)
+        .map(PurgeReportDto::from)
+        .map_err(map_trash_error)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Startup                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/// Spawn the 30-day retention sweep on a background thread.
+///
+/// Errors are logged rather than propagated: a startup sweep must never block
+/// or fail the app.
+pub fn spawn_startup_trash_cleanup(db_path: impl Into<String>) {
+    let db_path = db_path.into();
+    std::thread::spawn(move || match open_db(&db_path) {
+        Ok(conn) => {
+            if let Err(error) = core_trash::cleanup_expired(&conn, &db_path) {
+                eprintln!("trash retention sweep failed for `{db_path}`: {error}");
+            }
+        }
+        Err(error) => {
+            eprintln!("trash retention sweep skipped for `{db_path}`: {error}");
+        }
+    });
+}
+
+/// Startup hook: spawn the sweep when `ZNOTES_DB_PATH` names an existing
+/// database, otherwise do nothing.
+pub fn spawn_startup_cleanup_from_env() {
+    let Ok(path) = std::env::var(STARTUP_DB_ENV) else {
+        return;
+    };
+    let path = path.trim();
+    if path.is_empty() || !std::path::Path::new(path).is_file() {
+        return;
+    }
+    spawn_startup_trash_cleanup(path.to_string());
+}
