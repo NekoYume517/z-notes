@@ -507,7 +507,7 @@
       "id": "N19",
       "title": "附件管理器",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现附件占用统计、哈希索引与孤儿扫描报告",
       "contract": "附件列表（按笔记/类型/大小筛选、分页）；孤儿检测区分 missing 与 untracked，且路径解析对笔记相对与 vault 相对两种历史基准都能正确识别；清理前对每个删除目标做 vault 包含性校验（canonicalize），基座为符号链接/junction 时拒绝越界；tracked 匹配按平台大小写规则与 Unicode 规范化；safe_join 失败时返回错误而非回退扫全库；补回归测试：import_tree 产物不被误删、大小写重命名不误删、junction 基座不越界、存活 tracked 文件被保留",
       "files": [
@@ -527,8 +527,8 @@
         "N16"
       ],
       "accept": "cargo test -p znotes-core --test attachment_manage",
-      "commit": "",
-      "note": "返工2提交 62d6013：清理默认只读（必须 dryRun=false 且 force=true 才删）、import_tree 记 vault 相对路径、按路径形状判定基准；attachment_manage 15 passed、core 20 组全绿",
+      "commit": "62d6013",
+      "note": "复核通过（三轮）：清理默认只读 + 导入路径基准；15/17 测试、core 全绿。触发保护：UI 接入必须先展示清单",
       "parent": "N16"
     },
     {
