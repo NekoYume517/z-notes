@@ -34,10 +34,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -51,6 +52,9 @@ pub enum StoreError {
     /// A stored row could not be interpreted.
     #[error("corrupt store data: {0}")]
     Corrupt(String),
+    /// A uniqueness constraint was violated (e.g. duplicate account email).
+    #[error("conflict: {0}")]
+    Conflict(String),
     /// A blocking task panicked or was cancelled.
     #[error("store task failed: {0}")]
     Task(String),
@@ -138,9 +142,10 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-const MIGRATIONS: &[(i64, &str)] = &[(
-    1,
-    r#"
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        r#"
     CREATE TABLE IF NOT EXISTS documents (
         doc_id     TEXT PRIMARY KEY,
         update_v1  BLOB NOT NULL,
@@ -159,7 +164,61 @@ const MIGRATIONS: &[(i64, &str)] = &[(
 
     CREATE INDEX IF NOT EXISTS shares_by_doc ON shares (doc_id);
     "#,
-)];
+    ),
+    (
+        2,
+        r#"
+    CREATE TABLE IF NOT EXISTS users (
+        user_id       TEXT PRIMARY KEY,
+        email         TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at    INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS devices (
+        user_id        TEXT NOT NULL,
+        device_id      TEXT NOT NULL,
+        name           TEXT NOT NULL,
+        platform       TEXT NOT NULL,
+        ip_digest      TEXT,
+        created_at     INTEGER NOT NULL,
+        last_active_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, device_id),
+        FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        user_id    TEXT NOT NULL,
+        device_id  TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        revoked    INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS sessions_by_device ON sessions (user_id, device_id);
+
+    CREATE TABLE IF NOT EXISTS tokens (
+        token_id   TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        kind       TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+        token_hash TEXT NOT NULL UNIQUE,
+        issued_at  INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used       INTEGER NOT NULL DEFAULT 0,
+        revoked    INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (session_id) REFERENCES sessions (session_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS tokens_by_session ON tokens (session_id);
+
+    CREATE TABLE IF NOT EXISTS server_secrets (
+        name  TEXT PRIMARY KEY,
+        value BLOB NOT NULL
+    );
+    "#,
+    ),
+];
 
 /// SQLite-backed store. Cloneable handle over one shared connection.
 #[derive(Clone)]
@@ -232,6 +291,7 @@ impl Store {
             share_lookups: Arc::new(AtomicU64::new(0)),
         };
         store.migrate()?;
+        store.ensure_server_salt()?;
         Ok(store)
     }
 
@@ -403,6 +463,327 @@ impl Store {
         Ok(out)
     }
 
+    // ---- accounts, devices, sessions and tokens --------------------------
+
+    /// Insert a new account. A duplicate email surfaces as [`StoreError::Conflict`].
+    pub fn create_user(
+        &self,
+        user_id: &str,
+        email: &str,
+        password_hash: &str,
+        created_at: i64,
+    ) -> Result<UserRecord, StoreError> {
+        let conn = self.conn();
+        let result = conn.execute(
+            "INSERT INTO users (user_id, email, password_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![user_id, email, password_hash, created_at],
+        );
+        match result {
+            Ok(_) => Ok(UserRecord {
+                user_id: user_id.to_string(),
+                email: email.to_string(),
+                password_hash: password_hash.to_string(),
+                created_at,
+            }),
+            Err(err) if is_unique_violation(&err) => Err(StoreError::Conflict(
+                "an account with that email already exists".into(),
+            )),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Look up an account by its already-normalised email.
+    pub fn get_user_by_email(&self, email: &str) -> Result<Option<UserRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT user_id, email, password_hash, created_at FROM users WHERE email = ?1",
+                params![email],
+                row_to_user,
+            )
+            .optional()?)
+    }
+
+    /// Look up an account by id.
+    pub fn get_user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT user_id, email, password_hash, created_at FROM users WHERE user_id = ?1",
+                params![user_id],
+                row_to_user,
+            )
+            .optional()?)
+    }
+
+    /// Insert or refresh a device row. `created_at` is preserved on conflict;
+    /// name, platform, IP digest and last-active follow the latest login.
+    pub fn upsert_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        name: &str,
+        platform: &str,
+        ip_digest: Option<&str>,
+        now: i64,
+    ) -> Result<DeviceRecord, StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO devices (user_id, device_id, name, platform, ip_digest, created_at, last_active_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(user_id, device_id) DO UPDATE SET
+                 name           = excluded.name,
+                 platform       = excluded.platform,
+                 ip_digest      = excluded.ip_digest,
+                 last_active_at = excluded.last_active_at",
+            params![user_id, device_id, name, platform, ip_digest, now],
+        )?;
+        conn.query_row(
+            "SELECT user_id, device_id, name, platform, ip_digest, created_at, last_active_at
+             FROM devices WHERE user_id = ?1 AND device_id = ?2",
+            params![user_id, device_id],
+            row_to_device,
+        )
+        .map_err(StoreError::from)
+    }
+
+    /// Update only a device's activity timestamp and IP digest (used on refresh).
+    pub fn touch_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        ip_digest: Option<&str>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE devices SET last_active_at = ?3, ip_digest = COALESCE(?4, ip_digest)
+             WHERE user_id = ?1 AND device_id = ?2",
+            params![user_id, device_id, now, ip_digest],
+        )?;
+        Ok(())
+    }
+
+    /// One device, if it belongs to `user_id`.
+    pub fn get_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<Option<DeviceRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT user_id, device_id, name, platform, ip_digest, created_at, last_active_at
+                 FROM devices WHERE user_id = ?1 AND device_id = ?2",
+                params![user_id, device_id],
+                row_to_device,
+            )
+            .optional()?)
+    }
+
+    /// All devices for an account, most recently active first.
+    pub fn list_devices(&self, user_id: &str) -> Result<Vec<DeviceRecord>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT user_id, device_id, name, platform, ip_digest, created_at, last_active_at
+             FROM devices WHERE user_id = ?1
+             ORDER BY last_active_at DESC, device_id ASC",
+        )?;
+        let rows = statement.query_map(params![user_id], row_to_device)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Create a session row for a device login.
+    pub fn create_session(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        device_id: &str,
+        created_at: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO sessions (session_id, user_id, device_id, created_at, revoked)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            params![session_id, user_id, device_id, created_at],
+        )?;
+        Ok(())
+    }
+
+    /// One session by id.
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT session_id, user_id, device_id, created_at, revoked
+                 FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                row_to_session,
+            )
+            .optional()?)
+    }
+
+    /// Persist one access or refresh token (hash only).
+    pub fn insert_token(&self, token: &NewToken) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO tokens (token_id, session_id, kind, token_hash, issued_at, expires_at, used, revoked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
+            params![
+                token.token_id,
+                token.session_id,
+                token.kind.as_str(),
+                token.token_hash,
+                token.issued_at,
+                token.expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Token row by its stored hash, regardless of state.
+    pub fn get_token_by_hash(&self, token_hash: &str) -> Result<Option<TokenRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT token_id, session_id, kind, token_hash, issued_at, expires_at, used, revoked
+                 FROM tokens WHERE token_hash = ?1",
+                params![token_hash],
+                row_to_token,
+            )
+            .optional()?)
+    }
+
+    /// Consume a refresh token exactly once.
+    ///
+    /// Returns [`RefreshOutcome::Valid`] after atomically marking the token
+    /// used. Presenting an already-used token is treated as theft: the whole
+    /// device is revoked and [`RefreshOutcome::Reused`] is returned. All work
+    /// happens under the connection lock so two concurrent refreshes cannot both
+    /// win.
+    pub fn consume_refresh_token(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<RefreshOutcome, StoreError> {
+        let conn = self.conn();
+        let token: Option<TokenRecord> = conn
+            .query_row(
+                "SELECT token_id, session_id, kind, token_hash, issued_at, expires_at, used, revoked
+                 FROM tokens WHERE token_hash = ?1",
+                params![token_hash],
+                row_to_token,
+            )
+            .optional()?;
+        let Some(token) = token else {
+            return Ok(RefreshOutcome::NotFound);
+        };
+        if token.kind != TokenKind::Refresh {
+            return Ok(RefreshOutcome::Rejected);
+        }
+        let session: Option<SessionRecord> = conn
+            .query_row(
+                "SELECT session_id, user_id, device_id, created_at, revoked
+                 FROM sessions WHERE session_id = ?1",
+                params![token.session_id],
+                row_to_session,
+            )
+            .optional()?;
+        let Some(session) = session else {
+            return Ok(RefreshOutcome::Rejected);
+        };
+        if token.revoked || session.revoked || token.expires_at <= now {
+            return Ok(RefreshOutcome::Rejected);
+        }
+        if token.used {
+            revoke_device_locked(&conn, &session.user_id, &session.device_id)?;
+            return Ok(RefreshOutcome::Reused {
+                user_id: session.user_id,
+                device_id: session.device_id,
+            });
+        }
+        conn.execute(
+            "UPDATE tokens SET used = 1 WHERE token_id = ?1",
+            params![token.token_id],
+        )?;
+        Ok(RefreshOutcome::Valid { token, session })
+    }
+
+    /// Revoke a single session and its tokens. Returns whether a live session
+    /// was changed.
+    pub fn revoke_session(&self, session_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE sessions SET revoked = 1 WHERE session_id = ?1 AND revoked = 0",
+            params![session_id],
+        )?;
+        conn.execute(
+            "UPDATE tokens SET revoked = 1 WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Revoke every session (and its tokens) belonging to one device.
+    pub fn revoke_device_sessions(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn();
+        Ok(revoke_device_locked(&conn, user_id, device_id)?)
+    }
+
+    /// A keyed, non-reversible digest of a client IP address. The key is a
+    /// per-database random secret, so the raw address is never stored and the
+    /// digest cannot be reversed by enumerating the IPv4 space.
+    pub fn ip_digest(&self, ip: &str) -> Result<String, StoreError> {
+        let salt = self.server_salt()?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"znotes-ip-digest-v1");
+        hasher.update(&salt);
+        hasher.update(ip.as_bytes());
+        Ok(hex::encode(hasher.finalize()))
+    }
+
+    /// Ensure the persistent IP-digest salt exists (called once at open).
+    fn ensure_server_salt(&self) -> Result<(), StoreError> {
+        let conn = self.conn();
+        let exists: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM server_secrets WHERE name = 'ip_digest_salt'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            let mut salt = [0u8; 32];
+            getrandom::fill(&mut salt)
+                .map_err(|e| StoreError::Corrupt(format!("randomness unavailable: {e}")))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO server_secrets (name, value) VALUES ('ip_digest_salt', ?1)",
+                params![&salt[..]],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn server_salt(&self) -> Result<Vec<u8>, StoreError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT value FROM server_secrets WHERE name = 'ip_digest_salt'",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::Corrupt("ip digest salt is missing".into()))
+    }
+
     // ---- async wrappers (blocking SQLite work on the blocking pool) --------
 
     /// How many `get_share` lookups this store has served (tests only: proves
@@ -449,6 +830,216 @@ fn row_to_share(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ShareRecord,
         revoked: revoked != 0,
         created_at,
     }))
+}
+
+/// An account row. `password_hash` is an Argon2id PHC string and is redacted
+/// from `Debug` so a stray log cannot leak it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UserRecord {
+    pub user_id: String,
+    pub email: String,
+    pub password_hash: String,
+    pub created_at: i64,
+}
+
+impl fmt::Debug for UserRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserRecord")
+            .field("user_id", &self.user_id)
+            .field("email", &self.email)
+            .field("password_hash", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// A registered device belonging to an account. `ip_digest` is a keyed hash of
+/// the last observed client IP — never the raw address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRecord {
+    pub user_id: String,
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub ip_digest: Option<String>,
+    pub created_at: i64,
+    pub last_active_at: i64,
+}
+
+/// A login session bound to one device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub created_at: i64,
+    pub revoked: bool,
+}
+
+/// Whether a token is a short-lived access token or a rotatable refresh token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Access,
+    Refresh,
+}
+
+impl TokenKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenKind::Access => "access",
+            TokenKind::Refresh => "refresh",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "access" => Some(TokenKind::Access),
+            "refresh" => Some(TokenKind::Refresh),
+            _ => None,
+        }
+    }
+}
+
+/// A token row. Only the hash is stored; `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TokenRecord {
+    pub token_id: String,
+    pub session_id: String,
+    pub kind: TokenKind,
+    pub token_hash: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub used: bool,
+    pub revoked: bool,
+}
+
+impl fmt::Debug for TokenRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenRecord")
+            .field("token_id", &self.token_id)
+            .field("session_id", &self.session_id)
+            .field("kind", &self.kind)
+            .field("token_hash", &"<redacted>")
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .field("used", &self.used)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
+}
+
+/// A token to insert (hash already computed by `auth.rs`).
+#[derive(Debug, Clone)]
+pub struct NewToken {
+    pub token_id: String,
+    pub session_id: String,
+    pub kind: TokenKind,
+    pub token_hash: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
+/// Result of consuming a refresh token.
+#[derive(Debug)]
+pub enum RefreshOutcome {
+    /// Fresh and unused; it has now been marked used.
+    Valid {
+        token: TokenRecord,
+        session: SessionRecord,
+    },
+    /// No such token.
+    NotFound,
+    /// Revoked, expired or belonging to a revoked session.
+    Rejected,
+    /// The token was already used: treated as theft, the device was revoked.
+    Reused { user_id: String, device_id: String },
+}
+
+fn is_unique_violation(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(code, _) if code.code == rusqlite::ErrorCode::ConstraintViolation
+    )
+}
+
+/// Revoke every session for `(user_id, device_id)` and its tokens. Caller holds
+/// the connection lock.
+fn revoke_device_locked(
+    conn: &Connection,
+    user_id: &str,
+    device_id: &str,
+) -> rusqlite::Result<usize> {
+    let changed = conn.execute(
+        "UPDATE sessions SET revoked = 1
+         WHERE user_id = ?1 AND device_id = ?2 AND revoked = 0",
+        params![user_id, device_id],
+    )?;
+    conn.execute(
+        "UPDATE tokens SET revoked = 1
+         WHERE session_id IN (
+             SELECT session_id FROM sessions WHERE user_id = ?1 AND device_id = ?2
+         )",
+        params![user_id, device_id],
+    )?;
+    Ok(changed)
+}
+
+fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
+    Ok(UserRecord {
+        user_id: row.get(0)?,
+        email: row.get(1)?,
+        password_hash: row.get(2)?,
+        created_at: row.get(3)?,
+    })
+}
+
+fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRecord> {
+    Ok(DeviceRecord {
+        user_id: row.get(0)?,
+        device_id: row.get(1)?,
+        name: row.get(2)?,
+        platform: row.get(3)?,
+        ip_digest: row.get(4)?,
+        created_at: row.get(5)?,
+        last_active_at: row.get(6)?,
+    })
+}
+
+fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+    let revoked: i64 = row.get(4)?;
+    Ok(SessionRecord {
+        session_id: row.get(0)?,
+        user_id: row.get(1)?,
+        device_id: row.get(2)?,
+        created_at: row.get(3)?,
+        revoked: revoked != 0,
+    })
+}
+
+fn row_to_token(row: &rusqlite::Row<'_>) -> rusqlite::Result<TokenRecord> {
+    let kind_raw: String = row.get(2)?;
+    let Some(kind) = TokenKind::parse(&kind_raw) else {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown token kind `{kind_raw}`"),
+            )),
+        ));
+    };
+    let used: i64 = row.get(6)?;
+    let revoked: i64 = row.get(7)?;
+    Ok(TokenRecord {
+        token_id: row.get(0)?,
+        session_id: row.get(1)?,
+        kind,
+        token_hash: row.get(3)?,
+        issued_at: row.get(4)?,
+        expires_at: row.get(5)?,
+        used: used != 0,
+        revoked: revoked != 0,
+    })
 }
 
 #[cfg(test)]

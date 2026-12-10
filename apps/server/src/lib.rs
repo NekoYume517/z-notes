@@ -1,0 +1,537 @@
+//! Z-Notes self-hosted sync server.
+//!
+//! * `GET /healthz` — liveness + database probe.
+//! * `GET /sync` — axum WebSocket carrying the `znotes-sync` postcard protocol
+//!   (Hello / Subscribe / Update / Ack / Ping / Pong).
+//! * `POST|GET /api/shares`, `GET|DELETE /api/shares/{id}` — share management.
+//!   Requires the administrator token configured with `ZNOTES_ADMIN_TOKEN`.
+//! * `GET /api/shared/doc` — anonymous read access to a shared document via a
+//!   share token (`?token=`, `X-Share-Token` or `Authorization: Bearer`).
+//! * `POST /api/auth/{register,login,refresh,logout}` — account authentication
+//!   (see [`auth`]).
+//! * `GET /api/devices`, `DELETE /api/devices/{device_id}` — signed-in device
+//!   management (see [`device`]).
+//!
+//! Persistence is SQLite by default (bundled engine, migrations run at startup);
+//! the `postgres` cargo feature reserves the alternative backend slot. All
+//! document reads/writes flow through [`AppState`], which lazily replays the
+//! stored merged update into an in-memory `yrs` registry and persists the merged
+//! state after every accepted update.
+
+// `share::LivenessCache::len` is a test-only cache introspection helper; it has
+// no `is_empty` sibling and is not part of the public surface, so the style
+// lint does not apply. Scoped here rather than editing the shared share module.
+#![allow(clippy::len_without_is_empty)]
+
+pub mod auth;
+pub mod device;
+pub mod share;
+pub mod store;
+pub mod ws;
+
+use std::collections::HashSet;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde_json::json;
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use znotes_sync::{DocError, DocRegistry};
+
+use crate::share::AdminAuth;
+use crate::store::{Store, StoreError};
+
+/// Default listen address.
+pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
+/// Default SQLite file (relative to the working directory).
+pub const DEFAULT_DATABASE: &str = "znotes.sqlite";
+/// Default maximum WebSocket message size (8 MiB).
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Hard upper bound for the message size setting (256 MiB).
+pub const MAX_MESSAGE_BYTES_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Whether a document id is acceptable (both for shares and sync sessions).
+pub fn valid_doc_id(doc_id: &str) -> bool {
+    !doc_id.is_empty()
+        && doc_id.len() <= 128
+        && doc_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Errors raised while servicing a document.
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Crdt(#[from] DocError),
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        tracing::error!(error = %self, "document operation failed");
+        ApiError::internal("document operation failed").into_response()
+    }
+}
+
+/// JSON error envelope. Never includes tokens.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            message,
+        )
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        tracing::error!(error = %err, "store operation failed");
+        ApiError::internal("store operation failed")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({ "error": self.code, "message": self.message })),
+        )
+            .into_response()
+    }
+}
+
+/// Shared server state.
+pub struct AppState {
+    pub store: Arc<Store>,
+    docs: Mutex<DocRegistry>,
+    loaded: Mutex<HashSet<String>>,
+    pub hub: Arc<ws::Hub>,
+    pub admin: Option<AdminAuth>,
+    pub max_message_bytes: usize,
+    /// Per-IP guard for the auth endpoints.
+    pub rate_limiter: auth::RateLimiter,
+}
+
+impl fmt::Debug for AppState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppState")
+            .field("admin", &self.admin)
+            .field("max_message_bytes", &self.max_message_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    pub fn new(
+        store: Arc<Store>,
+        admin_token: Option<String>,
+        max_message_bytes: usize,
+    ) -> Self {
+        Self {
+            store,
+            docs: Mutex::new(DocRegistry::new()),
+            loaded: Mutex::new(HashSet::new()),
+            hub: Arc::new(ws::Hub::new()),
+            admin: admin_token.map(AdminAuth::new),
+            max_message_bytes: max_message_bytes.clamp(1024, MAX_MESSAGE_BYTES_LIMIT),
+            rate_limiter: auth::RateLimiter::new(
+                auth::RATE_LIMIT_PER_WINDOW,
+                auth::RATE_LIMIT_WINDOW_SECS,
+            ),
+        }
+    }
+
+    fn lock_docs(&self) -> std::sync::MutexGuard<'_, DocRegistry> {
+        self.docs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_loaded(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Make sure the in-memory replica contains everything persisted for
+    /// `doc_id`. Safe to call concurrently: replay is idempotent and the loaded
+    /// set is checked again under the lock.
+    fn ensure_doc(&self, doc_id: &str) -> Result<(), AppError> {
+        if self.lock_loaded().contains(doc_id) {
+            return Ok(());
+        }
+        let stored = self.store.load_doc(doc_id)?;
+        let mut loaded = self.lock_loaded();
+        if loaded.contains(doc_id) {
+            return Ok(());
+        }
+        let mut docs = self.lock_docs();
+        docs.create(doc_id);
+        if let Some(bytes) = stored {
+            if !bytes.is_empty() {
+                docs.apply_update(doc_id, &bytes).map_err(AppError::Crdt)?;
+            }
+        }
+        loaded.insert(doc_id.to_string());
+        Ok(())
+    }
+
+    /// Apply one CRDT update, persist the merged state and return the new state
+    /// vector. Persistence happens before the caller acknowledges the update.
+    ///
+    /// The registry lock is held until the save returns, so two concurrent
+    /// applies for the same document cannot interleave (which would let the
+    /// older in-memory snapshot be written *over* the newer one). An
+    /// acknowledged update is therefore always in the database and survives a
+    /// restart.
+    pub fn apply_update(&self, doc_id: &str, update: &[u8]) -> Result<Vec<u8>, AppError> {
+        self.ensure_doc(doc_id)?;
+        let docs = self.lock_docs();
+        docs.apply_update(doc_id, update).map_err(AppError::Crdt)?;
+        let state_vector = docs.state_vector(doc_id).map_err(AppError::Crdt)?;
+        let merged = docs.full_update(doc_id).map_err(AppError::Crdt)?;
+        self.store.save_doc(doc_id, &merged)?;
+        Ok(state_vector)
+    }
+
+    /// Compute the diff a peer with `remote_state_vector` is missing plus the
+    /// server's current state vector.
+    pub fn sync_payload(
+        &self,
+        doc_id: &str,
+        remote_state_vector: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), AppError> {
+        self.ensure_doc(doc_id)?;
+        let docs = self.lock_docs();
+        let update = if remote_state_vector.is_empty() {
+            docs.full_update(doc_id)
+        } else {
+            docs.missing_update(doc_id, remote_state_vector)
+        }
+        .map_err(AppError::Crdt)?;
+        let state_vector = docs.state_vector(doc_id).map_err(AppError::Crdt)?;
+        Ok((update, state_vector))
+    }
+
+    /// Full merged state of a document (anonymous share reads).
+    pub fn doc_snapshot(&self, doc_id: &str) -> Result<Vec<u8>, AppError> {
+        self.ensure_doc(doc_id)?;
+        let docs = self.lock_docs();
+        docs.full_update(doc_id).map_err(AppError::Crdt)
+    }
+}
+
+/// `GET /healthz`.
+async fn healthz(State(state): State<Arc<AppState>>) -> Response {
+    let schema_version = state.store.schema_version().unwrap_or(-1);
+    match Arc::clone(&state.store).ping_async().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "backend": "sqlite",
+                "schema_version": schema_version,
+                "expected_schema_version": store::SCHEMA_VERSION,
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "health check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unavailable", "backend": "sqlite" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Build the application router. Public so tests can drive it without a socket.
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/sync", get(ws::ws_route))
+        .route(
+            "/api/shares",
+            get(share::list_shares).post(share::create_share),
+        )
+        .route(
+            "/api/shares/{share_id}",
+            get(share::get_share).delete(share::revoke_share),
+        )
+        .route("/api/shared/doc", get(share::get_shared_doc))
+        .route("/api/auth/register", post(auth::register))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/refresh", post(auth::refresh))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/devices", get(device::list_devices))
+        .route("/api/devices/{device_id}", delete(device::revoke_device))
+        .with_state(state)
+}
+
+/// Runtime configuration, read from the environment.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind: String,
+    pub database: String,
+    pub admin_token: Option<String>,
+    pub max_message_bytes: usize,
+}
+
+impl Config {
+    /// Read `ZNOTES_*` environment variables, applying defaults.
+    pub fn from_env() -> Result<Self, String> {
+        let bind = std::env::var("ZNOTES_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
+        bind.parse::<SocketAddr>()
+            .map_err(|e| format!("ZNOTES_BIND must be an ip:port address ({e})"))?;
+        let database =
+            std::env::var("ZNOTES_DB").unwrap_or_else(|_| DEFAULT_DATABASE.to_string());
+        let admin_token = std::env::var("ZNOTES_ADMIN_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let max_message_bytes = match std::env::var("ZNOTES_MAX_MESSAGE_BYTES") {
+            Ok(raw) => raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("ZNOTES_MAX_MESSAGE_BYTES must be an integer ({e})"))?,
+            Err(_) => DEFAULT_MAX_MESSAGE_BYTES,
+        };
+        Ok(Self {
+            bind,
+            database,
+            admin_token,
+            max_message_bytes: max_message_bytes.clamp(1024, MAX_MESSAGE_BYTES_LIMIT),
+        })
+    }
+}
+
+/// Initialise tracing from `RUST_LOG`, defaulting to `info`.
+pub fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+/// Resolve on Ctrl-C or SIGTERM.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received");
+}
+
+/// `znotes-server --health-check`: probe the configured bind address and exit
+/// non-zero on failure. Used by the container HEALTHCHECK.
+pub async fn health_check_cli(config: &Config) -> ExitCode {
+    let loopback = match config.bind.parse::<SocketAddr>() {
+        Ok(addr) if addr.ip().is_unspecified() => {
+            let ip = match addr.ip() {
+                IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            };
+            SocketAddr::new(ip, addr.port())
+        }
+        Ok(addr) => addr,
+        Err(_) => return ExitCode::from(2),
+    };
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(loopback).await.ok()?;
+        let request = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.ok()?;
+        let text = String::from_utf8_lossy(&response);
+        Some(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200"))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+        Ok(Some(true)) => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+/// Bind the configured address and serve until a shutdown signal arrives.
+pub async fn serve(config: Config, state: Arc<AppState>) -> ExitCode {
+    let app = router(state);
+    let listener = match TcpListener::bind(&config.bind).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::error!(bind = %config.bind, error = %err, "cannot bind");
+            return ExitCode::FAILURE;
+        }
+    };
+    let addr = listener
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| config.bind.clone());
+    tracing::info!(
+        bind = %addr,
+        database = %config.database,
+        "znotes-server listening"
+    );
+
+    if let Err(err) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    {
+        tracing::error!(error = %err, "server error");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::share::mint;
+    use crate::store::{now_unix, Permission};
+
+    fn test_state() -> Arc<AppState> {
+        Arc::new(AppState::new(
+            Arc::new(Store::open_in_memory().unwrap()),
+            Some("admin-secret".to_string()),
+            8 * 1024 * 1024,
+        ))
+    }
+
+    #[tokio::test]
+    async fn healthz_reports_ok_and_schema_version() {
+        let app = router(test_state());
+        let response = app
+            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["schema_version"], crate::store::SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn unknown_route_is_not_found() {
+        let app = router(test_state());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/nope")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn doc_ids_are_validated() {
+        assert!(valid_doc_id("note-1"));
+        assert!(valid_doc_id("vault:note_01.json"));
+        assert!(!valid_doc_id(""));
+        assert!(!valid_doc_id("with space"));
+        assert!(!valid_doc_id("with/slash"));
+        assert!(!valid_doc_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn persisted_document_survives_store_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("znotes.sqlite");
+        let mut registry = DocRegistry::new();
+        registry.create_with_client_id("note-1", 5);
+        let update = registry.append_text("note-1", "persisted text").unwrap();
+        let full = registry.full_update("note-1").unwrap();
+
+        {
+            let store = Arc::new(Store::open_sqlite(&path).unwrap());
+            let state = Arc::new(AppState::new(Arc::clone(&store), None, 1024 * 1024));
+            state.apply_update("note-1", &update).unwrap();
+            let snapshot = state.doc_snapshot("note-1").unwrap();
+            assert_eq!(snapshot, full);
+        }
+
+        let store = Arc::new(Store::open_sqlite(&path).unwrap());
+        let state = Arc::new(AppState::new(store, None, 1024 * 1024));
+        let (diff, state_vector) = state.sync_payload("note-1", &[]).unwrap();
+        assert_eq!(diff, full);
+        let mut replay = DocRegistry::new();
+        replay.create_with_client_id("note-1", 77);
+        replay.apply_update("note-1", &diff).unwrap();
+        assert_eq!(replay.text("note-1").unwrap(), "persisted text");
+        assert!(!state_vector.is_empty());
+    }
+
+    #[test]
+    fn share_mint_rejects_bad_ttl() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(matches!(
+            mint(&store, "note-1", Permission::Read, Some(0), now_unix()),
+            Err(crate::share::ShareError::InvalidTtl)
+        ));
+        assert!(matches!(
+            mint(
+                &store,
+                "note-1",
+                Permission::Read,
+                Some(crate::share::MAX_TTL_SECS + 1),
+                now_unix()
+            ),
+            Err(crate::share::ShareError::InvalidTtl)
+        ));
+    }
+}

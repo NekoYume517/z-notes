@@ -20,6 +20,10 @@ services:
       ZNOTES_DB: /data/znotes.sqlite
       # Administrator credential for share management endpoints.
       ZNOTES_ADMIN_TOKEN: ${ZNOTES_ADMIN_TOKEN:-}
+      # Accounts and multi-device sessions (N68) need no extra configuration:
+      # users, devices, sessions and token hashes live in the same SQLite file.
+      # Behind a reverse proxy, forward X-Forwarded-For so the per-IP auth rate
+      # limiter sees real client addresses.
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${ZNOTES_PORT:-8787}:8787"

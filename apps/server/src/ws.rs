@@ -20,7 +20,10 @@
 //!
 //! A connection is scoped to one document. Authentication happens at the HTTP
 //! upgrade: a share token grants its document and permission, the administrator
-//! token grants any document with write access. Read-only share connections
+//! token grants any document with write access, and an account access token
+//! (`za1.…`, from [`crate::auth`]) grants write access to the `doc` it names.
+//! Precedence for a presented token is: account access token, then share token.
+//! Read-only share connections
 //! that attempt to send an `Update` are closed with WebSocket code 1008
 //! (`policy violation`); expiry and revocation surface as 410/401 before the
 //! upgrade. A share that is revoked, expires or loses write permission *after*
@@ -338,6 +341,37 @@ pub async fn ws_route(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
         });
+
+    // Precedence for a presented token (query `token`, `X-Share-Token`, then
+    // `Authorization: Bearer`): an account access token (prefix `za1`) is
+    // validated as an account session; any other presented token is treated as
+    // a share token exactly as before. The administrator credential is only
+    // consulted when no token was presented at all. Bad or expired account
+    // tokens fail with 401 `invalid_token` / `session_revoked`; the document id
+    // is still required (`invalid_doc_id`, 400).
+    if let Some(raw_token) = presented_token.filter(|token| crate::auth::is_access_token(token)) {
+        let doc_id = match crate::auth::authenticate_ws_token(&state, raw_token, query.doc.as_deref())
+        {
+            Ok(doc_id) => doc_id,
+            Err(err) => return err.into_response(),
+        };
+        let max_message_bytes = state.max_message_bytes;
+        return ws
+            .max_message_size(max_message_bytes)
+            .max_frame_size(max_message_bytes)
+            .on_upgrade(move |socket| {
+                handle_socket(
+                    socket,
+                    state,
+                    Access {
+                        doc_id,
+                        share_id: None,
+                        expires_at: None,
+                        permission: Permission::Write,
+                    },
+                )
+            });
+    }
 
     let access = if let Some(raw_token) = presented_token {
         let store = Arc::clone(&state.store);
