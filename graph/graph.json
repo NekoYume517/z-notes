@@ -1058,7 +1058,11 @@
         "N13",
         "N16",
         "N20",
-        "N21"
+        "N21",
+        "N25",
+        "N45",
+        "N48",
+        "N55"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/palette && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
@@ -1319,6 +1323,37 @@
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
       "note": "图外任务（N48）"
+    },
+    {
+      "id": "N55",
+      "title": "打开 vault 与保存笔记 IPC",
+      "type": "task",
+      "status": "doing",
+      "goal": "让前端能打开/初始化 vault、保存笔记正文、并访问回收站命令",
+      "contract": "新增 open_vault(path?)：无参时用应用数据目录下默认 vault，创建 .znotes/index.db 并跑迁移，返回 {vault_path, db_path}，AppState 记住当前 vault；新增 save_note(db_path,id,blocks)：整体替换该笔记 blocks（事务内），返回更新时间；注册 N21 的 trash 四命令（list/trash/restore/purge）进 bindings；note_directory 与 save 使用同一 vault 校验；补测试：打开空目录可初始化、重复打开幂等、保存后 get_note 内容一致、保存越界路径被拒",
+      "files": [
+        "crates/znotes-core/src/vault.rs",
+        "crates/znotes-core/src/note.rs",
+        "crates/znotes-core/src/db/block.rs",
+        "crates/znotes-core/tests/note_save.rs",
+        "apps/desktop/src-tauri/src/state.rs",
+        "apps/desktop/src-tauri/src/lib.rs",
+        "apps/desktop/src-tauri/src/commands/vault.rs",
+        "apps/desktop/src-tauri/src/commands/notes.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N8",
+        "N10",
+        "N21",
+        "N48"
+      ],
+      "accept": "cargo test -p znotes-core --test note_save && cargo test -p znotes-core --test trash && cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
+      "commit": "",
+      "note": "派发：vault 打开与保存 IPC"
     }
   ]
 }
