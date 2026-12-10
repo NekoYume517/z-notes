@@ -1345,7 +1345,7 @@
       "type": "task",
       "status": "todo",
       "goal": "让前端能打开/初始化 vault、保存笔记正文、并访问回收站命令",
-      "contract": "新增 open_vault(path?)：无参时用应用数据目录下默认 vault，创建 .znotes/index.db 并跑迁移，返回 {vault_path, db_path}，AppState 记住当前 vault；新增 save_note(db_path,id,blocks)：整体替换该笔记 blocks（事务内），返回更新时间；注册 N21 的 trash 四命令（list/trash/restore/purge）进 bindings；note_directory 与 save 使用同一 vault 校验；补测试：打开空目录可初始化、重复打开幂等、保存后 get_note 内容一致、保存越界路径被拒",
+      "contract": "新增 open_vault(path?)：无参时用应用数据目录下默认 vault，创建 .znotes/index.db 并跑迁移，返回 {vault_path, db_path}，AppState 记住当前 vault；新增 save_note(db_path,id,blocks)：事务内整体替换该笔记 blocks 并返回更新后的笔记；回收站四命令已随 N21 合入，确认已注册进 bindings 即可；note_directory 与 save 使用同一 vault 校验；补测试：打开空目录可初始化、重复打开幂等、保存后 get_note 内容一致、保存越界路径被拒",
       "files": [
         "crates/znotes-core/src/vault.rs",
         "crates/znotes-core/src/note.rs",
