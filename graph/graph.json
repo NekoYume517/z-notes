@@ -1691,7 +1691,7 @@
       "id": "N69",
       "title": "服务端加密存档与设备副本",
       "type": "task",
-      "status": "align",
+      "status": "todo",
       "goal": "本地为主副本，服务端存加密快照，WebSocket 实时同步，离线可用",
       "contract": "客户端用用户密钥加密整库快照后上传（服务端不可解密）；服务端按 用户+设备 保存加密包与版本号，保留最近 N 个版本；**文档归属**：documents 记录所属用户，WS 与 HTTP 读写一律校验归属，跨用户返回 404/403；新设备加入时用一次性密钥信封下发主密钥；任一设备可下载并解密还原为本地库；服务端只有密文与元数据；补测试：加密上传后服务端读不出明文、换设备还原内容一致、旧版本回滚可用、跨用户访问被拒",
       "files": [
@@ -1707,7 +1707,7 @@
         "N29",
         "N68"
       ],
-      "accept": "",
+      "accept": "cargo test -p znotes-server && cargo test -p znotes-sync",
       "commit": "",
       "note": "图外任务（用户新需求）"
     },
@@ -1755,7 +1755,7 @@
       "id": "N72",
       "title": "链接预览与搜索高亮收尾",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "结构化笔记的链接预览不再只取首块；带标点查询的片段高亮",
       "contract": "补全链接预览与搜索结果高亮：①搜索结果把后端 [ ] 标记渲染为高亮时不得把用户内容当 HTML（转义后再包 mark），多词、CJK、重叠区间正确；②悬停预览卡片显示标题与正文摘要（同样转义），摘要来自真实内容、无内容时显示空态；③预览在反链面板与搜索结果里也可触发；④linksApi 提供 preview 数据获取，失败时安静降级不弹错",
       "files": [
@@ -1770,7 +1770,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/links src/lib/features/search && cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "派发"
+      "note": "提交 b123c8f：高亮先转义再插 mark（注入样例通过）、预览卡片支持标题/ID 两入口且失败静默、反链与搜索可触发、补附件命中标签；links+search 51 通过"
     },
     {
       "id": "N73",
