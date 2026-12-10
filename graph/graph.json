@@ -419,7 +419,7 @@
       "id": "N16",
       "title": "附件导入与相对路径引用",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
@@ -442,8 +442,8 @@
         "N13"
       ],
       "accept": "cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/attachment",
-      "commit": "",
-      "note": "二次返工提交 247dd94：client.ts 补 TOO_LARGE 文案，ALL_CODES 同步；svelte-check 0 错误、ipc 9 passed、build 通过",
+      "commit": "247dd94",
+      "note": "复核通过（三轮）：去重存在性校验、TOO_LARGE 全链路一致",
       "parent": "N13"
     },
     {
@@ -1085,7 +1085,7 @@
       "id": "N45",
       "title": "附件交互与卡片渲染",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "让粘贴/拖拽真正导入，图片可显示，PDF/音视频用卡片，超大文件有可见提示",
       "contract": "EditorView 绑定 paste/drop 与 tauri://drag-drop，调用 importFilesAndInsert/importPathsAndInsert；图片通过 asset protocol 或 convertFileSrc 显示（启用最小权限 scope）；PDF/音频/视频渲染为可播放卡片并消费 cardMeta；超大文件用可见提示而非仅返回字符串；补交互与卡片测试",
       "files": [
@@ -1102,7 +1102,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": "图外任务（N16）"
+      "note": "派发子代理执行：附件交互与卡片"
     },
     {
       "id": "N46",
