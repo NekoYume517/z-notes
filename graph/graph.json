@@ -1611,7 +1611,7 @@
       "id": "N66",
       "title": "对话框收尾：色板可自定义与链接快捷键",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "补齐对话框替换后暴露的能力收窄与小缺陷",
       "contract": "标签颜色除 7 色板外支持自定义色值（保留已有任意 #rrggbb 不被重置）；编辑器 Ctrl+K 在无选区/不在链接内时也能打开插入链接对话框；补 host 层集成测试：链接显示文字留空回退 URL、标签新建→选无颜色仍创建、改名；删除死导出 applyLink 或恢复其调用",
       "files": [
@@ -1626,7 +1626,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/components src/lib/features/tags src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 49c63ce：色板可自定义（保留色板外已有值）、Ctrl+K 在链接外也弹框、删除死导出 applyLink、补三组真实挂载测试；623 定向 / 1011 全量通过",
       "parent": "N62"
     },
     {
