@@ -39,7 +39,7 @@ describe('NoteList list semantics', () => {
 
   it('marks every row as an option with its selected state', () => {
     expect(source).toContain('role="option"');
-    expect(source).toContain('aria-selected={store.selectedNoteId === note.id}');
+    expect(source).toContain('aria-selected={rowSelected(note.id)}');
     expect(source).toContain('aria-activedescendant=');
     expect(source).toContain('note-option-');
   });
@@ -144,5 +144,38 @@ describe('NotesStore filter state', () => {
 
     store.setFilterNoteIds(null);
     expect(store.filteredNotes.map((n) => n.id)).toEqual([1, 2, 3]);
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N22 — multi-select, context menu and drag reorder wiring.
+ * ---------------------------------------------------------------------- */
+
+describe('NoteList multi-select / menu / drag wiring', () => {
+  it('applies modifier-click selection over the loaded page', () => {
+    expect(source).toContain('applyNoteClick(selection, listNotes, note.id, mods)');
+    expect(source).toContain('aria-multiselectable="true"');
+    expect(source).toContain('rowSelected(note.id)');
+  });
+
+  it('supports Ctrl+A and Esc in the listbox', () => {
+    expect(source).toContain("event.key.toLowerCase() === 'a'");
+    expect(source).toContain('selectAllNotes(listNotes)');
+    expect(source).toContain("event.key === 'Escape'");
+    expect(source).toContain('clearSelection()');
+  });
+
+  it('renders a batch toolbar for a multi-row selection', () => {
+    expect(source).toContain('selectionCount(selection) >= 2');
+    expect(source).toContain('role="toolbar"');
+    expect(source).toContain('加标签');
+  });
+
+  it('opens the context menu and reorders on drop', () => {
+    expect(source).toContain("import ContextMenu from '../../components/ContextMenu.svelte'");
+    expect(source).toContain('openMenu(note, event)');
+    expect(source).toContain('planReorder(');
+    expect(source).toContain('ondragstart');
+    expect(source).toContain('ondrop');
   });
 });

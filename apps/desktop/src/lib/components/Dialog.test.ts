@@ -173,8 +173,11 @@ describe('prompt call sites', () => {
     const [explorer, notelist, editor, tags] = files.map((file) =>
       readFileSync(file, 'utf8'),
     );
-    expect(explorer.match(/confirmLabel:/g)?.length).toBe(4);
-    expect(notelist.match(/confirmLabel:/g)?.length).toBe(2);
+    // Explorer: new folder / new note / rename / move / batch tag, plus the
+    // `askConfirm` helper's `confirmLabel` parameter (N22 added batch prompts).
+    expect(explorer.match(/confirmLabel:/g)?.length).toBe(6);
+    // Note list: create / rename / move / batch tag, plus the helper parameter.
+    expect(notelist.match(/confirmLabel:/g)?.length).toBe(5);
     expect(editor.match(/confirmLabel:/g)?.length).toBe(1);
     expect(tags.match(/confirmLabel:/g)?.length).toBe(3);
   });

@@ -1,0 +1,130 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  buildCopyLink,
+  buildMenuItems,
+  buildSingleMenuItems,
+  menuKeyAction,
+  menuNodeFromEntry,
+  menuNodeFromNote,
+  nextEnabledIndex,
+  type ContextMenuItem,
+  type MenuNode,
+} from './contextMenu';
+
+const note: MenuNode = { id: 1, title: '项目计划', nodeType: 'note' };
+const folder: MenuNode = { id: 2, title: '工作', nodeType: 'folder' };
+
+describe('single-row menu items', () => {
+  it('offers open / rename / move / delete / copy-link for a note', () => {
+    const items = buildSingleMenuItems(note);
+    expect(items.map((item) => item.id)).toEqual([
+      'open',
+      'rename',
+      'move',
+      'delete',
+      'copy-link',
+    ]);
+    const copy = items.find((item) => item.id === 'copy-link');
+    expect(copy?.disabled).toBe(false);
+    const del = items.find((item) => item.id === 'delete');
+    expect(del?.danger).toBe(true);
+  });
+
+  it('disables copy-link for a folder', () => {
+    const copy = buildSingleMenuItems(folder).find((item) => item.id === 'copy-link');
+    expect(copy?.disabled).toBe(true);
+  });
+});
+
+describe('buildMenuItems', () => {
+  it('uses the single menu for one node', () => {
+    expect(buildMenuItems([note])).toEqual(buildSingleMenuItems(note));
+  });
+
+  it('uses the batch menu for several nodes, counting them', () => {
+    const items = buildMenuItems([note, folder, { ...note, id: 3 }]);
+    expect(items.map((item) => item.id)).toEqual(['move', 'tag', 'delete']);
+    expect(items[0].label).toContain('3');
+    expect(items[2].label).toContain('3');
+  });
+
+  it('returns nothing for an empty selection', () => {
+    expect(buildMenuItems([])).toEqual([]);
+  });
+});
+
+describe('buildCopyLink', () => {
+  it('wraps a note title in wiki-link brackets', () => {
+    expect(buildCopyLink(note)).toBe('[[项目计划]]');
+  });
+
+  it('returns null for a folder', () => {
+    expect(buildCopyLink(folder)).toBeNull();
+  });
+
+  it('falls back to 未命名 for a blank title', () => {
+    expect(buildCopyLink({ id: 9, title: '   ', nodeType: 'note' })).toBe('[[未命名]]');
+  });
+});
+
+describe('keyboard helpers', () => {
+  const items: ContextMenuItem[] = [
+    { id: 'open', label: '打开' },
+    { id: 'rename', label: '重命名', disabled: true },
+    { id: 'move', label: '移动' },
+  ];
+
+  it('skips disabled rows going down and wraps', () => {
+    expect(nextEnabledIndex(items, 0, 1)).toBe(2);
+    expect(nextEnabledIndex(items, 2, 1)).toBe(0);
+  });
+
+  it('skips disabled rows going up and wraps', () => {
+    expect(nextEnabledIndex(items, 2, -1)).toBe(0);
+    expect(nextEnabledIndex(items, 0, -1)).toBe(2);
+  });
+
+  it('maps keys to menu actions', () => {
+    expect(menuKeyAction('ArrowDown')).toBe('next');
+    expect(menuKeyAction('ArrowUp')).toBe('prev');
+    expect(menuKeyAction('Enter')).toBe('activate');
+    expect(menuKeyAction(' ')).toBe('activate');
+    expect(menuKeyAction('Escape')).toBe('close');
+    expect(menuKeyAction('a')).toBe('none');
+  });
+});
+
+describe('node projections', () => {
+  it('projects a tree entry', () => {
+    const entry = {
+      depth: 0,
+      node: {
+        id: 7,
+        uid: 'u',
+        parent_id: null,
+        node_type: 'note',
+        title: 'T',
+        icon: null,
+        sort: 0,
+        created_at: '',
+        updated_at: '',
+        deleted: false,
+      },
+    };
+    expect(menuNodeFromEntry(entry)).toEqual({ id: 7, title: 'T', nodeType: 'note' });
+  });
+
+  it('projects a note summary', () => {
+    const summary = {
+      id: 8,
+      uid: 'u',
+      parent_id: null,
+      title: 'S',
+      sort: 0,
+      created_at: '',
+      updated_at: '',
+    };
+    expect(menuNodeFromNote(summary)).toEqual({ id: 8, title: 'S', nodeType: 'note' });
+  });
+});
