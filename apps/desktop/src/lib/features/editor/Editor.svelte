@@ -1,3 +1,76 @@
+<script module lang="ts">
+  /**
+   * File-input and paste payload handling (N45 rework).
+   *
+   * Kept in the module script so the tests can call the exact code the
+   * component runs: `Editor.svelte` exports these, and `onFileInput` /
+   * `handlePaste` are thin wrappers around them.
+   */
+  import { filesOf, type AttachmentFile } from './attachment';
+
+  /** The parts of an `<input type="file">` this module reads. */
+  export interface FilePicker {
+    files: ArrayLike<AttachmentFile> | null;
+    value: string;
+  }
+
+  /** The clipboard payload subset the paste fallback reads. */
+  export interface ClipboardFileItem {
+    kind?: string;
+    getAsFile?: () => AttachmentFile | null;
+  }
+
+  export interface ClipboardCarrier {
+    files?: ArrayLike<AttachmentFile> | null;
+    items?: ArrayLike<ClipboardFileItem> | null;
+  }
+
+  /**
+   * Snapshot the picked files and reset the input.
+   *
+   * Resetting `value` empties the *live* `FileList` in place in Chromium /
+   * WebView2, so reading `input.files` after the reset always yields an empty
+   * list. Copying first is the whole point of this helper.
+   */
+  export function takePickedFiles(input: FilePicker): AttachmentFile[] {
+    const files = Array.from(input.files ?? []);
+    input.value = '';
+    return files;
+  }
+
+  /** Handle a file-input change: keep the picked files, then import them. */
+  export function handleFileInput(
+    input: FilePicker,
+    importFiles: (files: readonly AttachmentFile[]) => void,
+  ): void {
+    const files = takePickedFiles(input);
+    if (files.length > 0) importFiles(files);
+  }
+
+  /**
+   * Files carried by a clipboard event.
+   *
+   * Some sources (screenshots, Office apps, …) populate only
+   * `clipboardData.items`; `files` is the fast path and the fallback reads the
+   * file items.
+   */
+  export function clipboardFiles(
+    carrier: ClipboardCarrier | null | undefined,
+  ): AttachmentFile[] {
+    const direct = filesOf(carrier);
+    if (direct.length > 0) return direct;
+    const items = carrier?.items;
+    if (!items) return [];
+    const files: AttachmentFile[] = [];
+    for (const item of Array.from(items)) {
+      if (!item || item.kind !== 'file') continue;
+      const file = item.getAsFile?.();
+      if (file) files.push(file);
+    }
+    return files;
+  }
+</script>
+
 <script lang="ts">
   /**
    * Z-Notes ProseMirror editor core (N13).
@@ -29,7 +102,6 @@
     importPathsWithNotice,
     isPointInsideRect,
     pasteIntent,
-    type AttachmentFile,
     type AttachmentTarget,
     type ImportNotice,
   } from './attachment';
@@ -150,9 +222,12 @@
 
   function handlePaste(_editorView: EditorView, event: ClipboardEvent): boolean {
     const intent = pasteIntent(event.clipboardData);
-    if (!intent.handled) return false;
+    // Some clipboard sources fill only `items`, not `files`; fall back to the
+    // file items so a screenshot paste is still imported.
+    const files = intent.handled ? intent.files : clipboardFiles(event.clipboardData);
+    if (files.length === 0) return false;
     event.preventDefault();
-    void runFiles(intent.files);
+    void runFiles(files);
     return true;
   }
 
@@ -173,9 +248,9 @@
   function onFileInput(event: Event): void {
     const input = event.currentTarget;
     if (!(input instanceof HTMLInputElement)) return;
-    const files = input.files;
-    input.value = '';
-    if (files && files.length > 0) void runFiles(files);
+    // `takePickedFiles` copies before resetting: clearing `value` empties the
+    // live FileList in place, so reading it after the reset loses the files.
+    handleFileInput(input, (files) => void runFiles(files));
   }
 
   interface ToolbarItem {
