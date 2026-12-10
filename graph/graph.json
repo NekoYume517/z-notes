@@ -1160,9 +1160,9 @@
       "id": "N48",
       "title": "笔记目录命令与附件 Markdown 往返",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "为编辑器提供 noteDir，并让附件节点能保存进 Markdown 不丢失",
-      "contract": "提供返回笔记 vault 相对目录（note_directory）的命令或字段，与 attachments.rs 的 note_directory 规则一致（含 slugify 规则统一）；附件节点在 Markdown 有稳定表示并能往返（parse/serialize 对称，未知语法保留）；补往返 fixtures 与目录一致性测试",
+      "contract": "提供返回笔记 vault 相对目录（note_directory）的命令或字段，与 attachments.rs 的 note_directory 规则一致（slugify 规则统一）；附件节点在 Markdown 有稳定表示并能往返（parse/serialize 对称，未知语法保留）；补往返 fixtures 与目录一致性测试",
       "files": [
         "crates/znotes-core/src/note.rs",
         "crates/znotes-core/src/tree.rs",
@@ -1185,7 +1185,7 @@
       ],
       "accept": "cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "",
-      "note": "图外任务（N45）"
+      "note": "派发子代理执行"
     },
     {
       "id": "N49",
@@ -1233,9 +1233,9 @@
       "id": "N51",
       "title": "脚本测试接入 CI 与基准文档同步",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "让 bench-size 与 bench 脚本测试在 CI 自动运行，并修正 BENCHMARK.md 与实现不一致处",
-      "contract": "CI 增加 node --test scripts/*.test.mjs 步骤；根 package.json 增加 test:scripts 脚本；BENCHMARK.md 更新 bench-size 输入路径（target/release/bundle/nsis）、--require-installer 语义、递归查找与深度上限、setup|installer 优先规则、本地与 CI 口径差异",
+      "contract": "CI 增加 node --test scripts/*.test.mjs 步骤；根 package.json 增加 test:scripts 脚本；BENCHMARK.md 更新 bench-size 输入路径、--require-installer 语义、递归查找与深度上限、setup|installer 优先规则、本地与 CI 口径差异",
       "files": [
         ".github/workflows/ci.yml",
         "package.json",
@@ -1248,13 +1248,13 @@
       ],
       "accept": "node --test scripts/bench-size.test.mjs && python -c \"import yaml;yaml.safe_load(open('.github/workflows/ci.yml'))\"",
       "commit": "",
-      "note": "图外任务（N49）"
+      "note": "派发子代理执行"
     },
     {
       "id": "N52",
       "title": "同步服务端性能与既有 lint 清理",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "降低分享订阅者的每帧校验开销，并修复既有 clippy/fmt 失败",
       "contract": "share 校验结果按 1s 缓存（与 sweeper 同周期）避免每帧每订阅者一次 SQLite 读，且撤销后最迟 1s 内生效；修复 crates/znotes-core/tests/views.rs:46 的 type_complexity 使 workspace clippy -D warnings 通过；整理新增测试的 rustfmt 偏差（不改动无关文件）",
       "files": [
@@ -1268,7 +1268,7 @@
       ],
       "accept": "cargo clippy --workspace --all-targets -- -D warnings && cargo test -p znotes-server",
       "commit": "",
-      "note": "图外任务（N29）",
+      "note": "派发子代理执行",
       "parent": "N29"
     }
   ]
