@@ -419,12 +419,12 @@
       "id": "N16",
       "title": "附件导入与相对路径引用",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
-        "crates/znotes-core/Cargo.toml",
         "Cargo.lock",
+        "crates/znotes-core/Cargo.toml",
         "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/attachments.rs",
         "crates/znotes-core/tests/attachments.rs",
@@ -432,6 +432,8 @@
         "apps/desktop/src-tauri/src/commands/attachments.rs",
         "apps/desktop/src-tauri/src/bindings.rs",
         "apps/desktop/src/lib/ipc/bindings.ts",
+        "apps/desktop/src/lib/ipc/client.ts",
+        "apps/desktop/src/lib/ipc/ipc.test.ts",
         "apps/desktop/src/lib/features/editor/attachment.ts",
         "apps/desktop/src/lib/features/editor/attachment.test.ts"
       ],
@@ -441,7 +443,7 @@
       ],
       "accept": "cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/attachment",
       "commit": "",
-      "note": "返工提交 ce94741：去重文件存在性校验 + TOO_LARGE 错误码；core 15 passed、core 全量 110 passed、vitest 19 passed",
+      "note": "返工：补 TOO_LARGE 到 client.ts 与 ipc.test.ts",
       "parent": "N13"
     },
     {
