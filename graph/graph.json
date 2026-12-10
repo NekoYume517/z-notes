@@ -1486,7 +1486,7 @@
       "id": "N60",
       "title": "源码模式边角修正与文案校准",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "修源码桥接的窄边界与不准确的尺寸提示/注释",
       "contract": "单元格内「反斜杠紧跟竖线」与字面 <br> 的往返稳定；SOURCE_MODE_SIZE_HINT 与 SOURCE_EDITOR_SIZE_HINT 按真实 gzip 校准（约 97.6/137.4 KB）；SourceMode 与 convert 的过时注释更新；SourceMode 提示文案与 lossy_roundtrip 的实际行为一致（保留原文而非降级）",
       "files": [
@@ -1500,7 +1500,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/source",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 3a326fa：单元格 a\\|b 与字面 <br> 往返稳定（2r+1 反斜杠方案）、SIZE_HINT 按真实 gzip 校准（≈137/98KB）、过时注释更新、lossy 文案与行为一致；source+md 390 / 全量 1321 通过",
       "parent": "N15"
     },
     {
