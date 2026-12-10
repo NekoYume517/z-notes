@@ -21,6 +21,7 @@ pub mod note;
 pub mod ocr;
 pub mod recovery;
 pub mod search;
+pub mod seed;
 pub mod tags;
 pub mod trash;
 pub mod tree;

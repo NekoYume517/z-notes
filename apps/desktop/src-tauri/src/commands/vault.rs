@@ -25,6 +25,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use znotes_core::db::open_db;
+use znotes_core::seed;
 use znotes_core::vault::{Vault, VaultError};
 
 use super::trash::spawn_startup_trash_cleanup;
@@ -116,7 +117,8 @@ pub(crate) fn map_vault_error(error: VaultError) -> AppError {
 ///
 /// Steps: resolve the directory → `create_dir_all` → [`Vault::open_or_create`]
 /// → [`open_db`] on `<vault>/.znotes/index.db` (runs pending migrations) →
-/// load `config.toml` (falling back to defaults) → remember the layout in
+/// [`seed::seed_if_empty`] (writes the welcome/tutorial notes on a first open)
+/// → load `config.toml` (falling back to defaults) → remember the layout in
 /// [`AppState`]. Repeated calls for the same directory are idempotent.
 #[tauri::command]
 pub fn open_vault(
@@ -135,9 +137,16 @@ pub fn open_vault(
 
     let vault = Vault::open_or_create(&root).map_err(map_vault_error)?;
     let db_path = vault.db_path();
-    // `open_db` creates `.znotes/` and runs the migrations; the connection is
-    // dropped immediately so the startup trash sweep can take the write lock.
-    drop(open_db(&db_path).map_err(map_open_error)?);
+    // `open_db` creates `.znotes/` and runs the migrations. N78 then seeds an
+    // empty vault with the welcome/tutorial notes; a seeding failure is only
+    // logged (it must never make opening the vault fail), and the connection
+    // is dropped immediately after so the startup trash sweep can take the
+    // write lock.
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    if let Err(error) = seed::seed_if_empty(&conn) {
+        eprintln!("vault seeding failed for `{}`: {error}", db_path.display());
+    }
+    drop(conn);
 
     let config = vault.load_config().map_err(map_vault_error)?;
     let paths = VaultPaths {
