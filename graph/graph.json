@@ -1047,7 +1047,7 @@
       "type": "task",
       "status": "align",
       "goal": "把已完成但未挂载的 UI 接进 AppShell 与 main.ts",
-      "contract": "AppShell onMount 安装命令面板（Ctrl+P/Ctrl+Shift+P，onOpenNote 用 number id）；编辑器按选中笔记挂载并接 N16/N45 附件导入与 asset 解析；回收站入口打开 TrashPanel；挂载关系图 GraphView（含 vault 路径传入）；修 N25 的 reload 控制器：卸载与 dbPath 切换时 abort loadController，完成后校验 dbPath 未变；笔记/链接变化后使图缓存失效；只注册已实现的命令，theme/settings 未实现前不注册；接线后主 chunk 仍 ≤150KB gzip",
+      "contract": "AppShell onMount 安装命令面板（Ctrl+P/Ctrl+Shift+P，onOpenNote 用 number id）；编辑器按选中笔记挂载并接 N16/N45 附件导入与 asset 解析；为编辑器提供 noteDir（vault 相对目录），需先有命令/字段返回 note_directory，否则嵌套笔记附件解析错位；传入 openUrl 回调使 PDF/文件卡片可打开（否则 target=_blank 被 OnNewWindow::Deny 吞掉）；回收站入口打开 TrashPanel；挂载关系图 GraphView（含 vault 路径传入）；修 N25 的 reload 控制器：卸载与 dbPath 切换时 abort loadController，完成后校验 dbPath 未变；笔记/链接变化后使图缓存失效；只注册已实现的命令，theme/settings 未实现前不注册；接线后主 chunk 仍 ≤150KB gzip",
       "files": [
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
         "apps/desktop/src/main.ts",
@@ -1090,7 +1090,7 @@
       "id": "N45",
       "title": "附件交互与卡片渲染",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "让粘贴/拖拽真正导入，图片可显示，PDF/音视频用卡片，超大文件有可见提示",
       "contract": "EditorView 绑定 paste/drop 与 tauri://drag-drop，调用 importFilesAndInsert/importPathsAndInsert；图片通过 asset protocol 或 convertFileSrc 显示（启用最小权限 scope）；PDF/音频/视频渲染为可播放卡片并消费 cardMeta；超大文件用可见提示而非仅返回字符串；补交互与卡片测试",
       "files": [
@@ -1108,7 +1108,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": "提交 78f7f28：paste/drop 接线、asset protocol 最小 scope、PDF/音视频卡片、可见提示；editor 242 tests、svelte-check 0、build 与 tauri debug 通过"
+      "note": "返工：修文件选择器 FileList 清空缺陷 + 行为测试"
     },
     {
       "id": "N46",
@@ -1155,6 +1155,37 @@
       "accept": "cargo test -p znotes-core --features ocr --test ocr && pnpm --filter @znotes/desktop exec vitest run src/lib/features/attachments",
       "commit": "",
       "note": "图外任务（N37）"
+    },
+    {
+      "id": "N48",
+      "title": "笔记目录命令与附件 Markdown 往返",
+      "type": "task",
+      "status": "align",
+      "goal": "为编辑器提供 noteDir，并让附件节点能保存进 Markdown 不丢失",
+      "contract": "提供返回笔记 vault 相对目录（note_directory）的命令或字段，与 attachments.rs 的 note_directory 规则一致（含 slugify 规则统一）；附件节点在 Markdown 有稳定表示并能往返（parse/serialize 对称，未知语法保留）；补往返 fixtures 与目录一致性测试",
+      "files": [
+        "crates/znotes-core/src/note.rs",
+        "crates/znotes-core/src/tree.rs",
+        "crates/znotes-core/src/attachments.rs",
+        "apps/desktop/src-tauri/src/commands/notes.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts",
+        "apps/desktop/src/lib/features/editor/serialize.ts",
+        "apps/desktop/src/lib/features/editor/parse.ts",
+        "apps/desktop/src/lib/features/editor/markdown/**",
+        "crates/znotes-core/src/md/**",
+        "crates/znotes-core/tests/md_roundtrip.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N12",
+        "N13",
+        "N8"
+      ],
+      "accept": "cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
+      "commit": "",
+      "note": "图外任务（N45）"
     }
   ]
 }
