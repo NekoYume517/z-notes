@@ -1429,7 +1429,7 @@
       "id": "N58",
       "title": "Markdown 解析保真：多行脚注与列表双段落",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "修掉解析层会丢内容的两处既有缺陷，让任何保存路径都不损坏原文",
       "contract": "多行脚注定义（[^1]: 第一行 + 缩进续行）必须原样保留，不得泄漏内部掩码标记；列表项含多个段落时序列化保留段间空行，重新解析不得合并；图片 alt 中的转义方括号必须幂等（往返后字节不变）；补 fixtures 覆盖这三种形态",
       "files": [
@@ -1442,8 +1442,8 @@
         "N12"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md && cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test md_roundtrip",
-      "commit": "",
-      "note": "返工4提交 9960f15：空行分支先于保护判断、保护只对非空行生效；foot-014 先红后绿；368 定向 / 1049 全量通过",
+      "commit": "9960f15",
+      "note": "终审通过（五轮）：脚注/围栏/注释/占位符/列表多段落/图片 alt 全部字节精确；368/1049 测试",
       "parent": "N12"
     },
     {
@@ -1783,6 +1783,27 @@
       "commit": "",
       "note": "图外任务（N59）",
       "parent": "N59"
+    },
+    {
+      "id": "N74",
+      "title": "Markdown 剩余边角收口",
+      "type": "task",
+      "status": "align",
+      "goal": "记录并修掉反复返工中确认的既有边角",
+      "contract": "列表项内部的脚注定义（- item / 缩进 [^1]: def）不被 markdown-it 当链接定义吃掉；缩进代码块保存后不被归一化成围栏（或明确接受并文档化）；空文档规范为单个换行是既定契约需在文档写明；补对应 fixture",
+      "files": [
+        "apps/desktop/src/lib/features/editor/md/parse.ts",
+        "apps/desktop/src/lib/features/editor/md/serialize.ts",
+        "fixtures/md/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N58"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md",
+      "commit": "",
+      "note": "图外任务（N58）",
+      "parent": "N58"
     }
   ]
 }
