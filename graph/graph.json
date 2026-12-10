@@ -1648,6 +1648,94 @@
       "commit": "",
       "note": "图外任务（N57）",
       "parent": "N57"
+    },
+    {
+      "id": "N68",
+      "title": "账号与多设备登录（服务端）",
+      "type": "task",
+      "status": "align",
+      "goal": "提供邮箱+密码账号体系与设备会话，为浏览器端与设备管理打底",
+      "contract": "邮箱+密码注册登录（Argon2id 哈希、最小长度与常见弱口令拒绝）；短期访问令牌 + 可轮换刷新令牌，令牌只存哈希；设备登记表记录 device_id/名称/平台/首次与最近活跃/IP 摘要；登出与远程踢下线即时生效；未登录返回 401 且不泄露账号是否存在；补集成测试覆盖注册/登录/刷新/登出/踢下线/错误口令",
+      "files": [
+        "apps/server/src/auth.rs",
+        "apps/server/src/main.rs",
+        "apps/server/src/store.rs",
+        "apps/server/src/device.rs",
+        "apps/server/Cargo.toml",
+        "crates/znotes-core/src/auth.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N29"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "图外任务（用户新需求）",
+      "parent": "N29"
+    },
+    {
+      "id": "N69",
+      "title": "服务端加密存档与设备副本",
+      "type": "task",
+      "status": "align",
+      "goal": "服务端保存加密后的笔记存档，每个登录设备各存一份以保证可用",
+      "contract": "客户端用用户密钥加密整库快照后上传（服务端不可解密）；服务端按 用户+设备 保存加密包与版本号，保留最近 N 个版本；新设备加入时用一次性密钥信封下发主密钥；任一设备可下载并解密还原为本地库；服务端只有密文与元数据（名称、大小、时间、版本）；补测试：加密上传后服务端读不出明文、换设备还原内容一致、旧版本回滚可用",
+      "files": [
+        "apps/server/src/archive.rs",
+        "crates/znotes-sync/src/crypto.rs",
+        "apps/server/src/store.rs",
+        "apps/server/src/ws.rs",
+        "apps/desktop/src/lib/features/sync/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N31",
+        "N29",
+        "N68"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "图外任务（用户新需求）"
+    },
+    {
+      "id": "N70",
+      "title": "浏览器端完整客户端",
+      "type": "task",
+      "status": "align",
+      "goal": "在浏览器里打开自己的笔记并具备桌面版的完整功能，体验流畅",
+      "contract": "独立的浏览器客户端（复用 apps/desktop 的 shell/编辑器/搜索等组件与设计令牌，不重写 UI）；用 HTTP+WebSocket 适配层替换 Tauri IPC（同一套接口契约，前端通过适配器切换）；登录后拉取并解密存档到本地缓存（IndexedDB），离线可读；编辑走本地优先再同步；首屏 JS ≤150KB gzip 且交互延迟接近桌面版；不支持的能力（如打开本地文件、窗口控制）优雅降级",
+      "files": [
+        "apps/web/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N68",
+        "N69"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "图外任务（用户新需求）"
+    },
+    {
+      "id": "N71",
+      "title": "设置页与登录设备管理",
+      "type": "task",
+      "status": "align",
+      "goal": "应用内设置页，展示并管理已登录设备",
+      "contract": "侧栏增加设置入口；设置页分区：账号（登录状态、邮箱、退出）、设备（列表显示名称/平台/最近活跃/当前设备标记、单台踢下线、全部退出）、存储（笔记库位置、附件占用）、关于（版本、构建时间）；设备列表来自服务端并可刷新；踢下线二次确认；无网络时给出明确状态而不是空白",
+      "files": [
+        "apps/desktop/src/lib/features/settings/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/lib/ipc/bindings.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N68",
+        "N55"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "图外任务（用户新需求）"
     }
   ]
 }
