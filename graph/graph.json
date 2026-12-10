@@ -1797,7 +1797,7 @@
       "id": "N74",
       "title": "Markdown 剩余边角收口",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "记录并修掉反复返工中确认的既有边角",
       "contract": "列表项内部的脚注定义（- item / 缩进 [^1]: def）不被 markdown-it 当链接定义吃掉；缩进代码块保存后不被归一化成围栏（或明确接受并文档化）；空文档规范为单个换行是既定契约需在文档写明；补对应 fixture",
       "files": [
@@ -1810,8 +1810,8 @@
         "N58"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md",
-      "commit": "",
-      "note": "返工提交 95282b3：放开缩进上限由既有守卫裁决，三级嵌套与 +3 相对缩进均正确掩码，缩进代码块边界有测试钉住；178 fixtures 全过、md 398 / 全量 1402",
+      "commit": "95282b3",
+      "note": "复核通过（六轮）：脚注定义缩进放开 + 文档登记块引用缺口；md 398 / 全量 1402",
       "parent": "N58"
     },
     {
@@ -1865,7 +1865,7 @@
       "id": "N77",
       "title": "关闭窗口时的保存兜底",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "冲突或保存失败状态下关闭窗口，不能静默丢掉最近几秒的编辑",
       "contract": "关闭窗口/切笔记时若 autosave 处于 conflict 或 error，必须先提示用户选择（保留本地并强制写一次 / 放弃本地 / 取消关闭），不得直接 flush 后静默丢弃；flush 在 paused 状态返回明确结果供调用方判断；补测试：conflict 下关闭会被拦截并给出选项、选择保留本地后内容写入、选择放弃后不写",
       "files": [
@@ -1879,8 +1879,8 @@
         "N43"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/autosave",
-      "commit": "",
-      "note": "提交 a72bd48：flush 返回三态、改用 Tauri onCloseRequested 拦截并在对话框内三选一、切笔记同样拦截；140 定向 / 1402 全量通过"
+      "commit": "a72bd48",
+      "note": "复核通过：关闭窗口不再静默丢编辑；140/1402 测试、svelte-check 0"
     },
     {
       "id": "N78",
