@@ -524,7 +524,7 @@
       "id": "N20",
       "title": "命令面板与快速切换",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现 Ctrl+Shift+P 命令面板与 Ctrl+P 快速切换",
       "contract": "Ctrl+Shift+P 命令面板、Ctrl+P 快速切换；模糊匹配命令与笔记标题；键盘上下/回车执行；最近使用排序；面板动态 import 不进首屏",
       "files": [
@@ -538,15 +538,15 @@
         "N9"
       ],
       "accept": "pnpm vitest run src/lib/features/palette src/lib/commands",
-      "commit": "",
-      "note": "执行提交 0dc3f2a；vitest 74 tests、vite build；面板动态加载；待接线 AppShell",
+      "commit": "0dc3f2a",
+      "note": "复核通过：74 tests、构建 exit 0、无越界；AppShell 接线列为后续项",
       "parent": "N3"
     },
     {
       "id": "N21",
       "title": "回收站",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "实现软删除、恢复与 30 天自动清理",
       "contract": "删除移入 .znotes/trash 并记录原路径；恢复冲突加后缀；30 天启动后台清理；恢复后内容与路径一致",
       "files": [
@@ -562,7 +562,7 @@
       ],
       "accept": "cargo test -p znotes-core --test trash",
       "commit": "",
-      "note": "分支 task/N21 提交 cd36438；5 passed；两处超范围追加待合并采纳",
+      "note": "返工派发：uid 校验与非法 uid 测试",
       "parent": "N8"
     },
     {
@@ -1031,6 +1031,51 @@
       "accept": "cargo metadata --no-deps --format-version 1 >/dev/null && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
       "note": "执行提交 a71b25f；default-run 与 ubuntu 依赖；ubuntu 侧仅静态核对"
+    },
+    {
+      "id": "N43",
+      "title": "前端接线：编辑器、命令面板、回收站挂载",
+      "type": "task",
+      "status": "align",
+      "goal": "把已完成但未挂载的 UI 接进 AppShell 与 main.ts",
+      "contract": "AppShell onMount 安装命令面板（Ctrl+P/Ctrl+Shift+P，onOpenNote 用 number id）；编辑器按选中笔记挂载并接 N16 附件导入；回收站入口打开 TrashPanel；只注册已实现的命令，theme/settings 未实现前不注册；接线后主 chunk 仍 ≤150KB gzip",
+      "files": [
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/main.ts",
+        "apps/desktop/src/lib/stores/notes.svelte.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N13",
+        "N16",
+        "N20",
+        "N21"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/palette && pnpm --filter @znotes/desktop exec vite build",
+      "commit": "",
+      "note": "图外任务（N20）"
+    },
+    {
+      "id": "N44",
+      "title": "删除入口接入回收站与启动清理接线",
+      "type": "task",
+      "status": "align",
+      "goal": "让用户删除真正走软删除，启动/打开 vault 后自动清理 30 天前回收站",
+      "contract": "delete_node 改为调用 trash_node（保留硬删内部函数供 purge 使用）；启动清理不再只依赖 ZNOTES_DB_PATH，改为打开 vault 后调度一次；前端删除入口走回收站 API；补测试证明删除后出现在回收站、恢复可还原",
+      "files": [
+        "crates/znotes-core/src/tree.rs",
+        "apps/desktop/src-tauri/src/commands/trash.rs",
+        "apps/desktop/src-tauri/src/lib.rs",
+        "apps/desktop/src/lib/stores/notes.svelte.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N21"
+      ],
+      "accept": "cargo test -p znotes-core --test trash && pnpm --filter @znotes/desktop exec vitest run src/lib/features/trash",
+      "commit": "",
+      "note": "图外任务（N21）",
+      "parent": "N21"
     }
   ]
 }
