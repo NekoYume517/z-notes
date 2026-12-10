@@ -1,9 +1,9 @@
 /**
- * Whiteboard layout persistence seam (node N35).
+ * Whiteboard layout persistence seam (node N35 rework).
  *
  * The layout itself lives in the core's `whiteboard_*` tables (see
- * `crates/znotes-core/src/db/whiteboard.rs`), keyed by note id and block uid.
- * This module is the thin boundary between that storage and the view:
+ * `crates/znotes-core/src/db/whiteboard.rs`), keyed by note id and a *section
+ * anchor*. This module is the thin boundary between that storage and the view:
  *
  * * it defines the exact shapes that cross the boundary (`WhiteboardSnapshot`,
  *   card/edge payloads), so the IPC layer only has to map command names onto
@@ -19,12 +19,24 @@
  * for tests.
  */
 
+import { commands } from '../../ipc/bindings';
+import type { AppError } from '../../ipc/bindings';
 import type {
   CardPlacement,
   Edge,
   Viewport,
   WhiteboardSnapshot,
 } from './types';
+import { DEFAULT_CARD_HEIGHT, DEFAULT_CARD_WIDTH } from './types';
+
+type Envelope<T> = { status: 'ok'; data: T } | { status: 'error'; error: AppError };
+
+function unwrap<T>(envelope: Envelope<T>): T {
+  if (envelope.status === 'error') {
+    throw new Error(envelope.error.message);
+  }
+  return envelope.data;
+}
 
 /** Error raised when no backend implementation has been installed. */
 export class WhiteboardBackendMissing extends Error {
@@ -41,7 +53,7 @@ export function isBackendMissing(error: unknown): boolean {
 
 /** The backend operations the whiteboard needs. */
 export interface WhiteboardApi {
-  /** Read one note's stored layout (viewport, cards, edges). */
+  /** Read one note's stored layout (viewport, cards, edges, orphans). */
   load(dbPath: string, noteId: number): Promise<WhiteboardSnapshot>;
   /** Persist card placements (debounced by the caller). */
   saveCards(dbPath: string, noteId: number, cards: readonly CardPlacement[]): Promise<void>;
@@ -51,6 +63,8 @@ export interface WhiteboardApi {
   addEdge(dbPath: string, noteId: number, edge: Edge): Promise<void>;
   /** Remove an edge. */
   removeEdge(dbPath: string, noteId: number, from: string, to: string): Promise<void>;
+  /** Drop every stored card whose section no longer exists; returns the pruned anchors. */
+  pruneOrphans(dbPath: string, noteId: number): Promise<string[]>;
 }
 
 /** The seam implementation; see {@link setWhiteboardApi}. */
@@ -73,7 +87,78 @@ const missingApi: WhiteboardApi = {
   saveViewport: () => Promise.reject(new WhiteboardBackendMissing()),
   addEdge: () => Promise.reject(new WhiteboardBackendMissing()),
   removeEdge: () => Promise.reject(new WhiteboardBackendMissing()),
+  pruneOrphans: () => Promise.reject(new WhiteboardBackendMissing()),
 };
+
+/** Build a `WhiteboardApi` over the generated Tauri commands. */
+export function createWhiteboardApi(): WhiteboardApi {
+  return {
+    async load(dbPath, noteId) {
+      const data = unwrap(await commands.whiteboardLayout(dbPath, noteId));
+      return {
+        viewport: {
+          // Specta widens `f64` to `number | null`; a stored viewport is always
+          // concrete, so fall back to the defaults defensively.
+          zoom: data.viewport.zoom ?? 1,
+          panX: data.viewport.pan_x ?? 0,
+          panY: data.viewport.pan_y ?? 0,
+        },
+        cards: data.cards.map((card) => ({
+          anchor: card.anchor_key,
+          x: card.x ?? 0,
+          y: card.y ?? 0,
+          width: card.width ?? DEFAULT_CARD_WIDTH,
+          height: card.height ?? DEFAULT_CARD_HEIGHT,
+        })),
+        edges: data.edges.map((edge) => ({
+          from: edge.from_anchor,
+          to: edge.to_anchor,
+          label: edge.label,
+        })),
+        orphans: data.orphans,
+      };
+    },
+    async saveCards(dbPath, noteId, cards) {
+      unwrap(
+        await commands.saveWhiteboardCards(
+          dbPath,
+          noteId,
+          cards.map((card) => ({
+            anchor_key: card.anchor,
+            x: card.x,
+            y: card.y,
+            width: card.width,
+            height: card.height,
+          })),
+        ),
+      );
+    },
+    async saveViewport(dbPath, noteId, viewport) {
+      unwrap(
+        await commands.saveWhiteboardViewport(dbPath, noteId, {
+          zoom: viewport.zoom,
+          pan_x: viewport.panX,
+          pan_y: viewport.panY,
+        }),
+      );
+    },
+    async addEdge(dbPath, noteId, edge) {
+      unwrap(
+        await commands.addWhiteboardEdge(dbPath, noteId, {
+          from_anchor: edge.from,
+          to_anchor: edge.to,
+          label: edge.label,
+        }),
+      );
+    },
+    async removeEdge(dbPath, noteId, from, to) {
+      unwrap(await commands.removeWhiteboardEdge(dbPath, noteId, from, to));
+    },
+    async pruneOrphans(dbPath, noteId) {
+      return unwrap(await commands.pruneWhiteboardOrphans(dbPath, noteId));
+    },
+  };
+}
 
 /* -------------------------------------------------------------------------- */
 /* Snapshot cache                                                              */

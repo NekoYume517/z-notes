@@ -91,7 +91,7 @@ export function marqueeSelection(
   if (worldRect.width === 0 && worldRect.height === 0) return [];
   return cards
     .filter((card) => rectsOverlap(cardRect(card), worldRect))
-    .map((card) => card.uid);
+    .map((card) => card.anchor);
 }
 
 /** Two corners -> a rect with non-negative width/height. */

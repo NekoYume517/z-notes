@@ -1,22 +1,32 @@
 <script lang="ts">
   /**
-   * Z-Notes whiteboard view (node N35).
+   * Z-Notes whiteboard view (node N35 rework).
    *
-   * A note's blocks laid out on a canvas: drag cards, marquee-select, pan, zoom
-   * and draw links. The Markdown body stays the single source of truth — this
-   * component only reads blocks and writes *layout* (coordinates, edges,
-   * viewport), never content.
+   * A note's Markdown split into sections, laid out on a canvas: drag cards,
+   * marquee-select, pan, zoom and draw links. The Markdown body stays the single
+   * source of truth — this component only reads the note's `markdown` prop and
+   * writes *layout* (coordinates, edges, viewport), never content.
+   *
+   * Identity is a **section anchor** (`sectionsOf(markdown)`), never a block uid,
+   * because the editor's save replaces every block row on every save. A card
+   * whose section disappears becomes an orphan the core keeps but does not
+   * render; re-adding the heading restores it.
    *
    * Rendering strategy (the 200-card performance requirement)
    * --------------------------------------------------------
    * Cards are DOM elements inside one transformed "world" layer, and the camera
-   * is applied to that layer as a single CSS `translate+scale`. That means:
+   * is applied to that layer as a single CSS `translate+scale`. Panning/zooming
+   * updates one style attribute; dragging applies a `transform` to the dragged
+   * elements directly and commits coordinates once on pointerup.
    *
-   * * panning/zooming updates one style attribute, not the card list;
-   * * dragging applies a `transform` to the dragged elements directly during the
-   *   gesture and commits coordinates once on pointerup — no per-frame diffing;
-   * * the card list is rebuilt only when the note's blocks or its stored
-   *   placements actually change.
+   * Drag persistence fix
+   * --------------------
+   * Every rendered card is seeded into the `placements` array at load time
+   * (`seedPlacements`, using `autoPlace` for sections with no stored position,
+   * recorded as unplaced). A pointerup therefore always has a placement row to
+   * update for the dragged card, even one the user never explicitly placed —
+   * the previous version only mapped over stored rows and silently dropped the
+   * move for auto-placed cards.
    *
    * Persistence is debounced through `scheduler.ts`, so a drag produces one write
    * when it settles instead of one per pointer event.
@@ -24,7 +34,8 @@
   import { onDestroy, untrack } from 'svelte';
 
   import { panViewport, zoomViewportAt, normalizeViewport, fitViewport } from './camera';
-  import { buildCards } from './layout';
+  import { buildCards, seedPlacements } from './layout';
+  import { sectionsOf } from './sections';
   import { cardsBounds, marqueeSelection, normaliseRect, worldTransform, edgeGeometry } from './scene';
   import { createSaveScheduler, type SaveScheduler } from './scheduler';
   import {
@@ -41,7 +52,6 @@
     type Point,
     type Size,
     type Viewport,
-    type WhiteboardBlock,
   } from './types';
 
   interface Props {
@@ -49,15 +59,15 @@
     dbPath: string;
     /** Id of the note on the canvas. */
     noteId: number;
-    /** The note's blocks — the same list the editor renders. */
-    blocks: readonly WhiteboardBlock[];
+    /** The note's Markdown — sections are derived from this, the single source. */
+    markdown: string;
     /** Injectable backend, for tests or a host-owned command set. */
     api?: WhiteboardApi;
     /** Switch the note's presentation back to the editor. */
     onswitch?: () => void;
   }
 
-  let { dbPath, noteId, blocks, api, onswitch }: Props = $props();
+  let { dbPath, noteId, markdown, api, onswitch }: Props = $props();
 
   type Status = 'loading' | 'ready' | 'error';
   type Gesture =
@@ -67,7 +77,8 @@
         pointerId: number;
         startX: number;
         startY: number;
-        uid: string;
+        anchor: string;
+        anchors: string[];
         elements: HTMLElement[];
         dx: number;
         dy: number;
@@ -82,8 +93,12 @@
   let error = $state('');
   let viewport = $state<Viewport>(DEFAULT_VIEWPORT);
   let size = $state<Size>({ width: 1, height: 1 });
+  /** Complete placement rows for every rendered card (stored + auto-seeded). */
   let placements = $state.raw<CardPlacement[]>([]);
   let edges = $state.raw<Edge[]>([]);
+  let orphans = $state.raw<string[]>([]);
+  /** Anchors that have a persisted placement (drives the `placed` flag). */
+  let stored = $state.raw<Set<string>>(new Set());
   let selected = $state<string[]>([]);
   let marquee = $state<{ x: number; y: number; width: number; height: number } | null>(null);
   /** Connect mode: the next card click picks a source, the following one a target. */
@@ -92,7 +107,8 @@
   let notice = $state('');
   let readOnly = $state(false);
 
-  const cards: Card[] = $derived(buildCards(blocks, placements));
+  const sections = $derived(sectionsOf(markdown));
+  const cards: Card[] = $derived(buildCards(sections, placements, { persisted: stored }));
 
   // Non-reactive runtime state: the gesture in progress and the element map.
   let gesture: Gesture | null = null;
@@ -104,11 +120,11 @@
   let destroyed = false;
 
   /** Register each card element so a drag can transform it without a re-render. */
-  function trackCard(node: HTMLElement, uid: string): { destroy(): void } {
-    elements.set(uid, node);
+  function trackCard(node: HTMLElement, anchor: string): { destroy(): void } {
+    elements.set(anchor, node);
     return {
       destroy() {
-        if (elements.get(uid) === node) elements.delete(uid);
+        if (elements.get(anchor) === node) elements.delete(anchor);
       },
     };
   }
@@ -119,8 +135,8 @@
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   }
 
-  function isSelected(uid: string): boolean {
-    return selected.includes(uid);
+  function isSelected(anchor: string): boolean {
+    return selected.includes(anchor);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -131,6 +147,9 @@
     placementsSaver = createSaveScheduler<CardPlacement[]>(async (value) => {
       try {
         await current.saveCards(db, note, value);
+        if (destroyed) return;
+        // Everything in the saved batch now has a stored row.
+        stored = new Set(value.map((card) => card.anchor));
       } catch (cause) {
         if (!isBackendMissing(cause)) {
           notice = `布局保存失败：${cause instanceof Error ? cause.message : String(cause)}`;
@@ -157,8 +176,12 @@
       const snapshot = await loadSnapshot(dbPath, note, current, refresh);
       if (destroyed) return;
       viewport = normalizeViewport(snapshot.viewport);
-      placements = snapshot.cards;
       edges = snapshot.edges;
+      orphans = snapshot.orphans;
+      stored = new Set(snapshot.cards.map((card) => card.anchor));
+      // Seed a complete placement row for every current section so a drag has a
+      // row to update even for auto-placed cards.
+      placements = seedPlacements(sectionsOf(markdown), snapshot.cards);
       status = 'ready';
       readOnly = false;
       loadedKey = `${dbPath}\u0000${note}`;
@@ -168,8 +191,10 @@
         // No persistence installed: show the auto layout read-only rather than
         // silently dropping every move the user makes.
         readOnly = true;
-        placements = [];
         edges = [];
+        orphans = [];
+        stored = new Set();
+        placements = seedPlacements(sectionsOf(markdown), []);
         status = 'ready';
         return;
       }
@@ -188,32 +213,47 @@
     viewportSaver?.push({ ...viewport });
   }
 
+  /** Drop the orphaned card rows (explicit "clean orphan layout"). */
+  async function pruneOrphans(): Promise<void> {
+    if (!backend || readOnly) return;
+    try {
+      const pruned = await backend.pruneOrphans(dbPath, noteId);
+      if (destroyed) return;
+      orphans = [];
+      notice = pruned.length > 0 ? `已清理 ${pruned.length} 个孤儿布局` : '没有可清理的孤儿布局';
+    } catch (cause) {
+      if (!isBackendMissing(cause)) {
+        notice = `清理失败：${cause instanceof Error ? cause.message : String(cause)}`;
+      }
+    }
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Gestures                                                                */
   /* ---------------------------------------------------------------------- */
 
-  function selectOnly(uid: string): void {
-    selected = [uid];
+  function selectOnly(anchor: string): void {
+    selected = [anchor];
   }
 
-  function toggleSelection(uid: string): void {
-    selected = isSelected(uid) ? selected.filter((item) => item !== uid) : [...selected, uid];
+  function toggleSelection(anchor: string): void {
+    selected = isSelected(anchor) ? selected.filter((item) => item !== anchor) : [...selected, anchor];
   }
 
   function startConnect(card: Card): void {
     if (readOnly) return;
     if (!connectFrom) {
-      connectFrom = card.uid;
+      connectFrom = card.anchor;
       notice = '已选择起点，点击另一张卡片完成连线（Esc 取消）';
       return;
     }
-    if (connectFrom === card.uid) {
-      // A block cannot link to itself: reject locally, the backend rejects too.
+    if (connectFrom === card.anchor) {
+      // A section cannot link to itself: reject locally, the backend rejects too.
       notice = '不能把卡片连到它自己';
       connectFrom = null;
       return;
     }
-    const edge: Edge = { from: connectFrom, to: card.uid, label: null };
+    const edge: Edge = { from: connectFrom, to: card.anchor, label: null };
     connectFrom = null;
     notice = '';
     void (async () => {
@@ -256,15 +296,15 @@
     }
 
     if (event.shiftKey) {
-      toggleSelection(card.uid);
-    } else if (!isSelected(card.uid)) {
-      selectOnly(card.uid);
+      toggleSelection(card.anchor);
+    } else if (!isSelected(card.anchor)) {
+      selectOnly(card.anchor);
     }
 
-    const moving = selected.includes(card.uid) ? selected : [card.uid];
+    const moving = selected.includes(card.anchor) ? selected : [card.anchor];
     const movingElements: HTMLElement[] = [];
-    for (const uid of moving) {
-      const element = elements.get(uid);
+    for (const anchor of moving) {
+      const element = elements.get(anchor);
       if (element) movingElements.push(element);
     }
     gesture = {
@@ -272,7 +312,8 @@
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      uid: card.uid,
+      anchor: card.anchor,
+      anchors: moving,
       elements: movingElements,
       dx: 0,
       dy: 0,
@@ -354,13 +395,16 @@
       return;
     }
 
-    // Drag finished: commit the accumulated world delta once.
+    // Drag finished: commit the accumulated world delta once, for every moved
+    // card that is seeded in `placements` (auto-placed cards included).
     for (const element of current.elements) element.style.transform = '';
     if (!current.moved) return;
-    placements = placements.map((placement) => {
-      if (placement.uid !== current.uid && !isSelected(placement.uid)) return placement;
-      return { ...placement, x: placement.x + current.dx, y: placement.y + current.dy };
-    });
+    const moving = new Set(current.anchors);
+    placements = placements.map((placement) =>
+      moving.has(placement.anchor)
+        ? { ...placement, x: placement.x + current.dx, y: placement.y + current.dy }
+        : placement,
+    );
     scheduleSave();
   }
 
@@ -465,15 +509,30 @@
     };
   });
 
-  // Blocks changed under a stable note (an editor save): rebuild the cards from
-  // the new block set, pruning placements for blocks that disappeared.
+  // The Markdown changed under a stable note (an editor save, or the note was
+  // edited elsewhere): re-derive the sections and re-seed placements so every
+  // current section has a card. Existing placements keep their coordinates;
+  // sections that appeared get an auto position; sections that vanished drop
+  // out of `placements` (the core keeps their rows as orphans).
   $effect(() => {
-    const list = blocks;
+    const md = markdown;
     untrack(() => {
       if (status !== 'ready') return;
-      const alive = new Set(list.map((block) => block.uid));
-      const pruned = placements.filter((placement) => alive.has(placement.uid));
-      if (pruned.length !== placements.length) placements = pruned;
+      const next = seedPlacements(sectionsOf(md), placements);
+      const unchanged =
+        next.length === placements.length &&
+        next.every((placement, index) => {
+          const current = placements[index];
+          return (
+            current &&
+            current.anchor === placement.anchor &&
+            current.x === placement.x &&
+            current.y === placement.y
+          );
+        });
+      if (!unchanged) placements = next;
+      const live = new Set(next.map((placement) => placement.anchor));
+      stored = new Set([...stored].filter((anchor) => live.has(anchor)));
     });
   });
 
@@ -516,8 +575,8 @@
   const edgeList = $derived(
     edges
       .map((edge) => {
-        const from = cards.find((card) => card.uid === edge.from);
-        const to = cards.find((card) => card.uid === edge.to);
+        const from = cards.find((card) => card.anchor === edge.from);
+        const to = cards.find((card) => card.anchor === edge.to);
         if (!from || !to) return null;
         const geometry = edgeGeometry(from, to);
         if (!geometry) return null;
@@ -541,7 +600,15 @@
     {#if connectMode}
       <span class="badge connect">连线中{connectFrom ? '（已选起点）' : ''}</span>
     {/if}
+    {#if orphans.length > 0}
+      <span class="badge warn" title="这些章节已被删除，布局仍保留">{orphans.length} 个孤儿</span>
+    {/if}
     <span class="spacer"></span>
+    {#if orphans.length > 0}
+      <button type="button" onclick={() => void pruneOrphans()} disabled={status !== 'ready' || readOnly}>
+        清理孤儿布局
+      </button>
+    {/if}
     <button type="button" onclick={fitAll} disabled={status !== 'ready'}>适应视图</button>
     <button
       type="button"
@@ -578,28 +645,28 @@
           <path d={item.geometry.d}></path>
         {/each}
       </svg>
-      {#each cards as card (card.uid)}
+      {#each cards as card (card.anchor)}
         <div
           class="whiteboard-card"
-          class:selected={isSelected(card.uid)}
+          class:selected={isSelected(card.anchor)}
           class:heading={card.heading}
-          class:source-connect={connectFrom === card.uid}
+          class:source-connect={connectFrom === card.anchor}
           style:left="{card.x}px"
           style:top="{card.y}px"
           style:width="{card.width}px"
           style:height="{card.height}px"
           role="button"
           tabindex="-1"
-          data-uid={card.uid}
+          data-anchor={card.anchor}
           aria-label={card.title}
           onpointerdown={(event) => handleCardPointerDown(event, card)}
-          use:trackCard={card.uid}
+          use:trackCard={card.anchor}
         >
           <div class="card-title">{card.title}</div>
-          {#if card.body}
-            <div class="card-body">{card.body}</div>
+          {#if card.text}
+            <div class="card-body">{card.text}</div>
           {/if}
-          <div class="card-kind">{card.type}</div>
+          <div class="card-kind">{card.level > 0 ? `H${card.level}` : '正文'}</div>
         </div>
       {/each}
     </div>
@@ -623,7 +690,7 @@
         {/if}
       </p>
     {:else if cards.length === 0}
-      <p class="whiteboard-state">这篇笔记还没有块，先在编辑器里写点内容。</p>
+      <p class="whiteboard-state">这篇笔记还没有章节，先在编辑器里写点内容。</p>
     {/if}
   </div>
 

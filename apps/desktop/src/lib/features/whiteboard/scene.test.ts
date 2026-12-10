@@ -19,14 +19,13 @@ import type { Card, Size, Viewport } from './types';
 const size: Size = { width: 800, height: 600 };
 const viewport: Viewport = { zoom: 1, panX: 0, panY: 0 };
 
-function card(uid: string, x: number, y: number, width = 100, height = 50): Card {
+function card(anchor: string, x: number, y: number, width = 100, height = 50): Card {
   return {
-    uid,
-    blockId: Number(uid.replace(/\D/g, '') || 1),
-    type: 'paragraph',
-    title: uid,
-    body: '',
-    heading: false,
+    anchor,
+    title: anchor,
+    text: '',
+    level: 1,
+    heading: true,
     x,
     y,
     width,
@@ -69,7 +68,7 @@ describe('hitTest', () => {
 
   it('returns the topmost card under a point', () => {
     // Both cards cover the centre; the later one is painted on top.
-    expect(hitTest(cards, { x: 400, y: 300 }, viewport, size)?.uid).toBe('b');
+    expect(hitTest(cards, { x: 400, y: 300 }, viewport, size)?.anchor).toBe('b');
   });
 
   it('returns null outside every card', () => {
@@ -80,9 +79,9 @@ describe('hitTest', () => {
     const single = [card('a', 0, 0, 100, 100)];
     // At zoom 2 the centre maps to world (0, 0) — the card's top-left corner.
     const atTwo = hitTest(single, { x: 400, y: 300 }, { zoom: 2, panX: 0, panY: 0 }, size);
-    expect(atTwo?.uid).toBe('a');
+    expect(atTwo?.anchor).toBe('a');
     // At zoom 0.5 the centre maps to world (0, 0) as well; the card still hits.
-    expect(hitTest(single, { x: 400, y: 300 }, { zoom: 0.5, panX: 0, panY: 0 }, size)?.uid).toBe('a');
+    expect(hitTest(single, { x: 400, y: 300 }, { zoom: 0.5, panX: 0, panY: 0 }, size)?.anchor).toBe('a');
     // One pixel outside the card at zoom 2 (world x = 0.5 > 0 but the card spans 100).
     expect(hitTest(single, { x: 610, y: 300 }, { zoom: 2, panX: 0, panY: 0 }, size)).toBeNull();
   });
@@ -120,13 +119,13 @@ describe('marqueeSelection', () => {
 describe('visibleCards', () => {
   it('culls cards outside the viewport', () => {
     const cards = [card('near', 0, 0), card('far', 10_000, 10_000)];
-    expect(visibleCards(cards, viewport, size).map((c) => c.uid)).toEqual(['near']);
+    expect(visibleCards(cards, viewport, size).map((c) => c.anchor)).toEqual(['near']);
   });
 
   it('keeps a card just outside the edge because of the margin', () => {
     const cards = [card('edge', 420, 0)];
-    expect(visibleCards(cards, viewport, size, 64).map((c) => c.uid)).toEqual(['edge']);
-    expect(visibleCards(cards, viewport, size, 0).map((c) => c.uid)).toEqual([]);
+    expect(visibleCards(cards, viewport, size, 64).map((c) => c.anchor)).toEqual(['edge']);
+    expect(visibleCards(cards, viewport, size, 0).map((c) => c.anchor)).toEqual([]);
   });
 });
 

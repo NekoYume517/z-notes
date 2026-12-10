@@ -113,8 +113,17 @@
     type SaveState,
   } from '../editor/autosave';
   import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { commands } from '../../ipc/bindings';
   import type { NodeDto, NoteDto, SearchHitDto } from '../../ipc/bindings';
+  // N83: sync status widget, connection dialog and the write-path seam.
+  import SyncStatus from '../sync/SyncStatus.svelte';
+  import SyncConnectDialog from '../sync/SyncConnectDialog.svelte';
+  import { syncApi } from '../sync/syncApi';
+  // N35 rework: install the whiteboard's IPC backend once at app init. The
+  // component itself is a lazy chunk; only the light seam module is imported
+  // statically (it pulls in no editor/graph code).
+  import { createWhiteboardApi, setWhiteboardApi } from '../whiteboard/whiteboardApi';
   // N63: rebuild the block tree (parent_block_id + sort) before spelling the
   // blocks as Markdown. The previous flat join emitted every top-level block
   // first and pushed all children to the end of the note.
@@ -126,7 +135,7 @@
     type LargeDocLevel,
   } from '../editor/large-doc';
 
-  type ViewMode = 'note' | 'trash' | 'graph';
+  type ViewMode = 'note' | 'trash' | 'graph' | 'whiteboard';
   type EditorHostModule = typeof import('../editor/host');
   // Type-only derivations keep the shell free of static source/outline imports
   // (the lazy-entry tests treat even a type import as a coupling).
@@ -230,6 +239,8 @@
   let OutlinePanelComponent = $state<Component<any> | null>(null);
   let WordCountComponent = $state<Component<any> | null>(null);
   let GraphViewComponent = $state<Component<any> | null>(null);
+  // N35 rework: the whiteboard canvas is a lazy chunk, loaded on first open.
+  let WhiteboardComponent = $state<Component<any> | null>(null);
   // N23: full-text search panel, loaded on first open (never first paint).
   let SearchPanelComponent = $state<Component<any> | null>(null);
   let searchOpen = $state(false);
@@ -328,6 +339,27 @@
 
   const activeNote = $derived(notes.activeNote);
   const dbPath = $derived(notes.dbPath);
+
+  /**
+   * The Markdown the whiteboard derives its sections from.
+   *
+   * Prefer the live editor document so the board reflects the current note; a
+   * >5 MB note has an empty placeholder document, so fall back to its raw
+   * source, and finally to the opened note's blocks. `enterWhiteboard` flushes
+   * autosave first so the persisted body agrees with what the board shows.
+   */
+  const whiteboardMarkdown = $derived.by<string>(() => {
+    if (largeDocLevel === 'huge') return largeDocMarkdown;
+    if (editorHost && currentDoc) {
+      try {
+        return editorHost.editorDocToMarkdown(currentDoc).markdown;
+      } catch {
+        // Fall through to the stored body below.
+      }
+    }
+    if (activeNote) return markdownFromBlocks(activeNote.blocks);
+    return '';
+  });
 
   /* ---------------------------------------------------------------------- */
   /* Helpers                                                                */
@@ -443,6 +475,17 @@
       GraphViewComponent = module.default;
     } catch (error) {
       lazyError = `关系图加载失败：${errorMessage(error)}`;
+    }
+  }
+
+  /** N35 rework: the whiteboard canvas is its own lazy chunk. */
+  async function ensureWhiteboard(): Promise<void> {
+    if (WhiteboardComponent) return;
+    try {
+      const module = await import('../whiteboard/Whiteboard.svelte');
+      WhiteboardComponent = module.default;
+    } catch (error) {
+      lazyError = `白板加载失败：${errorMessage(error)}`;
     }
   }
 
@@ -667,6 +710,14 @@
         notes.patchSavedNote(showedNoteId, next.version);
       }
       void invalidateGraphCache();
+      // N83 write path: a successful save is a local edit that must enter the
+      // sync outbox. Fire-and-forget: a sync hiccup (no session configured, a
+      // queue write error) must never turn a successful save into a failure.
+      if (showedNoteId !== null && typeof autosave?.lastSavedContent === 'string') {
+        void syncApi.enqueueLocal(showedNoteId, autosave.lastSavedContent).catch(() => {
+          /* queueing is best-effort; the note is already durable on disk */
+        });
+      }
     }
   }
 
@@ -1186,6 +1237,32 @@
     if (mode === 'graph') void ensureGraphView();
   }
 
+  /**
+   * Show the open note on the whiteboard canvas (N35 rework).
+   *
+   * Autosave is flushed first so the persisted Markdown — which the board's
+   * section anchors are derived from and the backend re-reads for orphan
+   * detection — matches what the user currently sees. The canvas is a lazy
+   * chunk, so it is loaded on demand.
+   */
+  async function enterWhiteboard(): Promise<void> {
+    if (!notes.dbPath || !activeNote) {
+      setNotice('尚未打开笔记库或笔记。');
+      return;
+    }
+    if (!(await exitSourceModeIfNeeded())) return;
+    if (autosave) {
+      await autosave.flush();
+      if (saveState.status === 'conflict' || saveState.status === 'error') {
+        setNotice('当前笔记尚未保存，请先处理保存提示。');
+        return;
+      }
+    }
+    viewMode = 'whiteboard';
+    closeMindMap();
+    void ensureWhiteboard();
+  }
+
   function backToNote(): void {
     viewMode = 'note';
   }
@@ -1261,6 +1338,18 @@
       keywords: ['graph', 'links', 'guanxitu'],
       run: () => void enterPanel('graph'),
     });
+    // N83: connection entry from the command palette.
+    registry.register({
+      id: 'sync.connect',
+      title: '连接同步服务器…',
+      category: '同步',
+      icon: 'share',
+      keywords: ['sync', 'connect', 'server', 'tongbu', 'lianjie'],
+      run: () => {
+        palette?.close();
+        openSyncDialog();
+      },
+    });
 
     palette = installCommandPalette({
       dbPath: () => notes.dbPath,
@@ -1289,6 +1378,44 @@
    * dialog only mounts while open.
    */
   let transferDialog = $state<{ kind: TransferKind; defaultPath: string } | null>(null);
+
+  /* ---------------------------------------------------------------------- */
+  /* Sync (N83)                                                             */
+  /* ---------------------------------------------------------------------- */
+
+  /** Whether the "connect sync server" dialog is open. */
+  let syncDialogOpen = $state(false);
+  /** Listener for remote document updates; removed on unmount. */
+  let unlistenSyncDoc: UnlistenFn | null = null;
+
+  /** Payload of the `sync:doc-update` event emitted by the supervisor. */
+  interface SyncDocUpdatePayload {
+    doc_id: string;
+    note_id: number | null;
+  }
+
+  function openSyncDialog(): void {
+    syncDialogOpen = true;
+  }
+
+  function closeSyncDialog(): void {
+    syncDialogOpen = false;
+  }
+
+  /**
+   * A remote update changed a note body. Refresh the open note only when it is
+   * the affected one and no local edit is pending, so an incoming update never
+   * clobbers in-progress typing.
+   */
+  async function handleRemoteDocUpdate(payload: SyncDocUpdatePayload): Promise<void> {
+    if (payload.note_id === null || payload.note_id !== showedNoteId) return;
+    if (saveState.status !== 'saved' && saveState.status !== 'idle') return;
+    const reloaded = await notes.openNote(payload.note_id);
+    if (!reloaded) return;
+    await loadNoteDocument(reloaded);
+    setNotice('已应用来自同步服务器的更新。');
+  }
+
 
   /**
    * Default export destination: a sibling folder *outside* the vault
@@ -1340,7 +1467,13 @@
   let dragging = $state(false);
   const listWidth = $derived(layout.listCollapsed ? 0 : layout.listWidth);
   const heading = $derived(
-    viewMode === 'trash' ? '回收站' : viewMode === 'graph' ? '关系图' : '编辑器',
+    viewMode === 'trash'
+      ? '回收站'
+      : viewMode === 'graph'
+        ? '关系图'
+        : viewMode === 'whiteboard'
+          ? '白板'
+          : '编辑器',
   );
 
   function handleViewportResize(): void {
@@ -1440,9 +1573,23 @@
   });
 
   onMount(() => {
+    // N35 rework: install the whiteboard's Tauri-backed API before any view can
+    // open it, so the canvas persists layout instead of opening read-only.
+    setWhiteboardApi(createWhiteboardApi());
     layout.setViewportWidth(window.innerWidth);
     applyDetailViewport(window.innerWidth);
     installPalette();
+    // N83: refresh the open note when the sync supervisor applies a remote
+    // update. A missing webview event bridge (plain browser dev) is ignored.
+    void listen<SyncDocUpdatePayload>('sync:doc-update', (event) => {
+      void handleRemoteDocUpdate(event.payload);
+    })
+      .then((stop) => {
+        unlistenSyncDoc = stop;
+      })
+      .catch(() => {
+        /* no event bridge outside a Tauri webview */
+      });
     window.addEventListener('beforeunload', handleBeforeUnload);
     // N77: the real close guard. `beforeunload` cannot await the in-app dialog,
     // so intercept the Tauri window's close request instead.
@@ -1454,6 +1601,8 @@
       window.removeEventListener('beforeunload', handleBeforeUnload);
       unlistenCloseRequested?.();
       unlistenCloseRequested = null;
+      unlistenSyncDoc?.();
+      unlistenSyncDoc = null;
       // Unmount path: leaving source mode parses the draft back into
       // `currentDoc` synchronously, then the last content is flushed. A dirty
       // source draft is flushed while still open, so formatting-only edits
@@ -1603,6 +1752,10 @@
     />
   {/if}
 
+  {#if syncDialogOpen}
+    <SyncConnectDialog onclose={closeSyncDialog} />
+  {/if}
+
   <div class="panes" class:dragging class:editor-collapsed={layout.editorCollapsed}>
     <aside
       id={navigationId}
@@ -1653,6 +1806,14 @@
             onclick={() => void openSearch()}
           />
         </nav>
+        {#if !layout.sidebarCompact}
+          <div class="sidebar-sync">
+            <SyncStatus />
+            <button type="button" class="sidebar-sync-connect" onclick={openSyncDialog}>
+              连接同步…
+            </button>
+          </div>
+        {/if}
       </div>
     </aside>
 
@@ -1744,6 +1905,19 @@
               {lazyError ?? '正在加载关系图…'}
             </p>
           {/if}
+        {:else if viewMode === 'whiteboard'}
+          {#if dbPath && activeNote && WhiteboardComponent}
+            <WhiteboardComponent
+              dbPath={dbPath}
+              noteId={activeNote.node.id}
+              markdown={whiteboardMarkdown}
+              onswitch={backToNote}
+            />
+          {:else if !WhiteboardComponent}
+            <p class="editor-empty">{lazyError ?? '正在加载白板…'}</p>
+          {:else}
+            <p class="editor-empty">请先打开一篇笔记。</p>
+          {/if}
         {:else if activeNote && currentDoc}
           <div class="editor-split">
             <div class="editor-column">
@@ -1782,6 +1956,14 @@
                   onclick={() => void toggleMindMap()}
                 >
                   导图
+                </button>
+                <button
+                  type="button"
+                  class="editor-action"
+                  title="以白板视图摆放本笔记的章节卡片"
+                  onclick={() => void enterWhiteboard()}
+                >
+                  白板
                 </button>
                 <button
                   type="button"
@@ -2197,6 +2379,39 @@
     flex: none;
     border-top: var(--border-width) solid var(--color-border);
     padding: var(--space-2);
+  }
+
+  /* N83: sync status + connection entry pinned to the sidebar bottom. */
+  .sidebar-sync {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-2);
+    padding: var(--space-2);
+    border-top: var(--border-width) solid var(--color-border);
+  }
+
+  .sidebar-sync-connect {
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--color-text-muted);
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    cursor: pointer;
+  }
+
+  .sidebar-sync-connect:hover {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .sidebar-sync-connect:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .navigation :global(.icon-label) {

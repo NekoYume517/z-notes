@@ -119,6 +119,23 @@ export const commands = {
 	deleteView: (dbPath: string, id: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("delete_view", { dbPath, id }, options)),
 	/** Execute a saved view: apply its filter/sort/group and return the rows. */
 	queryView: (dbPath: string, viewId: number, options?: InvokeOptions) => typedError<ViewQueryDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("query_view", { dbPath, viewId }, options)),
+	/** Read a note's stored whiteboard layout (viewport, cards, edges, orphans). */
+	whiteboardLayout: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<WhiteboardLayoutDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("whiteboard_layout", { dbPath, noteId }, options)),
+	/** Batch-save card placements (one call per settled drag gesture). */
+	saveWhiteboardCards: (dbPath: string, noteId: number, cards: WhiteboardCardDto[], options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("save_whiteboard_cards", { dbPath, noteId, cards }, options)),
+	/** Save the camera (zoom + pan) of a note. */
+	saveWhiteboardViewport: (dbPath: string, noteId: number, viewport: WhiteboardViewportDto, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("save_whiteboard_viewport", { dbPath, noteId, viewport }, options)),
+	/** Draw (or re-label) an edge between two section cards. */
+	addWhiteboardEdge: (dbPath: string, noteId: number, edge: WhiteboardEdgeDto_Deserialize, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("add_whiteboard_edge", { dbPath, noteId, edge }, options)),
+	/** Remove an edge. Returns whether a row was deleted. */
+	removeWhiteboardEdge: (dbPath: string, noteId: number, fromAnchor: string, toAnchor: string, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("remove_whiteboard_edge", { dbPath, noteId, fromAnchor, toAnchor }, options)),
+	/**
+	 * Drop every stored card whose section no longer exists (explicit cleanup).
+	 * 
+	 * Returns the pruned anchor keys. `whiteboard_layout` keeps orphans otherwise
+	 * so a returning section restores its card.
+	 */
+	pruneWhiteboardOrphans: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<string[], AppError_Serialize>(__TAURI_INVOKE("prune_whiteboard_orphans", { dbPath, noteId }, options)),
 	/** List the whole tag tree in depth-first order with per-tag note counts. */
 	listTags: (dbPath: string, options?: InvokeOptions) => typedError<TagEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_tags", { dbPath }, options)),
 	/** Define a new tag (optionally coloured) and return the updated tree. */
@@ -169,11 +186,12 @@ export const commands = {
 	 * Returns a "not enabled" error when this build lacks the `ocr` feature, an
 	 * actionable "models not installed" error when the neural engine is compiled
 	 * in but its model files are missing, a `NOT_FOUND` error when the attachment
-	 * row is missing, and otherwise the extraction summary. A genuine extraction
-	 * failure degrades to `{ indexed: false }` rather than erroring, matching the
-	 * core module's contract.
+	 * row is missing, and otherwise the extraction summary. A genuine engine
+	 * failure with no embedded text to fall back on is returned as an error (with
+	 * the reason in the message, so the UI can show why), rather than a silent
+	 * empty success; when embedded text was kept the summary carries a `note`.
 	 */
-	ocrAttachment: (dbPath: string, attachmentId: number, options?: InvokeOptions) => typedError<OcrResultDto, AppError_Serialize>(__TAURI_INVOKE("ocr_attachment", { dbPath, attachmentId }, options)),
+	ocrAttachment: (dbPath: string, attachmentId: number, options?: InvokeOptions) => typedError<OcrResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("ocr_attachment", { dbPath, attachmentId }, options)),
 	/**
 	 * Import attachment bytes the frontend already holds (paste / DOM drop).
 	 * 
@@ -248,15 +266,18 @@ export const commands = {
 	syncConnect: (serverUrl: string, token: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_connect", { serverUrl, token }, options)),
 	/** Return a snapshot of the current sync state. */
 	syncStatus: (options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_status", undefined, options)),
-	/**
-	 * Retry immediately: reconnect/flush without waiting for the backoff timer.
-	 * 
-	 * This is what clicking the status widget calls. The command returns the
-	 * state as it is *now*; the supervisor emits the follow-up snapshots.
-	 */
+	/** Retry immediately: reconnect/flush without waiting for the backoff timer. */
 	syncNow: (options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_now", undefined, options)),
 	/** Stop the session. Queued edits are kept for the next connect. */
 	syncDisconnect: (options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_disconnect", undefined, options)),
+	/**
+	 * Record a locally saved note body as a sync update (N83 write path).
+	 * 
+	 * The note body is laid into the document's CRDT text field; the resulting
+	 * `yrs` update is enqueued for delivery. When the text already matches (a
+	 * no-op save, or an echo) nothing is queued, so a save never writes twice.
+	 */
+	syncApplyLocalNote: (noteId: number, markdown: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_apply_local_note", { noteId, markdown }, options)),
 	/**
 	 * Open `path` (or the app-data default vault), initialise it if missing, and
 	 * make it the current vault.
@@ -993,15 +1014,35 @@ export type NoteSummaryDto_Serialize = {
 };
 
 /**  Result of an OCR pass over one attachment. */
-export type OcrResultDto = {
+export type OcrResultDto = OcrResultDto_Serialize | OcrResultDto_Deserialize;
+
+/**  Result of an OCR pass over one attachment. */
+export type OcrResultDto_Deserialize = {
 	/**  The attachment that was processed. */
 	attachment_id: number,
 	/**  Number of characters extracted (and indexed) from the attachment. */
 	chars: number,
 	/**  Whether non-empty text was written to the full-text index. */
 	indexed: boolean,
-	/**  Optional note explaining a degraded pass (e.g. the pixel engine failed
-	but the file's embedded text was preserved). `null` on a clean pass. */
+	/**
+	 *  Optional note explaining a degraded pass (e.g. the pixel engine failed
+	 *  but the file's embedded text was preserved). `null` on a clean pass.
+	 */
+	note?: string | null,
+};
+
+/**  Result of an OCR pass over one attachment. */
+export type OcrResultDto_Serialize = {
+	/**  The attachment that was processed. */
+	attachment_id: number,
+	/**  Number of characters extracted (and indexed) from the attachment. */
+	chars: number,
+	/**  Whether non-empty text was written to the full-text index. */
+	indexed: boolean,
+	/**
+	 *  Optional note explaining a degraded pass (e.g. the pixel engine failed
+	 *  but the file's embedded text was preserved). `null` on a clean pass.
+	 */
 	note: string | null,
 };
 
@@ -1417,6 +1458,61 @@ export type ViewRowDto_Serialize = {
 	node: NodeDto_Serialize,
 	values: ViewAttrValueDto_Serialize[],
 	group: string | null,
+};
+
+/**  One placed section card: its anchor key and canvas rectangle. */
+export type WhiteboardCardDto = {
+	/**  Stable section anchor (the frontend's `sectionsOf`). */
+	anchor_key: string,
+	x: number | null,
+	y: number | null,
+	width: number | null,
+	height: number | null,
+};
+
+/**  One directed visual link between two section cards. */
+export type WhiteboardEdgeDto = WhiteboardEdgeDto_Serialize | WhiteboardEdgeDto_Deserialize;
+
+/**  One directed visual link between two section cards. */
+export type WhiteboardEdgeDto_Deserialize = {
+	from_anchor: string,
+	to_anchor: string,
+	label?: string | null,
+};
+
+/**  One directed visual link between two section cards. */
+export type WhiteboardEdgeDto_Serialize = {
+	from_anchor: string,
+	to_anchor: string,
+	label: string | null,
+};
+
+/**  One note's full whiteboard state as the view reads it once. */
+export type WhiteboardLayoutDto = WhiteboardLayoutDto_Serialize | WhiteboardLayoutDto_Deserialize;
+
+/**  One note's full whiteboard state as the view reads it once. */
+export type WhiteboardLayoutDto_Deserialize = {
+	viewport: WhiteboardViewportDto,
+	cards: WhiteboardCardDto[],
+	edges: WhiteboardEdgeDto_Deserialize[],
+	/**  Anchor keys whose section no longer exists (kept but not rendered). */
+	orphans: string[],
+};
+
+/**  One note's full whiteboard state as the view reads it once. */
+export type WhiteboardLayoutDto_Serialize = {
+	viewport: WhiteboardViewportDto,
+	cards: WhiteboardCardDto[],
+	edges: WhiteboardEdgeDto_Serialize[],
+	/**  Anchor keys whose section no longer exists (kept but not rendered). */
+	orphans: string[],
+};
+
+/**  The camera of a note's whiteboard: zoom plus the pan offset in world units. */
+export type WhiteboardViewportDto = {
+	zoom: number | null,
+	pan_x: number | null,
+	pan_y: number | null,
 };
 
 /**  Result of a versioned note-body save. */

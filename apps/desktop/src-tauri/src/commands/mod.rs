@@ -20,6 +20,7 @@ pub mod trash;
 pub mod tree;
 pub mod vault;
 pub mod views;
+pub mod whiteboard;
 pub mod write;
 
 use serde::{Deserialize, Serialize};

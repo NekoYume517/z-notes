@@ -27,6 +27,12 @@
 //! It is deliberately a separate column from `type` (which stays `note` /
 //! `folder`), so every existing query, the tree, the soft-delete/trash path and
 //! the note CRUD are untouched. Only [`crate::db::node_type`] reads or writes it.
+//!
+//! Migration 6 ([`SCHEMA_V6`], N35 rework) re-keys the whiteboard cards and
+//! edges from block uid to a *section anchor* ([`crate::db::whiteboard`]).
+//! Because the old block-uid rows can never resolve again (the editor's save
+//! path replaces every block row), the two anchor-keyed tables are recreated
+//! with the new column names; the viewport table is unchanged and preserved.
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -347,6 +353,50 @@ CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_to ON whiteboard_edges(note_id, 
 pub const SCHEMA_V5: &str = r#"
 ALTER TABLE nodes ADD COLUMN note_type TEXT NOT NULL DEFAULT 'text';
 CREATE INDEX IF NOT EXISTS idx_nodes_note_type ON nodes(note_type);
+"#;
+
+/// The section-anchor whiteboard schema (migration version 6, N35 rework).
+///
+/// The original whiteboard tables (migration 4) keyed cards and edges by
+/// `blocks.uid`, which the editor's wholesale block replace invalidates on the
+/// first save. This migration re-keys them to a **section anchor** derived from
+/// the note's Markdown structure (see [`crate::db::whiteboard::sections_of`]).
+///
+/// The old rows are unusable (their uids are gone), so both tables are dropped
+/// and recreated with `anchor_key` / `from_anchor` / `to_anchor`. The viewport
+/// table is not touched: `whiteboard_layouts` has no per-card key, so a saved
+/// camera survives the re-key. This migration only appends — every earlier
+/// migration is unchanged.
+pub const SCHEMA_V6: &str = r#"
+DROP TABLE IF EXISTS whiteboard_edges;
+DROP TABLE IF EXISTS whiteboard_cards;
+
+CREATE TABLE whiteboard_cards (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id    INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    anchor_key TEXT    NOT NULL,
+    x          REAL    NOT NULL DEFAULT 0.0,
+    y          REAL    NOT NULL DEFAULT 0.0,
+    width      REAL    NOT NULL DEFAULT 260.0,
+    height     REAL    NOT NULL DEFAULT 120.0,
+    updated_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (note_id, anchor_key)
+);
+CREATE INDEX IF NOT EXISTS idx_whiteboard_cards_note ON whiteboard_cards(note_id);
+
+CREATE TABLE whiteboard_edges (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id     INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    from_anchor TEXT    NOT NULL,
+    to_anchor   TEXT    NOT NULL,
+    label       TEXT,
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (note_id, from_anchor, to_anchor),
+    CHECK (from_anchor <> to_anchor)
+);
+CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_note ON whiteboard_edges(note_id);
+CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_from ON whiteboard_edges(note_id, from_anchor);
+CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_to ON whiteboard_edges(note_id, to_anchor);
 "#;
 
 /// A node in the page tree.

@@ -8,6 +8,7 @@
 
 pub mod atomic;
 pub mod attachments;
+pub mod auth;
 pub mod daily;
 pub mod db;
 pub mod export;
@@ -25,14 +26,19 @@ pub mod search;
 pub mod seed;
 pub mod sync_state;
 pub mod tags;
+pub mod transport;
 pub mod trash;
 pub mod tree;
 pub mod vault;
 
 pub use atomic::{write_atomic, write_atomic_with};
+pub use auth::{AuthStore, AuthStoreError, SessionTokens};
 pub use daily::{ensure_daily_note, ensure_inbox_folder, DEFAULT_INBOX_DIR};
 pub use db::node_type::{
     NoteType, NoteTypeError, NoteTypeResult, SwitchOutcome, SwitchPlan, SwitchWarning, NOTE_TYPES,
+};
+pub use db::whiteboard::{
+    sections_of, Section, WhiteboardCard, WhiteboardEdge, WhiteboardLayout, WhiteboardViewport,
 };
 pub use attachments::{
     import_attachment, note_directory, AttachmentError, AttachmentKind, ImportedAttachment,
@@ -46,6 +52,10 @@ pub use sync_state::{
     backoff_delay, FlushReport, IllegalTransition, PendingOp, SyncEvent, SyncOutbox, SyncPhase,
     SyncQueue, SyncState, SyncStoreError, SyncTransport, Transition, MAX_BACKOFF_SECS,
     OUTBOX_VERSION,
+};
+pub use transport::{
+    connection_attempt_event, parse_server_url, Scheme, ServerEndpoint, UrlError, DEFAULT_WS_PORT,
+    DEFAULT_WSS_PORT, SYNC_PATH,
 };
 pub use tags::{TagDef, TagEntry, TagError, TagNode, TagRegistry, TagResult};
 pub use tree::{TreeEntry, TreeError, TreeResult};

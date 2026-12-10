@@ -32,7 +32,8 @@ pub use node_type::{
 };
 pub use schema::{Attachment, Attribute, Block, Link, Node, NodeAttrValue, Relation, View};
 pub use whiteboard::{
-    WhiteboardCard, WhiteboardEdge, WhiteboardError, WhiteboardLayout, WhiteboardViewport,
+    sections_of, Section, WhiteboardCard, WhiteboardEdge, WhiteboardError, WhiteboardLayout,
+    WhiteboardViewport, BODY_ANCHOR,
 };
 
 /// Errors raised by the database layer.

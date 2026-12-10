@@ -1,10 +1,14 @@
 /**
- * Shared types for the whiteboard view (node N35).
+ * Shared types for the whiteboard view (node N35 rework).
  *
  * The whiteboard is a *view* of a note: the Markdown body stays the single
- * source of truth and these types only describe how the body's blocks are laid
- * out on a canvas. Nothing here is persisted as a document format — the layout
- * rows live in the same index database the editor writes to.
+ * source of truth and these types only describe how the body's *sections* are
+ * laid out on a canvas. Nothing here is persisted as a document format — the
+ * layout rows live in the same index database the editor writes to.
+ *
+ * Identity is a section anchor (`Section.anchor`), never a block uid: the
+ * editor saves by replacing every block row, so only document structure is
+ * stable across a save. See `sections.ts` and the core `sections_of`.
  *
  * Coordinate systems
  * ------------------
@@ -44,39 +48,34 @@ export interface Viewport {
   panY: number;
 }
 
-/** A block as the whiteboard needs to see it (a subset of `NoteBlockDto`). */
-export interface WhiteboardBlock {
-  /** Rowid; only used as a display identity, never as a layout key. */
-  id: number;
-  /** Stable uid — the key `whiteboard_cards.block_uid` stores. */
-  uid: string;
-  /** Block kind (`paragraph`, `heading`, `code`, …). */
-  block_type: string;
-  content: string;
-  props?: string | null;
-  parent_block_id?: number | null;
-  sort: number;
+/** One section of a note's Markdown (mirror of the core's `Section`). */
+export interface Section {
+  /** Stable anchor key; the `whiteboard_cards.anchor_key` value. */
+  anchor: string;
+  /** Heading level (`0` for the synthetic body section). */
+  level: number;
+  /** Heading text, or `正文` for the leading body section. */
+  title: string;
+  /** Section body with the heading line removed, trimmed. */
+  text: string;
 }
 
 /** A card's persisted placement (matches `whiteboard_cards`). */
 export interface CardPlacement {
-  uid: string;
+  /** Section anchor this placement belongs to. */
+  anchor: string;
   x: number;
   y: number;
   width: number;
   height: number;
 }
 
-/** A card ready to render: its placement plus the block it presents. */
+/** A card ready to render: its placement plus the section it presents. */
 export interface Card extends CardPlacement {
-  /** Block rowid, for selection hooks. */
-  blockId: number;
-  /** Block kind, used to pick the card's visual role. */
-  type: string;
-  /** First line / heading text shown as the card title. */
   title: string;
-  /** Remaining text, clamped by the card body style. */
-  body: string;
+  text: string;
+  /** Heading level; drives the card's visual role. */
+  level: number;
   /** Whether the card is a heading (rendered with an accent border). */
   heading: boolean;
   /** Whether the placement came from storage (as opposed to auto-placed). */
@@ -85,7 +84,9 @@ export interface Card extends CardPlacement {
 
 /** A visual link between two cards (matches `whiteboard_edges`). */
 export interface Edge {
+  /** Source section anchor. */
   from: string;
+  /** Target section anchor. */
   to: string;
   label: string | null;
 }
@@ -95,7 +96,7 @@ export interface WhiteboardSnapshot {
   viewport: Viewport;
   cards: CardPlacement[];
   edges: Edge[];
-  /** Stored cards whose block no longer exists (kept, never rendered). */
+  /** Stored cards whose section no longer exists (kept, never rendered). */
   orphans: string[];
 }
 
