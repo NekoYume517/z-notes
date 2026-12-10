@@ -787,7 +787,7 @@
       "id": "N31",
       "title": "端到端加密",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "实现 Argon2id 密钥派生与 XChaCha20-Poly1305 文档加密",
       "contract": "Argon2id 派生；XChaCha20-Poly1305 按 doc 加密；服务端零明文；密钥仅内存；关闭开关时行为与未启用一致",
       "files": [
@@ -803,7 +803,7 @@
       ],
       "accept": "cargo test -p znotes-sync --features crypto",
       "commit": "",
-      "note": "提交 c598031：MasterKey→HKDF→加密/MAC/会话密钥、XChaCha20-Poly1305、X25519 密钥信封、Envelope 自描述、篡改必失败、密钥零化；crypto 13 passed、sync 25 passed",
+      "note": "返工：AAD 上下文绑定 + 入网信任锚",
       "parent": "N28"
     },
     {
