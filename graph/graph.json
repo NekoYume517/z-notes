@@ -633,7 +633,7 @@
       "id": "N25",
       "title": "关系图",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现全局双链关系图，带采样与视口虚拟化",
       "contract": "新增批量 list_links 命令（单条 SQL 返回全部边，排除 deleted），图加载只 2 次 IPC；采样上限 2000 且必保 focus 与邻居；Canvas 渲染；视口裁剪；聚焦当前笔记邻居；不可见时暂停 ticker；loadGraph 支持 AbortSignal，卸载即中止；按 dbPath 缓存 GraphData 并提供刷新；进度回调节流",
       "files": [
@@ -649,8 +649,8 @@
         "N17"
       ],
       "accept": "cargo test -p znotes-core --test backlinks && pnpm --filter @znotes/desktop exec vitest run src/lib/features/graph && pnpm --filter @znotes/desktop exec vite build",
-      "commit": "",
-      "note": "返工提交 ddb3d8c：批量 list_links（IPC 2 次）、AbortSignal、按 dbPath 缓存+刷新、进度节流、focus 必保；61 tests、backlinks 10 passed",
+      "commit": "ddb3d8c",
+      "note": "复核通过（返工后）：61 tests、backlinks 10 passed；10k 规模实测首次加载 0.1-0.2s。P2 修 reload 控制器与缓存失效并入 N43",
       "parent": "N17"
     },
     {
@@ -1047,7 +1047,7 @@
       "type": "task",
       "status": "align",
       "goal": "把已完成但未挂载的 UI 接进 AppShell 与 main.ts",
-      "contract": "AppShell onMount 安装命令面板（Ctrl+P/Ctrl+Shift+P，onOpenNote 用 number id）；编辑器按选中笔记挂载并接 N16 附件导入；回收站入口打开 TrashPanel；只注册已实现的命令，theme/settings 未实现前不注册；接线后主 chunk 仍 ≤150KB gzip",
+      "contract": "AppShell onMount 安装命令面板（Ctrl+P/Ctrl+Shift+P，onOpenNote 用 number id）；编辑器按选中笔记挂载并接 N16/N45 附件导入与 asset 解析；回收站入口打开 TrashPanel；挂载关系图 GraphView（含 vault 路径传入）；修 N25 的 reload 控制器：卸载与 dbPath 切换时 abort loadController，完成后校验 dbPath 未变；笔记/链接变化后使图缓存失效；只注册已实现的命令，theme/settings 未实现前不注册；接线后主 chunk 仍 ≤150KB gzip",
       "files": [
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
         "apps/desktop/src/main.ts",
