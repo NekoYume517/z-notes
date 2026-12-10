@@ -1932,7 +1932,7 @@
       "id": "N80",
       "title": "悬停预览时序打磨",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "修悬停卡片的关闭时机与跨链接残留，并补坐标边界测试",
       "contract": "离开链接后在持续移动时也应 200ms 关闭（关闭计时器不因未命中移动而重置）；A→B 直接移动时先清空旧卡片再走 B 的 dwell；posAtCoords 的 inside 标志要检查，指针在文字外侧空白不弹卡；补测试：span.start-1 与 span.end 相邻坐标不命中、持续移动关闭、跨链接不残留、纯 dwell 待定时滚动取消",
       "files": [
@@ -1945,8 +1945,8 @@
         "N76"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
-      "commit": "",
-      "note": "提交 93fda2e：关闭计时器不被移动重置、切换链接立即清旧卡、节流加尾随并显示前复查命中、检查 posAtCoords.inside、滚动取消待定 dwell；先红后修 5 条；editor 682 / 全量 1385 通过",
+      "commit": "93fda2e",
+      "note": "复核通过：悬停时序打磨；683/1402 测试、svelte-check 0。残留：scroll 守卫在仅有 trailing 待定时提前返回（边角）",
       "parent": "N76"
     },
     {
