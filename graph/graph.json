@@ -1507,7 +1507,7 @@
       "id": "N61",
       "title": "搜索有界深度的边界与多词大正文基准",
       "type": "task",
-      "status": "doing",
+      "status": "done",
       "goal": "把搜索结果被过滤行饿死的极深边界写清楚或消除，并补多词大正文基准",
       "contract": "要么把 deleted/type 过滤下推到 FTS 查询彻底消除饿死，要么在 ARCHITECTURE 与 DTO 注释写明「排名前 10401 的过滤行仍会遮蔽活结果」并补一个边界测试；补多词 1MB 正文基准（term 数 × 单条 ≤100ms）；窗口右边界截断 token 的标记问题修正或标注",
       "files": [
@@ -1520,8 +1520,8 @@
         "N11"
       ],
       "accept": "cargo test -p znotes-core --test search_fts",
-      "commit": "",
-      "note": "返工：仅修文档措辞",
+      "commit": "5c21808",
+      "note": "完成：搜索深度上限文档与测试对齐；core 421 测试",
       "parent": "N11"
     },
     {
