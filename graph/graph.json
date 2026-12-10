@@ -888,9 +888,9 @@
       "id": "N35",
       "title": "无限白板（文档+画布合一）",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "页面在文档/白板间切换；白板含便签/图片/形状/连线，本地优先",
-      "contract": "文档/白板视图切换；白板元素 CRUD 与连线；数据存 DB；缩放平移/虚拟化；导出 SVG/PNG",
+      "contract": "白板与文档合一：块可以自由摆放并连线，同时保留 Markdown 文本；白板数据存 DB（不新造文件格式）；与编辑器视图可切换；缩放平移、框选、拖拽；补测试（坐标往返、文本与画布同步、放大缩小后位置稳定）",
       "files": [
         "crates/znotes-core/src/db/whiteboard.rs",
         "apps/desktop/src/lib/features/whiteboard/**",
@@ -901,9 +901,9 @@
         "N10",
         "N13"
       ],
-      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/whiteboard",
+      "accept": "cargo test -p znotes-core --test whiteboard && pnpm --filter @znotes/desktop exec vitest run src/lib/features/whiteboard",
       "commit": "",
-      "note": ""
+      "note": "并行派发"
     },
     {
       "id": "N36",
@@ -1167,7 +1167,7 @@
       "id": "N47",
       "title": "OCR 集成：feature 透传、模型分发与检索接入",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "让用户真正能用上 OCR，并修正引擎失败时丢弃内嵌文本的问题",
       "contract": "桌面 crate 透传 ocr/ocr-ocrs feature（默认仍关闭，可配置启用）；模型文件缺失时 UI 明确说明而不是静默无结果；引擎失败/超时时保留已提取的内嵌文本（PNG tEXt、PDF 文本层）；OCR 结果并入全局检索（与 N11 的 FTS 统一或桥接）；补失败路径测试",
       "files": [
@@ -1184,7 +1184,7 @@
       ],
       "accept": "cargo test -p znotes-core --features ocr --test ocr && pnpm --filter @znotes/desktop exec vitest run src/lib/features/attachments",
       "commit": "",
-      "note": "图外任务（N37）"
+      "note": "并行派发"
     },
     {
       "id": "N48",
@@ -1975,7 +1975,7 @@
       "id": "N82",
       "title": "导出与导入的界面入口",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "把已完成但界面里无法触达的整库导出/导入接出来",
       "contract": "命令面板提供「导出笔记库…」「导入 Markdown 目录…」两条命令；导出用系统目录选择器选目标目录，显示进度与结果（文件数/附件数），失败给出可操作错误；导入显示进度与统计，完成后刷新目录树与列表；进行中可取消；不阻塞界面",
       "files": [
@@ -1995,8 +1995,8 @@
         "N43"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/export src/lib/features/palette && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
-      "commit": "",
-      "note": "返工提交 10f45a6：导出/导入改 async + spawn_blocking（取消真正生效）、路径护栏（拒绝导入库根/notes/.znotes/export）、默认导出目录移出库、空导入提示、计数区分笔记与文件夹；304/1207 测试"
+      "commit": "10f45a6",
+      "note": "复核通过（两轮）：导出导入入口 + 可取消 + 路径护栏；未做：导出目标==vault 根的保护（风险低，记为后续）"
     }
   ]
 }
