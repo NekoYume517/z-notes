@@ -365,6 +365,43 @@ describe('footnote mask boundaries (N58 rework 3)', () => {
   });
 });
 
+describe('footnote definitions across blank lines (N58 rework 4)', () => {
+  function rawBlocks(doc: PMNode): string[] {
+    const raw: string[] = [];
+    doc.descendants((node) => {
+      if (node.type.name === 'raw_block') raw.push(String(node.attrs.value));
+      return true;
+    });
+    return raw;
+  }
+
+  it('keeps both indented paragraphs in one definition (minimal repro)', () => {
+    // The unmasked parse turns "indented line, blank, indented line" into a
+    // single indented code_block whose map spans the blank line, so charging
+    // protection before the blank-line rule cut the definition at the blank.
+    const input = '[^1]: 第一段。\n    续行缩进。\n\n    第二段。\n\n见脚注[^1]。\n';
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).toBe(input);
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(rawBlocks(doc)).toEqual(['[^1]: 第一段。\n    续行缩进。\n\n    第二段。']);
+  });
+
+  it('keeps three indented paragraphs in one definition', () => {
+    const input =
+      '[^1]: 第一段。\n    续行缩进。\n\n    第二段。\n\n    第三段。\n\n见脚注[^1]。\n';
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).toBe(input);
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(rawBlocks(doc)).toEqual([
+      '[^1]: 第一段。\n    续行缩进。\n\n    第二段。\n\n    第三段。',
+    ]);
+  });
+});
+
 describe('save-path list item spacing (N58 rework)', () => {
   /** md -> editor -> md, the path the production save uses. */
   function saveRoundtrip(source: string): string {

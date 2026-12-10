@@ -312,9 +312,10 @@ function footnoteDefinitionEnd(
       end = i;
       continue;
     }
-    // Any other line inside a protected range is fenced/indented code or HTML
-    // block content, so it starts a new block rather than continuing the body.
-    if (protectedAt[i]) break;
+    // A blank line is checked before protection: an indented-code `token.map`
+    // spans the blank lines *inside* it ("indented line, blank, indented line"
+    // is one code_block), so that blank belongs to the definition body and must
+    // not be mistaken for fenced/HTML content that ends it.
     if (line.trim() === '') {
       let next = i + 1;
       while (next < lines.length && lines[next].trim() === '') {
@@ -327,6 +328,9 @@ function footnoteDefinitionEnd(
       }
       break;
     }
+    // Any other line inside a protected range is fenced/indented code or HTML
+    // block content, so it starts a new block rather than continuing the body.
+    if (protectedAt[i]) break;
     if (FOOTNOTE_DEFINITION.test(line) || startsNewBlock(line)) break;
     // Lazy paragraph continuation: belongs to the definition body.
     i += 1;
