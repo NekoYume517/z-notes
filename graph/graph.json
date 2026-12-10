@@ -1388,9 +1388,11 @@
       "files": [
         "crates/znotes-core/src/recovery.rs",
         "crates/znotes-core/src/db/mod.rs",
-        "crates/znotes-core/src/db/block.rs",
+        "crates/znotes-core/tests/autosave_recovery.rs",
         "apps/desktop/src-tauri/src/commands/write.rs",
-        "crates/znotes-core/tests/autosave_recovery.rs"
+        "apps/desktop/src/lib/features/editor/autosave.ts",
+        "apps/desktop/src/lib/features/editor/autosave.test.ts",
+        "apps/desktop/src/lib/features/editor/autoSaveSettings.ts"
       ],
       "readonly": [],
       "deps": [
@@ -1725,7 +1727,7 @@
       "type": "task",
       "status": "align",
       "goal": "应用内设置页，展示并管理已登录设备",
-      "contract": "侧栏增加设置入口；设置页分区：账号（登录状态、邮箱、退出）、设备（列表显示名称/平台/最近活跃/当前设备标记、单台踢下线、全部退出）、存储（笔记库位置、附件占用）、关于（版本、构建时间）；设备列表来自服务端并可刷新；踢下线二次确认；无网络时给出明确状态而不是空白",
+      "contract": "侧栏增加设置入口；设置页分区：账号（登录状态、邮箱、退出）、设备（列表显示名称/平台/最近活跃/当前设备标记、单台踢下线、全部退出）、存储（笔记库位置、附件占用、打开库文件夹）、编辑（自动保存延迟 可调 200ms–5s，默认 500ms；崩溃快照间隔 可调，默认 5s）、关于（版本、构建时间）；设备列表来自服务端并可刷新；踢下线二次确认；无网络时给出明确状态而不是空白；设置项即时生效并持久化",
       "files": [
         "apps/desktop/src/lib/features/settings/**",
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
