@@ -114,6 +114,11 @@ jobs:
       - name: Frontend tests
         run: pnpm --filter @znotes/desktop test
 
+      # scripts/*.test.mjs 用 node:test 覆盖体积门禁脚本（递归查找、--require-installer
+      # 语义、setup/installer 优先、深度上限）。不依赖构建产物，几秒内跑完。
+      - name: Script tests
+        run: pnpm test:scripts
+
       - name: Rust tests
         run: cargo test --workspace
 

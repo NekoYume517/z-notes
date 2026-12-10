@@ -30,7 +30,11 @@
 ### 2.1 `scripts/bench-size.mjs`
 
 ```
-输入：apps/desktop/dist/、src-tauri/target/release/bundle/nsis/
+用法：node scripts/bench-size.mjs [--root <仓库根>] [--bundle <nsis 目录>] [--require-installer] [--json]
+
+输入：apps/desktop/dist/、target/release/bundle/nsis/
+  （Cargo workspace 的 target 在仓库根；同时兼容旧布局
+    apps/desktop/src-tauri/target/release/bundle/nsis/，两者都扫）
 输出：JSON + 表格
   - initial_js_gzip_kb（解析 index.html 的 modulepreload/script）
   - chunk 列表与 gzip 大小
@@ -38,7 +42,32 @@
 门禁：
   - initial_js_gzip_kb > 150 → exit 1
   - installer_bytes > 6 * 1024 * 1024 → exit 1
+  - 未找到安装包：默认跳过（exit 0）；带 --require-installer → exit 1
 ```
+
+**安装包查找规则**
+
+- `--bundle <目录>` 可覆盖默认根；不传时扫描 `target/release/bundle/nsis` 与
+  `apps/desktop/src-tauri/target/release/bundle/nsis`。
+- 查找是**递归**的，最大深度 6 层（扫描根自身为第 0 层）；超过深度的 `.exe` 不会被命中。
+  原因：CI `upload-artifact` 会把多路径取公共祖先打包，下载后变成
+  `ci-artifacts/nsis/target/release/bundle/nsis/*.exe` 这类嵌套布局。
+- 跳过 `node_modules`、`.git` 目录与符号链接（避免环）；不可读目录静默跳过。
+- 候选 `.exe` 中优先文件名匹配 `setup|installer`（不区分大小写）的；没有匹配项时
+  回退到任意 `.exe`（兼容自定义产物名）。同类候选取 `mtime` 最新。
+
+**`--require-installer`：本地与 CI 的口径差异**
+
+- CI `size-gate` 使用 `node scripts/bench-size.mjs --bundle ci-artifacts/nsis --require-installer`：
+  下载 artifact 后找不到安装包必须 **fail**，不能静默 skip（N49 之前的回归即由此产生）。
+- 本地 `pnpm bench:size` 不带该开关：还没 `tauri build` 时 installer 门禁记为
+  `skipped`、整体 exit 0，只校验首屏 JS；`--json` 输出中 `gates.installer` 为 `"skipped"`。
+- 无论哪种模式，JSON 都带 `requireInstaller`、`bundleRoots`、`bundleScanMaxDepth` 字段，
+  便于 CI 日志与消费方区分“未找到但允许跳过”与“必须找到”。
+
+**脚本自身回归**：`scripts/bench-size.test.mjs`（`node:test`，6 个用例）覆盖嵌套目录命中、
+空目录/不存在目录在 require 模式下 exit 1、不带开关时 skipped、`setup|installer` 优先、
+深度上限。本地与 CI 都通过 `pnpm test:scripts`（即 `node --test scripts/*.test.mjs`）运行。
 
 ### 2.2 `scripts/bench-startup.ps1`
 
@@ -85,13 +114,15 @@
 # .github/workflows/ci.yml（示意）
 jobs:
   lint:        # eslint + tsc --noEmit + cargo clippy -D warnings
-  test:        # vitest run + cargo test
+  test:        # vitest run + pnpm test:scripts（脚本回归）+ cargo test
   build:       # tauri build（release profile）
-  size-gate:   # node scripts/bench-size.mjs
+  size-gate:   # node scripts/bench-size.mjs --bundle ci-artifacts/nsis --require-installer
   bench:       # windows runner：startup + mem + search（夜间）
 ```
 
 - PR 必须通过 lint/test/build/size-gate。
+- `test` job 运行 `pnpm test:scripts`（`node --test scripts/*.test.mjs`，Node 24），
+  脚本回归失败会直接挡住 build/size-gate。
 - 夜间任务跑完整基准并归档到 `benchmarks/<date>.json`。
 - 基准回归 >10% 时自动开 issue。
 
@@ -103,6 +134,12 @@ jobs:
 |---|---|---:|---:|---:|---|---:|---:|
 | — | M0 目标 | ≤6 MB | ≤150 KB | ≤400 ms | ≤60 MB / 记录 | ≤30 ms | <16 ms |
 | 2026-12-10 | M0 实测（release，空闲 45s） | 2.11 MiB（2,215,426 B） | 20.65 KB gzip | 未测 | 95.15 MB WS / 33.84 MB Private ｜ 379.42 MB WS / 191.29 MB Private | 未测 | 未测 |
+
+体积实测口径（`scripts/bench-size.mjs`）：
+
+- 安装包取 `target/release/bundle/nsis/`（递归，深度 6，优先 `setup|installer` 命名）下最新 `.exe` 的字节数；
+  本地 `pnpm bench:size` 若尚未打包会把 installer 记为 `skipped`，表中数字必须来自真实产出的安装包。
+- CI 的 size-gate 用 `--require-installer`，缺少安装包直接失败，因此 CI 不会产出“看起来通过”的空基线。
 
 内存实测说明（`scripts/bench-mem.ps1`，WebView2 158.0.4370.61，Windows 11）：
 
