@@ -17,6 +17,7 @@ pub mod block;
 pub mod migrate;
 pub mod schema;
 pub mod view;
+pub mod whiteboard;
 
 use std::path::Path;
 
@@ -25,6 +26,9 @@ use thiserror::Error;
 
 pub use migrate::{current_version, migrate, LATEST_VERSION};
 pub use schema::{Attachment, Attribute, Block, Link, Node, NodeAttrValue, Relation, View};
+pub use whiteboard::{
+    WhiteboardCard, WhiteboardEdge, WhiteboardError, WhiteboardLayout, WhiteboardViewport,
+};
 
 /// Errors raised by the database layer.
 #[derive(Debug, Error)]

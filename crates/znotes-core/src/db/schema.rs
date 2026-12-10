@@ -16,6 +16,11 @@
 //! two-character Chinese query can match the middle of a run of Han
 //! characters, which neither `unicode61` (one token per run) nor `trigram`
 //! (three characters minimum) can do.
+//!
+//! Migration 4 ([`SCHEMA_V4`], N35) adds the whiteboard layer: per-block canvas
+//! coordinates, the edges drawn between blocks, and each note's viewport
+//! (zoom + pan). These tables are a *derived view* of a note whose Markdown body
+//! remains the single source of truth — nothing here is a new document format.
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -265,6 +270,64 @@ END;
 
 INSERT INTO nodes_fts_bigram(rowid, title) SELECT id, cjk_bigrams(title) FROM nodes;
 INSERT INTO blocks_fts_bigram(rowid, content) SELECT id, cjk_bigrams(content) FROM blocks;
+"#;
+
+/// The whiteboard layout schema (migration version 4, N35).
+///
+/// A whiteboard is a *presentation* of one note: the Markdown body stays the
+/// single source of truth, and these three tables only remember where the blocks
+/// were placed, which blocks were linked, and where the camera was left.
+///
+/// * `whiteboard_layouts` — one row per note that has ever been laid out. The
+///   viewport (`zoom`, `pan_x`, `pan_y`) and the per-note timestamp live here so
+///   re-opening a note restores the exact camera.
+/// * `whiteboard_cards` — one row per placed block: world-space `x`/`y` of the
+///   card's top-left corner plus `width`/`height`. The key is the block's stable
+///   `uid` (not its rowid), because a note save replaces every block row and
+///   only the uid survives; both whiteboard tables therefore cascade through the
+///   *note* and are pruned by uid at read time.
+/// * `whiteboard_edges` — a directed visual link between two cards. `from_uid`
+///   and `to_uid` are block uids; a `CHECK` forbids a self-link and the
+///   `UNIQUE` constraint makes a duplicate edge a no-op upsert.
+///
+/// Everything cascades from `nodes`, so trashing or purging a note (or the whole
+/// subtree above it) removes its whiteboard state with it. No existing table is
+/// altered: this migration only appends.
+pub const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS whiteboard_layouts (
+    note_id    INTEGER PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    zoom       REAL    NOT NULL DEFAULT 1.0,
+    pan_x      REAL    NOT NULL DEFAULT 0.0,
+    pan_y      REAL    NOT NULL DEFAULT 0.0,
+    updated_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS whiteboard_cards (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id    INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    block_uid  TEXT    NOT NULL,
+    x          REAL    NOT NULL DEFAULT 0.0,
+    y          REAL    NOT NULL DEFAULT 0.0,
+    width      REAL    NOT NULL DEFAULT 260.0,
+    height     REAL    NOT NULL DEFAULT 120.0,
+    updated_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (note_id, block_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_whiteboard_cards_note ON whiteboard_cards(note_id);
+
+CREATE TABLE IF NOT EXISTS whiteboard_edges (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id    INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    from_uid   TEXT    NOT NULL,
+    to_uid     TEXT    NOT NULL,
+    label      TEXT,
+    created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (note_id, from_uid, to_uid),
+    CHECK (from_uid <> to_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_note ON whiteboard_edges(note_id);
+CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_from ON whiteboard_edges(note_id, from_uid);
+CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_to ON whiteboard_edges(note_id, to_uid);
 "#;
 
 /// A node in the page tree.
