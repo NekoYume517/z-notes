@@ -82,12 +82,19 @@
    * statically from `main.ts`/`index.html`, so its ProseMirror runtime stays out
    * of the first-paint bundle. Nothing here imports it eagerly.
    */
-  import { onMount } from 'svelte';
+  import { onMount, type Component } from 'svelte';
   import { EditorState, TextSelection, type Command } from 'prosemirror-state';
   import { EditorView } from 'prosemirror-view';
   import { history, undo, redo } from 'prosemirror-history';
   import { keymap } from 'prosemirror-keymap';
   import type { Node as PMNode } from 'prosemirror-model';
+
+  import type { LinksApi } from '../links/linksApi';
+  import type {
+    LinkCompletionController,
+    LinkSuggestionState,
+    WikiLinkHit,
+  } from './linkPlugin';
 
   import Dialog from '../../components/Dialog.svelte';
   import {
@@ -143,6 +150,10 @@
     onchange?: (doc: PMNode) => void;
     /** Custom "open" handler for attachment cards (PDF / files). */
     openUrl?: (url: string) => void;
+    /** Open the note behind a `[[wiki link]]` (hover card click); wired by the shell. */
+    onopenlink?: (noteId: number) => void;
+    /** Override the links backend (tests, previews). */
+    linkApi?: LinksApi;
   }
 
   let {
@@ -157,6 +168,8 @@
     resolveAssetUrl,
     onchange,
     openUrl,
+    onopenlink,
+    linkApi,
   }: Props = $props();
 
   /**
@@ -184,6 +197,31 @@
   let mountEl: HTMLElement | undefined;
   let fileInput: HTMLInputElement | undefined;
   let view: EditorView | null = null;
+
+  /** Wiki-link autocomplete (N76), loaded lazily after mount. */
+  const HOVER_OPEN_DELAY = 300;
+  const HOVER_CLOSE_DELAY = 200;
+  let linkKit: typeof import('./linkPlugin') | null = null;
+  let linkController: LinkCompletionController | null = null;
+  let linkReady = $state(false);
+  let linkMenu = $state<LinkSuggestionState>({
+    open: false,
+    items: [],
+    active: 0,
+    anchor: null,
+  });
+  /** The hover card currently shown (note id + viewport anchor). */
+  let hover = $state<{ noteId: number; left: number; top: number } | null>(null);
+  let HoverPreview = $state<Component<{
+    dbPath: string;
+    noteId: number;
+    api?: LinksApi;
+  }> | null>(null);
+  let hoverKey: string | null = null;
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+  let hoverCloseTimer: ReturnType<typeof setTimeout> | undefined;
+  let hoverToken = 0;
+  let lastPointer = { x: 0, y: 0 };
 
   let active = $state<Record<string, boolean>>({});
   let notice = $state<ImportNotice | null>(null);
@@ -427,6 +465,139 @@
     v.focus();
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Wiki-link hover preview (N76)                                            */
+  /* ------------------------------------------------------------------------ */
+
+  function cancelHoverOpen(): void {
+    if (hoverTimer !== undefined) {
+      clearTimeout(hoverTimer);
+      hoverTimer = undefined;
+    }
+  }
+
+  function cancelHoverClose(): void {
+    if (hoverCloseTimer !== undefined) {
+      clearTimeout(hoverCloseTimer);
+      hoverCloseTimer = undefined;
+    }
+  }
+
+  /** Close the card after a grace period (the card itself can cancel it). */
+  function scheduleHoverClose(delay = HOVER_CLOSE_DELAY): void {
+    cancelHoverOpen();
+    // Invalidate a pending "open" so a slow lookup cannot show a stale card.
+    hoverToken += 1;
+    cancelHoverClose();
+    hoverCloseTimer = setTimeout(() => {
+      hoverCloseTimer = undefined;
+      hover = null;
+      hoverKey = null;
+    }, delay);
+  }
+
+  function keepHoverOpen(): void {
+    cancelHoverClose();
+  }
+
+  /** Arm the 300 ms dwell timer for a link under the pointer. */
+  function armHover(hit: WikiLinkHit): void {
+    const key = `${hit.from}:${hit.title}`;
+    cancelHoverClose();
+    cancelHoverOpen();
+    if (hover !== null && hoverKey === key) {
+      return;
+    }
+    const token = ++hoverToken;
+    hoverKey = key;
+    hoverTimer = setTimeout(() => {
+      hoverTimer = undefined;
+      void showHover(hit, token);
+    }, HOVER_OPEN_DELAY);
+  }
+
+  async function showHover(hit: WikiLinkHit, token: number): Promise<void> {
+    const v = view;
+    const controller = linkController;
+    if (!v || !controller || !dbPath) return;
+    const noteId = await controller.resolveTitle(hit.title);
+    if (noteId === null || token !== hoverToken) return;
+    let card = HoverPreview;
+    if (!card) {
+      try {
+        card = (await import('../links/NoteHoverPreview.svelte')).default;
+      } catch {
+        return;
+      }
+    }
+    if (token !== hoverToken) return;
+    HoverPreview = card;
+    let left = lastPointer.x;
+    let top = lastPointer.y + 16;
+    try {
+      const start = v.coordsAtPos(hit.from);
+      const end = v.coordsAtPos(hit.to);
+      left = Math.min(start.left, end.left);
+      top = Math.max(start.bottom, end.bottom) + 6;
+    } catch {
+      // No layout (jsdom): fall back to the pointer position.
+    }
+    hover = { noteId, left, top };
+  }
+
+  function onSurfaceMouseOver(event: MouseEvent): void {
+    lastPointer = { x: event.clientX, y: event.clientY };
+    const v = view;
+    const kit = linkKit;
+    if (!v || !kit) return;
+    let pos: number | null = null;
+    try {
+      pos = v.posAtCoords({ left: event.clientX, top: event.clientY })?.pos ?? null;
+    } catch {
+      // No layout engine (jsdom) — nothing to hover.
+      return;
+    }
+    if (pos === null) {
+      scheduleHoverClose();
+      return;
+    }
+    const hit = kit.wikiLinkAt(v.state, pos);
+    if (!hit) {
+      scheduleHoverClose();
+      return;
+    }
+    armHover(hit);
+  }
+
+  function onSurfaceScroll(): void {
+    if (hover === null) return;
+    cancelHoverClose();
+    hover = null;
+    hoverKey = null;
+    hoverToken += 1;
+  }
+
+  function openHoverNote(): void {
+    const target = hover;
+    hover = null;
+    hoverKey = null;
+    cancelHoverClose();
+    if (target) onopenlink?.(target.noteId);
+  }
+
+  /** Insert a completion picked with the mouse (mousedown keeps focus). */
+  function pickLink(index: number): void {
+    linkController?.accept(index);
+  }
+
+  /** A click anywhere outside the popup dismisses it. */
+  function onWindowPointerDown(event: PointerEvent): void {
+    if (!linkMenu.open) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest('.znote-link-menu')) return;
+    linkController?.close();
+  }
+
   const toolbarGroups: ToolbarItem[][] = [
     [
       { key: 'undo', glyph: '↶', label: '撤销 (Ctrl+Z)', run: () => exec(undo) },
@@ -474,6 +645,20 @@
     v.focus();
   }
 
+  /**
+   * Insert plain text at the caret in one transaction.
+   *
+   * Exported for hosts and for the DOM tests that exercise typing-driven
+   * behaviour (`[[` autocomplete) without a real keyboard.
+   */
+  export function insertPlainText(text: string): void {
+    const v = view;
+    if (!v || text.length === 0) return;
+    const { from, to } = v.state.selection;
+    v.dispatch(v.state.tr.insertText(text, from, to));
+    v.focus();
+  }
+
   onMount(() => {
     if (!mountEl) return;
     const startState = EditorState.create({
@@ -509,6 +694,16 @@
             if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
             return false;
           },
+          mouseover(_view, event) {
+            onSurfaceMouseOver(event);
+            return false;
+          },
+          mouseout() {
+            // Leaving the surface starts the 200 ms close grace; the hover card
+            // (rendered outside the surface) cancels it on mouseenter.
+            scheduleHoverClose();
+            return false;
+          },
         },
         dispatchTransaction(tr) {
           const v = editorView;
@@ -524,9 +719,37 @@
     view = editorView;
     refresh(startState);
 
+    let disposed = false;
+
+    // Wiki-link autocomplete is loaded on demand so its logic and the links
+    // API stay out of the synchronous mount path (and the main chunk), then
+    // reconfigured into the live state — the editor is usable before it lands.
+    if (dbPath) {
+      void import('./linkPlugin')
+        .then((kit) => {
+          if (disposed || !editorView) return;
+          linkKit = kit;
+          linkController = kit.createLinkPlugin({
+            dbPath,
+            api: linkApi,
+            onChange: (state) => {
+              linkMenu = state;
+            },
+          });
+          editorView.updateState(
+            editorView.state.reconfigure({
+              plugins: [linkController.plugin, ...editorView.state.plugins],
+            }),
+          );
+          linkReady = true;
+        })
+        .catch(() => {
+          linkReady = false;
+        });
+    }
+
     // Native OS drag/drop arrives as `tauri://drag-drop`; only import when the
     // drop lands on the editing surface. Physical pixels → CSS pixels via DPR.
-    let disposed = false;
     let unlistenDragDrop: (() => void) | null = null;
     try {
       void tauriEvents.dragDrop
@@ -561,13 +784,23 @@
         clearTimeout(noticeTimer);
         noticeTimer = undefined;
       }
+      cancelHoverOpen();
+      cancelHoverClose();
+      hoverToken += 1;
+      hover = null;
+      hoverKey = null;
+      linkController = null;
+      linkKit = null;
+      linkReady = false;
       editorView?.destroy();
       view = null;
     };
   });
 </script>
 
-<div class="znote-editor">
+<svelte:window onpointerdown={onWindowPointerDown} />
+
+<div class="znote-editor" data-linkready={linkReady ? 'true' : 'false'}>
   <div class="znote-toolbar" role="toolbar" aria-label="格式工具栏">
     {#each toolbarGroups as group, groupIndex}
       {#if groupIndex > 0}
@@ -640,7 +873,62 @@
     </div>
   {/if}
 
-  <section class="znote-surface" bind:this={mountEl} aria-label={ariaLabel}></section>
+  <section
+    class="znote-surface"
+    bind:this={mountEl}
+    aria-label={ariaLabel}
+    onscroll={onSurfaceScroll}
+  ></section>
+
+  {#if linkMenu.open && linkMenu.items.length > 0}
+    <div
+      class="znote-link-menu"
+      role="listbox"
+      aria-label="链接补全"
+      style:left="{linkMenu.anchor?.left ?? 0}px"
+      style:top="{linkMenu.anchor?.bottom ?? 0}px"
+    >
+      {#each linkMenu.items as item, index (item.note_id)}
+        <button
+          type="button"
+          class="znote-link-option"
+          class:active={index === linkMenu.active}
+          role="option"
+          aria-selected={index === linkMenu.active}
+          data-note-id={item.note_id}
+          onmousedown={(event) => {
+            // Keep the editor's selection and focus while choosing.
+            event.preventDefault();
+            pickLink(index);
+          }}
+          onclick={() => pickLink(index)}
+        >{item.title}</button>
+      {/each}
+      <span class="znote-link-hint" aria-hidden="true">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
+    </div>
+  {/if}
+
+  {#if hover && HoverPreview && dbPath}
+    <div
+      class="znote-link-hover"
+      style:left="{hover.left}px"
+      style:top="{hover.top}px"
+      role="button"
+      tabindex="0"
+      aria-label="打开笔记预览"
+      onmouseenter={keepHoverOpen}
+      onmouseleave={() => scheduleHoverClose()}
+      onclick={openHoverNote}
+      onkeydown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          openHoverNote();
+        }
+      }}
+    >
+      <HoverPreview dbPath={dbPath} noteId={hover.noteId} api={linkApi} />
+    </div>
+  {/if}
 
   {#if linkRequest}
     <Dialog
@@ -1096,6 +1384,68 @@
   }
 
   .znote-notice-dismiss:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  /* Wiki-link autocomplete popup (N76). Client coordinates + fixed so it
+     follows the caret inside the scrolling surface. */
+  .znote-link-menu {
+    position: fixed;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    width: 240px;
+    max-height: 240px;
+    padding: var(--space-1) 0;
+    overflow-y: auto;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+  }
+
+  .znote-link-option {
+    flex: none;
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .znote-link-option.active,
+  .znote-link-option:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .znote-link-option:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .znote-link-hint {
+    flex: none;
+    padding: var(--space-1) var(--space-2) 0;
+    border-top: var(--border-width) solid var(--color-border);
+    margin-top: var(--space-1);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  .znote-link-hover {
+    position: fixed;
+    z-index: 40;
+    max-width: 300px;
+    cursor: pointer;
+  }
+
+  .znote-link-hover:focus-visible {
     outline: var(--focus-ring-width) solid var(--color-focus-ring);
     outline-offset: var(--focus-ring-offset);
   }
