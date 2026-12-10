@@ -1089,9 +1089,9 @@
       "id": "N44",
       "title": "删除入口接入回收站与启动清理接线",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "让用户删除真正走软删除，启动/打开 vault 后自动清理 30 天前回收站",
-      "contract": "delete_node 改为调用 trash_node（保留硬删内部函数供 purge 使用）；启动清理不再只依赖 ZNOTES_DB_PATH，改为打开 vault 后调度一次；前端删除入口走回收站 API；补测试证明删除后出现在回收站、恢复可还原",
+      "contract": "删除入口改走回收站：delete_node 内部改为软删（保留硬删函数供 purge 使用）；启动清理不再只依赖 ZNOTES_DB_PATH，open_vault 成功后调度一次；前端删除入口调用回收站 API；补测试：删除后出现在回收站、恢复可还原、清理只删过期项",
       "files": [
         "crates/znotes-core/src/tree.rs",
         "apps/desktop/src-tauri/src/commands/trash.rs",
@@ -1104,7 +1104,7 @@
       ],
       "accept": "cargo test -p znotes-core --test trash && pnpm --filter @znotes/desktop exec vitest run src/lib/features/trash",
       "commit": "",
-      "note": "图外任务（N21）",
+      "note": "并行派发",
       "parent": "N21"
     },
     {
@@ -1405,7 +1405,7 @@
       "id": "N57",
       "title": "中文两字搜索覆盖率",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "让「搜索」这类两字中文词能搜到正文中段，而不只是词首",
       "contract": "为中文提供 bigram 索引或等价方案，使两字查询能命中正文任意位置；不改变三字以上走 trigram、英文走词的既有行为；索引增量与触发器同步；10k 笔记两字查询 p95 ≤30ms；补回归测试（词首、词中、词尾、跨词边界、混排）",
       "files": [
@@ -1420,7 +1420,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_cjk && cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "图外任务（N11）",
+      "note": "并行派发",
       "parent": "N11"
     },
     {
@@ -1514,9 +1514,9 @@
       "id": "N62",
       "title": "替换原生弹窗为应用内对话框",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "新建/重命名/移动不再弹浏览器原生输入框，改为应用内对话框",
-      "contract": "用应用内对话框替换全部 window.prompt（新建文件夹/新建笔记/重命名/移动节点，共 6 处）；对话框标题为问题本身、按钮写具体动作（新建/重命名/移动）、支持默认值预填与回车确认、Esc 取消、输入为空时按钮禁用；焦点进入输入框并可见 focus 环；样式使用现有设计令牌",
+      "contract": "用应用内对话框替换全部 window.prompt（新建文件夹/新建笔记/重命名/移动节点，共 6 处）；对话框标题为问题本身、按钮写具体动作、支持默认值预填与回车确认、Esc 取消、空输入时按钮禁用；焦点进入输入框且可见 focus 环；样式使用现有设计令牌",
       "files": [
         "apps/desktop/src/lib/features/explorer/ExplorerTree.svelte",
         "apps/desktop/src/lib/features/notelist/NoteList.svelte",
@@ -1530,7 +1530,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/components && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "图外任务（N43）",
+      "note": "并行派发",
       "parent": "N43"
     },
     {
