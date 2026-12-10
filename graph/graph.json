@@ -1450,7 +1450,7 @@
       "id": "N59",
       "title": "大文档打开保护与提示",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "大文档打开时给出明确提示并避免卡死，落实 1MB/5MB 两级保护",
       "contract": "正文 >1MB 或 >5000 行时，打开后提示并建议切源码模式（可一键切换、可忽略）；>5MB 时不得一次性解析全部块导致窗口冻结；索引侧对 >5MB 正文只索引前 256KB 并保留全文标题；补测试：1MB 打开有提示、5MB 打开在 1s 内出现可交互界面、索引截断行为正确",
       "files": [
@@ -1469,8 +1469,8 @@
         "N13"
       ],
       "accept": "cargo test -p znotes-core --test large_doc && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
-      "commit": "",
-      "note": "返工提交 b562862：真实保存路径接入截断（6MB 走 save_note_body 的测试）、隐式退出不解析不标脏、显式切富文本需确认、BEGIN IMMEDIATE 双检 marker；large_doc 12 / core 286 / 152+219 前端测试全绿",
+      "commit": "b562862",
+      "note": "复核通过（两轮）：大文档守卫与截断落实；286/205 测试全绿。残余（显式往返后再切会规范化落盘一次）转 N73",
       "parent": "N13"
     },
     {
@@ -1762,6 +1762,27 @@
       "accept": "cargo test -p znotes-core --test search_cjk && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/blocks",
       "commit": "",
       "note": "图外任务（N63,N67）"
+    },
+    {
+      "id": "N73",
+      "title": "源码与富文本往返的规范化落盘",
+      "type": "task",
+      "status": "align",
+      "goal": "避免用户经源码→富文本往返后，隐式退出时把规范化文本再写一次",
+      "contract": "显式切回富文本后，若用户未再编辑，隐式退出（切笔记/关窗口）不得因「规范化文本 ≠ 上次保存文本」再次写盘；保留「源码里改了格式要保存」的既有能力；补测试：源码→富文本→切笔记 只写一次，且写入内容与用户最后编辑一致",
+      "files": [
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/lib/features/editor/source/**",
+        "apps/desktop/src/lib/features/editor/autosave.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N59"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/source",
+      "commit": "",
+      "note": "图外任务（N59）",
+      "parent": "N59"
     }
   ]
 }
