@@ -1429,7 +1429,7 @@
       "id": "N58",
       "title": "Markdown 解析保真：多行脚注与列表双段落",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "修掉解析层会丢内容的两处既有缺陷，让任何保存路径都不损坏原文",
       "contract": "多行脚注定义（[^1]: 第一行 + 缩进续行）必须原样保留，不得泄漏内部掩码标记；列表项含多个段落时序列化保留段间空行，重新解析不得合并；图片 alt 中的转义方括号必须幂等（往返后字节不变）；补 fixtures 覆盖这三种形态",
       "files": [
@@ -1443,7 +1443,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md && cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test md_roundtrip",
       "commit": "",
-      "note": "返工2：围栏/注释感知 + 按行号回填",
+      "note": "返工2提交 53e5269：围栏状态机 + HTML 注释区间保护、按行号回填；先红后修（旧代码 6 失败）；358 定向 / 1039 全量通过",
       "parent": "N12"
     },
     {
