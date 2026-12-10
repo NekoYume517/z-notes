@@ -1405,7 +1405,7 @@
       "id": "N57",
       "title": "中文两字搜索覆盖率",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "让「搜索」这类两字中文词能搜到正文中段，而不只是词首",
       "contract": "为中文提供 bigram 索引或等价方案，使两字查询能命中正文任意位置；不改变三字以上走 trigram、英文走词的既有行为；索引增量与触发器同步；10k 笔记两字查询 p95 ≤30ms；补回归测试（词首、词中、词尾、跨词边界、混排）",
       "files": [
@@ -1419,8 +1419,8 @@
         "N11"
       ],
       "accept": "cargo test -p znotes-core --test search_cjk && cargo test -p znotes-core --test search_fts",
-      "commit": "",
-      "note": "提交 161c683：独立 bigram FTS5 表（两字 CJK 走它）、迁移 v3 只追加、10 个回归测试；两字 p95 1.80ms、索引增 15%",
+      "commit": "161c683",
+      "note": "复核通过：两字 p95 1.14–1.77ms、索引 +15%；FFI 注册安全性逐项确认。边角（CJK+标点误路由、多词里两字项不走 bigram）转 N67",
       "parent": "N11"
     },
     {
@@ -1625,6 +1625,29 @@
       "commit": "",
       "note": "图外任务（N62）",
       "parent": "N62"
+    },
+    {
+      "id": "N67",
+      "title": "中文搜索边角与文档同步",
+      "type": "task",
+      "status": "align",
+      "goal": "修两字查询含标点时的回退，并同步搜索文档与类型注释",
+      "contract": "两字查询仅在两字符均为字母数字且至少一个 CJK 时走 bigram（含标点的如「中，」回退到前缀路由，可命中）；ARCHITECTURE 与 query.rs/commands/search.rs 的模式枚举注释补上 bigram；bindings 重新生成；补 v2→v3 迁移回填用例与「中，」用例",
+      "files": [
+        "crates/znotes-core/src/search/route.rs",
+        "crates/znotes-core/src/index/query.rs",
+        "apps/desktop/src-tauri/src/commands/search.rs",
+        "crates/znotes-core/tests/search_cjk.rs",
+        "docs/ARCHITECTURE.md"
+      ],
+      "readonly": [],
+      "deps": [
+        "N57"
+      ],
+      "accept": "cargo test -p znotes-core --test search_cjk && cargo test -p znotes-core --test search_fts",
+      "commit": "",
+      "note": "图外任务（N57）",
+      "parent": "N57"
     }
   ]
 }
