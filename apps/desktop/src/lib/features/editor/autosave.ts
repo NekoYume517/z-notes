@@ -364,6 +364,22 @@ export interface AutosaveOptions {
   reload?: () => Promise<{ version: string; content?: string } | null>;
 }
 
+/**
+ * Outcome of [`Autosave.flush`], so a close/switch caller can tell whether the
+ * pending content actually reached the disk instead of assuming it did.
+ *
+ * * `{ saved: true }` — nothing is pending any more; the write (if any) landed.
+ * * `{ saved: false, paused: 'conflict' | 'error' }` — autosave refused to write
+ *   because the note is conflicted or the last save failed. The pending
+ *   revision is still only in memory (and in the crash snapshot).
+ * * `{ saved: false, cancelled: true }` — the controller was disposed before it
+ *   could write (the caller tore it down), so nothing was persisted.
+ */
+export type FlushResult =
+  | { saved: true }
+  | { saved: false; paused: 'conflict' | 'error' }
+  | { saved: false; cancelled: true };
+
 /** The autosave controller handed to the editor. */
 export interface Autosave {
   readonly state: SaveState;
@@ -384,11 +400,13 @@ export interface Autosave {
    *
    * Does **not** save while the state is `error` or `conflict`: a conflicted
    * write would clobber the external change, and a failed save would only
-   * repeat itself. Callers that flush on close must first resolve the state
-   * (`retry`, `keepLocal` or `discardLocal`) and then flush; otherwise the
-   * pending content is left only in the crash snapshot.
+   * repeat itself. The returned [`FlushResult`] tells the caller whether the
+   * content is now on disk (`{ saved: true }`) or still paused
+   * (`{ saved: false, paused }`); a close/switch path must resolve the paused
+   * state (`retry`, `keepLocal` or `discardLocal`) and flush again, instead of
+   * silently leaving the pending content only in the crash snapshot.
    */
-  flush(): Promise<void>;
+  flush(): Promise<FlushResult>;
   /** Conflict resolution: overwrite the note with the local content. */
   keepLocal(): Promise<void>;
   /** Conflict resolution: reload the note and drop local changes. */
@@ -550,15 +568,16 @@ export function createAutosave(options: AutosaveOptions): Autosave {
   }
 
   /**
-   * Flush the pending save without waiting for the debounce.
+   * Flush the pending save without waiting for the debounce, and report what
+   * actually happened.
    *
    * The loop is deliberately skipped in `conflict` and `error`
    * ([`autosavePaused`]): the conflict must be resolved by the user, and a
    * failed save should not silently repeat on every window-close. The pending
    * revision stays in the state (and in the crash snapshot) until the caller
-   * resolves it.
+   * resolves it, which is why the result says `paused` rather than `saved`.
    */
-  async function flush(): Promise<void> {
+  async function flush(): Promise<FlushResult> {
     if (debounceTimer !== null) {
       timers.clear(debounceTimer);
       debounceTimer = null;
@@ -572,6 +591,10 @@ export function createAutosave(options: AutosaveOptions): Autosave {
       guard += 1;
       await runSave();
     }
+    if (disposed) return { saved: false, cancelled: true };
+    if (state.status === 'conflict') return { saved: false, paused: 'conflict' };
+    if (state.status === 'error') return { saved: false, paused: 'error' };
+    return { saved: true };
   }
 
   async function keepLocal(): Promise<void> {

@@ -3,6 +3,18 @@ import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  AutosaveConflictError,
+  createAutosave,
+  isSavePending,
+  type AutosaveBackend,
+} from '../editor/autosave';
+import {
+  CLOSE_PAUSED_ACTIONS,
+  CLOSE_PAUSED_PROMPT,
+  resolveCloseChoice,
+} from './AppShell.svelte';
+
+import {
   DEFAULT_LAYOUT,
   LAYOUT_STORAGE_KEY,
   LIST_DEFAULT_WIDTH,
@@ -1189,5 +1201,196 @@ describe('AppShell full-text search entry (N23)', () => {
       'onopen={(hit: SearchHitDto) => void handleSearchOpen(hit)}',
     );
     expect(APP_SHELL_SOURCE).toContain('onclose={() => (searchOpen = false)}');
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N77 — never lose edits when closing / switching in a paused state
+ *
+ * The component cannot be mounted in this setup, so the behavioural contract
+ * is driven through the exact module-context primitives the component runs
+ * (`resolveCloseChoice`, `CLOSE_PAUSED_ACTIONS`) against a real autosave
+ * controller; the markup/wiring is asserted from source below.
+ * ---------------------------------------------------------------------- */
+
+interface CloseHarness {
+  controller: ReturnType<typeof createAutosave>;
+  saves: Array<{ content: string; expectedVersion: string | null }>;
+  setContent(value: string): void;
+}
+
+/** Autosave over a fake backend that records every write attempt. */
+function closeHarness(
+  save: (content: string, expectedVersion: string | null) => Promise<{ version: string }>,
+): CloseHarness {
+  let content = 'initial';
+  const saves: Array<{ content: string; expectedVersion: string | null }> = [];
+  const backend: AutosaveBackend = {
+    async save(next, expectedVersion) {
+      saves.push({ content: next, expectedVersion });
+      return save(next, expectedVersion);
+    },
+    async writeDraft() {},
+    async deleteDraft() {},
+  };
+  const controller = createAutosave({
+    backend,
+    getContent: () => content,
+    version: 'v0',
+    initialContent: 'initial',
+  });
+  return {
+    controller,
+    saves,
+    setContent(value: string) {
+      content = value;
+    },
+  };
+}
+
+function conflictSave(): Promise<{ version: string }> {
+  return Promise.reject(new AutosaveConflictError('note changed elsewhere', 'remote-9'));
+}
+
+/** The structural handlers `resolveCloseChoice` needs, over a real controller. */
+function liveHandlers(h: CloseHarness) {
+  return {
+    keepAndSave: () => h.controller.keepLocal(),
+    discard: () => h.controller.discardLocal(),
+    flush: () => h.controller.flush(),
+  };
+}
+
+describe('N77 close guard behaviour', () => {
+  it('blocks a paused close and offers exactly three actions', async () => {
+    const h = closeHarness(conflictSave);
+    h.setContent('local');
+    h.controller.change();
+
+    const result = await h.controller.flush();
+    expect(result).toEqual({ saved: false, paused: 'conflict' });
+
+    expect(CLOSE_PAUSED_ACTIONS.map((action) => action.choice)).toEqual([
+      'keep-local',
+      'discard-local',
+      'cancel',
+    ]);
+    expect(CLOSE_PAUSED_ACTIONS.map((action) => action.label)).toEqual([
+      '保留本地并保存',
+      '放弃本地更改',
+      '取消关闭',
+    ]);
+    expect(CLOSE_PAUSED_PROMPT).toContain('冲突');
+    h.controller.dispose();
+  });
+
+  it('keep-local writes the local content and lets the close continue', async () => {
+    let conflict = true;
+    const h = closeHarness(async () => {
+      if (conflict) throw new AutosaveConflictError('conflict', 'remote-9');
+      return { version: 'remote-10' };
+    });
+
+    h.setContent('local');
+    h.controller.change();
+    expect(await h.controller.flush()).toEqual({ saved: false, paused: 'conflict' });
+
+    conflict = false;
+    h.setContent('local v2');
+    h.controller.change();
+    const proceed = await resolveCloseChoice('keep-local', liveHandlers(h));
+
+    expect(proceed).toBe(true);
+    // The retry overwrote with the local text against the reported remote version.
+    expect(h.saves.at(-1)).toEqual({ content: 'local v2', expectedVersion: 'remote-9' });
+    expect(h.controller.state.status).toBe('saved');
+    expect(isSavePending(h.controller.state)).toBe(false);
+    h.controller.dispose();
+  });
+
+  it('discard-local writes nothing and lets the close continue', async () => {
+    const h = closeHarness(conflictSave);
+    h.setContent('local');
+    h.controller.change();
+    await h.controller.flush();
+
+    const writes = h.saves.length;
+    const proceed = await resolveCloseChoice('discard-local', liveHandlers(h));
+
+    expect(proceed).toBe(true);
+    expect(h.saves.length).toBe(writes); // no new write
+    expect(h.controller.state.status).toBe('idle');
+    expect(h.controller.state.conflict).toBeNull();
+    expect(isSavePending(h.controller.state)).toBe(false);
+    h.controller.dispose();
+  });
+
+  it('cancel aborts the close and keeps the conflict state', async () => {
+    const h = closeHarness(conflictSave);
+    h.setContent('local');
+    h.controller.change();
+    await h.controller.flush();
+
+    const proceed = await resolveCloseChoice('cancel', liveHandlers(h));
+
+    expect(proceed).toBe(false);
+    expect(h.controller.state.status).toBe('conflict');
+    expect(isSavePending(h.controller.state)).toBe(true);
+    expect(h.saves).toHaveLength(1); // only the refused attempt
+    h.controller.dispose();
+  });
+
+  it('keeps the window open when the keep-local retry is still paused', async () => {
+    const h = closeHarness(conflictSave);
+    h.setContent('local');
+    h.controller.change();
+    await h.controller.flush();
+
+    const proceed = await resolveCloseChoice('keep-local', liveHandlers(h));
+
+    expect(proceed).toBe(false);
+    expect(h.controller.state.status).toBe('conflict');
+    h.controller.dispose();
+  });
+});
+
+describe('AppShell N77 close guard wiring', () => {
+  it('intercepts the Tauri window close instead of relying on beforeunload', () => {
+    expect(APP_SHELL_SOURCE).toContain(
+      "import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window'",
+    );
+    expect(APP_SHELL_SOURCE).toContain('onCloseRequested(handleWindowCloseRequested)');
+    expect(APP_SHELL_SOURCE).toContain('async function handleWindowCloseRequested');
+    expect(APP_SHELL_SOURCE).toContain('event.preventDefault()');
+    expect(APP_SHELL_SOURCE).toContain('registerCloseGuard');
+    expect(APP_SHELL_SOURCE).toContain('unlistenCloseRequested?.()');
+  });
+
+  it('renders an in-app dialog with the three actions, never window.confirm', () => {
+    expect(APP_SHELL_SOURCE).toContain('{#if closeDialog}');
+    expect(APP_SHELL_SOURCE).toContain('role="alertdialog"');
+    expect(APP_SHELL_SOURCE).toContain('{#each CLOSE_PAUSED_ACTIONS as action');
+    expect(APP_SHELL_SOURCE).toContain('settleCloseChoice(action.choice)');
+    expect(APP_SHELL_SOURCE).not.toMatch(/window\.confirm\s*\(/);
+  });
+
+  it('routes a note switch through the same three-way gate', () => {
+    const body = APP_SHELL_SOURCE.split('async function prepareToLeaveNote')[1].split(
+      'function handleEditorChange',
+    )[0];
+    expect(body).toContain('const result = await controller.flush()');
+    expect(body).toContain('const reason = result.paused');
+    expect(body).toContain('askCloseChoice(reason)');
+    expect(body).toContain('resolveCloseChoice');
+    expect(body).toContain('if (!proceed) return false;');
+  });
+
+  it('keeps beforeunload as a dev/browser fallback that warns when paused', () => {
+    const body = APP_SHELL_SOURCE.split('function handleBeforeUnload')[1].split(
+      'async function toggleSourceView',
+    )[0];
+    expect(body).toContain("saveState.status === 'conflict' || saveState.status === 'error'");
+    expect(body).toContain('event.returnValue');
+    expect(body).toContain('void autosave?.flush()');
   });
 });

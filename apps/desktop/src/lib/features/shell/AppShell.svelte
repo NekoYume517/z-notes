@@ -1,3 +1,63 @@
+<script module lang="ts">
+  /**
+   * Close / note-switch guard primitives (N77).
+   *
+   * `flush()` reports whether content actually reached disk, but a close or a
+   * note switch cannot assume it. When autosave is paused (`conflict` or
+   * `error`) the shell must ask, not silently proceed. These are pure and
+   * exported from the module context so the tests drive the exact decision the
+   * component runs (same technique as `Editor.svelte`'s module exports).
+   */
+  import type { FlushResult } from '../editor/autosave';
+
+  /** Explanation shown by the in-app close/switch dialog while paused. */
+  export const CLOSE_PAUSED_PROMPT =
+    '有未保存的更改处于冲突或保存失败状态，直接关闭会丢失最近的编辑。请选择如何处理：';
+
+  /** The three ways out of a paused close/switch. */
+  export type CloseChoice = 'keep-local' | 'discard-local' | 'cancel';
+
+  /** Each choice plus its action-verb label, in the order the dialog renders. */
+  export const CLOSE_PAUSED_ACTIONS: ReadonlyArray<{ choice: CloseChoice; label: string }> = [
+    { choice: 'keep-local', label: '保留本地并保存' },
+    { choice: 'discard-local', label: '放弃本地更改' },
+    { choice: 'cancel', label: '取消关闭' },
+  ];
+
+  /** What the guard needs from an autosave controller (kept structural). */
+  export interface CloseChoiceHandlers {
+    /** Keep the local edits: overwrite (conflict) or retry (error). */
+    keepAndSave(): Promise<void>;
+    /** Abandon the local edits without writing. */
+    discard(): Promise<void>;
+    /** Flush again to confirm a keep-and-save actually landed. */
+    flush(): Promise<FlushResult>;
+  }
+
+  /**
+   * Apply the user's choice and answer "may the window close / note switch?".
+   *
+   * * `cancel` → `false` (stay put); nothing is written.
+   * * `discard-local` → `false` local edits are dropped, then `true` (proceed);
+   *   the discard path never writes the local content.
+   * * `keep-local` → keep-and-save, then flush; proceed only when the retry
+   *   actually saved. A retry that is still paused keeps the window open.
+   */
+  export async function resolveCloseChoice(
+    choice: CloseChoice,
+    handlers: CloseChoiceHandlers,
+  ): Promise<boolean> {
+    if (choice === 'cancel') return false;
+    if (choice === 'discard-local') {
+      await handlers.discard();
+      return true;
+    }
+    await handlers.keepAndSave();
+    const result = await handlers.flush();
+    return result.saved === true;
+  }
+</script>
+
 <script lang="ts">
   /**
    * Application shell (N43).
@@ -52,6 +112,7 @@
     type Autosave,
     type SaveState,
   } from '../editor/autosave';
+  import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window';
   import { commands } from '../../ipc/bindings';
   import type { NodeDto, NoteDto, SearchHitDto } from '../../ipc/bindings';
   // N63: rebuild the block tree (parent_block_id + sort) before spelling the
@@ -237,6 +298,24 @@
 
   let autosave: Autosave | null = null;
   let saveState = $state<SaveState>(initialSaveState());
+
+  /**
+   * Open close/switch dialog (N77): present only while a paused close is waiting
+   * for the user's choice. `reason` drives the message; `resolve` settles the
+   * awaited choice so the close handler can continue or abort.
+   */
+  let closeDialog = $state<{
+    reason: 'conflict' | 'error';
+    resolve: (choice: CloseChoice) => void;
+  } | null>(null);
+  let closeDialogEl = $state<HTMLDivElement | null>(null);
+  const closeDialogTitleId = `${shellId}-close-title`;
+
+  // Move focus into the guard dialog when it opens, so Escape resolves it and
+  // the choice is keyboard reachable straight away.
+  $effect(() => {
+    if (closeDialog) closeDialogEl?.focus();
+  });
 
   const outlineItems = $derived.by<OutlineItem[]>(() => {
     if (!editorHost || !currentDoc) return [];
@@ -719,15 +798,115 @@
     sourceModeRef?.exitSourceNow?.();
   }
 
-  /** Stop the current controller after a successful flush. */
+  /**
+   * Ask the user how to resolve a paused close/switch through the in-app
+   * dialog. Awaiting this while the dialog is open keeps a window close
+   * (Tauri `onCloseRequested`) or a note switch on hold instead of dropping
+   * the edits.
+   */
+  function askCloseChoice(reason: 'conflict' | 'error'): Promise<CloseChoice> {
+    return new Promise((resolve) => {
+      closeDialog = { reason, resolve };
+    });
+  }
+
+  /** Settle the open dialog (button press / Escape). */
+  function settleCloseChoice(choice: CloseChoice): void {
+    const pending = closeDialog;
+    closeDialog = null;
+    pending?.resolve(choice);
+  }
+
+  /** Adapt the live controller to the choice handler, keyed on the paused kind. */
+  function closeChoiceHandlers(
+    controller: Autosave,
+    reason: 'conflict' | 'error',
+  ): CloseChoiceHandlers {
+    return {
+      async keepAndSave() {
+        if (reason === 'conflict') await controller.keepLocal();
+        else await controller.retry();
+        // The following flush() reports whatever the state is now, so a retry
+        // that slides into another conflict still refuses to close.
+      },
+      async discard() {
+        // Conflict: reload the note / delete the draft so the pending local
+        // copy is gone. Error: there is nothing to write, so abandoning simply
+        // means not saving (the crash snapshot stays recoverable).
+        if (reason === 'conflict') await controller.discardLocal();
+      },
+      flush: () => controller.flush(),
+    };
+  }
+
+  /**
+   * Flush for a window close. Source drafts are committed first while their raw
+   * text is still authoritative (same ordering as `beforeunload`), then the
+   * controller reports whether the content really reached disk.
+   */
+  async function flushBeforeClose(): Promise<FlushResult> {
+    flushSourceDraftBeforeExit();
+    const controller = autosave;
+    if (!controller) return { saved: true };
+    return controller.flush();
+  }
+
+  /**
+   * Tauri window-close interception (N77).
+   *
+   * `beforeunload` cannot await an async in-app dialog, so the real guard lives
+   * here: register on the window's `close-requested` event, ask the three-way
+   * question, and let the framework destroy the window only when the choice
+   * allowed it. `preventDefault()` is called *after* the dialog settles — the
+   * Tauri handler destroys only when it was not called — which is exactly the
+   * "block, ask, then close" flow the in-app dialog needs.
+   */
+  async function handleWindowCloseRequested(event: CloseRequestedEvent): Promise<void> {
+    const controller = autosave;
+    const result = await flushBeforeClose();
+    if (result.saved) return; // clean: Tauri destroys the window
+    if (!('paused' in result) || !controller) return; // disposed: nothing to do
+    const reason = result.paused;
+    const choice = await askCloseChoice(reason);
+    const proceed = await resolveCloseChoice(choice, closeChoiceHandlers(controller, reason));
+    if (!proceed) {
+      event.preventDefault(); // stay open; the user can resolve and retry
+      if (choice === 'keep-local') {
+        setNotice('未能保存，窗口保持打开。请先处理保存冲突或重试。');
+      }
+    }
+  }
+
+  let unlistenCloseRequested: (() => void) | null = null;
+
+  /** Attach the close guard when running inside a Tauri window. */
+  async function registerCloseGuard(): Promise<void> {
+    const internals = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    if (!internals) return; // plain browser (preview/dev): only beforeunload applies
+    try {
+      const appWindow = getCurrentWindow();
+      unlistenCloseRequested = await appWindow.onCloseRequested(handleWindowCloseRequested);
+    } catch {
+      // If the window API is unavailable, closing falls back to `beforeunload`.
+    }
+  }
+
+  /** Stop the current controller after a successful flush / resolution. */
   async function prepareToLeaveNote(): Promise<boolean> {
     if (!(await exitSourceModeIfNeeded())) return false;
     const controller = autosave;
     if (!controller) return true;
-    await controller.flush();
-    if (saveState.status === 'conflict' || saveState.status === 'error') {
-      setNotice('当前笔记尚未保存，请先处理保存冲突或重试，再切换。');
-      return false;
+    const result = await controller.flush();
+    if (!result.saved) {
+      if (!('paused' in result)) {
+        // Disposed mid-flush: never tear the session down silently.
+        setNotice('当前笔记尚未保存，请稍后再试。');
+        return false;
+      }
+      const reason = result.paused;
+      const choice = await askCloseChoice(reason);
+      const proceed = await resolveCloseChoice(choice, closeChoiceHandlers(controller, reason));
+      if (!proceed) return false;
     }
     controller.dispose();
     if (autosave === controller) autosave = null;
@@ -1202,13 +1381,22 @@
     dragging = next;
   }
 
-  function handleBeforeUnload(): void {
+  function handleBeforeUnload(event: BeforeUnloadEvent): void {
     // Commit any edit still sitting in the source session before flushing.
     // `beforeunload` cannot await: exit is synchronous and the flush is merely
     // kicked off (the crash snapshot already covers the 500 ms gap). A dirty
     // source draft is captured while it is still authoritative, so a
     // formatting-only edit is not lost to the exit re-serialization.
     flushSourceDraftBeforeExit();
+    // A paused note must not be dropped silently. `beforeunload` cannot host an
+    // async in-app dialog, so ask the browser to confirm (the packaged app
+    // already shows the in-app dialog through `onCloseRequested`; this branch
+    // only fires in a plain browser/dev preview).
+    if (saveState.status === 'conflict' || saveState.status === 'error') {
+      event.preventDefault();
+      event.returnValue = '';
+      return;
+    }
     void autosave?.flush();
   }
 
@@ -1256,11 +1444,16 @@
     applyDetailViewport(window.innerWidth);
     installPalette();
     window.addEventListener('beforeunload', handleBeforeUnload);
+    // N77: the real close guard. `beforeunload` cannot await the in-app dialog,
+    // so intercept the Tauri window's close request instead.
+    void registerCloseGuard();
     void bootstrapVault(null);
     return () => {
       palette?.destroy();
       palette = null;
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      unlistenCloseRequested?.();
+      unlistenCloseRequested = null;
       // Unmount path: leaving source mode parses the draft back into
       // `currentDoc` synchronously, then the last content is flushed. A dirty
       // source draft is flushed while still open, so formatting-only edits
@@ -1359,6 +1552,46 @@
       onimported={handleImported}
       onclose={closeTransferDialog}
     />
+  {/if}
+
+  {#if closeDialog}
+    <!-- N77: in-app close guard while autosave is paused (conflict / error).
+         Reuses the N62 in-app dialog look (no window.confirm). The choice must
+         be one of the three actions; Escape resolves as "cancel". -->
+    <div class="close-dialog-layer" role="presentation">
+      <div class="close-dialog-scrim" aria-hidden="true"></div>
+      <div
+        class="close-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={closeDialogTitleId}
+        tabindex="-1"
+        bind:this={closeDialogEl}
+        onkeydown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            settleCloseChoice('cancel');
+          }
+        }}
+      >
+        <h2 class="close-dialog-title" id={closeDialogTitleId}>
+          {closeDialog.reason === 'conflict' ? '笔记内容冲突' : '笔记保存失败'}
+        </h2>
+        <p class="close-dialog-prompt">{CLOSE_PAUSED_PROMPT}</p>
+        <div class="close-dialog-actions">
+          {#each CLOSE_PAUSED_ACTIONS as action (action.choice)}
+            <button
+              type="button"
+              class="close-dialog-button"
+              data-choice={action.choice}
+              onclick={() => settleCloseChoice(action.choice)}
+            >
+              {action.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </div>
   {/if}
 
   {#if searchOpen && SearchPanelComponent && dbPath}
@@ -2445,5 +2678,89 @@
     margin-top: var(--space-2);
     color: var(--color-text-subtle);
     font-size: var(--text-xs);
+  }
+
+  /* N77: close/switch guard dialog. Mirrors the N62 dialog surface (tokens
+     only, no native window.confirm) so it reads as the same system. */
+  .close-dialog-layer {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    display: grid;
+    place-items: center;
+    padding: var(--space-4);
+  }
+
+  .close-dialog-scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    backdrop-filter: blur(var(--glass-blur));
+  }
+
+  .close-dialog {
+    position: relative;
+    width: min(420px, 100%);
+    padding: var(--space-4);
+    border: var(--border-width) solid var(--color-border-strong);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-md);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+  }
+
+  .close-dialog-title {
+    margin: 0 0 var(--space-2);
+    font-size: var(--text-lg);
+    font-weight: var(--weight-semibold);
+    line-height: var(--line-tight);
+  }
+
+  .close-dialog-prompt {
+    margin: 0 0 var(--space-3);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .close-dialog-actions {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .close-dialog-button {
+    min-height: var(--control-height-md);
+    padding: 0 var(--space-3);
+    border: var(--border-width) solid var(--color-border-strong);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-family: inherit;
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .close-dialog-button:hover {
+    background: var(--color-surface-muted);
+  }
+
+  .close-dialog-button[data-choice='keep-local'] {
+    border-color: var(--color-accent);
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
+    font-weight: var(--weight-medium);
+  }
+
+  .close-dialog-button[data-choice='keep-local']:hover {
+    border-color: var(--color-accent-hover);
+    background: var(--color-accent-hover);
+  }
+
+  .close-dialog-button:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 </style>

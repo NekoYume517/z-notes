@@ -426,7 +426,8 @@ describe('debounced saving', () => {
     h.setContent('latest');
     h.autosave.change();
 
-    await h.autosave.flush();
+    const result = await h.autosave.flush();
+    expect(result).toEqual({ saved: true });
     expect(h.saves).toEqual([{ content: 'latest', expectedVersion: 'v0' }]);
     expect(h.clock.pendingTimers).toBe(0);
   });
@@ -616,9 +617,11 @@ describe('flush while autosave is paused', () => {
     expect(calls).toBe(1);
 
     // Closing the window (or blurring) must not silently overwrite the
-    // external change; the caller has to resolve the conflict first.
-    await h.autosave.flush();
+    // external change; the caller has to resolve the conflict first. The
+    // result says so explicitly instead of implying the write happened.
+    const result = await h.autosave.flush();
     await settle();
+    expect(result).toEqual({ saved: false, paused: 'conflict' });
     expect(calls).toBe(1);
     expect(h.autosave.state.status).toBe('conflict');
     expect(isSavePending(h.autosave.state)).toBe(true);
@@ -640,8 +643,9 @@ describe('flush while autosave is paused', () => {
     expect(h.autosave.state.status).toBe('error');
     expect(calls).toBe(1);
 
-    await h.autosave.flush();
+    const result = await h.autosave.flush();
     await settle();
+    expect(result).toEqual({ saved: false, paused: 'error' });
     expect(calls).toBe(1);
     expect(h.autosave.state.status).toBe('error');
     expect(isSavePending(h.autosave.state)).toBe(true);
@@ -650,6 +654,17 @@ describe('flush while autosave is paused', () => {
     await h.autosave.retry();
     await settle();
     expect(calls).toBe(2);
+  });
+
+  it('reports nothing was written when the controller is disposed', async () => {
+    const h = harness();
+    h.setContent('never saved');
+    h.autosave.change();
+    h.autosave.dispose();
+
+    const result = await h.autosave.flush();
+    expect(result).toEqual({ saved: false, cancelled: true });
+    expect(h.saves).toEqual([]);
   });
 });
 

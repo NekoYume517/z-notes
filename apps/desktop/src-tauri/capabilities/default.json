@@ -1,10 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the main window. The opener grant is the minimal set the shell needs: open web/mail links only. Local attachments are opened through the app's own `open_external` command, which checks that the file lies inside the vault opened at runtime, so no path scope is granted to the plugin.",
+  "description": "Default capability for the main window. The opener grant is the minimal set the shell needs: open web/mail links only. Local attachments are opened through the app's own `open_external` command, which checks that the file lies inside the vault opened at runtime, so no path scope is granted to the plugin. `core:window:allow-destroy` lets the N77 close guard close the window itself after `onCloseRequested` settles (Tauri destroys only when the handler did not call preventDefault); it is scoped to the main window only.",
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-destroy",
     "opener:allow-open-url",
     "opener:allow-default-urls"
   ]
