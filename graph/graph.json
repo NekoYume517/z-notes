@@ -888,7 +888,7 @@
       "id": "N35",
       "title": "无限白板（文档+画布合一）",
       "type": "task",
-      "status": "check",
+      "status": "todo",
       "goal": "页面在文档/白板间切换；白板含便签/图片/形状/连线，本地优先",
       "contract": "白板与文档合一：块可以自由摆放并连线，同时保留 Markdown 文本；白板数据存 DB（不新造文件格式）；与编辑器视图可切换；缩放平移、框选、拖拽；补测试（坐标往返、文本与画布同步、放大缩小后位置稳定）",
       "files": [
@@ -903,7 +903,7 @@
       ],
       "accept": "cargo test -p znotes-core --test whiteboard && pnpm --filter @znotes/desktop exec vitest run src/lib/features/whiteboard",
       "commit": "",
-      "note": "返工提交 db3e902：卡片改锚 section（level:标题路径#序号），V6 重键；6 个 IPC 命令 + setWhiteboardApi + AppShell ViewMode 挂载；自动布局卡片播种进 placements 后拖拽真落库；含回归 layout_survives_a_real_body_save；whiteboard 16 / vitest 168 通过"
+      "note": "返工提交 db3e902：卡片改锚 section（level:标题路径#序号），V6 重键；6 个 IPC 命令 + setWhiteboardApi + AppShell ViewMode 挂载；自动布局卡片播种进 placements 后拖拽真落库；含回归 layout_survives_a_real_body_save；whiteboard 16 / vitest 168 通过；返工：复核：功能三项已修好（锚点、IPC/挂载、拖拽落库），但提交不自洽——lib.rs 的 pub mod transport 指向未提交的 transport.rs，bindings.rs 的 sync_apply_local_note 引用未提交的 N83 sync.rs，干净检出编译失败；另需登记「改标题会使该卡及子级变孤儿」的已知限制并补 V4→V6 升级说明"
     },
     {
       "id": "N36",
