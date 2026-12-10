@@ -27,6 +27,7 @@ use tauri_plugin_opener::OpenerExt;
 use znotes_core::db::open_db;
 use znotes_core::vault::{Vault, VaultError};
 
+use super::trash::spawn_startup_trash_cleanup;
 use super::tree::map_open_error;
 use super::{AppError, ErrorCode};
 use crate::state::{AppState, VaultPaths};
@@ -161,7 +162,14 @@ pub fn open_vault(
         })?;
 
     let info = VaultInfoDto::from_paths(&paths);
+    let cleanup_db = paths.db_path.to_string_lossy().into_owned();
     state.set_vault(paths);
+
+    // N44: now that the real index database is known, schedule the 30-day
+    // trash retention sweep. It runs on a background thread and only logs
+    // failures, so a slow or broken sweep never blocks opening the vault.
+    spawn_startup_trash_cleanup(cleanup_db);
+
     Ok(info)
 }
 

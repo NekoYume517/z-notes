@@ -102,9 +102,12 @@ fn reorders_siblings() {
     assert_eq!(order, vec!["Z", "X", "Y"]);
 }
 
+/// N44: `delete_node` is a soft delete, so a whole subtree disappears from the
+/// visible tree while every row (and block) survives for a restore.
 #[test]
-fn delete_cascades_through_the_subtree_and_blocks() {
-    let (_dir, conn) = temp_db();
+fn delete_hides_the_subtree_without_removing_rows() {
+    let (dir, conn) = temp_db();
+    let db_path = dir.path().join(".znotes").join("index.db");
     let a = tree::create_node(&conn, None, "folder", "A").unwrap();
     let b = tree::create_node(&conn, Some(a.id), "folder", "B").unwrap();
     let deep = note::create_note(&conn, Some(b.id), "深层", Some("要删掉的正文")).unwrap();
@@ -115,28 +118,61 @@ fn delete_cascades_through_the_subtree_and_blocks() {
         .unwrap();
     assert_eq!(nodes_before, 4);
 
-    assert!(tree::delete_node(&conn, a.id).unwrap());
+    assert!(tree::delete_node(&conn, &db_path, a.id).unwrap());
 
-    // A, B and the deep note are gone; the unrelated note survives.
-    assert_eq!(count(&conn, "SELECT COUNT(*) FROM nodes WHERE id = ?1", a.id), 0);
-    assert_eq!(count(&conn, "SELECT COUNT(*) FROM nodes WHERE id = ?1", b.id), 0);
+    // A, B and the deep note are marked deleted; the unrelated note survives.
     assert_eq!(
-        count(&conn, "SELECT COUNT(*) FROM nodes WHERE id = ?1", deep.node.id),
-        0
-    );
-    assert_eq!(
-        count(&conn, "SELECT COUNT(*) FROM nodes WHERE id = ?1", other.node.id),
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM nodes WHERE id = ?1 AND deleted = 1",
+            a.id
+        ),
         1
     );
-    // The deep note's block was cascaded away by the nodes -> blocks FK.
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM nodes WHERE id = ?1 AND deleted = 1",
+            b.id
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM nodes WHERE id = ?1 AND deleted = 1",
+            deep.node.id
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM nodes WHERE id = ?1 AND deleted = 0",
+            other.node.id
+        ),
+        1
+    );
+    // The deep note's block survives for the restore.
     assert_eq!(
         count(
             &conn,
             "SELECT COUNT(*) FROM blocks WHERE node_id = ?1",
             deep.node.id
         ),
-        0
+        1
     );
+
+    // The visible tree no longer lists the deleted subtree.
+    let visible: Vec<i64> = tree::list_tree(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.node.id)
+        .collect();
+    assert_eq!(visible, vec![other.node.id]);
+
+    // An unknown id reports `false` rather than failing.
+    assert!(!tree::delete_node(&conn, &db_path, 999_999).unwrap());
 }
 
 #[test]

@@ -240,11 +240,19 @@ export class NotesStore {
     }
   }
 
-  /** Delete a node and its subtree, clearing selection if it points inside. */
+  /**
+   * Delete a node and its subtree.
+   *
+   * The backend routes this through the vault trash (`delete_node` is a soft
+   * delete into `.znotes/trash`), so nothing is destroyed and the item can be
+   * restored from the trash view. Both panes are reloaded, which drops the row
+   * from the tree and the note list; selection that pointed into the deleted
+   * subtree is cleared.
+   */
   async deleteNode(id: number): Promise<boolean> {
     const dbPath = this.#requirePath();
     try {
-      const removed = await this.#api.deleteNode(dbPath, id);
+      const trashed = await this.#api.deleteNode(dbPath, id);
       await Promise.all([this.refreshTree(), this.reloadNotes()]);
       if (this.selectedNodeId === id) {
         this.selectedNodeId = null;
@@ -253,13 +261,37 @@ export class NotesStore {
         this.selectedNoteId = null;
         this.activeNote = null;
       }
-      if (removed) {
+      this.dropSelectionOutsideTree(id);
+      if (trashed) {
         this.revision += 1;
       }
-      return removed;
+      return trashed;
     } catch (error) {
       this.error = errorMessage(error);
       return false;
+    }
+  }
+
+  /**
+   * Clear selection / the open note once a deleted node is gone from the
+   * refreshed tree (it may have been an ancestor of the selected row).
+   *
+   * A failed `refreshTree` leaves the previous tree in place, which still
+   * contains `deletedId`; the check below then keeps the current selection,
+   * and the direct `=== deletedId` checks above have already handled the
+   * clicked row.
+   */
+  private dropSelectionOutsideTree(deletedId: number): void {
+    const present = new Set(this.tree.map((entry) => entry.node.id));
+    if (present.has(deletedId)) {
+      return;
+    }
+    if (this.selectedNodeId !== null && !present.has(this.selectedNodeId)) {
+      this.selectedNodeId = null;
+    }
+    if (this.selectedNoteId !== null && !present.has(this.selectedNoteId)) {
+      this.selectedNoteId = null;
+      this.activeNote = null;
     }
   }
 

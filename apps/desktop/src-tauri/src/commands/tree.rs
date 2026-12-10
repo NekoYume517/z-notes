@@ -50,6 +50,7 @@ pub(crate) fn map_tree_error(error: TreeError) -> AppError {
             AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
         }
         TreeError::Db(error) => map_db_error(error),
+        TreeError::Trash(error) => super::trash::map_trash_error(error),
     }
 }
 
@@ -125,11 +126,15 @@ pub fn reorder_node(db_path: String, id: i32, new_sort: i32) -> Result<NodeDto, 
         .map_err(map_tree_error)
 }
 
-/// Delete a node and its whole subtree. Returns whether a row was removed.
+/// Move a node and its whole subtree into the trash (soft delete).
+///
+/// Returns whether the node was moved there; `false` means it did not exist or
+/// was already trashed. Nothing is destroyed: `list_trash` shows the item and
+/// `restore_trash` brings it back.
 #[tauri::command]
 pub fn delete_node(db_path: String, id: i32) -> Result<bool, AppError> {
     let conn = open_db(&db_path).map_err(map_open_error)?;
-    core_tree::delete_node(&conn, i64::from(id)).map_err(map_tree_error)
+    core_tree::delete_node(&conn, &db_path, i64::from(id)).map_err(map_tree_error)
 }
 
 /// Collects the tree commands for the shared tauri-specta builder.

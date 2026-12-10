@@ -10,6 +10,11 @@
 //! * the startup retention sweep removes trash older than 30 days;
 //! * after a restore the blocks and the tree position are exactly what they
 //!   were before the delete.
+//!
+//! N44 moved the user-facing delete onto this module: `tree::delete_node` is a
+//! soft delete that writes a snapshot and only flips `deleted = 1`, the
+//! retention sweep is the sole physical removal (through
+//! `tree::hard_delete_node`), and only records past the window are purged.
 
 use std::fs;
 use std::path::PathBuf;
@@ -37,6 +42,39 @@ fn shifted(conn: &Connection, days: i64) -> String {
         |row| row.get(0),
     )
     .unwrap()
+}
+
+/// "Now" shifted `days` into the past, in the trash record timestamp format.
+fn ago(conn: &Connection, days: i64) -> String {
+    conn.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+        [format!("-{days} days")],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// Rewrite the snapshot for `uid` so its `deleted_at` is `days` in the past,
+/// simulating a record that has been sitting in the trash for a while.
+fn age_snapshot(conn: &Connection, db_path: &PathBuf, uid: &str, days: i64) {
+    let stamp = ago(conn, days);
+    let dir = trash::trash_dir(db_path);
+    let mut found = false;
+    for item in fs::read_dir(&dir).unwrap() {
+        let path = item.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let mut record: trash::TrashRecord =
+            toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        if record.uid != uid {
+            continue;
+        }
+        record.deleted_at = stamp.clone();
+        fs::write(&path, toml::to_string(&record).unwrap()).unwrap();
+        found = true;
+    }
+    assert!(found, "no snapshot for uid `{uid}`");
 }
 
 /// Every `*.toml` file currently in the trash directory, sorted for stable
@@ -261,6 +299,138 @@ fn startup_cleanup_purges_records_after_thirty_days() {
     assert_eq!(report.purged, 0);
     assert_eq!(trash::list_trash(&db_path).unwrap().len(), 1);
     assert!(db::get_node(&conn, fresh.node.id).unwrap().unwrap().deleted);
+}
+
+/* -------------------------------------------------------------------------- */
+/* N44: the user-facing delete goes through the trash                          */
+/* -------------------------------------------------------------------------- */
+
+/// `tree::delete_node` must write a trash record and keep every row.
+#[test]
+fn delete_node_soft_deletes_and_shows_up_in_the_trash() {
+    let (_dir, db_path, conn) = temp_db();
+    let folder = tree::create_node(&conn, None, "folder", "归档").unwrap();
+    let note = note::create_note(&conn, Some(folder.id), "周报", Some("第一段")).unwrap();
+    let before_blocks = db::block::blocks_for_node(&conn, note.node.id).unwrap();
+
+    assert!(tree::delete_node(&conn, &db_path, note.node.id).unwrap());
+
+    // The trash lists the item with the path it was deleted from.
+    let entries = trash::list_trash(&db_path).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].uid, note.node.uid);
+    assert_eq!(entries[0].original_path, "归档 / 周报");
+    assert_eq!(entries[0].original_parent_id, Some(folder.id));
+
+    // No physical delete: the row is still there with `deleted = 1`, and its
+    // blocks were left untouched.
+    let row = db::get_node(&conn, note.node.id)
+        .unwrap()
+        .expect("delete_node must not remove the row");
+    assert!(row.deleted);
+    assert_eq!(
+        db::block::blocks_for_node(&conn, note.node.id).unwrap(),
+        before_blocks
+    );
+
+    // The tree no longer shows it, the folder still does.
+    let visible = visible_ids(&conn);
+    assert!(!visible.contains(&note.node.id));
+    assert!(visible.contains(&folder.id));
+}
+
+/// Deleting an unknown or already-trashed node reports `false` and does not
+/// write a second snapshot.
+#[test]
+fn delete_node_reports_false_for_unknown_or_already_trashed_nodes() {
+    let (_dir, db_path, conn) = temp_db();
+    let note = note::create_note(&conn, None, "一次性", None).unwrap();
+
+    assert!(tree::delete_node(&conn, &db_path, note.node.id).unwrap());
+    assert!(!tree::delete_node(&conn, &db_path, note.node.id).unwrap());
+    assert!(!tree::delete_node(&conn, &db_path, 999_999).unwrap());
+    assert_eq!(trash::list_trash(&db_path).unwrap().len(), 1);
+}
+
+/// A delete-then-restore round trip through the public delete entry point
+/// returns the same path, title and body.
+#[test]
+fn restore_after_delete_node_keeps_content_and_path() {
+    let (_dir, db_path, conn) = temp_db();
+    let project = tree::create_node(&conn, None, "folder", "项目").unwrap();
+    let note = note::create_note(&conn, Some(project.id), "路线图", Some("摘要\n\n详情")).unwrap();
+    let before = note::get_note(&conn, note.node.id).unwrap();
+
+    assert!(tree::delete_node(&conn, &db_path, note.node.id).unwrap());
+    assert!(trash::list_trash(&db_path)
+        .unwrap()
+        .iter()
+        .any(|entry| entry.uid == note.node.uid));
+
+    let restored = trash::restore_node(&conn, &db_path, &note.node.uid).unwrap();
+    assert_eq!(restored.id, note.node.id);
+    assert_eq!(restored.parent_id, Some(project.id));
+    assert_eq!(restored.title, before.node.title);
+    assert_eq!(restored.sort, before.node.sort);
+    assert!(!restored.deleted);
+
+    let after = note::get_note(&conn, note.node.id).unwrap();
+    assert_eq!(after.blocks, before.blocks);
+
+    let position = tree::list_tree(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.node.id == note.node.id)
+        .expect("restored node is in the tree");
+    assert_eq!(position.depth, 1);
+    assert!(trash::list_trash(&db_path).unwrap().is_empty());
+}
+
+/// The retention sweep removes only records older than the window: a 40-day
+/// old entry and a fresh one side by side leave exactly the fresh one.
+#[test]
+fn retention_sweep_purges_only_records_past_the_window() {
+    let (_dir, db_path, conn) = temp_db();
+    let old = note::create_note(&conn, None, "旧条目", Some("旧内容")).unwrap();
+    tree::delete_node(&conn, &db_path, old.node.id).unwrap();
+    age_snapshot(&conn, &db_path, &old.node.uid, 40);
+
+    let fresh = note::create_note(&conn, None, "新条目", Some("新内容")).unwrap();
+    tree::delete_node(&conn, &db_path, fresh.node.id).unwrap();
+
+    let report = trash::cleanup_expired(&conn, &db_path).unwrap();
+    assert_eq!(report.scanned, 2);
+    assert_eq!(report.purged, 1);
+
+    let remaining = trash::list_trash(&db_path).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].uid, fresh.node.uid);
+
+    // Only the expired record's rows were physically removed.
+    assert!(db::get_node(&conn, old.node.id).unwrap().is_none());
+    assert!(db::block::blocks_for_node(&conn, old.node.id)
+        .unwrap()
+        .is_empty());
+    assert!(db::get_node(&conn, fresh.node.id).unwrap().unwrap().deleted);
+}
+
+/// The internal hard delete (the purge's only physical removal) cascades the
+/// whole subtree and its blocks.
+#[test]
+fn hard_delete_node_removes_the_subtree_rows() {
+    let (_dir, db_path, conn) = temp_db();
+    let folder = tree::create_node(&conn, None, "folder", "资料").unwrap();
+    let note = note::create_note(&conn, Some(folder.id), "笔记", Some("正文")).unwrap();
+    let _ = &db_path;
+
+    assert!(tree::hard_delete_node(&conn, folder.id).unwrap());
+
+    assert!(db::get_node(&conn, folder.id).unwrap().is_none());
+    assert!(db::get_node(&conn, note.node.id).unwrap().is_none());
+    assert!(db::block::blocks_for_node(&conn, note.node.id)
+        .unwrap()
+        .is_empty());
+    assert!(!tree::hard_delete_node(&conn, folder.id).unwrap());
 }
 
 /* -------------------------------------------------------------------------- */

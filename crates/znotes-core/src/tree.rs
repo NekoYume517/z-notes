@@ -6,19 +6,26 @@
 //! for N8 — it adds create / rename / move / reorder / delete on top of the
 //! schema-level read helpers in [`crate::db`].
 //!
-//! Deleting a node is a hard `DELETE`; the `ON DELETE CASCADE` foreign key
-//! removes the whole subtree (descendant nodes, their blocks, attributes,
-//! attachments, links and relations) in a single statement.
+//! Deleting a node is a **soft** delete: [`delete_node`] hands the subtree to
+//! [`crate::trash::trash_node`], which snapshots it under
+//! `<vault>/.znotes/trash` and marks the rows `deleted = 1`. Nothing is lost,
+//! so the trash UI can restore the item with [`crate::trash::restore_node`].
+//! The only hard `DELETE` left is [`hard_delete_node`], reserved for the
+//! retention sweep; the `ON DELETE CASCADE` foreign key then removes the whole
+//! subtree (descendant nodes, their blocks, attributes, attachments, links and
+//! relations) in a single statement.
 //!
 //! Everything here is Tauri-free: callers pass a plain [`rusqlite::Connection`]
 //! opened through [`crate::db::open_db`].
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
 use crate::db::{self, DbError, Node};
+use crate::trash::{self, TrashError};
 
 /// Errors produced by tree (and note) operations.
 ///
@@ -40,6 +47,9 @@ pub enum TreeError {
     /// Underlying database failure.
     #[error(transparent)]
     Db(#[from] DbError),
+    /// A soft delete (trash write / row update) failed.
+    #[error(transparent)]
+    Trash(#[from] TrashError),
 }
 
 /// Convenience alias for results produced by this module.
@@ -204,11 +214,32 @@ pub fn reorder_node(conn: &Connection, id: i64, new_sort: i64) -> TreeResult<Nod
     get_node(conn, id)
 }
 
-/// Delete a node and its whole subtree. Returns `true` if a row was removed.
+/// Move a node and its whole subtree into the trash. Returns `true` when the
+/// node was moved there, `false` when it did not exist or was already trashed.
 ///
-/// Relies on `ON DELETE CASCADE`; the connection must have foreign keys enabled
-/// (as [`crate::db::open_db`] does).
-pub fn delete_node(conn: &Connection, id: i64) -> TreeResult<bool> {
+/// This is a soft delete: [`crate::trash::trash_node`] writes a snapshot of the
+/// subtree to `<vault>/.znotes/trash` and marks the rows `deleted = 1`, so the
+/// tree stops showing them while nothing is physically removed. `db_path` is
+/// the index database the connection was opened from; the trash directory is
+/// its `trash/` sibling.
+pub fn delete_node(conn: &Connection, db_path: impl AsRef<Path>, id: i64) -> TreeResult<bool> {
+    match db::get_node(conn, id)? {
+        Some(node) if !node.deleted => {
+            trash::trash_node(conn, db_path, id)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Permanently delete a node and its whole subtree. Returns `true` if a row was
+/// removed.
+///
+/// Reserved for the retention sweep ([`crate::trash::purge_expired`]); every
+/// user-facing delete goes through [`delete_node`] and stays restorable. Relies
+/// on `ON DELETE CASCADE`; the connection must have foreign keys enabled (as
+/// [`crate::db::open_db`] does).
+pub fn hard_delete_node(conn: &Connection, id: i64) -> TreeResult<bool> {
     let changed = conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
     Ok(changed > 0)
 }

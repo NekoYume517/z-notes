@@ -75,6 +75,24 @@ pub enum TrashError {
 /// Convenience alias for results produced by this module.
 pub type TrashResult<T> = Result<T, TrashError>;
 
+/// A tree operation (the hard delete behind a purge) failed while sweeping.
+///
+/// The sweep only ever calls [`crate::tree::hard_delete_node`], so the invalid
+/// / not-found variants cannot occur; they are folded into [`TrashError::Invalid`]
+/// so this conversion never panics.
+impl From<crate::tree::TreeError> for TrashError {
+    fn from(error: crate::tree::TreeError) -> Self {
+        use crate::tree::TreeError;
+
+        match error {
+            TreeError::Sqlite(error) => TrashError::Sqlite(error),
+            TreeError::Db(error) => TrashError::Db(error),
+            TreeError::Trash(error) => error,
+            other => TrashError::Invalid(other.to_string()),
+        }
+    }
+}
+
 /// One recoverable item shown by the trash UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashEntry {
@@ -509,7 +527,10 @@ pub fn purge_expired_at(
 
         if let Some(node) = get_node_by_uid(conn, &record.uid)? {
             if node.deleted {
-                conn.execute("DELETE FROM nodes WHERE id = ?1", [node.id])?;
+                // The user-facing delete is a soft delete; purging is the one
+                // place that physically removes the rows (and cascades the
+                // subtree's blocks).
+                crate::tree::hard_delete_node(conn, node.id)?;
             }
         }
         match std::fs::remove_file(&path) {

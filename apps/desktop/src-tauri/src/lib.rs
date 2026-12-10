@@ -19,7 +19,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .setup(|_app| {
-            // N21: sweep trash older than 30 days in the background.
+            // N21/N44: the retention sweep normally runs from `open_vault`,
+            // once the real database path is known. This environment-driven
+            // hook remains only as a fallback for launchers that pin a
+            // database up front (`ZNOTES_DB_PATH`).
             commands::trash::spawn_startup_cleanup_from_env();
             Ok(())
         })

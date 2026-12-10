@@ -23,7 +23,13 @@ export const commands = {
 	moveNode: (dbPath: string, id: number, newParentId: number | null, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("move_node", { dbPath, id, newParentId }, options)),
 	/** Set a node's sort position among its siblings and return it. */
 	reorderNode: (dbPath: string, id: number, newSort: number, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("reorder_node", { dbPath, id, newSort }, options)),
-	/** Delete a node and its whole subtree. Returns whether a row was removed. */
+	/**
+	 * Move a node and its whole subtree into the trash (soft delete).
+	 * 
+	 * Returns whether the node was moved there; `false` means it did not exist or
+	 * was already trashed. Nothing is destroyed: `list_trash` shows the item and
+	 * `restore_trash` brings it back.
+	 */
 	deleteNode: (dbPath: string, id: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("delete_node", { dbPath, id }, options)),
 	/** Create a note under `parent_id` (`None` for a root) and return it. */
 	createNote: (dbPath: string, parentId: number | null, title: string, content: string | null, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_note", { dbPath, parentId, title, content }, options)),
@@ -211,10 +217,11 @@ export const commands = {
 	 * Open a file with the OS default program, but only inside the open vault.
 	 * 
 	 * Attachment cards resolve their `asset:` URL back to a filesystem path and
-	 * hand it here. `tauri-plugin-opener`'s `open_path` command enforces the
-	 * static scope from `capabilities/default.json`, which cannot include a vault
-	 * the user picked at runtime; the app-owned check below is the authority
-	 * instead: the canonical target must lie inside the canonical vault root.
+	 * hand it here. The opener plugin's path command is deliberately not granted
+	 * (`capabilities/default.json` only allows URLs): its static scope cannot
+	 * include a vault the user picked at runtime. The app-owned check below is the
+	 * authority instead — the canonical target must lie inside the canonical
+	 * vault root.
 	 */
 	openExternal: (path: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("open_external", { path }, options)),
 	/** List every recoverable item, newest deletion first. */

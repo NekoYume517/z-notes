@@ -4,12 +4,13 @@
 //! index database by path (except the filesystem-only listing) and maps
 //! [`znotes_core::trash::TrashError`] onto the shared [`AppError`] contract.
 //!
-//! The retention sweep runs on startup through
-//! [`spawn_startup_cleanup_from_env`] (wired into `run`'s setup hook). The
-//! backend does not persist the vault path yet, so the hook takes it from the
-//! `ZNOTES_DB_PATH` environment variable when set; the frontend can also invoke
-//! [`purge_trash`] right after it opens a vault. Both paths call the same core
-//! sweep.
+//! The retention sweep runs once per successful
+//! [`crate::commands::vault::open_vault`]: that command knows the real index
+//! database path, so it schedules [`spawn_startup_trash_cleanup`] on a
+//! background thread after the vault is open. [`spawn_startup_cleanup_from_env`]
+//! stays as a fallback for launchers that pin a database through
+//! `ZNOTES_DB_PATH` (and for the `run` setup hook), and the frontend can invoke
+//! [`purge_trash`] explicitly. All three paths call the same core sweep.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -21,10 +22,11 @@ use super::tree::{map_db_error, map_open_error};
 use super::views::NodeDto;
 use super::{AppError, ErrorCode};
 
-/// Environment variable naming the index database the startup sweep cleans.
+/// Environment variable naming an index database to sweep on launch.
 ///
-/// Unset (a normal desktop launch) means no environment-driven sweep; the
-/// frontend triggers one through [`purge_trash`] once it knows the vault path.
+/// This is only a fallback: a normal desktop launch sweeps the vault that
+/// [`crate::commands::vault::open_vault`] reports, without any environment
+/// variable being set.
 pub const STARTUP_DB_ENV: &str = "ZNOTES_DB_PATH";
 
 /* -------------------------------------------------------------------------- */
@@ -172,8 +174,12 @@ pub fn spawn_startup_trash_cleanup(db_path: impl Into<String>) {
     });
 }
 
-/// Startup hook: spawn the sweep when `ZNOTES_DB_PATH` names an existing
-/// database, otherwise do nothing.
+/// Launch hook (fallback): spawn the sweep when `ZNOTES_DB_PATH` names an
+/// existing database, otherwise do nothing.
+///
+/// The primary trigger is [`crate::commands::vault::open_vault`], which knows
+/// the vault the user actually opened; this path only helps non-desktop
+/// launchers that pin a database up front.
 pub fn spawn_startup_cleanup_from_env() {
     let Ok(path) = std::env::var(STARTUP_DB_ENV) else {
         return;
