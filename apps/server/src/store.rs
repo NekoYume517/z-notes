@@ -354,6 +354,11 @@ impl Store {
     }
 
     /// Persist the merged state of a document.
+    ///
+    /// TODO(N69): the `documents` table has no owner column yet, so any
+    /// authenticated account can read or write any `doc_id`. Document-ownership
+    /// checks (cross-user reads/writes answered 404/403) are implemented under
+    /// N69; this node deliberately does not add them.
     pub fn save_doc(&self, doc_id: &str, update_v1: &[u8]) -> Result<(), StoreError> {
         let conn = self.conn();
         conn.execute(
