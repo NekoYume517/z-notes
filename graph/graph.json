@@ -720,7 +720,7 @@
       "id": "N29",
       "title": "同步服务端与 Docker 部署",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "实现 axum WebSocket 同步服务端、持久化、健康检查与 compose 部署",
       "contract": "axum WebSocket（实时）；subscribe/update/ack 协议；SQLite/Postgres 持久化；健康检查；docker compose 可起且迁移自动执行；分享端点：匿名 token 访问（无需登录）、默认服务器承载、share token 校验与权限/有效期强制",
       "files": [
@@ -739,7 +739,7 @@
       ],
       "accept": "cargo test -p znotes-server && docker compose -f deploy/docker-compose.yml config",
       "commit": "",
-      "note": "提交 c6ae417：axum WS、分享 token 哈希与常量时间校验、SQLite 迁移、compose config 通过；cargo test 19 passed；docker build 未执行",
+      "note": "返工：活动会话撤销失效与写入原子性",
       "parent": "N28"
     },
     {
