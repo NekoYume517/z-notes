@@ -516,6 +516,85 @@ describe('list-nested footnote definitions (N74)', () => {
     expect(serializeMarkdown(parseMarkdown(input))).toBe(input);
   });
 
+  it('masks a definition indented past four absolute spaces inside a list item', () => {
+    // The definition-line pattern must not cap leading spaces: indentation is
+    // decided by the guards (`contentIndent` + `paragraphStartAt`), not by a
+    // fixed 0..4 window. A first-level item's content column is 2, so absolute
+    // pads 2..5 are all "paragraph inside that item" — including 4 and 5, which
+    // the old `{0,4}` window already mis-handled for 5.
+    for (const pad of [2, 3, 4, 5]) {
+      const input = `- item\n\n${' '.repeat(pad)}[^1]: def\n`;
+      const doc = parseMarkdown(input);
+      expect(serializeMarkdown(doc), `pad ${pad}`).toBe(input);
+      expect(serializeMarkdown(doc)).not.toContain('ZNOTESFOOTDEF');
+      expect(rawBlocks(doc), `pad ${pad}`).toEqual([
+        `${' '.repeat(pad - 2)}[^1]: def`,
+      ]);
+    }
+  });
+
+  it('keeps a definition line that is an indented code block inside the item', () => {
+    // Four spaces past the item's content column (absolute 6+) is a *code
+    // block* inside the item, so the line is not a definition at all: the
+    // existing indented-code -> fence normalisation applies, and no mask is made.
+    for (const pad of [6, 7]) {
+      const input = `- item\n\n${' '.repeat(pad)}[^1]: def\n`;
+      const doc = parseMarkdown(input);
+      expect(rawBlocks(doc), `pad ${pad}`).toEqual([]);
+      expect(serializeMarkdown(doc), `pad ${pad}`).toBe(
+        '- item\n\n  ```\n' + `${' '.repeat(pad - 4)}[^1]: def\n` + '  ```\n',
+      );
+    }
+  });
+
+  it('masks a definition inside a three-level nested list', () => {
+    // Item content columns: 2, 4, 6 — the definition sits at 6 spaces, i.e. at
+    // the deepest item's content column, which the old absolute `{0,4}` cap
+    // swallowed whole.
+    const input = '- a\n  - b\n    - c\n\n      [^1]: def\n';
+    const doc = parseMarkdown(input);
+    expect(serializeMarkdown(doc)).toBe(input);
+    expect(serializeMarkdown(doc)).not.toContain('ZNOTESFOOTDEF');
+    // Stored relative to the deepest item's content column (6), so verbatim.
+    expect(rawBlocks(doc)).toEqual(['[^1]: def']);
+  });
+
+  it('skips a top-level definition-shaped line inside an indented code block', () => {
+    // With the cap lifted, a 4+ space line still looks like a definition to the
+    // pattern; `protectedTokenLines` must classify it as indented code instead.
+    for (const pad of [4, 6]) {
+      const input = `Intro.\n\n${' '.repeat(pad)}[^1]: not a definition\n`;
+      const doc = parseMarkdown(input);
+      expect(rawBlocks(doc), `pad ${pad}`).toEqual([]);
+      let code = '';
+      doc.descendants((node) => {
+        if (node.type.name === 'code_block') code = node.textContent;
+        return true;
+      });
+      expect(code, `pad ${pad}`).toBe(
+        `${' '.repeat(pad - 4)}[^1]: not a definition\n`,
+      );
+    }
+  });
+
+  it('does NOT mask a deeply indented body line inside a list item paragraph', () => {
+    // Same guard as `- item\n  [^1]: def`, one indent level deeper: no blank
+    // line means the line continues the item's paragraph, not a definition.
+    // (The continuation indent itself is re-spelled at the item's content
+    // column — the pre-existing soft-break normalisation, unrelated to the mask.)
+    const input = '- item\n     [^1]: def\n';
+    const doc = parseMarkdown(input);
+    expect(rawBlocks(doc)).toEqual([]);
+    expect(serializeMarkdown(doc)).toBe('- item\n  [^1]: def\n');
+  });
+
+  it('masks adjacent definitions indented past four spaces inside an item', () => {
+    const input = '- a\n  - b\n    - c\n\n      [^1]: one\n      [^2]: two\n';
+    const doc = parseMarkdown(input);
+    expect(serializeMarkdown(doc)).toBe(input);
+    expect(rawBlocks(doc)).toEqual(['[^1]: one', '[^2]: two']);
+  });
+
   it('does NOT mask list body text that only looks like a definition', () => {
     // `- item` followed directly by `  [^1]: def` (no blank line) is a lazy
     // continuation of the item's own paragraph, not a definition. Masking it

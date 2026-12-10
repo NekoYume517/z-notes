@@ -262,7 +262,7 @@ function findClosing(tokens: Token[], openIndex: number): number {
  * visible text. A masked list-nested definition keeps the source line's
  * indentation in front of the comment, so the block stays inside its list item.
  */
-const FOOTNOTE_DEFINITION = /^( {0,4})\[\^[^\]]+\]:/;
+const FOOTNOTE_DEFINITION = /^( *)\[\^[^\]]+\]:/;
 const FOOTNOTE_CONTINUATION = /^(?: {4}|\t)/;
 
 /**
