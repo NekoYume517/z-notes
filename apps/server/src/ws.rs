@@ -27,6 +27,13 @@
 //! the upgrade is re-checked before every `Update`, so the open socket is closed
 //! with 1008 without persisting or acknowledging the write; revoking also
 //! actively closes the share's live sessions.
+//!
+//! The read path is held to the same rule: a share session's diff (`Hello` /
+//! `Subscribe` catch-up) and every fan-out `Update` are only delivered after the
+//! stored share row has been re-checked. Revoked, expired or retargeted shares
+//! are closed with 1008 instead of receiving data. A lightweight sweeper closes
+//! sessions whose share expiry has passed without waiting for a client frame or
+//! a broadcast.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,15 +60,30 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// is resynchronised with a full diff instead of buffering forever.
 const BROADCAST_CAPACITY: usize = 256;
 
+/// How often live share sessions are scanned for expiry. The scan only reads
+/// in-memory deadlines; the database is not touched.
+const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A live session bound to a share.
+struct ShareSession {
+    /// Absolute Unix expiry of the share as seen at upgrade time. `None` means
+    /// the share never expires. This copy is only a prompt-close hint: the
+    /// per-frame revalidation against the stored row remains the hard guarantee.
+    expires_at: Option<i64>,
+    /// Fires once with a close reason when the share is revoked or expires.
+    notify: mpsc::UnboundedSender<&'static str>,
+}
+
 /// Fan-out channels, one per document, shared by every live connection.
 ///
 /// Also tracks which live sessions belong to each share so revoking a share can
 /// close those sockets immediately (the per-frame revalidation in
-/// [`handle_socket`] is the hard guarantee; this is the prompt path).
+/// [`handle_socket`] is the hard guarantee; this is the prompt path), and so a
+/// periodic sweep can close sessions whose share expiry has passed.
 #[derive(Default)]
 pub struct Hub {
     channels: Mutex<HashMap<String, broadcast::Sender<Vec<u8>>>>,
-    share_sessions: Mutex<HashMap<String, HashMap<u64, mpsc::UnboundedSender<()>>>>,
+    share_sessions: Mutex<HashMap<String, HashMap<u64, ShareSession>>>,
     next_session_id: AtomicU64,
 }
 
@@ -94,12 +116,14 @@ impl Hub {
         }
     }
 
-    /// Register a live session for `share_id`. The receiver fires once if the
-    /// share is revoked while the socket is open.
+    /// Register a live session for `share_id`. The receiver fires with a reason
+    /// once if the share is revoked while the socket is open, or when the
+    /// periodic sweep notices that `expires_at` has passed.
     pub fn register_share_session(
         &self,
         share_id: &str,
-    ) -> (u64, mpsc::UnboundedReceiver<()>) {
+        expires_at: Option<i64>,
+    ) -> (u64, mpsc::UnboundedReceiver<&'static str>) {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::unbounded_channel();
         self.share_sessions
@@ -107,7 +131,13 @@ impl Hub {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(share_id.to_string())
             .or_default()
-            .insert(session_id, sender);
+            .insert(
+                session_id,
+                ShareSession {
+                    expires_at,
+                    notify: sender,
+                },
+            );
         (session_id, receiver)
     }
 
@@ -133,9 +163,39 @@ impl Hub {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(share_id);
         if let Some(sessions) = sessions {
-            for (_, sender) in sessions {
-                let _ = sender.send(());
+            for (_, session) in sessions {
+                let _ = session.notify.send("share revoked");
             }
+        }
+    }
+
+    /// Close every live session whose share expiry is at or before `now`.
+    ///
+    /// Only in-memory deadlines are compared, so this is cheap enough to run
+    /// every second. Sessions whose share was minted without a TTL are left
+    /// alone; they are still covered by the per-frame revalidation.
+    pub fn expire_share_sessions(&self, now: i64) {
+        let expired = {
+            let mut sessions = self
+                .share_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut expired = Vec::new();
+            sessions.retain(|share_id, live| {
+                live.retain(|_, session| {
+                    let dead = session.expires_at.is_some_and(|at| now >= at);
+                    if dead {
+                        expired.push((share_id.clone(), session.notify.clone()));
+                    }
+                    !dead
+                });
+                !live.is_empty()
+            });
+            expired
+        };
+        for (share_id, notify) in expired {
+            tracing::info!(share_id = %share_id, "share expired; closing live session");
+            let _ = notify.send("share expired");
         }
     }
 }
@@ -148,12 +208,39 @@ pub struct WsQuery {
     pub token: Option<String>,
 }
 
+/// Periodically close live share sessions whose TTL has lapsed.
+///
+/// The sweep compares in-memory deadlines only (no database access), so it is
+/// cheap to run every [`EXPIRY_SWEEP_INTERVAL`]. It is a prompt-close path, not
+/// the security boundary: reads and writes still revalidate against the stored
+/// share row. Started once from `main`; outside a Tokio runtime there is nothing
+/// to schedule, so it is skipped.
+pub fn spawn_expiry_sweeper(hub: Arc<Hub>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(EXPIRY_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            hub.expire_share_sessions(crate::store::now_unix());
+        }
+    });
+}
+
 /// A connection's validated access scope.
 struct Access {
     doc_id: String,
     /// `None` for administrator connections; share sessions keep the public id
-    /// so every write can re-check the stored share row.
+    /// so every read and write can re-check the stored share row.
     share_id: Option<String>,
+    /// Expiry recorded when the share was resolved at upgrade time. Drives the
+    /// prompt close on natural expiry; the per-frame check is authoritative.
+    expires_at: Option<i64>,
+    /// Permission granted at upgrade. A later downgrade invalidates the session
+    /// for the read path too, not just for writes.
+    permission: Permission,
 }
 
 /// `GET /sync` — WebSocket upgrade with share-token or admin authentication.
@@ -211,6 +298,8 @@ pub async fn ws_route(
         Access {
             doc_id: record.doc_id,
             share_id: Some(record.share_id),
+            expires_at: record.expires_at,
+            permission: record.permission,
         }
     } else {
         // No share token: fall back to the administrator credential.
@@ -242,6 +331,8 @@ pub async fn ws_route(
         Access {
             doc_id: doc_id.to_string(),
             share_id: None,
+            expires_at: None,
+            permission: Permission::Write,
         }
     };
 
@@ -302,7 +393,7 @@ async fn send_catch_up(
     .await
 }
 
-/// Outcome of re-checking the share behind a live session before a write.
+/// Outcome of re-checking the share behind a live session.
 enum LiveShare {
     /// The share is still valid; carries its *current* permission.
     Granted(Permission),
@@ -348,17 +439,52 @@ async fn revalidate_share(
     }
 }
 
-/// Wait for a revocation notification for this session. Sessions that are not
+/// Wait for a close notification for this session. Sessions that are not
 /// backed by a share (administrator connections) never resolve.
-async fn wait_for_revoke(receiver: &mut Option<mpsc::UnboundedReceiver<()>>) -> bool {
+async fn wait_for_close(
+    receiver: &mut Option<mpsc::UnboundedReceiver<&'static str>>,
+) -> &'static str {
     match receiver {
-        Some(receiver) => receiver.recv().await.is_some(),
-        None => std::future::pending::<bool>().await,
+        Some(receiver) => receiver.recv().await.unwrap_or("share revoked"),
+        None => std::future::pending::<&'static str>().await,
+    }
+}
+
+/// Whether `current` still covers the scope the session was opened with.
+/// Permissions only ever narrow, so a write session whose share became
+/// read-only has lost its scope; a read session is covered by both.
+fn still_covers(current: Permission, granted: Permission) -> bool {
+    match granted {
+        Permission::Read => true,
+        Permission::Write => current.can_write(),
+    }
+}
+
+/// Gate a read-side delivery (catch-up diff or fan-out frame) on the share
+/// still being live. Administrator sessions always pass. On rejection the
+/// caller closes with 1008 (or 1011 when the store is unreachable) and sends
+/// no document data.
+async fn check_read_access(
+    state: &Arc<AppState>,
+    share_id: Option<&str>,
+    doc_id: &str,
+    granted: Permission,
+) -> Result<(), (u16, &'static str)> {
+    match revalidate_share(state, share_id, doc_id).await {
+        LiveShare::Granted(permission) if still_covers(permission, granted) => Ok(()),
+        LiveShare::Granted(_) => Err((1008, "share permission changed")),
+        LiveShare::Rejected(reason) => Err((1008, reason)),
+        LiveShare::Unavailable => Err((1011, "share validation unavailable")),
     }
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) {
-    let Access { doc_id, share_id } = access;
+    let Access {
+        doc_id,
+        share_id,
+        expires_at,
+        permission,
+    } = access;
     let (mut sink, mut stream) = socket.split();
     // Subscribe before the first diff so no broadcast slips between the
     // snapshot and joining the room.
@@ -397,45 +523,68 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
         return;
     }
 
+    // Register before the first diff so revocation and expiry can close this
+    // socket from that point on. Correctness does not depend on the prompt
+    // paths: every read and write revalidates the share row as well.
+    let mut registration = None;
+    let mut close_rx = None;
+    if let Some(id) = share_id.as_deref() {
+        let (session_id, receiver) = state.hub.register_share_session(id, expires_at);
+        registration = Some((id.to_string(), session_id));
+        close_rx = Some(receiver);
+    }
+
+    // The first diff is a read: a share that lapsed between the upgrade and the
+    // Hello must not receive it.
+    if let Err((code, reason)) =
+        check_read_access(&state, share_id.as_deref(), &doc_id, permission).await
+    {
+        close_with(&mut sink, code, reason).await;
+        if let Some((share_id, session_id)) = registration {
+            state.hub.unregister_share_session(&share_id, session_id);
+        }
+        return;
+    }
     if send_catch_up(&mut sink, &state, &doc_id, &hello.state_vector)
         .await
         .is_err()
     {
+        if let Some((share_id, session_id)) = registration {
+            state.hub.unregister_share_session(&share_id, session_id);
+        }
         return;
     }
     tracing::debug!(doc_id = %doc_id, client_id = hello.client_id, "sync session started");
 
-    // Track the session under its share so revoking the share can close this
-    // socket promptly. Correctness does not depend on this registration: every
-    // `Update` revalidates the share row below.
-    let mut registration = None;
-    let mut revoke_rx = None;
-    if let Some(id) = share_id.as_deref() {
-        let (session_id, receiver) = state.hub.register_share_session(id);
-        registration = Some((id.to_string(), session_id));
-        revoke_rx = Some(receiver);
-    }
-
     loop {
         tokio::select! {
-            // The share backing this session was revoked.
-            revoked = wait_for_revoke(&mut revoke_rx) => {
-                if revoked {
-                    tracing::info!(doc_id = %doc_id, "share revoked; closing live session");
-                    close_with(&mut sink, 1008, "share revoked").await;
-                    break;
-                }
+            // The share backing this session was revoked or expired.
+            reason = wait_for_close(&mut close_rx) => {
+                tracing::info!(doc_id = %doc_id, reason, "closing live session");
+                close_with(&mut sink, 1008, reason).await;
+                break;
             }
             // Live updates from other writers.
             fanout = updates.recv() => {
                 match fanout {
                     Ok(payload) => {
+                        // A read is delivered only while the share behind the
+                        // session is still live.
+                        if let Err((code, reason)) = check_read_access(&state, share_id.as_deref(), &doc_id, permission).await {
+                            tracing::warn!(doc_id = %doc_id, reason, "fan-out rejected: share no longer valid");
+                            close_with(&mut sink, code, reason).await;
+                            break;
+                        }
                         if sink.send(Message::Binary(payload.into())).await.is_err() {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(doc_id = %doc_id, skipped, "subscriber lagged; resyncing");
+                        if let Err((code, reason)) = check_read_access(&state, share_id.as_deref(), &doc_id, permission).await {
+                            close_with(&mut sink, code, reason).await;
+                            break;
+                        }
                         let app = Arc::clone(&state);
                         let doc = doc_id.clone();
                         let full = tokio::task::spawn_blocking(move || app.sync_payload(&doc, &[])).await;
@@ -475,6 +624,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                     close_with(&mut sink, 1008, "document mismatch").await;
                                     break;
                                 }
+                                if let Err((code, reason)) =
+                                    check_read_access(&state, share_id.as_deref(), &doc_id, permission).await
+                                {
+                                    close_with(&mut sink, code, reason).await;
+                                    break;
+                                }
                                 if send_catch_up(&mut sink, &state, &doc_id, &hello.state_vector).await.is_err() {
                                     break;
                                 }
@@ -482,6 +637,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                             SyncMessage::Subscribe(subscribe) => {
                                 if subscribe.doc_id != doc_id {
                                     close_with(&mut sink, 1008, "document mismatch").await;
+                                    break;
+                                }
+                                if let Err((code, reason)) =
+                                    check_read_access(&state, share_id.as_deref(), &doc_id, permission).await
+                                {
+                                    close_with(&mut sink, code, reason).await;
                                     break;
                                 }
                                 if send_catch_up(&mut sink, &state, &doc_id, &[]).await.is_err() {
@@ -672,6 +833,30 @@ mod tests {
                     return (u16::from(frame.code), frame.reason.to_string());
                 }
                 ClientMessage::Close(None) => panic!("close frame without a code"),
+                _ => continue,
+            }
+        }
+    }
+
+    /// Like [`expect_close`], but fails if any `Update` arrives before the close
+    /// frame: a stale share must not receive document data.
+    async fn expect_close_without_update(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> (u16, String) {
+        loop {
+            match socket.next().await.expect("stream open").expect("frame") {
+                ClientMessage::Close(Some(frame)) => {
+                    return (u16::from(frame.code), frame.reason.to_string());
+                }
+                ClientMessage::Close(None) => panic!("close frame without a code"),
+                ClientMessage::Binary(bytes) => match decode(&bytes).expect("postcard frame") {
+                    SyncMessage::Update(_) => {
+                        panic!("stale share received an Update before the close")
+                    }
+                    _ => continue,
+                },
                 _ => continue,
             }
         }
@@ -907,5 +1092,228 @@ mod tests {
         hub.publish("doc", vec![1, 2, 3]);
         assert_eq!(a.try_recv().unwrap(), vec![1, 2, 3]);
         assert_eq!(b.try_recv().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn expiry_sweep_closes_only_lapsed_sessions() {
+        let hub = Hub::new();
+        let (_id, mut expiring) = hub.register_share_session("share-exp", Some(1_000));
+        let (_id, mut forever) = hub.register_share_session("share-forever", None);
+
+        hub.expire_share_sessions(999);
+        assert!(expiring.try_recv().is_err(), "swept too early");
+
+        hub.expire_share_sessions(1_000);
+        assert_eq!(expiring.try_recv().unwrap(), "share expired");
+        assert!(forever.try_recv().is_err(), "no-TTL share was swept");
+    }
+
+    #[tokio::test]
+    async fn read_only_session_rejects_hello_after_ttl_expiry() {
+        let (base, store, _state) = spawn_server().await;
+        let reader = mint(&store, "note-1", Permission::Read, Some(1), now_unix()).unwrap();
+        let mut socket = connect(&base, &reader.token.expose()).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+
+        // Let the share lapse, then ask for a fresh catch-up. The read path must
+        // re-check the share and refuse to send any diff.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+
+        let (code, reason) = expect_close_without_update(&mut socket).await;
+        assert_eq!(code, 1008);
+        assert!(reason.contains("expired"), "unexpected reason: {reason}");
+    }
+
+    #[tokio::test]
+    async fn read_only_session_rejects_subscribe_after_ttl_expiry() {
+        let (base, store, _state) = spawn_server().await;
+        let reader = mint(&store, "note-1", Permission::Read, Some(1), now_unix()).unwrap();
+        let mut socket = connect(&base, &reader.token.expose()).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        send_sync(
+            &mut socket,
+            SyncMessage::Subscribe(znotes_sync::Subscribe::new("note-1")),
+        )
+        .await;
+
+        let (code, reason) = expect_close_without_update(&mut socket).await;
+        assert_eq!(code, 1008);
+        assert!(reason.contains("expired"), "unexpected reason: {reason}");
+    }
+
+    #[tokio::test]
+    async fn read_only_session_does_not_receive_fanout_after_ttl_expiry() {
+        let (base, store, _state) = spawn_server().await;
+        let writer = mint(&store, "note-1", Permission::Write, None, now_unix()).unwrap();
+        let reader = mint(&store, "note-1", Permission::Read, Some(1), now_unix()).unwrap();
+
+        let mut writer_socket = connect(&base, &writer.token.expose()).await;
+        send_sync(&mut writer_socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut writer_socket).await;
+
+        let mut reader_socket = connect(&base, &reader.token.expose()).await;
+        send_sync(&mut reader_socket, SyncMessage::hello("note-1", 2, vec![])).await;
+        expect_ack(&mut reader_socket).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        // The writer is still valid and pushes an update; the read-only
+        // subscriber's share has lapsed, so it must be closed instead of
+        // receiving the frame.
+        let (update, _) = client_update("note-1", "after expiry");
+        send_sync(&mut writer_socket, SyncMessage::update("note-1", update)).await;
+        expect_ack(&mut writer_socket).await;
+
+        let (code, reason) = expect_close_without_update(&mut reader_socket).await;
+        assert_eq!(code, 1008);
+        assert!(reason.contains("expired"), "unexpected reason: {reason}");
+    }
+
+    #[tokio::test]
+    async fn read_only_session_is_closed_when_share_row_is_revoked() {
+        let (base, store, _state) = spawn_server().await;
+        let reader = mint(&store, "note-1", Permission::Read, None, now_unix()).unwrap();
+        let mut socket = connect(&base, &reader.token.expose()).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+
+        // Revoke straight through the store (bypassing the HTTP path, which
+        // would also notify the Hub). The next read must notice.
+        store.revoke_share(&reader.record.share_id).unwrap();
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+
+        let (code, reason) = expect_close_without_update(&mut socket).await;
+        assert_eq!(code, 1008);
+        assert!(reason.contains("revoked"), "unexpected reason: {reason}");
+    }
+
+    #[tokio::test]
+    async fn read_path_rechecks_expiry_without_the_sweeper() {
+        let (base, store, _state) = spawn_server().await;
+        // No TTL at upgrade, so the Hub copy never triggers the sweeper: the
+        // per-frame check against the stored row is what must catch this.
+        let reader = mint(&store, "note-1", Permission::Read, None, now_unix()).unwrap();
+        let mut socket = connect(&base, &reader.token.expose()).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+
+        assert!(store.expire_share_now(&reader.record.share_id).unwrap());
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+
+        let (code, reason) = expect_close_without_update(&mut socket).await;
+        assert_eq!(code, 1008);
+        assert!(reason.contains("expired"), "unexpected reason: {reason}");
+    }
+
+    #[tokio::test]
+    async fn write_session_is_closed_when_share_downgrades_to_read() {
+        let (base, store, _state) = spawn_server().await;
+        let share = mint(&store, "note-1", Permission::Write, None, now_unix()).unwrap();
+        let mut socket = connect(&base, &share.token.expose()).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+
+        store
+            .set_share_permission(&share.record.share_id, Permission::Read)
+            .unwrap();
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+
+        let (code, reason) = expect_close_without_update(&mut socket).await;
+        assert_eq!(code, 1008);
+        assert!(
+            reason.contains("permission changed"),
+            "unexpected reason: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_share_on_same_doc_survives_revocation() {
+        use axum::extract::Path;
+        use axum::http::{HeaderName, HeaderValue};
+
+        let (base, store, state) = spawn_server().await;
+        let doomed = mint(&store, "note-1", Permission::Read, None, now_unix()).unwrap();
+        let survivor = mint(&store, "note-1", Permission::Read, None, now_unix()).unwrap();
+
+        let mut doomed_socket = connect(&base, &doomed.token.expose()).await;
+        send_sync(&mut doomed_socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut doomed_socket).await;
+
+        let mut survivor_socket = connect(&base, &survivor.token.expose()).await;
+        send_sync(&mut survivor_socket, SyncMessage::hello("note-1", 2, vec![])).await;
+        expect_ack(&mut survivor_socket).await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(ADMIN_TOKEN_HEADER),
+            HeaderValue::from_static("admin-secret"),
+        );
+        let status = crate::share::revoke_share(
+            State(Arc::clone(&state)),
+            headers,
+            Path(doomed.record.share_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (code, _reason) = expect_close(&mut doomed_socket).await;
+        assert_eq!(code, 1008);
+
+        // The surviving share still serves a catch-up diff and an Ack.
+        send_sync(&mut survivor_socket, SyncMessage::hello("note-1", 2, vec![])).await;
+        loop {
+            match next_sync(&mut survivor_socket).await {
+                SyncMessage::Ack(_) => break,
+                SyncMessage::Update(_) => continue,
+                other => panic!("surviving share got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_session_is_unaffected_by_share_expiry() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let (base, store, _state) = spawn_server().await;
+        // A live share session on the same doc lapses; the administrator session
+        // must keep working throughout.
+        let expiring = mint(&store, "note-1", Permission::Read, Some(1), now_unix()).unwrap();
+        let mut share_socket = connect(&base, &expiring.token.expose()).await;
+        send_sync(&mut share_socket, SyncMessage::hello("note-1", 2, vec![])).await;
+        expect_ack(&mut share_socket).await;
+
+        let mut request = format!("{base}/sync?doc=note-1").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("x-admin-token", HeaderValue::from_static("admin-secret"));
+        let (mut socket, _response) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+
+        // Let the share lapse, then ask it for a catch-up. The share socket is
+        // closed with 1008 and the administrator socket keeps working.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        send_sync(&mut share_socket, SyncMessage::hello("note-1", 2, vec![])).await;
+        let (code, reason) = expect_close_without_update(&mut share_socket).await;
+        assert_eq!(code, 1008);
+        assert!(reason.contains("expired"), "unexpected reason: {reason}");
+
+        // Still fully usable: another catch-up succeeds.
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        loop {
+            match next_sync(&mut socket).await {
+                SyncMessage::Ack(_) => break,
+                SyncMessage::Update(_) => continue,
+                other => panic!("admin session got {other:?}"),
+            }
+        }
     }
 }

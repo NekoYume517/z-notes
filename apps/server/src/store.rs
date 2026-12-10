@@ -350,6 +350,33 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Move a share's expiry into the past (tests: exercise the read-path check
+    /// without sleeping through a real TTL).
+    #[cfg(test)]
+    pub fn expire_share_now(&self, share_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE shares SET expires_at = ?2 WHERE share_id = ?1",
+            params![share_id, now_unix()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Change a share's permission (tests: exercise a live downgrade).
+    #[cfg(test)]
+    pub fn set_share_permission(
+        &self,
+        share_id: &str,
+        permission: Permission,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE shares SET permission = ?2 WHERE share_id = ?1",
+            params![share_id, permission.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// All share rows, newest first. Tokens are never included.
     pub fn list_shares(&self) -> Result<Vec<ShareRecord>, StoreError> {
         let conn = self.conn();

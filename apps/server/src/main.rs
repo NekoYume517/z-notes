@@ -406,6 +406,9 @@ async fn main() -> ExitCode {
         config.admin_token.clone(),
         config.max_message_bytes,
     ));
+    // Close live share sessions as their TTL lapses, instead of waiting for the
+    // next client frame or broadcast.
+    ws::spawn_expiry_sweeper(Arc::clone(&state.hub));
     let app = router(state);
 
     let listener = match TcpListener::bind(&config.bind).await {
