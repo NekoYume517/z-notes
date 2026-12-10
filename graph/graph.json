@@ -419,7 +419,7 @@
       "id": "N16",
       "title": "附件导入与相对路径引用",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
@@ -441,7 +441,7 @@
       ],
       "accept": "cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/attachment",
       "commit": "",
-      "note": "派发执行会话：附件导入与相对路径",
+      "note": "执行提交 238d525；core 14 passed、vitest 18 passed；证据 .graph/evidence/N16",
       "parent": "N13"
     },
     {
@@ -524,7 +524,7 @@
       "id": "N20",
       "title": "命令面板与快速切换",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现 Ctrl+Shift+P 命令面板与 Ctrl+P 快速切换",
       "contract": "Ctrl+Shift+P 命令面板、Ctrl+P 快速切换；模糊匹配命令与笔记标题；键盘上下/回车执行；最近使用排序；面板动态 import 不进首屏",
       "files": [
@@ -539,14 +539,14 @@
       ],
       "accept": "pnpm vitest run src/lib/features/palette src/lib/commands",
       "commit": "",
-      "note": "派发执行：命令面板与快速切换",
+      "note": "执行提交 0dc3f2a；vitest 74 tests、vite build；面板动态加载；待接线 AppShell",
       "parent": "N3"
     },
     {
       "id": "N21",
       "title": "回收站",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现软删除、恢复与 30 天自动清理",
       "contract": "删除移入 .znotes/trash 并记录原路径；恢复冲突加后缀；30 天启动后台清理；恢复后内容与路径一致",
       "files": [
@@ -562,7 +562,7 @@
       ],
       "accept": "cargo test -p znotes-core --test trash",
       "commit": "",
-      "note": "派发执行：独立工作树 task/N21",
+      "note": "分支 task/N21 提交 cd36438；5 passed；两处超范围追加待合并采纳",
       "parent": "N8"
     },
     {
@@ -902,9 +902,9 @@
       "id": "N37",
       "title": "附件 OCR（可选）",
       "type": "task",
-      "status": "review",
+      "status": "doing",
       "goal": "图片/PDF 文本提取并写入 FTS，供全文检索",
-      "contract": "图片/PDF OCR；结果写入 FTS 索引；feature-gated 可选模块，默认不打包重型 OCR；失败降级",
+      "contract": "feature ocr（默认关闭）提供可注入的 OcrEngine trait 与 extract_text 管线；成功文本写入 FTS 供检索；引擎失败/缺失时降级且不阻塞笔记保存；真实识别实现放独立 feature（如 ocr-ocrs，需外部模型），验收不依赖它；测试用假引擎证明入库、可检索与降级三条路径",
       "files": [
         "Cargo.lock",
         "crates/znotes-core/Cargo.toml",
@@ -923,7 +923,7 @@
       ],
       "accept": "cargo test -p znotes-core --test ocr --features ocr",
       "commit": "",
-      "note": "复核：复核会话 n37-check",
+      "note": "返工派发：可注入引擎 + FTS 入库 + 降级",
       "parent": "N10"
     },
     {
@@ -1016,7 +1016,7 @@
       "id": "N42",
       "title": "打包与 CI 修复：default-run 与 ubuntu 依赖",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "修复 src-tauri Cargo.toml 缺 default-run 导致 NSIS 打包失败；补 ci.yml ubuntu 的 Tauri 系统依赖",
       "contract": "src-tauri/Cargo.toml 增加 default-run=znotes-desktop 使 tauri build 可产出安装包；ci.yml ubuntu job 安装 libwebkit2gtk/appindicator/patchelf 等 Tauri 依赖；不改业务代码",
       "files": [
@@ -1030,7 +1030,7 @@
       ],
       "accept": "cargo metadata --no-deps --format-version 1 >/dev/null && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": "派发执行：打包与 CI 修复"
+      "note": "执行提交 a71b25f；default-run 与 ubuntu 依赖；ubuntu 侧仅静态核对"
     }
   ]
 }
