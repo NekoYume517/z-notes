@@ -156,6 +156,8 @@ export const commands = {
 	cleanupOrphans: (dbPath: string, dryRun: boolean, options?: InvokeOptions) => typedError<CleanupResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("cleanup_orphans", { dbPath, dryRun }, options)),
 	/** Group attachments by content hash and return the groups with several rows. */
 	listDuplicateAttachments: (dbPath: string, options?: InvokeOptions) => typedError<DuplicateGroupDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_duplicate_attachments", { dbPath }, options)),
+	/** Aggregate attachment bytes/counts overall, by kind, and by top notes. */
+	attachmentUsage: (dbPath: string, options?: InvokeOptions) => typedError<AttachmentUsageDto, AppError_Serialize>(__TAURI_INVOKE("attachment_usage", { dbPath }, options)),
 	/**
 	 * Save a note body, rejecting the write if the note changed since `expected_mtime`.
 	 * 
@@ -414,6 +416,19 @@ export type AttachmentFilterDto_Serialize = {
 	limit: number | null,
 };
 
+/**  Bytes and row count for one attachment kind. */
+export type AttachmentKindUsageDto = {
+	/**  `image` | `pdf` | `audio` | `video` | `file`. */
+	kind: string,
+	/**
+	 *  Total bytes of the rows of this kind (`f64` keeps specta from exporting
+	 *  a BigInt-style `u64`; attachment totals stay far below 2^53).
+	 */
+	bytes: number | null,
+	/**  Number of rows of this kind. */
+	count: number,
+};
+
 /**  One page of the filtered attachment list. */
 export type AttachmentListDto = AttachmentListDto_Serialize | AttachmentListDto_Deserialize;
 
@@ -441,6 +456,18 @@ export type AttachmentListDto_Serialize = {
 	limit: number,
 	/**  Whether another page exists after this one. */
 	has_more: boolean,
+};
+
+/**  Aggregate attachment usage for the manager's storage overview. */
+export type AttachmentUsageDto = {
+	/**  Bytes across every attachment row. */
+	total_bytes: number | null,
+	/**  Number of attachment rows. */
+	total_count: number,
+	/**  Per-kind totals (only kinds with at least one row). */
+	kinds: AttachmentKindUsageDto[],
+	/**  The notes referencing the most bytes, largest first. */
+	top_notes: NoteAttachmentUsageDto[],
 };
 
 /**  An attribute (property) definition. */
@@ -700,6 +727,18 @@ export type NodeDto_Serialize = {
 	created_at: string,
 	updated_at: string,
 	deleted: boolean,
+};
+
+/**  Bytes and row count one note owns. */
+export type NoteAttachmentUsageDto = {
+	/**  The note that references the attachments. */
+	node_id: number,
+	/**  Current title of the note. */
+	title: string,
+	/**  Total bytes referenced by the note. */
+	bytes: number | null,
+	/**  Number of attachment rows the note references. */
+	count: number,
 };
 
 /**  One content block of a note as exposed to the UI. */

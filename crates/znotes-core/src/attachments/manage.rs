@@ -19,20 +19,45 @@
 //!   file went missing are *never* removed automatically, only reported.
 //! * [`duplicate_groups`] — group rows by content hash so the UI can show
 //!   "same content, several references" groups.
+//! * [`attachment_usage`] — aggregate bytes and row counts overall, by kind and
+//!   by the notes that reference the most bytes.
 //!
-//! ## Disk scope
+//! ## Path bases
+//!
+//! Rows do not all store paths against the same base:
+//! [`crate::attachments::import_attachment`] writes vault-relative paths
+//! (`notes/projects/assets/x.png`) while [`crate::import::import_tree`] writes
+//! note-relative paths (`assets/x.png`). Reconciliation therefore resolves
+//! every row twice — first against the note's directory
+//! ([`crate::attachments::note_directory`]), then against the vault root — and
+//! only calls the row *missing* when neither file exists. A disk file matched
+//! by either reading is tracked and is never deleted.
+//!
+//! ## Disk scope and safety
 //!
 //! The importer's directory rule is `<notes_dir>/<slugged ancestors…>/assets/`
 //! (see [`crate::attachments`]'s module docs), so the reconciliation scan only
 //! looks inside directories literally named `assets` under the configured
 //! notes directory. That avoids flagging the `.znotes/` database, config files
-//! or an unrelated export directory as orphans.
+//! or an unrelated export directory as orphans. A notes directory that would
+//! widen the scan to the whole vault (`notes_dir = "."`, an absolute path, a
+//! `..` component) is rejected with [`AttachmentError::PathEscape`] rather than
+//! scanned.
+//!
+//! Deletes are guarded: each target is resolved through [`Vault::resolve`] and
+//! canonicalized, and the cleanup refuses anything whose canonical path is not
+//! inside the vault root (a junction/symlink cannot redirect a delete outside).
+//!
+//! Matching keys are normalized per platform: separators are unified
+//! everywhere; Windows also folds case and normalizes to NFC, because its
+//! filesystems are case-insensitive and `assets` vs `Assets` is one directory.
+//! Other platforms stay case-sensitive.
 //!
 //! Every function takes the open database connection and the vault root;
 //! opening the database and locating the vault root stay command-layer
 //! concerns (N19's Tauri commands do exactly that).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -42,7 +67,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::attachments::{basename, normalize_dir, AttachmentError, AttachmentKind, ASSETS_DIR};
 use crate::db::Attachment;
-use crate::vault::Vault;
+use crate::vault::{Vault, VaultError};
 
 /// Rows returned when the caller does not ask for a page size.
 pub const DEFAULT_ATTACHMENT_PAGE_SIZE: u32 = 100;
@@ -283,30 +308,155 @@ fn all_attachments(conn: &Connection) -> Result<Vec<AttachmentEntry>, Attachment
         .collect())
 }
 
-/// Resolve a stored path (vault-relative, or absolute) to an absolute path.
-fn resolve_stored(vault_root: &Path, stored: &str) -> PathBuf {
-    let path = Path::new(stored);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        vault_root.join(normalize_dir(stored))
-    }
-}
-
-/// Normalize a path to `/`-separated vault-relative form.
+/// Normalize a path to `/`-separated form.
 fn normalize_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// The vault-relative key used to match a row's path against a disk file.
-fn relative_key(vault_root: &Path, stored: &str) -> String {
+/// Unicode NFC normalization of `input` on Windows, identity elsewhere.
+///
+/// Windows compares names by UTF-16 code units, so a composed and a decomposed
+/// spelling of the same character are different names there; folding both to
+/// NFC keeps one file from being reported as two. The API is called directly
+/// through `kernel32` so normalizing paths does not pull a large Unicode table
+/// into the default build.
+#[cfg(windows)]
+fn nfc_normalize(input: &str) -> String {
+    use std::os::windows::ffi::OsStrExt;
+
+    const NORMALIZATION_FORM_C: u32 = 1;
+    extern "system" {
+        fn NormalizeString(
+            form: u32,
+            source: *const u16,
+            source_len: i32,
+            destination: *mut u16,
+            destination_len: i32,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(input).encode_wide().collect();
+    if wide.is_empty() {
+        return String::new();
+    }
+    let needed = unsafe {
+        NormalizeString(
+            NORMALIZATION_FORM_C,
+            wide.as_ptr(),
+            wide.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed == 0 {
+        return input.to_string();
+    }
+    let capacity = needed.unsigned_abs() as usize;
+    let mut buffer = vec![0u16; capacity];
+    let written = unsafe {
+        NormalizeString(
+            NORMALIZATION_FORM_C,
+            wide.as_ptr(),
+            wide.len() as i32,
+            buffer.as_mut_ptr(),
+            capacity as i32,
+        )
+    };
+    if written <= 0 || written as usize > buffer.len() {
+        return input.to_string();
+    }
+    buffer.truncate(written as usize);
+    String::from_utf16_lossy(&buffer)
+}
+
+#[cfg(not(windows))]
+fn nfc_normalize(input: &str) -> String {
+    input.to_string()
+}
+
+/// The comparison key used to match a row's path against a disk file.
+///
+/// Separators are unified to `/` everywhere. Windows also folds case and
+/// normalizes to NFC (its filesystems are case-insensitive but not
+/// normalization-insensitive), so `assets` and `Assets` are the same tracked
+/// file. Other platforms stay case-sensitive and byte-exact.
+fn path_key(raw: &str) -> String {
+    let unified = nfc_normalize(&raw.replace('\\', "/"));
+    #[cfg(windows)]
+    {
+        unified.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        unified
+    }
+}
+
+/// The key for an absolute path, relative to the vault root when it lives
+/// inside it.
+fn absolute_key(vault_root: &Path, path: &Path) -> String {
+    match path.strip_prefix(vault_root) {
+        Ok(relative) => path_key(&normalize_path(relative)),
+        Err(_) => path_key(&normalize_path(path)),
+    }
+}
+
+/// Every filesystem location a stored attachment path could mean.
+///
+/// Rows are written with different bases: [`crate::attachments::import_attachment`]
+/// stores a vault-relative path, while [`crate::import::import_tree`] stores a
+/// path relative to the note's directory (e.g. `assets/pic.png`). The note
+/// directory is tried first (matching the importer that produced such rows),
+/// then the vault-relative reading; a path is only missing when neither
+/// candidate resolves to a file.
+fn candidate_paths(vault_root: &Path, note_dir: Option<&str>, stored: &str) -> Vec<PathBuf> {
     let path = Path::new(stored);
     if path.is_absolute() {
-        path.strip_prefix(vault_root)
-            .map(normalize_path)
-            .unwrap_or_else(|_| normalize_path(path))
-    } else {
-        normalize_dir(stored)
+        return vec![path.to_path_buf()];
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(note_dir) = note_dir {
+        let relative = format!("{}/{}", note_dir.trim_end_matches('/'), stored);
+        if let Some(candidate) = safe_join(vault_root, &relative) {
+            candidates.push(candidate);
+        }
+    }
+    if let Some(candidate) = safe_join(vault_root, stored) {
+        if candidates.first() != Some(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+/// Per-note cache of the note's vault-relative directory, so a vault with many
+/// rows does not walk the same ancestry once per attachment.
+struct NoteDirectories<'a> {
+    conn: &'a Connection,
+    notes_dir: String,
+    cache: HashMap<i64, Option<String>>,
+}
+
+impl<'a> NoteDirectories<'a> {
+    fn new(conn: &'a Connection, notes_dir: String) -> Self {
+        Self {
+            conn,
+            notes_dir,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// The note's directory, or `None` when the note is gone (the row then only
+    /// gets the vault-relative reading).
+    fn get(&mut self, node_id: i64) -> Option<String> {
+        if let Some(cached) = self.cache.get(&node_id) {
+            return cached.clone();
+        }
+        let directory =
+            crate::attachments::note_directory(self.conn, node_id, &self.notes_dir).ok();
+        self.cache.insert(node_id, directory.clone());
+        directory
     }
 }
 
@@ -327,13 +477,22 @@ fn safe_join(vault_root: &Path, relative: &str) -> Option<PathBuf> {
 }
 
 /// The configured notes directory, falling back to `notes`.
-fn notes_directory(vault_root: &Path) -> String {
-    Vault::open(vault_root)
+fn notes_directory(vault: &Vault) -> String {
+    vault
+        .load_config()
         .ok()
-        .and_then(|vault| vault.load_config().ok())
         .map(|config| config.notes_dir.trim().to_string())
         .filter(|dir| !dir.is_empty())
         .unwrap_or_else(|| "notes".to_string())
+}
+
+/// Map a vault error onto the attachment error surface, keeping the dedicated
+/// `PathEscape` variant the command layer already knows about.
+fn map_vault_error(error: VaultError) -> AttachmentError {
+    match error {
+        VaultError::PathEscape(path) => AttachmentError::PathEscape(path),
+        other => AttachmentError::Vault(other),
+    }
 }
 
 /// Recursively collect every file inside `dir` as an untracked candidate.
@@ -388,44 +547,104 @@ fn collect_asset_directories(vault_root: &Path, dir: &Path, out: &mut Vec<Untrac
 }
 
 /// Every file on disk that lives in a note `assets/` directory.
-fn disk_asset_files(vault_root: &Path) -> Vec<UntrackedFile> {
-    let base = safe_join(vault_root, &notes_directory(vault_root))
-        .unwrap_or_else(|| vault_root.to_path_buf());
+///
+/// The scan base is the configured notes directory. A `notes_dir` that
+/// normalizes to the vault root (`.`, `./`, an absolute path or a path with
+/// `..`) is refused instead of scanning the whole vault — that would report
+/// `.znotes/` and an export directory as untracked. The base is resolved
+/// through [`Vault::resolve`] and canonicalized, so a junction/symlink that
+/// points outside the vault is refused rather than followed.
+fn disk_asset_files(vault: &Vault) -> Result<Vec<UntrackedFile>, AttachmentError> {
+    let notes = notes_directory(vault);
+    let normalized = normalize_dir(&notes);
+    if normalized.is_empty()
+        || Path::new(&notes).is_absolute()
+        || normalized.split('/').any(|part| part == "..")
+    {
+        return Err(AttachmentError::PathEscape(PathBuf::from(notes)));
+    }
+
+    let base = vault.resolve(&normalized).map_err(map_vault_error)?;
+    if !base.exists() {
+        return Ok(Vec::new());
+    }
+    let canonical = base.canonicalize()?;
+    if !canonical.starts_with(vault.root()) {
+        return Err(AttachmentError::PathEscape(base));
+    }
+
     let mut files = Vec::new();
-    collect_asset_directories(vault_root, &base, &mut files);
+    collect_asset_directories(vault.root(), &base, &mut files);
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+    Ok(files)
 }
 
 /// Find both orphan directions between the database and the vault's disk.
 ///
-/// * `missing`: rows whose stored file does not exist;
-/// * `untracked`: files under an `assets/` directory with no matching row.
+/// * `missing`: rows whose stored file exists under neither the note-relative
+///   nor the vault-relative reading;
+/// * `untracked`: files under an `assets/` directory that no row resolves to.
 ///
 /// The scan is read-only; use [`cleanup_orphans`] to act on the report.
 pub fn find_orphan_attachments(
     conn: &Connection,
     vault_root: impl AsRef<Path>,
 ) -> Result<OrphanReport, AttachmentError> {
-    let vault_root = vault_root.as_ref();
-    let rows = all_attachments(conn)?;
+    let vault = Vault::open(vault_root.as_ref())?;
+    let vault_root = vault.root();
 
+    let rows = all_attachments(conn)?;
+    let disk = disk_asset_files(&vault)?;
+    let disk_keys: BTreeSet<String> = disk.iter().map(|file| path_key(&file.path)).collect();
+
+    let mut directories = NoteDirectories::new(conn, notes_directory(&vault));
     let mut tracked = BTreeSet::new();
     let mut missing = Vec::new();
     for row in rows {
-        tracked.insert(relative_key(vault_root, &row.path));
-        let absolute = resolve_stored(vault_root, &row.path);
-        if !absolute.is_file() {
+        let note_dir = directories.get(row.node_id);
+        let candidates = candidate_paths(vault_root, note_dir.as_deref(), &row.path);
+        let mut exists = false;
+        for candidate in &candidates {
+            let key = absolute_key(vault_root, candidate);
+            // A scanned disk file whose *normalized* key matches also counts:
+            // that is what makes a case- or Unicode-normalization-only
+            // difference (Windows) still resolve to the same file.
+            if candidate.is_file() || disk_keys.contains(&key) {
+                tracked.insert(key);
+                exists = true;
+            }
+        }
+        if !exists {
             missing.push(row);
         }
     }
 
-    let untracked = disk_asset_files(vault_root)
+    let untracked = disk
         .into_iter()
-        .filter(|file| !tracked.contains(&file.path))
+        .filter(|file| !tracked.contains(&path_key(&file.path)))
         .collect();
 
     Ok(OrphanReport { missing, untracked })
+}
+
+/// Remove one untracked file after proving it is inside the vault.
+///
+/// Both the resolution (via [`Vault::resolve`], which rejects `..` and symlink
+/// ancestors) and an explicit `canonicalize` check run before the delete, so a
+/// junction that redirects a seemingly vault-relative path outside the root is
+/// refused rather than deleted through.
+fn remove_untracked(vault: &Vault, path: &str) -> Result<(), String> {
+    let target = vault.resolve(path).map_err(|error| error.to_string())?;
+    let canonical = target
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if !canonical.starts_with(vault.root()) {
+        return Err(format!(
+            "refusing to delete a file outside the vault: {}",
+            canonical.display()
+        ));
+    }
+    fs::remove_file(&canonical).map_err(|error| error.to_string())
 }
 
 /// Delete untracked files, or rehearse the deletion with `dry_run`.
@@ -440,19 +659,18 @@ pub fn cleanup_orphans(
     vault_root: impl AsRef<Path>,
     dry_run: bool,
 ) -> Result<CleanupOutcome, AttachmentError> {
-    let vault_root = vault_root.as_ref();
-    let report = find_orphan_attachments(conn, vault_root)?;
+    let vault = Vault::open(vault_root.as_ref())?;
+    let report = find_orphan_attachments(conn, vault.root())?;
 
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     if !dry_run {
         for file in &report.untracked {
-            let absolute = resolve_stored(vault_root, &file.path);
-            match fs::remove_file(&absolute) {
+            match remove_untracked(&vault, &file.path) {
                 Ok(()) => removed.push(file.path.clone()),
-                Err(error) => failed.push(CleanupFailure {
+                Err(reason) => failed.push(CleanupFailure {
                     path: file.path.clone(),
-                    reason: error.to_string(),
+                    reason,
                 }),
             }
         }
@@ -530,4 +748,138 @@ pub fn duplicate_groups(conn: &Connection) -> Result<Vec<DuplicateGroup>, Attach
         });
     }
     Ok(groups)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Usage                                                                       */
+/* -------------------------------------------------------------------------- */
+
+/// How many notes [`attachment_usage`] reports as the largest consumers.
+pub const ATTACHMENT_USAGE_TOP_NOTES: usize = 10;
+
+/// Bytes and row count for one attachment kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentKindUsage {
+    /// Stable wire spelling (`image` | `pdf` | `audio` | `video` | `file`).
+    pub kind: String,
+    /// Total bytes of the rows of this kind.
+    pub bytes: u64,
+    /// Number of rows of this kind.
+    pub count: u32,
+}
+
+/// Bytes and row count one note owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAttachmentUsage {
+    /// The note that references the attachments.
+    pub node_id: i64,
+    /// Current title of the note (empty when the row is gone).
+    pub title: String,
+    /// Total bytes referenced by the note.
+    pub bytes: u64,
+    /// Number of attachment rows the note references.
+    pub count: u32,
+}
+
+/// Aggregate attachment usage for the manager's storage overview.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentUsage {
+    /// Bytes across every attachment row.
+    pub total_bytes: u64,
+    /// Number of attachment rows.
+    pub total_count: u32,
+    /// Per-kind totals, in the fixed `image`, `pdf`, `audio`, `video`, `file`
+    /// order; only kinds with at least one row are present.
+    pub kinds: Vec<AttachmentKindUsage>,
+    /// The notes with the most referenced bytes, largest first, capped at
+    /// [`ATTACHMENT_USAGE_TOP_NOTES`].
+    pub top_notes: Vec<NoteAttachmentUsage>,
+}
+
+/// Aggregate attachment bytes/counts overall, by kind, and by note.
+///
+/// Sizes come from the database rows (the same number the list shows), not from
+/// re-stat'ing the disk, so a missing file still contributes its recorded size
+/// and the totals match what the manager lists.
+pub fn attachment_usage(conn: &Connection) -> Result<AttachmentUsage, AttachmentError> {
+    let mut stmt = conn.prepare(
+        "SELECT a.node_id, COALESCE(n.title, ''), a.mime, a.size \
+         FROM attachments a LEFT JOIN nodes n ON n.id = a.node_id ORDER BY a.id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+
+    const KINDS: [AttachmentKind; 5] = [
+        AttachmentKind::Image,
+        AttachmentKind::Pdf,
+        AttachmentKind::Audio,
+        AttachmentKind::Video,
+        AttachmentKind::File,
+    ];
+
+    let mut total_bytes = 0u64;
+    let mut total_count = 0u64;
+    let mut kind_bytes = [0u64; 5];
+    let mut kind_counts = [0u32; 5];
+    let mut notes: HashMap<i64, (String, u64, u32)> = HashMap::new();
+
+    for row in rows {
+        let (node_id, title, mime, size) = row?;
+        let size = size.max(0) as u64;
+        total_bytes += size;
+        total_count += 1;
+
+        let kind = AttachmentKind::from_mime(mime.as_deref());
+        let index = KINDS
+            .iter()
+            .position(|candidate| *candidate == kind)
+            .unwrap_or(4);
+        kind_bytes[index] += size;
+        kind_counts[index] += 1;
+
+        let entry = notes.entry(node_id).or_insert((title, 0, 0));
+        entry.1 += size;
+        entry.2 += 1;
+    }
+
+    let kinds = KINDS
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| kind_counts[*index] > 0)
+        .map(|(index, kind)| AttachmentKindUsage {
+            kind: kind.as_str().to_string(),
+            bytes: kind_bytes[index],
+            count: kind_counts[index],
+        })
+        .collect();
+
+    let mut top_notes: Vec<NoteAttachmentUsage> = notes
+        .into_iter()
+        .map(|(node_id, (title, bytes, count))| NoteAttachmentUsage {
+            node_id,
+            title,
+            bytes,
+            count,
+        })
+        .collect();
+    top_notes.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    top_notes.truncate(ATTACHMENT_USAGE_TOP_NOTES);
+
+    Ok(AttachmentUsage {
+        total_bytes,
+        total_count: u32::try_from(total_count).unwrap_or(u32::MAX),
+        kinds,
+        top_notes,
+    })
 }

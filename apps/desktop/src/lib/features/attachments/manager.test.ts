@@ -10,6 +10,7 @@ import {
   kindForMime,
   matchesFilter,
   toWireFilter,
+  usageShare,
   type AttachmentFilter,
 } from './manager';
 import type { AttachmentEntryDto } from '../../ipc/bindings';
@@ -164,5 +165,24 @@ describe('groupByHash', () => {
     expect(groupByHash([entry({ hash: 'a' }), entry({ hash: 'b' })])).toEqual([]);
     expect(groupByHash([])).toEqual([]);
     expect(duplicateRowCount([])).toBe(0);
+  });
+});
+
+describe('usageShare', () => {
+  it('computes the fraction of total bytes', () => {
+    expect(usageShare(25, 100)).toBe(0.25);
+    expect(usageShare(100, 100)).toBe(1);
+  });
+
+  it('degrades empty and invalid buckets to zero', () => {
+    expect(usageShare(0, 100)).toBe(0);
+    expect(usageShare(10, 0)).toBe(0);
+    expect(usageShare(10, -5)).toBe(0);
+    expect(usageShare(Number.NaN, 100)).toBe(0);
+    expect(usageShare(10, Number.POSITIVE_INFINITY)).toBe(0);
+  });
+
+  it('clamps a bucket larger than the total', () => {
+    expect(usageShare(150, 100)).toBe(1);
   });
 });

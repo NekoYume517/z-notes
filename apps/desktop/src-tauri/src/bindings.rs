@@ -56,6 +56,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::attachments::find_orphan_attachments,
             crate::commands::attachments::cleanup_orphans,
             crate::commands::attachments::list_duplicate_attachments,
+            crate::commands::attachments::attachment_usage,
             crate::commands::write::write_note,
             crate::commands::write::save_draft,
             crate::commands::write::read_draft,

@@ -437,6 +437,72 @@ impl From<core_manage::DuplicateGroup> for DuplicateGroupDto {
     }
 }
 
+/// Bytes and row count for one attachment kind.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct AttachmentKindUsageDto {
+    /// `image` | `pdf` | `audio` | `video` | `file`.
+    pub kind: String,
+    /// Total bytes of the rows of this kind (`f64` keeps specta from exporting
+    /// a BigInt-style `u64`; attachment totals stay far below 2^53).
+    pub bytes: f64,
+    /// Number of rows of this kind.
+    pub count: u32,
+}
+
+/// Bytes and row count one note owns.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct NoteAttachmentUsageDto {
+    /// The note that references the attachments.
+    pub node_id: i32,
+    /// Current title of the note.
+    pub title: String,
+    /// Total bytes referenced by the note.
+    pub bytes: f64,
+    /// Number of attachment rows the note references.
+    pub count: u32,
+}
+
+/// Aggregate attachment usage for the manager's storage overview.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
+pub struct AttachmentUsageDto {
+    /// Bytes across every attachment row.
+    pub total_bytes: f64,
+    /// Number of attachment rows.
+    pub total_count: u32,
+    /// Per-kind totals (only kinds with at least one row).
+    pub kinds: Vec<AttachmentKindUsageDto>,
+    /// The notes referencing the most bytes, largest first.
+    pub top_notes: Vec<NoteAttachmentUsageDto>,
+}
+
+impl From<core_manage::AttachmentUsage> for AttachmentUsageDto {
+    fn from(usage: core_manage::AttachmentUsage) -> Self {
+        Self {
+            total_bytes: usage.total_bytes as f64,
+            total_count: usage.total_count,
+            kinds: usage
+                .kinds
+                .into_iter()
+                .map(|kind| AttachmentKindUsageDto {
+                    kind: kind.kind,
+                    bytes: kind.bytes as f64,
+                    count: kind.count,
+                })
+                .collect(),
+            top_notes: usage
+                .top_notes
+                .into_iter()
+                .map(|note| NoteAttachmentUsageDto {
+                    node_id: note.node_id as i32,
+                    title: note.title,
+                    bytes: note.bytes as f64,
+                    count: note.count,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Parse the wire kind spelling into the core filter value.
 fn parse_kind(raw: Option<&str>) -> Result<Option<AttachmentKind>, AppError> {
     let Some(kind) = raw.map(str::trim).filter(|kind| !kind.is_empty()) else {
@@ -529,4 +595,12 @@ pub fn list_duplicate_attachments(db_path: String) -> Result<Vec<DuplicateGroupD
     let conn = open_db(&db_path).map_err(map_open_error)?;
     let groups = core_manage::duplicate_groups(&conn).map_err(map_attachment_error)?;
     Ok(groups.into_iter().map(DuplicateGroupDto::from).collect())
+}
+
+/// Aggregate attachment bytes/counts overall, by kind, and by top notes.
+#[tauri::command]
+pub fn attachment_usage(db_path: String) -> Result<AttachmentUsageDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let usage = core_manage::attachment_usage(&conn).map_err(map_attachment_error)?;
+    Ok(usage.into())
 }

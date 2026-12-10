@@ -55,9 +55,10 @@ use crate::vault::{Vault, VaultError};
 pub mod manage;
 
 pub use manage::{
-    cleanup_orphans, duplicate_groups, find_orphan_attachments, list_attachments,
-    AttachmentEntry, AttachmentFilter, AttachmentList, CleanupFailure, CleanupOutcome,
-    DuplicateGroup, OrphanReport, UntrackedFile, DEFAULT_ATTACHMENT_PAGE_SIZE,
+    attachment_usage, cleanup_orphans, duplicate_groups, find_orphan_attachments, list_attachments,
+    AttachmentEntry, AttachmentFilter, AttachmentKindUsage, AttachmentList, AttachmentUsage,
+    CleanupFailure, CleanupOutcome, DuplicateGroup, NoteAttachmentUsage, OrphanReport,
+    UntrackedFile, ATTACHMENT_USAGE_TOP_NOTES, DEFAULT_ATTACHMENT_PAGE_SIZE,
     MAX_ATTACHMENT_PAGE_SIZE,
 };
 

@@ -4,7 +4,8 @@
 // itself. It exposes:
 //
 // * the IPC calls (`listAttachments` / `findOrphans` / `cleanupOrphans` /
-//   `listDuplicateGroups`) wrapped in a typed `AttachmentManagerApi`;
+//   `listDuplicateGroups` / `attachmentUsage`) wrapped in a typed
+//   `AttachmentManagerApi`;
 // * pure helpers for the view: filtering by note/kind/size, grouping rows by
 //   content hash, and formatting byte sizes.
 //
@@ -18,6 +19,7 @@ import type {
   AttachmentEntryDto,
   AttachmentFilterDto_Deserialize,
   AttachmentListDto,
+  AttachmentUsageDto,
   CleanupResultDto,
   DuplicateGroupDto,
   OrphanReportDto,
@@ -144,6 +146,22 @@ export function duplicateRowCount(groups: readonly DuplicateGroupDto[]): number 
   return groups.reduce((total, group) => total + group.attachments.length, 0);
 }
 
+/**
+ * Fraction (0–1) of the total bytes held by one usage bucket.
+ *
+ * Guards division by an empty vault and clamps a bucket larger than the total
+ * (which cannot happen from the backend, but keeps a progress bar safe).
+ */
+export function usageShare(
+  bytes: number | null | undefined,
+  totalBytes: number | null | undefined,
+): number {
+  if (typeof bytes !== 'number' || typeof totalBytes !== 'number') return 0;
+  if (!Number.isFinite(bytes) || !Number.isFinite(totalBytes)) return 0;
+  if (bytes <= 0 || totalBytes <= 0) return 0;
+  return Math.min(1, bytes / totalBytes);
+}
+
 /** Convert the camelCase UI filter to the wire filter (snake_case, optional). */
 export function toWireFilter(
   filter: AttachmentFilter = {},
@@ -181,6 +199,8 @@ export interface AttachmentManagerApi {
   cleanupOrphans(dbPath: string, dryRun: boolean): Promise<CleanupResultDto>;
   /** Content-duplicate groups (rows sharing one hash). */
   listDuplicateGroups(dbPath: string): Promise<DuplicateGroupDto[]>;
+  /** Aggregate bytes/counts overall, by kind, and by top notes. */
+  attachmentUsage(dbPath: string): Promise<AttachmentUsageDto>;
 }
 
 /** Build an `AttachmentManagerApi` over the generated Tauri commands. */
@@ -198,6 +218,9 @@ export function createAttachmentManagerApi(): AttachmentManagerApi {
     },
     async listDuplicateGroups(dbPath) {
       return unwrap(await commands.listDuplicateAttachments(dbPath));
+    },
+    async attachmentUsage(dbPath) {
+      return unwrap(await commands.attachmentUsage(dbPath));
     },
   };
 }
