@@ -1832,7 +1832,7 @@
       "id": "N76",
       "title": "编辑器内双链补全与悬停预览",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "输入 [[ 弹出标题补全，悬停链接显示笔记预览",
       "contract": "编辑器中输入 [[ 触发候选浮层（复用 linkLogic 的 findLinkTrigger/rankCompletions，候选来自 completeLinks），上下键选择、回车插入 [[标题]]、Esc 关闭；鼠标悬停已有双链显示 NoteHoverPreview 卡片（延迟 300ms 显示，移开关闭，卡片内可点击跳转）；补全浮层与预览卡片都可键盘操作且有可见 focus；不影响普通输入延迟（p95 <16ms）",
       "files": [
@@ -1846,8 +1846,8 @@
         "N17"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor src/lib/features/links && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
-      "commit": "",
-      "note": "返工提交 14245f2：悬停改 80ms 节流 mousemove + 坐标命中、标题清洗、[[[[ 合并、IME 与 Dialog 对齐；先红后修 15 条（旧版全失败）；636 定向 / 1099 全量"
+      "commit": "14245f2",
+      "note": "复核通过（两轮）：[[ 补全 + 悬停命中；636/1099 测试、首屏 49.93KB。时序打磨（持续移动不关、跨链接残留、坐标边界测试）转 N80"
     },
     {
       "id": "N77",
@@ -1915,6 +1915,27 @@
       "accept": "",
       "commit": "",
       "note": "图外任务（N78 发现）"
+    },
+    {
+      "id": "N80",
+      "title": "悬停预览时序打磨",
+      "type": "task",
+      "status": "align",
+      "goal": "修悬停卡片的关闭时机与跨链接残留，并补坐标边界测试",
+      "contract": "离开链接后在持续移动时也应 200ms 关闭（关闭计时器不因未命中移动而重置）；A→B 直接移动时先清空旧卡片再走 B 的 dwell；posAtCoords 的 inside 标志要检查，指针在文字外侧空白不弹卡；补测试：span.start-1 与 span.end 相邻坐标不命中、持续移动关闭、跨链接不残留、纯 dwell 待定时滚动取消",
+      "files": [
+        "apps/desktop/src/lib/features/editor/{Editor.svelte",
+        "linkPlugin.ts",
+        "linkPlugin.test.ts}"
+      ],
+      "readonly": [],
+      "deps": [
+        "N76"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
+      "commit": "",
+      "note": "图外任务（N76）",
+      "parent": "N76"
     }
   ]
 }
