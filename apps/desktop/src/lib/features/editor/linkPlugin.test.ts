@@ -54,6 +54,7 @@ import {
   completionTransaction,
   createLinkPlugin,
   linkTarget,
+  sanitizeLinkTitle,
   suggestionKeyAction,
   wikiLinkAt,
   wikiLinkSpan,
@@ -155,6 +156,20 @@ describe('completionTargetAt', () => {
     );
     expect(completionTargetAt(atEnd)).toBeNull();
   });
+
+  it('consumes a run of opening brackets so no unclosed [[ is left behind', () => {
+    // `[[[[` must be replaced as a whole: keeping only the last `[[` would
+    // leave `[[[[T]]` behind.
+    expect(completionTargetAt(stateAt('[[[['))).toEqual({ from: 1, to: 5, query: '' });
+  });
+
+  it('keeps a leading embed marker when consuming the bracket run', () => {
+    expect(completionTargetAt(stateAt('![[[['))).toEqual({ from: 2, to: 6, query: '' });
+  });
+
+  it('does not swallow unrelated text before the trigger', () => {
+    expect(completionTargetAt(stateAt('[[A[['))).toEqual({ from: 4, to: 6, query: '' });
+  });
 });
 
 describe('completionTransaction', () => {
@@ -184,6 +199,26 @@ describe('completionTransaction', () => {
     });
     expect(undid).toBe(true);
     expect(state.doc.textContent).toBe('参见 [[项');
+  });
+
+  it('sanitises a dirty title so the inserted link cannot be broken', () => {
+    const state = stateAt('参见 [[项');
+    const target = completionTargetAt(state)!;
+    const next = state.apply(completionTransaction(state, target, '项目]]计划\n续'));
+    expect(next.doc.textContent).toBe('参见 [[项目 计划 续]]');
+    expect(next.doc.textContent).not.toContain(']]计划');
+  });
+});
+
+describe('sanitizeLinkTitle', () => {
+  it('removes closing brackets and flattens line breaks', () => {
+    expect(sanitizeLinkTitle('A]]B')).toBe('A B');
+    expect(sanitizeLinkTitle('A\nB\r\nC')).toBe('A B C');
+    expect(sanitizeLinkTitle('  A\t\tB  ')).toBe('A B');
+  });
+
+  it('removes nested openers as well (they also break the span scan)', () => {
+    expect(sanitizeLinkTitle('A[[B')).toBe('A B');
   });
 });
 
@@ -322,6 +357,76 @@ describe('link autocomplete plugin', () => {
     expect(controller.snapshot().open).toBe(true);
   });
 
+  it('ignores keys during, and just after, an IME composition', async () => {
+    const completeLinks = vi.fn(async () => [{ note_id: 42, title: '项目计划' }]);
+    const { view, controller } = makeEditor(completeLinks);
+
+    view.dispatch(view.state.tr.insertText('[[项'));
+    await vi.waitFor(() => expect(controller.snapshot().open).toBe(true));
+
+    // Composition in progress: Enter belongs to the input method.
+    view.dom.dispatchEvent(new CompositionEvent('compositionstart'));
+    press(view, 'Enter');
+    expect(view.state.doc.textContent).toBe('[[项');
+    expect(controller.snapshot().open).toBe(true);
+
+    // WebKit ends the composition and reports the next keys as not composing.
+    // During the grace period the popup must not react — and the key must not
+    // fall through to the editor either (that would insert a newline or move
+    // the caret right after the committed text).
+    view.dom.dispatchEvent(new CompositionEvent('compositionend'));
+    press(view, 'ArrowDown');
+    expect(controller.snapshot().active).toBe(0);
+    press(view, 'Enter');
+    expect(view.state.doc.textContent).toBe('[[项');
+    expect(controller.snapshot().open).toBe(true);
+
+    // Once the grace period (and ProseMirror's own 200 ms Safari composition
+    // guard in jsdom) is over, Enter accepts as usual.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    press(view, 'Enter');
+    expect(view.state.doc.textContent).toBe('[[项目计划]]');
+  });
+
+  it('ignores the legacy keyCode 229 IME signal', async () => {
+    const completeLinks = vi.fn(async () => [{ note_id: 42, title: '项目计划' }]);
+    const { view, controller } = makeEditor(completeLinks);
+
+    view.dispatch(view.state.tr.insertText('[[项'));
+    await vi.waitFor(() => expect(controller.snapshot().open).toBe(true));
+
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'keyCode', { value: 229 });
+    view.dom.dispatchEvent(event);
+
+    expect(view.state.doc.textContent).toBe('[[项');
+    expect(controller.snapshot().open).toBe(true);
+  });
+
+  it('inserts a sanitised title for a candidate that contains ]] or a newline', async () => {
+    const completeLinks = vi.fn(async () => [{ note_id: 5, title: 'A]]B\nC' }]);
+    const { view, controller } = makeEditor(completeLinks);
+
+    view.dispatch(view.state.tr.insertText('[[A'));
+    await vi.waitFor(() => expect(controller.snapshot().open).toBe(true));
+
+    press(view, 'Enter');
+
+    expect(view.state.doc.textContent).toBe('[[A B C]]');
+  });
+
+  it('replaces the whole [[ run when accepting, leaving a closed link', async () => {
+    const completeLinks = vi.fn(async () => [{ note_id: 42, title: '项目计划' }]);
+    const { view, controller } = makeEditor(completeLinks);
+
+    view.dispatch(view.state.tr.insertText('[[[['));
+    await vi.waitFor(() => expect(controller.snapshot().open).toBe(true));
+
+    press(view, 'Enter');
+
+    expect(view.state.doc.textContent).toBe('[[项目计划]]');
+  });
+
   it('stays closed when no candidates match', async () => {
     const completeLinks = vi.fn(async () => []);
     const { view, controller } = makeEditor(completeLinks);
@@ -438,5 +543,169 @@ describe('Editor [[ completion', () => {
     expect(surface!.textContent).toContain('[[项目计划]]');
     expect(target.querySelector('.znote-link-menu')).toBeNull();
     expect(completeLinks).toHaveBeenCalledWith('/vault.db', '', 8);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Editor hover preview (real mount + real mousemove)                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The wiki link `[[项目计划]]` in `前 [[项目计划]] 后` (text offsets 2–10).
+ * `linkPos` is a document position inside it; `plainPos` is on `前`.
+ */
+const HOVER_DOC = '前 [[项目计划]] 后';
+const LINK_POS = 1 + 5;
+const PLAIN_POS = 1;
+
+describe('Editor hover preview', () => {
+  // jsdom has no layout engine, so `posAtCoords` cannot resolve an element from
+  // coordinates. The pointer's document position is therefore supplied by the
+  // test; everything after that (mousemove wiring, hit test, timers, card and
+  // its handlers) is the real code under a real mounted Editor.
+  let pointerPos = PLAIN_POS;
+  let posSpy: { mockRestore(): void } | null = null;
+
+  function hoverApi(onopenlink?: (noteId: number) => void) {
+    const completeLinks = vi.fn(async (_dbPath: string, _query: string) => [
+      { note_id: 9, title: '项目计划' },
+    ]);
+    const api = linksApiStub({
+      completeLinks,
+      notePreview: async () => ({ id: 9, title: '项目计划', excerpt: '预览正文' }),
+    });
+    return { api, onopenlink };
+  }
+
+  async function mountHoverEditor(options: { withOpenLink?: boolean } = {}) {
+    pointerPos = PLAIN_POS;
+    posSpy = vi.spyOn(EditorView.prototype, 'posAtCoords').mockImplementation(() => ({
+      pos: pointerPos,
+      inside: -1,
+      affinity: 0,
+    }));
+    cleanup.push(() => {
+      posSpy?.mockRestore();
+      posSpy = null;
+    });
+
+    const opened: number[] = [];
+    const { api } = hoverApi();
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const props: Record<string, unknown> = {
+      initialDoc: editorSchema.node('doc', null, [
+        editorSchema.node('paragraph', null, [editorSchema.text(HOVER_DOC)]),
+      ]),
+      dbPath: '/vault.db',
+      linkApi: api,
+    };
+    if (options.withOpenLink) {
+      props.onopenlink = (noteId: number) => opened.push(noteId);
+    }
+    const instance = mount(Editor as never, { target, props: props as never });
+    flushSync();
+    cleanup.push(() => {
+      unmount(instance);
+      target.remove();
+    });
+
+    await vi.waitFor(() =>
+      expect(target.querySelector('[data-linkready="true"]')).not.toBeNull(),
+    );
+    const surface = target.querySelector<HTMLElement>('.ProseMirror');
+    expect(surface).not.toBeNull();
+    return { target, surface: surface!, opened };
+  }
+
+  /** A real mousemove over the surface, resolving to `pos` via the stub. */
+  function move(surface: HTMLElement, pos: number): void {
+    pointerPos = pos;
+    surface.dispatchEvent(
+      new MouseEvent('mousemove', { bubbles: true, clientX: 10, clientY: 10 }),
+    );
+  }
+
+  function hoverCard(target: HTMLElement): Element | null {
+    return target.querySelector('.znote-link-hover');
+  }
+
+  async function openHover(target: HTMLElement, surface: HTMLElement): Promise<Element> {
+    move(surface, LINK_POS);
+    await vi.waitFor(() => expect(hoverCard(target)).not.toBeNull(), { timeout: 3000 });
+    return hoverCard(target)!;
+  }
+
+  it('opens after a 300 ms dwell when the pointer moves within a paragraph', async () => {
+    const { target, surface } = await mountHoverEditor();
+
+    move(surface, LINK_POS);
+    // Not on the first mousemove: the 300 ms dwell has not elapsed yet.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    flushSync();
+    expect(hoverCard(target)).toBeNull();
+
+    await vi.waitFor(() => expect(hoverCard(target)).not.toBeNull(), { timeout: 3000 });
+  });
+
+  it('closes 200 ms after moving off the link while staying in the paragraph', async () => {
+    const { target, surface } = await mountHoverEditor();
+    await openHover(target, surface);
+
+    // Horizontal move inside the same textblock: no mouseover/mouseout fires,
+    // so only a hit-tested mousemove can close the card.
+    move(surface, PLAIN_POS);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    flushSync();
+    expect(hoverCard(target)).not.toBeNull();
+
+    await vi.waitFor(() => expect(hoverCard(target)).toBeNull(), { timeout: 1500 });
+  });
+
+  it('keeps the card open while the pointer is on it', async () => {
+    const { target, surface } = await mountHoverEditor();
+    const card = await openHover(target, surface);
+
+    // Leaving the editing surface starts the close grace; entering the card
+    // (rendered beside it) cancels it.
+    surface.dispatchEvent(new MouseEvent('mouseleave'));
+    card.dispatchEvent(new MouseEvent('mouseenter'));
+
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    flushSync();
+    expect(hoverCard(target)).not.toBeNull();
+  });
+
+  it('closes the card on scroll', async () => {
+    const { target, surface } = await mountHoverEditor();
+    await openHover(target, surface);
+
+    const section = target.querySelector<HTMLElement>('.znote-surface');
+    section!.dispatchEvent(new Event('scroll'));
+    flushSync();
+
+    expect(hoverCard(target)).toBeNull();
+  });
+
+  it('tolerates a card click when onopenlink was not provided', async () => {
+    const { target, surface } = await mountHoverEditor();
+    const card = await openHover(target, surface);
+
+    expect(() => {
+      card.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      flushSync();
+    }).not.toThrow();
+    expect(hoverCard(target)).toBeNull();
+  });
+
+  it('opens the note through onopenlink when the card is clicked', async () => {
+    const { target, surface, opened } = await mountHoverEditor({ withOpenLink: true });
+    const card = await openHover(target, surface);
+
+    card.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    flushSync();
+
+    expect(opened).toEqual([9]);
+    expect(hoverCard(target)).toBeNull();
   });
 });

@@ -201,6 +201,9 @@
   /** Wiki-link autocomplete (N76), loaded lazily after mount. */
   const HOVER_OPEN_DELAY = 300;
   const HOVER_CLOSE_DELAY = 200;
+  /** Hit tests run at most once per this interval while the pointer moves. */
+  const HOVER_MOVE_THROTTLE = 80;
+  let lastHitTestAt = 0;
   let linkKit: typeof import('./linkPlugin') | null = null;
   let linkController: LinkCompletionController | null = null;
   let linkReady = $state(false);
@@ -504,10 +507,12 @@
   function armHover(hit: WikiLinkHit): void {
     const key = `${hit.from}:${hit.title}`;
     cancelHoverClose();
-    cancelHoverOpen();
-    if (hover !== null && hoverKey === key) {
+    // Moving inside the same link must neither restart the dwell timer nor
+    // replace the card that is already showing.
+    if (hoverKey === key && (hover !== null || hoverTimer !== undefined)) {
       return;
     }
+    cancelHoverOpen();
     const token = ++hoverToken;
     hoverKey = key;
     hoverTimer = setTimeout(() => {
@@ -545,11 +550,20 @@
     hover = { noteId, left, top };
   }
 
-  function onSurfaceMouseOver(event: MouseEvent): void {
+  /**
+   * Wiki links are plain text, not wrapped in an element, so `mouseover` only
+   * fires when the pointer crosses a block boundary — moving horizontally
+   * inside one paragraph produces none. The pointer is therefore hit-tested
+   * from a throttled `mousemove` instead (no document/decoration changes).
+   */
+  function onSurfaceMouseMove(event: MouseEvent): void {
     lastPointer = { x: event.clientX, y: event.clientY };
+    const now = Date.now();
+    if (now - lastHitTestAt < HOVER_MOVE_THROTTLE) return;
     const v = view;
     const kit = linkKit;
     if (!v || !kit) return;
+    lastHitTestAt = now;
     let pos: number | null = null;
     try {
       pos = v.posAtCoords({ left: event.clientX, top: event.clientY })?.pos ?? null;
@@ -557,16 +571,23 @@
       // No layout engine (jsdom) — nothing to hover.
       return;
     }
-    if (pos === null) {
-      scheduleHoverClose();
+    const hit = pos === null ? null : kit.wikiLinkAt(v.state, pos);
+    if (hit) {
+      armHover(hit);
       return;
     }
-    const hit = kit.wikiLinkAt(v.state, pos);
-    if (!hit) {
+    // Miss: start the close grace only when something is armed or showing, so
+    // ordinary pointer movement around the document starts no timers at all.
+    if (hover !== null || hoverTimer !== undefined || hoverKey !== null) {
       scheduleHoverClose();
-      return;
     }
-    armHover(hit);
+  }
+
+  /** Leaving the surface (e.g. onto the card) starts the close grace. */
+  function onSurfaceMouseLeave(): void {
+    if (hover !== null || hoverTimer !== undefined || hoverKey !== null) {
+      scheduleHoverClose();
+    }
   }
 
   function onSurfaceScroll(): void {
@@ -694,14 +715,14 @@
             if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
             return false;
           },
-          mouseover(_view, event) {
-            onSurfaceMouseOver(event);
+          mousemove(_view, event) {
+            onSurfaceMouseMove(event);
             return false;
           },
-          mouseout() {
+          mouseleave() {
             // Leaving the surface starts the 200 ms close grace; the hover card
             // (rendered outside the surface) cancels it on mouseenter.
-            scheduleHoverClose();
+            onSurfaceMouseLeave();
             return false;
           },
         },

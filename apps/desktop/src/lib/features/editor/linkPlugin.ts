@@ -81,7 +81,30 @@ export function completionTargetAt(state: EditorState): CompletionTarget | null 
   if (!trigger) {
     return null;
   }
-  return { from: $from.start() + trigger.start, to: $from.pos, query: trigger.query };
+  // `[[[[` (and longer runs): `findLinkTrigger` keeps the last `[[`, but
+  // replacing only that would leave the preceding `[[` unclosed. Consume the
+  // whole run of openers (a leading `!` embed marker stays outside it).
+  let start = trigger.start;
+  while (start >= 2 && before.slice(start - 2, start) === '[[') {
+    start -= 2;
+  }
+  return { from: $from.start() + start, to: $from.pos, query: trigger.query };
+}
+
+/**
+ * Make a candidate title safe to wrap in `[[…]]`.
+ *
+ * Bracket pairs (either direction) would terminate or re-open the span the
+ * Markdown scanner looks for, and a line break would split it across blocks —
+ * both produce a link that no longer round-trips. They are replaced with a
+ * space; runs of whitespace collapse so the result reads naturally.
+ */
+export function sanitizeLinkTitle(title: string): string {
+  return title
+    .replace(/[\r\n\u2028\u2029]+/g, ' ')
+    .replace(/\[\[|\]\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
@@ -94,7 +117,9 @@ export function completionTransaction(
   target: CompletionTarget,
   title: string,
 ): Transaction {
-  const label = `[[${title}]]`;
+  // Sanitised here as well as at the accept site so every caller (plugin,
+  // host code, tests) can never write an unclosed or split `[[…]]` span.
+  const label = `[[${sanitizeLinkTitle(title)}]]`;
   const tr = state.tr.insertText(label, target.from, target.to);
   tr.setSelection(TextSelection.create(tr.doc, target.from + label.length));
   return tr;
@@ -312,6 +337,18 @@ export function createLinkPlugin(options: LinkPluginOptions): LinkCompletionCont
   let current: LinkSuggestionState = EMPTY_SNAPSHOT;
   const resolved = new Map<string, number>();
 
+  // IME tracking, aligned with `components/Dialog.svelte`: WebKit can report the
+  // Enter that commits a composition with `isComposing === false`, so Enter is
+  // ignored for a short grace period after `compositionend`, and the legacy
+  // `keyCode === 229` signal is honoured as well.
+  const COMPOSITION_GRACE_MS = 50;
+  let composing = false;
+  let ignoreKeysUntil = 0;
+
+  function compositionGraceActive(): boolean {
+    return composing || Date.now() < ignoreKeysUntil;
+  }
+
   const clearTimer = (): void => {
     if (timer !== null) {
       clearTimeout(timer);
@@ -386,6 +423,11 @@ export function createLinkPlugin(options: LinkPluginOptions): LinkCompletionCont
     if (!ps?.target) {
       return false;
     }
+    // A title made only of brackets / whitespace would insert `[[]]`; refuse it
+    // rather than write a link the Markdown scanner can never resolve.
+    if (sanitizeLinkTitle(item.title).length === 0) {
+      return false;
+    }
     // One transaction: the replacement and the caret move undo together.
     target.dispatch(completionTransaction(target.state, ps.target, item.title));
     onAccept?.(item);
@@ -442,13 +484,34 @@ export function createLinkPlugin(options: LinkPluginOptions): LinkCompletionCont
       },
     },
     props: {
+      handleDOMEvents: {
+        compositionstart() {
+          composing = true;
+          return false;
+        },
+        compositionend() {
+          composing = false;
+          ignoreKeysUntil = Date.now() + COMPOSITION_GRACE_MS;
+          return false;
+        },
+      },
       handleKeyDown(target: EditorView, event: KeyboardEvent): boolean {
-        // IME candidates (Chinese/Japanese input) own Enter/Escape while composing.
-        if (event.isComposing) return false;
+        // IME candidates (Chinese/Japanese input) own Enter/Escape while
+        // composing. `keyCode === 229` is the legacy signal, honoured like
+        // `components/Dialog.svelte` does, for webviews that omit isComposing.
+        if (event.isComposing || event.keyCode === 229) return false;
         const ps = key.getState(target.state);
         if (!ps || ps.items.length === 0) return false;
         const action = suggestionKeyAction(event.key, true);
         if (!action) return false;
+        if (compositionGraceActive()) {
+          // WebKit can report the Enter that commits a composition as
+          // `isComposing === false`. Swallow our keys for a short grace period
+          // so that Enter neither accepts the suggestion nor falls through to
+          // the editor (which would insert a newline after the committed text).
+          event.preventDefault();
+          return true;
+        }
         // Enter/Tab with a modifier belongs to the editor (hard break, …).
         if (action === 'accept' && (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey)) {
           return false;
@@ -479,6 +542,8 @@ export function createLinkPlugin(options: LinkPluginOptions): LinkCompletionCont
         },
         destroy() {
           view = null;
+          composing = false;
+          ignoreKeysUntil = 0;
           clearTimer();
           if (current.open || current.items.length > 0) {
             current = EMPTY_SNAPSHOT;
