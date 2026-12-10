@@ -1114,7 +1114,7 @@
       "id": "N46",
       "title": "安装包体积实测与 CI 依赖清理",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "确认 NSIS 安装包不因 export_bindings 超 6MB，并清理 ubuntu 依赖步骤",
       "contract": "已实测：release + NSIS 安装包 2.11 MiB（2,215,426 B），门禁 6 MiB 通过；主 exe 4.3 MiB，export_bindings.exe 2.8 MiB 虽被打入安装包但 LZMA 压缩后仍远低于门禁，无需 required-features 排除。剩余工作：ci.yml 删除 libappindicator3-dev 的失效条件分支与错误注释，补 DEBIAN_FRONTEND=noninteractive，可选把 ubuntu-latest 固定为 ubuntu-24.04",
       "files": [
@@ -1130,8 +1130,8 @@
         "N5"
       ],
       "accept": "node scripts/bench-size.mjs --bundle target/release-measure/release/bundle/nsis && cargo metadata --no-deps --format-version 1 >/dev/null",
-      "commit": "",
-      "note": "提交 bfdf308：ubuntu 固定 24.04、DEBIAN_FRONTEND=noninteractive、删除失效 libappindicator3 分支；bench-size pass"
+      "commit": "bfdf308",
+      "note": "复核通过：ubuntu 固定 24.04、DEBIAN_FRONTEND、删除冗余分支；bench-size 实测安装包 2.15MiB"
     },
     {
       "id": "N47",
@@ -1186,6 +1186,26 @@
       "accept": "cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "",
       "note": "图外任务（N45）"
+    },
+    {
+      "id": "N49",
+      "title": "修复 size-gate 取包路径导致门禁静默跳过",
+      "type": "task",
+      "status": "doing",
+      "goal": "让 CI 的安装包体积门禁真正生效，而不是找不到包就 exit 0",
+      "contract": "bench-size 的 --bundle 支持递归查找（或上传侧收窄为单一祖先路径），使 CI 下载后的嵌套路径能被找到；找不到安装包时以 --require-installer 模式 fail 而非静默 skip；补脚本测试：嵌套目录能命中、空目录在 require 模式下 exit 1",
+      "files": [
+        "scripts/bench-size.mjs",
+        ".github/workflows/ci.yml"
+      ],
+      "readonly": [],
+      "deps": [
+        "N5",
+        "N46"
+      ],
+      "accept": "node scripts/bench-size.mjs --bundle target/release-measure/release/bundle/nsis --require-installer",
+      "commit": "",
+      "note": "派发：递归查找与 require 模式"
     }
   ]
 }
