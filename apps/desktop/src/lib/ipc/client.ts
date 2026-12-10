@@ -38,6 +38,7 @@ const ERROR_CODE_MESSAGES: Record<ErrorCode, string> = {
   IO: 'A storage operation failed.',
   INVALID_QUERY: 'The request was invalid.',
   INTERNAL: 'An unexpected internal error occurred.',
+  TOO_LARGE: '文件过大，无法添加。',
 };
 
 /** Returns the stable description associated with an error code. */

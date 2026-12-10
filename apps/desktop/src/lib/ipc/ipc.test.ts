@@ -31,7 +31,14 @@ function fakeInvoker(respond: (name: string | null) => Envelope): {
   return { invoker, calls };
 }
 
-const ALL_CODES: ErrorCode[] = ['NOT_FOUND', 'CONFLICT', 'IO', 'INVALID_QUERY', 'INTERNAL'];
+const ALL_CODES: ErrorCode[] = [
+  'NOT_FOUND',
+  'CONFLICT',
+  'IO',
+  'INVALID_QUERY',
+  'INTERNAL',
+  'TOO_LARGE',
+];
 
 describe('error code → message mapping', () => {
   it('covers every stable error code with a non-empty message', () => {
