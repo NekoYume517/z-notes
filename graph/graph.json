@@ -766,7 +766,7 @@
       "id": "N30",
       "title": "客户端同步状态机与状态 UI",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现离线队列、重连退避与已同步/待上传/冲突状态可视化",
       "contract": "客户端同步状态机：idle/connecting/syncing/offline/error 五态与迁移；离线队列持久化并在重连后按序补传；状态 UI 显示当前状态、待传数量与最近一次同步时间；冲突/失败给出可操作提示；补测试：状态迁移、队列持久化与补传、断开重连、错误恢复",
       "files": [
@@ -780,7 +780,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync && cargo test -p znotes-core --test sync_state",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 f266518：五态状态机 + 显式迁移表、TOML 离线队列（原子写、FIFO、同文档合并）、退避重连、sync 四命令与状态事件；sync_state 18 / core 372 通过；传输层为显式接缝、状态组件未挂载（AppShell 归 N23）",
       "parent": "N28"
     },
     {
@@ -1997,6 +1997,29 @@
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/export src/lib/features/palette && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "10f45a6",
       "note": "复核通过（两轮）：导出导入入口 + 可取消 + 路径护栏；未做：导出目标==vault 根的保护（风险低，记为后续）"
+    },
+    {
+      "id": "N83",
+      "title": "同步传输层接入与状态挂载",
+      "type": "task",
+      "status": "align",
+      "goal": "把同步状态机接到真实的 znotes-sync 客户端与服务器，并把状态显示挂到界面",
+      "contract": "实现 install_transport_factory 的真实传输：用 znotes-sync 的协议建立 WS 连接、发送 outbox 中的 update、接收并应用远端 update（含鉴权 token）；连接失败进入 offline 并按退避重连；把 SyncStatus 组件挂到侧栏或状态栏；补集成测试：本地改动入队→连接→服务端收到→远端改动回灌；离线→重连自动补传",
+      "files": [
+        "apps/desktop/src-tauri/src/commands/sync.rs",
+        "apps/desktop/src/lib/features/sync/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "crates/znotes-sync/src/lib.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N30",
+        "N29",
+        "N31"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "图外任务（N30）"
     }
   ]
 }
