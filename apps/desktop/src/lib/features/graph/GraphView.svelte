@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
 
-  import { graphApi, loadGraph, type GraphApi } from './graphApi';
+  import { graphApi, isAbortError, loadGraph, refreshGraph, type GraphApi } from './graphApi';
   import { DEFAULT_MAX_NODES, sampleGraph, tickerShouldRun } from './graphLogic';
   import { ForceLayout } from './layout';
   import {
@@ -384,10 +384,17 @@
     });
   });
 
+  // The controller of the in-flight load, so a manual refresh can cancel it.
+  let loadController: AbortController | null = null;
+
   $effect(() => {
     const path = dbPath;
     const reader = api;
-    let cancelled = false;
+    // Aborting is what actually stops the load: the reader checks the signal
+    // between its IPC calls, so an unmounted view does not keep a huge edge
+    // list alive or land its result in dead state.
+    const controller = new AbortController();
+    loadController = controller;
     graph = null;
     sample = null;
     layout = null;
@@ -405,25 +412,59 @@
         const loaded = await loadGraph(path, reader, {
           maxNodes: limit,
           focusId: focus,
+          signal: controller.signal,
           onProgress: (done, total) => {
-            if (!cancelled) progress = { done, total };
+            progress = { done, total };
           },
         });
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         progress = null;
         graph = loaded.graph;
       } catch (cause) {
-        if (cancelled) return;
+        if (controller.signal.aborted || isAbortError(cause)) return;
         status = 'error';
         error = cause instanceof Error ? cause.message : String(cause);
       }
     })();
 
     return () => {
-      cancelled = true;
+      controller.abort();
+      if (loadController === controller) loadController = null;
       stopTicker();
     };
   });
+
+  /** Drop the cached graph and read the vault again. */
+  async function reload(): Promise<void> {
+    const path = dbPath;
+    const reader = api;
+    loadController?.abort();
+    const controller = new AbortController();
+    loadController = controller;
+    graph = null;
+    sample = null;
+    layout = null;
+    progress = null;
+    status = 'loading';
+    error = '';
+    try {
+      const loaded = await refreshGraph(path, reader, {
+        maxNodes: maxNodes,
+        focusId: noteId,
+        signal: controller.signal,
+        onProgress: (done, total) => {
+          progress = { done, total };
+        },
+      });
+      if (controller.signal.aborted) return;
+      progress = null;
+      graph = loaded.graph;
+    } catch (cause) {
+      if (controller.signal.aborted || isAbortError(cause)) return;
+      status = 'error';
+      error = cause instanceof Error ? cause.message : String(cause);
+    }
+  }
 
   onMount(() => {
     const readTheme = (): SceneTheme =>
@@ -521,6 +562,7 @@
       {/if}
     {/if}
     <span class="spacer"></span>
+    <button type="button" onclick={() => void reload()} disabled={status === 'loading'}>刷新</button>
     <button type="button" onclick={() => fitAll()} disabled={status !== 'ready'}>适应视图</button>
     <button
       type="button"

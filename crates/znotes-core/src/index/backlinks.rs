@@ -6,6 +6,8 @@
 //!
 //! * [`backlinks`] — which notes link *to* a given note (resolved edges only,
 //!   i.e. `links.dst_node_id` points at it);
+//! * [`list_all_links`] — every resolved note-to-note edge in one query, for
+//!   whole-vault consumers such as the graph view;
 //! * [`unresolved_links`] — which outgoing links of a note have no matching
 //!   note yet (`dst_node_id IS NULL`), so the UI can offer to create one;
 //! * [`complete`] — fuzzy title completion for the `[[` autocomplete popup;
@@ -84,6 +86,32 @@ pub fn backlinks(conn: &Connection, note_id: i64) -> TreeResult<Vec<Backlink>> {
             target: row.get(2)?,
         })
     })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// List every resolved note-to-note edge in the vault in one query.
+///
+/// This is the whole-vault sibling of [`backlinks`]: instead of one query per
+/// note (which costs an IPC round trip and a fresh `open_db` each time), a
+/// caller that needs the complete link graph reads it here. Rows are
+/// `(src_node_id, dst_node_id)` pairs — the note that contains the link and
+/// the note it resolves to — with self-links and edges whose source or target
+/// is soft-deleted removed, and duplicate note pairs collapsed.
+///
+/// The result is ordered by `(src_node_id, dst_node_id)` so callers (and
+/// tests) get a deterministic sequence.
+pub fn list_all_links(conn: &Connection) -> TreeResult<Vec<(i64, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT b.node_id, l.dst_node_id \
+         FROM links l \
+         JOIN blocks b ON b.id = l.src_block_id \
+         JOIN nodes src ON src.id = b.node_id \
+         JOIN nodes dst ON dst.id = l.dst_node_id \
+         WHERE l.dst_node_id IS NOT NULL AND src.deleted = 0 AND dst.deleted = 0 \
+           AND b.node_id <> l.dst_node_id \
+         ORDER BY b.node_id, l.dst_node_id",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

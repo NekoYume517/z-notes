@@ -60,6 +60,15 @@ pub struct LinkCompletionDto {
     pub title: String,
 }
 
+/// One resolved note-to-note link, as the graph view consumes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct LinkEdgeDto {
+    /// Note that contains the link.
+    pub src_node_id: i32,
+    /// Note the link resolves to.
+    pub dst_node_id: i32,
+}
+
 impl From<LinkCompletion> for LinkCompletionDto {
     fn from(item: LinkCompletion) -> Self {
         Self {
@@ -72,6 +81,26 @@ impl From<LinkCompletion> for LinkCompletionDto {
 /* -------------------------------------------------------------------------- */
 /* Commands                                                                    */
 /* -------------------------------------------------------------------------- */
+
+/// List every resolved note-to-note link in the vault in one query.
+///
+/// The graph view needs the whole link set; calling [`list_backlinks`] once per
+/// note would cost one `open_db` (PRAGMA + migration check) per note and block
+/// the main thread for tens of seconds on a 10k-note vault.
+#[tauri::command]
+pub fn list_links(db_path: String) -> Result<Vec<LinkEdgeDto>, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_links::list_all_links(&conn)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(src_node_id, dst_node_id)| LinkEdgeDto {
+                    src_node_id: src_node_id as i32,
+                    dst_node_id: dst_node_id as i32,
+                })
+                .collect()
+        })
+        .map_err(map_tree_error)
+}
 
 /// List notes whose resolved links point at `note_id`.
 #[tauri::command]
@@ -125,6 +154,7 @@ pub fn retarget_links(
 /// Collects the link commands for the shared tauri-specta builder.
 pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
     tauri_specta::collect_commands![
+        list_links,
         list_backlinks,
         list_unresolved_links,
         complete_links,

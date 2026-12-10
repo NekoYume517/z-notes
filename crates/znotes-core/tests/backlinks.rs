@@ -180,3 +180,85 @@ fn reindexing_a_block_replaces_its_links() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn list_all_links_returns_every_resolved_edge_once() {
+    let (_dir, conn) = temp_db();
+    let a = note_with_body(&conn, "甲", "正文");
+    let c = note_with_body(&conn, "丙", "[[甲]]");
+    // Both targets already exist, so the edges resolve when indexed.
+    let b = note_with_body(&conn, "乙", "[[甲]] 与 [[丙]]");
+    // A dangling target contributes no edge, but its note still exists.
+    note_with_body(&conn, "丁", "[[尚未创建]]");
+
+    // One row per resolved edge, ordered by (source, target).
+    let mut expected = vec![(b, a), (b, c), (c, a)];
+    expected.sort_unstable();
+    assert_eq!(backlinks::list_all_links(&conn).unwrap(), expected);
+}
+
+#[test]
+fn list_all_links_drops_self_links_and_duplicate_pairs() {
+    let (_dir, conn) = temp_db();
+    note_with_body(&conn, "自指", "[[自指]] 与 [[自指|别名]]");
+    assert!(
+        backlinks::list_all_links(&conn).unwrap().is_empty(),
+        "a note linking to itself is not an edge"
+    );
+
+    let target = note_with_body(&conn, "目标", "正文");
+    let source = note_with_body(&conn, "来源", "[[目标]]");
+    // A second block in the same note pointing at the same target is one pair.
+    conn.execute(
+        "INSERT INTO blocks (uid, node_id, type, sort, content) \
+         VALUES ('extra-block', ?1, 'paragraph', 1, '')",
+        [source],
+    )
+    .unwrap();
+    let block: i64 = conn
+        .query_row(
+            "SELECT id FROM blocks WHERE uid = 'extra-block'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    backlinks::reindex_block(&conn, block, "[[目标]]").unwrap();
+
+    assert_eq!(
+        backlinks::list_all_links(&conn).unwrap(),
+        vec![(source, target)]
+    );
+}
+
+#[test]
+fn list_all_links_excludes_deleted_notes_on_either_side() {
+    let (_dir, conn) = temp_db();
+    let target = note_with_body(&conn, "目标", "正文");
+    let source = note_with_body(&conn, "来源", "[[目标]]");
+
+    assert_eq!(
+        backlinks::list_all_links(&conn).unwrap(),
+        vec![(source, target)]
+    );
+
+    // A soft-deleted source contributes no outgoing edge.
+    conn.execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [source])
+        .unwrap();
+    assert!(backlinks::list_all_links(&conn).unwrap().is_empty());
+
+    // Restore the source, then soft-delete the target.
+    conn.execute("UPDATE nodes SET deleted = 0 WHERE id = ?1", [source])
+        .unwrap();
+    conn.execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [target])
+        .unwrap();
+    assert!(backlinks::list_all_links(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn list_all_links_is_empty_for_an_empty_vault() {
+    let (_dir, conn) = temp_db();
+    assert!(backlinks::list_all_links(&conn).unwrap().is_empty());
+
+    note::create_note(&conn, None, "无链接", Some("正文")).unwrap();
+    assert!(backlinks::list_all_links(&conn).unwrap().is_empty());
+}

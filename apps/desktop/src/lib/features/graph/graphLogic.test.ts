@@ -137,6 +137,35 @@ describe('sampleGraph', () => {
     expect(first.nodes.map((item) => item.id)).toEqual([1, 2, 3, 4]);
   });
 
+  it('never lets the focus note be squeezed out by its own neighbourhood', () => {
+    // Focus 0 has 10 neighbours but the cap is 4: the focus note is kept
+    // first, then as many neighbours as fit; the rest of the graph is not
+    // drawn at all.
+    const nodes = Array.from({ length: 40 }, (_, index) => index);
+    const edges: Array<[number, number]> = [];
+    for (let id = 1; id <= 10; id += 1) edges.push([0, id]);
+    for (let a = 11; a <= 39; a += 1) {
+      for (let b = a + 1; b <= 39; b += 1) edges.push([a, b]);
+    }
+    const sample = sampleGraph(graphOf(nodes, edges), { maxNodes: 4, focusId: 0 });
+    expect(sample.focusId).toBe(0);
+    expect(sample.nodes.map((item) => item.id)).toContain(0);
+    expect(sample.nodes).toHaveLength(4);
+    // Every kept node other than the focus is one of its neighbours.
+    expect(sample.nodes.every((item) => item.id === 0 || item.id <= 10)).toBe(true);
+    expect(sample.focusNeighbours.length).toBe(3);
+  });
+
+  it('keeps the focus note even when the cap is one', () => {
+    const sample = sampleGraph(graphOf([1, 2, 3], [[1, 2], [1, 3]]), {
+      maxNodes: 1,
+      focusId: 2,
+    });
+    expect(sample.nodes.map((item) => item.id)).toEqual([2]);
+    expect(sample.focusId).toBe(2);
+    expect(sample.focusNeighbours).toEqual([]);
+  });
+
   it('drops a focus note that is not in the graph', () => {
     const sample = sampleGraph(graphOf([1, 2], [[1, 2]]), { focusId: 42 });
     expect(sample.focusId).toBeNull();

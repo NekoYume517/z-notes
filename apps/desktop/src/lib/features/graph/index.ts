@@ -56,10 +56,23 @@ export { buildScene, pickNode } from './scene';
 export { drawScene, resolveSceneTheme, shortLabel, FALLBACK_SCENE_THEME } from './render';
 export type { DrawStats } from './render';
 
-export { createGraphApi, graphApi, loadGraph } from './graphApi';
+export {
+  abortError,
+  cachedGraph,
+  clearGraphCache,
+  createGraphApi,
+  createProgressThrottle,
+  graphApi,
+  isAbortError,
+  loadGraph,
+  refreshGraph,
+  throwIfAborted,
+} from './graphApi';
 export type {
   GraphApi,
-  GraphEdgeLoadOptions,
+  GraphReadOptions,
   LoadedGraph,
   LoadGraphOptions,
+  ProgressThrottle,
+  ProgressThrottleOptions,
 } from './graphApi';

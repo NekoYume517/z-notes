@@ -2,7 +2,7 @@
 //
 // The view is deliberately split into three layers:
 //
-//   graphApi.ts   — reads `links` data (one `list_backlinks` call per note)
+//   graphApi.ts   — reads `links` data (`list_tree` + one bulk `list_links`)
 //   graphLogic.ts — pure build / sample / focus helpers (unit-tested)
 //   layout.ts, camera.ts, scene.ts, render.ts — pure layout / culling / draw
 //   GraphView.svelte — Canvas host, ticker and pointer interaction

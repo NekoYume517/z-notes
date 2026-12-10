@@ -35,6 +35,14 @@ export const commands = {
 	listNotes: (dbPath: string, page: ListNotesInputDto_Deserialize, options?: InvokeOptions) => typedError<NotePageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes", { dbPath, page }, options)),
 	/** List one page of notes with the vault-wide total, ordered per `filter`. */
 	listNotesPage: (dbPath: string, page: ListNotesPageInputDto_Deserialize, options?: InvokeOptions) => typedError<NoteListPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes_page", { dbPath, page }, options)),
+	/**
+	 * List every resolved note-to-note link in the vault in one query.
+	 * 
+	 * The graph view needs the whole link set; calling [`list_backlinks`] once per
+	 * note would cost one `open_db` (PRAGMA + migration check) per note and block
+	 * the main thread for tens of seconds on a 10k-note vault.
+	 */
+	listLinks: (dbPath: string, options?: InvokeOptions) => typedError<LinkEdgeDto[], AppError_Serialize>(__TAURI_INVOKE("list_links", { dbPath }, options)),
 	/** List notes whose resolved links point at `note_id`. */
 	listBacklinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<BacklinkDto[], AppError_Serialize>(__TAURI_INVOKE("list_backlinks", { dbPath, noteId }, options)),
 	/** List outgoing links of `note_id` that do not resolve to a note yet. */
@@ -312,6 +320,14 @@ export type ImportStatsDto = {
 export type LinkCompletionDto = {
 	note_id: number,
 	title: string,
+};
+
+/**  One resolved note-to-note link, as the graph view consumes it. */
+export type LinkEdgeDto = {
+	/**  Note that contains the link. */
+	src_node_id: number,
+	/**  Note the link resolves to. */
+	dst_node_id: number,
 };
 
 /**  The input for one note-list page request. */

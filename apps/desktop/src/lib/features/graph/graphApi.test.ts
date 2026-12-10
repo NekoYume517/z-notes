@@ -1,20 +1,27 @@
-// Unit tests for the links-data reader (N25): backlink fan-out, edge dedupe,
-// note filtering and the sampled load.
+// Unit tests for the links-data reader (N25): the bulk two-call load, abort,
+// per-path caching, progress throttling and the sampled load.
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   listTree: vi.fn(),
-  listBacklinks: vi.fn(),
+  listLinks: vi.fn(),
 }));
-const { listTree, listBacklinks } = mocks;
+const { listTree, listLinks } = mocks;
 
 vi.mock('../../ipc/bindings', () => ({
-  commands: { listTree: mocks.listTree, listBacklinks: mocks.listBacklinks },
+  commands: { listTree: mocks.listTree, listLinks: mocks.listLinks },
 }));
 
-import { createGraphApi, loadGraph, type GraphApi } from './graphApi';
-import type { BacklinkDto } from '../../ipc/bindings';
+import {
+  clearGraphCache,
+  createGraphApi,
+  createProgressThrottle,
+  loadGraph,
+  refreshGraph,
+  type GraphApi,
+} from './graphApi';
+import type { LinkEdgeDto } from '../../ipc/bindings';
 
 function ok<T>(data: T) {
   return { status: 'ok' as const, data };
@@ -38,13 +45,18 @@ function treeEntry(id: number, title: string, nodeType = 'note', deleted = false
   };
 }
 
-function backlink(noteId: number, target: string): BacklinkDto {
-  return { note_id: noteId, note_title: `笔记 ${noteId}`, target };
+function edge(src: number, dst: number): LinkEdgeDto {
+  return { src_node_id: src, dst_node_id: dst };
 }
 
 beforeEach(() => {
   listTree.mockReset();
-  listBacklinks.mockReset();
+  listLinks.mockReset();
+  clearGraphCache();
+});
+
+afterEach(() => {
+  clearGraphCache();
 });
 
 describe('createGraphApi.listNodes', () => {
@@ -70,52 +82,120 @@ describe('createGraphApi.listNodes', () => {
 });
 
 describe('createGraphApi.listEdges', () => {
-  it('turns backlinks into source -> target edges and dedupes note pairs', async () => {
-    listBacklinks.mockImplementation(async (_db: string, targetId: number) => {
-      if (targetId === 1) return ok([backlink(2, '甲')]);
-      if (targetId === 2) return ok([backlink(1, '乙'), backlink(3, '乙')]);
-      return ok([backlink(2, '丙')]);
-    });
-    const edges = await createGraphApi().listEdges('/vault.db', [1, 2, 3]);
-    const sorted = [...edges].sort(
-      (a, b) => a.source - b.source || a.target - b.target,
-    );
-    // 2 -> 1 appears from note 1's backlinks and again as 1 -> 2 from note 2's,
-    // but the note pair is stored once.
-    expect(sorted).toEqual([
+  it('reads every edge with a single list_links call', async () => {
+    listLinks.mockResolvedValue(ok([edge(2, 1), edge(3, 2), edge(3, 1)]));
+    const edges = await createGraphApi().listEdges('/vault.db');
+    expect(listLinks).toHaveBeenCalledTimes(1);
+    expect(edges).toEqual([
       { source: 2, target: 1 },
       { source: 3, target: 2 },
+      { source: 3, target: 1 },
     ]);
   });
 
-  it('ignores self links and reports progress per note', async () => {
-    listBacklinks.mockImplementation(async (_db: string, targetId: number) =>
-      ok([backlink(targetId, '自指'), backlink(9, '别的')]),
-    );
-    const progress: Array<[number, number]> = [];
-    const edges = await createGraphApi().listEdges('/vault.db', [4, 5], {
-      concurrency: 1,
-      onProgress: (done, total) => progress.push([done, total]),
+  it('drops self links and collapses the same note pair', async () => {
+    listLinks.mockResolvedValue(ok([edge(4, 4), edge(5, 6), edge(6, 5)]));
+    const edges = await createGraphApi().listEdges('/vault.db');
+    expect(edges).toEqual([{ source: 5, target: 6 }]);
+  });
+
+  it('stops before the IPC call when the signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      createGraphApi().listEdges('/vault.db', { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(listLinks).not.toHaveBeenCalled();
+  });
+
+  it('throws an AbortError when aborted while the IPC call is in flight', async () => {
+    const controller = new AbortController();
+    listLinks.mockImplementation(async () => {
+      controller.abort();
+      return ok([edge(1, 2)]);
     });
-    expect([...edges].sort((a, b) => a.target - b.target)).toEqual([
-      { source: 9, target: 4 },
-      { source: 9, target: 5 },
+    await expect(
+      createGraphApi().listEdges('/vault.db', { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('createProgressThrottle', () => {
+  it('emits the first report, then at most once per 100 items, and the final count', () => {
+    const emitted: Array<[number, number]> = [];
+    let clock = 0;
+    const throttle = createProgressThrottle((done, total) => emitted.push([done, total]), {
+      now: () => clock,
+    });
+    for (let done = 0; done <= 250; done += 1) throttle.report(done, 250);
+    // The first report is not delayed, then every 100 items.
+    expect(emitted).toEqual([
+      [0, 250],
+      [100, 250],
+      [200, 250],
     ]);
-    expect(progress).toEqual([
-      [1, 2],
-      [2, 2],
+    throttle.flush(250, 250);
+    expect(emitted).toEqual([
+      [0, 250],
+      [100, 250],
+      [200, 250],
+      [250, 250],
     ]);
+  });
+
+  it('also emits when 100 ms pass, even below 100 items', () => {
+    const emitted: number[] = [];
+    let clock = 0;
+    const throttle = createProgressThrottle((done) => emitted.push(done), { now: () => clock });
+    throttle.report(1, 10);
+    clock = 99;
+    throttle.report(2, 10);
+    expect(emitted).toEqual([1]);
+    clock = 150;
+    throttle.report(3, 10);
+    expect(emitted).toEqual([1, 3]);
+  });
+
+  it('does nothing without a callback', () => {
+    const throttle = createProgressThrottle(undefined);
+    expect(() => {
+      throttle.report(1, 2);
+      throttle.flush(2, 2);
+    }).not.toThrow();
   });
 });
 
 describe('loadGraph', () => {
-  const fakeApi = (edges: GraphApi['listEdges']): GraphApi => ({
-    listNodes: async () => [
-      { id: 1, title: '甲', nodeType: 'note' },
-      { id: 2, title: '乙', nodeType: 'note' },
-      { id: 3, title: '丙', nodeType: 'note' },
-    ],
+  const nodes = [
+    { id: 1, title: '甲', nodeType: 'note' },
+    { id: 2, title: '乙', nodeType: 'note' },
+    { id: 3, title: '丙', nodeType: 'note' },
+  ];
+
+  const fakeApi = (edges: GraphApi['listEdges'], nodeCalls?: () => void): GraphApi => ({
+    listNodes: async () => {
+      nodeCalls?.();
+      return nodes;
+    },
     listEdges: edges,
+  });
+
+  it('makes exactly two backend reads for a whole vault', async () => {
+    let nodeReads = 0;
+    let edgeReads = 0;
+    const api = fakeApi(
+      async () => {
+        edgeReads += 1;
+        return [{ source: 1, target: 2 }];
+      },
+      () => {
+        nodeReads += 1;
+      },
+    );
+    const loaded = await loadGraph('/vault.db', api);
+    expect(nodeReads).toBe(1);
+    expect(edgeReads).toBe(1);
+    expect(loaded.sample.nodes).toHaveLength(3);
   });
 
   it('normalises the links data and samples around the focus note', async () => {
@@ -134,15 +214,43 @@ describe('loadGraph', () => {
     expect(loaded.sample.focusNeighbours).toEqual([2]);
   });
 
-  it('reads every note when the graph fits under the cap', async () => {
-    const calls: number[][] = [];
-    const api = fakeApi(async (_db, ids) => {
-      calls.push([...ids]);
-      return [{ source: 1, target: 2 }];
+  it('serves a repeat load from cache and re-reads only on refresh', async () => {
+    let nodeReads = 0;
+    const api = fakeApi(async () => [], () => {
+      nodeReads += 1;
     });
-    const loaded = await loadGraph('/vault.db', api);
-    expect(calls).toEqual([[1, 2, 3]]);
-    expect(loaded.sample.nodes).toHaveLength(3);
-    expect(loaded.sample.sampled).toBe(false);
+    await loadGraph('/vault.db', api);
+    await loadGraph('/vault.db', api);
+    expect(nodeReads).toBe(1);
+
+    await refreshGraph('/vault.db', api);
+    expect(nodeReads).toBe(2);
+  });
+
+  it('keeps caches per database path', async () => {
+    let nodeReads = 0;
+    const api = fakeApi(async () => [], () => {
+      nodeReads += 1;
+    });
+    await loadGraph('/a.db', api);
+    await loadGraph('/b.db', api);
+    await loadGraph('/a.db', api);
+    expect(nodeReads).toBe(2);
+  });
+
+  it('rejects with AbortError without caching a cancelled load', async () => {
+    const controller = new AbortController();
+    let nodeReads = 0;
+    const api = fakeApi(async () => [], () => {
+      nodeReads += 1;
+    });
+    controller.abort();
+    await expect(
+      loadGraph('/vault.db', api, { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(nodeReads).toBe(0);
+
+    await loadGraph('/vault.db', api);
+    expect(nodeReads).toBe(1);
   });
 });

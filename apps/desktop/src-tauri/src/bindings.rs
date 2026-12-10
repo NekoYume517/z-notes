@@ -27,6 +27,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::notes::update_note_title,
             crate::commands::notes::list_notes,
             crate::commands::list::list_notes_page,
+            crate::commands::links::list_links,
             crate::commands::links::list_backlinks,
             crate::commands::links::list_unresolved_links,
             crate::commands::links::complete_links,

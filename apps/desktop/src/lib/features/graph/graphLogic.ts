@@ -99,8 +99,8 @@ export function neighbourhood(data: GraphData, focusId: number | null | undefine
 /**
  * Map one N17 backlink row to a graph edge.
  *
- * `list_backlinks(targetId)` returns notes that link *to* `targetId`, so each
- * row becomes `row.note_id -> targetId`.
+ * Kept for the per-note backlink panel; the graph loader now consumes the bulk
+ * `list_links` rows directly.
  */
 export function edgeFromBacklink(
   targetId: number,
@@ -112,9 +112,14 @@ export function edgeFromBacklink(
 /**
  * Degree-based sampling with a hard node cap.
  *
- * The focus note and its direct neighbours are always retained, then the
+ * The focus note is retained first — always, even when its neighbourhood alone
+ * exceeds the cap — then its direct neighbours (highest degree first), then the
  * highest-degree notes fill the remaining budget (ties broken by id, so the
  * result is deterministic). Edges whose endpoints did not survive are dropped.
+ *
+ * The cap is therefore a target, not a hard invariant: when the focus note has
+ * more neighbours than the budget, the focus note and as many neighbours as
+ * fit are kept, and the rest of the graph is not drawn.
  */
 export function sampleGraph(data: GraphData, options: SampleOptions = {}): GraphSample {
   const graph = normaliseGraph(data);
@@ -132,10 +137,12 @@ export function sampleGraph(data: GraphData, options: SampleOptions = {}): Graph
   if (graph.nodes.length > limit) {
     sampled = true;
     const keep = new Set<number>();
-    // Reserve the focus note and its neighbours first, highest degree first.
-    const reserved = [...focusNeighbourhood].sort(
-      (a, b) => (degrees.get(b) ?? 0) - (degrees.get(a) ?? 0) || a - b,
-    );
+    // The focus note is never squeezed out by its own neighbourhood.
+    if (focusPresent && focusId !== null) keep.add(focusId);
+    // Then its neighbours, highest degree first.
+    const reserved = [...focusNeighbourhood]
+      .filter((id) => id !== focusId)
+      .sort((a, b) => (degrees.get(b) ?? 0) - (degrees.get(a) ?? 0) || a - b);
     for (const id of reserved) {
       if (keep.size >= limit) break;
       keep.add(id);
