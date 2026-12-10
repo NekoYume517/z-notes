@@ -888,7 +888,7 @@
       "id": "N35",
       "title": "无限白板（文档+画布合一）",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "页面在文档/白板间切换；白板含便签/图片/形状/连线，本地优先",
       "contract": "白板与文档合一：块可以自由摆放并连线，同时保留 Markdown 文本；白板数据存 DB（不新造文件格式）；与编辑器视图可切换；缩放平移、框选、拖拽；补测试（坐标往返、文本与画布同步、放大缩小后位置稳定）",
       "files": [
@@ -903,7 +903,7 @@
       ],
       "accept": "cargo test -p znotes-core --test whiteboard && pnpm --filter @znotes/desktop exec vitest run src/lib/features/whiteboard",
       "commit": "",
-      "note": "返工：自洽提交 + 登记改标题限制"
+      "note": "提交 5b6315c（已并入 main 8039535）：补 ARCHITECTURE §7.3 白板契约与已知限制（改标题即孤儿）、V4→V6 升级测试；whiteboard 17 / 全量 / svelte-check 0 / 干净检出可独立编译"
     },
     {
       "id": "N36",
