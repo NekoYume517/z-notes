@@ -516,3 +516,115 @@ fn layout_survives_a_real_body_save() {
         .iter()
         .any(|section| section.anchor == child));
 }
+
+/* -------------------------------------------------------------------------- */
+/* Schema upgrade: V4 (block-uid keyed) -> V6 (section anchored)               */
+/* -------------------------------------------------------------------------- */
+
+/// Build a version-4 database by hand (migrations 1–4), populate an old-style
+/// whiteboard keyed by `blocks.uid`, then let the normal open path migrate it to
+/// the current version.
+///
+/// Migration 6 re-keys the whiteboard and cannot recover the block uids that the
+/// editor's wholesale save would already have invalidated, so it drops and
+/// recreates `whiteboard_cards` / `whiteboard_edges`. This test pins that exact
+/// behaviour: the unreadable block-uid cards and edges are **discarded**, while
+/// the viewport — which has no per-card key — **survives** the re-key intact.
+#[test]
+fn upgrading_a_v4_vault_discards_block_uid_layout_but_keeps_viewport() {
+    use znotes_core::db::schema::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4};
+    use znotes_core::db::{current_version, LATEST_VERSION};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(".znotes").join("index.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    let note_id;
+    {
+        let conn = Connection::open(&path).unwrap();
+        // A v1 schema plus the version ledger ...
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, \
+             applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))); \
+             INSERT INTO schema_version (version) VALUES (1);",
+        )
+        .unwrap();
+        // ... then migrations 2–4 applied in order, exactly as historical builds
+        // did. Migration 3's bigram triggers need `cjk_bigrams` registered first.
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        znotes_core::search::bigram::register(&conn).unwrap();
+        conn.execute_batch(SCHEMA_V3).unwrap();
+        conn.execute_batch(SCHEMA_V4).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (2),(3),(4)", [])
+            .unwrap();
+
+        // A note with a body, and a v4-style whiteboard keyed by block uid.
+        conn.execute(
+            "INSERT INTO nodes (uid, type, title) VALUES ('v4-note', 'note', '旧白板')",
+            [],
+        )
+        .unwrap();
+        note_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO blocks (uid, node_id, type, content) \
+             VALUES ('v4-block', ?1, 'paragraph', '# 一\n甲\n# 二\n乙')",
+            [note_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO whiteboard_cards (note_id, block_uid, x, y, width, height) \
+             VALUES (?1, 'stale-block-uid', 10.0, 20.0, 260.0, 120.0)",
+            [note_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO whiteboard_edges (note_id, from_uid, to_uid) \
+             VALUES (?1, 'stale-from', 'stale-to')",
+            [note_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO whiteboard_layouts (note_id, zoom, pan_x, pan_y) \
+             VALUES (?1, 1.75, -30.0, 12.5)",
+            [note_id],
+        )
+        .unwrap();
+
+        assert_eq!(current_version(&conn).unwrap(), 4, "built a v4 vault");
+    }
+
+    // A real launch opens through `open_db`, which migrates 4 -> 6.
+    let conn = open_db(&path).unwrap();
+    assert_eq!(current_version(&conn).unwrap(), LATEST_VERSION);
+
+    // Migration 6 dropped and recreated both keyed tables, so the v4 block-uid
+    // rows are gone (their uids can no longer resolve to a section).
+    let cards: i64 = conn
+        .query_row("SELECT COUNT(*) FROM whiteboard_cards", [], |row| row.get(0))
+        .unwrap();
+    let edges: i64 = conn
+        .query_row("SELECT COUNT(*) FROM whiteboard_edges", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(cards, 0, "v4 block-uid cards are discarded by the v6 re-key");
+    assert_eq!(edges, 0, "v4 block-uid edges are discarded by the v6 re-key");
+
+    // The viewport table is untouched by the re-key, so the saved camera survives.
+    let viewport = whiteboard::get_viewport(&conn, note_id).unwrap();
+    assert_eq!(
+        viewport,
+        WhiteboardViewport {
+            zoom: 1.75,
+            pan_x: -30.0,
+            pan_y: 12.5,
+        }
+    );
+
+    // The upgraded vault is immediately usable: the fresh section-anchored
+    // layout reads back empty rather than erroring on the recreated tables, and
+    // the stored layout matches the note's live sections.
+    let layout = whiteboard::load_layout(&conn, note_id).unwrap();
+    assert!(layout.cards.is_empty());
+    assert!(layout.orphans.is_empty());
+    assert_eq!(layout.viewport.zoom, 1.75);
+}
