@@ -1667,7 +1667,7 @@
       "id": "N68",
       "title": "账号与多设备登录（服务端）",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "提供邮箱+密码账号体系与设备会话，为浏览器端与设备管理打底",
       "contract": "邮箱+密码注册登录（Argon2id 哈希、最小长度与常见弱口令拒绝）；短期访问令牌 + 可轮换刷新令牌，令牌只存哈希；登录状态在服务端留存（设备会话表）并在客户端本地持久化，重启免登录；设备登记表记录 device_id/名称/平台/首次与最近活跃/IP 摘要；登出与远程踢下线即时生效（含断开该设备的 WebSocket）；未登录返回 401 且不泄露账号是否存在；补集成测试覆盖注册/登录/刷新/登出/踢下线/错误口令/重启免登录",
       "files": [
@@ -1683,8 +1683,8 @@
         "N29"
       ],
       "accept": "cargo test -p znotes-server --test auth",
-      "commit": "",
-      "note": "返工提交 da58b00：账号 socket 按 session 登记 hub、每帧复验、登出/踢下线主动 1008 关闭；core/auth.rs 令牌持久化于 .znotes/auth.toml（损坏优雅降级）；XFF 仅受信代理才采信；server 45+13 / core 5 通过",
+      "commit": "da58b00",
+      "note": "复核通过（两轮）：账号与多设备会话；server 45+13 / core 5。缺：桌面端「重启免登录」接线归 N83 后续",
       "parent": "N29"
     },
     {
