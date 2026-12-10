@@ -6,6 +6,7 @@
 // here so it is unit-tested.
 
 import type { NoteSummaryDto, TreeEntryDto } from '../../ipc/bindings';
+import { sanitizeLinkTitle } from './linkTitle';
 
 /** Actions a context menu can dispatch. */
 export type ContextActionId = 'open' | 'rename' | 'move' | 'delete' | 'copy-link' | 'tag';
@@ -76,12 +77,17 @@ export function buildMenuItems(nodes: readonly MenuNode[]): ContextMenuItem[] {
 /**
  * The wiki-link text copied by "复制链接". Notes copy as `[[title]]`; folders
  * have no link target, so they return `null` (the menu item is disabled too).
+ *
+ * The title goes through the same `sanitizeLinkTitle` the editor uses for inline
+ * `[[…]]` insertion, so a title containing `[[` / `]]` / a line break cannot
+ * produce a link that fails to round-trip. A title that sanitises to nothing
+ * falls back to `未命名`.
  */
 export function buildCopyLink(node: MenuNode): string | null {
   if (node.nodeType === 'folder') {
     return null;
   }
-  const title = node.title.trim();
+  const title = sanitizeLinkTitle(node.title);
   return `[[${title === '' ? '未命名' : title}]]`;
 }
 
@@ -108,6 +114,38 @@ export function nextEnabledIndex(
     }
   }
   return current;
+}
+
+/** A screen position for the menu popup. */
+export interface MenuPosition {
+  left: number;
+  top: number;
+}
+
+/**
+ * Keep a menu of the given size inside the viewport.
+ *
+ * The popup is `position: fixed` at the cursor, so a right-click near the
+ * bottom/right edge would otherwise render it off-screen. This clamps each axis
+ * to `[margin, viewport - size - margin]`; when the menu is larger than the
+ * viewport the `Math.max` floor keeps it pinned at `margin` instead of letting
+ * the upper bound go negative. Pure so the branch is unit-tested.
+ */
+export function clampMenuPosition(
+  x: number,
+  y: number,
+  menuWidth: number,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 4,
+): MenuPosition {
+  const maxLeft = Math.max(margin, viewportWidth - menuWidth - margin);
+  const maxTop = Math.max(margin, viewportHeight - menuHeight - margin);
+  return {
+    left: Math.max(margin, Math.min(x, maxLeft)),
+    top: Math.max(margin, Math.min(y, maxTop)),
+  };
 }
 
 /** Keyboard intent for the menu. */

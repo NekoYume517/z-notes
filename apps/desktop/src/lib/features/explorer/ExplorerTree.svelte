@@ -41,6 +41,7 @@
     applyClick,
     clearSelection,
     createSelection,
+    pruneSelection,
     selectAll,
     selectOnly,
     selectedInOrder,
@@ -110,6 +111,17 @@
 
   const visible = $derived(visibleEntries(store.tree, collapsed));
   const visibleIds = $derived(visible.map((entry) => entry.node.id));
+  /** Selected ids that are still visible, in tree order — the batch action set. */
+  const selectedVisible = $derived(selectedInOrder(visibleIds, selection));
+
+  // When the tree data changes (create/delete/rename/reload) or a folder is
+  // collapsed, ids can drop out of the visible set. Prune them so the batch
+  // count and batch delete/move never touch a row the user cannot see.
+  // `pruneSelection` returns the same object when nothing changes.
+  $effect(() => {
+    selection = pruneSelection(selection, visibleIds);
+  });
+
   const parentIds = $derived(
     new Set(
       store.tree
@@ -331,7 +343,7 @@
       selection = selectOnly(entry.node.id);
       store.selectNode(entry.node.id);
     }
-    const ids = selectedInOrder(visibleIds, selection);
+    const ids = selectedVisible;
     menu = {
       x: event.clientX,
       y: event.clientY,
@@ -492,9 +504,9 @@
   {#if selectionCount(selection) >= 2}
     <div class="batch-bar" role="toolbar" aria-label="批量操作">
       <span class="batch-count">已选 {selectionCount(selection)} 项</span>
-      <button type="button" onclick={() => void moveIds([...selection.selected])}>移动</button>
-      <button type="button" onclick={() => void tagIds([...selection.selected])}>加标签</button>
-      <button type="button" class="danger" onclick={() => void deleteIds([...selection.selected])}>
+      <button type="button" onclick={() => void moveIds(selectedVisible)}>移动</button>
+      <button type="button" onclick={() => void tagIds(selectedVisible)}>加标签</button>
+      <button type="button" class="danger" onclick={() => void deleteIds(selectedVisible)}>
         删除
       </button>
     </div>

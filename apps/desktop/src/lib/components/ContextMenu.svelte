@@ -8,6 +8,7 @@
   import { onMount, tick } from 'svelte';
 
   import {
+    clampMenuPosition,
     menuKeyAction,
     nextEnabledIndex,
     type ContextActionId,
@@ -24,27 +25,39 @@
 
   let { x, y, items, onaction, onclose }: Props = $props();
 
-  /** Approximate popup size, used only to keep it inside the viewport. */
+  /**
+   * Fallback popup size used only for the first paint, before the real DOM
+   * element can be measured. Once mounted the measured size replaces these, so
+   * a tall/wide menu is clamped against its true extent instead of an estimate.
+   */
   const ESTIMATED_WIDTH = 180;
   const ESTIMATED_HEIGHT = 200;
 
   let menuEl = $state<HTMLDivElement | null>(null);
   let activeIndex = $state(-1);
+  let menuWidth = $state(ESTIMATED_WIDTH);
+  let menuHeight = $state(ESTIMATED_HEIGHT);
 
-  const left = $derived(
+  const position = $derived(
     typeof window === 'undefined'
-      ? x
-      : Math.max(4, Math.min(x, window.innerWidth - ESTIMATED_WIDTH)),
+      ? { left: x, top: y }
+      : clampMenuPosition(x, y, menuWidth, menuHeight, window.innerWidth, window.innerHeight),
   );
-  const top = $derived(
-    typeof window === 'undefined'
-      ? y
-      : Math.max(4, Math.min(y, window.innerHeight - ESTIMATED_HEIGHT)),
-  );
+
+  /** Measure the real popup size so viewport clamping uses actual dimensions. */
+  function measure(): void {
+    if (!menuEl) return;
+    // `offsetWidth/Height` are 0 in jsdom; keep the estimates in that case.
+    if (menuEl.offsetWidth > 0) menuWidth = menuEl.offsetWidth;
+    if (menuEl.offsetHeight > 0) menuHeight = menuEl.offsetHeight;
+  }
 
   onMount(() => {
     activeIndex = nextEnabledIndex(items, -1, 1);
-    void tick().then(() => menuEl?.focus());
+    void tick().then(() => {
+      menuEl?.focus();
+      measure();
+    });
 
     const onPointerDown = (event: PointerEvent): void => {
       if (menuEl && !menuEl.contains(event.target as Node)) {
@@ -87,8 +100,8 @@
   aria-label="操作菜单"
   tabindex="-1"
   bind:this={menuEl}
-  style:left="{left}px"
-  style:top="{top}px"
+  style:left="{position.left}px"
+  style:top="{position.top}px"
   onkeydown={handleKeydown}
   oncontextmenu={(event) => event.preventDefault()}
 >

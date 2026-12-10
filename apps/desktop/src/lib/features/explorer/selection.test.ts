@@ -5,6 +5,7 @@ import {
   clearSelection,
   createSelection,
   isSelected,
+  pruneSelection,
   rangeIds,
   selectAll,
   selectOnly,
@@ -93,5 +94,35 @@ describe('multi-selection: select all / clear', () => {
     const readded = toggleSelection(removed, 2);
     expect(selectionCount(readded)).toBe(1);
     expect(isSelected(readded, 2)).toBe(true);
+  });
+});
+
+describe('pruneSelection: drop ids that are no longer visible', () => {
+  it('keeps only ids that are still visible', () => {
+    const state = { selected: new Set([1, 2, 3, 4]), anchor: 2 };
+    const pruned = pruneSelection(state, [1, 2, 4]);
+    expect([...pruned.selected].sort()).toEqual([1, 2, 4]);
+    expect(pruned.anchor).toBe(2); // anchor still visible → kept
+  });
+
+  it('clears the anchor when it falls out of view', () => {
+    const state = { selected: new Set([1, 2, 3]), anchor: 2 };
+    const pruned = pruneSelection(state, [1, 3]);
+    expect([...pruned.selected].sort()).toEqual([1, 3]);
+    expect(pruned.anchor).toBeNull();
+  });
+
+  it('drops to an empty selection when nothing visible is selected', () => {
+    const state = { selected: new Set([9, 10]), anchor: 9 };
+    const pruned = pruneSelection(state, [1, 2]);
+    expect(selectionCount(pruned)).toBe(0);
+    expect(pruned.anchor).toBeNull();
+  });
+
+  it('returns the same object (and reference) when nothing is pruned', () => {
+    const state = { selected: new Set([1, 2]), anchor: 1 };
+    expect(pruneSelection(state, [1, 2, 3])).toBe(state);
+    const empty = createSelection();
+    expect(pruneSelection(empty, [1])).toBe(empty);
   });
 });

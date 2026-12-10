@@ -61,3 +61,15 @@ describe('ExplorerTree context menu and drag', () => {
     expect(source).toContain('explorerApi.reorderNode');
   });
 });
+
+describe('ExplorerTree selection pruning', () => {
+  it('drops selected ids that are no longer visible', () => {
+    expect(source).toContain(
+      'const selectedVisible = $derived(selectedInOrder(visibleIds, selection))',
+    );
+    expect(source).toContain('selection = pruneSelection(selection, visibleIds)');
+    // Batch actions and the menu share the visible-only action set.
+    expect(source).toContain('moveIds(selectedVisible)');
+    expect(source).toContain('deleteIds(selectedVisible)');
+  });
+});

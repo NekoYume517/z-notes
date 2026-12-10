@@ -36,6 +36,7 @@
     applyNoteClick,
     clearSelection,
     createSelection,
+    pruneSelection,
     selectAllNotes,
     selectOnly,
     selectedInOrder,
@@ -127,6 +128,20 @@
     }),
   );
   const visible = $derived(listNotes.slice(win.start, win.end));
+
+  /** The ids of the current filtered page — the set batch actions may touch. */
+  const listIds = $derived(listNotes.map((note) => note.id));
+  /** Selected ids that are still in the current page, in list order. */
+  const selectedVisible = $derived(selectedInOrder(listIds, selection));
+
+  // Keep the selection anchored to what is actually visible: when the tag filter
+  // changes the list, or a refresh/pagination swaps the loaded page, ids that
+  // dropped out must not linger in `selection` (they would overstate the batch
+  // count and get swept into batch delete/move). `pruneSelection` returns the
+  // same object when nothing changes, so this effect settles immediately.
+  $effect(() => {
+    selection = pruneSelection(selection, listIds);
+  });
 
   const menuNodes = $derived(
     menu
@@ -372,7 +387,7 @@
       selection = selectOnly(note.id);
       store.selectNote(note.id);
     }
-    const ids = selectedInOrder(listNotes.map((row) => row.id), selection);
+    const ids = selectedVisible;
     menu = {
       x: event.clientX,
       y: event.clientY,
@@ -532,9 +547,9 @@
   {#if selectionCount(selection) >= 2}
     <div class="batch-bar" role="toolbar" aria-label="批量操作">
       <span class="batch-count">已选 {selectionCount(selection)} 条</span>
-      <button type="button" onclick={() => void moveIds([...selection.selected])}>移动</button>
-      <button type="button" onclick={() => void tagIds([...selection.selected])}>加标签</button>
-      <button type="button" class="danger" onclick={() => void deleteIds([...selection.selected])}>
+      <button type="button" onclick={() => void moveIds(selectedVisible)}>移动</button>
+      <button type="button" onclick={() => void tagIds(selectedVisible)}>加标签</button>
+      <button type="button" class="danger" onclick={() => void deleteIds(selectedVisible)}>
         删除
       </button>
     </div>

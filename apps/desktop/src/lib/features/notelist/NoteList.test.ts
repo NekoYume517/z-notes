@@ -178,4 +178,17 @@ describe('NoteList multi-select / menu / drag wiring', () => {
     expect(source).toContain('ondragstart');
     expect(source).toContain('ondrop');
   });
+
+  it('prunes the selection when the visible page changes', () => {
+    // Filter/page changes narrow the visible ids; ids that dropped out must not
+    // linger in the selection (otherwise the batch count overstates and batch
+    // delete/move would touch hidden rows).
+    expect(source).toContain(
+      'const selectedVisible = $derived(selectedInOrder(listIds, selection))',
+    );
+    expect(source).toContain('selection = pruneSelection(selection, listIds)');
+    // Batch actions and the menu both act on the visible selection only.
+    expect(source).toContain('moveIds(selectedVisible)');
+    expect(source).toContain('deleteIds(selectedVisible)');
+  });
 });

@@ -94,18 +94,13 @@ export function completionTargetAt(state: EditorState): CompletionTarget | null 
 /**
  * Make a candidate title safe to wrap in `[[…]]`.
  *
- * Bracket pairs (either direction) would terminate or re-open the span the
- * Markdown scanner looks for, and a line break would split it across blocks —
- * both produce a link that no longer round-trips. They are replaced with a
- * space; runs of whitespace collapse so the result reads naturally.
+ * The implementation lives in the dependency-free `features/explorer/linkTitle`
+ * module so the "复制链接" menu action shares the exact same rules without
+ * pulling this plugin (and its ProseMirror runtime) into the tree/list bundle.
+ * Re-exported here because the editor's own insert path is this module's API.
  */
-export function sanitizeLinkTitle(title: string): string {
-  return title
-    .replace(/[\r\n\u2028\u2029]+/g, ' ')
-    .replace(/\[\[|\]\]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+import { sanitizeLinkTitle } from '../explorer/linkTitle';
+export { sanitizeLinkTitle };
 
 /**
  * One transaction that replaces the open fragment with `[[title]]` and parks

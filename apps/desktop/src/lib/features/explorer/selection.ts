@@ -129,3 +129,40 @@ export function selectedInOrder(
 export function selectionCount(state: SelectionState): number {
   return state.selected.size;
 }
+
+/**
+ * Drop any selected id that is no longer visible and keep the anchor honest.
+ *
+ * When a filter, page or collapse changes the visible set, the selection must
+ * not keep pointing at rows the user can no longer see — otherwise the "已选 N"
+ * count overstates the batch and delete/move would act on hidden rows. Ids that
+ * are still visible are kept; an anchor that fell out of view is cleared
+ * (another visible id can become the anchor on the next click).
+ *
+ * Returns the **same object** when nothing had to change, so callers can assign
+ * the result in a reactive effect without triggering another update.
+ */
+export function pruneSelection(
+  state: SelectionState,
+  visibleIds: readonly number[],
+): SelectionState {
+  if (state.selected.size === 0 && state.anchor === null) {
+    return state;
+  }
+  const visible = new Set(visibleIds);
+  let changed = false;
+  const selected = new Set<number>();
+  for (const id of state.selected) {
+    if (visible.has(id)) {
+      selected.add(id);
+    } else {
+      changed = true;
+    }
+  }
+  let anchor = state.anchor;
+  if (anchor !== null && !visible.has(anchor)) {
+    anchor = null;
+    changed = true;
+  }
+  return changed ? { selected, anchor } : state;
+}

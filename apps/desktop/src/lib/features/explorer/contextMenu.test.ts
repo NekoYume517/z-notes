@@ -4,6 +4,7 @@ import {
   buildCopyLink,
   buildMenuItems,
   buildSingleMenuItems,
+  clampMenuPosition,
   menuKeyAction,
   menuNodeFromEntry,
   menuNodeFromNote,
@@ -65,6 +66,57 @@ describe('buildCopyLink', () => {
 
   it('falls back to 未命名 for a blank title', () => {
     expect(buildCopyLink({ id: 9, title: '   ', nodeType: 'note' })).toBe('[[未命名]]');
+  });
+
+  it('sanitises bracket runs so the copied link still round-trips', () => {
+    // `[[` / `]]` inside a title would otherwise close / re-open the span.
+    expect(buildCopyLink({ id: 1, title: 'A[[B', nodeType: 'note' })).toBe('[[A B]]');
+    expect(buildCopyLink({ id: 2, title: 'A]]B', nodeType: 'note' })).toBe('[[A B]]');
+    const link = buildCopyLink({ id: 3, title: '[[x]]', nodeType: 'note' });
+    expect(link).toBe('[[x]]');
+    // The only brackets are the wrapping pair — none survive from the title.
+    expect(link?.slice(2, -2)).not.toMatch(/\[\[|\]\]/);
+  });
+
+  it('replaces line breaks with spaces instead of splitting the span', () => {
+    expect(buildCopyLink({ id: 4, title: 'A\nB', nodeType: 'note' })).toBe('[[A B]]');
+    expect(buildCopyLink({ id: 5, title: 'A\r\nB', nodeType: 'note' })).toBe('[[A B]]');
+  });
+
+  it('trims and collapses whitespace-only titles to 未命名', () => {
+    expect(buildCopyLink({ id: 6, title: '\t\n  ', nodeType: 'note' })).toBe('[[未命名]]');
+  });
+});
+
+describe('clampMenuPosition', () => {
+  const VP = { width: 1024, height: 768 };
+
+  it('leaves a menu that already fits at the cursor', () => {
+    expect(clampMenuPosition(40, 60, 180, 200, VP.width, VP.height)).toEqual({
+      left: 40,
+      top: 60,
+    });
+  });
+
+  it('pulls the menu back inside the right / bottom edge', () => {
+    expect(clampMenuPosition(1000, 700, 180, 200, VP.width, VP.height)).toEqual({
+      left: 1024 - 180 - 4,
+      top: 768 - 200 - 4,
+    });
+  });
+
+  it('pins to the margin when the menu is larger than the viewport', () => {
+    expect(clampMenuPosition(500, 400, 2000, 2000, VP.width, VP.height)).toEqual({
+      left: 4,
+      top: 4,
+    });
+  });
+
+  it('never goes above the top-left margin for negative coordinates', () => {
+    expect(clampMenuPosition(-50, -10, 180, 200, VP.width, VP.height)).toEqual({
+      left: 4,
+      top: 4,
+    });
   });
 });
 
