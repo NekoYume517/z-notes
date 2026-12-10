@@ -14,6 +14,7 @@ pub mod notes;
 pub mod ocr;
 pub mod ping;
 pub mod search;
+pub mod sync;
 pub mod tags;
 pub mod trash;
 pub mod tree;

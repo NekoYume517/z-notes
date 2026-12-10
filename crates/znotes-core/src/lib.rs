@@ -23,6 +23,7 @@ pub mod ocr;
 pub mod recovery;
 pub mod search;
 pub mod seed;
+pub mod sync_state;
 pub mod tags;
 pub mod trash;
 pub mod tree;
@@ -38,6 +39,11 @@ pub use index::backlinks::{Backlink, BacklinkReport, LinkCompletion, UnresolvedL
 pub use md::{parse_document, Frontmatter, Heading, Link, ParsedDocument};
 pub use note::{Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
 pub use recovery::{Draft, DraftSummary, RecoveryError, SaveOutcome};
+pub use sync_state::{
+    backoff_delay, FlushReport, IllegalTransition, PendingOp, SyncEvent, SyncOutbox, SyncPhase,
+    SyncQueue, SyncState, SyncStoreError, SyncTransport, Transition, MAX_BACKOFF_SECS,
+    OUTBOX_VERSION,
+};
 pub use tags::{TagDef, TagEntry, TagError, TagNode, TagRegistry, TagResult};
 pub use tree::{TreeEntry, TreeError, TreeResult};
 pub use vault::{Config, Vault, VaultError};
