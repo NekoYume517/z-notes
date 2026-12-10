@@ -51,6 +51,11 @@ function roundtrip(source: string): {
   return { editorDoc, markdown, issues: [...toEditor, ...toMarkdown] };
 }
 
+/** One full md -> editor -> md pass over an already-built Markdown document. */
+function roundtripMdDoc(doc: PMNode): string {
+  return editorDocToMarkdown(mdDocToEditorDoc(doc).doc).markdown;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Attachment metadata                                                         */
 /* -------------------------------------------------------------------------- */
@@ -315,11 +320,43 @@ describe('unknown nodes', () => {
     expect(editorDoc.textContent).toContain('| 1 | 2 |');
   });
 
-  it('degrades an md html block to text and records it', () => {
+  it('carries an md html block through as a verbatim node', () => {
+    // Raw HTML is not modelled by the editor, but it must not be degraded:
+    // the editor keeps the source in an opaque block and writes it back
+    // unchanged (escaping a line of it would corrupt the HTML).
     const { doc, issues } = markdownToEditorDoc('<div>原样 HTML</div>\n');
-    expect(issues.map((issue) => issue.name)).toEqual(['html_block']);
-    expect(issues[0].text).toBe('<div>原样 HTML</div>');
-    expect(doc.textContent).toBe('<div>原样 HTML</div>');
+    expect(issues).toEqual([]);
+    expect(doc.firstChild?.type.name).toBe('html_block');
+    expect(doc.firstChild?.attrs.value).toBe('<div>原样 HTML</div>');
+    expect(roundtrip('<div>原样 HTML</div>\n').markdown).toBe(
+      '<div>原样 HTML</div>\n',
+    );
+  });
+
+  it('writes raw HTML byte-for-byte, including whitespace inside <pre>', () => {
+    const source = '<pre>\n# heading\n- item  \n\tcode\t\n</pre>\n';
+    let text = source;
+    for (let pass = 0; pass < 3; pass += 1) {
+      const { markdown, issues } = roundtrip(text);
+      expect(markdown, `pass ${pass}`).toBe(source);
+      expect(issues, `pass ${pass}`).toEqual([]);
+      text = markdown;
+    }
+
+    // The inner lines must not gain a block escape: they are HTML text.
+    expect(text).not.toContain('\\#');
+    expect(text).not.toContain('\\-');
+  });
+
+  it('writes raw_block content verbatim in the serializer', () => {
+    // Source-mode tables arrive as raw_block nodes; the serializer must not
+    // escape or rstrip them (that is the degradation path's job, not the
+    // Markdown layer's).
+    const value = '| A | B |  \n| --- | --- |';
+    const doc = mdSchema.nodes.doc.create(null, [
+      mdSchema.nodes.raw_block.create({ value }),
+    ]);
+    expect(serializeMarkdown(doc)).toBe(`${value}\n`);
   });
 
   it('degrades editor-only task lists to paragraphs and records them', () => {
@@ -374,7 +411,9 @@ describe('unknown nodes', () => {
     expect(markdown).toContain('\\# b');
     expect(markdown).toContain('\\- c');
     expect(markdown).toContain('\\> d');
-    expect(markdown).toContain('1\\. e');
+    // The backslash goes at the line start, so the marker is escaped as a
+    // whole: `\1. e` is a paragraph, not an ordered item.
+    expect(markdown).toContain('\\1. e');
 
     const reparsed = parseMarkdown(markdown);
     expect(reparsed.firstChild?.type.name).toBe('paragraph');
@@ -382,6 +421,97 @@ describe('unknown nodes', () => {
     for (const name of ['heading', 'bullet_list', 'ordered_list', 'blockquote', 'code_block']) {
       expect(nodesOfType(reparsed, name), name).toHaveLength(0);
     }
+  });
+
+  it('keeps degraded text a single paragraph across three saves', () => {
+    // Regression: the old escape lived in the degradation path and was lost
+    // when markdown-it consumed the backslash, so the second save wrote the
+    // bare marker and it became a real heading. The serializer now escapes
+    // every paragraph line, which survives the parse and repeats byte-for-byte.
+    const raw = mdSchema.nodes.raw_block.create({
+      value: 'a\n# b\n- c\n+ c\n* c\n> d\n1. e\n1) f\n```\n~~~',
+    });
+    const first = roundtripMdDoc(mdSchema.nodes.doc.create(null, [raw]));
+    let current = first;
+    for (let pass = 0; pass < 2; pass += 1) {
+      const { doc } = markdownToEditorDoc(current);
+      expect(doc.childCount, `pass ${pass}`).toBe(1);
+      expect(doc.firstChild?.type.name, `pass ${pass}`).toBe('paragraph');
+      current = editorDocToMarkdown(doc).markdown;
+      expect(current, `pass ${pass}`).toBe(first);
+    }
+    // Every marker the contract lists is escaped at its line start.
+    expect(first).toBe(
+      'a\n\\# b\n\\- c\n\\+ c\n\\* c\n\\> d\n\\1. e\n\\1) f\n\\```\n\\~~~\n',
+    );
+  });
+
+  it('escapes block markers behind 0-3 leading spaces without becoming blocks', () => {
+    const raw = mdSchema.nodes.raw_block.create({
+      value: '  # b\n - c\n   > d\n  ```',
+    });
+    const first = roundtripMdDoc(mdSchema.nodes.doc.create(null, [raw]));
+    // The backslash is inserted after the indent, immediately before the marker.
+    expect(first).toContain('  \\# b');
+    expect(first).toContain(' \\- c');
+    expect(first).toContain('   \\> d');
+    expect(first).toContain('  \\```');
+
+    // markdown-it discards up to three leading spaces from paragraph text, so
+    // the indent normalises away on the first re-parse. From then on the bytes
+    // repeat exactly, and every pass is still one paragraph.
+    const second = roundtrip(first).markdown;
+    const third = roundtrip(second).markdown;
+    expect(second).toBe(third);
+    for (const text of [first, second, third]) {
+      const doc = parseMarkdown(text);
+      expect(doc.childCount).toBe(1);
+      expect(doc.firstChild?.type.name).toBe('paragraph');
+      for (const name of [
+        'heading',
+        'bullet_list',
+        'ordered_list',
+        'blockquote',
+        'code_block',
+      ]) {
+        expect(nodesOfType(doc, name), name).toHaveLength(0);
+      }
+    }
+  });
+
+  it('escapes setext and thematic-break lines in a degraded block', () => {
+    const raw = mdSchema.nodes.raw_block.create({
+      value: 'title\n---\n---\n* * *',
+    });
+    const first = roundtripMdDoc(mdSchema.nodes.doc.create(null, [raw]));
+    // Without the escape the first `---` turns `title` into a setext heading
+    // and the others become thematic breaks.
+    expect(first).toBe('title\n\\---\n\\---\n\\* * *\n');
+    expect(roundtrip(first).markdown).toBe(first);
+    expect(parseMarkdown(first).firstChild?.type.name).toBe('paragraph');
+  });
+
+  it('does not add backslashes to ordinary text', () => {
+    // `1.5.2` is not an ordered item, `- 不是列表` really is a list (so it is
+    // written as a list, not an escaped paragraph), and `#tag` is not a
+    // heading: none may gain a backslash.
+    for (const source of ['1.5.2\n', '- 不是列表\n', '#tag\n']) {
+      expect(roundtrip(source).markdown, source).toBe(source);
+    }
+  });
+
+  it('does not escape a code span whose ticks start the line', () => {
+    // A code span holding three backticks is written with a four-tick
+    // delimiter. Its line starts with backticks but is not a fence (the fence
+    // info string cannot contain a backtick), so it must be left alone.
+    const doc = mdSchema.nodes.doc.create(null, [
+      mdSchema.nodes.paragraph.create(null, [
+        mdSchema.text('```', [mdSchema.marks.code.create()]),
+      ]),
+    ]);
+    const markdown = serializeMarkdown(doc);
+    expect(markdown).toBe('```` ``` ````\n');
+    expect(serializeMarkdown(parseMarkdown(markdown))).toBe(markdown);
   });
 
   it('carries a nested attachment out of a degraded table as text', () => {

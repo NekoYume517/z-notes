@@ -156,6 +156,25 @@ const nodes: Record<string, NodeSpec> = {
     toDOM: (): DOMOutputSpec => ['hr'],
   },
 
+  /**
+   * A raw HTML block, carried verbatim from the Markdown layer (N54).
+   *
+   * The editor cannot model arbitrary HTML, but it must not rewrite it: the
+   * save path writes this source back byte-for-byte, including whitespace
+   * inside `<pre>`. It is rendered as text in a `<pre>` (not interpreted), so
+   * the document source is visible without executing it.
+   */
+  html_block: {
+    attrs: { value: { default: '' } },
+    group: 'block',
+    atom: true,
+    toDOM: (node): DOMOutputSpec => [
+      'pre',
+      { class: 'znote-html-block' },
+      String(node.attrs.value ?? ''),
+    ],
+  },
+
   image: {
     inline: true,
     group: 'inline',

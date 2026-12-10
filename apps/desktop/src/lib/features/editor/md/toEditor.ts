@@ -18,10 +18,12 @@
  *   source-only attributes are not carried, and their defaults apply instead).
  * * **Marks** are aliased where the names differ (`strikethrough` <-> `strike`).
  * * **Unknown nodes are never dropped.** A block the target cannot model (an
- *   md `raw_block` / `html_block`, an editor `task_list` / `table`) becomes one
- *   paragraph holding its text (lines separated by hard breaks) and is
- *   recorded in {@link ConversionResult.issues}. Unknown marks are dropped but
- *   likewise recorded, so a caller can surface the degradation.
+ *   md `raw_block`, an editor `task_list` / `table`) becomes one paragraph
+ *   holding its text (lines separated by hard breaks) and is recorded in
+ *   {@link ConversionResult.issues}. Unknown marks are dropped but likewise
+ *   recorded, so a caller can surface the degradation. An md `html_block` is
+ *   not degraded: the editor schema carries it verbatim (see
+ *   `editorSchema.nodes.html_block`) so raw HTML round-trips byte-for-byte.
  *
  * Known conversion losses, documented rather than silent:
  *
@@ -37,12 +39,13 @@
  *   the syntax), so it survives within the editor but not across a save.
  *
  * Degradation preserves "unknown stays unknown": a fallback paragraph cannot
- * be re-parsed as a different block. Trailing whitespace is stripped, soft line
- * breaks keep the source bytes instead of two trailing spaces, and a line that
- * would open another construct (`#`, `>`, `-`, `1.`, a fence, a setext
- * underline) is backslash-escaped. Nested `attachment` / `image` atoms are
- * written out in their Markdown form (`[file](href)`, `![alt](src)`) instead
- * of vanishing with `textContent`.
+ * be re-parsed as a different block. Trailing whitespace is stripped and soft
+ * line breaks keep the source bytes instead of two trailing spaces. The
+ * fallback is *not* escaped here: the serializer escapes block starts for every
+ * paragraph (`md/serialize.ts`), which keeps the degradation a fixed point
+ * even though markdown-it consumes the backslash on the next parse. Nested
+ * `attachment` / `image` atoms are written out in their Markdown form
+ * (`[file](href)`, `![alt](src)`) instead of vanishing with `textContent`.
  *
  * Module boundary: like `./parse` and `./serialize`, this module is only
  * loaded lazily when a note is opened and never from the first-paint bundle.
@@ -150,42 +153,21 @@ function convertMarks(
 }
 
 /**
- * Escape a line that would otherwise open a different block when re-parsed.
- *
- * A degraded block must stay a paragraph, so a line beginning with an ATX
- * heading, block quote, list, fence or setext marker gets a backslash before
- * the marker. `1.` needs the delimiter escaped (`1\.`) because a backslash
- * before the digit is not a CommonMark escape.
- */
-function escapeBlockStart(line: string): string {
-  if (line.length === 0) return line;
-  if (/^#{1,6}(?:\s|$)/.test(line)) return `\\${line}`;
-  if (/^>/.test(line)) return `\\${line}`;
-  if (/^[*+-](?:\s|$)/.test(line)) return `\\${line}`;
-  if (/^(?:[*_-]\s*){3,}$/.test(line)) return `\\${line}`;
-  if (/^(?:=+|-+)\s*$/.test(line)) return `\\${line}`;
-  if (/^(`{3,}|~{3,})/.test(line)) return `\\${line}`;
-  if (/^\d{1,9}[.)](?:\s|$)/.test(line)) {
-    return line.replace(/^(\d{1,9})([.)])/, '$1\\$2');
-  }
-  return line;
-}
-
-/**
  * Split fallback text on newlines so a degraded block stays readable.
  *
- * Three normalisations make the fallback a fixed point: trailing whitespace is
- * stripped (the same rule as `source/convert.ts`'s `paragraphOfLines`), a line
- * that would re-open block syntax is backslash-escaped, and the break is a
- * *soft* hard break, which the serializer spells as a plain newline instead of
- * two trailing spaces — so a second save is byte-identical.
+ * Two normalisations make the fallback a fixed point: trailing whitespace is
+ * stripped (the same rule as `source/convert.ts`'s `paragraphOfLines`), and the
+ * break is a *soft* hard break, which the serializer spells as a plain newline
+ * instead of two trailing spaces. Block-marker escaping is deliberately *not*
+ * done here: `md/serialize.ts` escapes every paragraph line, so the protection
+ * survives the parse that strips the backslash and cannot double up.
  */
 function inlineContent(schema: Schema, text: string): PMNode[] {
   if (text.length === 0) return [];
   const out: PMNode[] = [];
   text.split('\n').forEach((line, index) => {
     if (index > 0) out.push(schema.nodes.hard_break.create({ soft: true }));
-    const normalized = escapeBlockStart(line.replace(/[ \t]+$/, ''));
+    const normalized = line.replace(/[ \t]+$/, '');
     if (normalized.length > 0) out.push(schema.text(normalized));
   });
   return out;

@@ -11,6 +11,12 @@
  * newline. `raw_block` and `html_block` nodes emit their stored source verbatim,
  * so unknown syntax is restored exactly.
  *
+ * Paragraph lines are the one place the serializer adds syntax: a line whose
+ * text would re-open a heading, list, block quote or fence is backslash-escaped
+ * (see {@link escapeBlockStarts}). That keeps an unknown block that was degraded
+ * to a paragraph a paragraph, without touching `raw_block` / `html_block`
+ * content, which is written byte-for-byte.
+ *
  * Module boundary: like ./parse, this module must only be loaded when a note is
  * opened and never imported from the first-paint bundle.
  */
@@ -27,10 +33,6 @@ import {
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
 /* -------------------------------------------------------------------------- */
-
-function trimOneTrailingNewline(value: string): string {
-  return value.endsWith('\n') ? value.slice(0, -1) : value;
-}
 
 function prefixQuoteLines(text: string): string {
   return text
@@ -63,6 +65,51 @@ function joinChildBlocks(node: PMNode): string {
   const children: PMNode[] = [];
   node.forEach((child) => children.push(child));
   return joinBlocks(children);
+}
+
+/**
+ * A paragraph line (after its up-to-three-space indent) that CommonMark would
+ * re-read as a different block.
+ *
+ * A marker only counts when CommonMark would accept it: an ATX heading needs
+ * whitespace or end-of-line after the hashes, and a bullet / ordered item needs
+ * whitespace or end-of-line after the marker, so `#tag`, `1.5.2` and
+ * `- 不是列表` (a real list) are untouched. A backtick fence's info string may
+ * not contain a backtick, which is why a line that is really a code span with a
+ * four-backtick delimiter is not treated as a fence. A run of `-` / `=` would
+ * turn the preceding line into a setext heading, and a run of one repeated
+ * `-` / `*` / `_` is a thematic break, so both are escaped too.
+ */
+const BLOCK_START_AFTER_INDENT =
+  /^(?:#{1,6}(?:[ \t]|$)|[-+*](?:[ \t]|$)|>|\d{1,9}[.)](?:[ \t]|$)|`{3,}[^`]*$|~{3,}|(?:=+|-+)[ \t]*$|([-*_])(?:[ \t]*\1){2,}[ \t]*$)/;
+
+/** The indent CommonMark allows before a block marker. */
+const BLOCK_START_INDENT = /^ {0,3}/;
+
+/**
+ * Escape every paragraph line that would otherwise open a new block.
+ *
+ * This lives in the serializer (not in a caller's degradation path) so *any*
+ * paragraph is protected, however it was produced — a fallback for an unknown
+ * node or text the user typed. The backslash is inserted after the indent and
+ * immediately before the marker, so `  # b` becomes `  \# b`.
+ *
+ * Escaping is a fixed point across saves: markdown-it consumes a backslash in
+ * front of punctuation (`\#` -> `#`), so the next save escapes that line again
+ * and the bytes repeat. A backslash in front of a digit is not a CommonMark
+ * escape, so `\1. e` keeps the backslash in its text; the line no longer
+ * starts with a list marker, and later saves leave it unchanged — the bytes
+ * are stable either way.
+ */
+function escapeBlockStarts(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => {
+      const indent = BLOCK_START_INDENT.exec(line)?.[0] ?? '';
+      const rest = line.slice(indent.length);
+      return BLOCK_START_AFTER_INDENT.test(rest) ? `${indent}\\${rest}` : line;
+    })
+    .join('\n');
 }
 
 function codeSpan(text: string): string {
@@ -288,7 +335,7 @@ function serializeList(node: PMNode, ordered: boolean): string {
 function serializeBlock(node: PMNode): string {
   switch (node.type.name) {
     case 'paragraph':
-      return serializeInline(node);
+      return escapeBlockStarts(serializeInline(node));
     case 'heading':
       return `${'#'.repeat(Number(node.attrs.level ?? 1))} ${serializeInline(node)}`;
     case 'blockquote':
@@ -306,10 +353,12 @@ function serializeBlock(node: PMNode): string {
     }
     case 'hr':
       return '---';
+    // Verbatim, byte-for-byte: no escaping, no trailing-whitespace trimming.
+    // `parse` already strips the block-terminating newline from `value`, so
+    // the document's single trailing newline restores it exactly.
     case 'html_block':
-      return trimOneTrailingNewline(String(node.attrs.value ?? ''));
     case 'raw_block':
-      return trimOneTrailingNewline(String(node.attrs.value ?? ''));
+      return String(node.attrs.value ?? '');
     default:
       return '';
   }
