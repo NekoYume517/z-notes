@@ -9,7 +9,13 @@
 import { createLazyLoader } from '../lazy';
 
 /** Rough cost of the component chunk, shown before the first load. */
-export const SOURCE_MODE_SIZE_HINT = '约 8 KB';
+export const SOURCE_MODE_SIZE_HINT = '约 40 KB';
+
+/**
+ * Rough cost of the CodeMirror runtime (`@codemirror/state` + `view` +
+ * `language` + `lang-markdown`), loaded when the source view first mounts.
+ */
+export const SOURCE_EDITOR_SIZE_HINT = '约 70 KB';
 
 export const sourceModeLoader = createLazyLoader({
   name: 'Markdown 源码模式',
@@ -17,7 +23,18 @@ export const sourceModeLoader = createLazyLoader({
   load: () => import('./SourceMode.svelte'),
 });
 
+export const sourceEditorLoader = createLazyLoader({
+  name: 'CodeMirror 源码编辑器',
+  sizeHint: SOURCE_EDITOR_SIZE_HINT,
+  load: () => import('./codemirror'),
+});
+
 /** Load the lazily bundled source-mode component module. */
 export function loadSourceMode(): ReturnType<typeof sourceModeLoader.load> {
   return sourceModeLoader.load();
+}
+
+/** Load the lazily bundled CodeMirror runtime module. */
+export function loadSourceEditor(): ReturnType<typeof sourceEditorLoader.load> {
+  return sourceEditorLoader.load();
 }

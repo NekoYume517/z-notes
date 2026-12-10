@@ -56,7 +56,17 @@ import { serializeMarkdown } from '../md/serialize';
 /* Types                                                                       */
 /* -------------------------------------------------------------------------- */
 
-export type SourceIssueKind = 'unknown_node' | 'unknown_mark' | 'raw_block' | 'html_block';
+export type SourceIssueKind =
+  | 'unknown_node'
+  | 'unknown_mark'
+  | 'raw_block'
+  | 'html_block'
+  /**
+   * The shared N12 serializer produced Markdown that does not re-parse to the
+   * same document. The bridge keeps the last known source text (when it has
+   * one) and reports this instead of silently saving the degradation.
+   */
+  | 'lossy_roundtrip';
 
 /** A construct the editor schema cannot represent, kept as text instead. */
 export interface SourceIssue {
@@ -78,6 +88,18 @@ export interface EditorDocResult {
 }
 
 type AttrSpec = { attrs?: Record<string, unknown> | null } | null | undefined;
+
+/**
+ * The exact source text every editor document in this session was parsed from.
+ *
+ * ProseMirror documents are immutable, so an edited document is a *new* object
+ * and simply misses the map. That makes the mapping a precise "this document
+ * still is the one that text described" marker, which the defensive round-trip
+ * check below uses to keep the original spelling instead of a lossy rewrite
+ * (the shared N12 serializer cannot spell a list item holding two paragraphs
+ * or an image alt containing escaped brackets — see the module docs).
+ */
+const sourceByDoc = new WeakMap<PMNode, string>();
 
 /* -------------------------------------------------------------------------- */
 /* Shared helpers                                                              */
@@ -102,6 +124,33 @@ function collectChildren(node: PMNode): PMNode[] {
 function inlineOf(node: PMNode): PMNode[] {
   const out: PMNode[] = [];
   node.forEach((child) => out.push(...toMdInline(child)));
+  return out;
+}
+
+/** Characters CommonMark lets a backslash escape. */
+const ASCII_PUNCTUATION = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
+
+/**
+ * Resolve CommonMark backslash escapes in a text slot.
+ *
+ * Used for an image's alt text: `md/parse.ts` (N12) stores markdown-it's raw
+ * label (`a \[b\]`) rather than the text it renders (`a [b]`). The serializer
+ * then escapes the backslashes *and* the brackets, so every switch through
+ * source mode double-escaped the alt. Unescaping here restores the visible
+ * text, which is exactly what `escapeLinkText` expects to receive back.
+ */
+function unescapeMarkdownText(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === '\\' && next !== undefined && ASCII_PUNCTUATION.test(next)) {
+      out += next;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
   return out;
 }
 
@@ -168,7 +217,7 @@ function toMdBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
         ),
       ];
     case 'list_item':
-      return [mdSchema.nodes.list_item.create(null, nonEmptyMdBlocks(node, issues))];
+      return [mdSchema.nodes.list_item.create(null, separatedMdBlocks(node, issues))];
     case 'task_list':
       return [taskListToMd(node, issues)];
     case 'code_block':
@@ -193,9 +242,36 @@ function nonEmptyMdBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
 function toMdListItems(node: PMNode, issues: SourceIssue[]): PMNode[] {
   const items: PMNode[] = [];
   node.forEach((item) => {
-    items.push(mdSchema.nodes.list_item.create(null, nonEmptyMdBlocks(item, issues)));
+    items.push(mdSchema.nodes.list_item.create(null, separatedMdBlocks(item, issues)));
   });
   return items;
+}
+
+/**
+ * Blocks of a list item, with a blank line between a block and whatever follows
+ * it where CommonMark needs one.
+ *
+ * `md/serialize.ts` (N12) joins the blocks of a list item with a single newline
+ * and ignores their `blankBefore` spacing, so `- first` followed by a second
+ * paragraph becomes `- first\n  second`, which re-parses as one paragraph with
+ * a soft break. The bridge cannot change N12, but it can express the blank line
+ * with an empty paragraph: `serializeBlock` writes an empty paragraph as the
+ * empty string, producing exactly the extra newline. Nested lists are excluded
+ * because a list may (and conventionally does) directly follow the item's first
+ * paragraph.
+ */
+function separatedMdBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
+  const blocks = nonEmptyMdBlocks(node, issues);
+  if (blocks.length <= 1) return blocks;
+  const out: PMNode[] = [blocks[0]];
+  for (let i = 1; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (block.type !== mdSchema.nodes.bullet_list && block.type !== mdSchema.nodes.ordered_list) {
+      out.push(mdSchema.nodes.paragraph.create());
+    }
+    out.push(block);
+  }
+  return out;
 }
 
 /**
@@ -207,7 +283,7 @@ function taskListToMd(node: PMNode, issues: SourceIssue[]): PMNode {
   const items: PMNode[] = [];
   node.forEach((item) => {
     const checked = item.attrs.checked === true;
-    const blocks = nonEmptyMdBlocks(item, issues);
+    const blocks = separatedMdBlocks(item, issues);
     const prefix = checked ? '[x] ' : '[ ] ';
     const first = blocks[0];
     if (first.type === mdSchema.nodes.paragraph) {
@@ -226,9 +302,33 @@ function taskListToMd(node: PMNode, issues: SourceIssue[]): PMNode {
 function codeBlockToMd(node: PMNode): PMNode {
   const text = node.textContent;
   return mdSchema.nodes.code_block.create(
-    { params: String(node.attrs.params ?? ''), fence: '```' },
+    { params: String(node.attrs.params ?? ''), fence: fenceFor(text) },
     text.length > 0 ? mdSchema.text(text) : undefined,
   );
+}
+
+/**
+ * The shortest backtick fence that cannot be closed by the content.
+ *
+ * CommonMark closes a fenced block at the first line holding a run of at least
+ * as many backticks as the opening fence. Hard-coding ` ``` ` therefore splits
+ * a code block whose content itself contains a ` ``` ` line into two blocks —
+ * and an empty one at that. One backtick more than the longest run guarantees
+ * the content can never terminate the block; three is the minimum length and
+ * keeps ordinary code blocks byte-identical to the old output.
+ */
+function fenceFor(text: string): string {
+  let longest = 0;
+  let run = 0;
+  for (const ch of text) {
+    if (ch === '`') {
+      run += 1;
+      if (run > longest) longest = run;
+    } else {
+      run = 0;
+    }
+  }
+  return '`'.repeat(Math.max(3, longest + 1));
 }
 
 function clampHeadingLevel(level: number): number {
@@ -287,8 +387,39 @@ function cellToMarkdown(cell: PMNode): string {
   return escapeCell(parts.join('<br>'));
 }
 
+/**
+ * Make a cell's already-serialized inline Markdown safe for a GFM table row.
+ *
+ * Inside a cell the *only* character that must be escaped is an unescaped `|`
+ * (GFM splits rows before inline parsing, including inside code spans). The old
+ * implementation also doubled every backslash, which rewrote perfectly valid
+ * inline Markdown on each pass: `` `a\b` `` became `` `a\\b` ``, and a link
+ * title `"say \"hi\""` became `"say \\"hi\\""` and stopped being a link.
+ *
+ * The rule here is the CommonMark one and is idempotent: a `|` is escaped
+ * unless it is already preceded by an odd number of backslashes; backslashes
+ * themselves are never touched. Newlines separate the cell's blocks and become
+ * the `<br>` the reader splits on again.
+ */
 function escapeCell(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
+  let out = '';
+  let backslashes = 0;
+  for (const ch of value.replace(/\r?\n/g, '<br>')) {
+    if (ch === '\\') {
+      out += ch;
+      backslashes += 1;
+      continue;
+    }
+    if (ch === '|') {
+      if (backslashes % 2 === 0) out += '\\';
+      out += ch;
+      backslashes = 0;
+      continue;
+    }
+    backslashes = 0;
+    out += ch;
+  }
+  return out;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -319,8 +450,11 @@ function toEditorInline(node: PMNode, issues: SourceIssue[]): PMNode[] {
   switch (node.type.name) {
     case 'hard_break':
       return [editorSchema.nodes.hard_break.create()];
-    case 'image':
-      return [editorSchema.nodes.image.create(filterAttrs(editorSchema.nodes.image.spec, node.attrs))];
+    case 'image': {
+      const attrs = filterAttrs(editorSchema.nodes.image.spec, node.attrs);
+      if (typeof attrs.alt === 'string') attrs.alt = unescapeMarkdownText(attrs.alt);
+      return [editorSchema.nodes.image.create(attrs)];
+    }
     case 'attachment':
       return [
         editorSchema.nodes.attachment.create(
@@ -612,20 +746,36 @@ export function editorDocToSourceMarkdown(doc: PMNode): MarkdownResult {
     null,
     blocks.length > 0 ? blocks : [mdSchema.nodes.paragraph.create()],
   );
-  return { markdown: serializeMarkdown(mdDoc), issues };
+  const markdown = serializeMarkdown(mdDoc);
+
+  // Defence in depth: the shared N12 serializer is the single writer of
+  // Markdown, but it cannot express every editor construct (see the list-item
+  // and image-alt notes above). If this document still is the one a source text
+  // described, verify that the produced spelling re-parses to the same
+  // document; when it does not, keep the original text untouched and report
+  // the degradation instead of letting the switch rewrite the note.
+  const original = sourceByDoc.get(doc);
+  if (original !== undefined && !sameDocument(doc, markdown)) {
+    issues.push({ kind: 'lossy_roundtrip', name: '部分结构', text: markdown });
+    return { markdown: original, issues };
+  }
+  return { markdown, issues };
+}
+
+function sameDocument(doc: PMNode, markdown: string): boolean {
+  return sourceMarkdownToEditorDoc(markdown).doc.eq(doc);
 }
 
 /** Markdown source text -> editor document (the document to write back). */
 export function sourceMarkdownToEditorDoc(markdown: string): EditorDocResult {
   const issues: SourceIssue[] = [];
   const blocks = toEditorBlocks(parseMarkdown(markdown), issues);
-  return {
-    doc: editorSchema.nodes.doc.create(
-      null,
-      blocks.length > 0 ? blocks : [editorSchema.nodes.paragraph.create()],
-    ),
-    issues,
-  };
+  const doc = editorSchema.nodes.doc.create(
+    null,
+    blocks.length > 0 ? blocks : [editorSchema.nodes.paragraph.create()],
+  );
+  sourceByDoc.set(doc, markdown);
+  return { doc, issues };
 }
 
 /**

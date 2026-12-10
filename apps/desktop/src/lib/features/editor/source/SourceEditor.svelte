@@ -1,12 +1,21 @@
 <script lang="ts">
   /**
-   * Plain-text Markdown source view (node N15).
+   * Markdown source view backed by CodeMirror 6 (node N15 rework).
    *
-   * Deliberately a `<textarea>`: the source view needs no syntax engine, so it
-   * adds no dependency and no bundle weight. It is a controlled component —
-   * the host owns the draft text (see `./session`), this component only reports
-   * keystrokes through `oninput`.
+   * The props stay exactly the ones the original textarea component exposed —
+   * `value`, `ariaLabel`, `readonly`, `issues`, `oninput` — so N43 can wire the
+   * component without changing its call site.
+   *
+   * CodeMirror itself is not imported here: this file reaches the runtime
+   * through `./lazy`'s dynamic `import()`, which keeps the package in its own
+   * on-demand chunk (the source component chunk stays small and the first-paint
+   * bundle never sees CodeMirror). While the runtime loads, the host element is
+   * empty; a failure is reported instead of crashing the editor.
    */
+  import { onMount } from 'svelte';
+
+  import type { SourceEditorHandle } from './codemirror';
+  import { loadSourceEditor } from './lazy';
   import type { SourceIssue } from './convert';
 
   interface Props {
@@ -27,25 +36,60 @@
     oninput,
   }: Props = $props();
 
+  let host: HTMLDivElement;
+  let handle: SourceEditorHandle | undefined;
+  let failed = $state(false);
+
   let issueNames = $derived([...new Set(issues.map((issue) => issue.name))]);
 
-  function handleInput(event: Event & { currentTarget: HTMLTextAreaElement }): void {
-    oninput?.(event.currentTarget.value);
-  }
+  onMount(() => {
+    let disposed = false;
+    void loadSourceEditor()
+      .then((runtime) => {
+        if (disposed || !host) return;
+        handle = runtime.createSourceEditor(host, {
+          doc: value,
+          readOnly: readonly,
+          ariaLabel,
+          onChange: (next) => oninput?.(next),
+        });
+        // The effects below may have run before the runtime resolved, so make
+        // sure the current props are applied once the view exists.
+        handle.setReadOnly(readonly);
+        handle.setDoc(value);
+        handle.focus();
+      })
+      .catch(() => {
+        if (!disposed) failed = true;
+      });
+    return () => {
+      disposed = true;
+      handle?.destroy();
+      handle = undefined;
+    };
+  });
+
+  // External document changes (entering source mode, session reset) replace the
+  // whole draft; `setDoc` is a no-op when the text already matches.
+  $effect(() => {
+    const next = value;
+    handle?.setDoc(next);
+  });
+
+  $effect(() => {
+    const readOnly = readonly;
+    handle?.setReadOnly(readOnly);
+  });
 </script>
 
 <section class="source-editor" aria-label={ariaLabel}>
-  <textarea
-    class="input"
-    aria-label={ariaLabel}
-    spellcheck="false"
-    autocapitalize="off"
-    autocomplete="off"
-    autocorrect="off"
-    readonly={readonly}
-    value={value}
-    oninput={handleInput}
-  ></textarea>
+  <div class="host" bind:this={host}></div>
+
+  {#if failed}
+    <p class="notice" role="alert">
+      源码编辑器加载失败，请重新打开源码模式。
+    </p>
+  {/if}
 
   {#if issues.length > 0}
     <p class="notice" role="status">
@@ -65,26 +109,11 @@
     font-family: var(--font-sans);
   }
 
-  .input {
+  .host {
     flex: 1 1 auto;
     min-height: 0;
-    width: 100%;
-    padding: var(--space-4) var(--space-6);
-    border: 0;
-    outline: none;
-    resize: none;
-    background: transparent;
-    color: var(--color-text);
-    font-family: var(--font-mono);
-    font-size: var(--text-md);
-    line-height: var(--line-relaxed);
-    tab-size: 2;
-    caret-color: var(--color-accent);
-  }
-
-  .input:focus-visible {
-    outline: var(--focus-ring-width) solid var(--color-focus-ring);
-    outline-offset: calc(-1 * var(--focus-ring-offset));
+    height: 100%;
+    overflow: hidden;
   }
 
   .notice {

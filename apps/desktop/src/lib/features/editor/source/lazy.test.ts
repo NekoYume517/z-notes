@@ -12,7 +12,14 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { loadSourceMode, sourceModeLoader, SOURCE_MODE_SIZE_HINT } from './lazy';
+import {
+  loadSourceEditor,
+  loadSourceMode,
+  sourceEditorLoader,
+  sourceModeLoader,
+  SOURCE_EDITOR_SIZE_HINT,
+  SOURCE_MODE_SIZE_HINT,
+} from './lazy';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -49,6 +56,23 @@ describe('source mode is loaded on demand', () => {
     expect(loadSourceMode).toBeTypeOf('function');
     expect(sourceModeLoader.name).toBe('Markdown 源码模式');
     expect(sourceModeLoader.sizeHint).toBe(SOURCE_MODE_SIZE_HINT);
+  });
+
+  it('loads the CodeMirror runtime through its own lazy chunk', () => {
+    expect(sourceEditorLoader.state).toBe('idle');
+    expect(sourceEditorLoader.peek()).toBeUndefined();
+    const lazySource = read(resolve(here, './lazy.ts'));
+    expect(lazySource).toContain("import('./codemirror')");
+    expect(lazySource).not.toMatch(/from '\.\/codemirror'/);
+    expect(loadSourceEditor).toBeTypeOf('function');
+    expect(sourceEditorLoader.sizeHint).toBe(SOURCE_EDITOR_SIZE_HINT);
+  });
+
+  it('keeps @codemirror out of the statically imported modules', () => {
+    for (const file of ['lazy.ts', 'SourceMode.svelte', 'SourceEditor.svelte']) {
+      const source = read(resolve(here, `./${file}`));
+      expect(source, `${file} statically imports CodeMirror`).not.toMatch(/from ['"]@codemirror\//);
+    }
   });
 
   it('is not statically imported by the first-paint entry points', () => {

@@ -13,11 +13,8 @@
   import type { Snippet } from 'svelte';
   import type { Node as PMNode } from 'prosemirror-model';
 
-  import {
-    docToSourceMarkdown,
-    sourceMarkdownToEditorDoc,
-    type SourceIssue,
-  } from './convert';
+  import type { SourceIssue } from './convert';
+  import { createSourceSession } from './session';
   import SourceEditor from './SourceEditor.svelte';
 
   interface Props {
@@ -32,22 +29,33 @@
 
   let { doc, onDocChange, rich, ariaLabel = '编辑器' }: Props = $props();
 
+  // One session owns the mode transition. It records the serialized baseline on
+  // enter, so leaving without edits returns the *same* document object instead
+  // of re-parsing text the shared serializer could not spell losslessly.
+  const session = createSourceSession();
+
   let sourceMode = $state(false);
   let markdown = $state('');
   let issues = $state<SourceIssue[]>([]);
 
   function enterSource(): void {
-    const result = docToSourceMarkdown(doc);
+    const result = session.enter(doc);
     markdown = result.markdown;
     issues = result.issues;
     sourceMode = true;
   }
 
   function exitSource(): void {
-    const result = sourceMarkdownToEditorDoc(markdown);
+    const result = session.exit();
+    markdown = session.markdown;
     issues = result.issues;
     sourceMode = false;
     onDocChange?.(result.doc);
+  }
+
+  function handleInput(next: string): void {
+    markdown = next;
+    session.update(next);
   }
 
   function toggle(): void {
@@ -78,7 +86,7 @@
         value={markdown}
         {issues}
         ariaLabel={`${ariaLabel} · Markdown 源码`}
-        oninput={(next) => (markdown = next)}
+        oninput={handleInput}
       />
     {:else if rich}
       {@render rich()}

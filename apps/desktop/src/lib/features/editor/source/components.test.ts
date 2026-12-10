@@ -1,13 +1,17 @@
 /**
- * Source-mode component contract tests (node N15).
+ * Source-mode component contract tests (node N15 rework).
  *
  * The project's component tests assert structural contracts from the
  * component source rather than mounting Svelte (see `nodeviews/wiring.test.ts`).
- * Behavioural coverage for the actual conversion lives in `convert.test.ts`
- * and `session.test.ts`; this file pins the component wiring: the toggle enters
- * through `docToSourceMarkdown`, returns through `sourceMarkdownToEditorDoc`,
- * reports the document through `onDocChange`, and exposes the textarea with an
- * accessible name.
+ * Behavioural coverage for the actual conversion lives in `convert.test.ts`,
+ * `session.test.ts` and `regressions.test.ts`; this file pins the wiring:
+ *
+ * * the toggle goes through `createSourceSession` — never a bare
+ *   docToSourceMarkdown / sourceMarkdownToEditorDoc pair, which rebuilt the
+ *   document on every switch and lost data the serializer cannot spell;
+ * * the source surface is the CodeMirror-backed component, reached through the
+ *   lazy runtime, with the original props contract unchanged;
+ * * the toggle state and degradations are exposed to assistive technology.
  */
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -24,9 +28,16 @@ function read(name: string): string {
 describe('SourceMode component', () => {
   const source = read('SourceMode.svelte');
 
-  it('serializes on enter and parses on exit', () => {
-    expect(source).toContain('docToSourceMarkdown(doc)');
-    expect(source).toContain('sourceMarkdownToEditorDoc(markdown)');
+  it('switches through the session, not a re-serialization on every toggle', () => {
+    expect(source).toContain('createSourceSession');
+    expect(source).toContain('session.enter(doc)');
+    expect(source).toContain('session.update(next)');
+    expect(source).toContain('session.exit()');
+    expect(source).not.toContain('docToSourceMarkdown(doc)');
+    expect(source).not.toContain('sourceMarkdownToEditorDoc(markdown)');
+  });
+
+  it('reports the document the session hands back', () => {
     expect(source).toContain('onDocChange?.(result.doc)');
   });
 
@@ -48,18 +59,47 @@ describe('SourceMode component', () => {
 describe('SourceEditor component', () => {
   const source = read('SourceEditor.svelte');
 
-  it('is a dependency-free textarea with an accessible name', () => {
-    expect(source).toContain('<textarea');
-    expect(source).toContain('aria-label={ariaLabel}');
-    expect(source).toContain('spellcheck="false"');
+  it('keeps the original props contract for N43', () => {
+    expect(source).toContain('value: string');
+    expect(source).toContain('ariaLabel?: string');
+    expect(source).toContain('readonly?: boolean');
+    expect(source).toContain('issues?: readonly SourceIssue[]');
+    expect(source).toContain('oninput?: (value: string) => void');
+  });
+
+  it('reaches CodeMirror only through the lazy runtime', () => {
+    expect(source).toContain("from './lazy'");
+    expect(source).toContain('loadSourceEditor()');
+    expect(source).not.toMatch(/from ['"]@codemirror\//);
   });
 
   it('reports every keystroke to the owner', () => {
-    expect(source).toContain('oninput?.(event.currentTarget.value)');
+    expect(source).toContain('onChange: (next) => oninput?.(next)');
   });
 
   it('warns about constructs the source view degrades', () => {
     expect(source).toContain('role="status"');
     expect(source).toContain('issues');
+  });
+});
+
+describe('CodeMirror runtime module', () => {
+  const source = read('codemirror.ts');
+
+  it('is built on the four selected packages', () => {
+    for (const pkg of [
+      '@codemirror/state',
+      '@codemirror/view',
+      '@codemirror/language',
+      '@codemirror/lang-markdown',
+    ]) {
+      expect(source).toContain(`from '${pkg}'`);
+    }
+  });
+
+  it('styles through design tokens, not literal colors', () => {
+    expect(source).toContain('var(--color-');
+    expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(source).not.toMatch(/rgb\(|hsl\(/);
   });
 });
