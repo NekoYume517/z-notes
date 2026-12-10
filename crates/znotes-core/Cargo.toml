@@ -27,6 +27,11 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = "1"
 tempfile = "3"
+# Stable, collision-resistant hashing for trash snapshot file names (N21). A
+# snapshot is stored as `<hex sha-256 of uid>.toml`, so an arbitrary imported
+# uid can never steer the write outside the trash directory and the name stays
+# within filesystem limits.
+sha2 = "0.11"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 
 # Optional OCR dependencies (never in the default build).

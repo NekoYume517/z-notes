@@ -39,9 +39,46 @@ fn shifted(conn: &Connection, days: i64) -> String {
     .unwrap()
 }
 
-fn snapshot_path(db_path: &PathBuf, uid: &str) -> PathBuf {
-    trash::trash_dir(db_path).join(format!("{uid}.toml"))
+/// Every `*.toml` file currently in the trash directory, sorted for stable
+/// assertions. Snapshots are named by a hash of the uid, so tests inspect the
+/// directory rather than assuming a file name.
+fn trash_files(db_path: &PathBuf) -> Vec<PathBuf> {
+    let dir = trash::trash_dir(db_path);
+    let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(read) => read
+            .filter_map(|item| item.ok().map(|item| item.path()))
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("toml"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    files
 }
+
+/// The single snapshot file in the trash directory (panics unless exactly one).
+fn only_snapshot(db_path: &PathBuf) -> PathBuf {
+    let files = trash_files(db_path);
+    assert_eq!(
+        files.len(),
+        1,
+        "expected exactly one snapshot, found {files:?}"
+    );
+    files.into_iter().next().unwrap()
+}
+
+/// Insert a node row with a caller-chosen (possibly hostile) uid, bypassing the
+/// normal uid generation so the trash path logic is exercised directly.
+fn insert_raw_node(conn: &Connection, uid: &str, title: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO nodes (uid, parent_id, type, title, sort) VALUES (?1, NULL, 'note', ?2, 0)",
+        rusqlite::params![uid, title],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+/// Length of a hashed snapshot file name: 64 hex chars + ".toml".
+const HASHED_NAME_LEN: usize = 64 + ".toml".len();
 
 fn visible_ids(conn: &Connection) -> Vec<i64> {
     tree::list_tree(conn)
@@ -67,7 +104,7 @@ fn trash_moves_the_subtree_into_znotes_trash_and_records_the_original_path() {
     assert_eq!(entry.deleted_at.len(), 24, "ISO-8601 UTC timestamp");
 
     // The snapshot sits under .znotes/trash and carries the body text.
-    let record = snapshot_path(&db_path, &entry.uid);
+    let record = only_snapshot(&db_path);
     assert!(record.is_file(), "snapshot missing at {}", record.display());
     let snapshot = fs::read_to_string(&record).unwrap();
     assert!(snapshot.contains("第一段正文"));
@@ -147,7 +184,7 @@ fn restore_returns_the_exact_content_and_path() {
 
     // The snapshot was consumed.
     assert!(trash::list_trash(&db_path).unwrap().is_empty());
-    assert!(!snapshot_path(&db_path, &note.node.uid).exists());
+    assert!(trash_files(&db_path).is_empty());
 }
 
 #[test]
@@ -197,7 +234,7 @@ fn restore_appends_a_suffix_when_the_path_is_occupied() {
 fn startup_cleanup_purges_records_after_thirty_days() {
     let (_dir, db_path, conn) = temp_db();
     let note = note::create_note(&conn, None, "待清理", Some("旧内容")).unwrap();
-    let entry = trash::trash_node(&conn, &db_path, note.node.id).unwrap();
+    trash::trash_node(&conn, &db_path, note.node.id).unwrap();
 
     // One day of age: retained.
     let report = trash::purge_expired_at(&conn, &db_path, 30, &shifted(&conn, 1)).unwrap();
@@ -214,7 +251,7 @@ fn startup_cleanup_purges_records_after_thirty_days() {
     assert!(db::block::blocks_for_node(&conn, note.node.id)
         .unwrap()
         .is_empty());
-    assert!(!snapshot_path(&db_path, &entry.uid).exists());
+    assert!(trash_files(&db_path).is_empty());
 
     // The startup entry point uses the real clock and keeps a fresh record.
     let fresh = note::create_note(&conn, None, "新笔记", None).unwrap();
@@ -224,4 +261,134 @@ fn startup_cleanup_purges_records_after_thirty_days() {
     assert_eq!(report.purged, 0);
     assert_eq!(trash::list_trash(&db_path).unwrap().len(), 1);
     assert!(db::get_node(&conn, fresh.node.id).unwrap().unwrap().deleted);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Untrusted uid safety (N21 rework)                                          */
+/* -------------------------------------------------------------------------- */
+
+/// A uid imported from frontmatter can contain `..`; it must never make the
+/// snapshot escape the trash directory, and it must remain restorable.
+#[test]
+fn hostile_uid_with_parent_traversal_is_stored_inside_trash() {
+    let (dir, db_path, conn) = temp_db();
+    let id = insert_raw_node(&conn, "../../config", "攻击");
+    let entry = trash::trash_node(&conn, &db_path, id).unwrap();
+
+    // The record keeps the real uid and the row is soft-deleted.
+    assert_eq!(entry.uid, "../../config");
+    assert!(db::get_node(&conn, id).unwrap().unwrap().deleted);
+
+    // Nothing was written outside `.znotes/trash`: the raw traversal path would
+    // have landed at `<vault>/config.toml` (or `<vault>/.znotes/config.toml`).
+    assert!(!dir.path().join("config.toml").exists(), "escaped to vault root");
+    assert!(
+        !dir.path().join(".znotes").join("config.toml").exists(),
+        "escaped into .znotes"
+    );
+
+    // Exactly one snapshot, safely inside the trash directory, named by hash.
+    let snapshot = only_snapshot(&db_path);
+    assert!(snapshot.starts_with(trash::trash_dir(&db_path)));
+    assert_eq!(
+        snapshot.file_name().unwrap().to_str().unwrap().len(),
+        HASHED_NAME_LEN
+    );
+
+    // It is listed and restores by the real uid.
+    assert_eq!(trash::list_trash(&db_path).unwrap().len(), 1);
+    let restored = trash::restore_node(&conn, &db_path, "../../config").unwrap();
+    assert_eq!(restored.id, id);
+    assert!(!restored.deleted);
+    assert!(trash_files(&db_path).is_empty());
+}
+
+/// A non-ASCII uid used to be writable but unrestorable; it must now round-trip.
+#[test]
+fn unicode_uid_is_trashed_and_restored() {
+    let (_dir, db_path, conn) = temp_db();
+    let id = insert_raw_node(&conn, "笔记-😀", "Unicode");
+    let entry = trash::trash_node(&conn, &db_path, id).unwrap();
+    assert_eq!(entry.uid, "笔记-😀");
+
+    // Stored under a bounded ASCII hash, not the multibyte uid itself.
+    let files = trash_files(&db_path);
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].file_name().unwrap().to_str().unwrap().len(),
+        HASHED_NAME_LEN
+    );
+    assert!(trash::list_trash(&db_path)
+        .unwrap()
+        .iter()
+        .any(|entry| entry.uid == "笔记-😀"));
+
+    let restored = trash::restore_node(&conn, &db_path, "笔记-😀").unwrap();
+    assert_eq!(restored.id, id);
+    assert!(!restored.deleted);
+    assert!(trash_files(&db_path).is_empty());
+}
+
+/// An overlong uid must not blow past filesystem name limits, yet must restore.
+#[test]
+fn overlong_uid_is_stored_under_a_bounded_name() {
+    let (_dir, db_path, conn) = temp_db();
+    let long_uid = "a".repeat(300);
+    let id = insert_raw_node(&conn, &long_uid, "超长");
+    let entry = trash::trash_node(&conn, &db_path, id).unwrap();
+    assert_eq!(entry.uid, long_uid);
+
+    let files = trash_files(&db_path);
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].file_name().unwrap().to_str().unwrap().len(),
+        HASHED_NAME_LEN
+    );
+
+    let restored = trash::restore_node(&conn, &db_path, &long_uid).unwrap();
+    assert_eq!(restored.id, id);
+    assert!(!restored.deleted);
+    assert!(trash_files(&db_path).is_empty());
+}
+
+/// If marking rows deleted fails after the snapshot is written, the orphan file
+/// must be removed so `list_trash` never reports an unrestorable entry (P3-1).
+#[test]
+fn failed_row_update_leaves_no_orphan_snapshot() {
+    let (_dir, db_path, conn) = temp_db();
+    let id = insert_raw_node(&conn, "abcdef", "会失败");
+    conn.execute_batch(
+        "CREATE TRIGGER abort_trash BEFORE UPDATE ON nodes \
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )
+    .unwrap();
+
+    let result = trash::trash_node(&conn, &db_path, id);
+    assert!(result.is_err(), "the aborted update must surface as an error");
+    conn.execute_batch("DROP TRIGGER abort_trash;").unwrap();
+
+    assert!(
+        trash_files(&db_path).is_empty(),
+        "orphan snapshot left behind after a failed transaction"
+    );
+    assert!(!db::get_node(&conn, id).unwrap().unwrap().deleted);
+}
+
+/// Snapshots written before names were hashed (`<uid>.toml`) still restore, and
+/// the consumed legacy file is deleted.
+#[test]
+fn legacy_uid_named_snapshot_still_restores() {
+    let (_dir, db_path, conn) = temp_db();
+    let note = note::create_note(&conn, None, "旧格式", Some("旧正文")).unwrap();
+    let entry = trash::trash_node(&conn, &db_path, note.node.id).unwrap();
+
+    // Rewrite the hashed snapshot to the pre-rework `<uid>.toml` name.
+    let hashed = only_snapshot(&db_path);
+    let legacy = trash::trash_dir(&db_path).join(format!("{}.toml", entry.uid));
+    fs::rename(&hashed, &legacy).unwrap();
+    assert_eq!(trash_files(&db_path), vec![legacy.clone()]);
+
+    let restored = trash::restore_node(&conn, &db_path, &entry.uid).unwrap();
+    assert_eq!(restored.id, note.node.id);
+    assert!(trash_files(&db_path).is_empty());
 }

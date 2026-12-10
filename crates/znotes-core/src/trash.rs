@@ -2,10 +2,21 @@
 //!
 //! Deleting a node does **not** destroy its content. [`trash_node`] writes a
 //! snapshot of the whole subtree (nodes + blocks + the original tree path) to
-//! `<vault>/.znotes/trash/<uid>.toml`, then marks the rows `deleted = 1` so
-//! the tree and note list stop showing them while every block, attribute and
-//! relation row stays in place. That makes a restore byte-exact: [`restore_node`]
-//! only flips the rows back and re-attaches the node under its original parent.
+//! `<vault>/.znotes/trash/<sha-256(uid)>.toml`, then marks the rows
+//! `deleted = 1` so the tree and note list stop showing them while every block,
+//! attribute and relation row stays in place. That makes a restore byte-exact:
+//! [`restore_node`] only flips the rows back and re-attaches the node under its
+//! original parent.
+//!
+//! The file name is derived by hashing the uid rather than using it verbatim.
+//! A uid is imported from Markdown frontmatter, so it is untrusted: a value
+//! like `../../config` would otherwise escape the trash directory and overwrite
+//! an arbitrary `.toml` in the vault, and a non-ASCII uid would produce a name
+//! that some platforms reject on restore. Hashing keeps every snapshot inside
+//! the trash directory, under a fixed-length name, for any uid; the real uid is
+//! still stored inside the record so [`restore_node`] keeps working by uid.
+//! Snapshots from before this change (named `<uid>.toml`) are still readable:
+//! [`load_record`] falls back to the legacy name for path-safe uids.
 //!
 //! If another active node already occupies the target path (same parent and
 //! title), the restored title gains a ` (1)`, ` (2)`, … suffix instead of
@@ -24,6 +35,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::db::{self, block, Block, DbError, Node};
@@ -112,7 +124,8 @@ pub struct PurgeReport {
     pub purged: usize,
 }
 
-/// The snapshot stored in `<vault>/.znotes/trash/<uid>.toml`.
+/// The snapshot stored in `<vault>/.znotes/trash/<sha-256(uid)>.toml`. The real
+/// `uid` is kept inside the record so a restore can address it by uid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashRecord {
     pub version: u32,
@@ -171,22 +184,62 @@ pub fn trash_dir(db_path: impl AsRef<Path>) -> PathBuf {
         .join(TRASH_DIR_NAME)
 }
 
-fn record_path(db_path: &Path, uid: &str) -> PathBuf {
-    trash_dir(db_path).join(format!("{uid}.toml"))
+/// The on-disk file stem for a snapshot: the lowercase hex SHA-256 of the uid.
+///
+/// Fixed length (64 chars), pure `[0-9a-f]`, so it is a valid file name on every
+/// platform and can never contain a path separator or `..`, no matter what the
+/// (imported, untrusted) uid is. Collisions are cryptographically negligible.
+fn snapshot_stem(uid: &str) -> String {
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(uid.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
-/// Reject ids that could escape the trash directory when used in a file name.
-fn validate_uid(uid: &str) -> TrashResult<()> {
-    let valid = !uid.is_empty()
+/// Canonical path a new snapshot is written to: `<trash>/<sha-256(uid)>.toml`.
+fn record_path(db_path: &Path, uid: &str) -> PathBuf {
+    trash_dir(db_path).join(format!("{}.toml", snapshot_stem(uid)))
+}
+
+/// Legacy snapshot path, `<trash>/<uid>.toml`, used only to read snapshots
+/// written before names were hashed. Returns `None` when the uid is not a plain
+/// path-safe token, so a crafted uid can never make us touch a path outside the
+/// trash directory.
+fn legacy_record_path(db_path: &Path, uid: &str) -> Option<PathBuf> {
+    if !is_legacy_safe_uid(uid) {
+        return None;
+    }
+    Some(trash_dir(db_path).join(format!("{uid}.toml")))
+}
+
+/// Whether `uid` is a plain token that is safe to use verbatim as a file name.
+/// This is the rule the pre-rework code applied to every uid; it now only gates
+/// the read-only legacy-path fallback.
+fn is_legacy_safe_uid(uid: &str) -> bool {
+    !uid.is_empty()
         && uid.len() <= 64
         && uid
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-    if valid {
-        Ok(())
-    } else {
-        Err(TrashError::Invalid(format!("invalid trash id `{uid}`")))
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Locate an existing snapshot for `uid`, preferring the current hashed name and
+/// falling back to a legacy `<uid>.toml` when one is present.
+fn find_record_path(db_path: &Path, uid: &str) -> Option<PathBuf> {
+    let hashed = record_path(db_path, uid);
+    if hashed.is_file() {
+        return Some(hashed);
     }
+    if let Some(legacy) = legacy_record_path(db_path, uid) {
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+    None
 }
 
 /* -------------------------------------------------------------------------- */
@@ -195,10 +248,14 @@ fn validate_uid(uid: &str) -> TrashResult<()> {
 
 /// Move `id` and its whole active subtree into the trash.
 ///
-/// Writes `<vault>/.znotes/trash/<uid>.toml` with the original path, the
-/// original parent/sort and a snapshot of every node and block, then marks the
-/// subtree rows `deleted = 1` inside one transaction. Returns the trash entry
-/// (it is also what [`list_trash`] later reports).
+/// Writes `<vault>/.znotes/trash/<sha-256(uid)>.toml` with the original path,
+/// the original parent/sort and a snapshot of every node and block, then marks
+/// the subtree rows `deleted = 1` inside one transaction. Returns the trash
+/// entry (it is also what [`list_trash`] later reports).
+///
+/// The uid is never used as a path component, so any imported uid — including
+/// values with `..`, Unicode or an excessive length — is stored safely inside
+/// the trash directory and can still be restored by uid.
 pub fn trash_node(
     conn: &Connection,
     db_path: impl AsRef<Path>,
@@ -241,22 +298,33 @@ pub fn trash_node(
         blocks,
     };
 
-    let dir = trash_dir(db_path);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.toml", record.uid));
+    // The file name is a hash of the uid, so even an imported hostile uid such
+    // as `../../config` can only ever land inside the trash directory.
+    std::fs::create_dir_all(trash_dir(db_path))?;
+    let path = record_path(db_path, &record.uid);
     let text = toml::to_string_pretty(&record).map_err(|error| {
         TrashError::Record(format!("failed to encode `{}`: {error}", record.uid))
     })?;
     crate::atomic::write_atomic(&path, text.as_bytes())?;
 
-    let tx = conn.unchecked_transaction()?;
-    {
-        let mut stmt = tx.prepare("UPDATE nodes SET deleted = 1 WHERE id = ?1 AND deleted = 0")?;
-        for node in &nodes {
-            stmt.execute([node.id])?;
+    // If marking the rows deleted fails, the snapshot must not linger: an
+    // orphan file would show up in `list_trash` as an unrestorable entry.
+    let mark_deleted = (|| -> TrashResult<()> {
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE nodes SET deleted = 1 WHERE id = ?1 AND deleted = 0")?;
+            for node in &nodes {
+                stmt.execute([node.id])?;
+            }
         }
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = mark_deleted {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
     }
-    tx.commit()?;
 
     Ok(TrashEntry::from(&record))
 }
@@ -307,7 +375,7 @@ pub fn list_trash(db_path: impl AsRef<Path>) -> TrashResult<Vec<TrashEntry>> {
 /// database transaction commits, so a failed restore never loses the record.
 pub fn restore_node(conn: &Connection, db_path: impl AsRef<Path>, uid: &str) -> TrashResult<Node> {
     let db_path = db_path.as_ref();
-    let record = load_record(db_path, uid)?;
+    let (record, snapshot_path) = load_record(db_path, uid)?;
     if record.version != RECORD_VERSION {
         return Err(TrashError::Record(format!(
             "unsupported trash record version {}",
@@ -346,7 +414,9 @@ pub fn restore_node(conn: &Connection, db_path: impl AsRef<Path>, uid: &str) -> 
     }
     tx.commit()?;
 
-    match std::fs::remove_file(record_path(db_path, uid)) {
+    // Remove the file we actually read (hashed, or a legacy `<uid>.toml`), so a
+    // restored legacy snapshot does not keep showing up in `list_trash`.
+    match std::fs::remove_file(&snapshot_path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -355,19 +425,16 @@ pub fn restore_node(conn: &Connection, db_path: impl AsRef<Path>, uid: &str) -> 
     db::get_node(conn, node.id)?.ok_or_else(|| TrashError::NotFound(format!("node {}", node.id)))
 }
 
-/// Fetch one snapshot by id.
-fn load_record(db_path: &Path, uid: &str) -> TrashResult<TrashRecord> {
-    validate_uid(uid)?;
-    let path = record_path(db_path, uid);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(TrashError::NotFound(format!("trash entry {uid}")));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    toml::from_str(&text)
-        .map_err(|error| TrashError::Record(format!("{}: {error}", path.display())))
+/// Fetch one snapshot by id, returning the record together with the path it was
+/// read from (hashed, or a legacy `<uid>.toml`) so callers can remove exactly
+/// that file.
+fn load_record(db_path: &Path, uid: &str) -> TrashResult<(TrashRecord, PathBuf)> {
+    let path = find_record_path(db_path, uid)
+        .ok_or_else(|| TrashError::NotFound(format!("trash entry {uid}")))?;
+    let text = std::fs::read_to_string(&path)?;
+    let record = toml::from_str(&text)
+        .map_err(|error| TrashError::Record(format!("{}: {error}", path.display())))?;
+    Ok((record, path))
 }
 
 /* -------------------------------------------------------------------------- */
