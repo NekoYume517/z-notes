@@ -375,7 +375,7 @@
       "id": "N14",
       "title": "自动保存、冲突检测与崩溃恢复",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现 500ms 防抖保存、mtime 冲突检测与 5s 崩溃快照恢复",
       "contract": "500ms 防抖保存；携带 expected_mtime 检测外部修改返回 CONFLICT；5s 快照；启动时提示恢复；保存状态事件驱动微反馈",
       "files": [
@@ -392,7 +392,7 @@
       ],
       "accept": "cargo test -p znotes-core --test autosave_recovery && pnpm vitest run src/lib/features/editor/autosave",
       "commit": "",
-      "note": "并行派发（与 N55 无文件重叠）",
+      "note": "提交 556c9c4：500ms 防抖+保存中排队、CAS 版本冲突、5s 原子草稿、启动恢复、状态机；autosave_recovery 18 passed、core 155 passed（干净 worktree）",
       "parent": "N13"
     },
     {
