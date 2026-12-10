@@ -1514,7 +1514,7 @@
       "id": "N62",
       "title": "替换原生弹窗为应用内对话框",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "新建/重命名/移动不再弹浏览器原生输入框，改为应用内对话框",
       "contract": "用应用内对话框替换全部 window.prompt（新建文件夹/新建笔记/重命名/移动节点，共 6 处）；对话框标题为问题本身、按钮写具体动作、支持默认值预填与回车确认、Esc 取消、空输入时按钮禁用；焦点进入输入框且可见 focus 环；样式使用现有设计令牌",
       "files": [
@@ -1530,7 +1530,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/components && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 10b0bf6：Dialog 组件 + 六处替换（移动改为文件夹选择器）；components/explorer/notelist 69 passed、svelte-check 0",
       "parent": "N43"
     },
     {
