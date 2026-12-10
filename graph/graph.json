@@ -1427,7 +1427,7 @@
       "id": "N58",
       "title": "Markdown 解析保真：多行脚注与列表双段落",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "修掉解析层会丢内容的两处既有缺陷，让任何保存路径都不损坏原文",
       "contract": "多行脚注定义（[^1]: 第一行 + 缩进续行）必须原样保留，不得泄漏内部掩码标记；列表项含多个段落时序列化保留段间空行，重新解析不得合并；图片 alt 中的转义方括号必须幂等（往返后字节不变）；补 fixtures 覆盖这三种形态",
       "files": [
@@ -1441,7 +1441,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md && cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test md_roundtrip",
       "commit": "",
-      "note": "图外任务（N54）",
+      "note": "并行派发",
       "parent": "N12"
     },
     {
@@ -1537,7 +1537,7 @@
       "id": "N63",
       "title": "结构化块的内容加载（嵌套与顺序）",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "让编辑器能正确加载带父子关系的结构化块，不再压平与错序",
       "contract": "按 parent_block_id 重建块树并按 sort 排序，转成编辑器文档时保留嵌套（列表项内段落、引用内列表、表格等）；markdownFromBlocks 补齐单测（扁平、嵌套、错序输入、父块缺失）；若某类结构无法无损表达，明确降级并在 issues 中报告；与 write_note 的单 paragraph 存储路径保持兼容",
       "files": [
@@ -1553,7 +1553,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/blocks && cargo test -p znotes-core --test note_save",
       "commit": "",
-      "note": "图外任务（N43）"
+      "note": "并行派发"
     },
     {
       "id": "N64",
@@ -1581,16 +1581,16 @@
       "id": "N65",
       "title": "回收站与附件/调度的边界收尾",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "堵住软删期间旧格式附件被判孤儿、清理重复调度、子树删除恢复缺测试",
-      "contract": "软删节点仍能找到其 note 目录，使旧格式附件行不被误判 missing/untracked；open_vault 重复打开同一 vault 不重复起清理线程（进程级去重）；补测试：软删后 attachments/links 行仍在且恢复后反链可解析、整棵子树 delete_node→restore 原样还原、dropSelectionOutsideTree 祖先删除清选择；修正 ARCHITECTURE §6.2 与实现不一致的描述",
+      "contract": "软删节点仍能找到其 note 目录，使旧格式附件行不被误判 missing/untracked；open_vault 重复打开同一 vault 不重复起清理线程（进程级去重）；补测试：软删后 attachments/links 行仍在且恢复后反链可解析、整棵子树 delete_node→restore 原样还原、dropSelectionOutsideTree 祖先删除清选择",
       "files": [
         "crates/znotes-core/src/attachments/manage.rs",
         "crates/znotes-core/src/attachments.rs",
         "crates/znotes-core/src/trash.rs",
         "crates/znotes-core/src/tree.rs",
-        "crates/znotes-core/tests/{trash.rs",
-        "attachment_manage.rs}",
+        "crates/znotes-core/tests/trash.rs",
+        "crates/znotes-core/tests/attachment_manage.rs",
         "apps/desktop/src-tauri/src/commands/trash.rs",
         "apps/desktop/src-tauri/src/commands/vault.rs",
         "apps/desktop/src/lib/stores/notes.svelte.ts"
@@ -1602,7 +1602,7 @@
       ],
       "accept": "cargo test -p znotes-core --test trash && cargo test -p znotes-core --test attachment_manage",
       "commit": "",
-      "note": "图外任务（N44）"
+      "note": "并行派发"
     },
     {
       "id": "N66",
@@ -1630,7 +1630,7 @@
       "id": "N67",
       "title": "中文搜索边角与文档同步",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "修两字查询含标点时的回退，并同步搜索文档与类型注释",
       "contract": "两字查询仅在两字符均为字母数字且至少一个 CJK 时走 bigram（含标点的如「中，」回退到前缀路由，可命中）；ARCHITECTURE 与 query.rs/commands/search.rs 的模式枚举注释补上 bigram；bindings 重新生成；补 v2→v3 迁移回填用例与「中，」用例",
       "files": [
@@ -1646,7 +1646,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_cjk && cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "图外任务（N57）",
+      "note": "并行派发",
       "parent": "N57"
     },
     {
