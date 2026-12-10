@@ -101,10 +101,11 @@ fn migrations_are_idempotent() {
     assert_eq!(migrate::migrate(&mut conn).unwrap(), LATEST_VERSION);
     assert_eq!(migrate::migrate(&mut conn).unwrap(), LATEST_VERSION);
 
+    // One ledger row per applied migration; re-running must not add any.
     let applied: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(applied, 1);
+    assert_eq!(applied, i64::from(LATEST_VERSION));
 
     let version: u32 = conn
         .query_row("SELECT MAX(version) FROM schema_version", [], |row| {

@@ -6,19 +6,11 @@
 //! `options`, view filters/sorts/groups) are stored as text and validated by
 //! the service layer (N8), not the schema.
 //!
-//! Full-text search is intentionally *not* implemented in N10. Migration 2 is
-//! reserved for N11, which will add FTS5 mirror tables on top of the base
-//! tables below, e.g.:
-//!
-//! ```sql
-//! CREATE VIRTUAL TABLE blocks_fts USING fts5(
-//!     content, content='blocks', content_rowid='id'
-//! );
-//! CREATE VIRTUAL TABLE nodes_fts USING fts5(
-//!     title, content='nodes', content_rowid='id'
-//! );
-//! -- plus AFTER INSERT/UPDATE/DELETE sync triggers.
-//! ```
+//! Full-text search is added by migration 2 ([`SCHEMA_V2`], N11): external
+//! content FTS5 mirrors of `nodes.title` and `blocks.content`, each backed by
+//! two tokenizers. `unicode61` serves word/prefix queries; `trigram` serves
+//! substring and CJK queries. Triggers keep both mirrors in sync with the base
+//! tables, and the migration rebuilds them from any rows already present.
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -129,6 +121,89 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_node ON attachments(node_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_hash ON attachments(hash);
+"#;
+
+/// The full-text search schema (migration version 2, N11).
+///
+/// Four external-content FTS5 tables mirror the two searchable columns:
+///
+/// | table                   | source column    | tokenizer            |
+/// |-------------------------|------------------|----------------------|
+/// | `nodes_fts`             | `nodes.title`    | `unicode61` (words)  |
+/// | `nodes_fts_trigram`     | `nodes.title`    | `trigram` (substr.)  |
+/// | `blocks_fts`            | `blocks.content` | `unicode61` (words)  |
+/// | `blocks_fts_trigram`    | `blocks.content` | `trigram` (substr.)  |
+///
+/// `content=` points at the base table, so the index stores only terms — never
+/// a second copy of the text — and `snippet()`/`bm25()` read the current row.
+/// The `AFTER INSERT/UPDATE/DELETE` triggers keep every mirror synchronised;
+/// the `UPDATE OF` column lists mean unrelated edits (sort order, timestamps,
+/// soft-delete flags) do not rewrite index entries. The trailing `rebuild`
+/// commands index rows that already existed before this migration ran.
+pub const SCHEMA_V2: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+    title,
+    content='nodes',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts_trigram USING fts5(
+    title,
+    content='nodes',
+    content_rowid='id',
+    tokenize='trigram'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
+    content,
+    content='blocks',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts_trigram USING fts5(
+    content,
+    content='blocks',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS nodes_fts_ai AFTER INSERT ON nodes BEGIN
+    INSERT INTO nodes_fts(rowid, title) VALUES (new.id, new.title);
+    INSERT INTO nodes_fts_trigram(rowid, title) VALUES (new.id, new.title);
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_fts_ad AFTER DELETE ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, title) VALUES ('delete', old.id, old.title);
+    INSERT INTO nodes_fts_trigram(nodes_fts_trigram, rowid, title)
+        VALUES ('delete', old.id, old.title);
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_fts_au AFTER UPDATE OF title ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, title) VALUES ('delete', old.id, old.title);
+    INSERT INTO nodes_fts_trigram(nodes_fts_trigram, rowid, title)
+        VALUES ('delete', old.id, old.title);
+    INSERT INTO nodes_fts(rowid, title) VALUES (new.id, new.title);
+    INSERT INTO nodes_fts_trigram(rowid, title) VALUES (new.id, new.title);
+END;
+
+CREATE TRIGGER IF NOT EXISTS blocks_fts_ai AFTER INSERT ON blocks BEGIN
+    INSERT INTO blocks_fts(rowid, content) VALUES (new.id, new.content);
+    INSERT INTO blocks_fts_trigram(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS blocks_fts_ad AFTER DELETE ON blocks BEGIN
+    INSERT INTO blocks_fts(blocks_fts, rowid, content) VALUES ('delete', old.id, old.content);
+    INSERT INTO blocks_fts_trigram(blocks_fts_trigram, rowid, content)
+        VALUES ('delete', old.id, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS blocks_fts_au AFTER UPDATE OF content ON blocks BEGIN
+    INSERT INTO blocks_fts(blocks_fts, rowid, content) VALUES ('delete', old.id, old.content);
+    INSERT INTO blocks_fts_trigram(blocks_fts_trigram, rowid, content)
+        VALUES ('delete', old.id, old.content);
+    INSERT INTO blocks_fts(rowid, content) VALUES (new.id, new.content);
+    INSERT INTO blocks_fts_trigram(rowid, content) VALUES (new.id, new.content);
+END;
+
+INSERT INTO nodes_fts(nodes_fts) VALUES ('rebuild');
+INSERT INTO nodes_fts_trigram(nodes_fts_trigram) VALUES ('rebuild');
+INSERT INTO blocks_fts(blocks_fts) VALUES ('rebuild');
+INSERT INTO blocks_fts_trigram(blocks_fts_trigram) VALUES ('rebuild');
 "#;
 
 /// A node in the page tree.

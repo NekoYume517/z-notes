@@ -61,6 +61,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::write::read_draft,
             crate::commands::write::discard_draft,
             crate::commands::write::list_drafts,
+            crate::commands::search::search,
         ])
         .error_handling(ErrorHandlingMode::Result)
 }

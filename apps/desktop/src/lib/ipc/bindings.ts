@@ -173,6 +173,15 @@ export const commands = {
 	discardDraft: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("discard_draft", { dbPath, noteId }, options)),
 	/** List crash snapshots for the startup recovery prompt (newest first). */
 	listDrafts: (dbPath: string, options?: InvokeOptions) => typedError<DraftSummaryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_drafts", { dbPath }, options)),
+	/**
+	 * Search notes by title, body and tags.
+	 * 
+	 * A blank query returns an empty page (so the palette can call this on every
+	 * keystroke); `limit = 0` uses the core default of 50, and the core caps the
+	 * page at 200. `cursor` is the `next_cursor` echoed back from the previous
+	 * page.
+	 */
+	search: (dbPath: string, query: string, limit: number, cursor: string | null, options?: InvokeOptions) => typedError<SearchPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("search", { dbPath, query, limit, cursor }, options)),
 };
 
 /** Built-in Tauri events */
@@ -831,6 +840,48 @@ export type PingResponse = {
 	message: string,
 	/**  Number of pings handled since the app started. */
 	count: number,
+};
+
+/**  Which part of a note matched (`title` | `tag` | `body`). */
+export type SearchHitDto = {
+	/**  Note id. */
+	node_id: number,
+	/**  Stable node uid. */
+	uid: string,
+	title: string,
+	/**  `title` | `tag` | `body`. */
+	matched: string,
+	/**  Snippet around the matched span; matched text is wrapped in `[` `]`. */
+	snippet: string,
+	/**  BM25 score (lower is better); `0` for tag hits. */
+	rank: number | null,
+};
+
+/**  One page of ranked search results. */
+export type SearchPageDto = SearchPageDto_Serialize | SearchPageDto_Deserialize;
+
+/**  One page of ranked search results. */
+export type SearchPageDto_Deserialize = {
+	/**  Ranked hits: title matches first, then tags, then body matches. */
+	items: SearchHitDto[],
+	/**  Whether another page exists. */
+	has_more: boolean,
+	/**  Offset cursor for the next page; `null` on the last page. */
+	next_cursor?: string | null,
+	/**  The index that answered the query (`prefix` | `substring`). */
+	mode: string,
+};
+
+/**  One page of ranked search results. */
+export type SearchPageDto_Serialize = {
+	/**  Ranked hits: title matches first, then tags, then body matches. */
+	items: SearchHitDto[],
+	/**  Whether another page exists. */
+	has_more: boolean,
+	/**  Offset cursor for the next page; `null` on the last page. */
+	next_cursor: string | null,
+	/**  The index that answered the query (`prefix` | `substring`). */
+	mode: string,
 };
 
 /**  One flattened tag-tree row, depth-first with an indentation depth. */

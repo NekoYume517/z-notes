@@ -7,11 +7,11 @@
 
 use rusqlite::Connection;
 
-use super::schema::SCHEMA_V1;
+use super::schema::{SCHEMA_V1, SCHEMA_V2};
 use super::DbError;
 
 /// The newest schema version this build understands.
-pub const LATEST_VERSION: u32 = 1;
+pub const LATEST_VERSION: u32 = 2;
 
 /// Bootstrap DDL for the version ledger itself.
 const VERSION_TABLE: &str = r#"
@@ -58,6 +58,17 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, DbError> {
         )?;
         tx.commit()?;
         version = 1;
+    }
+
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V2)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
+            [2u32],
+        )?;
+        tx.commit()?;
+        version = 2;
     }
 
     Ok(version)

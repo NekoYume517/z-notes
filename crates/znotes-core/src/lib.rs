@@ -20,6 +20,7 @@ pub mod note;
 #[cfg(feature = "ocr")]
 pub mod ocr;
 pub mod recovery;
+pub mod search;
 pub mod tags;
 pub mod tree;
 pub mod vault;

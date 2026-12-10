@@ -12,6 +12,7 @@ pub mod list;
 pub mod notes;
 pub mod ocr;
 pub mod ping;
+pub mod search;
 pub mod tags;
 pub mod tree;
 pub mod views;
