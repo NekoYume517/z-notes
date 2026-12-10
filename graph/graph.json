@@ -1191,7 +1191,7 @@
       "id": "N49",
       "title": "修复 size-gate 取包路径导致门禁静默跳过",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "让 CI 的安装包体积门禁真正生效，而不是找不到包就 exit 0",
       "contract": "bench-size 的 --bundle 支持递归查找（或上传侧收窄为单一祖先路径），使 CI 下载后的嵌套路径能被找到；找不到安装包时以 --require-installer 模式 fail 而非静默 skip；补脚本测试：嵌套目录能命中、空目录在 require 模式下 exit 1",
       "files": [
@@ -1204,8 +1204,8 @@
         "N46"
       ],
       "accept": "node scripts/bench-size.mjs --bundle target/release-measure/release/bundle/nsis --require-installer",
-      "commit": "",
-      "note": "提交 17c2197：递归查找（深度 6）+ --require-installer + CI 上传收窄单路径；6 个脚本测试、缺包 exit 1 实测"
+      "commit": "17c2197",
+      "note": "复核通过：门禁由静默 skip 改为 fail-closed；JSON 向后兼容；新增字段与语义变更已备案"
     },
     {
       "id": "N50",
@@ -1228,6 +1228,27 @@
       "commit": "",
       "note": "图外任务（N5）",
       "parent": "N5"
+    },
+    {
+      "id": "N51",
+      "title": "脚本测试接入 CI 与基准文档同步",
+      "type": "task",
+      "status": "align",
+      "goal": "让 bench-size 与 bench 脚本测试在 CI 自动运行，并修正 BENCHMARK.md 与实现不一致处",
+      "contract": "CI 增加 node --test scripts/*.test.mjs 步骤；根 package.json 增加 test:scripts 脚本；BENCHMARK.md 更新 bench-size 输入路径（target/release/bundle/nsis）、--require-installer 语义、递归查找与深度上限、setup|installer 优先规则、本地与 CI 口径差异",
+      "files": [
+        ".github/workflows/ci.yml",
+        "package.json",
+        "docs/BENCHMARK.md"
+      ],
+      "readonly": [],
+      "deps": [
+        "N49",
+        "N5"
+      ],
+      "accept": "node --test scripts/bench-size.test.mjs && python -c \"import yaml;yaml.safe_load(open('.github/workflows/ci.yml'))\"",
+      "commit": "",
+      "note": "图外任务（N49）"
     }
   ]
 }
