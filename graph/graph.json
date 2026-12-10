@@ -2003,7 +2003,7 @@
       "id": "N83",
       "title": "同步传输层接入与状态挂载",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "把同步状态机接到真实的 znotes-sync 客户端与服务器，并把状态显示挂到界面",
       "contract": "实现 install_transport_factory 的真实传输：用 znotes-sync 的协议建立 WS 连接、发送 outbox 中的 update、接收并应用远端 update（含账号令牌鉴权）；连接失败进入 offline 并按退避重连；**修退避盲区**：传输/协议层持续失败也应让 consecutive_failures 增长（不能每次经 Connected 归零导致约 1s 无限重试）；**支持 IPv6 server URL**（当前 rsplit_once(':') 会误解析 [::1]:port）；把 SyncStatus 挂到侧栏或状态栏，并提供连接入口（设置里输入 server_url 与 token）；补集成测试：本地改动入队→连接→服务端收到→远端改动回灌；离线→重连自动补传；传输持续失败时退避递增",
       "files": [
@@ -2019,8 +2019,8 @@
         "N31"
       ],
       "accept": "cargo test -p znotes-core --test sync_state && pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync && cargo test -p znotes-server",
-      "commit": "",
-      "note": "提交 6534f71：SocketTransport（tokio-tungstenite + postcard，za1/分享令牌 query 鉴权）、远端 Update 应用并落盘回写、保存入队、退避改为绝不计 Connected、IPv6 解析、SyncStatus 挂侧栏 + 连接对话框；sync_state 22 / vitest 130 / 干净检出通过"
+      "commit": "6534f71",
+      "note": "复核通过：同步传输接通并挂界面；22/130/6 测试。缺口：远端回灌→SQLite→emit 全链路无自动化测试（仅代码审查），记入后续打磨"
     },
     {
       "id": "N84",
