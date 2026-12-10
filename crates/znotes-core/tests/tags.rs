@@ -394,14 +394,117 @@ fn save_note_body_syncs_inline_tags_and_reuses_definitions() {
     // Duplicate inline occurrences collapse to a single assignment.
     assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["life".to_string()]);
 
-    // An existing assignment of the same path is reused, not duplicated.
-    tags::assign_tag(&conn, id, "life").unwrap();
+    // Re-saving the same inline tag reuses the assignment, never duplicating it.
     recovery::save_note_body(&conn, id, "仍然 #life", None).unwrap();
     assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["life".to_string()]);
 
-    // Removing every inline tag clears the set.
+    // A purely inline tag is unassigned once its `#` reference disappears.
     recovery::save_note_body(&conn, id, "现在没有标签了", None).unwrap();
     assert!(tags::note_tags(&conn, id).unwrap().is_empty());
+}
+
+/* -------------------------------------------------------------------------- */
+/* Panel tags survive saves (N79 rework)                                      */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn manual_tag_survives_a_save_of_untagged_body() {
+    let (_dir, conn) = temp_db();
+    let id = note_with_body(&conn, "");
+    tags::assign_tag(&conn, id, "工作").unwrap();
+
+    // Saving a body with no inline tag must not clear the panel-set tag.
+    recovery::save_note_body(&conn, id, "正文里没有任何井号标签", None).unwrap();
+    assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["工作".to_string()]);
+
+    // A second autosave through the block path is equally harmless.
+    note::save_note(&conn, id, &[BlockInput::new(None, "paragraph", 0, "还是没标签")]).unwrap();
+    assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["工作".to_string()]);
+}
+
+#[test]
+fn manual_tag_with_a_same_name_inline_reference_stays_single() {
+    let (_dir, conn) = temp_db();
+    let id = note_with_body(&conn, "");
+    tags::assign_tag(&conn, id, "工作").unwrap();
+
+    // The body now also mentions `#工作`: still exactly one assignment.
+    recovery::save_note_body(&conn, id, "带着 #工作 的正文", None).unwrap();
+    assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["工作".to_string()]);
+
+    // Removing it from the body keeps it, because the panel pinned it.
+    recovery::save_note_body(&conn, id, "又没有了", None).unwrap();
+    assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["工作".to_string()]);
+}
+
+#[test]
+fn manual_tag_added_after_inline_stays_when_body_drops_it() {
+    let (_dir, conn) = temp_db();
+    let id = note_with_body(&conn, "");
+
+    // Tag appears inline first ...
+    recovery::save_note_body(&conn, id, "先是 #工作", None).unwrap();
+    assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["工作".to_string()]);
+
+    // ... then the user also pins it from the tag panel ...
+    tags::assign_tag(&conn, id, "工作").unwrap();
+
+    // ... and finally deletes the `#工作` reference from the body.
+    recovery::save_note_body(&conn, id, "改完后没有标签", None).unwrap();
+
+    // The panel assignment must not disappear on save.
+    assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["工作".to_string()]);
+}
+
+#[test]
+fn new_inline_tag_is_registered_in_list_tags() {
+    let (dir, conn) = temp_db();
+    let id = note_with_body(&conn, "");
+    let db_path = dir.path().join(".znotes").join("index.db");
+
+    recovery::save_note_body(&conn, id, "写一个新标签 #全新/子标签", None).unwrap();
+
+    // The assignment exists ...
+    assert_eq!(
+        tags::note_tags(&conn, id).unwrap(),
+        vec!["全新/子标签".to_string()]
+    );
+
+    // ... and the definition is now in tags.json, so `list_tags` sees it.
+    let registry = TagRegistry::load(tags::tags_path_for_db(&db_path)).unwrap();
+    assert!(
+        registry.paths().iter().any(|path| path == "全新/子标签"),
+        "list_tags source (tags.json) should contain the inline tag, got {:?}",
+        registry.paths()
+    );
+
+    // The implicit parent is part of the flattened tree too.
+    let paths: Vec<String> = registry
+        .flat_tree(&HashMap::new())
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    assert!(paths.contains(&"全新".to_string()), "got {:?}", paths);
+}
+
+#[test]
+fn inline_tag_definition_is_not_duplicated_and_keeps_its_colour() {
+    let (dir, conn) = temp_db();
+    let id = note_with_body(&conn, "");
+    let registry_path = tags::tags_path_for_db(dir.path().join(".znotes").join("index.db"));
+
+    // Pre-define the tag with a colour, as `create_tag` would.
+    let mut registry = TagRegistry::new();
+    registry.create("work", Some("#ff0000".into())).unwrap();
+    registry.save(&registry_path).unwrap();
+
+    // Two saves mentioning `#work` must reuse the definition, not add a second.
+    recovery::save_note_body(&conn, id, "#work 第一次", None).unwrap();
+    recovery::save_note_body(&conn, id, "#work 第二次", None).unwrap();
+
+    let loaded = TagRegistry::load(&registry_path).unwrap();
+    assert_eq!(loaded.paths(), vec!["work".to_string()]);
+    assert_eq!(loaded.color_of("work"), Some("#ff0000"));
 }
 
 #[test]

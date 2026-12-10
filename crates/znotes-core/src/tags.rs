@@ -33,6 +33,12 @@ use crate::db::DbError;
 
 /// Name of the attribute that stores a note's tag assignments.
 pub const TAGS_ATTRIBUTE: &str = "tags";
+/// Name of the attribute that records which tags a note's body currently
+/// introduces with inline `#tag` syntax — the "inline-only" provenance set
+/// (N79 rework). It is kept separate from [`TAGS_ATTRIBUTE`] so a hand
+/// assignment can be distinguished from an inline one and never dropped by a
+/// save.
+pub const INLINE_TAGS_ATTRIBUTE: &str = "inline_tags";
 /// File name of the workspace tag metadata document.
 pub const TAGS_FILE_NAME: &str = "tags.json";
 
@@ -279,22 +285,83 @@ pub fn extract_inline_tags(text: &str) -> Vec<String> {
     tags
 }
 
-/// Reconcile a note's stored tag assignments with the inline `#tag`s in `text`.
+/// Reconcile a note's stored tag assignments with the inline `#tag`s in `text`
+/// (N79), without ever dropping a tag the user assigned by hand (N79 rework).
 ///
-/// After a save the note's tag set mirrors the inline tags: new inline tags are
-/// associated, tags the body no longer mentions are unassociated, and tags are
-/// keyed by their normalised path so an inline `#work/projects` reuses the same
-/// definition rather than creating a duplicate. `node_id` must be a live note
-/// (the save paths call this only for a note they just wrote).
+/// A tag can reach a note two ways:
+///
+/// * **inline** — the body contains `#tag`, so a save introduces the assignment;
+/// * **manual** — the tag panel, note-list batch action or tree context menu
+///   calls [`assign_tag`] (or the Tauri `assign_tag` command) without touching
+///   the body.
+///
+/// The original implementation made the body the sole source of truth and
+/// overwrote the whole assignment set with the body's tags, so a manual tag was
+/// silently cleared by the next autosave. To tell the two apart each note
+/// persists an **inline-only provenance set** in the [`INLINE_TAGS_ATTRIBUTE`]
+/// attribute: the tags its body currently introduces. [`assign_tag`] removes a
+/// path from that set, so any hand assignment is *pinned*. On each save:
+///
+/// * `body` — tags `text` currently mentions;
+/// * `inline` — the stored inline-only set;
+/// * `assigned` — the note's current assignment set.
+///
+/// The new assignment set keeps every manual tag, adds body tags that are
+/// missing, and unassigns only tags that are **inline-only and no longer in the
+/// body** (`inline - body`). The stored inline-only set becomes every body tag
+/// that was already inline-only or is newly introduced and was not already
+/// assigned by hand, so a later removal from the body clears only the tags the
+/// body actually introduced.
+///
+/// Because [`assign_tag`] pins a manual tag, clearing a hand-assigned body tag
+/// from the text keeps it assigned — the deliberate trade-off: **a tag added
+/// from a panel never disappears because of a save**; to remove it, remove it in
+/// the panel. A purely inline tag (never hand-assigned) is still unassigned when
+/// its `#` reference is deleted, matching the previous behaviour.
+///
+/// A `#tag` written in the body is also given a definition in `tags.json` when
+/// one is missing, so it shows up in `list_tags` (the tag tree and the editor's
+/// `#` completion source) even though only the body introduced it.
 pub fn sync_inline_tags(conn: &Connection, node_id: i64, text: &str) -> TagResult<Vec<String>> {
-    let desired = extract_inline_tags(text);
-    let current = note_tags(conn, node_id)?;
-    let same = current.len() == desired.len() && desired.iter().all(|tag| current.contains(tag));
-    if same {
-        return Ok(current);
+    let body = extract_inline_tags(text);
+    let inline_before = stored_inline_tags(conn, node_id)?;
+    let assigned_before = note_tags(conn, node_id)?;
+
+    // Start from the current assignments so manual tags survive untouched, drop
+    // the inline-only tags the body no longer mentions, then make sure every
+    // body tag is present.
+    let mut assigned_after = assigned_before.clone();
+    assigned_after.retain(|tag| !(inline_before.contains(tag) && !body.contains(tag)));
+    for tag in &body {
+        if !assigned_after.contains(tag) {
+            assigned_after.push(tag.clone());
+        }
     }
-    set_note_tags(conn, node_id, &desired)?;
-    Ok(desired)
+
+    // The inline-only set for the next save: body tags that were already
+    // inline-only, plus body tags that are newly introduced and were not
+    // already assigned by hand (i.e. not pinned manual).
+    let mut inline_after: Vec<String> = Vec::new();
+    for tag in &body {
+        let was_inline = inline_before.contains(tag);
+        let was_manual = assigned_before.contains(tag) && !was_inline;
+        if was_inline || !was_manual {
+            inline_after.push(tag.clone());
+        }
+    }
+
+    if assigned_after != assigned_before {
+        set_note_tags(conn, node_id, &assigned_after)?;
+    }
+    if inline_after != inline_before {
+        set_stored_inline_tags(conn, node_id, &inline_after)?;
+    }
+
+    // A `#tag` written only in the body must gain a definition so `list_tags`
+    // and the editor's `#` completion can see it (N79 rework).
+    register_inline_definitions(conn, &body);
+
+    Ok(assigned_after)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -834,15 +901,114 @@ fn set_note_tags(conn: &Connection, node_id: i64, tags: &[String]) -> TagResult<
     Ok(())
 }
 
+/// Ensure the global `inline_tags` attribute exists and return its id.
+fn ensure_inline_tags_attribute(conn: &Connection) -> TagResult<i64> {
+    if let Some(attribute) = crate::db::attr::get_attribute_by_name(conn, INLINE_TAGS_ATTRIBUTE)? {
+        return Ok(attribute.id);
+    }
+    conn.execute(
+        "INSERT INTO attributes (uid, name, type, options) VALUES (?1, ?2, 'multiselect', '[]')",
+        params![crate::db::new_uid(), INLINE_TAGS_ATTRIBUTE],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The inline-only provenance set recorded for a note, or empty when none.
+///
+/// Reading never creates the attribute, so a vault that has never saved an
+/// inline tag pays nothing beyond one lookup.
+fn stored_inline_tags(conn: &Connection, node_id: i64) -> TagResult<Vec<String>> {
+    let Some(attribute) = crate::db::attr::get_attribute_by_name(conn, INLINE_TAGS_ATTRIBUTE)?
+    else {
+        return Ok(Vec::new());
+    };
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM node_attr_values WHERE node_id = ?1 AND attribute_id = ?2",
+            params![node_id, attribute.id],
+            |row| row.get(0),
+        )
+        .ok();
+    match raw {
+        Some(raw) => decode_string_array(&raw),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Replace a note's inline-only provenance set, dropping the row when empty.
+fn set_stored_inline_tags(conn: &Connection, node_id: i64, tags: &[String]) -> TagResult<()> {
+    let attribute_id = ensure_inline_tags_attribute(conn)?;
+    if tags.is_empty() {
+        conn.execute(
+            "DELETE FROM node_attr_values WHERE node_id = ?1 AND attribute_id = ?2",
+            params![node_id, attribute_id],
+        )?;
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO node_attr_values (node_id, attribute_id, value) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(node_id, attribute_id) DO UPDATE SET value = excluded.value",
+        params![node_id, attribute_id, encode_string_array(tags)],
+    )?;
+    Ok(())
+}
+
+/// Ensure every tag in `tags` has a definition in the vault's `tags.json`, so a
+/// tag introduced only by a note body is visible to `list_tags` and the editor's
+/// `#` completion (N79 rework).
+///
+/// Best-effort, matching the rest of the tag-sync side effects: an in-memory
+/// database (no `tags.json` beside it) or an unreadable file leaves the
+/// assignment intact, and a path that collides with an existing descendant is
+/// skipped — the implicit parent already appears in the tree, so nothing is
+/// lost. Definitions are validated and normalised through [`TagRegistry::create`]
+/// exactly like the `create_tag` command.
+fn register_inline_definitions(conn: &Connection, tags: &[String]) {
+    if tags.is_empty() {
+        return;
+    }
+    let Some(db_path) = conn.path() else {
+        return;
+    };
+    if db_path.is_empty() {
+        // Temporary / in-memory database: there is no tags.json beside it.
+        return;
+    }
+    let registry_path = tags_path_for_db(db_path);
+    let Ok(mut registry) = TagRegistry::load(&registry_path) else {
+        return;
+    };
+    let mut changed = false;
+    for tag in tags {
+        if !registry.contains(tag) && registry.create(tag, None).is_ok() {
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = registry.save(&registry_path);
+    }
+}
+
 /// Assign a tag to a note (idempotent) and return the note's updated tag set.
+///
+/// A hand assignment is *pinned*: the path is removed from the note's
+/// inline-only provenance set, so a later save that drops `#tag` from the body
+/// keeps the tag assigned. Only a manual removal (this module's
+/// [`unassign_tag`] / the tag panel) clears it.
 pub fn assign_tag(conn: &Connection, node_id: i64, tag: &str) -> TagResult<Vec<String>> {
     ensure_note(conn, node_id)?;
     let tag = normalize_tag(tag)?;
     let mut tags = note_tags(conn, node_id)?;
     if !tags.iter().any(|existing| existing == &tag) {
-        tags.push(tag);
+        tags.push(tag.clone());
     }
     set_note_tags(conn, node_id, &tags)?;
+
+    let mut inline = stored_inline_tags(conn, node_id)?;
+    if inline.iter().any(|existing| existing == &tag) {
+        inline.retain(|existing| existing != &tag);
+        set_stored_inline_tags(conn, node_id, &inline)?;
+    }
     Ok(tags)
 }
 
