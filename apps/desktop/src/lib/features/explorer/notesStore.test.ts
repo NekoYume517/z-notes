@@ -74,7 +74,7 @@ function makeApi(): Recorder {
       grew = false;
       for (const row of tree) {
         const parent = row.node.parent_id;
-        if (parent !== null && ids.has(parent) && !ids.has(row.node.id)) {
+        if (parent != null && ids.has(parent) && !ids.has(row.node.id)) {
           ids.add(row.node.id);
           grew = true;
         }
