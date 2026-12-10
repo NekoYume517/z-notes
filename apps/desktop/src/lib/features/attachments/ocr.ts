@@ -31,6 +31,11 @@ export interface OcrOutcome {
   status: OcrStatus;
   /** Human-readable failure reason, or `null` on success. */
   error: string | null;
+  /**
+   * Optional note on a degraded-but-successful pass (e.g. the pixel engine
+   * failed but the document's embedded text was kept), or `null`.
+   */
+  note: string | null;
 }
 
 /**
@@ -88,6 +93,7 @@ export async function ocrAttachment(
       chars: 0,
       status: 'error',
       error: messageOf(cause),
+      note: null,
     };
   }
 
@@ -106,6 +112,7 @@ export async function ocrAttachment(
       chars: 0,
       status,
       error: envelope.error.message,
+      note: null,
     };
   }
 
@@ -117,19 +124,21 @@ export async function ocrAttachment(
     chars: result.chars,
     status: 'ok',
     error: null,
+    note: result.note ?? null,
   };
 }
 
 /**
  * A short, actionable, user-facing message for an outcome (empty on success).
  *
- * The two feature states get a fixed localized prompt; a genuine failure falls
- * back to the backend detail so the user sees what actually went wrong.
+ * A degraded-but-successful pass surfaces its `note` (e.g. "图片识别失败，已保留
+ * 文档内文本"). The two feature states get a fixed localized prompt; a genuine
+ * failure falls back to the backend detail so the user sees what went wrong.
  */
 export function describeOcrOutcome(outcome: OcrOutcome): string {
   switch (outcome.status) {
     case 'ok':
-      return '';
+      return outcome.note ?? '';
     case 'disabled':
       return '该功能未启用';
     case 'model_missing':
