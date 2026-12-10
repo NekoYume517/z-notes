@@ -546,7 +546,7 @@
       "id": "N21",
       "title": "回收站",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现软删除、恢复与 30 天自动清理",
       "contract": "删除移入 .znotes/trash 并记录原路径；恢复冲突加后缀；30 天启动后台清理；恢复后内容与路径一致",
       "files": [
@@ -562,7 +562,7 @@
       ],
       "accept": "cargo test -p znotes-core --test trash",
       "commit": "",
-      "note": "返工派发：uid 校验与非法 uid 测试",
+      "note": "返工提交 ecaa983（task/N21）：快照改 sha256(uid) 命名、旧格式回退、事务失败清理；trash 10 passed、core 105 passed；另加 sha2 依赖到 core Cargo.toml/Cargo.lock（工作树内，合并时以 --allow-extra 采纳）",
       "parent": "N8"
     },
     {
