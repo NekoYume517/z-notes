@@ -1090,7 +1090,7 @@
       "id": "N45",
       "title": "附件交互与卡片渲染",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让粘贴/拖拽真正导入，图片可显示，PDF/音视频用卡片，超大文件有可见提示",
       "contract": "EditorView 绑定 paste/drop 与 tauri://drag-drop，调用 importFilesAndInsert/importPathsAndInsert；图片通过 asset protocol 或 convertFileSrc 显示（启用最小权限 scope）；PDF/音频/视频渲染为可播放卡片并消费 cardMeta；超大文件用可见提示而非仅返回字符串；补交互与卡片测试",
       "files": [
@@ -1108,7 +1108,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": "派发子代理执行：附件交互与卡片"
+      "note": "提交 78f7f28：paste/drop 接线、asset protocol 最小 scope、PDF/音视频卡片、可见提示；editor 242 tests、svelte-check 0、build 与 tauri debug 通过"
     },
     {
       "id": "N46",
