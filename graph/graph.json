@@ -1382,7 +1382,7 @@
       "id": "N56",
       "title": "自动保存健壮性：IMMEDIATE 事务、条件删草稿、跨连接测试",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "把复核发现的三处中低风险修掉，让冲突与草稿在并发下也安全",
       "contract": "CAS 改用 begin_immediate，使并发写锁升级返回 CONFLICT 而不是 Internal/BUSY_SNAPSHOT；write_note 仅在草稿 saved_at <= 新 stamp 时删草稿；补跨连接 CAS 测试（两连接真实 SQLite，断言 CONFLICT 且数据未覆盖）、保存与草稿并发顺序测试、flush 在 error/conflict 态的行为测试",
       "files": [
@@ -1398,7 +1398,7 @@
       ],
       "accept": "cargo test -p znotes-core --test autosave_recovery && cargo test -p znotes-core",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 61d1e85：CAS 改 BEGIN IMMEDIATE（并发返回 CONFLICT 而非 Internal）、条件删草稿、flush 在 error/conflict 冻结并写文档；autosave_recovery 23 passed、core 262 passed",
       "parent": "N14"
     },
     {
