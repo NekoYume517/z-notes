@@ -1054,7 +1054,7 @@
       "id": "N43",
       "title": "前端接线：编辑器、命令面板、回收站挂载",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "把已完成但未挂载的 UI 接进 AppShell 与 main.ts",
       "contract": "AppShell onMount 安装命令面板（Ctrl+P/Ctrl+Shift+P，onOpenNote 用 number id）；启动时调用 open_vault 打开默认笔记库并把 dbPath 注入各面板；编辑器按选中笔记挂载，接 N16/N45 附件导入、N48 noteDirectory 提供的 noteDir、N14 自动保存（createAutosave + createTauriAutosaveBackend）与 N15 源码模式/大纲（动态 import）；传入 openUrl 回调使 PDF/文件卡片可打开；回收站入口打开 TrashPanel；挂载关系图 GraphView（含 vault 路径传入），修 N25 的 reload 控制器（卸载与 dbPath 切换时 abort，完成后校验 dbPath 未变），笔记/链接变化后使图缓存失效；只注册已实现的命令；接线后主 chunk 仍 ≤150KB gzip",
       "files": [
@@ -1083,7 +1083,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/palette && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": "返工2：vault 作用域动态放行"
+      "note": "返工2提交 3aa211f：asset scope 静态加 $APPDATA/vault 且 open_vault 时动态放行；自建 open_external 命令校验必须在 vault 内；源码仅格式改动也保存；opener 权限收窄；900 测试、主 chunk 44.05KB"
     },
     {
       "id": "N44",
