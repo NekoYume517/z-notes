@@ -877,11 +877,19 @@ mod tests {
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(
-            ok.headers().get("x-znotes-permission").unwrap().to_str().unwrap(),
+            ok.headers()
+                .get("x-znotes-permission")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "read"
         );
         assert_eq!(
-            ok.headers().get("x-znotes-doc-id").unwrap().to_str().unwrap(),
+            ok.headers()
+                .get("x-znotes-doc-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "note-1"
         );
         let bytes = ok.into_body().collect().await.unwrap().to_bytes();
@@ -997,7 +1005,10 @@ mod tests {
         let fresh_but_expired = sample_liveness(1_000);
         assert!(fresh_but_expired.is_fresh(1_000));
         assert_eq!(fresh_but_expired.verdict(1_000), Liveness::Expired);
-        assert_eq!(sample_liveness(998).verdict(999), Liveness::Valid(Permission::Write));
+        assert_eq!(
+            sample_liveness(998).verdict(999),
+            Liveness::Valid(Permission::Write)
+        );
         // A clock that jumps backwards does not extend the window.
         assert!(!fresh_but_expired.is_fresh(999));
     }
@@ -1008,10 +1019,7 @@ mod tests {
             liveness(Permission::Read, false, None, 0),
             Liveness::Valid(Permission::Read)
         );
-        assert_eq!(
-            liveness(Permission::Read, true, None, 0),
-            Liveness::Revoked
-        );
+        assert_eq!(liveness(Permission::Read, true, None, 0), Liveness::Revoked);
         assert_eq!(
             liveness(Permission::Read, false, Some(5), 4),
             Liveness::Valid(Permission::Read)
