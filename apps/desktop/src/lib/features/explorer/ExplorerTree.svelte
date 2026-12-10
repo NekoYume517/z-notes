@@ -5,6 +5,15 @@
   // this component is a pure view over it. Rows are selectable; each row offers
   // rename / move / delete, and the toolbar creates folders and notes under the
   // current selection (root when nothing is selected).
+  import Dialog from '../../components/Dialog.svelte';
+  import {
+    buildMoveOptions,
+    createPromptRequest,
+    parseMoveTarget,
+    ROOT_OPTION_LABEL,
+    type PromptDialogConfig,
+    type PromptDialogRequest,
+  } from '../../components/promptDialog';
   import type { TreeEntryDto } from '../../ipc/bindings';
   import type { NotesStore } from '../../stores/notes.svelte';
   import { visibleEntries } from './treeLogic';
@@ -19,6 +28,25 @@
   let { store, onselectnote, onmutate }: Props = $props();
 
   let collapsed = $state<Set<number>>(new Set());
+
+  /** The prompt currently on screen, or `null`. The caller awaits its value. */
+  let promptRequest = $state<PromptDialogRequest | null>(null);
+
+  /**
+   * Open the in-app dialog and resolve with the submitted value
+   * (`null` on cancel / Escape / backdrop).
+   */
+  function askPrompt(config: PromptDialogConfig): Promise<string | null> {
+    return new Promise((resolve) => {
+      promptRequest = createPromptRequest(config, resolve);
+    });
+  }
+
+  function settlePrompt(value: string | null): void {
+    const request = promptRequest;
+    promptRequest = null;
+    request?.resolve(value);
+  }
 
   const visible = $derived(visibleEntries(store.tree, collapsed));
   const parentIds = $derived(
@@ -51,7 +79,12 @@
   }
 
   async function newFolder(): Promise<void> {
-    const title = window.prompt('新建文件夹名称');
+    const title = await askPrompt({
+      title: '新建文件夹',
+      label: '文件夹名称',
+      confirmLabel: '创建',
+      placeholder: '未命名',
+    });
     if (title === null || title.trim() === '') {
       return;
     }
@@ -60,7 +93,12 @@
   }
 
   async function newNote(): Promise<void> {
-    const title = window.prompt('新建笔记标题');
+    const title = await askPrompt({
+      title: '新建笔记',
+      label: '笔记标题',
+      confirmLabel: '创建',
+      placeholder: '未命名',
+    });
     if (title === null || title.trim() === '') {
       return;
     }
@@ -72,7 +110,13 @@
   }
 
   async function renameEntry(entry: TreeEntryDto): Promise<void> {
-    const title = window.prompt('新名称', entry.node.title);
+    const kind = entry.node.node_type === 'folder' ? '文件夹' : '笔记';
+    const title = await askPrompt({
+      title: `重命名${kind}`,
+      label: '新名称',
+      initialValue: entry.node.title,
+      confirmLabel: '重命名',
+    });
     if (title === null || title.trim() === '') {
       return;
     }
@@ -81,14 +125,21 @@
   }
 
   async function moveEntry(entry: TreeEntryDto): Promise<void> {
+    const kind = entry.node.node_type === 'folder' ? '文件夹' : '笔记';
     const current = entry.node.parent_id === null ? '' : String(entry.node.parent_id);
-    const raw = window.prompt('移动到父节点 id（留空表示根节点）', current);
+    const raw = await askPrompt({
+      title: `移动${kind}`,
+      label: '目标文件夹',
+      confirmLabel: '移动',
+      initialValue: current,
+      options: buildMoveOptions(store.tree, entry.node.id),
+      hint: `选择「${entry.node.title || '未命名'}」要移动到的文件夹；「${ROOT_OPTION_LABEL}」表示放到最外层。`,
+    });
     if (raw === null) {
       return;
     }
-    const trimmed = raw.trim();
-    const target = trimmed === '' ? null : Number(trimmed);
-    if (target !== null && !Number.isInteger(target)) {
+    const target = parseMoveTarget(raw);
+    if (target === undefined) {
       return;
     }
     await store.moveNode(entry.node.id, target);
@@ -156,6 +207,14 @@
     {/each}
   </ul>
 </div>
+
+{#if promptRequest}
+  <Dialog
+    config={promptRequest.config}
+    onconfirm={(value) => settlePrompt(value)}
+    oncancel={() => settlePrompt(null)}
+  />
+{/if}
 
 <style>
   .explorer {

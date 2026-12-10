@@ -8,6 +8,12 @@
   // describe the same vault state. See `virtualList.ts` for the window math.
   import { onMount } from 'svelte';
 
+  import Dialog from '../../components/Dialog.svelte';
+  import {
+    createPromptRequest,
+    type PromptDialogConfig,
+    type PromptDialogRequest,
+  } from '../../components/promptDialog';
   import type { NoteSummaryDto } from '../../ipc/bindings';
   import type { NotesStore } from '../../stores/notes.svelte';
   import { navigationKey, nextSelectedIndex } from './listSelection';
@@ -33,6 +39,25 @@
   let scrollTop = $state(0);
   let viewportHeight = $state(0);
   let viewportEl = $state<HTMLDivElement>();
+
+  /** The prompt currently on screen, or `null`. The caller awaits its value. */
+  let promptRequest = $state<PromptDialogRequest | null>(null);
+
+  /**
+   * Open the in-app dialog and resolve with the submitted value
+   * (`null` on cancel / Escape / backdrop).
+   */
+  function askPrompt(config: PromptDialogConfig): Promise<string | null> {
+    return new Promise((resolve) => {
+      promptRequest = createPromptRequest(config, resolve);
+    });
+  }
+
+  function settlePrompt(value: string | null): void {
+    const request = promptRequest;
+    promptRequest = null;
+    request?.resolve(value);
+  }
 
   const win = $derived(
     computeVirtualWindow({
@@ -150,7 +175,12 @@
   }
 
   async function createNote(): Promise<void> {
-    const title = window.prompt('新建笔记标题');
+    const title = await askPrompt({
+      title: '新建笔记',
+      label: '笔记标题',
+      confirmLabel: '创建',
+      placeholder: '未命名',
+    });
     if (title === null || title.trim() === '') {
       return;
     }
@@ -162,7 +192,12 @@
   }
 
   async function renameNote(note: NoteSummaryDto): Promise<void> {
-    const title = window.prompt('新标题', note.title);
+    const title = await askPrompt({
+      title: '重命名笔记',
+      label: '新标题',
+      initialValue: note.title,
+      confirmLabel: '重命名',
+    });
     if (title === null || title.trim() === '') {
       return;
     }
@@ -263,6 +298,14 @@
     {/if}
   </div>
 </div>
+
+{#if promptRequest}
+  <Dialog
+    config={promptRequest.config}
+    onconfirm={(value) => settlePrompt(value)}
+    oncancel={() => settlePrompt(null)}
+  />
+{/if}
 
 <style>
   .note-list {

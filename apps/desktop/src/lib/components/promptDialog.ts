@@ -1,0 +1,186 @@
+// In-app prompt dialogs (N62).
+//
+// `window.prompt` renders as a native browser input in the desktop webview —
+// an OS-looking box titled "localhost:1420 显示" that ignores the design
+// tokens, cannot prefill a value portably, and never validates. This module is
+// the framework-free model behind `Dialog.svelte`: callers describe the
+// question, the component renders it, and everything that can be decided
+// without a DOM (defaults, validation, key handling, move targets) lives here
+// so it is unit-testable.
+
+import type { TreeEntryDto } from '../ipc/bindings';
+
+/** Text field (names, titles) or a choice list (`select`). */
+export type PromptControl = 'text' | 'select';
+
+/** One row of a `select` prompt. Values are strings, like native option values. */
+export interface PromptOption {
+  value: string;
+  label: string;
+}
+
+/** What a caller hands to {@link createPromptRequest}. */
+export interface PromptDialogConfig {
+  /** The question itself, e.g. 「重命名笔记」. Also the dialog's accessible name. */
+  title: string;
+  /** Field label rendered above the control. */
+  label?: string;
+  /** Prefilled value; for a `select` it must match one of `options`. */
+  initialValue?: string;
+  /** The imperative action, e.g. 「重命名」 — never a bare 「确定」. */
+  confirmLabel?: string;
+  cancelLabel?: string;
+  placeholder?: string;
+  /** Secondary explanation under the field (also exposed via `aria-describedby`). */
+  hint?: string;
+  /** Present => render a `select`; absent => render a text input. */
+  options?: PromptOption[];
+}
+
+/** Config with every optional field filled in, as `Dialog.svelte` consumes it. */
+export interface ResolvedPromptConfig {
+  title: string;
+  label: string | null;
+  initialValue: string;
+  confirmLabel: string;
+  cancelLabel: string;
+  placeholder: string | null;
+  hint: string | null;
+  options: PromptOption[] | null;
+  control: PromptControl;
+}
+
+/**
+ * One open prompt: the caller awaits `promise`, and the host settles it with
+ * the submitted string or `null` (cancel / backdrop / Escape).
+ */
+export interface PromptDialogRequest {
+  config: ResolvedPromptConfig;
+  resolve: (value: string | null) => void;
+}
+
+export const DEFAULT_CONFIRM_LABEL = '确定';
+export const DEFAULT_CANCEL_LABEL = '取消';
+
+/** Root option of the move prompt; `''` is the "no parent" sentinel. */
+export const ROOT_OPTION_LABEL = '根节点（顶层）';
+
+/** Fill defaults and pick the control kind (options => select). */
+export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptConfig {
+  const options = config.options ?? null;
+  const control: PromptControl = options ? 'select' : 'text';
+  let initialValue = config.initialValue ?? '';
+  if (options) {
+    const values = options.map((option) => option.value);
+    if (!values.includes(initialValue)) {
+      // A prefill that is not selectable would leave the control on a value
+      // the user cannot see; fall back to the first option instead.
+      initialValue = values[0] ?? '';
+    }
+  }
+  return {
+    title: config.title,
+    label: config.label ?? null,
+    initialValue,
+    confirmLabel: config.confirmLabel ?? DEFAULT_CONFIRM_LABEL,
+    cancelLabel: config.cancelLabel ?? DEFAULT_CANCEL_LABEL,
+    placeholder: config.placeholder ?? null,
+    hint: config.hint ?? null,
+    options,
+    control,
+  };
+}
+
+/**
+ * Whether the confirm button may fire. Text prompts reject an empty or
+ * whitespace-only value; select prompts reject values outside `options`.
+ */
+export function isPromptSubmittable(
+  config: Pick<ResolvedPromptConfig, 'control' | 'options'>,
+  value: string,
+): boolean {
+  if (config.control === 'select') {
+    return (config.options ?? []).some((option) => option.value === value);
+  }
+  return value.trim().length > 0;
+}
+
+/** Keyboard contract: Enter submits, Escape cancels, nothing else is ours. */
+export type PromptKeyAction = 'confirm' | 'cancel' | 'none';
+
+export function promptKeyAction(key: string): PromptKeyAction {
+  if (key === 'Enter') return 'confirm';
+  if (key === 'Escape') return 'cancel';
+  return 'none';
+}
+
+/** Build the awaitable request the host component keeps in reactive state. */
+export function createPromptRequest(
+  config: PromptDialogConfig,
+  resolve: (value: string | null) => void,
+): PromptDialogRequest {
+  return { config: resolvePromptConfig(config), resolve };
+}
+
+/**
+ * Parse the value of the move prompt into a parent id.
+ *
+ * `null` = move to the root, a positive integer = that folder,
+ * `undefined` = not a valid id (the caller keeps the old behaviour: do
+ * nothing). Kept for the text fallback and for callers that still pass an id.
+ */
+export function parseMoveTarget(raw: string): number | null | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return null;
+  }
+  const value = Number(trimmed);
+  return Number.isInteger(value) ? value : undefined;
+}
+
+/**
+ * Options for "move to folder": the root plus every folder in `entries`,
+ * excluding the moving node and its whole subtree (a node cannot become its
+ * own ancestor, so those choices would only be rejected by the store).
+ *
+ * Labels are full paths (`父 / 子`) because a flat `select` otherwise cannot
+ * show where a folder lives. Entries are already depth-first ordered.
+ */
+export function buildMoveOptions(entries: TreeEntryDto[], movingId: number): PromptOption[] {
+  const byId = new Map(entries.map((entry) => [entry.node.id, entry]));
+  const isWithin = (candidateId: number, ancestorId: number): boolean => {
+    const seen = new Set<number>();
+    let cursor: number | null = candidateId;
+    while (cursor !== null && !seen.has(cursor)) {
+      if (cursor === ancestorId) {
+        return true;
+      }
+      seen.add(cursor);
+      cursor = byId.get(cursor)?.node.parent_id ?? null;
+    }
+    return false;
+  };
+  const pathOf = (entry: TreeEntryDto): string => {
+    const parts: string[] = [];
+    const seen = new Set<number>();
+    let current: TreeEntryDto | undefined = entry;
+    while (current && !seen.has(current.node.id)) {
+      seen.add(current.node.id);
+      parts.unshift(current.node.title.trim() || '未命名');
+      const parentId: number | null = current.node.parent_id ?? null;
+      current = parentId === null ? undefined : byId.get(parentId);
+    }
+    return parts.join(' / ');
+  };
+
+  const folders = entries
+    .filter(
+      (entry) =>
+        entry.node.node_type === 'folder' &&
+        !entry.node.deleted &&
+        !isWithin(entry.node.id, movingId),
+    )
+    .map((entry) => ({ value: String(entry.node.id), label: pathOf(entry) }));
+
+  return [{ value: '', label: ROOT_OPTION_LABEL }, ...folders];
+}

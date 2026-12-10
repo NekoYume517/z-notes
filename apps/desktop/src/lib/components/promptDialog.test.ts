@@ -1,0 +1,195 @@
+/**
+ * Prompt dialog model (N62): defaults, validation, keyboard mapping, and the
+ * folder choices for "move to".
+ *
+ * These are pure functions, so they pin behaviour that the component tests
+ * would otherwise have to reach through the DOM.
+ */
+import { describe, expect, it } from 'vitest';
+
+import type { TreeEntryDto } from '../ipc/bindings';
+import {
+  buildMoveOptions,
+  createPromptRequest,
+  DEFAULT_CANCEL_LABEL,
+  DEFAULT_CONFIRM_LABEL,
+  isPromptSubmittable,
+  parseMoveTarget,
+  promptKeyAction,
+  resolvePromptConfig,
+  ROOT_OPTION_LABEL,
+} from './promptDialog';
+
+function entry(
+  id: number,
+  parentId: number | null,
+  title: string,
+  nodeType = 'folder',
+): TreeEntryDto {
+  return {
+    depth: 0,
+    node: {
+      id,
+      uid: `uid-${id}`,
+      parent_id: parentId,
+      node_type: nodeType,
+      title,
+      icon: null,
+      sort: id,
+      created_at: '2024-01-01T00:00:00.000Z',
+      updated_at: '2024-01-01T00:00:00.000Z',
+      deleted: false,
+    },
+  };
+}
+
+const FOREST: TreeEntryDto[] = [
+  entry(1, null, '工作'),
+  entry(2, 1, '项目'),
+  entry(3, 2, '子目录'),
+  entry(4, null, '归档'),
+];
+
+describe('resolvePromptConfig', () => {
+  it('fills default button labels', () => {
+    const config = resolvePromptConfig({ title: '新名称' });
+    expect(config.control).toBe('text');
+    expect(config.confirmLabel).toBe(DEFAULT_CONFIRM_LABEL);
+    expect(config.cancelLabel).toBe(DEFAULT_CANCEL_LABEL);
+    expect(config.initialValue).toBe('');
+    expect(config.options).toBeNull();
+  });
+
+  it('keeps an explicit prefill and imperative confirm label', () => {
+    const config = resolvePromptConfig({
+      title: '重命名笔记',
+      initialValue: '旧标题',
+      confirmLabel: '重命名',
+      label: '新标题',
+    });
+    expect(config.initialValue).toBe('旧标题');
+    expect(config.confirmLabel).toBe('重命名');
+    expect(config.label).toBe('新标题');
+  });
+
+  it('uses a select when options are supplied and defaults to the first one', () => {
+    const config = resolvePromptConfig({
+      title: '移动文件夹',
+      options: [
+        { value: '', label: ROOT_OPTION_LABEL },
+        { value: '1', label: '工作' },
+      ],
+    });
+    expect(config.control).toBe('select');
+    expect(config.initialValue).toBe('');
+  });
+
+  it('ignores a select prefill that is not one of the options', () => {
+    const config = resolvePromptConfig({
+      title: '移动文件夹',
+      initialValue: '999',
+      options: [{ value: '1', label: '工作' }],
+    });
+    expect(config.initialValue).toBe('1');
+  });
+});
+
+describe('isPromptSubmittable', () => {
+  const text = resolvePromptConfig({ title: '新建笔记' });
+
+  it('rejects empty and whitespace-only names', () => {
+    expect(isPromptSubmittable(text, '')).toBe(false);
+    expect(isPromptSubmittable(text, '   ')).toBe(false);
+    expect(isPromptSubmittable(text, '\t\n')).toBe(false);
+  });
+
+  it('accepts a non-empty name', () => {
+    expect(isPromptSubmittable(text, 'a')).toBe(true);
+    expect(isPromptSubmittable(text, ' 读书笔记 ')).toBe(true);
+  });
+
+  it('only accepts values listed in the options for a select', () => {
+    const select = resolvePromptConfig({
+      title: '移动',
+      options: [
+        { value: '', label: ROOT_OPTION_LABEL },
+        { value: '2', label: '项目' },
+      ],
+    });
+    expect(isPromptSubmittable(select, '')).toBe(true);
+    expect(isPromptSubmittable(select, '2')).toBe(true);
+    expect(isPromptSubmittable(select, '3')).toBe(false);
+  });
+});
+
+describe('promptKeyAction', () => {
+  it('maps Enter to confirm and Escape to cancel', () => {
+    expect(promptKeyAction('Enter')).toBe('confirm');
+    expect(promptKeyAction('Escape')).toBe('cancel');
+  });
+
+  it('leaves every other key alone', () => {
+    for (const key of ['Tab', 'a', ' ', 'ArrowDown', 'Shift']) {
+      expect(promptKeyAction(key)).toBe('none');
+    }
+  });
+});
+
+describe('createPromptRequest', () => {
+  it('resolves the config and exposes the resolver', () => {
+    const values: (string | null)[] = [];
+    const request = createPromptRequest({ title: '新建文件夹' }, (value) => values.push(value));
+    expect(request.config.title).toBe('新建文件夹');
+    request.resolve(null);
+    request.resolve('草稿');
+    expect(values).toEqual([null, '草稿']);
+  });
+});
+
+describe('parseMoveTarget', () => {
+  it('treats an empty value as the root', () => {
+    expect(parseMoveTarget('')).toBeNull();
+    expect(parseMoveTarget('   ')).toBeNull();
+  });
+
+  it('parses an integer parent id', () => {
+    expect(parseMoveTarget('12')).toBe(12);
+    expect(parseMoveTarget(' 12 ')).toBe(12);
+  });
+
+  it('rejects non-integer input', () => {
+    expect(parseMoveTarget('abc')).toBeUndefined();
+    expect(parseMoveTarget('1.5')).toBeUndefined();
+    expect(parseMoveTarget('12px')).toBeUndefined();
+  });
+});
+
+describe('buildMoveOptions', () => {
+  it('puts the root first, then every folder as a full path', () => {
+    // 99 is a note that is not in the listing, so nothing is excluded.
+    const options = buildMoveOptions(FOREST, 99);
+    expect(options).toEqual([
+      { value: '', label: ROOT_OPTION_LABEL },
+      { value: '1', label: '工作' },
+      { value: '2', label: '工作 / 项目' },
+      { value: '3', label: '工作 / 项目 / 子目录' },
+      { value: '4', label: '归档' },
+    ]);
+  });
+
+  it('excludes the moving node and its whole subtree', () => {
+    const values = buildMoveOptions(FOREST, 1).map((option) => option.value);
+    expect(values).toEqual(['', '4']);
+  });
+
+  it('does not offer notes as parents', () => {
+    const withNote = [...FOREST, entry(5, 1, '一篇笔记', 'note')];
+    const values = buildMoveOptions(withNote, 4).map((option) => option.value);
+    expect(values).not.toContain('5');
+  });
+
+  it('labels untitled folders instead of leaving an empty row', () => {
+    const untitled = [entry(7, null, '   ')];
+    expect(buildMoveOptions(untitled, 4)[1].label).toBe('未命名');
+  });
+});
