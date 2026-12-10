@@ -1405,7 +1405,7 @@
       "id": "N57",
       "title": "中文两字搜索覆盖率",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让「搜索」这类两字中文词能搜到正文中段，而不只是词首",
       "contract": "为中文提供 bigram 索引或等价方案，使两字查询能命中正文任意位置；不改变三字以上走 trigram、英文走词的既有行为；索引增量与触发器同步；10k 笔记两字查询 p95 ≤30ms；补回归测试（词首、词中、词尾、跨词边界、混排）",
       "files": [
@@ -1420,7 +1420,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_cjk && cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 161c683：独立 bigram FTS5 表（两字 CJK 走它）、迁移 v3 只追加、10 个回归测试；两字 p95 1.80ms、索引增 15%",
       "parent": "N11"
     },
     {
