@@ -888,7 +888,7 @@
       "id": "N35",
       "title": "无限白板（文档+画布合一）",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "页面在文档/白板间切换；白板含便签/图片/形状/连线，本地优先",
       "contract": "白板与文档合一：块可以自由摆放并连线，同时保留 Markdown 文本；白板数据存 DB（不新造文件格式）；与编辑器视图可切换；缩放平移、框选、拖拽；补测试（坐标往返、文本与画布同步、放大缩小后位置稳定）",
       "files": [
@@ -903,15 +903,15 @@
       ],
       "accept": "cargo test -p znotes-core --test whiteboard && pnpm --filter @znotes/desktop exec vitest run src/lib/features/whiteboard",
       "commit": "",
-      "note": "并行派发"
+      "note": "提交 a1e71ae：V4 迁移三表（layouts/cards/edges，按 block uid 键、级联删除）、缺失块列 orphan 并从渲染移除、单世界层 transform 只改一个 style、拖拽只写被拖元素、防抖落库；whiteboard 9 / 前端 56 通过"
     },
     {
       "id": "N36",
       "title": "多类型笔记与类型切换",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "节点类型 doc/table/board/canvas/mindmap 及渲染器挂载与切换",
-      "contract": "节点类型枚举与切换；按类型挂载对应编辑器/视图；切换不丢内容；类型存 DB",
+      "contract": "笔记类型（文本/任务/看板/白板/表格）与类型切换；切换时按目标类型迁移内容（例如文本→任务把列表项转任务、任务→看板按状态分列），迁移可逆或有明确警告；类型存 DB 并由界面展示；补测试：每种切换的内容映射、不可逆切换的提示、类型持久化",
       "files": [
         "crates/znotes-core/src/db/node_type.rs",
         "apps/desktop/src/lib/features/notetypes/**"
@@ -921,9 +921,9 @@
         "N8",
         "N13"
       ],
-      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/notetypes",
+      "accept": "cargo test -p znotes-core --test node_type && pnpm --filter @znotes/desktop exec vitest run src/lib/features/notetypes",
       "commit": "",
-      "note": ""
+      "note": "并行派发"
     },
     {
       "id": "N37",
