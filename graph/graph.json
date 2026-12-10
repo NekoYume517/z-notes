@@ -1114,7 +1114,7 @@
       "id": "N46",
       "title": "安装包体积实测与 CI 依赖清理",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "确认 NSIS 安装包不因 export_bindings 超 6MB，并清理 ubuntu 依赖步骤",
       "contract": "已实测：release + NSIS 安装包 2.11 MiB（2,215,426 B），门禁 6 MiB 通过；主 exe 4.3 MiB，export_bindings.exe 2.8 MiB 虽被打入安装包但 LZMA 压缩后仍远低于门禁，无需 required-features 排除。剩余工作：ci.yml 删除 libappindicator3-dev 的失效条件分支与错误注释，补 DEBIAN_FRONTEND=noninteractive，可选把 ubuntu-latest 固定为 ubuntu-24.04",
       "files": [
@@ -1131,7 +1131,7 @@
       ],
       "accept": "node scripts/bench-size.mjs --bundle target/release-measure/release/bundle/nsis && cargo metadata --no-deps --format-version 1 >/dev/null",
       "commit": "",
-      "note": "图外任务（N42）"
+      "note": "派发：CI 依赖清理与 ubuntu 固定"
     },
     {
       "id": "N47",
