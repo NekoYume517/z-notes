@@ -15,5 +15,15 @@ postcard = { version = "1.2", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
+# End-to-end encryption kernel (see `src/crypto.rs`). All primitives come from
+# the audited RustCrypto / dalek families; nothing is home-grown.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+getrandom = "0.3"
+zeroize = "1"
+
 [dev-dependencies]
 proptest = "1.12"

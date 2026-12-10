@@ -17,6 +17,11 @@
 //!   a peer is offline.
 //! * [`protocol`] — [`protocol::SyncMessage`] (hello / subscribe / update / ack
 //!   / ping / pong) encoded with `postcard`.
+//! * [`crypto`] — end-to-end encryption kernel: a master key, derived
+//!   encryption/MAC keys, AEAD [`crypto::Envelope`]s, per-context session keys
+//!   and X25519 key-wrapping for new devices. The server only ever sees
+//!   ciphertext; keys never leave the client. See the module docs for the
+//!   threat model and the fields the server persists.
 //!
 //! # Example
 //!
@@ -35,9 +40,16 @@
 //! let _ = edit;
 //! ```
 
+pub mod crypto;
 pub mod doc;
 pub mod protocol;
 
+pub use crypto::{
+    decrypt, derive_session_key, encrypt, unwrap_master_key, wrap_master_key, Algorithm,
+    CryptoError, DeviceKeyPair, Envelope, EncryptionKey, KeySet, MacKey, MasterKey, SessionKey,
+    WrappedMasterKey, ENVELOPE_VERSION, KEY_LEN, MASTER_KEY_LEN, NONCE_LEN, TAG_LEN,
+    WRAPPED_KEY_VERSION,
+};
 pub use doc::{DocError, DocRegistry, OfflineQueue, QueuedUpdate, DEFAULT_TEXT_FIELD};
 pub use protocol::{
     decode, decode_frame, encode, encode_frame, Ack, Hello, ProtocolError, Subscribe, SyncMessage,
