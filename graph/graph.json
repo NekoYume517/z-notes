@@ -602,7 +602,7 @@
       "id": "N23",
       "title": "搜索语法扩展与结果高亮",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现 tag:/path:/ext:/短语/排除语法与命中高亮跳转",
       "contract": "搜索语法：tag:/path:/ext:/精确短语/-排除，非法语法降级为纯文本而非报错，500 条 fuzz 无 panic；**并补全文搜索界面**：侧栏或工具栏搜索入口，输入即搜（防抖），结果列表显示标题+高亮片段+所属目录，回车打开笔记并定位到命中位置，Esc 关闭；空结果给出可操作提示；语法帮助以一行示例呈现",
       "files": [
@@ -618,7 +618,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_syntax",
       "commit": "",
-      "note": "派发：搜索语法与搜索界面",
+      "note": "提交 39a8aa8：语法解析（tag/path/ext/短语/排除，非法降级、fuzz 不 panic）+ 搜索面板（300ms 防抖、高亮、目录、↑↓回车打开定位、独立 chunk 7.65KB）；search_syntax 10 / 全量 1297 / 主 chunk 43.91KB",
       "parent": "N11"
     },
     {
@@ -1507,7 +1507,7 @@
       "id": "N61",
       "title": "搜索有界深度的边界与多词大正文基准",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "把搜索结果被过滤行饿死的极深边界写清楚或消除，并补多词大正文基准",
       "contract": "要么把 deleted/type 过滤下推到 FTS 查询彻底消除饿死，要么在 ARCHITECTURE 与 DTO 注释写明「排名前 10401 的过滤行仍会遮蔽活结果」并补一个边界测试；补多词 1MB 正文基准（term 数 × 单条 ≤100ms）；窗口右边界截断 token 的标记问题修正或标注",
       "files": [
@@ -1521,7 +1521,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "图外任务（N11）",
+      "note": "并行派发",
       "parent": "N11"
     },
     {
@@ -1865,7 +1865,7 @@
       "id": "N77",
       "title": "关闭窗口时的保存兜底",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "冲突或保存失败状态下关闭窗口，不能静默丢掉最近几秒的编辑",
       "contract": "关闭窗口/切笔记时若 autosave 处于 conflict 或 error，必须先提示用户选择（保留本地并强制写一次 / 放弃本地 / 取消关闭），不得直接 flush 后静默丢弃；flush 在 paused 状态返回明确结果供调用方判断；补测试：conflict 下关闭会被拦截并给出选项、选择保留本地后内容写入、选择放弃后不写",
       "files": [
@@ -1880,7 +1880,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/autosave",
       "commit": "",
-      "note": "图外任务（N56）"
+      "note": "并行派发"
     },
     {
       "id": "N78",
