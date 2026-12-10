@@ -38,6 +38,8 @@
   import TrashPanel from '../trash/TrashPanel.svelte';
   import { createTrashApi } from '../trash/trashApi';
   import { installCommandPalette, type PaletteController } from '../palette';
+  import TransferDialog from '../export/TransferDialog.svelte';
+  import type { TransferKind } from '../export/transfer';
   import { openExternal } from './openExternal';
   import { CommandRegistry, createDefaultCommands } from '../../commands/registry';
   import {
@@ -975,6 +977,8 @@
       'view.toggle-sidebar',
       'view.toggle-note-list',
       'view.toggle-editor',
+      'library.export',
+      'library.import',
     ]);
     for (const command of createDefaultCommands()) {
       if (allowed.has(command.id)) registry.register(command);
@@ -1017,8 +1021,51 @@
         toggleSidebar: () => layout.toggleSidebar(),
         toggleNoteList: () => layout.toggleList(),
         toggleEditor: () => layout.toggleEditor(),
+        exportLibrary: () => openTransferDialog('export'),
+        importLibrary: () => openTransferDialog('import'),
       },
     });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Library export / import (N82)                                          */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * The open transfer dialog, if any. `kind` picks export vs. import; the
+   * suggested path pre-fills the target field (an `export` sub-folder of the
+   * vault for export, empty for import). Rendering is guarded below so the
+   * dialog only mounts while open.
+   */
+  let transferDialog = $state<{ kind: TransferKind; defaultPath: string } | null>(null);
+
+  /** Default export destination: a sub-folder next to the vault. */
+  function suggestedExportPath(): string {
+    const root = vaultPath.trim();
+    if (!root) return '';
+    return `${root.replace(/[\\/]+$/u, '')}/export`;
+  }
+
+  function openTransferDialog(kind: TransferKind): void {
+    if (!notes.dbPath) {
+      setNotice('尚未打开笔记库，无法导出或导入。');
+      return;
+    }
+    transferDialog = {
+      kind,
+      defaultPath: kind === 'export' ? suggestedExportPath() : '',
+    };
+  }
+
+  function closeTransferDialog(): void {
+    transferDialog = null;
+  }
+
+  /** After an import, reload both panes and invalidate derived caches. */
+  async function handleImported(): Promise<void> {
+    await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
+    notes.revision += 1;
+    setNotice('导入完成，已刷新目录树与笔记列表。');
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1208,6 +1255,16 @@
         ×
       </button>
     </div>
+  {/if}
+
+  {#if transferDialog}
+    <TransferDialog
+      kind={transferDialog.kind}
+      dbPath={notes.dbPath ?? ''}
+      defaultPath={transferDialog.defaultPath}
+      onimported={handleImported}
+      onclose={closeTransferDialog}
+    />
   {/if}
 
   <div class="panes" class:dragging class:editor-collapsed={layout.editorCollapsed}>

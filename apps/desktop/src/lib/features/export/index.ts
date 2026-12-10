@@ -9,6 +9,7 @@ import { listen } from '@tauri-apps/api/event';
 
 import { commands } from '../../ipc/bindings';
 import type { AppError, ExportStatsDto, ImportStatsDto } from '../../ipc/bindings';
+import type { TransferIo } from './transfer';
 
 type Envelope<T> = { status: 'ok'; data: T } | { status: 'error'; error: AppError };
 
@@ -58,3 +59,26 @@ export function progressFraction(progress: ExportProgress): number {
   }
   return Math.min(1, progress.processed / progress.total);
 }
+
+/**
+ * Build the {@link TransferIo} the transfer state machine drives, backed by the
+ * real Tauri commands. UI panels import this; tests pass a fake instead.
+ */
+export function createTransferIo(): TransferIo {
+  return {
+    exportTree,
+    importTree,
+    cancelTransfer,
+    onProgress: (handler) => onExportProgress((progress) => handler(progress)),
+  };
+}
+
+export { TransferController, transferMessage } from './transfer';
+export type {
+  TransferIo,
+  TransferKind,
+  TransferProgress,
+  TransferState,
+  TransferStats,
+  TransferStatus,
+} from './transfer';

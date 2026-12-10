@@ -31,6 +31,10 @@ export interface CommandContext {
   toggleEditor?: () => void;
   toggleTheme?: () => void;
   openSettings?: () => void;
+  /** Open the whole-vault export dialog (N82). */
+  exportLibrary?: () => void | Promise<void>;
+  /** Open the Markdown-directory import dialog (N82). */
+  importLibrary?: () => void | Promise<void>;
 }
 
 /** One palette command. */
@@ -404,6 +408,22 @@ export function createDefaultCommands(): CommandDefinition[] {
       icon: 'settings',
       keywords: ['settings', 'preferences', 'shezhi'],
       run: (context) => context?.openSettings?.(),
+    },
+    {
+      id: 'library.export',
+      title: '导出笔记库…',
+      category: '数据',
+      icon: 'file',
+      keywords: ['export', 'backup', 'archive', 'daochu', '导出'],
+      run: (context) => context?.exportLibrary?.(),
+    },
+    {
+      id: 'library.import',
+      title: '导入 Markdown 目录…',
+      category: '数据',
+      icon: 'folder',
+      keywords: ['import', 'markdown', 'restore', 'daoru', '导入'],
+      run: (context) => context?.importLibrary?.(),
     },
   ];
 }
