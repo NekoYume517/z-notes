@@ -909,7 +909,7 @@
       "id": "N36",
       "title": "多类型笔记与类型切换",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "节点类型 doc/table/board/canvas/mindmap 及渲染器挂载与切换",
       "contract": "笔记类型（文本/任务/看板/白板/表格）与类型切换；切换时按目标类型迁移内容（例如文本→任务把列表项转任务、任务→看板按状态分列），迁移可逆或有明确警告；类型存 DB 并由界面展示；补测试：每种切换的内容映射、不可逆切换的提示、类型持久化",
       "files": [
@@ -922,8 +922,8 @@
         "N13"
       ],
       "accept": "cargo test -p znotes-core --test node_type && pnpm --filter @znotes/desktop exec vitest run src/lib/features/notetypes",
-      "commit": "",
-      "note": "提交 c5ad90a：V5 追加 note_type 列；文本→任务保留勾选、任务→看板按状态分列（有损提示）、文本↔表格无损、白板仅限标题结构；node_type 9 / core 392 / 前端 20 通过"
+      "commit": "c5ad90a",
+      "note": "复核通过：多类型笔记与切换；node_type 9 / 前端 20。缺口：无 IPC、NoteTypeMenu 未挂载（并入 N84）"
     },
     {
       "id": "N37",
@@ -2020,6 +2020,30 @@
       "accept": "cargo test -p znotes-core --test sync_state && pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync && cargo test -p znotes-server",
       "commit": "",
       "note": "派发：传输接入与状态挂载"
+    },
+    {
+      "id": "N84",
+      "title": "多类型笔记接入界面",
+      "type": "task",
+      "status": "align",
+      "goal": "把笔记类型徽标与切换菜单挂到界面上，并补 IPC",
+      "contract": "新增 set_note_type 命令（含有损切换的 warning 返回）；NoteTypeMenu 挂到编辑器工具栏或笔记头部，切换后刷新块与列表；白板类型自动切到白板视图；补测试：菜单点击→调用命令→内容与类型更新、有损切换弹确认",
+      "files": [
+        "apps/desktop/src-tauri/src/commands/notetype.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts",
+        "apps/desktop/src/lib/features/notetypes/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte"
+      ],
+      "readonly": [],
+      "deps": [
+        "N36"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "图外任务（N36）",
+      "parent": "N36"
     }
   ]
 }
