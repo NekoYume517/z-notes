@@ -81,7 +81,7 @@ impl From<ImportedAttachment> for AttachmentDto {
 /* -------------------------------------------------------------------------- */
 
 /// The vault root is the grandparent of `<vault>/.znotes/index.db`.
-fn vault_root(db_path: &str) -> PathBuf {
+pub(crate) fn vault_root(db_path: &str) -> PathBuf {
     Path::new(db_path)
         .parent()
         .and_then(Path::parent)
@@ -90,7 +90,7 @@ fn vault_root(db_path: &str) -> PathBuf {
 }
 
 /// The configured notes directory, falling back to `notes`.
-fn notes_dir(vault_root: &Path) -> String {
+pub(crate) fn notes_dir(vault_root: &Path) -> String {
     Vault::open(vault_root)
         .ok()
         .and_then(|vault| vault.load_config().ok())
@@ -110,7 +110,11 @@ fn too_large(size: u64) -> AppError {
     )
 }
 
-fn map_attachment_error(error: AttachmentError) -> AppError {
+/// Map a core [`AttachmentError`] onto the shared [`AppError`] contract.
+///
+/// Shared with the `note_directory` command, which surfaces the same typed
+/// errors (an unknown note is `NOT_FOUND`, a bad name is `INVALID_QUERY`).
+pub(crate) fn map_attachment_error(error: AttachmentError) -> AppError {
     match error {
         AttachmentError::TooLarge { size, .. } => too_large(size),
         AttachmentError::NoteNotFound(id) => {

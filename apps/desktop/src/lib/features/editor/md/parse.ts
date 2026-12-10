@@ -23,9 +23,16 @@
  *    and re-attached as `raw_block` nodes, because markdown-it otherwise
  *    misreads a space-less definition body as a link-reference definition and
  *    silently rewrites inline `[^id]` references into links.
+ *
+ * Attachment references (N48) use plain CommonMark: an image (`![alt](href)`)
+ * stays an `image` node, and a titled link whose label is its own file name
+ * becomes an `attachment` node (see `./attachment-markdown`). The instance is
+ * configured to keep destinations verbatim so CJK / spaced hrefs round-trip.
  */
 import MarkdownIt, { type Token } from 'markdown-it';
 import { Schema, type Mark, type Node as PMNode, type NodeSpec, type MarkSpec } from 'prosemirror-model';
+
+import { isAttachmentHref, mimeFromTitle } from './attachment-markdown';
 
 /* -------------------------------------------------------------------------- */
 /* Minimal, reusable ProseMirror schema                                        */
@@ -91,6 +98,27 @@ const nodes: Record<string, NodeSpec> = {
     draggable: true,
   },
 
+  /**
+   * A non-image attachment reference (`[file.pdf](assets/file.pdf "mime")`).
+   *
+   * An atom so it survives as one unit; `href` is the stored note-relative
+   * path and `mime` is what the link's title slot carried (empty when the
+   * title was a caption). `size` is never stored in Markdown, so it defaults
+   * to `null` and the card shows the MIME kind instead.
+   */
+  attachment: {
+    inline: true,
+    group: 'inline',
+    atom: true,
+    draggable: true,
+    attrs: {
+      href: { default: '' },
+      filename: { default: '' },
+      mime: { default: '' },
+      size: { default: null },
+    },
+  },
+
   /** Raw HTML block captured verbatim from markdown-it `html_block`. */
   html_block: { attrs: { value: { default: '' }, blankBefore }, group: 'block', atom: true },
 
@@ -118,6 +146,15 @@ const md = new MarkdownIt({
   linkify: false,
   typographer: false,
 });
+
+// Keep destinations exactly as written. markdown-it's default normalizer
+// percent-encodes them, which would rewrite every CJK / spaced attachment
+// href (`assets/图 1.pdf` -> `assets/%E5%9B%BE%201.pdf`) and break the
+// byte-for-byte round-trip. With an identity normalizer the stored href (which
+// is already a relative path) survives verbatim, and `attachment-markdown.ts`
+// only has to escape what the parser cannot read back otherwise.
+md.normalizeLink = (url: string): string => url;
+md.normalizeLinkText = (text: string): string => text;
 
 /* -------------------------------------------------------------------------- */
 /* Token helpers                                                               */
@@ -197,6 +234,7 @@ function convertInline(children: Token[] | null): PMNode[] {
   const out: PMNode[] = [];
   if (!children) return out;
   const active: Mark[] = [];
+  let linkStart: { index: number; mark: Mark } | null = null;
 
   const pushMark = (mark: Mark): void => {
     active.push(mark);
@@ -245,17 +283,22 @@ function convertInline(children: Token[] | null): PMNode[] {
       case 's_close':
         popMark((m) => m.type === mdSchema.marks.strikethrough);
         break;
-      case 'link_open':
-        pushMark(
-          markFor('link', {
-            href: getAttr(token, 'href') ?? '',
-            title: getAttr(token, 'title'),
-          }),
-        );
+      case 'link_open': {
+        const mark = markFor('link', {
+          href: getAttr(token, 'href') ?? '',
+          title: getAttr(token, 'title'),
+        });
+        pushMark(mark);
+        linkStart = { index: out.length, mark };
         break;
-      case 'link_close':
+      }
+      case 'link_close': {
+        const start = linkStart;
+        linkStart = null;
         popMark((m) => m.type === mdSchema.marks.link);
+        if (start) replacePlainLinkWithAttachment(out, start.index, start.mark);
         break;
+      }
       case 'image':
         out.push(
           mdSchema.nodes.image.create({
@@ -272,6 +315,53 @@ function convertInline(children: Token[] | null): PMNode[] {
     }
   }
   return out;
+}
+
+/**
+ * Turn a plain-text attachment link into the `attachment` node (N48).
+ *
+ * The markdown schema only models ordinary links, so a stored non-image
+ * attachment (`[报告.pdf](assets/报告.pdf "application/pdf")`) arrives as a
+ * link-wrapped text run. When the label is exactly the destination's file
+ * name and the destination is a relative attachment path, the link *is* the
+ * attachment: the run is replaced with one atom node carrying the metadata the
+ * card needs. Anything else stays a normal link, so unknown syntax and
+ * hand-written links are never rewritten.
+ */
+function replacePlainLinkWithAttachment(
+  out: PMNode[],
+  startIndex: number,
+  mark: Mark,
+): void {
+  const nodes = out.splice(startIndex);
+  const keep = (): void => {
+    out.push(...nodes);
+  };
+  if (nodes.length === 0) return;
+  // Every piece must be plain text carrying exactly the link mark: any other
+  // mark (bold, code, a nested link) means this is a real, styled link.
+  const plainLinkText = nodes.every(
+    (node) =>
+      node.isText && node.marks.length === 1 && node.marks[0].eq(mark),
+  );
+  if (!plainLinkText) {
+    keep();
+    return;
+  }
+  const label = nodes.map((node) => node.text ?? '').join('');
+  const href = String(mark.attrs.href ?? '');
+  const filename = href.split(/[\\/]/).pop() ?? '';
+  if (label.length === 0 || filename !== label || !isAttachmentHref(href)) {
+    keep();
+    return;
+  }
+  out.push(
+    mdSchema.nodes.attachment.create({
+      href,
+      filename,
+      mime: mimeFromTitle(mark.attrs.title as string | null | undefined) ?? '',
+    }),
+  );
 }
 
 /* -------------------------------------------------------------------------- */

@@ -20,7 +20,7 @@ describe('markdown round-trip fixtures', () => {
 
   it('covers the required categories', () => {
     const has = (prefix: string): boolean => fixtures.some((name) => name.startsWith(prefix));
-    for (const prefix of ['para-', 'head-', 'inline-', 'link-', 'quote-', 'ulist-', 'olist-', 'task-', 'fence-', 'hr-', 'table-', 'html-', 'foot-', 'zh-', 'mix-']) {
+    for (const prefix of ['para-', 'head-', 'inline-', 'link-', 'quote-', 'ulist-', 'olist-', 'task-', 'fence-', 'hr-', 'table-', 'html-', 'foot-', 'zh-', 'mix-', 'attach-']) {
       expect(has(prefix), `missing category ${prefix}`).toBe(true);
     }
   });

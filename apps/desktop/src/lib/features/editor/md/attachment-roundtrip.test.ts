@@ -1,0 +1,314 @@
+/**
+ * Attachment Markdown round-trip (node N48).
+ *
+ * The contract: an attachment reference is ordinary CommonMark, and
+ * `parse → serialize → parse` is stable for every shape the backend can hand
+ * the editor (`assets/x.png`, `../a/assets/x.pdf`, CJK names, spaces,
+ * parentheses, `[`/`]` in names, a MIME title or none).
+ *
+ * These tests drive the real parser and serializer (not a copy of the rule),
+ * so a regression in either half fails here.
+ */
+import { describe, expect, it } from 'vitest';
+import type { Node as PMNode } from 'prosemirror-model';
+
+import { mdSchema, parseMarkdown } from './parse';
+import { serializeMarkdown } from './serialize';
+import {
+  escapeLinkText,
+  escapeTitle,
+  isAttachmentHref,
+  mimeFromTitle,
+  needsAngleDestination,
+  renderAttachmentMarkdown,
+  renderDestination,
+  renderImageMarkdown,
+  renderLinkMarkdown,
+} from './attachment-markdown';
+
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/** Inline nodes of the document's first paragraph. */
+function firstParagraph(doc: PMNode): PMNode[] {
+  const out: PMNode[] = [];
+  doc.child(0).forEach((child) => out.push(child));
+  return out;
+}
+
+/** The attachment nodes anywhere in the document, in order. */
+function attachments(doc: PMNode): PMNode[] {
+  const out: PMNode[] = [];
+  doc.descendants((node) => {
+    if (node.type.name === 'attachment') out.push(node);
+    return true;
+  });
+  return out;
+}
+
+/** Parse, serialize, parse again; returns both docs and the middle text. */
+function roundtrip(source: string): { first: PMNode; text: string; second: PMNode } {
+  const first = parseMarkdown(source);
+  const text = serializeMarkdown(first);
+  const second = parseMarkdown(text);
+  return { first, text, second };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pure rendering rules                                                        */
+/* -------------------------------------------------------------------------- */
+
+describe('attachment markdown spelling', () => {
+  it('renders an image reference as ![alt](href)', () => {
+    expect(
+      renderImageMarkdown({ href: 'assets/x-1a2b3c4d.png', text: '图', title: null }),
+    ).toBe('![图](assets/x-1a2b3c4d.png)');
+  });
+
+  it('keeps an empty image alt empty', () => {
+    expect(
+      renderImageMarkdown({ href: 'assets/x.png', text: '', title: null }),
+    ).toBe('![](assets/x.png)');
+  });
+
+  it('renders a card reference as a titled link', () => {
+    expect(
+      renderLinkMarkdown({
+        href: 'assets/r-1a2b3c4d.pdf',
+        text: 'r-1a2b3c4d.pdf',
+        title: 'application/pdf',
+      }),
+    ).toBe('[r-1a2b3c4d.pdf](assets/r-1a2b3c4d.pdf "application/pdf")');
+  });
+
+  it('omits the title when there is none', () => {
+    expect(
+      renderLinkMarkdown({ href: 'assets/b.zip', text: 'b.zip', title: null }),
+    ).toBe('[b.zip](assets/b.zip)');
+  });
+
+  it('wraps destinations with spaces or parentheses in angle brackets', () => {
+    expect(needsAngleDestination('assets/a b.pdf')).toBe(true);
+    expect(needsAngleDestination('assets/图(1).pdf')).toBe(true);
+    expect(needsAngleDestination('assets/图 1.pdf')).toBe(true);
+    expect(needsAngleDestination('assets/x.pdf')).toBe(false);
+    expect(needsAngleDestination('../a/assets/x.pdf')).toBe(false);
+    expect(needsAngleDestination('assets/报告.pdf')).toBe(false);
+
+    expect(
+      renderLinkMarkdown({ href: 'assets/季度 报告.pdf', text: '季度 报告.pdf', title: null }),
+    ).toBe('[季度 报告.pdf](<assets/季度 报告.pdf>)');
+  });
+
+  it('escapes only the brackets in link text and only quotes in titles', () => {
+    expect(escapeLinkText('报告 [草稿]')).toBe('报告 \\[草稿\\]');
+    expect(escapeLinkText('a\\b')).toBe('a\\\\b');
+    expect(escapeLinkText('a*b_c`d')).toBe('a*b_c`d');
+    expect(escapeTitle('a"b\\c')).toBe('a\\"b\\\\c');
+    expect(renderDestination('assets/a b.pdf')).toBe('<assets/a b.pdf>');
+  });
+
+  it('classifies only relative, extension-bearing hrefs as attachments', () => {
+    expect(isAttachmentHref('assets/x.pdf')).toBe(true);
+    expect(isAttachmentHref('../a/assets/x.pdf')).toBe(true);
+    expect(isAttachmentHref('assets/报告.pdf')).toBe(true);
+    expect(isAttachmentHref('https://e.com/x.pdf')).toBe(false);
+    expect(isAttachmentHref('mailto:a@b.c')).toBe(false);
+    expect(isAttachmentHref('#section')).toBe(false);
+    expect(isAttachmentHref('/abs/x.pdf')).toBe(false);
+    expect(isAttachmentHref('notes/readme')).toBe(false);
+    expect(isAttachmentHref('assets/.gitkeep')).toBe(false);
+  });
+
+  it('reads a MIME type out of a title, ignoring captions', () => {
+    expect(mimeFromTitle('application/pdf')).toBe('application/pdf');
+    expect(mimeFromTitle('audio/mpeg')).toBe('audio/mpeg');
+    expect(mimeFromTitle('image/svg+xml')).toBe('image/svg+xml');
+    expect(mimeFromTitle('系统架构')).toBeNull();
+    expect(mimeFromTitle('')).toBeNull();
+    expect(mimeFromTitle(null)).toBeNull();
+  });
+
+  it('routes image kinds to the image form and everything else to a link', () => {
+    const ref = { href: 'assets/x-1a2b3c4d.png', text: '图', title: 'image/png' };
+    expect(renderAttachmentMarkdown(ref, 'image')).toBe(
+      '![图](assets/x-1a2b3c4d.png "image/png")',
+    );
+    for (const kind of ['pdf', 'audio', 'video', 'file', null, undefined]) {
+      expect(renderAttachmentMarkdown(ref, kind)).toBe(
+        '[图](assets/x-1a2b3c4d.png "image/png")',
+      );
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Parse: links become attachment nodes                                        */
+/* -------------------------------------------------------------------------- */
+
+describe('parsing attachment references', () => {
+  it('turns a titled card link into one attachment atom', () => {
+    const doc = parseMarkdown('[报告-1a2b3c4d.pdf](assets/报告-1a2b3c4d.pdf "application/pdf")\n');
+    const nodes = firstParagraph(doc);
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0].type.name).toBe('attachment');
+    expect(nodes[0].attrs).toMatchObject({
+      href: 'assets/报告-1a2b3c4d.pdf',
+      filename: '报告-1a2b3c4d.pdf',
+      mime: 'application/pdf',
+      size: null,
+    });
+  });
+
+  it('keeps the href verbatim for angle-wrapped destinations', () => {
+    const doc = parseMarkdown('[季度 报告.pdf](<assets/季度 报告.pdf> "application/pdf")\n');
+    const [node] = attachments(doc);
+    expect(node.attrs.href).toBe('assets/季度 报告.pdf');
+    expect(node.attrs.filename).toBe('季度 报告.pdf');
+  });
+
+  it('keeps a parent-relative href intact', () => {
+    const doc = parseMarkdown(
+      '[共享.pdf](../a/assets/共享.pdf "application/pdf")\n',
+    );
+    const [node] = attachments(doc);
+    expect(node.attrs.href).toBe('../a/assets/共享.pdf');
+  });
+
+  it('leaves a plain link with a human label as a link', () => {
+    const doc = parseMarkdown('[点击查看报告](assets/report.pdf)\n');
+    const nodes = firstParagraph(doc);
+    expect(nodes.every((node) => node.type.name !== 'attachment')).toBe(true);
+    expect(nodes[0].marks[0].type.name).toBe('link');
+  });
+
+  it('leaves an extension-less relative link as a link', () => {
+    const doc = parseMarkdown('[说明](notes/readme)\n');
+    expect(attachments(doc)).toHaveLength(0);
+    expect(firstParagraph(doc)[0].marks[0].type.name).toBe('link');
+  });
+
+  it('leaves external links as links', () => {
+    const doc = parseMarkdown('[a](https://e.com/x.pdf)\n');
+    expect(attachments(doc)).toHaveLength(0);
+  });
+
+  it('leaves a styled link as a link', () => {
+    const doc = parseMarkdown('[**报告.pdf**](assets/报告.pdf)\n');
+    expect(attachments(doc)).toHaveLength(0);
+    const nodes = firstParagraph(doc);
+    const names = nodes.flatMap((node) => node.marks.map((mark) => mark.type.name));
+    expect(names).toContain('strong');
+  });
+
+  it('leaves an image as an image node, not an attachment', () => {
+    const doc = parseMarkdown('![图](assets/图.png)\n');
+    const nodes = firstParagraph(doc);
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0].type.name).toBe('image');
+    expect(nodes[0].attrs).toMatchObject({ src: 'assets/图.png', alt: '图' });
+  });
+
+  it('does not fabricate a title for an untitled card link', () => {
+    const doc = parseMarkdown('[bundle.zip](assets/bundle.zip)\n');
+    const [node] = attachments(doc);
+    expect(node.attrs.mime).toBe('');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Round-trip symmetry                                                         */
+/* -------------------------------------------------------------------------- */
+
+describe('attachment markdown round-trip', () => {
+  const cases: Array<{ name: string; source: string }> = [
+    { name: 'image', source: '![图](assets/图-1a2b3c4d.png)\n' },
+    { name: 'image with caption', source: '![架构图](assets/架构.png "系统架构")\n' },
+    { name: 'empty alt', source: '![](assets/x.png)\n' },
+    { name: 'pdf card', source: '[报告.pdf](assets/报告.pdf "application/pdf")\n' },
+    { name: 'audio card', source: '[录音.mp3](assets/录音.mp3 "audio/mpeg")\n' },
+    { name: 'video card', source: '[clip.mp4](assets/clip.mp4 "video/mp4")\n' },
+    { name: 'file card', source: '[数据.csv](assets/数据.csv "text/csv")\n' },
+    { name: 'card without title', source: '[bundle.zip](assets/bundle.zip)\n' },
+    { name: 'spaces', source: '[季度 报告.pdf](<assets/季度 报告.pdf> "application/pdf")\n' },
+    { name: 'parentheses', source: '[图(1).png](<assets/图(1).png>)\n' },
+    { name: 'parent-relative', source: '[共享.pdf](../a/assets/共享.pdf "application/pdf")\n' },
+    { name: 'brackets in name', source: '[报告 \\[草稿\\].pdf](<assets/报告 [草稿].pdf> "application/pdf")\n' },
+    {
+      name: 'inline in a sentence',
+      source: '见 [周报.pdf](assets/周报.pdf "application/pdf") 与 ![截图](assets/截图.png)。\n',
+    },
+    {
+      name: 'two cards',
+      source: '[甲.pdf](assets/甲.pdf "application/pdf") 和 [乙.pdf](assets/乙.pdf "application/pdf")\n',
+    },
+  ];
+
+  for (const { name, source } of cases) {
+    it(`is stable for ${name}`, () => {
+      const { first, text, second } = roundtrip(source);
+      // Serialization reproduces the source bytes exactly.
+      expect(text).toBe(source);
+      // Re-parsing yields the same document JSON, so the representation is
+      // stable rather than merely re-printable.
+      expect(second.toJSON()).toEqual(first.toJSON());
+    });
+  }
+
+  it('is stable for a document with every shape at once', () => {
+    const source = [
+      '# 附件',
+      '',
+      '![图](assets/图.png)',
+      '',
+      '[报告.pdf](assets/报告.pdf "application/pdf")',
+      '',
+      '普通文字与 [外链](https://example.com)。',
+      '',
+      '| A | B |',
+      '| --- | --- |',
+      '| 1 | 2 |',
+      '',
+    ].join('\n');
+    const { first, text, second } = roundtrip(source);
+    expect(text).toBe(source);
+    expect(second.toJSON()).toEqual(first.toJSON());
+  });
+
+  it('preserves an attachment node through build → serialize → parse', () => {
+    const node = mdSchema.nodes.attachment.create({
+      href: 'assets/报告-1a2b3c4d.pdf',
+      filename: '报告-1a2b3c4d.pdf',
+      mime: 'application/pdf',
+      size: 1234,
+    });
+    const doc = mdSchema.nodes.doc.create({ eol: '\n' }, [
+      mdSchema.nodes.paragraph.create(null, [node]),
+    ]);
+    const text = serializeMarkdown(doc);
+    expect(text).toBe('[报告-1a2b3c4d.pdf](assets/报告-1a2b3c4d.pdf "application/pdf")\n');
+
+    const reparsed = parseMarkdown(text);
+    const [back] = attachments(reparsed);
+    // Size is never stored in Markdown; everything else round-trips.
+    expect(back.attrs).toMatchObject({
+      href: 'assets/报告-1a2b3c4d.pdf',
+      filename: '报告-1a2b3c4d.pdf',
+      mime: 'application/pdf',
+      size: null,
+    });
+  });
+
+  it('serializes an image node back to image syntax', () => {
+    const image = mdSchema.nodes.image.create({
+      src: 'assets/图 1.png',
+      alt: '图 1',
+      title: '示例',
+    });
+    const doc = mdSchema.nodes.doc.create({ eol: '\n' }, [
+      mdSchema.nodes.paragraph.create(null, [image]),
+    ]);
+    expect(serializeMarkdown(doc)).toBe('![图 1](<assets/图 1.png> "示例")\n');
+  });
+});

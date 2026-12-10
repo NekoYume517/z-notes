@@ -16,6 +16,12 @@
  */
 import type { Mark, Node as PMNode } from 'prosemirror-model';
 
+import {
+  renderImageMarkdown,
+  renderLinkMarkdown,
+  type AttachmentMarkdown,
+} from './attachment-markdown';
+
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -139,11 +145,12 @@ function serializeInline(node: PMNode): string {
 
   const serializeImage = (imageNode: PMNode): void => {
     closeFrom(0);
-    const src = String(imageNode.attrs.src ?? '');
-    const alt = String(imageNode.attrs.alt ?? '');
-    const title = imageNode.attrs.title;
-    const suffix = title === null || title === undefined || title === '' ? '' : ` "${String(title)}"`;
-    out += `![${alt}](${src}${suffix})`;
+    out += renderImageMarkdown(attachmentOf(imageNode, 'src'));
+  };
+
+  const serializeAttachment = (attachmentNode: PMNode): void => {
+    closeFrom(0);
+    out += renderLinkMarkdown(attachmentOf(attachmentNode, 'href'));
   };
 
   node.forEach((child) => {
@@ -154,12 +161,40 @@ function serializeInline(node: PMNode): string {
       out += '  \n';
     } else if (child.type.name === 'image') {
       serializeImage(child);
+    } else if (child.type.name === 'attachment') {
+      serializeAttachment(child);
     } else {
       closeFrom(0);
     }
   });
   closeFrom(0);
   return out;
+}
+
+/**
+ * Read an `image` / `attachment` node into the shared Markdown reference.
+ *
+ * Images carry `src` + `alt` (an empty alt stays empty: `![]()` is valid and
+ * byte-stable); attachment cards carry `href` + `filename`, and a missing
+ * file name falls back to the href's last segment. The title slot is written
+ * only when it is a real value (a card's MIME type or an image caption), so a
+ * bare `[x](assets/x.pdf)` never gains a fabricated title.
+ */
+function attachmentOf(node: PMNode, hrefAttr: 'src' | 'href'): AttachmentMarkdown {
+  const href = String(node.attrs[hrefAttr] ?? '');
+  const text =
+    hrefAttr === 'src'
+      ? String(node.attrs.alt ?? '')
+      : String(node.attrs.filename ?? '') || filenameOf(href);
+  const rawTitle = hrefAttr === 'src' ? node.attrs.title : node.attrs.mime;
+  const title =
+    rawTitle === null || rawTitle === undefined || rawTitle === '' ? null : String(rawTitle);
+  return { href, text, title };
+}
+
+/** Final path component of a stored href (used when a label is missing). */
+function filenameOf(href: string): string {
+  return href.split(/[\\/]/).pop() ?? href;
 }
 
 /* -------------------------------------------------------------------------- */

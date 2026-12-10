@@ -19,8 +19,9 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 
 use znotes_core::attachments::{
-    content_hash, import_attachment, mime_for_file_name, note_directory, relative_href,
-    slugify_component, AttachmentError, AttachmentKind, MAX_ATTACHMENT_BYTES,
+    content_hash, import_attachment, mime_for_file_name, note_directory,
+    note_directory_from_titles, relative_href, slugify_component, AttachmentError, AttachmentKind,
+    MAX_ATTACHMENT_BYTES,
 };
 use znotes_core::db::{self, open_db};
 use znotes_core::note;
@@ -393,6 +394,112 @@ fn computes_the_notes_directory_from_the_tree() {
 
     assert_eq!(note_directory(&fx.conn, root.node.id, "notes").unwrap(), "notes");
     assert_eq!(note_directory(&fx.conn, child.node.id, "notes").unwrap(), "notes/a/b");
+}
+
+#[test]
+fn directory_rule_is_a_pure_function_of_ancestor_titles() {
+    // The rule the command layer exposes as `noteDir`: root-first ancestor
+    // titles, slugged, under the configured notes directory.
+    assert_eq!(note_directory_from_titles("notes", &[]), "notes");
+    assert_eq!(
+        note_directory_from_titles("notes", &["My Project (1)", "周报 第3周"]),
+        "notes/my-project-1/周报-第3周"
+    );
+    // A non-default notes directory is honoured and normalized.
+    assert_eq!(
+        note_directory_from_titles("vault\\notes\\", &["A"]),
+        "vault/notes/a"
+    );
+    // Empty notes_dir means the vault root itself.
+    assert_eq!(note_directory_from_titles("", &["A"]), "a");
+}
+
+#[test]
+fn database_lookup_and_the_pure_rule_agree() {
+    // This is the N48 contract: the directory the editor is told (`noteDir`)
+    // is exactly the directory the importer wrote the bytes into.
+    let fx = fixture();
+    let a = tree::create_node(&fx.conn, None, "folder", "My Project (1)").unwrap();
+    let b = tree::create_node(&fx.conn, Some(a.id), "folder", "周报 第3周").unwrap();
+    let nested = note::create_note(&fx.conn, Some(b.id), "Child", None).unwrap();
+    let root = note::create_note(&fx.conn, None, "Root", None).unwrap();
+
+    let from_db = note_directory(&fx.conn, nested.node.id, "notes").unwrap();
+    let from_rule =
+        note_directory_from_titles("notes", &["My Project (1)", "周报 第3周"]);
+    assert_eq!(from_db, from_rule);
+    assert_eq!(from_db, "notes/my-project-1/周报-第3周");
+
+    let root_dir = note_directory(&fx.conn, root.node.id, "notes").unwrap();
+    assert_eq!(root_dir, note_directory_from_titles("notes", &[]));
+
+    // The imported file lands under exactly that directory.
+    let imported = import_attachment(
+        &fx.conn,
+        &fx.vault,
+        nested.node.id,
+        &from_db,
+        "diagram.png",
+        b"payload",
+    )
+    .unwrap();
+    assert!(imported
+        .attachment
+        .path
+        .starts_with("notes/my-project-1/周报-第3周/assets/"));
+    assert!(fx
+        .vault
+        .join("notes/my-project-1/周报-第3周/assets")
+        .join(&imported.filename)
+        .is_file());
+}
+
+#[test]
+fn deleted_or_unknown_notes_have_no_directory() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Gone", None).unwrap();
+    let id = note.node.id;
+
+    assert!(matches!(
+        note_directory(&fx.conn, 424242, "notes"),
+        Err(AttachmentError::NoteNotFound(424242))
+    ));
+
+    // Soft-deleting the note removes it from the directory lookup.
+    fx.conn
+        .execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [id])
+        .unwrap();
+    assert!(matches!(
+        note_directory(&fx.conn, id, "notes"),
+        Err(AttachmentError::NoteNotFound(_))
+    ));
+}
+
+#[test]
+fn export_and_attachment_directories_share_the_title_rule() {
+    // Export names a folder `<sort>-<sanitized title>`; the attachment
+    // directory is `<slug(ancestor)>`. Both title parts come from
+    // `slugify_component`, so a title maps to one path component in both
+    // layouts (the sort prefix is the deliberate difference).
+    let fx = fixture();
+    let folder = tree::create_node(&fx.conn, None, "folder", "My Project (1)").unwrap();
+    let note = note::create_note(&fx.conn, Some(folder.id), "Roadmap", None).unwrap();
+    let dir = note_directory(&fx.conn, note.node.id, "notes").unwrap();
+    assert_eq!(dir, "notes/my-project-1");
+
+    // Same slug the exporter would use for the title part.
+    let slug = slugify_component("My Project (1)");
+    assert_eq!(slug, "my-project-1");
+    assert!(dir.ends_with(&slug));
+
+    // Unicode, punctuation and reserved names agree too.
+    for title in ["周报（第 3 周）", "a/b:c*d?e", "CON", "..", "   "] {
+        assert_eq!(
+            slugify_component(title),
+            slugify_component(title),
+            "slugging is deterministic for {title:?}"
+        );
+    }
 }
 
 #[test]

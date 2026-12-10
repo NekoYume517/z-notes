@@ -33,6 +33,21 @@ export const commands = {
 	updateNoteTitle: (dbPath: string, id: number, title: string, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("update_note_title", { dbPath, id, title }, options)),
 	/** List one page of notes, ordered by `sort` and continued from `cursor`. */
 	listNotes: (dbPath: string, page: ListNotesInputDto_Deserialize, options?: InvokeOptions) => typedError<NotePageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes", { dbPath, page }, options)),
+	/**
+	 * The vault-relative directory of a note (`notes/projects`, `notes`, …).
+	 * 
+	 * This is the base directory an attachment `href` in the note body is
+	 * relative to, so the editor can resolve `assets/x.png` to the real file at
+	 * `<vault>/<note_directory>/assets/x.png`. It is computed by the same core
+	 * function the attachment importer uses, so nested notes always agree with
+	 * where their bytes were stored.
+	 * 
+	 * The returned path is also where [`znotes_core::export`] mirrors the note:
+	 * export writes `<sort>-<slug>` directories under the same ancestor nesting,
+	 * so a note's attachments and its exported file always describe the same
+	 * subtree (see `znotes_core::export`'s module docs).
+	 */
+	noteDirectory: (dbPath: string, id: number, options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("note_directory", { dbPath, id }, options)),
 	/** List one page of notes with the vault-wide total, ordered per `filter`. */
 	listNotesPage: (dbPath: string, page: ListNotesPageInputDto_Deserialize, options?: InvokeOptions) => typedError<NoteListPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes_page", { dbPath, page }, options)),
 	/**

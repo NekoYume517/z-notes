@@ -23,6 +23,16 @@
 //! note when it differs from the row that owned the file, so reference tracking
 //! stays per note.
 //!
+//! ## Directory rule
+//!
+//! The vault-relative directory a note's files live in is a pure function of
+//! the ancestor titles: `<notes_dir>/<slug(ancestor)>/…` (see
+//! [`note_directory_from_titles`]). [`note_directory`] resolves it from the
+//! database; [`crate::export`] mirrors the same nesting for its
+//! `<sort>-<sanitized title>` directories. [`slugify_component`] is the one
+//! shared rule — both modules call it, so a title can never produce two
+//! different directory names.
+//!
 //! ## Limits
 //!
 //! Files larger than [`MAX_ATTACHMENT_BYTES`] are rejected with
@@ -213,6 +223,10 @@ pub fn mime_for_file_name(file_name: &str) -> Option<&'static str> {
 /// Unicode alphanumerics are kept (lowercased); every other run of characters
 /// collapses to a single `-`. The result is capped at [`MAX_SLUG_CHARS`] and
 /// never collides with a reserved Windows device name.
+///
+/// This is the single on-disk naming rule for *directories* in the vault
+/// (attachments, export, note directories). See [`note_directory`] and
+/// [`crate::export`] for the two consumers that must agree.
 pub fn slugify_component(raw: &str) -> String {
     let mut out = String::new();
     let mut pending_dash = false;
@@ -344,7 +358,7 @@ fn pick_stored_name(
 
 /// Normalize a vault-relative directory to `/`-separated form without `.`
 /// components. `..` is preserved so [`Vault::resolve`] can reject it.
-fn normalize_dir(dir: &str) -> String {
+pub fn normalize_dir(dir: &str) -> String {
     dir.replace('\\', "/")
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
@@ -400,6 +414,10 @@ pub fn relative_href(from_dir: &str, to: &str) -> String {
 /// containing the note file, *not* including the note's own title. For a root
 /// note this is simply `notes_dir` (default `notes`). `/` separators are used
 /// throughout so the result is identical on every platform.
+///
+/// This is the database-backed wrapper around the pure rule in
+/// [`note_directory_from_titles`]; it is the one function the command layer
+/// (and therefore the editor's `noteDir`) calls.
 pub fn note_directory(
     conn: &Connection,
     node_id: i64,
@@ -409,7 +427,7 @@ pub fn note_directory(
         .filter(|node| !node.deleted)
         .ok_or(AttachmentError::NoteNotFound(node_id))?;
 
-    let mut segments: Vec<String> = Vec::new();
+    let mut titles: Vec<String> = Vec::new();
     let mut current = node.parent_id;
     let mut guard = 0usize;
     while let Some(parent_id) = current {
@@ -420,18 +438,37 @@ pub fn note_directory(
             ));
         }
         let parent = db::get_node(conn, parent_id)?.ok_or(AttachmentError::NoteNotFound(parent_id))?;
-        segments.push(slugify_component(&parent.title));
+        titles.push(parent.title);
         current = parent.parent_id;
     }
-    segments.reverse();
+    titles.reverse();
 
+    let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+    Ok(note_directory_from_titles(notes_dir, &refs))
+}
+
+/// The on-disk directory rule, as a pure function of the ancestor titles.
+///
+/// Every directory a note's files can land in is
+/// `<notes_dir>/<slug(ancestor 1)>/…/<slug(ancestor n)>`, where the slug is
+/// [`slugify_component`]. `titles` is ordered root-first and must *not*
+/// include the note's own title.
+///
+/// This is the rule that [`crate::export`] must mirror for the folders it
+/// writes (`<sort>-<sanitized title>` directories). Export keeps its
+/// human-readable `<sort>-` prefix for round-tripping, so the two are
+/// deliberately different strings; what is shared is the slugging and the
+/// nesting — a folder titled `My Project (1)` becomes `my-project-1` here and
+/// `0000-My Project (1)` on export. `tests/attachments.rs` pins both halves of
+/// that contract.
+pub fn note_directory_from_titles(notes_dir: &str, titles: &[&str]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let root = normalize_dir(notes_dir);
     if !root.is_empty() {
         parts.push(root);
     }
-    parts.extend(segments);
-    Ok(parts.join("/"))
+    parts.extend(titles.iter().map(|title| slugify_component(title)));
+    parts.join("/")
 }
 
 /* -------------------------------------------------------------------------- */

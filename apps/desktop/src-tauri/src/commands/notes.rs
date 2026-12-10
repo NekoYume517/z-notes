@@ -2,6 +2,12 @@
 //!
 //! Thin wrappers over `znotes_core::note`. Errors reuse the tree error mapping
 //! because both modules share [`znotes_core::tree::TreeError`].
+//!
+//! N48 adds [`note_directory`]: the vault-relative directory of a note, the
+//! base every attachment `href` in its body is relative to. It is computed by
+//! [`znotes_core::attachments::note_directory`] — the exact function the import
+//! commands use — so the editor's `noteDir` can never disagree with where the
+//! bytes were written.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -9,6 +15,7 @@ use specta::Type;
 use znotes_core::db::{open_db, Block};
 use znotes_core::note::{self as core_note, Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
 
+use super::attachments::{map_attachment_error, notes_dir, vault_root};
 use super::tree::{map_open_error, map_tree_error};
 use super::views::NodeDto;
 use super::AppError;
@@ -198,7 +205,34 @@ pub fn list_notes(db_path: String, page: ListNotesInputDto) -> Result<NotePageDt
         .map_err(map_tree_error)
 }
 
+/// The vault-relative directory of a note (`notes/projects`, `notes`, …).
+///
+/// This is the base directory an attachment `href` in the note body is
+/// relative to, so the editor can resolve `assets/x.png` to the real file at
+/// `<vault>/<note_directory>/assets/x.png`. It is computed by the same core
+/// function the attachment importer uses, so nested notes always agree with
+/// where their bytes were stored.
+///
+/// The returned path is also where [`znotes_core::export`] mirrors the note:
+/// export writes `<sort>-<slug>` directories under the same ancestor nesting,
+/// so a note's attachments and its exported file always describe the same
+/// subtree (see `znotes_core::export`'s module docs).
+#[tauri::command]
+pub fn note_directory(db_path: String, id: i32) -> Result<String, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let root = vault_root(&db_path);
+    let dir = notes_dir(&root);
+    znotes_core::attachments::note_directory(&conn, i64::from(id), &dir)
+        .map_err(map_attachment_error)
+}
+
 /// Collects the note commands for the shared tauri-specta builder.
 pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
-    tauri_specta::collect_commands![create_note, get_note, update_note_title, list_notes]
+    tauri_specta::collect_commands![
+        create_note,
+        get_note,
+        update_note_title,
+        list_notes,
+        note_directory
+    ]
 }

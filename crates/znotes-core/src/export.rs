@@ -19,6 +19,17 @@
 //! on-disk name — the authoritative title always lives in the frontmatter (for
 //! notes) or in the directory name after the sort prefix (for folders).
 //!
+//! ## Naming vs. the attachment directory rule
+//!
+//! Export names a folder `<sort>-<sanitized title>`; the attachment importer
+//! places files under `<notes_dir>/<slug(ancestor)>/assets/` (see
+//! [`crate::attachments::note_directory_from_titles`]). Both use
+//! [`sanitize`] — which delegates to [`crate::attachments::slugify_component`]
+//! — for the title part, so the same title can never produce two different
+//! path components. The sort prefix is the one intentional difference: export
+//! needs it to preserve sibling order in a plain file listing, and
+//! [`crate::import`] strips it back off on the way in.
+//!
 //! Writing goes through [`crate::atomic::write_atomic`] (N6) so a crash mid
 //! export never leaves a half-written note in the destination.
 
@@ -307,21 +318,14 @@ fn sort_prefix(sort: i64) -> String {
 }
 
 /// Make a title safe for use as a single path segment.
+///
+/// Delegates to [`crate::attachments::slugify_component`], the single naming
+/// rule shared with the attachment importer: Unicode alphanumerics are kept
+/// (lowercased) and every other run collapses to one `-`, capped at 48 chars.
+/// That is what makes the two directory layouts agree on the title part; see
+/// the module docs for the deliberate `<sort>-` prefix difference.
 fn sanitize(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    for ch in title.chars() {
-        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-            out.push('_');
-        } else {
-            out.push(ch);
-        }
-    }
-    let trimmed = out.trim().trim_matches('.').trim();
-    if trimmed.is_empty() {
-        "untitled".to_string()
-    } else {
-        trimmed.chars().take(120).collect()
-    }
+    crate::attachments::slugify_component(title)
 }
 
 /// Collapse a value to a single line so it fits a simple `key: value` entry.
