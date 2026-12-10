@@ -271,6 +271,100 @@ describe('footnote mask boundaries (N58 rework 2)', () => {
   });
 });
 
+describe('footnote mask boundaries (N58 rework 3)', () => {
+  function rawBlocks(doc: PMNode): string[] {
+    const raw: string[] = [];
+    doc.descendants((node) => {
+      if (node.type.name === 'raw_block') raw.push(String(node.attrs.value));
+      return true;
+    });
+    return raw;
+  }
+
+  it('masks a definition after a bare inline `<!--` (minimal repro)', () => {
+    // A line scanner that only looks for `<!--` treats this inline comment as an
+    // unterminated HTML block running to the end of the document, so the real
+    // definition is never masked and markdown-it eats it as a link-reference
+    // definition: `见脚注[^1](这是脚注内容说明。)。`.
+    const input = [
+      'HTML 注释以 <!-- 开头。',
+      '',
+      '见脚注[^1]。',
+      '',
+      '[^1]: 这是脚注内容说明。',
+      '',
+    ].join('\n');
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).toBe(input);
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(output).not.toContain('[^1](');
+    expect(rawBlocks(doc)).toEqual(['[^1]: 这是脚注内容说明。']);
+  });
+
+  it('masks a definition after an inline `<!--` inside a list item', () => {
+    const input = ['- 列表项 <!--', '- 第二项', '', '[^1]: 脚注定义内容。', ''].join('\n');
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).toBe(input);
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(rawBlocks(doc)).toEqual(['[^1]: 脚注定义内容。']);
+  });
+
+  it('masks a definition after a `<!--` in an indented code block', () => {
+    const input = ['    <!--', '    const a = 1;', '', '[^1]: 脚注定义内容。', ''].join('\n');
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(output).not.toContain('[^1](');
+    expect(output).toContain('[^1]: 脚注定义内容。');
+    expect(output).toContain('<!--');
+    expect(rawBlocks(doc)).toEqual(['[^1]: 脚注定义内容。']);
+  });
+
+  it('masks a definition after an unclosed fence inside a list item', () => {
+    const input = [
+      '- item',
+      '  ```js',
+      '  const a = 1;',
+      '',
+      '[^1]: 脚注定义内容。',
+      '',
+    ].join('\n');
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(output).not.toContain('[^1](');
+    expect(output).toContain('[^1]: 脚注定义内容。');
+    expect(rawBlocks(doc)).toEqual(['[^1]: 脚注定义内容。']);
+  });
+
+  it('does not let a ``` line inside an HTML block protect the rest of the document', () => {
+    const input = [
+      '<div>',
+      '```',
+      '[^1]: 不是定义。',
+      '</div>',
+      '',
+      '[^1]: 脚注定义内容。',
+      '',
+    ].join('\n');
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).toBe(input);
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(output).not.toContain('[^1](');
+    expect(output).toContain('[^1]: 不是定义。');
+    expect(output).toContain('[^1]: 脚注定义内容。');
+    expect(rawBlocks(doc)).toEqual(['[^1]: 脚注定义内容。']);
+  });
+});
+
 describe('save-path list item spacing (N58 rework)', () => {
   /** md -> editor -> md, the path the production save uses. */
   function saveRoundtrip(source: string): string {
