@@ -1309,7 +1309,7 @@
       "id": "N53",
       "title": "缓存顺序与淘汰测试补齐",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "为分享活性缓存补顺序、淘汰与多实例说明",
       "contract": "补 DELETE 先失效后关闭的顺序断言（可用注入钩子记录调用顺序）；补缓存软上限 1024 的淘汰测试；在 share.rs 为 LIVENESS_TTL_SECS=0 的隐式约束加注释或断言；在 deploy 文档或 README 注明多实例下缓存与关闭均为进程内，跨实例撤销最多延迟 1s",
       "files": [
@@ -1322,8 +1322,8 @@
         "N52"
       ],
       "accept": "cargo test -p znotes-server",
-      "commit": "",
-      "note": "提交 3bcf041：撤销顺序可断言（invalidate 先于 close）、1024 软上限只裁陈旧、TTL 同秒/跨秒边界；40 passed；README 写明进程内与多实例语义",
+      "commit": "3bcf041",
+      "note": "复核通过：40 passed；顺序/淘汰/TTL 边界已锁死。补一条「混合陈旧」用例记为可选",
       "parent": "N52"
     },
     {
