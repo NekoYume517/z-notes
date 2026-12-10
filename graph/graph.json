@@ -1309,7 +1309,7 @@
       "id": "N53",
       "title": "缓存顺序与淘汰测试补齐",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "为分享活性缓存补顺序、淘汰与多实例说明",
       "contract": "补 DELETE 先失效后关闭的顺序断言（可用注入钩子记录调用顺序）；补缓存软上限 1024 的淘汰测试；在 share.rs 为 LIVENESS_TTL_SECS=0 的隐式约束加注释或断言；在 deploy 文档或 README 注明多实例下缓存与关闭均为进程内，跨实例撤销最多延迟 1s",
       "files": [
@@ -1323,7 +1323,7 @@
       ],
       "accept": "cargo test -p znotes-server",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 3bcf041：撤销顺序可断言（invalidate 先于 close）、1024 软上限只裁陈旧、TTL 同秒/跨秒边界；40 passed；README 写明进程内与多实例语义",
       "parent": "N52"
     },
     {
@@ -1667,7 +1667,7 @@
       "id": "N68",
       "title": "账号与多设备登录（服务端）",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "提供邮箱+密码账号体系与设备会话，为浏览器端与设备管理打底",
       "contract": "邮箱+密码注册登录（Argon2id 哈希、最小长度与常见弱口令拒绝）；短期访问令牌 + 可轮换刷新令牌，令牌只存哈希；登录状态在服务端留存（设备会话表）并在客户端本地持久化，重启免登录；设备登记表记录 device_id/名称/平台/首次与最近活跃/IP 摘要；登出与远程踢下线即时生效（含断开该设备的 WebSocket）；未登录返回 401 且不泄露账号是否存在；补集成测试覆盖注册/登录/刷新/登出/踢下线/错误口令/重启免登录",
       "files": [
@@ -1682,9 +1682,9 @@
       "deps": [
         "N29"
       ],
-      "accept": "",
+      "accept": "cargo test -p znotes-server --test auth",
       "commit": "",
-      "note": "图外任务（用户新需求）",
+      "note": "并行派发",
       "parent": "N29"
     },
     {
