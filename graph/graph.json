@@ -1090,7 +1090,7 @@
       "id": "N45",
       "title": "附件交互与卡片渲染",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "让粘贴/拖拽真正导入，图片可显示，PDF/音视频用卡片，超大文件有可见提示",
       "contract": "EditorView 绑定 paste/drop 与 tauri://drag-drop，调用 importFilesAndInsert/importPathsAndInsert；图片通过 asset protocol 或 convertFileSrc 显示（启用最小权限 scope）；PDF/音频/视频渲染为可播放卡片并消费 cardMeta；超大文件用可见提示而非仅返回字符串；补交互与卡片测试",
       "files": [
@@ -1107,8 +1107,8 @@
         "N13"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec vite build",
-      "commit": "",
-      "note": "返工提交 ce4d7bb：FileList 先快照再清空、clipboard items 回退、8 个行为测试；editor 250 tests、svelte-check 0"
+      "commit": "ce4d7bb",
+      "note": "复核通过（三轮）：文件选择器缺陷已修并有真实行为测试；noteDir/openUrl/Markdown 往返归入 N43/N48"
     },
     {
       "id": "N46",
