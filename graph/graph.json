@@ -1382,7 +1382,7 @@
       "id": "N56",
       "title": "自动保存健壮性：IMMEDIATE 事务、条件删草稿、跨连接测试",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "把复核发现的三处中低风险修掉，让冲突与草稿在并发下也安全",
       "contract": "CAS 改用 begin_immediate，使并发写锁升级返回 CONFLICT 而不是 Internal/BUSY_SNAPSHOT；write_note 仅在草稿 saved_at <= 新 stamp 时删草稿；补跨连接 CAS 测试（两连接真实 SQLite，断言 CONFLICT 且数据未覆盖）、保存与草稿并发顺序测试、flush 在 error/conflict 态的行为测试",
       "files": [
@@ -1399,8 +1399,8 @@
         "N14"
       ],
       "accept": "cargo test -p znotes-core --test autosave_recovery && cargo test -p znotes-core",
-      "commit": "",
-      "note": "提交 61d1e85：CAS 改 BEGIN IMMEDIATE（并发返回 CONFLICT 而非 Internal）、条件删草稿、flush 在 error/conflict 冻结并写文档；autosave_recovery 23 passed、core 262 passed",
+      "commit": "61d1e85",
+      "note": "复核通过：IMMEDIATE CAS + 条件删草稿 + flush 文档；23/286/32 测试全绿。残余（关闭窗口时 flush 未先解冲突/错误态）转 N77",
       "parent": "N14"
     },
     {
@@ -1848,6 +1848,27 @@
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor src/lib/features/links && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
       "note": "派发：双链补全与悬停预览"
+    },
+    {
+      "id": "N77",
+      "title": "关闭窗口时的保存兜底",
+      "type": "task",
+      "status": "align",
+      "goal": "冲突或保存失败状态下关闭窗口，不能静默丢掉最近几秒的编辑",
+      "contract": "关闭窗口/切笔记时若 autosave 处于 conflict 或 error，必须先提示用户选择（保留本地并强制写一次 / 放弃本地 / 取消关闭），不得直接 flush 后静默丢弃；flush 在 paused 状态返回明确结果供调用方判断；补测试：conflict 下关闭会被拦截并给出选项、选择保留本地后内容写入、选择放弃后不写",
+      "files": [
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/lib/features/editor/autosave.ts",
+        "apps/desktop/src/lib/features/shell/shell.test.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N56",
+        "N43"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/autosave",
+      "commit": "",
+      "note": "图外任务（N56）"
     }
   ]
 }
