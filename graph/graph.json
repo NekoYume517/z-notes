@@ -888,7 +888,7 @@
       "id": "N35",
       "title": "无限白板（文档+画布合一）",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "页面在文档/白板间切换；白板含便签/图片/形状/连线，本地优先",
       "contract": "白板与文档合一：块可以自由摆放并连线，同时保留 Markdown 文本；白板数据存 DB（不新造文件格式）；与编辑器视图可切换；缩放平移、框选、拖拽；补测试（坐标往返、文本与画布同步、放大缩小后位置稳定）",
       "files": [
@@ -903,7 +903,7 @@
       ],
       "accept": "cargo test -p znotes-core --test whiteboard && pnpm --filter @znotes/desktop exec vitest run src/lib/features/whiteboard",
       "commit": "",
-      "note": "返工：改用稳定锚点 + 补 IPC 与挂载"
+      "note": "返工提交 db3e902：卡片改锚 section（level:标题路径#序号），V6 重键；6 个 IPC 命令 + setWhiteboardApi + AppShell ViewMode 挂载；自动布局卡片播种进 placements 后拖拽真落库；含回归 layout_survives_a_real_body_save；whiteboard 16 / vitest 168 通过"
     },
     {
       "id": "N36",
@@ -1507,7 +1507,7 @@
       "id": "N61",
       "title": "搜索有界深度的边界与多词大正文基准",
       "type": "task",
-      "status": "check",
+      "status": "todo",
       "goal": "把搜索结果被过滤行饿死的极深边界写清楚或消除，并补多词大正文基准",
       "contract": "要么把 deleted/type 过滤下推到 FTS 查询彻底消除饿死，要么在 ARCHITECTURE 与 DTO 注释写明「排名前 10401 的过滤行仍会遮蔽活结果」并补一个边界测试；补多词 1MB 正文基准（term 数 × 单条 ≤100ms）；窗口右边界截断 token 的标记问题修正或标注",
       "files": [
@@ -1521,7 +1521,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "提交 815f706：保留过滤后置方案并文档化（10401 上限与最深 cursor 一致）、补 10400/10401 边界测试、窗口边界半截 token 不再标亮、1MB 多词基准（≤4 词达标，8 词 138ms/条 超支已如实记录）",
+      "note": "提交 815f706：保留过滤后置方案并文档化（10401 上限与最深 cursor 一致）、补 10400/10401 边界测试、窗口边界半截 token 不再标亮、1MB 多词基准（≤4 词达标，8 词 138ms/条 超支已如实记录）；返工：复核：功能与测试通过，但文档与钉住的测试差一——三处写成「超过 10401 才遮蔽」，实际「达到 10401 就遮蔽」；另模块注释漏 +MAX_LIMIT，基准「8 词 138ms 必超」在不稳定负载下测得、空载约 74ms，不应写成固定限制",
       "parent": "N11"
     },
     {
