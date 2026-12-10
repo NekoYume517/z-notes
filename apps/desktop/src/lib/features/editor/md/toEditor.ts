@@ -29,8 +29,20 @@
  *   Markdown schema's default (one blank line) on the way back;
  * * the document `eol` attribute exists only in the Markdown schema, so it
  *   falls back to `\n` on the way back;
+ * * `marker` (bullet list) and `delimiter` (ordered list) exist only in the
+ *   Markdown schema, so lists are re-spelled with `-` / `.` on the way back;
+ * * `fence` is carried into the editor but re-derived from the body on save
+ *   (it may only grow, to stay longer than any backtick run it contains);
  * * `size` is never written to Markdown by N48's rule table (it is not part of
  *   the syntax), so it survives within the editor but not across a save.
+ *
+ * Degradation preserves "unknown stays unknown": a fallback paragraph cannot
+ * be re-parsed as a different block. Trailing whitespace is stripped, soft line
+ * breaks keep the source bytes instead of two trailing spaces, and a line that
+ * would open another construct (`#`, `>`, `-`, `1.`, a fence, a setext
+ * underline) is backslash-escaped. Nested `attachment` / `image` atoms are
+ * written out in their Markdown form (`[file](href)`, `![alt](src)`) instead
+ * of vanishing with `textContent`.
  *
  * Module boundary: like `./parse` and `./serialize`, this module is only
  * loaded lazily when a note is opened and never from the first-paint bundle.
@@ -38,6 +50,11 @@
 import type { Attrs, Mark, Node as PMNode, Schema } from 'prosemirror-model';
 
 import { editorSchema } from '../schema';
+import {
+  renderImageMarkdown,
+  renderLinkMarkdown,
+  type AttachmentMarkdown,
+} from './attachment-markdown';
 import { mdSchema, parseMarkdown } from './parse';
 import { serializeMarkdown } from './serialize';
 
@@ -132,33 +149,133 @@ function convertMarks(
   return out;
 }
 
-/** Split fallback text on newlines so a degraded block stays readable. */
+/**
+ * Escape a line that would otherwise open a different block when re-parsed.
+ *
+ * A degraded block must stay a paragraph, so a line beginning with an ATX
+ * heading, block quote, list, fence or setext marker gets a backslash before
+ * the marker. `1.` needs the delimiter escaped (`1\.`) because a backslash
+ * before the digit is not a CommonMark escape.
+ */
+function escapeBlockStart(line: string): string {
+  if (line.length === 0) return line;
+  if (/^#{1,6}(?:\s|$)/.test(line)) return `\\${line}`;
+  if (/^>/.test(line)) return `\\${line}`;
+  if (/^[*+-](?:\s|$)/.test(line)) return `\\${line}`;
+  if (/^(?:[*_-]\s*){3,}$/.test(line)) return `\\${line}`;
+  if (/^(?:=+|-+)\s*$/.test(line)) return `\\${line}`;
+  if (/^(`{3,}|~{3,})/.test(line)) return `\\${line}`;
+  if (/^\d{1,9}[.)](?:\s|$)/.test(line)) {
+    return line.replace(/^(\d{1,9})([.)])/, '$1\\$2');
+  }
+  return line;
+}
+
+/**
+ * Split fallback text on newlines so a degraded block stays readable.
+ *
+ * Three normalisations make the fallback a fixed point: trailing whitespace is
+ * stripped (the same rule as `source/convert.ts`'s `paragraphOfLines`), a line
+ * that would re-open block syntax is backslash-escaped, and the break is a
+ * *soft* hard break, which the serializer spells as a plain newline instead of
+ * two trailing spaces — so a second save is byte-identical.
+ */
 function inlineContent(schema: Schema, text: string): PMNode[] {
   if (text.length === 0) return [];
   const out: PMNode[] = [];
   text.split('\n').forEach((line, index) => {
-    if (index > 0) out.push(schema.nodes.hard_break.create());
-    if (line.length > 0) out.push(schema.text(line));
+    if (index > 0) out.push(schema.nodes.hard_break.create({ soft: true }));
+    const normalized = escapeBlockStart(line.replace(/[ \t]+$/, ''));
+    if (normalized.length > 0) out.push(schema.text(normalized));
   });
   return out;
 }
 
 /**
- * Best text a degraded node can contribute.
+ * Read an `attachment` / `image` atom as its Markdown spelling.
+ *
+ * Atoms contribute nothing to `textContent`, so a card or image nested inside
+ * a degraded container (a table cell, a task item) would disappear entirely.
+ * The same rule as the serializer applies to the title slot — MIME wins over a
+ * caption — so the text survives and re-parses into the same atom.
+ */
+function atomMarkdown(source: PMNode): string | null {
+  if (source.type.name === 'attachment') {
+    const href = String(source.attrs.href ?? '');
+    const filename = String(source.attrs.filename ?? '') || filenameOf(href);
+    const rawTitle = source.attrs.mime || source.attrs.caption;
+    const title =
+      rawTitle === null || rawTitle === undefined || rawTitle === ''
+        ? null
+        : String(rawTitle);
+    const reference: AttachmentMarkdown = { href, text: filename, title };
+    return renderLinkMarkdown(reference);
+  }
+  if (source.type.name === 'image') {
+    const href = String(source.attrs.src ?? '');
+    const rawTitle = source.attrs.title;
+    const title =
+      rawTitle === null || rawTitle === undefined || rawTitle === ''
+        ? null
+        : String(rawTitle);
+    return renderImageMarkdown({
+      href,
+      text: String(source.attrs.alt ?? ''),
+      title,
+    });
+  }
+  return null;
+}
+
+/** Final path component of an href (the serializer's fallback label rule). */
+function filenameOf(href: string): string {
+  return href.split(/[\\/]/).pop() ?? href;
+}
+
+/**
+ * Best text a degraded node can contribute, including nested atoms.
  *
  * `raw_block` / `html_block` are atoms whose content lives in the `value`
- * attribute rather than in text nodes, so `textContent` alone would record and
- * preserve nothing for exactly the blocks this adapter has to degrade.
+ * attribute rather than in text nodes. For a container (table, task list) the
+ * walk reproduces `textContent` order but substitutes attachment/image atoms
+ * with their Markdown form and records each as an issue, so nothing vanishes.
  */
-function fallbackText(source: PMNode): string {
-  if (source.textContent.length > 0) return source.textContent;
+function degradedText(ctx: ConversionContext, source: PMNode): string {
   const value = source.attrs.value;
-  return typeof value === 'string' ? value : '';
+  if (
+    (source.type.name === 'raw_block' || source.type.name === 'html_block') &&
+    typeof value === 'string' &&
+    value.length > 0
+  ) {
+    return value;
+  }
+
+  let out = '';
+  source.forEach((child) => {
+    if (child.isText) {
+      out += child.text ?? '';
+      return;
+    }
+    const markdown = atomMarkdown(child);
+    if (markdown !== null) {
+      ctx.issues.push({ kind: 'unknown_node', name: child.type.name, text: markdown });
+      out += markdown;
+      return;
+    }
+    out += degradedText(ctx, child);
+  });
+  return out;
 }
 
 function degradeNode(ctx: ConversionContext, source: PMNode): PMNode[] {
-  const text = fallbackText(source);
-  ctx.issues.push({ kind: 'unknown_node', name: source.type.name, text });
+  const issue: ConversionIssue = {
+    kind: 'unknown_node',
+    name: source.type.name,
+    text: '',
+  };
+  ctx.issues.push(issue);
+  const text = degradedText(ctx, source);
+  issue.text = text;
 
   // An unknown inline node can only degrade to its text run.
   if (source.isInline) {

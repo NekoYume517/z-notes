@@ -62,7 +62,18 @@ const nodes: Record<string, NodeSpec> = {
 
   text: { group: 'inline' },
 
-  hard_break: { inline: true, group: 'inline', selectable: false },
+  /**
+   * `soft` marks a line break that is spelled as a plain newline rather than
+   * two trailing spaces. Degraded blocks use it so their fallback paragraph
+   * does not gain whitespace on every save; source hard breaks keep the
+   * two-space spelling (`soft: false`).
+   */
+  hard_break: {
+    attrs: { soft: { default: false } },
+    inline: true,
+    group: 'inline',
+    selectable: false,
+  },
 
   blockquote: { attrs: { blankBefore }, content: 'block+', group: 'block', defining: true },
 

@@ -784,6 +784,12 @@
     font-size: var(--text-xs);
   }
 
+  .znote-surface :global(.znote-attachment-caption) {
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
+  }
+
   .znote-surface :global(.znote-attachment-open) {
     flex: 0 0 auto;
     padding: 0;

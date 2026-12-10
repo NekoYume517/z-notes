@@ -72,6 +72,38 @@ function codeSpan(text: string): string {
   return `${ticks}${padded}${ticks}`;
 }
 
+/** Longest run of `char` in `text` (used to out-run backticks inside a fence). */
+function longestRun(text: string, char: string): number {
+  let longest = 0;
+  let current = 0;
+  for (const ch of text) {
+    if (ch === char) {
+      current += 1;
+      if (current > longest) longest = current;
+    } else {
+      current = 0;
+    }
+  }
+  return longest;
+}
+
+/**
+ * Keep a fenced block from closing early.
+ *
+ * The recorded fence is honoured whenever it is a valid code fence, but the
+ * output must be strictly longer than the longest run of its own fence
+ * character inside the body — otherwise ```` ``` ```` written inside a
+ * three-backtick block terminates it and the remainder becomes a second block.
+ * The result is never shorter than three characters.
+ */
+function adaptiveFence(recorded: string, content: string): string {
+  const match = /^(`{3,}|~{3,})$/.exec(recorded.trim());
+  const unit = match ? match[1][0] : '`';
+  const recordedLength = match ? match[1].length : 3;
+  const length = Math.max(3, recordedLength, longestRun(content, unit) + 1);
+  return unit.repeat(length);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Inline serialization                                                        */
 /* -------------------------------------------------------------------------- */
@@ -166,7 +198,9 @@ function serializeInline(node: PMNode): string {
       serializeText(child);
     } else if (child.type.name === 'hard_break') {
       closeFrom(0);
-      out += '  \n';
+      // A fallback paragraph uses soft breaks, so it keeps the source bytes
+      // instead of gaining two spaces every time the note is saved.
+      out += child.attrs.soft === true ? '\n' : '  \n';
     } else if (child.type.name === 'image') {
       serializeImage(child);
     } else if (child.type.name === 'attachment') {
@@ -264,10 +298,10 @@ function serializeBlock(node: PMNode): string {
     case 'ordered_list':
       return serializeList(node, true);
     case 'code_block': {
-      const fence = String(node.attrs.fence ?? '```');
       const params = String(node.attrs.params ?? '');
       let content = node.textContent;
       if (!content.endsWith('\n')) content += '\n';
+      const fence = adaptiveFence(String(node.attrs.fence ?? '```'), content);
       return `${fence}${params}\n${content}${fence}`;
     }
     case 'hr':

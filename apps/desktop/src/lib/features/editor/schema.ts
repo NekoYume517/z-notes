@@ -51,6 +51,10 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   hard_break: {
+    // `soft` is carried from the Markdown schema: degraded blocks use a soft
+    // break so their fallback paragraph serializes as a plain newline instead
+    // of accumulating two trailing spaces per save.
+    attrs: { soft: { default: false } },
     inline: true,
     group: 'inline',
     selectable: false,
@@ -104,7 +108,11 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   code_block: {
-    attrs: { params: { default: '' } },
+    // `fence` records the source fence (` ``` ` or `~~~`). The serializer still
+    // lengthens it when the code body contains a longer run, so a four-backtick
+    // fence around content that itself holds three backticks survives a save
+    // instead of closing early and splitting the block in two.
+    attrs: { params: { default: '' }, fence: { default: '```' } },
     content: 'text*',
     marks: '',
     group: 'block',

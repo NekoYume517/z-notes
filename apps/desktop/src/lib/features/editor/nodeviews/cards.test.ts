@@ -161,11 +161,40 @@ describe('attachment caption', () => {
 
     const caption = dom.querySelector('.znote-attachment-caption');
     expect(caption?.textContent).toBe('Weekly report');
-    // Exposed on the element too, so CSS can reveal it on hover and tests can
-    // assert the node actually reached the view (not just the DOM text).
+    // Exposed on the element too, so tests can assert the caption actually
+    // reached the view (not just the DOM text).
     expect(dom.getAttribute('data-caption')).toBe('Weekly report');
     expect(dom.title).toBe('report.pdf — Weekly report');
     expect(dom.textContent).toContain('report.pdf');
+  });
+
+  it('renders a CJK caption', () => {
+    const node = attachment({
+      href: 'assets/周报.pdf',
+      filename: '周报.pdf',
+      mime: '',
+      caption: '第一周进展',
+    });
+    const { dom } = view(node, { resolveAsset });
+
+    expect(dom.querySelector('.znote-attachment-caption')?.textContent).toBe('第一周进展');
+    expect(dom.getAttribute('data-caption')).toBe('第一周进展');
+    expect(dom.title).toBe('周报.pdf — 第一周进展');
+  });
+
+  it('renders a long caption with no spaces intact', () => {
+    const longCaption = '长'.repeat(200);
+    const node = attachment({
+      href: 'assets/long.pdf',
+      filename: 'long.pdf',
+      caption: longCaption,
+    });
+    const { dom } = view(node, { resolveAsset });
+
+    const caption = dom.querySelector('.znote-attachment-caption');
+    expect(caption?.textContent).toBe(longCaption);
+    expect(caption?.textContent).toHaveLength(200);
+    expect(dom.getAttribute('data-caption')).toBe(longCaption);
   });
 
   it('leaves the card markup unchanged when there is no caption', () => {

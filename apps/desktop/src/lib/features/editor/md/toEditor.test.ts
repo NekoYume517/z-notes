@@ -236,6 +236,33 @@ describe('mime and caption coexistence', () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/* Code fences                                                                 */
+/* -------------------------------------------------------------------------- */
+
+describe('code fence fidelity', () => {
+  it('keeps a four-backtick fence around content holding three backticks', () => {
+    const source = '````\n```\ninner\n```\n````\n';
+    const { editorDoc, markdown, issues } = roundtrip(source);
+
+    expect(issues).toEqual([]);
+    expect(markdown).toBe(source);
+    const [code] = nodesOfType(editorDoc, 'code_block');
+    expect(code.attrs.fence).toBe('````');
+  });
+
+  it('lengthens the fence when the body holds a longer backtick run', () => {
+    const doc = editorSchema.nodes.doc.create(null, [
+      editorSchema.nodes.code_block.create({ params: '', fence: '```' }, [
+        editorSchema.text('```'),
+      ]),
+    ]);
+
+    // `serializeMarkdown` appends the document's trailing newline.
+    expect(editorDocToMarkdown(doc).markdown).toBe('````\n```\n````\n');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* Mark-name mapping                                                           */
 /* -------------------------------------------------------------------------- */
 
@@ -311,6 +338,99 @@ describe('unknown nodes', () => {
     ]);
     expect(() => mdDoc.check()).not.toThrow();
     expect(serializeMarkdown(mdDoc)).toBe('正文\n\n待办事项\n');
+  });
+
+  it('keeps a degraded raw block a fixed point across saves', () => {
+    const source = '| A | B |\n| --- | --- |\n| 1 | 2 |\n';
+    const first = roundtrip(source).markdown;
+    const second = roundtrip(first).markdown;
+
+    expect(first).toBe(source);
+    expect(second).toBe(first);
+  });
+
+  it('strips trailing whitespace instead of accumulating it per save', () => {
+    // A hard break serializes as two trailing spaces; a raw block line that
+    // already ends in spaces must not grow on every open/save cycle.
+    const source = '| A | B |  \n| --- | --- |  \n| 1 | 2 |  \n| 3 | 4 |  \n';
+    const first = roundtrip(source).markdown;
+    const second = roundtrip(first).markdown;
+
+    expect(first).not.toMatch(/[ \t]+\n/);
+    expect(second).toBe(first);
+  });
+
+  it('escapes a degraded line so it cannot become block syntax again', () => {
+    // An unknown block whose lines would each open a different construct.
+    const raw = mdSchema.nodes.raw_block.create({
+      value: '# b\n- c\n> d\n1. e\n```',
+    });
+    const mdDoc = mdSchema.nodes.doc.create(null, [raw]);
+
+    const { doc: editorDoc, issues } = mdDocToEditorDoc(mdDoc);
+    expect(issues.map((issue) => issue.name)).toEqual(['raw_block']);
+
+    const { markdown } = editorDocToMarkdown(editorDoc);
+    expect(markdown).toContain('\\# b');
+    expect(markdown).toContain('\\- c');
+    expect(markdown).toContain('\\> d');
+    expect(markdown).toContain('1\\. e');
+
+    const reparsed = parseMarkdown(markdown);
+    expect(reparsed.firstChild?.type.name).toBe('paragraph');
+    expect(reparsed.textContent).toContain('# b');
+    for (const name of ['heading', 'bullet_list', 'ordered_list', 'blockquote', 'code_block']) {
+      expect(nodesOfType(reparsed, name), name).toHaveLength(0);
+    }
+  });
+
+  it('carries a nested attachment out of a degraded table as text', () => {
+    const cell = (children: PMNode[]) =>
+      editorSchema.nodes.table_cell.create(null, [
+        editorSchema.nodes.paragraph.create(null, children),
+      ]);
+    const doc = editorSchema.nodes.doc.create(null, [
+      editorSchema.nodes.table.create(null, [
+        editorSchema.nodes.table_row.create(null, [
+          cell([
+            editorSchema.nodes.attachment.create({
+              href: 'assets/report.pdf',
+              filename: 'report.pdf',
+              mime: '',
+              caption: '',
+            }),
+          ]),
+        ]),
+      ]),
+    ]);
+
+    const { doc: mdDoc, issues } = editorDocToMdDoc(doc);
+    expect(issues.map((issue) => issue.name)).toEqual(['table', 'attachment']);
+    const markdown = serializeMarkdown(mdDoc);
+    expect(markdown).toBe('[report.pdf](assets/report.pdf)\n');
+
+    // The text spells the atom again, so a re-parse restores the card.
+    expect(attachments(parseMarkdown(markdown))).toHaveLength(1);
+  });
+
+  it('carries a nested image out of a degraded task item as text', () => {
+    const doc = editorSchema.nodes.doc.create(null, [
+      editorSchema.nodes.task_list.create(null, [
+        editorSchema.nodes.task_item.create({ checked: false }, [
+          editorSchema.nodes.paragraph.create(null, [
+            editorSchema.text('图：'),
+            editorSchema.nodes.image.create({ src: 'assets/图.png', alt: '图' }),
+          ]),
+        ]),
+      ]),
+    ]);
+
+    const { doc: mdDoc, issues } = editorDocToMdDoc(doc);
+    expect(issues.map((issue) => issue.name)).toEqual(['task_list', 'image']);
+    const markdown = serializeMarkdown(mdDoc);
+    expect(markdown).toContain('![图](assets/图.png)');
+
+    expect(nodesOfType(parseMarkdown(markdown), 'image')).toHaveLength(1);
   });
 
   it('degrades editor tables to one text paragraph and records them', () => {
