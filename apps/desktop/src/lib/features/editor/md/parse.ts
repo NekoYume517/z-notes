@@ -25,7 +25,10 @@
  *    silently rewrites inline `[^id]` references into links. The mask follows
  *    the real definition extent: indented lines and lazy paragraph continuation
  *    lines belong to the definition, a blank line ends the lazy part, and an
- *    adjacent definition starts its own block.
+ *    adjacent definition starts its own block. A `[^id]:` line inside a fenced
+ *    code block or an HTML comment is not a definition at all. Definitions are
+ *    restored by their source line, so a body line spelling the same
+ *    placeholder is left alone.
  *
  * Attachment references (N48) use plain CommonMark: an image (`![alt](href)`)
  * stays an `image` node, and a titled link whose label is its own file name
@@ -262,11 +265,73 @@ function startsNewBlock(line: string): boolean {
   return NEW_BLOCK_START.test(line);
 }
 
+/** Opening fence: up to three spaces, then a run of 3+ backticks or tildes. */
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+/** Closing fence: the opener's character, at least as long, then only spaces. */
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/**
+ * Lines that are code (inside a fenced block) or comment text (inside an HTML
+ * comment). Neither may start a footnote definition nor continue one.
+ *
+ * A note that documents the syntax (`[^1]: example` inside a ``` fence) or a
+ * commented-out definition would otherwise be masked away along with the lines
+ * that follow it: `const a = 1;` vanished from the code block, and a comment's
+ * closing `-->` disappeared. Fences and comments are tracked with the same
+ * rules markdown-it applies: a backtick fence's info string may not contain a
+ * backtick, a closing fence uses the opener's character and is at least as
+ * long, and an HTML comment runs to `-->` (or to the end of the document).
+ */
+function protectedLines(lines: string[]): boolean[] {
+  const protectedAt = new Array<boolean>(lines.length).fill(false);
+  let fence: { char: string; length: number } | null = null;
+  let inComment = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (fence) {
+      protectedAt[i] = true;
+      const close = FENCE_CLOSE.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+      }
+      continue;
+    }
+    if (inComment) {
+      protectedAt[i] = true;
+      if (line.includes('-->')) inComment = false;
+      continue;
+    }
+    const open = FENCE_OPEN.exec(line);
+    if (open) {
+      const run = open[1];
+      if (run[0] === '~' || !open[2].includes('`')) {
+        fence = { char: run[0], length: run.length };
+        protectedAt[i] = true;
+        continue;
+      }
+    }
+    const comment = line.indexOf('<!--');
+    if (comment !== -1 && line.indexOf('-->', comment + 4) === -1) {
+      // The opening line is part of the interval too: a `[^1]:` written right
+      // before `<!--` is left to markdown-it rather than masked.
+      inComment = true;
+      protectedAt[i] = true;
+    }
+  }
+  return protectedAt;
+}
+
 /** Exclusive end line of the definition starting at `start`. */
-function footnoteDefinitionEnd(lines: string[], start: number): number {
+function footnoteDefinitionEnd(
+  lines: string[],
+  start: number,
+  protectedAt: boolean[],
+): number {
   let end = start + 1;
   let i = start + 1;
   while (i < lines.length) {
+    if (protectedAt[i]) break;
     const line = lines[i];
     if (FOOTNOTE_CONTINUATION.test(line)) {
       i += 1;
@@ -275,8 +340,10 @@ function footnoteDefinitionEnd(lines: string[], start: number): number {
     }
     if (line.trim() === '') {
       let next = i + 1;
-      while (next < lines.length && lines[next].trim() === '') next += 1;
-      if (next < lines.length && FOOTNOTE_CONTINUATION.test(lines[next])) {
+      while (next < lines.length && !protectedAt[next] && lines[next].trim() === '') {
+        next += 1;
+      }
+      if (next < lines.length && !protectedAt[next] && FOOTNOTE_CONTINUATION.test(lines[next])) {
         i = next;
         end = next;
         continue;
@@ -291,19 +358,32 @@ function footnoteDefinitionEnd(lines: string[], start: number): number {
   return end;
 }
 
-function maskFootnoteDefinitions(lines: string[]): { lines: string[]; raw: Map<string, string> } {
+/**
+ * Mask every definition, keyed by its starting source line.
+ *
+ * The key is the line number, not the placeholder text: a body line that
+ * happens to spell `<!--ZNOTESFOOTDEF0Z-->` is an ordinary HTML comment of its
+ * own and must be written back untouched, while only the line the mask
+ * actually replaced is restored to the definition.
+ */
+function maskFootnoteDefinitions(lines: string[]): {
+  lines: string[];
+  rawByLine: Map<number, string>;
+} {
   const out = lines.slice();
-  const raw = new Map<string, string>();
+  const rawByLine = new Map<number, string>();
+  const protectedAt = protectedLines(lines);
   for (let start = 0; start < lines.length; start += 1) {
+    if (protectedAt[start]) continue;
     if (!FOOTNOTE_DEFINITION.test(lines[start])) continue;
-    const end = footnoteDefinitionEnd(lines, start);
-    const marker = `<!--ZNOTESFOOTDEF${raw.size}Z-->`;
-    raw.set(marker, lines.slice(start, end).join('\n'));
+    const end = footnoteDefinitionEnd(lines, start, protectedAt);
+    const marker = `<!--ZNOTESFOOTDEF${rawByLine.size}Z-->`;
+    rawByLine.set(start, lines.slice(start, end).join('\n'));
     out[start] = marker;
     for (let i = start + 1; i < end; i += 1) out[i] = '';
     start = end - 1;
   }
-  return { lines: out, raw };
+  return { lines: out, rawByLine };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -492,6 +572,8 @@ function inlineTokenAt(tokens: Token[], index: number): Token | null {
 interface BuildContext {
   tokens: Token[];
   sourceLines: string[];
+  /** Masked footnote definitions, keyed by the source line they started on. */
+  footnoteByLine: Map<number, string>;
 }
 
 function buildList(ctx: BuildContext, openIndex: number, closeIndex: number, ordered: boolean, blank: boolean): PMNode {
@@ -618,11 +700,17 @@ function buildBlocks(ctx: BuildContext, start: number, end: number): PMNode[] {
         break;
       }
       case 'html_block': {
+        // A masked definition is restored only at the line the mask replaced.
+        // Matching the placeholder's text instead would overwrite a body line
+        // that happens to contain the same comment.
+        const raw = mapStart !== undefined ? ctx.footnoteByLine.get(mapStart) : undefined;
         out.push(
-          mdSchema.nodes.html_block.create({
-            value: token.content.replace(/\n$/, ''),
-            blankBefore: blank,
-          }),
+          raw !== undefined
+            ? mdSchema.nodes.raw_block.create({ value: raw, blankBefore: blank })
+            : mdSchema.nodes.html_block.create({
+                value: token.content.replace(/\n$/, ''),
+                blankBefore: blank,
+              }),
         );
         i += 1;
         break;
@@ -673,22 +761,13 @@ export function parseMarkdown(source: string): PMNode {
 
   const env = {};
   const tokens = md.parse(maskedSource, env);
-  const ctx: BuildContext = { tokens, sourceLines };
+  const ctx: BuildContext = {
+    tokens,
+    sourceLines,
+    footnoteByLine: masked.rawByLine,
+  };
 
-  const built = buildBlocks(ctx, 0, tokens.length);
-  // Re-attach masked footnote definitions as raw blocks (order preserved).
-  // The mask is an HTML comment, so it arrives as its own `html_block` token
-  // even when it directly follows a paragraph or another definition.
-  const blocks = built.map((node) => {
-    if (node.type.name !== 'html_block') return node;
-    const value = String(node.attrs.value ?? '');
-    const raw = masked.raw.get(value);
-    if (raw === undefined) return node;
-    return mdSchema.nodes.raw_block.create({
-      value: raw,
-      blankBefore: node.attrs.blankBefore === true,
-    });
-  });
+  const blocks = buildBlocks(ctx, 0, tokens.length);
 
   return mdSchema.nodes.doc.create(
     { eol },

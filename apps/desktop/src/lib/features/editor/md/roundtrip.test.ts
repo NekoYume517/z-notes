@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import type { Node as PMNode } from 'prosemirror-model';
 
 import { parseMarkdown } from './parse';
 import { serializeMarkdown } from './serialize';
@@ -184,6 +185,89 @@ describe('data-loss regressions (N58)', () => {
     });
     expect(raw).toEqual(['[^1]: definition']);
     expect(types).toEqual(['paragraph', 'raw_block', 'heading']);
+  });
+});
+
+describe('footnote mask boundaries (N58 rework 2)', () => {
+  function rawBlocks(doc: PMNode): string[] {
+    const raw: string[] = [];
+    doc.descendants((node) => {
+      if (node.type.name === 'raw_block') raw.push(String(node.attrs.value));
+      return true;
+    });
+    return raw;
+  }
+
+  it('does not mask a footnote-looking line inside a fenced code block', () => {
+    // A note that documents the syntax: the example definition and the lines
+    // after it are code, so the mask must leave the whole fence untouched.
+    const input = [
+      'Here is the footnote syntax:',
+      '',
+      '```js',
+      '[^1]: example line',
+      'const a = 1;',
+      'console.log(a);',
+      '```',
+      '',
+    ].join('\n');
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).toBe(input);
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(rawBlocks(doc)).toEqual([]);
+
+    let code = '';
+    doc.descendants((node) => {
+      if (node.type.name === 'code_block') code = node.textContent;
+      return true;
+    });
+    expect(code).toBe('[^1]: example line\nconst a = 1;\nconsole.log(a);\n');
+  });
+
+  it('preserves an HTML comment that contains a footnote-looking line', () => {
+    // The comment body and its closing `-->` must survive; only the real
+    // definition above the comment is masked.
+    const input = [
+      'Text with a note[^1].',
+      '',
+      '[^1]: real definition',
+      '',
+      '<!--',
+      '[^1]: not a definition',
+      'still inside the comment',
+      '-->',
+      '',
+    ].join('\n');
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).toBe(input);
+    expect(output).toContain('-->');
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+    expect(rawBlocks(doc)).toEqual(['[^1]: real definition']);
+  });
+
+  it('keeps a literal placeholder line even when the document defines footnotes', () => {
+    // Fill-back matches the definition's source line, not the marker text, so
+    // a body line that happens to spell the marker is not overwritten.
+    const input = [
+      'Body stays.',
+      '',
+      '<!--ZNOTESFOOTDEF0Z-->',
+      '',
+      'Note[^1].',
+      '',
+      '[^1]: secret definition',
+      '',
+    ].join('\n');
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+
+    expect(output).toBe(input);
+    expect(output.match(/ZNOTESFOOTDEF0Z/g)).toHaveLength(1);
+    expect(rawBlocks(doc)).toEqual(['[^1]: secret definition']);
   });
 });
 
