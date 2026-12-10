@@ -419,7 +419,7 @@
       "id": "N16",
       "title": "附件导入与相对路径引用",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
@@ -441,7 +441,7 @@
       ],
       "accept": "cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/attachment",
       "commit": "",
-      "note": "返工派发：去重存在性校验与错误码",
+      "note": "返工提交 ce94741：去重文件存在性校验 + TOO_LARGE 错误码；core 15 passed、core 全量 110 passed、vitest 19 passed",
       "parent": "N13"
     },
     {
@@ -631,7 +631,7 @@
       "id": "N25",
       "title": "关系图",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现全局双链关系图，带采样与视口虚拟化",
       "contract": "读取 links 数据；默认采样上限 2000 节点；Canvas 渲染；视口裁剪；聚焦当前笔记邻居；不可见时暂停 ticker",
       "files": [
@@ -641,9 +641,9 @@
       "deps": [
         "N17"
       ],
-      "accept": "pnpm vitest run src/lib/features/graph",
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/graph",
       "commit": "",
-      "note": "",
+      "note": "派发子代理执行（前端，独立目录）",
       "parent": "N17"
     },
     {
@@ -718,14 +718,16 @@
       "id": "N29",
       "title": "同步服务端与 Docker 部署",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现 axum WebSocket 同步服务端、持久化、健康检查与 compose 部署",
       "contract": "axum WebSocket（实时）；subscribe/update/ack 协议；SQLite/Postgres 持久化；健康检查；docker compose 可起且迁移自动执行；分享端点：匿名 token 访问（无需登录）、默认服务器承载、share token 校验与权限/有效期强制",
       "files": [
+        "Cargo.toml",
         "apps/server/Cargo.toml",
         "apps/server/src/main.rs",
         "apps/server/src/ws.rs",
         "apps/server/src/store.rs",
+        "apps/server/src/share.rs",
         "apps/server/Dockerfile",
         "deploy/docker-compose.yml"
       ],
@@ -735,7 +737,7 @@
       ],
       "accept": "cargo test -p znotes-server && docker compose -f deploy/docker-compose.yml config",
       "commit": "",
-      "note": "",
+      "note": "派发子代理执行（独立 crate）",
       "parent": "N28"
     },
     {
