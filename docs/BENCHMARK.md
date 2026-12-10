@@ -135,6 +135,21 @@ jobs:
 | — | M0 目标 | ≤6 MB | ≤150 KB | ≤400 ms | ≤60 MB / 记录 | ≤30 ms | <16 ms |
 | 2026-12-10 | M0 实测（release，空闲 45s） | 2.11 MiB（2,215,426 B） | 20.65 KB gzip | 未测 | 95.15 MB WS / 33.84 MB Private ｜ 379.42 MB WS / 191.29 MB Private | 未测 | 未测 |
 
+大文档实测（2026-12-10，`cargo test -p znotes-core --test bench_large_note -- --ignored --nocapture`，debug profile）：
+
+| 文档规模 | 块数 | 读取 get_note 中位 | p95 | 解析（前端）中位 |
+| --- | ---: | ---: | ---: | ---: |
+| 120 KB（约 3.7k 行） | 729 | 5.7 ms | 6.7 ms | 17 ms |
+| 1 MB | 6,176 | 44 ms | 49 ms | 133 ms |
+| 5 MB | 30,726 | 377 ms | 530 ms | 813 ms |
+
+前端解析为 `apps/desktop/bench/md-large.bench.ts`（jsdom，debug 构建）实测；序列化 1 MB 为 21 ms、5 MB 为 97 ms，md→editor 适配 1 MB 为 36 ms。
+
+结论与待办：
+
+- 1 MB 是「打开明显变慢但仍可用」的分界，与 `docs/ARCHITECTURE.md`「>1MB 或 >5000 行提示切源码模式」的设计一致，该提示尚未实现（见 N59）。
+- 5 MB 单次读取约 0.4 s、解析约 0.8 s，**必须**有上限保护，否则打开即卡死；架构里的「>5MB 只索引前 256KB」尚未实现。
+
 体积实测口径（`scripts/bench-size.mjs`）：
 
 - 安装包取 `target/release/bundle/nsis/`（递归，深度 6，优先 `setup|installer` 命名）下最新 `.exe` 的字节数；

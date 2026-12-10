@@ -1430,6 +1430,30 @@
       "commit": "",
       "note": "图外任务（N54）",
       "parent": "N12"
+    },
+    {
+      "id": "N59",
+      "title": "大文档打开保护与提示",
+      "type": "task",
+      "status": "align",
+      "goal": "大文档打开时给出明确提示并避免卡死，落实 1MB/5MB 两级保护",
+      "contract": "正文 >1MB 或 >5000 行时，打开后提示并建议切源码模式（可一键切换、可忽略）；>5MB 时不得一次性解析全部块导致窗口冻结；索引侧对 >5MB 正文只索引前 256KB 并保留全文标题；补测试：1MB 打开有提示、5MB 打开在 1s 内出现可交互界面、索引截断行为正确",
+      "files": [
+        "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/editor/source/**",
+        "apps/desktop/src/lib/features/editor/large-doc.ts",
+        "crates/znotes-core/src/note.rs",
+        "crates/znotes-core/src/index/mod.rs",
+        "crates/znotes-core/tests/large_doc.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N13"
+      ],
+      "accept": "cargo test -p znotes-core --test large_doc && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
+      "commit": "",
+      "note": "图外任务（N5）",
+      "parent": "N13"
     }
   ]
 }
