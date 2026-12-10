@@ -1343,7 +1343,7 @@
       "id": "N55",
       "title": "打开 vault 与保存笔记 IPC",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让前端能打开/初始化 vault、保存笔记正文、并访问回收站命令",
       "contract": "open_vault 打开/初始化笔记库并幂等；save_note 事务内整体替换 blocks，替换后必须重建该笔记的出链索引（内容未变的链接不得丢失）；块的读写 DTO 必须成对完整（props 与 parent_block_id 双向保留，嵌套结构不压平）；拒绝自引用与成环的父关系；跨笔记 uid 冲突返回 INVALID_QUERY 而非 Internal；补测试：保存后出链数量不变、嵌套块往返不变形、自引用被拒、跨笔记 uid 冲突回滚",
       "files": [
@@ -1368,7 +1368,7 @@
       ],
       "accept": "cargo test -p znotes-core --test note_save && cargo test -p znotes-core --test trash && cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "返工：链接重建、DTO 完整、环检测"
+      "note": "返工提交 6b5532f：保存后重建出链索引、DTO 补 props 与 parent_block_id、自引用/环/跨笔记 uid 均拒绝；note_save 13 passed、core 230 passed"
     },
     {
       "id": "N56",
