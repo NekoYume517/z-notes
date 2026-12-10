@@ -1756,7 +1756,7 @@
       "id": "N72",
       "title": "链接预览与搜索高亮收尾",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "结构化笔记的链接预览不再只取首块；带标点查询的片段高亮",
       "contract": "补全链接预览与搜索结果高亮：①搜索结果把后端 [ ] 标记渲染为高亮时不得把用户内容当 HTML（转义后再包 mark），多词、CJK、重叠区间正确；②悬停预览卡片显示标题与正文摘要（同样转义），摘要来自真实内容、无内容时显示空态；③预览在反链面板与搜索结果里也可触发；④linksApi 提供 preview 数据获取，失败时安静降级不弹错",
       "files": [
@@ -1770,8 +1770,8 @@
         "N67"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/links src/lib/features/search && cargo test -p znotes-core --test search_fts",
-      "commit": "",
-      "note": "提交 b123c8f：高亮先转义再插 mark（注入样例通过）、预览卡片支持标题/ID 两入口且失败静默、反链与搜索可触发、补附件命中标签；links+search 51 通过"
+      "commit": "b123c8f",
+      "note": "复核通过：安全高亮与链接预览；links+search 51 / search_fts 26。已知展示级瑕疵：正文成对 [ ] 会被误当标记（原 tolerant 设计）"
     },
     {
       "id": "N73",
@@ -2003,7 +2003,7 @@
       "id": "N83",
       "title": "同步传输层接入与状态挂载",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "把同步状态机接到真实的 znotes-sync 客户端与服务器，并把状态显示挂到界面",
       "contract": "实现 install_transport_factory 的真实传输：用 znotes-sync 的协议建立 WS 连接、发送 outbox 中的 update、接收并应用远端 update（含账号令牌鉴权）；连接失败进入 offline 并按退避重连；**修退避盲区**：传输/协议层持续失败也应让 consecutive_failures 增长（不能每次经 Connected 归零导致约 1s 无限重试）；**支持 IPv6 server URL**（当前 rsplit_once(':') 会误解析 [::1]:port）；把 SyncStatus 挂到侧栏或状态栏，并提供连接入口（设置里输入 server_url 与 token）；补集成测试：本地改动入队→连接→服务端收到→远端改动回灌；离线→重连自动补传；传输持续失败时退避递增",
       "files": [
@@ -2020,7 +2020,7 @@
       ],
       "accept": "cargo test -p znotes-core --test sync_state && pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync && cargo test -p znotes-server",
       "commit": "",
-      "note": "派发：传输接入与状态挂载"
+      "note": "提交 6534f71：SocketTransport（tokio-tungstenite + postcard，za1/分享令牌 query 鉴权）、远端 Update 应用并落盘回写、保存入队、退避改为绝不计 Connected、IPv6 解析、SyncStatus 挂侧栏 + 连接对话框；sync_state 22 / vitest 130 / 干净检出通过"
     },
     {
       "id": "N84",
