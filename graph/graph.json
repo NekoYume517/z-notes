@@ -1382,9 +1382,9 @@
       "id": "N56",
       "title": "自动保存健壮性：IMMEDIATE 事务、条件删草稿、跨连接测试",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "把复核发现的三处中低风险修掉，让冲突与草稿在并发下也安全",
-      "contract": "CAS 改用 begin_immediate（或 unchecked_transaction_with_behavior(Immediate)），使并发写锁升级返回 CONFLICT 而不是 Internal/BUSY_SNAPSHOT；write_note 仅在草稿 saved_at <= 新 stamp 时删草稿；补跨连接 CAS 测试（两连接真实 SQLite，断言 CONFLICT 且数据未覆盖）、保存与草稿并发顺序测试、flush 在 error/conflict 态的行为测试",
+      "contract": "CAS 改用 begin_immediate，使并发写锁升级返回 CONFLICT 而不是 Internal/BUSY_SNAPSHOT；write_note 仅在草稿 saved_at <= 新 stamp 时删草稿；补跨连接 CAS 测试（两连接真实 SQLite，断言 CONFLICT 且数据未覆盖）、保存与草稿并发顺序测试、flush 在 error/conflict 态的行为测试",
       "files": [
         "crates/znotes-core/src/recovery.rs",
         "crates/znotes-core/src/db/mod.rs",
@@ -1398,7 +1398,7 @@
       ],
       "accept": "cargo test -p znotes-core --test autosave_recovery && cargo test -p znotes-core",
       "commit": "",
-      "note": "图外任务（N14）",
+      "note": "并行派发",
       "parent": "N14"
     },
     {
@@ -1448,7 +1448,7 @@
       "id": "N59",
       "title": "大文档打开保护与提示",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "大文档打开时给出明确提示并避免卡死，落实 1MB/5MB 两级保护",
       "contract": "正文 >1MB 或 >5000 行时，打开后提示并建议切源码模式（可一键切换、可忽略）；>5MB 时不得一次性解析全部块导致窗口冻结；索引侧对 >5MB 正文只索引前 256KB 并保留全文标题；补测试：1MB 打开有提示、5MB 打开在 1s 内出现可交互界面、索引截断行为正确",
       "files": [
@@ -1465,7 +1465,7 @@
       ],
       "accept": "cargo test -p znotes-core --test large_doc && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "",
-      "note": "图外任务（N5）",
+      "note": "并行派发",
       "parent": "N13"
     },
     {
