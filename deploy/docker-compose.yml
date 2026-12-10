@@ -22,8 +22,13 @@ services:
       ZNOTES_ADMIN_TOKEN: ${ZNOTES_ADMIN_TOKEN:-}
       # Accounts and multi-device sessions (N68) need no extra configuration:
       # users, devices, sessions and token hashes live in the same SQLite file.
-      # Behind a reverse proxy, forward X-Forwarded-For so the per-IP auth rate
-      # limiter sees real client addresses.
+      # Client IPs for the per-IP auth rate limiter are taken from the socket
+      # peer by default. X-Forwarded-For / X-Real-IP are attacker-controlled on a
+      # direct connection, so they are IGNORED unless you explicitly declare the
+      # server sits behind a trusted reverse proxy. Only then set:
+      #   ZNOTES_TRUSTED_PROXY: "true"
+      # so the limiter sees real client addresses instead of the proxy's IP.
+      # ZNOTES_TRUSTED_PROXY: "false"
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${ZNOTES_PORT:-8787}:8787"

@@ -84,6 +84,17 @@ struct ShareSession {
     notify: mpsc::UnboundedSender<&'static str>,
 }
 
+/// A live socket bound to an account login session.
+struct AccountSession {
+    /// Absolute Unix expiry of the access token at upgrade time. Only a
+    /// prompt-close hint: the per-frame revalidation against the stored token
+    /// row is the hard guarantee.
+    expires_at: Option<i64>,
+    /// Fires once with a close reason when the session is revoked (logout /
+    /// device kick) or the token expires.
+    notify: mpsc::UnboundedSender<&'static str>,
+}
+
 /// Fan-out channels, one per document, shared by every live connection.
 ///
 /// Also tracks which live sessions belong to each share so revoking a share can
@@ -94,6 +105,10 @@ struct ShareSession {
 pub struct Hub {
     channels: Mutex<HashMap<String, broadcast::Sender<Vec<u8>>>>,
     share_sessions: Mutex<HashMap<String, HashMap<u64, ShareSession>>>,
+    /// Live sockets bound to an account login session, keyed by session id so
+    /// logout / device kick can close every socket of the session at once, and
+    /// so a sweep can close sockets whose access token has expired.
+    account_sessions: Mutex<HashMap<String, HashMap<u64, AccountSession>>>,
     /// Read-path liveness answers, reused for at most one TTL. The write path
     /// never consults this; see [`revalidate_share`].
     share_liveness: share::LivenessCache,
@@ -270,6 +285,92 @@ impl Hub {
             let _ = notify.send("share expired");
         }
     }
+
+    /// Register a live socket for an account login session. The receiver fires
+    /// once when the session is revoked (logout / device kick) or the access
+    /// token expires.
+    pub fn register_account_session(
+        &self,
+        session_id: &str,
+        expires_at: Option<i64>,
+    ) -> (u64, mpsc::UnboundedReceiver<&'static str>) {
+        let socket_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.account_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(
+                socket_id,
+                AccountSession {
+                    expires_at,
+                    notify: sender,
+                },
+            );
+        (socket_id, receiver)
+    }
+
+    /// Drop an account socket registration once the socket is gone.
+    pub fn unregister_account_session(&self, session_id: &str, socket_id: u64) {
+        let mut sessions = self
+            .account_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(live) = sessions.get_mut(session_id) {
+            live.remove(&socket_id);
+            if live.is_empty() {
+                sessions.remove(session_id);
+            }
+        }
+    }
+
+    /// Notify every live socket bound to `session_id` that the session is gone.
+    /// Called by logout and by device revocation, mirroring
+    /// [`Hub::close_share_sessions`].
+    pub fn close_account_session(&self, session_id: &str) {
+        #[cfg(test)]
+        self.record_event("close-account");
+        let sessions = self
+            .account_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+        if let Some(sessions) = sessions {
+            for (_, session) in sessions {
+                let _ = session.notify.send("session revoked");
+            }
+        }
+    }
+
+    /// Close every account socket whose access token expired at or before
+    /// `now`. Compares only in-memory deadlines, so it is cheap to run from the
+    /// same sweep as share expiry; the per-frame revalidation remains the hard
+    /// guarantee.
+    pub fn expire_account_sessions(&self, now: i64) {
+        let expired = {
+            let mut sessions = self
+                .account_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut expired = Vec::new();
+            sessions.retain(|session_id, live| {
+                live.retain(|_, session| {
+                    let dead = session.expires_at.is_some_and(|at| now >= at);
+                    if dead {
+                        expired.push((session_id.clone(), session.notify.clone()));
+                    }
+                    !dead
+                });
+                !live.is_empty()
+            });
+            expired
+        };
+        for (session_id, notify) in expired {
+            tracing::info!(session_id = %session_id, "access token expired; closing live session");
+            let _ = notify.send("token expired");
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,7 +397,9 @@ pub fn spawn_expiry_sweeper(hub: Arc<Hub>) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            hub.expire_share_sessions(crate::store::now_unix());
+            let now = crate::store::now_unix();
+            hub.expire_share_sessions(now);
+            hub.expire_account_sessions(now);
         }
     });
 }
@@ -304,15 +407,29 @@ pub fn spawn_expiry_sweeper(hub: Arc<Hub>) {
 /// A connection's validated access scope.
 struct Access {
     doc_id: String,
-    /// `None` for administrator connections; share sessions keep the public id
-    /// so every read and write can re-check the stored share row.
+    /// `None` for administrator and account connections; share sessions keep the
+    /// public id so every read and write can re-check the stored share row.
     share_id: Option<String>,
+    /// Set for account connections: the access token to re-check on every frame
+    /// and the session to close on logout / device kick.
+    account: Option<AccountAuth>,
     /// Expiry recorded when the share was resolved at upgrade time. Drives the
     /// prompt close on natural expiry; the per-frame check is authoritative.
     expires_at: Option<i64>,
     /// Permission granted at upgrade. A later downgrade invalidates the session
     /// for the read path too, not just for writes.
     permission: Permission,
+}
+
+/// Account binding carried by a live socket.
+#[derive(Debug, Clone)]
+struct AccountAuth {
+    /// SHA-256 hash of the access token the socket was opened with.
+    token_hash: String,
+    /// Login session the token belongs to.
+    session_id: String,
+    /// Access-token expiry captured at upgrade (prompt-close hint for the sweep).
+    expires_at: Option<i64>,
 }
 
 /// `GET /sync` — WebSocket upgrade with share-token or admin authentication.
@@ -350,11 +467,17 @@ pub async fn ws_route(
     // tokens fail with 401 `invalid_token` / `session_revoked`; the document id
     // is still required (`invalid_doc_id`, 400).
     if let Some(raw_token) = presented_token.filter(|token| crate::auth::is_access_token(token)) {
-        let doc_id = match crate::auth::authenticate_ws_token(&state, raw_token, query.doc.as_deref())
+        let scope = match crate::auth::authenticate_ws_token(&state, raw_token, query.doc.as_deref())
         {
-            Ok(doc_id) => doc_id,
+            Ok(scope) => scope,
             Err(err) => return err.into_response(),
         };
+        let crate::auth::WsAccountScope {
+            doc_id,
+            session_id,
+            token_hash,
+            token_expires_at,
+        } = scope;
         let max_message_bytes = state.max_message_bytes;
         return ws
             .max_message_size(max_message_bytes)
@@ -366,6 +489,11 @@ pub async fn ws_route(
                     Access {
                         doc_id,
                         share_id: None,
+                        account: Some(AccountAuth {
+                            token_hash,
+                            session_id,
+                            expires_at: Some(token_expires_at),
+                        }),
                         expires_at: None,
                         permission: Permission::Write,
                     },
@@ -401,6 +529,7 @@ pub async fn ws_route(
         Access {
             doc_id: record.doc_id,
             share_id: Some(record.share_id),
+            account: None,
             expires_at: record.expires_at,
             permission: record.permission,
         }
@@ -434,6 +563,7 @@ pub async fn ws_route(
         Access {
             doc_id: doc_id.to_string(),
             share_id: None,
+            account: None,
             expires_at: None,
             permission: Permission::Write,
         }
@@ -506,17 +636,79 @@ enum LiveShare {
     Unavailable,
 }
 
-/// Re-read the share behind a session, straight from the store.
+/// Outcome of re-checking the account session behind a live socket.
+enum LiveAccount {
+    /// The token and its session are still valid.
+    Granted,
+    /// The session was revoked or the token expired; carries a close reason.
+    Rejected(&'static str),
+    /// The store could not be reached; not a policy decision.
+    Unavailable,
+}
+
+/// Re-read the access token of an account socket straight from the store.
+///
+/// This is the hard path used before every read delivery and every `Update`:
+/// logout, device kick and natural token expiry must all tear down an
+/// already-established socket, not only reject new upgrades.
+async fn revalidate_account(state: &Arc<AppState>, account: &AccountAuth) -> LiveAccount {
+    let store = Arc::clone(&state.store);
+    let hash = account.token_hash.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        crate::auth::check_live_token(&store, &hash, crate::store::now_unix())
+    })
+    .await;
+    match checked {
+        Ok(Ok(crate::auth::LiveTokenCheck::Active)) => LiveAccount::Granted,
+        Ok(Ok(crate::auth::LiveTokenCheck::Revoked)) => {
+            tracing::warn!(
+                session_id = %account.session_id,
+                reason = "session_revoked",
+                "account session is no longer valid for a live socket"
+            );
+            LiveAccount::Rejected("session revoked")
+        }
+        Ok(Ok(crate::auth::LiveTokenCheck::Expired)) => {
+            tracing::warn!(
+                session_id = %account.session_id,
+                reason = "token_expired",
+                "account access token expired for a live socket"
+            );
+            LiveAccount::Rejected("token expired")
+        }
+        Ok(Ok(crate::auth::LiveTokenCheck::Unknown)) => LiveAccount::Rejected("session revoked"),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "account revalidation failed");
+            LiveAccount::Unavailable
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "account revalidation task failed");
+            LiveAccount::Unavailable
+        }
+    }
+}
+
+/// Re-read the share (or account session) behind a live connection, straight
+/// from the store.
 ///
 /// This is the hard path used before every `Update` is applied: it never
 /// consults [`Hub::cached_share_liveness`], so a cached answer can never widen
 /// the permission a write is checked against. Read deliveries use
-/// [`revalidate_share_cached`].
+/// [`revalidate_share_cached`]. Account sockets are re-checked through
+/// [`revalidate_account`] instead of a share row.
 async fn revalidate_share(
     state: &Arc<AppState>,
     share_id: Option<&str>,
+    account: Option<&AccountAuth>,
     doc_id: &str,
 ) -> LiveShare {
+    if let Some(account) = account {
+        return match revalidate_account(state, account).await {
+            LiveAccount::Granted => LiveShare::Granted(Permission::Write),
+            LiveAccount::Rejected(reason) => LiveShare::Rejected(reason),
+            LiveAccount::Unavailable => LiveShare::Unavailable,
+        };
+    }
     let Some(share_id) = share_id else {
         return LiveShare::Granted(Permission::Write);
     };
@@ -640,16 +832,24 @@ fn still_covers(current: Permission, granted: Permission) -> bool {
     }
 }
 
-/// Gate a read-side delivery (catch-up diff or fan-out frame) on the share
-/// still being live. Administrator sessions always pass. On rejection the
-/// caller closes with 1008 (or 1011 when the store is unreachable) and sends
-/// no document data.
+/// Gate a read-side delivery (catch-up diff or fan-out frame) on the share or
+/// account session still being live. Administrator sessions always pass. On
+/// rejection the caller closes with 1008 (or 1011 when the store is unreachable)
+/// and sends no document data.
 async fn check_read_access(
     state: &Arc<AppState>,
     share_id: Option<&str>,
+    account: Option<&AccountAuth>,
     doc_id: &str,
     granted: Permission,
 ) -> Result<(), (u16, &'static str)> {
+    if let Some(account) = account {
+        return match revalidate_account(state, account).await {
+            LiveAccount::Granted => Ok(()),
+            LiveAccount::Rejected(reason) => Err((1008, reason)),
+            LiveAccount::Unavailable => Err((1011, "session validation unavailable")),
+        };
+    }
     match revalidate_share_cached(state, share_id, doc_id).await {
         LiveShare::Granted(permission) if still_covers(permission, granted) => Ok(()),
         LiveShare::Granted(_) => Err((1008, "share permission changed")),
@@ -662,6 +862,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
     let Access {
         doc_id,
         share_id,
+        account,
         expires_at,
         permission,
     } = access;
@@ -703,25 +904,35 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
         return;
     }
 
-    // Register before the first diff so revocation and expiry can close this
-    // socket from that point on. Correctness does not depend on the prompt
-    // paths: every read and write revalidates the share row as well.
-    let mut registration = None;
+    // Register before the first diff so revocation, a device kick and token
+    // expiry can close this socket from that point on. Correctness does not
+    // depend on the prompt paths: every read and write revalidates the share row
+    // or the account token as well.
+    let mut share_registration = None;
+    let mut account_registration = None;
     let mut close_rx = None;
     if let Some(id) = share_id.as_deref() {
-        let (session_id, receiver) = state.hub.register_share_session(id, expires_at);
-        registration = Some((id.to_string(), session_id));
+        let (socket_id, receiver) = state.hub.register_share_session(id, expires_at);
+        share_registration = Some((id.to_string(), socket_id));
+        close_rx = Some(receiver);
+    } else if let Some(auth) = account.as_ref() {
+        let (socket_id, receiver) =
+            state.hub.register_account_session(&auth.session_id, auth.expires_at);
+        account_registration = Some((auth.session_id.clone(), socket_id));
         close_rx = Some(receiver);
     }
 
-    // The first diff is a read: a share that lapsed between the upgrade and the
-    // Hello must not receive it.
+    // The first diff is a read: a share/account that lapsed between the upgrade
+    // and the Hello must not receive it.
     if let Err((code, reason)) =
-        check_read_access(&state, share_id.as_deref(), &doc_id, permission).await
+        check_read_access(&state, share_id.as_deref(), account.as_ref(), &doc_id, permission).await
     {
         close_with(&mut sink, code, reason).await;
-        if let Some((share_id, session_id)) = registration {
-            state.hub.unregister_share_session(&share_id, session_id);
+        if let Some((share_id, socket_id)) = share_registration {
+            state.hub.unregister_share_session(&share_id, socket_id);
+        }
+        if let Some((session_id, socket_id)) = account_registration {
+            state.hub.unregister_account_session(&session_id, socket_id);
         }
         return;
     }
@@ -729,8 +940,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
         .await
         .is_err()
     {
-        if let Some((share_id, session_id)) = registration {
-            state.hub.unregister_share_session(&share_id, session_id);
+        if let Some((share_id, socket_id)) = share_registration {
+            state.hub.unregister_share_session(&share_id, socket_id);
+        }
+        if let Some((session_id, socket_id)) = account_registration {
+            state.hub.unregister_account_session(&session_id, socket_id);
         }
         return;
     }
@@ -750,7 +964,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                     Ok(payload) => {
                         // A read is delivered only while the share behind the
                         // session is still live.
-                        if let Err((code, reason)) = check_read_access(&state, share_id.as_deref(), &doc_id, permission).await {
+                        if let Err((code, reason)) = check_read_access(&state, share_id.as_deref(), account.as_ref(), &doc_id, permission).await {
                             tracing::warn!(doc_id = %doc_id, reason, "fan-out rejected: share no longer valid");
                             close_with(&mut sink, code, reason).await;
                             break;
@@ -761,7 +975,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(doc_id = %doc_id, skipped, "subscriber lagged; resyncing");
-                        if let Err((code, reason)) = check_read_access(&state, share_id.as_deref(), &doc_id, permission).await {
+                        if let Err((code, reason)) = check_read_access(&state, share_id.as_deref(), account.as_ref(), &doc_id, permission).await {
                             close_with(&mut sink, code, reason).await;
                             break;
                         }
@@ -805,7 +1019,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                     break;
                                 }
                                 if let Err((code, reason)) =
-                                    check_read_access(&state, share_id.as_deref(), &doc_id, permission).await
+                                    check_read_access(&state, share_id.as_deref(), account.as_ref(), &doc_id, permission).await
                                 {
                                     close_with(&mut sink, code, reason).await;
                                     break;
@@ -820,7 +1034,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                     break;
                                 }
                                 if let Err((code, reason)) =
-                                    check_read_access(&state, share_id.as_deref(), &doc_id, permission).await
+                                    check_read_access(&state, share_id.as_deref(), account.as_ref(), &doc_id, permission).await
                                 {
                                     close_with(&mut sink, code, reason).await;
                                     break;
@@ -838,7 +1052,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                 // expiry and permission downgrades must apply to
                                 // sessions opened earlier. Nothing is persisted and
                                 // no Ack is sent when the share is stale.
-                                match revalidate_share(&state, share_id.as_deref(), &doc_id).await {
+                                match revalidate_share(&state, share_id.as_deref(), account.as_ref(), &doc_id).await {
                                     LiveShare::Granted(permission) if permission.can_write() => {}
                                     LiveShare::Granted(_) => {
                                         tracing::warn!(doc_id = %doc_id, "read-only share attempted a write");
@@ -906,8 +1120,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
             }
         }
     }
-    if let Some((share_id, session_id)) = registration {
-        state.hub.unregister_share_session(&share_id, session_id);
+    if let Some((share_id, socket_id)) = share_registration {
+        state.hub.unregister_share_session(&share_id, socket_id);
+    }
+    if let Some((session_id, socket_id)) = account_registration {
+        state.hub.unregister_account_session(&session_id, socket_id);
     }
     let _ = sink.close().await;
     tracing::debug!(doc_id = %doc_id, "sync session ended");

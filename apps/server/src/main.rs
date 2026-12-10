@@ -39,11 +39,14 @@ async fn main() -> ExitCode {
             "ZNOTES_ADMIN_TOKEN is not set: share creation and administration are disabled"
         );
     }
-    let state = Arc::new(AppState::new(
-        Arc::clone(&store),
-        config.admin_token.clone(),
-        config.max_message_bytes,
-    ));
+    let state = Arc::new(
+        AppState::new(
+            Arc::clone(&store),
+            config.admin_token.clone(),
+            config.max_message_bytes,
+        )
+        .with_trusted_proxy(config.trusted_proxy),
+    );
     // Close live share sessions as their TTL lapses, instead of waiting for the
     // next client frame or broadcast.
     ws::spawn_expiry_sweeper(Arc::clone(&state.hub));

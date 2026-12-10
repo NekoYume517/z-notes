@@ -182,8 +182,12 @@ where
     }
 }
 
-/// Best-effort client IP: honour `X-Forwarded-For` / `X-Real-IP` from a trusted
-/// reverse proxy, else the peer address.
+/// Client IP taken from the forwarded headers, if they are trusted.
+///
+/// `X-Forwarded-For` / `X-Real-IP` are attacker-controlled on a direct public
+/// connection: a client can put a new address in every request and the per-IP
+/// limiter would never see the same key twice. These headers are only read
+/// behind a trusted reverse proxy (see [`client_ip_string`]).
 fn forwarded_ip(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         if let Some(first) = value
@@ -203,12 +207,28 @@ fn forwarded_ip(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn client_ip_string(headers: &HeaderMap, peer: Option<IpAddr>) -> Option<String> {
-    forwarded_ip(headers).or_else(|| peer.map(|ip| ip.to_string()))
+/// Best-effort client IP for rate limiting and IP digests.
+///
+/// Forwarded headers are honoured **only** when `trust_forwarded` is set, which
+/// the operator signals by pointing the server at a trusted reverse proxy
+/// (`ZNOTES_TRUSTED_PROXY=true`). Otherwise the socket peer address is
+/// authoritative and any `X-Forwarded-For` / `X-Real-IP` value is ignored, so a
+/// direct client cannot spoof its address to bypass the per-IP limiter.
+fn client_ip_string(
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    trust_forwarded: bool,
+) -> Option<String> {
+    if trust_forwarded {
+        if let Some(ip) = forwarded_ip(headers) {
+            return Some(ip);
+        }
+    }
+    peer.map(|ip| ip.to_string())
 }
 
-fn client_key(headers: &HeaderMap, peer: Option<IpAddr>) -> String {
-    client_ip_string(headers, peer).unwrap_or_else(|| "unknown".to_string())
+fn client_key(headers: &HeaderMap, peer: Option<IpAddr>, trust_forwarded: bool) -> String {
+    client_ip_string(headers, peer, trust_forwarded).unwrap_or_else(|| "unknown".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -488,15 +508,79 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthContext
     })
 }
 
+/// Scope resolved for an account WebSocket connection (see
+/// [`authenticate_ws_token`]). A live socket is bound to one access token and
+/// the session it belongs to, so revocation and expiry can be re-checked on
+/// every frame and the matching sockets can be closed when the session dies.
+#[derive(Debug, Clone)]
+pub struct WsAccountScope {
+    /// Document the access token grants write access to.
+    pub doc_id: String,
+    /// Session the access token belongs to. Used to register the socket in the
+    /// hub and to close every socket of the session on logout / device kick.
+    pub session_id: String,
+    /// SHA-256 hash of the presented access token: a stable handle for
+    /// per-frame revalidation that never keeps the plaintext around.
+    pub token_hash: String,
+    /// Absolute expiry of the access token, so an idle socket can be closed
+    /// when its token lapses without waiting for a frame.
+    pub token_expires_at: i64,
+}
+
+/// Result of re-checking an account access token for a live socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTokenCheck {
+    /// The token and its session are still valid.
+    Active,
+    /// The token or its session was revoked (logout / device kick / reuse).
+    Revoked,
+    /// The access token's short lifetime has lapsed.
+    Expired,
+    /// Unknown token, or not an access token.
+    Unknown,
+}
+
+/// Re-read an account access token straight from the store and judge whether a
+/// live socket may keep using it.
+///
+/// This is the hard path used before every read delivery and every `Update`: a
+/// session that was revoked by logout or by a device kick, or a token whose
+/// 15-minute lifetime has passed, must not keep reading or writing. `Unavailable`
+/// style store errors are the caller's concern, not a policy verdict.
+pub fn check_live_token(
+    store: &Store,
+    token_hash: &str,
+    now: i64,
+) -> Result<LiveTokenCheck, StoreError> {
+    let Some(token) = store.get_token_by_hash(token_hash)? else {
+        return Ok(LiveTokenCheck::Unknown);
+    };
+    if token.kind != TokenKind::Access {
+        return Ok(LiveTokenCheck::Unknown);
+    }
+    if token.revoked {
+        return Ok(LiveTokenCheck::Revoked);
+    }
+    if token.expires_at <= now {
+        return Ok(LiveTokenCheck::Expired);
+    }
+    match store.get_session(&token.session_id)? {
+        Some(session) if !session.revoked => Ok(LiveTokenCheck::Active),
+        Some(_) => Ok(LiveTokenCheck::Revoked),
+        None => Ok(LiveTokenCheck::Unknown),
+    }
+}
+
 /// Resolve a bearer access token for the WebSocket upgrade path.
 ///
-/// Returns the account's user id plus the requested document, or an [`ApiError`]
-/// describing why the token is not acceptable. The token itself is never echoed.
+/// Returns the resolved [`WsAccountScope`] (document, session, token hash and
+/// expiry), or an [`ApiError`] describing why the token is not acceptable. The
+/// token plaintext itself is never echoed.
 pub fn authenticate_ws_token(
     state: &AppState,
     raw: &str,
     requested_doc: Option<&str>,
-) -> Result<String, ApiError> {
+) -> Result<WsAccountScope, ApiError> {
     if !is_access_token(raw) {
         return Err(invalid_token());
     }
@@ -522,7 +606,6 @@ pub fn authenticate_ws_token(
             "the session has been revoked",
         ));
     }
-    let _ = session.user_id;
     let doc = requested_doc
         .filter(|value| crate::valid_doc_id(value))
         .ok_or_else(|| {
@@ -531,7 +614,12 @@ pub fn authenticate_ws_token(
                 "query parameter `doc` is required for account connections",
             )
         })?;
-    Ok(doc.to_string())
+    Ok(WsAccountScope {
+        doc_id: doc.to_string(),
+        session_id: session.session_id,
+        token_hash: hash,
+        token_expires_at: token.expires_at,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -547,7 +635,7 @@ pub async fn register(
 ) -> Response {
     if !state
         .rate_limiter
-        .check(&client_key(&headers, peer), now_unix())
+        .check(&client_key(&headers, peer, state.trust_forwarded_headers), now_unix())
     {
         return rate_limited().into_response();
     }
@@ -597,7 +685,7 @@ pub async fn login(
 ) -> Response {
     if !state
         .rate_limiter
-        .check(&client_key(&headers, peer), now_unix())
+        .check(&client_key(&headers, peer, state.trust_forwarded_headers), now_unix())
     {
         return rate_limited().into_response();
     }
@@ -644,7 +732,7 @@ pub async fn login(
         .filter(|value| !value.is_empty())
         .unwrap_or("unknown")
         .to_string();
-    let ip_digest = client_ip_string(&headers, peer)
+    let ip_digest = client_ip_string(&headers, peer, state.trust_forwarded_headers)
         .and_then(|ip| state.store.ip_digest(&ip).ok());
     let device = match state.store.upsert_device(
         &user.user_id,
@@ -686,7 +774,7 @@ pub async fn refresh(
 ) -> Response {
     if !state
         .rate_limiter
-        .check(&client_key(&headers, peer), now_unix())
+        .check(&client_key(&headers, peer, state.trust_forwarded_headers), now_unix())
     {
         return rate_limited().into_response();
     }
@@ -701,7 +789,7 @@ pub async fn refresh(
     };
     match outcome {
         RefreshOutcome::Valid { session, .. } => {
-            let ip_digest = client_ip_string(&headers, peer)
+            let ip_digest = client_ip_string(&headers, peer, state.trust_forwarded_headers)
                 .and_then(|ip| state.store.ip_digest(&ip).ok());
             let _ = state.store.touch_device(
                 &session.user_id,
@@ -744,7 +832,12 @@ pub async fn logout(
         Err(err) => return err.into_response(),
     };
     match state.store.revoke_session(&context.session_id) {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // Take effect immediately: close the WebSocket sockets bound to this
+            // session, instead of waiting for the next frame or token expiry.
+            state.hub.close_account_session(&context.session_id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => ApiError::from(err).into_response(),
     }
 }

@@ -140,6 +140,11 @@ pub struct AppState {
     pub max_message_bytes: usize,
     /// Per-IP guard for the auth endpoints.
     pub rate_limiter: auth::RateLimiter,
+    /// Whether `X-Forwarded-For` / `X-Real-IP` may be trusted for the client
+    /// address. Off by default: a direct client can forge those headers, so the
+    /// socket peer is authoritative unless the operator declares the server sits
+    /// behind a trusted reverse proxy (`ZNOTES_TRUSTED_PROXY=true`).
+    pub trust_forwarded_headers: bool,
 }
 
 impl fmt::Debug for AppState {
@@ -147,6 +152,7 @@ impl fmt::Debug for AppState {
         f.debug_struct("AppState")
             .field("admin", &self.admin)
             .field("max_message_bytes", &self.max_message_bytes)
+            .field("trust_forwarded_headers", &self.trust_forwarded_headers)
             .finish_non_exhaustive()
     }
 }
@@ -168,7 +174,17 @@ impl AppState {
                 auth::RATE_LIMIT_PER_WINDOW,
                 auth::RATE_LIMIT_WINDOW_SECS,
             ),
+            trust_forwarded_headers: false,
         }
+    }
+
+    /// Declare whether forwarded client-IP headers may be trusted (see
+    /// [`AppState::trust_forwarded_headers`]). Builder form keeps the common
+    /// `new(store, admin, bytes)` call sites unchanged.
+    #[must_use]
+    pub fn with_trusted_proxy(mut self, trust: bool) -> Self {
+        self.trust_forwarded_headers = trust;
+        self
     }
 
     fn lock_docs(&self) -> std::sync::MutexGuard<'_, DocRegistry> {
@@ -306,6 +322,9 @@ pub struct Config {
     pub database: String,
     pub admin_token: Option<String>,
     pub max_message_bytes: usize,
+    /// Whether forwarded client-IP headers are trusted (set when running behind
+    /// a trusted reverse proxy). Defaults to `false`.
+    pub trusted_proxy: bool,
 }
 
 impl Config {
@@ -327,12 +346,31 @@ impl Config {
                 .map_err(|e| format!("ZNOTES_MAX_MESSAGE_BYTES must be an integer ({e})"))?,
             Err(_) => DEFAULT_MAX_MESSAGE_BYTES,
         };
+        let trusted_proxy = parse_bool_env("ZNOTES_TRUSTED_PROXY")?;
         Ok(Self {
             bind,
             database,
             admin_token,
             max_message_bytes: max_message_bytes.clamp(1024, MAX_MESSAGE_BYTES_LIMIT),
+            trusted_proxy,
         })
+    }
+}
+
+/// Parse a boolean-ish environment variable: `1`/`true`/`yes`/`on` (any case)
+/// enable it; `0`/`false`/`no`/`off` and an unset variable disable it. Any
+/// other value is a configuration error rather than a silent default, so a typo
+/// cannot leave forwarded headers trusted.
+fn parse_bool_env(name: &str) -> Result<bool, String> {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" | "" => Ok(false),
+            other => Err(format!(
+                "{name} must be one of true/false, 1/0, yes/no, on/off (got `{other}`)"
+            )),
+        },
+        Err(_) => Ok(false),
     }
 }
 

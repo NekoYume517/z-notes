@@ -102,14 +102,22 @@ pub async fn revoke_device(
         Err(err) => return ApiError::from(err).into_response(),
     }
     match state.store.revoke_device_sessions(&context.user_id, device_id) {
-        Ok(revoked_sessions) => (
-            StatusCode::OK,
-            Json(RevokeDeviceResponse {
-                device_id: device_id.to_string(),
-                revoked_sessions,
-            }),
-        )
-            .into_response(),
+        Ok(revoked) => {
+            // Close every live WebSocket of the revoked sessions so a kicked
+            // device stops reading and writing immediately, matching the way a
+            // revoked share closes its live sessions.
+            for session_id in &revoked {
+                state.hub.close_account_session(session_id);
+            }
+            (
+                StatusCode::OK,
+                Json(RevokeDeviceResponse {
+                    device_id: device_id.to_string(),
+                    revoked_sessions: revoked.len(),
+                }),
+            )
+                .into_response()
+        }
         Err(err) => ApiError::from(err).into_response(),
     }
 }

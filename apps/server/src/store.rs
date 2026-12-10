@@ -729,15 +729,53 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Revoke every session (and its tokens) belonging to one device.
+    /// Revoke every session (and its tokens) belonging to one device, returning
+    /// the ids of the sessions that were live (so the caller can close their
+    /// WebSocket sockets immediately).
     pub fn revoke_device_sessions(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let revoked: Vec<String> = {
+            let mut statement = conn.prepare(
+                "SELECT session_id FROM sessions
+                 WHERE user_id = ?1 AND device_id = ?2 AND revoked = 0",
+            )?;
+            let rows = statement.query_map(params![user_id, device_id], |row| row.get(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        revoke_device_locked(&conn, user_id, device_id)?;
+        Ok(revoked)
+    }
+
+    /// Force every access token issued for `(user_id, device_id)` to expire now.
+    ///
+    /// A test/lifecycle aid: it lets a session test exercise the "expired access
+    /// token closes the live socket" path without waiting out the 15-minute
+    /// lifetime. It only moves access tokens' expiry; refresh tokens and the
+    /// session row are untouched.
+    pub fn expire_access_tokens_for_device(
         &self,
         user_id: &str,
         device_id: &str,
     ) -> Result<usize, StoreError> {
         let conn = self.conn();
-        Ok(revoke_device_locked(&conn, user_id, device_id)?)
+        let changed = conn.execute(
+            "UPDATE tokens SET expires_at = ?3
+             WHERE kind = 'access' AND session_id IN (
+                 SELECT session_id FROM sessions WHERE user_id = ?1 AND device_id = ?2
+             )",
+            params![user_id, device_id, now_unix()],
+        )?;
+        Ok(changed)
     }
+
 
     /// A keyed, non-reversible digest of a client IP address. The key is a
     /// per-database random secret, so the raw address is never stored and the
