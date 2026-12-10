@@ -38,7 +38,11 @@
 //! * **note-relative (legacy)** — older import rows store `assets/x.png`. They
 //!   are resolved against the note's directory in both the importer layout
 //!   (slugged ancestors) and the exporter layout (sort-prefixed ancestors), so
-//!   data imported before the baseline fix is still recognized.
+//!   data imported before the baseline fix is still recognized. The lookup is
+//!   historical: a soft-deleted note (or deleted ancestors) still yields the
+//!   directory it occupied, because the row and its file survive in the trash
+//!   and must not be reported missing — or deleted by a forced cleanup — while
+//!   a restore could still need them (N65).
 //! * **absolute** — honoured as-is.
 //!
 //! The shape rule is deliberately strict: the vault-root fallback that the
@@ -501,8 +505,11 @@ impl<'a> NoteDirectories<'a> {
         }
     }
 
-    /// The note's directories, or `None` when the note is gone (a legacy
-    /// note-relative row then has no candidate and is reported missing).
+    /// The note's directories, or `None` when no node row exists any more (a
+    /// legacy note-relative row then has no candidate and is reported
+    /// missing). A soft-deleted note still resolves: its files stay on disk
+    /// while it sits in the trash, so the rows must keep counting them as
+    /// tracked (N65).
     fn get(&mut self, node_id: i64) -> Option<(String, String)> {
         if let Some(cached) = self.cache.get(&node_id) {
             return cached.clone();

@@ -66,10 +66,28 @@ function makeApi(): Recorder {
     entry(3, 2, 'note', 'Grandchild'),
   ];
 
+  /** `id` plus every row transitively parented under it. */
+  function subtreeIds(id: number): Set<number> {
+    const ids = new Set<number>([id]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const row of tree) {
+        const parent = row.node.parent_id;
+        if (parent !== null && ids.has(parent) && !ids.has(row.node.id)) {
+          ids.add(row.node.id);
+          grew = true;
+        }
+      }
+    }
+    return ids;
+  }
+
   const api: ExplorerApi = {
     async listTree() {
       calls.push('listTree');
-      return tree;
+      // The backend tree no longer contains a soft-deleted subtree.
+      return tree.filter((row) => !row.node.deleted);
     },
     async createNode(_db, parentId, nodeType, title) {
       calls.push('createNode');
@@ -87,8 +105,16 @@ function makeApi(): Recorder {
       calls.push('reorderNode');
       return node(id, null, 'folder', `sort-${newSort}`);
     },
-    async deleteNode() {
+    async deleteNode(_db, id) {
       calls.push('deleteNode');
+      // Mirror the backend: a soft delete removes the node and its whole
+      // subtree from the tree listing.
+      const gone = subtreeIds(id);
+      for (const row of tree) {
+        if (gone.has(row.node.id)) {
+          row.node.deleted = true;
+        }
+      }
       return true;
     },
     async createNote(_db, _parentId, title) {
@@ -256,5 +282,38 @@ describe('NotesStore mutations', () => {
 
     expect(store.selectedNoteId).toBeNull();
     expect(store.activeNote).toBeNull();
+  });
+
+  it('clears selection when an ancestor of the selection is deleted', async () => {
+    const { api } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    // Select the deepest row (folder 1 → note 2 → note 3) and open it.
+    store.selectNode(3);
+    await store.openNote(3);
+    expect(store.selectedNodeId).toBe(3);
+    expect(store.selectedNoteId).toBe(3);
+
+    // Deleting the root folder trashes the entire subtree.
+    await store.deleteNode(1);
+
+    expect(store.tree).toEqual([]);
+    expect(store.selectedNodeId).toBeNull();
+    expect(store.selectedNoteId).toBeNull();
+    expect(store.activeNote).toBeNull();
+  });
+
+  it('keeps a selection that is outside the deleted subtree', async () => {
+    const { api } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    store.selectNode(1);
+    await store.openNote(1);
+
+    await store.deleteNode(2);
+
+    expect(store.selectedNodeId).toBe(1);
+    expect(store.selectedNoteId).toBe(1);
+    expect(store.activeNote?.node.id).toBe(1);
   });
 });

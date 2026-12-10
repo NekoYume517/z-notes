@@ -29,8 +29,8 @@ use znotes_core::attachments::{
 use znotes_core::db::{self, open_db};
 use znotes_core::export::export_tree;
 use znotes_core::import::import_tree;
-use znotes_core::{note, tree};
 use znotes_core::vault::{Config, Vault};
+use znotes_core::{note, trash, tree};
 
 /* -------------------------------------------------------------------------- */
 /* Fixture                                                                     */
@@ -487,6 +487,68 @@ fn legacy_note_relative_rows_still_resolve_in_exported_directories() {
 
     let cleaned = cleanup_orphans_with(&fx.conn, &fx.vault, CleanupOptions { force: true }).unwrap();
     assert!(cleaned.removed.is_empty(), "cleanup deleted {:?}", cleaned.removed);
+    assert!(file.is_file());
+}
+
+/// N65: a legacy note-relative attachment row must keep resolving while its
+/// note (and its ancestors) sit in the trash.
+///
+/// The row and the file both survive a soft delete, so the reconciler has to
+/// reconstruct the directory the note occupied *before* the delete. Otherwise
+/// the row is reported missing, its file becomes untracked, and a forced
+/// cleanup deletes bytes that restoring the note still needs.
+#[test]
+fn soft_deleted_notes_keep_legacy_attachment_rows_tracked() {
+    let fx = fixture();
+    let folder = tree::create_node(&fx.conn, None, "folder", "Project").unwrap();
+    let nested = note::create_note(&fx.conn, Some(folder.id), "Nested", None).unwrap();
+
+    // Old import rows recorded `assets/pic.png` relative to the note file; the
+    // importer layout puts it under `notes/project/assets/`.
+    let file = fx
+        .vault
+        .join("notes")
+        .join("project")
+        .join("assets")
+        .join("pic.png");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"legacy-bytes").unwrap();
+    fx.conn
+        .execute(
+            "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
+             VALUES ('uid-trashed', ?1, 'hash-trashed', 'image/png', 12, 'assets/pic.png')",
+            params![nested.node.id],
+        )
+        .unwrap();
+
+    // Trash the whole folder, which soft-deletes the note and its ancestor.
+    let db_path = fx.vault.join(".znotes").join("index.db");
+    assert!(tree::delete_node(&fx.conn, &db_path, folder.id).unwrap());
+
+    // The historical directory still resolves, so neither direction is a
+    // orphan and a forced cleanup keeps the file.
+    let report = find_orphan_attachments(&fx.conn, &fx.vault).unwrap();
+    assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
+    assert!(report.untracked.is_empty(), "untracked: {:?}", report.untracked);
+
+    let cleaned = cleanup_orphans_with(&fx.conn, &fx.vault, CleanupOptions { force: true }).unwrap();
+    assert!(
+        cleaned.removed.is_empty(),
+        "cleanup deleted a file the trash still needs: {:?}",
+        cleaned.removed
+    );
+    assert!(file.is_file());
+
+    // Restoring brings the note back to the same directory, still clean.
+    trash::restore_node(&fx.conn, &db_path, &folder.uid).unwrap();
+    let row: String = fx
+        .conn
+        .query_row("SELECT path FROM attachments", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(row, "assets/pic.png");
+    let report = find_orphan_attachments(&fx.conn, &fx.vault).unwrap();
+    assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
+    assert!(report.untracked.is_empty(), "untracked: {:?}", report.untracked);
     assert!(file.is_file());
 }
 

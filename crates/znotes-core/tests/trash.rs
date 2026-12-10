@@ -21,7 +21,9 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use tempfile::tempdir;
+use znotes_core::attachments::import_attachment;
 use znotes_core::db::{self, open_db};
+use znotes_core::index::backlinks;
 use znotes_core::note;
 use znotes_core::trash;
 use znotes_core::tree;
@@ -350,6 +352,116 @@ fn delete_node_reports_false_for_unknown_or_already_trashed_nodes() {
     assert!(!tree::delete_node(&conn, &db_path, note.node.id).unwrap());
     assert!(!tree::delete_node(&conn, &db_path, 999_999).unwrap());
     assert_eq!(trash::list_trash(&db_path).unwrap().len(), 1);
+}
+
+/// N65: a soft delete only flips `nodes.deleted`; the attachment and link rows
+/// that hang off the note must survive, so a restore is byte-exact.
+#[test]
+fn soft_delete_keeps_attachment_and_link_rows_and_restore_resolves_backlinks() {
+    let (dir, db_path, conn) = temp_db();
+    let target = note::create_note(&conn, None, "目标", Some("正文")).unwrap();
+    let source = note::create_note(&conn, None, "来源", Some("参见 [[目标]]")).unwrap();
+    let block = source.blocks[0].id;
+    backlinks::reindex_block(&conn, block, "参见 [[目标]]").unwrap();
+    import_attachment(
+        &conn,
+        dir.path(),
+        source.node.id,
+        "notes",
+        "pic.png",
+        b"payload",
+    )
+    .unwrap();
+
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(backlinks::backlinks(&conn, target.node.id).unwrap().len(), 1);
+    assert_eq!(count("links"), 1);
+    assert_eq!(count("attachments"), 1);
+
+    assert!(tree::delete_node(&conn, &db_path, source.node.id).unwrap());
+
+    // The node is soft-deleted; nothing below it was touched.
+    assert!(db::get_node(&conn, source.node.id).unwrap().unwrap().deleted);
+    assert_eq!(count("links"), 1, "the link row must survive the trash");
+    assert_eq!(
+        count("attachments"),
+        1,
+        "the attachment row must survive the trash"
+    );
+    // While the source is trashed it is hidden from the backlink panel.
+    assert!(backlinks::backlinks(&conn, target.node.id).unwrap().is_empty());
+
+    trash::restore_node(&conn, &db_path, &source.node.uid).unwrap();
+
+    // The same rows resolve again after the restore.
+    assert_eq!(count("links"), 1);
+    assert_eq!(count("attachments"), 1);
+    let links = backlinks::backlinks(&conn, target.node.id).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].note_id, source.node.id);
+}
+
+/// N65: deleting a folder with `delete_node` and restoring it returns the whole
+/// subtree exactly as it was (positions, parents, titles and blocks).
+#[test]
+fn delete_node_then_restore_round_trips_the_whole_subtree() {
+    let (_dir, db_path, conn) = temp_db();
+    let root = tree::create_node(&conn, None, "folder", "资料").unwrap();
+    let child = tree::create_node(&conn, Some(root.id), "folder", "子目录").unwrap();
+    let note = note::create_note(&conn, Some(child.id), "笔记", Some("正文\n\n更多")).unwrap();
+    let sibling = note::create_note(&conn, None, "同层", Some("独立")).unwrap();
+
+    let shape = |conn: &Connection| -> Vec<(i64, Option<i64>, String, i64, i32)> {
+        tree::list_tree(conn)
+            .unwrap()
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.node.id,
+                    entry.node.parent_id,
+                    entry.node.title,
+                    entry.node.sort,
+                    entry.depth,
+                )
+            })
+            .collect()
+    };
+    let before_shape = shape(&conn);
+    let before_blocks = db::block::blocks_for_node(&conn, note.node.id).unwrap();
+    let before_created = db::get_node(&conn, root.id).unwrap().unwrap().created_at;
+
+    assert!(tree::delete_node(&conn, &db_path, root.id).unwrap());
+
+    // Every row of the subtree is still there, marked deleted; the sibling is
+    // unaffected and remains visible.
+    for id in [root.id, child.id, note.node.id] {
+        assert!(
+            db::get_node(&conn, id).unwrap().unwrap().deleted,
+            "node {id} must be soft-deleted, not removed"
+        );
+    }
+    assert_eq!(visible_ids(&conn), vec![sibling.node.id]);
+
+    let restored = trash::restore_node(&conn, &db_path, &root.uid).unwrap();
+    assert_eq!(restored.id, root.id);
+    assert_eq!(restored.parent_id, None);
+    assert_eq!(restored.title, "资料");
+    assert_eq!(restored.created_at, before_created);
+    assert!(!restored.deleted);
+
+    // The whole tree is back in the same order, at the same depths, with the
+    // same bodies.
+    assert_eq!(shape(&conn), before_shape);
+    assert_eq!(
+        db::block::blocks_for_node(&conn, note.node.id).unwrap(),
+        before_blocks
+    );
+    assert!(trash::list_trash(&db_path).unwrap().is_empty());
 }
 
 /// A delete-then-restore round trip through the public delete entry point

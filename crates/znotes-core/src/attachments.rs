@@ -476,12 +476,20 @@ pub fn note_directory(
 /// vault that was exported and re-imported before the import path baseline was
 /// fixed is still recognized. New import rows store vault-relative paths and
 /// need neither.
+///
+/// This is a **historical** lookup: unlike [`note_directory`], a soft-deleted
+/// node and soft-deleted ancestors are accepted (N65). A trashed note keeps
+/// its rows and its files on disk, and a legacy `assets/x.png` row still means
+/// the directory the note occupied when it was deleted. Rejecting the delete
+/// flag here used to make such rows look missing and their files untracked, so
+/// a forced cleanup could delete bytes that a restore then needed. Only the
+/// directory names are computed — no note content is read or returned.
 pub fn note_directory_variants(
     conn: &Connection,
     node_id: i64,
     notes_dir: &str,
 ) -> Result<(String, String), AttachmentError> {
-    let ancestors = ancestor_titles(conn, node_id)?;
+    let ancestors = ancestor_titles_including_deleted(conn, node_id)?;
     let refs: Vec<&str> = ancestors.iter().map(|(title, _)| title.as_str()).collect();
     let importer = note_directory_from_titles(notes_dir, &refs);
 
@@ -503,9 +511,33 @@ fn ancestor_titles(conn: &Connection, node_id: i64) -> Result<Vec<(String, i64)>
     let node = db::get_node(conn, node_id)?
         .filter(|node| !node.deleted)
         .ok_or(AttachmentError::NoteNotFound(node_id))?;
+    collect_ancestor_titles(conn, node.parent_id)
+}
 
+/// Ancestor `(title, sort)` pairs of a node that may itself be soft-deleted,
+/// ordered root-first.
+///
+/// Only [`note_directory_variants`] uses this, to reconstruct where a trashed
+/// note's legacy attachment rows used to live. Deleted ancestors are walked
+/// through as well: trashing a folder marks its whole subtree deleted, but the
+/// directory the snapshot will be restored into is unchanged. A row that has
+/// been hard-deleted is still [`AttachmentError::NoteNotFound`] — there is no
+/// history to reconstruct.
+fn ancestor_titles_including_deleted(
+    conn: &Connection,
+    node_id: i64,
+) -> Result<Vec<(String, i64)>, AttachmentError> {
+    let node = db::get_node(conn, node_id)?.ok_or(AttachmentError::NoteNotFound(node_id))?;
+    collect_ancestor_titles(conn, node.parent_id)
+}
+
+/// Walk `parent_id` up to the root, collecting each ancestor's title and sort.
+fn collect_ancestor_titles(
+    conn: &Connection,
+    parent_id: Option<i64>,
+) -> Result<Vec<(String, i64)>, AttachmentError> {
     let mut titles: Vec<(String, i64)> = Vec::new();
-    let mut current = node.parent_id;
+    let mut current = parent_id;
     let mut guard = 0usize;
     while let Some(parent_id) = current {
         guard += 1;

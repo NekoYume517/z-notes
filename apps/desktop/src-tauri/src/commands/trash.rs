@@ -12,6 +12,10 @@
 //! `ZNOTES_DB_PATH` (and for the `run` setup hook), and the frontend can invoke
 //! [`purge_trash`] explicitly. All three paths call the same core sweep.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -156,12 +160,38 @@ pub fn purge_trash(
 /* Startup                                                                     */
 /* -------------------------------------------------------------------------- */
 
+/// The canonical key a database is deduplicated by: its canonical path when it
+/// exists, otherwise the spelling the caller passed.
+fn sweep_key(db_path: &str) -> PathBuf {
+    std::fs::canonicalize(db_path).unwrap_or_else(|_| PathBuf::from(db_path))
+}
+
+/// Claim the one startup sweep slot for `db_path`; `false` when this process
+/// already scheduled one for the same database.
+///
+/// [`crate::commands::vault::open_vault`] succeeds on every call, including a
+/// re-open of the vault that is already current, so without this each call
+/// would spawn another background thread. The sweep itself is idempotent, but
+/// the thread is not free.
+fn claim_sweep_slot(db_path: &str) -> bool {
+    static SCHEDULED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let scheduled = SCHEDULED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut scheduled = scheduled
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    scheduled.insert(sweep_key(db_path))
+}
+
 /// Spawn the 30-day retention sweep on a background thread.
 ///
 /// Errors are logged rather than propagated: a startup sweep must never block
-/// or fail the app.
+/// or fail the app. Only the first call per index database in this process
+/// spawns a thread; later calls for the same path are no-ops.
 pub fn spawn_startup_trash_cleanup(db_path: impl Into<String>) {
     let db_path = db_path.into();
+    if !claim_sweep_slot(&db_path) {
+        return;
+    }
     std::thread::spawn(move || match open_db(&db_path) {
         Ok(conn) => {
             if let Err(error) = core_trash::cleanup_expired(&conn, &db_path) {
@@ -189,4 +219,51 @@ pub fn spawn_startup_cleanup_from_env() {
         return;
     }
     spawn_startup_trash_cleanup(path.to_string());
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tests                                                                       */
+/* -------------------------------------------------------------------------- */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `open_vault` may succeed repeatedly for the same vault; only the first
+    /// call may claim a sweep slot, and the claim follows canonical spellings.
+    #[test]
+    fn startup_sweep_is_claimed_once_per_database() {
+        let dir = std::env::temp_dir().join(format!(
+            "znotes-n65-sweep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        std::fs::write(&db, b"").unwrap();
+
+        let direct = db.to_string_lossy().into_owned();
+        let dotted = dir.join(".").join("index.db");
+        let dotted = dotted.to_string_lossy().into_owned();
+        let other = dir.join("other.db").to_string_lossy().into_owned();
+
+        assert!(claim_sweep_slot(&direct), "first open schedules the sweep");
+        assert!(
+            !claim_sweep_slot(&direct),
+            "a re-open of the same database must not spawn a second thread"
+        );
+        assert!(
+            !claim_sweep_slot(&dotted),
+            "a different spelling of the same path is the same database"
+        );
+        assert!(
+            claim_sweep_slot(&other),
+            "a different database gets its own sweep"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
