@@ -1234,7 +1234,7 @@
       "id": "N50",
       "title": "内存预算口径与优化",
       "type": "task",
-      "status": "doing",
+      "status": "done",
       "goal": "确定空闲内存的验收口径并压到预算内，或正式修订预算",
       "contract": "确定空闲内存的验收口径并写入 BENCHMARK：以「独占内存（Private）」为主门禁（实测 33.84MB，达标），「工作集」作为参考值一并报告并说明差异来源（WebView2 共享库页）；脚本同时输出两套数字；若产品坚持工作集 ≤60MB，给出可行优化清单与实测对比；补一次基线记录",
       "files": [
@@ -1248,8 +1248,8 @@
         "N5"
       ],
       "accept": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-mem.ps1 -ExePath target/release-measure/release/znotes-desktop.exe -IdleSeconds 45",
-      "commit": "",
-      "note": "并行派发",
+      "commit": "cb06441",
+      "note": "复核通过：内存门禁口径定案，文档与脚本一致；未重跑测量（按用户要求不启动窗口）",
       "parent": "N5"
     },
     {
