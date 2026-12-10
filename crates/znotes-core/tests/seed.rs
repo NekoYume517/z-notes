@@ -4,9 +4,11 @@
 //! `open_vault` command calls it right after the migrations run. The tests pin
 //! the contract:
 //!
-//! * an empty vault gets exactly the welcome and tutorial notes, welcome first;
-//! * a vault that already holds a live note is left untouched;
+//! * an empty vault gets exactly the welcome and tutorial notes, welcome first
+//!   in both the tree (`sort`) and the default list (`updated_at`);
+//! * a vault that already holds a node (live or soft-deleted) is left untouched;
 //! * repeated calls never duplicate the pair;
+//! * deleting both seeded notes does not bring them back on the next open;
 //! * the tutorial's `[[欢迎使用 Z-Notes]]` is indexed immediately;
 //! * both bodies stay inside the Markdown surface the editor round-trips.
 //!
@@ -51,13 +53,19 @@ fn live_note_count(conn: &Connection) -> i64 {
     .unwrap()
 }
 
-/// Titles in creation order, which is what the note list shows by default.
-fn titles(conn: &Connection) -> Vec<String> {
+/// Total `nodes` rows, soft-deleted included — the gate the seed now uses.
+fn node_count(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// Titles in the requested list order.
+fn titles(conn: &Connection, sort: NoteSort, desc: bool) -> Vec<String> {
     note::list_notes(
         conn,
         &NoteQuery {
-            sort: NoteSort::Created,
-            desc: false,
+            sort,
+            desc,
             limit: 50,
             cursor: None,
         },
@@ -67,6 +75,16 @@ fn titles(conn: &Connection) -> Vec<String> {
     .into_iter()
     .map(|summary| summary.title)
     .collect()
+}
+
+/// `(sort, updated_at)` for one node, read straight from the `nodes` row.
+fn sort_and_updated(conn: &Connection, id: i64) -> (i64, String) {
+    conn.query_row(
+        "SELECT sort, updated_at FROM nodes WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
 }
 
 /* -------------------------------------------------------------------------- */
@@ -94,11 +112,15 @@ fn an_empty_vault_gets_welcome_then_tutorial() {
     assert_eq!(tutorial.node.parent_id, None);
     assert!(
         welcome.node.sort < tutorial.node.sort,
-        "welcome ({}) must sort before tutorial ({})",
+        "welcome ({}) must sort before tutorial ({}) in the tree",
         welcome.node.sort,
         tutorial.node.sort
     );
-    assert_eq!(titles(&conn), [WELCOME_TITLE, TUTORIAL_TITLE]);
+    // Default list order is "recently updated, newest first".
+    assert_eq!(
+        titles(&conn, NoteSort::Updated, true),
+        [WELCOME_TITLE, TUTORIAL_TITLE]
+    );
     assert_eq!(live_note_count(&conn), 2);
 
     // Each note has the exact shape `blocksToMarkdown` expects: one Markdown
@@ -109,6 +131,39 @@ fn an_empty_vault_gets_welcome_then_tutorial() {
     assert_eq!(tutorial.blocks.len(), 1);
     assert_eq!(tutorial.blocks[0].block_type, "paragraph");
     assert_eq!(tutorial.blocks[0].content, TUTORIAL_BODY);
+}
+
+#[test]
+fn both_list_orders_put_welcome_first() {
+    let conn = mem_db();
+    let SeedOutcome::Seeded {
+        welcome_id,
+        tutorial_id,
+    } = seed::seed_if_empty(&conn).unwrap()
+    else {
+        panic!("expected a seeded vault");
+    };
+
+    // Two orders, read straight off the `nodes` rows:
+    // * tree view is ascending `sort` — welcome must be smaller;
+    // * default list is descending `updated_at` — welcome must be newer.
+    let (welcome_sort, welcome_updated) = sort_and_updated(&conn, welcome_id);
+    let (tutorial_sort, tutorial_updated) = sort_and_updated(&conn, tutorial_id);
+    assert!(
+        welcome_sort < tutorial_sort,
+        "tree order: welcome sort {welcome_sort} must be less than tutorial sort {tutorial_sort}"
+    );
+    assert!(
+        welcome_updated > tutorial_updated,
+        "list order: welcome updated_at {welcome_updated} must be newer than \
+         tutorial updated_at {tutorial_updated}"
+    );
+
+    // And the default list really renders that order.
+    assert_eq!(
+        titles(&conn, NoteSort::Updated, true),
+        [WELCOME_TITLE, TUTORIAL_TITLE]
+    );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -127,31 +182,37 @@ fn a_vault_with_one_note_is_skipped() {
     assert_eq!(outcome, SeedOutcome::Skipped { existing_notes: 1 });
 
     // Nothing was added, removed or renamed.
-    assert_eq!(titles(&conn), ["已有笔记"]);
+    assert_eq!(titles(&conn, NoteSort::Updated, true), ["已有笔记"]);
     assert_eq!(live_note_count(&conn), 1);
     assert!(note::get_note(&conn, existing).is_ok());
 }
 
 #[test]
-fn soft_deleted_notes_do_not_count_as_content() {
+fn deleting_both_seeded_notes_does_not_bring_them_back() {
     let conn = mem_db();
-    let deleted = note::create_note(&conn, None, "删掉的笔记", Some("body"))
-        .unwrap()
-        .node
-        .id;
-    conn.execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [deleted])
-        .unwrap();
+    let SeedOutcome::Seeded {
+        welcome_id,
+        tutorial_id,
+    } = seed::seed_if_empty(&conn).unwrap()
+    else {
+        panic!("expected a seeded vault");
+    };
 
-    // The gate is "no *live* note", so a vault whose only note is in the trash
-    // is still empty and gets the pair. This is the documented trade-off of
-    // using emptiness instead of a seeded marker: deleting both seeded notes
-    // makes the next open seed them again.
+    // Soft-delete both notes: they move to the trash but their rows remain.
+    conn.execute(
+        "UPDATE nodes SET deleted = 1 WHERE id IN (?1, ?2)",
+        [welcome_id, tutorial_id],
+    )
+    .unwrap();
+    assert_eq!(live_note_count(&conn), 0);
+
+    // The gate counts every `nodes` row (soft-deleted included), so the vault is
+    // "not new" and the pair must not be re-created on the next open.
     let outcome = seed::seed_if_empty(&conn).unwrap();
-    assert!(
-        matches!(outcome, SeedOutcome::Seeded { .. }),
-        "got {outcome:?}"
-    );
-    assert_eq!(titles(&conn), [WELCOME_TITLE, TUTORIAL_TITLE]);
+    assert_eq!(outcome, SeedOutcome::Skipped { existing_notes: 2 });
+    assert_eq!(node_count(&conn), 2, "the trash rows must not be replaced");
+    assert_eq!(live_note_count(&conn), 0, "nothing came back to the list");
+    assert!(titles(&conn, NoteSort::Updated, true).is_empty());
 }
 
 #[test]
@@ -180,7 +241,10 @@ fn repeated_calls_do_not_duplicate_the_pair() {
     let second = seed::seed_if_empty(&conn).unwrap();
     assert_eq!(second, SeedOutcome::Skipped { existing_notes: 2 });
     assert_eq!(live_note_count(&conn), 2);
-    assert_eq!(titles(&conn), [WELCOME_TITLE, TUTORIAL_TITLE]);
+    assert_eq!(
+        titles(&conn, NoteSort::Updated, true),
+        [WELCOME_TITLE, TUTORIAL_TITLE]
+    );
 
     let welcome_after = note::list_notes(
         &conn,
@@ -271,6 +335,8 @@ fn welcome_body_parses_and_covers_the_required_topics() {
         "3 秒找到任何笔记",
         "本地优先",
         "不需要联网",
+        "Markdown 保存",
+        "导出/导入",
         "Ctrl+P",
         "Ctrl+Shift+P",
         "Ctrl+Alt+L",
@@ -328,7 +394,10 @@ fn tutorial_body_parses_and_demonstrates_every_required_construct() {
         "`行内代码`",
         "](https://commonmark.org/help/)",
         "[[欢迎使用 Z-Notes]]",
-        "#教程 #入门",
+        "## 双链",
+        "## 标签",
+        "「标签」面板",
+        "普通文本",
         "附件",
         "搜索",
         "这篇笔记可以随便改，改坏了新建一篇即可",

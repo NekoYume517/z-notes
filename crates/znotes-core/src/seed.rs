@@ -1,26 +1,32 @@
 //! First-run content for a brand-new vault (N78).
 //!
 //! Opening an empty vault should not greet the user with a blank note list, so
-//! [`seed_if_empty`] writes two root notes the first time it sees a vault with
-//! no live notes:
+//! [`seed_if_empty`] writes two root notes the first time it sees a vault that
+//! has never held a single node:
 //!
 //! 1. **欢迎使用 Z-Notes** — the positioning (find any note in three seconds),
 //!    the local-first promise, the common shortcuts, and how to create and
 //!    search notes;
 //! 2. **使用教程（随便改）** — an editable sandbox that demonstrates every
 //!    Markdown construct the editor round-trips, a `[[…]]` link back to the
-//!    welcome note and a visible `#教程 #入门` tag line.
+//!    welcome note, and a short, honest note on where tags actually live.
 //!
 //! ## When it runs
 //!
-//! The gate is the one the contract names: the vault must have **no live
-//! note** (`SELECT COUNT(*) FROM nodes WHERE type = 'note' AND deleted = 0`).
-//! A vault that holds even one note is left byte-for-byte untouched and the
-//! call answers [`SeedOutcome::Skipped`]. Opening the same vault again is
-//! therefore a no-op.
+//! The gate is "this vault has **never held any node**": `SELECT COUNT(*) FROM
+//! nodes` must be `0`. That count includes soft-deleted rows (they are still in
+//! the trash table), so any vault that has ever been seeded or used answers
+//! [`SeedOutcome::Skipped`] and opening it again is a no-op.
 //!
-//! Idempotency deliberately uses **only that emptiness check** rather than an
-//! extra "seeded" marker:
+//! Counting every row — not just live notes — is what makes deletion stick.
+//! Deletion is a soft delete, so a user who removes both seeded notes still has
+//! their rows in the trash; a `deleted = 0` gate would call that vault empty
+//! again and re-create the pair on the next open. The trade-off is symmetric:
+//! once the trash is emptied the vault is still "not new", so it is not seeded
+//! again either — first-run content appears exactly once.
+//!
+//! Idempotency uses **only that emptiness check** rather than an extra
+//! "seeded" marker:
 //!
 //! * there is no schema column or settings table for it, and inventing one for
 //!   a one-shot tutorial would outlive the feature;
@@ -28,11 +34,6 @@
 //!   note rows themselves already travel and are the state the user sees;
 //! * the check is re-run under `BEGIN IMMEDIATE`, so two windows opening a
 //!   fresh vault at the same time cannot both write the pair.
-//!
-//! The trade-off is explicit: if the user deletes *both* seeded notes (a soft
-//! delete makes them invisible, so the vault is empty again), the next open
-//! recreates them. That is consistent with "seed an empty vault" and keeps the
-//! rule explainable without hidden state.
 //!
 //! ## Note shape
 //!
@@ -48,9 +49,10 @@
 //!
 //! Tags: [`crate::tags`] stores tag assignments in the `tags` multiselect
 //! attribute and on disk in frontmatter, not as an inline `#hashtag` rule the
-//! editor understands. The tutorial therefore carries the visible tag line
-//! `#教程 #入门` as ordinary text (stable under the Markdown round trip) and
-//! nothing is written into the tag index, so a brand-new vault's tag panel
+//! editor understands. The tutorial therefore never presents `#tag` as a way to
+//! create a tag: it says plainly that tags are created and filtered from the
+//! right-hand “标签” panel and that `#文字` typed in a body is still just text.
+//! Nothing is written into the tag index, so a brand-new vault's tag panel
 //! stays empty until the user creates a tag there.
 
 use rusqlite::{params, Connection};
@@ -70,7 +72,7 @@ pub const WELCOME_BODY: &str = r#"# 欢迎使用 Z-Notes
 Z-Notes 是一个本地优先的桌面笔记应用，帮你 **3 秒找到任何笔记**。
 
 - 笔记数据默认只保存在这台电脑上，不需要联网。
-- 每篇笔记都是普通的 Markdown 文本，随时可以备份或迁移。
+- 内容以 Markdown 保存，可整库导出/导入。
 
 ## 常用快捷键
 
@@ -131,11 +133,13 @@ function hello(name) {
 
 行内格式也可以直接写：**粗体**、*斜体*、`行内代码`，以及 [CommonMark 帮助](https://commonmark.org/help/)。
 
-## 双链与标签
+## 双链
 
-用双方括号把笔记标题包起来就是一条双链，例如 [[欢迎使用 Z-Notes]]。
+用双方括号把笔记标题包起来就是一条双链，例如 [[欢迎使用 Z-Notes]]。打开链接可以直接跳到那篇笔记，右侧的「反向链接」里也能看到是哪篇笔记引用了这一篇。
 
-#教程 #入门
+## 标签
+
+标签在右侧的「标签」面板里创建和筛选，和正文无关。直接在正文里敲 `#文字` 目前只会被当作普通文本，不会建出标签，也不会出现在标签面板里。
 
 ## 附件与搜索
 
@@ -148,26 +152,32 @@ function hello(name) {
 /// What one [`seed_if_empty`] call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedOutcome {
-    /// The vault had no live note; both notes were written.
+    /// The vault had never held a node; both notes were written.
     Seeded {
         /// Node id of the welcome note.
         welcome_id: i64,
         /// Node id of the tutorial note.
         tutorial_id: i64,
     },
-    /// The vault already held at least one live note; nothing was written.
+    /// The vault already held at least one node (live or in the trash);
+    /// nothing was written.
     Skipped {
-        /// How many live notes were already present.
+        /// How many nodes (`nodes` rows, soft-deleted included) were present.
         existing_notes: i64,
     },
 }
 
-/// Seed an empty vault with the welcome and tutorial notes.
+/// Seed a vault that has never held a node with the welcome and tutorial notes.
 ///
 /// The check and both inserts run in one `BEGIN IMMEDIATE` transaction, so a
 /// concurrent first open either sees this call's notes or this call sees the
-/// other's — never a half-written pair. The welcome note always sorts before
-/// the tutorial among the vault roots.
+/// other's — never a half-written pair.
+///
+/// Ordering covers both views. The welcome note carries the smaller `sort`, so
+/// the tree (ascending `sort`) shows it first. The tutorial is written first
+/// and the welcome note second — and its `updated_at` is stamped strictly later
+/// than the tutorial's — so the default "recently updated" list (descending
+/// `updated_at`) shows the welcome note first too.
 ///
 /// The seeded blocks are indexed after the commit so the tutorial's
 /// `[[欢迎使用 Z-Notes]]` resolves immediately (backlinks and the graph see it
@@ -177,7 +187,7 @@ pub enum SeedOutcome {
 pub fn seed_if_empty(conn: &Connection) -> TreeResult<SeedOutcome> {
     // Cheap read first: the common case on every later open is a non-empty
     // vault, which should not take the write lock at all.
-    let existing = live_note_count(conn)?;
+    let existing = node_count(conn)?;
     if existing > 0 {
         return Ok(SeedOutcome::Skipped {
             existing_notes: existing,
@@ -192,16 +202,33 @@ pub fn seed_if_empty(conn: &Connection) -> TreeResult<SeedOutcome> {
 
     // Re-check under the write lock: another window may have seeded between
     // the read above and this transaction.
-    let existing = live_note_count(&tx)?;
+    let existing = node_count(&tx)?;
     if existing > 0 {
         return Ok(SeedOutcome::Skipped {
             existing_notes: existing,
         });
     }
 
+    // Welcome gets the smaller `sort` (so it leads the tree), but the tutorial
+    // is inserted first and the welcome note second, then its `updated_at` is
+    // bumped past the tutorial's — so the default "recently updated" list also
+    // leads with the welcome note.
     let welcome_sort = next_root_sort(&tx)?;
-    let welcome_id = insert_note(&tx, WELCOME_TITLE, WELCOME_BODY, welcome_sort)?;
     let tutorial_id = insert_note(&tx, TUTORIAL_TITLE, TUTORIAL_BODY, welcome_sort + 1)?;
+    let welcome_id = insert_note(&tx, WELCOME_TITLE, WELCOME_BODY, welcome_sort)?;
+    // Guarantee a strictly newer `updated_at` on the welcome note even when both
+    // inserts land in the same millisecond.
+    tx.execute(
+        "UPDATE nodes SET updated_at = CASE \
+             WHEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') > \
+                  (SELECT updated_at FROM nodes WHERE id = ?1) \
+             THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             ELSE strftime('%Y-%m-%dT%H:%M:%fZ', \
+                  (SELECT updated_at FROM nodes WHERE id = ?1), '+0.001 seconds') \
+         END \
+         WHERE id = ?2",
+        params![tutorial_id, welcome_id],
+    )?;
     tx.commit()?;
 
     // `create_note` does not index its first block, so do it here: the tutorial
@@ -218,13 +245,9 @@ pub fn seed_if_empty(conn: &Connection) -> TreeResult<SeedOutcome> {
     })
 }
 
-/// Number of notes that are not soft-deleted.
-fn live_note_count(conn: &Connection) -> TreeResult<i64> {
-    let count = conn.query_row(
-        "SELECT COUNT(*) FROM nodes WHERE type = 'note' AND deleted = 0",
-        [],
-        |row| row.get(0),
-    )?;
+/// Total number of `nodes` rows, soft-deleted included.
+fn node_count(conn: &Connection) -> TreeResult<i64> {
+    let count = conn.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))?;
     Ok(count)
 }
 
