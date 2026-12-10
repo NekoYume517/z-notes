@@ -1,54 +1,69 @@
 <script lang="ts">
-  // Lazily loaded note summary shown when a backlink row is hovered (N17).
+  // Lazily loaded note summary shown when a note or `[[title]]` is hovered (N17,
+  // N72).
   //
-  // The preview fetches the target note only once it is actually shown, so a
-  // panel with many backlinks never loads bodies up front.
+  // The preview fetches the target only once the card is actually shown, so a
+  // panel with many backlinks never loads bodies up front. Two entry points:
+  //
+  // * `noteId` — a resolved note (backlinks panel, editor hover);
+  // * `title`  — raw `[[title]]` text (search results), resolved via
+  //   `linksApi.preview`.
+  //
+  // Every failure degrades silently: the card simply renders nothing, so a
+  // missing note or a backend hiccup never pops an error or blocks editing.
   import { linksApi } from './linksApi';
   import type { LinksApi, NotePreview } from './linksApi';
+  import { loadPreview, previewExcerptLabel, type PreviewRequest } from './preview';
 
   interface Props {
     dbPath: string;
-    noteId: number;
+    noteId?: number | null;
+    title?: string | null;
     api?: LinksApi;
   }
 
-  let { dbPath, noteId, api = linksApi }: Props = $props();
+  let { dbPath, noteId = null, title = null, api = linksApi }: Props = $props();
 
   let preview = $state<NotePreview | null>(null);
-  let error = $state<string | null>(null);
+  let settled = $state(false);
 
   $effect(() => {
     let cancelled = false;
     preview = null;
-    error = null;
-    void api
-      .notePreview(dbPath, noteId)
-      .then((result) => {
-        if (!cancelled) {
-          preview = result;
-        }
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled) {
-          error = cause instanceof Error ? cause.message : String(cause);
-        }
-      });
+    settled = false;
+    const request: PreviewRequest | null =
+      title !== null && title.trim().length > 0
+        ? { kind: 'title', title }
+        : noteId !== null && noteId !== undefined
+          ? { kind: 'id', noteId }
+          : null;
+    if (request === null) {
+      settled = true;
+      return () => {
+        cancelled = true;
+      };
+    }
+    void loadPreview(api, dbPath, request).then((result) => {
+      if (cancelled) return;
+      preview = result;
+      settled = true;
+    });
     return () => {
       cancelled = true;
     };
   });
 </script>
 
-<div class="hover-card" role="tooltip">
-  {#if error}
-    <p class="error">{error}</p>
-  {:else if preview}
+{#if preview}
+  <div class="hover-card" role="tooltip">
     <p class="title">{preview.title}</p>
-    <p class="excerpt">{preview.excerpt || '（暂无正文）'}</p>
-  {:else}
+    <p class="excerpt">{previewExcerptLabel(preview)}</p>
+  </div>
+{:else if !settled}
+  <div class="hover-card" role="tooltip">
     <p class="loading">加载预览…</p>
-  {/if}
-</div>
+  </div>
+{/if}
 
 <style>
   .hover-card {
@@ -68,15 +83,10 @@
   }
 
   .excerpt,
-  .loading,
-  .error {
+  .loading {
     margin: 0;
     color: var(--color-text-muted);
     font-size: var(--text-xs);
     line-height: 1.45;
-  }
-
-  .error {
-    color: var(--color-danger);
   }
 </style>

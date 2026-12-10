@@ -24,7 +24,7 @@ use super::AppError;
 /* Wire types                                                                  */
 /* -------------------------------------------------------------------------- */
 
-/// Which part of a note matched (`title` | `tag` | `body`).
+/// Which part of a note matched (`title` | `tag` | `body` | `attachment`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct SearchHitDto {
     /// Note id.
@@ -32,7 +32,7 @@ pub struct SearchHitDto {
     /// Stable node uid.
     pub uid: String,
     pub title: String,
-    /// `title` | `tag` | `body`.
+    /// `title` | `tag` | `body` | `attachment`.
     pub matched: String,
     /// Snippet around the matched span; matched text is wrapped in `[` `]`.
     pub snippet: String,

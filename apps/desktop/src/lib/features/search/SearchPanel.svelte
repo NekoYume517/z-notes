@@ -15,13 +15,15 @@
 
   import { ICONS } from '../../design/icon/icons';
   import type { SearchHitDto, SearchPageDto, TreeEntryDto } from '../../ipc/bindings';
+  import { linksApi } from '../links/linksApi';
+  import NoteHoverPreview from '../links/NoteHoverPreview.svelte';
   import { createSearchApi } from './searchApi';
   import { SearchRunner, SEARCH_DEBOUNCE_MS } from './searchController';
   import {
     directoryPath,
     EMPTY_RESULT_HINT,
+    highlightSnippetHtml,
     matchKindLabel,
-    parseSnippet,
     SYNTAX_HELP,
   } from './searchLogic';
 
@@ -45,6 +47,8 @@
   let error = $state<string | null>(null);
   let active = $state(0);
   let input = $state<HTMLInputElement | null>(null);
+  /** The result row whose hover preview is showing, or `null`. */
+  let previewHit = $state<SearchHitDto | null>(null);
 
   const runner = new SearchRunner({
     delay: SEARCH_DEBOUNCE_MS,
@@ -52,6 +56,7 @@
     onResult: (page: SearchPageDto) => {
       results = page.items;
       active = 0;
+      previewHit = null;
     },
     onLoading: (value) => {
       loading = value;
@@ -79,9 +84,32 @@
       results = [];
       loading = false;
       active = 0;
+      previewHit = null;
       return;
     }
     runner.schedule(value);
+  }
+
+  /**
+   * Delegated hover for result previews (N72).
+   *
+   * One listener on the listbox, not one per row: the innermost element under
+   * the pointer is walked up to its `[data-preview-index]` ancestor and that
+   * hit drives a single preview card. Search lives in its own modal overlay, so
+   * this never competes with the editor's `[[…]]` hover (a separate surface).
+   */
+  function handlePreviewOver(event: Event): void {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const row = target.closest('[data-preview-index]') as HTMLElement | null;
+    if (!row) return;
+    const hit = results[Number(row.dataset.previewIndex)];
+    if (hit && previewHit?.node_id !== hit.node_id) previewHit = hit;
+  }
+
+  /** Clear the preview when the pointer leaves the result list entirely. */
+  function handlePreviewLeave(): void {
+    previewHit = null;
   }
 
   function handleInput(event: Event): void {
@@ -198,9 +226,16 @@
     {:else if results.length === 0}
       <p class="search-status" role="status">{EMPTY_RESULT_HINT}</p>
     {:else}
-      <ul id={listId} class="search-list" role="listbox" aria-label="搜索结果">
+      <ul
+        id={listId}
+        class="search-list"
+        role="listbox"
+        aria-label="搜索结果"
+        onmouseover={handlePreviewOver}
+        onfocusin={handlePreviewOver}
+        onmouseleave={handlePreviewLeave}
+      >
         {#each results as hit, index (hit.node_id)}
-          {@const segments = parseSnippet(hit.snippet)}
           <li
             id={optionId(index)}
             class="search-option"
@@ -208,6 +243,7 @@
             role="option"
             aria-selected={index === activeIndex}
             tabindex="-1"
+            data-preview-index={index}
             onclick={() => choose(index)}
             onmouseenter={() => (active = index)}
             onkeydown={(event) => {
@@ -225,16 +261,18 @@
             </div>
             {#if hit.snippet}
               <p class="search-option-snippet">
-                {#each segments as segment, segmentIndex (segmentIndex)}
-                  {#if segment.hit}
-                    <mark class="search-match">{segment.text}</mark>
-                  {:else}
-                    {segment.text}
-                  {/if}
-                {/each}
+                <!-- highlightSnippetHtml escapes every text run before it
+                     inserts the trusted <mark> tags, so note bodies containing
+                     `<script>`/`&`/`<`/`>` render literally. -->
+                {@html highlightSnippetHtml(hit.snippet)}
               </p>
             {/if}
             <p class="search-option-dir">{directoryPath(tree, hit.node_id)}</p>
+            {#if previewHit?.node_id === hit.node_id}
+              <div class="search-preview">
+                <NoteHoverPreview {dbPath} title={hit.title} api={linksApi} />
+              </div>
+            {/if}
           </li>
         {/each}
       </ul>
@@ -343,6 +381,7 @@
   }
 
   .search-option {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -394,7 +433,9 @@
     white-space: nowrap;
   }
 
-  .search-match {
+  /* Injected by highlightSnippetHtml via {@html}, so it is outside Svelte's
+     scoped-CSS pass — target it globally. */
+  :global(.search-match) {
     background: var(--color-accent-soft, rgb(59 130 246 / 20%));
     color: var(--color-text, #e6e6e8);
     font-weight: var(--weight-semibold, 600);
@@ -408,6 +449,13 @@
     font-size: var(--text-xs, 11px);
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .search-preview {
+    position: absolute;
+    top: calc(100% - 2px);
+    left: var(--space-3, 12px);
+    z-index: 5;
   }
 
   .search-status {

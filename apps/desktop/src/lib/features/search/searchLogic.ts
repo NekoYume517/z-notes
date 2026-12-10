@@ -54,6 +54,46 @@ export function parseSnippet(marked: string): SnippetSegment[] {
   return segments;
 }
 
+/** HTML metacharacters that must be escaped before text enters markup. */
+const HTML_ESCAPES: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+/**
+ * Escape `& < > " '` so a string can be embedded in HTML as text.
+ *
+ * The snippet highlighter runs this over every text run *before* it inserts the
+ * trusted `<mark>` tags, so a note body containing `<script>`, `&`, `<` or `>`
+ * is displayed literally and can never break out of the text it belongs to.
+ */
+export function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (char) => HTML_ESCAPES[char] ?? char);
+}
+
+/**
+ * Render a `[` `]`-marked snippet as safe HTML with `<mark>` highlights.
+ *
+ * Each run is HTML-escaped first and only then wrapped in a trusted
+ * `<mark class="search-match">`; user content is never interpreted as markup.
+ * This is the string counterpart of the Svelte text-node renderer in
+ * {@link parseSnippet}; both share the same marker decoding, so a literal
+ * bracket run in the body can at worst be highlighted but can never inject
+ * tags (every `<`, `>`, `&` is escaped before a marker is added).
+ */
+export function highlightSnippetHtml(marked: string): string {
+  return parseSnippet(marked)
+    .map((segment) =>
+      segment.hit
+        ? `<mark class="search-match">${escapeHtml(segment.text)}</mark>`
+        : escapeHtml(segment.text),
+    )
+    .join('');
+}
+
 /** The text of the first highlighted span, or `null` when none is marked. */
 export function firstHighlight(marked: string): string | null {
   for (const segment of parseSnippet(marked)) {
@@ -64,10 +104,16 @@ export function firstHighlight(marked: string): string | null {
   return null;
 }
 
-/** Human label for the backend's `title` | `tag` | `body` match kind. */
+/**
+ * Human label for the backend's match kind.
+ *
+ * `title` / `tag` / `body` / `attachment` (an OCR attachment hit, N47) map to
+ * Chinese labels; any unknown kind degrades to `正文`.
+ */
 export function matchKindLabel(matched: string): string {
   if (matched === 'title') return '标题';
   if (matched === 'tag') return '标签';
+  if (matched === 'attachment') return '附件';
   return '正文';
 }
 

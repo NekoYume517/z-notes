@@ -9,6 +9,7 @@ import type {
   AppError,
   BacklinkDto,
   LinkCompletionDto,
+  NoteDto,
   UnresolvedLinkDto,
 } from '../../ipc/bindings';
 import { excerpt } from './linkLogic';
@@ -37,10 +38,30 @@ export interface LinksApi {
   retargetLinks(dbPath: string, noteId: number, oldTitle: string): Promise<number>;
   /** Lazily fetch a note's title and first-block excerpt for the hover card. */
   notePreview(dbPath: string, noteId: number): Promise<NotePreview>;
+  /**
+   * Resolve a `[[title]]` to its note's title + first-block excerpt, or `null`
+   * when no live note has that exact title (or the lookup fails).
+   *
+   * Optional so lightweight test doubles that only exercise the editor
+   * autocomplete need not implement it; the real {@link linksApi} always does.
+   * Never throws — a missing note and any backend error both yield `null`, so a
+   * hover preview can degrade silently without surfacing an error.
+   */
+  preview?(dbPath: string, title: string): Promise<NotePreview | null>;
 }
 
 /** Build a `LinksApi` over the real generated Tauri commands. */
 export function createLinksApi(): LinksApi {
+  /** Turn a fetched note into the compact hover-card summary. */
+  function toPreview(note: NoteDto): NotePreview {
+    const body = note.blocks.find((block) => block.content.trim() !== '');
+    return {
+      id: note.node.id,
+      title: note.node.title,
+      excerpt: excerpt(body?.content ?? ''),
+    };
+  }
+
   return {
     async listBacklinks(dbPath, noteId) {
       return unwrap(await commands.listBacklinks(dbPath, noteId));
@@ -55,13 +76,24 @@ export function createLinksApi(): LinksApi {
       return unwrap(await commands.retargetLinks(dbPath, noteId, oldTitle));
     },
     async notePreview(dbPath, noteId) {
-      const note = unwrap(await commands.getNote(dbPath, noteId));
-      const body = note.blocks.find((block) => block.content.trim() !== '');
-      return {
-        id: note.node.id,
-        title: note.node.title,
-        excerpt: excerpt(body?.content ?? ''),
-      };
+      return toPreview(unwrap(await commands.getNote(dbPath, noteId)));
+    },
+    async preview(dbPath, title) {
+      const needle = title.trim();
+      if (needle.length === 0) return null;
+      try {
+        // Wiki links resolve by exact (case-insensitive) title, matching how
+        // the backlink scanner and the editor hover resolve `[[Title]]`.
+        const items = unwrap(await commands.completeLinks(dbPath, needle, 16));
+        const exact = items.find(
+          (item) => item.title.trim().toLowerCase() === needle.toLowerCase(),
+        );
+        if (!exact) return null;
+        return toPreview(unwrap(await commands.getNote(dbPath, exact.note_id)));
+      } catch {
+        // Silent degradation: a failed lookup simply shows no card.
+        return null;
+      }
     },
   };
 }

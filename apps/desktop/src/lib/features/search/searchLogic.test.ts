@@ -4,7 +4,9 @@ import {
   EMPTY_RESULT_HINT,
   SYNTAX_HELP,
   directoryPath,
+  escapeHtml,
   firstHighlight,
+  highlightSnippetHtml,
   matchKindLabel,
   parseSnippet,
   type TreeEntryLike,
@@ -57,6 +59,10 @@ describe('matchKindLabel', () => {
     expect(matchKindLabel('body')).toBe('正文');
     expect(matchKindLabel('anything-else')).toBe('正文');
   });
+
+  it('labels OCR attachment hits (N47) instead of falling back to 正文', () => {
+    expect(matchKindLabel('attachment')).toBe('附件');
+  });
 });
 
 describe('directoryPath', () => {
@@ -96,5 +102,57 @@ describe('help copy', () => {
     expect(SYNTAX_HELP).toContain('path:');
     expect(SYNTAX_HELP).toContain('ext:');
     expect(SYNTAX_HELP).not.toContain('\n');
+  });
+});
+
+describe('escapeHtml', () => {
+  it('escapes every HTML metacharacter', () => {
+    expect(escapeHtml(`<script>alert("x & y")</script>`)).toBe(
+      '&lt;script&gt;alert(&quot;x &amp; y&quot;)&lt;/script&gt;',
+    );
+    expect(escapeHtml(`it's <b>`)).toBe('it&#39;s &lt;b&gt;');
+  });
+
+  it('leaves ordinary text (including brackets) untouched', () => {
+    expect(escapeHtml('普通 [文字] 100%')).toBe('普通 [文字] 100%');
+  });
+});
+
+describe('highlightSnippetHtml', () => {
+  /** Only `<mark class="search-match">` / `</mark>` tags may survive. */
+  const OTHER_TAG = /<(?!\/?mark\b)/;
+
+  it('escapes injected markup before inserting highlight tags', () => {
+    const html = highlightSnippetHtml('x [<img src=x onerror=alert(1)>] y');
+    expect(html).toContain('<mark class="search-match">&lt;img src=x onerror=alert(1)&gt;</mark>');
+    expect(html).not.toMatch(OTHER_TAG);
+  });
+
+  it('escapes & < > in plain runs', () => {
+    expect(highlightSnippetHtml('a & b < c > d')).toBe('a &amp; b &lt; c &gt; d');
+  });
+
+  it('renders several merged spans and keeps inter-span text', () => {
+    expect(highlightSnippetHtml('[alpha][beta] gap [gamma]')).toBe(
+      '<mark class="search-match">alpha</mark>' +
+        '<mark class="search-match">beta</mark>' +
+        ' gap ' +
+        '<mark class="search-match">gamma</mark>',
+    );
+  });
+
+  it('highlights CJK text without splitting characters', () => {
+    expect(highlightSnippetHtml('前缀[搜索引擎]后缀')).toBe(
+      '前缀<mark class="search-match">搜索引擎</mark>后缀',
+    );
+  });
+
+  it('is tolerant of literal square brackets in the body and never injects tags', () => {
+    // Unbalanced brackets stay literal; a balanced pair is treated as a marker
+    // by the tolerant parser but is still fully escaped, so no tag leaks.
+    const html = highlightSnippetHtml('array[0] ok ] tail');
+    expect(html).toContain('ok');
+    expect(html).toContain(']');
+    expect(html).not.toMatch(OTHER_TAG);
   });
 });

@@ -40,10 +40,24 @@ describe('SearchPanel structure', () => {
   });
 
   it('renders title, highlighted snippet, directory and match tier', () => {
-    expect(SOURCE).toContain('parseSnippet(hit.snippet)');
-    expect(SOURCE).toContain('<mark class="search-match">');
+    expect(SOURCE).toContain('highlightSnippetHtml(hit.snippet)');
     expect(SOURCE).toContain('matchKindLabel(hit.matched)');
     expect(SOURCE).toContain('directoryPath(tree, hit.node_id)');
+  });
+
+  it('highlights snippets through the escaping helper, never raw innerHTML', () => {
+    // The snippet markup comes from `highlightSnippetHtml`, which escapes each
+    // text run before it inserts the trusted <mark> tags. The old per-segment
+    // loop that interpolated the raw text is gone.
+    expect(SOURCE).toContain('{@html highlightSnippetHtml(hit.snippet)}');
+    expect(SOURCE).not.toContain('<mark class="search-match">{segment.text}');
+  });
+
+  it('shows a hover preview for a result via delegated events (N72)', () => {
+    expect(SOURCE).toContain('data-preview-index');
+    expect(SOURCE).toContain('onmouseover={handlePreviewOver}');
+    expect(SOURCE).toContain('<NoteHoverPreview');
+    expect(SOURCE).toContain('title={hit.title}');
   });
 
   it('offers an actionable empty hint and one-line grammar help', () => {
