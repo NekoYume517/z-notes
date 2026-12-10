@@ -86,13 +86,13 @@
 //! [`OVERFETCH_MAX`] (`10_401` rows).
 //!
 //! That retry is a hard ceiling, and it is the documented limit of this
-//! design: if **more than `10_401`** deleted notes or folders match the query
-//! *and all of them rank ahead of the live notes*, the live notes past that
-//! prefix are never reached, so a page can come back empty even though live
-//! matches exist. The ceiling is deliberately tied to the deepest addressable
-//! cursor ([`MAX_CURSOR`] = `MAX_OFFSET + MAX_LIMIT` = `10_200`; with the
-//! extra +1 probe the over-fetch is `10_401`), so it hides nothing a caller
-//! could otherwise page to. This behaviour is pinned by
+//! design: if **at least `10_401` (≥ `10_401`)** deleted notes or folders match
+//! the query *and all of them rank ahead of the live notes*, the live notes
+//! past that prefix are never reached, so a page can come back empty even
+//! though live matches exist. The ceiling is deliberately tied to the deepest
+//! addressable cursor ([`MAX_CURSOR`] = `MAX_OFFSET + MAX_LIMIT` = `10_200`;
+//! the over-fetch is `MAX_CURSOR + MAX_LIMIT + 1` = `10_401`), so it hides
+//! nothing a caller could otherwise page to. This behaviour is pinned by
 //! `deleted_prefix_beyond_overfetch_max_hides_live_results` in
 //! `tests/search_fts.rs`; it is a contract, not a bug to "fix" by re-joining
 //! the rank scan.
@@ -207,10 +207,10 @@ pub struct SearchHit {
 /// unusable cursor and never pages deeper than `MAX_OFFSET + MAX_LIMIT`.
 ///
 /// The candidate window that backs those pages is capped at `10_401` rows (see
-/// the module docs on the filtered-row ceiling). If more than `10_401` deleted
-/// notes or folders match the query and all rank ahead of the live notes, some
-/// live matches are unreachable — the page can be empty even though live
-/// matches exist. This is the documented limit of the current
+/// the module docs on the filtered-row ceiling). If at least `10_401`
+/// (≥ `10_401`) deleted notes or folders match the query and all rank ahead of
+/// the live notes, some live matches are unreachable — the page can be empty
+/// even though live matches exist. This is the documented limit of the current
 /// (never-re-join-the-rank-scan) design, not a defect: it sits exactly at the
 /// deepest cursor a caller could page to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
