@@ -35,6 +35,14 @@ describe('NoteList list semantics', () => {
     expect(source).toContain('scrollRowIntoView(next)');
   });
 
+  it('never points aria-activedescendant at an unrendered row', () => {
+    expect(source).toContain('const activeDescendant');
+    expect(source).toContain('index < win.start || index >= win.end');
+    // Selection changes scroll the row into the mounted window.
+    expect(source).toContain('$effect(');
+    expect(source).toContain('scrollRowIntoView(index)');
+  });
+
   it('keeps the rename/delete actions outside the option role', () => {
     const option = source.split('role="option"')[1].split('</button>')[0];
     expect(option).not.toContain('renameNote');

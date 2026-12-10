@@ -65,6 +65,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::write::list_drafts,
             crate::commands::search::search,
             crate::commands::vault::open_vault,
+            crate::commands::vault::open_external,
             crate::commands::trash::list_trash,
             crate::commands::trash::trash_node,
             crate::commands::trash::restore_trash,

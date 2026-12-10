@@ -207,6 +207,16 @@ export const commands = {
 	 * [`AppState`]. Repeated calls for the same directory are idempotent.
 	 */
 	openVault: (path: string | null, options?: InvokeOptions) => typedError<VaultInfoDto, AppError_Serialize>(__TAURI_INVOKE("open_vault", { path }, options)),
+	/**
+	 * Open a file with the OS default program, but only inside the open vault.
+	 * 
+	 * Attachment cards resolve their `asset:` URL back to a filesystem path and
+	 * hand it here. `tauri-plugin-opener`'s `open_path` command enforces the
+	 * static scope from `capabilities/default.json`, which cannot include a vault
+	 * the user picked at runtime; the app-owned check below is the authority
+	 * instead: the canonical target must lie inside the canonical vault root.
+	 */
+	openExternal: (path: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("open_external", { path }, options)),
 	/** List every recoverable item, newest deletion first. */
 	listTrash: (dbPath: string, options?: InvokeOptions) => typedError<TrashEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_trash", { dbPath }, options)),
 	/** Soft-delete a node and its subtree into `.znotes/trash`. */

@@ -909,9 +909,17 @@ describe('AppShell N43 rework contracts', () => {
     expect(APP_SHELL_SOURCE).toContain('onDraftChange={handleSourceDraftChange}');
     expect(APP_SHELL_SOURCE).toContain('function handleSourceDraftChange');
     expect(APP_SHELL_SOURCE).toContain('sourceModeRef?.currentMarkdown?.()');
+    // A draft that only changes formatting leaves the document equal, so the
+    // trigger is text ≠ last saved text, never document equality alone.
+    expect(APP_SHELL_SOURCE).toContain('controller.lastSavedContent');
+    expect(APP_SHELL_SOURCE).toContain('controller.change()');
+    expect(APP_SHELL_SOURCE).toContain('initialContent: markdownFromBlocks(note.blocks)');
     expect(APP_SHELL_SOURCE).toContain('controller.flush().finally(() => controller.dispose())');
-    // The unmount/close path leaves source mode before the flush.
-    expect(APP_SHELL_SOURCE).toContain('if (sourceView) sourceModeRef?.toggleSource?.();');
+    // The unmount/close path saves a dirty source draft while its raw text is
+    // still authoritative, then leaves source mode.
+    expect(APP_SHELL_SOURCE).toContain('function flushSourceDraftBeforeExit');
+    expect(APP_SHELL_SOURCE).toContain('void controller.flush()');
+    expect(APP_SHELL_SOURCE).toContain('flushSourceDraftBeforeExit();');
   });
 
   it('surfaces a failed editor/markdown load instead of the empty placeholder', () => {

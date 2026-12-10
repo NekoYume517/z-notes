@@ -343,6 +343,14 @@ export interface AutosaveOptions {
   getContent: () => string;
   /** Version the note was loaded at; `null` when unknown. */
   version?: string | null;
+  /**
+   * Text the note was loaded with.
+   *
+   * Seeding the "last saved" baseline from the load (instead of `null`) means
+   * a source-mode draft is only treated as a change when it actually differs
+   * from what is on disk.
+   */
+  initialContent?: string | null;
   debounceMs?: number;
   snapshotMs?: number;
   timers?: AutosaveTimers;
@@ -350,14 +358,24 @@ export interface AutosaveOptions {
   onState?: (state: SaveState) => void;
   /**
    * Reload the note from the backend and put it into the editor. Used by
-   * [`Autosave.discardLocal`]; resolves with the reloaded version.
+   * [`Autosave.discardLocal`]; resolves with the reloaded version and, when
+   * available, its text so the saved-content baseline follows the reload.
    */
-  reload?: () => Promise<{ version: string } | null>;
+  reload?: () => Promise<{ version: string; content?: string } | null>;
 }
 
 /** The autosave controller handed to the editor. */
 export interface Autosave {
   readonly state: SaveState;
+  /**
+   * Text of the last successful write (or the loaded baseline), `null` until
+   * either is known.
+   *
+   * Hosts that save while the document structure is unchanged — e.g. the
+   * Markdown-source view where only whitespace or delimiter style can differ —
+   * compare their draft against this text instead of the parsed document.
+   */
+  readonly lastSavedContent: string | null;
   subscribe(listener: (state: SaveState) => void): () => void;
   /** Report a document change; schedules the debounced save and snapshots. */
   change(): void;
@@ -393,6 +411,7 @@ export function createAutosave(options: AutosaveOptions): Autosave {
   const timers = options.timers ?? DEFAULT_TIMERS;
 
   let state = initialSaveState(options.version ?? null);
+  let lastSavedContent: string | null = options.initialContent ?? null;
   let debounceTimer: unknown = null;
   let snapshotTimer: unknown = null;
   let inFlight: Promise<void> | null = null;
@@ -477,6 +496,7 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     const current = (async () => {
       try {
         const result = await options.backend.save(content, expected);
+        lastSavedContent = content;
         dispatch({ type: 'save-succeeded', revision, version: result.version });
         if (!isSavePending(state)) {
           stopSnapshot();
@@ -549,7 +569,10 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     let version = remoteVersion;
     if (options.reload) {
       const loaded = await options.reload();
-      if (loaded) version = loaded.version;
+      if (loaded) {
+        version = loaded.version;
+        if (typeof loaded.content === 'string') lastSavedContent = loaded.content;
+      }
     }
     stopSnapshot();
     await bestEffort(() => options.backend.deleteDraft());
@@ -577,6 +600,9 @@ export function createAutosave(options: AutosaveOptions): Autosave {
   return {
     get state() {
       return state;
+    },
+    get lastSavedContent() {
+      return lastSavedContent;
     },
     subscribe(listener) {
       listeners.add(listener);

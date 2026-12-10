@@ -343,6 +343,34 @@ describe('debounced saving', () => {
     expect(h.autosave.state.status).toBe('saved');
   });
 
+  it('tracks the text of the last successful write, seeded from the load', async () => {
+    const h = harness({ initialContent: 'loaded' });
+    expect(h.autosave.lastSavedContent).toBe('loaded');
+
+    h.setContent('edited');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(h.autosave.lastSavedContent).toBe('edited');
+  });
+
+  it('leaves the saved-content baseline untouched when a save fails', async () => {
+    const h = harness({
+      initialContent: 'on disk',
+      save: async () => {
+        throw new Error('disk full');
+      },
+    });
+    h.setContent('unsaved');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(h.autosave.state.status).toBe('error');
+    expect(h.autosave.lastSavedContent).toBe('on disk');
+  });
+
   it('carries the version returned by the previous save', async () => {
     const h = harness();
     h.setContent('one');

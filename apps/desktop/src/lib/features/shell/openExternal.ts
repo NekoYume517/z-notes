@@ -3,17 +3,23 @@
  *
  * The webview must not use `window.open` for this: Tauri 2's `OnNewWindow`
  * handler defaults to `Deny`, so wry marks the event handled and the packaged
- * app silently does nothing. The supported path is `tauri-plugin-opener`:
+ * app silently does nothing. The supported paths are the opener plugin for
+ * web links and the app's vault-checked command for local files:
  *
  * * `asset:` URLs (and Tauri's Windows `http://asset.localhost/...` spelling)
- *   are decoded back to a filesystem path and opened with `openPath`, so PDF /
- *   audio / video cards reach the user's default application;
+ *   are decoded back to a filesystem path and opened through the app's own
+ *   `open_external` command, so PDF / audio / video cards reach the user's
+ *   default application. That command (unlike the plugin's `open_path`) checks
+ *   the path against the vault opened at runtime, so a custom vault path is
+ *   not blocked by a static capability scope;
  * * every other URL (`https:`, `mailto:`, `tel:`) goes through `openUrl`.
  *
  * The pure URL → path conversion is exported so the contract is unit-tested
  * without a Tauri host.
  */
-import { openPath, openUrl } from '@tauri-apps/plugin-opener';
+import { openUrl } from '@tauri-apps/plugin-opener';
+
+import { commands } from '../../ipc/bindings';
 
 /**
  * Decode a Tauri asset URL into the file path it was created from.
@@ -58,7 +64,8 @@ export function assetUrlToFilePath(url: string): string | null {
 export async function openExternal(url: string): Promise<void> {
   const filePath = assetUrlToFilePath(url);
   if (filePath !== null) {
-    await openPath(filePath);
+    const envelope = await commands.openExternal(filePath);
+    if (envelope.status === 'error') throw new Error(envelope.error.message);
     return;
   }
   await openUrl(url);

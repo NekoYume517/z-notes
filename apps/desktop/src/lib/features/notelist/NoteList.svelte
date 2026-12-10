@@ -45,6 +45,43 @@
   );
   const visible = $derived(store.notes.slice(win.start, win.end));
 
+  /**
+   * The id for `aria-activedescendant`, only while that row is rendered.
+   *
+   * The list is virtualized, so the selected note can sit outside the window
+   * (e.g. after loading a saved selection). Pointing the listbox at a row id
+   * that is not in the DOM is an accessibility error; the effect below then
+   * scrolls the row into the window, which makes the id valid again.
+   */
+  const activeDescendant = $derived.by(() => {
+    const id = store.selectedNoteId;
+    if (id === null) return undefined;
+    const index = store.notes.findIndex((note) => note.id === id);
+    if (index < 0 || index < win.start || index >= win.end) return undefined;
+    return `note-option-${id}`;
+  });
+
+  /**
+   * Selection we already brought into view. Plain (non-reactive) state: it
+   * only stops the effect from fighting a user who scrolled away from the
+   * selected row, and from re-scrolling when a page of rows loads.
+   */
+  let scrolledSelection: number | null = null;
+
+  /** Keep the keyboard cursor (and any restored selection) inside the window. */
+  $effect(() => {
+    const id = store.selectedNoteId;
+    const index = id === null ? -1 : store.notes.findIndex((note) => note.id === id);
+    if (id === null) {
+      scrolledSelection = null;
+      return;
+    }
+    if (id === scrolledSelection) return;
+    if (index < 0) return; // rows not loaded yet; reruns when they arrive
+    scrolledSelection = id;
+    scrollRowIntoView(index);
+  });
+
   function measure(): void {
     if (viewportEl) {
       viewportHeight = viewportEl.clientHeight;
@@ -191,9 +228,7 @@
         style="height: {win.totalHeight}px"
         role="listbox"
         aria-label="笔记列表"
-        aria-activedescendant={store.selectedNoteId === null
-          ? undefined
-          : `note-option-${store.selectedNoteId}`}
+        aria-activedescendant={activeDescendant}
         tabindex="0"
         onkeydown={handleListKeydown}
       >

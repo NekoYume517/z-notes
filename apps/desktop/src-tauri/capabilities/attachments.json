@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "attachments",
-  "description": "Attachment import in the editor: listen for native drag/drop events (tauri://drag-drop). The asset protocol that displays imported files is scoped to the vault directory in tauri.conf.json (app.security.assetProtocol.scope) and needs no capability permission.",
+  "description": "Attachment import in the editor: listen for native drag/drop events (tauri://drag-drop). The asset protocol that displays imported files is scoped statically to the known vault directories in tauri.conf.json (app.security.assetProtocol.scope) and widened at runtime to the real vault root by `open_vault`, so a custom vault path also renders inline; it needs no capability permission.",
   "windows": ["main"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

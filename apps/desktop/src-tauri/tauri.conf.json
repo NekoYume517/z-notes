@@ -28,6 +28,7 @@
         "enable": true,
         "scope": {
           "allow": [
+            "$APPDATA/vault/**",
             "$DOCUMENT/Z-Notes/**",
             "$HOME/Z-Notes/**"
           ]

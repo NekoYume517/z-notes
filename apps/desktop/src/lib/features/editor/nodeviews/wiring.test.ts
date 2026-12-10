@@ -83,6 +83,9 @@ describe('asset protocol configuration', () => {
       : ((scope as { allow?: unknown } | undefined)?.allow as string[] | undefined);
     expect(Array.isArray(patterns)).toBe(true);
     expect(patterns!.length).toBeGreaterThan(0);
+    // The out-of-the-box vault lives under the app-data dir; without it every
+    // inline image/PDF preview 403s on a default install.
+    expect(patterns).toContain('$APPDATA/vault/**');
     for (const pattern of patterns!) {
       // A bare `**`, `$HOME/**` or a drive root would expose the whole machine.
       expect(pattern).not.toMatch(/^\*\*$/);

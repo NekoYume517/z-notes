@@ -351,6 +351,10 @@
     const controller = createAutosave({
       backend: createTauriAutosaveBackend(path, noteId),
       version: note.node.updated_at,
+      // The baseline the source-mode draft is compared against: a draft that
+      // differs from the text on disk is a change even when it parses to the
+      // same document (blank lines, `*` vs `-`, table alignment).
+      initialContent: markdownFromBlocks(note.blocks),
       getContent: () => {
         // While the source view is open its raw text is authoritative: it is
         // what the user sees, including keystrokes newer than the debounced
@@ -367,7 +371,10 @@
         const reloaded = await notes.openNote(noteId);
         if (!reloaded) return null;
         await loadNoteDocument(reloaded, { recreateAutosave: false });
-        return { version: reloaded.node.updated_at };
+        return {
+          version: reloaded.node.updated_at,
+          content: markdownFromBlocks(reloaded.blocks),
+        };
       },
     });
     autosave = controller;
@@ -380,8 +387,29 @@
    */
   async function exitSourceModeIfNeeded(): Promise<void> {
     if (!sourceView) return;
-    sourceModeRef?.toggleSource?.();
+    flushSourceDraftBeforeExit();
     await tick();
+  }
+
+  /**
+   * Persist a source draft that differs only in formatting, then close the
+   * session.
+   *
+   * The exit path parses the source back into a document, and that parse
+   * discards blank-line / delimiter / alignment differences. While the source
+   * view is still open it is authoritative for `getContent`, so a dirty draft
+   * is saved *before* toggling; `flush()` captures the text synchronously
+   * (the actual write is asynchronous).
+   */
+  function flushSourceDraftBeforeExit(): void {
+    if (!sourceView) return;
+    const controller = autosave;
+    const draft = sourceModeRef?.currentMarkdown?.();
+    if (controller && typeof draft === 'string' && draft !== controller.lastSavedContent) {
+      controller.change();
+      void controller.flush();
+    }
+    sourceModeRef?.toggleSource?.();
   }
 
   /** Stop the current controller after a successful flush. */
@@ -419,11 +447,20 @@
    * stale `currentDoc` until the user leaves source mode, so a window close or
    * crash could lose the last source edits. The document is mirrored only; the
    * rich surface is not remounted until the session actually exits.
+   *
+   * The change test is the *text*, not the document: blank-line edits,
+   * `*` → `-`, or re-aligning a table row leave the parsed document equal but
+   * still must reach disk. `lastSavedContent` is the exact text of the last
+   * successful write (or the load baseline).
    */
   function handleSourceDraftChange(doc: PMNode): void {
-    if (currentDoc?.eq(doc)) return;
-    currentDoc = doc;
-    autosave?.change();
+    if (!currentDoc?.eq(doc)) currentDoc = doc;
+    const controller = autosave;
+    if (!controller) return;
+    const draft = sourceModeRef?.currentMarkdown?.();
+    if (typeof draft !== 'string') return;
+    if (draft === controller.lastSavedContent) return;
+    controller.change();
   }
 
   function handleSourceModeChange(active: boolean): void {
@@ -712,8 +749,10 @@
   function handleBeforeUnload(): void {
     // Commit any edit still sitting in the source session before flushing.
     // `beforeunload` cannot await: exit is synchronous and the flush is merely
-    // kicked off (the crash snapshot already covers the 500 ms gap).
-    if (sourceView) sourceModeRef?.toggleSource?.();
+    // kicked off (the crash snapshot already covers the 500 ms gap). A dirty
+    // source draft is captured while it is still authoritative, so a
+    // formatting-only edit is not lost to the exit re-serialization.
+    flushSourceDraftBeforeExit();
     void autosave?.flush();
   }
 
@@ -724,9 +763,11 @@
       return;
     }
     // The component mounts in rich mode when the chunk first resolves; wait one
-    // tick so its exported toggle exists.
+    // tick so its exported toggle exists. Leaving source mode saves a dirty
+    // draft while its raw text is still authoritative.
     await tick();
-    sourceModeRef?.toggleSource?.();
+    if (sourceView) flushSourceDraftBeforeExit();
+    else sourceModeRef?.toggleSource?.();
   }
 
   /* Reset the editing surface when the open note disappears (delete). */
@@ -765,10 +806,12 @@
       palette = null;
       window.removeEventListener('beforeunload', handleBeforeUnload);
       // Unmount path: leaving source mode parses the draft back into
-      // `currentDoc` synchronously, then the last content is flushed. Dispose
-      // only after the flush settles, otherwise `dispose()` would make the
-      // in-flight `flush()` a no-op and drop the final edit.
-      if (sourceView) sourceModeRef?.toggleSource?.();
+      // `currentDoc` synchronously, then the last content is flushed. A dirty
+      // source draft is flushed while still open, so formatting-only edits
+      // survive the parse. Dispose only after the flush settles, otherwise
+      // `dispose()` would make the in-flight `flush()` a no-op and drop the
+      // final edit.
+      flushSourceDraftBeforeExit();
       const controller = autosave;
       autosave = null;
       if (controller) {
