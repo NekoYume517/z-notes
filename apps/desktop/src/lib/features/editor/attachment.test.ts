@@ -1,0 +1,437 @@
+/**
+ * N16 attachment import — pure-logic tests.
+ *
+ * The IPC layer is injected, so these exercise the real paste/drop pipeline
+ * (size checks, byte reading, error mapping, node building and insertion into a
+ * real ProseMirror state) without a Tauri host.
+ */
+import { describe, expect, it } from 'vitest';
+import { EditorState, type Transaction } from 'prosemirror-state';
+
+import type { AttachmentDto_Serialize, AppError } from '../../ipc/bindings';
+import { createEmptyDoc, editorSchema } from './schema';
+import {
+  MAX_ATTACHMENT_BYTES,
+  basename,
+  buildAttachmentNode,
+  cardMeta,
+  formatBytes,
+  importAndInsert,
+  importAttachmentFile,
+  importAttachmentPath,
+  importFilesAndInsert,
+  importPathsAndInsert,
+  kindFor,
+  mimeForFileName,
+  normalizeKind,
+  suggestFileName,
+  type AttachmentFile,
+  type EditorLike,
+  type ImportBytesInvoker,
+  type ImportEnvelope,
+  type ImportPathInvoker,
+} from './attachment';
+
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                     */
+/* -------------------------------------------------------------------------- */
+
+type WireAttachment = AttachmentDto_Serialize;
+
+function dto(overrides: Partial<WireAttachment> = {}): WireAttachment {
+  return {
+    id: 1,
+    uid: 'attachment-uid',
+    node_id: 7,
+    hash: 'a'.repeat(64),
+    mime: 'image/png',
+    size: 4,
+    path: 'notes/assets/photo-aaaaaaaa.png',
+    href: 'assets/photo-aaaaaaaa.png',
+    filename: 'photo-aaaaaaaa.png',
+    kind: 'image',
+    deduplicated: false,
+    ...overrides,
+  };
+}
+
+function fileOf(name: string, type: string, bytes: number[]): AttachmentFile {
+  return {
+    name,
+    type,
+    size: bytes.length,
+    arrayBuffer: async () => new Uint8Array(bytes).buffer,
+  };
+}
+
+/** A view over real editor state, so transactions actually apply. */
+function fakeView(): EditorLike {
+  let state = EditorState.create({ schema: editorSchema, doc: createEmptyDoc() });
+  return {
+    get state() {
+      return state;
+    },
+    dispatch(transaction: Transaction) {
+      state = state.apply(transaction);
+    },
+    focus() {
+      /* no-op */
+    },
+  };
+}
+
+function collectTextNodes(view: EditorLike, name: string): number {
+  let count = 0;
+  view.state.doc.descendants((node) => {
+    if (node.type === editorSchema.nodes[name]) count += 1;
+    return true;
+  });
+  return count;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Classification                                                              */
+/* -------------------------------------------------------------------------- */
+
+describe('attachment classification', () => {
+  it('maps extensions to MIME types', () => {
+    expect(mimeForFileName('photo.PNG')).toBe('image/png');
+    expect(mimeForFileName('clip.webm')).toBe('video/webm');
+    expect(mimeForFileName('voice.m4a')).toBe('audio/mp4');
+    expect(mimeForFileName('paper.pdf')).toBe('application/pdf');
+    expect(mimeForFileName('mystery.xyz')).toBeNull();
+    expect(mimeForFileName('noextension')).toBeNull();
+  });
+
+  it('classifies images, PDFs, audio and video for inline cards', () => {
+    expect(kindFor('image/png', 'x')).toBe('image');
+    expect(kindFor('application/pdf', 'x.pdf')).toBe('pdf');
+    expect(kindFor('audio/mpeg', 'x.mp3')).toBe('audio');
+    expect(kindFor('video/mp4', 'x.mp4')).toBe('video');
+    expect(kindFor('application/zip', 'x.zip')).toBe('file');
+    // Falls back to the file name when the MIME type is missing.
+    expect(kindFor(null, 'photo.jpeg')).toBe('image');
+    expect(kindFor('', 'song.flac')).toBe('audio');
+    expect(kindFor(undefined, 'unknown.bin')).toBe('file');
+  });
+
+  it('normalizes wire kind strings', () => {
+    expect(normalizeKind('audio')).toBe('audio');
+    expect(normalizeKind('nonsense')).toBe('file');
+    expect(normalizeKind(null)).toBe('file');
+  });
+
+  it('formats byte sizes for the card subtitle', () => {
+    expect(formatBytes(0)).toBe('0 B');
+    expect(formatBytes(820)).toBe('820 B');
+    expect(formatBytes(1536)).toBe('1.5 KB');
+    expect(formatBytes(2 * 1024 * 1024)).toBe('2.0 MB');
+  });
+
+  it('suggests names for nameless clipboard images', () => {
+    expect(suggestFileName('photo.png', 'image/png')).toBe('photo.png');
+    expect(suggestFileName('C:\\Users\\me\\photo.png', 'image/png')).toBe('photo.png');
+    expect(suggestFileName('', 'image/png')).toBe('pasted-image.png');
+    expect(suggestFileName(null, 'video/mp4')).toBe('pasted-video.mp4');
+    expect(suggestFileName('   ', null)).toBe('pasted-file.bin');
+    expect(basename('dir/sub/file.txt')).toBe('file.txt');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Paste (bytes)                                                               */
+/* -------------------------------------------------------------------------- */
+
+describe('importAttachmentFile', () => {
+  it('reads the file and sends display name plus bytes over IPC', async () => {
+    const calls: Array<{ dbPath: string; noteId: number; fileName: string; bytes: number[] }> = [];
+    const invoke: ImportBytesInvoker = async (dbPath, noteId, fileName, bytes) => {
+      calls.push({ dbPath, noteId, fileName, bytes });
+      return { status: 'ok', data: dto() };
+    };
+
+    const result = await importAttachmentFile(
+      'db.sqlite',
+      7,
+      fileOf('photo.png', 'image/png', [1, 2, 3, 4]),
+      invoke,
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.attachment.href).toBe('assets/photo-aaaaaaaa.png');
+    expect(calls).toEqual([
+      { dbPath: 'db.sqlite', noteId: 7, fileName: 'photo.png', bytes: [1, 2, 3, 4] },
+    ]);
+  });
+
+  it('rejects an oversized file before reading it', async () => {
+    let read = false;
+    const file: AttachmentFile = {
+      name: 'huge.bin',
+      type: 'application/octet-stream',
+      size: MAX_ATTACHMENT_BYTES + 1,
+      arrayBuffer: async () => {
+        read = true;
+        return new ArrayBuffer(0);
+      },
+    };
+    let invoked = false;
+    const invoke: ImportBytesInvoker = async () => {
+      invoked = true;
+      return { status: 'ok', data: dto() };
+    };
+
+    const result = await importAttachmentFile('db.sqlite', 7, file, invoke);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe('too_large');
+      expect(result.maxBytes).toBe(MAX_ATTACHMENT_BYTES);
+    }
+    expect(read).toBe(false);
+    expect(invoked).toBe(false);
+  });
+
+  it('re-checks the size after reading the bytes', async () => {
+    const file: AttachmentFile = {
+      name: 'liar.bin',
+      type: 'application/octet-stream',
+      size: 1,
+      arrayBuffer: async () => new ArrayBuffer(MAX_ATTACHMENT_BYTES + 1),
+    };
+    const invoke: ImportBytesInvoker = async () => ({ status: 'ok', data: dto() });
+
+    const result = await importAttachmentFile('db.sqlite', 7, file, invoke);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe('too_large');
+  });
+
+  it('maps the backend TOO_LARGE error to a promptable failure', async () => {
+    const error: AppError = {
+      code: 'INVALID_QUERY',
+      message: 'attachment is too large',
+      detail: `size=${MAX_ATTACHMENT_BYTES + 1} max=${MAX_ATTACHMENT_BYTES}`,
+    };
+    const invoke: ImportBytesInvoker = async () => ({ status: 'error', error });
+
+    const result = await importAttachmentFile(
+      'db.sqlite',
+      7,
+      fileOf('big.png', 'image/png', [1]),
+      invoke,
+    );
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe('too_large');
+      expect(result.message).toContain('过大');
+    }
+  });
+
+  it('maps other backend failures and transport throws without throwing', async () => {
+    const failing: ImportBytesInvoker = async () => ({
+      status: 'error',
+      error: { code: 'NOT_FOUND', message: 'note 9 not found' },
+    });
+    const notFound = await importAttachmentFile(
+      'db.sqlite',
+      9,
+      fileOf('x.png', 'image/png', [1]),
+      failing,
+    );
+    expect(notFound.ok).toBe(false);
+    if (!notFound.ok) expect(notFound.message).toBe('note 9 not found');
+
+    const broken: ImportBytesInvoker = async () => {
+      throw new Error('ipc down');
+    };
+    const failed = await importAttachmentFile(
+      'db.sqlite',
+      7,
+      fileOf('x.png', 'image/png', [1]),
+      broken,
+    );
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) {
+      expect(failed.reason).toBe('error');
+      expect(failed.message).toBe('ipc down');
+    }
+  });
+
+  it('reports a read failure instead of throwing', async () => {
+    const file: AttachmentFile = {
+      name: 'x.bin',
+      type: 'application/octet-stream',
+      size: 10,
+      arrayBuffer: async () => {
+        throw new Error('disk gone');
+      },
+    };
+    const result = await importAttachmentFile('db.sqlite', 7, file);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.message).toBe('disk gone');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Native drag/drop (paths)                                                    */
+/* -------------------------------------------------------------------------- */
+
+describe('importAttachmentPath', () => {
+  it('passes the OS path straight to the backend', async () => {
+    const calls: string[] = [];
+    const invoke: ImportPathInvoker = async (_dbPath, _noteId, sourcePath) => {
+      calls.push(sourcePath);
+      return { status: 'ok', data: dto({ kind: 'pdf', mime: 'application/pdf' }) };
+    };
+
+    const result = await importAttachmentPath(
+      'db.sqlite',
+      7,
+      'C:\\vault\\paper.pdf',
+      invoke,
+    );
+
+    expect(calls).toEqual(['C:\\vault\\paper.pdf']);
+    expect(result.ok).toBe(true);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Nodes and insertion                                                         */
+/* -------------------------------------------------------------------------- */
+
+describe('editor node building', () => {
+  it('uses an image node for images and an attachment card otherwise', () => {
+    const image = buildAttachmentNode(dto(), editorSchema);
+    expect(image.type).toBe(editorSchema.nodes.image);
+    expect(image.attrs.src).toBe('assets/photo-aaaaaaaa.png');
+    expect(image.attrs.alt).toBe('photo-aaaaaaaa.png');
+
+    const pdf = buildAttachmentNode(
+      dto({ kind: 'pdf', mime: 'application/pdf', filename: 'paper-12345678.pdf' }),
+      editorSchema,
+    );
+    expect(pdf.type).toBe(editorSchema.nodes.attachment);
+    expect(pdf.attrs.href).toBe('assets/photo-aaaaaaaa.png');
+    expect(pdf.attrs.filename).toBe('paper-12345678.pdf');
+    expect(pdf.attrs.mime).toBe('application/pdf');
+    expect(pdf.attrs.size).toBe(4);
+
+    for (const kind of ['audio', 'video', 'file'] as const) {
+      const node = buildAttachmentNode(dto({ kind, mime: `${kind}/x` }), editorSchema);
+      expect(node.type).toBe(editorSchema.nodes.attachment);
+    }
+  });
+
+  it('inserts the node at the selection of a real editor state', () => {
+    const view = fakeView();
+    const node = buildAttachmentNode(dto(), editorSchema);
+    view.dispatch(view.state.tr.replaceSelectionWith(node));
+
+    expect(collectTextNodes(view, 'image')).toBe(1);
+    const paragraph = view.state.doc.firstChild;
+    expect(paragraph?.textContent).toBe('');
+    expect(paragraph?.firstChild?.type).toBe(editorSchema.nodes.image);
+  });
+
+  it('importAndInsert only inserts on success', async () => {
+    const view = fakeView();
+    const ok: ImportBytesInvoker = async () => ({ status: 'ok', data: dto() });
+    const result = await importAndInsert(
+      view,
+      editorSchema,
+      'db.sqlite',
+      7,
+      fileOf('photo.png', 'image/png', [1, 2, 3, 4]),
+      ok,
+    );
+    expect(result.ok).toBe(true);
+    expect(collectTextNodes(view, 'image')).toBe(1);
+
+    const failing: ImportBytesInvoker = async () => ({
+      status: 'error',
+      error: { code: 'INTERNAL', message: 'boom' },
+    });
+    const failedView = fakeView();
+    const failed = await importAndInsert(
+      failedView,
+      editorSchema,
+      'db.sqlite',
+      7,
+      fileOf('photo.png', 'image/png', [1]),
+      failing,
+    );
+    expect(failed.ok).toBe(false);
+    expect(collectTextNodes(failedView, 'image')).toBe(0);
+  });
+
+  it('imports several dropped files or paths in order', async () => {
+    const view = fakeView();
+    let call = 0;
+    const bytesInvoke: ImportBytesInvoker = async () => {
+      call += 1;
+      return { status: 'ok', data: dto({ id: call }) };
+    };
+    const results = await importFilesAndInsert(
+      view,
+      editorSchema,
+      'db.sqlite',
+      7,
+      [
+        fileOf('a.png', 'image/png', [1]),
+        fileOf('b.png', 'image/png', [2]),
+      ],
+      bytesInvoke,
+    );
+    expect(results).toHaveLength(2);
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect(collectTextNodes(view, 'image')).toBe(2);
+
+    const pathView = fakeView();
+    const pathInvoke: ImportPathInvoker = async (_db, _note, sourcePath) => ({
+      status: 'ok',
+      data: dto({ kind: 'pdf', mime: 'application/pdf', filename: sourcePath }),
+    });
+    const pathResults = await importPathsAndInsert(
+      pathView,
+      editorSchema,
+      'db.sqlite',
+      7,
+      ['C:\\vault\\a.pdf'],
+      pathInvoke,
+    );
+    expect(pathResults).toHaveLength(1);
+    expect(collectTextNodes(pathView, 'attachment')).toBe(1);
+  });
+
+  it('describes cards for PDF, audio, video and files', () => {
+    expect(cardMeta(dto({ kind: 'pdf', filename: 'paper.pdf', size: 2048 }))).toEqual({
+      kind: 'pdf',
+      title: 'paper.pdf',
+      subtitle: 'PDF · 2.0 KB',
+    });
+    expect(cardMeta(dto({ kind: 'audio', size: 512 })).subtitle).toBe('音频 · 512 B');
+    expect(cardMeta(dto({ kind: 'video', size: 0 })).subtitle).toBe('视频 · 0 B');
+    expect(cardMeta(dto({ kind: 'file', size: 5 })).subtitle).toBe('5 B');
+    expect(cardMeta(dto({ kind: 'mystery' })).kind).toBe('file');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Wire envelope typing sanity                                                 */
+/* -------------------------------------------------------------------------- */
+
+describe('envelope handling', () => {
+  it('accepts the tauri-specta result shape', async () => {
+    const envelope: ImportEnvelope = { status: 'ok', data: dto() };
+    const invoke: ImportBytesInvoker = async () => envelope;
+    const result = await importAttachmentFile(
+      'db.sqlite',
+      7,
+      fileOf('photo.png', 'image/png', [1]),
+      invoke,
+    );
+    expect(result.ok).toBe(true);
+  });
+});

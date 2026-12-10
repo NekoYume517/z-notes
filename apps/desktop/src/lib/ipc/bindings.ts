@@ -101,6 +101,20 @@ export const commands = {
 	 * rather than erroring, matching the core module's contract.
 	 */
 	ocrAttachment: (dbPath: string, attachmentId: number, options?: InvokeOptions) => typedError<OcrResultDto, AppError_Serialize>(__TAURI_INVOKE("ocr_attachment", { dbPath, attachmentId }, options)),
+	/**
+	 * Import attachment bytes the frontend already holds (paste / DOM drop).
+	 * 
+	 * Returns an `INVALID_QUERY` "too large" error over the 50 MiB limit,
+	 * `NOT_FOUND` for an unknown note, and the stored metadata otherwise.
+	 */
+	importAttachment: (dbPath: string, noteId: number, fileName: string, bytes: number[], options?: InvokeOptions) => typedError<AttachmentDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("import_attachment", { dbPath, noteId, fileName, bytes }, options)),
+	/**
+	 * Import an attachment from an absolute OS path (native drag/drop).
+	 * 
+	 * The size limit is enforced on the file metadata *before* the bytes are read,
+	 * so an oversized file is rejected without loading it into memory.
+	 */
+	importAttachmentFromPath: (dbPath: string, noteId: number, sourcePath: string, options?: InvokeOptions) => typedError<AttachmentDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("import_attachment_from_path", { dbPath, noteId, sourcePath }, options)),
 };
 
 /** Built-in Tauri events */
@@ -176,6 +190,68 @@ export type AppError_Serialize = {
 	message: string,
 	/**  Optional extra context (never contains secrets). */
 	detail?: string,
+};
+
+/**
+ *  One imported attachment as exposed to the UI.
+ * 
+ *  `path` is vault-relative (what the database stores); `href` is relative to
+ *  the importing note's directory, so it can be written into Markdown as-is.
+ */
+export type AttachmentDto = AttachmentDto_Serialize | AttachmentDto_Deserialize;
+
+/**
+ *  One imported attachment as exposed to the UI.
+ * 
+ *  `path` is vault-relative (what the database stores); `href` is relative to
+ *  the importing note's directory, so it can be written into Markdown as-is.
+ */
+export type AttachmentDto_Deserialize = {
+	id: number,
+	uid: string,
+	node_id: number,
+	/**  BLAKE3 content hash (lowercase hex). */
+	hash: string,
+	mime?: string | null,
+	/**  Size in bytes (attachments are capped far below `i32::MAX`). */
+	size: number,
+	/**  Vault-relative stored path. */
+	path: string,
+	/**  Reference relative to the note's directory, e.g. `assets/x-1a2b3c4d.png`. */
+	href: string,
+	/**  Stored file name (basename of `path`). */
+	filename: string,
+	/**  Card kind: `image` | `pdf` | `audio` | `video` | `file`. */
+	kind: string,
+	/**  Whether existing bytes/rows were reused instead of writing a new file. */
+	deduplicated: boolean,
+};
+
+/**
+ *  One imported attachment as exposed to the UI.
+ * 
+ *  `path` is vault-relative (what the database stores); `href` is relative to
+ *  the importing note's directory, so it can be written into Markdown as-is.
+ */
+export type AttachmentDto_Serialize = {
+	id: number,
+	uid: string,
+	node_id: number,
+	/**  BLAKE3 content hash (lowercase hex). */
+	hash: string,
+	mime: string | null,
+	/**  Size in bytes (attachments are capped far below `i32::MAX`). */
+	size: number,
+	/**  Vault-relative stored path. */
+	path: string,
+	/**  Reference relative to the note's directory, e.g. `assets/x-1a2b3c4d.png`. */
+	href: string,
+	/**  Stored file name (basename of `path`). */
+	filename: string,
+	/**  Card kind: `image` | `pdf` | `audio` | `video` | `file`. */
+	kind: string,
+	/**  Whether existing bytes/rows were reused instead of writing a new file. */
+	deduplicated: boolean,
 };
 
 /**  An attribute (property) definition. */

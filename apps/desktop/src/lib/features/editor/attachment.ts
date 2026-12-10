@@ -1,0 +1,451 @@
+/**
+ * Attachment import for the editor (N16).
+ *
+ * Paste and drag/drop both end here:
+ *
+ * * DOM paste/drop hands the editor `File` objects → {@link importAttachmentFile}
+ *   reads the bytes and calls the `import_attachment` command;
+ * * native drag/drop hands absolute OS paths → {@link importAttachmentPath}
+ *   calls `import_attachment_from_path`, so the backend reads the file itself.
+ *
+ * The backend stores the bytes in the note's sibling `assets/` directory,
+ * de-duplicates them by BLAKE3 hash and returns metadata plus an `href`
+ * relative to the note. This module turns that result into ProseMirror inline
+ * nodes:
+ *
+ * * images become `image` nodes (inline preview);
+ * * PDF / audio / video (and everything else) become `attachment` cards that
+ *   carry the MIME type and size for the node view.
+ *
+ * Every function that talks over IPC never throws: failures are returned as an
+ * {@link ImportResult} with `ok: false`, so a bad paste cannot break editing.
+ */
+
+import type { Node as PMNode, Schema } from 'prosemirror-model';
+import type { EditorState, Transaction } from 'prosemirror-state';
+
+import { commands } from '../../ipc/bindings';
+import type { AppError, AttachmentDto } from '../../ipc/bindings';
+
+/** Mirrors `znotes_core::attachments::MAX_ATTACHMENT_BYTES` (50 MiB). */
+export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
+/** How an attachment is rendered: an inline image or one of the card kinds. */
+export type AttachmentKind = 'image' | 'pdf' | 'audio' | 'video' | 'file';
+
+/* -------------------------------------------------------------------------- */
+/* Classification                                                              */
+/* -------------------------------------------------------------------------- */
+
+const MIME_BY_EXTENSION: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  pdf: 'application/pdf',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  opus: 'audio/opus',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
+  avi: 'video/x-msvideo',
+  ogv: 'video/ogg',
+  txt: 'text/plain',
+  md: 'text/plain',
+  json: 'application/json',
+  csv: 'text/csv',
+  zip: 'application/zip',
+};
+
+const EXTENSION_BY_MIME: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'image/bmp': 'bmp',
+  'image/tiff': 'tif',
+  'image/avif': 'avif',
+  'image/heic': 'heic',
+  'application/pdf': 'pdf',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'audio/ogg': 'ogg',
+  'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/flac': 'flac',
+  'audio/opus': 'opus',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'video/x-matroska': 'mkv',
+  'video/x-msvideo': 'avi',
+  'video/ogg': 'ogv',
+  'text/plain': 'txt',
+  'application/json': 'json',
+  'text/csv': 'csv',
+  'application/zip': 'zip',
+};
+
+/** Final path component of a file name (`/` and `\` both count). */
+export function basename(fileName: string): string {
+  const parts = fileName.split(/[\\/]/);
+  return (parts[parts.length - 1] ?? '').trim();
+}
+
+/** Best-effort MIME type from a file extension, mirroring the backend table. */
+export function mimeForFileName(fileName: string): string | null {
+  const base = basename(fileName);
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return null;
+  const ext = base.slice(dot + 1).toLowerCase();
+  return MIME_BY_EXTENSION[ext] ?? null;
+}
+
+/** Classify an attachment for rendering. Unknown kinds degrade to `file`. */
+export function kindFor(
+  mime: string | null | undefined,
+  fileName: string,
+): AttachmentKind {
+  const explicit = (mime ?? '').trim().toLowerCase();
+  const type =
+    explicit.length > 0
+      ? explicit
+      : (mimeForFileName(fileName) ?? '').trim().toLowerCase();
+  if (type === 'application/pdf') return 'pdf';
+  if (type.startsWith('image/')) return 'image';
+  if (type.startsWith('audio/')) return 'audio';
+  if (type.startsWith('video/')) return 'video';
+  return 'file';
+}
+
+/** Normalize a wire `kind` string, falling back to `file`. */
+export function normalizeKind(raw: string | null | undefined): AttachmentKind {
+  switch (raw) {
+    case 'image':
+    case 'pdf':
+    case 'audio':
+    case 'video':
+    case 'file':
+      return raw;
+    default:
+      return 'file';
+  }
+}
+
+/** Human-readable byte size (e.g. `1.5 MB`, `820 B`). */
+export function formatBytes(bytes: number): string {
+  const value = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (value < 1024) return `${Math.round(value)} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * A usable display name for a pasted/dropped file.
+ *
+ * Clipboard images often arrive without a name; those get one derived from
+ * their MIME type (`pasted-image.png`). Path separators are stripped so the
+ * name can never smuggle a directory over IPC.
+ */
+export function suggestFileName(
+  name: string | null | undefined,
+  mime: string | null | undefined,
+): string {
+  const cleaned = basename(name ?? '');
+  if (cleaned.length > 0) return cleaned;
+  const type = (mime ?? '').trim().toLowerCase();
+  const ext = EXTENSION_BY_MIME[type] ?? 'bin';
+  const kind = kindFor(type, `pasted.${ext}`);
+  return `pasted-${kind}.${ext}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* IPC                                                                         */
+/* -------------------------------------------------------------------------- */
+
+/** The subset of a DOM `File` this module needs (easy to fake in tests). */
+export interface AttachmentFile {
+  name?: string;
+  type?: string;
+  size: number;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+/** The envelope shape generated by tauri-specta (`typedError`). */
+export type ImportEnvelope =
+  | { status: 'ok'; data: AttachmentDto }
+  | { status: 'error'; error: AppError };
+
+export type ImportBytesInvoker = (
+  dbPath: string,
+  noteId: number,
+  fileName: string,
+  bytes: number[],
+) => Promise<ImportEnvelope>;
+
+export type ImportPathInvoker = (
+  dbPath: string,
+  noteId: number,
+  sourcePath: string,
+) => Promise<ImportEnvelope>;
+
+/** Why an import did not produce an attachment. */
+export type ImportFailureReason = 'too_large' | 'error';
+
+/** Outcome of one import; never thrown. */
+export type ImportResult =
+  | { ok: true; attachment: AttachmentDto }
+  | {
+      ok: false;
+      reason: ImportFailureReason;
+      message: string;
+      size: number | null;
+      maxBytes: number | null;
+    };
+
+const invokeBytes: ImportBytesInvoker = (dbPath, noteId, fileName, bytes) =>
+  commands.importAttachment(dbPath, noteId, fileName, bytes) as Promise<ImportEnvelope>;
+
+const invokePath: ImportPathInvoker = (dbPath, noteId, sourcePath) =>
+  commands.importAttachmentFromPath(dbPath, noteId, sourcePath) as Promise<ImportEnvelope>;
+
+function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function tooLarge(size: number | null): ImportResult {
+  return {
+    ok: false,
+    reason: 'too_large',
+    message: `文件过大：上限 ${formatBytes(MAX_ATTACHMENT_BYTES)}`,
+    size,
+    maxBytes: MAX_ATTACHMENT_BYTES,
+  };
+}
+
+/**
+ * True when the backend rejected a payload for exceeding the size limit.
+ *
+ * Oversized imports share the `INVALID_QUERY` code with other bad-input
+ * failures, so the stable "too large" message marker distinguishes them (the
+ * same pattern the OCR module uses for "not enabled").
+ */
+export function isTooLargeError(error: AppError): boolean {
+  return (
+    error.code === 'INVALID_QUERY' &&
+    /too large|过大|超大/i.test(error.message)
+  );
+}
+
+async function runImport(
+  call: () => Promise<ImportEnvelope>,
+  knownSize: number | null,
+): Promise<ImportResult> {
+  let envelope: ImportEnvelope;
+  try {
+    envelope = await call();
+  } catch (cause) {
+    return {
+      ok: false,
+      reason: 'error',
+      message: messageOf(cause),
+      size: knownSize,
+      maxBytes: null,
+    };
+  }
+  if (envelope.status === 'error') {
+    if (isTooLargeError(envelope.error)) return tooLarge(knownSize);
+    return {
+      ok: false,
+      reason: 'error',
+      message: envelope.error.message,
+      size: knownSize,
+      maxBytes: null,
+    };
+  }
+  return { ok: true, attachment: envelope.data };
+}
+
+/**
+ * Import a pasted/dropped `File` by reading its bytes.
+ *
+ * The size limit is checked before and after reading, so an oversized paste is
+ * rejected locally without sending anything over IPC.
+ */
+export async function importAttachmentFile(
+  dbPath: string,
+  noteId: number,
+  file: AttachmentFile,
+  invoke: ImportBytesInvoker = invokeBytes,
+): Promise<ImportResult> {
+  if (file.size > MAX_ATTACHMENT_BYTES) return tooLarge(file.size);
+
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch (cause) {
+    return {
+      ok: false,
+      reason: 'error',
+      message: messageOf(cause),
+      size: file.size,
+      maxBytes: null,
+    };
+  }
+  if (bytes.byteLength > MAX_ATTACHMENT_BYTES) return tooLarge(bytes.byteLength);
+
+  const fileName = suggestFileName(file.name, file.type);
+  return runImport(
+    () => invoke(dbPath, noteId, fileName, Array.from(bytes)),
+    bytes.byteLength,
+  );
+}
+
+/** Import a native drag/drop path; the backend reads and size-checks the file. */
+export async function importAttachmentPath(
+  dbPath: string,
+  noteId: number,
+  sourcePath: string,
+  invoke: ImportPathInvoker = invokePath,
+): Promise<ImportResult> {
+  return runImport(() => invoke(dbPath, noteId, sourcePath), null);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Editor integration                                                          */
+/* -------------------------------------------------------------------------- */
+
+/** What {@link insertAttachment} needs from an `EditorView`. */
+export interface EditorLike {
+  state: EditorState;
+  dispatch(tr: Transaction): void;
+  focus?: () => void;
+}
+
+/**
+ * Build the inline ProseMirror node for an imported attachment.
+ *
+ * Images use the `image` node (inline preview); everything else uses the
+ * `attachment` card node with `filename` / `mime` / `size` attributes.
+ */
+export function buildAttachmentNode(attachment: AttachmentDto, schema: Schema): PMNode {
+  if (normalizeKind(attachment.kind) === 'image') {
+    return schema.nodes.image.create({
+      src: attachment.href,
+      alt: attachment.filename,
+      title: attachment.filename,
+    });
+  }
+  return schema.nodes.attachment.create({
+    href: attachment.href,
+    filename: attachment.filename,
+    mime: attachment.mime ?? '',
+    size: attachment.size,
+  });
+}
+
+/** Insert the attachment node at the current selection. */
+export function insertAttachment(
+  view: EditorLike,
+  schema: Schema,
+  attachment: AttachmentDto,
+): PMNode {
+  const node = buildAttachmentNode(attachment, schema);
+  view.dispatch(view.state.tr.replaceSelectionWith(node));
+  view.focus?.();
+  return node;
+}
+
+/** Import one file and insert its node. */
+export async function importAndInsert(
+  view: EditorLike,
+  schema: Schema,
+  dbPath: string,
+  noteId: number,
+  file: AttachmentFile,
+  invoke: ImportBytesInvoker = invokeBytes,
+): Promise<ImportResult> {
+  const result = await importAttachmentFile(dbPath, noteId, file, invoke);
+  if (result.ok) insertAttachment(view, schema, result.attachment);
+  return result;
+}
+
+/** Import every file of a DOM paste/drop, inserting each on success. */
+export async function importFilesAndInsert(
+  view: EditorLike,
+  schema: Schema,
+  dbPath: string,
+  noteId: number,
+  files: ArrayLike<AttachmentFile>,
+  invoke: ImportBytesInvoker = invokeBytes,
+): Promise<ImportResult[]> {
+  const results: ImportResult[] = [];
+  for (const file of Array.from(files)) {
+    results.push(await importAndInsert(view, schema, dbPath, noteId, file, invoke));
+  }
+  return results;
+}
+
+/** Import every path of a native drag/drop, inserting each on success. */
+export async function importPathsAndInsert(
+  view: EditorLike,
+  schema: Schema,
+  dbPath: string,
+  noteId: number,
+  paths: readonly string[],
+  invoke: ImportPathInvoker = invokePath,
+): Promise<ImportResult[]> {
+  const results: ImportResult[] = [];
+  for (const sourcePath of paths) {
+    const result = await importAttachmentPath(dbPath, noteId, sourcePath, invoke);
+    if (result.ok) insertAttachment(view, schema, result.attachment);
+    results.push(result);
+  }
+  return results;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Card metadata                                                               */
+/* -------------------------------------------------------------------------- */
+
+/** Label/subtitle a PDF/audio/video/file card shows. */
+export interface AttachmentCardMeta {
+  kind: AttachmentKind;
+  title: string;
+  subtitle: string;
+}
+
+const KIND_LABEL: Record<AttachmentKind, string> = {
+  image: '图片',
+  pdf: 'PDF',
+  audio: '音频',
+  video: '视频',
+  file: '文件',
+};
+
+/** Card text for an imported attachment (images still render inline). */
+export function cardMeta(attachment: AttachmentDto): AttachmentCardMeta {
+  const kind = normalizeKind(attachment.kind);
+  const size = formatBytes(attachment.size);
+  return {
+    kind,
+    title: attachment.filename,
+    subtitle: kind === 'file' ? size : `${KIND_LABEL[kind]} · ${size}`,
+  };
+}

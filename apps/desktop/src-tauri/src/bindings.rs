@@ -48,6 +48,8 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::export::import_tree,
             crate::commands::export::cancel_transfer,
             crate::commands::ocr::ocr_attachment,
+            crate::commands::attachments::import_attachment,
+            crate::commands::attachments::import_attachment_from_path,
         ])
         .error_handling(ErrorHandlingMode::Result)
 }

@@ -28,6 +28,8 @@ thiserror = "2"
 toml = "1"
 tempfile = "3"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
+# Content hashing for attachment de-duplication (N16, see docs/TECH-SELECTION.md).
+blake3 = "1"
 
 # Optional OCR dependencies (never in the default build).
 flate2 = { version = "1", optional = true }

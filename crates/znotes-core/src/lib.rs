@@ -7,6 +7,7 @@
 //! and no Tauri types).
 
 pub mod atomic;
+pub mod attachments;
 pub mod db;
 pub mod export;
 pub mod import;
@@ -23,6 +24,10 @@ pub mod tree;
 pub mod vault;
 
 pub use atomic::{write_atomic, write_atomic_with};
+pub use attachments::{
+    import_attachment, note_directory, AttachmentError, AttachmentKind, ImportedAttachment,
+    MAX_ATTACHMENT_BYTES,
+};
 pub use index::backlinks::{Backlink, BacklinkReport, LinkCompletion, UnresolvedLink};
 pub use md::{parse_document, Frontmatter, Heading, Link, ParsedDocument};
 pub use note::{Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
