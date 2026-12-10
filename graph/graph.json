@@ -1254,7 +1254,7 @@
       "id": "N52",
       "title": "同步服务端性能与既有 lint 清理",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "降低分享订阅者的每帧校验开销，并修复既有 clippy/fmt 失败",
       "contract": "share 校验结果按 1s 缓存（与 sweeper 同周期）避免每帧每订阅者一次 SQLite 读，且撤销后最迟 1s 内生效；修复 crates/znotes-core/tests/views.rs:46 的 type_complexity 使 workspace clippy -D warnings 通过；整理新增测试的 rustfmt 偏差（不改动无关文件）",
       "files": [
@@ -1269,9 +1269,30 @@
         "N29"
       ],
       "accept": "cargo clippy --workspace --all-targets -- -D warnings && cargo test -p znotes-server",
-      "commit": "",
-      "note": "提交 9983b65：1s 活性缓存（写路径仍硬校验、DELETE 先失效）、views.rs 类型别名、doc.rs or_default；server 37 passed、workspace clippy exit 0",
+      "commit": "9983b65",
+      "note": "复核通过：1s 缓存只影响进程外直改库场景，HTTP 撤销仍即时；37 passed、workspace clippy exit 0",
       "parent": "N29"
+    },
+    {
+      "id": "N53",
+      "title": "缓存顺序与淘汰测试补齐",
+      "type": "task",
+      "status": "align",
+      "goal": "为分享活性缓存补顺序、淘汰与多实例说明",
+      "contract": "补 DELETE 先失效后关闭的顺序断言（可用注入钩子记录调用顺序）；补缓存软上限 1024 的淘汰测试；在 share.rs 为 LIVENESS_TTL_SECS=0 的隐式约束加注释或断言；在 deploy 文档或 README 注明多实例下缓存与关闭均为进程内，跨实例撤销最多延迟 1s",
+      "files": [
+        "apps/server/src/share.rs",
+        "apps/server/src/ws.rs",
+        "apps/server/src/store.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N52"
+      ],
+      "accept": "cargo test -p znotes-server",
+      "commit": "",
+      "note": "图外任务（N52）",
+      "parent": "N52"
     }
   ]
 }
