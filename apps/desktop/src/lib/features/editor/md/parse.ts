@@ -239,6 +239,17 @@ function findClosing(tokens: Token[], openIndex: number): number {
  *  - a following definition (`[^1]: one` directly above `[^2]: two`) ends the
  *    current one, so adjacent definitions become independent raw blocks.
  *
+ * Definitions are not only at the document's left edge: a definition may sit
+ * inside a list item, where its line is indented by the item's content column
+ * (two spaces for `- item`, three for `1. item`, four for a nested item). Such a
+ * line is a *block-leading* definition and markdown-it still eats it as a
+ * link-reference definition, so it is masked too. The one trap is the item's own
+ * body text: `- item` followed directly by `  [^1]: def` (no blank line) is a
+ * lazy paragraph continuation, not a definition — masking it would split the
+ * item. To tell the two apart the line must begin a paragraph block within its
+ * item (or directly follow another definition); that position is read from
+ * markdown-it's own parse with the `reference` rule disabled, never guessed.
+ *
  * The whole definition is masked as one unit because leaving its continuation
  * lines behind would either leak them into the surrounding paragraph or let
  * markdown-it re-read the body as a different block. They become empty lines,
@@ -248,9 +259,10 @@ function findClosing(tokens: Token[], openIndex: number): number {
  * (so a definition directly under a paragraph line still becomes its own
  * token), consecutive comments are separate blocks (so adjacent definitions do
  * not merge), and a stray placeholder would render as nothing rather than as
- * visible text.
+ * visible text. A masked list-nested definition keeps the source line's
+ * indentation in front of the comment, so the block stays inside its list item.
  */
-const FOOTNOTE_DEFINITION = /^\[\^[^\]]+\]:/;
+const FOOTNOTE_DEFINITION = /^( {0,4})\[\^[^\]]+\]:/;
 const FOOTNOTE_CONTINUATION = /^(?: {4}|\t)/;
 
 /**
@@ -293,17 +305,94 @@ function protectedTokenLines(lines: string[]): boolean[] {
   return protectedAt;
 }
 
-/** Exclusive end line of the definition starting at `start`. */
+/** Number of leading spaces on `line`. */
+function leadingSpaces(line: string): number {
+  let n = 0;
+  while (n < line.length && line[n] === ' ') n += 1;
+  return n;
+}
+
+/** Remove up to `count` leading spaces from `line` (a blank line becomes empty). */
+function stripIndent(line: string, count: number): string {
+  return line.slice(Math.min(leadingSpaces(line), count));
+}
+
+/**
+ * Block structure the footnote mask needs, taken from markdown-it with its
+ * `reference` block rule disabled so that a `[^id]: …` line stays an ordinary
+ * paragraph instead of being silently consumed as a link-reference definition.
+ * Two facts are recorded per line:
+ *
+ *  - `paragraphStartAt`: the line begins a paragraph block. A definition is only
+ *    real at such a line; a `[^id]:` line inside a paragraph (an item's body
+ *    text, e.g. `- item` followed directly by `  [^1]: def`) is a lazy
+ *    continuation and must *not* be masked.
+ *  - `contentIndentAt`: the column a list item's content starts at (the item's
+ *    marker plus the space after it). The mask strips exactly this many leading
+ *    spaces when it stores the definition, so the list-item serializer's own
+ *    re-indentation restores the original bytes — including a definition
+ *    indented deeper than the item's content column.
+ */
+interface BlockStructure {
+  paragraphStartAt: boolean[];
+  contentIndentAt: number[];
+}
+
+const mdNoReference = new MarkdownIt({ html: true, linkify: false, typographer: false });
+mdNoReference.normalizeLink = (url: string): string => url;
+mdNoReference.normalizeLinkText = (text: string): string => text;
+mdNoReference.block.ruler.disable('reference', true);
+
+function blockStructure(lines: string[]): BlockStructure {
+  const paragraphStartAt = new Array<boolean>(lines.length).fill(false);
+  const contentIndentAt = new Array<number>(lines.length).fill(0);
+  for (const token of mdNoReference.parse(lines.join('\n'), {})) {
+    if (!token.map) continue;
+    if (token.type === 'paragraph_open') {
+      paragraphStartAt[token.map[0]] = true;
+    } else if (token.type === 'list_item_open') {
+      const first = lines[token.map[0]] ?? '';
+      // `list_item_open.markup` is only the ordered delimiter (`.` / `)`), so it
+      // cannot be used to measure the marker; read the first source line and let
+      // the marker itself (`-`, `+`, `*` or digits + delimiter) set the width.
+      const marker = /^( *)([-+*]|\d{1,9}[.)])( +)/.exec(first);
+      const indent = marker
+        ? marker[1].length + marker[2].length + marker[3].length
+        : leadingSpaces(first) + 2;
+      for (let i = token.map[0]; i < token.map[1] && i < lines.length; i += 1) {
+        contentIndentAt[i] = Math.max(contentIndentAt[i], indent);
+      }
+    }
+  }
+  return { paragraphStartAt, contentIndentAt };
+}
+
+/**
+ * Exclusive end line of the definition starting at `start`.
+ *
+ * `contentIndent` is the list item content column the definition sits at (0 when
+ * it is top-level). Lines are compared after that indent is stripped, so the
+ * CommonMark rules ("four spaces beyond the content column is indented body", "a
+ * nested list / heading / fence ends the lazy part") apply uniformly to a
+ * top-level definition and to one nested in a list item.
+ */
 function footnoteDefinitionEnd(
   lines: string[],
   start: number,
   protectedAt: boolean[],
+  contentIndent: number,
 ): number {
   let end = start + 1;
   let i = start + 1;
   while (i < lines.length) {
     const line = lines[i];
-    if (FOOTNOTE_CONTINUATION.test(line)) {
+    const blank = line.trim() === '';
+    // A non-blank line dedented past the item's content column has left the list
+    // item, so the definition ends there (top-level: `contentIndent` is 0 and
+    // this never triggers).
+    if (!blank && leadingSpaces(line) < contentIndent) break;
+    const rel = stripIndent(line, contentIndent);
+    if (FOOTNOTE_CONTINUATION.test(rel)) {
       // Indented content is the definition body even when the unmasked parse
       // turned it into a standalone indented code block: that block exists only
       // because the definition line above it was not masked yet, so it is not an
@@ -316,7 +405,7 @@ function footnoteDefinitionEnd(
     // spans the blank lines *inside* it ("indented line, blank, indented line"
     // is one code_block), so that blank belongs to the definition body and must
     // not be mistaken for fenced/HTML content that ends it.
-    if (line.trim() === '') {
+    if (blank) {
       let next = i + 1;
       while (next < lines.length && lines[next].trim() === '') {
         next += 1;
@@ -331,7 +420,7 @@ function footnoteDefinitionEnd(
     // Any other line inside a protected range is fenced/indented code or HTML
     // block content, so it starts a new block rather than continuing the body.
     if (protectedAt[i]) break;
-    if (FOOTNOTE_DEFINITION.test(line) || startsNewBlock(line)) break;
+    if (FOOTNOTE_DEFINITION.test(rel) || startsNewBlock(rel)) break;
     // Lazy paragraph continuation: belongs to the definition body.
     i += 1;
     end = i;
@@ -359,13 +448,39 @@ function maskFootnoteDefinitions(lines: string[]): {
     return { lines: out, rawByLine };
   }
   const protectedAt = protectedTokenLines(lines);
+  const { paragraphStartAt, contentIndentAt } = blockStructure(lines);
   for (let start = 0; start < lines.length; start += 1) {
     if (protectedAt[start]) continue;
-    if (!FOOTNOTE_DEFINITION.test(lines[start])) continue;
-    const end = footnoteDefinitionEnd(lines, start, protectedAt);
+    const match = FOOTNOTE_DEFINITION.exec(lines[start]);
+    if (!match) continue;
+    const baseIndent = match[1].length;
+    const contentIndent = contentIndentAt[start];
+    if (baseIndent > 0) {
+      // An indented definition is only real at the start of a paragraph block in
+      // its item, or directly below another definition (adjacent definitions).
+      // Otherwise the line is the item's body text (`- item` then `  [^1]: def`)
+      // or a prose continuation, and masking it would split the item.
+      const previousIsDefinition =
+        start > 0 && FOOTNOTE_DEFINITION.test(lines[start - 1]);
+      if (!paragraphStartAt[start] && !previousIsDefinition) continue;
+    }
+    const end = footnoteDefinitionEnd(lines, start, protectedAt, contentIndent);
     const marker = `<!--ZNOTESFOOTDEF${rawByLine.size}Z-->`;
-    rawByLine.set(start, lines.slice(start, end).join('\n'));
-    out[start] = marker;
+    // Store the definition with the item's content column removed on every line,
+    // so the list-item serializer's own indent (its marker width + one space)
+    // puts it back exactly where it was — including extra indentation beyond the
+    // content column. For a top-level definition the strip amount is 0 and the
+    // bytes are stored verbatim.
+    rawByLine.set(
+      start,
+      lines
+        .slice(start, end)
+        .map((line) => stripIndent(line, contentIndent))
+        .join('\n'),
+    );
+    // Keep the original indentation in front of the placeholder so the block
+    // stays inside its list item instead of being lifted to the document root.
+    out[start] = `${' '.repeat(baseIndent)}${marker}`;
     for (let i = start + 1; i < end; i += 1) out[i] = '';
     start = end - 1;
   }

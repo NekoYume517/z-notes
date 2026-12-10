@@ -450,3 +450,107 @@ describe('unknown syntax is preserved as raw', () => {
     expect(serializeMarkdown(doc)).toBe(input);
   });
 });
+
+describe('list-nested footnote definitions (N74)', () => {
+  function rawBlocks(doc: PMNode): string[] {
+    const raw: string[] = [];
+    doc.descendants((node) => {
+      if (node.type.name === 'raw_block') raw.push(String(node.attrs.value));
+      return true;
+    });
+    return raw;
+  }
+
+  it('masks a definition paragraph inside a list item (minimal repro)', () => {
+    // Before N74 the definition line was not masked and markdown-it ate it as a
+    // link-reference definition: `- item\n\n  [^1]: def` saved back as `- item`.
+    const input = '- item\n\n  [^1]: def\n';
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+    expect(output).toBe(input);
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+
+    // The definition is a raw_block *child of the list item*, not a top-level one.
+    const list = doc.child(0);
+    expect(list.type.name).toBe('bullet_list');
+    const item = list.child(0);
+    expect(item.childCount).toBe(2);
+    expect([item.child(0).type.name, item.child(1).type.name]).toEqual([
+      'paragraph',
+      'raw_block',
+    ]);
+    expect(rawBlocks(doc)).toEqual(['[^1]: def']);
+  });
+
+  it('masks a four-space-indented definition inside a list item', () => {
+    // The definition is indented deeper than the item's content column; the
+    // extra indent has to survive the save.
+    const input = '- item\n\n    [^1]: def\n';
+    const doc = parseMarkdown(input);
+    expect(serializeMarkdown(doc)).toBe(input);
+    expect(rawBlocks(doc)).toEqual(['  [^1]: def']);
+  });
+
+  it('masks a definition inside a nested list item', () => {
+    const input = '- a\n  - b\n\n    [^1]: def\n';
+    expect(serializeMarkdown(parseMarkdown(input))).toBe(input);
+  });
+
+  it('keeps a definition continuation line (indented paragraph body)', () => {
+    const input = '- item\n\n  [^1]: first\n    second\n';
+    const doc = parseMarkdown(input);
+    expect(serializeMarkdown(doc)).toBe(input);
+    // Stored relative to the item's content column; the item serializer re-adds it.
+    expect(rawBlocks(doc)).toEqual(['[^1]: first\n  second']);
+  });
+
+  it('masks adjacent definitions inside one list item independently', () => {
+    const input = '- item\n\n  [^1]: one\n  [^2]: two\n';
+    const doc = parseMarkdown(input);
+    expect(serializeMarkdown(doc)).toBe(input);
+    expect(rawBlocks(doc)).toEqual(['[^1]: one', '[^2]: two']);
+  });
+
+  it('masks a definition inside an ordered list item', () => {
+    const input = '1. item\n\n   [^1]: def\n';
+    expect(serializeMarkdown(parseMarkdown(input))).toBe(input);
+  });
+
+  it('does NOT mask list body text that only looks like a definition', () => {
+    // `- item` followed directly by `  [^1]: def` (no blank line) is a lazy
+    // continuation of the item's own paragraph, not a definition. Masking it
+    // would split "item" from "[^1]: def"; it must round-trip unchanged.
+    const input = '- item\n  [^1]: def\n';
+    const doc = parseMarkdown(input);
+    expect(serializeMarkdown(doc)).toBe(input);
+    expect(rawBlocks(doc)).toEqual([]);
+    const item = doc.child(0).child(0);
+    expect(item.childCount).toBe(1);
+    expect(item.child(0).type.name).toBe('paragraph');
+  });
+});
+
+describe('normalisation contracts (N74)', () => {
+  it('normalises an indented code block to a fenced block', () => {
+    // Option (b): indented code is written back as a fence. This is intentional
+    // — CommonMark's four-space form cannot represent leading blank lines and
+    // the schema stores no "was indented" flag — so pin it here to stop it being
+    // re-reported as a bug. The content survives; only the spelling changes.
+    const input = '    const a = 1;\n    let b = 2;\n';
+    const output = serializeMarkdown(parseMarkdown(input));
+    expect(output).toBe('```\nconst a = 1;\nlet b = 2;\n```\n');
+
+    const code: string[] = [];
+    parseMarkdown(input).descendants((node) => {
+      if (node.type.name === 'code_block') code.push(node.textContent);
+      return true;
+    });
+    expect(code).toEqual(['const a = 1;\nlet b = 2;\n']);
+  });
+
+  it('normalises an empty document to a single newline', () => {
+    expect(serializeMarkdown(parseMarkdown(''))).toBe('\n');
+    // ... and the newline itself is a fixed point.
+    expect(serializeMarkdown(parseMarkdown('\n'))).toBe('\n');
+  });
+});
