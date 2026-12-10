@@ -95,6 +95,11 @@ pub struct Hub {
     /// never consults this; see [`revalidate_share`].
     share_liveness: share::LivenessCache,
     next_session_id: AtomicU64,
+    /// Ordered log of the prompt-path teardown calls, test builds only. Lets a
+    /// test assert that revocation invalidates the read-path cache *before* it
+    /// closes the live sockets, without racing the socket close itself.
+    #[cfg(test)]
+    events: Mutex<Vec<&'static str>>,
 }
 
 impl Hub {
@@ -125,6 +130,8 @@ impl Hub {
     /// Drop any cached answer for `share_id`; the next read re-checks the
     /// store. Called by revocation so a revoked share closes immediately.
     pub fn invalidate_share_liveness(&self, share_id: &str) {
+        #[cfg(test)]
+        self.record_event("invalidate");
         self.share_liveness.invalidate(share_id);
     }
 
@@ -132,6 +139,24 @@ impl Hub {
     #[cfg(test)]
     pub fn raw_share_liveness(&self, share_id: &str) -> Option<CachedLiveness> {
         self.share_liveness.raw(share_id)
+    }
+
+    /// Append one prompt-path event to the ordered test log.
+    #[cfg(test)]
+    fn record_event(&self, name: &'static str) {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(name);
+    }
+
+    /// Ordered prompt-path events observed so far (tests only).
+    #[cfg(test)]
+    pub fn event_log(&self) -> Vec<&'static str> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Subscribe to a document's update stream, creating the channel lazily.
@@ -199,6 +224,8 @@ impl Hub {
 
     /// Notify every live session of `share_id` that the share is gone.
     pub fn close_share_sessions(&self, share_id: &str) {
+        #[cfg(test)]
+        self.record_event("close");
         let sessions = self
             .share_sessions
             .lock()
@@ -1574,6 +1601,66 @@ mod tests {
                 .is_none(),
             "revocation must invalidate the cached liveness answer"
         );
+        let (code, reason) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), expect_close(&mut socket))
+                .await
+                .expect("revocation should close the session within one second");
+        assert_eq!(code, 1008);
+        assert!(reason.contains("revoked"), "unexpected reason: {reason}");
+    }
+
+    #[tokio::test]
+    async fn revoke_invalidates_liveness_before_closing_sessions() {
+        use axum::extract::Path;
+        use axum::http::{HeaderName, HeaderValue};
+
+        let (base, store, state) = spawn_server().await;
+        let minted = mint(&store, "note-1", Permission::Read, None, now_unix()).unwrap();
+        let mut socket = connect(&base, &minted.token.expose()).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+        // The Hello's read check cached a live answer for this share.
+        assert!(
+            state
+                .hub
+                .raw_share_liveness(&minted.record.share_id)
+                .is_some(),
+            "the read check should have cached the share"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(ADMIN_TOKEN_HEADER),
+            HeaderValue::from_static("admin-secret"),
+        );
+        let status = crate::share::revoke_share(
+            State(Arc::clone(&state)),
+            headers,
+            Path(minted.record.share_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // The DELETE handler must drop the cached answer *before* it closes the
+        // sockets: a read that is already past the close must re-check the store
+        // (now revoked) instead of reusing an answer captured before the
+        // revocation. The ordered hook makes that ordering an assertion rather
+        // than a code-reading exercise.
+        assert_eq!(
+            state.hub.event_log(),
+            vec!["invalidate", "close"],
+            "revocation must invalidate the read-path cache before closing sessions"
+        );
+        assert!(
+            state
+                .hub
+                .raw_share_liveness(&minted.record.share_id)
+                .is_none(),
+            "the cached liveness answer must be gone after revocation"
+        );
+
+        // The prompt path still closes the socket without waiting for a frame.
         let (code, reason) =
             tokio::time::timeout(std::time::Duration::from_secs(1), expect_close(&mut socket))
                 .await

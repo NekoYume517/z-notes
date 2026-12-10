@@ -67,6 +67,17 @@ pub const LIVENESS_TTL_SECS: i64 = 1;
 /// long-lived server does not accumulate rows for shares nobody uses.
 const LIVENESS_CACHE_SOFT_LIMIT: usize = 1024;
 
+// Invariant: the TTL must be at least one second. A zero value would (a) make
+// `CachedLiveness::is_fresh` never report an entry as fresh, silently disabling
+// the read-path cache, and (b) make `ws::EXPIRY_SWEEP_INTERVAL` zero, and
+// `tokio::time::interval` panics on a zero period. Enforced at compile time so
+// a future edit cannot quietly break either.
+const _: () = {
+    if LIVENESS_TTL_SECS < 1 {
+        panic!("LIVENESS_TTL_SECS must be >= 1 second");
+    }
+};
+
 /// Errors while minting a share.
 #[derive(Debug, Error)]
 pub enum ShareError {
@@ -348,6 +359,16 @@ impl CachedLiveness {
 /// widening access: the write path never consults this cache, expiry is
 /// re-judged on every hit, and the revocation endpoint drops the entry so a
 /// revoked share closes immediately.
+///
+/// # Process scope
+///
+/// The cache lives in this process only. With more than one server process the
+/// entries are independent, so a revocation performed through another instance
+/// is noticed here only when this process's entry expires (at most
+/// [`LIVENESS_TTL_SECS`], i.e. about one second) and the read path re-reads the
+/// store. Writes are unaffected on every instance because [`check_live`] always
+/// reads the store. Single-instance SQLite is the only supported deployment;
+/// see `apps/server/README.md`.
 #[derive(Debug, Default)]
 pub struct LivenessCache {
     entries: Mutex<HashMap<String, CachedLiveness>>,
@@ -391,6 +412,12 @@ impl LivenessCache {
     #[cfg(test)]
     pub fn raw(&self, share_id: &str) -> Option<CachedLiveness> {
         self.lock().get(share_id).cloned()
+    }
+
+    /// Number of stored entries (tests: observe the soft-limit trim).
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -1042,5 +1069,66 @@ mod tests {
         cache.insert("share-a", entry);
         cache.invalidate("share-a");
         assert_eq!(cache.get("share-a", 100), None);
+    }
+
+    #[test]
+    fn liveness_cache_ttl_boundary_hits_same_second_and_misses_next() {
+        let cache = LivenessCache::default();
+        let entry = sample_liveness(100);
+        cache.insert("share-a", entry.clone());
+
+        // Same second as the store read: a hit, no re-read needed.
+        assert_eq!(cache.get("share-a", 100), Some(entry));
+        // Exactly one second later the one-second window is closed: a miss, so
+        // the read path re-checks the store.
+        assert_eq!(cache.get("share-a", 101), None);
+        // The miss was the freshness gate, not an eviction: the entry is still
+        // stored, so a clock that jumps backwards cannot resurrect a stale one
+        // through this path either.
+        assert!(cache.raw("share-a").is_some());
+    }
+
+    #[test]
+    fn liveness_cache_evicts_stale_entries_past_soft_limit() {
+        let cache = LivenessCache::default();
+        let base = 100;
+        // Fill exactly to the soft limit with entries that are all fresh at
+        // `base`.
+        for i in 0..LIVENESS_CACHE_SOFT_LIMIT {
+            cache.insert(&format!("share-{i}"), sample_liveness(base));
+        }
+        assert_eq!(cache.len(), LIVENESS_CACHE_SOFT_LIMIT);
+
+        // One more insert past the limit re-checks freshness against the
+        // incoming entry's timestamp. Once the old entries have fallen out of
+        // the one-second window they are trimmed, so the size falls back
+        // instead of growing without bound (and without panicking on the big
+        // map).
+        let later = base + LIVENESS_TTL_SECS;
+        cache.insert("share-new", sample_liveness(later));
+        assert_eq!(
+            cache.len(),
+            1,
+            "entries older than one TTL must be evicted, leaving only the new one"
+        );
+        assert!(cache.get("share-new", later).is_some());
+        assert_eq!(
+            cache.get("share-0", later),
+            None,
+            "a trimmed entry must be gone, not merely served as stale"
+        );
+
+        // Entries still inside the window at the incoming timestamp are kept:
+        // the soft limit trims staleness, it does not clear the whole cache.
+        let cache = LivenessCache::default();
+        for i in 0..LIVENESS_CACHE_SOFT_LIMIT {
+            cache.insert(&format!("fresh-{i}"), sample_liveness(later));
+        }
+        cache.insert("fresh-new", sample_liveness(later));
+        assert_eq!(
+            cache.len(),
+            LIVENESS_CACHE_SOFT_LIMIT + 1,
+            "fresh entries must survive the trim"
+        );
     }
 }
