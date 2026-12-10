@@ -58,7 +58,8 @@ function harness(options: {
   const unsubscribe = vi.fn();
   const cancelTransfer = vi.fn(async () => true);
   const exportTree = vi.fn<(dbPath: string, dest: string) => Promise<ExportStatsDto>>(
-    options.exportResult ?? (async () => ({ nodes: 0, files: 0, assets: 0, skipped: 0 })),
+    options.exportResult ??
+      (async () => ({ nodes: 0, files: 0, notes: 0, folders: 0, assets: 0, skipped: 0 })),
   );
   const importTree = vi.fn<(dbPath: string, src: string) => Promise<ImportStatsDto>>(
     options.importResult ?? (async () => ({ nodes: 0, files: 0, blocks: 0, assets: 0 })),
@@ -84,7 +85,14 @@ function harness(options: {
   };
 }
 
-const sampleExport: ExportStatsDto = { nodes: 9, files: 5, assets: 2, skipped: 0 };
+const sampleExport: ExportStatsDto = {
+  nodes: 9,
+  files: 5,
+  notes: 4,
+  folders: 1,
+  assets: 2,
+  skipped: 0,
+};
 const sampleImport: ImportStatsDto = { nodes: 8, files: 6, blocks: 6, assets: 3 };
 
 /* --------------------------------------------------------------------------
@@ -147,12 +155,16 @@ describe('transfer state constructors', () => {
 
 describe('stats normalisation', () => {
   it('maps the export DTO (blocks default to zero)', () => {
-    expect(statsFromExport({ nodes: 9, files: 5, assets: 2, skipped: 1 })).toEqual({
+    expect(
+      statsFromExport({ nodes: 9, files: 5, notes: 4, folders: 1, assets: 2, skipped: 1 }),
+    ).toEqual({
       nodes: 9,
       files: 5,
       assets: 2,
       blocks: 0,
       skipped: 1,
+      notes: 4,
+      folders: 1,
     });
   });
 
@@ -163,6 +175,8 @@ describe('stats normalisation', () => {
       assets: 3,
       blocks: 6,
       skipped: 0,
+      notes: 0,
+      folders: 0,
     });
   });
 });
@@ -193,22 +207,28 @@ describe('transferMessage', () => {
     const done = doneTransferState(runningTransferState('export'), {
       nodes: 9,
       files: 5,
+      notes: 4,
+      folders: 1,
       assets: 2,
       blocks: 0,
       skipped: 0,
     });
-    expect(transferMessage(done)).toBe('已导出 5 篇笔记、2 个附件');
+    expect(transferMessage(done)).toBe('已导出 5 个文件（含 4 篇笔记）、2 个附件');
   });
 
   it('appends a skipped-attachment note only when there are skips', () => {
     const done = doneTransferState(runningTransferState('export'), {
       nodes: 9,
       files: 5,
+      notes: 4,
+      folders: 1,
       assets: 1,
       blocks: 0,
       skipped: 3,
     });
-    expect(transferMessage(done)).toBe('已导出 5 篇笔记、1 个附件（跳过 3 个无法读取的附件）');
+    expect(transferMessage(done)).toBe(
+      '已导出 5 个文件（含 4 篇笔记）、1 个附件（跳过 3 个无法读取的附件）',
+    );
   });
 
   it('reports the import statistics', () => {
@@ -262,8 +282,16 @@ describe('TransferController.run (export)', () => {
 
     expect(snapshots).toEqual(['running', 'done']);
     expect(final.status).toBe('done');
-    expect(final.stats).toEqual({ nodes: 9, files: 5, assets: 2, blocks: 0, skipped: 0 });
-    expect(transferMessage(final)).toBe('已导出 5 篇笔记、2 个附件');
+    expect(final.stats).toEqual({
+      nodes: 9,
+      files: 5,
+      assets: 2,
+      blocks: 0,
+      skipped: 0,
+      notes: 4,
+      folders: 1,
+    });
+    expect(transferMessage(final)).toBe('已导出 5 个文件（含 4 篇笔记）、2 个附件');
     expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 
@@ -310,7 +338,15 @@ describe('TransferController.run (import)', () => {
     expect(importTree).toHaveBeenCalledWith('/vault/db.sqlite', 'D:/incoming');
     expect(exportTree).not.toHaveBeenCalled();
     expect(final.status).toBe('done');
-    expect(final.stats).toEqual({ nodes: 8, files: 6, assets: 3, blocks: 6, skipped: 0 });
+    expect(final.stats).toEqual({
+      nodes: 8,
+      files: 6,
+      assets: 3,
+      blocks: 6,
+      skipped: 0,
+      notes: 0,
+      folders: 0,
+    });
   });
 });
 

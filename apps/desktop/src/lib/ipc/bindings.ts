@@ -124,9 +124,18 @@ export const commands = {
 	 * 
 	 * `dest` must be a directory path; zip archives are not supported by this
 	 * build (no zip dependency), so a `.zip` destination is rejected up front.
+	 * 
+	 * The walk runs on a blocking worker thread (`spawn_blocking`), never on the
+	 * UI/event-loop thread, so the window stays responsive and [`cancel_transfer`]
+	 * can reach the running flag mid-transfer.
 	 */
 	exportTreeZipOrDir: (dbPath: string, dest: string, options?: InvokeOptions) => typedError<ExportStatsDto, AppError_Serialize>(__TAURI_INVOKE("export_tree_zip_or_dir", { dbPath, dest }, options)),
-	/** Import a Markdown directory into the tree. */
+	/**
+	 * Import a Markdown directory into the tree.
+	 * 
+	 * Like [`export_tree_zip_or_dir`], the traversal runs on a blocking worker so a
+	 * long import neither freezes the window nor defers cancellation.
+	 */
 	importTree: (dbPath: string, src: string, options?: InvokeOptions) => typedError<ImportStatsDto, AppError_Serialize>(__TAURI_INVOKE("import_tree", { dbPath, src }, options)),
 	/** Request cancellation of a running export or import. */
 	cancelTransfer: (options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("cancel_transfer", undefined, options)),
@@ -209,7 +218,8 @@ export const commands = {
 	 * 
 	 * Steps: resolve the directory → `create_dir_all` → [`Vault::open_or_create`]
 	 * → [`open_db`] on `<vault>/.znotes/index.db` (runs pending migrations) →
-	 * load `config.toml` (falling back to defaults) → remember the layout in
+	 * [`seed::seed_if_empty`] (writes the welcome/tutorial notes on a first open)
+	 * → load `config.toml` (falling back to defaults) → remember the layout in
 	 * [`AppState`]. Repeated calls for the same directory are idempotent.
 	 */
 	openVault: (path: string | null, options?: InvokeOptions) => typedError<VaultInfoDto, AppError_Serialize>(__TAURI_INVOKE("open_vault", { path }, options)),
@@ -674,6 +684,10 @@ export type ErrorCode = "NOT_FOUND" | "CONFLICT" | "IO" | "INVALID_QUERY" | "INT
 export type ExportStatsDto = {
 	nodes: number,
 	files: number,
+	/**  Non-folder nodes written (the "real" notes). */
+	notes: number,
+	/**  Folder nodes written. */
+	folders: number,
 	assets: number,
 	skipped: number,
 };

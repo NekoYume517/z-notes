@@ -18,7 +18,9 @@ use rusqlite::{params, Connection};
 use tempfile::tempdir;
 
 use znotes_core::db::{self, open_db};
-use znotes_core::export::{export_tree, export_tree_with_cancel, ExportError};
+use znotes_core::export::{
+    export_tree, export_tree_with_cancel, validate_export_destination, ExportError,
+};
 use znotes_core::import::import_tree;
 
 /* -------------------------------------------------------------------------- */
@@ -297,6 +299,8 @@ fn export_mirrors_tree_and_assets() {
 
     assert_eq!(stats.nodes, 4, "folder + three notes");
     assert_eq!(stats.files, 4, "three notes + the folder sidecar");
+    assert_eq!(stats.notes, 3, "three non-folder notes");
+    assert_eq!(stats.folders, 1, "one folder");
     assert_eq!(stats.assets, 1, "one attachment copied");
     assert_eq!(stats.skipped, 0);
 }
@@ -532,4 +536,61 @@ fn empty_folder_title_and_spaced_link_survive_export_import() {
     // came through unchanged.
     let imported_note = node_id_by_title(&imported, "Notes");
     assert_eq!(body_of(&imported, imported_note), body);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Path guard (N82 rework)                                                     */
+/* -------------------------------------------------------------------------- */
+
+/// A file-backed vault: a temp dir whose `.znotes/index.db` is open, so
+/// `vault_root_for_connection` resolves the vault root and the guards apply.
+fn file_vault() -> (tempfile::TempDir, Connection) {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join(".znotes").join("index.db");
+    let conn = open_db(&db_path).unwrap();
+    (dir, conn)
+}
+
+#[test]
+fn export_rejects_destination_inside_notes_dir() {
+    let (vault, conn) = file_vault();
+    insert_node(&conn, None, "page", "note", 0);
+
+    let dest = vault.path().join("notes").join("out");
+    let err = validate_export_destination(&conn, &dest).unwrap_err();
+    assert!(
+        matches!(err, ExportError::DestinationInsideVault(_)),
+        "destination under notes/ must be rejected: {err:?}"
+    );
+    assert!(!dest.exists(), "the rejected destination is never created");
+}
+
+#[test]
+fn export_rejects_destination_inside_znotes_dir() {
+    let (vault, conn) = file_vault();
+    insert_node(&conn, None, "page", "note", 0);
+
+    let dest = vault.path().join(".znotes").join("out");
+    let err = validate_export_destination(&conn, &dest).unwrap_err();
+    assert!(
+        matches!(err, ExportError::DestinationInsideVault(_)),
+        "destination under .znotes/ must be rejected: {err:?}"
+    );
+}
+
+#[test]
+fn export_allows_destination_outside_vault() {
+    let (vault, conn) = file_vault();
+    insert_node(&conn, None, "page", "note", 0);
+
+    let outside = tempdir().unwrap();
+    let dest = outside.path().join("out");
+    validate_export_destination(&conn, &dest).expect("outside destination is allowed");
+    let stats = export_tree(&conn, &dest, |_, _| {}).unwrap();
+    assert_eq!(stats.nodes, 1);
+    assert_eq!(stats.notes, 1, "a leaf note is counted as a note, not a folder");
+    assert_eq!(stats.folders, 0);
+    assert!(dest.join("0000-note.md").is_file());
+    // The vault itself was not touched.
+    assert!(vault.path().join(".znotes").is_dir());
 }

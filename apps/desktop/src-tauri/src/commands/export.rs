@@ -6,9 +6,13 @@
 //! errors onto the shared [`AppError`] contract.
 //!
 //! Progress is reported to the frontend as a `export:progress` Tauri event
-//! carrying `{ phase, processed, total }`. Both directions run synchronously on
-//! the command thread; [`cancel_transfer`] flips a process-wide flag that the
-//! running walk observes, which makes the core return a `Cancelled` error.
+//! carrying `{ phase, processed, total }`. Both directions run off the UI
+//! thread: the commands are `async` and hop to `tauri::async_runtime::
+//! spawn_blocking`, so the synchronous directory walk never blocks the WebView
+//! event loop. [`cancel_transfer`] flips a process-wide flag that the running
+//! walk observes, which makes the core return a `Cancelled` error; because the
+//! walk is no longer on the UI thread, that cancel IPC is dispatched promptly
+//! and a long transfer can actually be stopped.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +22,12 @@ use specta::Type;
 use tauri::{AppHandle, Emitter};
 
 use znotes_core::db::open_db;
-use znotes_core::export::{export_tree_with_cancel, ExportError, ExportStats};
-use znotes_core::import::{import_tree_with_cancel, ImportError, ImportStats};
+use znotes_core::export::{
+    export_tree_with_cancel, validate_export_destination, ExportError, ExportStats,
+};
+use znotes_core::import::{
+    import_tree_with_cancel, validate_import_source, ImportError, ImportStats,
+};
 
 use super::{AppError, ErrorCode};
 
@@ -38,6 +46,10 @@ static IMPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
 pub struct ExportStatsDto {
     pub nodes: i32,
     pub files: i32,
+    /// Non-folder nodes written (the "real" notes).
+    pub notes: i32,
+    /// Folder nodes written.
+    pub folders: i32,
     pub assets: i32,
     pub skipped: i32,
 }
@@ -47,6 +59,8 @@ impl From<ExportStats> for ExportStatsDto {
         Self {
             nodes: stats.nodes as i32,
             files: stats.files as i32,
+            notes: stats.notes as i32,
+            folders: stats.folders as i32,
             assets: stats.assets as i32,
             skipped: stats.skipped as i32,
         }
@@ -104,6 +118,11 @@ fn map_export_error(error: ExportError) -> AppError {
             "export destination is not a directory",
             path.display().to_string(),
         ),
+        ExportError::DestinationInsideVault(path) => AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "导出目标不能位于笔记库的 notes 或 .znotes 目录内",
+            path.display().to_string(),
+        ),
         ExportError::Db(error) => {
             AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
         }
@@ -124,6 +143,14 @@ fn map_import_error(error: ImportError) -> AppError {
             "import source is not a directory",
             path.display().to_string(),
         ),
+        ImportError::SourceInsideVault(path) => AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "不能从笔记库内部导入（笔记库根目录、notes、.znotes、export 均不可作为导入源）",
+            path.display().to_string(),
+        ),
+        ImportError::NoMarkdownFiles => {
+            AppError::new(ErrorCode::InvalidQuery, "未找到 Markdown 文件")
+        }
         ImportError::Db(error) => {
             AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
         }
@@ -156,8 +183,12 @@ fn emit_progress(app: &AppHandle, phase: &str, processed: usize, total: usize) {
 ///
 /// `dest` must be a directory path; zip archives are not supported by this
 /// build (no zip dependency), so a `.zip` destination is rejected up front.
+///
+/// The walk runs on a blocking worker thread (`spawn_blocking`), never on the
+/// UI/event-loop thread, so the window stays responsive and [`cancel_transfer`]
+/// can reach the running flag mid-transfer.
 #[tauri::command]
-pub fn export_tree_zip_or_dir(
+pub async fn export_tree_zip_or_dir(
     app: AppHandle,
     db_path: String,
     dest: String,
@@ -169,26 +200,43 @@ pub fn export_tree_zip_or_dir(
         ));
     }
     EXPORT_CANCELLED.store(false, Ordering::SeqCst);
-    let conn = open_db(&db_path).map_err(map_open_error)?;
-    let stats = export_tree_with_cancel(&conn, Path::new(&dest), |processed, total| {
-        emit_progress(&app, "export", processed, total);
-        !EXPORT_CANCELLED.load(Ordering::SeqCst)
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = open_db(&db_path).map_err(map_open_error)?;
+        validate_export_destination(&conn, Path::new(&dest)).map_err(map_export_error)?;
+        let stats = export_tree_with_cancel(&conn, Path::new(&dest), |processed, total| {
+            emit_progress(&app, "export", processed, total);
+            !EXPORT_CANCELLED.load(Ordering::SeqCst)
+        })
+        .map_err(map_export_error)?;
+        Ok::<ExportStatsDto, AppError>(stats.into())
     })
-    .map_err(map_export_error)?;
-    Ok(stats.into())
+    .await
+    .map_err(|err| AppError::with_detail(ErrorCode::Internal, "导出任务失败", err.to_string()))?
 }
 
 /// Import a Markdown directory into the tree.
+///
+/// Like [`export_tree_zip_or_dir`], the traversal runs on a blocking worker so a
+/// long import neither freezes the window nor defers cancellation.
 #[tauri::command]
-pub fn import_tree(app: AppHandle, db_path: String, src: String) -> Result<ImportStatsDto, AppError> {
+pub async fn import_tree(
+    app: AppHandle,
+    db_path: String,
+    src: String,
+) -> Result<ImportStatsDto, AppError> {
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
-    let mut conn = open_db(&db_path).map_err(map_open_error)?;
-    let stats = import_tree_with_cancel(&mut conn, Path::new(&src), |processed, total| {
-        emit_progress(&app, "import", processed, total);
-        !IMPORT_CANCELLED.load(Ordering::SeqCst)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = open_db(&db_path).map_err(map_open_error)?;
+        validate_import_source(&conn, Path::new(&src)).map_err(map_import_error)?;
+        let stats = import_tree_with_cancel(&mut conn, Path::new(&src), |processed, total| {
+            emit_progress(&app, "import", processed, total);
+            !IMPORT_CANCELLED.load(Ordering::SeqCst)
+        })
+        .map_err(map_import_error)?;
+        Ok::<ImportStatsDto, AppError>(stats.into())
     })
-    .map_err(map_import_error)?;
-    Ok(stats.into())
+    .await
+    .map_err(|err| AppError::with_detail(ErrorCode::Internal, "导入任务失败", err.to_string()))?
 }
 
 /// Request cancellation of a running export or import.

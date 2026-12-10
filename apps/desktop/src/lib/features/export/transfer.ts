@@ -42,6 +42,10 @@ export interface TransferStats {
   assets: number;
   blocks: number;
   skipped: number;
+  /** Export only: non-folder nodes (real notes) written. */
+  notes: number;
+  /** Export only: folder nodes written. */
+  folders: number;
 }
 
 /** Everything the dialog renders, derived from one immutable snapshot. */
@@ -131,6 +135,8 @@ export function statsFromExport(dto: ExportStatsDto): TransferStats {
     assets: clampCount(dto.assets),
     blocks: 0,
     skipped: clampCount(dto.skipped),
+    notes: clampCount(dto.notes),
+    folders: clampCount(dto.folders),
   };
 }
 
@@ -142,6 +148,8 @@ export function statsFromImport(dto: ImportStatsDto): TransferStats {
     assets: clampCount(dto.assets),
     blocks: clampCount(dto.blocks),
     skipped: 0,
+    notes: 0,
+    folders: 0,
   };
 }
 
@@ -175,8 +183,12 @@ export function transferMessage(state: TransferState): string {
         return `${verb}完成。`;
       }
       if (state.kind === 'export') {
+        // One file per node (leaf `.md` + folder `_index.md`), so `files`
+        // includes folders. Report files (the accurate on-disk count) with the
+        // note subset broken out, rather than calling every file a note.
+        const assets = stats.assets > 0 ? `、${stats.assets} 个附件` : '';
         const skipped = stats.skipped > 0 ? `（跳过 ${stats.skipped} 个无法读取的附件）` : '';
-        return `已导出 ${stats.files} 篇笔记、${stats.assets} 个附件${skipped}`;
+        return `已导出 ${stats.files} 个文件（含 ${stats.notes} 篇笔记）${assets}${skipped}`;
       }
       return `已导入 ${stats.files} 个文件、${stats.nodes} 个节点、${stats.assets} 个附件`;
     }

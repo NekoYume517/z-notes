@@ -1039,11 +1039,25 @@
    */
   let transferDialog = $state<{ kind: TransferKind; defaultPath: string } | null>(null);
 
-  /** Default export destination: a sub-folder next to the vault. */
+  /**
+   * Default export destination: a sibling folder *outside* the vault
+   * (`<parent>/<vault-name>-导出`).
+   *
+   * The old default, `<vault>/export`, lived inside the vault: exporting and
+   * then importing it re-ingested the export as brand-new notes, and it shared
+   * the live vault tree. A sibling is always outside the vault, so the default
+   * can never trip the new path guard or self-duplicate.
+   */
   function suggestedExportPath(): string {
-    const root = vaultPath.trim();
+    const root = vaultPath.trim().replace(/[\\/]+$/u, '');
     if (!root) return '';
-    return `${root.replace(/[\\/]+$/u, '')}/export`;
+    const slash = Math.max(root.lastIndexOf('\\'), root.lastIndexOf('/'));
+    // No parent component (e.g. a bare drive like "C:") — let the user type it.
+    if (slash <= 0) return '';
+    const parent = root.slice(0, slash);
+    const name = root.slice(slash + 1);
+    const sep = root.includes('\\') ? '\\' : '/';
+    return `${parent}${sep}${name}-导出`;
   }
 
   function openTransferDialog(kind: TransferKind): void {

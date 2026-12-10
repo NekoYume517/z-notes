@@ -52,6 +52,7 @@ use thiserror::Error;
 
 use crate::atomic::write_atomic;
 use crate::db::{self, attr, block, Block, DbError, Node};
+use crate::vault::{Vault, CONFIG_DIR};
 
 /// Errors produced while exporting a tree.
 #[derive(Debug, Error)]
@@ -68,6 +69,11 @@ pub enum ExportError {
     /// The destination exists but is not a directory.
     #[error("export destination is not a directory: {0}")]
     NotADirectory(PathBuf),
+    /// The destination lies inside a protected vault directory (`notes/` or
+    /// `.znotes/`). Writing there would scatter export output into the live
+    /// note tree or the private metadata dir.
+    #[error("export destination is inside the vault: {0}")]
+    DestinationInsideVault(PathBuf),
     /// The caller cancelled the export through the progress callback.
     #[error("export cancelled")]
     Cancelled,
@@ -78,8 +84,13 @@ pub enum ExportError {
 pub struct ExportStats {
     /// Nodes visited (folders + notes).
     pub nodes: usize,
-    /// Markdown files written.
+    /// Markdown files written (one per node — `_index.md` for folders, `.md`
+    /// for leaves — so `files == nodes`).
     pub files: usize,
+    /// Non-folder nodes among those written (the "real" notes).
+    pub notes: usize,
+    /// Folder nodes among those written.
+    pub folders: usize,
     /// Attachment files copied into `assets/`.
     pub assets: usize,
     /// Attachments whose source bytes could not be read (skipped, not fatal).
@@ -175,6 +186,12 @@ fn export_node(
     let attrs = node_attributes(state.conn, node.id)?;
     let has_children = active_child_count(state.conn, node.id)? > 0;
     let is_folder = node.node_type == "folder";
+
+    if is_folder {
+        state.stats.folders += 1;
+    } else {
+        state.stats.notes += 1;
+    }
 
     if is_folder {
         // A folder always becomes a directory with a sidecar `_index.md`, even
@@ -322,6 +339,90 @@ fn active_child_count(conn: &Connection, id: i64) -> Result<usize, ExportError> 
     let mut children = db::child_nodes(conn, Some(id))?;
     children.retain(|node| !node.deleted);
     Ok(children.len())
+}
+
+/* -------------------------------------------------------------------------- */
+/* Path guard                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/// The vault root and resolved notes directory behind an open database.
+struct VaultScope {
+    /// Canonical vault root.
+    root: PathBuf,
+    /// Absolute, canonical notes directory (`<root>/<notes_dir>`).
+    notes_dir: PathBuf,
+}
+
+/// Discover the vault scope of `conn`, or `None` for an in-memory / detached
+/// database (which has no vault to be relative to, so no guard applies).
+fn vault_scope(conn: &Connection) -> Option<VaultScope> {
+    let root = crate::attachments::vault_root_for_connection(conn)?
+        .canonicalize()
+        .ok()?;
+    let notes_rel = Vault::open(&root)
+        .ok()
+        .and_then(|vault| vault.load_config().ok())
+        .map(|config| crate::attachments::normalize_dir(&config.notes_dir))
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| "notes".to_string());
+    let notes_dir = resolve_for_check(&root.join(notes_rel));
+    Some(VaultScope { root, notes_dir })
+}
+
+/// Canonicalize `path`, tolerating a not-yet-created tail by canonicalizing the
+/// nearest existing ancestor and re-appending the missing components.
+///
+/// Export destinations usually do not exist yet, so a plain `canonicalize`
+/// would fail; this still resolves symlinks in the part that does exist.
+fn resolve_for_check(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canonical) = absolute.canonicalize() {
+        return canonical;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor: &Path = &absolute;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(canonical) = parent.canonicalize() {
+            let mut result = canonical;
+            for part in suffix.iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        cursor = parent;
+    }
+    absolute
+}
+
+/// Refuse an export destination that lies inside the vault's `notes/` or
+/// `.znotes/` directory, so an export can never overwrite the live note tree or
+/// the private metadata store. A destination outside the vault (or with no
+/// discoverable vault) is allowed.
+///
+/// This is the guard the IPC layer runs before [`export_tree_with_cancel`]; the
+/// engine itself stays a plain filesystem walk so it remains usable from tests
+/// and non-vault databases.
+pub fn validate_export_destination(conn: &Connection, dest: &Path) -> Result<(), ExportError> {
+    let Some(scope) = vault_scope(conn) else {
+        return Ok(());
+    };
+    let dest_abs = resolve_for_check(dest);
+    let protected = [scope.notes_dir, scope.root.join(CONFIG_DIR)];
+    for dir in protected {
+        if dest_abs.starts_with(&dir) {
+            return Err(ExportError::DestinationInsideVault(dest.to_path_buf()));
+        }
+    }
+    Ok(())
 }
 
 /// On-disk file name for a leaf note, including its sort prefix.

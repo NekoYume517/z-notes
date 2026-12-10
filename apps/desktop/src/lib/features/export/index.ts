@@ -15,7 +15,11 @@ type Envelope<T> = { status: 'ok'; data: T } | { status: 'error'; error: AppErro
 
 function unwrap<T>(envelope: Envelope<T>): T {
   if (envelope.status === 'error') {
-    throw new Error(envelope.error.message);
+    // Preserve the backend's `detail` (e.g. the offending path) instead of
+    // dropping it on the floor — it is what actually tells the user *why* a
+    // transfer was refused.
+    const { message, detail } = envelope.error;
+    throw new Error(detail ? `${message}（${detail}）` : message);
   }
   return envelope.data;
 }

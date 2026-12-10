@@ -46,7 +46,7 @@ use thiserror::Error;
 
 use crate::attachments::normalize_dir;
 use crate::db::{self, attr, DbError};
-use crate::vault::Vault;
+use crate::vault::{Vault, CONFIG_DIR};
 
 /// Errors produced while importing a tree.
 #[derive(Debug, Error)]
@@ -63,6 +63,14 @@ pub enum ImportError {
     /// The source path is not a directory.
     #[error("import source is not a directory: {0}")]
     NotADirectory(PathBuf),
+    /// The source directory lies inside the vault (its root, `notes/`,
+    /// `.znotes/`, or the default `export/` dir). Importing it would duplicate
+    /// the live subtree and turn `.znotes/` into garbage folder nodes.
+    #[error("import source is inside the vault: {0}")]
+    SourceInsideVault(PathBuf),
+    /// The source contained no Markdown files to import.
+    #[error("no Markdown files found in the import source")]
+    NoMarkdownFiles,
     /// The caller cancelled the import through the progress callback.
     #[error("import cancelled")]
     Cancelled,
@@ -108,6 +116,9 @@ where
         return Err(ImportError::NotADirectory(src.to_path_buf()));
     }
     let total = count_markdown_files(src)?;
+    if total == 0 {
+        return Err(ImportError::NoMarkdownFiles);
+    }
     let mut state = ImportState {
         store_base: store_base(conn),
         conn,
@@ -172,6 +183,71 @@ impl StoreBase {
             None
         }
     }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Path guard                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/// Canonicalize `path`, tolerating a not-yet-created tail by canonicalizing the
+/// nearest existing ancestor and re-appending the missing components.
+fn resolve_for_check(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canonical) = absolute.canonicalize() {
+        return canonical;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor: &Path = &absolute;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(canonical) = parent.canonicalize() {
+            let mut result = canonical;
+            for part in suffix.iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        cursor = parent;
+    }
+    absolute
+}
+
+/// Refuse an import source that lies inside the vault: the vault root itself,
+/// the configured `notes/` directory, `.znotes/`, or the default `export/`
+/// directory. Importing any of those duplicates the live tree (or ingests the
+/// private metadata dir as ordinary folders). Outside-the-vault sources (and a
+/// database with no discoverable vault) are allowed.
+///
+/// This is the guard the IPC layer runs before [`import_tree_with_cancel`]; the
+/// engine itself stays a plain directory walk so it remains usable from tests
+/// and non-vault databases.
+pub fn validate_import_source(conn: &Connection, src: &Path) -> Result<(), ImportError> {
+    let Some(base) = store_base(conn) else {
+        return Ok(());
+    };
+    let src_abs = resolve_for_check(src);
+    if src_abs == base.root {
+        return Err(ImportError::SourceInsideVault(src.to_path_buf()));
+    }
+    let forbidden = [
+        resolve_for_check(&base.root.join(&base.notes_dir)),
+        resolve_for_check(&base.root.join(CONFIG_DIR)),
+        resolve_for_check(&base.root.join("export")),
+    ];
+    for dir in forbidden {
+        if src_abs.starts_with(&dir) {
+            return Err(ImportError::SourceInsideVault(src.to_path_buf()));
+        }
+    }
+    Ok(())
 }
 
 /// Walk one directory, creating its node (unless it is the root) and then its
