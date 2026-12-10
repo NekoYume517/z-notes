@@ -1514,7 +1514,7 @@
       "id": "N62",
       "title": "替换原生弹窗为应用内对话框",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "新建/重命名/移动不再弹浏览器原生输入框，改为应用内对话框",
       "contract": "用应用内对话框替换全部 window.prompt（新建文件夹/新建笔记/重命名/移动，以及编辑器插入链接、标签新建/改名/颜色，共 10 处）；对话框标题为问题本身、按钮写具体动作、支持默认值预填与回车确认、Esc 与遮罩取消、空输入禁用确认；中文输入法组合期间回车不得提交（含 WebKit 下 compositionend 后立刻回车的兜底）；遮罩按下与松开都在面板外才取消（面板内拖选到遮罩上松开不得关闭）；Tab 焦点锁在面板内、焦点落在面板自身时按首尾处理、关闭后焦点回到触发元素；样式用现有设计令牌",
       "files": [
@@ -1530,7 +1530,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/components && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "返工：剩余 4 处 + IME/遮罩/焦点 + DOM 测试",
+      "note": "返工提交 04842c4：window.prompt 清零（补编辑器链接与标签三处）、IME 兜底、遮罩按下/松开配对、焦点陷阱边界、16 项真实 DOM 测试；全量 965 测试",
       "parent": "N43"
     },
     {
