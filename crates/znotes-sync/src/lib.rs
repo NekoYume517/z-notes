@@ -45,9 +45,10 @@ pub mod doc;
 pub mod protocol;
 
 pub use crypto::{
-    decrypt, derive_session_key, encrypt, unwrap_master_key, wrap_master_key, Algorithm,
-    CryptoError, DeviceKeyPair, Envelope, EncryptionKey, KeySet, MacKey, MasterKey, SessionKey,
-    WrappedMasterKey, ENVELOPE_VERSION, KEY_LEN, MASTER_KEY_LEN, NONCE_LEN, TAG_LEN,
+    decrypt, derive_session_key, device_fingerprint, doc_context, encrypt, exchange_transcript,
+    unwrap_master_key, verify_key_confirmation, wrap_master_key, Algorithm, CryptoError,
+    DeviceKeyPair, Envelope, EncryptionKey, KeySet, MacKey, MasterKey, SessionKey, WrappedMasterKey,
+    ENVELOPE_VERSION, KEY_LEN, MASTER_KEY_LEN, MAX_ENVELOPE_LEN, NONCE_LEN, TAG_LEN,
     WRAPPED_KEY_VERSION,
 };
 pub use doc::{DocError, DocRegistry, OfflineQueue, QueuedUpdate, DEFAULT_TEXT_FIELD};
