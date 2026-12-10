@@ -1486,7 +1486,7 @@
       "id": "N60",
       "title": "源码模式边角修正与文案校准",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "修源码桥接的窄边界与不准确的尺寸提示/注释",
       "contract": "单元格内「反斜杠紧跟竖线」与字面 <br> 的往返稳定；SOURCE_MODE_SIZE_HINT 与 SOURCE_EDITOR_SIZE_HINT 按真实 gzip 校准（约 97.6/137.4 KB）；SourceMode 与 convert 的过时注释更新；SourceMode 提示文案与 lossy_roundtrip 的实际行为一致（保留原文而非降级）",
       "files": [
@@ -1499,8 +1499,8 @@
         "N15"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/source",
-      "commit": "",
-      "note": "返工提交 60d2ffc：codeSpanRanges 让行内代码内 <br>/竖线/反斜杠双向固定点；lossy 兜底选 (b) 如实登记「仅二次进入起生效」（a 在允许文件内不可行，原文在 AppShell）+ 测试钉住；source+md 405 / 全量 1460 通过",
+      "commit": "60d2ffc",
+      "note": "复核通过（两轮）：源码模式边角；source+md 405 测试。缺口「首次进入有损不告警」转 N73 覆盖",
       "parent": "N15"
     },
     {
@@ -1779,7 +1779,7 @@
       "type": "task",
       "status": "align",
       "goal": "避免用户经源码→富文本往返后，隐式退出时把规范化文本再写一次",
-      "contract": "源码模式往返落盘规范化：显式从源码切回富文本后，按用户看到的文本保存一次，尾部空行/列表符号等规范化差异要可预期且只发生一次（不重复保存、不无限增长）；并覆盖 N60 登记的缺口：正常打开笔记→首次进入源码模式→不改动→退出，不得悄悄改写正文（若确需规范化，必须给用户可见提示并可撤销）；补测试：首次进入不改动退出内容不变、把星号列表符号改成横线后按改动保存、二次进入不重复规范化",
+      "contract": "源码模式往返落盘规范化：显式从源码切回富文本后，按用户看到的文本保存一次，尾部空行/列表符号等规范化差异要可预期且只发生一次（不重复保存、不无限增长）；并覆盖 N60 登记的缺口：正常打开笔记→首次进入源码模式→不改动→退出，不得悄悄改写正文（若确需规范化，必须给用户可见提示并可撤销）；补测试：首次进入不改动退出内容不变、把星号列表符号改成横线后按改动保存、二次进入不重复规范化；定向用例：用一篇确有损的笔记（例如星号强调无法逐字还原、或会被降级为纯文本的表格），断言首次进入源码即给出可见提示（或在打开时登记原文使告警从第一次就生效），并在「编辑一处后退出」时差异符合预期而非静默改写",
       "files": [
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
         "apps/desktop/src/lib/features/editor/source/**",
