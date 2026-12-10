@@ -20,7 +20,9 @@ jobs:
   # 1) lint：前端 svelte-check + Rust fmt/clippy
   lint:
     name: lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
       - uses: actions/checkout@v4
 
@@ -54,11 +56,6 @@ jobs:
             libxdo-dev \
             build-essential \
             curl wget file
-          # Ubuntu 24.04 起 libappindicator3-dev 已由 libayatana-appindicator3-dev 取代，
-          # 旧镜像上二者可并存，存在时一并安装。
-          if apt-cache show libappindicator3-dev >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends libappindicator3-dev
-          fi
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -75,7 +72,9 @@ jobs:
   # 2) test：vitest + cargo test
   test:
     name: test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
       - uses: actions/checkout@v4
 
@@ -108,11 +107,6 @@ jobs:
             libxdo-dev \
             build-essential \
             curl wget file
-          # Ubuntu 24.04 起 libappindicator3-dev 已由 libayatana-appindicator3-dev 取代，
-          # 旧镜像上二者可并存，存在时一并安装。
-          if apt-cache show libappindicator3-dev >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends libappindicator3-dev
-          fi
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
