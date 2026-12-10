@@ -56,6 +56,26 @@ fn hit_ids(page: &search::SearchPage) -> Vec<i64> {
     page.hits.iter().map(|hit| hit.node_id).collect()
 }
 
+/// Insert a node directly (no initial block), firing the FTS triggers.
+fn insert_node(conn: &Connection, uid: &str, node_type: &str, title: &str, deleted: i64) -> i64 {
+    conn.execute(
+        "INSERT INTO nodes (uid, type, title, deleted) VALUES (?1, ?2, ?3, ?4)",
+        params![uid, node_type, title, deleted],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+/// Insert a block directly, firing the FTS triggers.
+fn insert_block(conn: &Connection, uid: &str, node_id: i64, content: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO blocks (uid, node_id, type, content) VALUES (?1, ?2, 'paragraph', ?3)",
+        params![uid, node_id, content],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
 #[test]
 fn migration_installs_four_fts_tables_and_syncs_them() {
     let (_dir, conn) = temp_db();
@@ -95,13 +115,26 @@ fn migration_installs_four_fts_tables_and_syncs_them() {
         [id],
     )
     .unwrap();
-    assert!(search::search(&conn, "zebra", 10, None).unwrap().hits.is_empty());
-    assert_eq!(hit_ids(&search::search(&conn, "yak", 10, None).unwrap()), vec![id]);
+    assert!(search::search(&conn, "zebra", 10, None)
+        .unwrap()
+        .hits
+        .is_empty());
+    assert_eq!(
+        hit_ids(&search::search(&conn, "yak", 10, None).unwrap()),
+        vec![id]
+    );
 
     // Deleting the node cascades to its blocks; both mirrors must drop it.
-    conn.execute("DELETE FROM nodes WHERE id = ?1", [id]).unwrap();
-    assert!(search::search(&conn, "yak", 10, None).unwrap().hits.is_empty());
-    assert!(search::search(&conn, "Trigger", 10, None).unwrap().hits.is_empty());
+    conn.execute("DELETE FROM nodes WHERE id = ?1", [id])
+        .unwrap();
+    assert!(search::search(&conn, "yak", 10, None)
+        .unwrap()
+        .hits
+        .is_empty());
+    assert!(search::search(&conn, "Trigger", 10, None)
+        .unwrap()
+        .hits
+        .is_empty());
 }
 
 #[test]
@@ -113,7 +146,8 @@ fn migration_rebuilds_index_for_rows_that_pre_existed() {
     // Build a v1-only database by hand, insert rows, then migrate to v2.
     {
         let mut conn = Connection::open(&path).unwrap();
-        conn.execute_batch(znotes_core::db::schema::SCHEMA_V1).unwrap();
+        conn.execute_batch(znotes_core::db::schema::SCHEMA_V1)
+            .unwrap();
         conn.execute_batch(
             "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, \
              applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))); \
@@ -133,7 +167,10 @@ fn migration_rebuilds_index_for_rows_that_pre_existed() {
         )
         .unwrap();
         znotes_core::db::migrate::migrate(&mut conn).unwrap();
-        assert_eq!(znotes_core::db::current_version(&conn).unwrap(), LATEST_VERSION);
+        assert_eq!(
+            znotes_core::db::current_version(&conn).unwrap(),
+            LATEST_VERSION
+        );
     }
 
     let conn = open_db(&path).unwrap();
@@ -224,6 +261,84 @@ fn a_note_matched_twice_appears_once_in_the_earliest_tier() {
 }
 
 #[test]
+fn multi_term_matches_across_title_and_body() {
+    let (_dir, conn) = temp_db();
+    let split = note_with_body(&conn, "Alpha title", "beta lives in the body");
+    let only_alpha = note_with_body(&conn, "Alpha only", "nothing else here");
+
+    let page = search::search(&conn, "alpha beta", 10, None).unwrap();
+    assert_eq!(hit_ids(&page), vec![split]);
+    assert_eq!(page.hits[0].matched, MatchKind::Title);
+    assert!(
+        page.hits[0].snippet.contains("[Alpha]"),
+        "snippet was {:?}",
+        page.hits[0].snippet
+    );
+    assert!(!hit_ids(&page).contains(&only_alpha));
+}
+
+#[test]
+fn multi_term_matches_across_blocks_of_one_note() {
+    let (_dir, conn) = temp_db();
+    let id = note_with_body(&conn, "Cross block", "alpha in the first block");
+    insert_block(&conn, "second-block", id, "beta in the second block");
+
+    let page = search::search(&conn, "alpha beta", 10, None).unwrap();
+    assert_eq!(hit_ids(&page), vec![id]);
+    assert_eq!(page.hits[0].matched, MatchKind::Body);
+    let snippet = &page.hits[0].snippet;
+    assert!(
+        snippet.contains("[alpha]") || snippet.contains("[beta]"),
+        "snippet was {snippet:?}"
+    );
+}
+
+#[test]
+fn multi_term_orders_title_then_tag_then_body() {
+    let (_dir, conn) = temp_db();
+    let body_only = note_with_body(&conn, "Body only", "alpha and beta together");
+    let tagged = note_with_body(&conn, "Tag only", "alpha only body");
+    assign_tags(&conn, tagged, &["beta-tag"]);
+    let title_hit = note_with_body(&conn, "Alpha beta title", "no match here");
+
+    let page = search::search(&conn, "alpha beta", 10, None).unwrap();
+    assert_eq!(hit_ids(&page), vec![title_hit, tagged, body_only]);
+    let kinds: Vec<MatchKind> = page.hits.iter().map(|hit| hit.matched).collect();
+    assert_eq!(
+        kinds,
+        vec![MatchKind::Title, MatchKind::Tag, MatchKind::Body]
+    );
+    assert_eq!(page.hits[1].snippet, "#beta-tag");
+}
+
+#[test]
+fn multibyte_terms_are_matched_without_dropping_notes() {
+    let (_dir, conn) = temp_db();
+    let id = note_with_body(&conn, "中文标题 alpha", "正文包含 beta 和搜索引擎");
+    let page = search::search(&conn, "alpha beta", 10, None).unwrap();
+    assert_eq!(hit_ids(&page), vec![id]);
+}
+
+#[test]
+fn overlapping_terms_do_not_repeat_snippet_text() {
+    let (_dir, conn) = temp_db();
+    note_with_body(&conn, "C++ and a.b", "unrelated body");
+
+    let page = search::search(&conn, "a AND b", 10, None).unwrap();
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0].snippet, "C++ [and] [a].[b]");
+}
+
+#[test]
+fn prefix_queries_highlight_whole_words() {
+    let (_dir, conn) = temp_db();
+    note_with_body(&conn, "please use the search engine", "unrelated body");
+
+    let page = search::search(&conn, "se", 10, None).unwrap();
+    assert_eq!(page.hits[0].snippet, "please use the [search] engine");
+}
+
+#[test]
 fn deleted_and_non_note_rows_are_excluded() {
     let (_dir, conn) = temp_db();
     let live = note_with_body(&conn, "Keep me", "shared token");
@@ -238,6 +353,136 @@ fn deleted_and_non_note_rows_are_excluded() {
 
     let page = search::search(&conn, "token", 10, None).unwrap();
     assert_eq!(hit_ids(&page), vec![live]);
+}
+
+#[test]
+fn a_full_batch_of_filtered_titles_does_not_hide_live_results() {
+    let (_dir, conn) = temp_db();
+
+    // More filtered title rows than one candidate batch, all ranking above the
+    // live note (shorter titles with a repeated term). The previous code gave
+    // up as soon as the first batch yielded no additions.
+    for index in 0..200 {
+        insert_node(
+            &conn,
+            &format!("deleted-{index}"),
+            "note",
+            "needle needle needle needle",
+            1,
+        );
+    }
+    for index in 0..200 {
+        insert_node(
+            &conn,
+            &format!("folder-{index}"),
+            "folder",
+            "needle needle needle needle",
+            0,
+        );
+    }
+    let live = insert_node(&conn, "live-title", "note", "needle live result", 0);
+
+    let page = search::search(&conn, "needle", 10, None).unwrap();
+    assert_eq!(hit_ids(&page), vec![live]);
+    assert_eq!(page.hits[0].matched, MatchKind::Title);
+}
+
+#[test]
+fn a_full_batch_of_filtered_blocks_does_not_hide_live_results() {
+    let (_dir, conn) = temp_db();
+
+    // 360 filtered blocks (more than one candidate batch) ahead of the live
+    // block in BM25 order; the body tier used to stop at the first empty batch.
+    for index in 0..120 {
+        let note = insert_node(
+            &conn,
+            &format!("deleted-body-{index}"),
+            "note",
+            &format!("Gone {index}"),
+            1,
+        );
+        insert_block(
+            &conn,
+            &format!("deleted-block-{index}"),
+            note,
+            "needle needle needle needle",
+        );
+    }
+    let live = insert_node(&conn, "live-body", "note", "Live body", 0);
+    insert_block(
+        &conn,
+        "live-block",
+        live,
+        "needle live body content with more words",
+    );
+
+    let page = search::search(&conn, "needle", 10, None).unwrap();
+    assert_eq!(hit_ids(&page), vec![live]);
+    assert_eq!(page.hits[0].matched, MatchKind::Body);
+}
+
+#[test]
+fn a_folder_title_batch_does_not_starve_body_results() {
+    let (_dir, conn) = temp_db();
+    for index in 0..200 {
+        insert_node(
+            &conn,
+            &format!("folder-body-{index}"),
+            "folder",
+            "needle folder",
+            0,
+        );
+    }
+    let live = note_with_body(&conn, "Unrelated", "needle lives in this body");
+
+    let page = search::search(&conn, "needle", 10, None).unwrap();
+    assert_eq!(hit_ids(&page), vec![live]);
+    assert_eq!(page.hits[0].matched, MatchKind::Body);
+}
+
+#[test]
+fn tail_pagination_stops_cleanly_and_returns_every_addressable_hit() {
+    let (_dir, conn) = temp_db();
+    let transaction = conn.unchecked_transaction().unwrap();
+    for index in 0..12_000 {
+        transaction
+            .execute(
+                "INSERT INTO nodes (uid, type, title) VALUES (?1, 'note', 'Tail target')",
+                params![format!("tail-{index}")],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+
+    let limit = 50u32;
+    let mut cursor: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let page = search::search(&conn, "Tail target", limit, cursor.as_deref())
+            .unwrap_or_else(|error| panic!("page at cursor {cursor:?} failed: {error}"));
+        for id in hit_ids(&page) {
+            assert!(seen.insert(id), "hit {id} returned twice");
+        }
+        match page.next_cursor {
+            Some(next) => {
+                assert!(page.has_more);
+                assert!(
+                    next.parse::<usize>().unwrap() <= search::MAX_CURSOR,
+                    "engine handed out an unusable cursor {next}"
+                );
+                cursor = Some(next);
+            }
+            None => {
+                assert!(!page.has_more);
+                break;
+            }
+        }
+    }
+
+    // 12k hits exceed the supported depth; every hit the engine can address
+    // (MAX_CURSOR plus one final page) is returned exactly once.
+    let expected = 12_000usize.min(search::MAX_CURSOR + limit as usize);
+    assert_eq!(seen.len(), expected);
 }
 
 #[test]
@@ -300,14 +545,26 @@ fn invalid_inputs_are_rejected() {
 
     assert!(search::search(&conn, "anything", search::MAX_LIMIT + 1, None).is_err());
     assert!(search::search(&conn, "anything", 10, Some("not-a-cursor")).is_err());
-    assert!(
-        search::search(&conn, "anything", 10, Some(&(search::MAX_OFFSET + 1).to_string())).is_err()
-    );
+    assert!(search::search(
+        &conn,
+        "anything",
+        10,
+        Some(&(search::MAX_CURSOR + 1).to_string())
+    )
+    .is_err());
 
-    // A cursor past the end is valid but yields nothing.
-    let page = search::search(&conn, "anything", 10, Some("999")).unwrap();
-    assert!(page.hits.is_empty());
-    assert!(!page.has_more);
+    // The last valid cursor may be past MAX_OFFSET (one full page) but yields
+    // nothing on a small vault; anything up to MAX_CURSOR is accepted.
+    let cursors = [
+        "999".to_string(),
+        search::MAX_OFFSET.to_string(),
+        search::MAX_CURSOR.to_string(),
+    ];
+    for cursor in &cursors {
+        let page = search::search(&conn, "anything", 10, Some(cursor)).unwrap();
+        assert!(page.hits.is_empty());
+        assert!(!page.has_more);
+    }
 }
 
 #[test]
@@ -333,7 +590,16 @@ fn queries_with_fts_syntax_characters_do_not_error() {
     let (_dir, conn) = temp_db();
     note_with_body(&conn, "C++ and a.b", "paths like src/lib.rs are fine");
 
-    for query in ["c++", "a.b", "\"quoted\"", "*", "AND", "NEAR(a b)", "a-b", "a:b"] {
+    for query in [
+        "c++",
+        "a.b",
+        "\"quoted\"",
+        "*",
+        "AND",
+        "NEAR(a b)",
+        "a-b",
+        "a:b",
+    ] {
         search::search(&conn, query, 10, None)
             .unwrap_or_else(|error| panic!("query {query:?} failed: {error}"));
     }
@@ -377,9 +643,11 @@ fn bench_10k_search_p95() {
     let conn = open_db(&path).unwrap();
     let open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
     let notes: i64 = conn
-        .query_row("SELECT COUNT(*) FROM nodes WHERE type = 'note'", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE type = 'note'",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     let blocks: i64 = conn
         .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
@@ -387,9 +655,26 @@ fn bench_10k_search_p95() {
     eprintln!("fixture: {notes} notes, {blocks} blocks; open+migrate {open_ms:.1} ms");
 
     let queries = [
-        "se", "al", "index", "search", "gamma", "lambda", "vault", "editor",
-        "知识", "搜索", "中文搜索", "数据库", "索引", "note 42", "alpha beta",
-        "note 9000", "markdown", "cache", "graph", "全文",
+        "se",
+        "al",
+        "index",
+        "search",
+        "gamma",
+        "lambda",
+        "vault",
+        "editor",
+        "知识",
+        "搜索",
+        "中文搜索",
+        "数据库",
+        "索引",
+        "note 42",
+        "alpha beta",
+        "note 9000",
+        "markdown",
+        "cache",
+        "graph",
+        "全文",
     ];
     let mut timings = Vec::new();
     // Warm-up pass so the first query does not absorb page-cache effects.
@@ -431,6 +716,76 @@ fn bench_10k_search_p95() {
         assert!(
             p95 <= 30.0,
             "N11 gate: p95 {p95:.2} ms exceeds 30 ms on {notes} notes"
+        );
+    }
+}
+
+/// 1 MiB body snippet latency check (N11 contract: ≤ 100 ms per 1 MiB note).
+///
+/// Ignored by default. Run with
+///
+/// ```text
+/// cargo test --release -p znotes-core --test search_fts -- --ignored bench_1mb
+/// ```
+///
+/// Twenty notes each carry a ~1 MiB paragraph with the needle in the middle;
+/// one query matches all twenty. The previous snippet renderer flattened,
+/// lowercased and indexed every character of every block, which took seconds.
+/// The gate is the per-note cost (total / hits).
+#[test]
+#[ignore = "1 MiB body latency check; run with --release"]
+fn bench_1mb_body_snippet_latency() {
+    let (_dir, conn) = temp_db();
+    let filler = "filler word ".repeat(87_000); // ~1.0 MiB
+    let mid = filler.len() / 2;
+
+    let insert_started = std::time::Instant::now();
+    let transaction = conn.unchecked_transaction().unwrap();
+    for index in 0..20 {
+        transaction
+            .execute(
+                "INSERT INTO nodes (uid, type, title) VALUES (?1, 'note', ?2)",
+                params![format!("big-{index}"), format!("Big note {index}")],
+            )
+            .unwrap();
+        let node_id = transaction.last_insert_rowid();
+        let mut content = String::with_capacity(filler.len() + 8);
+        content.push_str(&filler[..mid]);
+        content.push_str(" needle ");
+        content.push_str(&filler[mid..]);
+        transaction
+            .execute(
+                "INSERT INTO blocks (uid, node_id, type, content) VALUES (?1, ?2, 'paragraph', ?3)",
+                params![format!("big-block-{index}"), node_id, content],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    eprintln!(
+        "inserted 20 x ~1 MiB blocks in {:.0} ms",
+        insert_started.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Warm up page cache and the FTS index before timing.
+    let warm = search::search(&conn, "needle", 50, None).unwrap();
+    assert_eq!(warm.hits.len(), 20);
+
+    let mut timings = Vec::new();
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let page = search::search(&conn, "needle", 50, None).unwrap();
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(page.hits.len(), 20);
+        timings.push(elapsed);
+        std::hint::black_box(&page);
+    }
+    let average = timings.iter().sum::<f64>() / timings.len() as f64;
+    let per_note = average / 20.0;
+    eprintln!("1 MiB body search: {average:.1} ms for 20 notes ({per_note:.1} ms/note)");
+    if !cfg!(debug_assertions) {
+        assert!(
+            per_note <= 100.0,
+            "N11 gate: {per_note:.1} ms per 1 MiB note exceeds 100 ms"
         );
     }
 }

@@ -14,7 +14,7 @@
 // rows, so timing numbers are comparable between runs.
 
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -43,8 +43,22 @@ function extractSchema(name) {
   return source.slice(bodyStart, end);
 }
 
-const dbDir = join(outDir, '.znotes');
-rmSync(outDir, { recursive: true, force: true });
+// Deleting the output directory is destructive; refuse anything that looks
+// like a source tree so a mistyped argument (e.g. the repo root) cannot wipe
+// the working copy.
+const resolvedOut = resolve(outDir);
+for (const marker of ['.git', 'package.json']) {
+  if (existsSync(join(resolvedOut, marker))) {
+    console.error(
+      `refusing to delete ${resolvedOut}: it contains ${marker}; ` +
+        'pass a dedicated fixture directory instead',
+    );
+    process.exit(2);
+  }
+}
+
+const dbDir = join(resolvedOut, '.znotes');
+rmSync(resolvedOut, { recursive: true, force: true });
 mkdirSync(dbDir, { recursive: true });
 
 const db = new DatabaseSync(join(dbDir, 'index.db'));

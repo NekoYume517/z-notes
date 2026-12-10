@@ -36,7 +36,8 @@ pub struct SearchHitDto {
     pub matched: String,
     /// Snippet around the matched span; matched text is wrapped in `[` `]`.
     pub snippet: String,
-    /// BM25 score (lower is better); `0` for tag hits.
+    /// BM25 score (lower is better); `0` for tag hits and for multi-term hits
+    /// (which are ordered by tier and note id).
     pub rank: f64,
 }
 

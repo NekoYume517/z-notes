@@ -16,13 +16,37 @@
 //! A note matched at several tiers appears only in the earliest one, so a title
 //! hit always outranks the same note's body hit. Every hit carries a snippet of
 //! the field that matched, with `[` `]` around each occurrence of the query
-//! terms (tag hits render as `#tag` text). The snippet is rendered in Rust from
-//! the stored text rather than by FTS5's `snippet()`; see below.
+//! terms (tag hits render as `#tag` text). Multi-term hits are ordered by tier
+//! and then note id rather than BM25, since several posting lists are being
+//! intersected.
+//!
+//! # Multi-term queries match the whole note
+//!
+//! A query with several whitespace-separated terms is **AND over the note**,
+//! not over one field: every term must occur somewhere in the note, but the
+//! terms may live in different fields or different blocks. The engine collects
+//! each term's matching notes separately and intersects those sets. A note is
+//! ranked into the earliest tier any term reached (title, then tag, then body)
+//! and its snippet comes from that tier, so the snippet highlights the terms
+//! that appear there (the others are elsewhere in the note).
+//!
+//! # Snippets
+//!
+//! Snippets are rendered in Rust from the stored text rather than by FTS5's
+//! `snippet()`. Only a window around the first match is flattened and marked,
+//! so a 1 MiB block costs a windowed render rather than a full-text rebuild.
+//! Matching spans are merged before rendering (overlapping terms never repeat
+//! text), and a prefix query marks the whole token the way FTS tokenises it:
+//! `se` highlights `[search]` but not the `se` inside `please`.
+//!
+//! # Paging
 //!
 //! Paging is offset-based: `cursor` is the opaque decimal offset returned as
 //! `next_cursor` by the previous page, and `has_more` says whether another page
-//! exists. Offsets deeper than [`MAX_OFFSET`] are rejected. Only live notes
-//! (`deleted = 0 AND type = 'note'`) are searched.
+//! exists. A cursor may address up to [`MAX_CURSOR`] (one full page past
+//! [`MAX_OFFSET`]); a page whose next cursor would exceed it reports
+//! `has_more = false` instead of handing back an unusable cursor. Only live
+//! notes (`deleted = 0 AND type = 'note'`) are searched.
 //!
 //! # Why the query runs in phases
 //!
@@ -41,11 +65,14 @@
 //! page. Rendering in Rust is O(page) and produced the same `[` `]` markers.
 //!
 //! `k` over-fetches by a factor because a note can contribute several matching
-//! blocks and deleted/non-note rows are filtered out after the FTS pass.
+//! blocks and deleted/non-note rows are filtered out after the FTS pass. A
+//! batch that is entirely filtered is retried at [`OVERFETCH_MAX`] rather than
+//! treated as exhaustion; only an FTS result shorter than the requested limit
+//! proves the tier is exhausted.
 
 pub mod route;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, params_from_iter, types::Value, Connection};
 use serde::{Deserialize, Serialize};
@@ -68,17 +95,26 @@ const SNIPPET_ELLIPSIS: char = '…';
 /// first match.
 const SNIPPET_WIDTH: usize = 160;
 const SNIPPET_LEAD: usize = 40;
+/// Upper bound on marked spans per snippet, so a pathological query stays
+/// bounded.
+const MAX_SPANS: usize = 64;
 
-/// Deepest offset a cursor may address; keeps one query's candidate list
-/// bounded no matter what cursor a caller sends.
+/// Nominal depth bound. It sizes the candidate window so one query's list
+/// stays bounded; a cursor may still address one full page past it (see
+/// [`MAX_CURSOR`]) so a page starting here can hand out a complete next page.
 pub const MAX_OFFSET: usize = 10_000;
+
+/// Deepest cursor value [`search`] accepts: [`MAX_OFFSET`] plus one maximum
+/// page. A page starting at [`MAX_OFFSET`] can therefore still hand out a full
+/// following page, while a cursor deeper than this is rejected as invalid.
+pub const MAX_CURSOR: usize = MAX_OFFSET + MAX_LIMIT as usize;
 
 /// Candidate over-fetch factor: a note can own several matching blocks.
 const OVERFETCH_FACTOR: usize = 4;
 /// Smallest candidate batch, so a first page still has slack for filtering.
 const OVERFETCH_MIN: usize = 64;
 /// Largest candidate batch we ask FTS for in one pass (deep pages included).
-const OVERFETCH_MAX: usize = MAX_OFFSET + MAX_LIMIT as usize + 1;
+const OVERFETCH_MAX: usize = MAX_CURSOR + MAX_LIMIT as usize + 1;
 /// Placeholders per batched metadata query (stays well under SQLite's limit).
 const METADATA_CHUNK: usize = 500;
 
@@ -118,7 +154,8 @@ pub struct SearchHit {
     pub matched: MatchKind,
     /// Snippet around the matched span, with `[` `]` markers.
     pub snippet: String,
-    /// FTS5 BM25 score (lower is better); `0.0` for tag hits.
+    /// FTS5 BM25 score (lower is better); `0.0` for tag hits and for
+    /// multi-term hits, which order by tier and note id instead.
     pub rank: f64,
 }
 
@@ -184,6 +221,50 @@ pub fn search(
 
     let (title_table, body_table) = tables(routed.mode);
     let need = offset + limit as usize + 1;
+    let multi_term = routed.terms.len() > 1;
+    let collected = if multi_term {
+        // Multi-term queries are AND over the whole note, not over one field.
+        collect_multi_term_hits(conn, title_table, body_table, &routed.terms)?
+    } else {
+        collect_single_term_hits(conn, title_table, body_table, &routed, need)?
+    };
+
+    let next_offset = offset + limit as usize;
+    // A cursor that would exceed the supported depth is not handed out.
+    let has_more = collected.len() > next_offset && next_offset <= MAX_CURSOR;
+    let mut page: Vec<Candidate> = collected
+        .into_iter()
+        .skip(offset)
+        .take(limit as usize)
+        .collect();
+    if multi_term {
+        // The multi-term intersection carries ids only; resolve the page's
+        // names after slicing so a 10k-note intersection does not allocate
+        // every uid/title it will discard.
+        fill_hit_metadata(conn, &mut page)?;
+    }
+    fill_snippets(conn, &routed.terms, routed.mode, &mut page)?;
+
+    Ok(SearchPage {
+        hits: page.into_iter().map(SearchHit::from).collect(),
+        next_cursor: if has_more {
+            Some(next_offset.to_string())
+        } else {
+            None
+        },
+        has_more,
+        mode: routed.mode,
+    })
+}
+
+/// The single-term tiered collection: title, then tag, then body.
+fn collect_single_term_hits(
+    conn: &Connection,
+    title_table: &str,
+    body_table: &str,
+    routed: &RoutedQuery,
+    need: usize,
+) -> TreeResult<Vec<Candidate>> {
     let mut collected: Vec<Candidate> = Vec::with_capacity(need);
     let mut seen: HashSet<i64> = HashSet::new();
 
@@ -208,25 +289,7 @@ pub fn search(
             &mut collected,
         )?;
     }
-
-    let has_more = collected.len() > offset + limit as usize;
-    let mut page: Vec<Candidate> = collected
-        .into_iter()
-        .skip(offset)
-        .take(limit as usize)
-        .collect();
-    fill_snippets(conn, &routed.terms, &mut page)?;
-
-    Ok(SearchPage {
-        hits: page.into_iter().map(SearchHit::from).collect(),
-        next_cursor: if has_more {
-            Some((offset + limit as usize).to_string())
-        } else {
-            None
-        },
-        has_more,
-        mode: routed.mode,
-    })
+    Ok(collected)
 }
 
 impl From<Candidate> for SearchHit {
@@ -258,9 +321,9 @@ fn parse_cursor(cursor: Option<&str>) -> TreeResult<usize> {
             .parse::<usize>()
             .map_err(|_| TreeError::Invalid(format!("invalid search cursor `{raw}`")))?,
     };
-    if offset > MAX_OFFSET {
+    if offset > MAX_CURSOR {
         return Err(TreeError::Invalid(format!(
-            "search cursor is past the supported depth ({MAX_OFFSET})"
+            "search cursor is past the supported depth ({MAX_CURSOR})"
         )));
     }
     Ok(offset)
@@ -279,6 +342,8 @@ fn fts_top_k(
     match_expr: &str,
     limit: usize,
 ) -> TreeResult<Vec<(i64, f64)>> {
+    // FTS5 orders equal-rank rows by rowid, which keeps a paginated walk
+    // stable even though the candidate limit grows between pages.
     let sql = format!(
         "SELECT rowid, bm25({table}) AS rank FROM {table} \
          WHERE {table} MATCH ?1 ORDER BY rank LIMIT ?2"
@@ -301,7 +366,6 @@ fn collect_title_hits(
     for limit in candidate_limits(need) {
         let candidates = fts_top_k(conn, table, match_expr, limit)?;
         let truncated = candidates.len() == limit;
-        let mut added = 0;
         for chunk in candidates.chunks(METADATA_CHUNK) {
             let rowids: Vec<i64> = chunk.iter().map(|(rowid, _)| *rowid).collect();
             let metadata = node_metadata(conn, &rowids)?;
@@ -312,7 +376,6 @@ fn collect_title_hits(
                 if !live || !seen.insert(*rowid) {
                     continue;
                 }
-                added += 1;
                 out.push(Candidate {
                     node_id: *rowid,
                     uid: uid.clone(),
@@ -327,9 +390,10 @@ fn collect_title_hits(
                 }
             }
         }
-        // A full batch with no additions means the tier is exhausted (or every
-        // row was filtered); asking for more cannot help.
-        if !truncated || added == 0 {
+        // Only a short batch proves the tier is exhausted. A full batch made
+        // entirely of filtered rows (deleted notes, folders) must be retried
+        // wider, otherwise those rows starve every live result.
+        if !truncated {
             break;
         }
     }
@@ -340,7 +404,7 @@ fn collect_title_hits(
 fn candidate_limits(need: usize) -> Vec<usize> {
     let first = candidate_limit(need);
     if first >= OVERFETCH_MAX {
-        vec![first.min(OVERFETCH_MAX)]
+        vec![OVERFETCH_MAX]
     } else {
         vec![first, OVERFETCH_MAX]
     }
@@ -350,13 +414,12 @@ fn candidate_limits(need: usize) -> Vec<usize> {
 fn node_metadata(
     conn: &Connection,
     ids: &[i64],
-) -> TreeResult<std::collections::HashMap<i64, (String, String, bool)>> {
-    let mut out = std::collections::HashMap::with_capacity(ids.len());
+) -> TreeResult<HashMap<i64, (String, String, bool)>> {
+    let mut out = HashMap::with_capacity(ids.len());
     for chunk in ids.chunks(METADATA_CHUNK) {
         let placeholders = placeholders(chunk.len());
-        let sql = format!(
-            "SELECT id, uid, title, deleted, type FROM nodes WHERE id IN ({placeholders})"
-        );
+        let sql =
+            format!("SELECT id, uid, title, deleted, type FROM nodes WHERE id IN ({placeholders})");
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
         while let Some(row) = rows.next()? {
@@ -376,8 +439,8 @@ fn node_metadata(
 fn block_metadata(
     conn: &Connection,
     ids: &[i64],
-) -> TreeResult<std::collections::HashMap<i64, (i64, String, String, bool)>> {
-    let mut out = std::collections::HashMap::with_capacity(ids.len());
+) -> TreeResult<HashMap<i64, (i64, String, String, bool)>> {
+    let mut out = HashMap::with_capacity(ids.len());
     for chunk in ids.chunks(METADATA_CHUNK) {
         let placeholders = placeholders(chunk.len());
         let sql = format!(
@@ -486,7 +549,6 @@ fn collect_body_hits(
     for limit in candidate_limits(need) {
         let candidates = fts_top_k(conn, table, match_expr, limit)?;
         let truncated = candidates.len() == limit;
-        let mut added = 0;
         for chunk in candidates.chunks(METADATA_CHUNK) {
             let rowids: Vec<i64> = chunk.iter().map(|(rowid, _)| *rowid).collect();
             let metadata = block_metadata(conn, &rowids)?;
@@ -497,7 +559,6 @@ fn collect_body_hits(
                 if !live || !seen.insert(*node_id) {
                     continue;
                 }
-                added += 1;
                 out.push(Candidate {
                     node_id: *node_id,
                     uid: uid.clone(),
@@ -512,12 +573,247 @@ fn collect_body_hits(
                 }
             }
         }
-        if !truncated || added == 0 {
+        // A fully filtered batch is retried wider; see `collect_title_hits`.
+        if !truncated {
             break;
         }
     }
     Ok(())
 }
+
+/* -------------------------------------------------------------------------- */
+/* Multi-term (note-level AND)                                                */
+/* -------------------------------------------------------------------------- */
+
+/// One term's matches, indexed by note id.
+struct TermMatches {
+    /// Notes whose title matched.
+    title: HashSet<i64>,
+    /// Notes whose tags matched, with the raw tags JSON (for the snippet).
+    tag: HashMap<i64, String>,
+    /// Notes with a matching block, and one matching block id (for the
+    /// snippet).
+    body: HashMap<i64, i64>,
+}
+
+/// One qualifying note before its snippet is resolved.
+struct NoteHit {
+    /// 0 = title, 1 = tag, 2 = body.
+    tier: u8,
+    node_id: i64,
+    /// Node id for title hits, a matching block id for body hits, `None` for
+    /// tags.
+    row: Option<i64>,
+    /// Raw tags JSON for tag-tier hits.
+    tag_raw: Option<String>,
+}
+
+/// Collect notes that contain **every** term anywhere in the note.
+///
+/// Each term is queried on its own across titles, tags and bodies; the note
+/// sets are intersected in Rust. Iterating live notes (rather than one term's
+/// posting list) keeps the intersection exact no matter how the terms rank.
+fn collect_multi_term_hits(
+    conn: &Connection,
+    title_table: &str,
+    body_table: &str,
+    terms: &[String],
+) -> TreeResult<Vec<Candidate>> {
+    let tags_attr = tags_attribute_id(conn)?;
+    let block_nodes = block_node_pairs(conn)?;
+    let mut per_term = Vec::with_capacity(terms.len());
+    for term in terms {
+        per_term.push(collect_term_matches(
+            conn,
+            title_table,
+            body_table,
+            term,
+            tags_attr,
+            &block_nodes,
+        )?);
+    }
+
+    let live = live_note_ids(conn)?;
+    let mut hits: Vec<NoteHit> = Vec::new();
+    for &node_id in &live {
+        let mut in_title = false;
+        let mut in_tag = false;
+        let mut body_row: Option<i64> = None;
+        let mut tag_raw: Option<String> = None;
+        let mut missing = false;
+
+        for matches in &per_term {
+            let title = matches.title.contains(&node_id);
+            let tag = matches.tag.get(&node_id);
+            let body = matches.body.get(&node_id);
+            if !title && tag.is_none() && body.is_none() {
+                missing = true;
+                break;
+            }
+            in_title |= title;
+            if let Some(raw) = tag {
+                in_tag = true;
+                if tag_raw.is_none() {
+                    tag_raw = Some(raw.clone());
+                }
+            }
+            if body_row.is_none() {
+                body_row = body.copied();
+            }
+        }
+        if missing {
+            continue;
+        }
+
+        let (tier, row) = if in_title {
+            (0, Some(node_id))
+        } else if in_tag {
+            (1, None)
+        } else {
+            // Not the title or tag tier, so every term matched a block.
+            (2, body_row)
+        };
+        hits.push(NoteHit {
+            tier,
+            node_id,
+            row,
+            tag_raw,
+        });
+    }
+
+    // Multi-term hits are ordered by tier and then note id; BM25 is a
+    // single-term tier signal and intersecting several posting lists would
+    // cost more than it buys for the mixed-field case.
+    hits.sort_by(|a, b| a.tier.cmp(&b.tier).then_with(|| a.node_id.cmp(&b.node_id)));
+
+    // uid/title are left empty on purpose: the caller slices to one page and
+    // resolves names with `fill_hit_metadata`, so a large intersection never
+    // allocates names it will discard.
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let matched = match hit.tier {
+            0 => MatchKind::Title,
+            1 => MatchKind::Tag,
+            _ => MatchKind::Body,
+        };
+        let tag_snippet = match matched {
+            MatchKind::Tag => hit.tag_raw.as_deref().map(|raw| tag_snippet(raw, terms)),
+            _ => None,
+        };
+        out.push(Candidate {
+            node_id: hit.node_id,
+            uid: String::new(),
+            title: String::new(),
+            matched,
+            rank: 0.0,
+            rowid: hit.row.unwrap_or(0),
+            tag_snippet,
+        });
+    }
+    Ok(out)
+}
+
+/// Fill uid/title for the page's candidates (multi-term collected ids only).
+fn fill_hit_metadata(conn: &Connection, page: &mut [Candidate]) -> TreeResult<()> {
+    if page.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = page.iter().map(|candidate| candidate.node_id).collect();
+    let metadata = node_metadata(conn, &ids)?;
+    for candidate in page.iter_mut() {
+        if let Some((uid, title, _)) = metadata.get(&candidate.node_id) {
+            candidate.uid = uid.clone();
+            candidate.title = title.clone();
+        }
+    }
+    Ok(())
+}
+
+/// All matches of one term, split by tier.
+///
+/// The body tier deliberately does **not** join `blocks` in the FTS query:
+/// a random `blocks` probe per matching block dominated the multi-term cost
+/// (~60 ms on a 10k note vault). FTS rowids are read bare, then translated
+/// through one sequential `blocks` scan shared by every term.
+fn collect_term_matches(
+    conn: &Connection,
+    title_table: &str,
+    body_table: &str,
+    term: &str,
+    tags_attr: Option<i64>,
+    block_nodes: &[(i64, i64)],
+) -> TreeResult<TermMatches> {
+    let match_expr = quote_prefix_term(term);
+
+    let mut title = HashSet::new();
+    let sql = format!("SELECT rowid FROM {title_table} WHERE {title_table} MATCH ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![match_expr], |row| row.get::<_, i64>(0))?;
+    for row in rows {
+        title.insert(row?);
+    }
+
+    let mut body = HashMap::new();
+    let sql = format!("SELECT rowid FROM {body_table} WHERE {body_table} MATCH ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![match_expr], |row| row.get::<_, i64>(0))?;
+    for row in rows {
+        let block_id = row?;
+        if let Ok(pos) = block_nodes.binary_search_by_key(&block_id, |(id, _)| *id) {
+            body.entry(block_nodes[pos].1).or_insert(block_id);
+        }
+    }
+
+    let mut tag = HashMap::new();
+    if let Some(attribute_id) = tags_attr {
+        let mut stmt = conn.prepare(
+            "SELECT node_id, value FROM node_attr_values \
+             WHERE attribute_id = ?1 AND value LIKE ?2 ESCAPE '\\'",
+        )?;
+        let pattern = format!("%{}%", escape_like(term));
+        let rows = stmt.query_map(params![attribute_id, pattern], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (node_id, value) = row?;
+            tag.insert(node_id, value);
+        }
+    }
+
+    Ok(TermMatches { title, tag, body })
+}
+
+/// `(block id, node id)` pairs ordered by block id.
+///
+/// A sorted vector beats a `HashMap` here: building a 30k-entry hash map was
+/// the single most expensive step of a multi-term query, while a sequential
+/// scan plus binary search stays cheap and needs no hashing.
+fn block_node_pairs(conn: &Connection) -> TreeResult<Vec<(i64, i64)>> {
+    // No `ORDER BY`: a rowid table scan already comes back in id order on
+    // SQLite, and an explicit sort made the scan twice as expensive while
+    // changing no rows. Sorting here keeps correctness independent of that.
+    let mut stmt = conn.prepare("SELECT id, node_id FROM blocks")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+    let mut pairs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    pairs.sort_unstable_by_key(|(id, _)| *id);
+    Ok(pairs)
+}
+
+/// Ids of every live note.
+fn live_note_ids(conn: &Connection) -> TreeResult<HashSet<i64>> {
+    let mut stmt = conn.prepare("SELECT id FROM nodes WHERE deleted = 0 AND type = 'note'")?;
+    let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A single-term MATCH expression for the prefix index: a quoted prefix.
+fn quote_prefix_term(term: &str) -> String {
+    format!("\"{}\"*", term.replace('"', "\"\""))
+}
+
+/* -------------------------------------------------------------------------- */
+/* Snippets                                                                    */
+/* -------------------------------------------------------------------------- */
 
 /// Resolve the snippet text for the final page only.
 ///
@@ -529,6 +825,7 @@ fn collect_body_hits(
 fn fill_snippets(
     conn: &Connection,
     terms: &[String],
+    mode: SearchMode,
     page: &mut [Candidate],
 ) -> TreeResult<()> {
     let mut node_ids = Vec::new();
@@ -541,7 +838,7 @@ fn fill_snippets(
         }
     }
 
-    let mut snippets = std::collections::HashMap::new();
+    let mut snippets = HashMap::new();
     for chunk in node_ids.chunks(METADATA_CHUNK) {
         let sql = format!(
             "SELECT id, title FROM nodes WHERE id IN ({})",
@@ -552,7 +849,7 @@ fn fill_snippets(
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let text: String = row.get(1)?;
-            snippets.insert((MatchKind::Title, id), make_snippet(&text, terms));
+            snippets.insert((MatchKind::Title, id), make_snippet(&text, terms, mode));
         }
     }
     for chunk in block_ids.chunks(METADATA_CHUNK) {
@@ -565,7 +862,7 @@ fn fill_snippets(
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let text: String = row.get(1)?;
-            snippets.insert((MatchKind::Body, id), make_snippet(&text, terms));
+            snippets.insert((MatchKind::Body, id), make_snippet(&text, terms, mode));
         }
     }
 
@@ -586,82 +883,228 @@ fn fill_snippets(
 
 /// Build a short snippet around the first term occurrence in `text`.
 ///
-/// Terms are matched case-insensitively on the raw text (a superset of what the
-/// tokenizer indexes, which is what a reader expects to see highlighted). When
-/// no term occurs the snippet is the start of the text. Multi-byte characters
-/// are never split: the window is measured in characters, and offsets from the
-/// lowercased copy are only used when it is byte-for-byte the same length as
-/// the original.
-fn make_snippet(text: &str, terms: &[String]) -> String {
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+/// Only a window of [`SNIPPET_LEAD`] characters before the first match and
+/// [`SNIPPET_WIDTH`] characters total is flattened and scanned, so a 1 MiB
+/// block costs a windowed render instead of a full-text rebuild. Matching
+/// spans are merged before rendering. In prefix mode a match covers the whole
+/// token, mirroring FTS's token boundaries; in substring mode it covers the
+/// substring that was asked for. Multi-byte characters are never split.
+fn make_snippet(text: &str, terms: &[String], mode: SearchMode) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let needles: Vec<String> = terms
+        .iter()
+        .map(|term| term.to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect();
+
+    let first = needles
+        .iter()
+        .filter_map(|needle| first_match(text, needle, mode))
+        .min_by_key(|(start, _)| *start);
+    let (start, end) = window_bounds(text, first.map(|(start, _)| start));
+    let flat = flatten(&text[start..end]);
     if flat.is_empty() {
         return String::new();
     }
-    let lowered = flat.to_lowercase();
-    let aligned = lowered.len() == flat.len();
 
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for term in terms {
-        let needle = term.to_lowercase();
-        if needle.is_empty() {
-            continue;
-        }
-        let haystack = if aligned { lowered.as_str() } else { flat.as_str() };
-        let mut from = 0;
-        while let Some(offset) = haystack[from..].find(&needle) {
-            let start = from + offset;
-            let end = start + needle.len();
-            if flat.is_char_boundary(start) && flat.is_char_boundary(end) {
-                spans.push((start, end));
+    let mut spans = collect_spans(&flat, &needles, mode);
+    merge_spans(&mut spans);
+    render_snippet(&flat, &spans, start > 0, end < text.len())
+}
+
+/// Collapse whitespace runs so a snippet derived from a window reads normally.
+fn flatten(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Byte bounds of the snippet window around `first` (or the text start).
+fn window_bounds(text: &str, first: Option<usize>) -> (usize, usize) {
+    let start = match first {
+        Some(pos) if pos > 0 => {
+            let mut start = pos;
+            for (kept, (idx, _)) in text[..pos].char_indices().rev().enumerate() {
+                if kept >= SNIPPET_LEAD {
+                    break;
+                }
+                start = idx;
             }
-            from = end;
-            if spans.len() >= 32 {
-                break;
+            start
+        }
+        _ => 0,
+    };
+
+    let mut end = start;
+    for (kept, (offset, ch)) in text[start..].char_indices().enumerate() {
+        if kept >= SNIPPET_WIDTH {
+            break;
+        }
+        end = start + offset + ch.len_utf8();
+    }
+    (start, end)
+}
+
+/// First occurrence of one term in `text`, as a byte span.
+fn first_match(text: &str, needle: &str, mode: SearchMode) -> Option<(usize, usize)> {
+    match mode {
+        SearchMode::Prefix => first_prefix_span(text, needle),
+        SearchMode::Substring => find_ci(text, needle).map(|start| (start, start + needle.len())),
+    }
+}
+
+/// First token in `text` that starts with `needle`, covering the whole token.
+fn first_prefix_span(text: &str, needle: &str) -> Option<(usize, usize)> {
+    let mut token_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if token_start.is_none() {
+                token_start = Some(idx);
+            }
+        } else if let Some(start) = token_start.take() {
+            if starts_with_ci(&text[start..idx], needle) {
+                return Some((start, idx));
             }
         }
     }
-    spans.sort_by_key(|(start, _)| *start);
-    spans.dedup();
+    if let Some(start) = token_start {
+        if starts_with_ci(&text[start..], needle) {
+            return Some((start, text.len()));
+        }
+    }
+    None
+}
 
-    // Character offset of the first match, used to centre the window.
-    let first_match = spans.first().map(|(start, _)| *start).unwrap_or(0);
-    let chars: Vec<(usize, char)> = flat.char_indices().collect();
-    let total = chars.len();
+/// Every marked span in `text` for the routed mode.
+fn collect_spans(text: &str, needles: &[String], mode: SearchMode) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    match mode {
+        SearchMode::Prefix => {
+            let mut token_start: Option<usize> = None;
+            for (idx, ch) in text.char_indices() {
+                if ch.is_alphanumeric() {
+                    if token_start.is_none() {
+                        token_start = Some(idx);
+                    }
+                } else if let Some(start) = token_start.take() {
+                    if needles
+                        .iter()
+                        .any(|needle| starts_with_ci(&text[start..idx], needle))
+                    {
+                        spans.push((start, idx));
+                    }
+                }
+                if spans.len() >= MAX_SPANS {
+                    return spans;
+                }
+            }
+            if let Some(start) = token_start {
+                if needles
+                    .iter()
+                    .any(|needle| starts_with_ci(&text[start..], needle))
+                {
+                    spans.push((start, text.len()));
+                }
+            }
+        }
+        SearchMode::Substring => {
+            'needles: for needle in needles {
+                let mut from = 0;
+                while let Some(offset) = find_ci(&text[from..], needle) {
+                    let start = from + offset;
+                    let end = start + needle.len();
+                    spans.push((start, end));
+                    if spans.len() >= MAX_SPANS {
+                        break 'needles;
+                    }
+                    from = end;
+                }
+            }
+        }
+    }
+    spans
+}
 
-    let match_char = chars
-        .iter()
-        .position(|(byte, _)| *byte >= first_match)
-        .unwrap_or(0);
-    let start_char = match_char.saturating_sub(SNIPPET_LEAD);
-    let end_char = (start_char + SNIPPET_WIDTH).min(total);
+/// Sort spans and merge overlapping or touching ones.
+fn merge_spans(spans: &mut Vec<(usize, usize)>) {
+    spans.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    *spans = merged;
+}
 
-    let start_byte = chars[start_char].0;
-    let end_byte = chars.get(end_char).map(|(byte, _)| *byte).unwrap_or(flat.len());
-
+/// Emit the flattened window with `[` `]` around each span.
+fn render_snippet(text: &str, spans: &[(usize, usize)], leading: bool, trailing: bool) -> String {
     let mut out = String::new();
-    if start_char > 0 {
+    if leading {
         out.push(SNIPPET_ELLIPSIS);
     }
-    let mut cursor = start_byte;
-    for (span_start, span_end) in spans {
-        if span_start < start_byte || span_end > end_byte {
+    let mut cursor = 0;
+    for &(start, end) in spans {
+        if start < cursor || end > text.len() || start > end {
             continue;
         }
-        if span_start > cursor {
-            out.push_str(&flat[cursor..span_start]);
-        }
+        out.push_str(&text[cursor..start]);
         out.push(SNIPPET_OPEN);
-        out.push_str(&flat[span_start..span_end]);
+        out.push_str(&text[start..end]);
         out.push(SNIPPET_CLOSE);
-        cursor = span_end;
+        cursor = end;
     }
-    if cursor < end_byte {
-        out.push_str(&flat[cursor..end_byte]);
-    }
-    if end_char < total {
+    out.push_str(&text[cursor..]);
+    if trailing {
         out.push(SNIPPET_ELLIPSIS);
     }
     out
+}
+
+/// Whether `token` begins with `needle`, case-insensitively.
+fn starts_with_ci(token: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        token.len() >= needle.len()
+            && token.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+    } else {
+        token.starts_with(needle) || token.to_lowercase().starts_with(needle)
+    }
+}
+
+/// Case-insensitive `find`, without lowercasing a whole large string.
+///
+/// ASCII needles use a byte-wise scan (UTF-8 multi-byte sequences never match
+/// ASCII bytes). Non-ASCII needles first try an exact match, which is what CJK
+/// needs, then fall back to a lowercased copy only when it preserves offsets.
+fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    if needle.is_ascii() {
+        let bytes = needle.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(bytes.len())
+            .position(|window| window.eq_ignore_ascii_case(bytes));
+    }
+    if let Some(pos) = haystack.find(needle) {
+        return Some(pos);
+    }
+    let lowered = haystack.to_lowercase();
+    if lowered.len() == haystack.len() {
+        lowered.find(needle)
+    } else {
+        None
+    }
 }
 
 /// Render the tags that matched as `#tag` text.
@@ -722,26 +1165,38 @@ mod tests {
 
     #[test]
     fn snippet_marks_the_first_match_and_keeps_the_rest_of_the_text() {
-        let snippet = make_snippet("leading words then the extraordinary marker", &terms(&["extraordinary"]));
+        let snippet = make_snippet(
+            "leading words then the extraordinary marker",
+            &terms(&["extraordinary"]),
+            SearchMode::Substring,
+        );
         assert_eq!(snippet, "leading words then the [extraordinary] marker");
     }
 
     #[test]
     fn snippet_is_case_insensitive() {
-        let snippet = make_snippet("The Quick Brown Fox", &terms(&["quick"]));
+        let snippet = make_snippet(
+            "The Quick Brown Fox",
+            &terms(&["quick"]),
+            SearchMode::Substring,
+        );
         assert_eq!(snippet, "The [Quick] Brown Fox");
     }
 
     #[test]
     fn snippet_without_a_match_starts_at_the_text() {
-        let snippet = make_snippet("nothing to see here", &terms(&["absent"]));
+        let snippet = make_snippet(
+            "nothing to see here",
+            &terms(&["absent"]),
+            SearchMode::Substring,
+        );
         assert_eq!(snippet, "nothing to see here");
     }
 
     #[test]
     fn snippet_never_splits_multibyte_characters() {
         let text = "前面的内容 中文搜索引擎 后面的内容";
-        let snippet = make_snippet(text, &terms(&["搜索引擎"]));
+        let snippet = make_snippet(text, &terms(&["搜索引擎"]), SearchMode::Substring);
         assert!(snippet.contains("[搜索引擎]"), "snippet was {snippet:?}");
         assert!(std::str::from_utf8(snippet.as_bytes()).is_ok());
     }
@@ -751,18 +1206,53 @@ mod tests {
         // `İ` (U+0130) lowercases to two code points, so the lowercased copy is
         // longer than the source; offsets must come from the source instead.
         let text = "İstanbul marker";
-        let snippet = make_snippet(text, &terms(&["marker"]));
+        let snippet = make_snippet(text, &terms(&["marker"]), SearchMode::Substring);
         assert!(snippet.contains("[marker]"), "snippet was {snippet:?}");
     }
 
     #[test]
     fn long_text_is_windowed_with_ellipses() {
         let text = format!("{} needle {}", "prefix ".repeat(60), "suffix ".repeat(60));
-        let snippet = make_snippet(&text, &terms(&["needle"]));
-        assert!(snippet.starts_with(SNIPPET_ELLIPSIS), "snippet was {snippet:?}");
-        assert!(snippet.ends_with(SNIPPET_ELLIPSIS), "snippet was {snippet:?}");
+        let snippet = make_snippet(&text, &terms(&["needle"]), SearchMode::Substring);
+        assert!(
+            snippet.starts_with(SNIPPET_ELLIPSIS),
+            "snippet was {snippet:?}"
+        );
+        assert!(
+            snippet.ends_with(SNIPPET_ELLIPSIS),
+            "snippet was {snippet:?}"
+        );
         assert!(snippet.contains("[needle]"));
         assert!(snippet.chars().count() <= SNIPPET_WIDTH + 8);
+    }
+
+    #[test]
+    fn prefix_matches_mark_the_whole_token() {
+        let snippet = make_snippet(
+            "please use the search engine",
+            &terms(&["se"]),
+            SearchMode::Prefix,
+        );
+        assert_eq!(snippet, "please use the [search] engine");
+    }
+
+    #[test]
+    fn overlapping_spans_are_merged_into_one_marker() {
+        // `a AND b` tokenises to three terms; `a` and `AND` both cover `and`,
+        // and the old implementation emitted the text twice.
+        let snippet = make_snippet(
+            "C++ and a.b",
+            &terms(&["a", "AND", "b"]),
+            SearchMode::Prefix,
+        );
+        assert_eq!(snippet, "C++ [and] [a].[b]");
+    }
+
+    #[test]
+    fn touching_spans_are_merged() {
+        let mut spans = vec![(0, 2), (2, 4), (6, 8)];
+        merge_spans(&mut spans);
+        assert_eq!(spans, vec![(0, 4), (6, 8)]);
     }
 
     #[test]
