@@ -1,10 +1,12 @@
-//! Full-text search across note titles, bodies and tags (N11).
+//! Full-text search across note titles, bodies and tags (N11, N57).
 //!
-//! Two FTS5 indexes back every searchable column (see
-//! [`crate::db::schema::SCHEMA_V2`]): a `unicode61` mirror for word/prefix
-//! queries and a `trigram` mirror for substring and CJK queries.
-//! [`route::route_query`] decides which one answers, and [`search`] runs the
-//! query against the matching pair of tables.
+//! Three FTS5 indexes back every searchable column: a `unicode61` mirror for
+//! word/prefix queries and a `trigram` mirror for substring queries (both from
+//! [`crate::db::schema::SCHEMA_V2`]), plus a `bigram` mirror that indexes
+//! adjacent CJK character pairs ([`crate::db::schema::SCHEMA_V3`], see
+//! [`bigram`]) so a two-character Chinese query matches anywhere in a run of
+//! Han characters. [`route::route_query`] decides which one answers, and
+//! [`search`] runs the query against the matching pair of tables.
 //!
 //! Results are merged into one deterministic order:
 //!
@@ -70,6 +72,7 @@
 //! treated as exhaustion; only an FTS result shorter than the requested limit
 //! proves the tier is exhausted.
 
+pub mod bigram;
 pub mod route;
 
 use std::collections::{HashMap, HashSet};
@@ -120,8 +123,10 @@ const METADATA_CHUNK: usize = 500;
 
 const TITLE_UNICODE: &str = "nodes_fts";
 const TITLE_TRIGRAM: &str = "nodes_fts_trigram";
+const TITLE_BIGRAM: &str = "nodes_fts_bigram";
 const BODY_UNICODE: &str = "blocks_fts";
 const BODY_TRIGRAM: &str = "blocks_fts_trigram";
+const BODY_BIGRAM: &str = "blocks_fts_bigram";
 
 /// Which part of a note matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -166,7 +171,7 @@ pub struct SearchPage {
     /// Offset cursor for the next page, or `None` at the end.
     pub next_cursor: Option<String>,
     pub has_more: bool,
-    /// The index that answered the query (`prefix` or `substring`).
+    /// The index that answered the query (`prefix`, `bigram` or `substring`).
     pub mode: SearchMode,
 }
 
@@ -309,6 +314,7 @@ impl From<Candidate> for SearchHit {
 fn tables(mode: SearchMode) -> (&'static str, &'static str) {
     match mode {
         SearchMode::Prefix => (TITLE_UNICODE, BODY_UNICODE),
+        SearchMode::Bigram => (TITLE_BIGRAM, BODY_BIGRAM),
         SearchMode::Substring => (TITLE_TRIGRAM, BODY_TRIGRAM),
     }
 }
@@ -887,8 +893,9 @@ fn fill_snippets(
 /// [`SNIPPET_WIDTH`] characters total is flattened and scanned, so a 1 MiB
 /// block costs a windowed render instead of a full-text rebuild. Matching
 /// spans are merged before rendering. In prefix mode a match covers the whole
-/// token, mirroring FTS's token boundaries; in substring mode it covers the
-/// substring that was asked for. Multi-byte characters are never split.
+/// token, mirroring FTS's token boundaries; in substring and bigram mode it
+/// covers the substring that was asked for. Multi-byte characters are never
+/// split.
 fn make_snippet(text: &str, terms: &[String], mode: SearchMode) -> String {
     if text.trim().is_empty() {
         return String::new();
@@ -949,7 +956,11 @@ fn window_bounds(text: &str, first: Option<usize>) -> (usize, usize) {
 fn first_match(text: &str, needle: &str, mode: SearchMode) -> Option<(usize, usize)> {
     match mode {
         SearchMode::Prefix => first_prefix_span(text, needle),
-        SearchMode::Substring => find_ci(text, needle).map(|start| (start, start + needle.len())),
+        // A bigram query is a two-character substring of the source text, so
+        // its snippet is marked exactly like a trigram substring query.
+        SearchMode::Bigram | SearchMode::Substring => {
+            find_ci(text, needle).map(|start| (start, start + needle.len()))
+        }
     }
 }
 
@@ -1007,7 +1018,7 @@ fn collect_spans(text: &str, needles: &[String], mode: SearchMode) -> Vec<(usize
                 }
             }
         }
-        SearchMode::Substring => {
+        SearchMode::Bigram | SearchMode::Substring => {
             'needles: for needle in needles {
                 let mut from = 0;
                 while let Some(offset) = find_ci(&text[from..], needle) {

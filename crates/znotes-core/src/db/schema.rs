@@ -9,8 +9,13 @@
 //! Full-text search is added by migration 2 ([`SCHEMA_V2`], N11): external
 //! content FTS5 mirrors of `nodes.title` and `blocks.content`, each backed by
 //! two tokenizers. `unicode61` serves word/prefix queries; `trigram` serves
-//! substring and CJK queries. Triggers keep both mirrors in sync with the base
+//! substring queries. Triggers keep both mirrors in sync with the base
 //! tables, and the migration rebuilds them from any rows already present.
+//!
+//! Migration 3 ([`SCHEMA_V3`], N57) adds two CJK bigram mirrors so a
+//! two-character Chinese query can match the middle of a run of Han
+//! characters, which neither `unicode61` (one token per run) nor `trigram`
+//! (three characters minimum) can do.
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -204,6 +209,62 @@ INSERT INTO nodes_fts(nodes_fts) VALUES ('rebuild');
 INSERT INTO nodes_fts_trigram(nodes_fts_trigram) VALUES ('rebuild');
 INSERT INTO blocks_fts(blocks_fts) VALUES ('rebuild');
 INSERT INTO blocks_fts_trigram(blocks_fts_trigram) VALUES ('rebuild');
+"#;
+
+/// The CJK bigram search schema (migration version 3, N57).
+///
+/// Adds two FTS5 mirrors that hold the output of the deterministic SQL
+/// function `cjk_bigrams(text)` — every adjacent character pair where at least
+/// one side is CJK, space-separated (`中文搜索` → `中文 文搜 搜索`). A
+/// two-character CJK query then matches a whole token instead of only a token
+/// prefix, and the `trigram` index is not involved (it cannot answer a
+/// two-character query at all).
+///
+/// Unlike the mirrors in [`SCHEMA_V2`], these tables own their content: they
+/// store the bigram text rather than pointing at the base table, because the
+/// indexed text is derived, not a column of `nodes`/`blocks`. That lets the
+/// delete triggers use a plain `DELETE … WHERE rowid = …` instead of replaying
+/// the original token text, and it keeps `bm25()` ranking available. The cost
+/// is the extra stored text, which only exists where the source contains CJK.
+///
+/// The `AFTER INSERT/UPDATE/DELETE` triggers call `cjk_bigrams()`, which
+/// [`crate::search::bigram::register`] installs on every connection before
+/// [`crate::db::migrate::migrate`] runs. The trailing `INSERT … SELECT` calls
+/// backfill every row that predates this migration (a fresh database has none).
+pub const SCHEMA_V3: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts_bigram USING fts5(
+    title,
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts_bigram USING fts5(
+    content,
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS nodes_bigram_ai AFTER INSERT ON nodes BEGIN
+    INSERT INTO nodes_fts_bigram(rowid, title) VALUES (new.id, cjk_bigrams(new.title));
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_bigram_ad AFTER DELETE ON nodes BEGIN
+    DELETE FROM nodes_fts_bigram WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_bigram_au AFTER UPDATE OF title ON nodes BEGIN
+    DELETE FROM nodes_fts_bigram WHERE rowid = old.id;
+    INSERT INTO nodes_fts_bigram(rowid, title) VALUES (new.id, cjk_bigrams(new.title));
+END;
+
+CREATE TRIGGER IF NOT EXISTS blocks_bigram_ai AFTER INSERT ON blocks BEGIN
+    INSERT INTO blocks_fts_bigram(rowid, content) VALUES (new.id, cjk_bigrams(new.content));
+END;
+CREATE TRIGGER IF NOT EXISTS blocks_bigram_ad AFTER DELETE ON blocks BEGIN
+    DELETE FROM blocks_fts_bigram WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS blocks_bigram_au AFTER UPDATE OF content ON blocks BEGIN
+    DELETE FROM blocks_fts_bigram WHERE rowid = old.id;
+    INSERT INTO blocks_fts_bigram(rowid, content) VALUES (new.id, cjk_bigrams(new.content));
+END;
+
+INSERT INTO nodes_fts_bigram(rowid, title) SELECT id, cjk_bigrams(title) FROM nodes;
+INSERT INTO blocks_fts_bigram(rowid, content) SELECT id, cjk_bigrams(content) FROM blocks;
 "#;
 
 /// A node in the page tree.

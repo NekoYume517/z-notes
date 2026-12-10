@@ -7,8 +7,10 @@
 // tenth of them. The base tables come from the crate's own migration DDL,
 // extracted from `crates/znotes-core/src/db/schema.rs`, so the fixture cannot
 // drift from the real schema; the FTS mirrors are created by the Rust test
-// when it opens the database (`open_db` runs migration 2, whose `rebuild`
-// indexes every pre-existing row in one pass).
+// when it opens the database (`open_db` runs migrations 2 and 3, whose
+// `rebuild`/backfill index every pre-existing row in one pass). Keeping the
+// fixture at version 1 is deliberate: it exercises the upgrade path that an
+// existing vault takes.
 //
 // The PRNG is a fixed-seed mulberry32: re-running the script produces the same
 // rows, so timing numbers are comparable between runs.

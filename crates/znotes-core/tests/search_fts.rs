@@ -77,7 +77,7 @@ fn insert_block(conn: &Connection, uid: &str, node_id: i64, content: &str) -> i6
 }
 
 #[test]
-fn migration_installs_four_fts_tables_and_syncs_them() {
+fn migration_installs_six_fts_tables_and_syncs_them() {
     let (_dir, conn) = temp_db();
 
     let mut stmt = conn
@@ -93,8 +93,10 @@ fn migration_installs_four_fts_tables_and_syncs_them() {
         .unwrap();
     for expected in [
         "blocks_fts",
+        "blocks_fts_bigram",
         "blocks_fts_trigram",
         "nodes_fts",
+        "nodes_fts_bigram",
         "nodes_fts_trigram",
     ] {
         assert!(
@@ -212,7 +214,7 @@ fn long_queries_route_to_trigram_and_match_substrings() {
 }
 
 #[test]
-fn cjk_queries_find_substrings_only_through_trigram() {
+fn cjk_queries_route_by_length_and_match_substrings() {
     let (_dir, conn) = temp_db();
     let long = note_with_body(&conn, "中文搜索引擎笔记", "正文无关");
     let short = note_with_body(&conn, "搜索技巧", "正文无关");
@@ -222,13 +224,17 @@ fn cjk_queries_find_substrings_only_through_trigram() {
     assert_eq!(page.mode, SearchMode::Substring);
     assert_eq!(hit_ids(&page), vec![long]);
 
-    // Two Han characters: unicode61 tokenises the whole run, so a prefix of the
-    // run matches while a mid-run substring does not (that is what trigram is
-    // for, and trigram cannot answer a 2-character query).
+    // Two Han characters: the bigram index answers, so the pair matches both a
+    // token start (`搜索技巧`) and the middle of a longer run
+    // (`中文搜索引擎笔记`), which `unicode61` alone could not do.
     let page = search::search(&conn, "搜索", 10, None).unwrap();
-    assert_eq!(page.mode, SearchMode::Prefix);
-    assert_eq!(hit_ids(&page), vec![short]);
-    assert!(!page.hits[0].snippet.is_empty());
+    assert_eq!(page.mode, SearchMode::Bigram);
+    let mut hits = hit_ids(&page);
+    hits.sort_unstable();
+    let mut expected = vec![long, short];
+    expected.sort_unstable();
+    assert_eq!(hits, expected);
+    assert!(page.hits.iter().all(|hit| hit.snippet.contains("[搜索]")));
 }
 
 #[test]
@@ -623,13 +629,14 @@ fn default_limit_applies_when_zero_is_passed() {
 /// `node scripts/gen-fixture.mjs <dir> 10000`, then run
 ///
 /// ```text
-/// N11_FIXTURE=<dir> cargo test --release -p znotes-core --test search_fts -- --ignored --nocapture
+/// N11_FIXTURE=<dir> cargo test --release -p znotes-core --test search_fts -- --ignored bench_10k --nocapture
 /// ```
 ///
-/// Opening the fixture runs migration 2, which builds both FTS mirrors in one
-/// `rebuild` pass; only then are the 100 queries timed. Queries rotate through
-/// prefix, substring, CJK and multi-term shapes. In a release build the p95
-/// gate is enforced; debug builds only print.
+/// Opening the fixture runs migrations 2 and 3, which build all six FTS
+/// mirrors in one pass; only then are the queries timed. Queries rotate
+/// through prefix, substring, CJK and multi-term shapes. In a release build
+/// the p95 gate is enforced; debug builds only print. The N57 two-character
+/// CJK gate lives in [`bench_10k_cjk_two_char_p95`].
 #[test]
 #[ignore = "needs a generated 10k fixture; see the doc comment"]
 fn bench_10k_search_p95() {
@@ -716,6 +723,111 @@ fn bench_10k_search_p95() {
         assert!(
             p95 <= 30.0,
             "N11 gate: p95 {p95:.2} ms exceeds 30 ms on {notes} notes"
+        );
+    }
+}
+
+/// N57 gate: 10k-note two-character CJK latency and index-size report.
+///
+/// Ignored by default; same fixture as [`bench_10k_search_p95`]:
+///
+/// ```text
+/// N11_FIXTURE=<dir> cargo test --release -p znotes-core --test search_fts -- --ignored bench_10k_cjk --nocapture
+/// ```
+///
+/// Only two-character CJK queries are timed, so the bigram path gets its own
+/// p95 ≤ 30 ms gate in release builds. The test also checkpoints the WAL and
+/// reports the file size plus the pages the two bigram mirrors occupy
+/// (`dbstat`), so the storage cost of the index is recorded next to latency.
+#[test]
+#[ignore = "needs a generated 10k fixture; see the doc comment"]
+fn bench_10k_cjk_two_char_p95() {
+    let Some(dir) = std::env::var_os("N11_FIXTURE") else {
+        eprintln!("N11_FIXTURE is not set; skipping");
+        return;
+    };
+    let path = std::path::Path::new(&dir).join(".znotes").join("index.db");
+    let conn = open_db(&path).unwrap();
+
+    let notes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE type = 'note'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    // Index size: `dbstat` reports bytes per b-tree, including FTS5 shadow
+    // tables (`blocks_fts_bigram_data`, `_idx`, `_content`, …).
+    let total_bytes: i64 = conn
+        .query_row("SELECT COALESCE(SUM(pgsize), 0) FROM dbstat", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let bigram_bytes: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name LIKE '%bigram%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let without_bigram = total_bytes - bigram_bytes;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").ok();
+    let file_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    eprintln!(
+        "fixture: {notes} notes; dbstat total {:.1} MiB, bigram {:.1} MiB ({:.1}%), \
+         total without bigram {:.1} MiB ({:.2}x); file {:.1} MiB",
+        total_bytes as f64 / 1_048_576.0,
+        bigram_bytes as f64 / 1_048_576.0,
+        bigram_bytes as f64 * 100.0 / total_bytes.max(1) as f64,
+        without_bigram as f64 / 1_048_576.0,
+        total_bytes as f64 / without_bigram.max(1) as f64,
+        file_bytes as f64 / 1_048_576.0,
+    );
+
+    let queries = [
+        "搜索", "索引", "笔记", "知识", "图谱", "缓存", "查询", "链接", "中文", "内容",
+    ];
+    for query in &queries {
+        let page = search::search(&conn, query, 50, None).unwrap();
+        assert_eq!(page.mode, SearchMode::Bigram, "query {query:?}");
+        assert!(
+            !page.hits.is_empty(),
+            "fixture should contain the word {query:?}"
+        );
+    }
+
+    let mut timings = Vec::new();
+    for round in 0..5 {
+        for query in &queries {
+            let started = std::time::Instant::now();
+            let page = search::search(&conn, query, 50, None).unwrap();
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            timings.push(elapsed);
+            if std::env::var_os("N11_VERBOSE").is_some() {
+                eprintln!(
+                    "  cjk round {round} {query:?}: {elapsed:.2} ms ({} hits)",
+                    page.hits.len()
+                );
+            }
+            std::hint::black_box(&page);
+        }
+    }
+    timings.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let percentile = |p: f64| timings[((timings.len() - 1) as f64 * p).round() as usize];
+    let p50 = percentile(0.50);
+    let p95 = percentile(0.95);
+    let p99 = percentile(0.99);
+    eprintln!(
+        "two-character CJK latency over {} queries: p50 {p50:.2} ms, p95 {p95:.2} ms, \
+         p99 {p99:.2} ms, max {:.2} ms",
+        timings.len(),
+        timings.last().copied().unwrap_or(0.0)
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            p95 <= 30.0,
+            "N57 gate: two-character CJK p95 {p95:.2} ms exceeds 30 ms on {notes} notes"
         );
     }
 }
