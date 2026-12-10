@@ -1877,7 +1877,7 @@
       "id": "N78",
       "title": "新建笔记库时写入欢迎与教程笔记",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "首次打开空笔记库时自动生成欢迎笔记与可随意修改的教程沙盒",
       "contract": "仅在笔记库中「没有任何未删除笔记」时写入，且只写一次（已有笔记或已有种子标记都不重复写）；生成两篇：1)「欢迎使用 Z-Notes」介绍定位（3 秒找到任何笔记）、数据在本机、常用快捷键（Ctrl+P 快速切换、Ctrl+Shift+P 命令面板、Ctrl+Alt+L/E 折叠面板）、如何新建与搜索；2)「使用教程（随便改）」作为可编辑沙盒，覆盖标题层级、无序/有序/任务列表、引用、代码块、表格、行内格式、指向欢迎笔记的双链 [[欢迎使用 Z-Notes]]、标签 #教程、以及附件与搜索的提示，文末写明「这篇笔记可以随便改，改坏了新建一篇即可」；正文必须通过现有 Markdown 往返（parse→serialize 字节稳定），不得使用尚未支持的语法；两篇都放在 notes 目录根下，欢迎笔记排在前面；补测试：空库写入两篇、非空库不写、重复调用不重复写、正文往返稳定",
       "files": [
@@ -1894,8 +1894,8 @@
         "N58"
       ],
       "accept": "cargo test -p znotes-core --test seed && cargo test -p znotes-core",
-      "commit": "",
-      "note": "返工提交 74a4665：教程拆开双链/标签并写明「#文字只是普通文本」、空库判断改含软删的全部节点（删除不复活）、先写教程后写欢迎使两种排序都在前；seed 8 passed、core 294 passed"
+      "commit": "74a4665",
+      "note": "复核通过（两轮）：欢迎与教程种子；8/294 测试。遗留：欢迎页写「可整库导出/导入」但目前无 UI 入口 → N82；30 天清扫后仍可能重播（文档需收敛措辞）"
     },
     {
       "id": "N79",
@@ -1961,6 +1961,28 @@
       "commit": "",
       "note": "图外任务（N75）",
       "parent": "N75"
+    },
+    {
+      "id": "N82",
+      "title": "导出与导入的界面入口",
+      "type": "task",
+      "status": "align",
+      "goal": "把已完成但界面里无法触达的整库导出/导入接出来",
+      "contract": "命令面板提供「导出笔记库…」「导入 Markdown 目录…」两条命令；导出用系统目录选择器选目标目录，显示进度与结果（文件数/附件数），失败给出可操作错误；导入显示进度与统计，完成后刷新目录树与列表；进行中可取消；不阻塞界面",
+      "files": [
+        "apps/desktop/src/lib/features/export/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/lib/commands/registry.ts",
+        "apps/desktop/src/lib/features/palette/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N34",
+        "N43"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/export src/lib/features/palette && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
+      "commit": "",
+      "note": "图外任务（N78）"
     }
   ]
 }
