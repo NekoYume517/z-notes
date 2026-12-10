@@ -602,7 +602,7 @@
       "id": "N23",
       "title": "搜索语法扩展与结果高亮",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现 tag:/path:/ext:/短语/排除语法与命中高亮跳转",
       "contract": "搜索语法：tag:/path:/ext:/精确短语/-排除，非法语法降级为纯文本而非报错，500 条 fuzz 无 panic；**并补全文搜索界面**：侧栏或工具栏搜索入口，输入即搜（防抖），结果列表显示标题+高亮片段+所属目录，回车打开笔记并定位到命中位置，Esc 关闭；空结果给出可操作提示；语法帮助以一行示例呈现",
       "files": [
@@ -618,7 +618,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_syntax",
       "commit": "",
-      "note": "返工：4 处 | ",
+      "note": "返工提交 d040e68：过滤下推至采集循环消除静默截断（105 条可全取）、字面括号转义与标记解耦、按真实命中词跨节点定位、Esc 归还焦点；search_syntax 11 / search_fts 27 / 前端 156 通过",
       "parent": "N11"
     },
     {
