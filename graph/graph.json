@@ -580,7 +580,7 @@
       "id": "N22",
       "title": "多选批量、右键菜单与拖拽排序",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现侧边栏与列表的多选、批量操作、右键菜单与拖拽移动排序",
       "contract": "侧边栏与笔记列表支持多选（Ctrl/Shift 点选、Ctrl+A 全选、Esc 清除）；选中多项时可批量删除（走回收站）、移动、加标签；右键菜单提供打开/重命名/移动/删除/复制链接；树与列表可拖拽移动与同级排序，有拖拽落点视觉反馈；批量操作可一次撤销（或在完成后提供撤销提示）",
       "files": [
@@ -595,14 +595,14 @@
       ],
       "accept": "pnpm vitest run src/lib/features/explorer/dnd src/lib/features/notelist/selection",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 952886f：多选（Ctrl/Shift/Ctrl+A/Esc）、批量删除/移动/加标签、右键菜单、树与列表拖拽（含 canMove 守卫与落点提示）；105 定向 / 1207 全量通过",
       "parent": "N9"
     },
     {
       "id": "N23",
       "title": "搜索语法扩展与结果高亮",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "实现 tag:/path:/ext:/短语/排除语法与命中高亮跳转",
       "contract": "搜索语法：tag:/path:/ext:/精确短语/-排除，非法语法降级为纯文本而非报错，500 条 fuzz 无 panic；**并补全文搜索界面**：侧栏或工具栏搜索入口，输入即搜（防抖），结果列表显示标题+高亮片段+所属目录，回车打开笔记并定位到命中位置，Esc 关闭；空结果给出可操作提示；语法帮助以一行示例呈现",
       "files": [
@@ -618,7 +618,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_syntax",
       "commit": "",
-      "note": "",
+      "note": "派发：搜索语法与搜索界面",
       "parent": "N11"
     },
     {
