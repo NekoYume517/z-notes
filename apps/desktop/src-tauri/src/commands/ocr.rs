@@ -1,10 +1,19 @@
-//! Tauri command for optional attachment OCR (N37).
+//! Tauri command for optional attachment OCR (N37, N47).
 //!
-//! This command is always compiled, but it only does real work when the core
-//! crate is built with the `ocr` feature. In the default build
-//! [`znotes_core::ocr_available`] is `false` and the command returns a stable
-//! "not enabled" [`AppError`] instead of failing to compile — so the frontend
-//! can always call it and branch on the error code.
+//! This command is always compiled, but it only does real work when the
+//! desktop crate is built with the `ocr` feature (which forwards
+//! `znotes-core/ocr`). The gating uses this crate's own feature via `#[cfg]`,
+//! so:
+//!
+//! * a default build returns a stable "not enabled" [`AppError`];
+//! * an `ocr` build without `ocr-ocrs` runs embedded-text extraction only
+//!   (PDF text layers / PNG metadata);
+//! * an `ocr-ocrs` build whose model files are missing returns an actionable
+//!   "models not installed" error instead of silently returning an empty
+//!   result.
+//!
+//! Every error carries a machine-readable [`ErrorCode`]; the frontend branches
+//! on [`ErrorCode::Internal`] plus the message to distinguish the three states.
 
 use std::path::{Path, PathBuf};
 
@@ -44,20 +53,49 @@ fn resolve_attachment_path(db_path: &str, stored: &str) -> PathBuf {
     }
 }
 
+/// Reject the call early when this build cannot recognise pixel text.
+///
+/// `#[cfg(feature = "ocr")]` is the desktop crate's own passthrough feature, so
+/// this module compiles in every build: without the feature the body never
+/// references the (feature-gated) `znotes_core::ocr` module.
+#[cfg(feature = "ocr")]
+fn check_engine() -> Result<(), AppError> {
+    use znotes_core::ocr::EngineStatus;
+    match znotes_core::ocr::engine_status() {
+        // Embedded-only or fully ready: proceed. In embedded-only builds a
+        // raster image with no metadata simply yields `indexed: false`.
+        EngineStatus::Ready | EngineStatus::EmbeddedOnly => Ok(()),
+        EngineStatus::ModelsMissing(dir) => Err(AppError::with_detail(
+            ErrorCode::Internal,
+            "OCR model files are not installed",
+            format!(
+                "Place `text-detection.onnx` and `text-recognition.onnx` in `{dir}`, \
+                 or set ZNOTES_OCR_MODELS to the folder that holds them, to enable image OCR."
+            ),
+        )),
+    }
+}
+
+/// Without the `ocr` feature the whole capability is absent.
+#[cfg(not(feature = "ocr"))]
+fn check_engine() -> Result<(), AppError> {
+    Err(AppError::new(
+        ErrorCode::Internal,
+        "OCR is not enabled in this build (the `ocr` feature is off)",
+    ))
+}
+
 /// Extract text from an attachment and index it for full-text search.
 ///
-/// Returns a "not enabled" error when this build lacks the `ocr` feature, a
-/// `NOT_FOUND` error when the attachment row is missing, and otherwise the
-/// extraction summary. Extraction failures degrade to `{ indexed: false }`
-/// rather than erroring, matching the core module's contract.
+/// Returns a "not enabled" error when this build lacks the `ocr` feature, an
+/// actionable "models not installed" error when the neural engine is compiled
+/// in but its model files are missing, a `NOT_FOUND` error when the attachment
+/// row is missing, and otherwise the extraction summary. A genuine extraction
+/// failure degrades to `{ indexed: false }` rather than erroring, matching the
+/// core module's contract.
 #[tauri::command]
 pub fn ocr_attachment(db_path: String, attachment_id: i32) -> Result<OcrResultDto, AppError> {
-    if !znotes_core::ocr_available() {
-        return Err(AppError::new(
-            ErrorCode::Internal,
-            "OCR is not enabled in this build (the `ocr` feature is off)",
-        ));
-    }
+    check_engine()?;
 
     let conn = znotes_core::db::open_db(&db_path).map_err(map_open_error)?;
     let attachment = znotes_core::db::get_attachment(&conn, i64::from(attachment_id))

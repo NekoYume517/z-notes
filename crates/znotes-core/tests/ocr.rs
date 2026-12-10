@@ -13,8 +13,9 @@ mod with_ocr {
     use tempfile::tempdir;
     use znotes_core::db::open_db;
     use znotes_core::ocr::{
-        extract_and_index, extract_and_index_with_timeout, extract_text, extract_text_with_timeout,
-        index_text, search, OcrEngine, OcrError, OcrRequest,
+        engine_status, extract_and_index, extract_and_index_with_timeout, extract_text,
+        extract_text_with_timeout, index_text, search, search_bridge, EngineStatus, OcrEngine,
+        OcrError, OcrRequest,
     };
 
     /// A 1x1 RGB PNG: the pipeline must treat it as a real raster image rather
@@ -257,6 +258,112 @@ mod with_ocr {
             "old content must be removed on replace"
         );
         assert_eq!(search(&conn, "fresh", 10).unwrap().len(), 1);
+    }
+
+    /// N47: a failing engine must not discard text the PNG carried itself.
+    #[test]
+    fn png_embedded_text_survives_engine_error() {
+        let dir = tempdir().unwrap();
+        let path = write_file(
+            dir.path(),
+            "pic.png",
+            &png_with_text(b"Comment\0Caption from chunk"),
+        );
+        let conn = open_index(dir.path());
+        let engine: Arc<dyn OcrEngine> = Arc::new(FailingEngine);
+
+        // Direct extraction keeps the embedded chunk instead of erroring.
+        let text = extract_text(engine.clone(), &path).unwrap();
+        assert_eq!(text, "Caption from chunk");
+
+        // And indexing the same file persists it so it becomes searchable.
+        let summary = extract_and_index(Some(engine), &conn, "att-err", &path).unwrap();
+        assert!(summary.indexed, "embedded text must be indexed despite the engine error");
+        assert_eq!(summary.chars, "Caption from chunk".chars().count());
+        assert_eq!(search(&conn, "Caption", 10).unwrap().len(), 1);
+
+        // A PNG with no embedded text still surfaces the engine error.
+        let bare = write_file(dir.path(), "bare.png", TINY_PNG);
+        let err = extract_text(Arc::new(FailingEngine), &bare).unwrap_err();
+        assert!(matches!(err, OcrError::Engine(_)), "got {err:?}");
+    }
+
+    /// N47: a timed-out engine also must not discard the PNG's embedded text.
+    #[test]
+    fn png_embedded_text_survives_engine_timeout() {
+        let dir = tempdir().unwrap();
+        let path = write_file(
+            dir.path(),
+            "pic.png",
+            &png_with_text(b"Comment\0Caption from chunk"),
+        );
+        let engine: Arc<dyn OcrEngine> = Arc::new(SleepyEngine(Duration::from_millis(500)));
+
+        let text =
+            extract_text_with_timeout(engine, &path, Duration::from_millis(20)).unwrap();
+        assert_eq!(text, "Caption from chunk");
+    }
+
+    /// N47: the command layer distinguishes "embedded only" from "ready".
+    #[test]
+    fn engine_status_is_embedded_only_without_ocr_ocrs() {
+        // These tests build with `ocr` but not `ocr-ocrs`, so there is no pixel
+        // recogniser: the module reports embedded-only capability.
+        assert_eq!(engine_status(), EngineStatus::EmbeddedOnly);
+    }
+
+    /// N47: OCR text reaches note-level retrieval through the attachment_text
+    /// bridge, mapping a matching attachment to the note that owns it.
+    #[test]
+    fn ocr_text_is_reachable_from_note_search_via_bridge() {
+        let dir = tempdir().unwrap();
+        let conn = open_index(dir.path());
+
+        // A live note (whose own title does NOT contain the query term) and one
+        // attachment whose OCR text will match.
+        conn.execute(
+            "INSERT INTO nodes (uid, type, title) VALUES ('node-1', 'note', 'Scanned doc')",
+            [],
+        )
+        .unwrap();
+        let node_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
+             VALUES ('att-1', ?1, 'hash', 'image/png', 128, 'notes/assets/scan.png')",
+            [node_id],
+        )
+        .unwrap();
+
+        let image = write_file(dir.path(), "scan.png", TINY_PNG);
+        let engine: Arc<dyn OcrEngine> = Arc::new(FakeEngine {
+            text: "Invoice number 42",
+        });
+        let summary = extract_and_index(Some(engine), &conn, "att-1", &image).unwrap();
+        assert!(summary.indexed);
+
+        // The OCR text lives only in `attachment_text`, never as a block.
+        let block_rows: i64 = conn
+            .query_row("SELECT count(*) FROM blocks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(block_rows, 0, "OCR text must not create a block");
+
+        // Single-term bridge hit resolves to the owning note.
+        let hits = search_bridge(&conn, &["Invoice".to_string()], 10).unwrap();
+        assert_eq!(hits.len(), 1, "expected one bridged hit");
+        assert_eq!(hits[0].node_id, node_id);
+        assert_eq!(hits[0].uid, "node-1");
+        assert_eq!(hits[0].title, "Scanned doc");
+        assert!(
+            hits[0].snippet.contains("[Invoice]"),
+            "snippet should mark the match, got {:?}",
+            hits[0].snippet
+        );
+
+        // Every term must appear for a multi-term bridge hit.
+        let both = search_bridge(&conn, &["Invoice".into(), "42".into()], 10).unwrap();
+        assert_eq!(both.len(), 1);
+        let none = search_bridge(&conn, &["Invoice".into(), "absent".into()], 10).unwrap();
+        assert!(none.is_empty());
     }
 }
 

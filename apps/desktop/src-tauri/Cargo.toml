@@ -10,6 +10,22 @@ default-run = "znotes-desktop"
 name = "znotes_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# The default desktop build ships without attachment OCR: no OCR/decoding
+# dependency is compiled and `ocr_attachment` returns a stable "not enabled"
+# error. The `znotes-core` OCR pipeline is opt-in through these pass-through
+# features (see crates/znotes-core/src/ocr.rs).
+default = []
+# Lightweight OCR pipeline (injectable engine, embedded PDF text layers and PNG
+# metadata, FTS ingestion). Enable with `cargo build --features ocr` /
+# `cargo check -p znotes-desktop --features ocr`.
+ocr = ["znotes-core/ocr"]
+# Optional pure-Rust neural recogniser. Implies `ocr` and pulls the heavy
+# `ocrs` / `rten` / `image` stack. It needs model files at runtime
+# (`ZNOTES_OCR_MODELS`, or `./models` with `text-detection.onnx` +
+# `text-recognition.onnx`). Enable with `cargo build --features ocr-ocrs`.
+ocr-ocrs = ["ocr", "znotes-core/ocr-ocrs"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

@@ -20,18 +20,32 @@
 //!
 //! ## Degradation
 //!
-//! Engine missing, engine error and timeout all degrade to an explicit typed
-//! error from [`extract_text`], and to an empty, un-indexed [`OcrSummary`] from
-//! [`extract_and_index`]. Nothing in this module panics on bad input and OCR is
-//! never on the note-save path, so a broken attachment cannot block a save.
+//! Engine missing, engine error and timeout degrade to an explicit typed error
+//! from [`extract_text`], and to an empty, un-indexed [`OcrSummary`] from
+//! [`extract_and_index`]. The one exception is embedded text: a PNG whose
+//! `tEXt`/`zTXt`/`iTXt` chunks were already read, or a PDF text layer, is still
+//! returned (and therefore still indexed) even when the engine fails or times
+//! out — a broken recogniser never discards text the file itself carried.
+//! Nothing in this module panics on bad input and OCR is never on the note-save
+//! path, so a broken attachment cannot block a save.
 //!
-//! ## Index layout
+//! ## Index layout and global retrieval (N47)
 //!
-//! Text is stored in `attachment_text` and mirrored into the FTS5 table
-//! `attachment_text_fts` by triggers (external-content pattern, matching the
-//! mirror tables described in `db::schema`). [`search`] reads the FTS table, so
-//! recognised text is immediately queryable.
+//! Recognised text is **not** written into the note indexes (`nodes_fts` /
+//! `blocks_fts`, N11/N57): an attachment is not a block, so writing OCR text
+//! there would either corrupt the note's document tree or be wiped by the next
+//! note save (`replace_blocks` deletes every block of a node). Instead the text
+//! is bridged into full-text retrieval through a dedicated pair of tables:
+//! `attachment_text` stores one row per attachment and `attachment_text_fts`
+//! mirrors it via triggers (external-content pattern, matching the mirror
+//! tables described in `db::schema`). [`search`] reads that FTS table, so every
+//! recognised character is immediately queryable on its own, and a caller that
+//! wants attachment hits beside note hits can join `attachment_text` back to
+//! the owning note through `attachments.uid` → `attachments.node_id`. This is
+//! the "attachment_text bridge": the text lives in an FTS5 index (never lost to
+//! a block save) while the note document stays untouched.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
@@ -136,10 +150,11 @@ pub struct OcrHit {
 ///
 /// The pipeline reads the file, routes by detected format and runs the engine
 /// under [`DEFAULT_OCR_TIMEOUT`]. A PDF with an embedded text layer is answered
-/// from the layer without invoking the engine. Raster formats always go through
-/// the engine. IO failures yield [`OcrError::Io`], unknown types
-/// [`OcrError::Unsupported`], and a stalled engine [`OcrError::Timeout`]. Never
-/// panics.
+/// from the layer without invoking the engine. A PNG blends its `tEXt`/`iTXt`
+/// chunks with the recognised text, and keeps those chunks even if the engine
+/// then fails. Other raster formats go through the engine alone. IO failures
+/// yield [`OcrError::Io`], unknown types [`OcrError::Unsupported`], and a
+/// stalled engine [`OcrError::Timeout`]. Never panics.
 pub fn extract_text(
     engine: Arc<dyn OcrEngine>,
     path: impl AsRef<Path>,
@@ -167,8 +182,20 @@ pub fn extract_text_with_timeout(
         }
         OcrFormat::Png => {
             let embedded = extract_png_text(&bytes);
-            let recognised = run_engine(engine, path, bytes, format, timeout)?;
-            Ok(merge_text(embedded, recognised))
+            match run_engine(engine, path, bytes, format, timeout) {
+                Ok(recognised) => Ok(merge_text(embedded, recognised)),
+                // The recogniser failed (error, timeout or panic), but the PNG
+                // carried its own tEXt/zTXt/iTXt text. Keep that text instead of
+                // dropping the whole result; only a PNG with no embedded text
+                // surfaces the engine error.
+                Err(error) => {
+                    if embedded.trim().is_empty() {
+                        Err(error)
+                    } else {
+                        Ok(embedded)
+                    }
+                }
+            }
         }
         OcrFormat::Unknown => Err(OcrError::Unsupported(extension_of(&path))),
         // Every remaining format is a raster image: recognition is engine-only.
@@ -248,10 +275,11 @@ pub fn index_text(
 /// Extract `file_path` and index the result under `attachment_uid`.
 ///
 /// When `engine` is `None` (no recogniser compiled in), embedded text is still
-/// indexed. Any extraction failure, including a missing engine, an engine
-/// error and a timeout, degrades to an empty, un-indexed [`OcrSummary`]; only
-/// database failures are surfaced. Never panics, and never touches the note
-/// save path.
+/// indexed. A PNG's embedded text is indexed even if the engine then fails or
+/// times out; only a file with nothing left to index (e.g. a raster image with
+/// no embedded text and a failing engine) degrades to an empty, un-indexed
+/// [`OcrSummary`]. Database failures are surfaced. Never panics, and never
+/// touches the note save path.
 pub fn extract_and_index(
     engine: Option<Arc<dyn OcrEngine>>,
     conn: &Connection,
@@ -319,6 +347,176 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<OcrHit
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// One attachment-derived candidate for [`search_bridge`], resolved to the note
+/// that owns the attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentHit {
+    /// Note id (`attachments.node_id`) that owns the matched attachment.
+    pub node_id: i64,
+    /// Stable note uid.
+    pub uid: String,
+    /// Note title.
+    pub title: String,
+    /// Snippet of the attachment text around the first match, with `[` `]`
+    /// markers.
+    pub snippet: String,
+}
+
+/// Bridge attachment OCR text into note-level retrieval (N47).
+///
+/// The note search indexes `nodes_fts`/`blocks_fts`, which never contain OCR
+/// text (an attachment is not a block). This function resolves OCR text the
+/// other way round: it finds every live note that owns an attachment whose
+/// extracted text contains **all** of `terms` (case-insensitive substring) and
+/// returns one [`AttachmentHit`] per note, with a snippet around the first
+/// match.
+///
+/// It is deliberately additive: it reads the `attachment_text` table (created
+/// by [`ensure_fts`]) and joins `attachment_text.attachment_uid` →
+/// `attachments.uid` → `attachments.node_id`, so a caller that owns the note
+/// search engine can merge these as body-tier hits without this module reaching
+/// into `search`. Results are ordered by note id and capped at `limit`.
+pub fn search_bridge(
+    conn: &Connection,
+    terms: &[String],
+    limit: usize,
+) -> Result<Vec<AttachmentHit>, OcrError> {
+    let terms: Vec<&str> = terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| !term.trim().is_empty())
+        .collect();
+    if terms.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    ensure_fts(conn)?;
+
+    let mut sql = String::from(
+        "SELECT a.node_id, n.uid, n.title, t.content \
+         FROM attachment_text t \
+         JOIN attachments a ON a.uid = t.attachment_uid \
+         JOIN nodes n ON n.id = a.node_id \
+         WHERE n.deleted = 0 AND n.type = 'note'",
+    );
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    for term in &terms {
+        values.push(rusqlite::types::Value::Text(format!(
+            "%{}%",
+            escape_like(term)
+        )));
+        sql.push_str(&format!(
+            " AND t.content LIKE ?{} ESCAPE '\\'",
+            values.len()
+        ));
+    }
+    sql.push_str(" ORDER BY a.node_id");
+    sql.push_str(&format!(" LIMIT {}", limit as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut out: Vec<AttachmentHit> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let node_id: i64 = row.get(0)?;
+        let uid: String = row.get(1)?;
+        let title: String = row.get(2)?;
+        let content: String = row.get(3)?;
+        if !seen.insert(node_id) {
+            continue;
+        }
+        out.push(AttachmentHit {
+            node_id,
+            uid,
+            title,
+            snippet: attachment_snippet(&content, &terms),
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Escape `LIKE` wildcards so a literal `%`, `_` or `\` in a term is not a
+/// pattern character.
+fn escape_like(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for ch in term.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Build a short `[` `]`-marked snippet around the first match of any term.
+///
+/// Windowed to [`SNIPPET_TARGET`] characters with [`SNIPPET_LEAD`] characters of
+/// context before the match, and never splits a multi-byte character.
+fn attachment_snippet(text: &str, terms: &[&str]) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return String::new();
+    }
+    let lowered = flat.to_lowercase();
+    let first_char = terms
+        .iter()
+        .filter_map(|term| lowered.find(&term.to_lowercase()))
+        .min()
+        .map(|byte_pos| flat[..byte_pos].chars().count())
+        .unwrap_or(0);
+
+    let total_chars = flat.chars().count();
+    let lead = first_char.saturating_sub(SNIPPET_LEAD);
+    let window: String = flat.chars().skip(lead).take(SNIPPET_TARGET).collect();
+    let trailing = total_chars > lead + SNIPPET_TARGET;
+
+    let lower_window = window.to_lowercase();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        let needle = term.to_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(offset) = lower_window[from..].find(&needle) {
+            let start = from + offset;
+            let end = start + needle.len();
+            if window.is_char_boundary(start) && window.is_char_boundary(end) {
+                spans.push((start, end));
+            }
+            from = end;
+        }
+    }
+    spans.sort_unstable_by_key(|(start, _)| *start);
+
+    let mut out = String::new();
+    if lead > 0 {
+        out.push('…');
+    }
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start < cursor || !window.is_char_boundary(start) || !window.is_char_boundary(end) {
+            continue;
+        }
+        out.push_str(&window[cursor..start]);
+        out.push('[');
+        out.push_str(&window[start..end]);
+        out.push(']');
+        cursor = end;
+    }
+    out.push_str(&window[cursor..]);
+    if trailing {
+        out.push('…');
+    }
+    out
+}
+
+/// Characters kept before the first match, and the total snippet width.
+const SNIPPET_LEAD: usize = 40;
+const SNIPPET_TARGET: usize = 160;
+
 /// The best engine this build can supply.
 ///
 /// With `ocr-ocrs` this is the real pixel recogniser; otherwise `None`, which
@@ -331,6 +529,65 @@ pub fn default_engine() -> Option<Arc<dyn OcrEngine>> {
     #[cfg(not(feature = "ocr-ocrs"))]
     {
         None
+    }
+}
+
+/// What OCR capability this build can actually offer at runtime.
+///
+/// Unlike [`ocr_available`](crate::ocr_available), which only reports whether
+/// the `ocr` feature is compiled in, this distinguishes a build with a real
+/// pixel recogniser from one whose recogniser is present but has no model files
+/// on disk. The command layer uses it to surface an actionable "models not
+/// installed" error instead of silently returning an empty result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineStatus {
+    /// `ocr` without `ocr-ocrs`: pixel recognition is unavailable, but PDF text
+    /// layers and PNG metadata are still extracted.
+    EmbeddedOnly,
+    /// `ocr-ocrs` is compiled in and both model files are present.
+    Ready,
+    /// `ocr-ocrs` is compiled in but the model files are missing. Carries the
+    /// directory that was checked (so the error can name it).
+    ModelsMissing(String),
+}
+
+/// Report which OCR capability this build can offer right now.
+///
+/// Returns [`EngineStatus::EmbeddedOnly`] when the neural engine is not
+/// compiled in, [`EngineStatus::Ready`] when `ocr-ocrs` is present and its
+/// model files exist, and [`EngineStatus::ModelsMissing`] when the engine is
+/// compiled in but the model files are absent from [`model_dir`].
+pub fn engine_status() -> EngineStatus {
+    #[cfg(feature = "ocr-ocrs")]
+    {
+        match models_status() {
+            Ok(()) => EngineStatus::Ready,
+            Err(dir) => EngineStatus::ModelsMissing(dir),
+        }
+    }
+    #[cfg(not(feature = "ocr-ocrs"))]
+    {
+        EngineStatus::EmbeddedOnly
+    }
+}
+
+/// Directory the `ocr-ocrs` engine reads its model files from.
+#[cfg(feature = "ocr-ocrs")]
+fn model_dir() -> PathBuf {
+    std::env::var_os("ZNOTES_OCR_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("models"))
+}
+
+/// Whether both `ocr-ocrs` model files are present; `Err(dir)` names the
+/// directory checked when they are missing.
+#[cfg(feature = "ocr-ocrs")]
+fn models_status() -> Result<(), String> {
+    let dir = model_dir();
+    if dir.join("text-detection.onnx").exists() && dir.join("text-recognition.onnx").exists() {
+        Ok(())
+    } else {
+        Err(dir.display().to_string())
     }
 }
 
@@ -655,8 +912,6 @@ fn parse_itxt(data: &[u8]) -> Option<String> {
 
 #[cfg(feature = "ocr-ocrs")]
 mod ocrs_engine {
-    use std::path::PathBuf;
-
     use super::{OcrEngine, OcrError, OcrRequest};
 
     /// Real pixel recogniser backed by the `ocrs` neural models.
@@ -664,22 +919,21 @@ mod ocrs_engine {
     /// Model files (`text-detection.onnx`, `text-recognition.onnx`) are read
     /// from `$ZNOTES_OCR_MODELS`, falling back to `models/` relative to the
     /// process working directory. Missing models are reported as
-    /// [`OcrError::EngineUnavailable`] and degrade in the pipeline.
+    /// [`OcrError::EngineUnavailable`] and degrade in the pipeline; the command
+    /// layer probes [`super::engine_status`] first so it can surface an
+    /// actionable "models not installed" message instead of an empty result.
     pub(super) struct OcrsEngine;
 
     impl OcrEngine for OcrsEngine {
         fn recognize(&self, request: &OcrRequest<'_>) -> Result<String, OcrError> {
-            let dir = std::env::var_os("ZNOTES_OCR_MODELS")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("models"));
-            let detection_path = dir.join("text-detection.onnx");
-            let recognition_path = dir.join("text-recognition.onnx");
-            if !detection_path.exists() || !recognition_path.exists() {
+            if let Err(dir) = super::models_status() {
                 return Err(OcrError::EngineUnavailable(format!(
-                    "OCR model files not found in {}",
-                    dir.display()
+                    "OCR model files not found in {dir}"
                 )));
             }
+            let dir = super::model_dir();
+            let detection_path = dir.join("text-detection.onnx");
+            let recognition_path = dir.join("text-recognition.onnx");
 
             let detection = rten::Model::load_file(&detection_path)
                 .map_err(|e| OcrError::Engine(e.to_string()))?;
