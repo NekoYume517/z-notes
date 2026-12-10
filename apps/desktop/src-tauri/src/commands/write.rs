@@ -17,9 +17,10 @@
 //! ## Crash snapshots
 //!
 //! Snapshot files live at `<vault>/.znotes/drafts/<note_id>.json` and are
-//! written atomically. [`write_note`] discards the snapshot after a successful
-//! save; [`list_drafts`] and [`read_draft`] back the startup recovery prompt.
-//! A snapshot that is older than its note is reported with
+//! written atomically. [`write_note`] discards only the snapshots its save
+//! superseded (one stamped after the save may hold newer editor input) —
+//! [`list_drafts`] and [`read_draft`] back the startup recovery prompt. A
+//! snapshot that is older than its note is reported with
 //! `newer_than_note = false` and should not be offered.
 
 use serde::{Deserialize, Serialize};
@@ -164,10 +165,18 @@ pub fn write_note(
     )
     .map_err(map_recovery_error)?;
 
-    // The note is already durable. A snapshot that survives a failed delete is
-    // not offered by `list_drafts` (its timestamp predates the new one), so a
-    // cleanup hiccup must not turn a successful save into an error.
-    let _ = recovery::discard_draft(recovery::vault_root_for_db(&db_path), i64::from(note_id));
+    // The note is already durable. Only a snapshot this save superseded is
+    // deleted: the snapshot timer runs on its own schedule, so a snapshot
+    // written while the save was in flight may hold input the save never
+    // carried, and deleting it would destroy the only copy. A cleanup hiccup
+    // must not turn a successful save into an error either — a snapshot that
+    // survives is either newer than the note (and offered at startup) or older
+    // (and ignored by `list_drafts`).
+    let _ = recovery::discard_stale_draft(
+        recovery::vault_root_for_db(&db_path),
+        i64::from(note_id),
+        &outcome.version,
+    );
 
     Ok(WriteResultDto {
         note_id,

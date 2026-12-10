@@ -9,6 +9,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -178,6 +180,120 @@ fn versions_are_strictly_increasing_within_the_same_millisecond() {
         );
         previous = outcome.version;
     }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Cross-connection concurrency                                                */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn concurrent_saves_from_independent_connections_conflict() {
+    let vault = Vault::new();
+    let id = vault.create_note("并发", "初稿");
+    let base = note_version(&vault, id);
+    let db_path = vault.db_path.clone();
+
+    // Two windows, each with its own connection to the same file, save the
+    // note they both opened at `base`.
+    let barrier = Arc::new(Barrier::new(2));
+    let writers: Vec<_> = ["窗口 A", "窗口 B"]
+        .into_iter()
+        .map(|content| {
+            let db_path = db_path.clone();
+            let barrier = Arc::clone(&barrier);
+            let base = base.clone();
+            std::thread::spawn(move || {
+                let conn = db::open_db(&db_path).unwrap();
+                barrier.wait();
+                recovery::save_note_body(&conn, id, content, Some(&base))
+            })
+        })
+        .collect();
+
+    let outcomes: Vec<_> = writers
+        .into_iter()
+        .map(|writer| writer.join().unwrap())
+        .collect();
+
+    let mut saved = 0;
+    let mut conflicted = 0;
+    for outcome in &outcomes {
+        match outcome {
+            Ok(_) => saved += 1,
+            Err(RecoveryError::Conflict {
+                note_id,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(*note_id, id);
+                assert_eq!(expected, &base);
+                assert_ne!(actual, &base);
+                conflicted += 1;
+            }
+            // A `Sqlite`/busy error here is exactly the N14 defect: the loser
+            // must be told about the conflict, not about a database failure.
+            Err(other) => panic!("expected a success or a CONFLICT, got {other:?}"),
+        }
+    }
+    assert_eq!(saved, 1, "exactly one writer wins");
+    assert_eq!(conflicted, 1, "the other writer is told about the conflict");
+
+    // The winner's body is intact; the loser overwrote nothing.
+    let stored = body_of(&vault, id);
+    assert!(
+        stored == "窗口 A" || stored == "窗口 B",
+        "unexpected body {stored:?}"
+    );
+    assert_eq!(
+        note::get_note(&vault.conn, id).unwrap().blocks.len(),
+        1,
+        "a failed writer must not leave half-written blocks behind"
+    );
+}
+
+#[test]
+fn a_writer_blocked_by_a_live_transaction_waits_and_then_conflicts() {
+    let vault = Vault::new();
+    let id = vault.create_note("锁", "初稿");
+    let base = note_version(&vault, id);
+    let db_path = vault.db_path.clone();
+
+    // The first writer holds the write lock with an uncommitted save.
+    let mut first = db::open_db(&db_path).unwrap();
+    let tx = db::begin_immediate(&mut first).unwrap();
+    tx.execute(
+        "UPDATE nodes SET updated_at = '2999-01-01T00:00:00.000Z' WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+
+    let second = {
+        let db_path = db_path.clone();
+        let base = base.clone();
+        std::thread::spawn(move || {
+            let conn = db::open_db(&db_path).unwrap();
+            recovery::save_note_body(&conn, id, "后写者", Some(&base))
+        })
+    };
+
+    // Let the second writer reach its transaction while the first still holds
+    // the lock. A `DEFERRED` transaction read the old snapshot by now and its
+    // lock upgrade fails with `SQLITE_BUSY_SNAPSHOT` the moment the commit
+    // lands — an opaque `Sqlite` error. An `IMMEDIATE` transaction waits out
+    // the lock and then sees the committed stamp, which is a conflict.
+    std::thread::sleep(Duration::from_millis(250));
+    tx.commit().unwrap();
+
+    match second.join().unwrap() {
+        Err(RecoveryError::Conflict { actual, .. }) => {
+            assert_eq!(actual, "2999-01-01T00:00:00.000Z");
+        }
+        other => panic!("expected a CONFLICT, got {other:?}"),
+    }
+
+    // The blocked writer did not touch the note.
+    assert_eq!(body_of(&vault, id), "初稿");
+    assert_eq!(note_version(&vault, id), "2999-01-01T00:00:00.000Z");
 }
 
 #[test]
@@ -398,6 +514,76 @@ fn save_clears_the_recovery_prompt() {
 
     assert!(recovery::list_drafts(&vault.db_path).unwrap().is_empty());
     assert_eq!(body_of(&vault, id), "已保存内容");
+}
+
+#[test]
+fn a_save_discards_the_snapshot_it_superseded() {
+    let vault = Vault::new();
+    let id = vault.create_note("笔记", "初稿");
+
+    recovery::write_draft(
+        &vault.root,
+        &Draft::at(id, "1970-01-01T00:00:00.000Z", None, "旧快照"),
+    )
+    .unwrap();
+    let saved = recovery::save_note_body(&vault.conn, id, "已保存", None).unwrap();
+
+    assert!(recovery::discard_stale_draft(&vault.root, id, &saved.version).unwrap());
+    assert_eq!(recovery::read_draft(&vault.root, id).unwrap(), None);
+
+    // A snapshot stamped in the same millisecond as the save is covered by it
+    // too (the rule is `saved_at <= save stamp`).
+    recovery::write_draft(
+        &vault.root,
+        &Draft::at(id, saved.version.clone(), None, "同一毫秒"),
+    )
+    .unwrap();
+    assert!(recovery::discard_stale_draft(&vault.root, id, &saved.version).unwrap());
+    assert_eq!(recovery::read_draft(&vault.root, id).unwrap(), None);
+
+    // No snapshot at all is not an error.
+    assert!(!recovery::discard_stale_draft(&vault.root, id, &saved.version).unwrap());
+}
+
+#[test]
+fn a_snapshot_written_during_the_save_survives_the_cleanup() {
+    let vault = Vault::new();
+    let id = vault.create_note("笔记", "初稿");
+
+    let saved = recovery::save_note_body(&vault.conn, id, "已保存", None).unwrap();
+
+    // The snapshot timer fired while the save was in flight: the editor had
+    // typed more than the save carried, so this snapshot is the only copy.
+    let newer = Draft::at(
+        id,
+        "2999-01-01T00:00:00.000Z",
+        Some(saved.version.clone()),
+        "保存期间的新输入",
+    );
+    recovery::write_draft(&vault.root, &newer).unwrap();
+
+    assert!(!recovery::discard_stale_draft(&vault.root, id, &saved.version).unwrap());
+    assert_eq!(recovery::read_draft(&vault.root, id).unwrap(), Some(newer));
+    assert_eq!(body_of(&vault, id), "已保存");
+}
+
+#[test]
+fn a_corrupt_snapshot_is_left_in_place_by_the_cleanup() {
+    let vault = Vault::new();
+    let id = vault.create_note("笔记", "初稿");
+    let saved = recovery::save_note_body(&vault.conn, id, "已保存", None).unwrap();
+
+    let path = vault.draft_file(id);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"{ not a draft").unwrap();
+
+    // The timestamp cannot be compared, so the file is not deleted and the
+    // error is reported to the (best-effort) caller.
+    match recovery::discard_stale_draft(&vault.root, id, &saved.version) {
+        Err(RecoveryError::Corrupt { path: reported, .. }) => assert_eq!(reported, path),
+        other => panic!("expected a corrupt-draft error, got {other:?}"),
+    }
+    assert!(path.exists());
 }
 
 #[test]

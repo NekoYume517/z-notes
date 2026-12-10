@@ -91,6 +91,20 @@ pub fn begin_immediate(conn: &mut Connection) -> Result<Transaction<'_>, DbError
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 
+/// [`begin_immediate`] for callers that only hold a shared `&Connection`.
+///
+/// The transaction is the same `BEGIN IMMEDIATE`; only the compile-time
+/// nested-transaction guarantee is lost (a nested begin fails at runtime
+/// instead). Use it where the connection is borrowed immutably — e.g. the
+/// autosave path, which receives a `&Connection` from the command layer — and
+/// prefer [`begin_immediate`] everywhere a `&mut` borrow is available.
+pub fn begin_immediate_unchecked(conn: &Connection) -> Result<Transaction<'_>, DbError> {
+    Ok(Transaction::new_unchecked(
+        conn,
+        TransactionBehavior::Immediate,
+    )?)
+}
+
 /// Run `f` inside a transaction, committing on success and rolling back on
 /// error (the transaction is dropped without commit).
 pub fn with_transaction<T, F>(conn: &mut Connection, f: F) -> Result<T, DbError>

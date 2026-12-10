@@ -13,9 +13,10 @@
 //! * **Unsaved edits must survive a crash.** [`write_draft`] atomically
 //!   persists a snapshot to `<vault>/.znotes/drafts/<note_id>.json`; the editor
 //!   calls it every few seconds while a note is dirty. A successful save
-//!   removes the snapshot ([`discard_draft`]); [`list_drafts`] surfaces the
-//!   snapshots that are newer than their note so the next launch can offer to
-//!   restore them.
+//!   removes only the snapshots it superseded ([`discard_stale_draft`]: a
+//!   snapshot stamped after the save may hold input the save never saw, so it
+//!   is kept); [`list_drafts`] surfaces the snapshots that are newer than their
+//!   note so the next launch can offer to restore them.
 //!
 //! ## Why the version is `updated_at`, not a filesystem mtime
 //!
@@ -230,14 +231,43 @@ pub fn read_draft(
 
 /// Remove the snapshot of `note_id`. Returns whether a file was removed.
 ///
-/// Idempotent: a successful save calls this even when no snapshot was ever
-/// written.
+/// Idempotent: the save path deletes through [`discard_stale_draft`], which
+/// calls this even when no snapshot was ever written.
 pub fn discard_draft(vault_root: impl AsRef<Path>, note_id: i64) -> Result<bool, RecoveryError> {
     let path = draft_path(vault_root, note_id)?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(RecoveryError::Io(err)),
+    }
+}
+
+/// Remove the snapshot of `note_id` unless it is newer than `saved_at`.
+///
+/// `saved_at` is the stamp a successful save returned (the `SaveOutcome`
+/// version). The snapshot timer runs every few seconds independently of the
+/// save, so a snapshot can be written while a save is in flight; its content
+/// then includes editor input the save never carried. Comparing stamps is how
+/// that race is decided:
+///
+/// * `draft.saved_at <= saved_at` — the save already covers the snapshot (or
+///   is at least as new), so the snapshot is stale and gets deleted;
+/// * `draft.saved_at > saved_at` — the snapshot is newer than the body on
+///   disk; it is the only copy of that input and must survive.
+///
+/// Returns whether a file was removed. A missing snapshot is `Ok(false)`, like
+/// [`discard_draft`]; an unreadable one is reported as an error and left in
+/// place, because deleting a snapshot whose timestamp cannot be checked could
+/// destroy unsaved input.
+pub fn discard_stale_draft(
+    vault_root: impl AsRef<Path>,
+    note_id: i64,
+    saved_at: &str,
+) -> Result<bool, RecoveryError> {
+    let vault_root = vault_root.as_ref();
+    match read_draft(vault_root, note_id)? {
+        Some(draft) if draft.saved_at.as_str() > saved_at => Ok(false),
+        _ => discard_draft(vault_root, note_id),
     }
 }
 
@@ -339,6 +369,15 @@ fn note_meta(conn: &Connection, note_id: i64) -> rusqlite::Result<Option<(String
 /// * On success the node's `updated_at` is advanced to a value strictly greater
 ///   than the previous one and returned in [`SaveOutcome::version`].
 ///
+/// The transaction is `IMMEDIATE` (via [`db::begin_immediate_unchecked`]), not
+/// the default `DEFERRED`: the write lock is taken before the version is read.
+/// A concurrent writer therefore either commits first — this call then waits
+/// for the lock, reads the newer stamp and reports a [`RecoveryError::Conflict`]
+/// — or waits for this call. A deferred transaction reads first and then has to
+/// upgrade its snapshot; in WAL mode that upgrade fails with
+/// `SQLITE_BUSY_SNAPSHOT`, which surfaces as an opaque database error instead
+/// of the conflict the caller can act on.
+///
 /// The wiki-link index of the new block is refreshed best-effort after commit:
 /// the save itself is already durable, so an indexing hiccup must not be
 /// reported as a failed save (the UI would retry and then see a conflict).
@@ -348,7 +387,7 @@ pub fn save_note_body(
     content: &str,
     expected: Option<&str>,
 ) -> Result<SaveOutcome, RecoveryError> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = db::begin_immediate_unchecked(conn)?;
 
     let current: Option<String> = tx
         .query_row(

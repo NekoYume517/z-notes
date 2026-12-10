@@ -379,7 +379,15 @@ export interface Autosave {
   subscribe(listener: (state: SaveState) => void): () => void;
   /** Report a document change; schedules the debounced save and snapshots. */
   change(): void;
-  /** Save immediately (blur, close, note switch), including queued changes. */
+  /**
+   * Save immediately (blur, close, note switch), including queued changes.
+   *
+   * Does **not** save while the state is `error` or `conflict`: a conflicted
+   * write would clobber the external change, and a failed save would only
+   * repeat itself. Callers that flush on close must first resolve the state
+   * (`retry`, `keepLocal` or `discardLocal`) and then flush; otherwise the
+   * pending content is left only in the crash snapshot.
+   */
   flush(): Promise<void>;
   /** Conflict resolution: overwrite the note with the local content. */
   keepLocal(): Promise<void>;
@@ -541,6 +549,15 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     armDebounce();
   }
 
+  /**
+   * Flush the pending save without waiting for the debounce.
+   *
+   * The loop is deliberately skipped in `conflict` and `error`
+   * ([`autosavePaused`]): the conflict must be resolved by the user, and a
+   * failed save should not silently repeat on every window-close. The pending
+   * revision stays in the state (and in the crash snapshot) until the caller
+   * resolves it.
+   */
   async function flush(): Promise<void> {
     if (debounceTimer !== null) {
       timers.clear(debounceTimer);

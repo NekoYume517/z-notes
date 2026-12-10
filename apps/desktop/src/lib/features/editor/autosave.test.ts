@@ -559,6 +559,98 @@ describe('crash snapshots', () => {
     await settle();
     expect(h.drafts).toEqual([]);
   });
+
+  it('keeps a snapshot that holds input newer than the finished save', async () => {
+    const pending: Deferred<{ version: string }>[] = [];
+    const h = harness({
+      save: () => {
+        const call = deferred<{ version: string }>();
+        pending.push(call);
+        return call.promise;
+      },
+    });
+
+    h.setContent('on disk');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(pending).toHaveLength(1);
+
+    // The snapshot timer fires while the save is in flight, capturing input the
+    // save does not carry.
+    h.setContent('typed while saving');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_SNAPSHOT_MS);
+    await settle();
+    expect(h.drafts).toEqual([{ content: 'typed while saving', baseVersion: 'v0' }]);
+
+    pending[0].resolve({ version: 'v1' });
+    await settle();
+
+    // The save covered only the old text, so the snapshot must survive: it is
+    // the only copy of the newer input. The follow-up save is still in flight.
+    expect(pending).toHaveLength(2);
+    expect(h.deleted).toBe(0);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Paused flush                                                                */
+/* -------------------------------------------------------------------------- */
+
+describe('flush while autosave is paused', () => {
+  it('writes nothing in the conflict state', async () => {
+    let calls = 0;
+    const h = harness({
+      save: async () => {
+        calls += 1;
+        throw new AutosaveConflictError('conflict', 'remote-9');
+      },
+    });
+
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(h.autosave.state.status).toBe('conflict');
+    expect(calls).toBe(1);
+
+    // Closing the window (or blurring) must not silently overwrite the
+    // external change; the caller has to resolve the conflict first.
+    await h.autosave.flush();
+    await settle();
+    expect(calls).toBe(1);
+    expect(h.autosave.state.status).toBe('conflict');
+    expect(isSavePending(h.autosave.state)).toBe(true);
+  });
+
+  it('writes nothing in the error state until retry is called', async () => {
+    let calls = 0;
+    const h = harness({
+      save: async () => {
+        calls += 1;
+        throw new Error('disk full');
+      },
+    });
+
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(h.autosave.state.status).toBe('error');
+    expect(calls).toBe(1);
+
+    await h.autosave.flush();
+    await settle();
+    expect(calls).toBe(1);
+    expect(h.autosave.state.status).toBe('error');
+    expect(isSavePending(h.autosave.state)).toBe(true);
+
+    // An explicit retry is the way out; it re-attempts the write.
+    await h.autosave.retry();
+    await settle();
+    expect(calls).toBe(2);
+  });
 });
 
 /* -------------------------------------------------------------------------- */
