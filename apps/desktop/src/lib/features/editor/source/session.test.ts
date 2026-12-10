@@ -1,0 +1,99 @@
+/**
+ * Source-mode session tests (node N15).
+ *
+ * The session is the one place that decides when a document becomes source
+ * text and when source text becomes a document. These tests pin the four
+ * properties the host relies on:
+ *
+ * * entering produces the serialized document;
+ * * typed text is what gets parsed back;
+ * * an untouched text returns the *same* document (no degradation by viewing);
+ * * cancel restores the original document.
+ */
+import { describe, expect, it } from 'vitest';
+
+import { sourceMarkdownToEditorDoc } from './convert';
+import { createSourceSession } from './session';
+
+const doc = sourceMarkdownToEditorDoc('# Title\n\n- [ ] task\n- [x] done\n').doc;
+
+describe('createSourceSession', () => {
+  it('starts in rich mode with no document', () => {
+    const session = createSourceSession();
+    expect(session.mode).toBe('rich');
+    expect(session.doc).toBeNull();
+    expect(session.dirty).toBe(false);
+    expect(session.markdown).toBe('');
+  });
+
+  it('enters source mode with the serialized document', () => {
+    const session = createSourceSession();
+    const entered = session.enter(doc);
+    expect(session.mode).toBe('source');
+    expect(entered.markdown).toBe('# Title\n\n- [ ] task\n- [x] done\n');
+    expect(session.markdown).toBe(entered.markdown);
+    expect(session.dirty).toBe(false);
+    expect(session.doc).toBe(doc);
+  });
+
+  it('tracks edits as dirty', () => {
+    const session = createSourceSession();
+    session.enter(doc);
+    session.update('# Title\n\nedited\n');
+    expect(session.dirty).toBe(true);
+  });
+
+  it('parses edited text back into a new document', () => {
+    const session = createSourceSession();
+    session.enter(doc);
+    session.update('# Title\n\nedited **body**\n');
+    const result = session.exit();
+    expect(session.mode).toBe('rich');
+    expect(session.dirty).toBe(false);
+    expect(result.doc).not.toBe(doc);
+    expect(result.doc.textContent).toBe('Titleedited body');
+    const marks: string[] = [];
+    result.doc.descendants((node) => {
+      for (const mark of node.marks) marks.push(mark.type.name);
+      return true;
+    });
+    expect(marks).toContain('strong');
+    expect(session.doc).toBe(result.doc);
+  });
+
+  it('returns the untouched document when nothing was typed', () => {
+    const session = createSourceSession();
+    session.enter(doc);
+    const result = session.exit();
+    expect(result.doc).toBe(doc);
+    expect(result.issues).toEqual([]);
+  });
+
+  it('ignores update() while in rich mode', () => {
+    const session = createSourceSession();
+    const entered = session.enter(doc);
+    session.exit();
+    session.update('ignored');
+    expect(session.markdown).toBe(entered.markdown);
+    expect(session.mode).toBe('rich');
+  });
+
+  it('cancel discards the draft and keeps the original document', () => {
+    const session = createSourceSession();
+    session.enter(doc);
+    session.update('broken [');
+    session.cancel();
+    expect(session.mode).toBe('rich');
+    expect(session.dirty).toBe(false);
+    expect(session.doc).toBe(doc);
+  });
+
+  it('reports conversion issues from both directions', () => {
+    const session = createSourceSession();
+    session.enter(doc);
+    session.update('<div>raw</div>\n');
+    const result = session.exit();
+    expect(result.issues.some((issue) => issue.kind === 'html_block')).toBe(true);
+    expect(session.issues).toBe(result.issues);
+  });
+});

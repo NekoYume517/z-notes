@@ -1,0 +1,159 @@
+<script lang="ts">
+  /**
+   * Rich-text / Markdown-source switch (node N15).
+   *
+   * The host passes the live document and a `rich` snippet (the ProseMirror
+   * surface). Toggling serializes that one document with the N12/N48 rules and,
+   * on the way back, parses the edited source and reports it through
+   * `onDocChange` — the host applies the returned document to its editor view.
+   *
+   * This component is loaded through `./lazy` (`import('./SourceMode.svelte')`),
+   * so neither it nor the textarea enters the first-paint bundle.
+   */
+  import type { Snippet } from 'svelte';
+  import type { Node as PMNode } from 'prosemirror-model';
+
+  import {
+    docToSourceMarkdown,
+    sourceMarkdownToEditorDoc,
+    type SourceIssue,
+  } from './convert';
+  import SourceEditor from './SourceEditor.svelte';
+
+  interface Props {
+    /** The document the rich view is currently editing. */
+    doc: PMNode;
+    /** Receives the document parsed from the source text on the way back. */
+    onDocChange?: (doc: PMNode) => void;
+    /** The rich editing surface, rendered while in rich-text mode. */
+    rich?: Snippet;
+    ariaLabel?: string;
+  }
+
+  let { doc, onDocChange, rich, ariaLabel = '编辑器' }: Props = $props();
+
+  let sourceMode = $state(false);
+  let markdown = $state('');
+  let issues = $state<SourceIssue[]>([]);
+
+  function enterSource(): void {
+    const result = docToSourceMarkdown(doc);
+    markdown = result.markdown;
+    issues = result.issues;
+    sourceMode = true;
+  }
+
+  function exitSource(): void {
+    const result = sourceMarkdownToEditorDoc(markdown);
+    issues = result.issues;
+    sourceMode = false;
+    onDocChange?.(result.doc);
+  }
+
+  function toggle(): void {
+    if (sourceMode) exitSource();
+    else enterSource();
+  }
+</script>
+
+<div class="source-mode">
+  <div class="toolbar" role="toolbar" aria-label="视图切换">
+    <button
+      type="button"
+      class="toggle"
+      aria-pressed={sourceMode}
+      title={sourceMode ? '返回富文本编辑' : '查看 Markdown 源码'}
+      onclick={toggle}
+    >
+      {sourceMode ? '富文本' : '源码'}
+    </button>
+    {#if sourceMode && issues.length > 0}
+      <span class="hint" role="status">部分内容在源码中已降级为文本</span>
+    {/if}
+  </div>
+
+  <div class="surface">
+    {#if sourceMode}
+      <SourceEditor
+        value={markdown}
+        {issues}
+        ariaLabel={`${ariaLabel} · Markdown 源码`}
+        oninput={(next) => (markdown = next)}
+      />
+    {:else if rich}
+      {@render rich()}
+    {:else}
+      <p class="empty">没有可显示的编辑器</p>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .source-mode {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    background: var(--color-bg);
+    color: var(--color-text);
+  }
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface);
+  }
+
+  .toggle {
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--color-text-muted);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard);
+  }
+
+  .toggle:hover {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .toggle[aria-pressed='true'] {
+    border-color: var(--color-accent);
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .toggle:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .hint {
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  .surface {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .empty {
+    margin: auto;
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+  }
+</style>
