@@ -20,10 +20,32 @@
  *
  * CommonMark allows a destination to be wrapped in angle brackets, which is
  * the only way to write a path containing spaces (`assets/季度 报告.pdf`)
- * unambiguously. `needsAngleDestination` decides when that is required; it
- * also forces the form for `(`/`)` because a bare destination stops at the
- * first unbalanced `)`, so `assets/图(1).pdf` would be read as
- * `assets/图(1` otherwise.
+ * unambiguously. `needsAngleDestination` decides when that is required:
+ *
+ * | destination contains        | spelling                     |
+ * |-----------------------------|------------------------------|
+ * | whitespace                  | `<…>`                        |
+ * | an unbalanced `(` or `)`    | `<…>`                        |
+ * | balanced parentheses        | bare (`a(b)c.md`)            |
+ * | `<` or `>`                  | bare (`a>b.md`)              |
+ *
+ * Parentheses matter only when they do not balance: a bare destination ends
+ * at the first `)` that closes the link, so `assets/图(1.pdf` is truncated,
+ * while `assets/图(1).pdf` and `https://…/Foo_(bar)` parse whole. `<` and `>`
+ * are legal *inside* a bare destination but cannot appear between the angle
+ * brackets at all, so they must never trigger the `<…>` form: `[x](<a>b.md>)`
+ * is not a link.
+ *
+ * ## Degraded destination
+ *
+ * Whitespace *and* `<`/`>` together leave no spelling that keeps the href
+ * byte-identical: `<…>` cannot hold `<`/`>`, and a bare destination cannot
+ * hold whitespace. Windows file names cannot contain `<`/`>`, so attachment
+ * hrefs never reach this case; an ordinary URL can. {@link renderDestination}
+ * then percent-encodes the whitespace (`%20`) — and, when the parentheses are
+ * unbalanced, those too — and writes the destination bare. This is **lossy**:
+ * re-parsing yields the `%20`-encoded string, not the original href, because
+ * the parser keeps destinations verbatim (see `parse.ts`).
  *
  * ## Escaping
  *
@@ -48,19 +70,37 @@ export interface AttachmentMarkdown {
   title: string | null;
 }
 
+/** Whitespace splits a bare destination from the title slot. */
+const WHITESPACE = /\s/;
+
 /**
- * Characters that are not allowed raw in a destination.
+ * Whether any prefix of `href` has more `)` than `(`, or the totals differ.
  *
- * `<` and `>` cannot appear at all (they delimit the angle-bracket form), and
- * whitespace splits the destination from the title. Parentheses are handled by
- * the angle-bracket form rather than escaping, because a bare `(` is legal and
- * escaping it would have to survive the parser unchanged.
+ * A bare destination ends at the first `)` that closes the link, so only an
+ * *unbalanced* run is unreadable: `a)b.md` truncates to `a`, while
+ * `a(b)c.md` and `Foo_(bar)` parse whole. Balanced parentheses are therefore
+ * left bare, which keeps URLs like the Wikipedia one byte-stable on save.
  */
-const UNWRITABLE_DESTINATION = /[\s<>]/;
+export function hasUnbalancedParens(href: string): boolean {
+  let depth = 0;
+  for (const ch of href) {
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) return true;
+    }
+  }
+  return depth !== 0;
+}
 
 /** Whether a destination must be wrapped in `<…>` to survive a round-trip. */
 export function needsAngleDestination(href: string): boolean {
-  return UNWRITABLE_DESTINATION.test(href) || href.includes('(') || href.includes(')');
+  // `<`/`>` are legal inside a bare destination but cannot appear between the
+  // angle brackets, so they must never select that form. A destination that
+  // holds them together with whitespace or an unbalanced parenthesis has no
+  // exact spelling; `renderDestination` degrades it instead.
+  if (href.includes('<') || href.includes('>')) return false;
+  return WHITESPACE.test(href) || hasUnbalancedParens(href);
 }
 
 /** Escape text for use as a link label / image alt (only the brackets matter). */
@@ -73,9 +113,25 @@ export function escapeTitle(title: string): string {
   return title.replace(/[\\"]/g, (ch) => `\\${ch}`);
 }
 
-/** Render a destination, using the angle-bracket form when required. */
+/**
+ * Render a destination, using the angle-bracket form when required.
+ *
+ * A destination holding both whitespace and `<`/`>` (or an unbalanced
+ * parenthesis alongside them) has no exact spelling — see the module docs —
+ * so it is written bare with the whitespace (and any unbalanced parentheses)
+ * percent-encoded. That is a lossy downgrade: the re-parsed href contains
+ * `%20` / `%28` / `%29` where the original had the literal character.
+ */
 export function renderDestination(href: string): string {
-  return needsAngleDestination(href) ? `<${href}>` : href;
+  if (needsAngleDestination(href)) return `<${href}>`;
+  if (!href.includes('<') && !href.includes('>')) return href;
+  // Lossy fallback: only reachable with `<`/`>` present, never for a Windows
+  // attachment path. Encode what a bare destination cannot hold: whitespace,
+  // and parentheses only when they are unbalanced (balanced ones are legal
+  // bare and are left as written).
+  let out = href.replace(/\s/g, '%20');
+  if (hasUnbalancedParens(out)) out = out.replace(/\(/g, '%28').replace(/\)/g, '%29');
+  return out;
 }
 
 /** Render the `"title"` suffix (empty when there is no title). */

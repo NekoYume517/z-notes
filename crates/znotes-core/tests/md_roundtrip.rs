@@ -252,15 +252,31 @@ fn attachment_fixtures_are_relative_references_with_extensions() {
 ///
 /// This is intentionally a tiny local scanner: the fixtures are one line each,
 /// so it only has to understand `![alt](dest…)` and `[label](dest…)`, with the
-/// destination optionally wrapped in `<…>`.
+/// destination optionally wrapped in `<…>`. A bare destination ends at
+/// whitespace or at the `)` that closes the link, and only a `)` whose
+/// parentheses balance closes it — `assets/图(1).png` is one destination, the
+/// same rule the frontend serializer applies.
 fn attachment_target(source: &str) -> Option<String> {
     let open = source.find("](")?;
     let rest = &source[open + 2..];
     let dest = if let Some(stripped) = rest.strip_prefix('<') {
         stripped.split('>').next()?
     } else {
+        let mut depth = 0usize;
         let end = rest
-            .find(|ch: char| ch == ')' || ch.is_whitespace())
+            .char_indices()
+            .find_map(|(i, ch)| {
+                if ch.is_whitespace() {
+                    return Some(i);
+                }
+                match ch {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => return Some(i),
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                None
+            })
             .unwrap_or(rest.len());
         &rest[..end]
     };

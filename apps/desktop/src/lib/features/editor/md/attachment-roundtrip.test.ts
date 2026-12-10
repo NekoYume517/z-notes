@@ -17,6 +17,7 @@ import { serializeMarkdown } from './serialize';
 import {
   escapeLinkText,
   escapeTitle,
+  hasUnbalancedParens,
   isAttachmentHref,
   mimeFromTitle,
   needsAngleDestination,
@@ -88,10 +89,11 @@ describe('attachment markdown spelling', () => {
     ).toBe('[b.zip](assets/b.zip)');
   });
 
-  it('wraps destinations with spaces or parentheses in angle brackets', () => {
+  it('wraps destinations with spaces or unbalanced parentheses in angle brackets', () => {
     expect(needsAngleDestination('assets/a b.pdf')).toBe(true);
-    expect(needsAngleDestination('assets/图(1).pdf')).toBe(true);
     expect(needsAngleDestination('assets/图 1.pdf')).toBe(true);
+    expect(needsAngleDestination('assets/图(1.pdf')).toBe(true);
+    expect(needsAngleDestination('assets/图1).pdf')).toBe(true);
     expect(needsAngleDestination('assets/x.pdf')).toBe(false);
     expect(needsAngleDestination('../a/assets/x.pdf')).toBe(false);
     expect(needsAngleDestination('assets/报告.pdf')).toBe(false);
@@ -99,6 +101,40 @@ describe('attachment markdown spelling', () => {
     expect(
       renderLinkMarkdown({ href: 'assets/季度 报告.pdf', text: '季度 报告.pdf', title: null }),
     ).toBe('[季度 报告.pdf](<assets/季度 报告.pdf>)');
+  });
+
+  it('leaves balanced parentheses and angle brackets bare', () => {
+    // `<` and `>` are legal *inside* a bare destination but cannot appear
+    // between the angle brackets at all, so they must not trigger `<…>`.
+    expect(needsAngleDestination('a>b.md')).toBe(false);
+    expect(needsAngleDestination('a<b.md')).toBe(false);
+    expect(needsAngleDestination('https://en.wikipedia.org/wiki/Foo_(bar)')).toBe(false);
+    expect(needsAngleDestination('a(b)c.md')).toBe(false);
+    expect(renderDestination('a>b.md')).toBe('a>b.md');
+    expect(renderDestination('https://en.wikipedia.org/wiki/Foo_(bar)')).toBe(
+      'https://en.wikipedia.org/wiki/Foo_(bar)',
+    );
+  });
+
+  it('detects unbalanced parentheses at any prefix', () => {
+    expect(hasUnbalancedParens('a)b.md')).toBe(true);
+    expect(hasUnbalancedParens('a(b.md')).toBe(true);
+    expect(hasUnbalancedParens('a(b)c.md')).toBe(false);
+    expect(hasUnbalancedParens('Foo_(bar)')).toBe(false);
+    expect(hasUnbalancedParens('a((b)).md')).toBe(false);
+    expect(hasUnbalancedParens('plain.md')).toBe(false);
+  });
+
+  it('degrades whitespace + < or > lossily instead of losing the link', () => {
+    // Neither spelling is exact: `<…>` cannot hold `>` and a bare destination
+    // cannot hold whitespace. The whitespace is percent-encoded, so the
+    // re-parsed href differs from the original — a documented loss.
+    expect(needsAngleDestination('a>b c.md')).toBe(false);
+    expect(renderDestination('a>b c.md')).toBe('a>b%20c.md');
+    expect(renderDestination('a b>c.md')).toBe('a%20b>c.md');
+    // Unbalanced parentheses alongside `<`/`>` are encoded too.
+    expect(renderDestination('a)b>c.md')).toBe('a%29b>c.md');
+    expect(renderDestination('a(b>c.md')).toBe('a%28b>c.md');
   });
 
   it('escapes only the brackets in link text and only quotes in titles', () => {
@@ -259,7 +295,9 @@ describe('attachment markdown round-trip', () => {
     { name: 'card with caption', source: '[report.pdf](assets/report.pdf "Weekly report")\n' },
     { name: 'card with CJK caption', source: '[周报.pdf](assets/周报.pdf "第一周进展")\n' },
     { name: 'spaces', source: '[季度 报告.pdf](<assets/季度 报告.pdf> "application/pdf")\n' },
-    { name: 'parentheses', source: '[图(1).png](<assets/图(1).png>)\n' },
+    { name: 'balanced parentheses', source: '[图(1).png](assets/图(1).png)\n' },
+    { name: 'unbalanced parentheses', source: '[图(1.png](<assets/图(1.png>)\n' },
+    { name: 'angle bracket in destination', source: '[x](a>b.md)\n' },
     { name: 'parent-relative', source: '[共享.pdf](../a/assets/共享.pdf "application/pdf")\n' },
     { name: 'brackets in name', source: '[报告 \\[草稿\\].pdf](<assets/报告 [草稿].pdf> "application/pdf")\n' },
     {
@@ -385,6 +423,12 @@ describe('link mark serialization', () => {
     { name: 'plain destination', source: '[x](https://e.com/a)\n' },
     { name: 'space destination', source: '[x](<my file.md>)\n' },
     { name: 'parenthesis destination', source: '[x](<a)b.md>)\n' },
+    { name: 'angle bracket destination', source: '[x](a>b.md)\n' },
+    {
+      name: 'balanced parenthesis destination',
+      source: '[Wikipedia](https://en.wikipedia.org/wiki/Foo_(bar))\n',
+    },
+    { name: 'degraded whitespace + angle bracket', source: '[x](a>b%20c.md)\n' },
     { name: 'CJK space destination', source: '[中文 链接](<notes/我的 文件.md>)\n' },
     { name: 'space destination with title', source: '[x](<my file.md> "Weekly report")\n' },
     { name: 'quoted title', source: '[x](https://e.com "say \\"hi\\"")\n' },
@@ -414,5 +458,35 @@ describe('link mark serialization', () => {
     expect(text).toBe('[x](<a)b.md>)\n');
     const [node] = firstParagraph(parseMarkdown(text));
     expect(node.marks[0].attrs.href).toBe('a)b.md');
+  });
+
+  it('keeps a destination containing `>` instead of dropping the link', () => {
+    // The regression this pins: `<`/`>` used to force the `<…>` form, which
+    // cannot hold them, so `[x](a>b.md)` was written as `[x](<a>b.md>)` and
+    // re-parsed as text — the link disappeared on save.
+    const text = serializeMarkdown(parseMarkdown('[x](a>b.md)\n'));
+    expect(text).toBe('[x](a>b.md)\n');
+    const [node] = firstParagraph(parseMarkdown(text));
+    expect(node.marks[0].attrs.href).toBe('a>b.md');
+  });
+
+  it('does not rewrite a URL with balanced parentheses', () => {
+    // This used to be rewritten to the `<…>` form on every save: the href was
+    // right, but the file bytes changed each time it was opened and saved.
+    const source = '[Wikipedia](https://en.wikipedia.org/wiki/Foo_(bar))\n';
+    expect(serializeMarkdown(parseMarkdown(source))).toBe(source);
+  });
+
+  it('degrades a destination with whitespace and `>` lossily', () => {
+    // No exact spelling exists (`<…>` cannot hold `>`, bare cannot hold the
+    // space), so the space is percent-encoded. Documented loss: the href that
+    // comes back has `%20`, not the original space.
+    const text = serializeMarkdown(parseMarkdown('[x](a>b%20c.md)\n'));
+    expect(text).toBe('[x](a>b%20c.md)\n');
+    const [node] = firstParagraph(parseMarkdown(text));
+    expect(node.marks[0].attrs.href).toBe('a>b%20c.md');
+
+    // Rendering the original href produces exactly that degraded spelling.
+    expect(renderDestination('a>b c.md')).toBe('a>b%20c.md');
   });
 });
