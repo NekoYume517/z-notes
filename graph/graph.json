@@ -580,7 +580,7 @@
       "id": "N22",
       "title": "多选批量、右键菜单与拖拽排序",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "实现侧边栏与列表的多选、批量操作、右键菜单与拖拽移动排序",
       "contract": "侧边栏与笔记列表支持多选（Ctrl/Shift 点选、Ctrl+A 全选、Esc 清除）；选中多项时可批量删除（走回收站）、移动、加标签；右键菜单提供打开/重命名/移动/删除/复制链接；树与列表可拖拽移动与同级排序，有拖拽落点视觉反馈；批量操作可一次撤销（或在完成后提供撤销提示）",
       "files": [
@@ -595,7 +595,7 @@
       ],
       "accept": "pnpm vitest run src/lib/features/explorer/dnd src/lib/features/notelist/selection",
       "commit": "",
-      "note": "提交 952886f：多选（Ctrl/Shift/Ctrl+A/Esc）、批量删除/移动/加标签、右键菜单、树与列表拖拽（含 canMove 守卫与落点提示）；105 定向 / 1207 全量通过",
+      "note": "返工：选中集合清理 + 复制链接规范化",
       "parent": "N9"
     },
     {
