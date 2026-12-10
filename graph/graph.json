@@ -419,7 +419,7 @@
       "id": "N16",
       "title": "附件导入与相对路径引用",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
@@ -441,7 +441,7 @@
       ],
       "accept": "cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/attachment",
       "commit": "",
-      "note": "执行提交 238d525；core 14 passed、vitest 18 passed；证据 .graph/evidence/N16",
+      "note": "返工派发：去重存在性校验与错误码",
       "parent": "N13"
     },
     {
@@ -902,7 +902,7 @@
       "id": "N37",
       "title": "附件 OCR（可选）",
       "type": "task",
-      "status": "doing",
+      "status": "todo",
       "goal": "图片/PDF 文本提取并写入 FTS，供全文检索",
       "contract": "feature ocr（默认关闭）提供可注入的 OcrEngine trait 与 extract_text 管线；成功文本写入 FTS 供检索；引擎失败/缺失时降级且不阻塞笔记保存；真实识别实现放独立 feature（如 ocr-ocrs，需外部模型），验收不依赖它；测试用假引擎证明入库、可检索与降级三条路径",
       "files": [
@@ -923,7 +923,7 @@
       ],
       "accept": "cargo test -p znotes-core --test ocr --features ocr",
       "commit": "",
-      "note": "返工派发：可注入引擎 + FTS 入库 + 降级",
+      "note": "暂缓返工派发（等 N16 返工完成再排）；返工：排期：等 N16 返工完成后再派，避免 bindings 并发写",
       "parent": "N10"
     },
     {
@@ -1076,6 +1076,29 @@
       "commit": "",
       "note": "图外任务（N21）",
       "parent": "N21"
+    },
+    {
+      "id": "N45",
+      "title": "附件交互与卡片渲染",
+      "type": "task",
+      "status": "align",
+      "goal": "让粘贴/拖拽真正导入，图片可显示，PDF/音视频用卡片，超大文件有可见提示",
+      "contract": "EditorView 绑定 paste/drop 与 tauri://drag-drop，调用 importFilesAndInsert/importPathsAndInsert；图片通过 asset protocol 或 convertFileSrc 显示（启用最小权限 scope）；PDF/音频/视频渲染为可播放卡片并消费 cardMeta；超大文件用可见提示而非仅返回字符串；补交互与卡片测试",
+      "files": [
+        "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/editor/nodeviews/**",
+        "apps/desktop/src/lib/features/editor/attachment.ts",
+        "apps/desktop/src-tauri/tauri.conf.json",
+        "apps/desktop/src-tauri/capabilities/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N16",
+        "N13"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec vite build",
+      "commit": "",
+      "note": "图外任务（N16）"
     }
   ]
 }
