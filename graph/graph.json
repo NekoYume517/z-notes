@@ -1254,13 +1254,15 @@
       "id": "N52",
       "title": "同步服务端性能与既有 lint 清理",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "降低分享订阅者的每帧校验开销，并修复既有 clippy/fmt 失败",
       "contract": "share 校验结果按 1s 缓存（与 sweeper 同周期）避免每帧每订阅者一次 SQLite 读，且撤销后最迟 1s 内生效；修复 crates/znotes-core/tests/views.rs:46 的 type_complexity 使 workspace clippy -D warnings 通过；整理新增测试的 rustfmt 偏差（不改动无关文件）",
       "files": [
         "apps/server/src/ws.rs",
         "apps/server/src/share.rs",
-        "crates/znotes-core/tests/views.rs"
+        "apps/server/src/store.rs",
+        "crates/znotes-core/tests/views.rs",
+        "crates/znotes-sync/src/doc.rs"
       ],
       "readonly": [],
       "deps": [
@@ -1268,7 +1270,7 @@
       ],
       "accept": "cargo clippy --workspace --all-targets -- -D warnings && cargo test -p znotes-server",
       "commit": "",
-      "note": "派发子代理执行",
+      "note": "提交 9983b65：1s 活性缓存（写路径仍硬校验、DELETE 先失效）、views.rs 类型别名、doc.rs or_default；server 37 passed、workspace clippy exit 0",
       "parent": "N29"
     }
   ]
