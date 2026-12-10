@@ -1313,7 +1313,7 @@
       "id": "N54",
       "title": "附件 caption 与编辑器 schema 桥接",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "让 caption 在编辑器 schema 与 UI 中生效，而不是只在 md 层",
       "contract": "md↔editor 适配器双向保留 href/filename/mime/caption；任何段落文本行若会被重新解析成标题/列表/引用/围栏（含 0-3 个前导空格），序列化时必须转义，且连续多次往返字节不变（固定点）；不为 html_block/raw_block 内容加转义，<pre> 内尾随空白原样保留；代码块围栏按内容自适应加长；嵌套附件与图片降级时以文本带出并记入 issues；nodeview caption 为小字次要色且长串可断行",
       "files": [
@@ -1325,7 +1325,9 @@
         "apps/desktop/src/lib/features/editor/md/toEditor.test.ts",
         "apps/desktop/src/lib/features/editor/md/parse.ts",
         "apps/desktop/src/lib/features/editor/md/serialize.ts",
-        "apps/desktop/src/lib/features/editor/Editor.svelte"
+        "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/editor/source/convert.ts",
+        "apps/desktop/src/lib/features/editor/source/regressions.test.ts"
       ],
       "readonly": [],
       "deps": [
@@ -1335,7 +1337,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "返工2提交 6cbf267：转义下沉到序列化器（段落写出行统一处理）、html/raw_block 逐字节保留且升为 opaque 节点；editor 500 passed、全量 864 passed"
+      "note": "返工3：有序标记转义、表格豁免、source 桥接"
     },
     {
       "id": "N55",
