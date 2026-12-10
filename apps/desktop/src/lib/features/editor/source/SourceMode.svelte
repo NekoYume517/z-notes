@@ -16,6 +16,12 @@
   import type { SourceIssue } from './convert';
   import { createSourceSession } from './session';
   import SourceEditor from './SourceEditor.svelte';
+  import {
+    dismissLargeDocNotice,
+    isLargeDocNoticeDismissed,
+    largeDocMessage,
+    type DocSize,
+  } from '../large-doc';
 
   interface Props {
     /** The document the rich view is currently editing. */
@@ -35,6 +41,21 @@
     ariaLabel?: string;
     /** Start in Markdown-source mode (hosts that own the toolbar button). */
     initialSource?: boolean;
+    /**
+     * Raw Markdown to start source mode with (N59).
+     *
+     * Huge notes use this instead of `initialSource`: the host has the text
+     * but never built a ProseMirror document, so the session starts from the
+     * Markdown directly and parses only if the user leaves source mode.
+     */
+    initialMarkdown?: string;
+    /**
+     * Large-note banner shown above the source surface (N59).
+     *
+     * Present only when the host opened a >5 MiB note directly in source mode;
+     * the banner explains why, and can be dismissed for this session.
+     */
+    largeDoc?: { noteId: number; size: DocSize } | null;
     /** Reports every rich/source transition to the host. */
     onModeChange?: (source: boolean) => void;
     /**
@@ -57,9 +78,24 @@
     rich,
     ariaLabel = '编辑器',
     initialSource = false,
+    initialMarkdown,
+    largeDoc = null,
     onModeChange,
     onBeforeExit,
   }: Props = $props();
+
+  let largeDismissed = $state(false);
+  const showLargeDocNotice = $derived(
+    largeDoc !== null &&
+      !largeDismissed &&
+      !isLargeDocNoticeDismissed(largeDoc.noteId),
+  );
+
+  function ignoreLargeDocNotice(): void {
+    if (largeDoc === null) return;
+    largeDismissed = true;
+    dismissLargeDocNotice(largeDoc.noteId);
+  }
 
   /** Quiet period after the last source keystroke before the draft is parsed. */
   const DRAFT_DEBOUNCE_MS = 300;
@@ -76,6 +112,20 @@
 
   function enterSource(): void {
     const result = session.enter(doc);
+    markdown = result.markdown;
+    issues = result.issues;
+    sourceMode = true;
+    onModeChange?.(true);
+  }
+
+  /**
+   * Start source mode from raw Markdown (N59 huge notes).
+   *
+   * The host already has the text; serializing a ProseMirror document just to
+   * get it back would mean building the 5 MB document this path avoids.
+   */
+  function enterSourceFromMarkdown(text: string): void {
+    const result = session.enterMarkdown(text);
     markdown = result.markdown;
     issues = result.issues;
     sourceMode = true;
@@ -102,7 +152,14 @@
     if (draftTimer !== undefined) clearTimeout(draftTimer);
     draftTimer = setTimeout(() => {
       draftTimer = undefined;
-      if (sourceMode) onDraftChange?.(session.preview());
+      if (!sourceMode) return;
+      // Huge notes skip the debounced parse on purpose: parsing 5 MB on every
+      // pause is the freeze this guard exists to avoid. Autosave still sees
+      // the raw draft through `currentMarkdown()`, so nothing is lost; the
+      // mirrored document simply is not rebuilt until the user leaves source
+      // mode.
+      if (largeDoc !== null) onDraftChange?.(doc);
+      else onDraftChange?.(session.preview());
     }, DRAFT_DEBOUNCE_MS);
   }
 
@@ -152,7 +209,9 @@
   }
 
   onMount(() => {
-    if (initialSource) enterSource();
+    if (!initialSource) return;
+    if (initialMarkdown !== undefined) enterSourceFromMarkdown(initialMarkdown);
+    else enterSource();
   });
 
   onDestroy(() => {
@@ -166,6 +225,19 @@
 </script>
 
 <div class="source-mode">
+  {#if showLargeDocNotice && largeDoc}
+    <div class="large-doc-notice" role="status" aria-live="polite" data-level="huge">
+      <span class="large-doc-text">
+        {largeDocMessage('huge', largeDoc.size)}，已自动切换到源码模式
+      </span>
+      <button
+        type="button"
+        class="large-doc-dismiss"
+        onclick={ignoreLargeDocNotice}
+      >忽略</button>
+    </div>
+  {/if}
+
   <div class="toolbar" role="toolbar" aria-label="视图切换">
     <button
       type="button"
@@ -205,6 +277,48 @@
     min-height: 0;
     background: var(--color-bg);
     color: var(--color-text);
+  }
+
+  .large-doc-notice {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    border-left: 3px solid var(--color-danger);
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .large-doc-text {
+    flex: 1 1 240px;
+    min-width: 0;
+  }
+
+  .large-doc-dismiss {
+    flex: none;
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .large-doc-dismiss:hover {
+    background: var(--color-surface-raised);
+  }
+
+  .large-doc-dismiss:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .toolbar {

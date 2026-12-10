@@ -52,6 +52,12 @@
   } from '../editor/autosave';
   import { commands } from '../../ipc/bindings';
   import type { NodeDto, NoteBlockDto, NoteDto } from '../../ipc/bindings';
+  import {
+    classifyDoc,
+    measureDoc,
+    type DocSize,
+    type LargeDocLevel,
+  } from '../editor/large-doc';
 
   type ViewMode = 'note' | 'trash' | 'graph';
   type EditorHostModule = typeof import('../editor/host');
@@ -114,6 +120,15 @@
   let editorSessionKey = $state(0);
   let editorKey = $state(0);
   let sourceView = $state(false);
+  /**
+   * Size of the open note's Markdown body and its guard level (N59).
+   *
+   * Measured once per open and passed down to the editor (banner) and the
+   * source view (large-note banner + direct-source entry for >5 MiB).
+   */
+  let docSize = $state<DocSize>({ bytes: 0, lines: 0 });
+  let largeDocLevel = $state<LargeDocLevel>('none');
+  let largeDocMarkdown = $state('');
   let showOutline = $state(true);
   let lazyError = $state<string | null>(null);
   let documentGeneration = 0;
@@ -518,9 +533,18 @@
     const ready = await ensureEditorHost();
     if (!ready || generation !== documentGeneration) return;
 
+    const markdown = markdownFromBlocks(note.blocks);
+    docSize = measureDoc(markdown);
+    largeDocLevel = classifyDoc(docSize);
+    // N59: a >5 MiB body never goes through the Markdown -> ProseMirror
+    // conversion on open. The source view receives the raw text directly, so
+    // the window becomes interactive instead of blocking for ~1 s. Only the
+    // tiny placeholder document below reaches ProseMirror.
+    const huge = largeDocLevel === 'huge';
+    largeDocMarkdown = huge ? markdown : '';
+    sourceView = huge;
     try {
-      const markdown = markdownFromBlocks(note.blocks);
-      currentDoc = editorHost!.markdownToEditorDoc(markdown).doc;
+      currentDoc = editorHost!.markdownToEditorDoc(huge ? '' : markdown).doc;
     } catch (error) {
       lazyError = `无法解析笔记内容：${errorMessage(error)}`;
       return;
@@ -860,6 +884,9 @@
         dbPath={dbPath ?? undefined}
         noteId={activeNote?.node.id}
         noteDir={noteDir ?? undefined}
+        bodyBytes={docSize.bytes}
+        bodyLines={docSize.lines}
+        onswitchsource={() => void toggleSourceView()}
         openUrl={handleOpenUrl}
         onchange={handleEditorChange}
         bind:this={editorRef}
@@ -1110,6 +1137,11 @@
                       bind:this={sourceModeRef}
                       doc={currentDoc}
                       ariaLabel={activeNote.node.title || '笔记'}
+                      initialSource={largeDocLevel === 'huge'}
+                      initialMarkdown={largeDocLevel === 'huge' ? largeDocMarkdown : undefined}
+                      largeDoc={largeDocLevel === 'huge'
+                        ? { noteId: activeNote.node.id, size: docSize }
+                        : null}
                       onDocChange={handleSourceDocChange}
                       onDraftChange={handleSourceDraftChange}
                       onModeChange={handleSourceModeChange}

@@ -128,6 +128,10 @@ pub fn create_note(
     let block_uid = db::new_uid();
     let body = content.unwrap_or("");
 
+    // N59: make sure the body FTS triggers truncate oversized content before
+    // the first block is written, otherwise the whole 5 MB body is indexed.
+    crate::index::body::ensure_index_truncation(conn)?;
+
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO nodes (uid, parent_id, type, title, sort) \
@@ -180,6 +184,11 @@ pub fn get_note(conn: &Connection, id: i64) -> TreeResult<Note> {
 pub fn save_note(conn: &Connection, id: i64, blocks: &[BlockInput]) -> TreeResult<Note> {
     // Validates existence, `type = 'note'` and the soft-delete flag.
     get_note(conn, id)?;
+
+    // N59: install/refresh the truncating FTS triggers *before* the transaction
+    // below; the replace deletes the old rows (whose index entries must be
+    // replayed with the same prefix the triggers now use) and inserts new ones.
+    crate::index::body::ensure_index_truncation(conn)?;
 
     let tx = conn.unchecked_transaction()?;
 

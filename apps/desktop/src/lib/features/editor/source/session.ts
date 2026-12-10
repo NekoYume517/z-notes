@@ -39,6 +39,15 @@ export interface SourceSession {
   /** The rich document currently backing the session. */
   readonly doc: PMNode | null;
   enter(doc: PMNode): { markdown: string; issues: SourceIssue[] };
+  /**
+   * Enter source mode with text the host already has (N59).
+   *
+   * Huge notes open straight in source mode: the shell has the raw Markdown
+   * but deliberately never builds a ProseMirror document for it. The session
+   * therefore starts without a backing document; leaving source mode parses
+   * the draft once, when the user actually asks for the rich view.
+   */
+  enterMarkdown(markdown: string): { markdown: string; issues: SourceIssue[] };
   update(markdown: string): void;
   /**
    * Parse the current draft without leaving source mode.
@@ -85,6 +94,18 @@ export function createSourceSession(): SourceSession {
       markdown = result.markdown;
       baseline = markdown;
       issues = result.issues;
+      mode = 'source';
+      return { markdown, issues };
+    },
+    enterMarkdown(next) {
+      // No document is produced here on purpose: a 5 MB note must not be
+      // parsed just to show its source. The first edit/exit parses normally.
+      doc = null;
+      markdown = next;
+      baseline = markdown;
+      issues = [];
+      previewMarkdown = null;
+      previewDoc = null;
       mode = 'source';
       return { markdown, issues };
     },

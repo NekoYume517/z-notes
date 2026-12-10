@@ -112,6 +112,13 @@
     type ImportNotice,
   } from './attachment';
   import { tauriEvents } from '../../ipc/bindings';
+  import {
+    classifyDoc,
+    dismissLargeDocNotice,
+    isLargeDocNoticeDismissed,
+    largeDocMessage,
+    type DocSize,
+  } from './large-doc';
 
   interface Props {
     /** Optional starting document; the editor defaults to one empty paragraph. */
@@ -120,10 +127,16 @@
     ariaLabel?: string;
     /** Path of the vault's index database; enables attachment import. */
     dbPath?: string;
-    /** Numeric id of the open note; enables attachment import. */
+    /** Numeric id of the open note; enables attachment import and the N59 prompt. */
     noteId?: number;
     /** Vault-relative directory of the open note (attachment hrefs are relative to it). */
     noteDir?: string;
+    /** UTF-8 byte size of the note body Markdown (N59 large-note guard). */
+    bodyBytes?: number;
+    /** Line count of the note body Markdown (N59 large-note guard). */
+    bodyLines?: number;
+    /** Ask the host to switch the surface to Markdown source mode (N59). */
+    onswitchsource?: () => void;
     /** Override asset URL resolution (tests, previews). */
     resolveAssetUrl?: (href: string | null | undefined) => string | null;
     /** Called after every transaction that changed the document (autosave, outline). */
@@ -138,10 +151,35 @@
     dbPath,
     noteId,
     noteDir,
+    bodyBytes,
+    bodyLines,
+    onswitchsource,
     resolveAssetUrl,
     onchange,
     openUrl,
   }: Props = $props();
+
+  /**
+   * Large-note banner (N59).
+   *
+   * `large` (above 1 MiB or 5000 lines) is the only level shown here: a `huge`
+   * note never mounts this rich surface on open — the shell opens it in source
+   * mode and shows the banner there. Should the user force the rich surface
+   * back for a huge note, the same banner still renders (message only).
+   */
+  const docSize = $derived<DocSize>({ bytes: bodyBytes ?? 0, lines: bodyLines ?? 0 });
+  const largeLevel = $derived(classifyDoc(docSize));
+  let largeNoticeDismissed = $state(false);
+  const largeNoticeVisible = $derived(
+    largeLevel !== 'none' &&
+      !largeNoticeDismissed &&
+      !isLargeDocNoticeDismissed(noteId ?? -1),
+  );
+
+  function ignoreLargeNotice(): void {
+    largeNoticeDismissed = true;
+    dismissLargeDocNotice(noteId ?? -1);
+  }
 
   let mountEl: HTMLElement | undefined;
   let fileInput: HTMLInputElement | undefined;
@@ -541,6 +579,30 @@
     {/each}
   </div>
 
+  {#if largeNoticeVisible}
+    <div
+      class="znote-large-doc"
+      class:znote-large-doc-huge={largeLevel === 'huge'}
+      data-level={largeLevel}
+      role="status"
+      aria-live="polite"
+    >
+      <span class="znote-large-doc-text">{largeDocMessage(largeLevel, docSize)}</span>
+      {#if largeLevel === 'large'}
+        <button
+          type="button"
+          class="znote-large-doc-action"
+          onclick={() => onswitchsource?.()}
+        >切到源码模式</button>
+      {/if}
+      <button
+        type="button"
+        class="znote-large-doc-dismiss"
+        onclick={ignoreLargeNotice}
+      >忽略</button>
+    </div>
+  {/if}
+
   <input
     bind:this={fileInput}
     class="znote-file-input"
@@ -925,6 +987,61 @@
 
   .znote-file-input {
     display: none;
+  }
+
+  .znote-large-doc {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    border-left: 3px solid var(--color-warning);
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .znote-large-doc-huge {
+    border-left-color: var(--color-danger);
+  }
+
+  .znote-large-doc-text {
+    flex: 1 1 240px;
+    min-width: 0;
+  }
+
+  .znote-large-doc-action,
+  .znote-large-doc-dismiss {
+    flex: none;
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .znote-large-doc-action {
+    border-color: var(--color-accent);
+    color: var(--color-accent);
+  }
+
+  .znote-large-doc-action:hover,
+  .znote-large-doc-dismiss:hover {
+    background: var(--color-surface-raised);
+  }
+
+  .znote-large-doc-action:focus-visible,
+  .znote-large-doc-dismiss:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .znote-notice {
