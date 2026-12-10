@@ -1016,7 +1016,7 @@
       "id": "N42",
       "title": "打包与 CI 修复：default-run 与 ubuntu 依赖",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "修复 src-tauri Cargo.toml 缺 default-run 导致 NSIS 打包失败；补 ci.yml ubuntu 的 Tauri 系统依赖",
       "contract": "src-tauri/Cargo.toml 增加 default-run=znotes-desktop 使 tauri build 可产出安装包；ci.yml ubuntu job 安装 libwebkit2gtk/appindicator/patchelf 等 Tauri 依赖；不改业务代码",
       "files": [
@@ -1029,8 +1029,8 @@
         "N5"
       ],
       "accept": "cargo metadata --no-deps --format-version 1 >/dev/null && pnpm --filter @znotes/desktop exec vite build",
-      "commit": "",
-      "note": "执行提交 a71b25f；default-run 与 ubuntu 依赖；ubuntu 侧仅静态核对"
+      "commit": "a71b25f",
+      "note": "复核通过：default-run 与 bin 名一致，ubuntu 依赖集合与 job 顺序正确；ubuntu 侧为静态核对"
     },
     {
       "id": "N43",
@@ -1099,6 +1099,29 @@
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
       "note": "图外任务（N16）"
+    },
+    {
+      "id": "N46",
+      "title": "安装包体积实测与 CI 依赖清理",
+      "type": "task",
+      "status": "align",
+      "goal": "确认 NSIS 安装包不因 export_bindings 超 6MB，并清理 ubuntu 依赖步骤",
+      "contract": "实测 tauri build --bundles nsis 的安装包大小并对照 6MiB 门禁；若 export_bindings.exe 被打入导致超限，用 required-features 排除并同步 gen:bindings；ubuntu 依赖去掉 libappindicator3-dev 的失效条件分支与错误注释，补 DEBIAN_FRONTEND=noninteractive",
+      "files": [
+        "apps/desktop/src-tauri/Cargo.toml",
+        "apps/desktop/package.json",
+        "package.json",
+        ".github/workflows/ci.yml",
+        "scripts/bench-size.mjs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N42",
+        "N5"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vite build && node scripts/bench-size.mjs",
+      "commit": "",
+      "note": "图外任务（N42）"
     }
   ]
 }
