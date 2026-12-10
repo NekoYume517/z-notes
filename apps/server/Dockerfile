@@ -12,7 +12,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates/znotes-sync ./crates/znotes-sync
 COPY apps/server ./apps/server
 
@@ -20,7 +20,12 @@ COPY apps/server ./apps/server
 # the root manifest is one entry per line, which keeps this edit mechanical.
 RUN sed -i '/"apps\/desktop\/src-tauri",/d; /"crates\/znotes-core",/d' Cargo.toml
 
-RUN cargo build --release -p znotes-server
+# The image builds from the committed lockfile. Pruning the workspace above
+# drops two members from the graph, so Cargo trims their now-unreachable lock
+# entries exactly once; every retained dependency keeps its pinned version.
+# The release build itself must not touch the lock again (`--locked`).
+RUN cargo metadata --format-version 1 > /dev/null \
+    && cargo build --release --locked -p znotes-server
 
 FROM debian:bookworm-slim AS runtime
 

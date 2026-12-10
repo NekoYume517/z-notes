@@ -367,18 +367,6 @@ impl Store {
 
     // ---- async wrappers (blocking SQLite work on the blocking pool) --------
 
-    /// Async [`Store::save_doc`].
-    pub async fn save_doc_async(self: &Arc<Self>, doc_id: String, update: Vec<u8>) -> Result<(), StoreError> {
-        let store = Arc::clone(self);
-        spawn_blocking(move || store.save_doc(&doc_id, &update)).await
-    }
-
-    /// Async [`Store::load_doc`].
-    pub async fn load_doc_async(self: &Arc<Self>, doc_id: String) -> Result<Option<Vec<u8>>, StoreError> {
-        let store = Arc::clone(self);
-        spawn_blocking(move || store.load_doc(&doc_id)).await
-    }
-
     /// Async [`Store::ping`].
     pub async fn ping_async(self: &Arc<Self>) -> Result<(), StoreError> {
         let store = Arc::clone(self);

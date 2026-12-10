@@ -229,6 +229,37 @@ pub fn resolve(
     Ok(record)
 }
 
+/// Re-check the share behind an already authenticated session.
+///
+/// [`resolve`] authenticates the presented token at upgrade time; this helper
+/// answers the narrower question a live connection keeps asking: is that share
+/// still usable for `doc_id`, and with what permission, *right now*? The token
+/// is not compared again (the session was bound to it at upgrade); revocation,
+/// expiry and any permission change in the stored row take effect immediately.
+pub fn check_live(
+    store: &Store,
+    share_id: &str,
+    doc_id: &str,
+    now: i64,
+) -> Result<Permission, AuthFailure> {
+    let record = store
+        .get_share(share_id)
+        .map_err(AuthFailure::Store)?
+        .ok_or(AuthFailure::UnknownToken)?;
+    if record.doc_id != doc_id {
+        return Err(AuthFailure::UnknownToken);
+    }
+    if record.revoked {
+        return Err(AuthFailure::Revoked);
+    }
+    if let Some(expires_at) = record.expires_at {
+        if now >= expires_at {
+            return Err(AuthFailure::Expired);
+        }
+    }
+    Ok(record.permission)
+}
+
 /// A freshly minted share and its one-time plaintext token.
 #[derive(Debug)]
 pub struct MintedShare {
@@ -469,6 +500,10 @@ pub async fn revoke_share(
         .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
         .map_err(ApiError::from)?;
     if revoked {
+        // Close sockets that were opened with this share before it was revoked;
+        // expiry and revocation must not need a fresh client frame to take
+        // effect.
+        state.hub.close_share_sessions(&share_id);
         tracing::info!(share_id = %share_id, "share revoked");
         Ok(StatusCode::NO_CONTENT)
     } else {

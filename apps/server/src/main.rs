@@ -191,13 +191,18 @@ impl AppState {
 
     /// Apply one CRDT update, persist the merged state and return the new state
     /// vector. Persistence happens before the caller acknowledges the update.
+    ///
+    /// The registry lock is held until the save returns, so two concurrent
+    /// applies for the same document cannot interleave (which would let the
+    /// older in-memory snapshot be written *over* the newer one). An
+    /// acknowledged update is therefore always in the database and survives a
+    /// restart.
     pub fn apply_update(&self, doc_id: &str, update: &[u8]) -> Result<Vec<u8>, AppError> {
         self.ensure_doc(doc_id)?;
         let docs = self.lock_docs();
         docs.apply_update(doc_id, update).map_err(AppError::Crdt)?;
         let state_vector = docs.state_vector(doc_id).map_err(AppError::Crdt)?;
         let merged = docs.full_update(doc_id).map_err(AppError::Crdt)?;
-        drop(docs);
         self.store.save_doc(doc_id, &merged)?;
         Ok(state_vector)
     }
