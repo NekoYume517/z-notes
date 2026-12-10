@@ -102,9 +102,12 @@ const nodes: Record<string, NodeSpec> = {
    * A non-image attachment reference (`[file.pdf](assets/file.pdf "mime")`).
    *
    * An atom so it survives as one unit; `href` is the stored note-relative
-   * path and `mime` is what the link's title slot carried (empty when the
-   * title was a caption). `size` is never stored in Markdown, so it defaults
-   * to `null` and the card shows the MIME kind instead.
+   * path and `mime` is what the link's title slot carried when that was a
+   * MIME type. A title that is not a MIME type is a caption and is kept in
+   * `caption`, so `[report.pdf](assets/report.pdf "Weekly report")` survives
+   * a save instead of silently losing its label. `size` is never stored in
+   * Markdown, so it defaults to `null` and the card shows the MIME kind
+   * instead.
    */
   attachment: {
     inline: true,
@@ -115,6 +118,7 @@ const nodes: Record<string, NodeSpec> = {
       href: { default: '' },
       filename: { default: '' },
       mime: { default: '' },
+      caption: { default: '' },
       size: { default: null },
     },
   },
@@ -355,13 +359,27 @@ function replacePlainLinkWithAttachment(
     keep();
     return;
   }
+  const title = mark.attrs.title as string | null | undefined;
   out.push(
     mdSchema.nodes.attachment.create({
       href,
       filename,
-      mime: mimeFromTitle(mark.attrs.title as string | null | undefined) ?? '',
+      mime: mimeFromTitle(title) ?? '',
+      caption: captionFromTitle(title),
     }),
   );
+}
+
+/**
+ * The link title slot doubles as an attachment caption when it is not a MIME
+ * type: `[report.pdf](assets/report.pdf "Weekly report")`. A MIME title is
+ * classified into `mime` instead, so the two never both apply; a title that
+ * is a MIME type but written in a different case is normalised by
+ * {@link mimeFromTitle}, so the caption helper only sees non-MIME values.
+ */
+function captionFromTitle(title: string | null | undefined): string {
+  const raw = title ?? '';
+  return mimeFromTitle(raw) === null ? raw : '';
 }
 
 /* -------------------------------------------------------------------------- */

@@ -17,6 +17,8 @@
 import type { Mark, Node as PMNode } from 'prosemirror-model';
 
 import {
+  escapeTitle,
+  renderDestination,
   renderImageMarkdown,
   renderLinkMarkdown,
   type AttachmentMarkdown,
@@ -99,8 +101,14 @@ function markOpenClose(mark: Mark): { open: string; close: string } {
     case 'link': {
       const href = String(mark.attrs.href ?? '');
       const title = mark.attrs.title;
-      const suffix = title === null || title === undefined || title === '' ? '' : ` "${String(title)}"`;
-      return { open: '[', close: `](${href}${suffix})` };
+      // The destination goes through the same rule as attachment hrefs:
+      // a space or parenthesis forces the `<…>` form, otherwise the link
+      // would be re-parsed with a truncated destination (or as plain text).
+      const suffix =
+        title === null || title === undefined || title === ''
+          ? ''
+          : ` "${escapeTitle(String(title))}"`;
+      return { open: '[', close: `](${renderDestination(href)}${suffix})` };
     }
     default:
       return { open: '', close: '' };
@@ -176,9 +184,13 @@ function serializeInline(node: PMNode): string {
  *
  * Images carry `src` + `alt` (an empty alt stays empty: `![]()` is valid and
  * byte-stable); attachment cards carry `href` + `filename`, and a missing
- * file name falls back to the href's last segment. The title slot is written
- * only when it is a real value (a card's MIME type or an image caption), so a
- * bare `[x](assets/x.pdf)` never gains a fabricated title.
+ * file name falls back to the href's last segment.
+ *
+ * The title slot is written only when it is a real value. For an attachment
+ * card the MIME type wins when present; otherwise the caption is written, so
+ * `[report.pdf](assets/report.pdf "Weekly report")` round-trips. Both are
+ * never written at once: the title slot holds one string, and the parser
+ * classifies a MIME-shaped title as `mime` and anything else as `caption`.
  */
 function attachmentOf(node: PMNode, hrefAttr: 'src' | 'href'): AttachmentMarkdown {
   const href = String(node.attrs[hrefAttr] ?? '');
@@ -186,7 +198,8 @@ function attachmentOf(node: PMNode, hrefAttr: 'src' | 'href'): AttachmentMarkdow
     hrefAttr === 'src'
       ? String(node.attrs.alt ?? '')
       : String(node.attrs.filename ?? '') || filenameOf(href);
-  const rawTitle = hrefAttr === 'src' ? node.attrs.title : node.attrs.mime;
+  const rawTitle =
+    hrefAttr === 'src' ? node.attrs.title : (node.attrs.mime || node.attrs.caption);
   const title =
     rawTitle === null || rawTitle === undefined || rawTitle === '' ? null : String(rawTitle);
   return { href, text, title };

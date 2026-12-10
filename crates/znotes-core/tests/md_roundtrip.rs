@@ -151,18 +151,17 @@ fn every_tricky_title_survives_export_import_unchanged() {
     import_tree(&mut imported, &dest, |_, _| {}).unwrap();
 
     for title in TRICKY_TITLES {
-        let expected = slugify_component(title);
-        // Export names the directory `<sort>-<slug>`, import strips the sort
-        // prefix and keeps the slug as the title, so the round-tripped title is
-        // the slug itself.
+        // Export names the directory `<sort>-<slug>` but always writes an
+        // `_index.md`, whose frontmatter carries the real title; import reads
+        // that title instead of the slug. So the original string comes back.
         let count: i64 = imported
             .query_row(
                 "SELECT COUNT(*) FROM nodes WHERE type = 'folder' AND title = ?1",
-                [expected.as_str()],
+                [*title],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1, "folder {title:?} came back as {expected:?}");
+        assert_eq!(count, 1, "folder {title:?} did not survive the round-trip");
     }
 }
 

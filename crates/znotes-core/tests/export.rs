@@ -283,9 +283,11 @@ fn export_mirrors_tree_and_assets() {
     let dest = work.path().join("out");
     let stats = export_tree(&conn, &dest, |_, _| {}).unwrap();
 
-    // Directory layout mirrors the tree, with sort-prefixed names.
+    // The folder always carries an `_index.md` so its real title survives;
+    // the notes are plain files.
     let folder_dir = dest.join("0000-项目");
     assert!(folder_dir.is_dir(), "folder becomes a directory");
+    assert!(folder_dir.join("_index.md").is_file(), "folder sidecar");
     assert!(folder_dir.join("0000-架构.md").is_file());
     assert!(folder_dir.join("0001-周报.md").is_file());
     assert!(dest.join("0001-欢迎.md").is_file());
@@ -294,7 +296,7 @@ fn export_mirrors_tree_and_assets() {
     assert!(folder_dir.join("assets").join("pic.png").is_file());
 
     assert_eq!(stats.nodes, 4, "folder + three notes");
-    assert_eq!(stats.files, 3, "three markdown files");
+    assert_eq!(stats.files, 4, "three notes + the folder sidecar");
     assert_eq!(stats.assets, 1, "one attachment copied");
     assert_eq!(stats.skipped, 0);
 }
@@ -362,11 +364,15 @@ fn import_rebuilds_node_tree() {
     let mut imported = mem_db();
     let stats = import_tree(&mut imported, &dest, |_, _| {}).unwrap();
     assert_eq!(stats.nodes, 4);
-    assert_eq!(stats.files, 3);
-    assert_eq!(stats.blocks, 3, "one block per note (two blocks joined on export)");
+    // Three notes + the folder sidecar, which restores the folder's title.
+    assert_eq!(stats.files, 4);
+    assert_eq!(
+        stats.blocks, 3,
+        "one block per note (two blocks joined on export)"
+    );
 
-    // Full path -> (type, sort). Folder type must survive because the folder is
-    // reconstructed from its directory name.
+    // Full path -> (type, sort). The folder's type and title come back from
+    // its `_index.md` sidecar rather than from the slugged directory name.
     let expected: BTreeMap<String, (String, i64)> = [
         ("项目".to_string(), ("folder".to_string(), 0)),
         ("项目/架构".to_string(), ("page".to_string(), 0)),
@@ -478,4 +484,52 @@ fn export_can_be_cancelled() {
     let dest = work.path().join("out");
     let result = export_tree_with_cancel(&conn, &dest, |_, _| false);
     assert!(matches!(result, Err(ExportError::Cancelled)));
+}
+
+#[test]
+fn empty_folder_title_and_spaced_link_survive_export_import() {
+    // N48 rework, end to end: the folder name on disk is a slug
+    // (`0000-my-project-1`), so the title can only come back from the
+    // `_index.md` frontmatter; and a note body whose link destinations
+    // contain spaces or parentheses must come back byte-for-byte.
+    let conn = mem_db();
+    let folder = insert_node(&conn, None, "folder", "My Project (1)", 0);
+    // No body, no attributes: the empty folder is the case that used to lose
+    // its title.
+    let note = insert_node(&conn, Some(folder), "page", "Notes", 0);
+    let body = "见 [季度 报告](<assets/季度 报告.pdf>) 与 [x](<my file.md>)。";
+    insert_block(&conn, note, 0, body);
+
+    let work = tempdir().unwrap();
+    let dest = work.path().join("out");
+    export_tree(&conn, &dest, |_, _| {}).unwrap();
+
+    // The empty folder still gets its sidecar, and the directory name is the
+    // slug rather than the title.
+    let folder_dir = dest.join("0000-my-project-1");
+    assert!(folder_dir.is_dir(), "folder dir is the slug");
+    let index = std::fs::read_to_string(folder_dir.join("_index.md")).unwrap();
+    assert!(index.contains("title: My Project (1)"), "{index}");
+    assert!(index.contains("type: folder"), "{index}");
+    // The link destinations are written verbatim, angle brackets included.
+    let note_file = std::fs::read_to_string(folder_dir.join("0000-notes.md")).unwrap();
+    assert!(note_file.contains(body), "{note_file}");
+
+    let mut imported = mem_db();
+    import_tree(&mut imported, &dest, |_, _| {}).unwrap();
+
+    // The folder title is the original, not the slug.
+    let folder_title: String = imported
+        .query_row(
+            "SELECT title FROM nodes WHERE type = 'folder' AND deleted = 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(folder_title, "My Project (1)");
+
+    // The note's body is byte-identical, so every link (and its destination)
+    // came through unchanged.
+    let imported_note = node_id_by_title(&imported, "Notes");
+    assert_eq!(body_of(&imported, imported_note), body);
 }

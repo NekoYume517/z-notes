@@ -214,6 +214,31 @@ describe('parsing attachment references', () => {
     const doc = parseMarkdown('[bundle.zip](assets/bundle.zip)\n');
     const [node] = attachments(doc);
     expect(node.attrs.mime).toBe('');
+    expect(node.attrs.caption).toBe('');
+  });
+
+  it('keeps a non-MIME link title as the attachment caption', () => {
+    const doc = parseMarkdown('[report.pdf](assets/report.pdf "Weekly report")\n');
+    const [node] = attachments(doc);
+    expect(node.attrs).toMatchObject({
+      href: 'assets/report.pdf',
+      filename: 'report.pdf',
+      mime: '',
+      caption: 'Weekly report',
+    });
+  });
+
+  it('classifies a MIME title as mime and leaves the caption empty', () => {
+    const doc = parseMarkdown('[报告.pdf](assets/报告.pdf "Application/PDF")\n');
+    const [node] = attachments(doc);
+    expect(node.attrs.mime).toBe('application/pdf');
+    expect(node.attrs.caption).toBe('');
+  });
+
+  it('keeps an angle-wrapped ordinary link destination intact', () => {
+    const doc = parseMarkdown('[x](<my file.md>)\n');
+    const [node] = firstParagraph(doc);
+    expect(node.marks[0].attrs.href).toBe('my file.md');
   });
 });
 
@@ -231,6 +256,8 @@ describe('attachment markdown round-trip', () => {
     { name: 'video card', source: '[clip.mp4](assets/clip.mp4 "video/mp4")\n' },
     { name: 'file card', source: '[数据.csv](assets/数据.csv "text/csv")\n' },
     { name: 'card without title', source: '[bundle.zip](assets/bundle.zip)\n' },
+    { name: 'card with caption', source: '[report.pdf](assets/report.pdf "Weekly report")\n' },
+    { name: 'card with CJK caption', source: '[周报.pdf](assets/周报.pdf "第一周进展")\n' },
     { name: 'spaces', source: '[季度 报告.pdf](<assets/季度 报告.pdf> "application/pdf")\n' },
     { name: 'parentheses', source: '[图(1).png](<assets/图(1).png>)\n' },
     { name: 'parent-relative', source: '[共享.pdf](../a/assets/共享.pdf "application/pdf")\n' },
@@ -281,6 +308,7 @@ describe('attachment markdown round-trip', () => {
       href: 'assets/报告-1a2b3c4d.pdf',
       filename: '报告-1a2b3c4d.pdf',
       mime: 'application/pdf',
+      caption: '',
       size: 1234,
     });
     const doc = mdSchema.nodes.doc.create({ eol: '\n' }, [
@@ -296,8 +324,43 @@ describe('attachment markdown round-trip', () => {
       href: 'assets/报告-1a2b3c4d.pdf',
       filename: '报告-1a2b3c4d.pdf',
       mime: 'application/pdf',
+      caption: '',
       size: null,
     });
+  });
+
+  it('writes the caption when a card has no MIME type', () => {
+    const node = mdSchema.nodes.attachment.create({
+      href: 'assets/report.pdf',
+      filename: 'report.pdf',
+      mime: '',
+      caption: 'Weekly report',
+      size: null,
+    });
+    const doc = mdSchema.nodes.doc.create({ eol: '\n' }, [
+      mdSchema.nodes.paragraph.create(null, [node]),
+    ]);
+    expect(serializeMarkdown(doc)).toBe('[report.pdf](assets/report.pdf "Weekly report")\n');
+
+    const [back] = attachments(parseMarkdown(serializeMarkdown(doc)));
+    expect(back.attrs).toMatchObject({ mime: '', caption: 'Weekly report' });
+  });
+
+  it('prefers the MIME type when a card carries both mime and caption', () => {
+    const node = mdSchema.nodes.attachment.create({
+      href: 'assets/report.pdf',
+      filename: 'report.pdf',
+      mime: 'application/pdf',
+      caption: 'Weekly report',
+      size: null,
+    });
+    const doc = mdSchema.nodes.doc.create({ eol: '\n' }, [
+      mdSchema.nodes.paragraph.create(null, [node]),
+    ]);
+    const text = serializeMarkdown(doc);
+    expect(text).toBe('[report.pdf](assets/report.pdf "application/pdf")\n');
+    const [back] = attachments(parseMarkdown(text));
+    expect(back.attrs).toMatchObject({ mime: 'application/pdf', caption: '' });
   });
 
   it('serializes an image node back to image syntax', () => {
@@ -310,5 +373,46 @@ describe('attachment markdown round-trip', () => {
       mdSchema.nodes.paragraph.create(null, [image]),
     ]);
     expect(serializeMarkdown(doc)).toBe('![图 1](<assets/图 1.png> "示例")\n');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Ordinary links share the destination rule                                   */
+/* -------------------------------------------------------------------------- */
+
+describe('link mark serialization', () => {
+  const cases: Array<{ name: string; source: string }> = [
+    { name: 'plain destination', source: '[x](https://e.com/a)\n' },
+    { name: 'space destination', source: '[x](<my file.md>)\n' },
+    { name: 'parenthesis destination', source: '[x](<a)b.md>)\n' },
+    { name: 'CJK space destination', source: '[中文 链接](<notes/我的 文件.md>)\n' },
+    { name: 'space destination with title', source: '[x](<my file.md> "Weekly report")\n' },
+    { name: 'quoted title', source: '[x](https://e.com "say \\"hi\\"")\n' },
+  ];
+
+  for (const { name, source } of cases) {
+    it(`round-trips a ${name}`, () => {
+      const { first, text, second } = roundtrip(source);
+      expect(text).toBe(source);
+      expect(second.toJSON()).toEqual(first.toJSON());
+    });
+  }
+
+  it('keeps a spaced destination attached instead of degrading to text', () => {
+    // The regression this pins: `[x](<my file.md>)` used to serialize without
+    // the angle brackets, so a re-parse saw `[x](my` + text and lost the link.
+    const once = serializeMarkdown(parseMarkdown('[x](<my file.md>)\n'));
+    const twice = parseMarkdown(once);
+    const [node] = firstParagraph(twice);
+    expect(node.type.name).toBe('text');
+    expect(node.marks.map((mark) => mark.type.name)).toContain('link');
+    expect(node.marks[0].attrs.href).toBe('my file.md');
+  });
+
+  it('keeps a destination containing a closing parenthesis whole', () => {
+    const text = serializeMarkdown(parseMarkdown('[x](<a)b.md>)\n'));
+    expect(text).toBe('[x](<a)b.md>)\n');
+    const [node] = firstParagraph(parseMarkdown(text));
+    expect(node.marks[0].attrs.href).toBe('a)b.md');
   });
 });

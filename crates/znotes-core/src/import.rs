@@ -6,7 +6,9 @@
 //! * a directory becomes a folder node — its title and sort come from the
 //!   `<sort>-<title>` name, unless the directory contains an `_index.md`, in
 //!   which case that file describes the node itself (preserving its real type,
-//!   uid and attributes);
+//!   uid and attributes). The frontmatter `title` wins over the directory name
+//!   whenever it is present, because the name is only a sanitized slug
+//!   (`0000-my-project-1` for the title `My Project (1)`);
 //! * a `.md` file becomes a note node; its frontmatter supplies `title`,
 //!   `type`, `uid`, `sort` and attribute values, and its body becomes a block;
 //! * referenced images (`![alt](relative/path)` and `![[file]]`) are registered

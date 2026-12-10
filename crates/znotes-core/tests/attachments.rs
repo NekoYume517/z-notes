@@ -477,29 +477,72 @@ fn deleted_or_unknown_notes_have_no_directory() {
 
 #[test]
 fn export_and_attachment_directories_share_the_title_rule() {
-    // Export names a folder `<sort>-<sanitized title>`; the attachment
-    // directory is `<slug(ancestor)>`. Both title parts come from
+    // Export names a folder `<sort>-<slug(title)>`; the attachment directory
+    // is `<notes_dir>/<slug(ancestor)>`. Both title parts come from
     // `slugify_component`, so a title maps to one path component in both
-    // layouts (the sort prefix is the deliberate difference).
+    // layouts (the sort prefix is the deliberate difference). This checks the
+    // real exporter and importer rather than re-running the slug on both
+    // sides.
     let fx = fixture();
     let folder = tree::create_node(&fx.conn, None, "folder", "My Project (1)").unwrap();
     let note = note::create_note(&fx.conn, Some(folder.id), "Roadmap", None).unwrap();
     let dir = note_directory(&fx.conn, note.node.id, "notes").unwrap();
     assert_eq!(dir, "notes/my-project-1");
+    assert_eq!(dir, format!("notes/{}", slugify_component("My Project (1)")));
 
-    // Same slug the exporter would use for the title part.
-    let slug = slugify_component("My Project (1)");
-    assert_eq!(slug, "my-project-1");
-    assert!(dir.ends_with(&slug));
-
-    // Unicode, punctuation and reserved names agree too.
-    for title in ["周报（第 3 周）", "a/b:c*d?e", "CON", "..", "   "] {
-        assert_eq!(
-            slugify_component(title),
-            slugify_component(title),
-            "slugging is deterministic for {title:?}"
-        );
+    // Unicode, punctuation and reserved names agree too. A whitespace-only
+    // title is left out here: export trims frontmatter values, so it comes
+    // back empty by design (it slugs to `file` on disk either way).
+    for title in ["周报（第 3 周）", "a/b:c*d?e", "CON", ".."] {
+        tree::create_node(&fx.conn, Some(folder.id), "folder", title).unwrap();
     }
+
+    let work = tempfile::tempdir().unwrap();
+    let dest = work.path().join("out");
+    znotes_core::export::export_tree(&fx.conn, &dest, |_, _| {}).unwrap();
+
+    // The folder directory on disk is the sort prefix plus the same slug the
+    // attachment rule produced above.
+    assert!(dest.join("0000-my-project-1").is_dir());
+    let mut exported: Vec<String> = fs::read_dir(dest.join("0000-my-project-1"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    exported.sort();
+    let mut expected: Vec<String> = ["周报（第 3 周）", "a/b:c*d?e", "CON", ".."]
+        .iter()
+        .enumerate()
+        .map(|(index, title)| format!("{:04}-{}", index + 1, slugify_component(title)))
+        .collect();
+    expected.sort();
+    assert_eq!(exported, expected);
+
+    // Importing the same tree restores every original title, including the
+    // slug-unsafe ones, from the `_index.md` frontmatter.
+    let mut imported = znotes_core::db::open_db(":memory:").unwrap();
+    znotes_core::import::import_tree(&mut imported, &dest, |_, _| {}).unwrap();
+    let mut titles: Vec<String> = imported
+        .prepare("SELECT title FROM nodes WHERE type = 'folder' AND deleted = 0")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    titles.sort();
+    let mut wanted: Vec<String> = [
+        "My Project (1)",
+        "周报（第 3 周）",
+        "a/b:c*d?e",
+        "CON",
+        "..",
+    ]
+    .iter()
+    .map(|title| title.to_string())
+    .collect();
+    wanted.sort();
+    assert_eq!(titles, wanted);
 }
 
 #[test]

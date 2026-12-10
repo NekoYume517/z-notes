@@ -29,9 +29,10 @@
 //! the ancestor titles: `<notes_dir>/<slug(ancestor)>/…` (see
 //! [`note_directory_from_titles`]). [`note_directory`] resolves it from the
 //! database; [`crate::export`] mirrors the same nesting for its
-//! `<sort>-<sanitized title>` directories. [`slugify_component`] is the one
-//! shared rule — both modules call it, so a title can never produce two
-//! different directory names.
+//! `<sort>-<slug(title)>` directories (each carrying an `_index.md` with the
+//! authoritative title). [`slugify_component`] is the one shared rule — both
+//! modules call it, so a title can never produce two different directory
+//! names.
 //!
 //! ## Limits
 //!
@@ -455,12 +456,13 @@ pub fn note_directory(
 /// include the note's own title.
 ///
 /// This is the rule that [`crate::export`] must mirror for the folders it
-/// writes (`<sort>-<sanitized title>` directories). Export keeps its
-/// human-readable `<sort>-` prefix for round-tripping, so the two are
-/// deliberately different strings; what is shared is the slugging and the
-/// nesting — a folder titled `My Project (1)` becomes `my-project-1` here and
-/// `0000-My Project (1)` on export. `tests/attachments.rs` pins both halves of
-/// that contract.
+/// writes. Export names a folder `<sort>-<slug(title)>` — the same slug as
+/// here, with a sort prefix so a plain file listing keeps sibling order — and
+/// always writes an `_index.md` whose frontmatter carries the real title, so
+/// the slug never becomes the imported title. A folder titled `My Project (1)`
+/// is therefore `my-project-1` here and `0000-my-project-1` on disk, with the
+/// title `My Project (1)` restored from the sidecar on import.
+/// `tests/attachments.rs` pins both halves of that contract.
 pub fn note_directory_from_titles(notes_dir: &str, titles: &[&str]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let root = normalize_dir(notes_dir);

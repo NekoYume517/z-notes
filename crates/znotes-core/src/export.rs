@@ -4,7 +4,8 @@
 //! so the result is editable by any Markdown tool and re-importable by
 //! [`crate::import`]:
 //!
-//! * a **folder** node becomes a directory (`<sort>-<title>`);
+//! * a **folder** node becomes a directory (`<sort>-<slug(title)>`) that
+//!   always contains an `_index.md`;
 //! * a **leaf note** becomes a `.md` file whose frontmatter carries `title`,
 //!   `type`, `uid`, `sort` and every attribute value, and whose body is the
 //!   node's blocks joined in document order;
@@ -16,8 +17,18 @@
 //!
 //! The file and directory names carry a zero-padded sort prefix so a plain
 //! directory listing preserves sibling order. Titles are sanitised only for the
-//! on-disk name — the authoritative title always lives in the frontmatter (for
-//! notes) or in the directory name after the sort prefix (for folders).
+//! on-disk name — the authoritative title always lives in the frontmatter.
+//!
+//! ## Why a folder always gets `_index.md`
+//!
+//! The directory name is a sanitized slug, so it cannot carry the title
+//! verbatim: `My Project (1)` becomes `0000-my-project-1`. If a folder with an
+//! empty body and no attributes had no sidecar, [`crate::import`] would have
+//! nothing but that slug to name it, and the title would come back as
+//! `my-project-1`. Writing `_index.md` unconditionally makes the frontmatter
+//! the single source of the title (and the type and uid), for empty folders
+//! just as much as for populated ones; import already prefers the sidecar over
+//! the directory name.
 //!
 //! ## Naming vs. the attachment directory rule
 //!
@@ -162,14 +173,15 @@ fn export_node(
     let is_folder = node.node_type == "folder";
 
     if is_folder {
-        // A folder always becomes a directory; a sidecar `_index.md` is only
-        // written when there is content/metadata to preserve.
+        // A folder always becomes a directory with a sidecar `_index.md`, even
+        // when it has no body or attributes: the frontmatter is the only place
+        // the real title survives. The directory name is a sanitized slug
+        // (`my-project-1`), so without the sidecar an empty folder would come
+        // back from import titled `my-project-1` instead of `My Project (1)`.
         let node_dir = dir.join(dir_name_for(node));
         fs::create_dir_all(&node_dir)?;
         copy_attachments(state, node, &node_dir)?;
-        if !body.is_empty() || !attrs.is_empty() {
-            write_note(state, node, &node_dir.join("_index.md"), &body, &attrs)?;
-        }
+        write_note(state, node, &node_dir.join("_index.md"), &body, &attrs)?;
         export_children(state, progress, Some(node.id), &node_dir)?;
     } else if !has_children {
         // Plain leaf note: a single `.md` file next to its assets.
