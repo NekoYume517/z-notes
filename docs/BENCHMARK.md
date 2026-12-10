@@ -50,8 +50,8 @@
 - `--bundle <目录>` 可覆盖默认根；不传时扫描 `target/release/bundle/nsis` 与
   `apps/desktop/src-tauri/target/release/bundle/nsis`。
 - 查找是**递归**的，最大深度 6 层（扫描根自身为第 0 层）；超过深度的 `.exe` 不会被命中。
-  原因：CI `upload-artifact` 会把多路径取公共祖先打包，下载后变成
-  `ci-artifacts/nsis/target/release/bundle/nsis/*.exe` 这类嵌套布局。
+  当前 CI 上传已收窄为单一路径，下载后是扁平的 `ci-artifacts/nsis/*.exe`；递归是为了兼容
+  旧版 workflow（两路径上传）留下的嵌套布局 `ci-artifacts/nsis/target/release/bundle/nsis/*.exe`。
 - 跳过 `node_modules`、`.git` 目录与符号链接（避免环）；不可读目录静默跳过。
 - 候选 `.exe` 中优先文件名匹配 `setup|installer`（不区分大小写）的；没有匹配项时
   回退到任意 `.exe`（兼容自定义产物名）。同类候选取 `mtime` 最新。
