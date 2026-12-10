@@ -50,6 +50,17 @@ use crate::atomic::write_atomic;
 use crate::db::{self, Attachment, DbError};
 use crate::vault::{Vault, VaultError};
 
+/// Attachment management: filtered listing, orphan detection/cleanup and
+/// content-duplicate grouping (N19).
+pub mod manage;
+
+pub use manage::{
+    cleanup_orphans, duplicate_groups, find_orphan_attachments, list_attachments,
+    AttachmentEntry, AttachmentFilter, AttachmentList, CleanupFailure, CleanupOutcome,
+    DuplicateGroup, OrphanReport, UntrackedFile, DEFAULT_ATTACHMENT_PAGE_SIZE,
+    MAX_ATTACHMENT_PAGE_SIZE,
+};
+
 /// Files larger than this are rejected (50 MiB).
 pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 

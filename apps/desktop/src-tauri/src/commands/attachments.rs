@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use znotes_core::attachments::{
-    self as core_attach, AttachmentError, ImportedAttachment, MAX_ATTACHMENT_BYTES,
+    self as core_attach, AttachmentError, AttachmentKind, ImportedAttachment, MAX_ATTACHMENT_BYTES,
 };
+use znotes_core::attachments::manage as core_manage;
 use znotes_core::db::open_db;
 use znotes_core::vault::Vault;
 
@@ -230,4 +231,302 @@ pub fn import_attachment_from_path(
         )
     })?;
     import_bytes(&db_path, note_id, &file_name, &bytes)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Manager (N19)                                                               */
+/* -------------------------------------------------------------------------- */
+
+/// Wire filter for the attachment list.
+///
+/// Every field is optional: an omitted field does not narrow the result, and
+/// `offset`/`limit` default to `0` (start / manager default page size).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AttachmentFilterDto {
+    /// Only attachments referenced by this note.
+    pub node_id: Option<i32>,
+    /// `image` | `pdf` | `audio` | `video` | `file`.
+    pub kind: Option<String>,
+    /// Minimum size in bytes (inclusive; must not be negative).
+    pub min_size: Option<i32>,
+    /// Maximum size in bytes (inclusive; must not be negative).
+    pub max_size: Option<i32>,
+    /// Rows to skip from the start of the filtered result.
+    pub offset: Option<u32>,
+    /// Maximum rows in the page (`0` uses the manager default).
+    pub limit: Option<u32>,
+}
+
+/// One attachment row as the manager exposes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AttachmentEntryDto {
+    pub id: i32,
+    pub uid: String,
+    pub node_id: i32,
+    /// Content hash (BLAKE3 for imports).
+    pub hash: String,
+    pub mime: Option<String>,
+    /// Size in bytes.
+    pub size: i32,
+    /// Vault-relative stored path.
+    pub path: String,
+    /// Final path component of `path`.
+    pub filename: String,
+    pub created_at: String,
+}
+
+impl From<core_manage::AttachmentEntry> for AttachmentEntryDto {
+    fn from(entry: core_manage::AttachmentEntry) -> Self {
+        Self {
+            id: entry.id as i32,
+            uid: entry.uid,
+            node_id: entry.node_id as i32,
+            hash: entry.hash,
+            mime: entry.mime,
+            size: i32::try_from(entry.size).unwrap_or(i32::MAX),
+            path: entry.path,
+            filename: entry.filename,
+            created_at: entry.created_at,
+        }
+    }
+}
+
+impl From<core_attach::AttachmentList> for AttachmentListDto {
+    fn from(list: core_attach::AttachmentList) -> Self {
+        Self {
+            items: list.items.into_iter().map(AttachmentEntryDto::from).collect(),
+            total: list.total,
+            offset: list.offset,
+            limit: list.limit,
+            has_more: list.has_more,
+        }
+    }
+}
+
+/// One page of the filtered attachment list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AttachmentListDto {
+    pub items: Vec<AttachmentEntryDto>,
+    /// Rows matching the filter across all pages.
+    pub total: u32,
+    /// Offset this page started at.
+    pub offset: u32,
+    /// Effective page size.
+    pub limit: u32,
+    /// Whether another page exists after this one.
+    pub has_more: bool,
+}
+
+/// A file under an `assets/` directory with no database row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct UntrackedFileDto {
+    /// Vault-relative path with `/` separators.
+    pub path: String,
+    /// Size in bytes (saturates at `i32::MAX`, far above any imported file).
+    pub size: i32,
+}
+
+impl From<core_manage::UntrackedFile> for UntrackedFileDto {
+    fn from(file: core_manage::UntrackedFile) -> Self {
+        Self {
+            path: file.path,
+            size: i32::try_from(file.size).unwrap_or(i32::MAX),
+        }
+    }
+}
+
+/// Both orphan directions found against the vault's disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct OrphanReportDto {
+    /// Rows whose stored file is missing (reported only).
+    pub missing: Vec<AttachmentEntryDto>,
+    /// Files under `assets/` with no row.
+    pub untracked: Vec<UntrackedFileDto>,
+}
+
+impl From<core_manage::OrphanReport> for OrphanReportDto {
+    fn from(report: core_manage::OrphanReport) -> Self {
+        Self {
+            missing: report
+                .missing
+                .into_iter()
+                .map(AttachmentEntryDto::from)
+                .collect(),
+            untracked: report
+                .untracked
+                .into_iter()
+                .map(UntrackedFileDto::from)
+                .collect(),
+        }
+    }
+}
+
+/// One untracked file that could not be deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct CleanupFailureDto {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Outcome of a cleanup pass (real or dry-run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct CleanupResultDto {
+    /// Whether this was a rehearsal (nothing was deleted).
+    pub dry_run: bool,
+    /// Files with no row (would be / were deleted).
+    pub untracked: Vec<UntrackedFileDto>,
+    /// Rows whose file is missing (never auto-deleted).
+    pub missing: Vec<AttachmentEntryDto>,
+    /// Vault-relative paths actually removed (empty for a dry run).
+    pub removed: Vec<String>,
+    /// Files that could not be removed, with the reason.
+    pub failed: Vec<CleanupFailureDto>,
+}
+
+impl From<core_manage::CleanupOutcome> for CleanupResultDto {
+    fn from(outcome: core_manage::CleanupOutcome) -> Self {
+        Self {
+            dry_run: outcome.dry_run,
+            untracked: outcome
+                .untracked
+                .into_iter()
+                .map(UntrackedFileDto::from)
+                .collect(),
+            missing: outcome
+                .missing
+                .into_iter()
+                .map(AttachmentEntryDto::from)
+                .collect(),
+            removed: outcome.removed,
+            failed: outcome
+                .failed
+                .into_iter()
+                .map(|failure| CleanupFailureDto {
+                    path: failure.path,
+                    reason: failure.reason,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Rows sharing one content hash (one payload referenced several times).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DuplicateGroupDto {
+    pub hash: String,
+    /// Payload size in bytes.
+    pub size: i32,
+    /// Distinct stored paths in the group (sorted).
+    pub paths: Vec<String>,
+    /// Every row in the group, ordered by id.
+    pub attachments: Vec<AttachmentEntryDto>,
+}
+
+impl From<core_manage::DuplicateGroup> for DuplicateGroupDto {
+    fn from(group: core_manage::DuplicateGroup) -> Self {
+        Self {
+            hash: group.hash,
+            size: i32::try_from(group.size).unwrap_or(i32::MAX),
+            paths: group.paths,
+            attachments: group
+                .attachments
+                .into_iter()
+                .map(AttachmentEntryDto::from)
+                .collect(),
+        }
+    }
+}
+
+/// Parse the wire kind spelling into the core filter value.
+fn parse_kind(raw: Option<&str>) -> Result<Option<AttachmentKind>, AppError> {
+    let Some(kind) = raw.map(str::trim).filter(|kind| !kind.is_empty()) else {
+        return Ok(None);
+    };
+    let kind = match kind {
+        "image" => AttachmentKind::Image,
+        "pdf" => AttachmentKind::Pdf,
+        "audio" => AttachmentKind::Audio,
+        "video" => AttachmentKind::Video,
+        "file" => AttachmentKind::File,
+        other => {
+            return Err(AppError::with_detail(
+                ErrorCode::InvalidQuery,
+                "unknown attachment kind",
+                other,
+            ))
+        }
+    };
+    Ok(Some(kind))
+}
+
+/// Convert a non-negative wire size bound, rejecting negative values.
+fn parse_size_bound(value: Option<i32>, field: &str) -> Result<Option<u64>, AppError> {
+    match value {
+        None => Ok(None),
+        Some(size) if size < 0 => Err(AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "attachment size filter must not be negative",
+            format!("{field}={size}"),
+        )),
+        Some(size) => Ok(Some(size as u64)),
+    }
+}
+
+impl AttachmentFilterDto {
+    /// Turn the wire filter into the core filter, validating enum spellings and
+    /// size bounds.
+    fn to_core(&self) -> Result<core_attach::AttachmentFilter, AppError> {
+        Ok(core_attach::AttachmentFilter {
+            node_id: self.node_id.map(i64::from),
+            kind: parse_kind(self.kind.as_deref())?,
+            min_size: parse_size_bound(self.min_size, "min_size")?,
+            max_size: parse_size_bound(self.max_size, "max_size")?,
+            offset: self.offset.unwrap_or(0),
+            limit: self.limit.unwrap_or(0),
+        })
+    }
+}
+
+/// List attachments with optional note/kind/size filters and paging.
+///
+/// Returns the page plus the total match count, so the UI can page without a
+/// second round-trip. An unknown `kind` is `INVALID_QUERY`.
+#[tauri::command]
+pub fn list_attachments(
+    db_path: String,
+    filter: Option<AttachmentFilterDto>,
+) -> Result<AttachmentListDto, AppError> {
+    let filter = filter.unwrap_or_default().to_core()?;
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let list = core_manage::list_attachments(&conn, &filter).map_err(map_attachment_error)?;
+    Ok(list.into())
+}
+
+/// Find attachments whose row/file relationship is broken in either direction.
+#[tauri::command]
+pub fn find_orphan_attachments(db_path: String) -> Result<OrphanReportDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let report = core_manage::find_orphan_attachments(&conn, vault_root(&db_path))
+        .map_err(map_attachment_error)?;
+    Ok(report.into())
+}
+
+/// Remove untracked files, or (with `dry_run`) only report them.
+///
+/// Rows whose stored file is missing are reported in `missing` and are never
+/// deleted from the database.
+#[tauri::command]
+pub fn cleanup_orphans(db_path: String, dry_run: bool) -> Result<CleanupResultDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let outcome = core_manage::cleanup_orphans(&conn, vault_root(&db_path), dry_run)
+        .map_err(map_attachment_error)?;
+    Ok(outcome.into())
+}
+
+/// Group attachments by content hash and return the groups with several rows.
+#[tauri::command]
+pub fn list_duplicate_attachments(db_path: String) -> Result<Vec<DuplicateGroupDto>, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let groups = core_manage::duplicate_groups(&conn).map_err(map_attachment_error)?;
+    Ok(groups.into_iter().map(DuplicateGroupDto::from).collect())
 }

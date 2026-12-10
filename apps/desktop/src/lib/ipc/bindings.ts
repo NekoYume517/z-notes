@@ -138,6 +138,24 @@ export const commands = {
 	 * so an oversized file is rejected without loading it into memory.
 	 */
 	importAttachmentFromPath: (dbPath: string, noteId: number, sourcePath: string, options?: InvokeOptions) => typedError<AttachmentDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("import_attachment_from_path", { dbPath, noteId, sourcePath }, options)),
+	/**
+	 * List attachments with optional note/kind/size filters and paging.
+	 * 
+	 * Returns the page plus the total match count, so the UI can page without a
+	 * second round-trip. An unknown `kind` is `INVALID_QUERY`.
+	 */
+	listAttachments: (dbPath: string, filter: AttachmentFilterDto_Deserialize | null, options?: InvokeOptions) => typedError<AttachmentListDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_attachments", { dbPath, filter }, options)),
+	/** Find attachments whose row/file relationship is broken in either direction. */
+	findOrphanAttachments: (dbPath: string, options?: InvokeOptions) => typedError<OrphanReportDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("find_orphan_attachments", { dbPath }, options)),
+	/**
+	 * Remove untracked files, or (with `dry_run`) only report them.
+	 * 
+	 * Rows whose stored file is missing are reported in `missing` and are never
+	 * deleted from the database.
+	 */
+	cleanupOrphans: (dbPath: string, dryRun: boolean, options?: InvokeOptions) => typedError<CleanupResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("cleanup_orphans", { dbPath, dryRun }, options)),
+	/** Group attachments by content hash and return the groups with several rows. */
+	listDuplicateAttachments: (dbPath: string, options?: InvokeOptions) => typedError<DuplicateGroupDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_duplicate_attachments", { dbPath }, options)),
 };
 
 /** Built-in Tauri events */
@@ -283,6 +301,122 @@ export type AttachmentDto_Serialize = {
 	deduplicated: boolean,
 };
 
+/**  One attachment row as the manager exposes it. */
+export type AttachmentEntryDto = AttachmentEntryDto_Serialize | AttachmentEntryDto_Deserialize;
+
+/**  One attachment row as the manager exposes it. */
+export type AttachmentEntryDto_Deserialize = {
+	id: number,
+	uid: string,
+	node_id: number,
+	/**  Content hash (BLAKE3 for imports). */
+	hash: string,
+	mime?: string | null,
+	/**  Size in bytes. */
+	size: number,
+	/**  Vault-relative stored path. */
+	path: string,
+	/**  Final path component of `path`. */
+	filename: string,
+	created_at: string,
+};
+
+/**  One attachment row as the manager exposes it. */
+export type AttachmentEntryDto_Serialize = {
+	id: number,
+	uid: string,
+	node_id: number,
+	/**  Content hash (BLAKE3 for imports). */
+	hash: string,
+	mime: string | null,
+	/**  Size in bytes. */
+	size: number,
+	/**  Vault-relative stored path. */
+	path: string,
+	/**  Final path component of `path`. */
+	filename: string,
+	created_at: string,
+};
+
+/**
+ *  Wire filter for the attachment list.
+ * 
+ *  Every field is optional: an omitted field does not narrow the result, and
+ *  `offset`/`limit` default to `0` (start / manager default page size).
+ */
+export type AttachmentFilterDto = AttachmentFilterDto_Serialize | AttachmentFilterDto_Deserialize;
+
+/**
+ *  Wire filter for the attachment list.
+ * 
+ *  Every field is optional: an omitted field does not narrow the result, and
+ *  `offset`/`limit` default to `0` (start / manager default page size).
+ */
+export type AttachmentFilterDto_Deserialize = {
+	/**  Only attachments referenced by this note. */
+	node_id?: number | null,
+	/**  `image` | `pdf` | `audio` | `video` | `file`. */
+	kind?: string | null,
+	/**  Minimum size in bytes (inclusive; must not be negative). */
+	min_size?: number | null,
+	/**  Maximum size in bytes (inclusive; must not be negative). */
+	max_size?: number | null,
+	/**  Rows to skip from the start of the filtered result. */
+	offset?: number | null,
+	/**  Maximum rows in the page (`0` uses the manager default). */
+	limit?: number | null,
+};
+
+/**
+ *  Wire filter for the attachment list.
+ * 
+ *  Every field is optional: an omitted field does not narrow the result, and
+ *  `offset`/`limit` default to `0` (start / manager default page size).
+ */
+export type AttachmentFilterDto_Serialize = {
+	/**  Only attachments referenced by this note. */
+	node_id: number | null,
+	/**  `image` | `pdf` | `audio` | `video` | `file`. */
+	kind: string | null,
+	/**  Minimum size in bytes (inclusive; must not be negative). */
+	min_size: number | null,
+	/**  Maximum size in bytes (inclusive; must not be negative). */
+	max_size: number | null,
+	/**  Rows to skip from the start of the filtered result. */
+	offset: number | null,
+	/**  Maximum rows in the page (`0` uses the manager default). */
+	limit: number | null,
+};
+
+/**  One page of the filtered attachment list. */
+export type AttachmentListDto = AttachmentListDto_Serialize | AttachmentListDto_Deserialize;
+
+/**  One page of the filtered attachment list. */
+export type AttachmentListDto_Deserialize = {
+	items: AttachmentEntryDto_Deserialize[],
+	/**  Rows matching the filter across all pages. */
+	total: number,
+	/**  Offset this page started at. */
+	offset: number,
+	/**  Effective page size. */
+	limit: number,
+	/**  Whether another page exists after this one. */
+	has_more: boolean,
+};
+
+/**  One page of the filtered attachment list. */
+export type AttachmentListDto_Serialize = {
+	items: AttachmentEntryDto_Serialize[],
+	/**  Rows matching the filter across all pages. */
+	total: number,
+	/**  Offset this page started at. */
+	offset: number,
+	/**  Effective page size. */
+	limit: number,
+	/**  Whether another page exists after this one. */
+	has_more: boolean,
+};
+
 /**  An attribute (property) definition. */
 export type AttributeDto = {
 	id: number,
@@ -304,6 +438,68 @@ export type BacklinkDto = {
 	note_title: string,
 	/**  Raw `[[target]]` text used by the source link. */
 	target: string,
+};
+
+/**  One untracked file that could not be deleted. */
+export type CleanupFailureDto = {
+	path: string,
+	reason: string,
+};
+
+/**  Outcome of a cleanup pass (real or dry-run). */
+export type CleanupResultDto = CleanupResultDto_Serialize | CleanupResultDto_Deserialize;
+
+/**  Outcome of a cleanup pass (real or dry-run). */
+export type CleanupResultDto_Deserialize = {
+	/**  Whether this was a rehearsal (nothing was deleted). */
+	dry_run: boolean,
+	/**  Files with no row (would be / were deleted). */
+	untracked: UntrackedFileDto[],
+	/**  Rows whose file is missing (never auto-deleted). */
+	missing: AttachmentEntryDto_Deserialize[],
+	/**  Vault-relative paths actually removed (empty for a dry run). */
+	removed: string[],
+	/**  Files that could not be removed, with the reason. */
+	failed: CleanupFailureDto[],
+};
+
+/**  Outcome of a cleanup pass (real or dry-run). */
+export type CleanupResultDto_Serialize = {
+	/**  Whether this was a rehearsal (nothing was deleted). */
+	dry_run: boolean,
+	/**  Files with no row (would be / were deleted). */
+	untracked: UntrackedFileDto[],
+	/**  Rows whose file is missing (never auto-deleted). */
+	missing: AttachmentEntryDto_Serialize[],
+	/**  Vault-relative paths actually removed (empty for a dry run). */
+	removed: string[],
+	/**  Files that could not be removed, with the reason. */
+	failed: CleanupFailureDto[],
+};
+
+/**  Rows sharing one content hash (one payload referenced several times). */
+export type DuplicateGroupDto = DuplicateGroupDto_Serialize | DuplicateGroupDto_Deserialize;
+
+/**  Rows sharing one content hash (one payload referenced several times). */
+export type DuplicateGroupDto_Deserialize = {
+	hash: string,
+	/**  Payload size in bytes. */
+	size: number,
+	/**  Distinct stored paths in the group (sorted). */
+	paths: string[],
+	/**  Every row in the group, ordered by id. */
+	attachments: AttachmentEntryDto_Deserialize[],
+};
+
+/**  Rows sharing one content hash (one payload referenced several times). */
+export type DuplicateGroupDto_Serialize = {
+	hash: string,
+	/**  Payload size in bytes. */
+	size: number,
+	/**  Distinct stored paths in the group (sorted). */
+	paths: string[],
+	/**  Every row in the group, ordered by id. */
+	attachments: AttachmentEntryDto_Serialize[],
 };
 
 /**
@@ -535,6 +731,25 @@ export type OcrResultDto = {
 	indexed: boolean,
 };
 
+/**  Both orphan directions found against the vault's disk. */
+export type OrphanReportDto = OrphanReportDto_Serialize | OrphanReportDto_Deserialize;
+
+/**  Both orphan directions found against the vault's disk. */
+export type OrphanReportDto_Deserialize = {
+	/**  Rows whose stored file is missing (reported only). */
+	missing: AttachmentEntryDto_Deserialize[],
+	/**  Files under `assets/` with no row. */
+	untracked: UntrackedFileDto[],
+};
+
+/**  Both orphan directions found against the vault's disk. */
+export type OrphanReportDto_Serialize = {
+	/**  Rows whose stored file is missing (reported only). */
+	missing: AttachmentEntryDto_Serialize[],
+	/**  Files under `assets/` with no row. */
+	untracked: UntrackedFileDto[],
+};
+
 /**  Structured result returned by [`ping`]. */
 export type PingResponse = {
 	/**  Echoes back a human-readable `pong: <name>` message. */
@@ -595,6 +810,14 @@ export type TreeEntryDto_Serialize = {
 export type UnresolvedLinkDto = {
 	target: string,
 	block_uid: string,
+};
+
+/**  A file under an `assets/` directory with no database row. */
+export type UntrackedFileDto = {
+	/**  Vault-relative path with `/` separators. */
+	path: string,
+	/**  Size in bytes (saturates at `i32::MAX`, far above any imported file). */
+	size: number,
 };
 
 /**  One attribute value within a query row. */
