@@ -41,6 +41,14 @@
   let failed = $state(false);
 
   let issueNames = $derived([...new Set(issues.map((issue) => issue.name))]);
+  /**
+   * True when the bridge fell back to keeping the note's original text because
+   * the shared serializer could not re-parse its own output to the same
+   * document. That fallback is *not* a degradation — the source view shows the
+   * original bytes and switching back re-parses them unchanged — so the notice
+   * must say "preserved", not "becomes plain text".
+   */
+  let hasLossy = $derived(issues.some((issue) => issue.kind === 'lossy_roundtrip'));
 
   onMount(() => {
     let disposed = false;
@@ -93,7 +101,11 @@
 
   {#if issues.length > 0}
     <p class="notice" role="status">
-      源码无法完整表示 {issueNames.join('、')}，切换回富文本时这部分会变成普通文本。
+      {#if hasLossy}
+        本笔记有部分结构无法在源码中逐字还原，已保留原始文本；切换回富文本时这部分不会被改写。
+      {:else}
+        源码无法完整表示 {issueNames.join('、')}，切换回富文本时这些内容会以文本形式保留。
+      {/if}
     </p>
   {/if}
 </section>

@@ -8,7 +8,8 @@
    * `onDocChange` — the host applies the returned document to its editor view.
    *
    * This component is loaded through `./lazy` (`import('./SourceMode.svelte')`),
-   * so neither it nor the textarea enters the first-paint bundle.
+   * so neither it nor the CodeMirror runtime it reaches (via `./lazy`) enters
+   * the first-paint bundle.
    */
   import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
   import type { Node as PMNode } from 'prosemirror-model';
@@ -317,7 +318,7 @@
       {sourceMode ? '富文本' : '源码'}
     </button>
     {#if sourceMode && issues.length > 0}
-      <span class="hint" role="status">部分内容在源码中已降级为文本</span>
+      <span class="hint" role="status">部分内容源码未能逐字表示</span>
     {/if}
   </div>
 

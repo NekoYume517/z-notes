@@ -156,6 +156,107 @@ describe('table cells escape only what a cell needs', () => {
   });
 });
 
+/** Build a one-cell table document whose cell is a single paragraph of `text`. */
+function singleCellDoc(text: string): PMNode {
+  const cell = editorSchema.nodes.table_cell.create(null, [
+    editorSchema.nodes.paragraph.create(null, [editorSchema.text(text)]),
+  ]);
+  return editorSchema.nodes.doc.create(null, [
+    editorSchema.nodes.table.create(null, [
+      editorSchema.nodes.table_row.create(null, [cell]),
+    ]),
+  ]);
+}
+
+/** Visible text of the first cell of a one-row table document. */
+function firstCellText(doc: PMNode): string {
+  return doc.child(0).child(0).child(0).textContent;
+}
+
+describe('table cells keep a literal backslash before a pipe', () => {
+  it('round-trips `a\\|b` through the source view and is a fixed point', () => {
+    // The visible cell text has one backslash directly before a pipe. The table
+    // splitter removes one backslash per `\|` and the inline parser halves a
+    // backslash run, so the escaped spelling is an odd run of `2r + 1 = 3`.
+    const text = `a${bs()}|b`;
+    const once = editorDocToSourceMarkdown(singleCellDoc(text)).markdown;
+    expect(once).toBe(`| a${bs(3)}|b |\n| --- |\n`);
+
+    const back = sourceMarkdownToEditorDoc(once).doc;
+    expect(firstCellText(back)).toBe(text);
+    expect(editorDocToSourceMarkdown(back).markdown).toBe(once);
+  });
+
+  it('keeps two literal backslashes before the pipe', () => {
+    const text = `a${bs(2)}|b`;
+    const once = editorDocToSourceMarkdown(singleCellDoc(text)).markdown;
+    const back = sourceMarkdownToEditorDoc(once).doc;
+    expect(firstCellText(back)).toBe(text);
+    expect(editorDocToSourceMarkdown(back).markdown).toBe(once);
+  });
+
+  it('keeps an escaped pipe stable when reading source text', () => {
+    const input = `| A |\n| --- |\n| a${bs()}|b |\n`;
+    expect(markdownOf(input)).toBe(input);
+    expect(markdownOf(markdownOf(input))).toBe(input);
+  });
+});
+
+describe('table cells keep a literal <br>', () => {
+  it('round-trips a cell whose text is literally `<br>` instead of a break', () => {
+    const text = 'a<br>b';
+    const once = editorDocToSourceMarkdown(singleCellDoc(text)).markdown;
+    // Escaped with one backslash so the reader does not split on it.
+    expect(once).toBe(`| a${bs()}<br>b |\n| --- |\n`);
+
+    const back = sourceMarkdownToEditorDoc(once).doc;
+    expect(firstCellText(back)).toBe(text);
+    expect(editorDocToSourceMarkdown(back).markdown).toBe(once);
+  });
+
+  it('escapes self-closing and upper-case variants too', () => {
+    for (const br of ['<br/>', '<br />', '<BR>']) {
+      const text = `a${br}b`;
+      const once = editorDocToSourceMarkdown(singleCellDoc(text)).markdown;
+      const back = sourceMarkdownToEditorDoc(once).doc;
+      expect(firstCellText(back), br).toBe(text);
+      expect(editorDocToSourceMarkdown(back).markdown, br).toBe(once);
+    }
+  });
+
+  it('keeps a literal backslash in front of a literal <br>', () => {
+    const text = `a${bs()}<br>b`;
+    const once = editorDocToSourceMarkdown(singleCellDoc(text)).markdown;
+    const back = sourceMarkdownToEditorDoc(once).doc;
+    expect(firstCellText(back)).toBe(text);
+    expect(editorDocToSourceMarkdown(back).markdown).toBe(once);
+  });
+
+  it('still turns an unescaped <br> into the block separator', () => {
+    const input = `| a<br>b |\n| --- |\n`;
+    const cell = sourceMarkdownToEditorDoc(input).doc.child(0).child(0).child(0);
+    // One paragraph: text `a`, a hard break, text `b`.
+    expect(cell.childCount).toBe(1);
+    const paragraph = cell.child(0);
+    expect(paragraph.childCount).toBe(3);
+    expect(paragraph.child(0).textContent).toBe('a');
+    expect(paragraph.child(1).type.name).toBe('hard_break');
+    expect(paragraph.child(2).textContent).toBe('b');
+  });
+});
+
+describe('table cells keep a pipe inside inline code', () => {
+  it('round-trips `a|b` written as an escaped pipe inside code', () => {
+    const input = `| A |\n| --- |\n| ${bt}a${bs()}|b${bt} |\n`;
+    expect(markdownOf(input)).toBe(input);
+    expect(markdownOf(markdownOf(input))).toBe(input);
+
+    const cell = docOf(input).child(0).child(1).child(0);
+    expect(cell.textContent).toBe('a|b');
+  });
+});
+
+
 describe('raw HTML survives the source bridge', () => {
   it('writes an html block back verbatim instead of dropping it', () => {
     const input = `<div class="note">\n  <p>Hello</p>\n</div>\n`;

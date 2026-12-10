@@ -7,7 +7,7 @@
  *
  * ```
  * enter(doc)  -> markdown = docToSourceMarkdown(doc)   (rich -> source)
- * update(text)                                        (typing in the textarea)
+ * update(text)                                        (typing in the source editor)
  * exit()      -> doc = sourceMarkdownToEditorDoc(text) (source -> rich)
  * ```
  *

@@ -40,9 +40,11 @@
  * Known normalisations (content preserved, spelling not): block spacing becomes
  * one blank line (including between the blocks of a list item, where the
  * serializer is told explicitly which siblings need one — see
- * {@link spacedListBlocks}), list markers become `-` / `.`, fences become
- * ``````, and a table's alignment row becomes `---` because the editor schema
- * stores no alignment. Raw HTML is carried as an opaque `html_block` in both
+ * {@link spacedListBlocks}), list markers become `-` / `.`, a code block keeps
+ * the fence it was read with and grows it when its content would close a
+ * shorter one (see {@link fenceFor}), and a table's alignment row becomes
+ * `---` because the editor schema stores no alignment. Raw HTML is carried as
+ * an opaque `html_block` in both
  * directions, so it survives the switch byte-for-byte; footnote definitions
  * come back as text paragraphs and are reported in `issues`.
  *
@@ -356,7 +358,14 @@ function gfmRow(cells: readonly string[]): string {
   return `| ${cells.join(' | ')} |`;
 }
 
-/** Serialize one cell's blocks as inline Markdown, joined with `<br>`. */
+/**
+ * Serialize one cell's blocks as inline Markdown, joined with `<br>`.
+ *
+ * A literal `<br>` in a cell is indistinguishable from the `<br>` separator
+ * this join writes, so each block's text first escapes its own `<br>` runs (see
+ * {@link escapeLiteralBr}); only the join separators reach {@link escapeCell}
+ * unescaped and are split back into blocks on the way in.
+ */
 function cellToMarkdown(cell: PMNode): string {
   const parts: string[] = [];
   cell.forEach((block) => {
@@ -365,27 +374,61 @@ function cellToMarkdown(cell: PMNode): string {
       const doc = mdSchema.nodes.doc.create(null, [paragraph]);
       // Inline context: the cell's text does not start a block, so `# foo` or
       // `1. foo` must stay literal instead of gaining a block escape.
-      parts.push(serializeMarkdown(doc, { inline: true }).replace(/\n$/, ''));
+      parts.push(escapeLiteralBr(serializeMarkdown(doc, { inline: true }).replace(/\n$/, '')));
     } else {
-      parts.push(block.textContent);
+      parts.push(escapeLiteralBr(block.textContent));
     }
   });
   return escapeCell(parts.join('<br>'));
 }
 
 /**
+ * Escape `<br>` sequences that are *text*, not a cell's block separator.
+ *
+ * A GFM table cell cannot hold a newline, so the bridge joins a cell's blocks
+ * with `<br>` and splits on it again on the way back. Text that literally reads
+ * `<br>` (e.g. the user typed it) would otherwise be mistaken for that
+ * separator and rewritten as a hard break. Prefixing the `<` with a backslash
+ * tells {@link splitCellSegments} not to split there, and `parseMarkdown` then
+ * resolves `\<` back to a literal `<`, so the visible text is preserved.
+ *
+ * The backslash count follows the same rule as {@link escapeCell}'s pipe case:
+ * to keep `r` literal backslashes in front of the `<`, write an odd run of
+ * `2r + 1`, which the splitter skips and the inline parser halves back to `r`.
+ */
+function escapeLiteralBr(value: string): string {
+  return value.replace(/<br\s*\/?>/gi, (match, offset: number, whole: string) => {
+    let backslashes = 0;
+    let i = offset - 1;
+    while (i >= 0 && whole[i] === '\\') {
+      backslashes += 1;
+      i -= 1;
+    }
+    return `${'\\'.repeat(backslashes + 1)}${match}`;
+  });
+}
+
+/**
  * Make a cell's already-serialized inline Markdown safe for a GFM table row.
  *
- * Inside a cell the *only* character that must be escaped is an unescaped `|`
- * (GFM splits rows before inline parsing, including inside code spans). The old
- * implementation also doubled every backslash, which rewrote perfectly valid
- * inline Markdown on each pass: `` `a\b` `` became `` `a\\b` ``, and a link
- * title `"say \"hi\""` became `"say \\"hi\\""` and stopped being a link.
+ * Inside a cell the *only* character that must be escaped for the table layer
+ * is an unescaped `|` (GFM splits rows before inline parsing, including inside
+ * code spans). Backslashes are otherwise left alone: doubling every one rewrote
+ * perfectly valid inline Markdown on each pass — `` `a\b` `` became `` `a\\b` ``,
+ * and a link title `"say \"hi\""` became `"say \\"hi\\""` and stopped being a
+ * link.
  *
- * The rule here is the CommonMark one and is idempotent: a `|` is escaped
- * unless it is already preceded by an odd number of backslashes; backslashes
- * themselves are never touched. Newlines separate the cell's blocks and become
- * the `<br>` the reader splits on again.
+ * A literal `\` immediately before a `|` needs care, because two layers remove
+ * backslashes: the table splitter turns `\|` into `|`, then the inline parser
+ * turns `\\` into one backslash (and `\|` into `|`). To leave `r` literal
+ * backslashes in front of the pipe after both layers, write an odd run of
+ * `2r + 1`: the splitter removes one, leaving `2r`, and the inline parser
+ * halves that to `r` (`floor(2r / 2)`). For an unescaped pipe (`r = 0`) this is
+ * the familiar single `\|`. {@link escapeLiteralBr} uses the same parity trick
+ * for a literal `<br>`.
+ *
+ * Newlines separate the cell's blocks and become the `<br>` the reader splits
+ * on again.
  */
 function escapeCell(value: string): string {
   let out = '';
@@ -397,8 +440,8 @@ function escapeCell(value: string): string {
       continue;
     }
     if (ch === '|') {
-      if (backslashes % 2 === 0) out += '\\';
-      out += ch;
+      // Emit `backslashes + 1` more so the run before the pipe is `2r + 1`.
+      out += `${'\\'.repeat(backslashes + 1)}|`;
       backslashes = 0;
       continue;
     }
@@ -709,9 +752,36 @@ function splitGfmRow(line: string): string[] {
   return cells;
 }
 
+/**
+ * Split a cell's text on its `<br>` block separators, skipping escaped ones.
+ *
+ * {@link escapeLiteralBr} writes a literal `<br>` with an odd number of
+ * backslashes in front of the `<`, which must stay text instead of becoming a
+ * hard break; only an even run (normally none) marks a real separator.
+ */
+function splitCellSegments(text: string): string[] {
+  const matcher = /<br\s*\/?>/gi;
+  const segments: string[] = [];
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = matcher.exec(text)) !== null) {
+    let backslashes = 0;
+    let i = match.index - 1;
+    while (i >= 0 && text[i] === '\\') {
+      backslashes += 1;
+      i -= 1;
+    }
+    if (backslashes % 2 === 1) continue;
+    segments.push(text.slice(last, match.index));
+    last = match.index + match[0].length;
+  }
+  segments.push(text.slice(last));
+  return segments;
+}
+
 /** Parse a cell's inline Markdown; `<br>` separates the blocks we joined. */
 function cellInline(text: string, issues: SourceIssue[]): PMNode[] {
-  const segments = text.split(/<br\s*\/?>/i);
+  const segments = splitCellSegments(text);
   const out: PMNode[] = [];
   segments.forEach((segment, index) => {
     if (index > 0) out.push(editorSchema.nodes.hard_break.create());
