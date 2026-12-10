@@ -906,7 +906,7 @@
       "id": "N37",
       "title": "附件 OCR（可选）",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "图片/PDF 文本提取并写入 FTS，供全文检索",
       "contract": "feature ocr（默认关闭）提供可注入的 OcrEngine trait 与 extract_text 管线；成功文本写入 FTS 供检索；引擎失败/缺失时降级且不阻塞笔记保存；真实识别实现放独立 feature（如 ocr-ocrs，需外部模型），验收不依赖它；测试用假引擎证明入库、可检索与降级三条路径",
       "files": [
@@ -927,7 +927,7 @@
       ],
       "accept": "cargo test -p znotes-core --test ocr --features ocr",
       "commit": "",
-      "note": "返工派发：可注入 OcrEngine + FTS 入库 + 降级三路径测试",
+      "note": "返工提交 de5e885：可注入 OcrEngine、限时管线、三条测试路径；ocr 8 passed、feature 组合编译通过",
       "parent": "N10"
     },
     {
@@ -1093,7 +1093,8 @@
         "apps/desktop/src/lib/features/editor/nodeviews/**",
         "apps/desktop/src/lib/features/editor/attachment.ts",
         "apps/desktop/src-tauri/tauri.conf.json",
-        "apps/desktop/src-tauri/capabilities/**"
+        "apps/desktop/src-tauri/capabilities/**",
+        "apps/desktop/src-tauri/Cargo.toml"
       ],
       "readonly": [],
       "deps": [
