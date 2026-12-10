@@ -1160,7 +1160,7 @@
       "id": "N48",
       "title": "笔记目录命令与附件 Markdown 往返",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "为编辑器提供 noteDir，并让附件节点能保存进 Markdown 不丢失",
       "contract": "提供返回笔记 vault 相对目录（note_directory）的命令或字段，与 attachments.rs 的 note_directory 规则一致（slugify 规则统一）；附件节点在 Markdown 有稳定表示并能往返（parse/serialize 对称，未知语法保留）；补往返 fixtures 与目录一致性测试",
       "files": [
@@ -1187,7 +1187,7 @@
       ],
       "accept": "cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "",
-      "note": "返工提交 51569eb：链接走 renderDestination、附件新增 caption、文件夹恒写 _index.md；core 127 passed、editor 318 passed、端到端导出导入测试通过"
+      "note": "返工2：尖括号判定规则"
     },
     {
       "id": "N49",
