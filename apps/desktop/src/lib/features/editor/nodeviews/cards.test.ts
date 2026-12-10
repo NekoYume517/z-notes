@@ -149,6 +149,51 @@ describe('attachment card kinds', () => {
   });
 });
 
+describe('attachment caption', () => {
+  it('shows a read-only caption line under the card metadata', () => {
+    const node = attachment({
+      href: 'assets/report.pdf',
+      filename: 'report.pdf',
+      mime: '',
+      caption: 'Weekly report',
+    });
+    const { dom } = view(node, { resolveAsset });
+
+    const caption = dom.querySelector('.znote-attachment-caption');
+    expect(caption?.textContent).toBe('Weekly report');
+    // Exposed on the element too, so CSS can reveal it on hover and tests can
+    // assert the node actually reached the view (not just the DOM text).
+    expect(dom.getAttribute('data-caption')).toBe('Weekly report');
+    expect(dom.title).toBe('report.pdf — Weekly report');
+    expect(dom.textContent).toContain('report.pdf');
+  });
+
+  it('leaves the card markup unchanged when there is no caption', () => {
+    const node = attachment({ href: 'assets/a.zip', filename: 'a.zip' });
+    const { dom } = view(node, { resolveAsset });
+
+    expect(dom.querySelector('.znote-attachment-caption')).toBeNull();
+    expect(dom.hasAttribute('data-caption')).toBe(false);
+    expect(dom.title).toBe('a.zip');
+  });
+
+  it('updates the caption in place when the node changes', () => {
+    const node = attachment({ href: 'assets/a.pdf', filename: 'a.pdf', caption: '旧说明' });
+    const nodeView = view(node);
+    const next = attachment({ href: 'assets/a.pdf', filename: 'a.pdf', caption: '新说明' });
+
+    expect(nodeView.update?.(next, [], DecorationSet.empty)).toBe(true);
+    expect(nodeView.dom.querySelector('.znote-attachment-caption')?.textContent).toBe(
+      '新说明',
+    );
+    expect(nodeView.dom.getAttribute('data-caption')).toBe('新说明');
+
+    const cleared = attachment({ href: 'assets/a.pdf', filename: 'a.pdf' });
+    expect(nodeView.update?.(cleared, [], DecorationSet.empty)).toBe(true);
+    expect(nodeView.dom.querySelector('.znote-attachment-caption')).toBeNull();
+  });
+});
+
 describe('image node view', () => {
   function image(attrs: Record<string, unknown>): PMNode {
     return editorSchema.nodes.image.create({ src: '', alt: '', title: null, ...attrs });

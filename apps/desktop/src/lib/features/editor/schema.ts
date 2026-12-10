@@ -172,13 +172,22 @@ const nodes: Record<string, NodeSpec> = {
       href: { default: '' },
       filename: { default: '' },
       mime: { default: '' },
+      /** Non-MIME title slot from Markdown (N48); never written alongside `mime`. */
+      caption: { default: '' },
       size: { default: null },
     },
-    toDOM: (node): DOMOutputSpec => [
-      'span',
-      { class: 'znote-attachment', 'data-filename': String(node.attrs.filename ?? '') },
-      String(node.attrs.filename ?? ''),
-    ],
+    toDOM: (node): DOMOutputSpec => {
+      const filename = String(node.attrs.filename ?? '');
+      const caption = String(node.attrs.caption ?? '');
+      const attrs: Record<string, string> = {
+        class: 'znote-attachment',
+        'data-filename': filename,
+      };
+      // Keep the static fallback identical to before when there is no caption,
+      // but never lose one that the Markdown layer carried in.
+      if (caption.length > 0) attrs['data-caption'] = caption;
+      return ['span', attrs, filename];
+    },
   },
 };
 

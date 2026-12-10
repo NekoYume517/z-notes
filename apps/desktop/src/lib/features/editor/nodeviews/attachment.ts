@@ -1,14 +1,18 @@
 /**
  * Node view for `attachment` (N13, media cards N45).
  *
- * The node is an inline atom carrying `href` / `filename` / `mime` / `size`.
- * The view derives the card kind from those attributes (via `cardMeta`) and
- * renders:
+ * The node is an inline atom carrying `href` / `filename` / `mime` / `caption`
+ * / `size`. The view derives the card kind from those attributes (via
+ * `cardMeta`) and renders:
  *
  * * PDF   — an `<embed type="application/pdf">` preview plus an "打开" link;
  * * audio — a native `<audio controls>` element;
  * * video — a native `<video controls>` element;
  * * other — the compact file chip used before N45.
+ *
+ * A non-empty `caption` (the non-MIME Markdown title, N48/N54) is shown as a
+ * read-only line under the card metadata, so it is visible while editing and
+ * on hover rather than only living in the document JSON.
  *
  * The stored `href` stays relative; only the rendered element gets the resolved
  * `asset:` URL. Styling lives in Editor.svelte behind `.znote-attachment`.
@@ -104,6 +108,7 @@ export function createAttachmentNodeView(
     const filename = String(next.attrs.filename ?? '') || '附件';
     const mime = String(next.attrs.mime ?? '');
     const href = String(next.attrs.href ?? '');
+    const caption = String(next.attrs.caption ?? '');
     const rawSize = next.attrs.size;
     const size = typeof rawSize === 'number' ? rawSize : null;
     const meta = cardMeta({ filename, mime, size, href });
@@ -111,7 +116,9 @@ export function createAttachmentNodeView(
 
     dom.dataset.kind = meta.kind;
     dom.dataset.filename = filename;
-    dom.title = filename;
+    if (caption.length > 0) dom.dataset.caption = caption;
+    else delete dom.dataset.caption;
+    dom.title = caption.length > 0 ? `${filename} — ${caption}` : filename;
 
     const icon = document.createElement('span');
     icon.className = 'znote-attachment-icon';
@@ -130,6 +137,13 @@ export function createAttachmentNodeView(
     subtitle.textContent = meta.subtitle;
 
     body.append(name, subtitle);
+
+    if (caption.length > 0) {
+      const captionEl = document.createElement('span');
+      captionEl.className = 'znote-attachment-caption';
+      captionEl.textContent = caption;
+      body.append(captionEl);
+    }
 
     const children: Node[] = [icon, body];
     const media = mediaElement(meta.kind, url);

@@ -602,6 +602,8 @@ export function buildAttachmentNode(attachment: AttachmentDto, schema: Schema): 
     href: attachment.href,
     filename: attachment.filename,
     mime: attachment.mime ?? '',
+    // Imported files carry no caption yet; the Markdown adapter fills it in.
+    caption: '',
     size: attachment.size,
   });
 }
