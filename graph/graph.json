@@ -1191,7 +1191,7 @@
       "id": "N49",
       "title": "修复 size-gate 取包路径导致门禁静默跳过",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让 CI 的安装包体积门禁真正生效，而不是找不到包就 exit 0",
       "contract": "bench-size 的 --bundle 支持递归查找（或上传侧收窄为单一祖先路径），使 CI 下载后的嵌套路径能被找到；找不到安装包时以 --require-installer 模式 fail 而非静默 skip；补脚本测试：嵌套目录能命中、空目录在 require 模式下 exit 1",
       "files": [
@@ -1205,7 +1205,7 @@
       ],
       "accept": "node scripts/bench-size.mjs --bundle target/release-measure/release/bundle/nsis --require-installer",
       "commit": "",
-      "note": "派发：递归查找与 require 模式"
+      "note": "提交 17c2197：递归查找（深度 6）+ --require-installer + CI 上传收窄单路径；6 个脚本测试、缺包 exit 1 实测"
     },
     {
       "id": "N50",
