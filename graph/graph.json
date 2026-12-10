@@ -725,7 +725,7 @@
       "id": "N29",
       "title": "同步服务端与 Docker 部署",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现 axum WebSocket 同步服务端、持久化、健康检查与 compose 部署",
       "contract": "axum WebSocket（实时）；subscribe/update/ack 协议；SQLite/Postgres 持久化；健康检查；docker compose 可起且迁移自动执行；分享端点：匿名 token 访问（无需登录）、默认服务器承载、share token 校验与权限/有效期强制",
       "files": [
@@ -743,8 +743,8 @@
         "N28"
       ],
       "accept": "cargo test -p znotes-server && docker compose -f deploy/docker-compose.yml config",
-      "commit": "",
-      "note": "返工2提交 cfc9398：读路径 catch-up 与 fanout 均校验活性，Hub 每秒扫描过期会话；31 passed，真实二进制冒烟通过",
+      "commit": "cfc9398",
+      "note": "复核通过（三轮）：写/读路径与原子写入均验证；31 tests。每帧校验的缓存优化留给后续",
       "parent": "N28"
     },
     {
@@ -1249,6 +1249,27 @@
       "accept": "node --test scripts/bench-size.test.mjs && python -c \"import yaml;yaml.safe_load(open('.github/workflows/ci.yml'))\"",
       "commit": "",
       "note": "图外任务（N49）"
+    },
+    {
+      "id": "N52",
+      "title": "同步服务端性能与既有 lint 清理",
+      "type": "task",
+      "status": "align",
+      "goal": "降低分享订阅者的每帧校验开销，并修复既有 clippy/fmt 失败",
+      "contract": "share 校验结果按 1s 缓存（与 sweeper 同周期）避免每帧每订阅者一次 SQLite 读，且撤销后最迟 1s 内生效；修复 crates/znotes-core/tests/views.rs:46 的 type_complexity 使 workspace clippy -D warnings 通过；整理新增测试的 rustfmt 偏差（不改动无关文件）",
+      "files": [
+        "apps/server/src/ws.rs",
+        "apps/server/src/share.rs",
+        "crates/znotes-core/tests/views.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N29"
+      ],
+      "accept": "cargo clippy --workspace --all-targets -- -D warnings && cargo test -p znotes-server",
+      "commit": "",
+      "note": "图外任务（N29）",
+      "parent": "N29"
     }
   ]
 }
