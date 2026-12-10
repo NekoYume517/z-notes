@@ -53,6 +53,69 @@ describe('markdown line-ending policy', () => {
   });
 });
 
+describe('data-loss regressions (N58)', () => {
+  it('round-trips a multi-line footnote definition without leaking the mask', () => {
+    const input = 'Text with a note[^1]\n\n[^1]: first line\n    continuation line\n';
+    const doc = parseMarkdown(input);
+    const output = serializeMarkdown(doc);
+    expect(output).toBe(input);
+    expect(output).not.toContain('ZNOTESFOOTDEF');
+
+    // The whole definition, continuation included, is one verbatim raw block.
+    const raw: string[] = [];
+    doc.descendants((node) => {
+      if (node.type.name === 'raw_block') raw.push(String(node.attrs.value));
+      return true;
+    });
+    expect(raw).toEqual(['[^1]: first line\n    continuation line']);
+  });
+
+  it('round-trips a footnote definition with an indented second paragraph', () => {
+    const input = 'Note[^a]\n\n[^a]: first paragraph\n\n    second paragraph\n';
+    expect(serializeMarkdown(parseMarkdown(input))).toBe(input);
+  });
+
+  it('keeps two paragraphs inside one list item separate', () => {
+    // The regression: the blank line was dropped, so a re-parse merged the two
+    // paragraphs and the second one's content changed on every save.
+    const input = '- first\n\n  second\n';
+    const doc = parseMarkdown(input);
+    expect(serializeMarkdown(doc)).toBe(input);
+
+    const list = doc.child(0);
+    const item = list.child(0);
+    expect(item.type.name).toBe('list_item');
+    expect(item.childCount).toBe(2);
+    expect([item.child(0).type.name, item.child(1).type.name]).toEqual([
+      'paragraph',
+      'paragraph',
+    ]);
+  });
+
+  it('keeps a nested list tight against its parent paragraph', () => {
+    // The blank-line rule must be conditional: a nested list written without a
+    // blank line must not gain one (which would make the list loose).
+    const input = '- first\n  - nested\n';
+    expect(serializeMarkdown(parseMarkdown(input))).toBe(input);
+  });
+
+  it('does not grow backslashes in an escaped-bracket image alt', () => {
+    // Each save used to escape the raw label again: `a\[b\]` -> `a\\\[b\\\]`
+    // -> `a\\\\\\[b\\\\\\]`. The alt is now unescaped at parse time.
+    const input = '![a\\[b\\]](x.png)\n';
+    let text = input;
+    for (let i = 0; i < 3; i += 1) text = serializeMarkdown(parseMarkdown(text));
+    expect(text).toBe(input);
+
+    let alt = '';
+    parseMarkdown(input).descendants((node) => {
+      if (node.type.name === 'image') alt = String(node.attrs.alt);
+      return true;
+    });
+    expect(alt).toBe('a[b]');
+  });
+});
+
 describe('unknown syntax is preserved as raw', () => {
   it('keeps a GFM table verbatim in a raw_block node', () => {
     const input = '| A | B |\n| --- | --- |\n| 1 | 2 |\n';

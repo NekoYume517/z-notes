@@ -32,7 +32,7 @@
 import MarkdownIt, { type Token } from 'markdown-it';
 import { Schema, type Mark, type Node as PMNode, type NodeSpec, type MarkSpec } from 'prosemirror-model';
 
-import { isAttachmentHref, mimeFromTitle } from './attachment-markdown';
+import { isAttachmentHref, mimeFromTitle, unescapeLinkText } from './attachment-markdown';
 
 /* -------------------------------------------------------------------------- */
 /* Minimal, reusable ProseMirror schema                                        */
@@ -89,7 +89,19 @@ const nodes: Record<string, NodeSpec> = {
     group: 'block',
   },
 
-  list_item: { content: 'paragraph block*', group: 'block', defining: true },
+  /**
+   * `parsed` marks an item that came from Markdown (as opposed to one built by
+   * the source-mode bridge). Only a parsed item carries meaningful
+   * `blankBefore` values on its blocks; a programmatic item leaves the
+   * schema default (`true`) in place, which the serializer must not read as
+   * "insert a blank line here" — see `serializeListItem`.
+   */
+  list_item: {
+    attrs: { parsed: { default: false } },
+    content: 'paragraph block*',
+    group: 'block',
+    defining: true,
+  },
 
   code_block: {
     attrs: { params: { default: '' }, fence: { default: '```' }, blankBefore },
@@ -202,22 +214,58 @@ function findClosing(tokens: Token[], openIndex: number): number {
 /* -------------------------------------------------------------------------- */
 
 /**
- * Replace single-line footnote definitions with inert placeholder paragraphs so
- * markdown-it cannot consume them as link-reference definitions. Returns the
- * masked source lines plus a marker -> original text map. Line count is
- * preserved so every token `map` still points at the real source lines.
+ * Replace footnote definitions — including their indented continuation lines —
+ * with inert placeholder paragraphs so markdown-it cannot consume them as
+ * link-reference definitions. Returns the masked source lines plus a marker ->
+ * original text map. Line count is preserved so every token `map` still points
+ * at the real source lines.
+ *
+ * A definition continues over every line indented by four spaces or a tab (the
+ * same rule as a list item's content). Blank lines belong to the definition
+ * only when another indented line follows them; trailing blanks separate it
+ * from the next block and are left alone. The whole definition is masked as one
+ * unit because leaving its continuation lines behind would either leak them
+ * into the surrounding paragraph or let markdown-it re-read the body as a
+ * different block. They become empty lines, which markdown-it ignores.
  */
-function maskFootnoteDefinitions(lines: string[]): { lines: string[]; raw: Map<string, string> } {
-  const out: string[] = [];
-  const raw = new Map<string, string>();
-  for (const line of lines) {
-    if (/^\[\^[^\]]+\]:/.test(line)) {
-      const marker = `ZNOTESFOOTDEF${raw.size}Z`;
-      raw.set(marker, line);
-      out.push(marker);
-    } else {
-      out.push(line);
+const FOOTNOTE_DEFINITION = /^\[\^[^\]]+\]:/;
+const FOOTNOTE_CONTINUATION = /^(?: {4}|\t)/;
+
+/** Exclusive end line of the definition starting at `start`. */
+function footnoteDefinitionEnd(lines: string[], start: number): number {
+  let end = start + 1;
+  let i = start + 1;
+  while (i < lines.length) {
+    if (FOOTNOTE_CONTINUATION.test(lines[i])) {
+      i += 1;
+      end = i;
+      continue;
     }
+    if (lines[i].trim() === '') {
+      let next = i + 1;
+      while (next < lines.length && lines[next].trim() === '') next += 1;
+      if (next < lines.length && FOOTNOTE_CONTINUATION.test(lines[next])) {
+        i = next;
+        end = next;
+        continue;
+      }
+    }
+    break;
+  }
+  return end;
+}
+
+function maskFootnoteDefinitions(lines: string[]): { lines: string[]; raw: Map<string, string> } {
+  const out = lines.slice();
+  const raw = new Map<string, string>();
+  for (let start = 0; start < lines.length; start += 1) {
+    if (!FOOTNOTE_DEFINITION.test(lines[start])) continue;
+    const end = footnoteDefinitionEnd(lines, start);
+    const marker = `ZNOTESFOOTDEF${raw.size}Z`;
+    raw.set(marker, lines.slice(start, end).join('\n'));
+    out[start] = marker;
+    for (let i = start + 1; i < end; i += 1) out[i] = '';
+    start = end - 1;
   }
   return { lines: out, raw };
 }
@@ -318,7 +366,9 @@ function convertInline(children: Token[] | null): PMNode[] {
         out.push(
           mdSchema.nodes.image.create({
             src: getAttr(token, 'src') ?? '',
-            alt: token.content,
+            // markdown-it hands back the raw label here (`a\[b\]`), so undo
+            // the escapes before the serializer escapes them again.
+            alt: unescapeLinkText(token.content),
             title: getAttr(token, 'title'),
           }),
         );
@@ -420,7 +470,7 @@ function buildList(ctx: BuildContext, openIndex: number, closeIndex: number, ord
       if (children.length === 0 || children[0].type.name !== 'paragraph') {
         children.unshift(mdSchema.nodes.paragraph.create());
       }
-      items.push(mdSchema.nodes.list_item.create(null, children));
+      items.push(mdSchema.nodes.list_item.create({ parsed: true }, children));
       i = itemClose + 1;
     } else {
       i += 1;
@@ -578,12 +628,16 @@ function detectEol(source: string): string {
 export function parseMarkdown(source: string): PMNode {
   const eol = detectEol(source);
   const normalized = source.replace(/\r\n?/g, '\n');
-  const masked = maskFootnoteDefinitions(normalized.split('\n'));
+  // `sourceLines` stays the original (unmasked) text so `blankBefore` reflects
+  // the real blank-line spacing around a masked footnote definition; the token
+  // maps are still aligned because masking preserves the line count.
+  const sourceLines = normalized.split('\n');
+  const masked = maskFootnoteDefinitions(sourceLines);
   const maskedSource = masked.lines.join('\n');
 
   const env = {};
   const tokens = md.parse(maskedSource, env);
-  const ctx: BuildContext = { tokens, sourceLines: masked.lines };
+  const ctx: BuildContext = { tokens, sourceLines };
 
   const built = buildBlocks(ctx, 0, tokens.length);
   // Re-attach masked footnote definitions as raw blocks (order preserved).

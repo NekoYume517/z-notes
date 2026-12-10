@@ -319,13 +319,15 @@ function filenameOf(href: string): string {
 
 function serializeListItem(item: PMNode, marker: string, ctx: SerializeContext): string {
   const pad = ' '.repeat(marker.length + 1);
+  const children: PMNode[] = [];
   const parts: string[] = [];
   item.forEach((child) => {
+    children.push(child);
     parts.push(serializeBlock(child, ctx));
   });
   if (parts.length === 0) return marker;
 
-  const firstNode = item.child(0);
+  const firstNode = children[0];
   const firstLines = parts[0].split('\n');
   let out: string;
   if (firstNode.type.name === 'paragraph') {
@@ -335,8 +337,19 @@ function serializeListItem(item: PMNode, marker: string, ctx: SerializeContext):
     out = marker;
     out += `\n${indentLines(parts[0], pad)}`;
   }
+  // Between sibling blocks inside one item, a blank line is significant: two
+  // paragraphs need it to stay two (`- first\n\n  second`), while a nested list
+  // directly under the paragraph's text does not (`- first\n  - nested`).
+  //
+  // For a parsed item, the `blankBefore` values hold the source spacing, so
+  // honour them. For a programmatically built item they are only the schema
+  // default (`true`) and say nothing about the author's intent; there the
+  // compact spelling is kept, and callers that need a blank line already write
+  // it as an empty paragraph (the source-mode bridge does exactly that).
+  const keepSpacing = item.attrs.parsed === true;
   for (let i = 1; i < parts.length; i += 1) {
-    out += `\n${indentLines(parts[i], pad)}`;
+    const blank = keepSpacing && children[i].attrs.blankBefore === true;
+    out += `${blank ? '\n\n' : '\n'}${indentLines(parts[i], pad)}`;
   }
   return out;
 }

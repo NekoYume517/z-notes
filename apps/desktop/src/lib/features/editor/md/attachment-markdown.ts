@@ -108,6 +108,38 @@ export function escapeLinkText(text: string): string {
   return text.replace(/[\\[\]]/g, (ch) => `\\${ch}`);
 }
 
+/** ASCII punctuation, the only characters a backslash may escape in CommonMark. */
+const ASCII_PUNCTUATION = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
+
+/**
+ * Resolve CommonMark backslash escapes in a link label / image alt.
+ *
+ * markdown-it keeps the *raw* label on an image token's `content` — for
+ * `![a\[b\]](x.png)` it hands back `a\[b\]`, not the visible `a[b]`. Writing
+ * that raw label through {@link escapeLinkText} escapes every backslash again,
+ * so each save grew another layer of backslashes (`a\\\[b\\\]`, then
+ * `a\\\\\\[b\\\\\\]`, …) and the alt text changed.
+ *
+ * This is the inverse of {@link escapeLinkText} over the CommonMark escape
+ * domain: a backslash before ASCII punctuation yields that punctuation, while a
+ * backslash before anything else is a literal backslash and is kept as-is.
+ * Applying it once, at parse time, gives the serializer the visible text, so
+ * `parse → serialize` is a fixed point and repeated round-trips are stable.
+ */
+export function unescapeLinkText(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length && ASCII_PUNCTUATION.test(text[i + 1])) {
+      out += text[i + 1];
+      i += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 /** Escape text for use in a `"…"` title slot. */
 export function escapeTitle(title: string): string {
   return title.replace(/[\\"]/g, (ch) => `\\${ch}`);
