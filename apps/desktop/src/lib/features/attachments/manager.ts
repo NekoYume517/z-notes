@@ -189,14 +189,34 @@ function unwrap<T>(envelope: Envelope<T>): T {
   return envelope.data;
 }
 
+/** Options for {@link AttachmentManagerApi.cleanupOrphans}. */
+export interface CleanupOrphansOptions {
+  /**
+   * Report only (keep this `true` unless the user has confirmed a deletion).
+   * Defaults to `true`.
+   */
+  dryRun?: boolean;
+  /**
+   * Explicit consent to delete. Defaults to `false`, and is only honoured when
+   * `dryRun` is `false` too: cleanup is destructive, so removal takes two
+   * deliberate signals.
+   */
+  force?: boolean;
+}
+
 /** Every attachment-manager backend call, fully typed. */
 export interface AttachmentManagerApi {
   /** One page of attachments plus the total match count. */
   listAttachments(dbPath: string, filter?: AttachmentFilter): Promise<AttachmentListDto>;
   /** Both orphan directions: rows without files, files without rows. */
   findOrphans(dbPath: string): Promise<OrphanReportDto>;
-  /** Delete untracked files, or only report them when `dryRun` is true. */
-  cleanupOrphans(dbPath: string, dryRun: boolean): Promise<CleanupResultDto>;
+  /**
+   * Suggest orphan cleanup; deletes nothing by default.
+   *
+   * Call with no arguments (or `{ dryRun: true }`) to get the suggestion list,
+   * then repeat with `{ dryRun: false, force: true }` after the user confirms.
+   */
+  cleanupOrphans(dbPath: string, options?: CleanupOrphansOptions): Promise<CleanupResultDto>;
   /** Content-duplicate groups (rows sharing one hash). */
   listDuplicateGroups(dbPath: string): Promise<DuplicateGroupDto[]>;
   /** Aggregate bytes/counts overall, by kind, and by top notes. */
@@ -213,8 +233,11 @@ export function createAttachmentManagerApi(): AttachmentManagerApi {
     async findOrphans(dbPath) {
       return unwrap(await commands.findOrphanAttachments(dbPath));
     },
-    async cleanupOrphans(dbPath, dryRun) {
-      return unwrap(await commands.cleanupOrphans(dbPath, dryRun));
+    async cleanupOrphans(dbPath, options = {}) {
+      const dryRun = options.dryRun ?? true;
+      // A deletion needs both signals; never send `force` with a dry run.
+      const force = dryRun ? false : options.force ?? false;
+      return unwrap(await commands.cleanupOrphans(dbPath, dryRun, force));
     },
     async listDuplicateGroups(dbPath) {
       return unwrap(await commands.listDuplicateAttachments(dbPath));

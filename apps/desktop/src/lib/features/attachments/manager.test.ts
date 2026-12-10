@@ -1,8 +1,9 @@
 // Unit tests for the attachment manager's pure logic (N19): filtering by
 // note/kind/size, content-hash grouping and size formatting.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  createAttachmentManagerApi,
   duplicateRowCount,
   filterAttachments,
   formatSize,
@@ -14,6 +15,9 @@ import {
   type AttachmentFilter,
 } from './manager';
 import type { AttachmentEntryDto } from '../../ipc/bindings';
+
+const { cleanupOrphans } = vi.hoisted(() => ({ cleanupOrphans: vi.fn() }));
+vi.mock('../../ipc/bindings', () => ({ commands: { cleanupOrphans } }));
 
 let nextId = 1;
 
@@ -184,5 +188,42 @@ describe('usageShare', () => {
 
   it('clamps a bucket larger than the total', () => {
     expect(usageShare(150, 100)).toBe(1);
+  });
+});
+
+describe('cleanupOrphans', () => {
+  const emptyReport = {
+    dry_run: true,
+    untracked: [],
+    missing: [],
+    removed: [],
+    failed: [],
+  };
+
+  it('defaults to a dry run with no force', async () => {
+    cleanupOrphans.mockResolvedValue({ status: 'ok', data: emptyReport });
+    const api = createAttachmentManagerApi();
+
+    await api.cleanupOrphans('db');
+    expect(cleanupOrphans).toHaveBeenLastCalledWith('db', true, false);
+
+    await api.cleanupOrphans('db', {});
+    expect(cleanupOrphans).toHaveBeenLastCalledWith('db', true, false);
+  });
+
+  it('never forces a deletion unless the caller opts in twice', async () => {
+    cleanupOrphans.mockResolvedValue({ status: 'ok', data: emptyReport });
+    const api = createAttachmentManagerApi();
+
+    // dryRun=false alone is not consent to delete.
+    await api.cleanupOrphans('db', { dryRun: false });
+    expect(cleanupOrphans).toHaveBeenLastCalledWith('db', false, false);
+
+    // force alone still rehearses; the user must also leave dry run.
+    await api.cleanupOrphans('db', { force: true });
+    expect(cleanupOrphans).toHaveBeenLastCalledWith('db', true, false);
+
+    await api.cleanupOrphans('db', { dryRun: false, force: true });
+    expect(cleanupOrphans).toHaveBeenLastCalledWith('db', false, true);
   });
 });

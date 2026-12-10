@@ -122,6 +122,7 @@ where
     let total = count_active_nodes(conn)?;
     let mut state = ExportState {
         conn,
+        vault_root: crate::attachments::vault_root_for_connection(conn),
         total,
         processed: 0,
         stats: ExportStats::default(),
@@ -133,6 +134,9 @@ where
 /// Mutable state threaded through the recursive walk.
 struct ExportState<'a> {
     conn: &'a Connection,
+    /// Vault root of the open database, used to read vault-relative attachment
+    /// paths. `None` for an in-memory database.
+    vault_root: Option<PathBuf>,
     total: usize,
     processed: usize,
     stats: ExportStats,
@@ -235,7 +239,13 @@ fn render_markdown(node: &Node, body: &str, attrs: &[(String, String)]) -> Strin
 }
 
 /// Copy every attachment of `node` into `<base_dir>/assets/`, reading bytes
-/// from the recorded vault-relative (or absolute) source path.
+/// from the recorded source path.
+///
+/// A relative recorded path is read from the vault root when the database is
+/// file-backed (the importer records vault-relative paths, e.g.
+/// `notes/projects/assets/x.png`); otherwise it is resolved against the
+/// process working directory, which is where hand-written rows historically
+/// pointed.
 fn copy_attachments(
     state: &mut ExportState<'_>,
     node: &Node,
@@ -249,7 +259,11 @@ fn copy_attachments(
     fs::create_dir_all(&assets_dir)?;
 
     for attachment in attachments {
-        let source = PathBuf::from(&attachment.path);
+        let recorded = PathBuf::from(&attachment.path);
+        let source = match (&state.vault_root, recorded.is_absolute()) {
+            (Some(root), false) => root.join(&recorded),
+            _ => recorded,
+        };
         let bytes = match fs::read(&source) {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -311,33 +325,20 @@ fn active_child_count(conn: &Connection, id: i64) -> Result<usize, ExportError> 
 }
 
 /// On-disk file name for a leaf note, including its sort prefix.
+///
+/// The `<sort>-<slug>` component comes from
+/// [`crate::attachments::export_dir_component`] so export and the attachment
+/// reconciler can never disagree about a note's directory.
 fn file_name_for(node: &Node) -> String {
-    format!("{}-{}.md", sort_prefix(node.sort), sanitize(&node.title))
+    format!(
+        "{}.md",
+        crate::attachments::export_dir_component(node.sort, &node.title)
+    )
 }
 
 /// On-disk directory name for a folder / node with children.
 fn dir_name_for(node: &Node) -> String {
-    format!("{}-{}", sort_prefix(node.sort), sanitize(&node.title))
-}
-
-/// Zero-padded sort prefix so alphabetical listing preserves sibling order.
-fn sort_prefix(sort: i64) -> String {
-    if sort < 0 {
-        format!("n{}", sort.unsigned_abs().min(9999))
-    } else {
-        format!("{:04}", sort.min(9999))
-    }
-}
-
-/// Make a title safe for use as a single path segment.
-///
-/// Delegates to [`crate::attachments::slugify_component`], the single naming
-/// rule shared with the attachment importer: Unicode alphanumerics are kept
-/// (lowercased) and every other run collapses to one `-`, capped at 48 chars.
-/// That is what makes the two directory layouts agree on the title part; see
-/// the module docs for the deliberate `<sort>-` prefix difference.
-fn sanitize(title: &str) -> String {
-    crate::attachments::slugify_component(title)
+    crate::attachments::export_dir_component(node.sort, &node.title)
 }
 
 /// Collapse a value to a single line so it fits a simple `key: value` entry.

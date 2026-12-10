@@ -14,6 +14,25 @@
 //! * referenced images (`![alt](relative/path)` and `![[file]]`) are registered
 //!   as attachments with a content hash and size where the file can be found.
 //!
+//! ## Attachment path baseline
+//!
+//! An attachment row's `path` is only useful if the orphan reconciler can
+//! resolve it later. Import knows both the import root and the note file's
+//! directory, so when the source file lies under the vault's configured notes
+//! directory the row is written with a **vault-relative** path
+//! (`notes/0000-project/assets/pic.png`). That is the same base
+//! [`crate::attachments::import_attachment`] uses, so a single reading resolves
+//! every new row regardless of whether the note lives in a slugged or a
+//! sort-prefixed directory.
+//!
+//! The vault root is discovered from the open database
+//! ([`crate::attachments::vault_root_for_connection`], i.e. `<vault>/.znotes/`)
+//! and the notes directory from the vault config. When the source lies outside
+//! that scope (an arbitrary folder, or an in-memory database) the historical
+//! note-file-relative path (`assets/pic.png`) is kept, so old databases and
+//! out-of-vault imports still behave as before; the reconciler recognizes those
+//! rows through the note directory candidates.
+//!
 //! The frontmatter reader here is a tiny, dedicated `key: value` parser (not
 //! YAML) that pairs with the writer in `export` so a round-trip is byte-stable.
 //! The parser understands `---`-delimited blocks and treats unrecognised keys
@@ -25,7 +44,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection};
 use thiserror::Error;
 
+use crate::attachments::normalize_dir;
 use crate::db::{self, attr, DbError};
+use crate::vault::Vault;
 
 /// Errors produced while importing a tree.
 #[derive(Debug, Error)]
@@ -88,6 +109,7 @@ where
     }
     let total = count_markdown_files(src)?;
     let mut state = ImportState {
+        store_base: store_base(conn),
         conn,
         root: src.to_path_buf(),
         total,
@@ -101,10 +123,55 @@ where
 /// Mutable state threaded through the recursive walk.
 struct ImportState<'a> {
     conn: &'a mut Connection,
+    /// Where attachment rows are recorded from (the vault, when discoverable).
+    store_base: Option<StoreBase>,
     root: PathBuf,
     total: usize,
     processed: usize,
     stats: ImportStats,
+}
+
+/// The vault root and notes directory an import can record paths against.
+struct StoreBase {
+    /// Canonical vault root.
+    root: PathBuf,
+    /// Normalized notes directory (default `notes`).
+    notes_dir: String,
+}
+
+/// Resolve the vault root behind `conn` and its configured notes directory.
+///
+/// Returns `None` for an in-memory database (no vault to be relative to) or a
+/// vault whose config cannot be read; import then keeps the legacy
+/// note-relative path baseline.
+fn store_base(conn: &Connection) -> Option<StoreBase> {
+    let root = crate::attachments::vault_root_for_connection(conn)?.canonicalize().ok()?;
+    let notes_dir = Vault::open(&root)
+        .ok()
+        .and_then(|vault| vault.load_config().ok())
+        .map(|config| normalize_dir(&config.notes_dir))
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| "notes".to_string());
+    Some(StoreBase { root, notes_dir })
+}
+
+impl StoreBase {
+    /// The vault-relative path for `source`, but only when it lies under the
+    /// configured notes directory (the normal export → import round trip).
+    ///
+    /// Restricting the rewrite keeps the reconciler's path-shape rule exact: a
+    /// stored path under `notes_dir` is always vault-relative, everything else
+    /// is still read relative to the note's directory.
+    fn relative_for(&self, source: &Path) -> Option<String> {
+        let canonical = source.canonicalize().ok()?;
+        let relative = canonical.strip_prefix(&self.root).ok()?;
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if relative == self.notes_dir || relative.starts_with(&format!("{}/", self.notes_dir)) {
+            Some(relative)
+        } else {
+            None
+        }
+    }
 }
 
 /// Walk one directory, creating its node (unless it is the root) and then its
@@ -287,7 +354,9 @@ fn set_attribute(
 /// Register an attachment for an image reference found in `body`.
 ///
 /// `target` is resolved relative to the note's directory (falling back to the
-/// import root). Returns `true` when a new row was inserted.
+/// import root). The row records a vault-relative path when the source lies
+/// under the vault's notes directory (see the module docs), and the
+/// note-relative path otherwise. Returns `true` when a new row was inserted.
 fn register_attachment(
     state: &mut ImportState<'_>,
     node_id: i64,
@@ -305,10 +374,16 @@ fn register_attachment(
         return Ok(false);
     };
 
+    let stored = state
+        .store_base
+        .as_ref()
+        .and_then(|base| base.relative_for(source))
+        .unwrap_or_else(|| normalized.clone());
+
     // Skip a duplicate reference to the same path on the same node.
     let existing: i64 = state.conn.query_row(
         "SELECT COUNT(*) FROM attachments WHERE node_id = ?1 AND path = ?2",
-        params![node_id, normalized],
+        params![node_id, stored],
         |row| row.get(0),
     )?;
     if existing > 0 {
@@ -322,7 +397,7 @@ fn register_attachment(
     state.conn.execute(
         "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![db::new_uid(), node_id, hash, mime, size, normalized],
+        params![db::new_uid(), node_id, hash, mime, size, stored],
     )?;
     Ok(true)
 }

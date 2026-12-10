@@ -577,15 +577,29 @@ pub fn find_orphan_attachments(db_path: String) -> Result<OrphanReportDto, AppEr
     Ok(report.into())
 }
 
-/// Remove untracked files, or (with `dry_run`) only report them.
+/// Report orphan files, and remove them only when explicitly forced.
 ///
-/// Rows whose stored file is missing are reported in `missing` and are never
-/// deleted from the database.
+/// `dry_run` defaults to `true`, so a bare call is read-only. Files are removed
+/// only when the caller also passes `force = true` *and* `dry_run = false`:
+/// cleanup is destructive, so deletion needs two explicit signals. A file is
+/// eligible only if no database row resolves to it and it lives in a note
+/// `assets/` directory. Rows whose stored file is missing are reported in
+/// `missing` and are never deleted from the database.
 #[tauri::command]
-pub fn cleanup_orphans(db_path: String, dry_run: bool) -> Result<CleanupResultDto, AppError> {
+pub fn cleanup_orphans(
+    db_path: String,
+    dry_run: Option<bool>,
+    force: Option<bool>,
+) -> Result<CleanupResultDto, AppError> {
     let conn = open_db(&db_path).map_err(map_open_error)?;
-    let outcome = core_manage::cleanup_orphans(&conn, vault_root(&db_path), dry_run)
-        .map_err(map_attachment_error)?;
+    let dry_run = dry_run.unwrap_or(true);
+    let force = force.unwrap_or(false) && !dry_run;
+    let outcome = core_manage::cleanup_orphans_with(
+        &conn,
+        vault_root(&db_path),
+        core_manage::CleanupOptions { force },
+    )
+    .map_err(map_attachment_error)?;
     Ok(outcome.into())
 }
 

@@ -148,12 +148,16 @@ export const commands = {
 	/** Find attachments whose row/file relationship is broken in either direction. */
 	findOrphanAttachments: (dbPath: string, options?: InvokeOptions) => typedError<OrphanReportDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("find_orphan_attachments", { dbPath }, options)),
 	/**
-	 * Remove untracked files, or (with `dry_run`) only report them.
+	 * Report orphan files, and remove them only when explicitly forced.
 	 * 
-	 * Rows whose stored file is missing are reported in `missing` and are never
-	 * deleted from the database.
+	 * `dry_run` defaults to `true`, so a bare call is read-only. Files are removed
+	 * only when the caller also passes `force = true` *and* `dry_run = false`:
+	 * cleanup is destructive, so deletion needs two explicit signals. A file is
+	 * eligible only if no database row resolves to it and it lives in a note
+	 * `assets/` directory. Rows whose stored file is missing are reported in
+	 * `missing` and are never deleted from the database.
 	 */
-	cleanupOrphans: (dbPath: string, dryRun: boolean, options?: InvokeOptions) => typedError<CleanupResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("cleanup_orphans", { dbPath, dryRun }, options)),
+	cleanupOrphans: (dbPath: string, dryRun: boolean | null, force: boolean | null, options?: InvokeOptions) => typedError<CleanupResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("cleanup_orphans", { dbPath, dryRun, force }, options)),
 	/** Group attachments by content hash and return the groups with several rows. */
 	listDuplicateAttachments: (dbPath: string, options?: InvokeOptions) => typedError<DuplicateGroupDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_duplicate_attachments", { dbPath }, options)),
 	/** Aggregate attachment bytes/counts overall, by kind, and by top notes. */

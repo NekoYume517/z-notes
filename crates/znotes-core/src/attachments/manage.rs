@@ -14,9 +14,12 @@
 //!     be re-materialized by a later import, so nothing is deleted);
 //!   * **untracked** — a file lives in an `assets/` directory with no row
 //!     (deletable, since nothing references it).
-//! * [`cleanup_orphans`] — the reconciliation action. With `dry_run` it only
-//!   returns the lists; otherwise it deletes the untracked files. Rows whose
-//!   file went missing are *never* removed automatically, only reported.
+//! * [`cleanup_orphans`] — the reconciliation action. It is **read-only by
+//!   default**: it returns the same lists as
+//!   [`find_orphan_attachments`] and deletes nothing. Removal requires an
+//!   explicit [`CleanupOptions::force`] through [`cleanup_orphans_with`], and
+//!   even then only files that no row resolves to are touched. Rows whose file
+//!   went missing are *never* removed automatically, only reported.
 //! * [`duplicate_groups`] — group rows by content hash so the UI can show
 //!   "same content, several references" groups.
 //! * [`attachment_usage`] — aggregate bytes and row counts overall, by kind and
@@ -24,14 +27,24 @@
 //!
 //! ## Path bases
 //!
-//! Rows do not all store paths against the same base:
-//! [`crate::attachments::import_attachment`] writes vault-relative paths
-//! (`notes/projects/assets/x.png`) while [`crate::import::import_tree`] writes
-//! note-relative paths (`assets/x.png`). Reconciliation therefore resolves
-//! every row twice — first against the note's directory
-//! ([`crate::attachments::note_directory`]), then against the vault root — and
-//! only calls the row *missing* when neither file exists. A disk file matched
-//! by either reading is tracked and is never deleted.
+//! A row's `path` is read against a base inferred from its shape:
+//!
+//! * **vault-relative** — new imports
+//!   ([`crate::import::import_tree`]) and everything
+//!   [`crate::attachments::import_attachment`] writes start with the configured
+//!   notes directory (`notes/0000-project/assets/x.png`). These rows are
+//!   resolved against the vault root **only**, so a same-named copy elsewhere
+//!   (for example at the vault root) can never hide a genuinely missing file.
+//! * **note-relative (legacy)** — older import rows store `assets/x.png`. They
+//!   are resolved against the note's directory in both the importer layout
+//!   (slugged ancestors) and the exporter layout (sort-prefixed ancestors), so
+//!   data imported before the baseline fix is still recognized.
+//! * **absolute** — honoured as-is.
+//!
+//! The shape rule is deliberately strict: the vault-root fallback that the
+//! previous revision applied to every relative path is gone, because it turned
+//! `notes/inbox/assets/x.png` (missing) into "tracked" merely because
+//! `assets/x.png` happened to exist at the vault root.
 //!
 //! ## Disk scope and safety
 //!
@@ -44,9 +57,11 @@
 //! `..` component) is rejected with [`AttachmentError::PathEscape`] rather than
 //! scanned.
 //!
-//! Deletes are guarded: each target is resolved through [`Vault::resolve`] and
-//! canonicalized, and the cleanup refuses anything whose canonical path is not
-//! inside the vault root (a junction/symlink cannot redirect a delete outside).
+//! Deletes only ever target files inside a note `assets/` directory, are
+//! guarded by an explicit [`CleanupOptions::force`], and are additionally
+//! resolved through [`Vault::resolve`] and canonicalized so the cleanup refuses
+//! anything whose canonical path is not inside the vault root (a
+//! junction/symlink cannot redirect a delete outside).
 //!
 //! Matching keys are normalized per platform: separators are unified
 //! everywhere; Windows also folds case and normalizes to NFC, because its
@@ -401,41 +416,80 @@ fn absolute_key(vault_root: &Path, path: &Path) -> String {
     }
 }
 
+/// Whether a stored path is written against the vault root.
+///
+/// Every producer that records a vault-relative path writes it under the
+/// configured notes directory (`notes/…`), so that prefix is the shape test.
+/// Paths that do not start with it are legacy note-relative rows and must not
+/// be read against the vault root: doing so would let an unrelated same-named
+/// file at the vault root mask a missing real file.
+fn is_vault_relative(stored: &str, notes_dir: &str) -> bool {
+    let notes = normalize_dir(notes_dir);
+    if notes.is_empty() {
+        return false;
+    }
+    let stored_key = path_key(&normalize_dir(stored));
+    let notes_key = path_key(&notes);
+    stored_key == notes_key || stored_key.starts_with(&format!("{notes_key}/"))
+}
+
 /// Every filesystem location a stored attachment path could mean.
 ///
-/// Rows are written with different bases: [`crate::attachments::import_attachment`]
-/// stores a vault-relative path, while [`crate::import::import_tree`] stores a
-/// path relative to the note's directory (e.g. `assets/pic.png`). The note
-/// directory is tried first (matching the importer that produced such rows),
-/// then the vault-relative reading; a path is only missing when neither
-/// candidate resolves to a file.
-fn candidate_paths(vault_root: &Path, note_dir: Option<&str>, stored: &str) -> Vec<PathBuf> {
+/// The baseline is inferred from the path shape ([`is_vault_relative`]):
+///
+/// * a vault-relative path resolves against the vault root only;
+/// * a legacy note-relative path resolves against the note's directory in both
+///   the importer layout (slugged ancestors) and the exporter layout
+///   (sort-prefixed ancestors), or not at all when the note is gone;
+/// * an absolute path is used as-is.
+///
+/// There is intentionally no catch-all vault-root reading for relative paths.
+fn candidate_paths(
+    vault_root: &Path,
+    directories: Option<&(String, String)>,
+    notes_dir: &str,
+    stored: &str,
+) -> Vec<PathBuf> {
     let path = Path::new(stored);
     if path.is_absolute() {
         return vec![path.to_path_buf()];
     }
 
+    let normalized = normalize_dir(stored);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+
     let mut candidates = Vec::new();
-    if let Some(note_dir) = note_dir {
-        let relative = format!("{}/{}", note_dir.trim_end_matches('/'), stored);
-        if let Some(candidate) = safe_join(vault_root, &relative) {
+    if is_vault_relative(&normalized, notes_dir) {
+        if let Some(candidate) = safe_join(vault_root, &normalized) {
             candidates.push(candidate);
         }
+        return candidates;
     }
-    if let Some(candidate) = safe_join(vault_root, stored) {
-        if candidates.first() != Some(&candidate) {
-            candidates.push(candidate);
+
+    if let Some((importer, exporter)) = directories {
+        for dir in [importer, exporter] {
+            let relative = format!("{}/{}", dir.trim_end_matches('/'), normalized);
+            if let Some(candidate) = safe_join(vault_root, &relative) {
+                if !candidates.contains(&candidate) {
+                    candidates.push(candidate);
+                }
+            }
         }
     }
     candidates
 }
 
-/// Per-note cache of the note's vault-relative directory, so a vault with many
-/// rows does not walk the same ancestry once per attachment.
+/// Per-note cache of the note's vault-relative directories, so a vault with
+/// many rows does not walk the same ancestry once per attachment.
+///
+/// Each entry is `(importer, exporter)` — see
+/// [`crate::attachments::note_directory_variants`].
 struct NoteDirectories<'a> {
     conn: &'a Connection,
     notes_dir: String,
-    cache: HashMap<i64, Option<String>>,
+    cache: HashMap<i64, Option<(String, String)>>,
 }
 
 impl<'a> NoteDirectories<'a> {
@@ -447,16 +501,16 @@ impl<'a> NoteDirectories<'a> {
         }
     }
 
-    /// The note's directory, or `None` when the note is gone (the row then only
-    /// gets the vault-relative reading).
-    fn get(&mut self, node_id: i64) -> Option<String> {
+    /// The note's directories, or `None` when the note is gone (a legacy
+    /// note-relative row then has no candidate and is reported missing).
+    fn get(&mut self, node_id: i64) -> Option<(String, String)> {
         if let Some(cached) = self.cache.get(&node_id) {
             return cached.clone();
         }
-        let directory =
-            crate::attachments::note_directory(self.conn, node_id, &self.notes_dir).ok();
-        self.cache.insert(node_id, directory.clone());
-        directory
+        let directories =
+            crate::attachments::note_directory_variants(self.conn, node_id, &self.notes_dir).ok();
+        self.cache.insert(node_id, directories.clone());
+        directories
     }
 }
 
@@ -581,8 +635,8 @@ fn disk_asset_files(vault: &Vault) -> Result<Vec<UntrackedFile>, AttachmentError
 
 /// Find both orphan directions between the database and the vault's disk.
 ///
-/// * `missing`: rows whose stored file exists under neither the note-relative
-///   nor the vault-relative reading;
+/// * `missing`: rows whose stored file does not exist under any reading that
+///   its path shape allows (see the module docs);
 /// * `untracked`: files under an `assets/` directory that no row resolves to.
 ///
 /// The scan is read-only; use [`cleanup_orphans`] to act on the report.
@@ -592,17 +646,18 @@ pub fn find_orphan_attachments(
 ) -> Result<OrphanReport, AttachmentError> {
     let vault = Vault::open(vault_root.as_ref())?;
     let vault_root = vault.root();
+    let notes_dir = notes_directory(&vault);
 
     let rows = all_attachments(conn)?;
     let disk = disk_asset_files(&vault)?;
     let disk_keys: BTreeSet<String> = disk.iter().map(|file| path_key(&file.path)).collect();
 
-    let mut directories = NoteDirectories::new(conn, notes_directory(&vault));
+    let mut directories = NoteDirectories::new(conn, notes_dir.clone());
     let mut tracked = BTreeSet::new();
     let mut missing = Vec::new();
     for row in rows {
-        let note_dir = directories.get(row.node_id);
-        let candidates = candidate_paths(vault_root, note_dir.as_deref(), &row.path);
+        let note_dirs = directories.get(row.node_id);
+        let candidates = candidate_paths(vault_root, note_dirs.as_ref(), &notes_dir, &row.path);
         let mut exists = false;
         for candidate in &candidates {
             let key = absolute_key(vault_root, candidate);
@@ -647,24 +702,52 @@ fn remove_untracked(vault: &Vault, path: &str) -> Result<(), String> {
     fs::remove_file(&canonical).map_err(|error| error.to_string())
 }
 
-/// Delete untracked files, or rehearse the deletion with `dry_run`.
+/// Consent flags for [`cleanup_orphans_with`].
 ///
-/// `dry_run = true` performs no filesystem writes and returns the same lists
-/// [`find_orphan_attachments`] would, with `removed` empty. With
-/// `dry_run = false` every untracked file is removed; rows whose file is
-/// missing are reported in `missing` and left in place (nothing is deleted from
-/// the database).
+/// The default ([`CleanupOptions::default`]) deletes nothing: it is the
+/// read-only "suggest a cleanup" request the UI should make first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupOptions {
+    /// Explicit consent to remove the reported files.
+    ///
+    /// Only set this after the user has seen and confirmed the suggestion list
+    /// from [`cleanup_orphans`]. Even then, only files that no database row
+    /// resolves to and that live in a note `assets/` directory are removed.
+    pub force: bool,
+}
+
+/// Report orphan reconciliation **without touching the disk**.
+///
+/// This is the default entry point precisely because cleanup is destructive:
+/// it returns the same suggestion lists [`find_orphan_attachments`] would and
+/// leaves `removed` empty. Deletion requires [`cleanup_orphans_with`] with
+/// [`CleanupOptions::force`].
 pub fn cleanup_orphans(
     conn: &Connection,
     vault_root: impl AsRef<Path>,
-    dry_run: bool,
+) -> Result<CleanupOutcome, AttachmentError> {
+    cleanup_orphans_with(conn, vault_root, CleanupOptions::default())
+}
+
+/// Reconcile the vault against the database, deleting untracked files only when
+/// `options.force` is set.
+///
+/// A forced run removes exactly the files in the returned `untracked` list:
+/// each is inside a note `assets/` directory, resolves to no database row under
+/// any supported path baseline, and is re-checked to lie inside the vault
+/// (canonicalized) before the delete. Rows whose file is missing are reported
+/// in `missing` and left in place (nothing is ever deleted from the database).
+pub fn cleanup_orphans_with(
+    conn: &Connection,
+    vault_root: impl AsRef<Path>,
+    options: CleanupOptions,
 ) -> Result<CleanupOutcome, AttachmentError> {
     let vault = Vault::open(vault_root.as_ref())?;
     let report = find_orphan_attachments(conn, vault.root())?;
 
     let mut removed = Vec::new();
     let mut failed = Vec::new();
-    if !dry_run {
+    if options.force {
         for file in &report.untracked {
             match remove_untracked(&vault, &file.path) {
                 Ok(()) => removed.push(file.path.clone()),
@@ -677,7 +760,7 @@ pub fn cleanup_orphans(
     }
 
     Ok(CleanupOutcome {
-        dry_run,
+        dry_run: !options.force,
         untracked: report.untracked,
         missing: report.missing,
         removed,

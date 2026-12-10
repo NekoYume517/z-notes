@@ -55,11 +55,11 @@ use crate::vault::{Vault, VaultError};
 pub mod manage;
 
 pub use manage::{
-    attachment_usage, cleanup_orphans, duplicate_groups, find_orphan_attachments, list_attachments,
-    AttachmentEntry, AttachmentFilter, AttachmentKindUsage, AttachmentList, AttachmentUsage,
-    CleanupFailure, CleanupOutcome, DuplicateGroup, NoteAttachmentUsage, OrphanReport,
-    UntrackedFile, ATTACHMENT_USAGE_TOP_NOTES, DEFAULT_ATTACHMENT_PAGE_SIZE,
-    MAX_ATTACHMENT_PAGE_SIZE,
+    attachment_usage, cleanup_orphans, cleanup_orphans_with, duplicate_groups,
+    find_orphan_attachments, list_attachments, AttachmentEntry, AttachmentFilter,
+    AttachmentKindUsage, AttachmentList, AttachmentUsage, CleanupFailure, CleanupOptions,
+    CleanupOutcome, DuplicateGroup, NoteAttachmentUsage, OrphanReport, UntrackedFile,
+    ATTACHMENT_USAGE_TOP_NOTES, DEFAULT_ATTACHMENT_PAGE_SIZE, MAX_ATTACHMENT_PAGE_SIZE,
 };
 
 /// Files larger than this are rejected (50 MiB).
@@ -273,6 +273,29 @@ pub fn slugify_component(raw: &str) -> String {
     }
 }
 
+/// Zero-padded sort prefix used by [`crate::export`] for file and directory
+/// names (`0000-`, `0001-`; negative sorts become `n<abs>` and are capped at
+/// 9999).
+///
+/// This lives here, next to [`slugify_component`], because the orphan
+/// reconciler in [`manage`] has to reconstruct the directory a note was
+/// exported to in order to resolve legacy note-relative attachment rows.
+pub fn export_sort_prefix(sort: i64) -> String {
+    if sort < 0 {
+        format!("n{}", sort.unsigned_abs().min(9999))
+    } else {
+        format!("{:04}", sort.min(9999))
+    }
+}
+
+/// The `<sort>-<slug(title)>` component export uses for a folder or note.
+///
+/// Export and the attachment reconciler must agree on this exactly; both call
+/// this function so a title can never produce two different directory names.
+pub fn export_dir_component(sort: i64, title: &str) -> String {
+    format!("{}-{}", export_sort_prefix(sort), slugify_component(title))
+}
+
 fn is_windows_device_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if matches!(lower.as_str(), "con" | "prn" | "aux" | "nul") {
@@ -436,11 +459,52 @@ pub fn note_directory(
     node_id: i64,
     notes_dir: &str,
 ) -> Result<String, AttachmentError> {
+    let ancestors = ancestor_titles(conn, node_id)?;
+    let refs: Vec<&str> = ancestors.iter().map(|(title, _)| title.as_str()).collect();
+    Ok(note_directory_from_titles(notes_dir, &refs))
+}
+
+/// The two vault-relative directories a note's files can live under.
+///
+/// * the **importer** layout — `<notes_dir>/<slug(ancestor)>/…`, the directory
+///   [`import_attachment`] writes to and [`note_directory`] returns;
+/// * the **exporter** layout — `<notes_dir>/<sort>-<slug(ancestor)>/…`, the
+///   directory [`crate::export`] writes to (the sort prefix keeps sibling order
+///   in a plain file listing).
+///
+/// The attachment reconciler tries both for legacy note-relative rows so a
+/// vault that was exported and re-imported before the import path baseline was
+/// fixed is still recognized. New import rows store vault-relative paths and
+/// need neither.
+pub fn note_directory_variants(
+    conn: &Connection,
+    node_id: i64,
+    notes_dir: &str,
+) -> Result<(String, String), AttachmentError> {
+    let ancestors = ancestor_titles(conn, node_id)?;
+    let refs: Vec<&str> = ancestors.iter().map(|(title, _)| title.as_str()).collect();
+    let importer = note_directory_from_titles(notes_dir, &refs);
+
+    let mut parts: Vec<String> = Vec::new();
+    let root = normalize_dir(notes_dir);
+    if !root.is_empty() {
+        parts.push(root);
+    }
+    parts.extend(
+        ancestors
+            .iter()
+            .map(|(title, sort)| export_dir_component(*sort, title)),
+    );
+    Ok((importer, parts.join("/")))
+}
+
+/// Ancestor `(title, sort)` pairs of a live node, ordered root-first.
+fn ancestor_titles(conn: &Connection, node_id: i64) -> Result<Vec<(String, i64)>, AttachmentError> {
     let node = db::get_node(conn, node_id)?
         .filter(|node| !node.deleted)
         .ok_or(AttachmentError::NoteNotFound(node_id))?;
 
-    let mut titles: Vec<String> = Vec::new();
+    let mut titles: Vec<(String, i64)> = Vec::new();
     let mut current = node.parent_id;
     let mut guard = 0usize;
     while let Some(parent_id) = current {
@@ -451,13 +515,11 @@ pub fn note_directory(
             ));
         }
         let parent = db::get_node(conn, parent_id)?.ok_or(AttachmentError::NoteNotFound(parent_id))?;
-        titles.push(parent.title);
+        titles.push((parent.title, parent.sort));
         current = parent.parent_id;
     }
     titles.reverse();
-
-    let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
-    Ok(note_directory_from_titles(notes_dir, &refs))
+    Ok(titles)
 }
 
 /// The on-disk directory rule, as a pure function of the ancestor titles.
@@ -593,6 +655,39 @@ pub fn import_attachment(
             Err(err)
         }
     }
+}
+
+/// The vault root that owns an open database, when the connection is backed by
+/// a file under `<vault>/.znotes/`.
+///
+/// Used by import (to record vault-relative attachment paths) and export (to
+/// read such paths) without threading the vault root through their signatures.
+/// An in-memory database (or any database outside a `.znotes/` directory) has
+/// no discoverable vault root and yields `None`.
+pub fn vault_root_for_connection(conn: &Connection) -> Option<PathBuf> {
+    let mut stmt = conn.prepare("PRAGMA database_list").ok()?;
+    let files: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(2))
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    for file in files {
+        if file.is_empty() {
+            continue;
+        }
+        let Some(parent) = Path::new(&file).parent() else {
+            continue;
+        };
+        let is_config_dir = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.eq_ignore_ascii_case(crate::vault::CONFIG_DIR))
+            .unwrap_or(false);
+        if is_config_dir {
+            return parent.parent().map(Path::to_path_buf);
+        }
+    }
+    None
 }
 
 /// Resolve a vault-relative path, surfacing traversal as the dedicated
