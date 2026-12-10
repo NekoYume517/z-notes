@@ -580,7 +580,7 @@
       "id": "N22",
       "title": "多选批量、右键菜单与拖拽排序",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现侧边栏与列表的多选、批量操作、右键菜单与拖拽移动排序",
       "contract": "侧边栏与笔记列表支持多选（Ctrl/Shift 点选、Ctrl+A 全选、Esc 清除）；选中多项时可批量删除（走回收站）、移动、加标签；右键菜单提供打开/重命名/移动/删除/复制链接；树与列表可拖拽移动与同级排序，有拖拽落点视觉反馈；批量操作可一次撤销（或在完成后提供撤销提示）",
       "files": [
@@ -594,8 +594,8 @@
         "N9"
       ],
       "accept": "pnpm vitest run src/lib/features/explorer/dnd src/lib/features/notelist/selection",
-      "commit": "",
-      "note": "返工提交 82d9a96：pruneSelection 清理不可见选中、批量栏与右键统一为可见已选项、sanitizeLinkTitle 抽到中立模块并复用于复制链接、菜单改为渲染后测量尺寸；120 定向 / 1321 全量通过",
+      "commit": "82d9a96",
+      "note": "复核通过（两轮）：多选/批量/右键/拖拽；118+48 测试。残留：菜单渲染后测量无自动化覆盖",
       "parent": "N9"
     },
     {
@@ -668,7 +668,7 @@
       "id": "N26",
       "title": "迷你捕获窗口与每日笔记",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现全局快捷键唤起捕获窗口并写入收件箱/每日笔记",
       "contract": "全局快捷键唤起迷你窗口；按键到可输入 ≤200ms；内容写入 inbox；每日笔记按日期模板创建",
       "files": [
@@ -686,8 +686,8 @@
         "N8"
       ],
       "accept": "pnpm vitest run src/lib/features/capture",
-      "commit": "",
-      "note": "提交 38f837f：迷你窗口（520×160 无边框置顶）+ Ctrl+Alt+N 全局快捷键、一次捕获=一篇笔记落入 inbox、每日笔记同日复用；daily 7 passed、capture 10 passed；越界新增 capture.html 与 vite.config 多页入口（已报备）",
+      "commit": "38f837f",
+      "note": "复核通过：迷你捕获窗口 + 每日笔记；daily 7 / capture 10 测试。残留：open_daily_note 无 UI 接线、bindings 携带并发 sync 类型",
       "parent": "N8"
     },
     {
@@ -1797,7 +1797,7 @@
       "id": "N74",
       "title": "Markdown 剩余边角收口",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "记录并修掉反复返工中确认的既有边角",
       "contract": "列表项内部的脚注定义（- item / 缩进 [^1]: def）不被 markdown-it 当链接定义吃掉；缩进代码块保存后不被归一化成围栏（或明确接受并文档化）；空文档规范为单个换行是既定契约需在文档写明；补对应 fixture",
       "files": [
@@ -1811,7 +1811,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md",
       "commit": "",
-      "note": "返工：放开缩进上限 + 登记块引用缺口",
+      "note": "返工提交 95282b3：放开缩进上限由既有守卫裁决，三级嵌套与 +3 相对缩进均正确掩码，缩进代码块边界有测试钉住；178 fixtures 全过、md 398 / 全量 1402",
       "parent": "N58"
     },
     {
@@ -1865,7 +1865,7 @@
       "id": "N77",
       "title": "关闭窗口时的保存兜底",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "冲突或保存失败状态下关闭窗口，不能静默丢掉最近几秒的编辑",
       "contract": "关闭窗口/切笔记时若 autosave 处于 conflict 或 error，必须先提示用户选择（保留本地并强制写一次 / 放弃本地 / 取消关闭），不得直接 flush 后静默丢弃；flush 在 paused 状态返回明确结果供调用方判断；补测试：conflict 下关闭会被拦截并给出选项、选择保留本地后内容写入、选择放弃后不写",
       "files": [
@@ -1880,7 +1880,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/autosave",
       "commit": "",
-      "note": "并行派发"
+      "note": "提交 a72bd48：flush 返回三态、改用 Tauri onCloseRequested 拦截并在对话框内三选一、切笔记同样拦截；140 定向 / 1402 全量通过"
     },
     {
       "id": "N78",
