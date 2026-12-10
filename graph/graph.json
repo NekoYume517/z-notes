@@ -633,7 +633,7 @@
       "id": "N25",
       "title": "关系图",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现全局双链关系图，带采样与视口虚拟化",
       "contract": "读取 links 数据；默认采样上限 2000 节点；Canvas 渲染；视口裁剪；聚焦当前笔记邻居；不可见时暂停 ticker",
       "files": [
@@ -645,7 +645,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/graph",
       "commit": "",
-      "note": "派发子代理执行（前端，独立目录）",
+      "note": "提交 00df23c：Canvas 图视图、采样 2000、视口裁剪、聚焦邻居、不可见暂停；51 tests、svelte-check 0 error、build 通过",
       "parent": "N17"
     },
     {
