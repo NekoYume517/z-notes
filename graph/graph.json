@@ -1630,7 +1630,7 @@
       "id": "N67",
       "title": "中文搜索边角与文档同步",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "修两字查询含标点时的回退，并同步搜索文档与类型注释",
       "contract": "两字查询仅在两字符均为字母数字且至少一个 CJK 时走 bigram（含标点的如「中，」回退到前缀路由，可命中）；ARCHITECTURE 与 query.rs/commands/search.rs 的模式枚举注释补上 bigram；bindings 重新生成；补 v2→v3 迁移回填用例与「中，」用例",
       "files": [
@@ -1646,7 +1646,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_cjk && cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 4a656df：两字查询仅「均为字母数字且含 CJK」才走 bigram，「中，」回退前缀可命中；文档与 bindings 注释同步；search_cjk 12 passed、core 284 passed",
       "parent": "N57"
     },
     {
