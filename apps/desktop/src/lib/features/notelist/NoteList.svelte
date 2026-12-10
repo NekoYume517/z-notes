@@ -1,47 +1,33 @@
 <script lang="ts">
-  // Virtualized, cursor-paginated note list (N9).
+  // Virtualized, cursor-paginated note list (N9, shared-store wiring N43).
   //
   // The list is a fixed-row-height windowed scroller: only the rows that
   // intersect the viewport (plus an overscan buffer) are ever mounted, so a
-  // vault with thousands of notes scrolls smoothly. The first screen requests
-  // ~120 rows together with the vault-wide total; scrolling near the end pulls
-  // the next page. See `virtualList.ts` for the pure window math.
+  // vault with thousands of notes scrolls smoothly. Data and selection come
+  // from the shell's single `NotesStore`, so the explorer, list and editor all
+  // describe the same vault state. See `virtualList.ts` for the window math.
   import { onMount } from 'svelte';
 
-  import type { NoteCursorDto, NoteSummaryDto } from '../../ipc/bindings';
-  import { noteListApi, type NoteListApi } from './listApi';
+  import type { NoteSummaryDto } from '../../ipc/bindings';
+  import type { NotesStore } from '../../stores/notes.svelte';
   import { computeVirtualWindow, OVERSCAN, ROW_HEIGHT } from './virtualList';
 
   type SortKey = 'updated' | 'title' | 'created';
 
   interface Props {
-    dbPath: string;
+    store: NotesStore;
     onselect?: (noteId: number) => void;
-    /** Injectable for tests; defaults to the real Tauri commands. */
-    api?: NoteListApi;
+    /** Called after a mutation, so hosts can drop derived caches. */
+    onmutate?: () => void;
   }
 
-  let { dbPath, onselect, api = noteListApi }: Props = $props();
-
-  /** First-screen page size: ~120 rows + total. */
-  const PAGE_SIZE = 120;
+  let { store, onselect, onmutate }: Props = $props();
 
   const sortOptions: { value: SortKey; label: string }[] = [
     { value: 'updated', label: '最近更新' },
     { value: 'title', label: '标题' },
     { value: 'created', label: '创建时间' },
   ];
-
-  let items = $state<NoteSummaryDto[]>([]);
-  let total = $state(0);
-  let cursor = $state<NoteCursorDto | null>(null);
-  let hasMore = $state(false);
-  let loading = $state(false);
-  let error = $state<string | null>(null);
-
-  let sort = $state<SortKey>('updated');
-  let desc = $state(true);
-  let selectedId = $state<number | null>(null);
 
   let scrollTop = $state(0);
   let viewportHeight = $state(0);
@@ -52,52 +38,11 @@
       scrollTop,
       viewportHeight,
       rowHeight: ROW_HEIGHT,
-      itemCount: items.length,
+      itemCount: store.notes.length,
       overscan: OVERSCAN,
     }),
   );
-  const visible = $derived(items.slice(win.start, win.end));
-
-  function describeError(cause: unknown): string {
-    return cause instanceof Error ? cause.message : String(cause);
-  }
-
-  async function loadPage(reset: boolean): Promise<void> {
-    if (loading) {
-      return;
-    }
-    loading = true;
-    error = null;
-    if (reset) {
-      items = [];
-      cursor = null;
-      hasMore = false;
-      scrollTop = 0;
-      if (viewportEl) {
-        viewportEl.scrollTop = 0;
-      }
-    }
-    try {
-      const page = await api.listNotes(dbPath, {
-        filter: { sort, desc },
-        cursor: reset ? null : cursor,
-        limit: PAGE_SIZE,
-      });
-      const incoming: NoteSummaryDto[] = page.items;
-      items = reset ? incoming : items.concat(incoming);
-      total = page.total;
-      cursor = page.next_cursor ?? null;
-      hasMore = page.next_cursor != null;
-    } catch (cause) {
-      error = describeError(cause);
-    } finally {
-      loading = false;
-    }
-  }
-
-  function reload(): Promise<void> {
-    return loadPage(true);
-  }
+  const visible = $derived(store.notes.slice(win.start, win.end));
 
   function measure(): void {
     if (viewportEl) {
@@ -109,28 +54,27 @@
     const el = event.currentTarget as HTMLDivElement;
     scrollTop = el.scrollTop;
     viewportHeight = el.clientHeight;
-    if (!hasMore || loading) {
+    if (!store.hasMore || store.loadingNotes) {
       return;
     }
     // Pull the next page when the viewport nears the end of what is loaded.
-    if (el.scrollTop + el.clientHeight >= items.length * ROW_HEIGHT - ROW_HEIGHT * 6) {
-      void loadPage(false);
+    if (el.scrollTop + el.clientHeight >= store.notes.length * ROW_HEIGHT - ROW_HEIGHT * 6) {
+      void store.loadMore();
     }
   }
 
   function select(note: NoteSummaryDto): void {
-    selectedId = note.id;
+    store.selectNote(note.id);
     onselect?.(note.id);
   }
 
   function changeSort(event: Event): void {
-    sort = (event.currentTarget as HTMLSelectElement).value as SortKey;
-    void reload();
+    const sort = (event.currentTarget as HTMLSelectElement).value as SortKey;
+    void store.setSort(sort, store.desc);
   }
 
   function toggleDirection(): void {
-    desc = !desc;
-    void reload();
+    void store.setSort(store.sort, !store.desc);
   }
 
   async function createNote(): Promise<void> {
@@ -138,11 +82,10 @@
     if (title === null || title.trim() === '') {
       return;
     }
-    try {
-      await api.createNote(dbPath, null, title.trim(), null);
-      await reload();
-    } catch (cause) {
-      error = describeError(cause);
+    const note = await store.createNote(null, title.trim());
+    onmutate?.();
+    if (note) {
+      onselect?.(note.node.id);
     }
   }
 
@@ -151,27 +94,16 @@
     if (title === null || title.trim() === '') {
       return;
     }
-    try {
-      await api.updateNoteTitle(dbPath, note.id, title.trim());
-      await reload();
-    } catch (cause) {
-      error = describeError(cause);
-    }
+    await store.renameNode(note.id, title.trim());
+    onmutate?.();
   }
 
   async function deleteNote(note: NoteSummaryDto): Promise<void> {
     if (!window.confirm(`删除「${note.title || '未命名'}」？`)) {
       return;
     }
-    try {
-      await api.deleteNode(dbPath, note.id);
-      if (selectedId === note.id) {
-        selectedId = null;
-      }
-      await reload();
-    } catch (cause) {
-      error = describeError(cause);
-    }
+    await store.deleteNode(note.id);
+    onmutate?.();
   }
 
   function formatDate(iso: string): string {
@@ -186,31 +118,37 @@
       observer = new ResizeObserver(() => measure());
       observer.observe(el);
     }
-    void reload();
+    // The shell normally loads the first page when it opens the vault; only
+    // load here when this list is the one that owns the initial fetch.
+    if (store.dbPath && store.notes.length === 0 && !store.loadingNotes) {
+      void store.reloadNotes();
+    }
     return () => observer?.disconnect();
   });
 </script>
 
 <div class="note-list">
   <div class="controls">
-    <select value={sort} onchange={changeSort} aria-label="排序字段">
+    <select value={store.sort} onchange={changeSort} aria-label="排序字段">
       {#each sortOptions as option (option.value)}
         <option value={option.value}>{option.label}</option>
       {/each}
     </select>
     <button type="button" onclick={toggleDirection} aria-label="切换排序方向">
-      {desc ? '降序' : '升序'}
+      {store.desc ? '降序' : '升序'}
     </button>
     <button type="button" onclick={() => void createNote()}>新建</button>
-    <span class="count" aria-live="polite">共 {total} 条</span>
+    <span class="count" aria-live="polite">
+      共 {store.notes.length}{store.hasMore ? '+' : ''} 条
+    </span>
   </div>
 
-  {#if error}
-    <p class="error" role="alert">{error}</p>
+  {#if store.error}
+    <p class="error" role="alert">{store.error}</p>
   {/if}
 
   <div class="viewport" bind:this={viewportEl} onscroll={handleScroll}>
-    {#if items.length === 0 && !loading}
+    {#if store.notes.length === 0 && !store.loadingNotes}
       <p class="empty">暂无笔记</p>
     {:else}
       <div class="canvas" style="height: {win.totalHeight}px">
@@ -222,7 +160,7 @@
             <button
               type="button"
               class="item"
-              class:selected={selectedId === note.id}
+              class:selected={store.selectedNoteId === note.id}
               onclick={() => select(note)}
             >
               <span class="title">{note.title || '未命名'}</span>
@@ -237,7 +175,7 @@
       </div>
     {/if}
 
-    {#if loading}
+    {#if store.loadingNotes}
       <p class="loading">加载中…</p>
     {/if}
   </div>

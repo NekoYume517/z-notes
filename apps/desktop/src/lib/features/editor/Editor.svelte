@@ -120,6 +120,10 @@
     noteDir?: string;
     /** Override asset URL resolution (tests, previews). */
     resolveAssetUrl?: (href: string | null | undefined) => string | null;
+    /** Called after every transaction that changed the document (autosave, outline). */
+    onchange?: (doc: PMNode) => void;
+    /** Custom "open" handler for attachment cards (PDF / files). */
+    openUrl?: (url: string) => void;
   }
 
   let {
@@ -129,6 +133,8 @@
     noteId,
     noteDir,
     resolveAssetUrl,
+    onchange,
+    openUrl,
   }: Props = $props();
 
   let mountEl: HTMLElement | undefined;
@@ -355,6 +361,20 @@
     ],
   ];
 
+  /**
+   * Scroll the editor to a document position (the outline panel passes the
+   * `pos` of a heading). Exported so a host can bind the component instance and
+   * keep outline navigation without reaching into ProseMirror itself.
+   */
+  export function scrollToPosition(pos: number): void {
+    const v = view;
+    if (!v) return;
+    const clamped = Math.max(0, Math.min(v.state.doc.content.size, pos));
+    const selection = TextSelection.near(v.state.doc.resolve(clamped));
+    v.dispatch(v.state.tr.setSelection(selection).scrollIntoView());
+    v.focus();
+  }
+
   onMount(() => {
     if (!mountEl) return;
     const startState = EditorState.create({
@@ -368,7 +388,10 @@
       { mount: mountEl },
       {
         state: startState,
-        nodeViews: createNodeViews({ resolveAsset: (href) => assetResolver(href) }),
+        nodeViews: createNodeViews({
+          resolveAsset: (href) => assetResolver(href),
+          openUrl,
+        }),
         handlePaste,
         handleDrop,
         handleDOMEvents: {
@@ -385,6 +408,7 @@
           const next = v.state.apply(tr);
           v.updateState(next);
           refresh(next);
+          if (tr.docChanged) onchange?.(next.doc);
         },
       },
     );

@@ -677,8 +677,12 @@ describe('AppShell sidebar mode entry', () => {
     expect(toolbar).toContain('<MenuButton');
     expect(toolbar).toContain('expanded={!layout.sidebarCompact}');
     expect(toolbar).toContain('onclick={() => layout.toggleSidebar()}');
-    // Exactly one toggle-wiring for the sidebar across the component.
-    expect(APP_SHELL_SOURCE.match(/layout\.toggleSidebar\(/g) ?? []).toHaveLength(1);
+    // Exactly one sidebar control in the markup; the palette context also
+    // dispatches the same action, but no second visible toggle exists.
+    expect(APP_SHELL_SOURCE.match(/onclick=\{\(\) => layout\.toggleSidebar\(\)\}/g) ?? []).toHaveLength(
+      1,
+    );
+    expect(APP_SHELL_SOURCE).toContain('toggleSidebar: () => layout.toggleSidebar()');
     // No legacy hide/show sidebar toolbar control.
     expect(APP_SHELL_SOURCE).not.toMatch(/隐藏侧(边)?栏|显示侧(边)?栏|隐藏侧栏|显示侧栏/);
   });
@@ -751,8 +755,9 @@ describe('AppShell compact sidebar contract', () => {
   it('reuses IconLabel for clickable navigation and unclipped hover/focus labels', () => {
     expect(APP_SHELL_SOURCE).toContain('<IconLabel');
     expect(APP_SHELL_SOURCE).toContain('compact={layout.sidebarCompact}');
-    expect(APP_SHELL_SOURCE).toContain('onclick={() => (activeNavigation = item.label)}');
-    expect(APP_SHELL_SOURCE).toContain('{@render sidebar(layout.sidebarCompact)}');
+    expect(APP_SHELL_SOURCE).toContain('label="回收站"');
+    expect(APP_SHELL_SOURCE).toContain('label="关系图"');
+    expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
     expect(APP_SHELL_SOURCE).toContain('.icon-label:focus-visible .icon-label__text');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.sidebar-inner/)).toContain('overflow: visible');
     expect(APP_SHELL_SOURCE).toContain('{#if !layout.sidebarCompact}');
@@ -782,10 +787,12 @@ describe('AppShell compact nav highlight width', () => {
 });
 
 describe('AppShell left navigation', () => {
-  it('carries only 最近 / 目录 / 收藏 as primary navigation', () => {
-    expect(APP_SHELL_SOURCE).toContain("{ label: '最近', icon: 'calendar' }");
-    expect(APP_SHELL_SOURCE).toContain("{ label: '目录', icon: 'folder' }");
-    expect(APP_SHELL_SOURCE).toContain("{ label: '收藏', icon: 'star' }");
+  it('puts the vault explorer in the left pane with the workspace tools below it', () => {
+    expect(APP_SHELL_SOURCE).toContain('<ExplorerTree store={notes}');
+    expect(APP_SHELL_SOURCE).toContain('onselectnote={(noteId) => void openNoteById(noteId)}');
+    expect(APP_SHELL_SOURCE).toContain('label="笔记"');
+    expect(APP_SHELL_SOURCE).toContain('label="回收站"');
+    expect(APP_SHELL_SOURCE).toContain('label="关系图"');
     // The old secondary nav set must not creep back in.
     expect(APP_SHELL_SOURCE).not.toContain("label: '收件箱'");
     expect(APP_SHELL_SOURCE).not.toContain("label: '项目'");
@@ -802,33 +809,50 @@ describe('AppShell left navigation', () => {
   });
 });
 
-describe('AppShell note list interactions', () => {
-  it('renders each note as a focusable button with aria-selected state', () => {
-    expect(APP_SHELL_SOURCE).toContain('<button');
-    expect(APP_SHELL_SOURCE).toContain('type="button"');
-    expect(APP_SHELL_SOURCE).toContain('class="note-item"');
-    expect(APP_SHELL_SOURCE).toContain('role="option"');
-    expect(APP_SHELL_SOURCE).toContain('role="listbox"');
-    expect(APP_SHELL_SOURCE).toContain('aria-selected={note.id === selectedNoteId}');
-    expect(APP_SHELL_SOURCE).toContain('onclick={() => selectNote(note.id)}');
+describe('AppShell note list interactions (N43 wiring)', () => {
+  it('renders the shared NotesStore through NoteList instead of a local array', () => {
+    expect(APP_SHELL_SOURCE).toContain('<NoteList store={notes}');
+    expect(APP_SHELL_SOURCE).toContain('onselect={(noteId) => void openNoteById(noteId)}');
+    expect(APP_SHELL_SOURCE).toContain('const notes = new NotesStore()');
+    expect(APP_SHELL_SOURCE).not.toContain('const notes: NoteSummary[]');
   });
 
-  it('persists the selection through the layout store', () => {
-    expect(APP_SHELL_SOURCE).toContain('function selectNote(id: string): void {');
-    expect(APP_SHELL_SOURCE).toContain('layout.selectNote(id)');
-    expect(APP_SHELL_SOURCE).toContain('layout.selectedNoteId ?? notes[0].id');
+  it('opens a row through the store and keeps selection in the store', () => {
+    expect(APP_SHELL_SOURCE).toContain('async function openNoteById(noteId: number)');
+    expect(APP_SHELL_SOURCE).toContain('notes.selectNote(noteId)');
+    expect(APP_SHELL_SOURCE).toContain('notes.selectNode(noteId)');
+    expect(APP_SHELL_SOURCE).toContain('const note = await notes.openNote(noteId)');
   });
 
-  it('overrides the global .note-item column rule with a specific row layout', () => {
-    // A descendant selector (.note-items .note-item) out-specifies app.css's
-    // bare .note-item rule.
-    expect(APP_SHELL_SOURCE).toContain('.note-items .note-item');
-    const body = cssRuleBody(APP_SHELL_SOURCE, /\.note-items \.note-item\s/);
-    expect(body).toMatch(/flex-direction:\s*row/);
-    expect(body).toMatch(/align-items:\s*center/);
-    expect(body).toMatch(/justify-content:\s*flex-start/);
-    expect(body).toMatch(/text-align:\s*left/);
-    expect(body).not.toMatch(/flex-direction:\s*column/);
+  it('mounts the editor with autosave, save status and conflict actions', () => {
+    expect(APP_SHELL_SOURCE).toContain('createAutosave({');
+    expect(APP_SHELL_SOURCE).toContain('createTauriAutosaveBackend(path, noteId)');
+    expect(APP_SHELL_SOURCE).toContain('saveStatusLabel(saveState)');
+    expect(APP_SHELL_SOURCE).toContain('autosave?.keepLocal()');
+    expect(APP_SHELL_SOURCE).toContain('autosave?.discardLocal()');
+    expect(APP_SHELL_SOURCE).toContain('CONFLICT_ACTIONS.keepLocal');
+    expect(APP_SHELL_SOURCE).toContain('CONFLICT_ACTIONS.discardLocal');
+    expect(APP_SHELL_SOURCE).toContain('noteDir={noteDir ?? undefined}');
+    expect(APP_SHELL_SOURCE).toContain('openUrl={handleOpenUrl}');
+  });
+
+  it('reaches source mode and the side panels only through dynamic entry points', () => {
+    expect(APP_SHELL_SOURCE).toContain("await import('../editor/host')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../editor/source/lazy')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../editor/outline/lazy')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../graph/GraphView.svelte')");
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/editor\/source\//);
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/editor\/outline\//);
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/graph\//);
+    expect(APP_SHELL_SOURCE).not.toContain("from '../editor/Editor.svelte'");
+  });
+
+  it('opens the trash and the graph as editor-area panels', () => {
+    expect(APP_SHELL_SOURCE).toContain('<TrashPanel');
+    expect(APP_SHELL_SOURCE).toContain('<GraphViewComponent');
+    expect(APP_SHELL_SOURCE).toContain("viewMode === 'trash'");
+    expect(APP_SHELL_SOURCE).toContain("viewMode === 'graph'");
+    expect(APP_SHELL_SOURCE).toContain('clearGraphCache(path)');
   });
 });
 

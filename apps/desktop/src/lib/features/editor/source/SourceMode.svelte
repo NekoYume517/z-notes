@@ -10,7 +10,7 @@
    * This component is loaded through `./lazy` (`import('./SourceMode.svelte')`),
    * so neither it nor the textarea enters the first-paint bundle.
    */
-  import type { Snippet } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import type { Node as PMNode } from 'prosemirror-model';
 
   import type { SourceIssue } from './convert';
@@ -25,9 +25,20 @@
     /** The rich editing surface, rendered while in rich-text mode. */
     rich?: Snippet;
     ariaLabel?: string;
+    /** Start in Markdown-source mode (hosts that own the toolbar button). */
+    initialSource?: boolean;
+    /** Reports every rich/source transition to the host. */
+    onModeChange?: (source: boolean) => void;
   }
 
-  let { doc, onDocChange, rich, ariaLabel = '编辑器' }: Props = $props();
+  let {
+    doc,
+    onDocChange,
+    rich,
+    ariaLabel = '编辑器',
+    initialSource = false,
+    onModeChange,
+  }: Props = $props();
 
   // One session owns the mode transition. It records the serialized baseline on
   // enter, so leaving without edits returns the *same* document object instead
@@ -43,6 +54,7 @@
     markdown = result.markdown;
     issues = result.issues;
     sourceMode = true;
+    onModeChange?.(true);
   }
 
   function exitSource(): void {
@@ -51,6 +63,7 @@
     issues = result.issues;
     sourceMode = false;
     onDocChange?.(result.doc);
+    onModeChange?.(false);
   }
 
   function handleInput(next: string): void {
@@ -62,6 +75,15 @@
     if (sourceMode) exitSource();
     else enterSource();
   }
+
+  /** Host-facing toggle: keeps the session (and unsaved source text) intact. */
+  export function toggleSource(): void {
+    toggle();
+  }
+
+  onMount(() => {
+    if (initialSource) enterSource();
+  });
 </script>
 
 <div class="source-mode">

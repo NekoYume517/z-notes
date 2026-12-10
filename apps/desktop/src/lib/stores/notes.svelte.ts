@@ -54,6 +54,12 @@ export class NotesStore {
   loadingTree = $state(false);
   loadingNotes = $state(false);
   error = $state<string | null>(null);
+  /**
+   * Monotonic counter bumped by every mutating operation that can change the
+   * tree, titles or note set. Hosts use it to invalidate derived caches (the
+   * backlink graph, for example) without subscribing to each mutation.
+   */
+  revision = $state(0);
 
   #api: ExplorerApi;
 
@@ -143,6 +149,11 @@ export class NotesStore {
     this.selectedNodeId = id;
   }
 
+  /** Mark a note row as selected (the host then loads it with `openNote`). */
+  selectNote(id: number | null): void {
+    this.selectedNoteId = id;
+  }
+
   /** Load a note into the editor and mark it selected. */
   async openNote(id: number): Promise<NoteDto | null> {
     const dbPath = this.#requirePath();
@@ -168,6 +179,7 @@ export class NotesStore {
       const node = await this.#api.createNode(dbPath, parentId, nodeType, title);
       await this.refreshTree();
       this.selectedNodeId = node.id;
+      this.revision += 1;
       return node;
     } catch (error) {
       this.error = errorMessage(error);
@@ -183,6 +195,7 @@ export class NotesStore {
       await Promise.all([this.refreshTree(), this.reloadNotes()]);
       this.selectedNoteId = note.node.id;
       this.activeNote = note;
+      this.revision += 1;
       return note;
     } catch (error) {
       this.error = errorMessage(error);
@@ -202,6 +215,7 @@ export class NotesStore {
       if (this.selectedNoteId === id) {
         this.patchSummaryTitle(id, title);
       }
+      this.revision += 1;
     } catch (error) {
       this.error = errorMessage(error);
     }
@@ -218,6 +232,7 @@ export class NotesStore {
     try {
       await this.#api.moveNode(dbPath, id, newParentId);
       await this.refreshTree();
+      this.revision += 1;
       return true;
     } catch (error) {
       this.error = errorMessage(error);
@@ -238,6 +253,9 @@ export class NotesStore {
         this.selectedNoteId = null;
         this.activeNote = null;
       }
+      if (removed) {
+        this.revision += 1;
+      }
       return removed;
     } catch (error) {
       this.error = errorMessage(error);
@@ -253,6 +271,7 @@ export class NotesStore {
       this.activeNote = note;
       this.patchSummaryTitle(id, note.node.title);
       await this.refreshTree();
+      this.revision += 1;
     } catch (error) {
       this.error = errorMessage(error);
     }

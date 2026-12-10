@@ -417,18 +417,25 @@
             progress = { done, total };
           },
         });
-        if (controller.signal.aborted) return;
+        // The vault may have changed while the IPC calls were in flight (the
+        // shell reuses this component across dbPath switches). `path` is the
+        // captured value, so comparing it with the live prop detects that.
+        if (controller.signal.aborted || path !== dbPath) return;
         progress = null;
         graph = loaded.graph;
       } catch (cause) {
-        if (controller.signal.aborted || isAbortError(cause)) return;
+        if (controller.signal.aborted || path !== dbPath || isAbortError(cause)) return;
         status = 'error';
         error = cause instanceof Error ? cause.message : String(cause);
       }
     })();
 
     return () => {
+      // Covers component teardown and dbPath switches; the explicit
+      // `loadController` abort also cancels a manual refresh that replaced the
+      // effect's own controller.
       controller.abort();
+      loadController?.abort();
       if (loadController === controller) loadController = null;
       stopTicker();
     };
@@ -456,11 +463,12 @@
           progress = { done, total };
         },
       });
-      if (controller.signal.aborted) return;
+      // Never publish a result read from a vault that is no longer open.
+      if (controller.signal.aborted || path !== dbPath) return;
       progress = null;
       graph = loaded.graph;
     } catch (cause) {
-      if (controller.signal.aborted || isAbortError(cause)) return;
+      if (controller.signal.aborted || path !== dbPath || isAbortError(cause)) return;
       status = 'error';
       error = cause instanceof Error ? cause.message : String(cause);
     }

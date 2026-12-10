@@ -1,7 +1,28 @@
 <script lang="ts">
-  import { onMount, type Snippet } from 'svelte';
+  /**
+   * Application shell (N43).
+   *
+   * Owns the vault bootstrap and is the single place that connects the feature
+   * components to each other:
+   *
+   * * `openVault(null)` supplies the index database; `NotesStore` loads the tree
+   *   and the first note page from it.
+   * * The left pane is the explorer tree, the middle pane the virtualized note
+   *   list, both over that one store. Choosing a row opens it in the editor.
+   * * The editor itself (ProseMirror, markdown-it, the source view, the outline
+   *   panels and the graph) is reached through `import()` only, so the
+   *   first-paint bundle stays small.
+   * * Autosave (N14) is wired with a 500 ms debounce and a visible state line;
+   *   conflicts offer exactly the two documented actions.
+   *
+   * The heavy feature modules deliberately have no static import here: the
+   * source/outline/graph chunks are resolved on demand.
+   */
+  import { onMount, tick } from 'svelte';
+  import type { Component } from 'svelte';
+  import type { Node as PMNode } from 'prosemirror-model';
+
   import IconLabel from '../../design/IconLabel.svelte';
-  import type { IconName } from '../../design/icon/icons';
   import MenuButton from './MenuButton.svelte';
   import Splitter from './Splitter.svelte';
   import {
@@ -11,51 +32,597 @@
     SIDEBAR_MAX_WIDTH,
     SIDEBAR_MIN_WIDTH,
   } from '../../stores/layout.svelte';
+  import { NotesStore } from '../../stores/notes.svelte';
+  import ExplorerTree from '../explorer/ExplorerTree.svelte';
+  import NoteList from '../notelist/NoteList.svelte';
+  import TrashPanel from '../trash/TrashPanel.svelte';
+  import { createTrashApi } from '../trash/trashApi';
+  import { installCommandPalette, type PaletteController } from '../palette';
+  import { CommandRegistry, createDefaultCommands } from '../../commands/registry';
+  import {
+    CONFLICT_ACTIONS,
+    CONFLICT_PROMPT,
+    createAutosave,
+    createTauriAutosaveBackend,
+    initialSaveState,
+    saveStatusLabel,
+    type Autosave,
+    type SaveState,
+  } from '../editor/autosave';
+  import { commands } from '../../ipc/bindings';
+  import type { NodeDto, NoteBlockDto, NoteDto } from '../../ipc/bindings';
 
-  interface Props {
-    sidebar?: Snippet<[compact: boolean]>;
-    list?: Snippet;
-    editor?: Snippet;
-  }
+  type ViewMode = 'note' | 'trash' | 'graph';
+  type EditorHostModule = typeof import('../editor/host');
+  // Type-only derivations keep the shell free of static source/outline imports
+  // (the lazy-entry tests treat even a type import as a coupling).
+  type OutlineItem = ReturnType<EditorHostModule['outlineOf']>[number];
+  type WordCount = ReturnType<EditorHostModule['countDocument']>;
 
-  interface NavigationItem {
-    label: string;
-    icon: IconName;
-  }
-
-  interface NoteSummary {
-    id: string;
-    title: string;
-    updated: string;
-  }
-
-  let { sidebar, list, editor }: Props = $props();
+  const layout = new LayoutStore();
+  const notes = new NotesStore();
+  const trashApi = createTrashApi(commands);
   const shellId = $props.id();
   const navigationId = `${shellId}-navigation`;
-  const layout = new LayoutStore();
 
-  /* The left rail is the single home for primary navigation (recent / folders /
-   * favourites). The note list deliberately does NOT duplicate these tabs. */
-  const navigation: NavigationItem[] = [
-    { label: '最近', icon: 'calendar' },
-    { label: '目录', icon: 'folder' },
-    { label: '收藏', icon: 'star' },
-  ];
+  const EMPTY_COUNT: WordCount = {
+    characters: 0,
+    words: 0,
+    cjkCharacters: 0,
+    latinWords: 0,
+    codeCharacters: 0,
+    codeWords: 0,
+  };
 
-  const notes: NoteSummary[] = [
-    { id: 'welcome', title: '欢迎使用 Z-Notes', updated: '刚刚' },
-    { id: 'm0', title: 'M0 骨架说明', updated: '10 分钟前' },
-    { id: 'shortcuts', title: '快捷键草案', updated: '昨天' },
-  ];
+  /* ---------------------------------------------------------------------- */
+  /* Vault + store                                                          */
+  /* ---------------------------------------------------------------------- */
 
-  let activeNavigation = $state('最近');
+  let initState = $state<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  let initError = $state('');
+  let vaultPath = $state('');
+  let notesDir = $state('');
+  let vaultPathInput = $state('');
+  let initGeneration = 0;
+
+  /* ---------------------------------------------------------------------- */
+  /* View state                                                             */
+  /* ---------------------------------------------------------------------- */
+
+  let viewMode = $state<ViewMode>('note');
+  let notice = $state<string | null>(null);
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /* ---------------------------------------------------------------------- */
+  /* Editor document + autosave                                             */
+  /* ---------------------------------------------------------------------- */
+
+  let editorHost = $state<EditorHostModule | null>(null);
+  let EditorComponent = $state<Component<any> | null>(null);
+  let SourceModeComponent = $state<Component<any> | null>(null);
+  let OutlinePanelComponent = $state<Component<any> | null>(null);
+  let WordCountComponent = $state<Component<any> | null>(null);
+  let GraphViewComponent = $state<Component<any> | null>(null);
+  let editorRef = $state<any>(null);
+  let sourceModeRef = $state<any>(null);
+
+  let currentDoc = $state.raw<PMNode | null>(null);
+  let showedNoteId = $state<number | null>(null);
+  let noteDir = $state<string | null>(null);
+  let noteDirReady = $state(false);
+  let editorSessionKey = $state(0);
+  let editorKey = $state(0);
+  let sourceView = $state(false);
+  let showOutline = $state(true);
+  let lazyError = $state<string | null>(null);
+  let documentGeneration = 0;
+
+  let autosave: Autosave | null = null;
+  let saveState = $state<SaveState>(initialSaveState());
+
+  const outlineItems = $derived.by<OutlineItem[]>(() => {
+    if (!editorHost || !currentDoc) return [];
+    return editorHost.outlineOf(currentDoc);
+  });
+  const wordCount = $derived.by<WordCount>(() => {
+    if (!editorHost || !currentDoc) return EMPTY_COUNT;
+    return editorHost.countDocument(currentDoc);
+  });
+
+  const activeNote = $derived(notes.activeNote);
+  const dbPath = $derived(notes.dbPath);
+
+  /* ---------------------------------------------------------------------- */
+  /* Helpers                                                                */
+  /* ---------------------------------------------------------------------- */
+
+  function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  function setNotice(message: string | null): void {
+    if (noticeTimer !== undefined) {
+      clearTimeout(noticeTimer);
+      noticeTimer = undefined;
+    }
+    notice = message;
+    if (message !== null) {
+      noticeTimer = setTimeout(() => {
+        notice = null;
+        noticeTimer = undefined;
+      }, 7000);
+    }
+  }
+
+  function propsObject(raw: string): Record<string, unknown> {
+    try {
+      const parsed: unknown = JSON.parse(raw || '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // A corrupt props blob degrades to an empty object, not a crash.
+    }
+    return {};
+  }
+
+  /** Render one stored block as its Markdown spelling. */
+  function blockToMarkdown(block: NoteBlockDto): string {
+    const content = block.content ?? '';
+    const props = propsObject(block.props);
+    switch (block.block_type) {
+      case 'heading': {
+        const level = Math.min(6, Math.max(1, Number(props.level) || 1));
+        return `${'#'.repeat(level)} ${content}`;
+      }
+      case 'code': {
+        const language =
+          typeof props.language === 'string'
+            ? props.language
+            : typeof props.lang === 'string'
+              ? props.lang
+              : '';
+        return `\`\`\`${language}\n${content}\n\`\`\``;
+      }
+      case 'quote':
+      case 'blockquote':
+        return content
+          .split('\n')
+          .map((line) => `> ${line}`)
+          .join('\n');
+      case 'task':
+        return `- [${props.checked === true ? 'x' : ' '}] ${content}`;
+      case 'bullet':
+      case 'bullet_list':
+      case 'list_item':
+        return content
+          .split('\n')
+          .map((line) => `- ${line}`)
+          .join('\n');
+      case 'ordered':
+      case 'ordered_list':
+        return content
+          .split('\n')
+          .map((line, index) => `${index + 1}. ${line}`)
+          .join('\n');
+      default:
+        return content;
+    }
+  }
+
+  /**
+   * Reconstruct a note body from its blocks.
+   *
+   * A save through the editor stores the whole Markdown body in one paragraph,
+   * so the common case is already Markdown. Structured blocks (heading / task /
+   * code, from `save_note`) are spelled back into Markdown before parsing, which
+   * keeps content recoverable instead of showing a wall of text.
+   */
+  function markdownFromBlocks(blocks: readonly NoteBlockDto[]): string {
+    return blocks
+      .map(blockToMarkdown)
+      .filter((part) => part.trim().length > 0)
+      .join('\n\n');
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Vault bootstrap                                                        */
+  /* ---------------------------------------------------------------------- */
+
+  async function bootstrapVault(path: string | null): Promise<void> {
+    const generation = (initGeneration += 1);
+    initState = 'loading';
+    initError = '';
+    try {
+      const envelope = await commands.openVault(path);
+      if (generation !== initGeneration) return;
+      if (envelope.status === 'error') {
+        initState = 'error';
+        initError = envelope.error.message;
+        return;
+      }
+      const info = envelope.data;
+      vaultPath = info.vault_path;
+      notesDir = info.notes_dir;
+      vaultPathInput = info.vault_path;
+      await notes.setDbPath(info.db_path);
+      if (generation !== initGeneration) return;
+      initState = 'ready';
+    } catch (error) {
+      if (generation !== initGeneration) return;
+      initState = 'error';
+      initError = errorMessage(error);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Lazy feature chunks                                                    */
+  /* ---------------------------------------------------------------------- */
+
+  async function ensureEditorHost(): Promise<boolean> {
+    if (editorHost) return true;
+    try {
+      const module = await import('../editor/host');
+      editorHost = module;
+      EditorComponent = module.Editor;
+      return true;
+    } catch (error) {
+      lazyError = `编辑器加载失败：${errorMessage(error)}`;
+      return false;
+    }
+  }
+
+  /** Load the source view and the side panels (all behind `import()`). */
+  async function ensureEditorPanels(): Promise<void> {
+    if (!SourceModeComponent) {
+      try {
+        const sourceLazy = await import('../editor/source/lazy');
+        SourceModeComponent = (await sourceLazy.loadSourceMode()).default;
+      } catch (error) {
+        lazyError = `源码模式加载失败：${errorMessage(error)}`;
+      }
+    }
+    if (!OutlinePanelComponent || !WordCountComponent) {
+      try {
+        const outlineLazy = await import('../editor/outline/lazy');
+        const [outline, word] = await Promise.all([
+          outlineLazy.loadOutlinePanel(),
+          outlineLazy.loadWordCount(),
+        ]);
+        OutlinePanelComponent = outline.default;
+        WordCountComponent = word.default;
+      } catch (error) {
+        lazyError = `大纲面板加载失败：${errorMessage(error)}`;
+      }
+    }
+  }
+
+  async function ensureGraphView(): Promise<void> {
+    if (GraphViewComponent) return;
+    try {
+      const module = await import('../graph/GraphView.svelte');
+      GraphViewComponent = module.default;
+    } catch (error) {
+      lazyError = `关系图加载失败：${errorMessage(error)}`;
+    }
+  }
+
+  /** Drop the graph cache after a save or a tree mutation. */
+  async function invalidateGraphCache(): Promise<void> {
+    const path = notes.dbPath;
+    if (!path) return;
+    try {
+      const graph = await import('../graph/graphApi');
+      graph.clearGraphCache(path);
+    } catch {
+      // A static graph chunk is optional for the rest of the shell.
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Autosave                                                               */
+  /* ---------------------------------------------------------------------- */
+
+  function handleSaveState(next: SaveState): void {
+    const wasSaved = saveState.status === 'saved';
+    saveState = next;
+    if (next.status === 'saved' && !wasSaved) {
+      void invalidateGraphCache();
+    }
+  }
+
+  function createAutosaveFor(note: NoteDto): void {
+    autosave?.dispose();
+    autosave = null;
+    const path = notes.dbPath;
+    if (!path) {
+      saveState = initialSaveState();
+      return;
+    }
+    const noteId = note.node.id;
+    const controller = createAutosave({
+      backend: createTauriAutosaveBackend(path, noteId),
+      version: note.node.updated_at,
+      getContent: () => {
+        if (!editorHost || !currentDoc) return '';
+        return editorHost.editorDocToMarkdown(currentDoc).markdown;
+      },
+      onState: handleSaveState,
+      reload: async () => {
+        const reloaded = await notes.openNote(noteId);
+        if (!reloaded) return null;
+        await loadNoteDocument(reloaded, { recreateAutosave: false });
+        return { version: reloaded.node.updated_at };
+      },
+    });
+    autosave = controller;
+    saveState = controller.state;
+  }
+
+  /**
+   * Leave source mode through its own session, so text typed there is parsed
+   * back into the shared document before anything flushes or switches note.
+   */
+  async function exitSourceModeIfNeeded(): Promise<void> {
+    if (!sourceView) return;
+    sourceModeRef?.toggleSource?.();
+    await tick();
+  }
+
+  /** Stop the current controller after a successful flush. */
+  async function prepareToLeaveNote(): Promise<boolean> {
+    await exitSourceModeIfNeeded();
+    const controller = autosave;
+    if (!controller) return true;
+    await controller.flush();
+    if (saveState.status === 'conflict' || saveState.status === 'error') {
+      setNotice('当前笔记尚未保存，请先处理保存冲突或重试，再切换。');
+      return false;
+    }
+    controller.dispose();
+    if (autosave === controller) autosave = null;
+    return true;
+  }
+
+  function handleEditorChange(doc: PMNode): void {
+    const same = currentDoc?.eq(doc) ?? false;
+    currentDoc = doc;
+    if (!same) autosave?.change();
+  }
+
+  function handleSourceDocChange(doc: PMNode): void {
+    const same = currentDoc?.eq(doc) ?? false;
+    currentDoc = doc;
+    editorKey += 1;
+    if (!same) autosave?.change();
+  }
+
+  function handleSourceModeChange(active: boolean): void {
+    // SourceMode stays mounted and owns its session; the host only mirrors the
+    // mode so the toolbar button reflects it (and never unmounts the view
+    // while unsaved source text is inside the session).
+    sourceView = active;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Note opening                                                           */
+  /* ---------------------------------------------------------------------- */
+
+  async function loadNoteDocument(
+    note: NoteDto,
+    options: { recreateAutosave?: boolean } = {},
+  ): Promise<void> {
+    const { recreateAutosave = true } = options;
+    const generation = (documentGeneration += 1);
+    const noteId = note.node.id;
+    showedNoteId = noteId;
+    sourceView = false;
+    lazyError = null;
+    // A fresh document also means a fresh source session; the keyed block
+    // remounts SourceMode in rich mode instead of leaving a stale session.
+    editorSessionKey += 1;
+
+    const ready = await ensureEditorHost();
+    if (!ready || generation !== documentGeneration) return;
+
+    try {
+      const markdown = markdownFromBlocks(note.blocks);
+      currentDoc = editorHost!.markdownToEditorDoc(markdown).doc;
+    } catch (error) {
+      lazyError = `无法解析笔记内容：${errorMessage(error)}`;
+      return;
+    }
+    editorKey += 1;
+
+    // Attachments are resolved relative to the note's directory. Mount only
+    // after it arrives so a card never resolves against the wrong directory.
+    noteDir = null;
+    noteDirReady = false;
+    const path = notes.dbPath;
+    if (path) {
+      try {
+        const envelope = await commands.noteDirectory(path, noteId);
+        if (generation !== documentGeneration) return;
+        noteDir = envelope.status === 'ok' ? envelope.data : null;
+      } catch {
+        if (generation !== documentGeneration) return;
+        noteDir = null;
+      }
+    }
+    if (generation !== documentGeneration) return;
+    noteDirReady = true;
+
+    if (recreateAutosave) createAutosaveFor(note);
+    void ensureEditorPanels();
+  }
+
+  async function openNoteById(noteId: number): Promise<void> {
+    if (showedNoteId === noteId && currentDoc) {
+      viewMode = 'note';
+      return;
+    }
+    if (!(await prepareToLeaveNote())) {
+      // The list/explorer already moved their highlight to the requested row;
+      // put it back so the visual selection never disagrees with the editor.
+      if (showedNoteId !== null) {
+        notes.selectNote(showedNoteId);
+        notes.selectNode(showedNoteId);
+      }
+      return;
+    }
+
+    currentDoc = null;
+    showedNoteId = null;
+    noteDir = null;
+    noteDirReady = false;
+    saveState = initialSaveState();
+    documentGeneration += 1;
+    notes.selectNote(noteId);
+    notes.selectNode(noteId);
+    viewMode = 'note';
+
+    const note = await notes.openNote(noteId);
+    if (!note) {
+      setNotice(notes.error ?? '无法打开这条笔记');
+      return;
+    }
+    await loadNoteDocument(note);
+  }
+
+  async function openNoteFromPalette(noteId: number): Promise<void> {
+    await openNoteById(noteId);
+  }
+
+  async function newNote(): Promise<void> {
+    if (!notes.dbPath) {
+      setNotice('尚未打开笔记库，无法新建笔记。');
+      return;
+    }
+    const note = await notes.createNote(null, '未命名笔记');
+    if (!note) {
+      setNotice(notes.error ?? '新建笔记失败');
+      return;
+    }
+    await openNoteById(note.node.id);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Panel navigation                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  async function enterPanel(mode: 'trash' | 'graph'): Promise<void> {
+    if (!notes.dbPath) {
+      setNotice('尚未打开笔记库。');
+      return;
+    }
+    await exitSourceModeIfNeeded();
+    if (autosave) {
+      await autosave.flush();
+      if (saveState.status === 'conflict' || saveState.status === 'error') {
+        setNotice('当前笔记尚未保存，请先处理保存提示。');
+        return;
+      }
+    }
+    viewMode = mode;
+    if (mode === 'graph') void ensureGraphView();
+  }
+
+  function backToNote(): void {
+    viewMode = 'note';
+  }
+
+  function handleOpenUrl(url: string): void {
+    if (!url) return;
+    try {
+      // The attachment card already resolved this to an `asset:` URL or an
+      // http(s) link. Handing it to the OS/browser is the only opener available
+      // without a shell plugin; WebView2 routes it to the default program.
+      window.open(url, '_blank');
+    } catch (error) {
+      setNotice(`无法打开文件：${errorMessage(error)}`);
+    }
+  }
+
+  function jumpToHeading(item: OutlineItem): void {
+    editorRef?.scrollToPosition?.(item.pos);
+  }
+
+  async function restoreFromTrash(node: NodeDto): Promise<void> {
+    await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
+    notes.revision += 1;
+    if (node.node_type === 'note') {
+      await openNoteById(node.id);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Command palette                                                        */
+  /* ---------------------------------------------------------------------- */
+
+  let palette: PaletteController | null = null;
+
+  function installPalette(): void {
+    const registry = new CommandRegistry();
+    const allowed = new Set([
+      'note.new',
+      'view.toggle-sidebar',
+      'view.toggle-note-list',
+      'view.toggle-editor',
+    ]);
+    for (const command of createDefaultCommands()) {
+      if (allowed.has(command.id)) registry.register(command);
+    }
+    registry.register({
+      id: 'note.open',
+      title: '打开笔记',
+      category: '笔记',
+      icon: 'search',
+      keywords: ['open', 'switch', 'quick', 'dakai', 'qiehuan'],
+      run: () => {
+        palette?.close();
+        void Promise.resolve().then(() => palette?.open('notes'));
+      },
+    });
+    registry.register({
+      id: 'trash.open',
+      title: '打开回收站',
+      category: '视图',
+      icon: 'trash',
+      keywords: ['trash', 'recycle', 'huishouzhan'],
+      run: () => void enterPanel('trash'),
+    });
+    registry.register({
+      id: 'graph.open',
+      title: '打开关系图',
+      category: '视图',
+      icon: 'graph',
+      keywords: ['graph', 'links', 'guanxitu'],
+      run: () => void enterPanel('graph'),
+    });
+
+    palette = installCommandPalette({
+      dbPath: () => notes.dbPath,
+      registry,
+      onOpenNote: (noteId) => void openNoteFromPalette(noteId),
+      onError: (error) => setNotice(`命令面板出错：${errorMessage(error)}`),
+      commandContext: {
+        newNote: () => void newNote(),
+        toggleSidebar: () => layout.toggleSidebar(),
+        toggleNoteList: () => layout.toggleList(),
+        toggleEditor: () => layout.toggleEditor(),
+      },
+    });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Layout                                                                 */
+  /* ---------------------------------------------------------------------- */
+
   let dragging = $state(false);
   const listWidth = $derived(layout.listCollapsed ? 0 : layout.listWidth);
-  const selectedNoteId = $derived(layout.selectedNoteId ?? notes[0].id);
-
-  onMount(() => {
-    layout.setViewportWidth(window.innerWidth);
-  });
+  const heading = $derived(
+    viewMode === 'trash' ? '回收站' : viewMode === 'graph' ? '关系图' : '编辑器',
+  );
 
   function handleViewportResize(): void {
     layout.setViewportWidth(window.innerWidth);
@@ -86,10 +653,89 @@
     dragging = next;
   }
 
-  function selectNote(id: string): void {
-    layout.selectNote(id);
+  function handleBeforeUnload(): void {
+    // Commit any edit still sitting in the source session before flushing.
+    if (sourceView) sourceModeRef?.toggleSource?.();
+    void autosave?.flush();
   }
+
+  async function toggleSourceView(): Promise<void> {
+    if (!SourceModeComponent) await ensureEditorPanels();
+    if (!SourceModeComponent) {
+      setNotice(lazyError ?? '源码视图尚不可用');
+      return;
+    }
+    // The component mounts in rich mode when the chunk first resolves; wait one
+    // tick so its exported toggle exists.
+    await tick();
+    sourceModeRef?.toggleSource?.();
+  }
+
+  /* Reset the editing surface when the open note disappears (delete). */
+  $effect(() => {
+    if (activeNote === null && showedNoteId !== null) {
+      const controller = autosave;
+      autosave = null;
+      controller?.dispose();
+      currentDoc = null;
+      noteDir = null;
+      noteDirReady = false;
+      showedNoteId = null;
+      sourceView = false;
+      saveState = initialSaveState();
+      editorSessionKey += 1;
+    }
+  });
+
+  /* Every store mutation invalidates the cached backlink graph. */
+  let seenRevision = 0;
+  $effect(() => {
+    const revision = notes.revision;
+    if (revision === seenRevision) return;
+    seenRevision = revision;
+    void invalidateGraphCache();
+  });
+
+  onMount(() => {
+    layout.setViewportWidth(window.innerWidth);
+    installPalette();
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    void bootstrapVault(null);
+    return () => {
+      palette?.destroy();
+      palette = null;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      const controller = autosave;
+      autosave = null;
+      void controller?.flush();
+      controller?.dispose();
+      if (noticeTimer !== undefined) clearTimeout(noticeTimer);
+    };
+  });
+
+  /* The rich editing surface, shared by the direct view and SourceMode. */
 </script>
+
+{#snippet richEditor()}
+  {#if EditorComponent && currentDoc && noteDirReady}
+    {#key editorKey}
+      <EditorComponent
+        initialDoc={currentDoc}
+        ariaLabel={`${activeNote?.node.title || '笔记'} 正文`}
+        dbPath={dbPath ?? undefined}
+        noteId={activeNote?.node.id}
+        noteDir={noteDir ?? undefined}
+        openUrl={handleOpenUrl}
+        onchange={handleEditorChange}
+        bind:this={editorRef}
+      />
+    {/key}
+  {:else if !noteDirReady}
+    <p class="editor-empty">正在准备笔记目录…</p>
+  {:else}
+    <p class="editor-empty">正在加载编辑器…</p>
+  {/if}
+{/snippet}
 
 <svelte:window onresize={handleViewportResize} onkeydown={handleKeydown} />
 
@@ -102,7 +748,7 @@
         onclick={() => layout.toggleSidebar()}
       />
       {#if !layout.sidebarCompact}
-        <span class="brand-name">Z-Notes</span>
+        <span class="brand-name" title={vaultPath || 'Z-Notes'}>Z-Notes</span>
       {/if}
     </div>
     <div
@@ -112,16 +758,25 @@
       style:width="{listWidth}px"
       aria-hidden={layout.listCollapsed}
     >
-      <span>{activeNavigation}</span>
+      <span>笔记</span>
     </div>
     <div
       class="toolbar-panel editor-heading"
       class:collapsed={layout.editorCollapsed}
       aria-hidden={layout.editorCollapsed}
     >
-      <span>编辑器</span>
+      <span>{heading}</span>
     </div>
   </header>
+
+  {#if notice}
+    <div class="shell-notice" role="status" aria-live="polite">
+      <span class="shell-notice-text">{notice}</span>
+      <button type="button" class="shell-notice-dismiss" aria-label="关闭提示" onclick={() => setNotice(null)}>
+        ×
+      </button>
+    </div>
+  {/if}
 
   <div class="panes" class:dragging class:editor-collapsed={layout.editorCollapsed}>
     <aside
@@ -132,21 +787,40 @@
       aria-label="侧边栏"
     >
       <div class="pane-inner sidebar-inner">
-        {#if sidebar}
-          {@render sidebar(layout.sidebarCompact)}
-        {:else}
-          <nav class="navigation" aria-label="主导航">
-            {#each navigation as item (item.label)}
-              <IconLabel
-                icon={item.icon}
-                label={item.label}
-                compact={layout.sidebarCompact}
-                active={activeNavigation === item.label}
-                onclick={() => (activeNavigation = item.label)}
-              />
-            {/each}
-          </nav>
+        {#if !layout.sidebarCompact}
+          <div class="sidebar-explorer">
+            {#if dbPath}
+              <ExplorerTree store={notes} onselectnote={(noteId) => void openNoteById(noteId)} />
+            {:else}
+              <p class="sidebar-hint">
+                {initState === 'loading' ? '正在打开笔记库…' : '尚未打开笔记库'}
+              </p>
+            {/if}
+          </div>
         {/if}
+        <nav class="navigation sidebar-tools" aria-label="工作区">
+          <IconLabel
+            icon="file"
+            label="笔记"
+            compact={layout.sidebarCompact}
+            active={viewMode === 'note'}
+            onclick={backToNote}
+          />
+          <IconLabel
+            icon="trash"
+            label="回收站"
+            compact={layout.sidebarCompact}
+            active={viewMode === 'trash'}
+            onclick={() => void enterPanel('trash')}
+          />
+          <IconLabel
+            icon="graph"
+            label="关系图"
+            compact={layout.sidebarCompact}
+            active={viewMode === 'graph'}
+            onclick={() => void enterPanel('graph')}
+          />
+        </nav>
       </div>
     </aside>
 
@@ -172,26 +846,10 @@
       inert={layout.listCollapsed}
     >
       <div class="pane-inner" style:width="{layout.listWidth}px">
-        {#if list}
-          {@render list()}
+        {#if dbPath}
+          <NoteList store={notes} onselect={(noteId) => void openNoteById(noteId)} />
         {:else}
-          <ul class="note-items" role="listbox" aria-label={activeNavigation}>
-            {#each notes as note (note.id)}
-              <li role="presentation">
-                <button
-                  type="button"
-                  class="note-item"
-                  class:selected={note.id === selectedNoteId}
-                  role="option"
-                  aria-selected={note.id === selectedNoteId}
-                  onclick={() => selectNote(note.id)}
-                >
-                  <span class="note-title">{note.title}</span>
-                  <span class="note-meta">{note.updated}</span>
-                </button>
-              </li>
-            {/each}
-          </ul>
+          <p class="list-hint">{initState === 'loading' ? '正在加载…' : '暂无笔记'}</p>
         {/if}
       </div>
     </section>
@@ -216,10 +874,143 @@
       inert={layout.editorCollapsed}
     >
       <div class="pane-inner">
-        {#if editor}
-          {@render editor()}
+        {#if initState === 'error'}
+          <div class="vault-error" role="alert">
+            <h2>无法打开笔记库</h2>
+            <p>{initError}</p>
+            <label class="vault-path-field">
+              <span>笔记库路径</span>
+              <input bind:value={vaultPathInput} placeholder="例如 D:\\Notes" />
+            </label>
+            <div class="vault-actions">
+              <button type="button" onclick={() => void bootstrapVault(vaultPathInput.trim() || null)}>
+                打开此路径
+              </button>
+              <button type="button" onclick={() => void bootstrapVault(null)}>重试</button>
+            </div>
+            <p class="vault-hint">也可以在 Tauri 启动参数中指定默认笔记库。</p>
+          </div>
+        {:else if viewMode === 'trash'}
+          {#if dbPath}
+            <TrashPanel
+              dbPath={dbPath}
+              api={trashApi}
+              onrestore={(node) => void restoreFromTrash(node)}
+            />
+          {:else}
+            <p class="editor-empty">正在打开笔记库…</p>
+          {/if}
+        {:else if viewMode === 'graph'}
+          {#if dbPath && GraphViewComponent}
+            <GraphViewComponent
+              dbPath={dbPath}
+              noteId={activeNote?.node.id ?? null}
+              onopen={(noteId: number) => void openNoteById(noteId)}
+            />
+          {:else}
+            <p class="editor-empty">
+              {lazyError ?? '正在加载关系图…'}
+            </p>
+          {/if}
+        {:else if activeNote && currentDoc}
+          <div class="editor-split">
+            <div class="editor-column">
+              <div class="editor-header" role="toolbar" aria-label="编辑器工具栏">
+                <span class="editor-title" title={activeNote.node.title}>
+                  {activeNote.node.title || '未命名'}
+                </span>
+                <span class="save-status" data-status={saveState.status} aria-live="polite">
+                  {saveStatusLabel(saveState)}
+                </span>
+                <span class="editor-header-spacer"></span>
+                <button
+                  type="button"
+                  class="editor-action"
+                  aria-pressed={sourceView}
+                  title={sourceView ? '返回富文本编辑' : '查看 Markdown 源码'}
+                  onclick={() => void toggleSourceView()}
+                >
+                  源码
+                </button>
+                <button
+                  type="button"
+                  class="editor-action"
+                  aria-pressed={showOutline}
+                  title="显示或隐藏大纲"
+                  onclick={() => (showOutline = !showOutline)}
+                >
+                  大纲
+                </button>
+              </div>
+
+              {#if saveState.status === 'conflict'}
+                <div class="save-banner conflict" role="alert">
+                  <p>{CONFLICT_PROMPT}</p>
+                  <div class="save-actions">
+                    <button type="button" onclick={() => void autosave?.keepLocal()}>
+                      {CONFLICT_ACTIONS.keepLocal}
+                    </button>
+                    <button type="button" onclick={() => void autosave?.discardLocal()}>
+                      {CONFLICT_ACTIONS.discardLocal}
+                    </button>
+                  </div>
+                </div>
+              {:else if saveState.status === 'error'}
+                <div class="save-banner error" role="alert">
+                  <p>保存失败：{saveState.error ?? '未知错误'}</p>
+                  <div class="save-actions">
+                    <button type="button" onclick={() => void autosave?.retry()}>重试</button>
+                  </div>
+                </div>
+              {/if}
+
+              {#if lazyError}
+                <p class="editor-warning" role="status">{lazyError}</p>
+              {/if}
+
+              <div class="editor-body">
+                {#if SourceModeComponent && currentDoc}
+                  {#key editorSessionKey}
+                    <SourceModeComponent
+                      bind:this={sourceModeRef}
+                      doc={currentDoc}
+                      ariaLabel={activeNote.node.title || '笔记'}
+                      onDocChange={handleSourceDocChange}
+                      onModeChange={handleSourceModeChange}
+                      rich={richEditor}
+                    />
+                  {/key}
+                {:else}
+                  {@render richEditor()}
+                {/if}
+              </div>
+            </div>
+
+            {#if showOutline}
+              <aside class="editor-aside" aria-label="大纲与字数">
+                {#if OutlinePanelComponent}
+                  <OutlinePanelComponent items={outlineItems} onselect={jumpToHeading} />
+                {:else}
+                  <p class="aside-empty">正在加载大纲…</p>
+                {/if}
+                {#if WordCountComponent}
+                  <div class="editor-count">
+                    <WordCountComponent count={wordCount} />
+                  </div>
+                {/if}
+              </aside>
+            {/if}
+          </div>
+        {:else if initState === 'loading'}
+          <p class="editor-empty">正在打开笔记库…</p>
         {:else}
-          <div class="editor-empty"><p>选择笔记开始编辑</p></div>
+          <div class="editor-placeholder">
+            <p>选择笔记开始编辑</p>
+            {#if vaultPath}
+              <p class="editor-hint">笔记库：{vaultPath}</p>
+              <p class="editor-hint">笔记目录：{notesDir || 'notes'}</p>
+            {/if}
+          </div>
         {/if}
       </div>
     </main>
@@ -304,6 +1095,43 @@
     padding-inline: 0;
   }
 
+  .shell-notice {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--shell-inset);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-accent-soft);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+  }
+
+  .shell-notice-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .shell-notice-dismiss {
+    flex: none;
+    min-width: var(--control-height-sm);
+    height: var(--control-height-sm);
+    border-radius: var(--radius-control);
+    color: var(--color-text-muted);
+    font-size: var(--text-md);
+    line-height: 1;
+  }
+
+  .shell-notice-dismiss:hover {
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+
+  .shell-notice-dismiss:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
   .panes {
     display: flex;
     flex: 1 1 auto;
@@ -377,11 +1205,45 @@
     overflow: visible;
   }
 
+  .sidebar-explorer {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .sidebar-explorer > :global(*) {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .sidebar-hint {
+    margin: 0;
+    padding: var(--space-3) var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .list-hint {
+    margin: 0;
+    padding: var(--space-3) var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+  }
+
   .navigation {
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-    padding: var(--space-4) var(--space-2);
+    padding: var(--space-2);
+  }
+
+  /* Sidebar tools sit at the bottom of the explorer column. */
+  .sidebar-tools {
+    flex: none;
+    border-top: var(--border-width) solid var(--color-border);
+    padding: var(--space-2);
   }
 
   .navigation :global(.icon-label) {
@@ -404,8 +1266,8 @@
   }
 
   /* No horizontal inset: each nav item is a fixed 48px block horizontally
-   * centred in the 64px rail (via margin-inline: auto), so the active
-   * highlight is exactly 48px rather than stretching to fill the track. */
+     centred in the 64px rail (via margin-inline: auto), so the active
+     highlight is exactly 48px rather than stretching to fill the track. */
   .compact .navigation {
     align-items: center;
     padding-inline: 0;
@@ -436,70 +1298,192 @@
     transform: translateY(-50%);
   }
 
-  .note-items {
+  .editor-split {
     display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    margin: 0;
-    padding: var(--space-4) var(--shell-inset);
-    overflow-y: auto;
-    list-style: none;
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
   }
 
-  /* app.css ships a global `.note-item` column stack for the legacy note card.
-   * The shell list needs a single inline row, so override it with a more
-   * specific selector: row direction, centered vertically, text left aligned. */
-  .note-items .note-item {
+  .editor-column {
     display: flex;
-    width: 100%;
-    flex-direction: row;
-    align-items: center;
-    justify-content: flex-start;
-    gap: var(--space-2);
-    margin: 0;
-    padding: var(--space-2);
-    border: var(--border-width) solid transparent;
-    border-radius: var(--radius-control);
-    background: transparent;
-    color: var(--color-text);
-    font-size: var(--text-md);
-    line-height: var(--line-tight);
-    text-align: left;
-    cursor: pointer;
-    transition:
-      background-color var(--duration-fast) var(--ease-standard),
-      color var(--duration-fast) var(--ease-standard);
-  }
-
-  .note-items .note-item:hover {
-    background: var(--color-surface-muted);
-  }
-
-  .note-items .note-item.selected,
-  .note-items .note-item[aria-selected='true'] {
-    background: var(--color-accent-soft);
-    color: var(--color-text);
-  }
-
-  .note-items .note-item:focus-visible {
-    outline: var(--focus-ring-width) solid var(--color-focus-ring);
-    outline-offset: var(--focus-ring-offset);
-  }
-
-  .note-title {
     flex: 1 1 auto;
     min-width: 0;
+    min-height: 0;
+    flex-direction: column;
+  }
+
+  .editor-header {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: var(--control-height-lg);
+    padding: 0 var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface);
+  }
+
+  .editor-title {
     overflow: hidden;
-    text-align: left;
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .note-meta {
+  .editor-header-spacer {
+    flex: 1 1 auto;
+  }
+
+  .save-status {
     flex: none;
+    padding: 0 var(--space-2);
+    border-radius: var(--radius-pill);
+    background: var(--color-surface-muted);
     color: var(--color-text-muted);
     font-size: var(--text-xs);
+    line-height: var(--control-height-sm);
     font-variant-numeric: tabular-nums;
+  }
+
+  .save-status[data-status='saved'] {
+    color: var(--color-success);
+  }
+
+  .save-status[data-status='saving'] {
+    color: var(--color-accent);
+  }
+
+  .save-status[data-status='conflict'],
+  .save-status[data-status='error'] {
+    background: var(--color-danger-soft, var(--color-surface-muted));
+    color: var(--color-danger);
+  }
+
+  .editor-action {
+    flex: none;
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .editor-action:hover {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .editor-action[aria-pressed='true'] {
+    border-color: var(--color-accent);
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .editor-action:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .save-banner {
+    flex: none;
+    padding: var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface-muted);
+    font-size: var(--text-sm);
+  }
+
+  .save-banner p {
+    margin: 0 0 var(--space-1);
+  }
+
+  .save-banner.conflict {
+    border-left: 3px solid var(--color-warning);
+  }
+
+  .save-banner.error {
+    border-left: 3px solid var(--color-danger);
+    color: var(--color-danger);
+  }
+
+  .save-actions {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .save-actions button {
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+  }
+
+  .save-actions button:hover {
+    background: var(--color-surface-muted);
+  }
+
+  .save-actions button:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .editor-warning {
+    flex: none;
+    margin: 0;
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface-muted);
+    color: var(--color-danger);
+    font-size: var(--text-xs);
+  }
+
+  .editor-body {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .editor-body > :global(*) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .editor-aside {
+    display: flex;
+    flex: 0 0 240px;
+    width: 240px;
+    min-height: 0;
+    flex-direction: column;
+    border-left: var(--border-width) solid var(--color-border);
+    background: var(--color-bg);
+  }
+
+  .editor-aside > :global(*) {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .editor-count {
+    flex: none;
+    padding: var(--space-2);
+    border-top: var(--border-width) solid var(--color-border);
+  }
+
+  .aside-empty {
+    margin: 0;
+    padding: var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
   }
 
   .editor-empty {
@@ -509,7 +1493,101 @@
     line-height: var(--control-height-lg);
   }
 
-  .editor-empty p {
+  .editor-placeholder {
+    display: flex;
+    height: 100%;
+    flex-direction: column;
+    justify-content: center;
+    gap: var(--space-1);
+    padding: var(--space-4) var(--shell-inset);
+    color: var(--color-text-muted);
+    font-size: var(--text-md);
+  }
+
+  .editor-placeholder p {
     margin: 0;
+  }
+
+  .editor-hint {
+    color: var(--color-text-subtle);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
+  }
+
+  .vault-error {
+    max-width: 560px;
+    margin: var(--space-6) auto;
+    padding: var(--space-4);
+    border: var(--border-width) solid var(--color-border);
+    border-left: 3px solid var(--color-danger);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+
+  .vault-error h2 {
+    margin: 0 0 var(--space-2);
+    font-size: var(--text-lg);
+  }
+
+  .vault-error p {
+    margin: 0 0 var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .vault-path-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    margin-bottom: var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  .vault-path-field input {
+    min-height: var(--control-height-md);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-bg);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+  }
+
+  .vault-path-field input:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .vault-actions {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .vault-actions button {
+    min-height: var(--control-height-md);
+    padding: 0 var(--space-3);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface-raised);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+  }
+
+  .vault-actions button:hover {
+    background: var(--color-surface-muted);
+  }
+
+  .vault-actions button:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .vault-hint {
+    margin-top: var(--space-2);
+    color: var(--color-text-subtle);
+    font-size: var(--text-xs);
   }
 </style>

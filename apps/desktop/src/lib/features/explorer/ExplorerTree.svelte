@@ -1,23 +1,23 @@
 <script lang="ts">
-  // Folder / page tree bound to the database-backed `list_tree` command.
+  // Folder / page tree bound to the shared `NotesStore`.
   //
-  // Rows are selectable; each row offers rename / move / delete, and the
-  // toolbar creates folders and notes under the current selection (root when
-  // nothing is selected).
-  import { onMount } from 'svelte';
-
+  // The shell owns the store (the note list and editor read the same one), so
+  // this component is a pure view over it. Rows are selectable; each row offers
+  // rename / move / delete, and the toolbar creates folders and notes under the
+  // current selection (root when nothing is selected).
   import type { TreeEntryDto } from '../../ipc/bindings';
-  import { NotesStore } from '../../stores/notes.svelte';
+  import type { NotesStore } from '../../stores/notes.svelte';
   import { visibleEntries } from './treeLogic';
 
   interface Props {
-    dbPath: string;
+    store: NotesStore;
     onselectnote?: (noteId: number) => void;
+    /** Called after a mutation, so hosts can drop derived caches. */
+    onmutate?: () => void;
   }
 
-  let { dbPath, onselectnote }: Props = $props();
+  let { store, onselectnote, onmutate }: Props = $props();
 
-  const store = new NotesStore();
   let collapsed = $state<Set<number>>(new Set());
 
   const visible = $derived(visibleEntries(store.tree, collapsed));
@@ -28,10 +28,6 @@
         .filter((id): id is number => id !== null),
     ),
   );
-
-  onMount(() => {
-    void store.setDbPath(dbPath);
-  });
 
   function hasChildren(id: number): boolean {
     return parentIds.has(id);
@@ -60,6 +56,7 @@
       return;
     }
     await store.createNode(store.selectedNodeId, 'folder', title.trim());
+    onmutate?.();
   }
 
   async function newNote(): Promise<void> {
@@ -68,6 +65,7 @@
       return;
     }
     const note = await store.createNote(store.selectedNodeId, title.trim());
+    onmutate?.();
     if (note && onselectnote) {
       onselectnote(note.node.id);
     }
@@ -79,6 +77,7 @@
       return;
     }
     await store.renameNode(entry.node.id, title.trim());
+    onmutate?.();
   }
 
   async function moveEntry(entry: TreeEntryDto): Promise<void> {
@@ -93,6 +92,7 @@
       return;
     }
     await store.moveNode(entry.node.id, target);
+    onmutate?.();
   }
 
   async function removeEntry(entry: TreeEntryDto): Promise<void> {
@@ -100,6 +100,7 @@
       return;
     }
     await store.deleteNode(entry.node.id);
+    onmutate?.();
   }
 </script>
 
