@@ -5,13 +5,17 @@
  * 口径（见 docs/BENCHMARK.md）：
  *   - 首屏 JS：apps/desktop/dist/index.html 中初始加载的 <script type="module">
  *     与 <link rel="modulepreload"> 指向的 .js，逐个 gzip 后求和（不含动态 import）。
- *   - 安装包：apps/desktop/src-tauri/target/release/bundle/nsis/ 下最新的 .exe。
+ *   - 安装包：--bundle 指定目录（默认 target/release/bundle/nsis 与
+ *     apps/desktop/src-tauri/target/release/bundle/nsis）下最新的 .exe。
+ *     CI 下载 artifact 后路径可能嵌套（如 target/release/bundle/nsis/*.exe），
+ *     因此查找是递归的，最大深度 BUNDLE_SCAN_MAX_DEPTH 层，并跳过 node_modules/.git。
  *
  * 门禁：
  *   initial_js_gzip_kb > 150        → exit 1
  *   installer_bytes   > 6 * 1024**2 → exit 1
+ *   未找到安装包：默认跳过（向后兼容）；带 --require-installer 时 exit 1
  *
- * 用法：node scripts/bench-size.mjs [--root <仓库根>] [--json]
+ * 用法：node scripts/bench-size.mjs [--root <仓库根>] [--bundle <nsis 目录>] [--require-installer] [--json]
  */
 
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
@@ -24,17 +28,22 @@ const __dirname = dirname(__filename);
 
 const INITIAL_JS_LIMIT_KB = 150;
 const INSTALLER_LIMIT_BYTES = 6 * 1024 * 1024;
+const BUNDLE_SCAN_MAX_DEPTH = 6;
+const SKIP_DIR_NAMES = new Set(['node_modules', '.git']);
 const KB = 1024;
 
 function parseArgs(argv) {
-  const opts = { root: resolve(__dirname, '..'), json: false, bundle: null };
+  const opts = { root: resolve(__dirname, '..'), json: false, bundle: null, requireInstaller: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--root') opts.root = resolve(argv[++i] ?? '.');
     else if (a === '--bundle') opts.bundle = resolve(argv[++i] ?? '.');
+    else if (a === '--require-installer') opts.requireInstaller = true;
     else if (a === '--json') opts.json = true;
     else if (a === '--help' || a === '-h') {
-      console.log('用法: node scripts/bench-size.mjs [--root <仓库根>] [--bundle <nsis 目录>] [--json]');
+      console.log(
+        '用法: node scripts/bench-size.mjs [--root <仓库根>] [--bundle <nsis 目录>] [--require-installer] [--json]',
+      );
       process.exit(0);
     } else {
       console.error(`未知参数: ${a}`);
@@ -84,20 +93,59 @@ function gzipKb(buf) {
   return gzipSync(buf).length / KB;
 }
 
-/** 在候选目录中查找最新的 NSIS .exe（工作区 target 与 src-tauri/target 均兼容）。 */
+/**
+ * 递归收集 root 下的 .exe，最多下探 maxDepth 层（root 自身为第 0 层）。
+ * 跳过 node_modules / .git 与不可读目录；不跟随符号链接（避免环）。
+ */
+function collectExeFiles(root, maxDepth) {
+  const out = [];
+  const stack = [{ dir: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue; // 目录不存在或不可读：跳过，由调用方汇总为“未找到”
+    }
+    for (const ent of entries) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (SKIP_DIR_NAMES.has(ent.name)) continue;
+        if (depth + 1 <= maxDepth) stack.push({ dir: full, depth: depth + 1 });
+        continue;
+      }
+      if (!ent.isFile()) continue; // 符号链接/设备文件不计
+      if (!ent.name.toLowerCase().endsWith('.exe')) continue;
+      let st;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      out.push({ file: full, name: ent.name, bytes: st.size, mtimeMs: st.mtimeMs });
+    }
+  }
+  return out;
+}
+
+/**
+ * 在候选目录（递归，深度上限 BUNDLE_SCAN_MAX_DEPTH）中查找最新的 NSIS .exe。
+ * 优先文件名含 setup/installer 的 .exe；没有则退回任意 .exe（兼容自定义产物名）。
+ * CI 的 upload-artifact 会把多条路径取公共祖先打包，下载后变成
+ * `ci-artifacts/nsis/target/release/bundle/nsis/*.exe`，因此必须递归查找。
+ */
 function findLatestInstaller(nsisDirs) {
   const entries = [];
   for (const dir of nsisDirs) {
     if (!existsSync(dir)) continue;
-    for (const f of readdirSync(dir)) {
-      if (!f.toLowerCase().endsWith('.exe')) continue;
-      const full = join(dir, f);
-      const st = statSync(full);
-      entries.push({ file: full, name: f, bytes: st.size, mtimeMs: st.mtimeMs });
-    }
+    entries.push(...collectExeFiles(dir, BUNDLE_SCAN_MAX_DEPTH));
   }
-  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return entries[0] ?? null;
+  if (entries.length === 0) return null;
+  const preferred = entries.filter((e) => /setup|installer/i.test(e.name));
+  const pool = preferred.length > 0 ? preferred : entries;
+  pool.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file));
+  return pool[0] ?? null;
 }
 
 function fmtKb(n) {
@@ -106,6 +154,15 @@ function fmtKb(n) {
 
 function fmtBytes(n) {
   return `${(n / KB).toFixed(2)} KB (${n} B)`;
+}
+
+function installerNotFoundMessage(nsisDirs) {
+  return [
+    '未找到 NSIS 安装包，但已指定 --require-installer，门禁判定为失败。',
+    `已扫描根目录（递归深度 ${BUNDLE_SCAN_MAX_DEPTH} 层）:`,
+    ...nsisDirs.map((d) => `  - ${d}`),
+    '提示: 需先执行 tauri build 生成 NSIS 安装包；CI 上下载 artifact 后路径可能为 <根>/target/release/bundle/nsis/*.exe。',
+  ].join('\n');
 }
 
 function main() {
@@ -151,6 +208,7 @@ function main() {
   }
 
   const installer = findLatestInstaller(nsisDirs);
+  const installerMissing = installer === null;
 
   const result = {
     generatedAt: new Date().toISOString(),
@@ -162,17 +220,22 @@ function main() {
       ? { file: installer.name, path: installer.file, bytes: installer.bytes, limitBytes: INSTALLER_LIMIT_BYTES }
       : null,
     installerLimitBytes: INSTALLER_LIMIT_BYTES,
+    // 新增字段（向后兼容）：调用方据此区分“未找到但允许跳过”与“必须找到”。
+    requireInstaller: opts.requireInstaller,
+    bundleRoots: nsisDirs,
+    bundleScanMaxDepth: BUNDLE_SCAN_MAX_DEPTH,
   };
 
   const initialFail = totalGzipKb > INITIAL_JS_LIMIT_KB;
   const installerFail = installer ? installer.bytes > INSTALLER_LIMIT_BYTES : false;
-  const installerSkipped = !installer;
+  const installerSkipped = installerMissing && !opts.requireInstaller;
+  const installerMissingRequired = installerMissing && opts.requireInstaller;
 
   result.gates = {
     initialJs: initialFail ? 'fail' : 'pass',
-    installer: installerSkipped ? 'skipped' : installerFail ? 'fail' : 'pass',
+    installer: installerMissingRequired ? 'fail' : installerSkipped ? 'skipped' : installerFail ? 'fail' : 'pass',
   };
-  result.ok = !initialFail && !installerFail;
+  result.ok = !initialFail && !installerFail && !installerMissingRequired;
 
   if (opts.json) {
     console.log(JSON.stringify(result, null, 2));
@@ -189,7 +252,7 @@ function main() {
     if (installer) {
       console.log(`安装包: ${installer.name}`);
       console.log(`  ${fmtBytes(installer.bytes)} / 预算 ${(INSTALLER_LIMIT_BYTES / KB / KB).toFixed(0)} MB`);
-    } else {
+    } else if (!installerMissingRequired) {
       console.log(`安装包: 未找到（${nsisDirs.join(' | ')}），跳过 installer 门禁`);
       console.log('  提示: 需先执行 tauri build 生成 NSIS 安装包');
     }
@@ -205,9 +268,17 @@ function main() {
           `  - installer ${installer.bytes} B > ${INSTALLER_LIMIT_BYTES} B (${(INSTALLER_LIMIT_BYTES / KB / KB).toFixed(0)} MB)`,
         );
       }
+      if (installerMissingRequired) {
+        console.error('  - installer 未找到，但已指定 --require-installer');
+      }
     } else {
       console.log('[bench-size] ✅ 通过');
     }
+  }
+
+  // 无论 --json 与否都把“缺安装包”的定位信息写到 stderr，CI 日志才能看出扫过哪些根。
+  if (installerMissingRequired) {
+    console.error(`\n[bench-size] ${installerNotFoundMessage(nsisDirs)}`);
   }
 
   process.exit(result.ok ? 0 : 1);
