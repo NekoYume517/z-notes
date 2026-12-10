@@ -119,17 +119,17 @@ describe('per-session dismissal', () => {
   });
 });
 
-describe('the 5 MiB path does no full conversion', () => {
-  /** Build a ~5.5 MiB Markdown body with unique first and last bytes. */
-  function hugeMarkdown(): string {
-    const head = '# 大文档\n\nhead-marker 开头段落。\n';
-    const chunk = '本地优先的笔记应用把数据放在用户自己的磁盘上，离线也能完整使用。段落 fillerword\n';
-    // `repeat` keeps this O(n); joining an ever-growing array inside a loop
-    // would be quadratic and time the test harness instead of the guard.
-    const repeats = Math.ceil((HUGE_DOC_BYTES + 512 * 1024) / utf8ByteLength(chunk));
-    return `${head}${chunk.repeat(repeats)}\ntail-marker 结尾段落。\n`;
-  }
+/** Build a ~5.5 MiB Markdown body with unique first and last bytes. */
+function hugeMarkdown(): string {
+  const head = '# 大文档\n\nhead-marker 开头段落。\n';
+  const chunk = '本地优先的笔记应用把数据放在用户自己的磁盘上，离线也能完整使用。段落 fillerword\n';
+  // `repeat` keeps this O(n); joining an ever-growing array inside a loop
+  // would be quadratic and time the test harness instead of the guard.
+  const repeats = Math.ceil((HUGE_DOC_BYTES + 512 * 1024) / utf8ByteLength(chunk));
+  return `${head}${chunk.repeat(repeats)}\ntail-marker 结尾段落。\n`;
+}
 
+describe('the 5 MiB path does no full conversion', () => {
   it('classifies a real 5 MiB body as huge, quickly, without parsing', () => {
     const body = hugeMarkdown();
     expect(utf8ByteLength(body)).toBeGreaterThan(HUGE_DOC_BYTES);
@@ -156,5 +156,19 @@ describe('the 5 MiB path does no full conversion', () => {
     expect(source).not.toMatch(/from ['"]prosemirror/);
     expect(source).not.toMatch(/markdown-it/);
     expect(source).not.toMatch(/from ['"]\.\/md\//);
+  });
+
+  it('builds a CodeMirror state for the 5.5 MiB body well inside 1 s', async () => {
+    // Option (a) of N59 is "open huge notes in source mode": this is the cost
+    // the source view itself pays on open (CodeMirror state creation, no DOM),
+    // as opposed to the ~813 ms Markdown -> ProseMirror conversion the guard
+    // skips.
+    const { EditorState } = await import('@codemirror/state');
+    const body = hugeMarkdown();
+    const started = performance.now();
+    const state = EditorState.create({ doc: body });
+    const elapsed = performance.now() - started;
+    expect(state.doc.length).toBe(body.length);
+    expect(elapsed).toBeLessThan(1000);
   });
 });
