@@ -633,7 +633,7 @@
       "id": "N25",
       "title": "关系图",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现全局双链关系图，带采样与视口虚拟化",
       "contract": "新增批量 list_links 命令（单条 SQL 返回全部边，排除 deleted），图加载只 2 次 IPC；采样上限 2000 且必保 focus 与邻居；Canvas 渲染；视口裁剪；聚焦当前笔记邻居；不可见时暂停 ticker；loadGraph 支持 AbortSignal，卸载即中止；按 dbPath 缓存 GraphData 并提供刷新；进度回调节流",
       "files": [
@@ -650,7 +650,7 @@
       ],
       "accept": "cargo test -p znotes-core --test backlinks && pnpm --filter @znotes/desktop exec vitest run src/lib/features/graph && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": "返工派发：批量 list_links + 取消/缓存/节流",
+      "note": "返工提交 ddb3d8c：批量 list_links（IPC 2 次）、AbortSignal、按 dbPath 缓存+刷新、进度节流、focus 必保；61 tests、backlinks 10 passed",
       "parent": "N17"
     },
     {
