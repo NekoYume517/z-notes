@@ -1343,16 +1343,16 @@
       "id": "N55",
       "title": "打开 vault 与保存笔记 IPC",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "让前端能打开/初始化 vault、保存笔记正文、并访问回收站命令",
-      "contract": "新增 open_vault(path?)：无参时用应用数据目录下默认 vault，创建 .znotes/index.db 并跑迁移，返回 {vault_path, db_path}，AppState 记住当前 vault；新增 save_note(db_path,id,blocks)：事务内整体替换该笔记 blocks 并返回更新后的笔记；回收站四命令已随 N21 合入，确认已注册进 bindings 即可；note_directory 与 save 使用同一 vault 校验；补测试：打开空目录可初始化、重复打开幂等、保存后 get_note 内容一致、保存越界路径被拒",
+      "contract": "open_vault 打开/初始化笔记库并幂等；save_note 事务内整体替换 blocks，替换后必须重建该笔记的出链索引（内容未变的链接不得丢失）；块的读写 DTO 必须成对完整（props 与 parent_block_id 双向保留，嵌套结构不压平）；拒绝自引用与成环的父关系；跨笔记 uid 冲突返回 INVALID_QUERY 而非 Internal；补测试：保存后出链数量不变、嵌套块往返不变形、自引用被拒、跨笔记 uid 冲突回滚",
       "files": [
-        "crates/znotes-core/src/vault.rs",
         "crates/znotes-core/src/note.rs",
         "crates/znotes-core/src/db/block.rs",
+        "crates/znotes-core/src/index/backlinks.rs",
+        "crates/znotes-core/src/vault.rs",
         "crates/znotes-core/tests/note_save.rs",
         "apps/desktop/src-tauri/src/state.rs",
-        "apps/desktop/src-tauri/src/lib.rs",
         "apps/desktop/src-tauri/src/commands/vault.rs",
         "apps/desktop/src-tauri/src/commands/notes.rs",
         "apps/desktop/src-tauri/src/commands/mod.rs",
@@ -1368,7 +1368,7 @@
       ],
       "accept": "cargo test -p znotes-core --test note_save && cargo test -p znotes-core --test trash && cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "提交 fcc602e：open_vault（默认应用数据目录）+ save_note（事务替换 blocks、parent 重映射、updated_at 与 N14 一致）；note_save 8 passed、core 225 passed、clippy clean"
+      "note": "返工：链接重建、DTO 完整、环检测"
     },
     {
       "id": "N56",
