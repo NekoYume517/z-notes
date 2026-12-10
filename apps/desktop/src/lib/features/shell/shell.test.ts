@@ -1200,7 +1200,47 @@ describe('AppShell full-text search entry (N23)', () => {
     expect(APP_SHELL_SOURCE).toContain(
       'onopen={(hit: SearchHitDto) => void handleSearchOpen(hit)}',
     );
-    expect(APP_SHELL_SOURCE).toContain('onclose={() => (searchOpen = false)}');
+    expect(APP_SHELL_SOURCE).toContain('onclose={closeSearch}');
+  });
+
+  it('locates the real highlighted term, not the first bracket pair', () => {
+    // Regression: `/\[([^\]]+)\]/` grabbed `link` from `see [link](url)` or `0`
+    // from `array[0]`. The needle now comes from the escaping-aware helper, so
+    // only genuine highlights are considered.
+    const fn = APP_SHELL_SOURCE.split('function locateSearchHit')[1].split('async function newNote')[0];
+    expect(fn).toContain("import('../search/searchLogic')");
+    expect(fn).toContain('snippetNeedle');
+    expect(fn).not.toContain('/\\[([^\\]]+)\\]/');
+  });
+
+  it('finds the needle across split text nodes and scrolls with a Range', () => {
+    const fn = APP_SHELL_SOURCE.split('function locateSearchHit')[1].split('async function newNote')[0];
+    expect(fn).toContain('createTreeWalker');
+    expect(fn).toContain('indexOf');
+    expect(fn).toContain('createRange');
+    expect(fn).toContain('scrollIntoView');
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N23 rework — Esc close returns focus to where it came from
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell search focus return (N23 rework)', () => {
+  it('saves the focused element before opening and restores it on close', () => {
+    expect(APP_SHELL_SOURCE).toContain('searchReturnFocus');
+    expect(APP_SHELL_SOURCE).toContain('document.activeElement');
+    expect(APP_SHELL_SOURCE).toContain('function closeSearch');
+    const close = APP_SHELL_SOURCE.split('function closeSearch')[1].split('async function')[0];
+    expect(close).toContain('.focus()');
+  });
+
+  it('captures the previously focused element inside openSearch', () => {
+    const open = APP_SHELL_SOURCE.split('async function openSearch')[1].split(
+      'async function handleSearchOpen',
+    )[0];
+    expect(open).toContain('document.activeElement');
+    expect(open).toContain('searchReturnFocus');
   });
 });
 

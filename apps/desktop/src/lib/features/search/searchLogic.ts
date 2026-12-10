@@ -24,10 +24,12 @@ export interface TreeEntryLike {
 /**
  * Split a snippet marked with `[` `]` into segments.
  *
- * The markers from the engine become `hit: true` segments rather than literal
- * brackets. Malformed input is tolerated: an unopened `]` stays literal text
- * and an unterminated `[` simply keeps the rest highlighted, so the renderer
- * never shows a stray marker or drops text.
+ * The engine brackets each hit with `[` `]`, and escapes literal `[`, `]` and
+ * `\` in the body as `\[`, `\]` and `\\`. This parser honours those escapes, so
+ * a body containing `array[0]` (rendered `array\[0\]`) stays literal text and
+ * only genuine markers toggle a highlight. Malformed input is tolerated: a bare
+ * `]` stays literal and an unterminated `[` keeps the rest highlighted, so the
+ * renderer never shows a stray marker or drops text.
  */
 export function parseSnippet(marked: string): SnippetSegment[] {
   const segments: SnippetSegment[] = [];
@@ -39,7 +41,19 @@ export function parseSnippet(marked: string): SnippetSegment[] {
       buffer = '';
     }
   };
-  for (const char of marked) {
+  const chars = Array.from(marked);
+  for (let i = 0; i < chars.length; i += 1) {
+    const char = chars[i];
+    if (char === '\\') {
+      const next = chars[i + 1];
+      if (next === '\\' || next === '[' || next === ']') {
+        buffer += next;
+        i += 1;
+      } else {
+        buffer += '\\';
+      }
+      continue;
+    }
     if (char === '[' && !hit) {
       flush();
       hit = true;
@@ -80,9 +94,9 @@ export function escapeHtml(text: string): string {
  * Each run is HTML-escaped first and only then wrapped in a trusted
  * `<mark class="search-match">`; user content is never interpreted as markup.
  * This is the string counterpart of the Svelte text-node renderer in
- * {@link parseSnippet}; both share the same marker decoding, so a literal
- * bracket run in the body can at worst be highlighted but can never inject
- * tags (every `<`, `>`, `&` is escaped before a marker is added).
+ * {@link parseSnippet}; both share the same marker decoding. The engine escapes
+ * literal `[` `]` `\` in the body, so a body bracket stays literal text (never a
+ * highlight) *and* every `<`, `>`, `&` is escaped before any marker is added.
  */
 export function highlightSnippetHtml(marked: string): string {
   return parseSnippet(marked)
@@ -102,6 +116,26 @@ export function firstHighlight(marked: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * The needle to scroll to when opening a hit: the last genuine highlighted
+ * span, or `null` when the snippet marks nothing.
+ *
+ * This replaces the old `/\[([^\]]+)\]/` regex, which took the first bracket
+ * pair and so grabbed `link` from `see [link](url)` or `0` from `array[0]`.
+ * Because literal brackets are escaped by the engine (see {@link parseSnippet}),
+ * only real matches are highlighted here; taking the last keeps the choice away
+ * from any leading prose that might sit near a stray bracket.
+ */
+export function snippetNeedle(marked: string): string | null {
+  let needle: string | null = null;
+  for (const segment of parseSnippet(marked)) {
+    if (segment.hit && segment.text.length > 0) {
+      needle = segment.text;
+    }
+  }
+  return needle;
 }
 
 /**

@@ -66,6 +66,16 @@ describe('SearchPanel structure', () => {
     expect(SOURCE).toContain('<p class="search-syntax">{SYNTAX_HELP}</p>');
   });
 
+  it('binds aria-expanded to the real listbox state, not a constant true', () => {
+    expect(SOURCE).not.toContain('aria-expanded="true"');
+    expect(SOURCE).toContain('aria-expanded={');
+  });
+
+  it('shows the empty hint from one merged branch, not duplicated conditions', () => {
+    const hintUses = SOURCE.match(/\{EMPTY_RESULT_HINT\}/g) ?? [];
+    expect(hintUses).toHaveLength(1);
+  });
+
   it('handles ↑/↓, Enter and Escape', () => {
     expect(SOURCE).toContain("event.key === 'Escape'");
     expect(SOURCE).toContain("event.key === 'ArrowDown'");

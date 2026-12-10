@@ -9,6 +9,7 @@ import {
   highlightSnippetHtml,
   matchKindLabel,
   parseSnippet,
+  snippetNeedle,
   type TreeEntryLike,
 } from './searchLogic';
 
@@ -39,6 +40,47 @@ describe('parseSnippet', () => {
 
   it('handles an empty snippet', () => {
     expect(parseSnippet('')).toEqual([]);
+  });
+
+  it('treats escaped brackets as literal text, not markers', () => {
+    expect(parseSnippet('array\\[0\\] ok')).toEqual([{ text: 'array[0] ok', hit: false }]);
+  });
+
+  it('does not mistake an escaped link for a highlight', () => {
+    expect(parseSnippet('see \\[link\\](url) then [target]')).toEqual([
+      { text: 'see [link](url) then ', hit: false },
+      { text: 'target', hit: true },
+    ]);
+  });
+
+  it('round-trips a literal backslash before a bracket', () => {
+    expect(parseSnippet('a\\\\\\[b')).toEqual([{ text: 'a\\[b', hit: false }]);
+  });
+
+  it('round-trips a literal backslash escape', () => {
+    expect(parseSnippet('a\\\\b')).toEqual([{ text: 'a\\b', hit: false }]);
+  });
+
+  it('leaves a control character literal', () => {
+    expect(parseSnippet('x\u0001y')).toEqual([{ text: 'x\u0001y', hit: false }]);
+  });
+});
+
+describe('snippetNeedle', () => {
+  it('returns the real highlighted term, ignoring an escaped literal link', () => {
+    expect(snippetNeedle('see \\[link\\](url) then [target]')).toBe('target');
+  });
+
+  it('ignores an escaped literal bracket pair around a zero', () => {
+    expect(snippetNeedle('array\\[0\\] then [target]')).toBe('target');
+  });
+
+  it('picks the last highlighted span when several are marked', () => {
+    expect(snippetNeedle('a [x] b [y]')).toBe('y');
+  });
+
+  it('returns null when nothing is highlighted', () => {
+    expect(snippetNeedle('plain \\[escaped\\] text')).toBeNull();
   });
 });
 
@@ -153,6 +195,17 @@ describe('highlightSnippetHtml', () => {
     const html = highlightSnippetHtml('array[0] ok ] tail');
     expect(html).toContain('ok');
     expect(html).toContain(']');
+    expect(html).not.toMatch(OTHER_TAG);
+  });
+
+  it('renders an escaped literal bracket pair as text, never as a highlight', () => {
+    expect(highlightSnippetHtml('array\\[0\\] value')).toBe('array[0] value');
+  });
+
+  it('keeps escaped brackets literal even next to injected markup', () => {
+    const html = highlightSnippetHtml('x \\[<img src=x>\\] y [hit]');
+    expect(html).toContain('x [&lt;img src=x&gt;] y ');
+    expect(html).toContain('<mark class="search-match">hit</mark>');
     expect(html).not.toMatch(OTHER_TAG);
   });
 });

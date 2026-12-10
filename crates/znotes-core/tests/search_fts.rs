@@ -661,6 +661,25 @@ fn invalid_inputs_are_rejected() {
 }
 
 #[test]
+fn body_literal_brackets_are_escaped_in_snippets() {
+    // A note body with a literal `[0]` must not have it read back as a
+    // highlight. The renderer escapes literal `[` `]` (`\[` `\]`) so only the
+    // genuine matched span is bracketed.
+    let (_dir, conn) = temp_db();
+    note_with_body(&conn, "Brackets", "the array[0] value here");
+
+    let page = search::search(&conn, "array", 10, None).unwrap();
+    assert_eq!(page.hits.len(), 1);
+    let snippet = &page.hits[0].snippet;
+    assert!(snippet.contains("[array]"), "snippet was {snippet:?}");
+    assert!(snippet.contains(r"\[0\]"), "snippet was {snippet:?}");
+    assert!(
+        !snippet.contains("array[0]"),
+        "literal brackets leaked unescaped: {snippet:?}"
+    );
+}
+
+#[test]
 fn snippets_mark_the_matched_span() {
     let (_dir, conn) = temp_db();
     note_with_body(

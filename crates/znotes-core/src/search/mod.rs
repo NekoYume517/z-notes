@@ -21,7 +21,9 @@
 //! hit always outranks the same note's body hit, and any note or body hit
 //! outranks the same note's attachment hit. Every hit carries a snippet of
 //! the field that matched, with `[` `]` around each occurrence of the query
-//! terms (tag hits render as `#tag` text). Multi-term hits are ordered by tier
+//! terms (tag hits render as `#tag` text). Literal `[`, `]` and `\` in the body
+//! are escaped (`\[`, `\]`, `\\`) so a note containing `array[0]` is never
+//! misread as a highlight. Multi-term hits are ordered by tier
 //! and then note id rather than BM25, since several posting lists are being
 //! intersected.
 //!
@@ -112,9 +114,6 @@ use crate::tree::{TreeError, TreeResult};
 pub use parser::ParsedQuery;
 pub use route::{route_query, route_terms, RoutedQuery, SearchMode, MIN_SUBSTRING_CHARS};
 
-/// Candidate over-fetch multiplier when structured filters post-prune the page.
-const FILTER_OVERFETCH: usize = 8;
-
 /// Hits returned when the caller passes `limit = 0`.
 pub const DEFAULT_LIMIT: u32 = 50;
 /// Largest page [`search`] honours.
@@ -191,7 +190,8 @@ pub struct SearchHit {
     pub title: String,
     /// Which tier produced this hit.
     pub matched: MatchKind,
-    /// Snippet around the matched span, with `[` `]` markers.
+    /// Snippet around the matched span, with `[` `]` markers around hits and
+    /// literal `[`/`]`/`\` escaped as `\[`/`\]`/`\\`.
     pub snippet: String,
     /// FTS5 BM25 score (lower is better); `0.0` for tag hits and for
     /// multi-term hits, which order by tier and note id instead.
@@ -270,24 +270,32 @@ pub fn search(
     let deny = resolve_excludes(conn, &parsed)?;
     let filtered = allow.is_some() || !deny.is_empty();
 
+    // A candidate is kept only when it survives every structured constraint.
+    // This predicate is threaded into the single-term collection loop so the
+    // engine over-fetches *and filters* together, instead of collecting a fixed
+    // candidate window and pruning it afterwards (which could silently return
+    // fewer than a page while reporting `has_more = false`).
+    let accept = |id: i64| {
+        !deny.contains(&id) && allow.as_ref().map_or(true, |set| set.contains(&id))
+    };
+
     let routed = route_terms(&parsed.terms);
 
     let (mode, terms, mut collected, multi_term): (SearchMode, Vec<String>, Vec<Candidate>, bool) =
         match routed {
             Some(routed) => {
                 let (title_table, body_table) = tables(routed.mode);
-                let base_need = offset + limit as usize + 1;
-                let need = if filtered {
-                    base_need.saturating_mul(FILTER_OVERFETCH)
-                } else {
-                    base_need
-                };
+                // Keep one hit past the page so `has_more` can be reported
+                // truthfully; the collection loop widens its FTS window until
+                // it has gathered this many *accepted* candidates or exhausts
+                // the tier at `OVERFETCH_MAX`.
+                let need = offset.saturating_add(limit as usize).saturating_add(1);
                 let multi_term = routed.terms.len() > 1;
                 let collected = if multi_term {
                     // Multi-term queries are AND over the whole note, not over one field.
                     collect_multi_term_hits(conn, title_table, body_table, &routed.terms)?
                 } else {
-                    collect_single_term_hits(conn, title_table, body_table, &routed, need)?
+                    collect_single_term_hits(conn, title_table, body_table, &routed, need, &accept)?
                 };
                 (routed.mode, routed.terms, collected, multi_term)
             }
@@ -302,15 +310,11 @@ pub fn search(
             }
         };
 
-    // Post-prune with the structured constraints. Because `need` is over-fetched
-    // when filters are present, the page still fills for ordinary queries.
+    // Multi-term candidates are filtered here (they are collected as a full
+    // intersection); single-term candidates already passed `accept` in the
+    // collection loop, so this retain is a harmless no-op for them.
     if filtered {
-        collected.retain(|candidate| {
-            !deny.contains(&candidate.node_id)
-                && allow
-                    .as_ref()
-                    .map_or(true, |set| set.contains(&candidate.node_id))
-        });
+        collected.retain(|candidate| accept(candidate.node_id));
     }
 
     // N47: attachment OCR text lives outside the note indexes (`nodes_fts` /
@@ -672,14 +676,22 @@ fn filter_only_candidates(
 /* -------------------------------------------------------------------------- */
 
 /// The single-term tiered collection: title, then tag, then body.
+///
+/// `accept` is the structured-filter predicate (`tag:` / `path:` / `ext:` /
+/// `-`). Candidates that fail it are skipped *during* collection, so the tier's
+/// candidate window keeps widening until `need` accepted hits are gathered or
+/// the index is exhausted at [`OVERFETCH_MAX`] — the same grow-and-retry loop
+/// the tiers already use to skip deleted rows. This is what stops a rare tag on
+/// a common word from silently truncating a page.
 fn collect_single_term_hits(
     conn: &Connection,
     title_table: &str,
     body_table: &str,
     routed: &RoutedQuery,
     need: usize,
+    accept: &dyn Fn(i64) -> bool,
 ) -> TreeResult<Vec<Candidate>> {
-    let mut collected: Vec<Candidate> = Vec::with_capacity(need);
+    let mut collected: Vec<Candidate> = Vec::with_capacity(need.min(OVERFETCH_MAX));
     let mut seen: HashSet<i64> = HashSet::new();
 
     collect_title_hits(
@@ -689,9 +701,10 @@ fn collect_single_term_hits(
         need,
         &mut seen,
         &mut collected,
+        accept,
     )?;
     if collected.len() < need {
-        collect_tag_hits(conn, &routed.terms, need, &mut seen, &mut collected)?;
+        collect_tag_hits(conn, &routed.terms, need, &mut seen, &mut collected, accept)?;
     }
     if collected.len() < need {
         collect_body_hits(
@@ -701,6 +714,7 @@ fn collect_single_term_hits(
             need,
             &mut seen,
             &mut collected,
+            accept,
         )?;
     }
     Ok(collected)
@@ -777,6 +791,7 @@ fn collect_title_hits(
     need: usize,
     seen: &mut HashSet<i64>,
     out: &mut Vec<Candidate>,
+    accept: &dyn Fn(i64) -> bool,
 ) -> TreeResult<()> {
     for limit in candidate_limits(need) {
         let candidates = fts_top_k(conn, table, match_expr, limit)?;
@@ -788,7 +803,7 @@ fn collect_title_hits(
                 let Some((uid, title, live)) = metadata.get(rowid) else {
                     continue;
                 };
-                if !live || !seen.insert(*rowid) {
+                if !live || !seen.insert(*rowid) || !accept(*rowid) {
                     continue;
                 }
                 out.push(Candidate {
@@ -806,8 +821,9 @@ fn collect_title_hits(
             }
         }
         // Only a short batch proves the tier is exhausted. A full batch made
-        // entirely of filtered rows (deleted notes, folders) must be retried
-        // wider, otherwise those rows starve every live result.
+        // entirely of filtered rows (deleted notes, folders, or rows rejected by
+        // the structured filters) must be retried wider, otherwise those rows
+        // starve every live result.
         if !truncated {
             break;
         }
@@ -815,14 +831,31 @@ fn collect_title_hits(
     Ok(())
 }
 
-/// Candidate limits to try in order: a first pass, then one wider retry.
+/// Candidate limits to try in order: a first pass, then geometrically wider
+/// retries up to [`OVERFETCH_MAX`].
+///
+/// A full batch that yields too few accepted candidates means rows ahead of the
+/// live matches were filtered out (deleted notes, folders, or rows rejected by
+/// the structured filters). Retrying at a wider window keeps growing until the
+/// page fills or the depth ceiling is reached.
 fn candidate_limits(need: usize) -> Vec<usize> {
     let first = candidate_limit(need);
     if first >= OVERFETCH_MAX {
-        vec![OVERFETCH_MAX]
-    } else {
-        vec![first, OVERFETCH_MAX]
+        return vec![OVERFETCH_MAX];
     }
+    let mut limits = Vec::new();
+    let mut next = first;
+    loop {
+        limits.push(next);
+        if next >= OVERFETCH_MAX {
+            break;
+        }
+        next = next
+            .saturating_mul(OVERFETCH_FACTOR)
+            .max(next.saturating_add(1))
+            .min(OVERFETCH_MAX);
+    }
+    limits
 }
 
 /// `(uid, title, live)` for the given node ids.
@@ -901,6 +934,7 @@ fn collect_tag_hits(
     need: usize,
     seen: &mut HashSet<i64>,
     out: &mut Vec<Candidate>,
+    accept: &dyn Fn(i64) -> bool,
 ) -> TreeResult<()> {
     let Some(attribute_id) = tags_attribute_id(conn)? else {
         return Ok(());
@@ -926,7 +960,7 @@ fn collect_tag_hits(
     while out.len() < need {
         let Some(row) = rows.next()? else { break };
         let node_id: i64 = row.get(0)?;
-        if !seen.insert(node_id) {
+        if !seen.insert(node_id) || !accept(node_id) {
             continue;
         }
         let tags: String = row.get(3)?;
@@ -960,6 +994,7 @@ fn collect_body_hits(
     need: usize,
     seen: &mut HashSet<i64>,
     out: &mut Vec<Candidate>,
+    accept: &dyn Fn(i64) -> bool,
 ) -> TreeResult<()> {
     for limit in candidate_limits(need) {
         let candidates = fts_top_k(conn, table, match_expr, limit)?;
@@ -971,7 +1006,7 @@ fn collect_body_hits(
                 let Some((node_id, uid, title, live)) = metadata.get(rowid) else {
                     continue;
                 };
-                if !live || !seen.insert(*node_id) {
+                if !live || !seen.insert(*node_id) || !accept(*node_id) {
                     continue;
                 }
                 out.push(Candidate {
@@ -1504,6 +1539,12 @@ fn merge_spans(spans: &mut Vec<(usize, usize)>) {
 }
 
 /// Emit the flattened window with `[` `]` around each span.
+///
+/// Literal `[`, `]` and `\` in the body are escaped (`\[`, `\]`, `\\`) so only
+/// the marker delimiters added here are unescaped. The frontend parser treats a
+/// backslash before `\`, `[` or `]` as an escape, so a body containing
+/// `array[0]` (or a literal `\[`, or a control character) can never be mistaken
+/// for a highlight, and the matched text is not swallowed.
 fn render_snippet(text: &str, spans: &[(usize, usize)], leading: bool, trailing: bool) -> String {
     let mut out = String::new();
     if leading {
@@ -1514,15 +1555,29 @@ fn render_snippet(text: &str, spans: &[(usize, usize)], leading: bool, trailing:
         if start < cursor || end > text.len() || start > end {
             continue;
         }
-        out.push_str(&text[cursor..start]);
+        out.push_str(&escape_snippet_text(&text[cursor..start]));
         out.push(SNIPPET_OPEN);
-        out.push_str(&text[start..end]);
+        out.push_str(&escape_snippet_text(&text[start..end]));
         out.push(SNIPPET_CLOSE);
         cursor = end;
     }
-    out.push_str(&text[cursor..]);
+    out.push_str(&escape_snippet_text(&text[cursor..]));
     if trailing {
         out.push(SNIPPET_ELLIPSIS);
+    }
+    out
+}
+
+/// Escape the characters that carry meaning in a marked snippet: `\`, `[` and
+/// `]`. Every other character (including control characters such as `\u{1}`) is
+/// left untouched, so the escaping stays unambiguous and cheap.
+fn escape_snippet_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
     }
     out
 }
@@ -1765,6 +1820,26 @@ mod tests {
         let mut spans = vec![(0, 2), (2, 4), (6, 8)];
         merge_spans(&mut spans);
         assert_eq!(spans, vec![(0, 4), (6, 8)]);
+    }
+
+    #[test]
+    fn literal_brackets_in_the_body_are_escaped_not_treated_as_markers() {
+        let snippet = make_snippet("the array[0] value", &terms(&["array"]), SearchMode::Prefix);
+        assert_eq!(snippet, r"the [array]\[0\] value");
+        assert!(
+            !snippet.contains("array[0]"),
+            "literal brackets leaked unescaped: {snippet:?}"
+        );
+    }
+
+    #[test]
+    fn escape_snippet_text_escapes_only_marker_characters() {
+        // Only `\`, `[` and `]` are escaped; everything else (including a
+        // control character like U+0001) passes through untouched, so the
+        // marker decoding can never be fooled by body content.
+        assert_eq!(escape_snippet_text("array[0] \\ ok"), r"array\[0\] \\ ok");
+        assert_eq!(escape_snippet_text("普通文字"), "普通文字");
+        assert_eq!(escape_snippet_text("a\u{1}b"), "a\u{1}b");
     }
 
     #[test]

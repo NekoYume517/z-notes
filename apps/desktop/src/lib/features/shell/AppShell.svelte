@@ -244,6 +244,9 @@
   // N23: full-text search panel, loaded on first open (never first paint).
   let SearchPanelComponent = $state<Component<any> | null>(null);
   let searchOpen = $state(false);
+  // N23 rework: the element that had focus before the panel opened, restored on
+  // close so Esc hands focus back to the editor/trigger instead of the body.
+  let searchReturnFocus: HTMLElement | null = null;
   // N75 detail drawer panels and the mind-map view. Every one of them enters
   // through `import()`; none is part of the first-paint chunk.
   let BacklinksPanelComponent = $state<Component<any> | null>(null);
@@ -1153,12 +1156,31 @@
       setNotice('尚未打开笔记库，无法搜索。');
       return;
     }
+    // Remember what had focus so Esc can return it (N23 rework).
+    searchReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     await ensureSearchPanel();
     if (SearchPanelComponent) searchOpen = true;
   }
 
+  /**
+   * Close the search panel and hand focus back to where it came from (N23
+   * rework). Focus is only restored to a still-connected element, so a trigger
+   * that was removed meanwhile does not throw; missing focus is a silent no-op.
+   */
+  function closeSearch(): void {
+    searchOpen = false;
+    const target = searchReturnFocus;
+    searchReturnFocus = null;
+    if (target && target.isConnected) {
+      target.focus();
+    }
+  }
+
   /** Open a search hit, then try to scroll the editor to the matched block. */
   async function handleSearchOpen(hit: SearchHitDto): Promise<void> {
+    // Opening a note takes focus to the editor, so do not restore the trigger.
+    searchReturnFocus = null;
     searchOpen = false;
     await openNoteById(hit.node_id);
     if (hit.matched === 'body') {
@@ -1167,36 +1189,59 @@
   }
 
   /**
-   * Best-effort scroll to the body text of a hit (N23).
+   * Best-effort scroll to the body text of a hit (N23 rework).
    *
-   * The editor only exposes a ProseMirror position API, not a block lookup, so
-   * this locates the first highlighted span in the rendered body and scrolls it
-   * into view. Failure is harmless: the note is already open either way.
+   * The needle comes from the escaping-aware snippet parser — not a raw
+   * `/\[([^\]]+)\]/`, which grabbed `link` from `see [link](url)` or `0` from
+   * `array[0]`. The rendered body can split one phrase across several text
+   * nodes (bold/links), so `indexOf` per node misses it; we concatenate the
+   * editor text, find the needle there, then build a Range spanning whichever
+   * nodes it covers. If the needle is absent we scroll nothing rather than
+   * jumping to the wrong place.
    */
   async function locateSearchHit(markedSnippet: string): Promise<void> {
-    const needle = /\[([^\]]+)\]/.exec(markedSnippet)?.[1]?.trim();
+    const { snippetNeedle } = await import('../search/searchLogic');
+    const needle = snippetNeedle(markedSnippet);
     if (!needle) return;
     await tick();
     const root = document.querySelector('.editor-body');
     if (!root) return;
     try {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      let node = walker.nextNode();
-      while (node) {
-        const text = node.nodeValue ?? '';
-        const index = text.indexOf(needle);
-        if (index >= 0) {
-          const range = document.createRange();
-          range.setStart(node, index);
-          range.setEnd(node, index + needle.length);
-          const selection = window.getSelection();
-          selection?.removeAllRanges();
-          selection?.addRange(range);
-          (node.parentElement ?? root).scrollIntoView({ block: 'center' });
-          return;
-        }
-        node = walker.nextNode();
+      const nodes: { node: Node; start: number }[] = [];
+      let full = '';
+      let currentNode = walker.nextNode();
+      while (currentNode) {
+        const text = currentNode.nodeValue ?? '';
+        nodes.push({ node: currentNode, start: full.length });
+        full += text;
+        currentNode = walker.nextNode();
       }
+      const index = full.indexOf(needle);
+      if (index < 0) return;
+      const end = index + needle.length;
+
+      // Map a character offset in `full` to a (text node, offset) pair.
+      const locate = (offset: number): { node: Node; offset: number } | null => {
+        for (let i = nodes.length - 1; i >= 0; i -= 1) {
+          const entry = nodes[i];
+          if (offset >= entry.start) {
+            return { node: entry.node, offset: offset - entry.start };
+          }
+        }
+        return null;
+      };
+      const from = locate(index);
+      const to = locate(end);
+      if (!from || !to) return;
+
+      const range = document.createRange();
+      range.setStart(from.node, from.offset);
+      range.setEnd(to.node, to.offset);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      (from.node.parentElement ?? root).scrollIntoView({ block: 'center' });
     } catch {
       // Locating the block is best-effort; opening the note is the contract.
     }
@@ -1748,7 +1793,7 @@
       dbPath={dbPath}
       tree={notes.tree}
       onopen={(hit: SearchHitDto) => void handleSearchOpen(hit)}
-      onclose={() => (searchOpen = false)}
+      onclose={closeSearch}
     />
   {/if}
 

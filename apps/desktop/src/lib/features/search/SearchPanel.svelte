@@ -68,6 +68,9 @@
   });
 
   const activeIndex = $derived(results.length === 0 ? -1 : Math.min(active, results.length - 1));
+  // The listbox popup is only rendered (and only "expanded") when there are
+  // results to show and no in-flight or errored request.
+  const listOpen = $derived(!loading && error === null && results.length > 0);
   const showEmpty = $derived(
     !loading && error === null && query.trim().length > 0 && results.length === 0,
   );
@@ -197,7 +200,7 @@
         class="search-input"
         type="text"
         role="combobox"
-        aria-expanded="true"
+        aria-expanded={listOpen}
         aria-controls={listId}
         aria-autocomplete="list"
         aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
@@ -223,8 +226,6 @@
       <p class="search-status" role="status">{EMPTY_RESULT_HINT}</p>
     {:else if query.trim().length === 0}
       <p class="search-status" role="status">输入关键词开始搜索</p>
-    {:else if results.length === 0}
-      <p class="search-status" role="status">{EMPTY_RESULT_HINT}</p>
     {:else}
       <ul
         id={listId}

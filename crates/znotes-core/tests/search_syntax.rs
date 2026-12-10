@@ -207,6 +207,71 @@ fn filters_combine_with_free_text_and_do_not_error_on_syntax() {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Free word + filter must not silently truncate (N23 rework)                  */
+/* -------------------------------------------------------------------------- */
+
+/// A free word combined with a tag filter must page *all* of its matches.
+///
+/// Regression: the single-term path only multiplied its candidate window by a
+/// fixed `FILTER_OVERFETCH` factor before post-pruning, so a rare tag on a
+/// common word could yield far fewer than `limit` hits while reporting
+/// `has_more = false`. Here 1050 body matches exist and every 10th is tagged
+/// `rare` (105 tagged); the first page must be a full 50 with `has_more = true`
+/// and paging must reach all 105.
+#[test]
+fn free_word_with_tag_filter_pages_every_match_without_silent_truncation() {
+    let (_dir, conn) = temp_db();
+    let body = "commonword appears in this body";
+    let mut tagged_ids = Vec::new();
+    for index in 0..1050 {
+        let id = note_with_body(&conn, None, &format!("Note {index}"), body);
+        if index % 10 == 0 {
+            assign_tags(&conn, id, &["rare"]);
+            tagged_ids.push(id);
+        }
+    }
+    assert_eq!(tagged_ids.len(), 105);
+
+    let page = search::search(&conn, "tag:rare commonword", 50, None).unwrap();
+    assert_eq!(
+        page.hits.len(),
+        50,
+        "first page must be full (no silent truncation), got {}",
+        page.hits.len()
+    );
+    assert!(page.has_more, "has_more must be true when more pages exist");
+
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = search::search(&conn, "tag:rare commonword", 50, cursor.as_deref()).unwrap();
+        pages += 1;
+        assert!(page.hits.len() <= 50);
+        for hit in &page.hits {
+            assert!(seen.insert(hit.node_id), "hit {} returned twice", hit.node_id);
+            assert!(
+                tagged_ids.contains(&hit.node_id),
+                "hit {} is not tagged rare",
+                hit.node_id
+            );
+        }
+        match page.next_cursor {
+            Some(next) => {
+                assert!(page.has_more);
+                cursor = Some(next);
+            }
+            None => {
+                assert!(!page.has_more);
+                break;
+            }
+        }
+    }
+    assert_eq!(seen.len(), 105, "paging must reach every tagged match");
+    assert_eq!(pages, 3, "105 hits at 50 per page is 3 pages");
+}
+
+/* -------------------------------------------------------------------------- */
 /* Fuzz                                                                       */
 /* -------------------------------------------------------------------------- */
 
