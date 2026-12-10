@@ -766,7 +766,7 @@
       "id": "N30",
       "title": "客户端同步状态机与状态 UI",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现离线队列、重连退避与已同步/待上传/冲突状态可视化",
       "contract": "客户端同步状态机：idle/connecting/syncing/offline/error 五态与迁移；离线队列持久化并在重连后按序补传；状态 UI 显示当前状态、待传数量与最近一次同步时间；冲突/失败给出可操作提示；补测试：状态迁移、队列持久化与补传、断开重连、错误恢复",
       "files": [
@@ -779,8 +779,8 @@
         "N28"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync && cargo test -p znotes-core --test sync_state",
-      "commit": "",
-      "note": "提交 f266518：五态状态机 + 显式迁移表、TOML 离线队列（原子写、FIFO、同文档合并）、退避重连、sync 四命令与状态事件；sync_state 18 / core 372 通过；传输层为显式接缝、状态组件未挂载（AppShell 归 N23）",
+      "commit": "f266518",
+      "note": "复核通过：状态机与离线队列；18/17 测试。接线缺口（组件未挂载、无连接入口、写入未入队、传输是桩）与退避盲区、IPv6 解析一并并入 N83",
       "parent": "N28"
     },
     {
@@ -2002,9 +2002,9 @@
       "id": "N83",
       "title": "同步传输层接入与状态挂载",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "把同步状态机接到真实的 znotes-sync 客户端与服务器，并把状态显示挂到界面",
-      "contract": "实现 install_transport_factory 的真实传输：用 znotes-sync 的协议建立 WS 连接、发送 outbox 中的 update、接收并应用远端 update（含鉴权 token）；连接失败进入 offline 并按退避重连；把 SyncStatus 组件挂到侧栏或状态栏；补集成测试：本地改动入队→连接→服务端收到→远端改动回灌；离线→重连自动补传",
+      "contract": "实现 install_transport_factory 的真实传输：用 znotes-sync 的协议建立 WS 连接、发送 outbox 中的 update、接收并应用远端 update（含账号令牌鉴权）；连接失败进入 offline 并按退避重连；**修退避盲区**：传输/协议层持续失败也应让 consecutive_failures 增长（不能每次经 Connected 归零导致约 1s 无限重试）；**支持 IPv6 server URL**（当前 rsplit_once(':') 会误解析 [::1]:port）；把 SyncStatus 挂到侧栏或状态栏，并提供连接入口（设置里输入 server_url 与 token）；补集成测试：本地改动入队→连接→服务端收到→远端改动回灌；离线→重连自动补传；传输持续失败时退避递增",
       "files": [
         "apps/desktop/src-tauri/src/commands/sync.rs",
         "apps/desktop/src/lib/features/sync/**",
@@ -2017,9 +2017,9 @@
         "N29",
         "N31"
       ],
-      "accept": "",
+      "accept": "cargo test -p znotes-core --test sync_state && pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync && cargo test -p znotes-server",
       "commit": "",
-      "note": "图外任务（N30）"
+      "note": "派发：传输接入与状态挂载"
     }
   ]
 }
