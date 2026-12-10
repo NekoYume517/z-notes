@@ -1304,7 +1304,7 @@
       "id": "N54",
       "title": "附件 caption 与编辑器 schema 桥接",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让 caption 在编辑器 schema 与 UI 中生效，而不是只在 md 层",
       "contract": "editor/schema.ts 的 attachment 增加 caption 属性（默认空）；md→editor 适配保留 caption；nodeview 显示 caption 且可编辑（或明确只读展示）；mime 与 caption 同时存在时的序列化规则在两侧一致；补适配器往返测试（md→editor→md 保留 caption）",
       "files": [
@@ -1322,7 +1322,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "并行派发（与 N55 无文件重叠）"
+      "note": "提交 16f7848：editor schema 加 caption、toEditor 适配器双向保留、nodeview 只读展示；editor 353 passed"
     },
     {
       "id": "N55",
