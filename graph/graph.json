@@ -1809,7 +1809,7 @@
       "id": "N75",
       "title": "挂载标签、反链、双链补全、悬停预览与思维导图",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "右侧详情栏承载大纲/反链/标签，并支持思维导图视图",
       "contract": "编辑区右侧加一个可折叠的详情栏，用标签页承载三个面板：大纲（已有 OutlinePanel）、反向链接（BacklinksPanel）、标签（TagsPanel）；切换笔记时三个面板同步刷新，点击反链条目跳到对应笔记，标签面板的筛选结果作用到中栏列表；当前笔记可切换「思维导图」视图（复用 MindMap，onchange 回写正文并走自动保存）；全部按需加载，主 chunk 仍 ≤150KB gzip；侧栏入口与既有回收站/关系图入口风格一致",
       "files": [
@@ -1828,8 +1828,8 @@
         "N24"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/tags src/lib/features/links && pnpm --filter @znotes/desktop exec vite build",
-      "commit": "",
-      "note": "返工提交 97030b1：标签筛选真正过滤列表并可清除（计数改为已加载 N 中 M 匹配）、导图含正文只读并提示、>5MB 禁止进入、退出 flush；164 定向 / 1117 全量、主 chunk 50.57KB"
+      "commit": "97030b1",
+      "note": "复核通过（两轮）：右侧详情栏 + 思维导图；164/1117 测试、主 chunk 50.57KB。残留（筛选跨库残留、打开被筛掉的笔记无高亮、端到端 dom 测试）转 N81"
     },
     {
       "id": "N76",
@@ -1939,6 +1939,28 @@
       "commit": "",
       "note": "图外任务（N76）",
       "parent": "N76"
+    },
+    {
+      "id": "N81",
+      "title": "筛选状态生命周期与端到端测试",
+      "type": "task",
+      "status": "align",
+      "goal": "修筛选残留与列表高亮不一致，并补导图数据安全的端到端测试",
+      "contract": "切换笔记库时清空 filterNoteIds；打开不在筛选结果里的笔记时清除筛选或明确提示，避免「编辑器有笔记、列表无高亮」；筛选下已加载 0 匹配但仍有后续页时文案改为「当前已加载 N 条无匹配，可加载更多」；补端到端 dom 测试：含正文笔记进导图后 onchange 为 undefined 且 readonly 为 true、触发 data_change 后正文未变",
+      "files": [
+        "apps/desktop/src/lib/stores/notes.svelte.ts",
+        "apps/desktop/src/lib/features/shell/{AppShell.svelte",
+        "shell.dom.test.ts}",
+        "apps/desktop/src/lib/features/notelist/NoteList.svelte"
+      ],
+      "readonly": [],
+      "deps": [
+        "N75"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/notelist",
+      "commit": "",
+      "note": "图外任务（N75）",
+      "parent": "N75"
     }
   ]
 }
