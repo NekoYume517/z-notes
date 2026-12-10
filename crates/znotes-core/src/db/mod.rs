@@ -15,6 +15,7 @@
 pub mod attr;
 pub mod block;
 pub mod migrate;
+pub mod node_type;
 pub mod schema;
 pub mod view;
 pub mod whiteboard;
@@ -25,6 +26,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use thiserror::Error;
 
 pub use migrate::{current_version, migrate, LATEST_VERSION};
+pub use node_type::{
+    NoteType, NoteTypeError, NoteTypeResult, SwitchOutcome, SwitchPlan, SwitchWarning,
+    NOTE_TYPES,
+};
 pub use schema::{Attachment, Attribute, Block, Link, Node, NodeAttrValue, Relation, View};
 pub use whiteboard::{
     WhiteboardCard, WhiteboardEdge, WhiteboardError, WhiteboardLayout, WhiteboardViewport,

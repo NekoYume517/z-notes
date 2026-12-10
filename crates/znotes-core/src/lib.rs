@@ -31,6 +31,9 @@ pub mod vault;
 
 pub use atomic::{write_atomic, write_atomic_with};
 pub use daily::{ensure_daily_note, ensure_inbox_folder, DEFAULT_INBOX_DIR};
+pub use db::node_type::{
+    NoteType, NoteTypeError, NoteTypeResult, SwitchOutcome, SwitchPlan, SwitchWarning, NOTE_TYPES,
+};
 pub use attachments::{
     import_attachment, note_directory, AttachmentError, AttachmentKind, ImportedAttachment,
     MAX_ATTACHMENT_BYTES,

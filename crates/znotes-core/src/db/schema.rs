@@ -21,6 +21,12 @@
 //! coordinates, the edges drawn between blocks, and each note's viewport
 //! (zoom + pan). These tables are a *derived view* of a note whose Markdown body
 //! remains the single source of truth — nothing here is a new document format.
+//!
+//! Migration 5 ([`SCHEMA_V5`], N36) appends a `note_type` column to `nodes`: the
+//! *sub-type* of a note (`text` / `task` / `board` / `whiteboard` / `table`).
+//! It is deliberately a separate column from `type` (which stays `note` /
+//! `folder`), so every existing query, the tree, the soft-delete/trash path and
+//! the note CRUD are untouched. Only [`crate::db::node_type`] reads or writes it.
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -328,6 +334,19 @@ CREATE TABLE IF NOT EXISTS whiteboard_edges (
 CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_note ON whiteboard_edges(note_id);
 CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_from ON whiteboard_edges(note_id, from_uid);
 CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_to ON whiteboard_edges(note_id, to_uid);
+"#;
+
+/// The note sub-type column (migration version 5, N36).
+///
+/// `nodes.type` keeps its existing meaning (`note`, `folder`, …); the new
+/// `note_type` column records *which kind of note* this is. `ALTER TABLE … ADD
+/// COLUMN` is append-only: existing rows read back as `'text'` through the
+/// column default, and no query that enumerates columns by name is affected
+/// because none of them uses `SELECT *`. An index keeps "count the notes of
+/// each kind" cheap without a table scan.
+pub const SCHEMA_V5: &str = r#"
+ALTER TABLE nodes ADD COLUMN note_type TEXT NOT NULL DEFAULT 'text';
+CREATE INDEX IF NOT EXISTS idx_nodes_note_type ON nodes(note_type);
 "#;
 
 /// A node in the page tree.
