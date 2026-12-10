@@ -1448,7 +1448,7 @@
       "id": "N59",
       "title": "大文档打开保护与提示",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "大文档打开时给出明确提示并避免卡死，落实 1MB/5MB 两级保护",
       "contract": "正文 >1MB 或 >5000 行时，打开后提示并建议切源码模式（可一键切换、可忽略）；>5MB 时不得一次性解析全部块导致窗口冻结；索引侧对 >5MB 正文只索引前 256KB 并保留全文标题；补测试：1MB 打开有提示、5MB 打开在 1s 内出现可交互界面、索引截断行为正确",
       "files": [
@@ -1468,7 +1468,7 @@
       ],
       "accept": "cargo test -p znotes-core --test large_doc && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "",
-      "note": "返工：主保存路径接入截断 + 退出不解析",
+      "note": "返工提交 b562862：真实保存路径接入截断（6MB 走 save_note_body 的测试）、隐式退出不解析不标脏、显式切富文本需确认、BEGIN IMMEDIATE 双检 marker；large_doc 12 / core 286 / 152+219 前端测试全绿",
       "parent": "N13"
     },
     {
