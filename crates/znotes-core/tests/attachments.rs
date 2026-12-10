@@ -166,6 +166,40 @@ fn deduplicates_identical_bytes_within_one_note() {
 }
 
 #[test]
+fn rematerializes_bytes_when_the_row_survives_but_the_file_is_deleted() {
+    // Regression: a same-note dedupe hit must not trust the row alone. If the
+    // file was deleted outside the app, re-importing identical bytes has to
+    // rewrite them so the returned href points at a real file again.
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Inbox", None).unwrap();
+    let bytes = sample_png();
+
+    let first =
+        import_attachment(&fx.conn, &fx.vault, note.node.id, "notes", "diagram.png", &bytes)
+            .unwrap();
+    let stored = fx.vault.join(&first.attachment.path);
+    assert!(stored.is_file());
+
+    // Delete only the file; the attachment row stays in the database.
+    fs::remove_file(&stored).unwrap();
+    assert!(!stored.exists());
+    assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
+
+    let again =
+        import_attachment(&fx.conn, &fx.vault, note.node.id, "notes", "diagram.png", &bytes)
+            .unwrap();
+
+    assert!(again.deduplicated);
+    assert_eq!(again.attachment.id, first.attachment.id);
+    assert_eq!(again.attachment.path, first.attachment.path);
+    // The bytes are back on disk and the href resolves to them.
+    assert!(stored.is_file());
+    assert_eq!(fs::read(&stored).unwrap(), bytes);
+    assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
+    assert_eq!(files_under(&fx.vault.join("notes").join("assets")).len(), 1);
+}
+
+#[test]
 fn deduplicates_identical_bytes_across_notes() {
     let fx = fixture();
     let folder_a = tree::create_node(&fx.conn, None, "folder", "A").unwrap();

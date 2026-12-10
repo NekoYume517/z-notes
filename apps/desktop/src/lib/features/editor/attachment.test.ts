@@ -208,7 +208,7 @@ describe('importAttachmentFile', () => {
 
   it('maps the backend TOO_LARGE error to a promptable failure', async () => {
     const error: AppError = {
-      code: 'INVALID_QUERY',
+      code: 'TOO_LARGE',
       message: 'attachment is too large',
       detail: `size=${MAX_ATTACHMENT_BYTES + 1} max=${MAX_ATTACHMENT_BYTES}`,
     };
@@ -225,6 +225,29 @@ describe('importAttachmentFile', () => {
     if (!result.ok) {
       expect(result.reason).toBe('too_large');
       expect(result.message).toContain('过大');
+    }
+  });
+
+  it('does not treat INVALID_QUERY with a "too large" message as the size limit', async () => {
+    // The size limit now has its own code, so a same-worded INVALID_QUERY error
+    // must fall through to the generic failure path (no message sniffing).
+    const error: AppError = {
+      code: 'INVALID_QUERY',
+      message: 'attachment is too large',
+    };
+    const invoke: ImportBytesInvoker = async () => ({ status: 'error', error });
+
+    const result = await importAttachmentFile(
+      'db.sqlite',
+      7,
+      fileOf('odd.png', 'image/png', [1]),
+      invoke,
+    );
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe('error');
+      expect(result.message).toBe('attachment is too large');
     }
   });
 

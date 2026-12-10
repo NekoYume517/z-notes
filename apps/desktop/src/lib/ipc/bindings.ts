@@ -104,8 +104,8 @@ export const commands = {
 	/**
 	 * Import attachment bytes the frontend already holds (paste / DOM drop).
 	 * 
-	 * Returns an `INVALID_QUERY` "too large" error over the 50 MiB limit,
-	 * `NOT_FOUND` for an unknown note, and the stored metadata otherwise.
+	 * Returns a `TOO_LARGE` error over the 50 MiB limit, `NOT_FOUND` for an
+	 * unknown note, and the stored metadata otherwise.
 	 */
 	importAttachment: (dbPath: string, noteId: number, fileName: string, bytes: number[], options?: InvokeOptions) => typedError<AttachmentDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("import_attachment", { dbPath, noteId, fileName, bytes }, options)),
 	/**
@@ -223,7 +223,10 @@ export type AttachmentDto_Deserialize = {
 	filename: string,
 	/**  Card kind: `image` | `pdf` | `audio` | `video` | `file`. */
 	kind: string,
-	/**  Whether existing bytes/rows were reused instead of writing a new file. */
+	/**
+	 *  Whether an existing row/path was reused instead of creating a new one
+	 *  (the bytes are re-written if the stored file had gone missing).
+	 */
 	deduplicated: boolean,
 };
 
@@ -250,7 +253,10 @@ export type AttachmentDto_Serialize = {
 	filename: string,
 	/**  Card kind: `image` | `pdf` | `audio` | `video` | `file`. */
 	kind: string,
-	/**  Whether existing bytes/rows were reused instead of writing a new file. */
+	/**
+	 *  Whether an existing row/path was reused instead of creating a new one
+	 *  (the bytes are re-written if the stored file had gone missing).
+	 */
 	deduplicated: boolean,
 };
 
@@ -281,10 +287,10 @@ export type BacklinkDto = {
  *  Stable, machine-readable error categories shared with the frontend.
  * 
  *  Variants serialize to `SCREAMING_SNAKE_CASE` strings, so the wire contract
- *  (`NOT_FOUND`, `CONFLICT`, `IO`, `INVALID_QUERY`, `INTERNAL`) stays stable even
- *  if the Rust variant names are ever refactored.
+ *  (`NOT_FOUND`, `CONFLICT`, `IO`, `INVALID_QUERY`, `INTERNAL`, `TOO_LARGE`)
+ *  stays stable even if the Rust variant names are ever refactored.
  */
-export type ErrorCode = "NOT_FOUND" | "CONFLICT" | "IO" | "INVALID_QUERY" | "INTERNAL";
+export type ErrorCode = "NOT_FOUND" | "CONFLICT" | "IO" | "INVALID_QUERY" | "INTERNAL" | "TOO_LARGE";
 
 /**  Result summary of a tree export. */
 export type ExportStatsDto = {

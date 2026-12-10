@@ -10,9 +10,8 @@
 //!
 //! Both delegate to [`znotes_core::attachments`] for hashing, de-duplication,
 //! storage and the relative reference, and translate its typed errors onto the
-//! shared [`AppError`] contract. An oversized payload maps to `INVALID_QUERY`
-//! with a stable "too large" message so the UI can prompt instead of logging a
-//! generic error.
+//! shared [`AppError`] contract. An oversized payload maps to the dedicated
+//! `TOO_LARGE` code so the UI can prompt instead of logging a generic error.
 
 use std::path::{Path, PathBuf};
 
@@ -54,7 +53,8 @@ pub struct AttachmentDto {
     pub filename: String,
     /// Card kind: `image` | `pdf` | `audio` | `video` | `file`.
     pub kind: String,
-    /// Whether existing bytes/rows were reused instead of writing a new file.
+    /// Whether an existing row/path was reused instead of creating a new one
+    /// (the bytes are re-written if the stored file had gone missing).
     pub deduplicated: bool,
 }
 
@@ -99,12 +99,12 @@ fn notes_dir(vault_root: &Path) -> String {
         .unwrap_or_else(|| "notes".to_string())
 }
 
-/// Oversized payloads reuse `INVALID_QUERY`; the message carries the stable
-/// "too large" marker the frontend matches on (same pattern as OCR's
-/// "not enabled" check), while `detail` carries the numbers for diagnostics.
+/// Oversized payloads use the dedicated `TOO_LARGE` code so the frontend can
+/// branch on the machine-readable category instead of parsing the message;
+/// `detail` carries the numbers for diagnostics.
 fn too_large(size: u64) -> AppError {
     AppError::with_detail(
-        ErrorCode::InvalidQuery,
+        ErrorCode::TooLarge,
         "attachment is too large",
         format!("size={size} max={MAX_ATTACHMENT_BYTES}"),
     )
@@ -169,8 +169,8 @@ fn import_bytes(
 
 /// Import attachment bytes the frontend already holds (paste / DOM drop).
 ///
-/// Returns an `INVALID_QUERY` "too large" error over the 50 MiB limit,
-/// `NOT_FOUND` for an unknown note, and the stored metadata otherwise.
+/// Returns a `TOO_LARGE` error over the 50 MiB limit, `NOT_FOUND` for an
+/// unknown note, and the stored metadata otherwise.
 #[tauri::command]
 pub fn import_attachment(
     db_path: String,

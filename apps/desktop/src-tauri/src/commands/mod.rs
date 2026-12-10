@@ -22,8 +22,8 @@ use specta::Type;
 /// Stable, machine-readable error categories shared with the frontend.
 ///
 /// Variants serialize to `SCREAMING_SNAKE_CASE` strings, so the wire contract
-/// (`NOT_FOUND`, `CONFLICT`, `IO`, `INVALID_QUERY`, `INTERNAL`) stays stable even
-/// if the Rust variant names are ever refactored.
+/// (`NOT_FOUND`, `CONFLICT`, `IO`, `INVALID_QUERY`, `INTERNAL`, `TOO_LARGE`)
+/// stays stable even if the Rust variant names are ever refactored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
@@ -32,6 +32,7 @@ pub enum ErrorCode {
     Io,
     InvalidQuery,
     Internal,
+    TooLarge,
 }
 
 /// Unified error payload returned by every IPC command.

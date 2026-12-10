@@ -242,15 +242,11 @@ function tooLarge(size: number | null): ImportResult {
 /**
  * True when the backend rejected a payload for exceeding the size limit.
  *
- * Oversized imports share the `INVALID_QUERY` code with other bad-input
- * failures, so the stable "too large" message marker distinguishes them (the
- * same pattern the OCR module uses for "not enabled").
+ * Oversized imports carry the dedicated `TOO_LARGE` code, so the decision is a
+ * plain enum check with no message parsing.
  */
 export function isTooLargeError(error: AppError): boolean {
-  return (
-    error.code === 'INVALID_QUERY' &&
-    /too large|过大|超大/i.test(error.message)
-  );
+  return error.code === 'TOO_LARGE';
 }
 
 async function runImport(

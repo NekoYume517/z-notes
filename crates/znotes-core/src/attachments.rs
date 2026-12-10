@@ -16,9 +16,12 @@
 //! The content hash is BLAKE3 over the exact bytes. When an attachment row with
 //! the same hash already points at a file that still exists, the bytes are
 //! reused: no second copy is written, the caller receives the existing path as
-//! a relative href and `deduplicated: true`. A row is still inserted for the
-//! importing note when it differs from the row that owned the file, so
-//! reference tracking stays per note.
+//! a relative href and `deduplicated: true`. If the recorded file has since
+//! been deleted outside the app, the same path is re-materialized from the
+//! incoming bytes so the returned href never dangles (the row itself, and thus
+//! the dedupe decision, is kept). A row is still inserted for the importing
+//! note when it differs from the row that owned the file, so reference tracking
+//! stays per note.
 //!
 //! ## Limits
 //!
@@ -130,7 +133,10 @@ pub struct ImportedAttachment {
     pub filename: String,
     /// How the editor should render the attachment.
     pub kind: AttachmentKind,
-    /// Whether existing bytes/rows were reused instead of writing a new file.
+    /// Whether an existing row/path was reused instead of creating a new one.
+    ///
+    /// The bytes may still have been rewritten if the recorded file had been
+    /// deleted outside the app.
     pub deduplicated: bool,
 }
 
@@ -473,6 +479,17 @@ pub fn import_attachment(
 
     // 1) This note already references these exact bytes.
     if let Some(existing) = attachment_for_node_hash(conn, note_id, &hash)? {
+        // The row says the bytes are here, but they may have been removed
+        // outside the app since. Reuse the recorded path but make sure the file
+        // exists again, so a `deduplicated: true` result never points at a
+        // missing file.
+        if existing_file(&vault, &existing.path).is_none() {
+            let target = resolve_stored_path(&vault, &existing.path)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write_atomic(&target, bytes)?;
+        }
         return Ok(ImportedAttachment {
             href: relative_href(&note_dir, &existing.path),
             filename: basename(&existing.path).to_string(),
@@ -534,6 +551,18 @@ fn resolve_in_vault(vault: &Vault, rel: &str) -> Result<PathBuf, AttachmentError
         Ok(path) => Ok(path),
         Err(VaultError::PathEscape(path)) => Err(AttachmentError::PathEscape(path)),
         Err(err) => Err(AttachmentError::Vault(err)),
+    }
+}
+
+/// Resolve a stored attachment path to an absolute path.
+///
+/// Rows normally store a vault-relative path, but absolute paths are tolerated
+/// (they are honoured as-is, matching [`existing_file`]).
+fn resolve_stored_path(vault: &Vault, stored: &str) -> Result<PathBuf, AttachmentError> {
+    if Path::new(stored).is_absolute() {
+        Ok(PathBuf::from(stored))
+    } else {
+        resolve_in_vault(vault, stored)
     }
 }
 
