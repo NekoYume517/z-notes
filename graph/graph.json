@@ -1167,7 +1167,7 @@
       "id": "N47",
       "title": "OCR 集成：feature 透传、模型分发与检索接入",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让用户真正能用上 OCR，并修正引擎失败时丢弃内嵌文本的问题",
       "contract": "桌面 crate 透传 ocr/ocr-ocrs feature（默认仍关闭，可配置启用）；模型文件缺失时 UI 明确说明而不是静默无结果；引擎失败/超时时保留已提取的内嵌文本（PNG tEXt、PDF 文本层）；OCR 结果并入全局检索（与 N11 的 FTS 统一或桥接）；补失败路径测试",
       "files": [
@@ -1184,7 +1184,7 @@
       ],
       "accept": "cargo test -p znotes-core --features ocr --test ocr && pnpm --filter @znotes/desktop exec vitest run src/lib/features/attachments",
       "commit": "",
-      "note": "派发返工：检索桥接接入 + 失败不再吞"
+      "note": "返工提交 ee70bea：search() 合并 OCR 附件命中（MatchKind::Attachment、同笔记去重、分页口径不变）、引擎真失败不再吞成空成功（有内嵌文本则保留并附说明）、ARCHITECTURE 补 OCR 章节；ocr 13 / search_fts 26 / attachments 26 通过"
     },
     {
       "id": "N48",
@@ -1755,9 +1755,9 @@
       "id": "N72",
       "title": "链接预览与搜索高亮收尾",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "结构化笔记的链接预览不再只取首块；带标点查询的片段高亮",
-      "contract": "notePreview 对结构化多块笔记拼接首段有效文本（或取标题+首块），不再只取第一个非空块；带标点查询（中，/a，）的命中片段能标出实际匹配的词而非无标记；blocks.test.ts 补「正文含反引号串」的围栏长度用例",
+      "contract": "补全链接预览与搜索结果高亮：①搜索结果把后端 [ ] 标记渲染为高亮时不得把用户内容当 HTML（转义后再包 mark），多词、CJK、重叠区间正确；②悬停预览卡片显示标题与正文摘要（同样转义），摘要来自真实内容、无内容时显示空态；③预览在反链面板与搜索结果里也可触发；④linksApi 提供 preview 数据获取，失败时安静降级不弹错",
       "files": [
         "apps/desktop/src/lib/features/links/linksApi.ts",
         "crates/znotes-core/src/search/mod.rs",
@@ -1768,9 +1768,9 @@
         "N63",
         "N67"
       ],
-      "accept": "cargo test -p znotes-core --test search_cjk && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/blocks",
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/links src/lib/features/search && cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "图外任务（N63,N67）"
+      "note": "派发"
     },
     {
       "id": "N73",
