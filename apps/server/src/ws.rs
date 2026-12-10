@@ -29,11 +29,14 @@
 //! actively closes the share's live sessions.
 //!
 //! The read path is held to the same rule: a share session's diff (`Hello` /
-//! `Subscribe` catch-up) and every fan-out `Update` are only delivered after the
-//! stored share row has been re-checked. Revoked, expired or retargeted shares
-//! are closed with 1008 instead of receiving data. A lightweight sweeper closes
-//! sessions whose share expiry has passed without waiting for a client frame or
-//! a broadcast.
+//! `Subscribe` catch-up) and every fan-out `Update` are only delivered while the
+//! share row is still live. Read checks reuse an answer for at most
+//! [`share::LIVENESS_TTL_SECS`] so a fan-out to many subscribers does not queue
+//! on the store's single connection; expiry is re-judged against the clock on
+//! every hit, revocation drops the cached answer, and the per-write check never
+//! uses the cache. Revoked, expired or retargeted shares are closed with 1008
+//! instead of receiving data. A lightweight sweeper closes sessions whose share
+//! expiry has passed without waiting for a client frame or a broadcast.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,8 +53,10 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc};
 use znotes_sync::{decode, encode, Ack, SyncMessage, UpdateMessage};
 
-use crate::share::{self, AuthFailure, ADMIN_TOKEN_HEADER, SHARE_TOKEN_HEADER};
-use crate::store::Permission;
+use crate::share::{
+    self, AuthFailure, CachedLiveness, Liveness, ADMIN_TOKEN_HEADER, SHARE_TOKEN_HEADER,
+};
+use crate::store::{Permission, ShareRecord};
 use crate::{valid_doc_id, ApiError, AppState};
 
 /// How long a freshly upgraded socket may take to send `Hello`.
@@ -61,8 +66,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const BROADCAST_CAPACITY: usize = 256;
 
 /// How often live share sessions are scanned for expiry. The scan only reads
-/// in-memory deadlines; the database is not touched.
-const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// in-memory deadlines; the database is not touched. Deliberately the same
+/// period as [`share::LIVENESS_TTL_SECS`]: an out-of-band change to a share row
+/// is noticed by reads within one sweep.
+const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(share::LIVENESS_TTL_SECS as u64);
 
 /// A live session bound to a share.
 struct ShareSession {
@@ -84,12 +91,47 @@ struct ShareSession {
 pub struct Hub {
     channels: Mutex<HashMap<String, broadcast::Sender<Vec<u8>>>>,
     share_sessions: Mutex<HashMap<String, HashMap<u64, ShareSession>>>,
+    /// Read-path liveness answers, reused for at most one TTL. The write path
+    /// never consults this; see [`revalidate_share`].
+    share_liveness: share::LivenessCache,
     next_session_id: AtomicU64,
 }
 
 impl Hub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cached liveness answer for `share_id`, if it was checked less than one
+    /// TTL ago.
+    pub fn cached_share_liveness(&self, share_id: &str, now: i64) -> Option<CachedLiveness> {
+        self.share_liveness.get(share_id, now)
+    }
+
+    /// Remember the row fields returned by a read-path lookup.
+    pub fn remember_share_liveness(&self, share_id: &str, record: &ShareRecord, checked_at: i64) {
+        self.share_liveness.insert(
+            share_id,
+            CachedLiveness {
+                doc_id: record.doc_id.clone(),
+                permission: record.permission,
+                revoked: record.revoked,
+                expires_at: record.expires_at,
+                checked_at,
+            },
+        );
+    }
+
+    /// Drop any cached answer for `share_id`; the next read re-checks the
+    /// store. Called by revocation so a revoked share closes immediately.
+    pub fn invalidate_share_liveness(&self, share_id: &str) {
+        self.share_liveness.invalidate(share_id);
+    }
+
+    /// Test access to the cache without a freshness cut-off.
+    #[cfg(test)]
+    pub fn raw_share_liveness(&self, share_id: &str) -> Option<CachedLiveness> {
+        self.share_liveness.raw(share_id)
     }
 
     /// Subscribe to a document's update stream, creating the channel lazily.
@@ -403,9 +445,12 @@ enum LiveShare {
     Unavailable,
 }
 
-/// Re-read the share behind a session. Administrator sessions are always
-/// current; share sessions consult the store so revocation, expiry and
-/// permission changes apply to sockets that were opened before the change.
+/// Re-read the share behind a session, straight from the store.
+///
+/// This is the hard path used before every `Update` is applied: it never
+/// consults [`Hub::cached_share_liveness`], so a cached answer can never widen
+/// the permission a write is checked against. Read deliveries use
+/// [`revalidate_share_cached`].
 async fn revalidate_share(
     state: &Arc<AppState>,
     share_id: Option<&str>,
@@ -423,6 +468,80 @@ async fn revalidate_share(
     .await;
     match checked {
         Ok(Ok(permission)) => LiveShare::Granted(permission),
+        Ok(Err(failure)) => {
+            tracing::warn!(
+                share_id = %share_id,
+                doc_id = %doc_id,
+                reason = failure.code(),
+                "share is no longer valid for a live session"
+            );
+            LiveShare::Rejected(failure.message())
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "share revalidation task failed");
+            LiveShare::Unavailable
+        }
+    }
+}
+
+/// Re-read the share behind a session for a *read* delivery, reusing a cached
+/// answer for at most one TTL.
+///
+/// A hit needs no blocking task and no store lock, which is what keeps a
+/// fan-out to many subscribers from queueing behind the writer that produced
+/// the frame. Expiry is re-judged against the clock on every hit, and
+/// revocation drops the entry, so the answer is never more than one second
+/// behind changes this process did not make itself.
+async fn revalidate_share_cached(
+    state: &Arc<AppState>,
+    share_id: Option<&str>,
+    doc_id: &str,
+) -> LiveShare {
+    let Some(share_id) = share_id else {
+        return LiveShare::Granted(Permission::Write);
+    };
+    let now = crate::store::now_unix();
+    if let Some(entry) = state.hub.cached_share_liveness(share_id, now) {
+        if entry.doc_id == doc_id {
+            return match entry.verdict(now) {
+                Liveness::Valid(permission) => LiveShare::Granted(permission),
+                Liveness::Revoked => LiveShare::Rejected(AuthFailure::Revoked.message()),
+                Liveness::Expired => LiveShare::Rejected(AuthFailure::Expired.message()),
+            };
+        }
+    }
+
+    let store = Arc::clone(&state.store);
+    let id = share_id.to_string();
+    let doc = doc_id.to_string();
+    let checked =
+        tokio::task::spawn_blocking(move || share::load_live_row(&store, &id, &doc)).await;
+    match checked {
+        Ok(Ok(record)) => {
+            let now = crate::store::now_unix();
+            state.hub.remember_share_liveness(share_id, &record, now);
+            match share::liveness(record.permission, record.revoked, record.expires_at, now) {
+                Liveness::Valid(permission) => LiveShare::Granted(permission),
+                Liveness::Revoked => {
+                    tracing::warn!(
+                        share_id = %share_id,
+                        doc_id = %doc_id,
+                        reason = "share_revoked",
+                        "share is no longer valid for a live session"
+                    );
+                    LiveShare::Rejected(AuthFailure::Revoked.message())
+                }
+                Liveness::Expired => {
+                    tracing::warn!(
+                        share_id = %share_id,
+                        doc_id = %doc_id,
+                        reason = "share_expired",
+                        "share is no longer valid for a live session"
+                    );
+                    LiveShare::Rejected(AuthFailure::Expired.message())
+                }
+            }
+        }
         Ok(Err(failure)) => {
             tracing::warn!(
                 share_id = %share_id,
@@ -470,7 +589,7 @@ async fn check_read_access(
     doc_id: &str,
     granted: Permission,
 ) -> Result<(), (u16, &'static str)> {
-    match revalidate_share(state, share_id, doc_id).await {
+    match revalidate_share_cached(state, share_id, doc_id).await {
         LiveShare::Granted(permission) if still_covers(permission, granted) => Ok(()),
         LiveShare::Granted(_) => Err((1008, "share permission changed")),
         LiveShare::Rejected(reason) => Err((1008, reason)),
@@ -1183,8 +1302,11 @@ mod tests {
         expect_ack(&mut socket).await;
 
         // Revoke straight through the store (bypassing the HTTP path, which
-        // would also notify the Hub). The next read must notice.
+        // would also notify the Hub and drop the cached answer). A change the
+        // process cannot observe may be served for up to one TTL, so wait it
+        // out before expecting the read path to notice.
         store.revoke_share(&reader.record.share_id).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
 
         let (code, reason) = expect_close_without_update(&mut socket).await;
@@ -1203,6 +1325,8 @@ mod tests {
         expect_ack(&mut socket).await;
 
         assert!(store.expire_share_now(&reader.record.share_id).unwrap());
+        // The read path's cached answer is reused for at most one TTL.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
 
         let (code, reason) = expect_close_without_update(&mut socket).await;
@@ -1221,6 +1345,8 @@ mod tests {
         store
             .set_share_permission(&share.record.share_id, Permission::Read)
             .unwrap();
+        // The cached answer (write) may be served for up to one TTL.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
 
         let (code, reason) = expect_close_without_update(&mut socket).await;
@@ -1245,7 +1371,11 @@ mod tests {
         expect_ack(&mut doomed_socket).await;
 
         let mut survivor_socket = connect(&base, &survivor.token.expose()).await;
-        send_sync(&mut survivor_socket, SyncMessage::hello("note-1", 2, vec![])).await;
+        send_sync(
+            &mut survivor_socket,
+            SyncMessage::hello("note-1", 2, vec![]),
+        )
+        .await;
         expect_ack(&mut survivor_socket).await;
 
         let mut headers = HeaderMap::new();
@@ -1266,7 +1396,11 @@ mod tests {
         assert_eq!(code, 1008);
 
         // The surviving share still serves a catch-up diff and an Ack.
-        send_sync(&mut survivor_socket, SyncMessage::hello("note-1", 2, vec![])).await;
+        send_sync(
+            &mut survivor_socket,
+            SyncMessage::hello("note-1", 2, vec![]),
+        )
+        .await;
         loop {
             match next_sync(&mut survivor_socket).await {
                 SyncMessage::Ack(_) => break,
@@ -1289,7 +1423,9 @@ mod tests {
         send_sync(&mut share_socket, SyncMessage::hello("note-1", 2, vec![])).await;
         expect_ack(&mut share_socket).await;
 
-        let mut request = format!("{base}/sync?doc=note-1").into_client_request().unwrap();
+        let mut request = format!("{base}/sync?doc=note-1")
+            .into_client_request()
+            .unwrap();
         request
             .headers_mut()
             .insert("x-admin-token", HeaderValue::from_static("admin-secret"));
@@ -1315,5 +1451,134 @@ mod tests {
                 other => panic!("admin session got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fanout_reuses_cached_liveness_instead_of_querying_the_store() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let (base, store, _state) = spawn_server().await;
+        let reader = mint(&store, "note-1", Permission::Read, None, now_unix()).unwrap();
+        let mut reader_socket = connect(&base, &reader.token.expose()).await;
+        send_sync(&mut reader_socket, SyncMessage::hello("note-1", 2, vec![])).await;
+        expect_ack(&mut reader_socket).await;
+
+        // Administrator writer: it never consults a share row, so every lookup
+        // counted below belongs to the reader's read path.
+        let mut request = format!("{base}/sync?doc=note-1")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("x-admin-token", HeaderValue::from_static("admin-secret"));
+        let (mut writer, _response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        send_sync(&mut writer, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut writer).await;
+
+        let baseline = store.share_lookup_count();
+        for i in 1..=20 {
+            let (update, _) = client_update("note-1", &format!("edit {i}"));
+            send_sync(&mut writer, SyncMessage::update("note-1", update.clone())).await;
+            expect_ack(&mut writer).await;
+            loop {
+                match next_sync(&mut reader_socket).await {
+                    SyncMessage::Update(message) => {
+                        assert_eq!(message.update, update);
+                        break;
+                    }
+                    SyncMessage::Ack(_) => continue,
+                    other => panic!("reader got {other:?}"),
+                }
+            }
+        }
+
+        let extra = store.share_lookup_count() - baseline;
+        assert!(
+            extra <= 1,
+            "20 fan-out frames caused {extra} store lookups; the cache should serve them"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_path_rechecks_the_store_even_when_a_cached_answer_exists() {
+        let (base, store, state) = spawn_server().await;
+        let share = mint(&store, "note-1", Permission::Write, None, now_unix()).unwrap();
+        let mut socket = connect(&base, &share.token.expose()).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+
+        // The read check for the Hello above cached a write answer.
+        let cached = state
+            .hub
+            .raw_share_liveness(&share.record.share_id)
+            .expect("read path should have cached the share");
+        assert_eq!(cached.permission, Permission::Write);
+
+        // Downgrade the row behind the cache's back. A write must not be
+        // carried by the cached permission.
+        store
+            .set_share_permission(&share.record.share_id, Permission::Read)
+            .unwrap();
+        let lookups_before = store.share_lookup_count();
+        let (update, _) = client_update("note-1", "downgraded write");
+        send_sync(&mut socket, SyncMessage::update("note-1", update)).await;
+
+        let (code, reason) = expect_close(&mut socket).await;
+        assert_eq!(code, 1008);
+        assert!(reason.contains("read-only"), "unexpected reason: {reason}");
+        assert!(
+            store.share_lookup_count() > lookups_before,
+            "the write path must re-read the share row"
+        );
+        assert!(store.load_doc("note-1").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn revoking_a_share_drops_the_cached_answer_and_closes_within_one_second() {
+        use axum::extract::Path;
+        use axum::http::{HeaderName, HeaderValue};
+
+        let (base, store, state) = spawn_server().await;
+        let minted = mint(&store, "note-1", Permission::Read, None, now_unix()).unwrap();
+        let mut socket = connect(&base, &minted.token.expose()).await;
+        send_sync(&mut socket, SyncMessage::hello("note-1", 1, vec![])).await;
+        expect_ack(&mut socket).await;
+        assert!(
+            state
+                .hub
+                .raw_share_liveness(&minted.record.share_id)
+                .is_some(),
+            "the read check should have cached the share"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(ADMIN_TOKEN_HEADER),
+            HeaderValue::from_static("admin-secret"),
+        );
+        let status = crate::share::revoke_share(
+            State(Arc::clone(&state)),
+            headers,
+            Path(minted.record.share_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Revocation drops the cached answer; the socket close is immediate.
+        assert!(
+            state
+                .hub
+                .raw_share_liveness(&minted.record.share_id)
+                .is_none(),
+            "revocation must invalidate the cached liveness answer"
+        );
+        let (code, reason) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), expect_close(&mut socket))
+                .await
+                .expect("revocation should close the session within one second");
+        assert_eq!(code, 1008);
+        assert!(reason.contains("revoked"), "unexpected reason: {reason}");
     }
 }

@@ -56,7 +56,7 @@ impl DocRegistry {
 
     /// Ensure a document exists, creating it with a random client id if absent.
     pub fn create(&mut self, doc_id: impl Into<String>) -> &Doc {
-        self.docs.entry(doc_id.into()).or_insert_with(Doc::new)
+        self.docs.entry(doc_id.into()).or_default()
     }
 
     /// Ensure a document exists, creating it with a fixed `client_id` if absent.

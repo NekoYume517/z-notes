@@ -38,12 +38,23 @@ fn all_contract_attribute_types_are_accepted() {
     assert!(view::validate_attribute_type("").is_err());
 }
 
+/// One `(raw value, expected acceptance)` case for an attribute type.
+type AttributeValueCase = (&'static str, bool);
+
+/// One `(attribute type, select options, value cases)` row exercised by the
+/// per-type validator.
+type AttributeTypeCase = (
+    &'static str,
+    &'static [&'static str],
+    &'static [AttributeValueCase],
+);
+
 #[test]
 fn attribute_values_are_validated_per_type() {
     let (_dir, conn) = temp_db();
     let node = insert_node(&conn, "page", "Task", 0);
 
-    let cases: &[(&str, &[&str], &[(&str, bool)])] = &[
+    let cases: &[AttributeTypeCase] = &[
         ("text", &[], &[("anything", true)]),
         ("number", &[], &[("42", true), ("3.14", true), ("abc", false)]),
         (

@@ -27,6 +27,8 @@
 
 use std::fmt;
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -163,6 +165,11 @@ const MIGRATIONS: &[(i64, &str)] = &[(
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// `get_share` call counter. Test builds only: the read path's liveness
+    /// cache must be provably avoiding the database, not just avoiding an
+    /// obvious code path.
+    #[cfg(test)]
+    share_lookups: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Store {
@@ -221,6 +228,8 @@ impl Store {
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            #[cfg(test)]
+            share_lookups: Arc::new(AtomicU64::new(0)),
         };
         store.migrate()?;
         Ok(store)
@@ -328,6 +337,8 @@ impl Store {
 
     /// Look up a share by its public id.
     pub fn get_share(&self, share_id: &str) -> Result<Option<ShareRecord>, StoreError> {
+        #[cfg(test)]
+        self.share_lookups.fetch_add(1, Ordering::Relaxed);
         let conn = self.conn();
         let row = conn
             .query_row(
@@ -393,6 +404,13 @@ impl Store {
     }
 
     // ---- async wrappers (blocking SQLite work on the blocking pool) --------
+
+    /// How many `get_share` lookups this store has served (tests only: proves
+    /// the read path hit the liveness cache instead of the database).
+    #[cfg(test)]
+    pub fn share_lookup_count(&self) -> u64 {
+        self.share_lookups.load(Ordering::Relaxed)
+    }
 
     /// Async [`Store::ping`].
     pub async fn ping_async(self: &Arc<Self>) -> Result<(), StoreError> {

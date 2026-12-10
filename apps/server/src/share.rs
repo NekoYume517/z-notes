@@ -29,8 +29,9 @@
 //!
 //! Tokens are never written to logs; only `share_id` is logged.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -57,6 +58,14 @@ pub const MAX_TTL_SECS: u64 = 315_360_000;
 pub const SHARE_TOKEN_HEADER: &str = "x-share-token";
 /// Header that can carry the administrator token on management endpoints.
 pub const ADMIN_TOKEN_HEADER: &str = "x-admin-token";
+/// How long a cached share-liveness answer may be reused, in seconds. Matches
+/// the server's expiry-sweep interval, so a change made directly in the store
+/// (bypassing this process's cache) is never hidden from the read path for
+/// longer than one second.
+pub const LIVENESS_TTL_SECS: i64 = 1;
+/// The cache drops stale entries once it grows past this many shares, so a
+/// long-lived server does not accumulate rows for shares nobody uses.
+const LIVENESS_CACHE_SOFT_LIMIT: usize = 1024;
 
 /// Errors while minting a share.
 #[derive(Debug, Error)]
@@ -229,19 +238,16 @@ pub fn resolve(
     Ok(record)
 }
 
-/// Re-check the share behind an already authenticated session.
+/// Load the stored row for `share_id` and confirm it is scoped to `doc_id`.
 ///
-/// [`resolve`] authenticates the presented token at upgrade time; this helper
-/// answers the narrower question a live connection keeps asking: is that share
-/// still usable for `doc_id`, and with what permission, *right now*? The token
-/// is not compared again (the session was bound to it at upgrade); revocation,
-/// expiry and any permission change in the stored row take effect immediately.
-pub fn check_live(
+/// Expiry and revocation are *not* judged here: the caller decides with
+/// [`liveness`], so the hard write path and the cached read path apply exactly
+/// the same rules.
+pub fn load_live_row(
     store: &Store,
     share_id: &str,
     doc_id: &str,
-    now: i64,
-) -> Result<Permission, AuthFailure> {
+) -> Result<ShareRecord, AuthFailure> {
     let record = store
         .get_share(share_id)
         .map_err(AuthFailure::Store)?
@@ -249,15 +255,143 @@ pub fn check_live(
     if record.doc_id != doc_id {
         return Err(AuthFailure::UnknownToken);
     }
-    if record.revoked {
-        return Err(AuthFailure::Revoked);
+    Ok(record)
+}
+
+/// Verdict for one share row at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    /// Usable, with this permission.
+    Valid(Permission),
+    /// The row is flagged revoked.
+    Revoked,
+    /// The row's expiry is at or before the checked instant.
+    Expired,
+}
+
+/// Decide whether a share row is live at `now`.
+pub fn liveness(
+    permission: Permission,
+    revoked: bool,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Liveness {
+    if revoked {
+        Liveness::Revoked
+    } else if expires_at.is_some_and(|at| now >= at) {
+        Liveness::Expired
+    } else {
+        Liveness::Valid(permission)
     }
-    if let Some(expires_at) = record.expires_at {
-        if now >= expires_at {
-            return Err(AuthFailure::Expired);
+}
+
+/// Re-check the share behind an already authenticated session, straight from
+/// the store.
+///
+/// [`resolve`] authenticates the presented token at upgrade time; this helper
+/// answers the narrower question a live connection keeps asking: is that share
+/// still usable for `doc_id`, and with what permission, *right now*? The token
+/// is not compared again (the session was bound to it at upgrade); revocation,
+/// expiry and any permission change in the stored row take effect immediately.
+///
+/// This is the hard guarantee used before every write and is never served from
+/// [`LivenessCache`].
+pub fn check_live(
+    store: &Store,
+    share_id: &str,
+    doc_id: &str,
+    now: i64,
+) -> Result<Permission, AuthFailure> {
+    let record = load_live_row(store, share_id, doc_id)?;
+    match liveness(record.permission, record.revoked, record.expires_at, now) {
+        Liveness::Valid(permission) => Ok(permission),
+        Liveness::Revoked => Err(AuthFailure::Revoked),
+        Liveness::Expired => Err(AuthFailure::Expired),
+    }
+}
+
+/// The share-row fields the read path needs, captured by a lookup at
+/// `checked_at` (Unix seconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedLiveness {
+    /// Document the share was checked against; a mismatch is treated as a
+    /// miss so the retarget rule of [`check_live`] still holds.
+    pub doc_id: String,
+    pub permission: Permission,
+    pub revoked: bool,
+    pub expires_at: Option<i64>,
+    /// When the row was read from the store.
+    pub checked_at: i64,
+}
+
+impl CachedLiveness {
+    /// Whether this answer may still be reused at `now`. The window closes one
+    /// second after the row was read; a clock that jumps backwards also makes
+    /// the entry stale rather than trusted.
+    pub fn is_fresh(&self, now: i64) -> bool {
+        now >= self.checked_at && now.saturating_sub(self.checked_at) < LIVENESS_TTL_SECS
+    }
+
+    /// Verdict from the cached fields. Expiry is re-evaluated on every hit, so
+    /// a cached row is never treated as valid at or past its `expires_at`,
+    /// even while the entry itself is still fresh.
+    pub fn verdict(&self, now: i64) -> Liveness {
+        liveness(self.permission, self.revoked, self.expires_at, now)
+    }
+}
+
+/// Short-lived cache of share liveness, consulted only by the read path.
+///
+/// Fan-out to subscribers re-checks the share behind every session; with a
+/// single SQLite connection those lookups queue behind writers. Reusing an
+/// answer for at most [`LIVENESS_TTL_SECS`] removes the per-frame query without
+/// widening access: the write path never consults this cache, expiry is
+/// re-judged on every hit, and the revocation endpoint drops the entry so a
+/// revoked share closes immediately.
+#[derive(Debug, Default)]
+pub struct LivenessCache {
+    entries: Mutex<HashMap<String, CachedLiveness>>,
+}
+
+impl LivenessCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, CachedLiveness>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A fresh entry, if the share was checked less than one TTL ago.
+    pub fn get(&self, share_id: &str, now: i64) -> Option<CachedLiveness> {
+        let entries = self.lock();
+        let entry = entries.get(share_id)?;
+        if entry.is_fresh(now) {
+            Some(entry.clone())
+        } else {
+            None
         }
     }
-    Ok(record.permission)
+
+    /// Remember a row read at `entry.checked_at`.
+    pub fn insert(&self, share_id: &str, entry: CachedLiveness) {
+        let mut entries = self.lock();
+        if entries.len() >= LIVENESS_CACHE_SOFT_LIMIT {
+            let now = entry.checked_at;
+            entries.retain(|_, cached| cached.is_fresh(now));
+        }
+        entries.insert(share_id.to_string(), entry);
+    }
+
+    /// Drop the entry for `share_id`; the next read re-checks the store.
+    pub fn invalidate(&self, share_id: &str) {
+        self.lock().remove(share_id);
+    }
+
+    /// The stored entry for `share_id` even if it is stale (tests: observe the
+    /// cache without racing the clock).
+    #[cfg(test)]
+    pub fn raw(&self, share_id: &str) -> Option<CachedLiveness> {
+        self.lock().get(share_id).cloned()
+    }
 }
 
 /// A freshly minted share and its one-time plaintext token.
@@ -500,6 +634,10 @@ pub async fn revoke_share(
         .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
         .map_err(ApiError::from)?;
     if revoked {
+        // Drop the read path's cached liveness first: the socket close below
+        // is the prompt path, but a read that is already past it must not be
+        // served from an answer captured before the revocation.
+        state.hub.invalidate_share_liveness(&share_id);
         // Close sockets that were opened with this share before it was revoked;
         // expiry and revocation must not need a fresh client frame to take
         // effect.
@@ -834,5 +972,67 @@ mod tests {
         let mut registry = znotes_sync::DocRegistry::new();
         registry.create_with_client_id(doc_id, 7);
         registry.append_text(doc_id, text).unwrap()
+    }
+
+    fn sample_liveness(checked_at: i64) -> CachedLiveness {
+        CachedLiveness {
+            doc_id: "note-1".into(),
+            permission: Permission::Write,
+            revoked: false,
+            expires_at: Some(1_000),
+            checked_at,
+        }
+    }
+
+    #[test]
+    fn cached_liveness_closes_after_one_second_and_never_past_expiry() {
+        let entry = sample_liveness(998);
+        assert!(entry.is_fresh(998));
+        assert!(
+            !entry.is_fresh(999),
+            "a snapshot older than one second must be re-read"
+        );
+        // Freshness and expiry are judged separately: a row that is already
+        // expired is rejected even by a same-second cached answer.
+        let fresh_but_expired = sample_liveness(1_000);
+        assert!(fresh_but_expired.is_fresh(1_000));
+        assert_eq!(fresh_but_expired.verdict(1_000), Liveness::Expired);
+        assert_eq!(sample_liveness(998).verdict(999), Liveness::Valid(Permission::Write));
+        // A clock that jumps backwards does not extend the window.
+        assert!(!fresh_but_expired.is_fresh(999));
+    }
+
+    #[test]
+    fn liveness_rule_matches_the_hard_check() {
+        assert_eq!(
+            liveness(Permission::Read, false, None, 0),
+            Liveness::Valid(Permission::Read)
+        );
+        assert_eq!(
+            liveness(Permission::Read, true, None, 0),
+            Liveness::Revoked
+        );
+        assert_eq!(
+            liveness(Permission::Read, false, Some(5), 4),
+            Liveness::Valid(Permission::Read)
+        );
+        assert_eq!(
+            liveness(Permission::Read, false, Some(5), 5),
+            Liveness::Expired
+        );
+    }
+
+    #[test]
+    fn liveness_cache_serves_only_fresh_entries_and_drops_invalidated_ones() {
+        let cache = LivenessCache::default();
+        let entry = sample_liveness(100);
+        cache.insert("share-a", entry.clone());
+        assert_eq!(cache.get("share-a", 100), Some(entry.clone()));
+        assert_eq!(cache.get("share-a", 101), None);
+        assert_eq!(cache.get("share-b", 100), None);
+
+        cache.insert("share-a", entry);
+        cache.invalidate("share-a");
+        assert_eq!(cache.get("share-a", 100), None);
     }
 }
