@@ -1874,7 +1874,7 @@
       "id": "N78",
       "title": "新建笔记库时写入欢迎与教程笔记",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "首次打开空笔记库时自动生成欢迎笔记与可随意修改的教程沙盒",
       "contract": "仅在笔记库中「没有任何未删除笔记」时写入，且只写一次（已有笔记或已有种子标记都不重复写）；生成两篇：1)「欢迎使用 Z-Notes」介绍定位（3 秒找到任何笔记）、数据在本机、常用快捷键（Ctrl+P 快速切换、Ctrl+Shift+P 命令面板、Ctrl+Alt+L/E 折叠面板）、如何新建与搜索；2)「使用教程（随便改）」作为可编辑沙盒，覆盖标题层级、无序/有序/任务列表、引用、代码块、表格、行内格式、指向欢迎笔记的双链 [[欢迎使用 Z-Notes]]、标签 #教程、以及附件与搜索的提示，文末写明「这篇笔记可以随便改，改坏了新建一篇即可」；正文必须通过现有 Markdown 往返（parse→serialize 字节稳定），不得使用尚未支持的语法；两篇都放在 notes 目录根下，欢迎笔记排在前面；补测试：空库写入两篇、非空库不写、重复调用不重复写、正文往返稳定",
       "files": [
@@ -1892,7 +1892,29 @@
       ],
       "accept": "cargo test -p znotes-core --test seed && cargo test -p znotes-core",
       "commit": "",
-      "note": "派发：欢迎与教程种子"
+      "note": "提交 b50938f：空库写入欢迎+教程两篇（根级 note + 整段 Markdown block）、只写一次、写锁内二次检查；seed 7 passed、core 293 passed"
+    },
+    {
+      "id": "N79",
+      "title": "行内标签语法 #标签",
+      "type": "task",
+      "status": "align",
+      "goal": "在正文输入 #标签 即可创建并挂上标签，而不是只能从面板里建",
+      "contract": "正文中形如 #标签 或 #父/子 的文本在保存时被识别为标签并写入标签索引（存在则复用）；删除该文本时解除关联；输入 # 时弹出已有标签候选（复用 TagsPanel 的树）；代码块与行内代码内的 # 不识别；补测试：识别/复用/解除/排除代码块/中文与斜杠层级",
+      "files": [
+        "crates/znotes-core/src/tags.rs",
+        "apps/desktop/src/lib/features/editor/tagPlugin.ts",
+        "apps/desktop/src/lib/features/editor/tagPlugin.test.ts",
+        "apps/desktop/src/lib/features/editor/Editor.svelte"
+      ],
+      "readonly": [],
+      "deps": [
+        "N18",
+        "N75"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "图外任务（N78 发现）"
     }
   ]
 }
