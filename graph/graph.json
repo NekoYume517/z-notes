@@ -1804,6 +1804,31 @@
       "commit": "",
       "note": "图外任务（N58）",
       "parent": "N58"
+    },
+    {
+      "id": "N75",
+      "title": "挂载标签、反链、双链补全、悬停预览与思维导图",
+      "type": "task",
+      "status": "align",
+      "goal": "把已完成但界面里摸不到的能力接进应用",
+      "contract": "侧栏或编辑器右侧挂载 TagsPanel 与 BacklinksPanel；编辑器内 [[ 触发 LinkCompleter 自动补全、悬停显示 NoteHoverPreview；当前笔记可切换到思维导图视图（MindMap 复用现有实现）；全部按需加载不进首屏；主 chunk 仍 ≤150KB gzip",
+      "files": [
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/tags/TagsPanel.svelte",
+        "apps/desktop/src/lib/features/links/**",
+        "apps/desktop/src/lib/features/mindmap/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N43",
+        "N17",
+        "N18",
+        "N24"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/links src/lib/features/tags && pnpm --filter @znotes/desktop exec vite build",
+      "commit": "",
+      "note": "图外任务（验收发现）"
     }
   ]
 }
