@@ -15,8 +15,10 @@ use std::time::Instant;
 
 use rusqlite::{params, Connection};
 use tempfile::tempdir;
+use znotes_core::db::block::BlockInput;
 use znotes_core::db::{self, open_db};
 use znotes_core::tags::{self, TagRegistry};
+use znotes_core::{note, recovery};
 
 /// Open a freshly migrated database under a temporary vault.
 fn temp_db() -> (tempfile::TempDir, Connection) {
@@ -259,3 +261,158 @@ fn cross_filter_scales_to_a_thousand_tags() {
         "cross_filter over 1000 tags took {elapsed:?} (must be < 50ms)"
     );
 }
+
+/* -------------------------------------------------------------------------- */
+/* Inline `#tag` extraction (N79)                                              */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn extracts_basic_hierarchical_and_cjk_tags() {
+    assert_eq!(
+        tags::extract_inline_tags("记录一下 #工作 和 #work/projects"),
+        vec!["工作".to_string(), "work/projects".to_string()]
+    );
+    // Underscores and digits are part of the body.
+    assert_eq!(
+        tags::extract_inline_tags("#v2_beta 与 #a/b_c/d2"),
+        vec!["v2_beta".to_string(), "a/b_c/d2".to_string()]
+    );
+    // Line-start `#` qualifies; a following `#` does not (heading).
+    assert_eq!(
+        tags::extract_inline_tags("#tag\n正文"),
+        vec!["tag".to_string()]
+    );
+    // Deduplicated in first-seen order.
+    assert_eq!(
+        tags::extract_inline_tags("#a #b #a"),
+        vec!["a".to_string(), "b".to_string()]
+    );
+    // Trailing punctuation terminates a tag; a dangling slash is trimmed.
+    assert_eq!(
+        tags::extract_inline_tags("#工作，结束 #note/ "),
+        vec!["工作".to_string(), "note".to_string()]
+    );
+}
+
+#[test]
+fn ignores_headings_and_requires_a_word_boundary() {
+    // ATX headings are not tags.
+    assert!(tags::extract_inline_tags("## 标题\n### 三级").is_empty());
+    assert!(tags::extract_inline_tags("# 带空格的标题").is_empty());
+    // `#` glued to a preceding word is not a boundary.
+    assert!(tags::extract_inline_tags("abc#def").is_empty());
+    assert!(tags::extract_inline_tags("(括号)#x").is_empty());
+    // Only whitespace precedes a real tag.
+    assert_eq!(
+        tags::extract_inline_tags("前缀\t#真正的"),
+        vec!["真正的".to_string()]
+    );
+}
+
+#[test]
+fn ignores_pure_numbers_and_url_fragments() {
+    // A purely numeric body is not a tag.
+    assert!(tags::extract_inline_tags("#123 #456").is_empty());
+    // Mixed alphanumeric is fine, though.
+    assert_eq!(
+        tags::extract_inline_tags("#123abc"),
+        vec!["123abc".to_string()]
+    );
+    // URL fragments have a non-whitespace character before `#`.
+    assert!(tags::extract_inline_tags("见 https://example.com/page#section").is_empty());
+    assert!(tags::extract_inline_tags("mailto:a#b").is_empty());
+}
+
+#[test]
+fn ignores_fenced_code_blocks_and_inline_code() {
+    let fenced = "正文 #before\n```rust\nlet x = #notatag;\n#alsonot\n```\n尾部 #after";
+    assert_eq!(
+        tags::extract_inline_tags(fenced),
+        vec!["before".to_string(), "after".to_string()]
+    );
+
+    // Tilde fences work the same way.
+    let tildes = "~~~\n#nope\n~~~\n#yes";
+    assert_eq!(
+        tags::extract_inline_tags(tildes),
+        vec!["yes".to_string()]
+    );
+
+    // Inline code spans hide their `#`.
+    assert_eq!(
+        tags::extract_inline_tags("行内 `#隐藏` 之后 #可见"),
+        vec!["可见".to_string()]
+    );
+    // A multi-backtick span can contain a single backtick and still hide `#`.
+    assert_eq!(
+        tags::extract_inline_tags("``a ` #b`` #c"),
+        vec!["c".to_string()]
+    );
+    // An unclosed backtick is literal text, so the tag survives.
+    assert_eq!(
+        tags::extract_inline_tags("半个 ` 反引号 #kept"),
+        vec!["kept".to_string()]
+    );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Save-time synchronisation (N79)                                             */
+/* -------------------------------------------------------------------------- */
+
+fn note_with_body(conn: &Connection, body: &str) -> i64 {
+    note::create_note(conn, None, "N", Some(body)).unwrap().node.id
+}
+
+#[test]
+fn saving_a_note_syncs_inline_tags_into_assignments() {
+    let (_dir, conn) = temp_db();
+    let id = note_with_body(&conn, "");
+
+    // The block save is the editor's real write path.
+    note::save_note(
+        &conn,
+        id,
+        &[BlockInput::new(None, "paragraph", 0, "带着 #工作 与 #work/projects 保存")],
+    )
+    .unwrap();
+    assert_eq!(
+        tags::note_tags(&conn, id).unwrap(),
+        vec!["工作".to_string(), "work/projects".to_string()]
+    );
+
+    // Saving a body without the tags unassociates them.
+    note::save_note(&conn, id, &[BlockInput::new(None, "paragraph", 0, "没有标签")]).unwrap();
+    assert!(tags::note_tags(&conn, id).unwrap().is_empty());
+}
+
+#[test]
+fn save_note_body_syncs_inline_tags_and_reuses_definitions() {
+    let (_dir, conn) = temp_db();
+    let id = note_with_body(&conn, "");
+
+    recovery::save_note_body(&conn, id, "第一段 #life\n第二段 #life", None).unwrap();
+    // Duplicate inline occurrences collapse to a single assignment.
+    assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["life".to_string()]);
+
+    // An existing assignment of the same path is reused, not duplicated.
+    tags::assign_tag(&conn, id, "life").unwrap();
+    recovery::save_note_body(&conn, id, "仍然 #life", None).unwrap();
+    assert_eq!(tags::note_tags(&conn, id).unwrap(), vec!["life".to_string()]);
+
+    // Removing every inline tag clears the set.
+    recovery::save_note_body(&conn, id, "现在没有标签了", None).unwrap();
+    assert!(tags::note_tags(&conn, id).unwrap().is_empty());
+}
+
+#[test]
+fn sync_only_touches_the_saved_note() {
+    let (_dir, conn) = temp_db();
+    let one = note_with_body(&conn, "");
+    let two = note_with_body(&conn, "");
+
+    note::save_note(&conn, one, &[BlockInput::new(None, "paragraph", 0, "#one")]).unwrap();
+    // The other note keeps its own (empty) tag set.
+    assert_eq!(tags::note_tags(&conn, one).unwrap(), vec!["one".to_string()]);
+    assert!(tags::note_tags(&conn, two).unwrap().is_empty());
+}
+

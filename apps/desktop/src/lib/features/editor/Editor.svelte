@@ -95,6 +95,8 @@
     LinkSuggestionState,
     WikiLinkHit,
   } from './linkPlugin';
+  import type { TagsApi } from '../tags/tagsApi';
+  import type { TagCompletionController, TagSuggestionState } from './tagPlugin';
 
   import Dialog from '../../components/Dialog.svelte';
   import {
@@ -154,6 +156,8 @@
     onopenlink?: (noteId: number) => void;
     /** Override the links backend (tests, previews). */
     linkApi?: LinksApi;
+    /** Override the tags backend used by `#tag` completion (tests, previews). */
+    tagApi?: Pick<TagsApi, 'listTags'>;
   }
 
   let {
@@ -170,6 +174,7 @@
     openUrl,
     onopenlink,
     linkApi,
+    tagApi,
   }: Props = $props();
 
   /**
@@ -225,6 +230,16 @@
   let hoverCloseTimer: ReturnType<typeof setTimeout> | undefined;
   let hoverToken = 0;
   let lastPointer = { x: 0, y: 0 };
+
+  /** Inline `#tag` autocomplete (N79), loaded lazily after mount. */
+  let tagController: TagCompletionController | null = null;
+  let tagReady = $state(false);
+  let tagMenu = $state<TagSuggestionState>({
+    open: false,
+    items: [],
+    active: 0,
+    anchor: null,
+  });
 
   let active = $state<Record<string, boolean>>({});
   let notice = $state<ImportNotice | null>(null);
@@ -611,12 +626,20 @@
     linkController?.accept(index);
   }
 
+  /** Insert a `#tag` completion picked with the mouse. */
+  function pickTag(index: number): void {
+    tagController?.accept(index);
+  }
+
   /** A click anywhere outside the popup dismisses it. */
   function onWindowPointerDown(event: PointerEvent): void {
-    if (!linkMenu.open) return;
     const target = event.target;
-    if (target instanceof Element && target.closest('.znote-link-menu')) return;
-    linkController?.close();
+    const inMenu =
+      target instanceof Element &&
+      (target.closest('.znote-link-menu') !== null || target.closest('.znote-tag-menu') !== null);
+    if (inMenu) return;
+    if (linkMenu.open) linkController?.close();
+    if (tagMenu.open) tagController?.close();
   }
 
   const toolbarGroups: ToolbarItem[][] = [
@@ -767,6 +790,29 @@
         .catch(() => {
           linkReady = false;
         });
+
+      // Inline `#tag` autocomplete (N79) loads on demand for the same reason:
+      // its logic and the tags API stay out of the synchronous mount path.
+      void import('./tagPlugin')
+        .then((kit) => {
+          if (disposed || !editorView) return;
+          tagController = kit.createTagPlugin({
+            dbPath,
+            api: tagApi,
+            onChange: (state) => {
+              tagMenu = state;
+            },
+          });
+          editorView.updateState(
+            editorView.state.reconfigure({
+              plugins: [tagController.plugin, ...editorView.state.plugins],
+            }),
+          );
+          tagReady = true;
+        })
+        .catch(() => {
+          tagReady = false;
+        });
     }
 
     // Native OS drag/drop arrives as `tauri://drag-drop`; only import when the
@@ -813,6 +859,8 @@
       linkController = null;
       linkKit = null;
       linkReady = false;
+      tagController = null;
+      tagReady = false;
       editorView?.destroy();
       view = null;
     };
@@ -821,7 +869,7 @@
 
 <svelte:window onpointerdown={onWindowPointerDown} />
 
-<div class="znote-editor" data-linkready={linkReady ? 'true' : 'false'}>
+<div class="znote-editor" data-linkready={linkReady ? 'true' : 'false'} data-tagready={tagReady ? 'true' : 'false'}>
   <div class="znote-toolbar" role="toolbar" aria-label="格式工具栏">
     {#each toolbarGroups as group, groupIndex}
       {#if groupIndex > 0}
@@ -926,6 +974,37 @@
         >{item.title}</button>
       {/each}
       <span class="znote-link-hint" aria-hidden="true">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
+    </div>
+  {/if}
+
+  {#if tagMenu.open && tagMenu.items.length > 0}
+    <div
+      class="znote-tag-menu"
+      role="listbox"
+      aria-label="标签补全"
+      style:left="{tagMenu.anchor?.left ?? 0}px"
+      style:top="{tagMenu.anchor?.bottom ?? 0}px"
+    >
+      {#each tagMenu.items as item, index (item.path)}
+        <button
+          type="button"
+          class="znote-tag-option"
+          class:active={index === tagMenu.active}
+          role="option"
+          aria-selected={index === tagMenu.active}
+          data-tag-path={item.path}
+          onmousedown={(event) => {
+            // Keep the editor's selection and focus while choosing.
+            event.preventDefault();
+            pickTag(index);
+          }}
+          onclick={() => pickTag(index)}
+        >
+          <span class="znote-tag-dot" style:background={item.color ?? 'var(--color-text-subtle)'}></span>
+          <span class="znote-tag-name">{item.path}</span>
+        </button>
+      {/each}
+      <span class="znote-tag-hint" aria-hidden="true">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
     </div>
   {/if}
 
@@ -1469,5 +1548,73 @@
   .znote-link-hover:focus-visible {
     outline: var(--focus-ring-width) solid var(--color-focus-ring);
     outline-offset: var(--focus-ring-offset);
+  }
+
+  /* Inline `#tag` autocomplete popup (N79). Same geometry as the link popup;
+     only the row gains a colour dot and shows the full tag path. */
+  .znote-tag-menu {
+    position: fixed;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    width: 240px;
+    max-height: 240px;
+    padding: var(--space-1) 0;
+    overflow-y: auto;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+  }
+
+  .znote-tag-option {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .znote-tag-option.active,
+  .znote-tag-option:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .znote-tag-option:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .znote-tag-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-pill);
+  }
+
+  .znote-tag-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .znote-tag-hint {
+    flex: none;
+    padding: var(--space-1) var(--space-2) 0;
+    border-top: var(--border-width) solid var(--color-border);
+    margin-top: var(--space-1);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
   }
 </style>

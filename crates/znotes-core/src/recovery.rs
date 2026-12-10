@@ -465,6 +465,11 @@ pub fn save_note_body(
 
     let _ = crate::index::backlinks::reindex_block(conn, block_id, content);
 
+    // N79: keep the note's tag assignments in step with the inline `#tag`s in
+    // the body it just wrote. Best-effort for the same reason as the reindex:
+    // the save is already committed.
+    let _ = crate::tags::sync_inline_tags(conn, note_id, content);
+
     Ok(SaveOutcome {
         version: next,
         block_id,

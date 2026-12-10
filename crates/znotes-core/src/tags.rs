@@ -123,6 +123,181 @@ pub fn tags_path_for_db(db_path: impl AsRef<Path>) -> PathBuf {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Inline `#tag` extraction                                                    */
+/* -------------------------------------------------------------------------- */
+
+/// Whether `ch` may appear inside an inline tag body.
+///
+/// The body accepts any alphabetic or numeric Unicode scalar (so Latin letters,
+/// digits and CJK ideographs / kana / hangul all qualify), plus `_` and `/` for
+/// hierarchy.
+fn is_inline_tag_body_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '/'
+}
+
+/// A purely numeric body (`#123`) is not a tag; everything else with at least
+/// one body character is.
+fn is_valid_inline_tag_body(body: &str) -> bool {
+    !body.is_empty() && !body.chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// The fence marker of a line (three or more backticks / tildes), if any.
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let mut count = 1;
+    for ch in chars {
+        if ch == first {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    (count >= 3).then_some((first, count))
+}
+
+/// Mark the character positions of `chars` that belong to an inline code span.
+///
+/// A code span opens at a run of `n` backticks and closes at the next run of
+/// exactly `n` (CommonMark); an unclosed opener is literal text. Delimiters and
+/// their contents are both masked so a `#` anywhere inside is ignored.
+fn inline_code_mask(chars: &[char]) -> Vec<bool> {
+    let mut mask = vec![false; chars.len()];
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '`' {
+            index += 1;
+            continue;
+        }
+        let mut open_len = 0;
+        while index + open_len < chars.len() && chars[index + open_len] == '`' {
+            open_len += 1;
+        }
+        // Look for a closing run of exactly `open_len` backticks.
+        let mut scan = index + open_len;
+        let mut close: Option<(usize, usize)> = None;
+        while scan < chars.len() {
+            if chars[scan] == '`' {
+                let mut run = 0;
+                while scan + run < chars.len() && chars[scan + run] == '`' {
+                    run += 1;
+                }
+                if run == open_len {
+                    close = Some((scan, run));
+                    break;
+                }
+                scan += run;
+            } else {
+                scan += 1;
+            }
+        }
+        match close {
+            Some((close_start, close_len)) => {
+                for slot in &mut mask[index..close_start + close_len] {
+                    *slot = true;
+                }
+                index = close_start + close_len;
+            }
+            None => index += open_len,
+        }
+    }
+    mask
+}
+
+/// Extract the `#tag` / `#parent/child` references written in `text` (N79).
+///
+/// Recognition rules:
+///
+/// * `#` must start a line or follow whitespace, so URL fragments
+///   (`https://x/#frag`), `word#frag` or `(#tag` never qualify.
+/// * the body may contain letters, digits, CJK characters, `_` and `/`.
+/// * `## heading` / `# heading` are not tags (the body is empty or starts with a
+///   non-body character).
+/// * a purely numeric body (`#123`) is not a tag.
+/// * `#` inside a fenced code block or an inline code span is ignored.
+///
+/// Paths are normalised (see [`normalize_tag`]) and deduplicated in first-seen
+/// order; invalid bodies (empty after trimming trailing `/`, or failing
+/// normalisation) are skipped.
+pub fn extract_inline_tags(text: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for line in text.lines() {
+        if let Some((fence_char, fence_len)) = fence {
+            if let Some((close_char, close_len)) = fence_marker(line) {
+                if close_char == fence_char && close_len >= fence_len {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some(marker) = fence_marker(line) {
+            fence = Some(marker);
+            continue;
+        }
+
+        let chars: Vec<char> = line.chars().collect();
+        let mask = inline_code_mask(&chars);
+        let mut index = 0;
+        while index < chars.len() {
+            let in_code = mask.get(index).copied().unwrap_or(false);
+            if chars[index] != '#' || in_code {
+                index += 1;
+                continue;
+            }
+            let preceded_ok = index == 0 || chars[index - 1].is_whitespace();
+            if !preceded_ok {
+                index += 1;
+                continue;
+            }
+            let mut end = index + 1;
+            while end < chars.len()
+                && is_inline_tag_body_char(chars[end])
+                && !mask.get(end).copied().unwrap_or(false)
+            {
+                end += 1;
+            }
+            let body: String = chars[index + 1..end].iter().collect();
+            let body = body.trim_end_matches('/');
+            if is_valid_inline_tag_body(body) {
+                if let Ok(normalized) = normalize_tag(body) {
+                    if seen.insert(normalized.clone()) {
+                        tags.push(normalized);
+                    }
+                }
+            }
+            index = end;
+        }
+    }
+
+    tags
+}
+
+/// Reconcile a note's stored tag assignments with the inline `#tag`s in `text`.
+///
+/// After a save the note's tag set mirrors the inline tags: new inline tags are
+/// associated, tags the body no longer mentions are unassociated, and tags are
+/// keyed by their normalised path so an inline `#work/projects` reuses the same
+/// definition rather than creating a duplicate. `node_id` must be a live note
+/// (the save paths call this only for a note they just wrote).
+pub fn sync_inline_tags(conn: &Connection, node_id: i64, text: &str) -> TagResult<Vec<String>> {
+    let desired = extract_inline_tags(text);
+    let current = note_tags(conn, node_id)?;
+    let same = current.len() == desired.len() && desired.iter().all(|tag| current.contains(tag));
+    if same {
+        return Ok(current);
+    }
+    set_note_tags(conn, node_id, &desired)?;
+    Ok(desired)
+}
+
+/* -------------------------------------------------------------------------- */
 /* Tag definitions                                                             */
 /* -------------------------------------------------------------------------- */
 

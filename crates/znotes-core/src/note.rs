@@ -223,6 +223,18 @@ pub fn save_note(conn: &Connection, id: i64, blocks: &[BlockInput]) -> TreeResul
     for block in &note.blocks {
         let _ = crate::index::backlinks::reindex_block(conn, block.id, &block.content);
     }
+
+    // N79: an inline `#tag` in the new body becomes a real tag assignment.
+    // Best-effort like the reindex above — the save is already durable, so a
+    // tag-sync hiccup must not report the save as failed.
+    let text = note
+        .blocks
+        .iter()
+        .map(|block| block.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = crate::tags::sync_inline_tags(conn, id, &text);
+
     Ok(note)
 }
 
