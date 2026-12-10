@@ -505,7 +505,7 @@
       "id": "N19",
       "title": "附件管理器",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现附件占用统计、哈希索引与孤儿扫描报告",
       "contract": "附件占用统计；孤儿扫描只报告不自动删除；清理需显式确认；按内容哈希识别重复",
       "files": [
@@ -519,7 +519,7 @@
       ],
       "accept": "cargo test -p znotes-core --test attachment_manage",
       "commit": "",
-      "note": "并行派发（与 N55 无文件重叠）",
+      "note": "提交 dce5c22：列表/孤儿双向检测/dry-run 清理/hash 去重 + 4 命令与前端 API；attachment_manage 6 passed、core 133 passed",
       "parent": "N16"
     },
     {
