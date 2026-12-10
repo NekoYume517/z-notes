@@ -300,9 +300,9 @@
       "id": "N11",
       "title": "FTS5 搜索与查询语法",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "实现 unicode61+trigram 双索引检索、查询解析与分页结果",
-      "contract": "FTS5 unicode61+trigram 双索引；按查询长度路由；标题/正文/标签检索；分页与 snippet；10k 笔记 p95 ≤30ms",
+      "contract": "双索引（unicode61 + trigram）与触发器同步；按查询长度路由；检索标题/正文/标签并按标题>标签>正文排序、同一笔记只出现一次；多词查询为「同一笔记内全部命中」（跨标题/正文/段落），不是同一字段；分页不漏结果、尾页 cursor 合法；高亮片段与真实命中一致且不重复；10k 笔记 p95 ≤30ms 且 1MB 正文单条 ≤100ms；迁移只追加不改旧版本",
       "files": [
         "crates/znotes-core/src/search/mod.rs",
         "crates/znotes-core/src/search/parser.rs",
@@ -318,7 +318,7 @@
       ],
       "accept": "cargo test -p znotes-core --test search_fts",
       "commit": "",
-      "note": "提交 fa44581：双索引+触发器+路由纯函数、10k 实测 p95 5.2-5.8ms、分页与跨页去重；search_fts 14 passed、core 19 套件全绿",
+      "note": "返工：漏结果、分页、高亮、多词语义、大正文性能",
       "parent": "N10"
     },
     {
@@ -1311,15 +1311,18 @@
       "id": "N54",
       "title": "附件 caption 与编辑器 schema 桥接",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "让 caption 在编辑器 schema 与 UI 中生效，而不是只在 md 层",
-      "contract": "editor/schema.ts 的 attachment 增加 caption 属性（默认空）；md→editor 适配保留 caption；nodeview 显示 caption 且可编辑（或明确只读展示）；mime 与 caption 同时存在时的序列化规则在两侧一致；补适配器往返测试（md→editor→md 保留 caption）",
+      "contract": "md↔editor 适配器双向保留 href/filename/mime/caption；降级为文本时必须成为固定点（逐行去掉尾随空白，二次往返字节不变）；未知块降级后不得被重新解析成标题/列表/引用/代码块；代码块围栏按内容自适应加长，四反引号场景不得拆碎；嵌套容器内的附件与图片必须以文本形式带出并记入 issues，不得静默消失；两个 schema 属性不一致处（fence/marker/delimiter/eol/blankBefore）在模块注释里逐一列出；nodeview 补 caption 样式（小字、次要色、长串可断行）",
       "files": [
         "apps/desktop/src/lib/features/editor/schema.ts",
+        "apps/desktop/src/lib/features/editor/attachment.ts",
         "apps/desktop/src/lib/features/editor/nodeviews/attachment.ts",
+        "apps/desktop/src/lib/features/editor/nodeviews/cards.test.ts",
+        "apps/desktop/src/lib/features/editor/md/toEditor.ts",
+        "apps/desktop/src/lib/features/editor/md/toEditor.test.ts",
         "apps/desktop/src/lib/features/editor/md/parse.ts",
-        "apps/desktop/src/lib/features/editor/md/serialize.ts",
-        "apps/desktop/src/lib/features/editor/attachment.ts"
+        "apps/desktop/src/lib/features/editor/md/serialize.ts"
       ],
       "readonly": [],
       "deps": [
@@ -1329,7 +1332,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "提交 16f7848：editor schema 加 caption、toEditor 适配器双向保留、nodeview 只读展示；editor 353 passed"
+      "note": "返工：降级固定点、围栏、嵌套附件、caption 样式"
     },
     {
       "id": "N55",
@@ -1384,6 +1387,49 @@
       "commit": "",
       "note": "图外任务（N14）",
       "parent": "N14"
+    },
+    {
+      "id": "N57",
+      "title": "中文两字搜索覆盖率",
+      "type": "task",
+      "status": "align",
+      "goal": "让「搜索」这类两字中文词能搜到正文中段，而不只是词首",
+      "contract": "为中文提供 bigram 索引或等价方案，使两字查询能命中正文任意位置；不改变三字以上走 trigram、英文走词的既有行为；索引增量与触发器同步；10k 笔记两字查询 p95 ≤30ms；补回归测试（词首、词中、词尾、跨词边界、混排）",
+      "files": [
+        "crates/znotes-core/src/search/**",
+        "crates/znotes-core/src/db/schema.rs",
+        "crates/znotes-core/src/db/migrate.rs",
+        "crates/znotes-core/tests/search_cjk.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N11"
+      ],
+      "accept": "cargo test -p znotes-core --test search_cjk && cargo test -p znotes-core --test search_fts",
+      "commit": "",
+      "note": "图外任务（N11）",
+      "parent": "N11"
+    },
+    {
+      "id": "N58",
+      "title": "Markdown 解析保真：多行脚注与列表双段落",
+      "type": "task",
+      "status": "align",
+      "goal": "修掉解析层会丢内容的两处既有缺陷，让任何保存路径都不损坏原文",
+      "contract": "多行脚注定义（[^1]: 第一行 + 缩进续行）必须原样保留，不得泄漏内部掩码标记；列表项含多个段落时序列化保留段间空行，重新解析不得合并；图片 alt 中的转义方括号必须幂等（往返后字节不变）；补 fixtures 覆盖这三种形态",
+      "files": [
+        "apps/desktop/src/lib/features/editor/md/parse.ts",
+        "apps/desktop/src/lib/features/editor/md/serialize.ts",
+        "fixtures/md/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N12"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/md && cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test md_roundtrip",
+      "commit": "",
+      "note": "图外任务（N54）",
+      "parent": "N12"
     }
   ]
 }
