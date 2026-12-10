@@ -1,0 +1,650 @@
+/**
+ * N14 autosave tests: the pure save state machine, the debounce/queue
+ * controller (driven by an injected clock and fake backend), crash-snapshot
+ * cadence, conflict resolution and the startup-recovery helpers.
+ */
+import { describe, expect, it, vi } from 'vitest';
+
+import {
+  AUTOSAVE_DEBOUNCE_MS,
+  AUTOSAVE_SNAPSHOT_MS,
+  AutosaveConflictError,
+  CONFLICT_ACTIONS,
+  CONFLICT_PROMPT,
+  conflictRemoteVersion,
+  createAutosave,
+  createTauriAutosaveBackend,
+  draftRecoveryPrompt,
+  initialSaveState,
+  isAutosaveConflict,
+  isSavePending,
+  pendingRecoveryDrafts,
+  reduceSaveState,
+  saveStatusLabel,
+  type AutosaveBackend,
+  type AutosaveOptions,
+  type AutosaveTimers,
+  type SaveState,
+} from './autosave';
+
+/* -------------------------------------------------------------------------- */
+/* Test doubles                                                                */
+/* -------------------------------------------------------------------------- */
+
+interface TimerTask {
+  id: number;
+  at: number;
+  callback: () => void;
+}
+
+/** Deterministic replacement for setTimeout/clearTimeout. */
+class FakeClock {
+  time = 0;
+  #tasks: TimerTask[] = [];
+  #nextId = 1;
+
+  readonly timers: AutosaveTimers = {
+    set: (callback, ms) => {
+      const id = this.#nextId++;
+      this.#tasks.push({ id, at: this.time + ms, callback });
+      return id;
+    },
+    clear: (handle) => {
+      this.#tasks = this.#tasks.filter((task) => task.id !== handle);
+    },
+  };
+
+  advance(ms: number): void {
+    const target = this.time + ms;
+    for (;;) {
+      const due = this.#tasks
+        .filter((task) => task.at <= target)
+        .sort((a, b) => a.at - b.at || a.id - b.id)[0];
+      if (!due) break;
+      this.#tasks = this.#tasks.filter((task) => task !== due);
+      this.time = due.at;
+      due.callback();
+    }
+    this.time = target;
+  }
+
+  get pendingTimers(): number {
+    return this.#tasks.length;
+  }
+}
+
+/** Let every already-resolvable promise chain run. */
+async function settle(rounds = 24): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) {
+    await Promise.resolve();
+  }
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface SaveCall {
+  content: string;
+  expectedVersion: string | null;
+}
+
+interface DraftCall {
+  content: string;
+  baseVersion: string | null;
+}
+
+interface Harness {
+  clock: FakeClock;
+  autosave: ReturnType<typeof createAutosave>;
+  saves: SaveCall[];
+  drafts: DraftCall[];
+  deleted: number;
+  setContent(value: string): void;
+  backend: AutosaveBackend;
+}
+
+function harness(
+  options: Partial<AutosaveOptions> & { save?: AutosaveBackend['save'] } = {},
+): Harness {
+  const clock = new FakeClock();
+  let content = 'initial';
+  const saves: SaveCall[] = [];
+  const drafts: DraftCall[] = [];
+  const state = { deleted: 0 };
+
+  const backend: AutosaveBackend = {
+    save:
+      options.save ??
+      (async (next, expectedVersion) => {
+        saves.push({ content: next, expectedVersion });
+        return { version: `v${saves.length}` };
+      }),
+    async writeDraft(next, baseVersion) {
+      drafts.push({ content: next, baseVersion });
+    },
+    async deleteDraft() {
+      state.deleted += 1;
+    },
+  };
+
+  const { save: _saveOverride, ...rest } = options;
+  const autosave = createAutosave({
+    backend,
+    getContent: () => content,
+    version: 'v0',
+    timers: clock.timers,
+    ...rest,
+  });
+
+  return {
+    clock,
+    autosave,
+    saves,
+    drafts,
+    get deleted() {
+      return state.deleted;
+    },
+    setContent(value) {
+      content = value;
+    },
+    backend,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* State machine                                                               */
+/* -------------------------------------------------------------------------- */
+
+describe('save state machine', () => {
+  it('starts idle, clean and versioned', () => {
+    const state = initialSaveState('v1');
+    expect(state).toEqual({
+      status: 'idle',
+      revision: 0,
+      savedRevision: 0,
+      version: 'v1',
+      error: null,
+      conflict: null,
+    });
+    expect(isSavePending(state)).toBe(false);
+  });
+
+  it('marks an edit pending without claiming it was saved', () => {
+    const state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    expect(state.status).toBe('idle');
+    expect(isSavePending(state)).toBe(true);
+  });
+
+  it('keeps the edit while a save is in flight', () => {
+    let state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    state = reduceSaveState(state, { type: 'save-started', revision: 1 });
+    state = reduceSaveState(state, { type: 'edit', revision: 2 });
+    expect(state.status).toBe('saving');
+    expect(state.revision).toBe(2);
+  });
+
+  it('only reports saved once the newest revision reached the disk', () => {
+    let state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    state = reduceSaveState(state, { type: 'save-started', revision: 1 });
+    state = reduceSaveState(state, { type: 'edit', revision: 2 });
+    state = reduceSaveState(state, { type: 'save-succeeded', revision: 1, version: 'v2' });
+    expect(state.status).toBe('idle');
+    expect(state.version).toBe('v2');
+    expect(isSavePending(state)).toBe(true);
+
+    state = reduceSaveState(state, { type: 'save-succeeded', revision: 2, version: 'v3' });
+    expect(state.status).toBe('saved');
+    expect(isSavePending(state)).toBe(false);
+  });
+
+  it('enters conflict without overwriting or forgetting the local content', () => {
+    let state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    state = reduceSaveState(state, { type: 'save-started', revision: 1 });
+    state = reduceSaveState(state, {
+      type: 'save-conflicted',
+      revision: 1,
+      expectedVersion: 'v1',
+      remoteVersion: 'v9',
+      localContent: 'local text',
+    });
+    expect(state.status).toBe('conflict');
+    expect(state.conflict).toEqual({
+      expectedVersion: 'v1',
+      remoteVersion: 'v9',
+      localContent: 'local text',
+    });
+    expect(isSavePending(state)).toBe(true);
+    expect(state.version).toBe('v1');
+  });
+
+  it('stays conflicted when the user keeps typing', () => {
+    let state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    state = reduceSaveState(state, {
+      type: 'save-conflicted',
+      revision: 1,
+      expectedVersion: 'v1',
+      remoteVersion: null,
+      localContent: 'a',
+    });
+    state = reduceSaveState(state, { type: 'edit', revision: 2 });
+    state = reduceSaveState(state, { type: 'save-started', revision: 2 });
+    expect(state.status).toBe('conflict');
+    expect(state.revision).toBe(2);
+  });
+
+  it('keep-local retries against the reported remote version', () => {
+    let state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    state = reduceSaveState(state, {
+      type: 'save-conflicted',
+      revision: 1,
+      expectedVersion: 'v1',
+      remoteVersion: 'v9',
+      localContent: 'a',
+    });
+    state = reduceSaveState(state, { type: 'keep-local' });
+    expect(state.status).toBe('saving');
+    expect(state.version).toBe('v9');
+    expect(state.conflict).toBeNull();
+  });
+
+  it('keep-local without a reported version forces the next write', () => {
+    let state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    state = reduceSaveState(state, {
+      type: 'save-conflicted',
+      revision: 1,
+      expectedVersion: 'v1',
+      remoteVersion: null,
+      localContent: 'a',
+    });
+    state = reduceSaveState(state, { type: 'keep-local' });
+    expect(state.version).toBeNull();
+  });
+
+  it('discard-local adopts the reloaded version and drops pending edits', () => {
+    let state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    state = reduceSaveState(state, {
+      type: 'save-conflicted',
+      revision: 1,
+      expectedVersion: 'v1',
+      remoteVersion: 'v9',
+      localContent: 'a',
+    });
+    state = reduceSaveState(state, { type: 'discard-local', version: 'v9' });
+    expect(state.status).toBe('idle');
+    expect(state.version).toBe('v9');
+    expect(isSavePending(state)).toBe(false);
+    expect(state.conflict).toBeNull();
+  });
+
+  it('records failures and lets the next edit retry', () => {
+    let state = reduceSaveState(initialSaveState('v1'), { type: 'edit', revision: 1 });
+    state = reduceSaveState(state, { type: 'save-failed', revision: 1, message: 'disk full' });
+    expect(state.status).toBe('error');
+    expect(state.error).toBe('disk full');
+
+    state = reduceSaveState(state, { type: 'edit', revision: 2 });
+    expect(state.status).toBe('idle');
+    expect(state.error).toBeNull();
+  });
+});
+
+describe('status labels', () => {
+  it('describes every state without animation', () => {
+    expect(saveStatusLabel(initialSaveState('v1'))).toBe('就绪');
+    expect(saveStatusLabel({ ...initialSaveState('v1'), revision: 1 })).toBe('待保存');
+    expect(saveStatusLabel({ ...initialSaveState('v1'), status: 'saving' })).toBe('保存中…');
+    expect(saveStatusLabel({ ...initialSaveState('v1'), status: 'saved' })).toBe('已保存');
+    expect(saveStatusLabel({ ...initialSaveState('v1'), status: 'conflict' })).toBe('内容冲突');
+    expect(saveStatusLabel({ ...initialSaveState('v1'), status: 'error' })).toBe('保存失败');
+  });
+
+  it('offers exactly the two conflict actions', () => {
+    expect(CONFLICT_ACTIONS).toEqual({ keepLocal: '保留本地', discardLocal: '放弃本地' });
+    expect(CONFLICT_PROMPT).toContain('外部修改');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Debounce and queueing                                                       */
+/* -------------------------------------------------------------------------- */
+
+describe('debounced saving', () => {
+  it('saves once, 500ms after the last change, with the last content', async () => {
+    const h = harness();
+    h.setContent('a');
+    h.autosave.change();
+    h.clock.advance(200);
+    h.setContent('ab');
+    h.autosave.change();
+    h.clock.advance(200);
+    h.setContent('abc');
+    h.autosave.change();
+
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS - 1);
+    await settle();
+    expect(h.saves).toEqual([]);
+
+    h.clock.advance(1);
+    await settle();
+    expect(h.saves).toEqual([{ content: 'abc', expectedVersion: 'v0' }]);
+    expect(h.autosave.state.status).toBe('saved');
+  });
+
+  it('carries the version returned by the previous save', async () => {
+    const h = harness();
+    h.setContent('one');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    h.setContent('two');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(h.saves).toEqual([
+      { content: 'one', expectedVersion: 'v0' },
+      { content: 'two', expectedVersion: 'v1' },
+    ]);
+  });
+
+  it('queues a change that lands while a save is in flight', async () => {
+    const first = deferred<{ version: string }>();
+    const calls: SaveCall[] = [];
+    const h = harness({
+      save: (content, expectedVersion) => {
+        calls.push({ content, expectedVersion });
+        return calls.length === 1 ? first.promise : Promise.resolve({ version: 'v2' });
+      },
+    });
+
+    h.setContent('first');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(h.autosave.state.status).toBe('saving');
+
+    h.setContent('second');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(calls).toHaveLength(1);
+
+    first.resolve({ version: 'v1' });
+    await settle();
+    expect(calls).toEqual([
+      { content: 'first', expectedVersion: 'v0' },
+      { content: 'second', expectedVersion: 'v1' },
+    ]);
+    expect(h.autosave.state.status).toBe('saved');
+  });
+
+  it('flush writes immediately instead of waiting for the debounce', async () => {
+    const h = harness();
+    h.setContent('latest');
+    h.autosave.change();
+
+    await h.autosave.flush();
+    expect(h.saves).toEqual([{ content: 'latest', expectedVersion: 'v0' }]);
+    expect(h.clock.pendingTimers).toBe(0);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Conflict handling                                                           */
+/* -------------------------------------------------------------------------- */
+
+describe('conflict handling', () => {
+  function conflictingHarness(remoteVersion: string | null = 'remote-9') {
+    return harness({
+      save: async () => {
+        throw new AutosaveConflictError('note changed outside the editor', remoteVersion);
+      },
+    });
+  }
+
+  it('pauses autosave and keeps the local content', async () => {
+    const h = conflictingHarness();
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(h.autosave.state.status).toBe('conflict');
+    expect(h.autosave.state.conflict).toEqual({
+      expectedVersion: 'v0',
+      remoteVersion: 'remote-9',
+      localContent: 'local',
+    });
+
+    h.setContent('local, still typing');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_SNAPSHOT_MS * 2);
+    await settle();
+    expect(h.autosave.state.status).toBe('conflict');
+  });
+
+  it('keep-local overwrites with the reported remote version', async () => {
+    let conflict = true;
+    const calls: SaveCall[] = [];
+    const h = harness({
+      save: async (content, expectedVersion) => {
+        calls.push({ content, expectedVersion });
+        if (conflict) throw new AutosaveConflictError('conflict', 'remote-9');
+        return { version: 'v10' };
+      },
+    });
+
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(h.autosave.state.status).toBe('conflict');
+
+    conflict = false;
+    h.setContent('local v2');
+    h.autosave.change();
+    await h.autosave.keepLocal();
+    await settle();
+
+    expect(calls.at(-1)).toEqual({ content: 'local v2', expectedVersion: 'remote-9' });
+    expect(h.autosave.state.status).toBe('saved');
+  });
+
+  it('discard-local reloads the note and clears the conflict', async () => {
+    const reload = vi.fn(async () => ({ version: 'remote-9' }));
+    const h = harness({
+      save: async () => {
+        throw new AutosaveConflictError('conflict', 'remote-9');
+      },
+      reload,
+    });
+
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    await h.autosave.discardLocal();
+    await settle();
+
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(h.autosave.state.status).toBe('idle');
+    expect(h.autosave.state.conflict).toBeNull();
+    expect(h.autosave.state.version).toBe('remote-9');
+    expect(isSavePending(h.autosave.state)).toBe(false);
+    expect(h.deleted).toBe(1);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Crash snapshots                                                             */
+/* -------------------------------------------------------------------------- */
+
+describe('crash snapshots', () => {
+  it('writes a snapshot every 5s while dirty', async () => {
+    const pendingSave = deferred<{ version: string }>();
+    const h = harness({ save: () => pendingSave.promise });
+
+    h.setContent('draft 1');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_SNAPSHOT_MS);
+    await settle();
+    expect(h.drafts).toEqual([{ content: 'draft 1', baseVersion: 'v0' }]);
+
+    h.setContent('draft 2');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_SNAPSHOT_MS);
+    await settle();
+    expect(h.drafts).toEqual([
+      { content: 'draft 1', baseVersion: 'v0' },
+      { content: 'draft 2', baseVersion: 'v0' },
+    ]);
+    expect(h.deleted).toBe(0);
+  });
+
+  it('deletes the snapshot and stops snapshotting after a successful save', async () => {
+    const h = harness();
+    h.setContent('saved content');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(h.autosave.state.status).toBe('saved');
+    expect(h.deleted).toBe(1);
+
+    h.clock.advance(AUTOSAVE_SNAPSHOT_MS * 3);
+    await settle();
+    expect(h.drafts).toEqual([]);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Failures                                                                    */
+/* -------------------------------------------------------------------------- */
+
+describe('failed saves', () => {
+  it('reports the error and retries on request', async () => {
+    let failures = 1;
+    const h = harness({
+      save: async () => {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error('disk full');
+        }
+        return { version: 'v1' };
+      },
+    });
+
+    h.setContent('content');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(h.autosave.state.status).toBe('error');
+    expect(h.autosave.state.error).toBe('disk full');
+
+    await h.autosave.retry();
+    await settle();
+    expect(h.autosave.state.status).toBe('saved');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Startup recovery                                                            */
+/* -------------------------------------------------------------------------- */
+
+describe('startup recovery', () => {
+  it('offers only the drafts newer than their note', () => {
+    const drafts = [
+      { note_id: 1, title: '新草稿', saved_at: '2026-12-10T10:00:00.000Z', newer_than_note: true },
+      { note_id: 2, title: '旧草稿', saved_at: '2026-12-09T10:00:00.000Z', newer_than_note: false },
+    ];
+    expect(pendingRecoveryDrafts(drafts).map((draft) => draft.note_id)).toEqual([1]);
+  });
+
+  it('builds a prompt that names the note', () => {
+    const prompt = draftRecoveryPrompt({
+      note_id: 3,
+      title: '会议记录',
+      saved_at: '2026-12-10T10:00:00.000Z',
+      newer_than_note: true,
+    });
+    expect(prompt).toContain('会议记录');
+    expect(prompt).toContain('2026-12-10T10:00:00.000Z');
+
+    const orphan = draftRecoveryPrompt({
+      note_id: 4,
+      title: '',
+      saved_at: '2026-12-10T10:00:00.000Z',
+      newer_than_note: true,
+    });
+    expect(orphan).toContain('#4');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Wire mapping                                                                */
+/* -------------------------------------------------------------------------- */
+
+describe('conflict wire shape', () => {
+  it('recognizes backend CONFLICT errors and their detail', () => {
+    const error = { code: 'CONFLICT' as const, message: 'changed', detail: 'v9' };
+    expect(isAutosaveConflict(error)).toBe(true);
+    expect(conflictRemoteVersion(error)).toBe('v9');
+    expect(isAutosaveConflict(new Error('io'))).toBe(false);
+    expect(conflictRemoteVersion(new Error('io'))).toBeNull();
+  });
+});
+
+describe('tauri backend adapter', () => {
+  it('maps a CONFLICT envelope to AutosaveConflictError with the remote version', async () => {
+    const writeNote = vi.fn(async () => ({
+      status: 'error' as const,
+      error: { code: 'CONFLICT' as const, message: 'changed elsewhere', detail: 'v9' },
+    }));
+    vi.doMock('../../ipc/bindings', () => ({ commands: { writeNote } }));
+
+    const backend = createTauriAutosaveBackend('/vault/.znotes/index.db', 7);
+    const failure = await backend.save('body', 'v1').catch((error: unknown) => error);
+
+    expect(writeNote).toHaveBeenCalledWith('/vault/.znotes/index.db', 7, 'body', 'v1');
+    expect(isAutosaveConflict(failure)).toBe(true);
+    expect(conflictRemoteVersion(failure)).toBe('v9');
+
+    vi.doUnmock('../../ipc/bindings');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Emissions                                                                   */
+/* -------------------------------------------------------------------------- */
+
+describe('state notifications', () => {
+  it('notifies subscribers for every transition and stops after dispose', () => {
+    const h = harness();
+    const seen: SaveState['status'][] = [];
+    const unsubscribe = h.autosave.subscribe((state) => seen.push(state.status));
+
+    h.autosave.change();
+    expect(seen).toEqual(['idle']);
+
+    unsubscribe();
+    h.autosave.change();
+    expect(seen).toEqual(['idle']);
+    h.autosave.dispose();
+  });
+});

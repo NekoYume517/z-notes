@@ -19,6 +19,7 @@ pub mod note;
 /// never includes it.
 #[cfg(feature = "ocr")]
 pub mod ocr;
+pub mod recovery;
 pub mod tags;
 pub mod tree;
 pub mod vault;
@@ -31,6 +32,7 @@ pub use attachments::{
 pub use index::backlinks::{Backlink, BacklinkReport, LinkCompletion, UnresolvedLink};
 pub use md::{parse_document, Frontmatter, Heading, Link, ParsedDocument};
 pub use note::{Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
+pub use recovery::{Draft, DraftSummary, RecoveryError, SaveOutcome};
 pub use tags::{TagDef, TagEntry, TagError, TagNode, TagRegistry, TagResult};
 pub use tree::{TreeEntry, TreeError, TreeResult};
 pub use vault::{Config, Vault, VaultError};

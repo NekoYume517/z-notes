@@ -156,6 +156,23 @@ export const commands = {
 	cleanupOrphans: (dbPath: string, dryRun: boolean, options?: InvokeOptions) => typedError<CleanupResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("cleanup_orphans", { dbPath, dryRun }, options)),
 	/** Group attachments by content hash and return the groups with several rows. */
 	listDuplicateAttachments: (dbPath: string, options?: InvokeOptions) => typedError<DuplicateGroupDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_duplicate_attachments", { dbPath }, options)),
+	/**
+	 * Save a note body, rejecting the write if the note changed since `expected_mtime`.
+	 * 
+	 * `expected_mtime` is the note's `updated_at` stamp from when it was opened
+	 * (`null` skips the check — only for an explicit "keep my local version").
+	 * Returns the new stamp; a stale caller gets `CONFLICT` and the note is left
+	 * untouched.
+	 */
+	writeNote: (dbPath: string, noteId: number, content: string, expectedMtime: string | null, options?: InvokeOptions) => typedError<WriteResultDto, AppError_Serialize>(__TAURI_INVOKE("write_note", { dbPath, noteId, content, expectedMtime }, options)),
+	/** Write a crash snapshot of the editor content. */
+	saveDraft: (dbPath: string, noteId: number, content: string, baseMtime: string | null, options?: InvokeOptions) => typedError<DraftDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("save_draft", { dbPath, noteId, content, baseMtime }, options)),
+	/** Read a note's crash snapshot, if one exists. */
+	readDraft: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<DraftDto_Serialize | null, AppError_Serialize>(__TAURI_INVOKE("read_draft", { dbPath, noteId }, options)),
+	/** Delete a note's crash snapshot. Returns whether a file was removed. */
+	discardDraft: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("discard_draft", { dbPath, noteId }, options)),
+	/** List crash snapshots for the startup recovery prompt (newest first). */
+	listDrafts: (dbPath: string, options?: InvokeOptions) => typedError<DraftSummaryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_drafts", { dbPath }, options)),
 };
 
 /** Built-in Tauri events */
@@ -475,6 +492,64 @@ export type CleanupResultDto_Serialize = {
 	removed: string[],
 	/**  Files that could not be removed, with the reason. */
 	failed: CleanupFailureDto[],
+};
+
+/**  A crash snapshot of one note. */
+export type DraftDto = DraftDto_Serialize | DraftDto_Deserialize;
+
+/**  A crash snapshot of one note. */
+export type DraftDto_Deserialize = {
+	note_id: number,
+	/**  Serialized Markdown body at snapshot time. */
+	content: string,
+	/**  When the snapshot was written (UTC, ISO-8601). */
+	saved_at: string,
+	/**  The note stamp the snapshot was based on. */
+	base_mtime?: string | null,
+};
+
+/**  A crash snapshot of one note. */
+export type DraftDto_Serialize = {
+	note_id: number,
+	/**  Serialized Markdown body at snapshot time. */
+	content: string,
+	/**  When the snapshot was written (UTC, ISO-8601). */
+	saved_at: string,
+	/**  The note stamp the snapshot was based on. */
+	base_mtime: string | null,
+};
+
+/**  One snapshot as the startup recovery prompt sees it. */
+export type DraftSummaryDto = DraftSummaryDto_Serialize | DraftSummaryDto_Deserialize;
+
+/**  One snapshot as the startup recovery prompt sees it. */
+export type DraftSummaryDto_Deserialize = {
+	note_id: number,
+	/**  Current note title (`""` when the note no longer exists). */
+	title: string,
+	/**  When the snapshot was written. */
+	saved_at: string,
+	/**  The note stamp the snapshot was based on. */
+	base_mtime?: string | null,
+	/**  The note's current stamp (`null` when the note is gone or deleted). */
+	note_mtime?: string | null,
+	/**  Whether the snapshot is newer than the note, i.e. worth offering. */
+	newer_than_note: boolean,
+};
+
+/**  One snapshot as the startup recovery prompt sees it. */
+export type DraftSummaryDto_Serialize = {
+	note_id: number,
+	/**  Current note title (`""` when the note no longer exists). */
+	title: string,
+	/**  When the snapshot was written. */
+	saved_at: string,
+	/**  The note stamp the snapshot was based on. */
+	base_mtime: string | null,
+	/**  The note's current stamp (`null` when the note is gone or deleted). */
+	note_mtime: string | null,
+	/**  Whether the snapshot is newer than the note, i.e. worth offering. */
+	newer_than_note: boolean,
 };
 
 /**  Rows sharing one content hash (one payload referenced several times). */
@@ -914,6 +989,18 @@ export type ViewRowDto_Serialize = {
 	node: NodeDto_Serialize,
 	values: ViewAttrValueDto_Serialize[],
 	group: string | null,
+};
+
+/**  Result of a versioned note-body save. */
+export type WriteResultDto = {
+	/**  The note that was written. */
+	note_id: number,
+	/**
+	 *  The note's new modification stamp (`nodes.updated_at`).
+	 * 
+	 *  Pass it back as `expected_mtime` on the next save.
+	 */
+	mtime: string,
 };
 
 /* Tauri Specta runtime */

@@ -15,6 +15,7 @@ pub mod ping;
 pub mod tags;
 pub mod tree;
 pub mod views;
+pub mod write;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
