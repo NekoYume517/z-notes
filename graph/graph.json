@@ -507,13 +507,18 @@
       "id": "N19",
       "title": "附件管理器",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "实现附件占用统计、哈希索引与孤儿扫描报告",
-      "contract": "附件占用统计；孤儿扫描只报告不自动删除；清理需显式确认；按内容哈希识别重复",
+      "contract": "附件列表（按笔记/类型/大小筛选、分页）；孤儿检测区分 missing 与 untracked，且路径解析对笔记相对与 vault 相对两种历史基准都能正确识别；清理前对每个删除目标做 vault 包含性校验（canonicalize），基座为符号链接/junction 时拒绝越界；tracked 匹配按平台大小写规则与 Unicode 规范化；safe_join 失败时返回错误而非回退扫全库；补回归测试：import_tree 产物不被误删、大小写重命名不误删、junction 基座不越界、存活 tracked 文件被保留",
       "files": [
         "crates/znotes-core/src/attachments/manage.rs",
-        "apps/desktop/src/lib/features/attachments/**",
-        "crates/znotes-core/tests/attachment_manage.rs"
+        "crates/znotes-core/src/attachments.rs",
+        "crates/znotes-core/tests/attachment_manage.rs",
+        "apps/desktop/src-tauri/src/commands/attachments.rs",
+        "apps/desktop/src-tauri/src/bindings.rs",
+        "apps/desktop/src/lib/ipc/bindings.ts",
+        "apps/desktop/src/lib/features/attachments/manager.ts",
+        "apps/desktop/src/lib/features/attachments/manager.test.ts"
       ],
       "readonly": [],
       "deps": [
@@ -521,7 +526,7 @@
       ],
       "accept": "cargo test -p znotes-core --test attachment_manage",
       "commit": "",
-      "note": "提交 dce5c22：列表/孤儿双向检测/dry-run 清理/hash 去重 + 4 命令与前端 API；attachment_manage 6 passed、core 133 passed",
+      "note": "返工：路径基准、大小写、越界与误删",
       "parent": "N16"
     },
     {
