@@ -1809,7 +1809,7 @@
       "id": "N75",
       "title": "挂载标签、反链、双链补全、悬停预览与思维导图",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "右侧详情栏承载大纲/反链/标签，并支持思维导图视图",
       "contract": "编辑区右侧加一个可折叠的详情栏，用标签页承载三个面板：大纲（已有 OutlinePanel）、反向链接（BacklinksPanel）、标签（TagsPanel）；切换笔记时三个面板同步刷新，点击反链条目跳到对应笔记，标签面板的筛选结果作用到中栏列表；当前笔记可切换「思维导图」视图（复用 MindMap，onchange 回写正文并走自动保存）；全部按需加载，主 chunk 仍 ≤150KB gzip；侧栏入口与既有回收站/关系图入口风格一致",
       "files": [
@@ -1826,7 +1826,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/tags src/lib/features/links && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": "派发：右侧详情栏与思维导图"
+      "note": "提交 3dd1167：右侧 280px 详情栏（大纲/反链/标签三段、折叠持久化、<960 默认折叠）、思维导图视图（回写走 autosave）、接入 N76 的 onopenlink；131 定向 / 1099 全量、主 chunk 51.13KB"
     },
     {
       "id": "N76",
