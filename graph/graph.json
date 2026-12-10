@@ -1966,7 +1966,7 @@
       "id": "N82",
       "title": "导出与导入的界面入口",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "把已完成但界面里无法触达的整库导出/导入接出来",
       "contract": "命令面板提供「导出笔记库…」「导入 Markdown 目录…」两条命令；导出用系统目录选择器选目标目录，显示进度与结果（文件数/附件数），失败给出可操作错误；导入显示进度与统计，完成后刷新目录树与列表；进行中可取消；不阻塞界面",
       "files": [
@@ -1982,7 +1982,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/export src/lib/features/palette && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "派发：导出导入入口"
+      "note": "提交 9d2e1eb：命令面板两条命令 + 应用内目录对话框与进度/取消/统计；174 定向 / 1143 全量通过"
     }
   ]
 }
