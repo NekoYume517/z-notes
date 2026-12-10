@@ -423,6 +423,8 @@
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
+        "crates/znotes-core/Cargo.toml",
+        "Cargo.lock",
         "crates/znotes-core/src/lib.rs",
         "crates/znotes-core/src/attachments.rs",
         "crates/znotes-core/tests/attachments.rs",
