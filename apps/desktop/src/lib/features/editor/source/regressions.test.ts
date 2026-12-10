@@ -182,6 +182,17 @@ describe('image alt text is a fixed point', () => {
     const input = `![a ${bs(2)}b](x.png)\n`;
     expect(markdownOf(input)).toBe(input);
   });
+
+  it('does not unescape the alt twice when a literal backslash meets punctuation', () => {
+    // `parseMarkdown` already turned `a\\\[b` into the visible `a\[b`; the
+    // bridge used to run its own unescape on top, which consumed that literal
+    // backslash and saved `a\[b` (visible `a[b`) — the note changed.
+    const inputs = [`![a${bs(3)}[b](x.png)\n`, `![a${bs(2)}!b](x.png)\n`];
+    for (const input of inputs) {
+      expect(markdownOf(input), input).toBe(input);
+      expect(markdownOf(markdownOf(input)), input).toBe(input);
+    }
+  });
 });
 
 describe('defensive bridge checks', () => {

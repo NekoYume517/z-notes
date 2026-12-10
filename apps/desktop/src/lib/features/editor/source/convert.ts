@@ -38,11 +38,13 @@
  * degrading to paragraphs.
  *
  * Known normalisations (content preserved, spelling not): block spacing becomes
- * one blank line, list markers become `-` / `.`, fences become ``````, and a
- * table's alignment row becomes `---` because the editor schema stores no
- * alignment. Raw HTML is carried as an opaque `html_block` in both directions,
- * so it survives the switch byte-for-byte; footnote definitions come back as
- * text paragraphs and are reported in `issues`.
+ * one blank line (including between the blocks of a list item, where the
+ * serializer is told explicitly which siblings need one — see
+ * {@link spacedListBlocks}), list markers become `-` / `.`, fences become
+ * ``````, and a table's alignment row becomes `---` because the editor schema
+ * stores no alignment. Raw HTML is carried as an opaque `html_block` in both
+ * directions, so it survives the switch byte-for-byte; footnote definitions
+ * come back as text paragraphs and are reported in `issues`.
  *
  * Module boundary: imported only by the source-mode feature (itself lazily
  * loaded), never by the first-paint bundle.
@@ -101,8 +103,8 @@ type AttrSpec = { attrs?: Record<string, unknown> | null } | null | undefined;
  * and simply misses the map. That makes the mapping a precise "this document
  * still is the one that text described" marker, which the defensive round-trip
  * check below uses to keep the original spelling instead of a lossy rewrite
- * (the shared N12 serializer cannot spell a list item holding two paragraphs
- * or an image alt containing escaped brackets — see the module docs).
+ * (for a construct the shared N12 serializer cannot spell — see the module
+ * docs).
  */
 const sourceByDoc = new WeakMap<PMNode, string>();
 
@@ -129,33 +131,6 @@ function collectChildren(node: PMNode): PMNode[] {
 function inlineOf(node: PMNode): PMNode[] {
   const out: PMNode[] = [];
   node.forEach((child) => out.push(...toMdInline(child)));
-  return out;
-}
-
-/** Characters CommonMark lets a backslash escape. */
-const ASCII_PUNCTUATION = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
-
-/**
- * Resolve CommonMark backslash escapes in a text slot.
- *
- * Used for an image's alt text: `md/parse.ts` (N12) stores markdown-it's raw
- * label (`a \[b\]`) rather than the text it renders (`a [b]`). The serializer
- * then escapes the backslashes *and* the brackets, so every switch through
- * source mode double-escaped the alt. Unescaping here restores the visible
- * text, which is exactly what `escapeLinkText` expects to receive back.
- */
-function unescapeMarkdownText(text: string): string {
-  let out = '';
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    const next = text[i + 1];
-    if (ch === '\\' && next !== undefined && ASCII_PUNCTUATION.test(next)) {
-      out += next;
-      i += 1;
-      continue;
-    }
-    out += ch;
-  }
   return out;
 }
 
@@ -222,7 +197,7 @@ function toMdBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
         ),
       ];
     case 'list_item':
-      return [mdSchema.nodes.list_item.create(null, separatedMdBlocks(node, issues))];
+      return [mdSchema.nodes.list_item.create({ parsed: true }, spacedListBlocks(node, issues))];
     case 'task_list':
       return [taskListToMd(node, issues)];
     case 'code_block':
@@ -253,36 +228,34 @@ function nonEmptyMdBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
 function toMdListItems(node: PMNode, issues: SourceIssue[]): PMNode[] {
   const items: PMNode[] = [];
   node.forEach((item) => {
-    items.push(mdSchema.nodes.list_item.create(null, separatedMdBlocks(item, issues)));
+    items.push(mdSchema.nodes.list_item.create({ parsed: true }, spacedListBlocks(item, issues)));
   });
   return items;
 }
 
 /**
- * Blocks of a list item, with a blank line between a block and whatever follows
- * it where CommonMark needs one.
+ * Blocks of a list item, with the source spacing the serializer needs.
  *
- * `md/serialize.ts` (N12) joins the blocks of a list item with a single newline
- * and ignores their `blankBefore` spacing, so `- first` followed by a second
- * paragraph becomes `- first\n  second`, which re-parses as one paragraph with
- * a soft break. The bridge cannot change N12, but it can express the blank line
- * with an empty paragraph: `serializeBlock` writes an empty paragraph as the
- * empty string, producing exactly the extra newline. Nested lists are excluded
- * because a list may (and conventionally does) directly follow the item's first
- * paragraph.
+ * The editor schema records no spacing, so the bridge states it explicitly for
+ * `md/serialize.ts` (N12): a *parsed* item's blocks are joined using their
+ * `blankBefore` attribute. Every block after the first is preceded by a blank
+ * line, which CommonMark needs to keep two paragraphs apart (`- first`, blank,
+ * `  second`) instead of merging them into one paragraph with a soft break.
+ * A nested list is the exception: it conventionally sits directly under the
+ * paragraph above it (`- first`, newline, `  - nested`).
  */
-function separatedMdBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
-  const blocks = nonEmptyMdBlocks(node, issues);
-  if (blocks.length <= 1) return blocks;
-  const out: PMNode[] = [blocks[0]];
-  for (let i = 1; i < blocks.length; i += 1) {
-    const block = blocks[i];
-    if (block.type !== mdSchema.nodes.bullet_list && block.type !== mdSchema.nodes.ordered_list) {
-      out.push(mdSchema.nodes.paragraph.create());
-    }
-    out.push(block);
-  }
-  return out;
+function spacedListBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
+  return nonEmptyMdBlocks(node, issues).map((block, index) => {
+    if (index === 0) return block;
+    const nestedList =
+      block.type === mdSchema.nodes.bullet_list || block.type === mdSchema.nodes.ordered_list;
+    return withBlankBefore(block, !nestedList);
+  });
+}
+
+/** Copy a Markdown block with an explicit `blankBefore` value. */
+function withBlankBefore(block: PMNode, blankBefore: boolean): PMNode {
+  return block.type.create({ ...block.attrs, blankBefore }, block.content, block.marks);
 }
 
 /**
@@ -294,7 +267,7 @@ function taskListToMd(node: PMNode, issues: SourceIssue[]): PMNode {
   const items: PMNode[] = [];
   node.forEach((item) => {
     const checked = item.attrs.checked === true;
-    const blocks = separatedMdBlocks(item, issues);
+    const blocks = spacedListBlocks(item, issues);
     const prefix = checked ? '[x] ' : '[ ] ';
     const first = blocks[0];
     if (first.type === mdSchema.nodes.paragraph) {
@@ -305,7 +278,7 @@ function taskListToMd(node: PMNode, issues: SourceIssue[]): PMNode {
     } else {
       blocks.unshift(mdSchema.nodes.paragraph.create(null, [mdSchema.text(prefix)]));
     }
-    items.push(mdSchema.nodes.list_item.create(null, blocks));
+    items.push(mdSchema.nodes.list_item.create({ parsed: true }, blocks));
   });
   return mdSchema.nodes.bullet_list.create({ marker: '-' }, items);
 }
@@ -464,9 +437,13 @@ function toEditorInline(node: PMNode, issues: SourceIssue[]): PMNode[] {
     case 'hard_break':
       return [editorSchema.nodes.hard_break.create()];
     case 'image': {
-      const attrs = filterAttrs(editorSchema.nodes.image.spec, node.attrs);
-      if (typeof attrs.alt === 'string') attrs.alt = unescapeMarkdownText(attrs.alt);
-      return [editorSchema.nodes.image.create(attrs)];
+      // `parseMarkdown` (N12) already resolved CommonMark escapes in the alt
+      // label, so the value is the visible text `escapeLinkText` expects.
+      // Unescaping again here would consume a *literal* backslash the user
+      // wrote (`a\\\[b` renders `a\[b`, not `a[b`).
+      return [
+        editorSchema.nodes.image.create(filterAttrs(editorSchema.nodes.image.spec, node.attrs)),
+      ];
     }
     case 'attachment':
       return [

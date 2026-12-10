@@ -28,7 +28,9 @@
  * Known conversion losses, documented rather than silent:
  *
  * * the editor schema has no `blankBefore`, so block spacing normalises to the
- *   Markdown schema's default (one blank line) on the way back;
+ *   Markdown schema's default (one blank line) on the way back. Inside a list
+ *   item the adapter derives spacing from the block structure instead (see
+ *   `mdListItemChildren`), so two paragraphs stay two;
  * * the document `eol` attribute exists only in the Markdown schema, so it
  *   falls back to `\n` on the way back;
  * * `marker` (bullet list) and `delimiter` (ordered list) exist only in the
@@ -282,7 +284,39 @@ function convertNode(ctx: ConversionContext, source: PMNode): PMNode[] {
 
   const attrs = filterAttrs(type.spec, source.attrs);
   if (source.isLeaf) return [type.create(attrs)];
-  return [type.create(attrs, convertChildren(ctx, source))];
+  const children = convertChildren(ctx, source);
+  if (ctx.direction === 'editor-to-md' && source.type.name === 'list_item') {
+    return [type.create({ ...attrs, parsed: true }, mdListItemChildren(children))];
+  }
+  return [type.create(attrs, children)];
+}
+
+/**
+ * State the block spacing the Markdown serializer needs inside one list item.
+ *
+ * The editor schema has no spacing attribute, so the adapter derives it from
+ * the block structure: every block after the first is preceded by a blank line,
+ * which keeps two paragraphs separate (`- first\n\n  second`). A nested list is
+ * the exception — it conventionally sits directly under the paragraph above it
+ * (`- first\n  - nested`).
+ *
+ * The item itself is marked `parsed` (an attribute only the Markdown schema
+ * has) so `serializeListItem` reads these values instead of the programmatic
+ * compact default. Without it the production save path — which runs through
+ * this adapter, not the source bridge — always wrote list items compactly and
+ * merged their second paragraph into a soft line break.
+ */
+function mdListItemChildren(children: PMNode[]): PMNode[] {
+  return children.map((child, index) => {
+    if (index === 0) return child;
+    const nestedList =
+      child.type.name === 'bullet_list' || child.type.name === 'ordered_list';
+    return child.type.create(
+      { ...child.attrs, blankBefore: !nestedList },
+      child.content,
+      child.marks,
+    );
+  });
 }
 
 function convertChildren(ctx: ConversionContext, source: PMNode): PMNode[] {

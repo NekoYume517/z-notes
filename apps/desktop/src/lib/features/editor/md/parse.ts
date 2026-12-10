@@ -22,7 +22,10 @@
  *  - footnote definitions (`[^id]: ...`) are masked out before markdown-it runs
  *    and re-attached as `raw_block` nodes, because markdown-it otherwise
  *    misreads a space-less definition body as a link-reference definition and
- *    silently rewrites inline `[^id]` references into links.
+ *    silently rewrites inline `[^id]` references into links. The mask follows
+ *    the real definition extent: indented lines and lazy paragraph continuation
+ *    lines belong to the definition, a blank line ends the lazy part, and an
+ *    adjacent definition starts its own block.
  *
  * Attachment references (N48) use plain CommonMark: an image (`![alt](href)`)
  * stays an `image` node, and a titled link whose label is its own file name
@@ -214,34 +217,63 @@ function findClosing(tokens: Token[], openIndex: number): number {
 /* -------------------------------------------------------------------------- */
 
 /**
- * Replace footnote definitions — including their indented continuation lines —
- * with inert placeholder paragraphs so markdown-it cannot consume them as
+ * Replace footnote definitions — including their continuation lines — with
+ * inert placeholder blocks so markdown-it cannot consume them as
  * link-reference definitions. Returns the masked source lines plus a marker ->
  * original text map. Line count is preserved so every token `map` still points
  * at the real source lines.
  *
- * A definition continues over every line indented by four spaces or a tab (the
- * same rule as a list item's content). Blank lines belong to the definition
- * only when another indented line follows them; trailing blanks separate it
- * from the next block and are left alone. The whole definition is masked as one
- * unit because leaving its continuation lines behind would either leak them
- * into the surrounding paragraph or let markdown-it re-read the body as a
- * different block. They become empty lines, which markdown-it ignores.
+ * Definition extent follows CommonMark's block rules:
+ *
+ *  - a line indented by four spaces or a tab is definition content (the same
+ *    rule as a list item's content), even after a blank line;
+ *  - a non-indented line that neither starts a new block nor is another
+ *    definition is a *lazy* paragraph continuation and stays part of the
+ *    definition (`[^1]: first\ncontinuation`);
+ *  - a blank line ends the lazy continuation; only indented content after it
+ *    is still the definition, anything else starts the next block;
+ *  - a following definition (`[^1]: one` directly above `[^2]: two`) ends the
+ *    current one, so adjacent definitions become independent raw blocks.
+ *
+ * The whole definition is masked as one unit because leaving its continuation
+ * lines behind would either leak them into the surrounding paragraph or let
+ * markdown-it re-read the body as a different block. They become empty lines,
+ * which markdown-it ignores.
+ *
+ * The placeholder is an HTML comment: an HTML block can interrupt a paragraph
+ * (so a definition directly under a paragraph line still becomes its own
+ * token), consecutive comments are separate blocks (so adjacent definitions do
+ * not merge), and a stray placeholder would render as nothing rather than as
+ * visible text.
  */
 const FOOTNOTE_DEFINITION = /^\[\^[^\]]+\]:/;
 const FOOTNOTE_CONTINUATION = /^(?: {4}|\t)/;
+
+/**
+ * A line CommonMark reads as the start of a new block, so a lazy continuation
+ * ends there: ATX heading, fenced code, blockquote, list item, thematic break,
+ * setext underline, HTML block, or a link-reference definition (footnote
+ * definitions are matched separately and checked first).
+ */
+const NEW_BLOCK_START =
+  /^(?: {0,3}(?:#{1,6}(?:[ \t]|$)|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|>|`{3,}|~{3,}|<|\[[^\]]+\]:|([-*_])(?:[ \t]*\1){2,}[ \t]*$|(?:=+|-+)[ \t]*$))/;
+
+function startsNewBlock(line: string): boolean {
+  return NEW_BLOCK_START.test(line);
+}
 
 /** Exclusive end line of the definition starting at `start`. */
 function footnoteDefinitionEnd(lines: string[], start: number): number {
   let end = start + 1;
   let i = start + 1;
   while (i < lines.length) {
-    if (FOOTNOTE_CONTINUATION.test(lines[i])) {
+    const line = lines[i];
+    if (FOOTNOTE_CONTINUATION.test(line)) {
       i += 1;
       end = i;
       continue;
     }
-    if (lines[i].trim() === '') {
+    if (line.trim() === '') {
       let next = i + 1;
       while (next < lines.length && lines[next].trim() === '') next += 1;
       if (next < lines.length && FOOTNOTE_CONTINUATION.test(lines[next])) {
@@ -249,8 +281,12 @@ function footnoteDefinitionEnd(lines: string[], start: number): number {
         end = next;
         continue;
       }
+      break;
     }
-    break;
+    if (FOOTNOTE_DEFINITION.test(line) || startsNewBlock(line)) break;
+    // Lazy paragraph continuation: belongs to the definition body.
+    i += 1;
+    end = i;
   }
   return end;
 }
@@ -261,7 +297,7 @@ function maskFootnoteDefinitions(lines: string[]): { lines: string[]; raw: Map<s
   for (let start = 0; start < lines.length; start += 1) {
     if (!FOOTNOTE_DEFINITION.test(lines[start])) continue;
     const end = footnoteDefinitionEnd(lines, start);
-    const marker = `ZNOTESFOOTDEF${raw.size}Z`;
+    const marker = `<!--ZNOTESFOOTDEF${raw.size}Z-->`;
     raw.set(marker, lines.slice(start, end).join('\n'));
     out[start] = marker;
     for (let i = start + 1; i < end; i += 1) out[i] = '';
@@ -641,14 +677,17 @@ export function parseMarkdown(source: string): PMNode {
 
   const built = buildBlocks(ctx, 0, tokens.length);
   // Re-attach masked footnote definitions as raw blocks (order preserved).
+  // The mask is an HTML comment, so it arrives as its own `html_block` token
+  // even when it directly follows a paragraph or another definition.
   const blocks = built.map((node) => {
-    if (node.type.name === 'paragraph' && masked.raw.has(node.textContent)) {
-      return mdSchema.nodes.raw_block.create({
-        value: masked.raw.get(node.textContent) ?? '',
-        blankBefore: node.attrs.blankBefore === true,
-      });
-    }
-    return node;
+    if (node.type.name !== 'html_block') return node;
+    const value = String(node.attrs.value ?? '');
+    const raw = masked.raw.get(value);
+    if (raw === undefined) return node;
+    return mdSchema.nodes.raw_block.create({
+      value: raw,
+      blankBefore: node.attrs.blankBefore === true,
+    });
   });
 
   return mdSchema.nodes.doc.create(
