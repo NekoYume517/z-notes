@@ -399,7 +399,7 @@
       "id": "N15",
       "title": "源码模式、大纲与字数",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "按需加载 CodeMirror 6 源码模式，并提供大纲跳转与字数统计",
       "contract": "CodeMirror 6 懒加载源码模式（@codemirror/state、view、lang-markdown，独立 chunk，不进首屏）；SourceMode 必须经 createSourceSession：未改动退出返回同一 doc，编辑后退出才重建；切换往返无损：列表项多段落、内容含反引号围栏的代码块、表格单元格内行内代码与引号标题、图片 alt 转义方括号均需保持；大纲提取与点击跳转（pos 过期需校验）；中英文混合字数统计与代码块单列；补上述失败用例的回归测试",
       "files": [
@@ -414,7 +414,7 @@
       ],
       "accept": "pnpm vitest run src/lib/features/editor/source src/lib/features/editor/outline",
       "commit": "",
-      "note": "返工：CodeMirror 6 + session 接入 + 往返无损",
+      "note": "返工提交 4507369：CodeMirror 6 懒加载、SourceMode 走 session（未改动返回同一 doc）、单元格转义幂等、围栏自适应；source+outline 104 passed、editor 493 passed、主 chunk 22.91KB gzip",
       "parent": "N13"
     },
     {
