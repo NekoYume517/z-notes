@@ -130,6 +130,10 @@ pub fn child_blocks(
 /// * An input `parent_block_id` is resolved against the blocks *stored before*
 ///   this call and rewritten to the corresponding new rowid. A parent outside
 ///   the note (or one the caller dropped) is [`SaveBlocksError::Invalid`].
+/// * A `uid` already owned by a *different* note is [`SaveBlocksError::Invalid`]
+///   (the schema's global uid uniqueness would otherwise surface as a raw SQLite
+///   error), and a parent chain that loops (a block is its own ancestor) is
+///   rejected the same way.
 /// * `sort`, `type`, `content` and `props` are stored exactly as given; the
 ///   read-back order is `(parent_block_id, sort, id)`, so respecting the input
 ///   `sort` is what keeps the document order stable.
@@ -163,6 +167,21 @@ pub fn replace_blocks(
                 "duplicate block uid `{uid}`"
             )));
         }
+        // This note's own rows were deleted above, so any remaining row with
+        // this uid belongs to another note: report it as invalid input rather
+        // than letting the UNIQUE constraint fail as an internal SQLite error.
+        if input.uid.is_some() {
+            let owner: Option<i64> = conn
+                .query_row("SELECT node_id FROM blocks WHERE uid = ?1", [&uid], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(owner) = owner {
+                return Err(SaveBlocksError::Invalid(format!(
+                    "block uid `{uid}` already belongs to note {owner}"
+                )));
+            }
+        }
         conn.execute(
             "INSERT INTO blocks (uid, node_id, parent_block_id, type, sort, content, props) \
              VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6)",
@@ -182,6 +201,7 @@ pub fn replace_blocks(
 
     // Second pass: children may precede their parent in the input array, so the
     // tree is linked once every new row exists.
+    let mut parent_of: HashMap<i64, i64> = HashMap::new();
     for (index, input) in blocks.iter().enumerate() {
         let Some(parent_old_id) = input.parent_block_id else {
             continue;
@@ -200,6 +220,24 @@ pub fn replace_blocks(
             "UPDATE blocks SET parent_block_id = ?1 WHERE id = ?2",
             params![parent_new_id, new_ids[index]],
         )?;
+        parent_of.insert(new_ids[index], parent_new_id);
+    }
+
+    // Reject a parent relation that loops (self-parent or a longer cycle).
+    // Each block has at most one parent, so a chain that takes more steps than
+    // there are blocks can only repeat a node.
+    for &start in &new_ids {
+        let mut current = start;
+        let mut steps = 0usize;
+        while let Some(&parent) = parent_of.get(&current) {
+            steps += 1;
+            if steps > new_ids.len() {
+                return Err(SaveBlocksError::Invalid(
+                    "block parent chain contains a cycle".to_string(),
+                ));
+            }
+            current = parent;
+        }
     }
 
     Ok(())

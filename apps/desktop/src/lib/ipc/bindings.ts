@@ -772,13 +772,54 @@ export type NoteAttachmentUsageDto = {
 	count: number,
 };
 
-/**  One content block of a note as exposed to the UI. */
-export type NoteBlockDto = {
+/**
+ *  One content block of a note as exposed to the UI.
+ * 
+ *  Every field a [`SaveBlockDto`] can carry is mirrored here so a
+ *  `get_note → edit → save_note` round trip is lossless: `props` keeps the
+ *  heading level, task state or code language, and `parent_block_id` keeps the
+ *  nesting instead of flattening it.
+ */
+export type NoteBlockDto = NoteBlockDto_Serialize | NoteBlockDto_Deserialize;
+
+/**
+ *  One content block of a note as exposed to the UI.
+ * 
+ *  Every field a [`SaveBlockDto`] can carry is mirrored here so a
+ *  `get_note → edit → save_note` round trip is lossless: `props` keeps the
+ *  heading level, task state or code language, and `parent_block_id` keeps the
+ *  nesting instead of flattening it.
+ */
+export type NoteBlockDto_Deserialize = {
 	id: number,
 	uid: string,
 	block_type: string,
 	sort: number,
 	content: string,
+	/**  JSON object of block-specific properties (`{}` when empty). */
+	props: string,
+	/**  Rowid of the parent block within the same note; `None` for top level. */
+	parent_block_id?: number | null,
+};
+
+/**
+ *  One content block of a note as exposed to the UI.
+ * 
+ *  Every field a [`SaveBlockDto`] can carry is mirrored here so a
+ *  `get_note → edit → save_note` round trip is lossless: `props` keeps the
+ *  heading level, task state or code language, and `parent_block_id` keeps the
+ *  nesting instead of flattening it.
+ */
+export type NoteBlockDto_Serialize = {
+	id: number,
+	uid: string,
+	block_type: string,
+	sort: number,
+	content: string,
+	/**  JSON object of block-specific properties (`{}` when empty). */
+	props: string,
+	/**  Rowid of the parent block within the same note; `None` for top level. */
+	parent_block_id: number | null,
 };
 
 /**  Opaque pagination cursor echoed back by the frontend. */
@@ -793,13 +834,13 @@ export type NoteDto = NoteDto_Serialize | NoteDto_Deserialize;
 /**  A note: its node plus ordered blocks. */
 export type NoteDto_Deserialize = {
 	node: NodeDto_Deserialize,
-	blocks: NoteBlockDto[],
+	blocks: NoteBlockDto_Deserialize[],
 };
 
 /**  A note: its node plus ordered blocks. */
 export type NoteDto_Serialize = {
 	node: NodeDto_Serialize,
-	blocks: NoteBlockDto[],
+	blocks: NoteBlockDto_Serialize[],
 };
 
 /**  The sort configuration for a paged note-list request. */

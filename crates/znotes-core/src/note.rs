@@ -169,9 +169,14 @@ pub fn get_note(conn: &Connection, id: i64) -> TreeResult<Note> {
 /// value, so the N14 version check (`expected_mtime` vs `nodes.updated_at`)
 /// still detects a stale editor after a block save.
 ///
+/// Deleting the old block rows cascades to their `links` rows, so after the
+/// save commits this rebuilds the note's outgoing-link index block by block
+/// (the same repair [`crate::recovery::save_note_body`] does). An unchanged
+/// body therefore keeps exactly the links it had before the save.
+///
 /// A missing, soft-deleted or non-note id is [`TreeError::NotFound`]; a block
-/// tree that cannot be stored (parent outside the note, duplicate uid) is
-/// [`TreeError::Invalid`].
+/// tree that cannot be stored (parent outside the note, duplicate uid, a uid
+/// owned by another note, or a cyclic parent chain) is [`TreeError::Invalid`].
 pub fn save_note(conn: &Connection, id: i64, blocks: &[BlockInput]) -> TreeResult<Note> {
     // Validates existence, `type = 'note'` and the soft-delete flag.
     get_note(conn, id)?;
@@ -200,7 +205,16 @@ pub fn save_note(conn: &Connection, id: i64, blocks: &[BlockInput]) -> TreeResul
     replace_blocks(&tx, id, blocks).map_err(map_save_blocks_error)?;
 
     tx.commit()?;
-    get_note(conn, id)
+
+    let note = get_note(conn, id)?;
+    // The replace above deleted the old rows, and `links` rows cascade with
+    // them, so the note's outgoing links must be rebuilt from the bodies now
+    // stored. The save is already committed: a reindex failure cannot roll it
+    // back, so it is ignored here exactly like `recovery::save_note_body`.
+    for block in &note.blocks {
+        let _ = crate::index::backlinks::reindex_block(conn, block.id, &block.content);
+    }
+    Ok(note)
 }
 
 fn map_save_blocks_error(error: SaveBlocksError) -> TreeError {

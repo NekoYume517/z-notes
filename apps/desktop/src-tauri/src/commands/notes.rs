@@ -26,6 +26,11 @@ use super::AppError;
 /* -------------------------------------------------------------------------- */
 
 /// One content block of a note as exposed to the UI.
+///
+/// Every field a [`SaveBlockDto`] can carry is mirrored here so a
+/// `get_note → edit → save_note` round trip is lossless: `props` keeps the
+/// heading level, task state or code language, and `parent_block_id` keeps the
+/// nesting instead of flattening it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct NoteBlockDto {
     pub id: i32,
@@ -33,6 +38,10 @@ pub struct NoteBlockDto {
     pub block_type: String,
     pub sort: i32,
     pub content: String,
+    /// JSON object of block-specific properties (`{}` when empty).
+    pub props: String,
+    /// Rowid of the parent block within the same note; `None` for top level.
+    pub parent_block_id: Option<i32>,
 }
 
 impl From<Block> for NoteBlockDto {
@@ -43,6 +52,8 @@ impl From<Block> for NoteBlockDto {
             block_type: block.block_type,
             sort: block.sort as i32,
             content: block.content,
+            props: block.props,
+            parent_block_id: block.parent_block_id.map(|parent| parent as i32),
         }
     }
 }
@@ -293,4 +304,48 @@ pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
         list_notes,
         note_directory
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored_block() -> Block {
+        Block {
+            id: 7,
+            uid: "block-uid".to_string(),
+            node_id: 3,
+            parent_block_id: Some(2),
+            block_type: "heading".to_string(),
+            sort: 1,
+            content: "Title".to_string(),
+            props: r#"{"level":2}"#.to_string(),
+            created_at: "2026-12-10T00:00:00.000Z".to_string(),
+            updated_at: "2026-12-10T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn note_block_dto_keeps_props_and_parent() {
+        let dto = NoteBlockDto::from(stored_block());
+        assert_eq!(dto.props, r#"{"level":2}"#);
+        assert_eq!(dto.parent_block_id, Some(2));
+        assert_eq!(dto.block_type, "heading");
+    }
+
+    #[test]
+    fn save_block_dto_defaults_to_array_index_and_empty_props() {
+        let input = SaveBlockDto {
+            id: None,
+            uid: None,
+            block_type: "paragraph".into(),
+            sort: None,
+            content: "body".into(),
+            props: None,
+            parent_block_id: None,
+        }
+        .into_input(4);
+        assert_eq!(input.sort, 4);
+        assert_eq!(input.props, "{}");
+    }
 }

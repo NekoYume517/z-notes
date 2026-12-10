@@ -8,7 +8,7 @@
 use rusqlite::Connection;
 use tempfile::TempDir;
 use znotes_core::db::block::BlockInput;
-use znotes_core::{db, note, tree};
+use znotes_core::{db, index::backlinks, note, tree};
 
 /* -------------------------------------------------------------------------- */
 /* Fixtures                                                                    */
@@ -208,6 +208,199 @@ fn empty_block_list_clears_the_note() {
     let saved = note::save_note(&fx.conn, note_id, &[]).unwrap();
     assert!(saved.blocks.is_empty());
     assert!(note::get_note(&fx.conn, note_id).unwrap().blocks.is_empty());
+}
+
+/* -------------------------------------------------------------------------- */
+/* Link index and block shape                                                  */
+/* -------------------------------------------------------------------------- */
+
+fn as_input(block: &znotes_core::db::Block) -> BlockInput {
+    BlockInput {
+        uid: Some(block.uid.clone()),
+        parent_block_id: block.parent_block_id,
+        block_type: block.block_type.clone(),
+        sort: block.sort,
+        content: block.content.clone(),
+        props: block.props.clone(),
+    }
+}
+
+#[test]
+fn saving_an_unchanged_body_keeps_its_outgoing_links() {
+    let fx = Fixture::new();
+    let target_id = fx.create_note("目标笔记");
+    let source_id = fx.create_note("来源笔记");
+
+    let first = note::save_note(
+        &fx.conn,
+        source_id,
+        &[block("paragraph", 0, "参见 [[目标笔记]]。")],
+    )
+    .unwrap();
+    let links = backlinks::backlinks(&fx.conn, target_id).unwrap();
+    assert_eq!(links.len(), 1, "the first save indexes its outgoing link");
+    assert_eq!(links[0].note_id, source_id);
+
+    // Save the identical document (same uid, same content) once more: the
+    // wholesale replace deletes the old rows, so links only survive if the save
+    // rebuilds this note's link index.
+    let same: Vec<BlockInput> = first.blocks.iter().map(as_input).collect();
+    let second = note::save_note(&fx.conn, source_id, &same).unwrap();
+    assert_eq!(second.blocks[0].uid, first.blocks[0].uid);
+
+    let links = backlinks::backlinks(&fx.conn, target_id).unwrap();
+    assert_eq!(
+        links.len(),
+        1,
+        "an unchanged save must keep the note's backlink"
+    );
+    assert_eq!(links[0].note_id, source_id);
+    assert_eq!(links[0].target, "目标笔记");
+
+    // Editing the body drops the old target and indexes the new one.
+    let edited: Vec<BlockInput> = second
+        .blocks
+        .iter()
+        .map(|stored| BlockInput {
+            content: "改为 [[新目标]]。".to_string(),
+            ..as_input(stored)
+        })
+        .collect();
+    note::save_note(&fx.conn, source_id, &edited).unwrap();
+    assert!(backlinks::backlinks(&fx.conn, target_id)
+        .unwrap()
+        .is_empty());
+    let unresolved = backlinks::unresolved_links(&fx.conn, source_id).unwrap();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].target, "新目标");
+}
+
+#[test]
+fn get_then_save_round_trips_props_and_nesting() {
+    let fx = Fixture::new();
+    let note_id = fx.create_note("nested");
+    let old = note::get_note(&fx.conn, note_id).unwrap().blocks[0].clone();
+
+    let mut parent = block("heading", 0, "Heading");
+    parent.uid = Some(old.uid.clone());
+    parent.props = r#"{"level":2}"#.to_string();
+    let mut child = block("task", 1, "nested task");
+    child.parent_block_id = Some(old.id);
+    child.props = r#"{"checked":false}"#.to_string();
+
+    let saved = note::save_note(&fx.conn, note_id, &[parent, child]).unwrap();
+    assert_eq!(saved.blocks[0].props, r#"{"level":2}"#);
+    assert_eq!(saved.blocks[1].props, r#"{"checked":false}"#);
+    assert_eq!(saved.blocks[1].parent_block_id, Some(saved.blocks[0].id));
+
+    // Emulate the frontend's `get_note → save_note` round trip: convert every
+    // stored block back into an input without dropping props or the parent.
+    let fetched = note::get_note(&fx.conn, note_id).unwrap();
+    let inputs: Vec<BlockInput> = fetched.blocks.iter().map(as_input).collect();
+    let resaved = note::save_note(&fx.conn, note_id, &inputs).unwrap();
+
+    assert_eq!(resaved.blocks.len(), 2);
+    assert_eq!(resaved.blocks[0].block_type, "heading");
+    assert_eq!(resaved.blocks[0].props, r#"{"level":2}"#);
+    assert_eq!(resaved.blocks[1].block_type, "task");
+    assert_eq!(resaved.blocks[1].props, r#"{"checked":false}"#);
+    assert_eq!(resaved.blocks[1].content, "nested task");
+    assert_eq!(
+        resaved.blocks[1].parent_block_id,
+        Some(resaved.blocks[0].id),
+        "nesting must not be flattened by a get → save round trip"
+    );
+}
+
+#[test]
+fn save_rejects_a_self_referencing_block() {
+    let fx = Fixture::new();
+    let note_id = fx.create_note("self parent");
+    let old = note::get_note(&fx.conn, note_id).unwrap().blocks[0].clone();
+
+    let mut looping = block("paragraph", 0, "self");
+    looping.uid = Some(old.uid.clone());
+    looping.parent_block_id = Some(old.id);
+
+    let error = note::save_note(&fx.conn, note_id, &[looping]).unwrap_err();
+    assert!(
+        matches!(error, tree::TreeError::Invalid(_)),
+        "got {error:?}"
+    );
+
+    // The rejected save rolled back to the previous body.
+    let stored = note::get_note(&fx.conn, note_id).unwrap();
+    assert_eq!(stored.blocks.len(), 1);
+    assert_eq!(stored.blocks[0].content, "initial body");
+}
+
+#[test]
+fn save_rejects_a_two_node_parent_cycle() {
+    let fx = Fixture::new();
+    let note_id = fx.create_note("cycle");
+
+    // Store two siblings first so the next save can point them at each other
+    // using the rowids the caller last read.
+    let first = note::save_note(
+        &fx.conn,
+        note_id,
+        &[
+            BlockInput {
+                uid: Some("cycle-a".to_string()),
+                ..block("paragraph", 0, "a")
+            },
+            BlockInput {
+                uid: Some("cycle-b".to_string()),
+                ..block("paragraph", 1, "b")
+            },
+        ],
+    )
+    .unwrap();
+    let a_old = first.blocks.iter().find(|b| b.uid == "cycle-a").unwrap().id;
+    let b_old = first.blocks.iter().find(|b| b.uid == "cycle-b").unwrap().id;
+
+    let a = BlockInput {
+        uid: Some("cycle-a".to_string()),
+        parent_block_id: Some(b_old),
+        ..block("paragraph", 0, "a")
+    };
+    let b = BlockInput {
+        uid: Some("cycle-b".to_string()),
+        parent_block_id: Some(a_old),
+        ..block("paragraph", 1, "b")
+    };
+    let error = note::save_note(&fx.conn, note_id, &[a, b]).unwrap_err();
+    assert!(
+        matches!(error, tree::TreeError::Invalid(_)),
+        "got {error:?}"
+    );
+
+    // The failed save left the previous two-block body in place.
+    let stored = note::get_note(&fx.conn, note_id).unwrap();
+    assert_eq!(stored.blocks.len(), 2);
+}
+
+#[test]
+fn save_rejects_a_uid_owned_by_another_note_and_rolls_back() {
+    let fx = Fixture::new();
+    let owner_id = fx.create_note("owner");
+    let other_id = fx.create_note("other");
+    let owned = note::get_note(&fx.conn, owner_id).unwrap().blocks[0].clone();
+
+    let mut stolen = block("paragraph", 0, "stolen");
+    stolen.uid = Some(owned.uid.clone());
+
+    let error = note::save_note(&fx.conn, other_id, &[stolen]).unwrap_err();
+    assert!(
+        matches!(error, tree::TreeError::Invalid(_)),
+        "a cross-note uid conflict must be invalid input, got {error:?}"
+    );
+
+    // Both notes are untouched: the rejected save rolled back.
+    let untouched = note::get_note(&fx.conn, other_id).unwrap();
+    assert_eq!(untouched.blocks.len(), 1);
+    assert_eq!(untouched.blocks[0].content, "initial body");
+    assert_eq!(note::get_note(&fx.conn, owner_id).unwrap().blocks.len(), 1);
 }
 
 #[test]
