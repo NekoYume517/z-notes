@@ -419,7 +419,7 @@
       "id": "N16",
       "title": "附件导入与相对路径引用",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "实现粘贴/拖拽导入 assets、blake3 去重与富媒体卡片",
       "contract": "粘贴/拖拽导入笔记同级 assets/；blake3 内容去重；相对路径引用；图片/PDF/音视频内联卡片；超大文件拒绝并提示",
       "files": [
@@ -439,7 +439,7 @@
       ],
       "accept": "cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/attachment",
       "commit": "",
-      "note": "defer: 子会话启动达上限；返工：子会话启动达上限，待用户确认后重派",
+      "note": "派发执行会话：附件导入与相对路径",
       "parent": "N13"
     },
     {
@@ -522,9 +522,9 @@
       "id": "N20",
       "title": "命令面板与快速切换",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现 Ctrl+Shift+P 命令面板与 Ctrl+P 快速切换",
-      "contract": "命令注册表统一注册所有可执行操作；命令面板可检索执行；快速切换按标题模糊匹配；全键盘导航",
+      "contract": "Ctrl+Shift+P 命令面板、Ctrl+P 快速切换；模糊匹配命令与笔记标题；键盘上下/回车执行；最近使用排序；面板动态 import 不进首屏",
       "files": [
         "apps/desktop/src/lib/features/palette/**",
         "apps/desktop/src/lib/commands/registry.ts",
@@ -537,14 +537,14 @@
       ],
       "accept": "pnpm vitest run src/lib/features/palette src/lib/commands",
       "commit": "",
-      "note": "",
+      "note": "派发执行：命令面板与快速切换",
       "parent": "N3"
     },
     {
       "id": "N21",
       "title": "回收站",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "实现软删除、恢复与 30 天自动清理",
       "contract": "删除移入 .znotes/trash 并记录原路径；恢复冲突加后缀；30 天启动后台清理；恢复后内容与路径一致",
       "files": [
@@ -559,7 +559,7 @@
       ],
       "accept": "cargo test -p znotes-core --test trash",
       "commit": "",
-      "note": "",
+      "note": "派发执行：独立工作树 task/N21",
       "parent": "N8"
     },
     {
@@ -1013,7 +1013,7 @@
       "id": "N42",
       "title": "打包与 CI 修复：default-run 与 ubuntu 依赖",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "修复 src-tauri Cargo.toml 缺 default-run 导致 NSIS 打包失败；补 ci.yml ubuntu 的 Tauri 系统依赖",
       "contract": "src-tauri/Cargo.toml 增加 default-run=znotes-desktop 使 tauri build 可产出安装包；ci.yml ubuntu job 安装 libwebkit2gtk/appindicator/patchelf 等 Tauri 依赖；不改业务代码",
       "files": [
@@ -1027,7 +1027,7 @@
       ],
       "accept": "cargo metadata --no-deps --format-version 1 >/dev/null && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
-      "note": ""
+      "note": "派发执行：打包与 CI 修复"
     }
   ]
 }
