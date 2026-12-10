@@ -1343,7 +1343,7 @@
       "id": "N55",
       "title": "打开 vault 与保存笔记 IPC",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "让前端能打开/初始化 vault、保存笔记正文、并访问回收站命令",
       "contract": "新增 open_vault(path?)：无参时用应用数据目录下默认 vault，创建 .znotes/index.db 并跑迁移，返回 {vault_path, db_path}，AppState 记住当前 vault；新增 save_note(db_path,id,blocks)：事务内整体替换该笔记 blocks 并返回更新后的笔记；回收站四命令已随 N21 合入，确认已注册进 bindings 即可；note_directory 与 save 使用同一 vault 校验；补测试：打开空目录可初始化、重复打开幂等、保存后 get_note 内容一致、保存越界路径被拒",
       "files": [
@@ -1368,7 +1368,7 @@
       ],
       "accept": "cargo test -p znotes-core --test note_save && cargo test -p znotes-core --test trash && cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "执行代理按规则停止：N21 未合入（trash 代码不在工作树）、bindings 正被 N11/N14/N19 并发写，未写任何文件；返工：阻塞解除前不派：需先合并 N21，并等 N11/N14/N19 提交、工作树干净后重派"
+      "note": "派发：vault 打开与保存 IPC（N21 已合入）"
     },
     {
       "id": "N56",
