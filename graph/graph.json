@@ -1167,7 +1167,7 @@
       "id": "N47",
       "title": "OCR 集成：feature 透传、模型分发与检索接入",
       "type": "task",
-      "status": "check",
+      "status": "todo",
       "goal": "让用户真正能用上 OCR，并修正引擎失败时丢弃内嵌文本的问题",
       "contract": "桌面 crate 透传 ocr/ocr-ocrs feature（默认仍关闭，可配置启用）；模型文件缺失时 UI 明确说明而不是静默无结果；引擎失败/超时时保留已提取的内嵌文本（PNG tEXt、PDF 文本层）；OCR 结果并入全局检索（与 N11 的 FTS 统一或桥接）；补失败路径测试",
       "files": [
@@ -1184,7 +1184,7 @@
       ],
       "accept": "cargo test -p znotes-core --features ocr --test ocr && pnpm --filter @znotes/desktop exec vitest run src/lib/features/attachments",
       "commit": "",
-      "note": "提交 9cd6509：桌面 crate 透传 ocr/ocr-ocrs feature（默认关闭）、引擎失败保留 PNG 内嵌文本、模型缺失返回可操作错误、OCR 文本经 attachment_text 桥接回笔记检索；ocr 12 / attachments 24 通过"
+      "note": "提交 9cd6509：桌面 crate 透传 ocr/ocr-ocrs feature（默认关闭）、引擎失败保留 PNG 内嵌文本、模型缺失返回可操作错误、OCR 文本经 attachment_text 桥接回笔记检索；ocr 12 / attachments 24 通过；返工：复核不通过：①search_bridge 只是公开函数加测试，没有任何调用方——OCR 文本入库后用户实际搜索不到（搜索链未合并附件命中）；②命令层走 extract_and_index 把引擎的真失败（报错/超时/panic）吞成 indexed:false，前端显示为 ok 的空成功；③没有面向用户的文档说明默认发行版不含 OCR 及如何启用"
     },
     {
       "id": "N48",
