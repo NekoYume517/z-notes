@@ -41,6 +41,25 @@ jobs:
           components: rustfmt, clippy
           cache: true
 
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libssl-dev \
+            librsvg2-dev \
+            patchelf \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            build-essential \
+            curl wget file
+          # Ubuntu 24.04 起 libappindicator3-dev 已由 libayatana-appindicator3-dev 取代，
+          # 旧镜像上二者可并存，存在时一并安装。
+          if apt-cache show libappindicator3-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends libappindicator3-dev
+          fi
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -75,6 +94,25 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: true
+
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libssl-dev \
+            librsvg2-dev \
+            patchelf \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            build-essential \
+            curl wget file
+          # Ubuntu 24.04 起 libappindicator3-dev 已由 libayatana-appindicator3-dev 取代，
+          # 旧镜像上二者可并存，存在时一并安装。
+          if apt-cache show libappindicator3-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends libappindicator3-dev
+          fi
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
