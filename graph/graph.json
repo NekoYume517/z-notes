@@ -1167,7 +1167,7 @@
       "id": "N47",
       "title": "OCR 集成：feature 透传、模型分发与检索接入",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "让用户真正能用上 OCR，并修正引擎失败时丢弃内嵌文本的问题",
       "contract": "桌面 crate 透传 ocr/ocr-ocrs feature（默认仍关闭，可配置启用）；模型文件缺失时 UI 明确说明而不是静默无结果；引擎失败/超时时保留已提取的内嵌文本（PNG tEXt、PDF 文本层）；OCR 结果并入全局检索（与 N11 的 FTS 统一或桥接）；补失败路径测试",
       "files": [
@@ -1183,8 +1183,8 @@
         "N11"
       ],
       "accept": "cargo test -p znotes-core --features ocr --test ocr && pnpm --filter @znotes/desktop exec vitest run src/lib/features/attachments",
-      "commit": "",
-      "note": "返工提交 ee70bea：search() 合并 OCR 附件命中（MatchKind::Attachment、同笔记去重、分页口径不变）、引擎真失败不再吞成空成功（有内嵌文本则保留并附说明）、ARCHITECTURE 补 OCR 章节；ocr 13 / search_fts 26 / attachments 26 通过"
+      "commit": "ee70bea",
+      "note": "复核通过（两轮）：OCR 文本可搜、引擎失败不再伪装成功；ocr 13 / search_fts 26 / attachments 26。遗留：搜索面板命中标签未区分「附件」（并入 N72）"
     },
     {
       "id": "N48",
@@ -1910,7 +1910,7 @@
       "id": "N79",
       "title": "行内标签语法 #标签",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "在正文输入 #标签 即可创建并挂上标签，而不是只能从面板里建",
       "contract": "正文中形如 #标签 或 #父/子 的文本在保存时被识别为标签并写入标签索引（存在则复用）；删除该文本时解除关联；输入 # 时弹出已有标签候选（复用 TagsPanel 的树）；代码块与行内代码内的 # 不识别；补测试：识别/复用/解除/排除代码块/中文与斜杠层级",
       "files": [
@@ -1925,8 +1925,8 @@
         "N75"
       ],
       "accept": "cargo test -p znotes-core",
-      "commit": "",
-      "note": "返工提交 4657fbd：explicit provenance（复用 attributes 表记录行内引入集），面板标签被 assign_tag 钉住不再被保存清空，行内新标签补建定义；tags 20 / core 397 / editor 683 通过"
+      "commit": "4657fbd",
+      "note": "复核通过（两轮）：行内标签与面板标签共存；tags 20 / core 397 / editor 683"
     },
     {
       "id": "N80",
