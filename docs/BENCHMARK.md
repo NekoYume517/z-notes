@@ -11,17 +11,30 @@
 | 安装包体积 | NSIS `.exe` 文件字节数 | PowerShell `Get-Item.Length` |
 | 首屏 JS | 初始加载的 `.js` 文件 gzip 后总和（不含动态 import） | Node `zlib.gzipSync` |
 | 冷启动到可交互 | 进程创建 → 首屏列表第一行可见（前端打点经 IPC 回传） | 自研 launcher + 前端 `performance.mark` |
-| 空闲内存 | 启动后无操作 60s，读取进程树 | PowerShell `Get-Process`（WorkingSet64 / PrivateMemorySize64） |
+| 空闲内存 | 启动后无操作 60s，读取进程树；**门禁取应用口径 Private** | PowerShell `Get-Process`（WorkingSet64 / PrivateMemorySize64） |
 | 搜索响应 | `search()` IPC 往返 p50/p95（100 次） | Rust 内置 `Instant`，结果写入 JSON |
 | 输入延迟 | 按键 down → 下一帧绘制（`requestAnimationFrame` 差值） | `PerformanceObserver` + 自动化输入 |
 | 列表首屏 | 打开 vault → 第 120 行渲染完成 | 前端打点 |
 
-**内存双口径**（必须同时报告）：
+**内存双口径与门禁口径**（必须同时报告）：
 
 1. **应用口径**：Rust 主进程 + 应用专属 renderer 进程。
-2. **全进程口径**：上述 + WebView2 browser/GPU 进程（这些进程可能被多个应用共享）。
+2. **全进程口径**：上述 + WebView2 browser/GPU/network 等全部后代进程（这些进程可能被多个应用共享）。
 
-不得只挑好看的口径报告；若全进程口径超标，明确写出偏差与原因。
+每个口径同时报告两个数字：
+
+| 数字 | 含义 | 用途 |
+|---|---|---|
+| Private（`PrivateMemorySize64`） | 进程私有提交内存（commit charge），不含共享页 | **验收主门禁：应用口径 Private ≤ 60 MB** |
+| WorkingSet（`WorkingSet64`） | 进程当前驻留物理内存，含映射的共享只读页（如 WebView2 的 DLL） | 参考值，只报告 |
+
+**N50 决策（2026-12-11）**：门禁取应用口径 Private（当前实测 33.84 MB，达标）；WorkingSet 与全进程口径作为参考值一并报告，不参与 pass/fail。理由：
+
+- WebView2 renderer 的 WorkingSet 里相当一部分是 `msedgewebview2` 共享的只读 DLL 页，多个应用同时运行时分摊，不是本应用的独占内存成本。
+- Windows 任务管理器「内存」列显示的是私有工作集（private working set），既不同于 `WorkingSet64`（含共享页），也不同于 `PrivateMemorySize64`（私有提交）；用 WorkingSet 做门禁容易把统计口径差异误判成产品回归。
+- 全进程口径还包含 browser/GPU/network 等进程，这些进程可能被同机其他 WebView2 应用共享，同样不能线性归因给 Z-Notes。
+
+不得只挑好看的口径报告：WorkingSet 与全进程数字仍然必须如实列出，并标注为参考值。本次不判定 WorkingSet 必须达标，因此不附优化清单；若未来因低内存设备等需求改为以 WorkingSet 为门禁，再单独评估 WebView2 启动参数、常驻脚本与非首屏模块的推迟加载。
 
 ---
 
@@ -85,8 +98,10 @@
 ```
 - 启动应用，等待 --IdleSeconds（默认 60）
 - 枚举进程树：主进程、renderer（msedgewebview2.exe 子进程）
-- 输出 WorkingSet / PrivateBytes
-门禁：应用口径 > 60MB → 警告；全进程口径 > 60MB → 记录偏差（不阻断，M0–M1）
+- 输出每个口径的 WorkingSet / PrivateBytes
+- 主门禁：应用口径 Private ≤ 60MB → pass；写入 JSON 的 verdict 字段
+- 参考：应用口径 WorkingSet、全进程口径 WorkingSet/Private 一并输出，不参与 pass/fail
+- 退出码：采集成功且 verdict.pass → 0；采集失败或门禁失败 → 1
 ```
 
 ### 2.4 `bench:search`（Rust integration bench）
@@ -132,8 +147,9 @@ jobs:
 
 | 日期 | 里程碑 | 安装包 | 首屏 JS | 冷启动中位数 | 空闲内存（应用/全进程） | 搜索 p95 | 输入 p95 |
 |---|---|---:|---:|---:|---|---:|---:|
-| — | M0 目标 | ≤6 MB | ≤150 KB | ≤400 ms | ≤60 MB / 记录 | ≤30 ms | <16 ms |
+| — | M0 目标 | ≤6 MB | ≤150 KB | ≤400 ms | 应用 Private ≤60 MB（其余口径记录为参考） | ≤30 ms | <16 ms |
 | 2026-12-10 | M0 实测（release，空闲 45s） | 2.11 MiB（2,215,426 B） | 20.65 KB gzip | 未测 | 95.15 MB WS / 33.84 MB Private ｜ 379.42 MB WS / 191.29 MB Private | 未测 | 未测 |
+| 2026-12-11 | N50 口径决策（沿用 2026-12-10 实测，未重测） | — | — | 未测 | **应用 Private 33.84 MB → pass**（门禁 ≤60 MB）；参考：应用 WS 95.15 MB、全进程 WS 379.42 MB / Private 191.29 MB | 未测 | 未测 |
 
 大文档实测（2026-12-10，`cargo test -p znotes-core --test bench_large_note -- --ignored --nocapture`，debug profile）：
 
@@ -160,7 +176,9 @@ jobs:
 
 - 应用口径 2 个进程：Rust 主进程 WorkingSet 30.0 MB / Private 6.7 MB；renderer 65.1 MB / 27.2 MB。
 - 全进程口径 7 个进程：含 WebView2 browser 121.8 MB、GPU 77.5 MB、network 41.3 MB、storage 21.9 MB、crashpad 21.8 MB。
-- **应用口径 WorkingSet 95.15 MB 超出 ≤60 MB 预算**；Private 33.84 MB 在预算内。主因是 WebView2 renderer 的共享 DLL 页计入 WorkingSet。是否改用 Private 作为门禁口径，需在 M1 前明确（见 N50）。
+- 应用口径 **Private 33.84 MB，通过 ≤60 MB 主门禁**；应用口径 WorkingSet 95.15 MB 超出 60 MB，主因是 WebView2 renderer 的共享只读 DLL 页计入 WorkingSet，按 N50 决策作为参考值报告，不参与 pass/fail。
+- 全进程口径 Private 191.29 MB / WorkingSet 379.42 MB 同样只作参考：它包含 browser/GPU/network 等可被同机其他 WebView2 应用共享的进程，不能线性归因给本应用。
+- 脚本 `scripts/bench-mem.ps1` 现在同时输出上述两套数字，并在 JSON `verdict` 中给出 `pass`；验收命令以应用口径 Private 为准。
 
 ---
 

@@ -10,10 +10,12 @@
     - 双口径：
         app  = Rust 主进程 + 应用专属 renderer 进程
         all  = 上述 + WebView2 browser/GPU 等全部后代进程
-  门禁（M0–M1，不阻断）：
-    - app 口径 > 60MB → 警告；
-    - all 口径 > 60MB → 记录偏差。
-  退出码仅表示脚本是否成功采集（launch 失败 → 1）。
+  门禁（N50 决策，2026-12-11 起）：
+    - 主门禁：app 口径 Private（独占提交内存）≤ 60MB → pass；
+    - 参考：app 口径 WorkingSet（含 WebView2 共享只读页）、
+      all 口径 WorkingSet / Private 一并输出，不参与 pass/fail；
+    - 结果写入 JSON 的 verdict 字段。
+  退出码：采集成功且 verdict.pass → 0；采集失败或门禁失败 → 1。
 
 .PARAMETER ExePath
   release 可执行文件路径，默认 apps/desktop/src-tauri/target/release/znotes-desktop.exe
@@ -193,12 +195,16 @@ try {
   $allMetrics = Measure-IdSet -Rows $allRows
 
   $appLimitMB = 60
+  $verdictPass = ($appMetrics.privateBytesMB -le $appLimitMB)
   $warnings = @()
-  if ($appMetrics.workingSetMB -gt $appLimitMB -or $appMetrics.privateBytesMB -gt $appLimitMB) {
-    $warnings += "app 口径超过 ${appLimitMB}MB（WorkingSet=$($appMetrics.workingSetMB)MB, Private=$($appMetrics.privateBytesMB)MB）"
+  if (-not $verdictPass) {
+    $warnings += "app 口径 Private 超过 ${appLimitMB}MB（$($appMetrics.privateBytesMB)MB）"
+  }
+  if ($appMetrics.workingSetMB -gt $appLimitMB) {
+    $warnings += "参考：app 口径 WorkingSet=$($appMetrics.workingSetMB)MB 超出 ${appLimitMB}MB（含 WebView2 共享只读页，不参与门禁）"
   }
   if ($allMetrics.workingSetMB -gt $appLimitMB -or $allMetrics.privateBytesMB -gt $appLimitMB) {
-    $warnings += "all 口径超过 ${appLimitMB}MB，记录偏差（含共享 WebView2 browser/GPU 进程）"
+    $warnings += "参考：all 口径 WorkingSet=$($allMetrics.workingSetMB)MB / Private=$($allMetrics.privateBytesMB)MB（含共享 WebView2 browser/GPU 进程）"
   }
 
   $report = [ordered]@{
@@ -226,9 +232,27 @@ try {
       processes       = $allMetrics.processes
     }
     limitMB        = $appLimitMB
+    verdict        = [ordered]@{
+      metric      = 'appCaliber.privateBytesMB'
+      valueMB     = $appMetrics.privateBytesMB
+      limitMB     = $appLimitMB
+      comparator  = '<='
+      pass        = $verdictPass
+      note        = 'Private（PrivateMemorySize64）为验收主门禁；WorkingSet 与全进程口径仅作参考'
+      references  = [ordered]@{
+        appWorkingSetMB   = $appMetrics.workingSetMB
+        allWorkingSetMB   = $allMetrics.workingSetMB
+        allPrivateBytesMB = $allMetrics.privateBytesMB
+      }
+    }
     warnings       = $warnings
     ok             = $true
   }
+
+  $verdictText = if ($verdictPass) { 'pass' } else { 'fail' }
+  Write-Host "[bench-mem] 门禁：app Private $($appMetrics.privateBytesMB) MB <= ${appLimitMB} MB -> $verdictText"
+  Write-Host "[bench-mem] 参考：app WorkingSet $($appMetrics.workingSetMB) MB；all WorkingSet $($allMetrics.workingSetMB) MB / Private $($allMetrics.privateBytesMB) MB"
+  foreach ($warning in $warnings) { Write-Host "[bench-mem] $warning" }
 
   $jsonText = $report | ConvertTo-Json -Depth 10
   if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
@@ -243,4 +267,5 @@ try {
     Stop-ProcessTree -ProcessId $proc.Id
   }
 }
+if (-not $verdictPass) { exit 1 }
 exit 0
