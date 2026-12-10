@@ -1540,7 +1540,7 @@
       "id": "N63",
       "title": "结构化块的内容加载（嵌套与顺序）",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "让编辑器能正确加载带父子关系的结构化块，不再压平与错序",
       "contract": "按 parent_block_id 重建块树并按 sort 排序，转成编辑器文档时保留嵌套（列表项内段落、引用内列表、表格等）；markdownFromBlocks 补齐单测（扁平、嵌套、错序输入、父块缺失）；若某类结构无法无损表达，明确降级并在 issues 中报告；与 write_note 的单 paragraph 存储路径保持兼容",
       "files": [
@@ -1555,8 +1555,8 @@
         "N55"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/blocks && cargo test -p znotes-core --test note_save",
-      "commit": "",
-      "note": "提交 60f7c14：新建 blocks.ts 按父子关系重建块树、保留 props、父块缺失/成环降级并记录；blocks 13 passed、shell 90 passed"
+      "commit": "60f7c14",
+      "note": "复核通过：块树重建 13 测试 + shell 90；与 md 序列化差异仅一次性规范化。建议补围栏用例、linksApi 预览仍假设一块=全文（另开 N72）"
     },
     {
       "id": "N64",
@@ -1633,7 +1633,7 @@
       "id": "N67",
       "title": "中文搜索边角与文档同步",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "修两字查询含标点时的回退，并同步搜索文档与类型注释",
       "contract": "两字查询仅在两字符均为字母数字且至少一个 CJK 时走 bigram（含标点的如「中，」回退到前缀路由，可命中）；ARCHITECTURE 与 query.rs/commands/search.rs 的模式枚举注释补上 bigram；bindings 重新生成；补 v2→v3 迁移回填用例与「中，」用例",
       "files": [
@@ -1648,8 +1648,8 @@
         "N57"
       ],
       "accept": "cargo test -p znotes-core --test search_cjk && cargo test -p znotes-core --test search_fts",
-      "commit": "",
-      "note": "提交 4a656df：两字查询仅「均为字母数字且含 CJK」才走 bigram，「中，」回退前缀可命中；文档与 bindings 注释同步；search_cjk 12 passed、core 284 passed",
+      "commit": "4a656df",
+      "note": "复核通过：带标点两字查询恢复前缀路由，boundaries 与 bigram 同锁步；284 测试全绿",
       "parent": "N57"
     },
     {
@@ -1739,6 +1739,27 @@
       "accept": "",
       "commit": "",
       "note": "图外任务（用户新需求）"
+    },
+    {
+      "id": "N72",
+      "title": "链接预览与搜索高亮收尾",
+      "type": "task",
+      "status": "align",
+      "goal": "结构化笔记的链接预览不再只取首块；带标点查询的片段高亮",
+      "contract": "notePreview 对结构化多块笔记拼接首段有效文本（或取标题+首块），不再只取第一个非空块；带标点查询（中，/a，）的命中片段能标出实际匹配的词而非无标记；blocks.test.ts 补「正文含反引号串」的围栏长度用例",
+      "files": [
+        "apps/desktop/src/lib/features/links/linksApi.ts",
+        "crates/znotes-core/src/search/mod.rs",
+        "apps/desktop/src/lib/features/editor/blocks.test.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N63",
+        "N67"
+      ],
+      "accept": "cargo test -p znotes-core --test search_cjk && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/blocks",
+      "commit": "",
+      "note": "图外任务（N63,N67）"
     }
   ]
 }
