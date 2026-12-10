@@ -1,0 +1,11 @@
+# Dockerfile-specific build context filter. Without it the whole repository
+# (node_modules/, target/, the Tauri app) would be sent to the daemon.
+**
+!Cargo.toml
+!Cargo.lock
+!crates
+!crates/znotes-sync
+!crates/znotes-sync/**
+!apps
+!apps/server
+!apps/server/**

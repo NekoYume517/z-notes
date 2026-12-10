@@ -1,0 +1,36 @@
+# Z-Notes sync server — N29 deployment.
+#
+#   docker compose -f deploy/docker-compose.yml up -d
+#
+# The server creates/upgrades the SQLite schema on startup; the named volume
+# keeps documents and shares across restarts. Set ZNOTES_ADMIN_TOKEN in the
+# environment (or a .env file next to this compose file) to enable share
+# creation; without it, previously minted anonymous share links keep working.
+name: znotes
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: apps/server/Dockerfile
+    image: znotes-server:dev
+    restart: unless-stopped
+    environment:
+      ZNOTES_BIND: 0.0.0.0:8787
+      ZNOTES_DB: /data/znotes.sqlite
+      # Administrator credential for share management endpoints.
+      ZNOTES_ADMIN_TOKEN: ${ZNOTES_ADMIN_TOKEN:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "${ZNOTES_PORT:-8787}:8787"
+    volumes:
+      - znotes-data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/znotes-server", "--health-check"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  znotes-data:

@@ -1,0 +1,803 @@
+//! Share links: anonymous, token-scoped access to one document.
+//!
+//! A share is created by an administrator, scoped to a single `doc_id`, and
+//! carries a [`Permission`] and an optional expiry. The plaintext token is
+//! returned exactly once; only a SHA-256 hash is persisted (see
+//! [`crate::store::ShareRecord`]).
+//!
+//! # Token format
+//!
+//! ```text
+//! zs1.<32 hex share id>.<64 hex secret>
+//! ```
+//!
+//! The public id lets the server fetch exactly one candidate row; the secret is
+//! then compared against the stored hash in **constant time** (`subtle`). Using
+//! an id prefix keeps the comparison honest: no early-exit string compare and
+//! no scan over every share.
+//!
+//! # Status codes (anonymous access)
+//!
+//! | condition                | HTTP |
+//! |--------------------------|------|
+//! | missing token            | 401  |
+//! | unknown / malformed      | 401  |
+//! | revoked                  | 410  |
+//! | expired                  | 410  |
+//! | token for another doc    | 403  |
+//! | read-only share writes   | 403 (WebSocket close 1008) |
+//!
+//! Tokens are never written to logs; only `share_id` is logged.
+
+use std::fmt;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+
+use crate::store::{now_unix, NewShare, Permission, ShareRecord, Store, StoreError};
+use crate::{valid_doc_id, ApiError, AppState};
+
+/// Token prefix, bumped if the format ever changes.
+pub const TOKEN_PREFIX: &str = "zs1";
+/// Bytes of entropy in the public share id.
+pub const SHARE_ID_BYTES: usize = 16;
+/// Bytes of entropy in the secret part of the token.
+pub const SECRET_BYTES: usize = 32;
+/// Upper bound for `expires_in_secs` (10 years).
+pub const MAX_TTL_SECS: u64 = 315_360_000;
+/// Header that can carry a share token on anonymous endpoints.
+pub const SHARE_TOKEN_HEADER: &str = "x-share-token";
+/// Header that can carry the administrator token on management endpoints.
+pub const ADMIN_TOKEN_HEADER: &str = "x-admin-token";
+
+/// Errors while minting a share.
+#[derive(Debug, Error)]
+pub enum ShareError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("cryptographic randomness unavailable: {0}")]
+    Random(String),
+    #[error("expires_in_secs must be between 1 and {MAX_TTL_SECS}")]
+    InvalidTtl,
+}
+
+/// `zs1.<share id>.<secret>` — Debug redacts the secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShareToken {
+    share_id: String,
+    secret: String,
+}
+
+impl fmt::Debug for ShareToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareToken")
+            .field("share_id", &self.share_id)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl ShareToken {
+    /// Generate a token from the OS CSPRNG.
+    pub fn generate() -> Result<Self, ShareError> {
+        let mut id = [0u8; SHARE_ID_BYTES];
+        let mut secret = [0u8; SECRET_BYTES];
+        getrandom::fill(&mut id).map_err(|e| ShareError::Random(e.to_string()))?;
+        getrandom::fill(&mut secret).map_err(|e| ShareError::Random(e.to_string()))?;
+        Ok(Self {
+            share_id: hex::encode(id),
+            secret: hex::encode(secret),
+        })
+    }
+
+    /// Rebuild the token's public id, or `None` when the token is malformed.
+    pub fn public_id(raw: &str) -> Option<&str> {
+        let rest = raw.strip_prefix(TOKEN_PREFIX)?.strip_prefix('.')?;
+        let (share_id, secret) = rest.split_once('.')?;
+        if share_id.len() != SHARE_ID_BYTES * 2 || secret.len() != SECRET_BYTES * 2 {
+            return None;
+        }
+        if !share_id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !secret.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        Some(share_id)
+    }
+
+    /// Parse a presented token. Returns `None` for anything malformed.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let rest = raw.strip_prefix(TOKEN_PREFIX)?.strip_prefix('.')?;
+        let (share_id, secret) = rest.split_once('.')?;
+        if Self::public_id(raw)? != share_id {
+            return None;
+        }
+        Some(Self {
+            share_id: share_id.to_ascii_lowercase(),
+            secret: secret.to_ascii_lowercase(),
+        })
+    }
+
+    /// The public share id (stored in the clear).
+    pub fn share_id(&self) -> &str {
+        &self.share_id
+    }
+
+    /// The full bearer token. Use only for the one-time mint response.
+    pub fn expose(&self) -> String {
+        format!("{TOKEN_PREFIX}.{}.{}", self.share_id, self.secret)
+    }
+}
+
+/// SHA-256 of the full token, hex encoded. Only this value is persisted.
+pub fn hash_token(token: &ShareToken) -> String {
+    let digest = Sha256::digest(token.expose().as_bytes());
+    hex::encode(digest)
+}
+
+/// Constant-time comparison of a presented token against a stored hash.
+pub fn verify_token(record: &ShareRecord, token: &ShareToken) -> bool {
+    let computed = hash_token(token);
+    let expected = record.token_hash.as_bytes();
+    let computed = computed.as_bytes();
+    expected.len() == computed.len() && bool::from(expected.ct_eq(computed))
+}
+
+/// Why a share lookup failed.
+#[derive(Debug)]
+pub enum AuthFailure {
+    MissingToken,
+    UnknownToken,
+    Revoked,
+    Expired,
+    Store(StoreError),
+}
+
+impl AuthFailure {
+    pub fn status(&self) -> StatusCode {
+        match self {
+            AuthFailure::MissingToken | AuthFailure::UnknownToken => StatusCode::UNAUTHORIZED,
+            AuthFailure::Revoked | AuthFailure::Expired => StatusCode::GONE,
+            AuthFailure::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            AuthFailure::MissingToken => "missing_token",
+            AuthFailure::UnknownToken => "invalid_token",
+            AuthFailure::Revoked => "share_revoked",
+            AuthFailure::Expired => "share_expired",
+            AuthFailure::Store(_) => "store_error",
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            AuthFailure::MissingToken => "a share token is required",
+            AuthFailure::UnknownToken => "the share token is not valid",
+            AuthFailure::Revoked => "the share link has been revoked",
+            AuthFailure::Expired => "the share link has expired",
+            AuthFailure::Store(_) => "the share could not be resolved",
+        }
+    }
+}
+
+impl IntoResponse for AuthFailure {
+    fn into_response(self) -> Response {
+        if let AuthFailure::Store(err) = &self {
+            tracing::error!(error = %err, "share lookup failed");
+        }
+        (self.status(), Json(serde_json::json!({
+            "error": self.code(),
+            "message": self.message(),
+        })))
+            .into_response()
+    }
+}
+
+/// Resolve a presented token to its (validated) share record.
+pub fn resolve(
+    store: &Store,
+    raw_token: &str,
+    now: i64,
+) -> Result<ShareRecord, AuthFailure> {
+    let token = ShareToken::parse(raw_token).ok_or(AuthFailure::UnknownToken)?;
+    let record = store
+        .get_share(token.share_id())
+        .map_err(AuthFailure::Store)?
+        .ok_or(AuthFailure::UnknownToken)?;
+    if !verify_token(&record, &token) {
+        return Err(AuthFailure::UnknownToken);
+    }
+    if record.revoked {
+        return Err(AuthFailure::Revoked);
+    }
+    if let Some(expires_at) = record.expires_at {
+        if now >= expires_at {
+            return Err(AuthFailure::Expired);
+        }
+    }
+    Ok(record)
+}
+
+/// A freshly minted share and its one-time plaintext token.
+#[derive(Debug)]
+pub struct MintedShare {
+    pub token: ShareToken,
+    pub record: ShareRecord,
+}
+
+/// Create and persist a share. Compliance with `expires_in_secs` is checked here
+/// so both the HTTP path and tests share one validation rule.
+pub fn mint(
+    store: &Store,
+    doc_id: &str,
+    permission: Permission,
+    expires_in_secs: Option<u64>,
+    now: i64,
+) -> Result<MintedShare, ShareError> {
+    let expires_at = match expires_in_secs {
+        None => None,
+        Some(secs) if secs == 0 || secs > MAX_TTL_SECS => return Err(ShareError::InvalidTtl),
+        Some(secs) => Some(now.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX))),
+    };
+    let token = ShareToken::generate()?;
+    let record = ShareRecord {
+        share_id: token.share_id().to_string(),
+        doc_id: doc_id.to_string(),
+        token_hash: hash_token(&token),
+        permission,
+        expires_at,
+        revoked: false,
+        created_at: now,
+    };
+    store.insert_share(&NewShare {
+        share_id: record.share_id.clone(),
+        doc_id: record.doc_id.clone(),
+        token_hash: record.token_hash.clone(),
+        permission: record.permission,
+        expires_at: record.expires_at,
+        created_at: record.created_at,
+    })?;
+    tracing::info!(share_id = %record.share_id, doc_id = %record.doc_id, permission = %record.permission.as_str(), "share minted");
+    Ok(MintedShare { token, record })
+}
+
+/// Administrator credential, compared in constant time via SHA-256 digests.
+#[derive(Clone)]
+pub struct AdminAuth {
+    expected: String,
+}
+
+impl fmt::Debug for AdminAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AdminAuth(<redacted>)")
+    }
+}
+
+impl AdminAuth {
+    pub fn new(expected: impl Into<String>) -> Self {
+        Self {
+            expected: expected.into(),
+        }
+    }
+
+    /// Constant-time comparison. Both sides are hashed first so the comparison
+    /// is over equal-length inputs regardless of the submitted token length.
+    pub fn verify(&self, presented: &str) -> bool {
+        let a = Sha256::digest(presented.as_bytes());
+        let b = Sha256::digest(self.expected.as_bytes());
+        bool::from(a.as_slice().ct_eq(b.as_slice()))
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn presented_share_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
+    query_token
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get(SHARE_TOKEN_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| bearer(headers))
+}
+
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(admin) = state.admin.as_ref() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sharing_disabled",
+            "share management is disabled: set ZNOTES_ADMIN_TOKEN on the server",
+        ));
+    };
+    let presented = headers
+        .get(ADMIN_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| bearer(headers))
+        .unwrap_or("");
+    if presented.is_empty() || !admin.verify(presented) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "admin_required",
+            "a valid administrator token is required",
+        ));
+    }
+    Ok(())
+}
+
+/// View of a share that never includes the token or its hash.
+#[derive(Debug, Serialize)]
+pub struct ShareView {
+    pub share_id: String,
+    pub doc_id: String,
+    pub permission: Permission,
+    pub expires_at: Option<i64>,
+    pub revoked: bool,
+    pub created_at: i64,
+}
+
+impl From<ShareRecord> for ShareView {
+    fn from(record: ShareRecord) -> Self {
+        Self {
+            share_id: record.share_id,
+            doc_id: record.doc_id,
+            permission: record.permission,
+            expires_at: record.expires_at,
+            revoked: record.revoked,
+            created_at: record.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateShareRequest {
+    pub doc_id: String,
+    pub permission: Permission,
+    pub expires_in_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateShareResponse {
+    pub share_id: String,
+    pub doc_id: String,
+    pub permission: Permission,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    /// Returned exactly once; only its SHA-256 hash is stored.
+    pub token: String,
+}
+
+/// `POST /api/shares` — administrator-only.
+pub async fn create_share(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateShareRequest>,
+) -> Result<(StatusCode, Json<CreateShareResponse>), ApiError> {
+    require_admin(&state, &headers)?;
+    let doc_id = body.doc_id.trim().to_string();
+    if !valid_doc_id(&doc_id) {
+        return Err(ApiError::bad_request(
+            "invalid_doc_id",
+            "doc_id must be 1-128 characters of [A-Za-z0-9._:-]",
+        ));
+    }
+    let store = Arc::clone(&state.store);
+    let permission = body.permission;
+    let ttl = body.expires_in_secs;
+    let minted = tokio::task::spawn_blocking(move || {
+        mint(&store, &doc_id, permission, ttl, now_unix())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
+    .map_err(|e| match e {
+        ShareError::InvalidTtl => ApiError::bad_request("invalid_ttl", e.to_string()),
+        other => ApiError::internal(other.to_string()),
+    })?;
+    let response = CreateShareResponse {
+        share_id: minted.record.share_id.clone(),
+        doc_id: minted.record.doc_id.clone(),
+        permission: minted.record.permission,
+        expires_at: minted.record.expires_at,
+        created_at: minted.record.created_at,
+        token: minted.token.expose(),
+    };
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// `GET /api/shares` — administrator-only, metadata only.
+pub async fn list_shares(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ShareView>>, ApiError> {
+    require_admin(&state, &headers)?;
+    let store = Arc::clone(&state.store);
+    let shares = tokio::task::spawn_blocking(move || store.list_shares())
+        .await
+        .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    Ok(Json(shares.into_iter().map(ShareView::from).collect()))
+}
+
+/// `GET /api/shares/{share_id}` — administrator-only, metadata only.
+pub async fn get_share(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+) -> Result<Json<ShareView>, ApiError> {
+    require_admin(&state, &headers)?;
+    let store = Arc::clone(&state.store);
+    let share = tokio::task::spawn_blocking(move || store.get_share(&share_id))
+        .await
+        .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "share_not_found", "no such share"))?;
+    Ok(Json(ShareView::from(share)))
+}
+
+/// `DELETE /api/shares/{share_id}` — administrator-only revoke.
+pub async fn revoke_share(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers)?;
+    let store = Arc::clone(&state.store);
+    let id_for_task = share_id.clone();
+    let revoked = tokio::task::spawn_blocking(move || store.revoke_share(&id_for_task))
+        .await
+        .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    if revoked {
+        tracing::info!(share_id = %share_id, "share revoked");
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "share_not_found",
+            "no live share with that id",
+        ))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SharedQuery {
+    pub token: Option<String>,
+}
+
+/// `GET /api/shared/doc` — anonymous read of the shared document's merged CRDT
+/// state. No login required; the token is the credential.
+pub async fn get_shared_doc(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<SharedQuery>,
+) -> Response {
+    let Some(raw_token) = presented_share_token(&headers, query.token.as_deref()) else {
+        return AuthFailure::MissingToken.into_response();
+    };
+    let store = Arc::clone(&state.store);
+    let raw = raw_token.to_string();
+    let resolved = tokio::task::spawn_blocking(move || resolve(&store, &raw, now_unix())).await;
+    let record = match resolved {
+        Ok(Ok(record)) => record,
+        Ok(Err(failure)) => return failure.into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "share lookup task failed");
+            return ApiError::internal("share lookup failed").into_response();
+        }
+    };
+
+    let app_state = Arc::clone(&state);
+    let doc_id = record.doc_id.clone();
+    let snapshot = tokio::task::spawn_blocking(move || app_state.doc_snapshot(&doc_id)).await;
+    let snapshot = match snapshot {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "document snapshot failed");
+            return ApiError::internal("document snapshot failed").into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "document snapshot task failed");
+            return ApiError::internal("document snapshot failed").into_response();
+        }
+    };
+
+    let mut response = Response::new(Body::from(snapshot));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(value) = HeaderValue::from_str(&record.doc_id) {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-znotes-doc-id"), value);
+    }
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-znotes-permission"),
+        HeaderValue::from_static(record.permission.as_str()),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::router;
+    use crate::store::{Permission, Store};
+
+    fn test_state() -> Arc<AppState> {
+        Arc::new(AppState::new(
+            Arc::new(Store::open_in_memory().unwrap()),
+            Some("admin-secret".to_string()),
+            8 * 1024 * 1024,
+        ))
+    }
+
+    fn request(
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+        headers: &[(&str, &str)],
+    ) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        match body {
+            Some(value) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(value.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        }
+    }
+
+    async fn create(app: &axum::Router, doc_id: &str, permission: &str) -> CreateShareResponse {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/shares",
+                Some(json!({"doc_id": doc_id, "permission": permission})),
+                &[("authorization", "Bearer admin-secret")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn token_format_is_csprng_and_hash_matches() {
+        let token = ShareToken::generate().unwrap();
+        assert_eq!(token.share_id().len(), SHARE_ID_BYTES * 2);
+        assert_eq!(token.expose().len(), 4 + SHARE_ID_BYTES * 2 + 1 + SECRET_BYTES * 2);
+        let other = ShareToken::generate().unwrap();
+        assert_ne!(token.expose(), other.expose());
+
+        let parsed = ShareToken::parse(&token.expose()).unwrap();
+        assert_eq!(parsed, token);
+
+        let record = ShareRecord {
+            share_id: token.share_id().to_string(),
+            doc_id: "note-1".into(),
+            token_hash: hash_token(&token),
+            permission: Permission::Read,
+            expires_at: None,
+            revoked: false,
+            created_at: 0,
+        };
+        assert!(verify_token(&record, &token));
+        let mut wrong = token.clone();
+        wrong.secret = "0".repeat(SECRET_BYTES * 2);
+        assert!(!verify_token(&record, &wrong));
+        assert!(!format!("{token:?}").contains(&token.secret));
+        assert!(!format!("{record:?}").contains(&record.token_hash));
+    }
+
+    #[test]
+    fn malformed_tokens_are_rejected() {
+        for raw in [
+            "",
+            "zs1",
+            "zs1.",
+            "zs1.abc.def",
+            "nope.0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(ShareToken::parse(raw).is_none(), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_endpoints_require_admin_and_never_return_hashes() {
+        let state = test_state();
+        let app = router(state.clone());
+
+        let denied = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/shares",
+                Some(json!({"doc_id": "note-1", "permission": "read"})),
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let created = create(&app, "note-1", "read").await;
+        assert!(created.token.starts_with("zs1."));
+        assert_eq!(created.permission, Permission::Read);
+
+        let stored = state.store.list_shares().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_ne!(stored[0].token_hash, created.token);
+        assert!(!created.token.contains(&stored[0].token_hash));
+
+        let list = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/shares",
+                None,
+                &[("x-admin-token", "admin-secret")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let bytes = list.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains(&created.token));
+        assert!(!text.contains(&stored[0].token_hash));
+        assert!(!text.contains("token"));
+    }
+
+    #[tokio::test]
+    async fn anonymous_read_and_status_codes() {
+        let state = test_state();
+        let app = router(state.clone());
+        let created = create(&app, "note-1", "read").await;
+        // Put some content into the document.
+        state
+            .apply_update("note-1", &sample_update("note-1", "hello"))
+            .unwrap();
+
+        let ok = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/api/shared/doc?token={}", created.token),
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers().get("x-znotes-permission").unwrap().to_str().unwrap(),
+            "read"
+        );
+        assert_eq!(
+            ok.headers().get("x-znotes-doc-id").unwrap().to_str().unwrap(),
+            "note-1"
+        );
+        let bytes = ok.into_body().collect().await.unwrap().to_bytes();
+        let mut replay = znotes_sync::DocRegistry::new();
+        replay.create_with_client_id("note-1", 3);
+        replay.apply_update("note-1", &bytes).unwrap();
+        assert_eq!(replay.text("note-1").unwrap(), "hello");
+
+        let missing = app
+            .clone()
+            .oneshot(request("GET", "/api/shared/doc", None, &[]))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+        let invalid = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/shared/doc?token=zs1.00000000000000000000000000000000.0000000000000000000000000000000000000000000000000000000000000000",
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+
+        // Expired share -> 410 Gone.
+        let short = create_expiring(&app, "note-1", 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let expired = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/api/shared/doc?token={}", short.token),
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::GONE);
+        let bytes = expired.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("share_expired"));
+
+        // Revoked share -> 410 Gone.
+        let revoked = create(&app, "note-1", "write").await;
+        let revoke = app
+            .clone()
+            .oneshot(request(
+                "DELETE",
+                &format!("/api/shares/{}", revoked.share_id),
+                None,
+                &[("authorization", "Bearer admin-secret")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), StatusCode::NO_CONTENT);
+        let gone = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/api/shared/doc?token={}", revoked.token),
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::GONE);
+    }
+
+    async fn create_expiring(app: &axum::Router, doc_id: &str, secs: u64) -> CreateShareResponse {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/shares",
+                Some(json!({"doc_id": doc_id, "permission": "read", "expires_in_secs": secs})),
+                &[("authorization", "Bearer admin-secret")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn sample_update(doc_id: &str, text: &str) -> Vec<u8> {
+        let mut registry = znotes_sync::DocRegistry::new();
+        registry.create_with_client_id(doc_id, 7);
+        registry.append_text(doc_id, text).unwrap()
+    }
+}

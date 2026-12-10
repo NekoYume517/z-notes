@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["apps/desktop/src-tauri", "crates/znotes-core", "crates/znotes-sync"]
+members = [
+    "apps/desktop/src-tauri",
+    "apps/server",
+    "crates/znotes-core",
+    "crates/znotes-sync",
+]
 
 [profile.release]
 opt-level = "z"
