@@ -1160,22 +1160,24 @@
       "id": "N48",
       "title": "笔记目录命令与附件 Markdown 往返",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "为编辑器提供 noteDir，并让附件节点能保存进 Markdown 不丢失",
       "contract": "提供返回笔记 vault 相对目录（note_directory）的命令或字段，与 attachments.rs 的 note_directory 规则一致（slugify 规则统一）；附件节点在 Markdown 有稳定表示并能往返（parse/serialize 对称，未知语法保留）；补往返 fixtures 与目录一致性测试",
       "files": [
-        "crates/znotes-core/src/note.rs",
-        "crates/znotes-core/src/tree.rs",
         "crates/znotes-core/src/attachments.rs",
+        "crates/znotes-core/src/export.rs",
+        "crates/znotes-core/src/import.rs",
         "apps/desktop/src-tauri/src/commands/notes.rs",
-        "apps/desktop/src-tauri/src/commands/mod.rs",
+        "apps/desktop/src-tauri/src/commands/attachments.rs",
         "apps/desktop/src-tauri/src/bindings.rs",
         "apps/desktop/src/lib/ipc/bindings.ts",
+        "apps/desktop/src/lib/features/editor/md/**",
         "apps/desktop/src/lib/features/editor/serialize.ts",
         "apps/desktop/src/lib/features/editor/parse.ts",
-        "apps/desktop/src/lib/features/editor/markdown/**",
-        "crates/znotes-core/src/md/**",
-        "crates/znotes-core/tests/md_roundtrip.rs"
+        "crates/znotes-core/tests/md_roundtrip.rs",
+        "crates/znotes-core/tests/attachments.rs",
+        "crates/znotes-core/tests/export.rs",
+        "fixtures/md/**"
       ],
       "readonly": [],
       "deps": [
@@ -1185,7 +1187,7 @@
       ],
       "accept": "cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "",
-      "note": "提交 af7de51：note_directory 命令与 slugify 统一、附件标准 Markdown 往返（14 fixtures）、中文 href 逐字节保真；core 126 passed、editor 299 passed"
+      "note": "返工：链接目标转义、caption 保留、文件夹标题往返"
     },
     {
       "id": "N49",
