@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <!-- Quick-capture window entry (N26). Built by Vite as its own page and
+       loaded by the `capture` Tauri window. Deliberately separate from
+       index.html so the mini window never boots the full application shell. -->
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>快速捕获</title>
+    <link rel="stylesheet" href="/src/styles/global.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        /* The window is borderless; the app draws its own card fill. */
+        background: transparent;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/lib/features/capture/main.ts"></script>
+  </body>
+</html>

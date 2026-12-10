@@ -63,6 +63,30 @@ export const commands = {
 	 * subtree (see `znotes_core::export`'s module docs).
 	 */
 	noteDirectory: (dbPath: string, id: number, options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("note_directory", { dbPath, id }, options)),
+	/**
+	 * Create a note from `text` in the vault's capture/inbox folder.
+	 * 
+	 * **One capture = one note.** A quick capture is a discrete thought the user
+	 * wants filed immediately, so it becomes its own note (title = the first line,
+	 * body = the whole text) rather than being appended to that day's daily note:
+	 * appending would make every capture lose its own title and would silently
+	 * interleave unrelated thoughts. The daily note stays a separate, explicit
+	 * action ([`open_daily_note`]).
+	 * 
+	 * `db_path` is the index database; the capture page passes an empty string and
+	 * the command falls back to the vault currently open in [`AppState`], so it
+	 * never opens the wrong (default) vault in a second window.
+	 */
+	captureNote: (text: string, dbPath: string, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("capture_note", { text, dbPath }, options)),
+	/**
+	 * Find-or-create the daily note for `date` (`YYYY-MM-DD`) and return its id.
+	 * 
+	 * The note is placed in the capture/inbox folder and reused when it already
+	 * exists, so opening the same day repeatedly never duplicates it.
+	 */
+	openDailyNote: (date: string, dbPath: string, options?: InvokeOptions) => typedError<number, AppError_Serialize>(__TAURI_INVOKE("open_daily_note", { date, dbPath }, options)),
+	/** Hide the mini capture window (Esc, or after a successful save). */
+	hideCapture: (options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("hide_capture", undefined, options)),
 	/** List one page of notes with the vault-wide total, ordered per `filter`. */
 	listNotesPage: (dbPath: string, page: ListNotesPageInputDto_Deserialize, options?: InvokeOptions) => typedError<NoteListPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes_page", { dbPath, page }, options)),
 	/**
@@ -142,10 +166,12 @@ export const commands = {
 	/**
 	 * Extract text from an attachment and index it for full-text search.
 	 * 
-	 * Returns a "not enabled" error when this build lacks the `ocr` feature, a
-	 * `NOT_FOUND` error when the attachment row is missing, and otherwise the
-	 * extraction summary. Extraction failures degrade to `{ indexed: false }`
-	 * rather than erroring, matching the core module's contract.
+	 * Returns a "not enabled" error when this build lacks the `ocr` feature, an
+	 * actionable "models not installed" error when the neural engine is compiled
+	 * in but its model files are missing, a `NOT_FOUND` error when the attachment
+	 * row is missing, and otherwise the extraction summary. A genuine extraction
+	 * failure degrades to `{ indexed: false }` rather than erroring, matching the
+	 * core module's contract.
 	 */
 	ocrAttachment: (dbPath: string, attachmentId: number, options?: InvokeOptions) => typedError<OcrResultDto, AppError_Serialize>(__TAURI_INVOKE("ocr_attachment", { dbPath, attachmentId }, options)),
 	/**
@@ -212,6 +238,25 @@ export const commands = {
 	 * page.
 	 */
 	search: (dbPath: string, query: string, limit: number, cursor: string | null, options?: InvokeOptions) => typedError<SearchPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("search", { dbPath, query, limit, cursor }, options)),
+	/**
+	 * Configure and start the sync session for the open vault.
+	 * 
+	 * `server_url` must be a `ws://` or `wss://` URL. The `token` is kept in
+	 * memory only. Reconnecting while a session is already live updates the
+	 * configuration and restarts the supervisor (idempotent for a double-click).
+	 */
+	syncConnect: (serverUrl: string, token: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_connect", { serverUrl, token }, options)),
+	/** Return a snapshot of the current sync state. */
+	syncStatus: (options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_status", undefined, options)),
+	/**
+	 * Retry immediately: reconnect/flush without waiting for the backoff timer.
+	 * 
+	 * This is what clicking the status widget calls. The command returns the
+	 * state as it is *now*; the supervisor emits the follow-up snapshots.
+	 */
+	syncNow: (options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_now", undefined, options)),
+	/** Stop the session. Queued edits are kept for the next connect. */
+	syncDisconnect: (options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_disconnect", undefined, options)),
 	/**
 	 * Open `path` (or the app-data default vault), initialise it if missing, and
 	 * make it the current vault.
@@ -1092,6 +1137,72 @@ export type SearchPageDto_Serialize = {
 	next_cursor: string | null,
 	/**  The index that answered the query (`prefix` | `bigram` | `substring`). */
 	mode: string,
+};
+
+/**  The five phases, mirrored for the TypeScript bindings. */
+export type SyncPhaseDto = 
+/**  Connected with nothing left to deliver. */
+"idle" | 
+/**  A session is being established. */
+"connecting" | 
+/**  Delivering (or retrying) queued work. */
+"syncing" | 
+/**  No session; edits keep queuing locally. */
+"offline" | 
+/**  Last attempt failed; the UI shows the reason and a retry affordance. */
+"error";
+
+/**  Snapshot rendered by the status widget. */
+export type SyncStatusDto = SyncStatusDto_Serialize | SyncStatusDto_Deserialize;
+
+/**  Snapshot rendered by the status widget. */
+export type SyncStatusDto_Deserialize = {
+	/**  Current phase. */
+	phase: SyncPhaseDto,
+	/**  Outbox entries waiting for delivery. */
+	pending_ops: number,
+	/**  Payload segments across those entries. */
+	pending_segments: number,
+	/**
+	 *  Unix seconds of the last successful delivery, if any.
+	 * 
+	 *  Exposed as `f64` because the TypeScript bindings forbid `i64` (BigInt):
+	 *  whole seconds are exact in a JS number well past any realistic date.
+	 */
+	last_synced_at?: number | null,
+	/**  Last failure reason, for the error state. */
+	last_error?: string | null,
+	/**  Server the session was configured for (never includes the token). */
+	server_url?: string | null,
+	/**  Consecutive failures, for diagnostics/backoff display. */
+	consecutive_failures: number,
+	/**  Unix seconds of the next automatic retry, if scheduled. */
+	retry_at?: number | null,
+};
+
+/**  Snapshot rendered by the status widget. */
+export type SyncStatusDto_Serialize = {
+	/**  Current phase. */
+	phase: SyncPhaseDto,
+	/**  Outbox entries waiting for delivery. */
+	pending_ops: number,
+	/**  Payload segments across those entries. */
+	pending_segments: number,
+	/**
+	 *  Unix seconds of the last successful delivery, if any.
+	 * 
+	 *  Exposed as `f64` because the TypeScript bindings forbid `i64` (BigInt):
+	 *  whole seconds are exact in a JS number well past any realistic date.
+	 */
+	last_synced_at: number | null,
+	/**  Last failure reason, for the error state. */
+	last_error: string | null,
+	/**  Server the session was configured for (never includes the token). */
+	server_url: string | null,
+	/**  Consecutive failures, for diagnostics/backoff display. */
+	consecutive_failures: number,
+	/**  Unix seconds of the next automatic retry, if scheduled. */
+	retry_at: number | null,
 };
 
 /**  One flattened tag-tree row, depth-first with an indentation depth. */

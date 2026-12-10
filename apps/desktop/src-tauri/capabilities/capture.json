@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "capture",
+  "description": "Mini quick-capture window (N26). It only calls the app's own capture_note / open_daily_note / hide_capture commands, which are not ACL-gated; core:default covers the webview bootstrap. Window show/hide/focus is driven from Rust, so no window-management permission is granted to the webview.",
+  "windows": ["capture"],
+  "permissions": ["core:default", "core:event:allow-listen", "core:event:allow-unlisten"]
+}

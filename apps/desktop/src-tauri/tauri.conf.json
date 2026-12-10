@@ -20,6 +20,22 @@
         "minHeight": 600,
         "resizable": true,
         "center": true
+      },
+      {
+        "label": "capture",
+        "title": "快速捕获",
+        "url": "capture.html",
+        "width": 520,
+        "height": 160,
+        "minWidth": 420,
+        "minHeight": 120,
+        "resizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false,
+        "center": true
       }
     ],
     "security": {

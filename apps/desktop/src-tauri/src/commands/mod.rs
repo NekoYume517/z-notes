@@ -6,6 +6,7 @@
 //! `message`.
 
 pub mod attachments;
+pub mod capture;
 pub mod export;
 pub mod links;
 pub mod list;
