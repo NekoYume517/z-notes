@@ -1581,7 +1581,7 @@
       "id": "N65",
       "title": "回收站与附件/调度的边界收尾",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "堵住软删期间旧格式附件被判孤儿、清理重复调度、子树删除恢复缺测试",
       "contract": "软删节点仍能找到其 note 目录，使旧格式附件行不被误判 missing/untracked；open_vault 重复打开同一 vault 不重复起清理线程（进程级去重）；补测试：软删后 attachments/links 行仍在且恢复后反链可解析、整棵子树 delete_node→restore 原样还原、dropSelectionOutsideTree 祖先删除清选择",
       "files": [
@@ -1602,7 +1602,7 @@
       ],
       "accept": "cargo test -p znotes-core --test trash && cargo test -p znotes-core --test attachment_manage",
       "commit": "",
-      "note": "并行派发"
+      "note": "提交 46538ac：软删节点仍可解析历史目录（旧格式附件不被误判）、清理调度进程级去重、补子树删除恢复与选择清理测试；trash 17 / attachment_manage 16 / core 284 passed"
     },
     {
       "id": "N66",
