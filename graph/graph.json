@@ -1810,13 +1810,11 @@
       "title": "挂载标签、反链、双链补全、悬停预览与思维导图",
       "type": "task",
       "status": "align",
-      "goal": "把已完成但界面里摸不到的能力接进应用",
-      "contract": "侧栏或编辑器右侧挂载 TagsPanel 与 BacklinksPanel；编辑器内 [[ 触发 LinkCompleter 自动补全、悬停显示 NoteHoverPreview；当前笔记可切换到思维导图视图（MindMap 复用现有实现）；全部按需加载不进首屏；主 chunk 仍 ≤150KB gzip",
+      "goal": "右侧详情栏承载大纲/反链/标签，并支持思维导图视图",
+      "contract": "编辑区右侧加一个可折叠的详情栏，用标签页承载三个面板：大纲（已有 OutlinePanel）、反向链接（BacklinksPanel）、标签（TagsPanel）；切换笔记时三个面板同步刷新，点击反链条目跳到对应笔记，标签面板的筛选结果作用到中栏列表；当前笔记可切换「思维导图」视图（复用 MindMap，onchange 回写正文并走自动保存）；全部按需加载，主 chunk 仍 ≤150KB gzip；侧栏入口与既有回收站/关系图入口风格一致",
       "files": [
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
-        "apps/desktop/src/lib/features/editor/Editor.svelte",
-        "apps/desktop/src/lib/features/tags/TagsPanel.svelte",
-        "apps/desktop/src/lib/features/links/**",
+        "apps/desktop/src/lib/features/shell/shell.test.ts",
         "apps/desktop/src/lib/features/mindmap/**"
       ],
       "readonly": [],
@@ -1829,6 +1827,28 @@
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/links src/lib/features/tags && pnpm --filter @znotes/desktop exec vite build",
       "commit": "",
       "note": "图外任务（验收发现）"
+    },
+    {
+      "id": "N76",
+      "title": "编辑器内双链补全与悬停预览",
+      "type": "task",
+      "status": "align",
+      "goal": "输入 [[ 弹出标题补全，悬停链接显示笔记预览",
+      "contract": "编辑器中输入 [[ 触发候选浮层（复用 linkLogic 的 findLinkTrigger/rankCompletions，候选来自 completeLinks），上下键选择、回车插入 [[标题]]、Esc 关闭；鼠标悬停已有双链显示 NoteHoverPreview 卡片（延迟 300ms 显示，移开关闭，卡片内可点击跳转）；补全浮层与预览卡片都可键盘操作且有可见 focus；不影响普通输入延迟（p95 <16ms）",
+      "files": [
+        "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/editor/linkPlugin.ts",
+        "apps/desktop/src/lib/features/editor/linkPlugin.test.ts",
+        "apps/desktop/src/lib/features/links/**"
+      ],
+      "readonly": [],
+      "deps": [
+        "N17",
+        "N75"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "图外任务（用户要求）"
     }
   ]
 }
