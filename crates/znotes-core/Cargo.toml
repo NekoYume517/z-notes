@@ -14,8 +14,10 @@ path = "src/lib.rs"
 # behind the `ocr` feature; the default build (and its dependency graph) never
 # compiles it, so no OCR/decoding dependency ships in a plain build.
 default = []
-# Lightweight, dependency-cheap OCR support: PDF text-layer extraction plus
-# embedded image text (PNG tEXt/iTXt/zTXt). Pulls only `flate2` for zlib.
+# Lightweight attachment OCR plumbing: the injectable `OcrEngine` trait, the
+# timeout-bounded `extract_text` pipeline, and FTS ingestion/search. Embedded
+# text (PDF text layers, PNG tEXt/iTXt/zTXt) is extracted without a recogniser;
+# pulls only `flate2` for zlib. Pixel recognition lives behind `ocr-ocrs`.
 ocr = ["dep:flate2"]
 # Heavy, pure-Rust neural OCR engine (`ocrs`). Deliberately NOT part of `ocr`:
 # enabling this is an explicit opt-in and brings the large `rten` / `image`

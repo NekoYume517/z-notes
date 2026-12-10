@@ -61,8 +61,10 @@ pub const fn ocr_available() -> bool {
 ///
 /// Returns `None` when the build has no OCR support, so callers can surface a
 /// "not enabled" error without naming the feature-gated module. When OCR is
-/// enabled, extraction failures degrade to an empty, un-indexed summary rather
-/// than panicking.
+/// enabled the pipeline uses whatever engine this build offers (the real neural
+/// recogniser under `ocr-ocrs`, otherwise embedded text only); extraction
+/// failures degrade to an empty, un-indexed summary rather than panicking. OCR
+/// never sits on the note-save path.
 pub fn ocr_index_attachment(
     conn: &rusqlite::Connection,
     attachment_uid: &str,
@@ -71,11 +73,7 @@ pub fn ocr_index_attachment(
     #[cfg(feature = "ocr")]
     {
         Some(
-            ocr::extract_and_index(conn, attachment_uid, file_path)
-                .map(|summary| OcrSummary {
-                    chars: summary.chars,
-                    indexed: summary.indexed,
-                })
+            ocr::extract_and_index(ocr::default_engine(), conn, attachment_uid, file_path)
                 .map_err(|err| err.to_string()),
         )
     }

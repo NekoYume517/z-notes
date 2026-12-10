@@ -1,47 +1,98 @@
 //! Optional attachment OCR (feature `ocr`).
 //!
-//! Extracts searchable text from image and PDF attachments and writes it into a
-//! full-text index so attachments join the same search surface as notes and
-//! blocks. This module is only compiled when the `ocr` Cargo feature is on; the
-//! default build never pulls it (nor any OCR/decoding dependency).
+//! Extracts searchable text from image/PDF attachments and mirrors it into a
+//! full-text index. This module is compiled only when the `ocr` Cargo feature is
+//! on; a default build never pulls it nor any OCR/decoding dependency.
 //!
-//! ## Scope
+//! ## Injectable engine
 //!
-//! The lightweight `ocr` feature ships a small, dependency-cheap extractor:
+//! Actual recognition lives behind [`OcrEngine`]. The pipeline
+//! ([`extract_text`] / [`extract_and_index`]) is engine-agnostic: callers inject
+//! any implementation, which keeps the acceptance tests deterministic with a
+//! fake engine and lets a real recogniser live in a separate feature.
 //!
-//! * **PDF** — text-layer extraction. Content streams are inflated (zlib via
-//!   `flate2`) and `Tj`/`TJ`/`'`/`"` text operators are parsed. This is a
-//!   *minimal* implementation: it reads embedded text layers only; scanned
-//!   image-only PDFs need a real engine (see below).
-//! * **PNG** — embedded `tEXt`/`zTXt`/`iTXt` text chunks.
-//! * Other raster images — with `ocr-ocrs` enabled, a real `ocrs` engine is
-//!   used if model files are available; otherwise extraction degrades to an
-//!   empty result.
-//!
-//! A heavier, pure-Rust neural engine (`ocrs`) is available only behind the
-//! explicit `ocr-ocrs` feature, which is *not* part of `ocr`, so the default
-//! and plain `ocr` builds stay light. It expects model files (`text-detection.onnx`
-//! and `text-recognition.onnx`) in `$ZNOTES_OCR_MODELS` (falling back to a
-//! relative `models/` directory).
+//! * `ocr-ocrs` provides [`default_engine`]'s real pixel recogniser (`ocrs` +
+//!   `rten` + `image`). It is deliberately *not* part of `ocr`, so the light
+//!   build stays free of the heavy neural stack.
+//! * Engines are run on a worker thread with a wall-clock budget
+//!   ([`DEFAULT_OCR_TIMEOUT`]); a hung engine yields [`OcrError::Timeout`] and
+//!   never blocks the caller forever.
 //!
 //! ## Degradation
 //!
-//! [`extract_text`] reports typed errors and never panics. [`extract_and_index`]
-//! swallows extraction failures into an empty, un-indexed [`OcrSummary`] so a
-//! malformed attachment can never abort a batch or crash the caller.
+//! Engine missing, engine error and timeout all degrade to an explicit typed
+//! error from [`extract_text`], and to an empty, un-indexed [`OcrSummary`] from
+//! [`extract_and_index`]. Nothing in this module panics on bad input and OCR is
+//! never on the note-save path, so a broken attachment cannot block a save.
 //!
 //! ## Index layout
 //!
-//! Text is stored in the plain `attachment_text` table and mirrored into an
-//! FTS5 table `attachment_text_fts` by triggers (external-content pattern, the
-//! same shape described for `nodes`/`blocks` in `db::schema`). Search reads the
-//! FTS table, so OCR text is immediately queryable.
+//! Text is stored in `attachment_text` and mirrored into the FTS5 table
+//! `attachment_text_fts` by triggers (external-content pattern, matching the
+//! mirror tables described in `db::schema`). [`search`] reads the FTS table, so
+//! recognised text is immediately queryable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::Duration;
 
 use rusqlite::Connection;
 
 use crate::OcrSummary;
+
+/// Wall-clock budget for a single engine call.
+pub const DEFAULT_OCR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// File families the pipeline knows how to route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrFormat {
+    Pdf,
+    Png,
+    Jpeg,
+    Bmp,
+    Gif,
+    Webp,
+    Tiff,
+    Unknown,
+}
+
+impl OcrFormat {
+    /// Raster formats whose text has to come from a pixel recogniser.
+    pub fn is_raster(self) -> bool {
+        matches!(
+            self,
+            OcrFormat::Png
+                | OcrFormat::Jpeg
+                | OcrFormat::Bmp
+                | OcrFormat::Gif
+                | OcrFormat::Webp
+                | OcrFormat::Tiff
+        )
+    }
+}
+
+/// One file handed to an engine.
+#[derive(Debug)]
+pub struct OcrRequest<'a> {
+    /// Path the bytes were read from.
+    pub path: &'a Path,
+    /// Raw file bytes (already read; the engine does not need to hit disk).
+    pub bytes: &'a [u8],
+    /// Format the pipeline detected for this file.
+    pub format: OcrFormat,
+}
+
+/// A text recogniser the pipeline can be driven with.
+///
+/// Implementations must not panic on malformed input; returning
+/// [`OcrError::Engine`] is the supported failure mode. The pipeline executes
+/// this on a worker thread, so errors (including panics) are converted into
+/// typed results rather than unwinding the caller.
+pub trait OcrEngine: Send + Sync {
+    /// Recognise text in `request`; empty output means "nothing found".
+    fn recognize(&self, request: &OcrRequest<'_>) -> Result<String, OcrError>;
+}
 
 /// Errors raised by the OCR module.
 #[derive(Debug, thiserror::Error)]
@@ -49,16 +100,21 @@ pub enum OcrError {
     /// The attachment file could not be read.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    /// The file type is not something this module knows how to read.
+    /// The file type is not something the pipeline can route.
     #[error("unsupported file type: {0}")]
     Unsupported(String),
     /// The index database rejected a read or write.
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
-    /// A real OCR engine failed to load or run (`ocr-ocrs` only).
-    #[cfg(feature = "ocr-ocrs")]
+    /// No recognition engine was supplied for this build.
+    #[error("ocr engine unavailable: {0}")]
+    EngineUnavailable(String),
+    /// The engine failed to load or run.
     #[error("ocr engine error: {0}")]
     Engine(String),
+    /// The engine did not finish within its budget.
+    #[error("ocr engine timed out after {0:?}")]
+    Timeout(Duration),
 }
 
 /// One attachment full-text hit.
@@ -76,35 +132,64 @@ pub struct OcrHit {
 /* Public API                                                                  */
 /* -------------------------------------------------------------------------- */
 
-/// Extract text from an attachment at `path`.
+/// Extract text from `path` with a caller-supplied engine.
 ///
-/// Dispatches on the file extension and returns the recognisable text (possibly
-/// empty when nothing was found). Unknown extensions yield
-/// [`OcrError::Unsupported`]; IO failures yield [`OcrError::Io`]. Never panics.
-pub fn extract_text(path: impl AsRef<Path>) -> Result<String, OcrError> {
-    let path = path.as_ref();
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+/// The pipeline reads the file, routes by detected format and runs the engine
+/// under [`DEFAULT_OCR_TIMEOUT`]. A PDF with an embedded text layer is answered
+/// from the layer without invoking the engine. Raster formats always go through
+/// the engine. IO failures yield [`OcrError::Io`], unknown types
+/// [`OcrError::Unsupported`], and a stalled engine [`OcrError::Timeout`]. Never
+/// panics.
+pub fn extract_text(
+    engine: Arc<dyn OcrEngine>,
+    path: impl AsRef<Path>,
+) -> Result<String, OcrError> {
+    extract_text_with_timeout(engine, path, DEFAULT_OCR_TIMEOUT)
+}
 
-    match ext.as_str() {
-        "pdf" => Ok(extract_pdf_text(&std::fs::read(path)?)),
-        "png" => Ok(extract_png_text(&std::fs::read(path)?)),
-        "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff" => {
-            #[cfg(feature = "ocr-ocrs")]
-            {
-                if let Ok(text) = extract_image_with_ocrs(path) {
-                    if !text.trim().is_empty() {
-                        return Ok(text);
-                    }
-                }
+/// Same as [`extract_text`] with an explicit wall-clock budget.
+pub fn extract_text_with_timeout(
+    engine: Arc<dyn OcrEngine>,
+    path: impl AsRef<Path>,
+    timeout: Duration,
+) -> Result<String, OcrError> {
+    let path = path.as_ref().to_path_buf();
+    let bytes = std::fs::read(&path)?;
+    let format = detect_format(&path, &bytes);
+
+    match format {
+        OcrFormat::Pdf => {
+            let layer = extract_pdf_text(&bytes);
+            if !layer.trim().is_empty() {
+                return Ok(layer);
             }
-            // No embedded-text extractor for these formats in the light build.
-            Ok(String::new())
+            run_engine(engine, path, bytes, format, timeout)
         }
-        other => Err(OcrError::Unsupported(other.to_string())),
+        OcrFormat::Png => {
+            let embedded = extract_png_text(&bytes);
+            let recognised = run_engine(engine, path, bytes, format, timeout)?;
+            Ok(merge_text(embedded, recognised))
+        }
+        OcrFormat::Unknown => Err(OcrError::Unsupported(extension_of(&path))),
+        // Every remaining format is a raster image: recognition is engine-only.
+        _ => run_engine(engine, path, bytes, format, timeout),
+    }
+}
+
+/// Extract embedded text without a recognition engine.
+///
+/// PDFs yield their text layer and PNGs their `tEXt`/`zTXt`/`iTXt` chunks.
+/// Other raster formats return an empty string: without an engine there is no
+/// pixel recogniser. Unknown types are [`OcrError::Unsupported`]. Never panics.
+pub fn extract_embedded_text(path: impl AsRef<Path>) -> Result<String, OcrError> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path)?;
+    match detect_format(path, &bytes) {
+        OcrFormat::Pdf => Ok(extract_pdf_text(&bytes)),
+        OcrFormat::Png => Ok(extract_png_text(&bytes)),
+        OcrFormat::Unknown => Err(OcrError::Unsupported(extension_of(path))),
+        // Without an engine other raster formats yield no text.
+        _ => Ok(String::new()),
     }
 }
 
@@ -162,18 +247,39 @@ pub fn index_text(
 
 /// Extract `file_path` and index the result under `attachment_uid`.
 ///
-/// Extraction failures degrade to an empty, un-indexed summary; database
-/// failures are surfaced as [`OcrError::Db`]. Never panics.
+/// When `engine` is `None` (no recogniser compiled in), embedded text is still
+/// indexed. Any extraction failure, including a missing engine, an engine
+/// error and a timeout, degrades to an empty, un-indexed [`OcrSummary`]; only
+/// database failures are surfaced. Never panics, and never touches the note
+/// save path.
 pub fn extract_and_index(
+    engine: Option<Arc<dyn OcrEngine>>,
     conn: &Connection,
     attachment_uid: &str,
     file_path: &Path,
 ) -> Result<OcrSummary, OcrError> {
+    extract_and_index_with_timeout(engine, conn, attachment_uid, file_path, DEFAULT_OCR_TIMEOUT)
+}
+
+/// [`extract_and_index`] with an explicit engine budget.
+pub fn extract_and_index_with_timeout(
+    engine: Option<Arc<dyn OcrEngine>>,
+    conn: &Connection,
+    attachment_uid: &str,
+    file_path: &Path,
+    timeout: Duration,
+) -> Result<OcrSummary, OcrError> {
     ensure_fts(conn)?;
 
-    let text = match extract_text(file_path) {
+    let extracted = match engine {
+        Some(engine) => extract_text_with_timeout(engine, file_path, timeout),
+        None => extract_embedded_text(file_path),
+    };
+
+    // Degrade: a bad attachment/engine contributes no index entry but never
+    // aborts the caller.
+    let text = match extracted {
         Ok(text) => text,
-        // Degrade: a bad attachment contributes no index entry but never aborts.
         Err(_) => return Ok(OcrSummary::default()),
     };
 
@@ -211,6 +317,106 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<OcrHit
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The best engine this build can supply.
+///
+/// With `ocr-ocrs` this is the real pixel recogniser; otherwise `None`, which
+/// makes [`extract_and_index`] fall back to embedded text only.
+pub fn default_engine() -> Option<Arc<dyn OcrEngine>> {
+    #[cfg(feature = "ocr-ocrs")]
+    {
+        Some(Arc::new(ocrs_engine::OcrsEngine))
+    }
+    #[cfg(not(feature = "ocr-ocrs"))]
+    {
+        None
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Engine plumbing                                                             */
+/* -------------------------------------------------------------------------- */
+
+/// Run one engine call on a worker thread, bounded by `timeout`.
+///
+/// A panic inside the engine closes the channel and is reported as
+/// [`OcrError::Engine`], never unwound into the caller. A timed-out worker is
+/// abandoned (detached) so the caller returns immediately.
+fn run_engine(
+    engine: Arc<dyn OcrEngine>,
+    path: PathBuf,
+    bytes: Vec<u8>,
+    format: OcrFormat,
+    timeout: Duration,
+) -> Result<String, OcrError> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("znotes-ocr".into())
+        .spawn(move || {
+            let request = OcrRequest {
+                path: &path,
+                bytes: &bytes,
+                format,
+            };
+            let _ = tx.send(engine.recognize(&request));
+        })
+        .map_err(|err| OcrError::Engine(format!("cannot start OCR worker: {err}")))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(OcrError::Timeout(timeout)),
+        Err(RecvTimeoutError::Disconnected) => Err(OcrError::Engine(
+            "OCR worker exited without a result".into(),
+        )),
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Format detection                                                            */
+/* -------------------------------------------------------------------------- */
+
+const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn detect_format(path: &Path, bytes: &[u8]) -> OcrFormat {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => OcrFormat::Pdf,
+        "png" => OcrFormat::Png,
+        "jpg" | "jpeg" => OcrFormat::Jpeg,
+        "bmp" => OcrFormat::Bmp,
+        "gif" => OcrFormat::Gif,
+        "webp" => OcrFormat::Webp,
+        "tif" | "tiff" => OcrFormat::Tiff,
+        _ if bytes.starts_with(b"%PDF") => OcrFormat::Pdf,
+        _ if bytes.starts_with(PNG_SIG) => OcrFormat::Png,
+        _ => OcrFormat::Unknown,
+    }
+}
+
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Combine embedded and recognised text without repeating identical content.
+fn merge_text(embedded: String, recognised: String) -> String {
+    let embedded = embedded.trim();
+    let recognised = recognised.trim();
+    match (embedded.is_empty(), recognised.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => embedded.to_string(),
+        (true, false) => recognised.to_string(),
+        (false, false) if embedded == recognised => recognised.to_string(),
+        (false, false) => format!("{embedded}\n{recognised}"),
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -378,12 +584,11 @@ fn read_pdf_array_text(bytes: &[u8], start: usize) -> (String, usize) {
 /* -------------------------------------------------------------------------- */
 
 fn extract_png_text(bytes: &[u8]) -> String {
-    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 8 || &bytes[..8] != SIG {
+    if bytes.len() < PNG_SIG.len() || &bytes[..PNG_SIG.len()] != PNG_SIG {
         return String::new();
     }
     let mut out: Vec<String> = Vec::new();
-    let mut i = 8;
+    let mut i = PNG_SIG.len();
     while i + 8 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
         let kind = [bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
@@ -449,41 +654,57 @@ fn parse_itxt(data: &[u8]) -> Option<String> {
 /* -------------------------------------------------------------------------- */
 
 #[cfg(feature = "ocr-ocrs")]
-fn extract_image_with_ocrs(path: &Path) -> Result<String, OcrError> {
-    let dir = std::env::var_os("ZNOTES_OCR_MODELS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("models"));
-    let detection_path = dir.join("text-detection.onnx");
-    let recognition_path = dir.join("text-recognition.onnx");
-    if !detection_path.exists() || !recognition_path.exists() {
-        return Err(OcrError::Engine(format!(
-            "OCR model files not found in {}",
-            dir.display()
-        )));
+mod ocrs_engine {
+    use std::path::PathBuf;
+
+    use super::{OcrEngine, OcrError, OcrRequest};
+
+    /// Real pixel recogniser backed by the `ocrs` neural models.
+    ///
+    /// Model files (`text-detection.onnx`, `text-recognition.onnx`) are read
+    /// from `$ZNOTES_OCR_MODELS`, falling back to `models/` relative to the
+    /// process working directory. Missing models are reported as
+    /// [`OcrError::EngineUnavailable`] and degrade in the pipeline.
+    pub(super) struct OcrsEngine;
+
+    impl OcrEngine for OcrsEngine {
+        fn recognize(&self, request: &OcrRequest<'_>) -> Result<String, OcrError> {
+            let dir = std::env::var_os("ZNOTES_OCR_MODELS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("models"));
+            let detection_path = dir.join("text-detection.onnx");
+            let recognition_path = dir.join("text-recognition.onnx");
+            if !detection_path.exists() || !recognition_path.exists() {
+                return Err(OcrError::EngineUnavailable(format!(
+                    "OCR model files not found in {}",
+                    dir.display()
+                )));
+            }
+
+            let detection = rten::Model::load_file(&detection_path)
+                .map_err(|e| OcrError::Engine(e.to_string()))?;
+            let recognition = rten::Model::load_file(&recognition_path)
+                .map_err(|e| OcrError::Engine(e.to_string()))?;
+            let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
+                detection_model: Some(detection),
+                recognition_model: Some(recognition),
+                ..Default::default()
+            })
+            .map_err(|e| OcrError::Engine(e.to_string()))?;
+
+            let img = image::load_from_memory(request.bytes)
+                .map_err(|e| OcrError::Engine(e.to_string()))?
+                .into_rgb8();
+            let source = ocrs::ImageSource::from_bytes(img.as_raw(), img.dimensions())
+                .map_err(|e| OcrError::Engine(e.to_string()))?;
+            let input = engine
+                .prepare_input(source)
+                .map_err(|e| OcrError::Engine(e.to_string()))?;
+            engine
+                .get_text(&input)
+                .map_err(|e| OcrError::Engine(e.to_string()))
+        }
     }
-
-    let detection =
-        rten::Model::load_file(&detection_path).map_err(|e| OcrError::Engine(e.to_string()))?;
-    let recognition =
-        rten::Model::load_file(&recognition_path).map_err(|e| OcrError::Engine(e.to_string()))?;
-    let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
-        detection_model: Some(detection),
-        recognition_model: Some(recognition),
-        ..Default::default()
-    })
-    .map_err(|e| OcrError::Engine(e.to_string()))?;
-
-    let img = image::open(path)
-        .map_err(|e| OcrError::Engine(e.to_string()))?
-        .into_rgb8();
-    let source = ocrs::ImageSource::from_bytes(img.as_raw(), img.dimensions())
-        .map_err(|e| OcrError::Engine(e.to_string()))?;
-    let input = engine
-        .prepare_input(source)
-        .map_err(|e| OcrError::Engine(e.to_string()))?;
-    engine
-        .get_text(&input)
-        .map_err(|e| OcrError::Engine(e.to_string()))
 }
 
 /* -------------------------------------------------------------------------- */
