@@ -256,6 +256,74 @@ describe('table cells keep a pipe inside inline code', () => {
   });
 });
 
+/** Build a one-cell table document whose cell is one paragraph of *code* text. */
+function codeCellDoc(codeText: string): PMNode {
+  const cell = editorSchema.nodes.table_cell.create(null, [
+    editorSchema.nodes.paragraph.create(null, [
+      editorSchema.text(codeText, [editorSchema.marks.code.create()]),
+    ]),
+  ]);
+  return editorSchema.nodes.doc.create(null, [
+    editorSchema.nodes.table.create(null, [
+      editorSchema.nodes.table_row.create(null, [cell]),
+    ]),
+  ]);
+}
+
+describe('table cells keep a literal <br> inside inline code', () => {
+  it('does not escape a <br> that is code text, and is a fixed point', () => {
+    // Rich -> source: the code span's `<br>` must stay literal (escaping it
+    // would leave `a\<br>b` in the code, since code spans do not unescape).
+    const doc = codeCellDoc('a<br>b');
+    const once = editorDocToSourceMarkdown(doc).markdown;
+    expect(once).toBe(`| ${bt}a<br>b${bt} |\n| --- |\n`);
+
+    // ...and the reader must not split the cell on it either.
+    const back = sourceMarkdownToEditorDoc(once).doc;
+    expect(firstCellText(back)).toBe('a<br>b');
+    expect(editorDocToSourceMarkdown(back).markdown).toBe(once);
+  });
+
+  it('is a fixed point when read from source text', () => {
+    const input = `| A |\n| --- |\n| ${bt}a<br>b${bt} |\n`;
+    expect(markdownOf(input)).toBe(input);
+    expect(markdownOf(markdownOf(input))).toBe(input);
+    const cell = docOf(input).child(0).child(1).child(0);
+    expect(cell.textContent).toBe('a<br>b');
+  });
+
+  it('keeps a literal backslash before the <br> in code stable', () => {
+    const text = `a${bs()}<br>b`;
+    const doc = codeCellDoc(text);
+    const once = editorDocToSourceMarkdown(doc).markdown;
+    const back = sourceMarkdownToEditorDoc(once).doc;
+    expect(firstCellText(back)).toBe(text);
+    expect(editorDocToSourceMarkdown(back).markdown).toBe(once);
+  });
+
+  it('keeps a pipe and a <br> together inside code', () => {
+    const text = 'a|b<br>c';
+    const doc = codeCellDoc(text);
+    const once = editorDocToSourceMarkdown(doc).markdown;
+    const back = sourceMarkdownToEditorDoc(once).doc;
+    expect(firstCellText(back)).toBe(text);
+    expect(editorDocToSourceMarkdown(back).markdown).toBe(once);
+  });
+
+  it('still splits an unescaped <br> that is the block separator', () => {
+    // A code span elsewhere in the cell must not disable the separator.
+    const input = `| ${bt}a<br>b${bt}<br>tail |\n| --- |\n`;
+    const cell = sourceMarkdownToEditorDoc(input).doc.child(0).child(0).child(0);
+    const paragraph = cell.child(0);
+    // code(`a<br>b`), hard break, text `tail`
+    expect(paragraph.childCount).toBe(3);
+    expect(paragraph.child(0).marks.some((m) => m.type.name === 'code')).toBe(true);
+    expect(paragraph.child(0).textContent).toBe('a<br>b');
+    expect(paragraph.child(1).type.name).toBe('hard_break');
+    expect(paragraph.child(2).textContent).toBe('tail');
+  });
+});
+
 
 describe('raw HTML survives the source bridge', () => {
   it('writes an html block back verbatim instead of dropping it', () => {
@@ -320,5 +388,42 @@ describe('defensive bridge checks', () => {
 
     // A plainly faithful document never reports a round-trip issue.
     expect(editorDocToSourceMarkdown(docOf('# real heading\n')).issues).toEqual([]);
+  });
+});
+
+/**
+ * The lossy guard is reachable only after the document has been through the
+ * source bridge's own parser (N60 rework, option b).
+ *
+ * `sourceByDoc` — the map that supplies the original text the guard preserves —
+ * is filled by `sourceMarkdownToEditorDoc`, not by the production open path
+ * (`md/toEditor.ts`'s `markdownToEditorDoc`). These tests pin both halves of the
+ * documented limitation: the guard fires for a source-parsed document, and it
+ * cannot fire on the first entry for one the source parser never saw.
+ */
+describe('lossy guard reachability (documented limitation)', () => {
+  // `\*not em*` parses to the literal text `*not em*`; re-serializing drops the
+  // escape, so the spelling re-parses to live emphasis — a genuine loss.
+  const input = `${bs()}*not em*\n`;
+
+  it('reports a lossy round-trip for a document the source parser produced', () => {
+    const registered = docOf(input);
+    const result = editorDocToSourceMarkdown(registered);
+    // The guard keeps the original bytes and reports the degradation.
+    expect(result.markdown).toBe(input);
+    expect(result.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(true);
+  });
+
+  it('cannot report it on the first entry, for a document it never saw', () => {
+    // Rebuilding the document object makes one the bridge has never registered
+    // — exactly what the first entry into source mode sees, since a freshly
+    // opened note comes from `md/toEditor`, not this module. The guard stays
+    // inactive and the (lossy) serialized spelling is returned without a
+    // warning. This is the known limitation, pinned so it cannot drift.
+    const registered = docOf(input);
+    const unseen = editorSchema.nodes.doc.create(null, registered.content);
+    const result = editorDocToSourceMarkdown(unseen);
+    expect(result.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(false);
+    expect(result.markdown).toBe('*not em*\n');
   });
 });

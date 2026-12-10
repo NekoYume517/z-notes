@@ -107,6 +107,14 @@ type AttrSpec = { attrs?: Record<string, unknown> | null } | null | undefined;
  * check below uses to keep the original spelling instead of a lossy rewrite
  * (for a construct the shared N12 serializer cannot spell — see the module
  * docs).
+ *
+ * Scope caveat (N60 rework): only {@link sourceMarkdownToEditorDoc} fills this
+ * map. A note opened through the save adapter (`md/toEditor.ts`'s
+ * `markdownToEditorDoc`, the production open path) is therefore *not* in it, so
+ * on the first entry into source mode the bridge has no original text to fall
+ * back to and cannot report a lossy round-trip. The guard only becomes active
+ * once the document has been through this module's own parser — i.e. from the
+ * second entry into source mode on (see {@link editorDocToSourceMarkdown}).
  */
 const sourceByDoc = new WeakMap<PMNode, string>();
 
@@ -383,6 +391,63 @@ function cellToMarkdown(cell: PMNode): string {
 }
 
 /**
+ * Character ranges of the inline code spans in an already-serialized Markdown
+ * string, delimiters included.
+ *
+ * A code span is a run of N backticks, some content, then a matching run of
+ * exactly N backticks (CommonMark). The ranges are what let the cell reader tell
+ * a `<br>` that is *inside* a code span — which must survive verbatim, as code
+ * text, and must not split the cell — from the cell's own `<br>` separators and
+ * from a literal `<br>` in ordinary prose. An unmatched backtick run is not a
+ * code span and is left as literal text.
+ */
+function codeSpanRanges(text: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < text.length && text[runEnd] === '`') runEnd += 1;
+    const runLength = runEnd - i;
+    // Find the closing run of exactly the same length.
+    let k = runEnd;
+    let close = -1;
+    while (k < text.length) {
+      if (text[k] !== '`') {
+        k += 1;
+        continue;
+      }
+      let m = k;
+      while (m < text.length && text[m] === '`') m += 1;
+      if (m - k === runLength) {
+        close = m;
+        break;
+      }
+      k = m;
+    }
+    if (close === -1) {
+      // No matching closer: these backticks are literal text, not a code span.
+      i = runEnd;
+      continue;
+    }
+    ranges.push([i, close]);
+    i = close;
+  }
+  return ranges;
+}
+
+/** Whether `index` falls inside one of `ranges` (half-open `[start, end)`). */
+function inRanges(index: number, ranges: ReadonlyArray<[number, number]>): boolean {
+  for (const [start, end] of ranges) {
+    if (index >= start && index < end) return true;
+  }
+  return false;
+}
+
+/**
  * Escape `<br>` sequences that are *text*, not a cell's block separator.
  *
  * A GFM table cell cannot hold a newline, so the bridge joins a cell's blocks
@@ -392,12 +457,19 @@ function cellToMarkdown(cell: PMNode): string {
  * tells {@link splitCellSegments} not to split there, and `parseMarkdown` then
  * resolves `\<` back to a literal `<`, so the visible text is preserved.
  *
+ * A `<br>` inside an inline code span is *already* literal: a backslash there
+ * would not be removed by the inline parser (code spans do not process escapes),
+ * so escaping it corrupted the code text (`a<br>b` became `a\<br>b`). Code
+ * spans are therefore left untouched — see {@link codeSpanRanges}.
+ *
  * The backslash count follows the same rule as {@link escapeCell}'s pipe case:
  * to keep `r` literal backslashes in front of the `<`, write an odd run of
  * `2r + 1`, which the splitter skips and the inline parser halves back to `r`.
  */
 function escapeLiteralBr(value: string): string {
+  const codeSpans = codeSpanRanges(value);
   return value.replace(/<br\s*\/?>/gi, (match, offset: number, whole: string) => {
+    if (inRanges(offset, codeSpans)) return match;
     let backslashes = 0;
     let i = offset - 1;
     while (i >= 0 && whole[i] === '\\') {
@@ -758,13 +830,20 @@ function splitGfmRow(line: string): string[] {
  * {@link escapeLiteralBr} writes a literal `<br>` with an odd number of
  * backslashes in front of the `<`, which must stay text instead of becoming a
  * hard break; only an even run (normally none) marks a real separator.
+ *
+ * A `<br>` inside an inline code span is code text, never a separator: the
+ * reader must not split there (a backslash escape would not render either — see
+ * {@link codeSpanRanges}). This mirrors {@link escapeLiteralBr} so a literal
+ * `<br>` inside code is a fixed point in both directions.
  */
 function splitCellSegments(text: string): string[] {
   const matcher = /<br\s*\/?>/gi;
+  const codeSpans = codeSpanRanges(text);
   const segments: string[] = [];
   let last = 0;
   let match: RegExpExecArray | null;
   while ((match = matcher.exec(text)) !== null) {
+    if (inRanges(match.index, codeSpans)) continue;
     let backslashes = 0;
     let i = match.index - 1;
     while (i >= 0 && text[i] === '\\') {
@@ -818,6 +897,20 @@ export function editorDocToSourceMarkdown(doc: PMNode): MarkdownResult {
   // described, verify that the produced spelling re-parses to the same
   // document; when it does not, keep the original text untouched and report
   // the degradation instead of letting the switch rewrite the note.
+  //
+  // Known limitation (N60 rework, option b — documented rather than fixed):
+  // `original` is only known for a document {@link sourceMarkdownToEditorDoc}
+  // parsed. The production open path (`md/toEditor.ts`'s `markdownToEditorDoc`)
+  // never registers here, so the *first* entry into source mode on a freshly
+  // opened note cannot see the original spelling and therefore cannot warn. The
+  // guard becomes active from the second entry on, once a source round-trip (or
+  // the draft preview) has produced a registered document. Making it fire on
+  // the first entry is deliberately rejected: without the original bytes the
+  // bridge would have nothing to preserve, and an origin-agnostic
+  // `sameDocument(doc, markdown)` test would also misfire on every note whose
+  // rich document came from the save adapter, which *intentionally* degrades
+  // task lists and tables to text (a schema down-conversion, not a byte loss).
+  // See docs/ARCHITECTURE.md §5.4 and the regression test that pins this.
   const original = sourceByDoc.get(doc);
   if (original !== undefined && !sameDocument(doc, markdown)) {
     issues.push({ kind: 'lossy_roundtrip', name: '部分结构', text: markdown });
