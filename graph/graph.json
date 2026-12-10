@@ -1691,15 +1691,16 @@
       "id": "N69",
       "title": "服务端加密存档与设备副本",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "本地为主副本，服务端存加密快照，WebSocket 实时同步，离线可用",
       "contract": "客户端用用户密钥加密整库快照后上传（服务端不可解密）；服务端按 用户+设备 保存加密包与版本号，保留最近 N 个版本；**文档归属**：documents 记录所属用户，WS 与 HTTP 读写一律校验归属，跨用户返回 404/403；新设备加入时用一次性密钥信封下发主密钥；任一设备可下载并解密还原为本地库；服务端只有密文与元数据；补测试：加密上传后服务端读不出明文、换设备还原内容一致、旧版本回滚可用、跨用户访问被拒",
       "files": [
         "apps/server/src/archive.rs",
-        "crates/znotes-sync/src/crypto.rs",
         "apps/server/src/store.rs",
         "apps/server/src/ws.rs",
-        "apps/desktop/src/lib/features/sync/**"
+        "apps/server/src/lib.rs",
+        "crates/znotes-sync/src/crypto.rs",
+        "apps/server/tests/archive.rs"
       ],
       "readonly": [],
       "deps": [
@@ -1709,7 +1710,7 @@
       ],
       "accept": "cargo test -p znotes-server && cargo test -p znotes-sync",
       "commit": "",
-      "note": "图外任务（用户新需求）"
+      "note": "派发（收窄到服务端/加密，不含 desktop sync）"
     },
     {
       "id": "N70",
