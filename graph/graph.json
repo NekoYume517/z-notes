@@ -668,7 +668,7 @@
       "id": "N26",
       "title": "迷你捕获窗口与每日笔记",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现全局快捷键唤起捕获窗口并写入收件箱/每日笔记",
       "contract": "全局快捷键唤起迷你窗口；按键到可输入 ≤200ms；内容写入 inbox；每日笔记按日期模板创建",
       "files": [
@@ -687,7 +687,7 @@
       ],
       "accept": "pnpm vitest run src/lib/features/capture",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 38f837f：迷你窗口（520×160 无边框置顶）+ Ctrl+Alt+N 全局快捷键、一次捕获=一篇笔记落入 inbox、每日笔记同日复用；daily 7 passed、capture 10 passed；越界新增 capture.html 与 vite.config 多页入口（已报备）",
       "parent": "N8"
     },
     {
