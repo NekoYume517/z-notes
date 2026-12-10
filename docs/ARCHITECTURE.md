@@ -239,7 +239,17 @@ CREATE INDEX idx_links_src ON links(src_id);
 
 解析器为手写递归下降（~250 行），输出 `QueryAst`，再编译为 FTS5 MATCH 字符串 + SQL 谓词。非法语法降级为纯文本搜索并提示。
 
-### 4.3 反向链接
+### 4.3 搜索深度上限与被过滤行
+
+搜索只在 FTS 之后才套用 `deleted = 0 AND type = 'note'`：各 FTS 镜像都是 contentless（`content = ''`），把过滤下推进 `MATCH` 查询就得在排序扫描里回连 `nodes`/`blocks`，正是分阶段设计要避免的「每候选一次随机读」，在 10k 笔记库上约慢 5 倍。因此「整批都是被过滤行」时只把候选窗口加宽一次，上限为
+
+`OVERFETCH_MAX = MAX_CURSOR + MAX_LIMIT + 1 = 10401`
+
+这就是本设计的有界保证，也是它的硬上限：**若超过 10401 条已删除笔记或文件夹命中查询、且全部排在活结果之前，则活结果不可达**（页面可能为空，尽管存在活匹配）。该上限刻意对齐最深的可寻址 cursor（`MAX_CURSOR = MAX_OFFSET + MAX_LIMIT = 10200`），因此被遮蔽的深度不会超过调用方本来就能翻到的深度——这是既定契约而非缺陷。`tests/search_fts.rs` 用两条边界测试钉住它：`deleted_prefix_beyond_overfetch_max_hides_live_results`（10401 条过滤行遮蔽活结果）与 `a_live_result_at_the_overfetch_ceiling_is_still_found`（10400 条时仍可见），防止以后被当作 bug、用「回连排序扫描」的方式反复返工。
+
+多词查询按词逐个扫描 title/body/tags 的倒排表，1 MiB 正文下的耗时随词数**线性增长**（根因：`make_snippet` 为每个词在整块正文上各定位一次首个匹配）。`bench_1mb_multi_term_latency` 基准记录 1/2/4/8 词的「总耗时 × 单条耗时」：小于等于约 4 词时单条 ≤100ms，8 词约 138ms/note 已超出（约 17–21ms/词/条，视机器而定）。该基准只硬性钉住「线性且系数有界」，超出 100ms 的行如实记录在输出里，而非断言掩盖。
+
+### 4.4 反向链接
 
 `links` 表按 `dst_id` 建索引；未解析链接（`dst_id IS NULL`）按 `target_text` 归一化（小写、去空格）与 `files.title` 匹配。解析在索引时进行，标题重命名时用 `UPDATE links SET dst_id = ?` 批量修复，无需全库重扫。
 

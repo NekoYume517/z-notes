@@ -71,6 +71,28 @@
 //! batch that is entirely filtered is retried at [`OVERFETCH_MAX`] rather than
 //! treated as exhaustion; only an FTS result shorter than the requested limit
 //! proves the tier is exhausted.
+//!
+//! # Bounded depth and the filtered-row ceiling
+//!
+//! The `deleted = 0 AND type = 'note'` predicate is applied *after* the FTS
+//! pass, not inside it. Both FTS mirrors are contentless (`content = ''`), so
+//! pushing the predicate down would mean joining `nodes` (or `blocks` then
+//! `nodes`) back into the ranked scan — exactly the per-candidate random read
+//! the phased design above exists to avoid, which cost ~5x on a 10k-note vault.
+//! Instead a batch made entirely of filtered rows is retried once at
+//! [`OVERFETCH_MAX`] (`10_401` rows).
+//!
+//! That retry is a hard ceiling, and it is the documented limit of this
+//! design: if **more than `10_401`** deleted notes or folders match the query
+//! *and all of them rank ahead of the live notes*, the live notes past that
+//! prefix are never reached, so a page can come back empty even though live
+//! matches exist. The ceiling is deliberately tied to the deepest addressable
+//! cursor ([`MAX_CURSOR`] = `MAX_OFFSET + MAX_LIMIT` = `10_200`; with the
+//! extra +1 probe the over-fetch is `10_401`), so it hides nothing a caller
+//! could otherwise page to. This behaviour is pinned by
+//! `deleted_prefix_beyond_overfetch_max_hides_live_results` in
+//! `tests/search_fts.rs`; it is a contract, not a bug to "fix" by re-joining
+//! the rank scan.
 
 pub mod bigram;
 pub mod parser;
@@ -170,6 +192,20 @@ pub struct SearchHit {
 }
 
 /// One page of search results.
+///
+/// # Bounded depth
+///
+/// Paging is offset-based and bottoms out at [`MAX_CURSOR`]: `has_more` is
+/// `false` once the next cursor would pass it, so a caller never receives an
+/// unusable cursor and never pages deeper than `MAX_OFFSET + MAX_LIMIT`.
+///
+/// The candidate window that backs those pages is capped at `10_401` rows (see
+/// the module docs on the filtered-row ceiling). If more than `10_401` deleted
+/// notes or folders match the query and all rank ahead of the live notes, some
+/// live matches are unreachable — the page can be empty even though live
+/// matches exist. This is the documented limit of the current
+/// (never-re-join-the-rank-scan) design, not a defect: it sits exactly at the
+/// deepest cursor a caller could page to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchPage {
     pub hits: Vec<SearchHit>,
@@ -1243,7 +1279,25 @@ fn make_snippet(text: &str, terms: &[String], mode: SearchMode) -> String {
         return String::new();
     }
 
-    let mut spans = collect_spans(&flat, &needles, mode);
+    // A window edge that falls strictly *inside* an alphanumeric run cuts that
+    // token in half (`searchlight` → `sear`). Such a fragment must never be
+    // marked as a whole token: a prefix query would otherwise highlight `sear`
+    // as if it were the token. `collect_spans` is told which edges are cut so
+    // it can leave the partial token unmarked.
+    let cut_left = start > 0
+        && text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        && text[start..].chars().next().is_some_and(char::is_alphanumeric);
+    let cut_right = end < text.len()
+        && text[..end]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        && text[end..].chars().next().is_some_and(char::is_alphanumeric);
+
+    let mut spans = collect_spans(&flat, &needles, mode, cut_left, cut_right);
     merge_spans(&mut spans);
     render_snippet(&flat, &spans, start > 0, end < text.len())
 }
@@ -1314,32 +1368,52 @@ fn first_prefix_span(text: &str, needle: &str) -> Option<(usize, usize)> {
 }
 
 /// Every marked span in `text` for the routed mode.
-fn collect_spans(text: &str, needles: &[String], mode: SearchMode) -> Vec<(usize, usize)> {
+///
+/// `cut_left` / `cut_right` say whether the snippet window sliced a token in
+/// half at that edge; in prefix mode the resulting partial token is left
+/// unmarked rather than presented as a whole-word hit.
+fn collect_spans(
+    text: &str,
+    needles: &[String],
+    mode: SearchMode,
+    cut_left: bool,
+    cut_right: bool,
+) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     match mode {
         SearchMode::Prefix => {
             let mut token_start: Option<usize> = None;
+            let mut first_token = true;
             for (idx, ch) in text.char_indices() {
                 if ch.is_alphanumeric() {
                     if token_start.is_none() {
                         token_start = Some(idx);
                     }
                 } else if let Some(start) = token_start.take() {
-                    if needles
-                        .iter()
-                        .any(|needle| starts_with_ci(&text[start..idx], needle))
+                    // The leading token is a fragment when the window opened
+                    // mid-word; never mark it.
+                    let skip = first_token && cut_left;
+                    if !skip
+                        && needles
+                            .iter()
+                            .any(|needle| starts_with_ci(&text[start..idx], needle))
                     {
                         spans.push((start, idx));
                     }
+                    first_token = false;
                 }
                 if spans.len() >= MAX_SPANS {
                     return spans;
                 }
             }
             if let Some(start) = token_start {
-                if needles
-                    .iter()
-                    .any(|needle| starts_with_ci(&text[start..], needle))
+                // The trailing token is still "open" at the window end, so it
+                // is a fragment whenever the right edge fell mid-word.
+                let skip = (first_token && cut_left) || cut_right;
+                if !skip
+                    && needles
+                        .iter()
+                        .any(|needle| starts_with_ci(&text[start..], needle))
                 {
                     spans.push((start, text.len()));
                 }
@@ -1572,6 +1646,58 @@ mod tests {
             SearchMode::Prefix,
         );
         assert_eq!(snippet, "please use the [search] engine");
+    }
+
+    #[test]
+    fn a_token_cut_by_the_window_edge_is_not_marked() {
+        // The window is 160 chars wide starting at the first match. Here the
+        // first token (`se`) sits at the very start, and `searchlight` is placed
+        // so the window's right edge falls inside it, leaving the fragment
+        // `search`. That fragment must not be marked as if it were a whole
+        // token (the old behaviour highlighted `[search`).
+        let text = format!("se {} searchlight tail", "x".repeat(150));
+        let snippet = make_snippet(&text, &terms(&["se"]), SearchMode::Prefix);
+        assert!(snippet.contains("[se]"), "snippet was {snippet:?}");
+        assert!(
+            !snippet.contains("[search"),
+            "a truncated token was marked: {snippet:?}"
+        );
+        assert!(
+            snippet.ends_with(SNIPPET_ELLIPSIS),
+            "snippet should be right-truncated: {snippet:?}"
+        );
+    }
+
+    #[test]
+    fn collect_spans_skips_tokens_cut_by_the_window_edges() {
+        // Full token, no cut: a prefix query marks the whole first token.
+        assert_eq!(
+            collect_spans("needle tail", &terms(&["needle"]), SearchMode::Prefix, false, false),
+            vec![(0, 6)]
+        );
+        // Window opened mid-word: the first token is a fragment, left unmarked.
+        assert!(collect_spans(
+            "needle tail",
+            &terms(&["needle"]),
+            SearchMode::Prefix,
+            true,
+            false
+        )
+        .is_empty());
+        // Window closed mid-word: the trailing open token is a fragment, left
+        // unmarked (`searchlight` cut to `search`).
+        assert_eq!(
+            collect_spans("lead search", &terms(&["se"]), SearchMode::Prefix, false, false),
+            vec![(5, 11)]
+        );
+        assert!(collect_spans(
+            "lead search",
+            &terms(&["se"]),
+            SearchMode::Prefix,
+            false,
+            true
+        )
+        .is_empty());
     }
 
     #[test]

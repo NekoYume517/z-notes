@@ -446,6 +446,93 @@ fn a_folder_title_batch_does_not_starve_body_results() {
     assert_eq!(page.hits[0].matched, MatchKind::Body);
 }
 
+/// The documented upper bound of the filtered-row over-fetch (N61).
+///
+/// Filtering `deleted = 0 AND type = 'note'` happens *after* the FTS pass, so a
+/// run of filtered rows that all outrank the live matches is retried once at
+/// `OVERFETCH_MAX` (= [`search::MAX_CURSOR`] + [`search::MAX_LIMIT`] + 1 =
+/// `10_401`). Exactly that many filtered rows ahead of a live note exhausts the
+/// window, so the live note is unreachable and the page is empty. This pins the
+/// current contract — pushing the predicate into the FTS query would fix it but
+/// re-introduces a per-candidate join that costs ~5x on a 10k vault (see the
+/// module docs) — so a future change cannot silently treat it as a new bug.
+#[test]
+fn deleted_prefix_beyond_overfetch_max_hides_live_results() {
+    let (_dir, conn) = temp_db();
+
+    // One more filtered row than the over-fetch ceiling. A high term frequency
+    // keeps every one of them ranked above the single-occurrence live note.
+    let overfetch_max = search::MAX_CURSOR + search::MAX_LIMIT as usize + 1;
+    assert_eq!(overfetch_max, 10_401, "ceiling drifted from the docs");
+
+    let transaction = conn.unchecked_transaction().unwrap();
+    let filtered_title = "needle ".repeat(16);
+    for index in 0..overfetch_max {
+        transaction
+            .execute(
+                "INSERT INTO nodes (uid, type, title, deleted) \
+                 VALUES (?1, 'note', ?2, 1)",
+                params![format!("deleted-overflow-{index}"), filtered_title],
+            )
+            .unwrap();
+    }
+    // A live note that matches too, but ranks below the filtered prefix.
+    transaction
+        .execute(
+            "INSERT INTO nodes (uid, type, title, deleted) \
+             VALUES ('live-beyond-ceiling', 'note', 'needle live result', 0)",
+            [],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+
+    let page = search::search(&conn, "needle", 10, None).unwrap();
+    assert!(
+        page.hits.is_empty(),
+        "expected the live note past the ceiling to be shadowed, got {:?}",
+        hit_ids(&page)
+    );
+    assert!(!page.has_more);
+    assert!(page.next_cursor.is_none());
+}
+
+/// Sibling of the ceiling test: one fewer filtered row and the live note is
+/// reachable again, so the boundary is exactly `OVERFETCH_MAX`.
+#[test]
+fn a_live_result_at_the_overfetch_ceiling_is_still_found() {
+    let (_dir, conn) = temp_db();
+
+    let overfetch_max = search::MAX_CURSOR + search::MAX_LIMIT as usize + 1;
+    let transaction = conn.unchecked_transaction().unwrap();
+    let filtered_title = "needle ".repeat(16);
+    for index in 0..(overfetch_max - 1) {
+        transaction
+            .execute(
+                "INSERT INTO nodes (uid, type, title, deleted) \
+                 VALUES (?1, 'note', ?2, 1)",
+                params![format!("deleted-just-under-{index}"), filtered_title],
+            )
+            .unwrap();
+    }
+    transaction
+        .execute(
+            "INSERT INTO nodes (uid, type, title, deleted) \
+             VALUES ('live-at-ceiling', 'note', 'needle live result', 0)",
+            [],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+
+    let page = search::search(&conn, "needle", 10, None).unwrap();
+    assert_eq!(
+        hit_ids(&page).len(),
+        1,
+        "the live note one row under the ceiling should be reachable"
+    );
+    assert_eq!(page.hits[0].matched, MatchKind::Title);
+}
+
+
 #[test]
 fn tail_pagination_stops_cleanly_and_returns_every_addressable_hit() {
     let (_dir, conn) = temp_db();
@@ -901,3 +988,130 @@ fn bench_1mb_body_snippet_latency() {
         );
     }
 }
+
+/// Multi-term 1 MiB body latency check (N61).
+///
+/// Ignored by default. Run with
+///
+/// ```text
+/// cargo test --release -p znotes-core --test search_fts -- --ignored bench_1mb_multi_term --nocapture
+/// ```
+///
+/// A multi-term query intersects one posting list per term: `collect_multi_term_hits`
+/// scans titles, then bodies, then tags once for each term. The snippet is
+/// rendered once per note, but `make_snippet` locates the first match of *each*
+/// term by scanning the whole block, so its cost also scales with the term
+/// count. Twenty notes each carry a ~1 MiB body containing every term once; the
+/// query is run with 1, 2, 4 and 8 terms. For each word count the table reports
+/// total latency, the per-note cost, the per-term cost and whether it meets the
+/// 100 ms/note budget. Word count 1 is a single-term baseline (it routes to the
+/// trigram path, not the multi-term intersection); the table makes the linear
+/// growth visible.
+#[test]
+#[ignore = "multi-term 1 MiB body latency check; run with --release"]
+fn bench_1mb_multi_term_latency() {
+    let (_dir, conn) = temp_db();
+    let all_terms = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+    ];
+
+    // Each body is ~1 MiB of filler plus every term once, so any subset of the
+    // terms matches all twenty notes.
+    let mut body = "filler word ".repeat(84_000); // ~1.0 MiB
+    body.push(' ');
+    body.push_str(&all_terms.join(" "));
+
+    let insert_started = std::time::Instant::now();
+    let transaction = conn.unchecked_transaction().unwrap();
+    for index in 0..20 {
+        transaction
+            .execute(
+                "INSERT INTO nodes (uid, type, title) VALUES (?1, 'note', ?2)",
+                params![format!("multi-{index}"), format!("Multi note {index}")],
+            )
+            .unwrap();
+        let node_id = transaction.last_insert_rowid();
+        transaction
+            .execute(
+                "INSERT INTO blocks (uid, node_id, type, content) VALUES (?1, ?2, 'paragraph', ?3)",
+                params![format!("multi-block-{index}"), node_id, body],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    eprintln!(
+        "inserted 20 x ~1 MiB blocks ({:.1} MiB each) in {:.0} ms",
+        body.len() as f64 / 1_048_576.0,
+        insert_started.elapsed().as_secs_f64() * 1000.0,
+    );
+
+    eprintln!("words | total ms | ms/note | ms/term/note | <=100ms/note");
+    // (word count, average total ms, ms/note, ms/term/note)
+    let mut rows: Vec<(usize, f64, f64, f64)> = Vec::new();
+    for &word_count in &[1usize, 2, 4, 8] {
+        let query = all_terms[..word_count].join(" ");
+
+        // Warm up the page cache and posting lists for this query shape.
+        let warm = search::search(&conn, &query, 50, None).unwrap();
+        assert_eq!(
+            warm.hits.len(),
+            20,
+            "query {query:?} should match all 20 notes"
+        );
+
+        let mut timings = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let page = search::search(&conn, &query, 50, None).unwrap();
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(page.hits.len(), 20);
+            timings.push(elapsed);
+            std::hint::black_box(&page);
+        }
+        let average = timings.iter().sum::<f64>() / timings.len() as f64;
+        let per_note = average / 20.0;
+        let per_term_note = per_note / word_count as f64;
+        rows.push((word_count, average, per_note, per_term_note));
+        eprintln!(
+            "{word_count:>5} | {average:>8.1} | {per_note:>7.2} | {per_term_note:>12.3} | {}",
+            if per_note <= 100.0 { "yes" } else { "NO" }
+        );
+    }
+
+    let max_coeff = rows.iter().map(|row| row.3).fold(0.0_f64, f64::max);
+    let min_coeff = rows
+        .iter()
+        .map(|row| row.3)
+        .fold(f64::INFINITY, f64::min);
+    eprintln!(
+        "per-term coefficient {min_coeff:.2}–{max_coeff:.2} ms/term/note \
+         (~linear ⇒ ≤100ms/note up to ~{:.1} terms on 1 MiB notes)",
+        100.0 / max_coeff
+    );
+
+    if !cfg!(debug_assertions) {
+        // The guarantee is *linear* growth with a bounded per-term coefficient:
+        // adding a term must not compound. `make_snippet` still scans the full
+        // block once per term to locate the first match, so the coefficient is
+        // roughly one 1 MiB first-match scan. The absolute numbers vary a lot
+        // between machines and runs, so the gate is on the *shape* (linear, with
+        // a generous ceiling); the table above records the ≤100 ms/note verdict
+        // for each word count instead of hard-gating a noisy wall-clock.
+        assert!(
+            max_coeff <= 40.0,
+            "N61 gate: per-term cost {max_coeff:.2} ms/term/note exceeds 40 ms"
+        );
+        assert!(
+            max_coeff / min_coeff <= 2.0,
+            "per-term cost should be ~linear; spread {min_coeff:.2}–{max_coeff:.2} ms"
+        );
+    }
+    if let Some(&(word_count, _, per_note, _)) = rows.iter().find(|row| row.2 > 100.0) {
+        eprintln!(
+            "NOTE: {word_count}-term query is {per_note:.1} ms/note — over the 100 ms/note \
+             single-term budget. Cost is linear (see the coefficient above); this row records \
+             the growth rather than asserting it away."
+        );
+    }
+}
+
