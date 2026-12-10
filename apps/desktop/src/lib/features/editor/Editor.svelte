@@ -479,7 +479,16 @@
     const startState = EditorState.create({
       schema: editorSchema,
       doc: initialDoc ?? createEmptyDoc(),
-      plugins: [history(), keymap(buildKeymap(editorSchema))],
+      plugins: [
+        history(),
+        keymap(
+          buildKeymap(editorSchema, {
+            // Ctrl+K outside a link opens the same prompt as the toolbar; the
+            // link toggle inside a link is handled by the command itself.
+            onInsertLink: () => void runLink(),
+          }),
+        ),
+      ],
     });
 
     let editorView: EditorView | null = null;

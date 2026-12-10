@@ -20,6 +20,7 @@
   import { onMount } from 'svelte';
 
   import {
+    isHexColor,
     isPromptValuesSubmittable,
     promptKeyAction,
     type ResolvedPromptConfig,
@@ -59,6 +60,18 @@
   let controls = $state<(HTMLInputElement | HTMLSelectElement | HTMLButtonElement | null)[]>([]);
 
   const submittable = $derived(isPromptValuesSubmittable(config, values));
+
+  /**
+   * Value shown in the custom-colour picker. A palette colour selected through
+   * a swatch also lands here (so the picker tracks the current choice); the
+   * picker itself is only *marked* selected for colours outside the palette.
+   */
+  const customColor = $derived(isHexColor(values[0]) ? values[0] : '#000000');
+
+  /** True when the current value came from the custom picker, not the palette. */
+  const customSelected = $derived(
+    values[0] !== '' && !(config.swatches ?? []).includes(values[0]),
+  );
 
   function compositionGraceActive(): boolean {
     return composing || Date.now() < ignoreEnterUntil;
@@ -267,6 +280,20 @@
               onclick={() => pickPrimary(swatch)}
             ></button>
           {/each}
+          <label
+            class="dialog-custom"
+            class:selected={customSelected}
+            title="自定义颜色"
+          >
+            <input
+              type="color"
+              class="dialog-color"
+              value={customColor}
+              aria-label="自定义颜色"
+              oninput={(event) => pickPrimary(event.currentTarget.value)}
+            />
+            <span class="dialog-custom-label">自定义</span>
+          </label>
         </div>
       {:else if config.control === 'select'}
         {#if config.label}
@@ -453,6 +480,43 @@
   .dialog-swatch.selected {
     outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring);
     outline-offset: var(--focus-ring-offset, 2px);
+  }
+
+  .dialog-custom {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1, 4px);
+    height: 24px;
+    padding: 0 var(--space-1, 4px);
+    border: var(--border-width, 1px) solid var(--color-border-strong);
+    border-radius: var(--radius-pill, 999px);
+    background: var(--color-surface);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs, 11px);
+    cursor: pointer;
+  }
+
+  .dialog-custom.selected {
+    outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset, 2px);
+  }
+
+  .dialog-color {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .dialog-color:focus-visible {
+    outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset, 2px);
+  }
+
+  .dialog-custom-label {
+    white-space: nowrap;
   }
 
   .dialog-swatch:focus-visible {

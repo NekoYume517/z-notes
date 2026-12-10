@@ -329,6 +329,43 @@ describe('Dialog value contract', () => {
     expect(h.confirmed).toEqual([['#111111']]);
   });
 
+  it('submits a custom colour picked outside the palette', () => {
+    const h = mountDialog({
+      title: '设置标签颜色',
+      label: '颜色',
+      swatches: ['#111111', '#222222'],
+      confirmLabel: '应用',
+    });
+    cleanup = h.destroy;
+    const custom = h.target.querySelector<HTMLInputElement>('input.dialog-color');
+    expect(custom).not.toBeNull();
+
+    type(custom!, '#123456');
+    expect(h.confirmButton().disabled).toBe(false);
+
+    flushSync(() => h.confirmButton().click());
+    expect(h.confirmed).toEqual([['#123456']]);
+  });
+
+  it('keeps a prefilled colour outside the palette and submits it unchanged', () => {
+    const h = mountDialog({
+      title: '设置标签颜色',
+      label: '颜色',
+      initialValue: '#abcdef',
+      swatches: ['#111111'],
+      confirmLabel: '应用',
+    });
+    cleanup = h.destroy;
+    const custom = h.target.querySelector<HTMLInputElement>('input.dialog-color');
+
+    // The prefill survived resolvePromptConfig and is visible in the picker.
+    expect(custom?.value).toBe('#abcdef');
+    expect(h.confirmButton().disabled).toBe(false);
+
+    flushSync(() => h.confirmButton().click());
+    expect(h.confirmed).toEqual([['#abcdef']]);
+  });
+
   it('cancels from the cancel button', () => {
     const h = mountDialog({ title: '重命名', initialValue: '旧名', confirmLabel: '重命名' });
     cleanup = h.destroy;

@@ -121,13 +121,15 @@ describe('resolvePromptConfig', () => {
     expect(config.initialValue).toBe('');
   });
 
-  it('falls back to "no colour" for a swatch prefill outside the palette', () => {
+  it('keeps a swatch prefill outside the palette instead of resetting it', () => {
     const config = resolvePromptConfig({
       title: '设置标签颜色',
       initialValue: '#ffffff',
       swatches: ['#111111'],
     });
-    expect(config.initialValue).toBe('');
+    // The custom-colour entry represents this value, so reopening the prompt
+    // must not silently drop the colour the user already chose.
+    expect(config.initialValue).toBe('#ffffff');
   });
 });
 
@@ -158,14 +160,18 @@ describe('isPromptSubmittable', () => {
     expect(isPromptSubmittable(select, '3')).toBe(false);
   });
 
-  it('accepts "no colour" or a palette entry for a swatch prompt', () => {
+  it('accepts "no colour", a palette entry, or a custom hex for a swatch prompt', () => {
     const swatch = resolvePromptConfig({
       title: '颜色',
       swatches: ['#111111', '#222222'],
     });
     expect(isPromptSubmittable(swatch, '')).toBe(true);
     expect(isPromptSubmittable(swatch, '#111111')).toBe(true);
-    expect(isPromptSubmittable(swatch, '#333333')).toBe(false);
+    // Outside the palette is still a real colour thanks to the custom entry.
+    expect(isPromptSubmittable(swatch, '#333333')).toBe(true);
+    expect(isPromptSubmittable(swatch, '#abc')).toBe(true);
+    expect(isPromptSubmittable(swatch, '#12345')).toBe(false);
+    expect(isPromptSubmittable(swatch, 'red')).toBe(false);
   });
 });
 

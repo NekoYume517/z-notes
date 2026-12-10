@@ -3,11 +3,11 @@
  *
  * Each factory returns a ProseMirror `Command`. Bold/italic/strike/inline-code
  * reuse `toggleMark` from prosemirror-commands; the link commands are custom so
- * the toolbar can apply a known href and the Ctrl+K handler can remove an
- * existing link.
+ * Ctrl+K can remove an existing link and ask the host to open its insert-link
+ * dialog when the cursor is outside one.
  */
 import { toggleMark } from 'prosemirror-commands';
-import type { Schema } from 'prosemirror-model';
+import type { Mark, ResolvedPos, Schema } from 'prosemirror-model';
 import type { Command, EditorState } from 'prosemirror-state';
 
 export function toggleBold(schema: Schema): Command {
@@ -26,23 +26,63 @@ export function toggleInlineCode(schema: Schema): Command {
   return toggleMark(schema.marks.code);
 }
 
-/** Apply a `link` mark with the given href to the current (non-empty) selection. */
-export function applyLink(schema: Schema, href: string, title: string | null = null): Command {
-  return (state, dispatch) => {
-    const { from, to, empty } = state.selection;
-    if (empty) return false;
-    const mark = schema.marks.link.create({ href, title });
-    if (dispatch) dispatch(state.tr.addMark(from, to, mark));
-    return true;
+/**
+ * Extent of the contiguous run of text carrying `mark` around a collapsed
+ * cursor, or `null` when the cursor is not inside such a run.
+ *
+ * Ctrl+K inside a link has an empty selection, and `removeMark` on an empty
+ * range does nothing — so the command has to expand to the whole linked run.
+ * Adjacent children are merged only when they carry the *same* mark (a
+ * different href is a separate link and must stay intact).
+ */
+function linkRunAround($pos: ResolvedPos, mark: Mark): { from: number; to: number } | null {
+  const parent = $pos.parent;
+  if (!parent.isTextblock) return null;
+
+  const carries = (index: number): boolean => {
+    const child = parent.child(index);
+    return child.isText && mark.isInSet(child.marks) != null;
   };
+
+  // At a child boundary `$pos.index` points after the cursor; prefer the text
+  // before it when it belongs to the same link, so a cursor at the end of a
+  // link still unlinks that link rather than the next, different one.
+  let index = $pos.index();
+  if ($pos.textOffset === 0 && index > 0 && carries(index - 1)) index -= 1;
+  if (!carries(index)) return null;
+
+  let start = index;
+  let end = index;
+  while (start > 0 && carries(start - 1)) start -= 1;
+  while (end < parent.childCount - 1 && carries(end + 1)) end += 1;
+
+  let from = $pos.start();
+  for (let i = 0; i < start; i += 1) from += parent.child(i).nodeSize;
+  let to = from;
+  for (let i = start; i <= end; i += 1) to += parent.child(i).nodeSize;
+
+  return { from, to };
 }
 
-/** Remove any `link` mark from the current selection. */
+/**
+ * Remove the `link` mark from the selection, or — for a collapsed cursor — from
+ * the linked run around it (Ctrl+K inside a link).
+ */
 export function removeLink(schema: Schema): Command {
   return (state, dispatch) => {
+    const type = schema.marks.link;
     const { from, to, empty } = state.selection;
-    if (empty) return false;
-    if (dispatch) dispatch(state.tr.removeMark(from, to, schema.marks.link));
+
+    if (!empty) {
+      if (dispatch) dispatch(state.tr.removeMark(from, to, type));
+      return true;
+    }
+
+    const mark = type.isInSet(state.selection.$from.marks());
+    if (!mark) return false;
+    const run = linkRunAround(state.selection.$from, mark);
+    if (!run) return false;
+    if (dispatch) dispatch(state.tr.removeMark(run.from, run.to, type));
     return true;
   };
 }
@@ -55,13 +95,22 @@ export function isSelectionInLink(state: EditorState, schema: Schema): boolean {
 }
 
 /**
- * Keymap command for Ctrl/Cmd-K: unlink when the cursor is already in a link,
- * otherwise report "not handled" so the editor UI can prompt for a URL.
+ * Keymap command for Ctrl/Cmd-K: unlink when the cursor is already in a link;
+ * otherwise hand control to `onInsert`, which opens the insert-link dialog.
+ *
+ * `onInsert` only fires on a real dispatch — a can-apply check (no dispatch)
+ * must not open a dialog. Without the callback the command reports "not
+ * handled", preserving the old contract for callers that only want toggling.
  */
-export function toggleLink(schema: Schema): Command {
+export function toggleLink(schema: Schema, onInsert?: () => void): Command {
   return (state, dispatch, view) => {
     if (isSelectionInLink(state, schema)) {
       return removeLink(schema)(state, dispatch, view);
+    }
+    if (dispatch && onInsert) {
+      onInsert();
+      // Handled: the keymap must not let Ctrl+K fall through to the browser.
+      return true;
     }
     return false;
   };

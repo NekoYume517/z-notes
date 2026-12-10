@@ -7,7 +7,8 @@
  *
  * Shortcuts:
  *   Mod-b / Mod-i / Mod-u        bold / italic / strike
- *   Mod-k                        toggle link (unlink when inside one)
+ *   Mod-k                        toggle link (unlink inside one, else ask
+ *                                the host to open its insert-link dialog)
  *   Mod-Shift-1 … Mod-Shift-6    heading level 1 … 6
  *   Mod-Shift-7 / 8 / 9          ordered / bullet / task list
  *   Tab / Shift-Tab              sink / lift list item
@@ -57,14 +58,23 @@ export const REQUIRED_KEYMAP_KEYS = [
   'Mod-Enter',
 ] as const;
 
-export function buildKeymap(schema: Schema): Record<string, Command> {
+/** Host hooks the keymap needs; omitted in pure command tests. */
+export interface KeymapHandlers {
+  /** Ctrl/Cmd-K outside a link: open the editor's insert-link prompt. */
+  onInsertLink?: () => void;
+}
+
+export function buildKeymap(
+  schema: Schema,
+  handlers: KeymapHandlers = {},
+): Record<string, Command> {
   return {
     'Mod-b': toggleBold(schema),
     'Mod-i': toggleItalic(schema),
     // Ctrl+U is offered as the strikethrough accelerator (the schema models
     // `strike`, not underline).
     'Mod-u': toggleStrike(schema),
-    'Mod-k': toggleLink(schema),
+    'Mod-k': toggleLink(schema, handlers.onInsertLink),
     'Mod-Shift-1': setHeading(schema, 1),
     'Mod-Shift-2': setHeading(schema, 2),
     'Mod-Shift-3': setHeading(schema, 3),

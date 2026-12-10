@@ -12,7 +12,7 @@ import type { TreeEntryDto } from '../ipc/bindings';
 
 /**
  * Text field (names, titles), a choice list (`select`), or a colour swatch
- * grid (`swatch` — a fixed palette, never a free-form value).
+ * grid (`swatch` — a palette plus a native custom-colour entry).
  */
 export type PromptControl = 'text' | 'select' | 'swatch';
 
@@ -58,8 +58,9 @@ export interface PromptDialogConfig {
   /** Extra text fields rendered under the primary one (link address + text). */
   fields?: PromptFieldConfig[];
   /**
-   * Fixed colour palette. Present => render swatches instead of a text input;
-   * the empty string is the "no colour" choice.
+   * Suggested colour palette. Present => render swatches (plus a native custom
+   * colour entry, so a value outside the palette is still expressible); the
+   * empty string is the "no colour" choice.
    */
   swatches?: string[];
 }
@@ -91,6 +92,14 @@ export interface PromptDialogRequest {
 export const DEFAULT_CONFIRM_LABEL = '确定';
 export const DEFAULT_CANCEL_LABEL = '取消';
 
+/** A full or shorthand CSS hex colour (`#rgb` / `#rrggbb`). */
+const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+
+/** Whether `value` is a hex colour a tag may store. */
+export function isHexColor(value: string): boolean {
+  return HEX_COLOR.test(value);
+}
+
 /** Root option of the move prompt; `''` is the "no parent" sentinel. */
 export const ROOT_OPTION_LABEL = '根节点（顶层）';
 
@@ -108,10 +117,9 @@ export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptC
       initialValue = values[0] ?? '';
     }
   }
-  if (swatches && initialValue !== '' && !swatches.includes(initialValue)) {
-    // Same for swatches: only a palette entry (or "no colour") can be marked.
-    initialValue = '';
-  }
+  // A swatch prefill outside the palette is kept, not reset: the custom-colour
+  // entry represents it, so reopening the prompt on an existing tag does not
+  // silently drop the colour the user chose earlier.
   return {
     title: config.title,
     label: config.label ?? null,
@@ -135,7 +143,8 @@ export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptC
 /**
  * Whether the confirm button may fire. Text prompts reject an empty or
  * whitespace-only value; select prompts reject values outside `options`;
- * swatch prompts accept the empty string ("no colour") or a palette entry.
+ * swatch prompts accept the empty string ("no colour"), a palette entry, or
+ * any hex colour chosen through the custom entry.
  */
 export function isPromptSubmittable(
   config: Pick<ResolvedPromptConfig, 'control' | 'options' | 'swatches'>,
@@ -145,7 +154,7 @@ export function isPromptSubmittable(
     return (config.options ?? []).some((option) => option.value === value);
   }
   if (config.control === 'swatch') {
-    return value === '' || (config.swatches ?? []).includes(value);
+    return value === '' || (config.swatches ?? []).includes(value) || isHexColor(value);
   }
   return value.trim().length > 0;
 }
