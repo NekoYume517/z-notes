@@ -552,6 +552,7 @@
       "files": [
         "crates/znotes-core/src/trash.rs",
         "apps/desktop/src-tauri/src/commands/trash.rs",
+        "apps/desktop/src-tauri/src/lib.rs",
         "apps/desktop/src/lib/features/trash/**",
         "crates/znotes-core/tests/trash.rs"
       ],
