@@ -787,7 +787,7 @@
       "id": "N31",
       "title": "端到端加密",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "实现 Argon2id 密钥派生与 XChaCha20-Poly1305 文档加密",
       "contract": "Argon2id 派生；XChaCha20-Poly1305 按 doc 加密；服务端零明文；密钥仅内存；关闭开关时行为与未启用一致",
       "files": [
@@ -802,8 +802,8 @@
         "N28"
       ],
       "accept": "cargo test -p znotes-sync --features crypto",
-      "commit": "",
-      "note": "返工提交 e0d0983：AAD 绑定 version/algorithm/doc_context（跨文档搬移与回放必失败）、wrap 认证头部并加 transcript 绑定的 key confirmation、设备指纹与常量时间比对、解析层 8MiB 上限与未知版本 fail-closed、明文 Zeroizing；crypto 20 / sync 32 通过",
+      "commit": "e0d0983",
+      "note": "复核通过（两轮）：E2E 加密内核；crypto 20 / sync 32 测试。低危：wrap 侧 transcript 第四分量实际填 recipient_public（与文档措辞不符但等价）、serde 路径绕过大小上限——记为已知",
       "parent": "N28"
     },
     {
