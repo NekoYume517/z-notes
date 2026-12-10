@@ -242,6 +242,91 @@ fn migration_backfills_the_bigram_index_for_an_old_vault() {
 }
 
 #[test]
+fn punctuation_in_a_two_character_query_falls_back_to_the_prefix_index() {
+    let (_dir, conn) = temp_db();
+    let chinese = note_with_body(&conn, "中文标题", "无关正文");
+    let text = note_with_body(&conn, "文本记录", "无关正文");
+    let ascii = note_with_body(&conn, "alpha report", "无关正文");
+
+    // The bigram index only stores adjacent alphanumeric pairs, so a query
+    // that contains punctuation would silently match nothing there. It must
+    // route to `unicode61`, whose query tokenizer drops the comma: `中，`
+    // behaves like the prefix `中*` (the pre-N57 behaviour).
+    let (mode, ids) = search_ids(&conn, "中，");
+    assert_eq!(mode, SearchMode::Prefix);
+    assert_eq!(ids, vec![chinese]);
+
+    let (mode, ids) = search_ids(&conn, "，文");
+    assert_eq!(mode, SearchMode::Prefix);
+    assert_eq!(ids, vec![text]);
+
+    let (mode, ids) = search_ids(&conn, "a，");
+    assert_eq!(mode, SearchMode::Prefix);
+    assert_eq!(ids, vec![ascii]);
+
+    // The genuine bigram case is untouched: two real characters still match a
+    // word in the middle of a longer run.
+    let middle = note_with_body(&conn, "无关标题", "这是中文搜索内容");
+    let (mode, ids) = search_ids(&conn, "搜索");
+    assert_eq!(mode, SearchMode::Bigram);
+    assert_eq!(ids, vec![middle]);
+}
+
+#[test]
+fn migration_backfills_the_bigram_index_from_a_v2_vault() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(".znotes").join("index.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // A version-2 database: the `unicode61` and `trigram` mirrors exist and
+    // already index the rows, but the bigram mirrors do not exist yet.
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(znotes_core::db::schema::SCHEMA_V1)
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, \
+             applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))); \
+             INSERT INTO schema_version (version) VALUES (1), (2);",
+        )
+        .unwrap();
+        conn.execute_batch(znotes_core::db::schema::SCHEMA_V2)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (uid, type, title) VALUES ('v2-cjk', 'note', '旧库里的搜索记录')",
+            [],
+        )
+        .unwrap();
+        let node_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO blocks (uid, node_id, type, content) \
+             VALUES ('v2-cjk-block', ?1, 'paragraph', '旧正文包含中文搜索片段')",
+            params![node_id],
+        )
+        .unwrap();
+
+        assert_eq!(current_version(&conn).unwrap(), 2);
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), LATEST_VERSION);
+    }
+
+    // Migration 3's `INSERT … SELECT` backfill must have indexed rows that
+    // predate the bigram mirrors; re-opening through the normal path proves
+    // the upgraded vault is searchable immediately.
+    let conn = open_db(&path).unwrap();
+    let page = search::search(&conn, "搜索", 10, None).unwrap();
+    assert_eq!(page.mode, SearchMode::Bigram);
+    assert_eq!(
+        page.hits.len(),
+        1,
+        "the v2 vault must be searchable after migration, hits were {:?}",
+        page.hits
+    );
+    assert_eq!(page.hits[0].matched, MatchKind::Title);
+    assert!(page.hits[0].snippet.contains("[搜索]"));
+}
+
+#[test]
 fn two_character_ascii_queries_still_use_the_prefix_index() {
     let (_dir, conn) = temp_db();
     note_with_body(&conn, "Alpha report", "unrelated");

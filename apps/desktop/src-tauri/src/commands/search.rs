@@ -63,7 +63,7 @@ pub struct SearchPageDto {
     pub has_more: bool,
     /// Offset cursor for the next page; `null` on the last page.
     pub next_cursor: Option<String>,
-    /// The index that answered the query (`prefix` | `substring`).
+    /// The index that answered the query (`prefix` | `bigram` | `substring`).
     pub mode: String,
 }
 

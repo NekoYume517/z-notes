@@ -24,7 +24,7 @@ pub struct QueryPage {
     pub has_more: bool,
     /// Offset cursor to request the next page, or `None` at the end.
     pub next_cursor: Option<String>,
-    /// The index that answered this query (`prefix` / `substring`).
+    /// The index that answered this query (`prefix` / `bigram` / `substring`).
     pub mode: SearchMode,
 }
 

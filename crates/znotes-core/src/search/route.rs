@@ -22,11 +22,22 @@
 //! | query                          | mode      | MATCH expression        |
 //! |--------------------------------|-----------|-------------------------|
 //! | `ab`                           | prefix    | `"ab"*`                 |
-//! | `search`                       | substring | `"search"`              |
+//! | `中，`                          | prefix    | `"中，"*`                |
+//! | `中a`                          | bigram    | `"中a"`                 |
 //! | `中文`                          | bigram    | `"中文"`                 |
+//! | `搜索`                          | bigram    | `"搜索"`                 |
+//! | `search`                       | substring | `"search"`              |
 //! | `中文搜索`                       | substring | `"中文搜索"`             |
 //! | `alpha beta`                   | prefix    | `"alpha"* AND "beta"*`  |
 //! | `"exact phrase"`               | substring | `"exact phrase"`        |
+//!
+//! A two-character query only routes to the bigram index when *both*
+//! characters are alphanumeric and at least one is CJK. Punctuation never
+//! forms a bigram token (the index's own [`super::bigram::bigrams`] requires
+//! both sides to be alphanumeric), so `中，` must stay on `unicode61`: the
+//! tokenizer drops the comma and the prefix `中*` still matches. Routing such
+//! a query to bigram would look for a pair that is never indexed and silently
+//! return nothing.
 //!
 //! A multi-term query always uses `unicode61`: trigram phrases require the
 //! terms to be adjacent in the source text, which is not what whitespace
@@ -103,10 +114,13 @@ pub fn route_query(raw: &str) -> Option<RoutedQuery> {
         // Multi-term queries stay on `unicode61`: their AND is over the whole
         // note, not over contiguous text, so a phrase tokenizer cannot help.
         SearchMode::Prefix
-    } else if term_chars == BIGRAM_CHARS && terms[0].chars().any(is_cjk) {
-        // A two-character query containing CJK is the common Chinese-word
-        // case; `unicode61` would only match a token prefix, so the bigram
-        // index answers it instead.
+    } else if term_chars == BIGRAM_CHARS && is_bigram_term(&terms[0]) {
+        // A two-character query made of two letters/digits with at least one
+        // CJK character is the common Chinese-word case; `unicode61` would
+        // only match a token prefix, so the bigram index answers it instead.
+        // Anything else of that length (punctuation included) stays on the
+        // prefix index, because the bigram index only ever stores pairs of
+        // alphanumeric characters.
         SearchMode::Bigram
     } else if term_chars >= MIN_SUBSTRING_CHARS {
         SearchMode::Substring
@@ -134,6 +148,21 @@ pub fn route_query(raw: &str) -> Option<RoutedQuery> {
         terms,
         match_expr,
     })
+}
+
+/// Whether a term is exactly the shape the bigram index can answer: two
+/// characters, both alphanumeric, and at least one of them CJK.
+///
+/// This mirrors [`super::bigram::bigrams`]: a pair is only indexed when both
+/// sides are alphanumeric and one side is CJK. Keeping the routing rule in
+/// lockstep means a query like `中，` (which can never have been indexed as a
+/// pair) falls back to the prefix index instead of matching nothing.
+fn is_bigram_term(term: &str) -> bool {
+    let mut chars = term.chars();
+    let (Some(left), Some(right)) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    left.is_alphanumeric() && right.is_alphanumeric() && (is_cjk(left) || is_cjk(right))
 }
 
 /// Split a query into terms, keeping a fully quoted phrase as one term.
@@ -215,6 +244,33 @@ mod tests {
         let routed = route_query("ab").unwrap();
         assert_eq!(routed.mode, SearchMode::Prefix);
         assert_eq!(routed.match_expr, "\"ab\"*");
+    }
+
+    #[test]
+    fn two_character_queries_with_punctuation_keep_using_the_prefix_index() {
+        // The bigram index only stores pairs whose two sides are both
+        // alphanumeric, so routing these to it would match nothing. They must
+        // stay on `unicode61`, which drops the punctuation and matches a token
+        // prefix (the pre-N57 behaviour).
+        for (query, expected) in [
+            ("中，", "\"中，\"*"),
+            ("，文", "\"，文\"*"),
+            ("a，", "\"a，\"*"),
+        ] {
+            let routed = route_query(query).unwrap();
+            assert_eq!(routed.mode, SearchMode::Prefix, "query {query:?}");
+            assert_eq!(routed.match_expr, expected, "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn two_alphanumeric_characters_without_cjk_stay_prefix() {
+        // Both sides are alphanumeric, but neither is CJK, so the bigram index
+        // never receives such a pair either.
+        for query in ["ab", "42", "a1"] {
+            let routed = route_query(query).unwrap();
+            assert_eq!(routed.mode, SearchMode::Prefix, "query {query:?}");
+        }
     }
 
     #[test]

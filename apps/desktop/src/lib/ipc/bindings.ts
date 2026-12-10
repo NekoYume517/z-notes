@@ -1064,7 +1064,7 @@ export type SearchPageDto_Deserialize = {
 	has_more: boolean,
 	/**  Offset cursor for the next page; `null` on the last page. */
 	next_cursor?: string | null,
-	/**  The index that answered the query (`prefix` | `substring`). */
+	/**  The index that answered the query (`prefix` | `bigram` | `substring`). */
 	mode: string,
 };
 
@@ -1076,7 +1076,7 @@ export type SearchPageDto_Serialize = {
 	has_more: boolean,
 	/**  Offset cursor for the next page; `null` on the last page. */
 	next_cursor: string | null,
-	/**  The index that answered the query (`prefix` | `substring`). */
+	/**  The index that answered the query (`prefix` | `bigram` | `substring`). */
 	mode: string,
 };
 
