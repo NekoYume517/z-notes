@@ -37,6 +37,17 @@
     initialSource?: boolean;
     /** Reports every rich/source transition to the host. */
     onModeChange?: (source: boolean) => void;
+    /**
+     * Gate the component's own toolbar button before leaving source mode.
+     *
+     * The button is always rendered, so a host that owns autosave must get the
+     * chance to save the raw draft while it is still authoritative. Returning
+     * `false` (or resolving to `false`) keeps the session open — e.g. when the
+     * save failed or conflicted — instead of letting the exit re-serialization
+     * overwrite a formatting-only edit. Hosts that exit after their own save
+     * use {@link exitSourceNow} instead, which does not call this gate.
+     */
+    onBeforeExit?: () => boolean | Promise<boolean>;
   }
 
   let {
@@ -47,6 +58,7 @@
     ariaLabel = '编辑器',
     initialSource = false,
     onModeChange,
+    onBeforeExit,
   }: Props = $props();
 
   /** Quiet period after the last source keystroke before the draft is parsed. */
@@ -94,14 +106,39 @@
     }, DRAFT_DEBOUNCE_MS);
   }
 
-  function toggle(): void {
-    if (sourceMode) exitSource();
+  /**
+   * Leave source mode only after the host gate allows it.
+   *
+   * The gate runs while the session is still open, so the host can read
+   * `currentMarkdown()` and flush the raw draft. A refused exit (save failed)
+   * leaves everything untouched and the user keeps their text on screen.
+   */
+  async function requestExit(): Promise<void> {
+    if (!sourceMode) return;
+    const allowed = (await onBeforeExit?.()) ?? true;
+    // The gate may have exited the session itself, or refused the exit.
+    if (!allowed || !sourceMode) return;
+    exitSource();
+  }
+
+  async function toggle(): Promise<void> {
+    if (sourceMode) await requestExit();
     else enterSource();
   }
 
-  /** Host-facing toggle: keeps the session (and unsaved source text) intact. */
-  export function toggleSource(): void {
-    toggle();
+  /** Host-facing toggle: entering is immediate, leaving runs the exit gate. */
+  export function toggleSource(): Promise<void> {
+    return toggle();
+  }
+
+  /**
+   * Leave source mode unconditionally, without re-running the host gate.
+   *
+   * For hosts that already awaited their own save, and for lifecycle paths
+   * (`beforeunload`, unmount) that must close the session synchronously.
+   */
+  export function exitSourceNow(): void {
+    if (sourceMode) exitSource();
   }
 
   /**
@@ -135,7 +172,7 @@
       class="toggle"
       aria-pressed={sourceMode}
       title={sourceMode ? '返回富文本编辑' : '查看 Markdown 源码'}
-      onclick={toggle}
+      onclick={() => void toggle()}
     >
       {sourceMode ? '富文本' : '源码'}
     </button>

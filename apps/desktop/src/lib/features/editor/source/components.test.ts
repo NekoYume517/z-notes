@@ -64,6 +64,19 @@ describe('SourceMode component', () => {
     expect(source).toContain('role="toolbar"');
   });
 
+  it('gates its own exit through the host before leaving source mode', () => {
+    // The component's toolbar button is always rendered, so it must not call
+    // `exitSource()` directly: the host has to save the raw draft first.
+    expect(source).toContain('onBeforeExit?: () => boolean | Promise<boolean>');
+    const toggleBody = source.split('async function toggle')[1].split('export function toggleSource')[0];
+    expect(toggleBody).toContain('await requestExit()');
+    const requestBody = source.split('async function requestExit')[1].split('async function toggle')[0];
+    expect(requestBody).toContain('await onBeforeExit?.()');
+    expect(requestBody).toContain('exitSource()');
+    // Host-owned exits skip the gate; lifecycle path stays synchronous.
+    expect(source).toContain('export function exitSourceNow(): void');
+  });
+
   it('works around a missing rich snippet instead of crashing', () => {
     expect(source).toContain('没有可显示的编辑器');
   });

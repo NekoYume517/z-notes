@@ -9,10 +9,13 @@ pub fn run() {
     let builder = bindings::builder();
 
     tauri::Builder::default()
-        // N43: attachment cards hand their resolved `asset:` URL / file path to
-        // the OS default program. Tauri's `OnNewWindow` is `Deny`, so a plain
-        // `window.open` in the webview is silently cancelled; the opener plugin
-        // is the supported path.
+        // N43: attachment cards open web/mail links with the OS default
+        // program. Tauri's `OnNewWindow` is `Deny`, so a plain `window.open`
+        // in the webview is silently cancelled; the opener plugin is the
+        // supported path for URLs. Local files do not go through the plugin's
+        // path command: they use the app-owned `open_external`, which checks
+        // the path against the vault opened at runtime (the plugin's static
+        // scope could not follow a custom vault).
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .setup(|_app| {

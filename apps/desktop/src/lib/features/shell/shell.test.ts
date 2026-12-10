@@ -922,6 +922,32 @@ describe('AppShell N43 rework contracts', () => {
     expect(APP_SHELL_SOURCE).toContain('flushSourceDraftBeforeExit();');
   });
 
+  it('routes every source exit through the awaited flush gate', () => {
+    // The component's own toolbar button reaches the host through this prop;
+    // the host refuses the exit when the save failed, so the draft stays open.
+    expect(APP_SHELL_SOURCE).toContain('onBeforeExit={saveSourceDraftBeforeExit}');
+    expect(APP_SHELL_SOURCE).toContain('async function saveSourceDraftBeforeExit()');
+    expect(APP_SHELL_SOURCE).toContain('await controller.flush()');
+    expect(APP_SHELL_SOURCE).toContain('return false');
+    // Host-owned exits save first, then close the session unconditionally —
+    // they must never re-enter the component's gated toggle.
+    const exitBody = APP_SHELL_SOURCE.split('async function exitSourceModeIfNeeded')[1].split(
+      'function flushSourceDraftBeforeExit',
+    )[0];
+    expect(exitBody).toContain('saveSourceDraftBeforeExit()');
+    expect(exitBody).toContain('sourceModeRef?.exitSourceNow?.()');
+    expect(exitBody).not.toContain('toggleSource');
+    // The synchronous paths (beforeunload/unmount) also use `exitSourceNow`.
+    const syncBody = APP_SHELL_SOURCE.split('function flushSourceDraftBeforeExit')[1].split(
+      'async function prepareToLeaveNote',
+    )[0];
+    expect(syncBody).toContain('sourceModeRef?.exitSourceNow?.()');
+    expect(syncBody).not.toContain('toggleSource');
+    // A refused save must abort note switching / panel navigation.
+    expect(APP_SHELL_SOURCE).toContain('if (!(await exitSourceModeIfNeeded())) return false;');
+    expect(APP_SHELL_SOURCE).toContain('if (!(await exitSourceModeIfNeeded())) return;');
+  });
+
   it('surfaces a failed editor/markdown load instead of the empty placeholder', () => {
     expect(APP_SHELL_SOURCE).toContain('class="editor-error" role="alert"');
     expect(APP_SHELL_SOURCE).toContain('retryOpenNote');

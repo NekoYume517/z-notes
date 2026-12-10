@@ -382,24 +382,51 @@
   }
 
   /**
-   * Leave source mode through its own session, so text typed there is parsed
-   * back into the shared document before anything flushes or switches note.
+   * Save a dirty source draft while its raw text is still authoritative.
+   *
+   * The exit path parses the source back into a document, and that parse
+   * discards blank-line / delimiter / alignment differences. The draft is
+   * therefore written *before* the session closes. Returns `false` when the
+   * save could not land (conflict or error), so an exit path can keep the
+   * session open instead of losing the text to the re-serialization.
    */
-  async function exitSourceModeIfNeeded(): Promise<void> {
-    if (!sourceView) return;
-    flushSourceDraftBeforeExit();
-    await tick();
+  async function saveSourceDraftBeforeExit(): Promise<boolean> {
+    if (!sourceView) return true;
+    const controller = autosave;
+    const draft = sourceModeRef?.currentMarkdown?.();
+    if (!controller || typeof draft !== 'string' || draft === controller.lastSavedContent) {
+      return true;
+    }
+    controller.change();
+    await controller.flush();
+    if (saveState.status === 'conflict' || saveState.status === 'error') {
+      setNotice('当前笔记尚未保存，请先处理保存冲突或重试，再离开源码模式。');
+      return false;
+    }
+    return true;
   }
 
   /**
-   * Persist a source draft that differs only in formatting, then close the
-   * session.
+   * Leave source mode through its own session, so text typed there is parsed
+   * back into the shared document before anything flushes or switches note.
    *
-   * The exit path parses the source back into a document, and that parse
-   * discards blank-line / delimiter / alignment differences. While the source
-   * view is still open it is authoritative for `getContent`, so a dirty draft
-   * is saved *before* toggling; `flush()` captures the text synchronously
-   * (the actual write is asynchronous).
+   * Returns `false` when the draft could not be saved; the caller must then
+   * abort the navigation and leave the user in the source view.
+   */
+  async function exitSourceModeIfNeeded(): Promise<boolean> {
+    if (!sourceView) return true;
+    if (!(await saveSourceDraftBeforeExit())) return false;
+    sourceModeRef?.exitSourceNow?.();
+    await tick();
+    return true;
+  }
+
+  /**
+   * Synchronous variant for `beforeunload` and unmount, which cannot await.
+   *
+   * The flush is kicked off, not awaited; the crash snapshot already covers
+   * the gap. Leaving still happens synchronously so the session's parse can
+   * update `currentDoc` before the page goes away.
    */
   function flushSourceDraftBeforeExit(): void {
     if (!sourceView) return;
@@ -409,12 +436,12 @@
       controller.change();
       void controller.flush();
     }
-    sourceModeRef?.toggleSource?.();
+    sourceModeRef?.exitSourceNow?.();
   }
 
   /** Stop the current controller after a successful flush. */
   async function prepareToLeaveNote(): Promise<boolean> {
-    await exitSourceModeIfNeeded();
+    if (!(await exitSourceModeIfNeeded())) return false;
     const controller = autosave;
     if (!controller) return true;
     await controller.flush();
@@ -607,7 +634,7 @@
       setNotice('尚未打开笔记库。');
       return;
     }
-    await exitSourceModeIfNeeded();
+    if (!(await exitSourceModeIfNeeded())) return;
     if (autosave) {
       await autosave.flush();
       if (saveState.status === 'conflict' || saveState.status === 'error') {
@@ -766,8 +793,8 @@
     // tick so its exported toggle exists. Leaving source mode saves a dirty
     // draft while its raw text is still authoritative.
     await tick();
-    if (sourceView) flushSourceDraftBeforeExit();
-    else sourceModeRef?.toggleSource?.();
+    if (sourceView) await exitSourceModeIfNeeded();
+    else await sourceModeRef?.toggleSource?.();
   }
 
   /* Reset the editing surface when the open note disappears (delete). */
@@ -1086,6 +1113,7 @@
                       onDocChange={handleSourceDocChange}
                       onDraftChange={handleSourceDraftChange}
                       onModeChange={handleSourceModeChange}
+                      onBeforeExit={saveSourceDraftBeforeExit}
                       rich={richEditor}
                     />
                   {/key}

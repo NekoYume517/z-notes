@@ -1,19 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the main window. The opener grant is the minimal set the shell needs: open web/mail links, and only ever open files whose path the static scope below allows. Local attachments are opened through the app's own `open_external` command, which checks that the file lies inside the vault opened at runtime.",
+  "description": "Default capability for the main window. The opener grant is the minimal set the shell needs: open web/mail links only. Local attachments are opened through the app's own `open_external` command, which checks that the file lies inside the vault opened at runtime, so no path scope is granted to the plugin.",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "opener:allow-open-url",
-    "opener:allow-default-urls",
-    {
-      "identifier": "opener:allow-open-path",
-      "allow": [
-        { "path": "$APPDATA/vault/**" },
-        { "path": "$DOCUMENT/Z-Notes/**" },
-        { "path": "$HOME/Z-Notes/**" }
-      ]
-    }
+    "opener:allow-default-urls"
   ]
 }

@@ -17,7 +17,7 @@
 //! lies inside the open vault — the opener plugin's static capability scope
 //! cannot follow a vault the user picked somewhere else.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -168,10 +168,11 @@ pub fn open_vault(
 /// Open a file with the OS default program, but only inside the open vault.
 ///
 /// Attachment cards resolve their `asset:` URL back to a filesystem path and
-/// hand it here. `tauri-plugin-opener`'s `open_path` command enforces the
-/// static scope from `capabilities/default.json`, which cannot include a vault
-/// the user picked at runtime; the app-owned check below is the authority
-/// instead: the canonical target must lie inside the canonical vault root.
+/// hand it here. The opener plugin's path command is deliberately not granted
+/// (`capabilities/default.json` only allows URLs): its static scope cannot
+/// include a vault the user picked at runtime. The app-owned check below is the
+/// authority instead — the canonical target must lie inside the canonical
+/// vault root.
 #[tauri::command]
 pub fn open_external(
     app: AppHandle,
@@ -199,7 +200,7 @@ pub fn open_external(
             error.to_string(),
         )
     })?;
-    if !target.starts_with(&root) {
+    if !is_inside_vault(&target, &root) {
         return Err(AppError::new(
             ErrorCode::InvalidQuery,
             "can only open files inside the open vault",
@@ -217,6 +218,24 @@ pub fn open_external(
                 error.to_string(),
             )
         })
+}
+
+/// Whether `target` resolves to a path inside `root`.
+///
+/// Containment is decided on canonical paths, so `..`, a sibling directory
+/// whose name merely shares the root's prefix (`vault-evil`), and a
+/// symlink/junction that leaves the vault are all resolved *before* the
+/// comparison. A path that cannot be canonicalized (missing, unreadable) is
+/// treated as outside: opening it must fail rather than fall back to the
+/// literal spelling.
+pub(crate) fn is_inside_vault(target: &Path, root: &Path) -> bool {
+    let Ok(target) = std::fs::canonicalize(target) else {
+        return false;
+    };
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    target.starts_with(&root)
 }
 
 /// The vault root a call targets: an explicit non-blank `path`, else
@@ -306,18 +325,21 @@ mod tests {
             !flat.contains(&"opener:allow-reveal-item-in-dir".to_string()),
             "{flat:?}"
         );
+        // Local files go through `open_external` (vault checked at runtime), so
+        // the plugin must not carry a path permission at all — a static scope
+        // would both miss a custom vault and grant more than the app needs.
+        assert!(
+            !flat.contains(&"opener:allow-open-path".to_string()),
+            "opener:allow-open-path has no caller and must stay removed: {flat:?}"
+        );
 
-        let open_path = permissions
-            .iter()
-            .find(|entry| entry["identifier"] == "opener:allow-open-path")
-            .expect("opener:allow-open-path must stay scoped");
-        let allowed: Vec<String> = open_path["allow"]
-            .as_array()
-            .expect("scoped permission needs allow entries")
-            .iter()
-            .filter_map(|entry| entry["path"].as_str().map(str::to_owned))
-            .collect();
-        assert!(allowed.contains(&default_vault_scope()), "{allowed:?}");
+        let description = capability["description"]
+            .as_str()
+            .expect("default capability needs a description");
+        assert!(
+            description.contains("open_external"),
+            "description must name the runtime-checked command: {description}"
+        );
     }
 
     #[test]
@@ -330,5 +352,154 @@ mod tests {
             description.contains("open_vault"),
             "description must name the runtime scope widening: {description}"
         );
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* is_inside_vault                                                         */
+    /* ---------------------------------------------------------------------- */
+
+    /// A directory tree under the OS temp dir, removed on drop.
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("znotes-n43-vault-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp tree");
+            Self(path)
+        }
+
+        fn dir(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(&path).expect("create directory");
+            path
+        }
+
+        fn file(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(&path, b"x").expect("write file");
+            path
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn is_inside_vault_accepts_paths_inside_the_root() {
+        let tree = TempTree::new("inside");
+        let root = tree.dir("vault");
+        let file = tree.file("vault/notes/paper.pdf");
+        assert!(is_inside_vault(&file, &root));
+        assert!(is_inside_vault(&root, &root), "the root is inside itself");
+        // `..` that resolves back inside is fine.
+        let round_trip = root.join("notes").join("..").join("notes").join("paper.pdf");
+        assert!(is_inside_vault(&round_trip, &root));
+    }
+
+    #[test]
+    fn is_inside_vault_rejects_a_sibling_with_the_same_prefix() {
+        let tree = TempTree::new("sibling");
+        let root = tree.dir("vault");
+        let sibling = tree.file("vault-evil/secret.pdf");
+        // A lexical `starts_with` would accept `...\vault-evil`; canonical
+        // containment must not.
+        assert!(!is_inside_vault(&sibling, &root));
+        assert!(!is_inside_vault(&root.join("..").join("vault-evil"), &root));
+    }
+
+    #[test]
+    fn is_inside_vault_rejects_a_dotdot_escape() {
+        let tree = TempTree::new("dotdot");
+        let root = tree.dir("vault");
+        let outside = tree.file("outside/secret.pdf");
+        let escaped = root.join("notes").join("..").join("..").join("outside").join("secret.pdf");
+        assert!(!is_inside_vault(&escaped, &root), "{}", escaped.display());
+        assert!(!is_inside_vault(&outside, &root));
+    }
+
+    #[test]
+    fn is_inside_vault_rejects_a_link_that_leaves_the_root() {
+        let tree = TempTree::new("link");
+        let root = tree.dir("vault");
+        let outside = tree.dir("outside");
+        let secret = tree.file("outside/secret.pdf");
+        let link = root.join("escape");
+        if !make_dir_link(&outside, &link) {
+            // Creating symlinks/junctions may need a privilege this machine
+            // does not grant; the canonicalize `..`/sibling tests above still
+            // pin the comparison itself.
+            eprintln!("skipping link case: could not create a directory link");
+            return;
+        }
+        assert!(!is_inside_vault(&link, &root));
+        assert!(!is_inside_vault(&link.join("secret.pdf"), &root));
+        assert!(!is_inside_vault(&secret, &root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_inside_vault_handles_verbatim_and_unc_spellings() {
+        let tree = TempTree::new("verbatim");
+        let root = tree.dir("vault");
+        let file = tree.file("vault/notes/paper.pdf");
+        // `\\?\` is the verbatim namespace Windows also uses for UNC paths;
+        // canonicalization reports it, and it must still resolve as inside.
+        let canonical = std::fs::canonicalize(&file).expect("canonicalize inside file");
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        assert!(is_inside_vault(&canonical, &root));
+
+        // Build the verbatim spelling explicitly from a forward-slash path:
+        // inside `\\?\` the separator is significant and must be a backslash.
+        let spelling = file.to_string_lossy().replace('/', "\\");
+        let prefixed = PathBuf::from(format!(r"\\?\{spelling}"));
+        assert!(is_inside_vault(&prefixed, &root));
+
+        // The verbatim spelling of an outside file must not compare as inside.
+        let outside = tree.file("outside/secret.pdf");
+        let outside_spelling = outside.to_string_lossy().replace('/', "\\");
+        let outside_verbatim = PathBuf::from(format!(r"\\?\{outside_spelling}"));
+        assert!(!is_inside_vault(&outside_verbatim, &root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_inside_vault_is_case_insensitive_on_windows() {
+        let tree = TempTree::new("case");
+        let root = tree.dir("vault");
+        tree.file("vault/Notes/Paper.pdf");
+        // Windows resolves the path case-insensitively; canonicalization then
+        // reports the on-disk spelling, so the component comparison still lines
+        // up even when the caller spells the root differently.
+        let upper_root = PathBuf::from(root.to_string_lossy().to_uppercase());
+        let upper_file = upper_root.join("NOTES").join("PAPER.PDF");
+        assert!(is_inside_vault(&upper_file, &upper_root));
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status();
+        matches!(status, Ok(status) if status.success()) && link.exists()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn make_dir_link(_target: &Path, _link: &Path) -> bool {
+        false
     }
 }

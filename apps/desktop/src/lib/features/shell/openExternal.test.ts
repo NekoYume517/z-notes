@@ -1,9 +1,10 @@
 /**
- * Asset URL → file path decoding for the OS opener (N43 rework).
+ * Asset URL → file path decoding for the OS opener (N43 rework 3).
  *
- * `openExternal` itself calls the Tauri plugin, which needs a webview; this
- * test pins the pure conversion that decides whether a card goes through
- * `openPath` (local file) or `openUrl` (web link).
+ * `openExternal` itself calls Tauri, which needs a webview; this test pins the
+ * pure conversion that decides whether a card goes through the app's
+ * vault-checked `open_external` command (local file) or the opener plugin's
+ * `openUrl` (web/mail link). The plugin is not granted a path permission.
  */
 import { describe, expect, it } from 'vitest';
 
