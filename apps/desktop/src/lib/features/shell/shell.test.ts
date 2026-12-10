@@ -974,3 +974,131 @@ describe('AppShell N43 rework contracts', () => {
     expect(body).not.toContain('exitSourceModeIfNeeded');
   });
 });
+
+/* --------------------------------------------------------------------------
+ * N75 — right detail sidebar (outline / backlinks / tags)
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell detail sidebar (N75)', () => {
+  it('renders a collapsible 280px aside with three tabs', () => {
+    expect(APP_SHELL_SOURCE).toContain('class="editor-aside"');
+    expect(APP_SHELL_SOURCE).toContain('aria-label="详情栏"');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-aside\s/)).toContain('flex: 0 0 280px');
+    expect(APP_SHELL_SOURCE).toContain('role="tablist"');
+    expect(APP_SHELL_SOURCE).toContain('role="tabpanel"');
+    expect(APP_SHELL_SOURCE).toContain('role="tab"');
+    expect(APP_SHELL_SOURCE).toContain("const DETAIL_TABS");
+    for (const tab of [
+      "{ id: 'outline', label: '大纲' }",
+      "{ id: 'backlinks', label: '反链' }",
+      "{ id: 'tags', label: '标签' }",
+    ]) {
+      expect(APP_SHELL_SOURCE).toContain(tab);
+    }
+    expect(APP_SHELL_SOURCE).toContain('aria-selected={detailTab === tab.id}');
+    expect(APP_SHELL_SOURCE).toContain('aria-labelledby={`${detailId}-tab-${detailTab}`}');
+  });
+
+  it('wires each tab to its existing feature component', () => {
+    expect(APP_SHELL_SOURCE).toContain('<OutlinePanelComponent items={outlineItems}');
+    expect(APP_SHELL_SOURCE).toContain('<BacklinksPanelComponent');
+    expect(APP_SHELL_SOURCE).toContain('noteId={activeNote.node.id}');
+    expect(APP_SHELL_SOURCE).toContain('onopen={(noteId: number) => void openNoteById(noteId)}');
+    expect(APP_SHELL_SOURCE).toContain('<TagsPanelComponent');
+    expect(APP_SHELL_SOURCE).toContain('onfilter={handleTagFilter}');
+    // The cross-filter result is surfaced even while another tab is active.
+    expect(APP_SHELL_SOURCE).toContain('function handleTagFilter(ids: number[])');
+    expect(APP_SHELL_SOURCE).toContain('标签筛选 {tagFilterIds.length}');
+  });
+
+  it('keeps the outline in sync with the shared document', () => {
+    expect(APP_SHELL_SOURCE).toContain(
+      'return editorHost.outlineOf(currentDoc);',
+    );
+    expect(APP_SHELL_SOURCE).toContain('onselect={jumpToHeading}');
+    expect(APP_SHELL_SOURCE).toContain('editorRef?.scrollToPosition?.(item.pos)');
+  });
+
+  it('persists the collapse state with the layout store’s storage pattern', () => {
+    expect(APP_SHELL_SOURCE).toContain("const DETAIL_STORAGE_KEY = 'znotes.layout.detail'");
+    expect(APP_SHELL_SOURCE).toContain('function readDetailPreference()');
+    expect(APP_SHELL_SOURCE).toContain('function writeDetailPreference(collapsed: boolean)');
+    expect(APP_SHELL_SOURCE).toContain('JSON.stringify({ collapsed })');
+    expect(APP_SHELL_SOURCE).toContain('aria-expanded={!detailCollapsed}');
+    expect(APP_SHELL_SOURCE).toContain('aria-controls={detailCollapsed ? undefined : detailId}');
+    expect(APP_SHELL_SOURCE).toContain('function setDetailCollapsed(collapsed: boolean)');
+  });
+
+  it('starts collapsed on narrow windows unless the user chose otherwise', () => {
+    expect(APP_SHELL_SOURCE).toContain('const DETAIL_COLLAPSE_BREAKPOINT = 960');
+    expect(APP_SHELL_SOURCE).toContain('window.innerWidth < DETAIL_COLLAPSE_BREAKPOINT');
+    expect(APP_SHELL_SOURCE).toContain('function applyDetailViewport(width: number)');
+    expect(APP_SHELL_SOURCE).toContain('if (detailExplicit) return;');
+    expect(APP_SHELL_SOURCE).toContain('applyDetailViewport(window.innerWidth)');
+  });
+
+  it('supports roving-tabindex keyboard navigation between tabs', () => {
+    expect(APP_SHELL_SOURCE).toContain('function handleDetailTabKeydown');
+    expect(APP_SHELL_SOURCE).toContain("event.key === 'ArrowRight'");
+    expect(APP_SHELL_SOURCE).toContain("event.key === 'ArrowLeft'");
+    expect(APP_SHELL_SOURCE).toContain("event.key === 'Home'");
+    expect(APP_SHELL_SOURCE).toContain("event.key === 'End'");
+    expect(APP_SHELL_SOURCE).toContain('tabindex={detailTab === tab.id ? 0 : -1}');
+  });
+
+  it('loads every new panel on demand, never from the first-paint chunk', () => {
+    expect(APP_SHELL_SOURCE).toContain("await import('../links/BacklinksPanel.svelte')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../tags/TagsPanel.svelte')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../mindmap/MindMap.svelte')");
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/links\//);
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/tags\//);
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/mindmap\//);
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N75 — mind-map view
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell mind map view (N75)', () => {
+  it('offers a toolbar entry that mirrors recycle-bin / graph styling', () => {
+    expect(APP_SHELL_SOURCE).toContain('aria-pressed={mindmapOpen}');
+    expect(APP_SHELL_SOURCE).toContain('onclick={() => void toggleMindMap()}');
+    expect(APP_SHELL_SOURCE).toContain("title={mindmapOpen ? '返回编辑' : '以思维导图查看当前笔记'}");
+    expect(APP_SHELL_SOURCE).toContain('class="editor-action"');
+  });
+
+  it('renders the map in the editor area with the open note’s Markdown', () => {
+    expect(APP_SHELL_SOURCE).toContain('<MindMapComponent');
+    expect(APP_SHELL_SOURCE).toContain('markdown={mindmapMarkdown}');
+    expect(APP_SHELL_SOURCE).toContain('onchange={handleMindMapChange}');
+    expect(APP_SHELL_SOURCE).toContain('mindmapMarkdown = markdown');
+    expect(APP_SHELL_SOURCE).toContain('{#if mindmapOpen}');
+  });
+
+  it('writes edits back through the shared document and the existing autosave', () => {
+    const body = APP_SHELL_SOURCE.split('function handleMindMapChange')[1].split(
+      'function closeMindMap',
+    )[0];
+    expect(body).toContain('editorHost.markdownToEditorDoc(markdown)');
+    expect(body).toContain('currentDoc = doc');
+    expect(body).toContain('autosave?.change()');
+    // Never bypass the debounced autosave with a direct write.
+    expect(body).not.toContain('createTauriAutosaveBackend');
+    expect(body).not.toContain('invoke(');
+    // A new note or panel destination ends the map session.
+    expect(APP_SHELL_SOURCE).toContain('closeMindMap();');
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N76 hand-off — the editor's hover preview opens the linked note
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell link preview hand-off (N76)', () => {
+  it('passes the same open-note handler the backlinks panel uses', () => {
+    expect(APP_SHELL_SOURCE).toContain(
+      'onopenlink={(noteId: number) => void openNoteById(noteId)}',
+    );
+  });
+});

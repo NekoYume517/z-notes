@@ -75,6 +75,53 @@
   const trashApi = createTrashApi(commands);
   const shellId = $props.id();
   const navigationId = `${shellId}-navigation`;
+  const detailId = `${shellId}-detail`;
+
+  /**
+   * Right-hand detail drawer (N75): collapse state and the selected tab.
+   *
+   * The persisted shape follows the layout store's pattern (one namespaced
+   * localStorage key, guarded read/write, defaults on corruption) without
+   * adding fields to `LayoutState`: the drawer is editor chrome, not a column
+   * of the three-pane grid. A narrow window starts collapsed unless the user
+   * has already made an explicit choice (`detailExplicit`).
+   */
+  type DetailTab = 'outline' | 'backlinks' | 'tags';
+  const DETAIL_STORAGE_KEY = 'znotes.layout.detail';
+  /** Below this viewport width the detail drawer starts collapsed. */
+  const DETAIL_COLLAPSE_BREAKPOINT = 960;
+  const DETAIL_TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
+    { id: 'outline', label: '大纲' },
+    { id: 'backlinks', label: '反链' },
+    { id: 'tags', label: '标签' },
+  ];
+
+  interface DetailPreference {
+    collapsed: boolean;
+  }
+
+  function readDetailPreference(): DetailPreference | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem(DETAIL_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const collapsed = (parsed as Record<string, unknown>).collapsed;
+      return typeof collapsed === 'boolean' ? { collapsed } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeDetailPreference(collapsed: boolean): void {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(DETAIL_STORAGE_KEY, JSON.stringify({ collapsed }));
+    } catch {
+      // Storage may be unavailable; the in-memory state still applies.
+    }
+  }
 
   const EMPTY_COUNT: WordCount = {
     characters: 0,
@@ -120,8 +167,32 @@
   let OutlinePanelComponent = $state<Component<any> | null>(null);
   let WordCountComponent = $state<Component<any> | null>(null);
   let GraphViewComponent = $state<Component<any> | null>(null);
+  // N75 detail drawer panels and the mind-map view. Every one of them enters
+  // through `import()`; none is part of the first-paint chunk.
+  let BacklinksPanelComponent = $state<Component<any> | null>(null);
+  let TagsPanelComponent = $state<Component<any> | null>(null);
+  let MindMapComponent = $state<Component<any> | null>(null);
   let editorRef = $state<any>(null);
   let sourceModeRef = $state<any>(null);
+
+  const initialDetailPreference = readDetailPreference();
+  let detailCollapsed = $state(
+    initialDetailPreference?.collapsed ??
+      (typeof window !== 'undefined' && window.innerWidth < DETAIL_COLLAPSE_BREAKPOINT),
+  );
+  /** True once the user has toggled the drawer; auto-collapse then backs off. */
+  let detailExplicit = $state(initialDetailPreference !== null);
+  let detailTab = $state<DetailTab>('outline');
+  /**
+   * Note ids returned by the tag panel's cross-filter. The middle list is a
+   * shared virtualized store, so the shell surfaces the match count (in the
+   * list heading and on the tab) rather than reordering another layer's rows.
+   */
+  let tagFilterIds = $state<number[] | null>(null);
+  /** Whether the editor area currently shows the mind map instead of prose. */
+  let mindmapOpen = $state(false);
+  /** Markdown snapshot handed to the map when it opened (never re-synced). */
+  let mindmapMarkdown = $state('');
 
   let currentDoc = $state.raw<PMNode | null>(null);
   let showedNoteId = $state<number | null>(null);
@@ -147,7 +218,6 @@
    * overwrite the note with an empty body (N59).
    */
   let hugePlaceholderDoc = false;
-  let showOutline = $state(true);
   let lazyError = $state<string | null>(null);
   let documentGeneration = 0;
 
@@ -281,6 +351,173 @@
     } catch (error) {
       lazyError = `关系图加载失败：${errorMessage(error)}`;
     }
+  }
+
+  /* N75: the detail drawer's panels and the mind map are separate chunks. */
+
+  async function ensureBacklinksPanel(): Promise<void> {
+    if (BacklinksPanelComponent) return;
+    try {
+      const module = await import('../links/BacklinksPanel.svelte');
+      BacklinksPanelComponent = module.default;
+    } catch (error) {
+      lazyError = `反向链接面板加载失败：${errorMessage(error)}`;
+    }
+  }
+
+  async function ensureTagsPanel(): Promise<void> {
+    if (TagsPanelComponent) return;
+    try {
+      const module = await import('../tags/TagsPanel.svelte');
+      TagsPanelComponent = module.default;
+    } catch (error) {
+      lazyError = `标签面板加载失败：${errorMessage(error)}`;
+    }
+  }
+
+  async function ensureMindMap(): Promise<void> {
+    if (MindMapComponent) return;
+    try {
+      const module = await import('../mindmap/MindMap.svelte');
+      MindMapComponent = module.default;
+    } catch (error) {
+      lazyError = `思维导图加载失败：${errorMessage(error)}`;
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Detail drawer + mind map (N75)                                         */
+  /* ---------------------------------------------------------------------- */
+
+  /** Load whatever the drawer currently shows; called when it opens. */
+  function ensureDetailPanel(): void {
+    if (detailTab === 'outline') {
+      void ensureEditorPanels();
+    } else if (detailTab === 'backlinks') {
+      void ensureBacklinksPanel();
+    } else {
+      void ensureTagsPanel();
+    }
+  }
+
+  function applyDetailViewport(width: number): void {
+    // An explicit choice always wins (same rule as the sidebar rail), so a
+    // narrow window never re-collapses a drawer the user opened on purpose.
+    if (detailExplicit) return;
+    const collapsed = width < DETAIL_COLLAPSE_BREAKPOINT;
+    if (collapsed !== detailCollapsed) detailCollapsed = collapsed;
+  }
+
+  function setDetailCollapsed(collapsed: boolean): void {
+    detailExplicit = true;
+    detailCollapsed = collapsed;
+    writeDetailPreference(collapsed);
+    if (!collapsed) ensureDetailPanel();
+  }
+
+  function toggleDetail(): void {
+    setDetailCollapsed(!detailCollapsed);
+  }
+
+  function selectDetailTab(tab: DetailTab): void {
+    detailTab = tab;
+    if (detailTab === 'backlinks') void ensureBacklinksPanel();
+    else if (detailTab === 'tags') void ensureTagsPanel();
+    else void ensureEditorPanels();
+  }
+
+  /** Roving-tabindex keyboard model for the tablist. */
+  function handleDetailTabKeydown(event: KeyboardEvent): void {
+    const current = DETAIL_TABS.findIndex((tab) => tab.id === detailTab);
+    let next = current;
+    if (event.key === 'ArrowRight') next = (current + 1) % DETAIL_TABS.length;
+    else if (event.key === 'ArrowLeft') next = (current - 1 + DETAIL_TABS.length) % DETAIL_TABS.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = DETAIL_TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const target = DETAIL_TABS[next];
+    if (!target) return;
+    selectDetailTab(target.id);
+    const button = document.getElementById(`${detailId}-tab-${target.id}`);
+    button?.focus();
+  }
+
+  function handleTagFilter(ids: number[]): void {
+    tagFilterIds = ids;
+  }
+
+  /**
+   * Enter the mind-map view for the open note.
+   *
+   * The source session (if any) is left through its save gate first: the map
+   * reads the shared editor document, which only exists in rich mode. A >5 MB
+   * note still holds the empty placeholder until this point, so its stored
+   * Markdown is parsed once here (never saved by the parse itself).
+   */
+  async function enterMindMap(): Promise<void> {
+    if (!editorHost || !currentDoc) return;
+    if (!(await exitSourceModeIfNeeded())) return;
+    if (!MindMapComponent) await ensureMindMap();
+    if (!MindMapComponent) {
+      setNotice(lazyError ?? '思维导图尚不可用');
+      return;
+    }
+    let markdown: string;
+    if (hugePlaceholderDoc) {
+      markdown = largeDocMarkdown;
+      try {
+        currentDoc = editorHost.markdownToEditorDoc(markdown).doc;
+        hugePlaceholderDoc = false;
+      } catch (error) {
+        setNotice(`无法解析笔记内容：${errorMessage(error)}`);
+        return;
+      }
+    } else {
+      markdown = editorHost.editorDocToMarkdown(currentDoc).markdown;
+    }
+    mindmapMarkdown = markdown;
+    mindmapOpen = true;
+    ensureDetailPanel();
+  }
+
+  function exitMindMap(): void {
+    mindmapOpen = false;
+  }
+
+  async function toggleMindMap(): Promise<void> {
+    if (mindmapOpen) {
+      exitMindMap();
+    } else {
+      await enterMindMap();
+    }
+  }
+
+  /**
+   * Write a map edit back into the shared document and let the existing
+   * autosave debounce persist it. The `mindmapMarkdown` prop is deliberately
+   * not updated: the map already holds the edit, and echoing it back could
+   * oscillate on Markdown normalization differences.
+   */
+  function handleMindMapChange(markdown: string): void {
+    if (!editorHost) return;
+    let doc: PMNode;
+    try {
+      doc = editorHost.markdownToEditorDoc(markdown).doc;
+    } catch (error) {
+      setNotice(`思维导图内容无法回写：${errorMessage(error)}`);
+      return;
+    }
+    const same = currentDoc?.eq(doc) ?? false;
+    currentDoc = doc;
+    hugePlaceholderDoc = false;
+    editorKey += 1;
+    if (!same) autosave?.change();
+  }
+
+  function closeMindMap(): void {
+    mindmapOpen = false;
+    mindmapMarkdown = '';
   }
 
   /** Drop the graph cache after a save or a tree mutation. */
@@ -519,6 +756,8 @@
     const noteId = note.node.id;
     showedNoteId = noteId;
     sourceView = false;
+    // A new document also ends the mind-map session (its snapshot is stale).
+    closeMindMap();
     sourceDraftMissingWarned = false;
     lazyError = null;
     // A fresh document also means a fresh source session; the keyed block
@@ -576,6 +815,7 @@
 
   async function openNoteById(noteId: number): Promise<void> {
     if (showedNoteId === noteId && currentDoc) {
+      exitMindMap();
       viewMode = 'note';
       return;
     }
@@ -663,6 +903,7 @@
       }
     }
     viewMode = mode;
+    closeMindMap();
     if (mode === 'graph') void ensureGraphView();
   }
 
@@ -766,6 +1007,7 @@
 
   function handleViewportResize(): void {
     layout.setViewportWidth(window.innerWidth);
+    applyDetailViewport(window.innerWidth);
   }
 
   // Keep both pane-collapse actions keyboard accessible without duplicate
@@ -844,6 +1086,7 @@
 
   onMount(() => {
     layout.setViewportWidth(window.innerWidth);
+    applyDetailViewport(window.innerWidth);
     installPalette();
     window.addEventListener('beforeunload', handleBeforeUnload);
     void bootstrapVault(null);
@@ -883,6 +1126,7 @@
         bodyLines={docSize.lines}
         onswitchsource={() => void toggleSourceView()}
         openUrl={handleOpenUrl}
+        onopenlink={(noteId: number) => void openNoteById(noteId)}
         onchange={handleEditorChange}
         bind:this={editorRef}
       />
@@ -916,6 +1160,11 @@
       aria-hidden={layout.listCollapsed}
     >
       <span>笔记</span>
+      {#if tagFilterIds !== null}
+        <span class="list-filter" role="status" aria-live="polite">
+          标签筛选 {tagFilterIds.length}
+        </span>
+      {/if}
     </div>
     <div
       class="toolbar-panel editor-heading"
@@ -1084,7 +1333,12 @@
                   type="button"
                   class="editor-action"
                   aria-pressed={sourceView}
-                  title={sourceView ? '返回富文本编辑' : '查看 Markdown 源码'}
+                  disabled={mindmapOpen}
+                  title={mindmapOpen
+                    ? '请先返回编辑再查看源码'
+                    : sourceView
+                      ? '返回富文本编辑'
+                      : '查看 Markdown 源码'}
                   onclick={() => void toggleSourceView()}
                 >
                   源码
@@ -1092,11 +1346,21 @@
                 <button
                   type="button"
                   class="editor-action"
-                  aria-pressed={showOutline}
-                  title="显示或隐藏大纲"
-                  onclick={() => (showOutline = !showOutline)}
+                  aria-pressed={mindmapOpen}
+                  title={mindmapOpen ? '返回编辑' : '以思维导图查看当前笔记'}
+                  onclick={() => void toggleMindMap()}
                 >
-                  大纲
+                  导图
+                </button>
+                <button
+                  type="button"
+                  class="editor-action"
+                  aria-expanded={!detailCollapsed}
+                  aria-controls={detailCollapsed ? undefined : detailId}
+                  title={detailCollapsed ? '展开详情栏' : '收起详情栏'}
+                  onclick={toggleDetail}
+                >
+                  详情
                 </button>
               </div>
 
@@ -1126,45 +1390,109 @@
               {/if}
 
               <div class="editor-body">
-                {#if sourceView && !SourceModeComponent}
-                  <!-- A >5 MB note opens in source mode before the lazy chunk
-                       resolves. Never show the editable rich fallback here:
-                       `currentDoc` is an empty placeholder and typing in it
-                       could be mistaken for the note body (N59). -->
-                  <p class="editor-empty" role="status">
-                    {lazyError ?? '正在加载源码视图…'}
-                  </p>
-                {:else if SourceModeComponent && currentDoc}
-                  {#key editorSessionKey}
-                    <SourceModeComponent
-                      bind:this={sourceModeRef}
-                      doc={currentDoc}
-                      ariaLabel={activeNote.node.title || '笔记'}
-                      initialSource={largeDocLevel === 'huge'}
-                      initialMarkdown={largeDocLevel === 'huge' ? largeDocMarkdown : undefined}
-                      largeDoc={largeDocLevel === 'huge'
-                        ? { noteId: activeNote.node.id, size: docSize }
-                        : null}
-                      onDocChange={handleSourceDocChange}
-                      onDraftChange={handleSourceDraftChange}
-                      onModeChange={handleSourceModeChange}
-                      onBeforeExit={saveSourceDraftBeforeExit}
-                      rich={richEditor}
-                    />
-                  {/key}
+                {#if mindmapOpen}
+                  {#if MindMapComponent}
+                    <MindMapComponent markdown={mindmapMarkdown} onchange={handleMindMapChange} />
+                  {:else}
+                    <p class="editor-empty" role="status">
+                      {lazyError ?? '正在加载思维导图…'}
+                    </p>
+                  {/if}
                 {:else}
-                  {@render richEditor()}
+                  {#if sourceView && !SourceModeComponent}
+                    <!-- A >5 MB note opens in source mode before the lazy chunk
+                         resolves. Never show the editable rich fallback here:
+                         `currentDoc` is an empty placeholder and typing in it
+                         could be mistaken for the note body (N59). -->
+                    <p class="editor-empty" role="status">
+                      {lazyError ?? '正在加载源码视图…'}
+                    </p>
+                  {:else if SourceModeComponent && currentDoc}
+                    {#key editorSessionKey}
+                      <SourceModeComponent
+                        bind:this={sourceModeRef}
+                        doc={currentDoc}
+                        ariaLabel={activeNote.node.title || '笔记'}
+                        initialSource={largeDocLevel === 'huge'}
+                        initialMarkdown={largeDocLevel === 'huge' ? largeDocMarkdown : undefined}
+                        largeDoc={largeDocLevel === 'huge'
+                          ? { noteId: activeNote.node.id, size: docSize }
+                          : null}
+                        onDocChange={handleSourceDocChange}
+                        onDraftChange={handleSourceDraftChange}
+                        onModeChange={handleSourceModeChange}
+                        onBeforeExit={saveSourceDraftBeforeExit}
+                        rich={richEditor}
+                      />
+                    {/key}
+                  {:else}
+                    {@render richEditor()}
+                  {/if}
                 {/if}
               </div>
             </div>
 
-            {#if showOutline}
-              <aside class="editor-aside" aria-label="大纲与字数">
-                {#if OutlinePanelComponent}
-                  <OutlinePanelComponent items={outlineItems} onselect={jumpToHeading} />
-                {:else}
-                  <p class="aside-empty">正在加载大纲…</p>
-                {/if}
+            {#if !detailCollapsed}
+              <aside class="editor-aside" id={detailId} aria-label="详情栏">
+                <div class="detail-tabs" role="tablist" aria-label="详情面板">
+                  {#each DETAIL_TABS as tab (tab.id)}
+                    <button
+                      type="button"
+                      role="tab"
+                      class="detail-tab"
+                      id={`${detailId}-tab-${tab.id}`}
+                      aria-selected={detailTab === tab.id}
+                      aria-controls={`${detailId}-panel`}
+                      tabindex={detailTab === tab.id ? 0 : -1}
+                      onclick={() => selectDetailTab(tab.id)}
+                      onkeydown={handleDetailTabKeydown}
+                    >
+                      <span>{tab.label}</span>
+                      {#if tab.id === 'tags' && tagFilterIds !== null}
+                        <span class="tab-badge" aria-label={`${tagFilterIds.length} 条匹配`}>
+                          {tagFilterIds.length}
+                        </span>
+                      {/if}
+                    </button>
+                  {/each}
+                </div>
+                <div
+                  class="detail-body"
+                  id={`${detailId}-panel`}
+                  role="tabpanel"
+                  aria-labelledby={`${detailId}-tab-${detailTab}`}
+                  tabindex="0"
+                >
+                  {#if detailTab === 'outline'}
+                    {#if OutlinePanelComponent}
+                      <OutlinePanelComponent items={outlineItems} onselect={jumpToHeading} />
+                    {:else}
+                      <p class="aside-empty">正在加载大纲…</p>
+                    {/if}
+                  {:else if detailTab === 'backlinks'}
+                    {#if dbPath && activeNote}
+                      {#if BacklinksPanelComponent}
+                        <BacklinksPanelComponent
+                          {dbPath}
+                          noteId={activeNote.node.id}
+                          onopen={(noteId: number) => void openNoteById(noteId)}
+                        />
+                      {:else}
+                        <p class="aside-empty">{lazyError ?? '正在加载反向链接…'}</p>
+                      {/if}
+                    {/if}
+                  {:else if dbPath && activeNote}
+                    {#if TagsPanelComponent}
+                      <TagsPanelComponent
+                        {dbPath}
+                        noteId={activeNote.node.id}
+                        onfilter={handleTagFilter}
+                      />
+                    {:else}
+                      <p class="aside-empty">{lazyError ?? '正在加载标签…'}</p>
+                    {/if}
+                  {/if}
+                </div>
                 {#if WordCountComponent}
                   <div class="editor-count">
                     <WordCountComponent count={wordCount} />
@@ -1566,6 +1894,11 @@
     color: var(--color-accent);
   }
 
+  .editor-action:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
   .editor-action:focus-visible {
     outline: var(--focus-ring-width) solid var(--color-focus-ring);
     outline-offset: var(--focus-ring-offset);
@@ -1641,17 +1974,98 @@
 
   .editor-aside {
     display: flex;
-    flex: 0 0 240px;
-    width: 240px;
+    flex: 0 0 280px;
+    width: 280px;
     min-height: 0;
     flex-direction: column;
     border-left: var(--border-width) solid var(--color-border);
     background: var(--color-bg);
   }
 
-  .editor-aside > :global(*) {
+  .detail-tabs {
+    display: flex;
+    flex: none;
+    align-items: stretch;
+    gap: var(--space-1);
+    padding: var(--space-1) var(--space-1) 0;
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface);
+  }
+
+  .detail-tab {
+    display: flex;
+    flex: 1 1 0%;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-1);
+    min-height: var(--control-height-md);
+    padding: 0 var(--space-1);
+    border: var(--border-width) solid transparent;
+    border-radius: var(--radius-control) var(--radius-control) 0 0;
+    background: transparent;
+    color: var(--color-text-muted);
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    cursor: pointer;
+  }
+
+  .detail-tab:hover {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .detail-tab[aria-selected='true'] {
+    border-color: var(--color-border);
+    border-bottom-color: transparent;
+    background: var(--color-bg);
+    color: var(--color-accent);
+    font-weight: var(--weight-semibold);
+  }
+
+  .detail-tab:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .tab-badge {
+    flex: none;
+    min-width: 18px;
+    padding: 0 var(--space-1);
+    border-radius: var(--radius-pill);
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .detail-body {
+    display: flex;
     flex: 1 1 auto;
     min-height: 0;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .detail-body > :global(*) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .detail-body:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .list-filter {
+    flex: none;
+    margin-left: var(--space-2);
+    padding: 0 var(--space-2);
+    border-radius: var(--radius-pill);
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
   }
 
   .editor-count {
