@@ -1313,7 +1313,7 @@
       "id": "N54",
       "title": "附件 caption 与编辑器 schema 桥接",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让 caption 在编辑器 schema 与 UI 中生效，而不是只在 md 层",
       "contract": "md↔editor 适配器双向保留 href/filename/mime/caption；降级为文本时必须成为固定点（逐行去掉尾随空白，二次往返字节不变）；未知块降级后不得被重新解析成标题/列表/引用/代码块；代码块围栏按内容自适应加长，四反引号场景不得拆碎；嵌套容器内的附件与图片必须以文本形式带出并记入 issues，不得静默消失；两个 schema 属性不一致处（fence/marker/delimiter/eol/blankBefore）在模块注释里逐一列出；nodeview 补 caption 样式（小字、次要色、长串可断行）",
       "files": [
@@ -1324,7 +1324,8 @@
         "apps/desktop/src/lib/features/editor/md/toEditor.ts",
         "apps/desktop/src/lib/features/editor/md/toEditor.test.ts",
         "apps/desktop/src/lib/features/editor/md/parse.ts",
-        "apps/desktop/src/lib/features/editor/md/serialize.ts"
+        "apps/desktop/src/lib/features/editor/md/serialize.ts",
+        "apps/desktop/src/lib/features/editor/Editor.svelte"
       ],
       "readonly": [],
       "deps": [
@@ -1334,7 +1335,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "返工：降级固定点、围栏、嵌套附件、caption 样式"
+      "note": "返工提交 5a73fc2：降级改 soft 换行+rstrip、块标记转义、围栏自适应、嵌套附件文本化；editor 493 passed、svelte-check 0"
     },
     {
       "id": "N55",
