@@ -1089,7 +1089,7 @@
       "id": "N44",
       "title": "删除入口接入回收站与启动清理接线",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让用户删除真正走软删除，启动/打开 vault 后自动清理 30 天前回收站",
       "contract": "删除入口改走回收站：delete_node 内部改为软删（保留硬删函数供 purge 使用）；启动清理不再只依赖 ZNOTES_DB_PATH，open_vault 成功后调度一次；前端删除入口调用回收站 API；补测试：删除后出现在回收站、恢复可还原、清理只删过期项",
       "files": [
@@ -1104,7 +1104,7 @@
       ],
       "accept": "cargo test -p znotes-core --test trash && pnpm --filter @znotes/desktop exec vitest run src/lib/features/trash",
       "commit": "",
-      "note": "并行派发",
+      "note": "提交 f656bb6：delete_node 改软删入回收站（保留 hard_delete 供 purge）、open_vault 后调度清理、前端删除走软删；trash 15 passed、core 256 passed",
       "parent": "N21"
     },
     {
