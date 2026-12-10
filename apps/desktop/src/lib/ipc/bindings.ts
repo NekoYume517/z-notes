@@ -1138,14 +1138,14 @@ export type SaveBlockDto_Serialize = {
 	parent_block_id: number | null,
 };
 
-/**  Which part of a note matched (`title` | `tag` | `body`). */
+/**  Which part of a note matched (`title` | `tag` | `body` | `attachment`). */
 export type SearchHitDto = {
 	/**  Note id. */
 	node_id: number,
 	/**  Stable node uid. */
 	uid: string,
 	title: string,
-	/**  `title` | `tag` | `body`. */
+	/**  `title` | `tag` | `body` | `attachment`. */
 	matched: string,
 	/**  Snippet around the matched span; matched text is wrapped in `[` `]`. */
 	snippet: string,

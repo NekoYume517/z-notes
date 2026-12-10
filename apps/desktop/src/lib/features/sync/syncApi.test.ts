@@ -39,10 +39,11 @@ describe('syncErrorText', () => {
 });
 
 describe('syncApi surface', () => {
-  it('exposes the four lifecycle calls the widget uses', () => {
+  it('exposes the lifecycle and write-path calls the widget uses', () => {
     expect(typeof syncApi.status).toBe('function');
     expect(typeof syncApi.connect).toBe('function');
     expect(typeof syncApi.now).toBe('function');
     expect(typeof syncApi.disconnect).toBe('function');
+    expect(typeof syncApi.enqueueLocal).toBe('function');
   });
 });

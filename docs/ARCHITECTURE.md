@@ -341,20 +341,6 @@ doc
 - 恢复：目标路径被占用时追加 ` (restored)`；跨盘不可能（同一 vault）。
 - 清理：启动后延迟 10s 的后台任务删除 >30 天条目。
 
-### 6.3 OCR（可选）
-
-OCR 是**可选特性**，与默认发行版无关：默认构建不编译任何 OCR/解码依赖，`ocr_attachment` 命令返回稳定的「未启用」错误。
-
-- **默认发行版（不启用任何 feature）**：不含 OCR。
-- **`--features ocr`**：只提取**文件内嵌文本**——PDF 文本层、PNG 的 `tEXt`/`zTXt`/`iTXt` 块。没有像素识别；纯栅格图片（无内嵌元数据）不会产出文本。仅额外引入 `flate2`（zlib），保持轻量。
-- **`--features ocr-ocrs`（隐含 `ocr`）+ 模型文件**：才有真正的像素识别（纯 Rust `ocrs` + `rten` + `image`）。这是显式 opt-in，会引入较大的神经推理依赖树。
-
-**模型目录与 `ZNOTES_OCR_MODELS`**：`ocr-ocrs` 引擎运行时从 `ZNOTES_OCR_MODELS` 指向的目录读取 `text-detection.onnx` 与 `text-recognition.onnx`；未设置时回退到进程工作目录下的 `./models`。模型缺失时命令层返回可操作的「OCR 模型未安装」提示，而不是静默空结果。
-
-**索引与检索**：识别出的文本不写入笔记索引（`nodes_fts`/`blocks_fts`，附件不是 block，写进去会被下次保存清掉），而是写入独立的 `attachment_text` 表及其 FTS5 镜像。`search` 在标题 > 标签 > 正文之外增加「附件」层级：OCR 命中的附件按 `attachment_text → attachments → node_id` 归属到所有笔记并入结果（同一笔记去重，排在各笔记命中之后），分页与 `has_more` 口径与普通搜索一致。
-
-**失败处理**：引擎报错/超时/panic 时，若文件自带内嵌文本则保留该文本并在结果中附「图片识别失败，已保留文档内文本」说明；没有可回退文本时上报可读错误（命令层映射为 `error` 态并显示原因），不再吞成空成功。
-
 ---
 
 ## 7. 思维导图与关系图

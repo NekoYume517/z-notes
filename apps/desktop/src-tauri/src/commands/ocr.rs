@@ -32,9 +32,6 @@ pub struct OcrResultDto {
     pub chars: i32,
     /// Whether non-empty text was written to the full-text index.
     pub indexed: bool,
-    /// Optional note explaining a degraded pass (e.g. the pixel engine failed
-    /// but the file's embedded text was preserved). `null` on a clean pass.
-    pub note: Option<String>,
 }
 
 /// The vault root is the grandparent of `<vault>/.znotes/index.db`.
@@ -93,10 +90,9 @@ fn check_engine() -> Result<(), AppError> {
 /// Returns a "not enabled" error when this build lacks the `ocr` feature, an
 /// actionable "models not installed" error when the neural engine is compiled
 /// in but its model files are missing, a `NOT_FOUND` error when the attachment
-/// row is missing, and otherwise the extraction summary. A genuine engine
-/// failure with no embedded text to fall back on is returned as an error (with
-/// the reason in the message, so the UI can show why), rather than a silent
-/// empty success; when embedded text was kept the summary carries a `note`.
+/// row is missing, and otherwise the extraction summary. A genuine extraction
+/// failure degrades to `{ indexed: false }` rather than erroring, matching the
+/// core module's contract.
 #[tauri::command]
 pub fn ocr_attachment(db_path: String, attachment_id: i32) -> Result<OcrResultDto, AppError> {
     check_engine()?;
@@ -109,23 +105,12 @@ pub fn ocr_attachment(db_path: String, attachment_id: i32) -> Result<OcrResultDt
     let file_path = resolve_attachment_path(&db_path, &attachment.path);
     let summary = znotes_core::ocr_index_attachment(&conn, &attachment.uid, &file_path)
         .ok_or_else(|| AppError::new(ErrorCode::Internal, "OCR is not enabled in this build"))?
-        .map_err(|err| {
-            // Keep the reason in `message` so the frontend can display it. An
-            // "engine unavailable / model files not found" string still matches
-            // the model-missing classifier, preserving that path; an engine /
-            // timeout / IO failure surfaces as a generic extraction error.
-            AppError::with_detail(
-                ErrorCode::Internal,
-                format!("OCR extraction failed: {err}"),
-                err,
-            )
-        })?;
+        .map_err(|err| AppError::with_detail(ErrorCode::Internal, "OCR extraction failed", err))?;
 
     Ok(OcrResultDto {
         attachment_id,
         chars: summary.chars as i32,
         indexed: summary.indexed,
-        note: summary.note,
     })
 }
 

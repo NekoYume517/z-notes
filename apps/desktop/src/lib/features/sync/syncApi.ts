@@ -17,6 +17,13 @@ export interface SyncApi {
   connect(serverUrl: string, token: string): Promise<SyncStatusDto>;
   now(): Promise<SyncStatusDto>;
   disconnect(): Promise<SyncStatusDto>;
+  /**
+   * Record a locally saved note body as a sync update (N83 write path).
+   *
+   * Called after a successful autosave so offline edits really enter the
+   * outbox. A no-op save (text unchanged) queues nothing.
+   */
+  enqueueLocal(noteId: number, markdown: string): Promise<SyncStatusDto>;
 }
 
 /** Flatten the backend's `message` + optional `detail` into one sentence. */
@@ -39,4 +46,6 @@ export const syncApi: SyncApi = {
     unwrapSync(await commands.syncConnect(serverUrl, token)),
   now: async () => unwrapSync(await commands.syncNow()),
   disconnect: async () => unwrapSync(await commands.syncDisconnect()),
+  enqueueLocal: async (noteId: number, markdown: string) =>
+    unwrapSync(await commands.syncApplyLocalNote(noteId, markdown)),
 };

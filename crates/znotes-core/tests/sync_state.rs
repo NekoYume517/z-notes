@@ -18,6 +18,7 @@ use znotes_core::sync_state::{
     backoff_delay, FlushReport, PendingOp, SyncEvent, SyncOutbox, SyncPhase, SyncQueue,
     SyncState, SyncStoreError, SyncTransport,
 };
+use znotes_core::transport::{connection_attempt_event, parse_server_url, Scheme};
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
@@ -587,4 +588,116 @@ fn flush_requires_a_connected_phase() {
         other => panic!("expected an illegal-transition error, got {other:?}"),
     }
     assert_eq!(outbox.queue().len(), 1);
+}
+
+/* -------------------------------------------------------------------------- */
+/* N83: transport wiring (connect → deliver, reconnect replay, backoff growth) */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn local_edits_enqueue_then_reach_the_server_after_connect() {
+    let dir = tempdir().unwrap();
+    let mut outbox = SyncOutbox::open(outbox_path(dir.path())).unwrap();
+
+    // Offline edits accumulate in the durable outbox.
+    outbox.enqueue("note-1", b"v1".to_vec(), 10).unwrap();
+    outbox.enqueue("note-1", b"v2".to_vec(), 11).unwrap();
+    outbox.enqueue("note-2", b"n".to_vec(), 12).unwrap();
+    assert_eq!(outbox.state().phase(), SyncPhase::Offline);
+    assert_eq!(outbox.state().pending_ops(), 2);
+    assert_eq!(outbox.state().pending_segments(), 3);
+
+    // Connect and flush: the fake transport stands in for the server and records
+    // exactly what it received, in order.
+    outbox.apply(SyncEvent::Connect, 20).unwrap();
+    outbox.mark_connected(21).unwrap();
+    assert_eq!(outbox.state().phase(), SyncPhase::Syncing);
+
+    let mut server = FakeTransport::default();
+    let report = outbox.flush(&mut server, 22).unwrap();
+    assert_eq!(payloads(&report), (2, 3, 0, 0));
+    assert_eq!(
+        server.delivered(),
+        vec![
+            ("note-1".to_string(), b"v1".to_vec()),
+            ("note-1".to_string(), b"v2".to_vec()),
+            ("note-2".to_string(), b"n".to_vec()),
+        ]
+    );
+    assert_eq!(outbox.state().phase(), SyncPhase::Idle);
+    assert_eq!(outbox.state().last_synced_at(), Some(22));
+}
+
+#[test]
+fn offline_edits_survive_a_lost_connection_and_replay_once_on_reconnect() {
+    let dir = tempdir().unwrap();
+    let mut outbox = SyncOutbox::open(outbox_path(dir.path())).unwrap();
+    outbox.enqueue("note-1", b"edit".to_vec(), 0).unwrap();
+    outbox.apply(SyncEvent::Connect, 1).unwrap();
+    outbox.mark_connected(2).unwrap();
+
+    // The connection drops mid-flush: the entry is retained, nothing delivered.
+    let mut down = FakeTransport::failing(&["note-1"]);
+    let report = outbox.flush(&mut down, 3).unwrap();
+    assert_eq!(payloads(&report), (0, 0, 1, 1));
+    assert_eq!(outbox.state().phase(), SyncPhase::Error);
+
+    // Retry, then reconnect through the same attempt→event mapping the
+    // supervisor uses (success → Connected).
+    outbox.retry(4).unwrap();
+    let connected: Result<(), String> = Ok(());
+    outbox
+        .apply(connection_attempt_event(&connected), 5)
+        .unwrap();
+    assert_eq!(outbox.state().phase(), SyncPhase::Syncing);
+
+    // The reconnect replays the pending edit exactly once — no duplicate.
+    let mut server = FakeTransport::default();
+    let report = outbox.flush(&mut server, 6).unwrap();
+    assert_eq!(payloads(&report), (1, 1, 0, 0));
+    assert_eq!(
+        server.delivered(),
+        vec![("note-1".to_string(), b"edit".to_vec())]
+    );
+    assert_eq!(outbox.state().phase(), SyncPhase::Idle);
+}
+
+#[test]
+fn repeated_failed_attempts_grow_the_backoff_instead_of_resetting_it() {
+    // This pins the N83 fix: a failed connection attempt must map to
+    // ConnectionLost (never Connected), so consecutive failures accumulate and
+    // the delay grows 1 → 2 → 4 → 8 s instead of being reset to 1 s each cycle.
+    let mut state = SyncState::new();
+    let mut now = 100_i64;
+    let failed: Result<(), String> = Err("server down".into());
+
+    for expected_failures in 1..=4 {
+        state.apply(SyncEvent::Connect, now).unwrap();
+        state.apply(connection_attempt_event(&failed), now).unwrap();
+        assert_eq!(state.phase(), SyncPhase::Offline);
+        assert_eq!(state.consecutive_failures(), expected_failures);
+        let retry_at = state.retry_at().expect("a retry is scheduled after a failure");
+        assert_eq!(retry_at, now + backoff_delay(expected_failures));
+        assert!(
+            retry_at > now,
+            "the backoff delay must be positive after a failure"
+        );
+        now = retry_at; // advance to the scheduled retry
+    }
+    assert_eq!(state.consecutive_failures(), 4);
+    assert_eq!(backoff_delay(4), 8);
+}
+
+#[test]
+fn ipv6_and_default_port_server_urls_parse() {
+    let v6 = parse_server_url("ws://[::1]:8080/sync").unwrap();
+    assert_eq!(v6.host, "::1");
+    assert_eq!(v6.port, 8080);
+    assert_eq!(v6.scheme, Scheme::Ws);
+
+    let wss_default = parse_server_url("wss://sync.example.com").unwrap();
+    assert_eq!(wss_default.port, 443);
+    assert_eq!(wss_default.scheme, Scheme::Wss);
+
+    assert!(parse_server_url("http://example.com").is_err());
 }

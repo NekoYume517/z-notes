@@ -13,13 +13,10 @@
 //! 1. **Title** matches, best BM25 first;
 //! 2. **Tag** matches, by note id;
 //! 3. **Body** matches, best BM25 first (a note appears once, with the snippet
-//!    of its best-matching block);
-//! 4. **Attachment** matches (N47), by note id — a note that matched only
-//!    through the OCR text of one of its attachments. Ranked after body hits.
+//!    of its best-matching block).
 //!
 //! A note matched at several tiers appears only in the earliest one, so a title
-//! hit always outranks the same note's body hit, and any note or body hit
-//! outranks the same note's attachment hit. Every hit carries a snippet of
+//! hit always outranks the same note's body hit. Every hit carries a snippet of
 //! the field that matched, with `[` `]` around each occurrence of the query
 //! terms (tag hits render as `#tag` text). Multi-term hits are ordered by tier
 //! and then note id rather than BM25, since several posting lists are being
@@ -165,19 +162,15 @@ pub enum MatchKind {
     Title,
     Tag,
     Body,
-    /// The note was matched only through the OCR text of one of its attachments
-    /// (N47). Ranked after body hits.
-    Attachment,
 }
 
 impl MatchKind {
-    /// Stable wire spelling (`title` / `tag` / `body` / `attachment`).
+    /// Stable wire spelling (`title` / `tag` / `body`).
     pub fn as_str(self) -> &'static str {
         match self {
             MatchKind::Title => "title",
             MatchKind::Tag => "tag",
             MatchKind::Body => "body",
-            MatchKind::Attachment => "attachment",
         }
     }
 }
@@ -311,45 +304,6 @@ pub fn search(
                     .as_ref()
                     .map_or(true, |set| set.contains(&candidate.node_id))
         });
-    }
-
-    // N47: attachment OCR text lives outside the note indexes (`nodes_fts` /
-    // `blocks_fts`), so it is merged in here as the lowest tier — after body —
-    // by mapping each matching attachment to its owning note. A note already
-    // matched by title/tag/body keeps that earlier tier. Best-effort: an
-    // attachment-index error must never break ordinary note search.
-    #[cfg(feature = "ocr")]
-    if !terms.is_empty() {
-        // Ask for enough bridge hits to fill this page even after de-duplicating
-        // notes that already matched above (one hit per note at most).
-        let bridge_limit = offset
-            .saturating_add(limit as usize)
-            .saturating_add(1)
-            .min(MAX_CURSOR + MAX_LIMIT as usize);
-        if let Ok(bridged) = crate::ocr::search_bridge(conn, &terms, bridge_limit) {
-            let mut present: HashSet<i64> =
-                collected.iter().map(|candidate| candidate.node_id).collect();
-            for hit in bridged {
-                if !present.insert(hit.node_id) {
-                    continue;
-                }
-                if filtered
-                    && (deny.contains(&hit.node_id)
-                        || allow.as_ref().is_some_and(|set| !set.contains(&hit.node_id)))
-                {
-                    continue;
-                }
-                collected.push(Candidate {
-                    node_id: hit.node_id,
-                    uid: hit.uid,
-                    title: hit.title,
-                    matched: MatchKind::Attachment,
-                    rank: 0.0,
-                    rowid: 0,
-                    tag_snippet: Some(hit.snippet),
-                });
-            }
-        }
     }
 
     let next_offset = offset + limit as usize;
@@ -1249,9 +1203,7 @@ fn fill_snippets(
         match candidate.matched {
             MatchKind::Title => node_ids.push(candidate.node_id),
             MatchKind::Body => block_ids.push(candidate.rowid),
-            // Tag hits carry their own snippet; attachment hits are pre-rendered
-            // from the OCR text by the bridge.
-            MatchKind::Tag | MatchKind::Attachment => {}
+            MatchKind::Tag => {}
         }
     }
 
@@ -1284,7 +1236,7 @@ fn fill_snippets(
     }
 
     for candidate in page.iter_mut() {
-        if matches!(candidate.matched, MatchKind::Tag | MatchKind::Attachment) {
+        if candidate.matched == MatchKind::Tag {
             continue;
         }
         let key = match candidate.matched {

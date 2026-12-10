@@ -134,11 +134,10 @@ mod with_ocr {
         );
     }
 
-    /// Path 2: an engine that errors is reported (not swallowed into an empty
-    /// success) when there is no embedded text to fall back on, and the database
-    /// stays usable for ordinary note writes.
+    /// Path 2: an engine that errors degrades to an empty result without
+    /// panicking, and the database stays usable for ordinary note writes.
     #[test]
-    fn engine_error_is_reported_without_blocking_saves() {
+    fn engine_error_degrades_without_blocking_saves() {
         let dir = tempdir().unwrap();
         let image = write_file(dir.path(), "scan.png", TINY_PNG);
         let conn = open_index(dir.path());
@@ -147,9 +146,9 @@ mod with_ocr {
         let err = extract_text(engine.clone(), &image).unwrap_err();
         assert!(matches!(err, OcrError::Engine(_)), "got {err:?}");
 
-        // No embedded text → the failure is surfaced, not degraded to empty ok.
-        let err = extract_and_index(Some(engine), &conn, "att-2", &image).unwrap_err();
-        assert!(matches!(err, OcrError::Engine(_)), "got {err:?}");
+        let summary = extract_and_index(Some(engine), &conn, "att-2", &image).unwrap();
+        assert!(!summary.indexed, "a failed engine must not index");
+        assert_eq!(summary.chars, 0);
         assert!(search(&conn, "Invoice", 10).unwrap().is_empty());
 
         // OCR is off the save path: a failed pass leaves note writes working.
@@ -199,10 +198,10 @@ mod with_ocr {
             "the pipeline must return before the engine finishes"
         );
 
-        // A timeout with no embedded fallback is surfaced, not an empty success.
-        let err = extract_and_index_with_timeout(Some(engine), &conn, "att-5", &image, budget)
-            .unwrap_err();
-        assert!(matches!(err, OcrError::Timeout(_)), "got {err:?}");
+        let summary =
+            extract_and_index_with_timeout(Some(engine), &conn, "att-5", &image, budget).unwrap();
+        assert!(!summary.indexed);
+        assert_eq!(summary.chars, 0);
     }
 
     /// An engine that panics is contained by the worker boundary.
@@ -277,17 +276,10 @@ mod with_ocr {
         let text = extract_text(engine.clone(), &path).unwrap();
         assert_eq!(text, "Caption from chunk");
 
-        // And indexing the same file persists it so it becomes searchable, with
-        // a note explaining that the image recognition failed but the embedded
-        // text was kept.
+        // And indexing the same file persists it so it becomes searchable.
         let summary = extract_and_index(Some(engine), &conn, "att-err", &path).unwrap();
         assert!(summary.indexed, "embedded text must be indexed despite the engine error");
         assert_eq!(summary.chars, "Caption from chunk".chars().count());
-        assert_eq!(
-            summary.note.as_deref(),
-            Some("图片识别失败，已保留文档内文本"),
-            "a degraded pass must explain why"
-        );
         assert_eq!(search(&conn, "Caption", 10).unwrap().len(), 1);
 
         // A PNG with no embedded text still surfaces the engine error.
@@ -372,71 +364,6 @@ mod with_ocr {
         assert_eq!(both.len(), 1);
         let none = search_bridge(&conn, &["Invoice".into(), "absent".into()], 10).unwrap();
         assert!(none.is_empty());
-    }
-
-    /// N47 (rework): OCR text written for an attachment is reachable through the
-    /// **main** `search()` entry point — not just the bridge helper — as an
-    /// attachment-tier hit on the owning note, and is marked as such.
-    #[test]
-    fn ocr_text_is_returned_by_main_search_as_attachment_hit() {
-        use znotes_core::search::{self as note_search, MatchKind as NoteMatchKind};
-
-        let dir = tempdir().unwrap();
-        let conn = open_index(dir.path());
-
-        conn.execute(
-            "INSERT INTO nodes (uid, type, title) VALUES ('node-9', 'note', 'Meeting notes')",
-            [],
-        )
-        .unwrap();
-        let node_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
-             VALUES ('att-9', ?1, 'h', 'image/png', 64, 'notes/assets/receipt.png')",
-            [node_id],
-        )
-        .unwrap();
-
-        // Write OCR text for the attachment through the real pipeline.
-        let image = write_file(dir.path(), "receipt.png", TINY_PNG);
-        let engine: Arc<dyn OcrEngine> = Arc::new(FakeEngine {
-            text: "Receipt total 128 yuan",
-        });
-        let summary = extract_and_index(Some(engine), &conn, "att-9", &image).unwrap();
-        assert!(summary.indexed);
-
-        // The main search entry point finds the owning note via the OCR text.
-        let page = note_search::search(&conn, "Receipt", 10, None).unwrap();
-        assert_eq!(page.hits.len(), 1, "expected the OCR hit through search()");
-        let hit = &page.hits[0];
-        assert_eq!(hit.node_id, node_id);
-        assert_eq!(
-            hit.matched,
-            NoteMatchKind::Attachment,
-            "hit should be marked as an attachment match"
-        );
-        assert_eq!(hit.matched.as_str(), "attachment");
-        assert!(
-            hit.snippet.contains("[Receipt]"),
-            "snippet should mark the match, got {:?}",
-            hit.snippet
-        );
-
-        // A note with both a body hit and an OCR hit is returned once, at the
-        // earlier body tier — the attachment source never duplicates it.
-        conn.execute(
-            "INSERT INTO blocks (uid, node_id, type, content) \
-             VALUES ('blk-9', ?1, 'paragraph', 'Receipt total 128 yuan and body text')",
-            [node_id],
-        )
-        .unwrap();
-        let page = note_search::search(&conn, "Receipt", 10, None).unwrap();
-        assert_eq!(page.hits.len(), 1, "the note must appear exactly once");
-        assert_eq!(page.hits[0].matched, NoteMatchKind::Body);
-
-        // A term that matches nothing yields no attachment source either.
-        let miss = note_search::search(&conn, "absolutelyabsentterm", 10, None).unwrap();
-        assert!(miss.hits.is_empty());
     }
 }
 

@@ -26,7 +26,7 @@ describe('ocrAttachment', () => {
   it('reports a successful, indexed pass', async () => {
     ocrAttachmentMock.mockResolvedValue({
       status: 'ok',
-      data: { attachment_id: 7, chars: 42, indexed: true, note: null },
+      data: { attachment_id: 7, chars: 42, indexed: true },
     });
 
     const outcome = await ocrAttachment('/vault/.znotes/index.db', 7);
@@ -38,44 +38,8 @@ describe('ocrAttachment', () => {
       chars: 42,
       status: 'ok',
       error: null,
-      note: null,
     });
     expect(describeOcrOutcome(outcome)).toBe('');
-  });
-
-  it('keeps the text and surfaces the note when recognition degraded to embedded text', async () => {
-    ocrAttachmentMock.mockResolvedValue({
-      status: 'ok',
-      data: {
-        attachment_id: 9,
-        chars: 21,
-        indexed: true,
-        note: '图片识别失败，已保留文档内文本',
-      },
-    });
-
-    const outcome = await ocrAttachment('/db', 9);
-
-    expect(outcome.status).toBe('ok');
-    expect(outcome.indexed).toBe(true);
-    expect(outcome.chars).toBe(21);
-    expect(outcome.note).toBe('图片识别失败，已保留文档内文本');
-    expect(describeOcrOutcome(outcome)).toBe('图片识别失败，已保留文档内文本');
-  });
-
-  it('surfaces the reason when the engine fails with no text to keep', async () => {
-    const error = appError({
-      message: 'OCR extraction failed: ocr engine error: fake engine failure',
-    });
-    ocrAttachmentMock.mockResolvedValue({ status: 'error', error });
-
-    const outcome = await ocrAttachment('/db', 10);
-
-    expect(outcome.status).toBe('error');
-    expect(outcome.indexed).toBe(false);
-    expect(outcome.note).toBeNull();
-    expect(outcome.error).toContain('fake engine failure');
-    expect(describeOcrOutcome(outcome)).toContain('fake engine failure');
   });
 
   it('classifies a build without the feature as disabled', async () => {

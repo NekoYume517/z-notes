@@ -20,24 +20,14 @@
 //!
 //! ## Degradation
 //!
-//! [`extract_text`] always returns an explicit typed error when nothing can be
-//! recognised: a missing engine, an engine error and a timeout are all surfaced
-//! rather than flattened to an empty string. [`extract_and_index`] propagates
-//! that error too, unless the file carried its own embedded text: a PNG whose
+//! Engine missing, engine error and timeout degrade to an explicit typed error
+//! from [`extract_text`], and to an empty, un-indexed [`OcrSummary`] from
+//! [`extract_and_index`]. The one exception is embedded text: a PNG whose
 //! `tEXt`/`zTXt`/`iTXt` chunks were already read, or a PDF text layer, is still
 //! returned (and therefore still indexed) even when the engine fails or times
-//! out — a broken recogniser never discards text the file itself carried. In
-//! that embedded-fallback case the summary carries a `note` explaining that the
-//! image recognition failed but the document text was kept.
-//!
-//! A caller must therefore not treat `Ok(OcrSummary { indexed: false, .. })` as
-//! a normal outcome for a raster image that should have been recognised: a
-//! genuine engine failure with nothing to fall back on is an `Err`, and the
-//! command layer maps it to a user-visible error. `EngineUnavailable` (no model
-//! files) is kept distinct so the command layer can route it to its dedicated
-//! "models not installed" message. Nothing in this module panics on bad input
-//! and OCR is never on the note-save path, so a broken attachment cannot block
-//! a save.
+//! out — a broken recogniser never discards text the file itself carried.
+//! Nothing in this module panics on bad input and OCR is never on the note-save
+//! path, so a broken attachment cannot block a save.
 //!
 //! ## Index layout and global retrieval (N47)
 //!
@@ -179,47 +169,21 @@ pub fn extract_text_with_timeout(
     timeout: Duration,
 ) -> Result<String, OcrError> {
     let path = path.as_ref().to_path_buf();
-    match extract_routed(engine, &path, timeout)? {
-        ExtractOutcome::Text(text) => Ok(text),
-        // The engine failed, but the file carried embedded text worth keeping.
-        ExtractOutcome::EmbeddedFallback { text, .. } => Ok(text),
-    }
-}
-
-/// The result of routing one file through extraction.
-///
-/// Kept separate from the public [`extract_text`] string result so
-/// [`extract_and_index`] can tell a clean recognition from a degraded one that
-/// fell back to embedded text, and annotate the summary accordingly.
-enum ExtractOutcome {
-    /// Recognition finished (or was not needed): `text` is authoritative.
-    Text(String),
-    /// The engine failed (error, timeout or panic) but the file carried its own
-    /// embedded text, which is preserved. `error` records why the engine failed.
-    EmbeddedFallback { text: String, error: OcrError },
-}
-
-/// Route `path` by detected format and run the engine under `timeout`.
-fn extract_routed(
-    engine: Arc<dyn OcrEngine>,
-    path: &Path,
-    timeout: Duration,
-) -> Result<ExtractOutcome, OcrError> {
-    let bytes = std::fs::read(path)?;
-    let format = detect_format(path, &bytes);
+    let bytes = std::fs::read(&path)?;
+    let format = detect_format(&path, &bytes);
 
     match format {
         OcrFormat::Pdf => {
             let layer = extract_pdf_text(&bytes);
             if !layer.trim().is_empty() {
-                return Ok(ExtractOutcome::Text(layer));
+                return Ok(layer);
             }
-            run_engine(engine, path.to_path_buf(), bytes, format, timeout).map(ExtractOutcome::Text)
+            run_engine(engine, path, bytes, format, timeout)
         }
         OcrFormat::Png => {
             let embedded = extract_png_text(&bytes);
-            match run_engine(engine, path.to_path_buf(), bytes, format, timeout) {
-                Ok(recognised) => Ok(ExtractOutcome::Text(merge_text(embedded, recognised))),
+            match run_engine(engine, path, bytes, format, timeout) {
+                Ok(recognised) => Ok(merge_text(embedded, recognised)),
                 // The recogniser failed (error, timeout or panic), but the PNG
                 // carried its own tEXt/zTXt/iTXt text. Keep that text instead of
                 // dropping the whole result; only a PNG with no embedded text
@@ -228,19 +192,14 @@ fn extract_routed(
                     if embedded.trim().is_empty() {
                         Err(error)
                     } else {
-                        Ok(ExtractOutcome::EmbeddedFallback {
-                            text: embedded,
-                            error,
-                        })
+                        Ok(embedded)
                     }
                 }
             }
         }
-        OcrFormat::Unknown => Err(OcrError::Unsupported(extension_of(path))),
+        OcrFormat::Unknown => Err(OcrError::Unsupported(extension_of(&path))),
         // Every remaining format is a raster image: recognition is engine-only.
-        _ => {
-            run_engine(engine, path.to_path_buf(), bytes, format, timeout).map(ExtractOutcome::Text)
-        }
+        _ => run_engine(engine, path, bytes, format, timeout),
     }
 }
 
@@ -317,11 +276,10 @@ pub fn index_text(
 ///
 /// When `engine` is `None` (no recogniser compiled in), embedded text is still
 /// indexed. A PNG's embedded text is indexed even if the engine then fails or
-/// times out; the summary then carries a `note` saying the image recognition
-/// failed but the document text was kept. A genuine engine failure with no
-/// embedded text to fall back on is returned as an [`OcrError`] rather than an
-/// empty success, so the caller can show the reason. Database failures are
-/// surfaced. Never panics, and never touches the note save path.
+/// times out; only a file with nothing left to index (e.g. a raster image with
+/// no embedded text and a failing engine) degrades to an empty, un-indexed
+/// [`OcrSummary`]. Database failures are surfaced. Never panics, and never
+/// touches the note save path.
 pub fn extract_and_index(
     engine: Option<Arc<dyn OcrEngine>>,
     conn: &Connection,
@@ -342,25 +300,15 @@ pub fn extract_and_index_with_timeout(
     ensure_fts(conn)?;
 
     let extracted = match engine {
-        Some(engine) => extract_routed(engine, file_path, timeout),
-        None => extract_embedded_text(file_path).map(ExtractOutcome::Text),
+        Some(engine) => extract_text_with_timeout(engine, file_path, timeout),
+        None => extract_embedded_text(file_path),
     };
 
-    // A genuine engine failure is *reported*, not swallowed into an empty
-    // success: a raster image that could not be recognised with nothing to fall
-    // back on returns the typed error so the command layer can surface it.
-    // `EngineUnavailable` stays distinct so the "models not installed" path is
-    // preserved. Embedded text, when present, is kept and annotated.
-    let (text, note) = match extracted {
-        Ok(ExtractOutcome::Text(text)) => (text, None),
-        Ok(ExtractOutcome::EmbeddedFallback { text, error }) => {
-            (text, Some(engine_failure_note(&error)))
-        }
-        // `EngineUnavailable` (models missing) and `Engine` / `Timeout` / `Io`
-        // alike are surfaced; the command layer routes the former to its
-        // dedicated "models not installed" message and the rest to a generic
-        // extraction error.
-        Err(error) => return Err(error),
+    // Degrade: a bad attachment/engine contributes no index entry but never
+    // aborts the caller.
+    let text = match extracted {
+        Ok(text) => text,
+        Err(_) => return Ok(OcrSummary::default()),
     };
 
     if text.trim().is_empty() {
@@ -372,18 +320,7 @@ pub fn extract_and_index_with_timeout(
     Ok(OcrSummary {
         chars: text.chars().count(),
         indexed: true,
-        note,
     })
-}
-
-/// The explanation attached to a summary whose text was kept despite a failed
-/// engine: the file's embedded text survives even though pixel recognition did
-/// not run to completion.
-fn engine_failure_note(error: &OcrError) -> String {
-    match error {
-        OcrError::Timeout(_) => "图片识别超时，已保留文档内文本".to_string(),
-        _ => "图片识别失败，已保留文档内文本".to_string(),
-    }
 }
 
 /// Search the attachment full-text index.
