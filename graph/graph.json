@@ -1234,9 +1234,9 @@
       "id": "N50",
       "title": "内存预算口径与优化",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "确定空闲内存的验收口径并压到预算内，或正式修订预算",
-      "contract": "实测应用口径 WorkingSet 95.15MB 超 60MB 预算、Private 33.84MB 在预算内；需决定门禁口径（WorkingSet vs Private）并写入 BENCHMARK.md；若坚持 WorkingSet≤60MB，给出可行优化（如 WebView2 启动参数、renderer 预热策略、减少首屏常驻 JS）并实测对比；全进程口径 379MB 必须继续按“记录偏差”报告",
+      "contract": "确定空闲内存的验收口径并写入 BENCHMARK：以「独占内存（Private）」为主门禁（实测 33.84MB，达标），「工作集」作为参考值一并报告并说明差异来源（WebView2 共享库页）；脚本同时输出两套数字；若产品坚持工作集 ≤60MB，给出可行优化清单与实测对比；补一次基线记录",
       "files": [
         "docs/BENCHMARK.md",
         "scripts/bench-mem.ps1",
@@ -1249,7 +1249,7 @@
       ],
       "accept": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-mem.ps1 -ExePath target/release-measure/release/znotes-desktop.exe -IdleSeconds 45",
       "commit": "",
-      "note": "图外任务（N5）",
+      "note": "并行派发",
       "parent": "N5"
     },
     {
@@ -1608,7 +1608,7 @@
       "id": "N66",
       "title": "对话框收尾：色板可自定义与链接快捷键",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "补齐对话框替换后暴露的能力收窄与小缺陷",
       "contract": "标签颜色除 7 色板外支持自定义色值（保留已有任意 #rrggbb 不被重置）；编辑器 Ctrl+K 在无选区/不在链接内时也能打开插入链接对话框；补 host 层集成测试：链接显示文字留空回退 URL、标签新建→选无颜色仍创建、改名；删除死导出 applyLink 或恢复其调用",
       "files": [
@@ -1623,7 +1623,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/components src/lib/features/tags src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "",
-      "note": "图外任务（N62）",
+      "note": "并行派发",
       "parent": "N62"
     },
     {
@@ -1702,8 +1702,8 @@
       "title": "浏览器端完整客户端",
       "type": "task",
       "status": "align",
-      "goal": "在浏览器里打开自己的笔记并具备桌面版的完整功能，体验流畅",
-      "contract": "独立的浏览器客户端，复用 apps/desktop 的 shell/编辑器/搜索等组件与设计令牌，不重写 UI；用 HTTP+WebSocket 适配层替换 Tauri IPC（同一套接口契约，通过适配器切换）；登录后在浏览器本地持久化一份解密后的笔记（IndexedDB），WebSocket 实时同步，离线可读可编辑、恢复网络后自动补传；首屏 JS ≤150KB gzip，交互延迟接近桌面版（打字不卡顿、滚动不掉帧）；不支持的能力（打开本地文件、窗口控制）优雅降级并给出说明",
+      "goal": "同一份前端产物同时服务桌面端与浏览器端，只替换 IPC 适配层",
+      "contract": "不做第二套界面：Windows 桌面端本身就是 WebView 里的网页，直接复用同一份前端构建产物作为服务端前端；把 Tauri IPC 抽成适配层（本地实现走 Tauri，远程实现走 HTTP+WebSocket），构建时按目标切换，界面代码零分叉；登录后浏览器本地持久化一份解密后的笔记（IndexedDB），WebSocket 实时同步，离线可读可编辑、恢复网络后自动补传；首屏 JS ≤150KB gzip，打字与滚动体验与桌面版一致；不支持的能力（打开本地文件、窗口控制）优雅降级并说明",
       "files": [
         "apps/web/**"
       ],
