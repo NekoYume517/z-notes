@@ -62,6 +62,10 @@ pub struct OcrSummary {
     pub chars: usize,
     /// Whether non-empty text was written to the attachment full-text index.
     pub indexed: bool,
+    /// Optional human-readable note when the text was kept but recognition was
+    /// degraded (e.g. the pixel engine failed but the file's embedded text was
+    /// preserved). `None` on a clean pass.
+    pub note: Option<String>,
 }
 
 /// Whether this build includes the optional OCR module.
@@ -78,9 +82,10 @@ pub const fn ocr_available() -> bool {
 /// Returns `None` when the build has no OCR support, so callers can surface a
 /// "not enabled" error without naming the feature-gated module. When OCR is
 /// enabled the pipeline uses whatever engine this build offers (the real neural
-/// recogniser under `ocr-ocrs`, otherwise embedded text only); extraction
-/// failures degrade to an empty, un-indexed summary rather than panicking. OCR
-/// never sits on the note-save path.
+/// recogniser under `ocr-ocrs`, otherwise embedded text only); a genuine
+/// extraction failure is returned as `Err` (a message the caller can surface)
+/// rather than an empty success, and never panics. OCR never sits on the
+/// note-save path.
 pub fn ocr_index_attachment(
     conn: &rusqlite::Connection,
     attachment_uid: &str,

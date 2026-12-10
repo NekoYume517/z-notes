@@ -1000,6 +1000,9 @@ export type OcrResultDto = {
 	chars: number,
 	/**  Whether non-empty text was written to the full-text index. */
 	indexed: boolean,
+	/**  Optional note explaining a degraded pass (e.g. the pixel engine failed
+	but the file's embedded text was preserved). `null` on a clean pass. */
+	note: string | null,
 };
 
 /**  Both orphan directions found against the vault's disk. */
