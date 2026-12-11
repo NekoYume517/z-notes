@@ -1744,7 +1744,7 @@
       "type": "task",
       "status": "align",
       "goal": "同一份前端产物同时服务桌面端与浏览器端，只替换 IPC 适配层",
-      "contract": "不做第二套界面：Windows 桌面端本身就是 WebView 里的网页，直接复用同一份前端构建产物作为服务端前端；把 Tauri IPC 抽成适配层（本地实现走 Tauri，远程实现走 HTTP+WebSocket），构建时按目标切换，界面代码零分叉；登录后浏览器本地持久化一份解密后的笔记（IndexedDB），WebSocket 实时同步，离线可读可编辑、恢复网络后自动补传；首屏 JS ≤150KB gzip，打字与滚动体验与桌面版一致；不支持的能力（打开本地文件、窗口控制）优雅降级并说明",
+      "contract": "不做第二套界面：Windows 桌面端本身就是 WebView 里的网页，直接复用同一份前端构建产物作为服务端前端；把 Tauri IPC 抽成适配层（本地实现走 Tauri，远程实现走 HTTP+WebSocket），构建时按目标切换，界面代码零分叉；**分享链接必须能在浏览器直接打开并看到这篇笔记**（匿名、按链接权限只读或可编辑，过期/撤销即拒绝），链接形如 http(s)://host/api/shared/doc?token=… 或等价的查看页，不得指向 WebSocket 端点；登录后浏览器本地持久化一份解密后的笔记（IndexedDB），WebSocket 实时同步，离线可读可编辑、恢复网络后自动补传；首屏 JS ≤150KB gzip，打字与滚动体验与桌面版一致；不支持的能力（打开本地文件、窗口控制）优雅降级并说明",
       "files": [
         "apps/web/**"
       ],
@@ -2086,7 +2086,7 @@
       "id": "N85",
       "title": "分享入口接线到界面",
       "type": "task",
-      "status": "check",
+      "status": "todo",
       "goal": "把已交付的分享面板与按钮挂到桌面端界面，让用户真的能生成、复制、管理链接",
       "contract": "在编辑器工具栏或笔记菜单提供「分享」入口，点击打开 SharePanel；生成的链接可一键复制（http 形式）；只读/可编辑、有效期、撤销在面板内可操作；未登录或未连接服务器时给出明确不可用状态而不是空白；补测试：从界面点分享→生成链接→复制内容正确、只读/可编辑切换调用对应更新",
       "files": [
@@ -2101,7 +2101,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/share src/lib/features/shell",
       "commit": "",
-      "note": "交付：双头部分享入口+离线提示；提交 6141f38",
+      "note": "任命独立复核（opus）；返工：复核不过：复制出的链接为 http(s)://host/sync?token=…，浏览器打开 400 纯文本、官方解析器拒绝；应改为 /api/shared/doc?token=…（buildSnapshotLink），并修正 shareModel.test.ts 与 SharePanel.dom.test.ts 中把 http+/sync 写死的断言",
       "parent": "N38"
     }
   ]
