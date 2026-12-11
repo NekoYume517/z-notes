@@ -2320,6 +2320,29 @@
       "commit": "",
       "note": "派发分享流程重做",
       "parent": "N85"
+    },
+    {
+      "id": "N93",
+      "title": "登录即同步，不再手动粘贴令牌",
+      "type": "task",
+      "status": "align",
+      "goal": "登录账号后自动连上同步服务器；退出登录自动断开，令牌续期保持在线",
+      "contract": "",
+      "files": [
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/lib/features/sync/**",
+        "apps/desktop/src/lib/features/settings/**",
+        "apps/desktop/src-tauri/src/commands/sync.rs",
+        "apps/desktop/src-tauri/src/commands/collab.rs"
+      ],
+      "readonly": [],
+      "deps": [
+        "N92"
+      ],
+      "accept": "",
+      "commit": "",
+      "note": "",
+      "parent": "N92"
     }
   ]
 }
