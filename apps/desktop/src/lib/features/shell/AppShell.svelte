@@ -688,6 +688,10 @@
 
   async function bootstrapVault(path: string | null): Promise<void> {
     const generation = (initGeneration += 1);
+    // A vault switch invalidates the tag cross-filter: its ids belong to the
+    // previous index, so the badge and the narrowed list must not survive.
+    tagFilterIds = null;
+    notes.setFilterNoteIds(null);
     initState = 'loading';
     initError = '';
     try {
@@ -1534,8 +1538,26 @@
     if (note) void loadNoteDocument(note);
   }
 
+  /**
+   * Drop a tag filter that cannot contain `noteId`.
+   *
+   * Graph, backlink, search and palette jumps can land on a note outside the
+   * active allow-list; keeping the filter would leave the editor showing a note
+   * the list can never highlight, which reads as "nothing selected".
+   */
+  function clearFilterExcludingNote(noteId: number): void {
+    if (notes.filterNoteIds && !notes.filterNoteIds.has(noteId)) {
+      tagFilterIds = null;
+      notes.setFilterNoteIds(null);
+      setNotice('当前笔记不在标签筛选结果中，已清除筛选。');
+    }
+  }
+
   async function openNoteById(noteId: number): Promise<void> {
     if (showedNoteId === noteId && currentDoc) {
+      // Re-selecting the note already on screen still reconciles the filter:
+      // it may have been applied after that note was opened.
+      clearFilterExcludingNote(noteId);
       exitMindMap();
       viewMode = 'note';
       return;
@@ -1565,6 +1587,7 @@
       setNotice(notes.error ?? '无法打开这条笔记');
       return;
     }
+    clearFilterExcludingNote(noteId);
     // Persist only after the note actually loaded, so a stale id never wins
     // over a valid previous selection on the next launch.
     layout.selectNote(noteId);

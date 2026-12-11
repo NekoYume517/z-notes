@@ -141,8 +141,16 @@ export class NotesStore {
     this.filterNoteIds = normalizeFilterIds(ids);
   }
 
-  /** Point the store at a database and load its tree and first note page. */
+  /**
+   * Point the store at a database and load its tree and first note page.
+   *
+   * Switching vaults drops the tag cross-filter first: the allow-list holds
+   * ids from the previous vault, so keeping it would narrow the new vault's
+   * list to rows that can never match (an "empty" list next to a working
+   * editor).
+   */
   async setDbPath(dbPath: string): Promise<void> {
+    this.setFilterNoteIds(null);
     this.dbPath = dbPath;
     await Promise.all([this.refreshTree(), this.reloadNotes()]);
   }

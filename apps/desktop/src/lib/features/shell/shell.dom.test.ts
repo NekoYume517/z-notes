@@ -16,9 +16,80 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// Vitest resolves bare `svelte` through its server entry, where lifecycle
+// hooks and `mount` are unavailable. Point the component's own `svelte` import
+// at the client runtime so the DOM test can mount the real MindMap in jsdom
+// (same technique as `../share/SharePanel.dom.test.ts`).
+vi.mock('svelte', async () => {
+  // @ts-expect-error -- file-path import of the package's client entry
+  return await import('../../../../node_modules/svelte/src/index-client.js');
+});
+// The compiler prepends this side-effect import; its server entry is a no-op,
+// so point it at the client one that installs the DOM operations.
+vi.mock('svelte/internal/init-operations', async () => {
+  // @ts-expect-error -- file-path import of the package's client entry
+  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
+});
+
+// @ts-expect-error -- file-path import of the package's client entry
+import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
 
 import { shareEntryAvailability, collabRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell.svelte';
+import { hasBodyBeyondHeadings } from '../mindmap/fromNote';
+import MindMap from '../mindmap/MindMap.svelte';
+import { NotesStore } from '../../stores/notes.svelte';
+
+/**
+ * Stand-in for `simple-mind-map` (N81).
+ *
+ * The real library builds an SVG canvas and its own layout; the contract this
+ * test needs is narrower: the options the component passes (`readonly`) and a
+ * way to emit the library's `data_change` event with new data. The fake keeps
+ * the exact shape `MindMap.svelte` consumes: `usePlugin`/`defineTheme` static
+ * hooks, `on`, `getData`, `setData`, `destroy` and `export`.
+ */
+const mindmapFake = vi.hoisted(() => {
+  class FakeMindMap {
+    static instances: FakeMindMap[] = [];
+    static usePlugin(): void {}
+    static defineTheme(): void {}
+    readonly options: Record<string, unknown>;
+    data: unknown;
+    #handlers = new Map<string, () => void>();
+    constructor(options: Record<string, unknown>) {
+      this.options = options;
+      this.data = options.data;
+      FakeMindMap.instances.push(this);
+    }
+    on(event: string, handler: () => void): void {
+      this.#handlers.set(event, handler);
+    }
+    getData(): unknown {
+      return this.data;
+    }
+    setData(tree: unknown): void {
+      this.data = tree;
+    }
+    destroy(): void {}
+    export(): Promise<void> {
+      return Promise.resolve();
+    }
+    emit(event: string): void {
+      this.#handlers.get(event)?.();
+    }
+  }
+  return { FakeMindMap };
+});
+
+vi.mock('simple-mind-map', () => ({ default: mindmapFake.FakeMindMap }));
+vi.mock('simple-mind-map/src/plugins/Export.js', () => ({ default: class ExportPlugin {} }));
+vi.mock('simple-mind-map/src/plugins/Drag.js', () => ({ default: class DragPlugin {} }));
+vi.mock('simple-mind-map/src/plugins/KeyboardNavigation.js', () => ({
+  default: class KeyboardNavigationPlugin {},
+}));
+vi.mock('simple-mind-map/src/plugins/Select.js', () => ({ default: class SelectPlugin {} }));
 
 function readShellSource(): string {
   const relativePath = 'src/lib/features/shell/AppShell.svelte';
@@ -32,6 +103,19 @@ function readShellSource(): string {
 }
 
 const APP_SHELL_SOURCE = readShellSource();
+
+function readNoteListSource(): string {
+  const relativePath = 'src/lib/features/notelist/NoteList.svelte';
+  const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
+    existsSync(resolve(candidate, relativePath)),
+  );
+  if (!base) {
+    throw new Error('Could not locate NoteList.svelte for markup assertions');
+  }
+  return readFileSync(resolve(base, relativePath), 'utf8');
+}
+
+const NOTE_LIST_SOURCE = readNoteListSource();
 
 function readEditorSource(): string {
   const relativePath = 'src/lib/features/editor/Editor.svelte';
@@ -276,5 +360,161 @@ describe('Editor collaboration wiring (N86 / N87)', () => {
   it('shows a reconnect banner while offline', () => {
     expect(EDITOR_SOURCE).toContain('collab-reconnect');
     expect(EDITOR_SOURCE).toContain("'重连中…'");
+  });
+});
+/* --------------------------------------------------------------------------
+ * N81 — filter lifecycle and the read-only mind map's data safety
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell filter lifecycle (N81)', () => {
+  it('clears the tag filter when a different vault is opened', async () => {
+    // Only `listTree`/`listNotes` are reached by `setDbPath`; the rest of the
+    // ExplorerApi surface is irrelevant to this rule.
+    const store = new NotesStore({
+      listTree: async () => [],
+      listNotes: async () => ({ notes: [], next_cursor: null, has_more: false }),
+    } as never);
+    store.setFilterNoteIds([2, 3]);
+    expect(store.filterActive).toBe(true);
+
+    await store.setDbPath('/vault-b/index.db');
+
+    expect(store.filterNoteIds).toBeNull();
+    expect(store.filterActive).toBe(false);
+  });
+
+  it('drops the shell badge and allow-list when the vault bootstraps', () => {
+    const body = APP_SHELL_SOURCE.split('async function bootstrapVault')[1].split(
+      'async function ensureEditorHost',
+    )[0];
+    expect(body).toContain('tagFilterIds = null');
+    expect(body).toContain('notes.setFilterNoteIds(null)');
+  });
+
+  it('clears a filter that excludes the note being opened', () => {
+    const body = APP_SHELL_SOURCE.split('function clearFilterExcludingNote')[1].split(
+      'async function restoreLastNote',
+    )[0];
+    // A jump from the graph / backlinks / search / palette to a note outside
+    // the current allow-list clears the filter instead of leaving the editor
+    // open beside a list that can never highlight it.
+    expect(body).toContain('notes.filterNoteIds && !notes.filterNoteIds.has(noteId)');
+    expect(body).toContain('tagFilterIds = null');
+    expect(body).toContain('notes.setFilterNoteIds(null)');
+    expect(body).toContain('当前笔记不在标签筛选结果中');
+    // Both the "already open" early return and the freshly loaded note path
+    // reconcile the filter.
+    expect(body.match(/clearFilterExcludingNote\(noteId\)/g) ?? []).toHaveLength(2);
+  });
+});
+
+describe('NoteList filtered empty state (N81)', () => {
+  it('says how many loaded rows missed, and that more can be loaded', () => {
+    expect(NOTE_LIST_SOURCE).toContain(
+      '当前已加载 ${store.notes.length} 条无匹配，可加载更多',
+    );
+    // The wording only applies while the server still has pages; the load-more
+    // entry stays rendered so the reader can continue.
+    expect(NOTE_LIST_SOURCE).toContain('store.hasMore');
+    expect(NOTE_LIST_SOURCE).toContain('加载更多');
+    // The old hardcoded "no results" line must not be the only filtered state.
+    expect(NOTE_LIST_SOURCE).toContain('没有匹配此标签的笔记');
+  });
+});
+
+interface MapHarness {
+  destroy: () => void;
+}
+
+const mountedMaps: MapHarness[] = [];
+
+afterEach(() => {
+  while (mountedMaps.length > 0) {
+    mountedMaps.pop()?.destroy();
+  }
+  mindmapFake.FakeMindMap.instances.length = 0;
+  document.body.innerHTML = '';
+});
+
+/**
+ * Mount the real `MindMap.svelte` with the props the shell derives.
+ *
+ * `readonly` comes from the same `hasBodyBeyondHeadings` rule the shell uses,
+ * and `onchange` is withheld exactly when that rule says read-only. `simple-
+ * mind-map` is replaced by the fake above so the test can emit `data_change`
+ * directly.
+ */
+async function mountMap(
+  markdown: string,
+  onchange: ((next: string) => void) | undefined,
+): Promise<{ fake: InstanceType<typeof mindmapFake.FakeMindMap> }> {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const instance = mount(MindMap as never, {
+    target,
+    props: {
+      markdown,
+      readonly: hasBodyBeyondHeadings(markdown),
+      onchange,
+    } as never,
+  });
+  flushSync();
+  mountedMaps.push({
+    destroy: () => {
+      unmount(instance);
+      target.remove();
+    },
+  });
+  await vi.waitFor(() => {
+    expect(target.querySelector('[data-status="ready"]')).not.toBeNull();
+  });
+  const fake = mindmapFake.FakeMindMap.instances.at(-1);
+  if (!fake) throw new Error('MindMap did not construct the library');
+  return { fake };
+}
+
+describe('AppShell read-only mind map data safety (N81)', () => {
+  it('gives a body note a read-only map and no onchange', async () => {
+    const markdown = '# 项目\n\n这是一段正文段落，导图无法表示。\n\n## 目标\n';
+    const readonly = hasBodyBeyondHeadings(markdown);
+    expect(readonly).toBe(true);
+
+    let storedBody = markdown;
+    const hostWriteback = vi.fn((next: string) => {
+      storedBody = next;
+    });
+    const onchange = readonly ? undefined : hostWriteback;
+    expect(onchange).toBeUndefined();
+
+    const { fake } = await mountMap(markdown, onchange);
+    expect(fake.options.readonly).toBe(true);
+
+    // Even when the library emits an edit, the read-only map has no write-back
+    // channel: the note's bytes must be untouched.
+    fake.data = { data: { text: '被改掉的标题' }, children: [] };
+    fake.emit('data_change');
+    flushSync();
+
+    expect(hostWriteback).not.toHaveBeenCalled();
+    expect(storedBody).toBe(markdown);
+  });
+
+  it('still delivers edits for a pure-outline note (control case)', async () => {
+    const markdown = '# 一\n## 二\n';
+    const readonly = hasBodyBeyondHeadings(markdown);
+    expect(readonly).toBe(false);
+
+    const hostWriteback = vi.fn();
+    const { fake } = await mountMap(markdown, readonly ? undefined : hostWriteback);
+    expect(fake.options.readonly).toBe(false);
+
+    // Changing the tree first keeps the emitted Markdown different from the
+    // initial snapshot, so the `data_change` handler really runs.
+    fake.data = { data: { text: '一改' }, children: [] };
+    fake.emit('data_change');
+    flushSync();
+
+    expect(hostWriteback).toHaveBeenCalledTimes(1);
+    expect(typeof hostWriteback.mock.calls[0]?.[0]).toBe('string');
   });
 });

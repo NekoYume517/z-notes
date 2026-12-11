@@ -561,7 +561,11 @@
 
   <div class="viewport" bind:this={viewportEl} onscroll={handleScroll}>
     {#if listNotes.length === 0 && !store.loadingNotes}
-      <p class="empty">{store.filterActive ? '没有匹配此标签的笔记' : '暂无笔记'}</p>
+      {#if store.filterActive && store.hasMore}
+        <p class="empty">{`当前已加载 ${store.notes.length} 条无匹配，可加载更多`}</p>
+      {:else}
+        <p class="empty">{store.filterActive ? '没有匹配此标签的笔记' : '暂无笔记'}</p>
+      {/if}
     {:else}
       <div
         class="canvas"
