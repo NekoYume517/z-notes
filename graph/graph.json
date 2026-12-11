@@ -2210,6 +2210,7 @@
         "apps/server/tests/collab.rs",
         "apps/desktop/src/lib/features/collab/**",
         "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/editor/collabEditor.dom.test.ts",
         "apps/desktop/src/lib/features/shell/shell.dom.test.ts"
       ],
       "readonly": [],
