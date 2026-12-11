@@ -2123,14 +2123,19 @@
       "id": "N86",
       "title": "协作接入编辑器与界面",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "让多人光标、评论、在线状态真正出现在编辑器里，用户能看到并使用协作",
-      "contract": "编辑器输入/选区变化时向协作会话广播本地光标与选区（并按 15 秒间隔心跳，避免静止用户被显示离线）；接收远端光标并按文本位置渲染（他人编辑后位置随之移动），颜色按服务端指派与在线名单一致；连接建立到 Welcome 返回之间不得发 Presence（避免窄竞态被 1008）；正文评论锚点处显示评论标记，点开可回复/解决，跨设备一致；界面显示谁在线、谁在编辑哪段；只读分享会话不提供写入入口且不广播本地编辑；断线时显示重连状态并自动补齐；补测试：输入→广播→远端渲染、评论锚定→回复→解决、只读会话无写入入口",
+      "contract": "生产可用：新增宿主桥（Tauri 命令）向界面提供服务器地址、账户令牌（过期前自动刷新）、角色与显示名，AppShell 打开笔记时注入、退出登录时清除；连接在 OPEN 后才发 Join，账户令牌的 WebSocket 必须带 ?doc= 参数；编辑器输入/选区变化广播本地光标与选区（15 秒心跳，Welcome 前不发 Presence）；接收远端光标并按文本位置渲染，远端正文更新要真正进入编辑器（经本地同步管线落库后重载），他人编辑后光标位置随之移动；界面显示谁在线、谁在编辑哪段，不出现调试文案；只读会话不提供写入入口且不广播本地编辑；断线显示重连状态并自动补齐；补测试：注入→连接→光标双向、远端编辑后光标跟随、只读无写入、断线重连",
       "files": [
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
         "apps/desktop/src/lib/features/shell/shell.dom.test.ts",
         "apps/desktop/src/lib/features/editor/**",
-        "apps/desktop/src/lib/features/collab/**"
+        "apps/desktop/src/lib/features/collab/**",
+        "apps/desktop/src/lib/features/sync/**",
+        "apps/desktop/src/lib/ipc/bindings.ts",
+        "apps/desktop/src-tauri/src/commands/collab.rs",
+        "apps/desktop/src-tauri/src/commands/mod.rs",
+        "apps/desktop/src-tauri/src/bindings.rs"
       ],
       "readonly": [],
       "deps": [
@@ -2138,8 +2143,35 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/collab src/lib/features/shell && pnpm --filter @znotes/desktop check",
       "commit": "",
-      "note": "交付：编辑器接入协作（可选注入 collab 配置）；提交 6a12624",
+      "note": "返工派发：宿主注入+连接修正+远端更新落地",
       "parent": "N32"
+    },
+    {
+      "id": "N87",
+      "title": "协作评论跨端可用",
+      "type": "task",
+      "status": "align",
+      "goal": "让评论在真实服务器下能跨端送达、重连后仍在，而不是被当作文档更新拒绝",
+      "contract": "评论走服务端权威通道：CollabMessage 增加评论操作（新增/回复/解决/删除），服务器按文档存储并广播给房间成员，加入时下发已有评论快照；重启服务器后评论仍在；客户端渲染来自该通道并支持回复/解决；被拒的写入不进入无限重试（1008 即停，不排队重发）；只读会话不能发评论；补测试：双客户端评论跨端、服务端重启后仍在、撤销分享后不可写、拒绝不重试",
+      "files": [
+        "apps/server/src/collab.rs",
+        "apps/server/src/store.rs",
+        "apps/server/src/lib.rs",
+        "apps/server/tests/collab.rs",
+        "crates/znotes-sync/src/collab.rs",
+        "apps/desktop/src/lib/features/collab/**",
+        "apps/desktop/src/lib/features/editor/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/lib/features/shell/shell.dom.test.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N86"
+      ],
+      "accept": "cargo test -p znotes-server && pnpm --filter @znotes/desktop exec vitest run src/lib/features/collab src/lib/features/shell",
+      "commit": "",
+      "note": "",
+      "parent": "N86"
     }
   ]
 }
