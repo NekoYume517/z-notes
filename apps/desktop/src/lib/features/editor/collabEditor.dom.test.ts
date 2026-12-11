@@ -250,6 +250,15 @@ describe('editor collaboration wiring', () => {
     // The anchor context (the paragraph the thread was placed in) is quoted.
     expect(panel?.textContent).toContain('第一行');
 
+    // N89: bob wrote this thread, the session is alice. It offers a reply but
+    // never resolve or delete — only the author may change its state.
+    const labels = [...harness.target.querySelectorAll('button')].map((button) =>
+      button.textContent?.trim(),
+    );
+    expect(labels).toContain('回复');
+    expect(labels).not.toContain('标记解决');
+    expect(labels).not.toContain('删除');
+
     // Reply: composer -> textarea -> send, and the reply goes out as a Comment
     // frame (never a document Commit).
     clickByText(harness.target, '回复');
@@ -265,13 +274,14 @@ describe('editor collaboration wiring', () => {
     expect(comments[0].record.body).toBe('收到');
     expect(harness.sent.filter((frame) => frame.kind === 'commit')).toHaveLength(0);
 
-    // Resolve travels the same channel.
+    // A thread authored by this session does offer resolve and delete, and both
+    // travel the same comment channel.
     harness.deliver({
       kind: 'comment',
       docId: 'note-1',
       opId: 1,
       op: 'create',
-      record: commentRecord({ id: 'c2-1', body: '第二条' }),
+      record: commentRecord({ id: 'c2-1', body: '第二条', author: 'alice' }),
     });
     await tick();
     clickByText(harness.target, '标记解决');
@@ -279,8 +289,15 @@ describe('editor collaboration wiring', () => {
     const resolveFrame = harness.sent.filter((frame) => frame.kind === 'comment').at(-1);
     if (resolveFrame?.kind !== 'comment') throw new Error('expected a resolve frame');
     expect(resolveFrame.op).toBe('resolve');
-    expect(resolveFrame.record.id).toBe('c1-1');
+    expect(resolveFrame.record.id).toBe('c2-1');
     expect(resolveFrame.record.resolved).toBe(true);
+
+    clickByText(harness.target, '删除');
+    await tick();
+    const deleteFrame = harness.sent.filter((frame) => frame.kind === 'comment').at(-1);
+    if (deleteFrame?.kind !== 'comment') throw new Error('expected a delete frame');
+    expect(deleteFrame.op).toBe('delete');
+    expect(deleteFrame.record.id).toBe('c2-1');
   });
 
   it('gives a read-only session no posting entry and no composer', async () => {
@@ -299,10 +316,14 @@ describe('editor collaboration wiring', () => {
     clickByText(harness.target, '回复');
     await tick();
     expect(harness.target.querySelector('textarea')).toBeNull();
-    const resolveButton = [...harness.target.querySelectorAll('button')].find(
-      (button) => button.textContent?.trim() === '标记解决',
+    // N89: neither action exists for a read-only session (and the thread is not
+    // even its own), so there is no resolve/delete entry to disable.
+    const labels = [...harness.target.querySelectorAll('button')].map((button) =>
+      button.textContent?.trim(),
     );
-    expect(resolveButton?.disabled).toBe(true);
+    expect(labels).not.toContain('标记解决');
+    expect(labels).not.toContain('重新打开');
+    expect(labels).not.toContain('删除');
     expect(harness.sent.filter((frame) => frame.kind === 'comment')).toHaveLength(0);
   });
 
