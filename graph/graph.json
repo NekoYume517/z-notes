@@ -2246,7 +2246,7 @@
       "id": "N91",
       "title": "桌面与网页笔记工作区视觉重设计",
       "type": "task",
-      "status": "doing",
+      "status": "todo",
       "goal": "让目录、笔记列表、正文和详情在两端清晰对齐，宽窄窗口均可舒适写作",
       "contract": "桌面与网页共享公共样式与主题。重做工作区布局、目录、列表、正文、白板与设置，统一字体、颜色、间距、控件与动效。宽窗口对齐，窄窗口保留编辑宽度并可访问全部面板。保留笔记读写、保存、同步、分享、协作和键盘行为。使用独立组件验证入口、空态和窄窗行为。",
       "files": [
@@ -2283,8 +2283,38 @@
       ],
       "accept": "pnpm --filter @znotes/desktop check && pnpm --filter @znotes/desktop exec vitest run --no-file-parallelism && pnpm --filter @znotes/web build && pnpm --filter @znotes/web test",
       "commit": "",
-      "note": "工作区改版执行，按 Impeccable Operate/Read 规则",
+      "note": "执行进程中断，改动保存在 wip/n91-ui，待恢复；返工：执行进程中断且未验证；界面改动已保存在 wip/n91-ui，恢复后重做并做真实浏览器视觉验收",
       "parent": "N70"
+    },
+    {
+      "id": "N92",
+      "title": "分享：账号直接分享与浏览器实时链接",
+      "type": "task",
+      "status": "doing",
+      "goal": "登录用户点分享就能拿到链接；对方在浏览器打开即可实时查看或编辑，无需登录，无需管理员令牌",
+      "contract": "登录用户点分享即可创建、查看、撤销自己笔记的链接，服务端接受账号身份并校验归属，不再要求管理员令牌（管理员通道保留）；复制的是 http(s)://host/share?token=… 的实时页面地址，不是快照下载或 WebSocket 端点；未登录的接收者在浏览器打开该地址即可看到这篇笔记，内容随所有者修改实时更新，可编辑链接能直接编辑并保存，他人改动实时可见；过期或撤销时页面给出明确说明且无法编辑；修复网页分享入口加载中断的问题；补真实服务器端到端：所有者桌面修改后浏览器 2 秒内更新、浏览器编辑后所有者看到、只读链接无编辑入口",
+      "files": [
+        "apps/server/src/share.rs",
+        "apps/server/src/lib.rs",
+        "apps/server/src/store.rs",
+        "apps/server/tests/share.rs",
+        "apps/desktop/src/lib/features/share/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/web/src/App.svelte",
+        "apps/web/src/ShareView.svelte",
+        "apps/web/src/lib/**",
+        "apps/web/src/styles.css"
+      ],
+      "readonly": [],
+      "deps": [
+        "N70",
+        "N85",
+        "N38"
+      ],
+      "accept": "cargo test -p znotes-server && pnpm --filter @znotes/web build && pnpm --filter @znotes/desktop exec vitest run src/lib/features/share src/lib/features/shell",
+      "commit": "",
+      "note": "派发分享流程重做",
+      "parent": "N85"
     }
   ]
 }
