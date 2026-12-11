@@ -16,6 +16,7 @@
 
   import { createShareApi, describeShareError, type ShareApi, type ShareUpdate } from './shareApi';
   import {
+    NOTE_NOT_SYNCED_MESSAGE,
     SHARE_PERMISSIONS,
     SHARE_TTL_OPTIONS,
     buildSnapshotLink,
@@ -27,6 +28,7 @@
     shareStatus,
     statusLabel,
     type IssuedShare,
+    type PublishNoteResult,
     type SharePermission,
     type ShareSummary,
   } from './shareModel';
@@ -48,6 +50,18 @@
     /** Clock in Unix seconds (injectable for deterministic tests). */
     now?: () => number;
     clipboard?: ClipboardLike;
+    /**
+     * Ensure this note is on the sync server before a share is created (N94).
+     *
+     * Called with the `docId` right before `api.create`. When it resolves with
+     * `outcome: 'not_synced'` (offline or a failed push) the panel shows a
+     * plain-language message and a retry affordance instead of POSTing a share
+     * the server would reject with `document not found`. Omitted in tests that
+     * only exercise the API wiring.
+     */
+    ensurePublished?: (docId: string) => Promise<PublishNoteResult>;
+    /** Nudge the sync session to reconnect before a retry (N94). */
+    retrySync?: () => Promise<unknown>;
     onclose?: () => void;
   }
 
@@ -59,6 +73,8 @@
     accessToken = '',
     now = () => Math.floor(Date.now() / 1_000),
     clipboard,
+    ensurePublished,
+    retrySync,
     onclose,
   }: Props = $props();
 
@@ -74,6 +90,10 @@
   let permission = $state<SharePermission>('read');
   let ttlIndex = $state(1);
   let creating = $state(false);
+  /** True while the note is being pushed to the server before sharing (N94). */
+  let publishing = $state(false);
+  /** Plain-language reason the note could not be synced; enables retry. */
+  let publishBlocked = $state<string | null>(null);
   let createError = $state<string | null>(null);
   let created = $state<IssuedShare | null>(null);
   let copyNotice = $state<string | null>(null);
@@ -130,14 +150,37 @@
   }
 
   async function generate(): Promise<void> {
-    if (!activeApi || creating) return;
+    if (!activeApi || creating || publishing) return;
     if (tryShareLink(baseUrl, 'zs1.00000000000000000000000000000000.placeholder') === null) {
       createError = '服务器地址无效，请填写 ws:// 或 http:// 地址';
       return;
     }
-    creating = true;
     createError = null;
     copyNotice = null;
+    publishBlocked = null;
+
+    // N94: the server refuses a document it has never seen, so push this note's
+    // full state first (waiting for delivery) and only then ask for a link.
+    if (ensurePublished) {
+      publishing = true;
+      try {
+        const result = await ensurePublished(docId);
+        if (!result || result.outcome === 'not_synced') {
+          publishBlocked =
+            result && result.message.trim().length > 0
+              ? result.message
+              : NOTE_NOT_SYNCED_MESSAGE;
+          return;
+        }
+      } catch (error) {
+        publishBlocked = errorText(error) || NOTE_NOT_SYNCED_MESSAGE;
+        return;
+      } finally {
+        publishing = false;
+      }
+    }
+
+    creating = true;
     try {
       created = await activeApi.create({
         docId,
@@ -151,6 +194,23 @@
     } finally {
       creating = false;
     }
+  }
+
+  /**
+   * Retry a publishing failure: nudge the sync session to reconnect (when the
+   * host wired one), then run the whole generate flow again. This is the
+   * "retry entry" the offline hint points at.
+   */
+  async function retryPublish(): Promise<void> {
+    if (publishing) return;
+    if (retrySync) {
+      try {
+        await retrySync();
+      } catch {
+        // A failed nudge is not fatal; generate() reports the real state.
+      }
+    }
+    await generate();
   }
 
   async function copyCreated(): Promise<void> {
@@ -283,9 +343,22 @@
         </select>
       </label>
 
-      <button type="button" class="share-primary" disabled={creating} onclick={() => void generate()}>
-        {creating ? '生成中…' : '生成链接'}
+      <button
+        type="button"
+        class="share-primary"
+        disabled={creating || publishing}
+        onclick={() => void generate()}
+      >
+        {publishing ? '正在同步笔记…' : creating ? '生成中…' : '生成链接'}
       </button>
+      {#if publishBlocked}
+        <div class="share-publish-blocked" role="alert">
+          <p class="share-error">{publishBlocked}</p>
+          <button type="button" disabled={publishing} onclick={() => void retryPublish()}>
+            重试
+          </button>
+        </div>
+      {/if}
       {#if createError}<p class="share-error" role="alert">{createError}</p>{/if}
 
       {#if created}
@@ -591,6 +664,17 @@
     color: var(--color-danger);
     font-size: 0.8125rem;
     line-height: 1.5;
+  }
+
+  .share-publish-blocked {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    align-items: flex-start;
+    padding: var(--space-3);
+    border: 1px solid var(--color-danger);
+    border-radius: var(--radius-control);
+    background: var(--color-surface-muted);
   }
 
   .share-manage h3 {

@@ -72,6 +72,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -1188,6 +1189,245 @@ pub fn sync_apply_local_note(
 }
 
 /* -------------------------------------------------------------------------- */
+/* Publishing a note before it is shared (N94)                                 */
+/* -------------------------------------------------------------------------- */
+
+/// How long "ensure published" waits for the supervisor to deliver the queued
+/// full update before reporting the note as not yet synced.
+const PUBLISH_WAIT: Duration = Duration::from_secs(12);
+/// Poll interval while waiting for delivery.
+const PUBLISH_POLL: Duration = Duration::from_millis(80);
+
+/// The one human sentence shown when a note cannot be pushed to the server
+/// before a share is minted. The frontend mirrors this wording, but the host is
+/// authoritative so a non-UI caller gets the same message.
+pub const NOTE_NOT_SYNCED_MESSAGE: &str = "这篇笔记还没有同步到服务器，连接同步后再试";
+
+/// What ensuring a note is on the server did (N94).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishOutcomeDto {
+    /// The server already had this note; nothing extra was queued.
+    AlreadyPublished,
+    /// A full state update was queued and delivered just now.
+    Pushed,
+    /// The note could not be delivered (no session, or delivery failed).
+    NotSynced,
+}
+
+/// Answer to [`sync_ensure_note_published`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct PublishNoteResult {
+    /// What happened.
+    pub outcome: PublishOutcomeDto,
+    /// The document the call concerned (`note-<id>`).
+    pub doc_id: String,
+    /// One human sentence for the not-synced case; empty otherwise.
+    pub message: String,
+}
+
+impl PublishNoteResult {
+    fn new(outcome: PublishOutcomeDto, doc_id: &str) -> Self {
+        let message = if outcome == PublishOutcomeDto::NotSynced {
+            NOTE_NOT_SYNCED_MESSAGE.to_string()
+        } else {
+            String::new()
+        };
+        Self {
+            outcome,
+            doc_id: doc_id.to_string(),
+            message,
+        }
+    }
+}
+
+/// Read a note's full Markdown body straight from the vault's SQLite copy.
+///
+/// A note's canonical local state after an autosave is the single paragraph
+/// `save_note_body` writes, so concatenating the block contents rebuilds the
+/// exact body the sync write path uses. Reading here (rather than trusting a
+/// value from the webview) keeps the pushed document equal to the saved note.
+fn read_note_markdown(db_path: &Path, note_id: i64) -> Result<String, AppError> {
+    let conn = znotes_core::db::open_db(db_path.to_string_lossy().as_ref()).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法读取本地笔记库", error.to_string())
+    })?;
+    let note = znotes_core::note::get_note(&conn, note_id).map_err(|error| {
+        AppError::with_detail(ErrorCode::NotFound, "找不到这篇笔记", error.to_string())
+    })?;
+    Ok(note
+        .blocks
+        .iter()
+        .map(|block| block.content.as_str())
+        .collect())
+}
+
+/// Lay `markdown` into the shared registry and, when the registry did not
+/// already hold exactly that text, enqueue the document's *whole* state.
+///
+/// Returns `(queued, pending)`:
+/// * `queued` — a full update was enqueued this call;
+/// * `pending` — the outbox already carried an op for this document.
+///
+/// A document the registry already matches (the note went through the sync
+/// pipeline and no local change is waiting) enqueues nothing, so a repeated
+/// share never re-pushes. A local-only note (never seen by the registry) or one
+/// whose saved body differs from the registry yields a full-state update, which
+/// an empty server replica can apply from scratch — this is what fixes the
+/// "document not found" share failure.
+fn queue_publish_if_needed(
+    docs: &mut DocRegistry,
+    outbox: &mut SyncOutbox,
+    docs_dir: Option<&Path>,
+    doc_id: &str,
+    markdown: &str,
+    now: i64,
+) -> Result<(bool, bool), AppError> {
+    let text_matches = docs
+        .text(doc_id)
+        .map(|current| current == markdown)
+        .unwrap_or(false);
+    let pending = outbox.queue().ops().iter().any(|op| op.doc_id() == doc_id);
+    if text_matches {
+        return Ok((false, pending));
+    }
+
+    set_doc_text(docs, doc_id, markdown);
+    if let Some(dir) = docs_dir {
+        persist_doc(dir, docs, doc_id);
+    }
+    let full = docs.full_update(doc_id).map_err(|error| {
+        AppError::with_detail(ErrorCode::Internal, "无法生成笔记同步数据", error.to_string())
+    })?;
+    outbox
+        .enqueue(doc_id.to_string(), full, now)
+        .map_err(map_store_error)?;
+    Ok((true, pending))
+}
+
+/// Decide the immediate outcome, if any, before waiting for delivery.
+///
+/// `None` means "queued work can still be delivered — go wait for it". Offline
+/// or unconfigured sessions, and a note the server already holds, resolve
+/// without waiting.
+fn decide_publish(
+    configured: bool,
+    queued: bool,
+    pending: bool,
+    phase: SyncPhase,
+) -> Option<PublishOutcomeDto> {
+    if !configured || matches!(phase, SyncPhase::Offline | SyncPhase::Error) {
+        Some(PublishOutcomeDto::NotSynced)
+    } else if !queued && !pending {
+        Some(PublishOutcomeDto::AlreadyPublished)
+    } else {
+        None
+    }
+}
+
+/// Wait until the outbox no longer carries an op for `doc_id` (delivered) or the
+/// session stops making progress (failed/offline) / the deadline passes.
+async fn wait_for_doc_delivery(doc_id: &str, timeout: Duration, poll: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        {
+            let rt = lock_runtime();
+            let Some(outbox) = rt.outbox.as_ref() else {
+                return false;
+            };
+            let pending = outbox.queue().ops().iter().any(|op| op.doc_id() == doc_id);
+            if !pending {
+                return true;
+            }
+            if matches!(outbox.state().phase(), SyncPhase::Offline | SyncPhase::Error) {
+                return false;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// Ensure a note lives on the sync server before a share link is created (N94).
+///
+/// The share API refuses a document the server has never seen (`document not
+/// found`), and a note saved before signing in is never uploaded because its
+/// text never changes afterwards. This path closes that gap:
+///
+/// * the note's saved body is laid into the same `yrs` document registry the
+///   sync pipeline uses (no second store);
+/// * when the document is missing locally or differs from the registry, its
+///   **full** state is queued once (`docs.full_update`) so an empty server can
+///   apply it; a note the registry already matches is not re-pushed;
+/// * the call then waits for the supervisor to deliver it, so the subsequent
+///   share POST sees the document.
+///
+/// Offline / failed delivery returns [`PublishOutcomeDto::NotSynced`] with a
+/// plain-language message instead of surfacing the raw server error; the queued
+/// update stays in the outbox and delivers on the next connection.
+#[tauri::command]
+pub async fn sync_ensure_note_published(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: i32,
+) -> Result<PublishNoteResult, AppError> {
+    let doc_id = doc_for_note(i64::from(note_id));
+    let now = now_unix();
+
+    let immediate = {
+        let mut rt = lock_runtime();
+        ensure_runtime(&mut rt, &state)?;
+
+        let configured = rt.server_url.is_some() && rt.token.is_some();
+        let db_path = rt.db_path.clone().ok_or_else(|| {
+            AppError::new(ErrorCode::Internal, "vault 尚未打开，无法读取笔记")
+        })?;
+        let markdown = read_note_markdown(&db_path, i64::from(note_id))?;
+
+        let docs_dir = rt.docs_dir.clone();
+        // Split the two stores out of the guard at once: re-borrowing them
+        // through `rt` would take the whole guard mutably twice.
+        let SyncRuntime { outbox, docs, .. } = &mut *rt;
+        let outbox = outbox
+            .as_mut()
+            .expect("the outbox was initialized above");
+        let docs = docs.as_mut().expect("the document store was initialized");
+
+        let (queued, pending) =
+            queue_publish_if_needed(docs, outbox, docs_dir.as_deref(), &doc_id, &markdown, now)?;
+        let phase = outbox.state().phase();
+        decide_publish(configured, queued, pending, phase)
+    };
+
+    if let Some(outcome) = immediate {
+        return Ok(PublishNoteResult::new(outcome, &doc_id));
+    }
+
+    // Make sure a supervisor is actually driving the outbox: a queued update
+    // with no worker would never leave the machine.
+    {
+        let mut rt = lock_runtime();
+        if rt.worker.is_none() {
+            let _ = start_worker(&mut rt, &app);
+        }
+    }
+
+    let delivered = wait_for_doc_delivery(&doc_id, PUBLISH_WAIT, PUBLISH_POLL).await;
+    let status = {
+        let rt = lock_runtime();
+        status_of(&rt)
+    };
+    emit_status(&app, &status);
+    let outcome = if delivered {
+        PublishOutcomeDto::Pushed
+    } else {
+        PublishOutcomeDto::NotSynced
+    };
+    Ok(PublishNoteResult::new(outcome, &doc_id))
+}
+
+/* -------------------------------------------------------------------------- */
 /* Supervisor                                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -1723,6 +1963,133 @@ mod tests {
         assert!(!valid_session_doc_id(""));
         assert!(!valid_session_doc_id("note/42"));
         assert!(!valid_session_doc_id(&"x".repeat(129)));
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* N94 — publishing a note before it is shared                        */
+    /* ------------------------------------------------------------------ */
+
+    fn temp_sync_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "znotes-n94-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn publish_queues_a_full_update_for_a_local_only_note() {
+        // A note saved before signing in: the registry has never seen it, so the
+        // ensure path must queue its whole state — not a diff an empty server
+        // cannot apply.
+        let dir = temp_sync_dir("local-only");
+        let docs_dir = dir.join("docs");
+        let mut docs = DocRegistry::new();
+        let mut outbox = SyncOutbox::open(dir.join("outbox.toml")).expect("open outbox");
+
+        let (queued, pending) =
+            queue_publish_if_needed(&mut docs, &mut outbox, Some(&docs_dir), "note-7", "第一行\n第二行", 0)
+                .expect("queue publish");
+        assert!(queued, "a local-only note must be pushed");
+        assert!(!pending, "nothing was pending before");
+        assert_eq!(outbox.queue().len(), 1);
+        let op = &outbox.queue().ops()[0];
+        assert_eq!(op.doc_id(), "note-7");
+
+        // The queued bytes must let an empty replica reconstruct the body — the
+        // property a diff cannot guarantee.
+        let mut server = DocRegistry::new();
+        server.create("note-7");
+        server
+            .apply_update("note-7", &op.segments()[0])
+            .expect("apply the pushed update to an empty server replica");
+        assert_eq!(server.text("note-7").expect("server text"), "第一行\n第二行");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_is_a_no_op_for_an_already_synced_note() {
+        // The same note went through the sync pipeline: the registry already
+        // holds its body and nothing is queued, so a share must not re-push.
+        let dir = temp_sync_dir("already-synced");
+        let mut docs = DocRegistry::new();
+        docs.create_with_client_id("note-7", 21);
+        docs.insert_text("note-7", 0, "已同步的内容")
+            .expect("seed the registry");
+        let mut outbox = SyncOutbox::open(dir.join("outbox.toml")).expect("open outbox");
+
+        let (queued, pending) =
+            queue_publish_if_needed(&mut docs, &mut outbox, None, "note-7", "已同步的内容", 0)
+                .expect("queue publish");
+        assert!(!queued, "an already-synced note must not be pushed again");
+        assert!(!pending);
+        assert!(outbox.queue().is_empty(), "no extra outbox entry");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_does_not_double_queue_work_that_is_still_pending() {
+        // A save that has not been delivered yet left the registry matching the
+        // note body with its op still in the outbox. Ensuring publish must not
+        // add another full update; it only needs to wait for the pending one.
+        let dir = temp_sync_dir("still-pending");
+        let mut docs = DocRegistry::new();
+        docs.create_with_client_id("note-7", 22);
+        docs.insert_text("note-7", 0, "待发送")
+            .expect("seed the registry");
+        let mut outbox = SyncOutbox::open(dir.join("outbox.toml")).expect("open outbox");
+        outbox
+            .enqueue("note-7", docs.full_update("note-7").expect("full update"), 0)
+            .expect("seed pending op");
+
+        let (queued, pending) =
+            queue_publish_if_needed(&mut docs, &mut outbox, None, "note-7", "待发送", 0)
+                .expect("queue publish");
+        assert!(!queued, "text matched, so nothing new is queued");
+        assert!(pending, "the existing op is reported as pending");
+        assert_eq!(outbox.queue().len(), 1, "the pending op is untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decide_publish_blocks_offline_and_skips_a_synced_note() {
+        // No session configured → human "not synced" outcome.
+        assert_eq!(
+            decide_publish(false, false, false, SyncPhase::Idle),
+            Some(PublishOutcomeDto::NotSynced)
+        );
+        // Offline / errored → still not synced, even if we just queued.
+        assert_eq!(
+            decide_publish(true, true, false, SyncPhase::Offline),
+            Some(PublishOutcomeDto::NotSynced)
+        );
+        assert_eq!(
+            decide_publish(true, true, false, SyncPhase::Error),
+            Some(PublishOutcomeDto::NotSynced)
+        );
+        // Connected, nothing new and nothing pending → already on the server.
+        assert_eq!(
+            decide_publish(true, false, false, SyncPhase::Idle),
+            Some(PublishOutcomeDto::AlreadyPublished)
+        );
+        // Connected with queued or pending work → wait for delivery.
+        assert_eq!(decide_publish(true, true, false, SyncPhase::Idle), None);
+        assert_eq!(decide_publish(true, false, true, SyncPhase::Syncing), None);
+    }
+
+    #[test]
+    fn publish_result_carries_the_human_message_only_when_not_synced() {
+        let blocked = PublishNoteResult::new(PublishOutcomeDto::NotSynced, "note-7");
+        assert_eq!(blocked.message, NOTE_NOT_SYNCED_MESSAGE);
+        assert!(blocked.message.contains("还没有同步到服务器"));
+        let pushed = PublishNoteResult::new(PublishOutcomeDto::Pushed, "note-7");
+        assert!(pushed.message.is_empty());
     }
 
     /// End-to-end check of the real socket transport against a tiny in-process

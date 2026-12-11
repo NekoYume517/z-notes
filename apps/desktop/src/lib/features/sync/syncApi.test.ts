@@ -45,5 +45,6 @@ describe('syncApi surface', () => {
     expect(typeof syncApi.now).toBe('function');
     expect(typeof syncApi.disconnect).toBe('function');
     expect(typeof syncApi.enqueueLocal).toBe('function');
+    expect(typeof syncApi.ensurePublished).toBe('function');
   });
 });

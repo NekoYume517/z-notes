@@ -80,6 +80,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::sync::sync_now,
             crate::commands::sync::sync_disconnect,
             crate::commands::sync::sync_apply_local_note,
+            crate::commands::sync::sync_ensure_note_published,
             crate::commands::sync::sync_watch_doc,
             crate::commands::sync::sync_unwatch_doc,
             crate::commands::collab::collab_identity,

@@ -291,6 +291,26 @@ export const commands = {
 	 */
 	syncApplyLocalNote: (noteId: number, markdown: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_apply_local_note", { noteId, markdown }, options)),
 	/**
+	 * Ensure a note lives on the sync server before a share link is created (N94).
+	 * 
+	 * The share API refuses a document the server has never seen (`document not
+	 * found`), and a note saved before signing in is never uploaded because its
+	 * text never changes afterwards. This path closes that gap:
+	 * 
+	 * * the note's saved body is laid into the same `yrs` document registry the
+	 *   sync pipeline uses (no second store);
+	 * * when the document is missing locally or differs from the registry, its
+	 *   **full** state is queued once (`docs.full_update`) so an empty server can
+	 *   apply it; a note the registry already matches is not re-pushed;
+	 * * the call then waits for the supervisor to deliver it, so the subsequent
+	 *   share POST sees the document.
+	 * 
+	 * Offline / failed delivery returns [`PublishOutcomeDto::NotSynced`] with a
+	 * plain-language message instead of surfacing the raw server error; the queued
+	 * update stays in the outbox and delivers on the next connection.
+	 */
+	syncEnsureNotePublished: (noteId: number, options?: InvokeOptions) => typedError<PublishNoteResult, AppError_Serialize>(__TAURI_INVOKE("sync_ensure_note_published", { noteId }, options)),
+	/**
 	 * Subscribe the document the editor is showing to its live `/sync` session.
 	 * 
 	 * This is what lets a *reader* see a peer's typing: without it only documents
@@ -1303,6 +1323,25 @@ export type PingResponse = {
 	/**  Number of pings handled since the app started. */
 	count: number,
 };
+
+/**  Answer to [`sync_ensure_note_published`]. */
+export type PublishNoteResult = {
+	/**  What happened. */
+	outcome: PublishOutcomeDto,
+	/**  The document the call concerned (`note-<id>`). */
+	doc_id: string,
+	/**  One human sentence for the not-synced case; empty otherwise. */
+	message: string,
+};
+
+/**  What ensuring a note is on the server did (N94). */
+export type PublishOutcomeDto = 
+/**  The server already had this note; nothing extra was queued. */
+"already_published" | 
+/**  A full state update was queued and delivered just now. */
+"pushed" | 
+/**  The note could not be delivered (no session, or delivery failed). */
+"not_synced";
 
 /**  The outcome of one retention sweep. */
 export type PurgeReportDto = {

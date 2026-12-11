@@ -90,7 +90,7 @@ afterEach(() => {
   }
 });
 
-async function mountPanel(): Promise<Harness> {
+async function mountPanel(overrides: Record<string, unknown> = {}): Promise<Harness> {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const instance = mount(SharePanel as never, {
@@ -102,6 +102,7 @@ async function mountPanel(): Promise<Harness> {
       serverUrl: 'ws://127.0.0.1:8787',
       now: () => NOW,
       clipboard,
+      ...overrides,
     } as never,
   });
   flushSync();
@@ -257,6 +258,83 @@ describe('SharePanel', () => {
     });
     // The select snaps back to the still-authoritative permission.
     expect(selectByLabel(target, '修改权限').value).toBe('read');
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N94 — publish the note before creating a share
+ * ---------------------------------------------------------------------- */
+
+describe('SharePanel (N94 publish-before-share)', () => {
+  it('pushes the note to the server before POSTing the share', async () => {
+    const order: string[] = [];
+    const ensurePublished = vi.fn(async (docId: string) => {
+      order.push(`publish:${docId}`);
+      return { outcome: 'pushed' as const, doc_id: docId, message: '' };
+    });
+    api.create.mockImplementation(async () => {
+      order.push('create');
+      return issued;
+    });
+
+    const { target } = await mountPanel({ ensurePublished });
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => {
+      expect(api.create).toHaveBeenCalledTimes(1);
+    });
+    expect(ensurePublished).toHaveBeenCalledWith(DOC_ID);
+    // Publishing must complete before the share is minted.
+    expect(order).toEqual([`publish:${DOC_ID}`, 'create']);
+    // The link and its copy affordance behave exactly as before.
+    const expectedLink = buildSnapshotLink('ws://127.0.0.1:8787', TOKEN);
+    await vi.waitFor(() => {
+      expect(target.querySelector<HTMLInputElement>('input.share-link')?.value).toBe(expectedLink);
+    });
+  });
+
+  it('does not POST a share while the note is not synced, and retries', async () => {
+    const ensurePublished = vi
+      .fn()
+      .mockResolvedValueOnce({
+        outcome: 'not_synced' as const,
+        doc_id: DOC_ID,
+        message: '这篇笔记还没有同步到服务器，连接同步后再试',
+      })
+      .mockResolvedValueOnce({ outcome: 'pushed' as const, doc_id: DOC_ID, message: '' });
+    const retrySync = vi.fn(async () => undefined);
+
+    const { target } = await mountPanel({ ensurePublished, retrySync });
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain('这篇笔记还没有同步到服务器，连接同步后再试');
+    });
+    // Critically, no share was requested, so the server's raw
+    // "document not found" can never reach the user.
+    expect(api.create).not.toHaveBeenCalled();
+
+    flushSync(() => buttonByText(target, '重试').click());
+    await vi.waitFor(() => {
+      expect(api.create).toHaveBeenCalledTimes(1);
+    });
+    expect(retrySync).toHaveBeenCalledTimes(1);
+    expect(ensurePublished).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows the human message when publishing throws, never the raw server error', async () => {
+    const ensurePublished = vi.fn(async () => {
+      throw new Error('document not found');
+    });
+    const { target } = await mountPanel({ ensurePublished });
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => {
+      expect(target.querySelector('.share-publish-blocked')).not.toBeNull();
+    });
+    expect(api.create).not.toHaveBeenCalled();
+    // The retry affordance is offered so the user can act.
+    expect(buttonByText(target, '重试')).toBeTruthy();
   });
 });
 

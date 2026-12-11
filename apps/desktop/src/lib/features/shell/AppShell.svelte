@@ -340,6 +340,7 @@
   // all server I/O; the shell only decides whether the entry is usable.
   import ShareButton from '../share/ShareButton.svelte';
   import { docIdForNote } from '../share/shareModel';
+  import type { PublishNoteResult } from '../share/shareModel';
   // N86: the editor joins a collaboration room for the open note. The shell
   // resolves the host-supplied identity (server, access token, role, display
   // name) and builds the room descriptor; the editor owns the socket and all
@@ -2123,6 +2124,45 @@
   }
 
   /**
+   * Push a note to the sync server before its share link is created (N94).
+   *
+   * The share API rejects a document the server has never seen, which is what a
+   * note saved before signing in looks like. This hands the panel the host's
+   * ensure-published call, which queues the note's full state once and waits for
+   * delivery; an already-synced note is a no-op, and an offline session resolves
+   * to a plain-language "not synced" answer the panel turns into a retry.
+   */
+  async function publishNoteBeforeShare(docId: string): Promise<PublishNoteResult> {
+    const match = /^note-(\d+)$/.exec(docId);
+    const noteId = match ? Number(match[1]) : NaN;
+    if (!Number.isSafeInteger(noteId)) {
+      return {
+        outcome: 'not_synced',
+        doc_id: docId,
+        message: '这篇笔记还没有同步到服务器，连接同步后再试',
+      };
+    }
+    try {
+      return await syncApi.ensurePublished(noteId);
+    } catch (error) {
+      return {
+        outcome: 'not_synced',
+        doc_id: docId,
+        message: error instanceof Error ? error.message : '这篇笔记还没有同步到服务器，连接同步后再试',
+      };
+    }
+  }
+
+  /** Nudge a stalled/offline sync session before the panel retries (N94). */
+  async function retryShareSync(): Promise<void> {
+    try {
+      await syncApi.now();
+    } catch {
+      /* the ensure call that follows reports the real state */
+    }
+  }
+
+  /**
    * A remote update changed a note body (N83 `/sync` or N86 collaboration).
    *
    * Refresh the open note only when it is the affected one and no local edit is
@@ -2476,6 +2516,8 @@
       noteTitle={activeNote.node.title || ''}
       serverUrl={shareAvailability.serverUrl}
       accessToken={collabIdentity?.token ?? ''}
+      ensurePublished={publishNoteBeforeShare}
+      retrySync={retryShareSync}
       disabled={!shareAvailability.available}
       disabledReason={shareAvailability.reason}
     />

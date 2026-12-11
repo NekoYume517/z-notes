@@ -8,6 +8,7 @@
 
 import { commands } from '../../ipc/bindings';
 import type { AppError, SyncStatusDto } from '../../ipc/bindings';
+import type { PublishNoteResult } from '../share/shareModel';
 
 type Envelope<T> = { status: 'ok'; data: T } | { status: 'error'; error: AppError };
 
@@ -24,6 +25,15 @@ export interface SyncApi {
    * outbox. A no-op save (text unchanged) queues nothing.
    */
   enqueueLocal(noteId: number, markdown: string): Promise<SyncStatusDto>;
+  /**
+   * Ensure a note's full state is on the server before a share is created (N94).
+   *
+   * A local-only note (saved before signing in, never edited since) is pushed
+   * once; an already-synced note is not re-pushed. Offline / failed delivery
+   * resolves with `outcome: 'not_synced'` rather than throwing the raw server
+   * error, so the share dialog can show plain-language wording and a retry.
+   */
+  ensurePublished(noteId: number): Promise<PublishNoteResult>;
 }
 
 /** Flatten the backend's `message` + optional `detail` into one sentence. */
@@ -48,4 +58,11 @@ export const syncApi: SyncApi = {
   disconnect: async () => unwrapSync(await commands.syncDisconnect()),
   enqueueLocal: async (noteId: number, markdown: string) =>
     unwrapSync(await commands.syncApplyLocalNote(noteId, markdown)),
+  ensurePublished: async (noteId: number): Promise<PublishNoteResult> => {
+    const result = await commands.syncEnsureNotePublished(noteId);
+    if (result.status === 'error') {
+      throw new Error(syncErrorText(result.error));
+    }
+    return result.data;
+  },
 };

@@ -20,6 +20,25 @@
 /** What a share link may do. */
 export type SharePermission = 'read' | 'write';
 
+/**
+ * Outcome of ensuring a note is on the sync server before sharing it (N94).
+ *
+ * Mirrors the Rust `PublishOutcomeDto`; `not_synced` is what the dialog turns
+ * into a plain-language message instead of the server's raw `document not found`.
+ */
+export type PublishOutcome = 'already_published' | 'pushed' | 'not_synced';
+
+/** Answer of the host's "ensure this note is published" command. */
+export interface PublishNoteResult {
+  outcome: PublishOutcome;
+  doc_id: string;
+  /** One human sentence for the not-synced case; empty otherwise. */
+  message: string;
+}
+
+/** Fallback wording when the host reports a note that could not be synced. */
+export const NOTE_NOT_SYNCED_MESSAGE = '这篇笔记还没有同步到服务器，连接同步后再试';
+
 /** Whether a link is usable at a given instant. */
 export type ShareStatus = 'active' | 'expired' | 'revoked';
 

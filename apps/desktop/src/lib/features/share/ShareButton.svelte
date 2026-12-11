@@ -14,6 +14,7 @@
    */
   import SharePanel from './SharePanel.svelte';
   import type { ShareApi } from './shareApi';
+  import type { PublishNoteResult } from './shareModel';
 
   interface ClipboardLike {
     writeText(text: string): Promise<void>;
@@ -29,6 +30,10 @@
     now?: () => number;
     /** Injectable clipboard so the component can be driven in tests. */
     clipboard?: ClipboardLike;
+    /** Push the note to the server before creating a link (N94). */
+    ensurePublished?: (docId: string) => Promise<PublishNoteResult>;
+    /** Nudge the sync session to reconnect before a retry (N94). */
+    retrySync?: () => Promise<unknown>;
     /** False when the shell has no usable server connection. */
     disabled?: boolean;
     /** Why sharing is unavailable; shown on click and as the tooltip. */
@@ -43,6 +48,8 @@
     accessToken = '',
     now,
     clipboard,
+    ensurePublished,
+    retrySync,
     disabled = false,
     disabledReason = '',
   }: Props = $props();
@@ -87,6 +94,8 @@
           {accessToken}
           {now}
           {clipboard}
+          {ensurePublished}
+          {retrySync}
           onclose={() => (open = false)}
         />
       {/key}
