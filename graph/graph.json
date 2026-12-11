@@ -1597,7 +1597,7 @@
       "id": "N64",
       "title": "保存失败出口与安全测试加固",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "保存永久失败时给用户放弃并离开的出口，并把安全测试补扎实",
       "contract": "保存永久失败（磁盘满/权限）时提供「放弃更改并离开」确认入口，避免用户被锁在当前笔记；is_inside_vault 的 dotdot 用例先创建 notes 目录再测真实逃逸、UNC 用例补真实 \\server\\share 或 \\?\\UNC 形式或改名、junction 创建失败时测试应失败而非静默通过；capability 测试同时扫描对象型 permission 的 identifier；重新生成 bindings 使 open_path 注释与实现一致",
       "files": [
@@ -1612,7 +1612,7 @@
       ],
       "accept": "cargo test -p znotes-desktop && pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell",
       "commit": "",
-      "note": "图外任务（N43）",
+      "note": "派发执行代理（主工作树）",
       "parent": "N43"
     },
     {
@@ -1824,7 +1824,7 @@
       "id": "N73",
       "title": "源码与富文本往返的规范化落盘",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "避免用户经源码→富文本往返后，隐式退出时把规范化文本再写一次",
       "contract": "源码模式往返落盘规范化：显式从源码切回富文本后，按用户看到的文本保存一次，尾部空行/列表符号等规范化差异要可预期且只发生一次（不重复保存、不无限增长）；并覆盖 N60 登记的缺口：正常打开笔记→首次进入源码模式→不改动→退出，不得悄悄改写正文（若确需规范化，必须给用户可见提示并可撤销）；补测试：首次进入不改动退出内容不变、把星号列表符号改成横线后按改动保存、二次进入不重复规范化；定向用例：用一篇确有损的笔记（例如星号强调无法逐字还原、或会被降级为纯文本的表格），断言首次进入源码即给出可见提示（或在打开时登记原文使告警从第一次就生效），并在「编辑一处后退出」时差异符合预期而非静默改写",
       "files": [
@@ -1838,7 +1838,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/source",
       "commit": "",
-      "note": "派发执行代理（主工作树）",
+      "note": "交付：打开即登记原文、首次不改不写盘、有损首进告警；提交 e56fe7f",
       "parent": "N59"
     },
     {
