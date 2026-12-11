@@ -313,14 +313,15 @@ describe('editor collaboration wiring', () => {
     await tick();
     expect(harness.target.querySelector('.collab-panel')?.textContent).toContain('这里需要补充');
     expect(harness.target.querySelector('[data-role="comment-add"]')).toBeNull();
-    clickByText(harness.target, '回复');
-    await tick();
+    // N90: a read-only thread renders no reply entry at all — not even a
+    // disabled one — so there is nothing to click into a composer.
     expect(harness.target.querySelector('textarea')).toBeNull();
-    // N89: neither action exists for a read-only session (and the thread is not
-    // even its own), so there is no resolve/delete entry to disable.
+    // Neither action exists for a read-only session (and the thread is not
+    // even its own), so there is no resolve/delete/reply entry to disable.
     const labels = [...harness.target.querySelectorAll('button')].map((button) =>
       button.textContent?.trim(),
     );
+    expect(labels).not.toContain('回复');
     expect(labels).not.toContain('标记解决');
     expect(labels).not.toContain('重新打开');
     expect(labels).not.toContain('删除');

@@ -3,9 +3,9 @@
    * Comment threads (N32).
    *
    * Shows anchored threads, their replies and resolved state. Editing actions
-   * are gated on the session role: a read-only share renders the composer and
-   * resolve buttons disabled with a short explanation, and the handlers refuse
-   * even if a synthetic event arrives.
+   * are gated on the session role: a read-only share renders no action buttons
+   * at all (comments are readable only, with a short explanation), and the
+   * handlers refuse even if a synthetic event arrives.
    *
    * Resolve and delete are offered only on the session's *own* comments (N89);
    * other people's comments only offer a reply. That check uses the display
@@ -98,19 +98,21 @@
             {/if}
           </div>
           <p class="body">{thread.root.body}</p>
-          <div class="actions">
-            {#if writable && isOwnComment(thread.root, selfAuthor)}
-              <button type="button" class="action" onclick={() => toggleResolved(thread.root.id, thread.root.resolved)}>
-                {thread.root.resolved ? '重新打开' : '标记解决'}
+          {#if writable}
+            <div class="actions">
+              {#if isOwnComment(thread.root, selfAuthor)}
+                <button type="button" class="action" onclick={() => toggleResolved(thread.root.id, thread.root.resolved)}>
+                  {thread.root.resolved ? '重新打开' : '标记解决'}
+                </button>
+                <button type="button" class="action" onclick={() => ondelete?.(thread.root.id)}>
+                  删除
+                </button>
+              {/if}
+              <button type="button" class="action" onclick={() => startReply(thread.root.id)}>
+                回复
               </button>
-              <button type="button" class="action" onclick={() => ondelete?.(thread.root.id)}>
-                删除
-              </button>
-            {/if}
-            <button type="button" class="action" disabled={!writable} onclick={() => startReply(thread.root.id)}>
-              回复
-            </button>
-          </div>
+            </div>
+          {/if}
         </article>
 
         {#if thread.replies.length > 0}
