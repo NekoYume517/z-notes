@@ -2201,7 +2201,7 @@
       "id": "N89",
       "title": "评论仅作者可解决或删除",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "收紧评论权限：只有评论作者本人能解决/删除，其他人只能回复；界面只对本人显示操作入口",
       "contract": "服务端为评论记录稳定作者身份键（账号=用户 id；分享访客=分享链接 id + 显示名，登出重连后仍能管理自己的评论）；解决/删除仅当会话身份键与评论作者一致时允许，否则 1008 拒绝且不改状态、不改作者；他人仍可回复；客户端面板只对本人显示的评论渲染解决/删除入口，对他人的只显示回复；补测试：A 的评论 B 不能解决/删除（1008、状态不变）、A 可解决/删除、分享访客不能动他人评论、重连后仍能管理自己的",
       "files": [
@@ -2218,9 +2218,29 @@
         "N87"
       ],
       "accept": "cargo test -p znotes-server && pnpm --filter @znotes/desktop exec vitest run src/lib/features/collab src/lib/features/shell",
-      "commit": "",
-      "note": "交付：服务端身份键校验+界面收敛；提交 b8827cc + 42be881",
+      "commit": "42be881",
+      "note": "复核通过：他人不可改状态、身份键不可伪造、重连可管理自己的、迁移幂等",
       "parent": "N87"
+    },
+    {
+      "id": "N90",
+      "title": "只读会话隐藏回复按钮",
+      "type": "task",
+      "status": "doing",
+      "goal": "只读分享会话的评论面板不渲染任何操作按钮，包括禁用的回复",
+      "contract": "只读会话的评论面板不渲染「回复」按钮（含禁用态），只保留评论内容；可写会话行为不变；更新对应 DOM 测试断言（当前测试点到禁用按钮才继续）",
+      "files": [
+        "apps/desktop/src/lib/features/collab/CommentThreads.svelte",
+        "apps/desktop/src/lib/features/editor/collabEditor.dom.test.ts"
+      ],
+      "readonly": [],
+      "deps": [
+        "N89"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/collabEditor.dom.test.ts src/lib/features/collab src/lib/features/shell",
+      "commit": "",
+      "note": "派发执行代理（主工作树）",
+      "parent": "N89"
     }
   ]
 }
