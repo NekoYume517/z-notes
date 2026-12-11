@@ -2246,7 +2246,7 @@
       "id": "N91",
       "title": "桌面与网页笔记工作区视觉重设计",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "让目录、笔记列表、正文和详情在两端清晰对齐，宽窄窗口均可舒适写作",
       "contract": "完整重做桌面与网页共用的界面，而不是局部调色：确立明确的视觉方向与设计 token（颜色、字体、字号层级、4px 间距节奏、控件高度、圆角、阴影、动效时长与缓动）；重排工作区（目录、笔记列表、正文、详情），正文是视觉中心，标题/格式栏/正文共用左边线，详情默认收起、窄窗按需打开；重做目录树、列表、编辑器工具栏与空态、大纲/反链/标签、设置页、白板、同步状态、网页登录与分享页；统一 SVG 图标、焦点态、悬停与按下反馈；动效仅用于状态变化与面板开合（120-200ms，尊重 reduce-motion）；深浅主题都可用；修复网页分享页加载中断与样式入口缺失；保持笔记读写、保存、源码往返、同步、分享、协作和键盘行为不变。验收必须包含真实浏览器截图（至少 1920 宽、1200 宽、窄窗三档，含空笔记、长正文、设置、分享页），并逐屏检查对齐与溢出",
       "files": [
@@ -2265,7 +2265,8 @@
         "apps/desktop/src/lib/stores/layout.svelte.ts",
         "apps/desktop/src/lib/features/shell/**",
         "apps/desktop/src/lib/features/editor/Editor.svelte",
-        "apps/desktop/src/lib/features/editor/editor.dom.test.ts",
+        "apps/desktop/src/lib/features/editor/linkPlugin.test.ts",
+        "apps/desktop/src/lib/features/editor/collabEditor.dom.test.ts",
         "apps/desktop/src/lib/features/editor/source/SourceMode.svelte",
         "apps/desktop/src/lib/features/explorer/ExplorerTree.svelte",
         "apps/desktop/src/lib/features/explorer/explorer.dom.test.ts",
@@ -2290,7 +2291,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop check && pnpm --filter @znotes/desktop exec vitest run --no-file-parallelism && pnpm --filter @znotes/web build && pnpm --filter @znotes/web test",
       "commit": "",
-      "note": "交付：完整界面重做，1698 测试 0 失败；提交 b864cde",
+      "note": "返工：收口范围、修偶发测试、窄屏工具栏、左线对齐",
       "parent": "N70"
     },
     {
