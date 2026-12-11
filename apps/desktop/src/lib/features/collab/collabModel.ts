@@ -194,6 +194,22 @@ export function canWrite(role: CollabRole): boolean {
   return role === 'write';
 }
 
+/**
+ * Whether the current session is the author of a comment (N89).
+ *
+ * The server is the real gate: it keeps a private identity key per comment and
+ * rejects a resolve/delete from anyone but that author. This helper only
+ * decides which entries the panel offers, and it compares the name the server
+ * broadcasts as `author` (an account's email, a share guest's registered
+ * display name, or the administrator label) with this session's own display
+ * name. An empty session name matches nothing, so a session without a usable
+ * identity sees no edit entries at all.
+ */
+export function isOwnComment(comment: Pick<Comment, 'author'>, selfAuthor: string): boolean {
+  const name = selfAuthor.trim();
+  return name.length > 0 && comment.author === name;
+}
+
 /** Human label for a role. */
 export function roleLabel(role: CollabRole): string {
   return role === 'write' ? '可编辑' : '只读';

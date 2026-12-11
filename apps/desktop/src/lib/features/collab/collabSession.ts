@@ -122,6 +122,18 @@ export class CollabSession {
     return this.client.clientId;
   }
 
+  /**
+   * The display name this session posts under (N89).
+   *
+   * It is the same name the server records as a comment's `author` for this
+   * session, so the panel can tell its own comments from other people's. The
+   * server remains the authority: it checks a private identity key that this
+   * name never replaces.
+   */
+  get displayName(): string {
+    return this.client.displayName;
+  }
+
   get state(): CollabState {
     return this.client.state;
   }

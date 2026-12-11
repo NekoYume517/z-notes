@@ -45,6 +45,12 @@
 //!   account's email, a share session's `Join` display name, or the
 //!   administrator label — and the `author` inside an incoming frame is
 //!   ignored, so a client cannot post as somebody else.
+//! * Only that same session may resolve or delete a comment (N89). The server
+//!   keeps a stable, non-broadcast author key next to each row (account user
+//!   id, share link id plus display name, or the administrator identity) and
+//!   compares it with the sender before touching the row; anyone else is
+//!   closed with `1008` and the row keeps its state and its author. Replying
+//!   stays open to every writer in the room.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,6 +79,12 @@ use crate::{valid_doc_id, ApiError, AppState};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Author recorded for a comment posted over the administrator token (N87).
 const ADMIN_AUTHOR: &str = "管理员";
+/// Stable identity key of the administrator session (N89): the label itself,
+/// exactly as the brief names it. Account keys are `account:<user id>` and
+/// share keys `share:<share id>:<display name>`, so the three never collide.
+const ADMIN_IDENTITY_KEY: &str = ADMIN_AUTHOR;
+/// Rejection reason when a comment's author differs from the sender (N89).
+const COMMENT_NOT_OWNER: &str = "comment belongs to its author";
 /// Author recorded for a share participant that registered no display name.
 const ANONYMOUS_AUTHOR: &str = "访客";
 /// Broadcast buffer per document; a lagging subscriber is resynchronised from
@@ -390,6 +402,32 @@ impl SessionAuthor {
     fn register_join(&mut self, display_name: &str) {
         if let Self::Share(current) = self {
             *current = Some(clamp_display_name(display_name));
+        }
+    }
+
+    /// The stable identity key this session's comments are stored under (N89).
+    ///
+    /// Chosen so a reconnecting session is recognised as the same author while
+    /// no internal id ever reaches a client (it is a store column, never a
+    /// protocol field):
+    ///
+    /// * an account session is its user id — logging out and back in on any
+    ///   device still owns the same comments;
+    /// * a share session is the share link id plus the display name it
+    ///   registered with `Join`, so a guest that drops and rejoins under the
+    ///   same name still manages its own comments, while another guest on the
+    ///   same link (a different name) does not;
+    /// * the administrator session is [`ADMIN_IDENTITY_KEY`].
+    fn identity_key(&self, access: &Access) -> Option<String> {
+        match self {
+            Self::Account(_) => access
+                .owner()
+                .map(|user_id| format!("account:{user_id}")),
+            Self::Share(_) => access
+                .share_id
+                .as_deref()
+                .map(|share_id| format!("share:{share_id}:{}", self.name())),
+            Self::Admin => Some(ADMIN_IDENTITY_KEY.to_string()),
         }
     }
 }
@@ -748,6 +786,18 @@ async fn send_comment_snapshot(
     .await
 }
 
+/// The server-side identity of the socket performing one comment operation
+/// (N89).
+///
+/// [`Self::key`] is persisted next to the comment and never leaves the server;
+/// [`Self::author`] is the display name the session posts as and is used only
+/// to recognise rows written before the key column existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommentIdentity {
+    key: String,
+    author: String,
+}
+
 /// Validate one incoming comment operation before it reaches the store.
 ///
 /// Only the fields the operation actually uses are checked: a create needs an
@@ -799,17 +849,55 @@ fn prepare_comment_change(
     ))
 }
 
+/// Check that `identity` is the author of the comment at `id` (N89).
+///
+/// Only the session that wrote a comment may resolve or delete it. The stored
+/// key is compared byte-for-byte; a row written before migration 5 (no key at
+/// all) falls back to comparing the stored author name with the sending
+/// session's own name, because that name was the only identity such a row
+/// carried. `Ok(Err(reason))` is a policy rejection, `Ok(Ok(()))` allows the
+/// operation; a missing row is reported the same way the mutation would.
+fn authorize_comment_owner(
+    store: &Store,
+    doc_id: &str,
+    id: &str,
+    identity: &CommentIdentity,
+) -> Result<Result<(), &'static str>, crate::store::StoreError> {
+    match store.comment_author(doc_id, id)? {
+        None => Ok(Err("comment not found")),
+        Some(stored) => match stored.key {
+            Some(key) if key == identity.key => Ok(Ok(())),
+            Some(_) => Ok(Err(COMMENT_NOT_OWNER)),
+            // Legacy row: the author string is the only identity it has, and
+            // it was written by exactly the session that posted under that
+            // name.
+            None if stored.author == identity.author => Ok(Ok(())),
+            None => Ok(Err(COMMENT_NOT_OWNER)),
+        },
+    }
+}
+
 /// Apply one validated operation to the store, returning the canonical row.
 ///
 /// Blocking: runs on the blocking pool. `Ok(Err(reason))` is a legitimate
-/// rejection (missing parent / target); `Err` is a store failure.
+/// rejection (missing parent / target / not the author); `Err` is a store
+/// failure. Creating and replying store `identity.key` beside the row; resolve
+/// and delete require the caller's key to match the stored one (N89) and never
+/// rewrite either the state or the author of somebody else's comment.
 fn store_comment_op(
     store: &Store,
     doc_id: &str,
     change: &CommentChange,
+    identity: &CommentIdentity,
     now_ms: u64,
 ) -> Result<Result<CommentRecord, &'static str>, crate::store::StoreError> {
     let mut record = change.record.clone();
+    if matches!(change.kind, CommentOpKind::Resolve | CommentOpKind::Delete) {
+        match authorize_comment_owner(store, doc_id, &record.id, identity)? {
+            Ok(()) => {}
+            Err(reason) => return Ok(Err(reason)),
+        }
+    }
     match change.kind {
         CommentOpKind::Create | CommentOpKind::Reply => {
             if change.kind == CommentOpKind::Reply {
@@ -823,7 +911,7 @@ fn store_comment_op(
             record.updated_at_ms = now_ms;
             record.deleted = false;
             record.resolved = false;
-            if store.insert_comment(doc_id, &record)? {
+            if store.insert_comment(doc_id, &record, Some(&identity.key))? {
                 Ok(Ok(record))
             } else {
                 // A replayed operation (same id) is idempotent: broadcast the
@@ -858,12 +946,16 @@ fn store_comment_op(
 
 /// Accept one comment operation from a writer, persist it and broadcast the
 /// canonical record to every room member (including the author).
+///
+/// `author` is the live session identity: its name fills a create/reply's
+/// `author`, and its stable [`SessionAuthor::identity_key`] is stored beside
+/// the row (N89) so a later resolve/delete can prove the sender owns it.
 async fn handle_comment(
     state: &Arc<AppState>,
     hub: &CollabHub,
     access: &Access,
     change: CommentChange,
-    author: &str,
+    author: &SessionAuthor,
 ) -> Result<(), (u16, &'static str)> {
     if change.doc_id != access.doc_id {
         return Err((1008, "document mismatch"));
@@ -878,17 +970,27 @@ async fn handle_comment(
         );
         return Err((1008, "read-only session cannot write"));
     }
+    let Some(identity_key) = author.identity_key(access) else {
+        // Only an account session can lack a key here (its owner vanished);
+        // treat it like any other revoked session.
+        return Err((1008, "session revoked"));
+    };
     match live_permission(state, access).await {
         Live::Granted(Permission::Write) => {}
         Live::Granted(_) => return Err((1008, "share permission changed")),
         Live::Rejected(reason) => return Err((1008, reason)),
         Live::Unavailable => return Err((1011, "session validation unavailable")),
     }
-    let change = prepare_comment_change(&change, author)?;
+    let change = prepare_comment_change(&change, author.name())?;
+    let identity = CommentIdentity {
+        key: identity_key,
+        author: author.name().to_string(),
+    };
     let store = Arc::clone(&state.store);
     let doc = access.doc_id.clone();
     let applied = tokio::task::spawn_blocking(move || {
-        store_comment_op(&store, &doc, &change, now_ms()).map(|outcome| (change, outcome))
+        store_comment_op(&store, &doc, &change, &identity, now_ms())
+            .map(|outcome| (change, outcome))
     })
     .await;
     let (change, record) = match applied {
@@ -1409,7 +1511,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                             }
                             CollabMessage::Comment(change) => {
                                 if let Err((code, reason)) =
-                                    handle_comment(&state, &hub, &access, change, author.name()).await
+                                    handle_comment(&state, &hub, &access, change, &author).await
                                 {
                                     close_with(&mut sink, code, reason).await;
                                     break;
@@ -1927,12 +2029,25 @@ async fn expect_join_flow(socket: &mut WsStream) -> Welcome {
             CommentRecord::root("c1", vec![1], "正文", "hi", "alice", 0),
         );
         let change = prepare_comment_change(&forged, "bob@example.com").unwrap();
-        let stored = store_comment_op(&store, "note-1", &change, 10)
+        let ident = CommentIdentity {
+            key: "account:u-bob".to_string(),
+            author: "bob@example.com".to_string(),
+        };
+        let stored = store_comment_op(&store, "note-1", &change, &ident, 10)
             .unwrap()
             .unwrap();
         assert_eq!(stored.author, "bob@example.com");
         let row = store.get_comment("note-1", "c1").unwrap().unwrap();
         assert_eq!(row.author, "bob@example.com");
+        assert_eq!(
+            store
+                .comment_author("note-1", "c1")
+                .unwrap()
+                .unwrap()
+                .key
+                .as_deref(),
+            Some("account:u-bob")
+        );
 
         // The same holds for a reply.
         let reply = CommentChange::reply(
@@ -1941,13 +2056,146 @@ async fn expect_join_flow(socket: &mut WsStream) -> Welcome {
             CommentRecord::reply("c2", "c1", "reply", "alice", 0),
         );
         let change = prepare_comment_change(&reply, "bob@example.com").unwrap();
-        let stored = store_comment_op(&store, "note-1", &change, 11)
+        let stored = store_comment_op(&store, "note-1", &change, &ident, 11)
             .unwrap()
             .unwrap();
         assert_eq!(stored.author, "bob@example.com");
         assert_eq!(
             store.get_comment("note-1", "c2").unwrap().unwrap().author,
             "bob@example.com"
+        );
+    }
+
+    /// N89: a resolve/delete from another identity is refused and never
+    /// rewrites the row; the author's own operation goes through, and replying
+    /// to somebody else's thread is still fine.
+    #[test]
+    fn only_the_author_may_resolve_or_delete_but_anyone_may_reply() {
+        let store = Store::open_in_memory().unwrap();
+        let alice = CommentIdentity {
+            key: "share:s1:alice".to_string(),
+            author: "alice".to_string(),
+        };
+        let bob = CommentIdentity {
+            key: "share:s1:bob".to_string(),
+            author: "bob".to_string(),
+        };
+        let created = CommentChange::create(
+            "note-1",
+            1,
+            CommentRecord::root("c1", vec![1], "正文", "alice 的评论", "alice", 0),
+        );
+        store_comment_op(&store, "note-1", &created, &alice, 10)
+            .unwrap()
+            .unwrap();
+
+        // bob may reply to alice's thread…
+        let reply = CommentChange::reply(
+            "note-1",
+            2,
+            CommentRecord::reply("c2", "c1", "收到", "bob", 0),
+        );
+        store_comment_op(&store, "note-1", &reply, &bob, 11)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.get_comment("note-1", "c2").unwrap().unwrap().author,
+            "bob"
+        );
+
+        // …but may neither resolve nor delete alice's comment.
+        let refused_resolve = store_comment_op(
+            &store,
+            "note-1",
+            &CommentChange::resolve("note-1", 3, "c1", true),
+            &bob,
+            12,
+        )
+        .unwrap();
+        assert_eq!(refused_resolve, Err(COMMENT_NOT_OWNER));
+        let refused_delete = store_comment_op(
+            &store,
+            "note-1",
+            &CommentChange::delete("note-1", 4, "c1"),
+            &bob,
+            13,
+        )
+        .unwrap();
+        assert_eq!(refused_delete, Err(COMMENT_NOT_OWNER));
+
+        // Nothing changed and the author is still alice.
+        let untouched = store.get_comment("note-1", "c1").unwrap().unwrap();
+        assert!(!untouched.resolved);
+        assert!(!untouched.deleted);
+        assert_eq!(untouched.author, "alice");
+        assert_eq!(untouched.updated_at_ms, 10);
+
+        // The author herself may resolve and then delete it.
+        let own_resolve = store_comment_op(
+            &store,
+            "note-1",
+            &CommentChange::resolve("note-1", 5, "c1", true),
+            &alice,
+            14,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(own_resolve.resolved);
+        let own_delete = store_comment_op(
+            &store,
+            "note-1",
+            &CommentChange::delete("note-1", 6, "c1"),
+            &alice,
+            15,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(own_delete.deleted);
+        assert_eq!(own_delete.author, "alice");
+    }
+
+    /// N89 migration path: a row stored before the identity column existed has
+    /// no key, so ownership falls back to the author name the session posts as.
+    #[test]
+    fn a_legacy_row_without_a_key_falls_back_to_the_author_name() {
+        let store = Store::open_in_memory().unwrap();
+        let legacy = CommentRecord::root("old", vec![1], "正文", "旧评论", "alice", 5);
+        assert!(store.insert_comment("note-1", &legacy, None).unwrap());
+        let impostor = CommentIdentity {
+            key: "account:u-bob".to_string(),
+            author: "bob@example.com".to_string(),
+        };
+        // The account's stored author name is its email, not the key.
+        assert_eq!(
+            store_comment_op(
+                &store,
+                "note-1",
+                &CommentChange::resolve("note-1", 1, "old", true),
+                &impostor,
+                6,
+            )
+            .unwrap(),
+            Err(COMMENT_NOT_OWNER)
+        );
+        // A session whose display name matches the legacy author is accepted.
+        let legacy_author = CommentIdentity {
+            key: "share:s9:alice".to_string(),
+            author: "alice".to_string(),
+        };
+        let resolved = store_comment_op(
+            &store,
+            "note-1",
+            &CommentChange::resolve("note-1", 2, "old", true),
+            &legacy_author,
+            7,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(resolved.resolved);
+        // The fallback never writes the key: the row stays legacy.
+        assert_eq!(
+            store.comment_author("note-1", "old").unwrap().unwrap().key,
+            None
         );
     }
 }

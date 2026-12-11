@@ -15,7 +15,11 @@
 //! * comment authorship is the server's: a frame claiming to be alice is stored,
 //!   broadcast and snapshotted under the sender's real session identity
 //!   (account email / share display name / administrator label), also across a
-//!   restart.
+//!   restart;
+//! * only the author may resolve or delete a comment (N89): another writer is
+//!   closed with `1008` and changes nothing, the author still can, a share
+//!   guest that reconnects under the same name keeps its own, and replying to
+//!   somebody else's thread stays allowed.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -695,10 +699,11 @@ async fn a_forged_author_is_replaced_by_the_share_display_name() {
     );
 }
 
-/// N87 rework, documented behaviour: any writer in the room may resolve or
-/// delete a thread, and doing so never rewrites the stored author.
+/// N89: a comment belongs to its author. Another writer may reply to it but
+/// resolving or deleting it is refused with `1008` and changes nothing; the
+/// author's own resolve and delete go through.
 #[tokio::test]
-async fn another_writer_can_resolve_or_delete_a_comment_without_becoming_its_author() {
+async fn only_the_author_may_resolve_or_delete_a_comment() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = new_state(Arc::clone(&store));
     let minted = mint(
@@ -739,29 +744,78 @@ async fn another_writer_can_resolve_or_delete_a_comment_without_becoming_its_aut
         "alice"
     );
 
-    // bob resolves alice's thread; the record stays alice's.
+    // Replying to somebody else's thread stays allowed for every writer.
     send(
         &mut bob,
-        CollabMessage::comment(CommentChange::resolve(doc(), 2, root_id, true)),
+        CollabMessage::comment(CommentChange::reply(
+            doc(),
+            2,
+            CommentRecord::reply("c82-2-1", root_id, "我回一句", "bob", 0),
+        )),
     )
     .await;
-    let resolved_on_bob = expect_comment(&mut bob, "own resolve").await;
-    let resolved_on_alice = expect_comment(&mut alice, "bob's resolve").await;
-    assert!(resolved_on_bob.record.resolved);
-    assert_eq!(resolved_on_bob.record.author, "alice");
+    let reply_on_bob = expect_comment(&mut bob, "own reply").await;
+    let reply_on_alice = expect_comment(&mut alice, "bob's reply").await;
+    assert_eq!(reply_on_bob.record.author, "bob");
+    assert_eq!(reply_on_alice.record.parent_id.as_deref(), Some(root_id));
+
+    // bob resolves alice's root: refused, and the row keeps its state and its
+    // author. The rejection closes bob's socket, so he reconnects for the
+    // delete attempt.
+    send(
+        &mut bob,
+        CollabMessage::comment(CommentChange::resolve(doc(), 3, root_id, true)),
+    )
+    .await;
+    let (code, reason) = expect_close(&mut bob).await;
+    assert_eq!(code, 1008);
+    assert_eq!(reason, "comment belongs to its author");
+    let stored = store.get_comment(doc(), root_id).unwrap().unwrap();
+    assert!(
+        !stored.resolved,
+        "a refused resolve must not change the row"
+    );
+    assert_eq!(stored.author, "alice");
+
+    let mut bob_again = connect_share(&base, &token).await;
+    let (_welcome, snapshot) = join(&mut bob_again, doc(), 83, "bob").await;
+    assert_eq!(
+        snapshot.len(),
+        2,
+        "root and reply are still in the snapshot"
+    );
+    send(
+        &mut bob_again,
+        CollabMessage::comment(CommentChange::delete(doc(), 4, root_id)),
+    )
+    .await;
+    let (code, reason) = expect_close(&mut bob_again).await;
+    assert_eq!(code, 1008);
+    assert_eq!(reason, "comment belongs to its author");
+    let stored = store.get_comment(doc(), root_id).unwrap().unwrap();
+    assert!(
+        !stored.deleted,
+        "a refused delete must not tombstone the row"
+    );
+    assert_eq!(store.list_comments(doc()).unwrap().len(), 2);
+
+    // The author may resolve and delete her own thread; nobody becomes the
+    // author by doing so.
+    send(
+        &mut alice,
+        CollabMessage::comment(CommentChange::resolve(doc(), 5, root_id, true)),
+    )
+    .await;
+    let resolved_on_alice = expect_comment(&mut alice, "own resolve").await;
     assert!(resolved_on_alice.record.resolved);
     assert_eq!(resolved_on_alice.record.author, "alice");
 
-    // bob deletes it too; the tombstone still names alice.
     send(
-        &mut bob,
-        CollabMessage::comment(CommentChange::delete(doc(), 3, root_id)),
+        &mut alice,
+        CollabMessage::comment(CommentChange::delete(doc(), 6, root_id)),
     )
     .await;
-    let deleted_on_bob = expect_comment(&mut bob, "own delete").await;
-    let deleted_on_alice = expect_comment(&mut alice, "bob's delete").await;
-    assert!(deleted_on_bob.record.deleted);
-    assert_eq!(deleted_on_bob.record.author, "alice");
+    let deleted_on_alice = expect_comment(&mut alice, "own delete").await;
     assert!(deleted_on_alice.record.deleted);
     assert_eq!(deleted_on_alice.record.author, "alice");
 
@@ -769,4 +823,153 @@ async fn another_writer_can_resolve_or_delete_a_comment_without_becoming_its_aut
     assert!(stored.resolved);
     assert!(stored.deleted);
     assert_eq!(stored.author, "alice");
+}
+
+/// N89: a share guest's identity is its link plus the display name, so the same
+/// guest coming back under the same name still owns what it wrote, while
+/// another guest on that link does not.
+#[tokio::test]
+async fn a_reconnecting_share_guest_still_manages_its_own_comment() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = new_state(Arc::clone(&store));
+    let minted = mint(
+        &store,
+        doc(),
+        Permission::Write,
+        None,
+        znotes_server::store::now_unix(),
+    )
+    .unwrap();
+    let token = minted.token.expose();
+    let (base, _server) = spawn_server(Arc::clone(&state)).await;
+
+    let mut guest = connect_share(&base, &token).await;
+    join(&mut guest, doc(), 91, "小x").await;
+    let mut other = connect_share(&base, &token).await;
+    join(&mut other, doc(), 92, "小y").await;
+
+    let root_id = "c91-1-1";
+    send(
+        &mut guest,
+        CollabMessage::comment(CommentChange::create(
+            doc(),
+            1,
+            root(root_id, vec![0, 0, 0, 5], "正文", "小x 的评论", "小x"),
+        )),
+    )
+    .await;
+    assert_eq!(
+        expect_comment(&mut guest, "own create").await.record.author,
+        "小x"
+    );
+    assert_eq!(
+        expect_comment(&mut other, "guest create")
+            .await
+            .record
+            .author,
+        "小x"
+    );
+
+    // The guest drops; the other guest on the link cannot take over the thread.
+    drop(guest);
+    send(
+        &mut other,
+        CollabMessage::comment(CommentChange::resolve(doc(), 2, root_id, true)),
+    )
+    .await;
+    let (code, reason) = expect_close(&mut other).await;
+    assert_eq!(code, 1008);
+    assert_eq!(reason, "comment belongs to its author");
+    assert!(!store.get_comment(doc(), root_id).unwrap().unwrap().resolved);
+
+    // The author reconnects under the same display name, receives its thread in
+    // the snapshot and can still resolve and delete it.
+    let mut back = connect_share(&base, &token).await;
+    let (_welcome, snapshot) = join(&mut back, doc(), 93, "小x").await;
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].id, root_id);
+    send(
+        &mut back,
+        CollabMessage::comment(CommentChange::resolve(doc(), 3, root_id, true)),
+    )
+    .await;
+    let resolved = expect_comment(&mut back, "own resolve after reconnect").await;
+    assert!(resolved.record.resolved);
+    assert_eq!(resolved.record.author, "小x");
+
+    send(
+        &mut back,
+        CollabMessage::comment(CommentChange::delete(doc(), 4, root_id)),
+    )
+    .await;
+    let deleted = expect_comment(&mut back, "own delete after reconnect").await;
+    assert!(deleted.record.deleted);
+    let stored = store.get_comment(doc(), root_id).unwrap().unwrap();
+    assert!(stored.resolved && stored.deleted);
+    assert_eq!(stored.author, "小x");
+}
+
+/// N89: an account session's identity is its user id, so a different account
+/// on the same room cannot resolve or delete it even when both are named after
+/// people, not emails.
+#[tokio::test]
+async fn another_account_may_not_resolve_an_accounts_comment() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = new_state_trusting_proxy(Arc::clone(&store));
+    let app: Router = router(Arc::clone(&state));
+    let (base, _server) = spawn_server(Arc::clone(&state)).await;
+
+    let alice_token = register_account(&app, "alice@example.com", "device-alice").await;
+    let bob_token = register_account(&app, "bob@example.com", "device-bob").await;
+
+    let mut alice = connect_account(&base, &alice_token, doc()).await;
+    join(&mut alice, doc(), 95, "alice").await;
+    let mut bob = connect_account(&base, &bob_token, doc()).await;
+    join(&mut bob, doc(), 96, "bob").await;
+
+    let root_id = "c95-1-1";
+    send(
+        &mut alice,
+        CollabMessage::comment(CommentChange::create(
+            doc(),
+            1,
+            root(root_id, vec![0, 0, 0, 4], "正文", "账号的评论", "alice"),
+        )),
+    )
+    .await;
+    assert_eq!(
+        expect_comment(&mut alice, "own create").await.record.author,
+        "alice@example.com"
+    );
+    assert_eq!(
+        expect_comment(&mut bob, "alice's create")
+            .await
+            .record
+            .author,
+        "alice@example.com"
+    );
+
+    send(
+        &mut bob,
+        CollabMessage::comment(CommentChange::resolve(doc(), 2, root_id, true)),
+    )
+    .await;
+    let (code, reason) = expect_close(&mut bob).await;
+    assert_eq!(code, 1008);
+    assert_eq!(reason, "comment belongs to its author");
+    let stored = store.get_comment(doc(), root_id).unwrap().unwrap();
+    assert!(!stored.resolved);
+    assert_eq!(stored.author, "alice@example.com");
+
+    send(
+        &mut alice,
+        CollabMessage::comment(CommentChange::resolve(doc(), 3, root_id, true)),
+    )
+    .await;
+    assert!(
+        expect_comment(&mut alice, "own resolve")
+            .await
+            .record
+            .resolved
+    );
 }

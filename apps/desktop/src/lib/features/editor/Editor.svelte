@@ -260,6 +260,12 @@
   let remoteApplyInFlight = false;
   const collabRole = $derived(collabSession ? collabSession.role : 'read');
   /**
+   * This session's own comment name (N89). The panel offers resolve/delete only
+   * on comments whose server-assigned author matches it; the server enforces
+   * the same rule with a private identity key.
+   */
+  const collabSelfAuthor = $derived(collabSession ? collabSession.displayName : '');
+  /**
    * Whether the "new comment" entry may do anything: a writer on a live room.
    * A read-only share gets no creation entry at all, and a disconnected room
    * cannot accept one (nothing is queued).
@@ -903,6 +909,11 @@
     collabSession?.resolve(rootId, resolved);
   }
 
+  /** Delete one of our own comments (root or reply). */
+  function deleteComment(commentId: string): void {
+    collabSession?.deleteComment(commentId);
+  }
+
   /**
    * A stable string for one room, so a re-rendered prop of the same room does
    * not tear the socket down, while a new token/server/role does.
@@ -1416,8 +1427,10 @@
       <CommentThreads
         threads={collabThreads}
         role={collabRole}
+        selfAuthor={collabSelfAuthor}
         onreply={replyToThread}
         onresolve={resolveThread}
+        ondelete={deleteComment}
       />
     </aside>
   {/if}

@@ -6,18 +6,25 @@
    * are gated on the session role: a read-only share renders the composer and
    * resolve buttons disabled with a short explanation, and the handlers refuse
    * even if a synthetic event arrives.
+   *
+   * Resolve and delete are offered only on the session's *own* comments (N89);
+   * other people's comments only offer a reply. That check uses the display
+   * name the server broadcast as `author` — the server itself is the hard gate.
    */
   import type { CommentThread, CollabRole } from './collabModel';
-  import { canWrite, threadCounts, validateComment } from './collabModel';
+  import { canWrite, isOwnComment, threadCounts, validateComment } from './collabModel';
 
   interface Props {
     threads: readonly CommentThread[];
     role: CollabRole;
+    /** This session's own comment name; empty hides every edit entry. */
+    selfAuthor?: string;
     onreply?: (rootId: string, body: string) => void;
     onresolve?: (rootId: string, resolved: boolean) => void;
+    ondelete?: (commentId: string) => void;
   }
 
-  let { threads, role, onreply, onresolve }: Props = $props();
+  let { threads, role, selfAuthor = '', onreply, onresolve, ondelete }: Props = $props();
 
   const writable = $derived(canWrite(role));
   const counts = $derived(threadCounts(threads));
@@ -92,9 +99,14 @@
           </div>
           <p class="body">{thread.root.body}</p>
           <div class="actions">
-            <button type="button" class="action" disabled={!writable} onclick={() => toggleResolved(thread.root.id, thread.root.resolved)}>
-              {thread.root.resolved ? '重新打开' : '标记解决'}
-            </button>
+            {#if writable && isOwnComment(thread.root, selfAuthor)}
+              <button type="button" class="action" onclick={() => toggleResolved(thread.root.id, thread.root.resolved)}>
+                {thread.root.resolved ? '重新打开' : '标记解决'}
+              </button>
+              <button type="button" class="action" onclick={() => ondelete?.(thread.root.id)}>
+                删除
+              </button>
+            {/if}
             <button type="button" class="action" disabled={!writable} onclick={() => startReply(thread.root.id)}>
               回复
             </button>
@@ -112,6 +124,13 @@
                   </time>
                 </div>
                 <p class="body">{reply.body}</p>
+                {#if writable && isOwnComment(reply, selfAuthor)}
+                  <div class="actions">
+                    <button type="button" class="action" onclick={() => ondelete?.(reply.id)}>
+                      删除
+                    </button>
+                  </div>
+                {/if}
               </li>
             {/each}
           </ul>

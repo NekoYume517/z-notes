@@ -37,6 +37,7 @@ vi.mock('svelte/internal/init-operations', async () => {
 import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
 
 import { shareEntryAvailability, collabRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell.svelte';
+import { isOwnComment } from '../collab/collabModel';
 import { hasBodyBeyondHeadings } from '../mindmap/fromNote';
 import MindMap from '../mindmap/MindMap.svelte';
 import { NotesStore } from '../../stores/notes.svelte';
@@ -129,6 +130,19 @@ function readEditorSource(): string {
 }
 
 const EDITOR_SOURCE = readEditorSource();
+
+function readCommentThreadsSource(): string {
+  const relativePath = 'src/lib/features/collab/CommentThreads.svelte';
+  const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
+    existsSync(resolve(candidate, relativePath)),
+  );
+  if (!base) {
+    throw new Error('Could not locate CommentThreads.svelte for markup assertions');
+  }
+  return readFileSync(resolve(base, relativePath), 'utf8');
+}
+
+const COMMENT_THREADS_SOURCE = readCommentThreadsSource();
 
 function readRemoteCursorsSource(): string {
   const relativePath = 'src/lib/features/collab/RemoteCursors.svelte';
@@ -360,6 +374,30 @@ describe('Editor collaboration wiring (N86 / N87)', () => {
   it('shows a reconnect banner while offline', () => {
     expect(EDITOR_SOURCE).toContain('collab-reconnect');
     expect(EDITOR_SOURCE).toContain("'重连中…'");
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N89 — only a comment's author may resolve or delete it
+ * ---------------------------------------------------------------------- */
+
+describe('comment author-only actions (N89)', () => {
+  it('compares a comment owner by the name the server assigned', () => {
+    expect(isOwnComment({ author: 'alice@example.com' }, 'alice@example.com')).toBe(true);
+    expect(isOwnComment({ author: 'bob@example.com' }, 'alice@example.com')).toBe(false);
+    // No usable session identity never claims ownership.
+    expect(isOwnComment({ author: '' }, '   ')).toBe(false);
+    expect(isOwnComment({ author: '访客' }, '')).toBe(false);
+  });
+
+  it('hands the session identity to the panel and offers resolve/delete only there', () => {
+    expect(EDITOR_SOURCE).toContain('collabSession ? collabSession.displayName');
+    expect(EDITOR_SOURCE).toContain('selfAuthor={collabSelfAuthor}');
+    expect(EDITOR_SOURCE).toContain('collabSession?.deleteComment(commentId)');
+    // Roots: resolve and delete sit behind the ownership check, reply does not.
+    expect(COMMENT_THREADS_SOURCE).toContain('isOwnComment(thread.root, selfAuthor)');
+    expect(COMMENT_THREADS_SOURCE).toContain('isOwnComment(reply, selfAuthor)');
+    expect(COMMENT_THREADS_SOURCE).toContain('ondelete?.(thread.root.id)');
   });
 });
 /* --------------------------------------------------------------------------

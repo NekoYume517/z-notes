@@ -39,7 +39,7 @@ use thiserror::Error;
 use znotes_sync::collab::CommentRecord;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -122,6 +122,18 @@ impl fmt::Debug for ShareRecord {
             .field("created_at", &self.created_at)
             .finish()
     }
+}
+
+/// Who wrote one stored comment (N89).
+///
+/// `key` is the server-internal session identity (account user id, share link
+/// id plus display name, or the administrator identity). It is never part of a
+/// broadcast or of [`CommentRecord`]; `author` is the name already shown to
+/// peers and is only used as the fallback for rows predating the key column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentAuthor {
+    pub author: String,
+    pub key: Option<String>,
 }
 
 /// A share to insert (hash already computed by `share.rs`).
@@ -323,6 +335,23 @@ const MIGRATIONS: &[(i64, &str)] = &[
         ON comments (doc_id, created_at_ms, id);
     CREATE INDEX IF NOT EXISTS comments_by_parent
         ON comments (doc_id, parent_id);
+    "#,
+    ),
+    (
+        5,
+        r#"
+    -- Comment authorship key (N89). Only the author may resolve or delete a
+    -- comment, so each row remembers *which session* wrote it in a form that
+    -- survives reconnecting: the account's user id, the share link id plus the
+    -- guest's display name, or the administrator identity. The key is
+    -- server-internal: it is never broadcast with a comment and is not part of
+    -- the `CommentRecord` protocol type.
+    --
+    -- The column is nullable because rows written before N89 have no key; the
+    -- collaboration layer then falls back to comparing the stored `author`
+    -- name with the sending session's own name (the only identity those rows
+    -- carry).
+    ALTER TABLE comments ADD COLUMN author_key TEXT;
     "#,
     ),
 ];
@@ -555,13 +584,23 @@ impl Store {
     /// (a duplicated frame) is a no-op, which keeps the channel idempotent
     /// without an acknowledgement protocol: the canonical broadcast follows
     /// either way.
-    pub fn insert_comment(&self, doc_id: &str, record: &CommentRecord) -> Result<bool, StoreError> {
+    ///
+    /// `author_key` is the server-internal identity of the writing session
+    /// (N89). It is never broadcast; only a legacy row (written before
+    /// migration 5) is stored with `None`, so the collaboration layer falls
+    /// back to the author name for it.
+    pub fn insert_comment(
+        &self,
+        doc_id: &str,
+        record: &CommentRecord,
+        author_key: Option<&str>,
+    ) -> Result<bool, StoreError> {
         let conn = self.conn();
         let changed = conn.execute(
             "INSERT INTO comments
                  (doc_id, id, parent_id, anchor, section, author, body,
-                  resolved, deleted, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                  resolved, deleted, created_at_ms, updated_at_ms, author_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(doc_id, id) DO NOTHING",
             params![
                 doc_id,
@@ -575,9 +614,36 @@ impl Store {
                 record.deleted as i64,
                 to_millis(record.created_at_ms),
                 to_millis(record.updated_at_ms),
+                author_key,
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// The authorship identity of one stored comment, tombstones included.
+    ///
+    /// `None` means there is no such row. `key` is the server-internal identity
+    /// column (N89) and stays `None` for rows written before migration 5; the
+    /// caller then falls back to matching `author` against the session name.
+    pub fn comment_author(
+        &self,
+        doc_id: &str,
+        id: &str,
+    ) -> Result<Option<CommentAuthor>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT author, author_key FROM comments
+                 WHERE doc_id = ?1 AND id = ?2",
+                params![doc_id, id],
+                |row| {
+                    Ok(CommentAuthor {
+                        author: row.get(0)?,
+                        key: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// One stored comment, including a tombstone (`deleted = 1`).
@@ -1700,11 +1766,36 @@ mod tests {
         let reply = CommentRecord::reply("c2", "c1", "好的", "bob", 11);
         {
             let store = Store::open_sqlite(&path).unwrap();
-            assert!(store.insert_comment("note-1", &root).unwrap());
+            assert!(store
+                .insert_comment("note-1", &root, Some("account:u-alice"))
+                .unwrap());
             // Replaying the same id is a no-op, not a duplicate or an error.
-            assert!(!store.insert_comment("note-1", &root).unwrap());
-            assert!(store.insert_comment("note-1", &reply).unwrap());
+            assert!(!store
+                .insert_comment("note-1", &root, Some("account:u-alice"))
+                .unwrap());
+            assert!(store
+                .insert_comment("note-1", &reply, Some("share:s1:bob"))
+                .unwrap());
             assert_eq!(store.list_comments("note-1").unwrap().len(), 2);
+
+            // The identity key is stored beside the row, tombstone included.
+            assert_eq!(
+                store.comment_author("note-1", "c1").unwrap(),
+                Some(CommentAuthor {
+                    author: "alice".to_string(),
+                    key: Some("account:u-alice".to_string()),
+                })
+            );
+            assert_eq!(
+                store
+                    .comment_author("note-1", "c2")
+                    .unwrap()
+                    .unwrap()
+                    .key
+                    .as_deref(),
+                Some("share:s1:bob")
+            );
+            assert!(store.comment_author("note-1", "missing").unwrap().is_none());
 
             let resolved = store
                 .set_comment_resolved("note-1", "c1", true, 20)
@@ -1713,7 +1804,9 @@ mod tests {
             assert!(resolved.resolved);
             assert_eq!(resolved.updated_at_ms, 20);
             // The same id in another document is a different row.
-            assert!(store.insert_comment("note-2", &root).unwrap());
+            assert!(store
+                .insert_comment("note-2", &root, Some("account:u-alice"))
+                .unwrap());
             assert!(store.get_comment("note-2", "c1").unwrap().is_some());
         }
 
@@ -1723,12 +1816,48 @@ mod tests {
         assert!(listed[0].resolved);
         assert_eq!(listed[1].parent_id.as_deref(), Some("c1"));
         assert_eq!(listed[1].body, "好的");
+        assert_eq!(
+            store
+                .comment_author("note-1", "c1")
+                .unwrap()
+                .unwrap()
+                .key
+                .as_deref(),
+            Some("account:u-alice")
+        );
 
         // A tombstone leaves the snapshot but stays stored.
         assert!(store.delete_comment("note-1", "c2", 30).unwrap().is_some());
         assert_eq!(store.list_comments("note-1").unwrap().len(), 1);
         assert!(store.get_comment("note-1", "c2").unwrap().unwrap().deleted);
-        assert!(store.set_comment_resolved("note-1", "c2", true, 31).unwrap().is_none());
-        assert!(store.delete_comment("note-1", "missing", 32).unwrap().is_none());
+        assert_eq!(
+            store
+                .comment_author("note-1", "c2")
+                .unwrap()
+                .unwrap()
+                .key
+                .as_deref(),
+            Some("share:s1:bob")
+        );
+        assert!(store
+            .set_comment_resolved("note-1", "c2", true, 31)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .delete_comment("note-1", "missing", 32)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_comment_without_an_identity_key_reads_back_as_legacy() {
+        // Migration 5 leaves the column NULL so pre-N89 rows can be recognised
+        // and judged by their author name instead of a key they never had.
+        let store = Store::open_in_memory().unwrap();
+        let root = CommentRecord::root("legacy", vec![1], "正文", "旧评论", "alice", 10);
+        assert!(store.insert_comment("note-1", &root, None).unwrap());
+        let author = store.comment_author("note-1", "legacy").unwrap().unwrap();
+        assert_eq!(author.author, "alice");
+        assert_eq!(author.key, None);
     }
 }
