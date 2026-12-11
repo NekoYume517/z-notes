@@ -2179,7 +2179,7 @@
       "id": "N88",
       "title": "无原文文档的源码往返告警",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "来源不可知的文档进入源码模式时，若无法无损显示或退出会改写，必须给出提示，不能静默",
       "contract": "无原文（程序化/富文本改过）的文档进入源码模式时：若源码显示与原文不一致或退出会改写，首次即给出可见提示（可撤销或保留原文）；不改动退出不得写盘；修正 regressions.test.ts 中把静默钉为保留行为的用例；同步更新 ARCHITECTURE §5.4 与 ACCEPTANCE-LOCAL 已知限制第 4 条为当前行为；补测试：无原文的 \\* 转义文档进源码即提示、退出不静默改写",
       "files": [
@@ -2193,8 +2193,8 @@
         "N73"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/source",
-      "commit": "",
-      "note": "交付：无原文提示+两个选择+文档更新；提交 c0219df",
+      "commit": "c0219df",
+      "note": "复核通过：无原文首进提示、保留零写盘、保存恰一次、测试可证伪、文档一致",
       "parent": "N73"
     }
   ]
