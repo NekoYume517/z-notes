@@ -1742,7 +1742,7 @@
       "id": "N70",
       "title": "浏览器端完整客户端",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "同一份前端产物同时服务桌面端与浏览器端，只替换 IPC 适配层",
       "contract": "不做第二套界面：复用同一份前端界面代码，把 Tauri IPC 抽成可替换适配层（本地走 Tauri，浏览器走 HTTP+WebSocket），界面代码零分叉；浏览器端能登录（邮箱+密码）、看到自己的笔记列表并打开阅读、编辑并保存、通过 WebSocket 实时同步；登录后本地持久化一份笔记（IndexedDB），离线可读可编辑、恢复网络后自动补传；分享链接在浏览器直接打开就能看到这篇笔记（匿名、按链接权限只读或可编辑，过期/撤销即拒绝），不得指向 WebSocket 端点；首屏 JS ≤150KB gzip；不支持的能力（打开本地文件、窗口控制）优雅降级并说明；补测试：登录→列表→打开→编辑保存、离线编辑后恢复补传、分享链接匿名打开与只读禁写",
       "files": [
@@ -1764,8 +1764,8 @@
         "N69"
       ],
       "accept": "cargo test -p znotes-server && pnpm --filter @znotes/web build && pnpm --filter @znotes/web exec vitest run",
-      "commit": "",
-      "note": "返工交付：版本前进/全局 id/离线缓存/缓存头；提交 3e760c0",
+      "commit": "3e760c0",
+      "note": "复核通过（返工后）：版本严格前进/旧存冲突、三账号隔离、离线刷新与补传、缓存头、无回退",
       "parent": "N69"
     },
     {
