@@ -2126,7 +2126,7 @@
       "id": "N86",
       "title": "协作接入编辑器与界面",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "让多人光标、评论、在线状态真正出现在编辑器里，用户能看到并使用协作",
       "contract": "生产可用：新增宿主桥（Tauri 命令）向界面提供服务器地址、账户令牌（过期前自动刷新）、角色与显示名，AppShell 打开笔记时注入、退出登录时清除；连接在 OPEN 后才发 Join，账户令牌的 WebSocket 必须带 ?doc= 参数；编辑器输入/选区变化广播本地光标与选区（15 秒心跳，Welcome 前不发 Presence）；接收远端光标并按文本位置渲染，远端正文更新要真正进入编辑器（经本地同步管线落库后重载），他人编辑后光标位置随之移动；界面显示谁在线、谁在编辑哪段，不出现调试文案；只读会话不提供写入入口且不广播本地编辑；断线显示重连状态并自动补齐；补测试：注入→连接→光标双向、远端编辑后光标跟随、只读无写入、断线重连",
       "files": [
@@ -2146,7 +2146,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/collab src/lib/features/shell && pnpm --filter @znotes/desktop check",
       "commit": "",
-      "note": "返工派发：宿主注入+连接修正+远端更新落地",
+      "note": "返工交付：身份桥+连接修正+远端更新落地；提交 693d5b1",
       "parent": "N32"
     },
     {
