@@ -2156,7 +2156,7 @@
       "id": "N87",
       "title": "协作评论跨端可用",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "让评论在真实服务器下能跨端送达、重连后仍在，而不是被当作文档更新拒绝",
       "contract": "评论走服务端权威通道：CollabMessage 增加评论操作（新增/回复/解决/删除），服务器按文档存储并广播给房间成员，加入时下发已有评论快照；重启服务器后评论仍在；客户端渲染来自该通道并支持回复/解决；被拒的写入不进入无限重试（1008 即停，不排队重发）；只读会话不能发评论；补测试：双客户端评论跨端、服务端重启后仍在、撤销分享后不可写、拒绝不重试",
       "files": [
@@ -2171,8 +2171,8 @@
         "N86"
       ],
       "accept": "cargo test -p znotes-server && pnpm --filter @znotes/desktop exec vitest run src/lib/features/collab src/lib/features/shell",
-      "commit": "",
-      "note": "返工交付：服务端写作者身份（账户邮箱/访客名）；提交 329262b",
+      "commit": "329262b",
+      "note": "复核通过（返工后）：作者由会话身份写入、不可伪造、客户端不自报；解决/删除不改作者",
       "parent": "N86"
     },
     {
