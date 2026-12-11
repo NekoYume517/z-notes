@@ -2086,7 +2086,7 @@
       "id": "N85",
       "title": "分享入口接线到界面",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "把已交付的分享面板与按钮挂到桌面端界面，让用户真的能生成、复制、管理链接",
       "contract": "在编辑器工具栏或笔记菜单提供「分享」入口，点击打开 SharePanel；生成的链接可一键复制（http 形式）；只读/可编辑、有效期、撤销在面板内可操作；未登录或未连接服务器时给出明确不可用状态而不是空白；补测试：从界面点分享→生成链接→复制内容正确、只读/可编辑切换调用对应更新",
       "files": [
@@ -2101,7 +2101,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/share src/lib/features/shell",
       "commit": "",
-      "note": "",
+      "note": "派发执行代理（主工作树，单一写入者）",
       "parent": "N38"
     }
   ]
