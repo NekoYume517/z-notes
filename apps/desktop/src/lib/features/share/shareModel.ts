@@ -164,9 +164,15 @@ export function validateAdminToken(token: string): string | null {
  * The link points at the server's sync endpoint with the token and document
  * id, so a Z-Notes client can open it anonymously with exactly the share's
  * permission (the token, not the client, decides read vs write).
+ *
+ * The address is spelled `http(s)://` even though the sync endpoint speaks
+ * WebSocket: a share link is copied and sent through chat/mail, where a
+ * `ws://` URL is not clickable and some chat clients refuse to linkify it.
+ * The recipient's Z-Notes client upgrades the scheme when it opens the
+ * socket, so the token and document still travel unchanged.
  */
 export function buildShareLink(serverUrl: string, token: string, docId: string): string {
-  const base = normalizeServerBase(serverUrl);
+  const base = normalizeServerBase(serverUrl).replace(/^ws/, 'http');
   const params = new URLSearchParams({ token, doc: docId });
   return `${base}/sync?${params.toString()}`;
 }

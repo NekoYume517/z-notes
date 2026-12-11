@@ -123,19 +123,28 @@ describe('server address normalisation', () => {
 });
 
 describe('share links', () => {
-  it('builds a sync link carrying the token and document', () => {
+  it('builds a clickable http link carrying the token and document', () => {
     const link = buildShareLink('http://127.0.0.1:8787/', TOKEN, 'note-7');
     const url = new URL(link);
-    expect(url.protocol).toBe('ws:');
+    expect(url.protocol).toBe('http:');
     expect(url.host).toBe('127.0.0.1:8787');
     expect(url.pathname).toBe('/sync');
     expect(url.searchParams.get('token')).toBe(TOKEN);
     expect(url.searchParams.get('doc')).toBe('note-7');
   });
 
+  it('never hands the user a ws:// link', () => {
+    expect(buildShareLink('ws://127.0.0.1:8787', TOKEN, 'note-7')).toMatch(
+      /^http:\/\/127\.0\.0\.1:8787\/sync\?/,
+    );
+    expect(buildShareLink('wss://notes.example.com', TOKEN, 'note-7')).toMatch(
+      /^https:\/\/notes\.example\.com\/sync\?/,
+    );
+  });
+
   it('keeps a reverse-proxy prefix in the link', () => {
     const link = buildShareLink('https://notes.example.com/znotes', TOKEN, 'note-7');
-    expect(link.startsWith('wss://notes.example.com/znotes/sync?')).toBe(true);
+    expect(link.startsWith('https://notes.example.com/znotes/sync?')).toBe(true);
   });
 
   it('builds the read-only snapshot link over http(s)', () => {

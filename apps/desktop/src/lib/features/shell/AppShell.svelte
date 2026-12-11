@@ -9,6 +9,44 @@
    * component runs (same technique as `Editor.svelte`'s module exports).
    */
   import type { FlushResult } from '../editor/autosave';
+  import type { SyncStatusDto } from '../../ipc/bindings';
+
+  /** Whether the share entry can open its panel, and why it cannot. */
+  export interface ShareEntryAvailability {
+    available: boolean;
+    /** Server address to prefill in the panel; empty when unknown. */
+    serverUrl: string;
+    /** One actionable sentence shown in the disabled entry. */
+    reason: string;
+  }
+
+  /**
+   * Decide whether "分享" may open the SharePanel (N85).
+   *
+   * A share is minted on the same self-hosted server the shell syncs with, so
+   * the entry is only usable once that connection exists. Before the first
+   * `sync_status` answer (or when the server URL is unknown), the entry stays
+   * visible but explains what to do instead of opening an empty panel.
+   */
+  export function shareEntryAvailability(
+    status: Pick<SyncStatusDto, 'phase' | 'server_url'> | null,
+  ): ShareEntryAvailability {
+    if (!status || !status.server_url) {
+      return {
+        available: false,
+        serverUrl: '',
+        reason: '先连接同步服务器才能分享：在侧边栏点「连接同步…」。',
+      };
+    }
+    if (status.phase === 'offline') {
+      return {
+        available: false,
+        serverUrl: status.server_url,
+        reason: '同步服务器当前离线，恢复连接后再分享。',
+      };
+    }
+    return { available: true, serverUrl: status.server_url, reason: '' };
+  }
 
   /** Explanation shown by the in-app close/switch dialog while paused. */
   export const CLOSE_PAUSED_PROMPT =
@@ -131,6 +169,10 @@
   import { createNoteTypeApi } from '../notetypes/api';
   import type { NoteType } from '../notetypes/types';
   import type { SwitchWarning } from '../notetypes/switchPlan';
+  // N85: the share entry and the doc-id rule it needs. The panel itself keeps
+  // all server I/O; the shell only decides whether the entry is usable.
+  import ShareButton from '../share/ShareButton.svelte';
+  import { docIdForNote } from '../share/shareModel';
   // N63: rebuild the block tree (parent_block_id + sort) before spelling the
   // blocks as Markdown. The previous flat join emitted every top-level block
   // first and pushed all children to the end of the note.
@@ -1523,6 +1565,14 @@
   let syncDialogOpen = $state(false);
   /** Listener for remote document updates; removed on unmount. */
   let unlistenSyncDoc: UnlistenFn | null = null;
+  /**
+   * Latest sync phase + server address, used only to decide whether the share
+   * entry may open (N85). `null` until the first `sync_status` answer.
+   */
+  let shareSyncStatus = $state<Pick<SyncStatusDto, 'phase' | 'server_url'> | null>(null);
+  /** Listener for `sync:status`; keeps the share entry honest after connects. */
+  let unlistenSyncStatus: UnlistenFn | null = null;
+  const shareAvailability = $derived(shareEntryAvailability(shareSyncStatus));
 
   /** Payload of the `sync:doc-update` event emitted by the supervisor. */
   interface SyncDocUpdatePayload {
@@ -1536,6 +1586,19 @@
 
   function closeSyncDialog(): void {
     syncDialogOpen = false;
+  }
+
+  /**
+   * Read the current sync state once, so the share entry knows whether a
+   * server is configured. Outside a Tauri webview the command is unavailable;
+   * the entry then explains how to connect rather than failing to open.
+   */
+  async function refreshShareAvailability(): Promise<void> {
+    try {
+      shareSyncStatus = await syncApi.status();
+    } catch {
+      shareSyncStatus = null;
+    }
   }
 
   /**
@@ -1727,6 +1790,18 @@
       .catch(() => {
         /* no event bridge outside a Tauri webview */
       });
+    // N85: follow the sync phase so the share entry flips between usable and
+    // "connect first" as the user connects/disconnects.
+    void refreshShareAvailability();
+    void listen<SyncStatusDto>('sync:status', (event) => {
+      shareSyncStatus = event.payload;
+    })
+      .then((stop) => {
+        unlistenSyncStatus = stop;
+      })
+      .catch(() => {
+        /* no event bridge outside a Tauri webview */
+      });
     window.addEventListener('beforeunload', handleBeforeUnload);
     // N77: the real close guard. `beforeunload` cannot await the in-app dialog,
     // so intercept the Tauri window's close request instead.
@@ -1740,6 +1815,8 @@
       unlistenCloseRequested = null;
       unlistenSyncDoc?.();
       unlistenSyncDoc = null;
+      unlistenSyncStatus?.();
+      unlistenSyncStatus = null;
       // Unmount path: leaving source mode parses the draft back into
       // `currentDoc` synchronously, then the last content is flushed. A dirty
       // source draft is flushed while still open, so formatting-only edits
@@ -1790,6 +1867,18 @@
       type={noteType}
       blocks={activeNote.blocks}
       onchange={(to, warning) => void handleNoteTypeChange(to, warning)}
+    />
+  {/if}
+{/snippet}
+
+{#snippet shareControl()}
+  {#if activeNote}
+    <ShareButton
+      docId={docIdForNote(activeNote.node.id)}
+      noteTitle={activeNote.node.title || ''}
+      serverUrl={shareAvailability.serverUrl}
+      disabled={!shareAvailability.available}
+      disabledReason={shareAvailability.reason}
     />
   {/if}
 {/snippet}
@@ -2057,6 +2146,8 @@
             <div class="whiteboard-page">
               <div class="whiteboard-header" role="toolbar" aria-label="笔记类型">
                 {@render noteTypeControl()}
+                <span class="editor-header-spacer"></span>
+                {@render shareControl()}
               </div>
               <div class="whiteboard-stage">
                 <WhiteboardComponent
@@ -2130,6 +2221,7 @@
                 >
                   详情
                 </button>
+                {@render shareControl()}
               </div>
 
               {#if saveState.status === 'conflict'}
@@ -2634,8 +2726,10 @@
   .whiteboard-header {
     display: flex;
     flex: none;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
+    row-gap: var(--space-1);
     min-height: var(--control-height-lg);
     padding: 0 var(--space-2);
     border-bottom: var(--border-width) solid var(--color-border);
@@ -2673,8 +2767,10 @@
   .editor-header {
     display: flex;
     flex: none;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
+    row-gap: var(--space-1);
     min-height: var(--control-height-lg);
     padding: 0 var(--space-2);
     border-bottom: var(--border-width) solid var(--color-border);
@@ -2682,12 +2778,20 @@
   }
 
   .editor-title {
+    min-width: 0;
     overflow: hidden;
     color: var(--color-text);
     font-size: var(--text-sm);
     font-weight: var(--weight-semibold);
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* N85: the share popover is anchored to the last action; on a narrow pane it
+     must stay inside the viewport (width is capped in ShareButton). */
+  .editor-header :global(.share-entry),
+  .whiteboard-header :global(.share-entry) {
+    flex: none;
   }
 
   .editor-header-spacer {

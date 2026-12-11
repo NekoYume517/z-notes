@@ -25,6 +25,7 @@ vi.mock('svelte/internal/init-operations', async () => {
 import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import ShareButton from './ShareButton.svelte';
 import SharePanel from './SharePanel.svelte';
 import { buildShareLink, type IssuedShare, type ShareSummary } from './shareModel';
 
@@ -115,6 +116,33 @@ async function mountPanel(): Promise<Harness> {
   await vi.waitFor(() => {
     expect(target.querySelector('select[aria-label="修改权限"]')).not.toBeNull();
   });
+  return harness;
+}
+
+async function mountButton(overrides: Record<string, unknown> = {}): Promise<Harness> {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const instance = mount(ShareButton as never, {
+    target,
+    props: {
+      docId: DOC_ID,
+      noteTitle: '测试笔记',
+      api,
+      serverUrl: 'ws://127.0.0.1:8787',
+      now: () => NOW,
+      clipboard,
+      ...overrides,
+    } as never,
+  });
+  flushSync();
+  const harness: Harness = {
+    target,
+    destroy: () => {
+      unmount(instance);
+      target.remove();
+    },
+  };
+  mounted.push(harness);
   return harness;
 }
 
@@ -223,5 +251,74 @@ describe('SharePanel', () => {
     });
     // The select snaps back to the still-authoritative permission.
     expect(selectByLabel(target, '修改权限').value).toBe('read');
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N85 — the toolbar entry the shell mounts next to the note actions
+ * ---------------------------------------------------------------------- */
+
+describe('ShareButton (shell entry)', () => {
+  it('opens the panel from the toolbar and copies an http link', async () => {
+    const { target } = await mountButton();
+
+    flushSync(() => buttonByText(target, '分享').click());
+    await vi.waitFor(() => {
+      expect(target.querySelector('[aria-label="分享笔记"]')).not.toBeNull();
+    });
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => {
+      expect(api.create).toHaveBeenCalledWith({
+        docId: DOC_ID,
+        permission: 'read',
+        expiresInSecs: 86_400,
+      });
+    });
+
+    const expectedLink = buildShareLink('ws://127.0.0.1:8787', TOKEN, DOC_ID);
+    // The one-click copy must be an http(s) address, never ws(s).
+    expect(expectedLink.startsWith('http://')).toBe(true);
+    await vi.waitFor(() => {
+      const input = target.querySelector<HTMLInputElement>('input.share-link');
+      expect(input?.value).toBe(expectedLink);
+    });
+
+    flushSync(() => buttonByText(target, '复制链接').click());
+    await vi.waitFor(() => {
+      expect(clipboard.writeText).toHaveBeenCalledWith(expectedLink);
+    });
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain('链接已复制');
+    });
+  });
+
+  it('switches an existing link to editable from the panel opened by the entry', async () => {
+    const { target } = await mountButton();
+
+    flushSync(() => buttonByText(target, '分享').click());
+    await vi.waitFor(() => {
+      expect(target.querySelector('select[aria-label="修改权限"]')).not.toBeNull();
+    });
+
+    choose(selectByLabel(target, '修改权限'), 'write');
+    await vi.waitFor(() => {
+      expect(api.update).toHaveBeenCalledWith(existing.share_id, { permission: 'write' });
+    });
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain('可编辑');
+    });
+  });
+
+  it('explains why sharing is unavailable rather than opening an empty panel', async () => {
+    const { target } = await mountButton({
+      disabled: true,
+      disabledReason: '先连接同步服务器才能分享',
+    });
+
+    flushSync(() => buttonByText(target, '分享').click());
+    expect(target.querySelector('[aria-label="分享笔记"]')).toBeNull();
+    expect(target.textContent).toContain('先连接同步服务器才能分享');
+    expect(buttonByText(target, '分享').getAttribute('aria-disabled')).toBe('true');
   });
 });

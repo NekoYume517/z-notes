@@ -426,7 +426,9 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-5);
-    min-width: 320px;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
     padding: var(--space-5);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-card);
