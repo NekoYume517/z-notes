@@ -22,6 +22,8 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::tree::move_node,
             crate::commands::tree::reorder_node,
             crate::commands::tree::delete_node,
+            crate::commands::notetype::get_note_type,
+            crate::commands::notetype::set_note_type,
             crate::commands::notes::create_note,
             crate::commands::notes::get_note,
             crate::commands::notes::save_note,

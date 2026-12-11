@@ -6,5 +6,6 @@
  */
 export { default as NoteTypeBadge } from './NoteTypeBadge.svelte';
 export { default as NoteTypeMenu } from './NoteTypeMenu.svelte';
+export * from './api';
 export * from './types';
 export * from './switchPlan';

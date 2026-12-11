@@ -10,6 +10,7 @@ pub mod capture;
 pub mod export;
 pub mod links;
 pub mod list;
+pub mod notetype;
 pub mod notes;
 pub mod ocr;
 pub mod ping;

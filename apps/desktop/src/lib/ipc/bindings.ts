@@ -31,6 +31,18 @@ export const commands = {
 	 * `restore_trash` brings it back.
 	 */
 	deleteNode: (dbPath: string, id: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("delete_node", { dbPath, id }, options)),
+	/** Read a note's stored sub-type (`text`, `task`, `board`, `whiteboard`, `table`). */
+	getNoteType: (dbPath: string, id: number, options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("get_note_type", { dbPath, id }, options)),
+	/**
+	 * Switch a note's sub-type, migrating its blocks and returning the result.
+	 * 
+	 * A lossy switch (for example task → board grouping tasks by status) succeeds
+	 * and reports the warning(s); the UI asks for confirmation before calling this
+	 * when its local rules say the switch is lossy. The whiteboard guard is
+	 * enforced by the core and comes back as [`ErrorCode::InvalidQuery`] — the
+	 * note is left untouched in that case.
+	 */
+	setNoteType: (dbPath: string, id: number, noteType: string, options?: InvokeOptions) => typedError<SetNoteTypeResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("set_note_type", { dbPath, id, noteType }, options)),
 	/** Create a note under `parent_id` (`None` for a root) and return it. */
 	createNote: (dbPath: string, parentId: number | null, title: string, content: string | null, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_note", { dbPath, parentId, title, content }, options)),
 	/** Read a note together with its blocks. */
@@ -1181,6 +1193,62 @@ export type SearchPageDto_Serialize = {
 	next_cursor: string | null,
 	/**  The index that answered the query (`prefix` | `bigram` | `substring`). */
 	mode: string,
+};
+
+/**
+ *  The result of a real switch: the types, warnings, and refreshed note.
+ * 
+ *  `note` is read after the switch transaction committed, so its blocks are the
+ *  migrated representation the target view renders. Returning it saves the
+ *  frontend a second `get_note` call and guarantees the badge, the blocks and
+ *  the list all describe the same committed state.
+ */
+export type SetNoteTypeResultDto = SetNoteTypeResultDto_Serialize | SetNoteTypeResultDto_Deserialize;
+
+/**
+ *  The result of a real switch: the types, warnings, and refreshed note.
+ * 
+ *  `note` is read after the switch transaction committed, so its blocks are the
+ *  migrated representation the target view renders. Returning it saves the
+ *  frontend a second `get_note` call and guarantees the badge, the blocks and
+ *  the list all describe the same committed state.
+ */
+export type SetNoteTypeResultDto_Deserialize = {
+	/**  The type the note had before the switch. */
+	from: string,
+	/**  The type the note has now. */
+	to: string,
+	/**  Lossy-switch warnings (empty for lossless switches). */
+	warnings: SwitchWarningDto[],
+	/**  The note after the switch, with its migrated blocks. */
+	note: NoteDto_Deserialize,
+};
+
+/**
+ *  The result of a real switch: the types, warnings, and refreshed note.
+ * 
+ *  `note` is read after the switch transaction committed, so its blocks are the
+ *  migrated representation the target view renders. Returning it saves the
+ *  frontend a second `get_note` call and guarantees the badge, the blocks and
+ *  the list all describe the same committed state.
+ */
+export type SetNoteTypeResultDto_Serialize = {
+	/**  The type the note had before the switch. */
+	from: string,
+	/**  The type the note has now. */
+	to: string,
+	/**  Lossy-switch warnings (empty for lossless switches). */
+	warnings: SwitchWarningDto[],
+	/**  The note after the switch, with its migrated blocks. */
+	note: NoteDto_Serialize,
+};
+
+/**  One warning a lossy switch returns, so the UI can explain what changed. */
+export type SwitchWarningDto = {
+	/**  Stable machine-readable key (`order_lost`). */
+	code: string,
+	/**  Human sentence shown in the confirmation / result notice. */
+	message: string,
 };
 
 /**  The five phases, mirrored for the TypeScript bindings. */

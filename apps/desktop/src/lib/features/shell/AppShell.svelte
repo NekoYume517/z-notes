@@ -124,6 +124,13 @@
   // component itself is a lazy chunk; only the light seam module is imported
   // statically (it pulls in no editor/graph code).
   import { createWhiteboardApi, setWhiteboardApi } from '../whiteboard/whiteboardApi';
+  // N84: the note-type badge / switch menu and its IPC seam. The menu is a
+  // small token-only component; the seam module only imports the generated
+  // bindings, so neither pulls the editor or graph chunks into first paint.
+  import NoteTypeMenu from '../notetypes/NoteTypeMenu.svelte';
+  import { createNoteTypeApi } from '../notetypes/api';
+  import type { NoteType } from '../notetypes/types';
+  import type { SwitchWarning } from '../notetypes/switchPlan';
   // N63: rebuild the block tree (parent_block_id + sort) before spelling the
   // blocks as Markdown. The previous flat join emitted every top-level block
   // first and pushed all children to the end of the note.
@@ -145,6 +152,8 @@
   const layout = new LayoutStore();
   const notes = new NotesStore();
   const trashApi = createTrashApi(commands);
+  // N84: note sub-type IPC (read the stored type, switch with migration).
+  const noteTypeApi = createNoteTypeApi();
   const shellId = $props.id();
   const navigationId = `${shellId}-navigation`;
   const detailId = `${shellId}-detail`;
@@ -287,6 +296,15 @@
   let showedNoteId = $state<number | null>(null);
   let noteDir = $state<string | null>(null);
   let noteDirReady = $state(false);
+  /**
+   * The open note's sub-type (N84), and whether a switch is in flight.
+   *
+   * Kept in the shell, not derived from `activeNote`: `NodeDto` does not carry
+   * `note_type`. The type is read when a note opens and updated from the switch
+   * response, which is the committed value.
+   */
+  let noteType = $state<NoteType>('text');
+  let noteTypeBusy = $state(false);
   let editorSessionKey = $state(0);
   let editorKey = $state(0);
   let sourceView = $state(false);
@@ -1024,9 +1042,9 @@
 
   async function loadNoteDocument(
     note: NoteDto,
-    options: { recreateAutosave?: boolean } = {},
+    options: { recreateAutosave?: boolean; type?: NoteType } = {},
   ): Promise<void> {
-    const { recreateAutosave = true } = options;
+    const { recreateAutosave = true, type } = options;
     const generation = (documentGeneration += 1);
     const noteId = note.node.id;
     showedNoteId = noteId;
@@ -1079,7 +1097,28 @@
     if (generation !== documentGeneration) return;
     noteDirReady = true;
 
+    // N84: the sub-type is a `nodes` column, so it is fetched alongside the
+    // body. A caller that just switched the type passes the committed value
+    // instead, avoiding a second read. A failure degrades to text, matching
+    // the backend's lenient read.
+    if (type !== undefined) {
+      noteType = type;
+    } else if (path) {
+      try {
+        noteType = await noteTypeApi.getNoteType(path, noteId);
+      } catch {
+        noteType = 'text';
+      }
+      if (generation !== documentGeneration) return;
+    }
+
     if (recreateAutosave) createAutosaveFor(note);
+    // N84: a whiteboard-type note opens on the canvas, not in the prose editor.
+    // The canvas is still a view (N35), so the body stays untouched.
+    if (noteType === 'whiteboard') {
+      viewMode = 'whiteboard';
+      void ensureWhiteboard();
+    }
     void ensureEditorPanels();
   }
 
@@ -1310,6 +1349,58 @@
 
   function backToNote(): void {
     viewMode = 'note';
+  }
+
+  /**
+   * Apply a note-type switch chosen in the menu (N84).
+   *
+   * Order matters: source mode must be exited and pending edits flushed first,
+   * because the backend migrates the *stored* blocks and would otherwise leave
+   * unsaved editor text describing the old shape. The command returns the
+   * committed note, so the editor document is rebuilt from the migrated blocks
+   * (turning list items into tasks, tasks into board columns, …) and the tree /
+   * note list are reloaded so their `updated_at` ordering is fresh. A whiteboard
+   * target opens the canvas; any other target returns to the prose editor.
+   */
+  async function handleNoteTypeChange(
+    to: NoteType,
+    warning: SwitchWarning | null,
+  ): Promise<void> {
+    const path = notes.dbPath;
+    const noteId = showedNoteId;
+    if (!path || noteId === null || noteTypeBusy || to === noteType) return;
+    if (!(await exitSourceModeIfNeeded())) return;
+    if (autosave) {
+      await autosave.flush();
+      if (saveState.status === 'conflict' || saveState.status === 'error') {
+        setNotice('当前笔记尚未保存，请先处理保存提示，再切换类型。');
+        return;
+      }
+    }
+    noteTypeBusy = true;
+    try {
+      const result = await noteTypeApi.setNoteType(path, noteId, to);
+      noteType = result.to;
+      // Adopt the committed body so the open note and its autosave baseline
+      // describe the migrated content, then rebuild the editing surface.
+      notes.activeNote = result.note;
+      await loadNoteDocument(result.note, { type: result.to });
+      if (result.to === 'whiteboard') {
+        viewMode = 'whiteboard';
+        void ensureWhiteboard();
+      } else {
+        viewMode = 'note';
+      }
+      // The switch advances `updated_at`, so both panes refresh. The list order
+      // and the explorer title stay in step with the stored row.
+      await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
+      const message = result.warnings[0]?.message ?? warning?.message ?? null;
+      if (message) setNotice(message);
+    } catch (error) {
+      setNotice(`切换笔记类型失败：${errorMessage(error)}`);
+    } finally {
+      noteTypeBusy = false;
+    }
   }
 
   async function handleOpenUrl(url: string): Promise<void> {
@@ -1602,6 +1693,7 @@
       noteDirReady = false;
       showedNoteId = null;
       sourceView = false;
+      noteType = 'text';
       saveState = initialSaveState();
       editorSessionKey += 1;
       layout.selectNote(null);
@@ -1689,6 +1781,16 @@
     <p class="editor-empty">正在准备笔记目录…</p>
   {:else}
     <p class="editor-empty">正在加载编辑器…</p>
+  {/if}
+{/snippet}
+
+{#snippet noteTypeControl()}
+  {#if activeNote}
+    <NoteTypeMenu
+      type={noteType}
+      blocks={activeNote.blocks}
+      onchange={(to, warning) => void handleNoteTypeChange(to, warning)}
+    />
   {/if}
 {/snippet}
 
@@ -1952,12 +2054,19 @@
           {/if}
         {:else if viewMode === 'whiteboard'}
           {#if dbPath && activeNote && WhiteboardComponent}
-            <WhiteboardComponent
-              dbPath={dbPath}
-              noteId={activeNote.node.id}
-              markdown={whiteboardMarkdown}
-              onswitch={backToNote}
-            />
+            <div class="whiteboard-page">
+              <div class="whiteboard-header" role="toolbar" aria-label="笔记类型">
+                {@render noteTypeControl()}
+              </div>
+              <div class="whiteboard-stage">
+                <WhiteboardComponent
+                  dbPath={dbPath}
+                  noteId={activeNote.node.id}
+                  markdown={whiteboardMarkdown}
+                  onswitch={backToNote}
+                />
+              </div>
+            </div>
           {:else if !WhiteboardComponent}
             <p class="editor-empty">{lazyError ?? '正在加载白板…'}</p>
           {:else}
@@ -1970,6 +2079,7 @@
                 <span class="editor-title" title={activeNote.node.title}>
                   {activeNote.node.title || '未命名'}
                 </span>
+                {@render noteTypeControl()}
                 <span class="save-status" data-status={saveState.status} aria-live="polite">
                   {saveStatusLabel(saveState)}
                 </span>
@@ -2509,6 +2619,40 @@
   .compact .navigation :global(.icon-label:hover .icon-label__text),
   .compact .navigation :global(.icon-label:focus-visible .icon-label__text) {
     transform: translateY(-50%);
+  }
+
+  /* N84: the whiteboard-type note keeps a slim header so the type menu (and a
+   way back to another type) stays reachable while the canvas fills the pane. */
+  .whiteboard-page {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    flex-direction: column;
+  }
+
+  .whiteboard-header {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: var(--control-height-lg);
+    padding: 0 var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface);
+  }
+
+  .whiteboard-stage {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .whiteboard-stage > :global(*) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
   }
 
   .editor-split {
