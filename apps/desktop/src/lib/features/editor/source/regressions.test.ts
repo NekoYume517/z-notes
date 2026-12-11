@@ -392,16 +392,14 @@ describe('defensive bridge checks', () => {
 });
 
 /**
- * The lossy guard is reachable only after the document has been through the
- * source bridge's own parser (N60 rework, option b).
- *
- * `sourceByDoc` — the map that supplies the original text the guard preserves —
- * is filled by `sourceMarkdownToEditorDoc`, not by the production open path
- * (`md/toEditor.ts`'s `markdownToEditorDoc`). These tests pin both halves of the
- * documented limitation: the guard fires for a source-parsed document, and it
- * cannot fire on the first entry for one the source parser never saw.
+ * The lossy guard now fires on the *first* entry when the host supplies the
+ * original text (N73). The production open path uses `md/toEditor.ts`'s
+ * `markdownToEditorDoc` and therefore does not register the document in
+ * `sourceByDoc`; the shell passes the stored bytes to the session instead, and
+ * the session forwards them to {@link editorDocToSourceMarkdown}. This keeps
+ * the warning from depending on a second entry.
  */
-describe('lossy guard reachability (documented limitation)', () => {
+describe('lossy guard reachability', () => {
   // `\*not em*` parses to the literal text `*not em*`; re-serializing drops the
   // escape, so the spelling re-parses to live emphasis — a genuine loss.
   const input = `${bs()}*not em*\n`;
@@ -414,12 +412,24 @@ describe('lossy guard reachability (documented limitation)', () => {
     expect(result.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(true);
   });
 
-  it('cannot report it on the first entry, for a document it never saw', () => {
-    // Rebuilding the document object makes one the bridge has never registered
-    // — exactly what the first entry into source mode sees, since a freshly
-    // opened note comes from `md/toEditor`, not this module. The guard stays
-    // inactive and the (lossy) serialized spelling is returned without a
-    // warning. This is the known limitation, pinned so it cannot drift.
+  it('reports it on the first entry when the original text is supplied', () => {
+    // Rebuild the document object so it is one the bridge has never registered
+    // — exactly what the first entry into source mode sees after the
+    // production save adapter opened the note. The original bytes now come
+    // from the host, so the guard fires immediately.
+    const registered = docOf(input);
+    const unseen = editorSchema.nodes.doc.create(null, registered.content);
+    const result = editorDocToSourceMarkdown(unseen, input);
+    expect(result.markdown).toBe(input);
+    expect(result.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(true);
+  });
+
+  it('still cannot compare against text it has never been given', () => {
+    // Residual, documented fallback: with neither a registered document nor a
+    // host-supplied original there is nothing to preserve, so the canonical
+    // spelling is returned without a warning. The shell always supplies the
+    // original for a normally opened note, so this path is not the first-entry
+    // experience anymore.
     const registered = docOf(input);
     const unseen = editorSchema.nodes.doc.create(null, registered.content);
     const result = editorDocToSourceMarkdown(unseen);

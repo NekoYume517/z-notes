@@ -12,6 +12,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
+import { markdownToEditorDoc } from '../md/toEditor';
 import { sourceMarkdownToEditorDoc } from './convert';
 import { createSourceSession } from './session';
 
@@ -116,6 +117,118 @@ describe('createSourceSession', () => {
     expect(resultDoc.firstChild?.type.name).toBe('html_block');
     expect(resultDoc.firstChild?.attrs.value).toBe('<div>raw</div>');
     expect(session.issues).toBe(result.issues);
+  });
+});
+
+describe('first entry keeps the stored bytes (N73)', () => {
+  const BS = String.fromCharCode(92);
+  /** What the production open path (`md/toEditor`) produces for a note body. */
+  const opened = (text: string) => markdownToEditorDoc(text).doc;
+
+  it('shows the original spelling instead of the canonical one', () => {
+    const original = '* item\n\n';
+    const doc = opened(original);
+
+    // Without the host-supplied bytes the bridge can only offer its
+    // canonical spelling — the old first-entry behaviour.
+    const legacy = createSourceSession();
+    const canonical = legacy.enter(doc).markdown;
+    expect(canonical).not.toBe(original);
+    expect(canonical).toContain('- item');
+
+    // With them the session starts from exactly what is on disk.
+    const session = createSourceSession();
+    const entered = session.enter(doc, original);
+    expect(entered.markdown).toBe(original);
+    expect(session.dirty).toBe(false);
+  });
+
+  it('returns the same document and text when nothing was typed', () => {
+    const original = '* item\n\n';
+    const doc = opened(original);
+    const session = createSourceSession();
+    session.enter(doc, original);
+
+    const result = session.exit();
+    expect(result.doc).toBe(doc);
+    expect(session.markdown).toBe(original);
+    // Not dirty means the host must not write a "normalised" draft.
+    expect(session.dirty).toBe(false);
+  });
+
+  it('saves a marker change once and never normalises it again', () => {
+    const original = '* item\n';
+    const doc = opened(original);
+    const session = createSourceSession();
+    session.enter(doc, original);
+
+    // The user deliberately changes the marker; this is their edit.
+    session.update('- item\n');
+    expect(session.dirty).toBe(true);
+    const first = session.exit();
+    expect(first.doc!.textContent).toBe('item');
+
+    // Second entry starts from the saved spelling and is already canonical.
+    const second = createSourceSession();
+    second.enter(first.doc!);
+    expect(second.markdown).toBe('- item\n');
+    expect(second.dirty).toBe(false);
+    const untouched = second.exit();
+    expect(untouched.doc).toBe(first.doc);
+    expect(second.markdown).toBe('- item\n');
+
+    // A third cycle changes neither the text nor the document.
+    const third = createSourceSession();
+    third.enter(untouched.doc!);
+    expect(third.markdown).toBe('- item\n');
+    expect(third.exit().doc).toBe(untouched.doc);
+  });
+
+  it('does not accumulate trailing blank lines across untouched cycles', () => {
+    const original = '- item\n\n\n';
+    const doc = opened(original);
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      const session = createSourceSession();
+      session.enter(doc, original);
+      expect(session.markdown).toBe(original);
+      const result = session.exit();
+      expect(result.doc).toBe(doc);
+      expect(session.markdown).toBe(original);
+    }
+  });
+
+  it('reports a degraded table on the first entry and upgrades it on a real edit', () => {
+    const original = '| A |\n| --- |\n| b |\n';
+    const doc = opened(original);
+
+    const session = createSourceSession();
+    const entered = session.enter(doc, original);
+    // Visible hint: the rich document is the save adapter's text fallback, so
+    // the source text and the rich document do not correspond one-to-one.
+    expect(entered.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(true);
+    expect(entered.markdown).toBe(original);
+    // Viewing it changes nothing.
+    expect(session.exit().doc).toBe(doc);
+
+    // Editing one cell is an explicit change: the exit parse recognises the
+    // GFM table again, so the rich document becomes a real table with the edit.
+    const edited = createSourceSession();
+    edited.enter(doc, original);
+    edited.update(original.replace('| b |', '| B |'));
+    const result = edited.exit();
+    expect(result.doc!.firstChild?.type.name).toBe('table');
+    expect(result.doc!.textContent).toBe('AB');
+  });
+
+  it('reports an escaped emphasis marker on the first entry', () => {
+    const original = `${BS}*not em*\n`;
+    const doc = opened(original);
+    const session = createSourceSession();
+    const entered = session.enter(doc, original);
+    expect(entered.markdown).toBe(original);
+    expect(entered.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(true);
+    // The original still hands back the untouched document.
+    expect(session.exit().doc).toBe(doc);
   });
 });
 

@@ -108,13 +108,11 @@ type AttrSpec = { attrs?: Record<string, unknown> | null } | null | undefined;
  * (for a construct the shared N12 serializer cannot spell — see the module
  * docs).
  *
- * Scope caveat (N60 rework): only {@link sourceMarkdownToEditorDoc} fills this
- * map. A note opened through the save adapter (`md/toEditor.ts`'s
- * `markdownToEditorDoc`, the production open path) is therefore *not* in it, so
- * on the first entry into source mode the bridge has no original text to fall
- * back to and cannot report a lossy round-trip. The guard only becomes active
- * once the document has been through this module's own parser — i.e. from the
- * second entry into source mode on (see {@link editorDocToSourceMarkdown}).
+ * {@link sourceMarkdownToEditorDoc} fills this map. The production open path
+ * (`md/toEditor.ts`'s `markdownToEditorDoc`) does not go through it, so the
+ * host passes that path's original bytes explicitly to
+ * {@link docToSourceMarkdown} on the first entry (N73). Either source lets the
+ * guard run on the *first* entry instead of only on the second one.
  */
 const sourceByDoc = new WeakMap<PMNode, string>();
 
@@ -881,8 +879,20 @@ function cellInline(text: string, issues: SourceIssue[]): PMNode[] {
 /* Public API                                                                  */
 /* -------------------------------------------------------------------------- */
 
-/** Editor document -> Markdown source text (the source view's content). */
-export function editorDocToSourceMarkdown(doc: PMNode): MarkdownResult {
+/**
+ * Editor document -> Markdown source text (the source view's content).
+ *
+ * `originalMarkdown` is the exact text the document was parsed from, when the
+ * host knows it (the production open path passes the note's stored bytes). The
+ * source view then shows those bytes instead of the canonical spelling, so
+ * viewing the source cannot normalise the note: an untouched exit returns the
+ * same document and no save is needed (N73). When omitted, the text registered
+ * by {@link sourceMarkdownToEditorDoc} is used.
+ */
+export function editorDocToSourceMarkdown(
+  doc: PMNode,
+  originalMarkdown?: string,
+): MarkdownResult {
   const issues: SourceIssue[] = [];
   const blocks = toMdBlocks(doc, issues);
   const mdDoc = mdSchema.nodes.doc.create(
@@ -893,27 +903,35 @@ export function editorDocToSourceMarkdown(doc: PMNode): MarkdownResult {
 
   // Defence in depth: the shared N12 serializer is the single writer of
   // Markdown, but it cannot express every editor construct (see the list-item
-  // and image-alt notes above). If this document still is the one a source text
-  // described, verify that the produced spelling re-parses to the same
-  // document; when it does not, keep the original text untouched and report
-  // the degradation instead of letting the switch rewrite the note.
+  // and image-alt notes above). Keep the original spelling instead of letting a
+  // switch rewrite the note, and report the case so the UI can say so.
   //
-  // Known limitation (N60 rework, option b — documented rather than fixed):
-  // `original` is only known for a document {@link sourceMarkdownToEditorDoc}
-  // parsed. The production open path (`md/toEditor.ts`'s `markdownToEditorDoc`)
-  // never registers here, so the *first* entry into source mode on a freshly
-  // opened note cannot see the original spelling and therefore cannot warn. The
-  // guard becomes active from the second entry on, once a source round-trip (or
-  // the draft preview) has produced a registered document. Making it fire on
-  // the first entry is deliberately rejected: without the original bytes the
-  // bridge would have nothing to preserve, and an origin-agnostic
-  // `sameDocument(doc, markdown)` test would also misfire on every note whose
-  // rich document came from the save adapter, which *intentionally* degrades
-  // task lists and tables to text (a schema down-conversion, not a byte loss).
-  // See docs/ARCHITECTURE.md §5.4 and the regression test that pins this.
-  const original = sourceByDoc.get(doc);
-  if (original !== undefined && !sameDocument(doc, markdown)) {
-    issues.push({ kind: 'lossy_roundtrip', name: '部分结构', text: markdown });
+  // Two independent tests decide "this note is lossy":
+  //
+  // * `originalFaithful` — the original text describes this document through
+  //   the source bridge's own parser. This is false for a document the
+  //   production save adapter intentionally down-converted (a task list or a
+  //   table degraded to paragraphs): the source view still shows the original
+  //   bytes, but the rich view cannot represent them until the user edits.
+  // * `canonicalFaithful` — the serializer's own spelling re-parses to the same
+  //   document. This is false for e.g. an escaped `\*` that the serializer
+  //   drops, which would become live emphasis on the next parse.
+  //
+  // Either being false means the byte spelling and the rich document do not
+  // correspond one-to-one, so the caller gets a `lossy_roundtrip` issue and the
+  // original text is returned. When both hold, the spelling only differs in
+  // non-semantic normalisations (list markers, blank lines, a table's alignment
+  // row) and the original bytes are still returned so they stay untouched.
+  const original = originalMarkdown ?? sourceByDoc.get(doc);
+  if (original !== undefined) {
+    const canonicalFaithful = sameDocument(doc, markdown);
+    const originalFaithful =
+      original === markdown
+        ? canonicalFaithful
+        : sourceMarkdownToEditorDoc(original).doc.eq(doc);
+    if (!originalFaithful || !canonicalFaithful) {
+      issues.push({ kind: 'lossy_roundtrip', name: '部分结构', text: markdown });
+    }
     return { markdown: original, issues };
   }
   return { markdown, issues };
@@ -937,11 +955,15 @@ export function sourceMarkdownToEditorDoc(markdown: string): EditorDocResult {
 
 /**
  * Serialize either document flavour: a Markdown-schema document is written
- * directly, an editor document goes through the bridge above.
+ * directly, an editor document goes through the bridge above
+ * (`originalMarkdown` is the exact source text the host already knows).
  */
-export function docToSourceMarkdown(doc: PMNode): MarkdownResult {
+export function docToSourceMarkdown(
+  doc: PMNode,
+  originalMarkdown?: string,
+): MarkdownResult {
   if (doc.type.schema === mdSchema) {
     return { markdown: serializeMarkdown(doc), issues: [] };
   }
-  return editorDocToSourceMarkdown(doc);
+  return editorDocToSourceMarkdown(doc, originalMarkdown);
 }

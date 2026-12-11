@@ -126,11 +126,23 @@ describe('rich constructs the Markdown schema cannot model', () => {
     expect(strong?.marks.map((mark) => mark.type.name)).toContain('strong');
   });
 
-  it('normalises a compact/aliased table spelling but stays stable', () => {
+  it('keeps a registered compact/aliased table spelling byte-for-byte', () => {
+    // The source view shows the bytes the note was read from, not the
+    // serializer's preferred spelling: a compact delimiter row must not be
+    // rewritten just because the source view was opened (N73). Both spellings
+    // parse to the same table document, so no degradation is reported.
     const input = '| K | V |\n|---|---|\n| a | b |\n';
     const text = markdownOf(input);
-    expect(text).toBe('| K | V |\n| --- | --- |\n| a | b |\n');
+    expect(text).toBe(input);
     expect(markdownOf(text)).toBe(text);
+
+    // Without a known original text (a programmatically built document) the
+    // canonical spelling is still produced.
+    const doc = sourceMarkdownToEditorDoc(input).doc;
+    const unseen = editorSchema.nodes.doc.create(null, doc.content);
+    expect(editorDocToSourceMarkdown(unseen).markdown).toBe(
+      '| K | V |\n| --- | --- |\n| a | b |\n',
+    );
   });
 
   it('escapes a pipe inside a cell', () => {

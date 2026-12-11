@@ -45,7 +45,19 @@ export interface SourceSession {
   readonly issues: readonly SourceIssue[];
   /** The rich document currently backing the session. */
   readonly doc: PMNode | null;
-  enter(doc: PMNode): { markdown: string; issues: SourceIssue[] };
+  /**
+   * Enter source mode.
+   *
+   * `originalMarkdown` is the exact text the document was parsed from when the
+   * host knows it. The session then starts from those bytes, so merely looking
+   * at the source cannot normalise the note: an untouched exit hands back the
+   * same document and `dirty` stays false (N73). Without it the shared
+   * serializer's spelling is used (see `docToSourceMarkdown`).
+   */
+  enter(
+    doc: PMNode,
+    originalMarkdown?: string,
+  ): { markdown: string; issues: SourceIssue[] };
   /**
    * Enter source mode with text the host already has (N59).
    *
@@ -112,11 +124,18 @@ export function createSourceSession(): SourceSession {
     get doc() {
       return doc;
     },
-    enter(next) {
+    enter(next, originalMarkdown) {
       doc = next;
       enteredWithoutDoc = false;
-      const result = docToSourceMarkdown(next);
+      const result =
+        originalMarkdown === undefined
+          ? docToSourceMarkdown(next)
+          : docToSourceMarkdown(next, originalMarkdown);
       markdown = result.markdown;
+      // The baseline is exactly what the user first sees, so "dirty" means
+      // "the user typed something", not "the serializer would spell it
+      // differently". The host uses this to skip a save for an untouched view
+      // even when the original spelling is non-canonical (N73).
       baseline = markdown;
       issues = result.issues;
       mode = 'source';

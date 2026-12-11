@@ -71,6 +71,7 @@ vi.mock('./lazy', () => {
 
 import SourceMode from './SourceMode.svelte';
 import { sourceMarkdownToEditorDoc } from './convert';
+import { markdownToEditorDoc } from '../md/toEditor';
 
 /** Mount SourceMode in source mode and wait for the (fake) editor runtime. */
 async function mountSourceMode(options: {
@@ -78,6 +79,14 @@ async function mountSourceMode(options: {
   initialMarkdown?: string;
   /** Raw Markdown for a session that starts without a document (N59). */
   sourceMarkdown?: string;
+  /**
+   * The body the production open path parsed into the rich document (N73).
+   *
+   * When present the fake document comes from `md/toEditor` (not from the
+   * source bridge) and `originalMarkdown` is passed the same bytes, exactly as
+   * the shell does for a freshly opened note.
+   */
+  openedMarkdown?: string;
   /** Present when the host opened a >5 MB note directly in source mode. */
   largeDoc?: { noteId: number; size: { bytes: number; lines: number } };
   confirmRichSwitch?: () => boolean | Promise<boolean>;
@@ -86,7 +95,10 @@ async function mountSourceMode(options: {
 }) {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const doc = sourceMarkdownToEditorDoc(options.initialMarkdown ?? '- item\n').doc;
+  const doc =
+    options.openedMarkdown !== undefined
+      ? markdownToEditorDoc(options.openedMarkdown).doc
+      : sourceMarkdownToEditorDoc(options.initialMarkdown ?? '- item\n').doc;
   const calls: string[] = [];
   let view: any = null;
   const ctx = {
@@ -105,6 +117,7 @@ async function mountSourceMode(options: {
       doc,
       initialSource: true,
       initialMarkdown: options.sourceMarkdown,
+      originalMarkdown: options.openedMarkdown,
       largeDoc: options.largeDoc ?? null,
       confirmRichSwitch: async () => {
         ctx.confirmCalls += 1;
@@ -207,6 +220,48 @@ describe('SourceMode component-owned exit', () => {
     expect(ctx.calls).not.toContain('rich');
     expect(ctx.view.currentMarkdown()).toBe('* item\n\n');
     expect(ctx.target.querySelector('textarea')?.value).toBe('* item\n\n');
+  });
+});
+
+describe('first entry with the stored bytes (N73)', () => {
+  it('shows the original text and reports an untouched session as clean', async () => {
+    const original = '* item\n\n';
+    let markdownAtGate: string | null = null;
+    const ctx = await mountSourceMode({
+      openedMarkdown: original,
+      onBeforeExit: () => {
+        markdownAtGate = ctx.view.currentMarkdown();
+        return true;
+      },
+    });
+    cleanup = () => {
+      unmount(ctx.view);
+      ctx.target.remove();
+    };
+
+    expect(ctx.view.currentMarkdown()).toBe(original);
+    expect(ctx.view.sourceDirty()).toBe(false);
+    // Nothing was typed, so the host's save gate can skip the write.
+    clickToolbarToggle(ctx);
+
+    await vi.waitFor(() => expect(ctx.calls).toContain('rich'));
+    expect(markdownAtGate).toBe(original);
+    // The session still hands its (unchanged) document back, but it is the
+    // same object the host opened, so the host marks no change.
+    expect(ctx.calls).toEqual(['source', 'gate', 'doc', 'rich']);
+    expect(ctx.view.currentMarkdown()).toBeNull();
+  });
+
+  it('marks a real edit as dirty', async () => {
+    const ctx = await mountSourceMode({ openedMarkdown: '* item\n' });
+    cleanup = () => {
+      unmount(ctx.view);
+      ctx.target.remove();
+    };
+
+    typeInSource(ctx, '- item\n');
+    expect(ctx.view.sourceDirty()).toBe(true);
+    expect(ctx.view.currentMarkdown()).toBe('- item\n');
   });
 });
 

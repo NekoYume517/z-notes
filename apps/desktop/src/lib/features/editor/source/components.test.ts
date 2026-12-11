@@ -83,6 +83,13 @@ describe('SourceMode component', () => {
   it('works around a missing rich snippet instead of crashing', () => {
     expect(source).toContain('没有可显示的编辑器');
   });
+
+  it('starts the session from the stored bytes and exposes the dirty flag (N73)', () => {
+    expect(source).toContain('originalMarkdown');
+    expect(source).toContain('session.enter(doc, originalMarkdown)');
+    expect(source).toContain('export function sourceDirty(): boolean');
+    expect(source).toContain('return session.dirty');
+  });
 });
 
 describe('SourceEditor component', () => {
@@ -109,6 +116,42 @@ describe('SourceEditor component', () => {
   it('warns about constructs the source view degrades', () => {
     expect(source).toContain('role="status"');
     expect(source).toContain('issues');
+  });
+});
+
+describe('shell wiring for the first source entry (N73)', () => {
+  // The shell cannot be mounted in this setup, so its side of the contract is
+  // pinned structurally (the same technique `shell.test.ts` uses for the
+  // source-mode wiring).
+  const shell = readFileSync(resolve(here, '../../shell/AppShell.svelte'), 'utf8');
+
+  it('hands the stored bytes to the source view while the opened document is intact', () => {
+    expect(shell).toContain('let openedDoc = $state.raw<PMNode | null>(null)');
+    expect(shell).toContain('let openedMarkdown = $state');
+    expect(shell).toContain('const sourceOriginalMarkdown = $derived(');
+    expect(shell).toContain('currentDoc === openedDoc');
+    expect(shell).toContain('originalMarkdown={largeDocLevel ===');
+    // The open path records the text it parsed the document from.
+    expect(shell).toContain('openedDoc = huge ? null : currentDoc');
+    expect(shell).toContain('openedMarkdown = huge ? \'\' : markdown');
+  });
+
+  it('skips the source-draft write when the session is clean', () => {
+    expect(shell).toContain('sourceModeRef?.sourceDirty?.() === false');
+    const flushBody = shell
+      .split('function flushSourceDraftBeforeExit')[1]
+      .split('async function askCloseChoice')[0];
+    expect(flushBody).toContain('dirty !== false');
+    // An unedited document is saved as its stored bytes, not the canonical
+    // serialization, so a pending save cannot normalise it either.
+    expect(shell).toContain('if (currentDoc === openedDoc) return openedMarkdown');
+    // The exit parse must not mark another save: the raw draft was already
+    // written, and a second save would replace its spelling with the
+    // canonical one.
+    const docChangeBody = shell
+      .split('function handleSourceDocChange')[1]
+      .split('/**')[0];
+    expect(docChangeBody).not.toContain('autosave?.change()');
   });
 });
 

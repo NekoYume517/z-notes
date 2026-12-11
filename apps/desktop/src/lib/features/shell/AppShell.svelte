@@ -429,6 +429,15 @@
    * overwrite the note with an empty body (N59).
    */
   let hugePlaceholderDoc = false;
+  /**
+   * The exact Markdown the open document was parsed from, plus the document
+   * object itself (N73). Both stay valid only while `currentDoc` is still that
+   * object; {@link sourceOriginalMarkdown} then hands the stored bytes to the
+   * source view, so the first entry shows the original spelling and an
+   * untouched exit writes nothing.
+   */
+  let openedDoc = $state.raw<PMNode | null>(null);
+  let openedMarkdown = $state('');
   let lazyError = $state<string | null>(null);
   let documentGeneration = 0;
 
@@ -464,6 +473,21 @@
 
   const activeNote = $derived(notes.activeNote);
   const dbPath = $derived(notes.dbPath);
+
+  /**
+   * Stored Markdown for the source view's *first* entry (N73).
+   *
+   * Only valid while the editor still holds the document the note opened with;
+   * any rich edit or source edit replaces that object, after which the source
+   * bridge's own registered text is the exact spelling to show. Passing the
+   * text here removes the old "second entry only" caveat: the first entry
+   * already sees the original bytes, so an untouched exit is a no-op.
+   */
+  const sourceOriginalMarkdown = $derived(
+    currentDoc !== null && openedDoc !== null && currentDoc === openedDoc
+      ? openedMarkdown
+      : undefined,
+  );
 
   /**
    * The Markdown the whiteboard derives its sections from.
@@ -894,6 +918,12 @@
           return controller?.lastSavedContent ?? noteMarkdown;
         }
         if (!editorHost || !currentDoc) return '';
+        // An unedited document is written back byte-for-byte (N73). Serializing
+        // it would produce the canonical spelling (list markers, blank lines,
+        // table alignment) and silently rewrite a note the user never touched —
+        // including a pending save that outlives a source view the user opened
+        // and left without changes.
+        if (currentDoc === openedDoc) return openedMarkdown;
         return editorHost.editorDocToMarkdown(currentDoc).markdown;
       },
       onState: handleSaveState,
@@ -935,6 +965,12 @@
       warnSourceDraftMissing();
       return true;
     }
+    // Nothing was typed in source mode: the entered text IS the stored body
+    // (the host passes the original bytes on the first entry), so there is no
+    // draft to write. Skipping the save here keeps "look at the source, change
+    // nothing, leave" byte-identical instead of writing a normalized spelling
+    // (N73).
+    if (sourceModeRef?.sourceDirty?.() === false) return true;
     if (draft === controller.lastSavedContent) return true;
     controller.change();
     await controller.flush();
@@ -971,7 +1007,15 @@
     if (!sourceView) return;
     const controller = autosave;
     const draft = sourceModeRef?.currentMarkdown?.();
-    if (controller && typeof draft === 'string' && draft !== controller.lastSavedContent) {
+    // An untouched source session has nothing to flush (N73); `undefined`
+    // (older host/mock) keeps the previous best-effort behaviour.
+    const dirty = sourceModeRef?.sourceDirty?.();
+    if (
+      controller &&
+      dirty !== false &&
+      typeof draft === 'string' &&
+      draft !== controller.lastSavedContent
+    ) {
       controller.change();
       void controller.flush();
     }
@@ -1100,18 +1144,18 @@
   }
 
   function handleSourceDocChange(doc: PMNode): void {
-    const same = currentDoc?.eq(doc) ?? false;
     currentDoc = doc;
     // From here on `currentDoc` is the real parsed body, not the placeholder.
     hugePlaceholderDoc = false;
     editorKey += 1;
-    // A >5 MB note reached this point only through an explicit
-    // "switch to rich text" confirmation, and `saveSourceDraftBeforeExit`
-    // already wrote the raw Markdown. Marking the parsed normalization dirty
-    // would immediately serialize it again and overwrite that exact text
-    // (blank lines, list markers, table alignment). Keep the saved raw draft;
-    // the first real rich edit goes through `handleEditorChange` (N59).
-    if (!same && largeDocLevel !== 'huge') autosave?.change();
+    // Every exit path writes the raw source draft *before* this callback
+    // (`saveSourceDraftBeforeExit` / `flushSourceDraftBeforeExit`), so the
+    // parsed document describes text that is already on disk. Marking it dirty
+    // here would serialize it again on the next debounce and overwrite the
+    // exact spelling with the canonical one (blank lines, list markers, table
+    // alignment) — the second, silent write N73 removes for every note, not
+    // just the >5 MB ones N59 protected. The first real rich edit goes through
+    // `handleEditorChange`.
   }
 
   /**
@@ -1185,6 +1229,11 @@
       lazyError = `无法解析笔记内容：${errorMessage(error)}`;
       return;
     }
+    // Remember the exact bytes this document came from (N73). A huge note has
+    // no document (the placeholder is not a parse of the body), so it never
+    // offers an original spelling to the ordinary source path.
+    openedDoc = huge ? null : currentDoc;
+    openedMarkdown = huge ? '' : markdown;
     editorKey += 1;
 
     // Attachments are resolved relative to the note's directory. Mount only
@@ -1834,6 +1883,9 @@
         const markdown = markdownFromBlocks(reloaded.blocks);
         const doc = editorHost.markdownToEditorDoc(markdown).doc;
         currentDoc = doc;
+        // The folded-in document was parsed from this exact body (N73).
+        openedDoc = doc;
+        openedMarkdown = markdown;
         hugePlaceholderDoc = false;
         autosave?.adoptRemote(markdown, reloaded.node.updated_at);
         liveEditor.applyRemoteDocument(doc);
@@ -2570,6 +2622,9 @@
                         ariaLabel={activeNote.node.title || '笔记'}
                         initialSource={largeDocLevel === 'huge'}
                         initialMarkdown={largeDocLevel === 'huge' ? largeDocMarkdown : undefined}
+                        originalMarkdown={largeDocLevel === 'huge'
+                          ? undefined
+                          : sourceOriginalMarkdown}
                         largeDoc={largeDocLevel === 'huge'
                           ? { noteId: activeNote.node.id, size: docSize }
                           : null}

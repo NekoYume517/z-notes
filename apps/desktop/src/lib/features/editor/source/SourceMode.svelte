@@ -52,6 +52,17 @@
      */
     initialMarkdown?: string;
     /**
+     * The exact text the rich document was parsed from (N73).
+     *
+     * A normally opened note is built by the save adapter, not by the source
+     * bridge, so the bridge cannot recover its original spelling on its own.
+     * The host passes the stored bytes here while the document is still the
+     * one it opened; entering source mode then shows those bytes, and an
+     * untouched exit leaves both the document and the file unchanged instead
+     * of writing a normalised spelling.
+     */
+    originalMarkdown?: string;
+    /**
      * Large-note banner shown above the source surface (N59).
      *
      * Present only when the host opened a >5 MiB note directly in source mode;
@@ -91,6 +102,7 @@
     ariaLabel = '编辑器',
     initialSource = false,
     initialMarkdown,
+    originalMarkdown,
     largeDoc = null,
     onModeChange,
     onBeforeExit,
@@ -130,7 +142,13 @@
   let issues = $state<SourceIssue[]>([]);
 
   function enterSource(): void {
-    const result = session.enter(doc);
+    // The host's stored bytes win when it knows them (N73): showing them makes
+    // an untouched round-trip a true no-op, and the session's baseline is then
+    // the text the user actually sees, so `dirty` tracks real edits only.
+    const result =
+      originalMarkdown === undefined
+        ? session.enter(doc)
+        : session.enter(doc, originalMarkdown);
     markdown = result.markdown;
     issues = result.issues;
     sourceMode = true;
@@ -275,6 +293,17 @@
    */
   export function currentMarkdown(): string | null {
     return sourceMode ? markdown : null;
+  }
+
+  /**
+   * Whether the user actually typed something in the source view.
+   *
+   * `false` for an untouched session even when the entered text is not the
+   * serializer's canonical spelling. The host uses it to skip a draft save on
+   * exit, so viewing the source can never rewrite the note (N73).
+   */
+  export function sourceDirty(): boolean {
+    return session.dirty;
   }
 
   onMount(() => {
