@@ -33,6 +33,8 @@ class MemHub {
   private readonly comments = new Map<string, CommentStore>();
   readonly commitsByClient = new Map<number, number>();
   readonly commentOpsByClient = new Map<number, number>();
+  /** The `record` exactly as each client put it on the wire. */
+  readonly commentRecordsByClient = new Map<number, Comment[]>();
   private time = 10_000;
 
   factory(clientId: number): CollabRoomConfig['transportFactory'] {
@@ -119,7 +121,13 @@ class MemHub {
       }
       case 'comment': {
         this.commentOpsByClient.set(clientId, (this.commentOpsByClient.get(clientId) ?? 0) + 1);
-        const canonical = this.applyComment(docId, message.op, message.record);
+        const sent = this.commentRecordsByClient.get(clientId) ?? [];
+        sent.push(message.record);
+        this.commentRecordsByClient.set(clientId, sent);
+        // Like the real server: the author is the sender's registered identity,
+        // never the `author` inside the frame.
+        const author = members.get(clientId)?.presence?.displayName ?? '';
+        const canonical = this.applyComment(docId, message.op, message.record, author);
         // Broadcast to everyone, author included: the canonical record is the
         // acknowledgement.
         this.broadcast(docId, -1, {
@@ -136,7 +144,12 @@ class MemHub {
     }
   }
 
-  private applyComment(docId: string, op: CommentOpKind, record: Comment): Comment {
+  private applyComment(
+    docId: string,
+    op: CommentOpKind,
+    record: Comment,
+    author: string,
+  ): Comment {
     this.time += 1;
     const store = this.commentStore(docId);
     const existing = store.snapshot.find((comment) => comment.id === record.id);
@@ -151,7 +164,12 @@ class MemHub {
       return next;
     }
     if (existing) return existing;
-    const canonical = { ...record, createdAtMs: this.time, updatedAtMs: this.time };
+    const canonical = {
+      ...record,
+      author,
+      createdAtMs: this.time,
+      updatedAtMs: this.time,
+    };
     store.upsert(canonical);
     return canonical;
   }
@@ -347,6 +365,30 @@ describe('two-client integration through the hub', () => {
     expect(late.snapshot.threads).toHaveLength(1);
     expect(late.snapshot.threads[0].root.resolved).toBe(true);
     expect(late.snapshot.threads[0].replies).toHaveLength(1);
+  });
+
+  it('never proposes a local displayName as the comment author', () => {
+    // N87 rework: authorship is the server's to assign. The client leaves the
+    // field empty on the wire; the canonical record carries the identity the
+    // server resolved for that session.
+    const hub = new MemHub();
+    const alice = new CollabSession(config({ clientId: 1, transportFactory: hub.factory(1) }));
+    const bob = new CollabSession(
+      config({ clientId: 2, displayName: 'bob', transportFactory: hub.factory(2) }),
+    );
+    alice.connect();
+    bob.connect();
+
+    const root = alice.addComment(encodePosition(2), '正文评论', '第一段');
+    expect(root).not.toBeNull();
+    expect(hub.commentRecordsByClient.get(1)![0].author).toBe('');
+    expect(alice.snapshot.comments[0].author).toBe('alice');
+
+    bob.reply(root!.id, '回复', '');
+    expect(hub.commentRecordsByClient.get(2)![0].author).toBe('');
+    expect(alice.snapshot.comments.find((item) => item.parentId === root!.id)?.author).toBe(
+      'bob',
+    );
   });
 
   it('rebuilds the panel from the server snapshot after a reconnect', () => {

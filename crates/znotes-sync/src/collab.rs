@@ -373,6 +373,8 @@ pub struct CommentRecord {
     /// Human-readable paragraph/section the thread was placed in, quoted in the
     /// panel so a thread stays identifiable even after its text was deleted.
     pub section: String,
+    /// Who wrote it, **assigned by the server** from the sending session (N87);
+    /// the value a client puts in a frame is ignored.
     pub author: String,
     pub body: String,
     pub resolved: bool,
@@ -466,9 +468,13 @@ impl CommentRecord {
 /// One comment operation on the wire.
 ///
 /// Client → server: `record` carries the fields the client chose (create/reply:
-/// id, parent, anchor, section, author, body; resolve/delete: only `id` and the
-/// new state). Server → client: `record` is the **canonical stored row**, so
-/// every replica renders identical timestamps and state.
+/// id, parent, anchor, section, body; resolve/delete: only `id` and the new
+/// state). **`author` is never an input**: the server fills it from the
+/// connection's own identity (an account's email, a share session's registered
+/// display name, or the administrator label) and ignores whatever the frame
+/// claims, so no client can post as somebody else. Server → client: `record` is
+/// the **canonical stored row**, so every replica renders identical author,
+/// timestamps and state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentChange {
     pub doc_id: String,

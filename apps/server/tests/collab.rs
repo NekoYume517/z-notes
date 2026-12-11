@@ -11,25 +11,33 @@
 //!   and a fresh connection is refused);
 //! * a rejected comment operation closes the socket with `1008` exactly once and
 //!   is never stored (the client-side "no retry" half lives in
-//!   `collabClient.test.ts`).
+//!   `collabClient.test.ts`);
+//! * comment authorship is the server's: a frame claiming to be alice is stored,
+//!   broadcast and snapshotted under the sender's real session identity
+//!   (account email / share display name / administrator label), also across a
+//!   restart.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as ClientMessage;
+use tower::ServiceExt;
 
 use znotes_server::share::{mint, ADMIN_TOKEN_HEADER};
 use znotes_server::store::{Permission, Store};
 use znotes_server::{router, AppState};
-use znotes_sync::collab::{
-    self, CollabMessage, CommentChange, CommentRecord, Join, Welcome,
-};
+use znotes_sync::collab::{self, CollabMessage, CommentChange, CommentRecord, Join, Welcome};
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -72,6 +80,83 @@ async fn connect_share(base: &str, token: &str) -> WsStream {
     .await
     .expect("connect share collaboration socket");
     socket
+}
+
+/// A state that trusts `X-Forwarded-For`, so several HTTP auth calls in one test
+/// are each seen from a distinct address and never hit the per-IP limiter.
+fn new_state_trusting_proxy(store: Arc<Store>) -> Arc<AppState> {
+    Arc::new(
+        AppState::new(store, Some(ADMIN.to_string()), 8 * 1024 * 1024).with_trusted_proxy(true),
+    )
+}
+
+/// Connect a real account session (`za1.…` access token) to `doc`.
+async fn connect_account(base: &str, token: &str, doc: &str) -> WsStream {
+    let (socket, _) =
+        tokio_tungstenite::connect_async(format!("{base}/collab?token={token}&doc={doc}"))
+            .await
+            .expect("connect account collaboration socket");
+    socket
+}
+
+/// A fresh, unique client address for one HTTP request.
+fn unique_ip() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("10.{}.{}.{}", (n / 65536) % 256, (n / 256) % 256, n % 256)
+}
+
+async fn http_post(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("x-forwarded-for", unique_ip())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+/// Register and log in a real account; returns its access token.
+async fn register_account(app: &Router, email: &str, device: &str) -> String {
+    let password = "correct horse battery";
+    let (status, body) = http_post(
+        app,
+        "/api/auth/register",
+        json!({ "email": email, "password": password }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "register should succeed: {body}"
+    );
+
+    let (status, body) = http_post(
+        app,
+        "/api/auth/login",
+        json!({
+            "email": email,
+            "password": password,
+            "device_id": device,
+            "device_name": "Collab Test",
+            "platform": "linux"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login should succeed: {body}");
+    body["access_token"]
+        .as_str()
+        .expect("access token")
+        .to_string()
 }
 
 async fn send(socket: &mut WsStream, message: CollabMessage) {
@@ -315,8 +400,14 @@ async fn comments_survive_a_server_restart_and_arrive_in_the_snapshot() {
 async fn a_revoked_share_can_no_longer_post_comments() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = new_state(Arc::clone(&store));
-    let minted = mint(&store, doc(), Permission::Write, None, znotes_server::store::now_unix())
-        .unwrap();
+    let minted = mint(
+        &store,
+        doc(),
+        Permission::Write,
+        None,
+        znotes_server::store::now_unix(),
+    )
+    .unwrap();
     let share_token = minted.token.expose();
     let share_id = minted.record.share_id.clone();
     let (base, _server) = spawn_server(Arc::clone(&state)).await;
@@ -420,4 +511,262 @@ async fn a_client_may_not_send_a_comment_snapshot() {
     assert_eq!(code, 1008);
     assert_eq!(reason, "comment snapshot is server-to-client only");
     assert!(store.list_comments(doc()).unwrap().is_empty());
+}
+
+/// N87 rework: the author of a comment is the *account behind the socket*.
+///
+/// Real server, real account sessions: B logs in as `bob@example.com`, then
+/// claims to be `alice` in `Join` and in every comment frame. The canonical
+/// broadcast (to B and to A) and the snapshot after a restart must all say
+/// `bob@example.com`.
+#[tokio::test]
+async fn a_forged_author_is_replaced_by_the_account_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("znotes.sqlite");
+    let store = Arc::new(Store::open_sqlite(&path).unwrap());
+    let state = new_state_trusting_proxy(Arc::clone(&store));
+    let app: Router = router(Arc::clone(&state));
+    let (base, server) = spawn_server(Arc::clone(&state)).await;
+
+    let bob_token = register_account(&app, "bob@example.com", "device-bob").await;
+
+    // A watches the same document as the administrator.
+    let mut alice = connect_admin(&base, doc()).await;
+    join(&mut alice, doc(), 61, "alice").await;
+
+    // B is bob's account session but claims alice everywhere it can.
+    let mut bob = connect_account(&base, &bob_token, doc()).await;
+    join(&mut bob, doc(), 62, "alice").await;
+
+    let root_id = "c62-1-1";
+    send(
+        &mut bob,
+        CollabMessage::comment(CommentChange::create(
+            doc(),
+            1,
+            root(root_id, vec![0, 0, 0, 3], "正文", "我是 alice", "alice"),
+        )),
+    )
+    .await;
+    let created_on_bob = expect_comment(&mut bob, "own create").await;
+    let created_on_alice = expect_comment(&mut alice, "bob's create").await;
+    eprintln!(
+        "forged create from an account session: frame author \"alice\" -> broadcast author {:?} on B / {:?} on A",
+        created_on_bob.record.author, created_on_alice.record.author
+    );
+    assert_eq!(created_on_bob.record.author, "bob@example.com");
+    assert_eq!(created_on_alice.record, created_on_bob.record);
+
+    let reply_id = "c62-2-1";
+    send(
+        &mut bob,
+        CollabMessage::comment(CommentChange::reply(
+            doc(),
+            2,
+            CommentRecord::reply(reply_id, root_id, "还是我 alice", "alice", 0),
+        )),
+    )
+    .await;
+    let reply_on_bob = expect_comment(&mut bob, "own reply").await;
+    let reply_on_alice = expect_comment(&mut alice, "bob's reply").await;
+    assert_eq!(reply_on_bob.record.author, "bob@example.com");
+    assert_eq!(reply_on_alice.record, reply_on_bob.record);
+    assert_eq!(
+        store.get_comment(doc(), root_id).unwrap().unwrap().author,
+        "bob@example.com"
+    );
+    assert_eq!(
+        store.get_comment(doc(), reply_id).unwrap().unwrap().author,
+        "bob@example.com"
+    );
+
+    // Restart: the rows themselves were written with bob's identity.
+    drop(bob);
+    drop(alice);
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    drop(store);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let store = Arc::new(Store::open_sqlite(&path).unwrap());
+    let state = new_state(Arc::clone(&store));
+    let (base, _server) = spawn_server(state).await;
+    let mut watcher = connect_admin(&base, doc()).await;
+    let (_welcome, comments) = join(&mut watcher, doc(), 63, "alice").await;
+    assert_eq!(comments.len(), 2, "root and reply survived the restart");
+    eprintln!(
+        "after restart the snapshot still names the real author: {:?}",
+        comments
+            .iter()
+            .map(|comment| comment.author.clone())
+            .collect::<Vec<_>>()
+    );
+    for comment in &comments {
+        assert_eq!(comment.author, "bob@example.com", "{comment:?}");
+    }
+}
+
+/// N87 rework: a share session posts under the display name it registered with
+/// `Join`, whatever its frames claim, and `访客` when it registered none.
+#[tokio::test]
+async fn a_forged_author_is_replaced_by_the_share_display_name() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = new_state(Arc::clone(&store));
+    let minted = mint(
+        &store,
+        doc(),
+        Permission::Write,
+        None,
+        znotes_server::store::now_unix(),
+    )
+    .unwrap();
+    let token = minted.token.expose();
+    let (base, _server) = spawn_server(Arc::clone(&state)).await;
+
+    let mut alice = connect_admin(&base, doc()).await;
+    join(&mut alice, doc(), 71, "alice").await;
+
+    let mut bob = connect_share(&base, &token).await;
+    join(&mut bob, doc(), 72, "bob").await;
+
+    let root_id = "c72-1-1";
+    send(
+        &mut bob,
+        CollabMessage::comment(CommentChange::create(
+            doc(),
+            1,
+            root(root_id, vec![0, 0, 0, 2], "正文", "我是 alice", "alice"),
+        )),
+    )
+    .await;
+    let created_on_bob = expect_comment(&mut bob, "guest create").await;
+    let created_on_alice = expect_comment(&mut alice, "guest create seen from A").await;
+    eprintln!(
+        "forged create from a share session: frame author \"alice\" -> broadcast author {:?} on B / {:?} on A",
+        created_on_bob.record.author, created_on_alice.record.author
+    );
+    assert_eq!(created_on_bob.record.author, "bob");
+    assert_eq!(created_on_alice.record, created_on_bob.record);
+
+    send(
+        &mut bob,
+        CollabMessage::comment(CommentChange::reply(
+            doc(),
+            2,
+            CommentRecord::reply("c72-2-1", root_id, "回复", "alice", 0),
+        )),
+    )
+    .await;
+    assert_eq!(
+        expect_comment(&mut bob, "guest reply").await.record.author,
+        "bob"
+    );
+    assert_eq!(
+        expect_comment(&mut alice, "guest reply seen from A")
+            .await
+            .record
+            .author,
+        "bob"
+    );
+
+    // A share guest that registered no name is stored as 访客, not as the
+    // author its frame names.
+    let mut anonymous = connect_share(&base, &token).await;
+    let (_welcome, snapshot) = join(&mut anonymous, doc(), 73, "   ").await;
+    assert_eq!(snapshot.len(), 2);
+    send(
+        &mut anonymous,
+        CollabMessage::comment(CommentChange::create(
+            doc(),
+            3,
+            root("c73-1-1", vec![0, 0, 0, 1], "正文", "匿名也说一句", "alice"),
+        )),
+    )
+    .await;
+    let anonymous_created = expect_comment(&mut anonymous, "anonymous create").await;
+    assert_eq!(anonymous_created.record.author, "访客");
+    assert_eq!(
+        expect_comment(&mut alice, "anonymous create seen from A")
+            .await
+            .record
+            .author,
+        "访客"
+    );
+}
+
+/// N87 rework, documented behaviour: any writer in the room may resolve or
+/// delete a thread, and doing so never rewrites the stored author.
+#[tokio::test]
+async fn another_writer_can_resolve_or_delete_a_comment_without_becoming_its_author() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = new_state(Arc::clone(&store));
+    let minted = mint(
+        &store,
+        doc(),
+        Permission::Write,
+        None,
+        znotes_server::store::now_unix(),
+    )
+    .unwrap();
+    let token = minted.token.expose();
+    let (base, _server) = spawn_server(Arc::clone(&state)).await;
+
+    let mut alice = connect_share(&base, &token).await;
+    join(&mut alice, doc(), 81, "alice").await;
+    let mut bob = connect_share(&base, &token).await;
+    join(&mut bob, doc(), 82, "bob").await;
+
+    let root_id = "c81-1-1";
+    send(
+        &mut alice,
+        CollabMessage::comment(CommentChange::create(
+            doc(),
+            1,
+            root(root_id, vec![0, 0, 0, 5], "正文", "alice 的评论", "alice"),
+        )),
+    )
+    .await;
+    assert_eq!(
+        expect_comment(&mut alice, "own create").await.record.author,
+        "alice"
+    );
+    assert_eq!(
+        expect_comment(&mut bob, "alice's create")
+            .await
+            .record
+            .author,
+        "alice"
+    );
+
+    // bob resolves alice's thread; the record stays alice's.
+    send(
+        &mut bob,
+        CollabMessage::comment(CommentChange::resolve(doc(), 2, root_id, true)),
+    )
+    .await;
+    let resolved_on_bob = expect_comment(&mut bob, "own resolve").await;
+    let resolved_on_alice = expect_comment(&mut alice, "bob's resolve").await;
+    assert!(resolved_on_bob.record.resolved);
+    assert_eq!(resolved_on_bob.record.author, "alice");
+    assert!(resolved_on_alice.record.resolved);
+    assert_eq!(resolved_on_alice.record.author, "alice");
+
+    // bob deletes it too; the tombstone still names alice.
+    send(
+        &mut bob,
+        CollabMessage::comment(CommentChange::delete(doc(), 3, root_id)),
+    )
+    .await;
+    let deleted_on_bob = expect_comment(&mut bob, "own delete").await;
+    let deleted_on_alice = expect_comment(&mut alice, "bob's delete").await;
+    assert!(deleted_on_bob.record.deleted);
+    assert_eq!(deleted_on_bob.record.author, "alice");
+    assert!(deleted_on_alice.record.deleted);
+    assert_eq!(deleted_on_alice.record.author, "alice");
+
+    let stored = store.get_comment(doc(), root_id).unwrap().unwrap();
+    assert!(stored.resolved);
+    assert!(stored.deleted);
+    assert_eq!(stored.author, "alice");
 }

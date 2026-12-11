@@ -41,6 +41,10 @@
 //!   replayed frame for another document is closed with `1008`.
 //! * A comment snapshot is server-to-client only; a client that sends one is
 //!   closed with `1008`.
+//! * A comment's `author` is derived from the connection's own session — the
+//!   account's email, a share session's `Join` display name, or the
+//!   administrator label — and the `author` inside an incoming frame is
+//!   ignored, so a client cannot post as somebody else.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -67,6 +71,10 @@ use crate::{valid_doc_id, ApiError, AppState};
 
 /// How long a freshly upgraded socket may take to send `Join`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Author recorded for a comment posted over the administrator token (N87).
+const ADMIN_AUTHOR: &str = "管理员";
+/// Author recorded for a share participant that registered no display name.
+const ANONYMOUS_AUTHOR: &str = "访客";
 /// Broadcast buffer per document; a lagging subscriber is resynchronised from
 /// its state vector instead of queueing forever.
 const BROADCAST_CAPACITY: usize = 256;
@@ -342,6 +350,95 @@ struct AccountAuth {
     session_id: String,
     user_id: String,
     expires_at: i64,
+}
+
+/// The comment identity of one live collaboration socket (N87).
+///
+/// The server never trusts the `author` field of an incoming `Comment` frame:
+/// every create/reply is stored under the name of the *session that sent it*.
+///
+/// * an account session posts as the account's own display name (its email),
+///   resolved from the session's user id;
+/// * a share session posts as the display name it registered with `Join`
+///   (`访客` when it registered none), i.e. the name peers already see on its
+///   cursor;
+/// * an administrator session posts as [`ADMIN_AUTHOR`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionAuthor {
+    /// Account session, already resolved to the account's display name.
+    Account(String),
+    /// Share session; `None` until a `Join` names it.
+    Share(Option<String>),
+    /// Administrator session.
+    Admin,
+}
+
+impl SessionAuthor {
+    fn name(&self) -> &str {
+        match self {
+            Self::Account(email) => email,
+            Self::Share(Some(name)) => name,
+            Self::Share(None) => ANONYMOUS_AUTHOR,
+            Self::Admin => ADMIN_AUTHOR,
+        }
+    }
+
+    /// Adopt the display name a share session declared with `Join`.
+    ///
+    /// Account sessions keep their server-resolved name, and an administrator
+    /// keeps its fixed label: whatever the frame says cannot rename them.
+    fn register_join(&mut self, display_name: &str) {
+        if let Self::Share(current) = self {
+            *current = Some(clamp_display_name(display_name));
+        }
+    }
+}
+
+/// Trim a declared display name and clamp it to the shared limit, falling back
+/// to [`ANONYMOUS_AUTHOR`] when nothing usable was registered.
+fn clamp_display_name(name: &str) -> String {
+    let name: String = name.trim().chars().take(collab::MAX_DISPLAY_NAME).collect();
+    if name.is_empty() {
+        ANONYMOUS_AUTHOR.to_string()
+    } else {
+        name
+    }
+}
+
+/// Resolve the comment identity of a freshly opened socket from its credential,
+/// never from anything the client can send in a frame.
+async fn resolve_session_author(
+    state: &Arc<AppState>,
+    access: &Access,
+) -> Result<SessionAuthor, (u16, &'static str)> {
+    if let Some(account) = access.account.as_ref() {
+        let store = Arc::clone(&state.store);
+        let user_id = account.user_id.clone();
+        let session_id = account.session_id.clone();
+        let looked_up = tokio::task::spawn_blocking(move || store.get_user_by_id(&user_id)).await;
+        return match looked_up {
+            Ok(Ok(Some(user))) => Ok(SessionAuthor::Account(user.email)),
+            Ok(Ok(None)) => {
+                // The session row is bound to an account by a foreign key, so
+                // this means the account was removed under a live socket.
+                tracing::warn!(session_id = %session_id, "collaboration session has no account");
+                Err((1008, "session revoked"))
+            }
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "collab account lookup failed");
+                Err((1011, "session validation unavailable"))
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "collab account lookup task failed");
+                Err((1011, "session validation unavailable"))
+            }
+        };
+    }
+    Ok(if access.share_id.is_some() {
+        SessionAuthor::Share(None)
+    } else {
+        SessionAuthor::Admin
+    })
 }
 
 fn presented_token<'a>(query: &'a CollabQuery, headers: &'a HeaderMap) -> Option<&'a str> {
@@ -655,7 +752,16 @@ async fn send_comment_snapshot(
 ///
 /// Only the fields the operation actually uses are checked: a create needs an
 /// anchor, a reply needs a parent, and resolve/delete address an existing id.
-fn prepare_comment_change(change: &CommentChange) -> Result<CommentChange, (u16, &'static str)> {
+///
+/// `author` is the identity of the sending session ([`SessionAuthor::name`]);
+/// for create/reply it replaces whatever the frame claimed, so the stored and
+/// broadcast record always names the real author. The assignment happens after
+/// [`CommentRecord::sanitized`] because the identity is server-derived, not user
+/// input: it is not clamped by the frame limits and never falls back to `匿名`.
+fn prepare_comment_change(
+    change: &CommentChange,
+    author: &str,
+) -> Result<CommentChange, (u16, &'static str)> {
     let mut record = change.record.clone();
     match change.kind {
         CommentOpKind::Create => {
@@ -681,6 +787,9 @@ fn prepare_comment_change(change: &CommentChange) -> Result<CommentChange, (u16,
                 return Err((1008, "invalid comment id"));
             }
         }
+    }
+    if matches!(change.kind, CommentOpKind::Create | CommentOpKind::Reply) {
+        record.author = author.to_string();
     }
     Ok(CommentChange::new(
         change.doc_id.clone(),
@@ -754,6 +863,7 @@ async fn handle_comment(
     hub: &CollabHub,
     access: &Access,
     change: CommentChange,
+    author: &str,
 ) -> Result<(), (u16, &'static str)> {
     if change.doc_id != access.doc_id {
         return Err((1008, "document mismatch"));
@@ -774,7 +884,7 @@ async fn handle_comment(
         Live::Rejected(reason) => return Err((1008, reason)),
         Live::Unavailable => return Err((1011, "session validation unavailable")),
     }
-    let change = prepare_comment_change(&change)?;
+    let change = prepare_comment_change(&change, author)?;
     let store = Arc::clone(&state.store);
     let doc = access.doc_id.clone();
     let applied = tokio::task::spawn_blocking(move || {
@@ -1013,6 +1123,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
         lagged,
     } = hub.subscribe(&doc_id);
 
+    // The comment author of this socket comes from its credential, never from a
+    // frame; a share session only gets its name once `Join` registers one.
+    let mut author = match resolve_session_author(&state, &access).await {
+        Ok(author) => author,
+        Err((code, reason)) => {
+            close_with(&mut sink, code, reason).await;
+            hub.unsubscribe(&doc_id, subscription);
+            return;
+        }
+    };
+
     let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.next()).await;
     let join = match first {
         Ok(Some(Ok(Message::Binary(bytes)))) => match decode_client_frame(&bytes) {
@@ -1062,6 +1183,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
     }
 
     let mut client_id = join.client_id;
+    author.register_join(&join.display_name);
     if let Err((code, reason)) =
         handle_join(&mut sink, &state, &hub, &access, subscription, &join).await
     {
@@ -1151,6 +1273,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                     );
                                 }
                                 client_id = join.client_id;
+                                author.register_join(&join.display_name);
                                 if let Err((code, reason)) = handle_join(
                                     &mut sink,
                                     &state,
@@ -1286,7 +1409,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                             }
                             CollabMessage::Comment(change) => {
                                 if let Err((code, reason)) =
-                                    handle_comment(&state, &hub, &access, change).await
+                                    handle_comment(&state, &hub, &access, change, author.name()).await
                                 {
                                     close_with(&mut sink, code, reason).await;
                                     break;
@@ -1766,5 +1889,65 @@ async fn expect_join_flow(socket: &mut WsStream) -> Welcome {
             }
             other => panic!("expected the fanned-out update, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_author_comes_from_the_credential_and_the_join_name() {
+        // An account session keeps the account's display name even when the
+        // frame's Join claims another one.
+        let mut account = SessionAuthor::Account("bob@example.com".to_string());
+        account.register_join("alice");
+        assert_eq!(account.name(), "bob@example.com");
+
+        // An administrator keeps its fixed label.
+        let mut admin = SessionAuthor::Admin;
+        admin.register_join("alice");
+        assert_eq!(admin.name(), ADMIN_AUTHOR);
+
+        // A share session takes the name it registered with Join, falling back
+        // to the anonymous label when it registered none, and clamped to the
+        // shared display-name limit.
+        let mut share = SessionAuthor::Share(None);
+        assert_eq!(share.name(), ANONYMOUS_AUTHOR);
+        share.register_join("   ");
+        assert_eq!(share.name(), ANONYMOUS_AUTHOR);
+        share.register_join("  bob  ");
+        assert_eq!(share.name(), "bob");
+        share.register_join(&"名".repeat(collab::MAX_DISPLAY_NAME + 5));
+        assert_eq!(share.name().chars().count(), collab::MAX_DISPLAY_NAME);
+    }
+
+    #[test]
+    fn a_forged_frame_author_is_replaced_by_the_session_identity() {
+        let store = Store::open_in_memory().unwrap();
+        // The frame claims to be alice; the socket belongs to bob's account.
+        let forged = CommentChange::create(
+            "note-1",
+            1,
+            CommentRecord::root("c1", vec![1], "正文", "hi", "alice", 0),
+        );
+        let change = prepare_comment_change(&forged, "bob@example.com").unwrap();
+        let stored = store_comment_op(&store, "note-1", &change, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.author, "bob@example.com");
+        let row = store.get_comment("note-1", "c1").unwrap().unwrap();
+        assert_eq!(row.author, "bob@example.com");
+
+        // The same holds for a reply.
+        let reply = CommentChange::reply(
+            "note-1",
+            2,
+            CommentRecord::reply("c2", "c1", "reply", "alice", 0),
+        );
+        let change = prepare_comment_change(&reply, "bob@example.com").unwrap();
+        let stored = store_comment_op(&store, "note-1", &change, 11)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.author, "bob@example.com");
+        assert_eq!(
+            store.get_comment("note-1", "c2").unwrap().unwrap().author,
+            "bob@example.com"
+        );
     }
 }

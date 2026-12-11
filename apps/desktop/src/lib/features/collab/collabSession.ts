@@ -232,8 +232,13 @@ export class CollabSession {
   }
 
   /**
-   * Build the operation payload. Timestamps are provisional: the server fills
-   * the canonical ones in the record it broadcasts back.
+   * Build the operation payload. Timestamps and author are provisional: the
+   * server fills the canonical ones in the record it broadcasts back.
+   *
+   * `author` is deliberately left empty — the server assigns it from the
+   * session's own identity (the account's email, the share session's
+   * registered name, or the administrator label) and ignores whatever the
+   * frame claims, so the local `displayName` is never treated as authorship.
    */
   private draftComment(
     parentId: string | null,
@@ -248,7 +253,7 @@ export class CollabSession {
       anchor,
       section,
       body: body.trim(),
-      author: this.client.displayName,
+      author: '',
       createdAtMs,
       updatedAtMs: createdAtMs,
       resolved: false,
@@ -264,7 +269,8 @@ export class CollabSession {
       anchor: new Uint8Array(),
       section: '',
       body: '',
-      author: this.client.displayName,
+      // Not an input: the server keeps the stored row's author.
+      author: '',
       createdAtMs: 0,
       updatedAtMs: 0,
       resolved: false,
