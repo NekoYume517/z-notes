@@ -1597,14 +1597,16 @@
       "id": "N64",
       "title": "保存失败出口与安全测试加固",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "保存永久失败时给用户放弃并离开的出口，并把安全测试补扎实",
       "contract": "保存永久失败（磁盘满/权限）时提供「放弃更改并离开」确认入口，避免用户被锁在当前笔记；is_inside_vault 的 dotdot 用例先创建 notes 目录再测真实逃逸、UNC 用例补真实 \\server\\share 或 \\?\\UNC 形式或改名、junction 创建失败时测试应失败而非静默通过；capability 测试同时扫描对象型 permission 的 identifier；重新生成 bindings 使 open_path 注释与实现一致",
       "files": [
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src/lib/features/shell/shell.test.ts",
         "apps/desktop/src/lib/features/editor/source/SourceMode.svelte",
         "apps/desktop/src-tauri/src/commands/vault.rs",
-        "apps/desktop/src-tauri/capabilities/default.json"
+        "apps/desktop/src-tauri/capabilities/default.json",
+        "apps/desktop/src/lib/ipc/bindings.ts"
       ],
       "readonly": [],
       "deps": [
@@ -1612,7 +1614,7 @@
       ],
       "accept": "cargo test -p znotes-desktop && pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell",
       "commit": "",
-      "note": "派发执行代理（主工作树）",
+      "note": "交付：永久失败放弃出口+安全测试加固；提交 9052e38",
       "parent": "N43"
     },
     {
