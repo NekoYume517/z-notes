@@ -2241,6 +2241,50 @@
       "commit": "c10a7ef",
       "note": "复核通过：只读零按钮、可写不变、断言可证伪",
       "parent": "N89"
+    },
+    {
+      "id": "N91",
+      "title": "桌面与网页笔记工作区视觉重设计",
+      "type": "task",
+      "status": "doing",
+      "goal": "让目录、笔记列表、正文和详情在两端清晰对齐，宽窄窗口均可舒适写作",
+      "contract": "桌面与网页共享公共样式与主题。重做工作区布局、目录、列表、正文、白板与设置，统一字体、颜色、间距、控件与动效。宽窗口对齐，窄窗口保留编辑宽度并可访问全部面板。保留笔记读写、保存、同步、分享、协作和键盘行为。使用独立组件验证入口、空态和窄窗行为。",
+      "files": [
+        "apps/desktop/src/app.css",
+        "apps/desktop/src/styles/global.css",
+        "apps/desktop/src/lib/design/tokens.css",
+        "apps/desktop/src/lib/design/theme.ts",
+        "apps/desktop/src/lib/design/theme.test.ts",
+        "apps/desktop/src/lib/design/IconLabel.svelte",
+        "apps/desktop/src/lib/design/icon/icons.ts",
+        "apps/desktop/src/lib/stores/layout.svelte.ts",
+        "apps/desktop/src/lib/features/shell/**",
+        "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/editor/source/SourceMode.svelte",
+        "apps/desktop/src/lib/features/explorer/ExplorerTree.svelte",
+        "apps/desktop/src/lib/features/notelist/**",
+        "apps/desktop/src/lib/features/settings/SettingsPage.svelte",
+        "apps/desktop/src/lib/features/whiteboard/Whiteboard.svelte",
+        "apps/desktop/src/lib/features/sync/SyncStatus.svelte",
+        "apps/desktop/index.html",
+        "apps/web/src/WebApp.svelte",
+        "apps/web/src/App.svelte",
+        "apps/web/src/Login.svelte",
+        "apps/web/src/ShareView.svelte",
+        "apps/web/src/styles.css",
+        "apps/web/index.html",
+        "docs/DESIGN.md"
+      ],
+      "readonly": [],
+      "deps": [
+        "N70",
+        "N71",
+        "N90"
+      ],
+      "accept": "pnpm --filter @znotes/desktop check && pnpm --filter @znotes/desktop exec vitest run --no-file-parallelism && pnpm --filter @znotes/web build && pnpm --filter @znotes/web test",
+      "commit": "",
+      "note": "工作区改版执行，按 Impeccable Operate/Read 规则",
+      "parent": "N70"
     }
   ]
 }
