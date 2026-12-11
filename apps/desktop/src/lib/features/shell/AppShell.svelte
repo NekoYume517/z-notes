@@ -146,6 +146,118 @@
     const result = await handlers.flush();
     return result.saved === true;
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Permanent save failure exit (N64)                                      */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * How a save failure behaves.
+   *
+   * * `permanent` — retrying cannot help: the disk is full or the vault is not
+   *   writable. The shell must offer a way out instead of retrying forever and
+   *   locking the user in the note.
+   * * `temporary` — a lock, a busy database, a timeout, or an unrecognised
+   *   hiccup. The existing retry behaviour stays and no discard exit is shown:
+   *   offering "throw your changes away" for a transient lock would push the
+   *   user to lose work that a retry can still save.
+   */
+  export type SaveFailureKind = 'permanent' | 'temporary';
+
+  /**
+   * Signatures of a permanently failing write, from the OS and from SQLite.
+   *
+   * The command's `message` is deliberately coarse ("database error",
+   * "database I/O error"); the cause arrives in `detail` (e.g. "os error 28",
+   * "database or disk is full"). The shell records message **and** detail, so
+   * these signatures are what tell a full disk / read-only vault apart from a
+   * temporary lock. Anything unrecognised stays temporary.
+   */
+  const PERMANENT_SAVE_FAILURE_PATTERNS: readonly RegExp[] = [
+    /no space left on device/i,
+    /not enough space/i,
+    /disk (?:is )?full/i,
+    /database or disk is full/i,
+    /disk quota/i,
+    /os error 28\b/i, // ENOSPC
+    /os error 30\b/i, // EROFS
+    /read[- ]?only (?:file system|database)/i,
+    /attempt to write a readonly database/i,
+    /readonly database/i,
+    /unable to open database file/i,
+    /sqlite_cantopen/i,
+    /permission denied/i,
+    /access is denied/i,
+    /os error (?:5|13)\b/i, // ERROR_ACCESS_DENIED / EACCES
+    /磁盘(?:空间)?已满/,
+    /空间不足/,
+    /只读/,
+    /没有(?:写入)?权限|权限不足|拒绝访问/,
+  ];
+
+  /** Classify a save failure message (message + backend detail) as permanent or temporary. */
+  export function saveFailureKind(message: string | null | undefined): SaveFailureKind {
+    const text = (message ?? '').trim();
+    if (!text) return 'temporary';
+    return PERMANENT_SAVE_FAILURE_PATTERNS.some((pattern) => pattern.test(text))
+      ? 'permanent'
+      : 'temporary';
+  }
+
+  /**
+   * The readable failure text recorded in the autosave state.
+   *
+   * The stock adapter throws only the coarse `message`; the shell's write path
+   * keeps `detail` too because that is where the disk-full / permission cause
+   * lives. The two are joined once, so neither the banner nor the classifier
+   * has to guess.
+   */
+  export function saveFailureMessage(message: string, detail?: string | null): string {
+    const base = message.trim();
+    const extra = (detail ?? '').trim();
+    if (!extra || extra === base || base.includes(extra)) return base;
+    return `${base}：${extra}`;
+  }
+
+  /** Banner explanation while a save failure cannot be fixed by retrying. */
+  export const PERMANENT_SAVE_PROMPT =
+    '保存无法完成：磁盘已满或没有写入权限，继续编辑也不会写入磁盘。可以先释放空间或修复权限后重试，或放弃这次更改并离开这篇笔记。';
+
+  /** Close-dialog prompt when a permanent failure makes saving impossible. */
+  export const PERMANENT_CLOSE_PROMPT =
+    '保存无法完成（磁盘已满或没有写入权限）。关闭窗口会丢弃自上次成功保存以来的更改，且无法恢复。';
+
+  /** The two actions of the discard-and-leave confirmation. */
+  export const ABANDON_SAVE_ACTIONS = {
+    abandon: '放弃更改并离开',
+    cancel: '继续编辑',
+  } as const;
+
+  /** Second confirmation for the discard exit; says exactly what is lost. */
+  export const ABANDON_SAVE_CONFIRM_PROMPT =
+    '放弃后，自上次成功保存以来的更改会被丢弃，不会写入这篇笔记，也无法恢复。确定放弃并离开吗？';
+
+  /** What the discard exit needs from the shell (kept structural, like above). */
+  export interface AbandonSaveHandlers {
+    /** Stop retrying and leave the note without writing the local content. */
+    abandon(): Promise<void>;
+  }
+
+  /**
+   * Apply the discard exit's second confirmation.
+   *
+   * `false` (cancelled) changes nothing; `true` runs the abandon path exactly
+   * once. The copy never writes the local content — the point of the exit is
+   * that writing it is impossible.
+   */
+  export async function confirmAbandonSave(
+    confirmed: boolean,
+    handlers: AbandonSaveHandlers,
+  ): Promise<boolean> {
+    if (!confirmed) return false;
+    await handlers.abandon();
+    return true;
+  }
 </script>
 
 <script lang="ts">
@@ -193,6 +305,7 @@
   import { openExternal } from './openExternal';
   import { CommandRegistry, createDefaultCommands } from '../../commands/registry';
   import {
+    AutosaveConflictError,
     CONFLICT_ACTIONS,
     CONFLICT_PROMPT,
     createAutosave,
@@ -200,6 +313,7 @@
     initialSaveState,
     saveStatusLabel,
     type Autosave,
+    type AutosaveBackend,
     type SaveState,
   } from '../editor/autosave';
   import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window';
@@ -456,10 +570,35 @@
   let closeDialogEl = $state<HTMLDivElement | null>(null);
   const closeDialogTitleId = `${shellId}-close-title`;
 
+  /**
+   * Classification of the last save failure (N64). Set by the shell's write
+   * adapter, which sees the backend `detail` the stock adapter drops.
+   */
+  let lastSaveFailureKind = $state<SaveFailureKind | null>(null);
+  /**
+   * The discard-and-leave confirmation (N64). Only reachable while the failure
+   * is permanent; the second step exists so a stray click cannot throw edits
+   * away.
+   */
+  let abandonDialog = $state(false);
+  let abandonDialogEl = $state<HTMLDivElement | null>(null);
+  const abandonDialogTitleId = `${shellId}-abandon-title`;
+
+  /** Whether the current error cannot be fixed by retrying. */
+  const permanentSaveFailure = $derived(
+    saveState.status === 'error' &&
+      (lastSaveFailureKind ?? saveFailureKind(saveState.error)) === 'permanent',
+  );
+
   // Move focus into the guard dialog when it opens, so Escape resolves it and
   // the choice is keyboard reachable straight away.
   $effect(() => {
     if (closeDialog) closeDialogEl?.focus();
+  });
+
+  // Same focus rule for the N64 discard confirmation.
+  $effect(() => {
+    if (abandonDialog) abandonDialogEl?.focus();
   });
 
   const outlineItems = $derived.by<OutlineItem[]>(() => {
@@ -873,6 +1012,7 @@
   function createAutosaveFor(note: NoteDto): void {
     autosave?.dispose();
     autosave = null;
+    lastSaveFailureKind = null;
     const path = notes.dbPath;
     if (!path) {
       saveState = initialSaveState();
@@ -884,8 +1024,43 @@
     // to `currentDoc`: for a >5 MB note that document is an empty placeholder,
     // and serializing it would overwrite the whole body (N59).
     let controller: Autosave | null = null;
+    const baseBackend = createTauriAutosaveBackend(path, noteId);
+    // N64: the stock adapter keeps only the coarse `message` ("database
+    // error") and drops `detail`, which is exactly where the cause (disk full,
+    // os error 5/28, read-only database) lives. Classify here while the whole
+    // AppError is still in hand, then hand the controller the same error
+    // contract it expects.
+    const backend: AutosaveBackend = {
+      writeDraft: (content, baseVersion) => baseBackend.writeDraft(content, baseVersion),
+      deleteDraft: () => baseBackend.deleteDraft(),
+      async save(content, expectedVersion) {
+        let envelope: Awaited<ReturnType<typeof commands.writeNote>>;
+        try {
+          envelope = await commands.writeNote(path, noteId, content, expectedVersion);
+        } catch (error) {
+          // No envelope (the IPC bridge itself failed): that is not evidence of
+          // a full disk, so keep the retry behaviour.
+          lastSaveFailureKind = null;
+          throw error;
+        }
+        if (envelope.status === 'ok') {
+          lastSaveFailureKind = null;
+          return { version: envelope.data.mtime };
+        }
+        const failure = envelope.error;
+        if (failure.code === 'CONFLICT') {
+          lastSaveFailureKind = null;
+          // Same mapping as `createTauriAutosaveBackend`: the controller must
+          // recognize a conflict (with the remote stamp), not a generic error.
+          throw new AutosaveConflictError(failure.message, failure.detail ?? null);
+        }
+        const text = saveFailureMessage(failure.message, failure.detail);
+        lastSaveFailureKind = saveFailureKind(text);
+        throw new Error(text);
+      },
+    };
     const created = createAutosave({
-      backend: createTauriAutosaveBackend(path, noteId),
+      backend,
       version: note.node.updated_at,
       // The baseline the source-mode draft is compared against: a draft that
       // differs from the text on disk is a change even when it parses to the
@@ -1061,6 +1236,78 @@
       },
       flush: () => controller.flush(),
     };
+  }
+
+  /**
+   * Label for a close-guard choice.
+   *
+   * A failed save is not a conflict: "保留本地并保存" would promise a save that
+   * keeps failing. The error wording says what actually happens — retry, or
+   * discard and close — while the conflict wording stays unchanged (N77).
+   */
+  function closeActionLabel(choice: CloseChoice): string {
+    if (closeDialog?.reason === 'error') {
+      if (choice === 'keep-local') return '重试保存';
+      if (choice === 'discard-local') return '放弃更改并关闭';
+    }
+    return CLOSE_PAUSED_ACTIONS.find((action) => action.choice === choice)?.label ?? choice;
+  }
+
+  /**
+   * Leave the open note after discarding edits that cannot be saved (N64).
+   *
+   * Ordering matters: the controller is stopped before the surface is cleared,
+   * so no debounced or queued retry can fire against a half-torn-down session.
+   * The crash snapshot is deleted best-effort — the user explicitly chose to
+   * discard, so the next launch must not offer the same discarded text back.
+   * With `autosave = null` and an `idle` save state, the close guard and
+   * `beforeunload` no longer see pending work, so leaving cannot re-prompt.
+   */
+  async function abandonUnsavedNote(): Promise<void> {
+    const controller = autosave;
+    const noteId = showedNoteId;
+    const path = notes.dbPath;
+    autosave = null;
+    abandonDialog = false;
+    // Leave source mode through its unconditional close: the save gate would
+    // refuse the exit for exactly the reason this exit exists.
+    if (sourceView) {
+      sourceModeRef?.exitSourceNow?.();
+      sourceView = false;
+    }
+    controller?.dispose();
+    if (path && noteId !== null) {
+      try {
+        await commands.discardDraft(path, noteId);
+      } catch {
+        // A draft cannot be written either when the vault is full/read-only;
+        // the pressed exit must still work.
+      }
+    }
+    closeMindMap();
+    documentGeneration += 1;
+    sourceDraftMissingWarned = false;
+    currentDoc = null;
+    openedDoc = null;
+    openedMarkdown = '';
+    hugePlaceholderDoc = false;
+    noteDir = null;
+    noteDirReady = false;
+    showedNoteId = null;
+    lastSaveFailureKind = null;
+    saveState = initialSaveState();
+    editorSessionKey += 1;
+    notes.selectNote(null);
+    notes.selectNode(null);
+    notes.activeNote = null;
+    layout.selectNote(null);
+    setNotice('已放弃未保存的更改，并从这篇笔记离开。');
+  }
+
+  /** Run the discard exit from the second confirmation. */
+  function handleAbandonSave(): void {
+    abandonDialog = false;
+    void confirmAbandonSave(true, { abandon: abandonUnsavedNote });
   }
 
   /**
@@ -2281,7 +2528,11 @@
         <h2 class="close-dialog-title" id={closeDialogTitleId}>
           {closeDialog.reason === 'conflict' ? '笔记内容冲突' : '笔记保存失败'}
         </h2>
-        <p class="close-dialog-prompt">{CLOSE_PAUSED_PROMPT}</p>
+        <p class="close-dialog-prompt">
+          {closeDialog.reason === 'error' && permanentSaveFailure
+            ? PERMANENT_CLOSE_PROMPT
+            : CLOSE_PAUSED_PROMPT}
+        </p>
         <div class="close-dialog-actions">
           {#each CLOSE_PAUSED_ACTIONS as action (action.choice)}
             <button
@@ -2290,9 +2541,50 @@
               data-choice={action.choice}
               onclick={() => settleCloseChoice(action.choice)}
             >
-              {action.label}
+              {closeActionLabel(action.choice)}
             </button>
           {/each}
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if abandonDialog}
+    <!-- N64: second confirmation for the discard exit. A permanent save
+         failure (disk full / read-only vault) cannot be fixed by retrying, so
+         the user must be able to leave; this step spells out what is lost
+         before the edits are dropped. Escape cancels. -->
+    <div class="close-dialog-layer" role="presentation">
+      <div class="close-dialog-scrim" aria-hidden="true"></div>
+      <div
+        class="close-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={abandonDialogTitleId}
+        tabindex="-1"
+        bind:this={abandonDialogEl}
+        onkeydown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            abandonDialog = false;
+          }
+        }}
+      >
+        <h2 class="close-dialog-title" id={abandonDialogTitleId}>放弃未保存的更改</h2>
+        <p class="close-dialog-prompt">{ABANDON_SAVE_CONFIRM_PROMPT}</p>
+        <div class="close-dialog-actions">
+          <button
+            type="button"
+            class="close-dialog-button"
+            data-choice="abandon"
+            onclick={handleAbandonSave}
+          >{ABANDON_SAVE_ACTIONS.abandon}</button>
+          <button
+            type="button"
+            class="close-dialog-button"
+            data-choice="cancel"
+            onclick={() => (abandonDialog = false)}
+          >{ABANDON_SAVE_ACTIONS.cancel}</button>
         </div>
       </div>
     </div>
@@ -2573,8 +2865,19 @@
               {:else if saveState.status === 'error'}
                 <div class="save-banner error" role="alert">
                   <p>保存失败：{saveState.error ?? '未知错误'}</p>
+                  {#if permanentSaveFailure}
+                    <p class="save-outlet-hint">{PERMANENT_SAVE_PROMPT}</p>
+                  {/if}
                   <div class="save-actions">
                     <button type="button" onclick={() => void autosave?.retry()}>重试</button>
+                    {#if permanentSaveFailure}
+                      <button
+                        type="button"
+                        class="save-abandon"
+                        data-action="abandon-save"
+                        onclick={() => (abandonDialog = true)}
+                      >{ABANDON_SAVE_ACTIONS.abandon}</button>
+                    {/if}
                   </div>
                 </div>
               {/if}
@@ -3214,6 +3517,11 @@
     color: var(--color-danger);
   }
 
+  /* N64: a permanent failure needs an explanation, not just the error text. */
+  .save-outlet-hint {
+    color: var(--color-text);
+  }
+
   .save-actions {
     display: flex;
     gap: var(--space-2);
@@ -3227,6 +3535,11 @@
     background: var(--color-surface);
     color: var(--color-text);
     font-size: var(--text-sm);
+  }
+
+  .save-actions .save-abandon {
+    border-color: var(--color-danger);
+    color: var(--color-danger);
   }
 
   .save-actions button:hover {
@@ -3602,6 +3915,12 @@
   .close-dialog-button[data-choice='keep-local']:hover {
     border-color: var(--color-accent-hover);
     background: var(--color-accent-hover);
+  }
+
+  /* N64: the destructive confirmation reads as destructive. */
+  .close-dialog-button[data-choice='abandon'] {
+    border-color: var(--color-danger);
+    color: var(--color-danger);
   }
 
   .close-dialog-button:focus-visible {

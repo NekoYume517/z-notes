@@ -9,9 +9,16 @@ import {
   type AutosaveBackend,
 } from '../editor/autosave';
 import {
+  ABANDON_SAVE_ACTIONS,
+  ABANDON_SAVE_CONFIRM_PROMPT,
   CLOSE_PAUSED_ACTIONS,
   CLOSE_PAUSED_PROMPT,
+  PERMANENT_CLOSE_PROMPT,
+  PERMANENT_SAVE_PROMPT,
+  confirmAbandonSave,
   resolveCloseChoice,
+  saveFailureKind,
+  saveFailureMessage,
 } from './AppShell.svelte';
 
 import {
@@ -1432,5 +1439,158 @@ describe('AppShell N77 close guard wiring', () => {
     expect(body).toContain("saveState.status === 'conflict' || saveState.status === 'error'");
     expect(body).toContain('event.returnValue');
     expect(body).toContain('void autosave?.flush()');
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * N64 — a permanent save failure must offer a way out, not retry forever
+ *
+ * Disk-full / read-only-vault failures cannot be fixed by retrying; the shell
+ * classifies them, explains the state and offers "放弃更改并离开" behind a
+ * second confirmation. Temporary failures keep the existing retry path and
+ * never show the discard exit.
+ * ---------------------------------------------------------------------- */
+
+const errorBannerSource = (): string =>
+  APP_SHELL_SOURCE.split("{:else if saveState.status === 'error'}")[1].split(
+    '{#if lazyError}',
+  )[0];
+
+describe('N64 save failure classification', () => {
+  it('treats disk-full and read-only/permission failures as permanent', () => {
+    for (const message of [
+      'database error：database or disk is full',
+      'database I/O error：No space left on device (os error 28)',
+      'database I/O error：Access is denied. (os error 5)',
+      'database error：attempt to write a readonly database',
+      'database error：unable to open database file',
+      '磁盘空间已满',
+    ]) {
+      expect(saveFailureKind(message), message).toBe('permanent');
+    }
+  });
+
+  it('keeps locks, timeouts and unknown failures temporary', () => {
+    for (const message of [
+      'database is locked',
+      'database I/O error：disk I/O error',
+      'database error：timeout',
+      '',
+      null,
+    ]) {
+      expect(saveFailureKind(message), String(message)).toBe('temporary');
+    }
+  });
+
+  it('keeps the backend detail so the cause can be classified', () => {
+    const text = saveFailureMessage('database I/O error', 'No space left on device (os error 28)');
+    expect(text).toContain('os error 28');
+    expect(saveFailureKind(text)).toBe('permanent');
+    expect(saveFailureMessage('database error', null)).toBe('database error');
+  });
+});
+
+describe('N64 permanent failure exit', () => {
+  it('shows the exit prompt and a second confirmation that names the loss', () => {
+    expect(PERMANENT_SAVE_PROMPT).toContain('磁盘');
+    expect(PERMANENT_SAVE_PROMPT).toContain('权限');
+    expect(ABANDON_SAVE_CONFIRM_PROMPT).toContain('丢弃');
+    expect(ABANDON_SAVE_CONFIRM_PROMPT).toContain('无法恢复');
+    expect(ABANDON_SAVE_ACTIONS.abandon).toBe('放弃更改并离开');
+    expect(PERMANENT_CLOSE_PROMPT).toContain('丢弃');
+
+    // The error banner carries both the explanation and the exit, gated on
+    // the permanent classification; the retry button stays available.
+    const banner = errorBannerSource();
+    expect(banner).toContain('{#if permanentSaveFailure}');
+    expect(banner).toContain('{PERMANENT_SAVE_PROMPT}');
+    expect(banner).toContain('data-action="abandon-save"');
+    expect(banner).toContain('{ABANDON_SAVE_ACTIONS.abandon}');
+    expect(banner).toContain('autosave?.retry()');
+    // One click only opens the confirmation; it cannot discard directly.
+    expect(banner).toContain('abandonDialog = true');
+    expect(banner).not.toContain('handleAbandonSave');
+  });
+
+  it('abandons once confirmed, stops the controller and writes nothing', async () => {
+    const h = closeHarness(async () => {
+      throw new Error('database error：database or disk is full');
+    });
+    h.setContent('local');
+    h.controller.change();
+    expect(await h.controller.flush()).toEqual({ saved: false, paused: 'error' });
+    const writes = h.saves.length;
+    let left = false;
+
+    const proceed = await confirmAbandonSave(true, {
+      abandon: async () => {
+        h.controller.dispose();
+        left = true;
+      },
+    });
+
+    expect(proceed).toBe(true);
+    expect(left).toBe(true);
+    // The disposed controller neither debounces another attempt nor flushes:
+    // the note is left without the pending editor state being written.
+    h.controller.change();
+    expect(await h.controller.flush()).toEqual({ saved: false, cancelled: true });
+    expect(h.saves.length).toBe(writes);
+  });
+
+  it('does nothing when the second confirmation is cancelled', async () => {
+    let abandoned = false;
+    const proceed = await confirmAbandonSave(false, {
+      abandon: async () => {
+        abandoned = true;
+      },
+    });
+    expect(proceed).toBe(false);
+    expect(abandoned).toBe(false);
+  });
+
+  it('clears the exit after abandoning so closing cannot re-prompt', () => {
+    const body = APP_SHELL_SOURCE.split('async function abandonUnsavedNote')[1].split('\n  }\n')[0];
+    expect(body).toContain('controller?.dispose()');
+    expect(body).toContain('autosave = null');
+    expect(body).toContain('saveState = initialSaveState()');
+    expect(body).toContain('showedNoteId = null');
+    expect(body).toContain('lastSaveFailureKind = null');
+    // It must not save through the controller or reload the note.
+    expect(body).not.toContain('controller.flush');
+    expect(body).not.toContain('autosave?.retry');
+  });
+});
+
+describe('N64 temporary failure keeps retrying without the exit', () => {
+  it('gates the discard exit and its hint on the permanent classification', () => {
+    const banner = errorBannerSource();
+    const gate = banner.indexOf('{#if permanentSaveFailure}');
+    const exit = banner.indexOf('data-action="abandon-save"');
+    const hint = banner.indexOf('{PERMANENT_SAVE_PROMPT}');
+    expect(gate).toBeGreaterThan(-1);
+    expect(hint).toBeGreaterThan(gate);
+    expect(exit).toBeGreaterThan(gate);
+    // The exit's own block closes after it, so it cannot leak to a temporary
+    // failure (where the banner only renders retry).
+    expect(banner.indexOf('{/if}', exit)).toBeGreaterThan(exit);
+  });
+
+  it('retries a temporary error through the existing path until it saves', async () => {
+    let fail = true;
+    const h = closeHarness(async () => {
+      if (fail) throw new Error('database is locked');
+      return { version: 'v1' };
+    });
+    h.setContent('local');
+    h.controller.change();
+    expect(await h.controller.flush()).toEqual({ saved: false, paused: 'error' });
+    expect(saveFailureKind(h.controller.state.error)).toBe('temporary');
+
+    fail = false;
+    await h.controller.retry();
+    expect(h.controller.state.status).toBe('saved');
+    expect(h.saves.length).toBe(2);
+    h.controller.dispose();
   });
 });

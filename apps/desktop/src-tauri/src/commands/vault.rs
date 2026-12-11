@@ -185,11 +185,12 @@ pub fn open_vault(
 /// Open a file with the OS default program, but only inside the open vault.
 ///
 /// Attachment cards resolve their `asset:` URL back to a filesystem path and
-/// hand it here. The opener plugin's path command is deliberately not granted
-/// (`capabilities/default.json` only allows URLs): its static scope cannot
-/// include a vault the user picked at runtime. The app-owned check below is the
-/// authority instead — the canonical target must lie inside the canonical
-/// vault root.
+/// hand it here. The opener plugin's webview command `open_path` is deliberately
+/// not granted (`capabilities/default.json` only allows URLs): its static scope
+/// cannot include a vault the user picked at runtime. This command calls the
+/// plugin's Rust-side `open_path` API only after the app-owned check below, and
+/// that check is the authority — the canonical target must lie inside the
+/// canonical vault root.
 #[tauri::command]
 pub fn open_external(
     app: AppHandle,
@@ -304,6 +305,26 @@ mod tests {
             .collect()
     }
 
+    /// Every permission identifier in a capability `permissions` array.
+    ///
+    /// The Tauri schema allows an entry to be either a bare string
+    /// (`"opener:allow-open-url"`) or an object carrying an `identifier` plus a
+    /// narrowed scope (`{ "identifier": …, "allow": … }`). Scanning only the
+    /// string entries would let an object-form path grant slip past the guard.
+    fn permission_identifiers(permissions: &[Value]) -> Vec<String> {
+        permissions
+            .iter()
+            .filter_map(|permission| {
+                permission.as_str().map(str::to_owned).or_else(|| {
+                    permission
+                        .get("identifier")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            })
+            .collect()
+    }
+
     /// `$APPDATA` is the app-specific data directory (it already includes the
     /// bundle identifier), i.e. exactly the parent of the default vault.
     fn default_vault_scope() -> String {
@@ -330,11 +351,7 @@ mod tests {
             .as_array()
             .expect("permissions must be an array");
 
-        let flat: Vec<String> = permissions
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        let flat = permission_identifiers(permissions);
         assert!(!flat.contains(&"opener:default".to_string()), "{flat:?}");
         assert!(flat.contains(&"opener:allow-open-url".to_string()), "{flat:?}");
         assert!(flat.contains(&"opener:allow-default-urls".to_string()), "{flat:?}");
@@ -356,6 +373,27 @@ mod tests {
         assert!(
             description.contains("open_external"),
             "description must name the runtime-checked command: {description}"
+        );
+    }
+
+    #[test]
+    fn permission_scan_sees_object_form_identifiers() {
+        // A path grant expressed as an object (`identifier` + `allow`) must be
+        // visible to the guard above; otherwise `opener:allow-open-path` could
+        // be added in object form and the "no path scope" assertion would miss
+        // it. This pins the scanner itself, independent of today's manifest.
+        let permissions: Vec<Value> = serde_json::from_str(
+            r#"[
+                "opener:allow-open-url",
+                { "identifier": "opener:allow-open-path", "allow": [{ "path": "**" }] }
+            ]"#,
+        )
+        .expect("parse synthetic permissions");
+        let flat = permission_identifiers(&permissions);
+        assert!(flat.contains(&"opener:allow-open-url".to_string()), "{flat:?}");
+        assert!(
+            flat.contains(&"opener:allow-open-path".to_string()),
+            "object-form identifiers must be scanned: {flat:?}"
         );
     }
 
@@ -436,8 +474,19 @@ mod tests {
     fn is_inside_vault_rejects_a_dotdot_escape() {
         let tree = TempTree::new("dotdot");
         let root = tree.dir("vault");
+        // Create the intermediate directory before building the escape. With
+        // `vault/notes` missing, `canonicalize` fails on the missing component
+        // and the test would pass without ever resolving the `..` — a false
+        // positive that pins nothing about containment.
+        tree.dir("vault/notes");
         let outside = tree.file("outside/secret.pdf");
         let escaped = root.join("notes").join("..").join("..").join("outside").join("secret.pdf");
+        // The whole path resolves, and it resolves to the outside file: this is
+        // a real escape, not a path canonicalization refused to read.
+        assert_eq!(
+            std::fs::canonicalize(&escaped).expect("escaped path resolves"),
+            std::fs::canonicalize(&outside).expect("outside file resolves")
+        );
         assert!(!is_inside_vault(&escaped, &root), "{}", escaped.display());
         assert!(!is_inside_vault(&outside, &root));
     }
@@ -449,13 +498,13 @@ mod tests {
         let outside = tree.dir("outside");
         let secret = tree.file("outside/secret.pdf");
         let link = root.join("escape");
-        if !make_dir_link(&outside, &link) {
-            // Creating symlinks/junctions may need a privilege this machine
-            // does not grant; the canonicalize `..`/sibling tests above still
-            // pin the comparison itself.
-            eprintln!("skipping link case: could not create a directory link");
-            return;
-        }
+        // A skipped link case would leave the symlink/junction escape
+        // unpinned; fail loudly instead so a machine that cannot create the
+        // link surfaces the gap.
+        assert!(
+            make_dir_link(&outside, &link),
+            "could not create the directory link; refusing to skip the containment case"
+        );
         assert!(!is_inside_vault(&link, &root));
         assert!(!is_inside_vault(&link.join("secret.pdf"), &root));
         assert!(!is_inside_vault(&secret, &root));
@@ -463,7 +512,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn is_inside_vault_handles_verbatim_and_unc_spellings() {
+    fn is_inside_vault_resolves_verbatim_spellings() {
         let tree = TempTree::new("verbatim");
         let root = tree.dir("vault");
         let file = tree.file("vault/notes/paper.pdf");
@@ -484,6 +533,66 @@ mod tests {
         let outside_spelling = outside.to_string_lossy().replace('/', "\\");
         let outside_verbatim = PathBuf::from(format!(r"\\?\{outside_spelling}"));
         assert!(!is_inside_vault(&outside_verbatim, &root));
+    }
+
+    /// UNC spellings are a *form* check here, not real network access.
+    ///
+    /// This test environment has no reachable `\\server\share` (a loopback
+    /// `C$` admin share is unavailable for normal access), so the spelling is
+    /// exercised with its real `\\?\UNC\host\share\…` and `\\server\share\…`
+    /// shapes but is not read over the network. The contract pinned is the
+    /// fail-closed one: containment is decided on the canonical target, so a
+    /// spelling that cannot be resolved is outside regardless of its text,
+    /// and a spelling that resolves into another namespace is not treated as
+    /// the local path it merely points at.
+    #[cfg(windows)]
+    #[test]
+    fn is_inside_vault_treats_unc_spellings_as_form_checks_in_this_environment() {
+        let tree = TempTree::new("unc");
+        let root = tree.dir("vault");
+        let file = tree.file("vault/notes/paper.pdf");
+        let spelling = file.to_string_lossy().replace('/', "\\");
+        let (drive, rest) = spelling
+            .split_once(':')
+            .unwrap_or_else(|| panic!("expected a drive-qualified temp path, got {spelling}"));
+
+        // The real UNC form: `\\?\UNC\host\share\rest`.
+        let verbatim_unc_spelling = format!(r"\\?\UNC\localhost\{drive}${rest}");
+        assert!(verbatim_unc_spelling.starts_with(r"\\?\UNC\"));
+        let verbatim_unc = PathBuf::from(&verbatim_unc_spelling);
+        let canonical_root = std::fs::canonicalize(&root).expect("canonicalize vault root");
+        match std::fs::canonicalize(&verbatim_unc) {
+            // A `\\?\` UNC spelling can resolve lexically inside the UNC
+            // namespace even when the share is unreachable. Containment must
+            // follow that canonical target, never the spelling's text: a
+            // target in a different namespace is outside the local root, and
+            // an unresolvable spelling fails closed.
+            Ok(resolved) => assert_eq!(
+                is_inside_vault(&verbatim_unc, &root),
+                resolved.starts_with(&canonical_root),
+                "containment must follow the canonical target, not the UNC spelling"
+            ),
+            Err(_) => assert!(
+                !is_inside_vault(&verbatim_unc, &root),
+                "an unresolvable UNC spelling must fail closed: {verbatim_unc_spelling}"
+            ),
+        }
+
+        // The plain `\\server\share` form of an outside location is outside
+        // whether or not the server/share exists.
+        let plain_unc = PathBuf::from(format!(r"\\znotes-no-such-host\no-such-share{rest}"));
+        assert!(!is_inside_vault(&plain_unc, &root));
+
+        // A UNC spelling can never smuggle in an outside path just because it
+        // ends with the vault's textual path.
+        let outside = tree.file("outside/secret.pdf");
+        let outside_spelling = outside.to_string_lossy().replace('/', "\\");
+        let (outside_drive, outside_rest) = outside_spelling
+            .split_once(':')
+            .expect("drive-qualified outside path");
+        let outside_unc =
+            PathBuf::from(format!(r"\\?\UNC\localhost\{outside_drive}${outside_rest}"));
+        assert!(!is_inside_vault(&outside_unc, &root));
     }
 
     #[cfg(windows)]

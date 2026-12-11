@@ -363,11 +363,12 @@ export const commands = {
 	 * Open a file with the OS default program, but only inside the open vault.
 	 * 
 	 * Attachment cards resolve their `asset:` URL back to a filesystem path and
-	 * hand it here. The opener plugin's path command is deliberately not granted
-	 * (`capabilities/default.json` only allows URLs): its static scope cannot
-	 * include a vault the user picked at runtime. The app-owned check below is the
-	 * authority instead — the canonical target must lie inside the canonical
-	 * vault root.
+	 * hand it here. The opener plugin's webview command `open_path` is deliberately
+	 * not granted (`capabilities/default.json` only allows URLs): its static scope
+	 * cannot include a vault the user picked at runtime. This command calls the
+	 * plugin's Rust-side `open_path` API only after the app-owned check below, and
+	 * that check is the authority — the canonical target must lie inside the
+	 * canonical vault root.
 	 */
 	openExternal: (path: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("open_external", { path }, options)),
 	/** List every recoverable item, newest deletion first. */
