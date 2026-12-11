@@ -43,6 +43,9 @@
 pub mod crypto;
 pub mod doc;
 pub mod protocol;
+/// Share-link policy model (N38), enabled with the `share` feature.
+#[cfg(feature = "share")]
+pub mod share;
 
 pub use crypto::{
     decrypt, derive_session_key, device_fingerprint, doc_context, encrypt, exchange_transcript,

@@ -428,6 +428,18 @@ pub struct MintedShare {
     pub record: ShareRecord,
 }
 
+/// Resolve a requested TTL into an absolute expiry, enforcing the same bounds
+/// on creation and on later edits.
+pub fn expiry_from_ttl(now: i64, expires_in_secs: Option<u64>) -> Result<Option<i64>, ShareError> {
+    match expires_in_secs {
+        None => Ok(None),
+        Some(secs) if secs == 0 || secs > MAX_TTL_SECS => Err(ShareError::InvalidTtl),
+        Some(secs) => Ok(Some(
+            now.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)),
+        )),
+    }
+}
+
 /// Create and persist a share. Compliance with `expires_in_secs` is checked here
 /// so both the HTTP path and tests share one validation rule.
 pub fn mint(
@@ -437,11 +449,7 @@ pub fn mint(
     expires_in_secs: Option<u64>,
     now: i64,
 ) -> Result<MintedShare, ShareError> {
-    let expires_at = match expires_in_secs {
-        None => None,
-        Some(secs) if secs == 0 || secs > MAX_TTL_SECS => return Err(ShareError::InvalidTtl),
-        Some(secs) => Some(now.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX))),
-    };
+    let expires_at = expiry_from_ttl(now, expires_in_secs)?;
     let token = ShareToken::generate()?;
     let record = ShareRecord {
         share_id: token.share_id().to_string(),
@@ -678,6 +686,88 @@ pub async fn revoke_share(
             "no live share with that id",
         ))
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateShareRequest {
+    /// Leave unchanged when absent.
+    pub permission: Option<Permission>,
+    /// Leave the expiry unchanged when absent; `null` is not a TTL. To make a
+    /// link permanent send `never_expires: true`.
+    #[serde(default)]
+    pub expires_in_secs: Option<u64>,
+    /// Clear the expiry (the link never expires).
+    #[serde(default)]
+    pub never_expires: bool,
+}
+
+/// `PATCH /api/shares/{share_id}` — administrator-only, in-place policy change.
+///
+/// The token itself does not change: the recipient keeps the same link, while
+/// the server re-checks the stored row on every request and on every live
+/// session frame. A downgrade to read therefore stops writes immediately, a
+/// shorter expiry takes effect immediately, and the plaintext token is never
+/// returned again.
+pub async fn update_share(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+    Json(body): Json<UpdateShareRequest>,
+) -> Result<Json<ShareView>, ApiError> {
+    require_admin(&state, &headers)?;
+    if body.never_expires && body.expires_in_secs.is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_update",
+            "expires_in_secs and never_expires are mutually exclusive",
+        ));
+    }
+    let expiry_update = if body.never_expires {
+        Some(None)
+    } else {
+        match body.expires_in_secs {
+            Some(secs) => Some(
+                expiry_from_ttl(now_unix(), Some(secs))
+                    .map_err(|e| ApiError::bad_request("invalid_ttl", e.to_string()))?,
+            ),
+            None => None,
+        }
+    };
+    let permission = body.permission;
+    if permission.is_none() && expiry_update.is_none() {
+        return Err(ApiError::bad_request(
+            "no_changes",
+            "provide permission, expires_in_secs or never_expires",
+        ));
+    }
+
+    let store = Arc::clone(&state.store);
+    let id_for_task = share_id.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        store.update_share_policy(&id_for_task, permission, expiry_update)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    if !updated {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "share_not_found",
+            "no live share with that id",
+        ));
+    }
+    // The read path may reuse a liveness answer for one second; drop it so the
+    // new permission/expiry applies to the very next delivery. The write path
+    // reads the store on every frame and needs no invalidation.
+    state.hub.invalidate_share_liveness(&share_id);
+
+    let store = Arc::clone(&state.store);
+    let record = tokio::task::spawn_blocking(move || store.get_share(&share_id))
+        .await
+        .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "share_not_found", "no such share"))?;
+    tracing::info!(share_id = %record.share_id, permission = %record.permission.as_str(), "share updated");
+    Ok(Json(ShareView::from(record)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1001,6 +1091,191 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn patch_share(
+        app: &axum::Router,
+        share_id: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PATCH",
+                &format!("/api/shares/{share_id}"),
+                Some(body),
+                &[("authorization", "Bearer admin-secret")],
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn update_share_changes_permission_in_place() {
+        let state = test_state();
+        let app = router(state.clone());
+        let created = create(&app, "note-1", "write").await;
+        state
+            .apply_update("note-1", &sample_update("note-1", "hello"))
+            .unwrap();
+
+        let (status, view) = patch_share(
+            &app,
+            &created.share_id,
+            json!({"permission": "read"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["share_id"], created.share_id);
+        assert_eq!(view["permission"], "read");
+        assert_eq!(view["expires_at"], serde_json::Value::Null);
+        assert_eq!(view["revoked"], false);
+        // The one-time token is never echoed back by an update.
+        assert!(view.get("token").is_none());
+
+        // The same link now reads, and reports the new permission.
+        let read = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/api/shared/doc?token={}", created.token),
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        assert_eq!(
+            read.headers()
+                .get("x-znotes-permission")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "read"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_share_expiry_takes_effect_and_can_be_extended() {
+        let state = test_state();
+        let app = router(state.clone());
+        let created = create(&app, "note-1", "read").await;
+        state
+            .apply_update("note-1", &sample_update("note-1", "hello"))
+            .unwrap();
+
+        let (status, view) =
+            patch_share(&app, &created.share_id, json!({"expires_in_secs": 1})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(view["expires_at"].as_i64().unwrap() > 0);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let expired = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/api/shared/doc?token={}", created.token),
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::GONE);
+
+        // Extending an expired (but not revoked) share brings the same link
+        // back to life; revocation, by contrast, is permanent.
+        let (status, view) =
+            patch_share(&app, &created.share_id, json!({"never_expires": true})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["expires_at"], serde_json::Value::Null);
+        let live = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/api/shared/doc?token={}", created.token),
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn update_share_validates_input_and_requires_admin() {
+        let state = test_state();
+        let app = router(state.clone());
+        let created = create(&app, "note-1", "read").await;
+
+        let denied = app
+            .clone()
+            .oneshot(request(
+                "PATCH",
+                &format!("/api/shares/{}", created.share_id),
+                Some(json!({"permission": "write"})),
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let (status, body) = patch_share(&app, &created.share_id, json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "no_changes");
+
+        let (status, body) =
+            patch_share(&app, &created.share_id, json!({"expires_in_secs": 0})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_ttl");
+
+        let (status, body) = patch_share(
+            &app,
+            &created.share_id,
+            json!({"expires_in_secs": 60, "never_expires": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_update");
+
+        let (status, body) =
+            patch_share(&app, "ffffffffffffffffffffffffffffffff", json!({"permission": "read"}))
+                .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "share_not_found");
+    }
+
+    #[tokio::test]
+    async fn update_share_cannot_revive_a_revoked_link() {
+        let state = test_state();
+        let app = router(state.clone());
+        let created = create(&app, "note-1", "read").await;
+
+        let revoke = app
+            .clone()
+            .oneshot(request(
+                "DELETE",
+                &format!("/api/shares/{}", created.share_id),
+                None,
+                &[("authorization", "Bearer admin-secret")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), StatusCode::NO_CONTENT);
+
+        let (status, body) =
+            patch_share(&app, &created.share_id, json!({"permission": "write"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "share_not_found");
+        let store = state.store.get_share(&created.share_id).unwrap().unwrap();
+        assert!(store.revoked, "a PATCH must not clear the revoked flag");
     }
 
     fn sample_update(doc_id: &str, text: &str) -> Vec<u8> {

@@ -732,6 +732,46 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Update a live share's policy in place (N38).
+    ///
+    /// `permission: None` leaves the permission unchanged. For the expiry,
+    /// `None` leaves it unchanged, `Some(None)` clears it (never expires) and
+    /// `Some(Some(at))` sets it. Only a row that exists and is not revoked is
+    /// touched; a revoked share can never be brought back through this path.
+    /// Returns whether a live row was written.
+    pub fn update_share_policy(
+        &self,
+        share_id: &str,
+        permission: Option<Permission>,
+        expires_at: Option<Option<i64>>,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let live = conn
+            .query_row(
+                "SELECT 1 FROM shares WHERE share_id = ?1 AND revoked = 0",
+                params![share_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !live {
+            return Ok(false);
+        }
+        if let Some(permission) = permission {
+            conn.execute(
+                "UPDATE shares SET permission = ?2 WHERE share_id = ?1 AND revoked = 0",
+                params![share_id, permission.as_str()],
+            )?;
+        }
+        if let Some(expires_at) = expires_at {
+            conn.execute(
+                "UPDATE shares SET expires_at = ?2 WHERE share_id = ?1 AND revoked = 0",
+                params![share_id, expires_at],
+            )?;
+        }
+        Ok(permission.is_some() || expires_at.is_some())
+    }
+
     /// All share rows, newest first. Tokens are never included.
     pub fn list_shares(&self) -> Result<Vec<ShareRecord>, StoreError> {
         let conn = self.conn();

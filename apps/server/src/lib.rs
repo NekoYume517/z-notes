@@ -3,8 +3,10 @@
 //! * `GET /healthz` — liveness + database probe.
 //! * `GET /sync` — axum WebSocket carrying the `znotes-sync` postcard protocol
 //!   (Hello / Subscribe / Update / Ack / Ping / Pong).
-//! * `POST|GET /api/shares`, `GET|DELETE /api/shares/{id}` — share management.
-//!   Requires the administrator token configured with `ZNOTES_ADMIN_TOKEN`.
+//! * `POST|GET /api/shares`, `GET|PATCH|DELETE /api/shares/{id}` — share
+//!   management. Requires the administrator token configured with
+//!   `ZNOTES_ADMIN_TOKEN`. `PATCH` changes permission and/or expiry in place;
+//!   `DELETE` revokes immediately.
 //! * `GET /api/shared/doc` — anonymous read access to a shared document via a
 //!   share token (`?token=`, `X-Share-Token` or `Authorization: Bearer`).
 //! * `POST /api/auth/{register,login,refresh,logout}` — account authentication
@@ -371,7 +373,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/shares/{share_id}",
-            get(share::get_share).delete(share::revoke_share),
+            get(share::get_share)
+                .patch(share::update_share)
+                .delete(share::revoke_share),
         )
         .route("/api/shared/doc", get(share::get_shared_doc))
         .route("/api/auth/register", post(auth::register))

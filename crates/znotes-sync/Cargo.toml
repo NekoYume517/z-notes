@@ -9,6 +9,12 @@ rust-version = "1.77.2"
 name = "znotes_sync"
 path = "src/lib.rs"
 
+[features]
+# Pure share-link policy model (N38): token format, permissions, expiry and
+# anonymous HTTP/sync URLs. Off by default so the core sync build stays lean.
+default = []
+share = []
+
 [dependencies]
 yrs = "0.28"
 postcard = { version = "1.2", features = ["alloc"] }
