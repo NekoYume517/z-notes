@@ -78,6 +78,9 @@
     {#each threads as thread (thread.root.id)}
       <li class:resolved={thread.root.resolved} class="thread">
         <article class="comment root">
+          {#if thread.root.section}
+            <p class="anchor-quote" title="评论锚定的正文位置">{thread.root.section}</p>
+          {/if}
           <div class="meta">
             <strong class="author">{thread.root.author || '匿名'}</strong>
             <time class="time" datetime={new Date(thread.root.createdAtMs).toISOString()}>
@@ -212,6 +215,15 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     font-size: 0.8125rem;
+  }
+
+  .anchor-quote {
+    margin: 0;
+    padding-left: var(--space-2);
+    border-left: 2px solid var(--color-border);
+    color: var(--color-text-muted);
+    font-size: 0.75rem;
+    overflow-wrap: anywhere;
   }
 
   .badge {

@@ -7,7 +7,9 @@
  *
  * ```text
  * CollabMessage: Join=0 Welcome=1 Presence=2 Leave=3 Sync=4 Commit=5 CommitAck=6
+ *                Comment=7 CommentSnapshot=8
  * SyncMessage:   Hello=0 Subscribe=1 Update=2 Ack=3 Ping=4 Pong=5
+ * CommentOpKind: Create=0 Reply=1 Resolve=2 Delete=3
  * ```
  *
  * The variant order is append-only and pinned on both sides: the Rust enum in
@@ -92,6 +94,56 @@ export interface CommitAckMessage {
   stateVector: Uint8Array;
 }
 
+/**
+ * What one comment operation does (N87). Mirrors Rust `CommentOpKind`; the
+ * postcard variant index is pinned: create=0, reply=1, resolve=2, delete=3.
+ */
+export type CommentOpKind = 'create' | 'reply' | 'resolve' | 'delete';
+
+/**
+ * One stored comment (N87). Field order mirrors Rust `CommentRecord`.
+ *
+ * The server owns the timestamps: a create/reply sent by a client carries its
+ * own provisional time, and the canonical broadcast replaces it. `deleted` is a
+ * tombstone, `parentId === null` marks a thread root, and `anchor` is the
+ * opaque document position the thread is pinned to (empty on replies).
+ */
+export interface CommentRecord {
+  id: string;
+  parentId: string | null;
+  anchor: Uint8Array;
+  section: string;
+  author: string;
+  body: string;
+  resolved: boolean;
+  deleted: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+/**
+ * One comment operation on the wire. Client → server it carries the chosen
+ * fields; server → every subscriber it carries the canonical stored record.
+ * `opId` is only an observational id — the broadcast is the result.
+ */
+export interface CommentMessage {
+  kind: 'comment';
+  docId: string;
+  opId: number;
+  op: CommentOpKind;
+  record: CommentRecord;
+}
+
+/**
+ * Every visible comment of the document, sent after `Welcome` and after each
+ * catch-up. Replacement semantics: the client drops its mirror and takes this.
+ */
+export interface CommentSnapshotMessage {
+  kind: 'commentSnapshot';
+  docId: string;
+  comments: CommentRecord[];
+}
+
 /** Every frame that can travel over the collaboration socket. */
 export type CollabMessage =
   | JoinMessage
@@ -100,7 +152,19 @@ export type CollabMessage =
   | LeaveMessage
   | SyncEnvelope
   | CommitMessage
-  | CommitAckMessage;
+  | CommitAckMessage
+  | CommentMessage
+  | CommentSnapshotMessage;
+
+/** Build one comment operation frame at the current envelope version. */
+export function commentMessage(
+  docId: string,
+  opId: number,
+  op: CommentOpKind,
+  record: CommentRecord,
+): CommentMessage {
+  return { kind: 'comment', docId, opId, op, record };
+}
 
 /** Build a join frame at the current envelope version. */
 export function joinMessage(
@@ -247,6 +311,15 @@ const COLLAB_LEAVE = 3;
 const COLLAB_SYNC = 4;
 const COLLAB_COMMIT = 5;
 const COLLAB_COMMIT_ACK = 6;
+const COLLAB_COMMENT = 7;
+const COLLAB_COMMENT_SNAPSHOT = 8;
+
+const COMMENT_CREATE = 0;
+const COMMENT_REPLY = 1;
+const COMMENT_RESOLVE = 2;
+const COMMENT_DELETE = 3;
+
+const COMMENT_OP_KINDS: readonly CommentOpKind[] = ['create', 'reply', 'resolve', 'delete'];
 
 const SYNC_HELLO = 0;
 const SYNC_SUBSCRIBE = 1;
@@ -287,6 +360,58 @@ function readPresence(reader: Reader): Presence {
     cursor: readCursor(reader),
     section: reader.str(),
     atMs: reader.varint(Number.MAX_SAFE_INTEGER),
+  };
+}
+
+function commentOpIndex(op: CommentOpKind): number {
+  switch (op) {
+    case 'create':
+      return COMMENT_CREATE;
+    case 'reply':
+      return COMMENT_REPLY;
+    case 'resolve':
+      return COMMENT_RESOLVE;
+    case 'delete':
+      return COMMENT_DELETE;
+  }
+}
+
+function readCommentOp(reader: Reader): CommentOpKind {
+  const variant = reader.varint(0xff);
+  const op = COMMENT_OP_KINDS[variant];
+  if (op === undefined) throw new CollabCodecError(`unknown comment op ${variant}`);
+  return op;
+}
+
+/** Field order mirrors the Rust `CommentRecord` exactly. */
+function writeCommentRecord(writer: Writer, record: CommentRecord): void {
+  writer.str(record.id);
+  writer.option(record.parentId !== null);
+  if (record.parentId !== null) writer.str(record.parentId);
+  writer.vec(record.anchor);
+  writer.str(record.section);
+  writer.str(record.author);
+  writer.str(record.body);
+  writer.bool(record.resolved);
+  writer.bool(record.deleted);
+  writer.varint(record.createdAtMs);
+  writer.varint(record.updatedAtMs);
+}
+
+function readCommentRecord(reader: Reader): CommentRecord {
+  const id = reader.str();
+  const parentId = reader.option() ? reader.str() : null;
+  return {
+    id,
+    parentId,
+    anchor: reader.vec(),
+    section: reader.str(),
+    author: reader.str(),
+    body: reader.str(),
+    resolved: reader.bool(),
+    deleted: reader.bool(),
+    createdAtMs: reader.varint(Number.MAX_SAFE_INTEGER),
+    updatedAtMs: reader.varint(Number.MAX_SAFE_INTEGER),
   };
 }
 
@@ -399,6 +524,19 @@ export function encodeCollabMessage(message: CollabMessage): Uint8Array {
       writer.varint(message.updateId);
       writer.vec(message.stateVector);
       break;
+    case 'comment':
+      writer.varint(COLLAB_COMMENT);
+      writer.str(message.docId);
+      writer.varint(message.opId);
+      writer.varint(commentOpIndex(message.op));
+      writeCommentRecord(writer, message.record);
+      break;
+    case 'commentSnapshot':
+      writer.varint(COLLAB_COMMENT_SNAPSHOT);
+      writer.str(message.docId);
+      writer.varint(message.comments.length);
+      for (const record of message.comments) writeCommentRecord(writer, record);
+      break;
   }
   return writer.finish();
 }
@@ -454,6 +592,23 @@ export function decodeCollabMessage(bytes: Uint8Array): CollabMessage {
         stateVector: reader.vec(),
       };
       break;
+    case COLLAB_COMMENT:
+      message = {
+        kind: 'comment',
+        docId: reader.str(),
+        opId: reader.varint(Number.MAX_SAFE_INTEGER),
+        op: readCommentOp(reader),
+        record: readCommentRecord(reader),
+      };
+      break;
+    case COLLAB_COMMENT_SNAPSHOT: {
+      const docId = reader.str();
+      const count = reader.varint(100_000);
+      const comments: CommentRecord[] = [];
+      for (let i = 0; i < count; i += 1) comments.push(readCommentRecord(reader));
+      message = { kind: 'commentSnapshot', docId, comments };
+      break;
+    }
     default:
       throw new CollabCodecError(`unknown collaboration variant ${variant}`);
   }

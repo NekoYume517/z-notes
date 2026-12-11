@@ -39,10 +39,15 @@ export {
 
 export {
   CollabCodecError,
+  commentMessage,
   decodeCollabMessage,
   encodeCollabMessage,
   joinMessage,
   type CollabMessage,
+  type CommentMessage,
+  type CommentOpKind,
+  type CommentRecord,
+  type CommentSnapshotMessage,
   type CommitAckMessage,
   type CommitMessage,
   type JoinMessage,
@@ -90,11 +95,8 @@ export {
 
 export {
   CommentStore,
-  applyCommentOp,
-  decodeCommentOp,
-  encodeCommentOp,
-  type CommentOp,
-  type CommentOpKind,
+  mergeCommentRecord,
+  replaceComments,
 } from './commentStore';
 
 export {

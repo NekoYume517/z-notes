@@ -23,26 +23,54 @@
 //! CollabMessage::Leave               // departure notice
 //! CollabMessage::Commit              // an identified document update (client → server)
 //! CollabMessage::CommitAck           // the acknowledgement of exactly that update
+//! CollabMessage::Comment             // one comment operation, server-arbitrated (N87)
+//! CollabMessage::CommentSnapshot     // the stored comments after `Welcome` (N87)
 //! ```
 //!
 //! The whole envelope is still `postcard`-encoded; no second document-sync
 //! format exists.
 //!
-//! # Comments and anchors
+//! # Comments: the server-authoritative channel (N87)
 //!
-//! A comment stores a `yrs` [`StickyIndex`] (encoded with the same lib0 v1
-//! codec as everything else). The anchor follows the character it was placed
-//! before when other replicas insert or delete text, which is what keeps a
-//! thread attached to the same sentence on every device. The comment itself is
-//! a small `postcard` record in the document's `"comments"` map, so concurrent
-//! threads merge and a reconnected device receives them with the normal diff.
+//! A comment is **not** a document update. Sending one as an application payload
+//! inside [`CollabMessage::Commit`] makes the server try to parse it as a `yrs`
+//! update, reject it (`1008 update rejected`) and close the socket. Comments
+//! therefore have their own appended envelope variants:
+//!
+//! * a client sends [`CollabMessage::Comment`] with a [`CommentChange`] operation
+//!   (create / reply / resolve / delete);
+//! * the server validates it against the caller's live permission, writes the
+//!   row into its own store and broadcasts the **canonical record** — including
+//!   to the author, whose copy then carries the server timestamp;
+//! * after `Welcome` (and after every catch-up) the server sends the whole
+//!   visible comment list as [`CollabMessage::CommentSnapshot`], so a reconnected
+//!   client rebuilds the panel without replaying operations.
+//!
+//! Comment operations are never queued for retry: a rejected operation closes
+//! the socket with `1008`, and the client sends it exactly once. The local
+//! comment replica is therefore a mirror of the server, not a CRDT that could
+//! diverge.
+//!
+//! # Anchors
+//!
+//! [`CommentRecord::anchor`] is opaque bytes chosen by the author. The desktop
+//! editor stores the ProseMirror document position of the commented text and
+//! moves it through each local transaction mapping (and through the text-based
+//! remap when a remote edit is folded in), so a thread follows its sentence
+//! while the document changes. The server never interprets those bytes; the
+//! [`CommentRecord::section`] label is the human context quoted in the panel and
+//! stays meaningful even when the anchored text itself was deleted.
+//!
+//! The older in-document replica ([`create_comment`] and friends, rooted in the
+//! `"comments"` map) is kept for the pure CRDT model and its tests; it is not
+//! the transport the server accepts.
 //!
 //! # Read-only links
 //!
 //! [`CollabRole`] and [`frame_allowed`] are the client-side mirror of the
 //! server rule: a read-only share may join, move its cursor and leave, but may
-//! never send a [`SyncMessage::Update`] (and therefore never create, reply to or
-//! resolve a comment).
+//! never send a [`SyncMessage::Update`] or a [`CollabMessage::Comment`] (and
+//! therefore never create, reply to or resolve a comment).
 
 use std::collections::HashMap;
 
@@ -313,8 +341,221 @@ impl CommitAck {
     }
 }
 
+/// What one comment operation does. Postcard encodes the variant index, so the
+/// order is pinned with the desktop codec: `Create=0 Reply=1 Resolve=2 Delete=3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommentOpKind {
+    /// A new thread root anchored into the document text.
+    Create,
+    /// A reply under an existing root (or reply).
+    Reply,
+    /// Mark a thread resolved / open again.
+    Resolve,
+    /// Soft-delete a comment (the tombstone stays stored).
+    Delete,
+}
+
+/// One stored comment. Field order is pinned with `collabProtocol.ts`.
+///
+/// The server owns `created_at_ms`/`updated_at_ms`; for create/reply the
+/// client's values are ignored and replaced on the way in. `deleted` is a
+/// tombstone, not a physical delete, so a membership snapshot can never
+/// resurrect a removed thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentRecord {
+    pub id: String,
+    /// `None` for a thread root; the root's id for a reply.
+    pub parent_id: Option<String>,
+    /// Opaque anchor bytes chosen by the author (the desktop editor stores the
+    /// ProseMirror document position of the commented text). Empty on replies,
+    /// which inherit their root's anchor.
+    pub anchor: Vec<u8>,
+    /// Human-readable paragraph/section the thread was placed in, quoted in the
+    /// panel so a thread stays identifiable even after its text was deleted.
+    pub section: String,
+    pub author: String,
+    pub body: String,
+    pub resolved: bool,
+    pub deleted: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl CommentRecord {
+    /// A fresh root record (times are filled by the server).
+    pub fn root(
+        id: impl Into<String>,
+        anchor: Vec<u8>,
+        section: impl Into<String>,
+        body: impl Into<String>,
+        author: impl Into<String>,
+        created_at_ms: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            parent_id: None,
+            anchor,
+            section: section.into(),
+            author: author.into(),
+            body: body.into(),
+            resolved: false,
+            deleted: false,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+        }
+    }
+
+    /// A reply record; `anchor` stays empty and is inherited from the root.
+    pub fn reply(
+        id: impl Into<String>,
+        parent_id: impl Into<String>,
+        body: impl Into<String>,
+        author: impl Into<String>,
+        created_at_ms: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            parent_id: Some(parent_id.into()),
+            anchor: Vec::new(),
+            section: String::new(),
+            author: author.into(),
+            body: body.into(),
+            resolved: false,
+            deleted: false,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+        }
+    }
+
+    /// Clamp every user-controlled string and reject ids/bodies outside the
+    /// shared limits. Idempotent; the server applies this before storing.
+    pub fn sanitized(self) -> Result<Self, CollabError> {
+        validate_id(&self.id)?;
+        if let Some(parent) = &self.parent_id {
+            validate_id(parent)?;
+        }
+        let body = self.body.trim().to_string();
+        let length = body.chars().count();
+        if length == 0 {
+            return Err(CollabError::Invalid("comment body is empty".into()));
+        }
+        if length > MAX_COMMENT_BODY {
+            return Err(CollabError::Invalid(format!(
+                "comment body exceeds {MAX_COMMENT_BODY} characters"
+            )));
+        }
+        let author = self.author.trim().to_string();
+        Ok(Self {
+            author: if author.is_empty() {
+                "匿名".to_string()
+            } else {
+                clamp_chars(&author, MAX_DISPLAY_NAME)
+            },
+            section: clamp_chars(self.section.trim(), MAX_SECTION_LABEL),
+            body,
+            ..self
+        })
+    }
+
+    /// Whether this record is a thread root.
+    pub fn is_root(&self) -> bool {
+        self.parent_id.is_none()
+    }
+}
+
+/// One comment operation on the wire.
+///
+/// Client → server: `record` carries the fields the client chose (create/reply:
+/// id, parent, anchor, section, author, body; resolve/delete: only `id` and the
+/// new state). Server → client: `record` is the **canonical stored row**, so
+/// every replica renders identical timestamps and state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentChange {
+    pub doc_id: String,
+    /// Client-chosen operation id; echoed so a test (or a log) can tell which
+    /// send produced a broadcast. It is not an acknowledgement mechanism: the
+    /// broadcast itself is the authoritative result.
+    pub op_id: u64,
+    pub kind: CommentOpKind,
+    pub record: CommentRecord,
+}
+
+impl CommentChange {
+    pub fn new(
+        doc_id: impl Into<String>,
+        op_id: u64,
+        kind: CommentOpKind,
+        record: CommentRecord,
+    ) -> Self {
+        Self {
+            doc_id: doc_id.into(),
+            op_id,
+            kind,
+            record,
+        }
+    }
+
+    /// A create/root operation.
+    pub fn create(doc_id: impl Into<String>, op_id: u64, record: CommentRecord) -> Self {
+        Self::new(doc_id, op_id, CommentOpKind::Create, record)
+    }
+
+    /// A reply operation.
+    pub fn reply(doc_id: impl Into<String>, op_id: u64, record: CommentRecord) -> Self {
+        Self::new(doc_id, op_id, CommentOpKind::Reply, record)
+    }
+
+    /// A resolve (or reopen) operation addressing one existing comment.
+    pub fn resolve(doc_id: impl Into<String>, op_id: u64, id: &str, resolved: bool) -> Self {
+        Self::new(
+            doc_id,
+            op_id,
+            CommentOpKind::Resolve,
+            CommentRecord {
+                resolved,
+                ..CommentRecord::root(id, Vec::new(), "", "", "", 0)
+            },
+        )
+    }
+
+    /// A soft-delete operation addressing one existing comment.
+    pub fn delete(doc_id: impl Into<String>, op_id: u64, id: &str) -> Self {
+        Self::new(
+            doc_id,
+            op_id,
+            CommentOpKind::Delete,
+            CommentRecord {
+                deleted: true,
+                ..CommentRecord::root(id, Vec::new(), "", "", "", 0)
+            },
+        )
+    }
+}
+
+/// The complete visible comment list of one document, sent after `Welcome` and
+/// after every catch-up. Replacement semantics: the client drops its local
+/// mirror and takes this list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentSnapshot {
+    pub doc_id: String,
+    pub comments: Vec<CommentRecord>,
+}
+
+impl CommentSnapshot {
+    pub fn new(doc_id: impl Into<String>, comments: Vec<CommentRecord>) -> Self {
+        Self {
+            doc_id: doc_id.into(),
+            comments,
+        }
+    }
+}
+
 /// Collaboration envelope. Document traffic stays an unmodified
 /// [`SyncMessage`] inside the `Sync` variant.
+///
+/// Variant order is append-only and pinned on both sides (`collabProtocol.ts`):
+/// `Join=0 Welcome=1 Presence=2 Leave=3 Sync=4 Commit=5 CommitAck=6 Comment=7
+/// CommentSnapshot=8`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollabMessage {
     Join(Join),
@@ -326,6 +567,12 @@ pub enum CollabMessage {
     Commit(CommitUpdate),
     /// Acknowledgement of one [`CollabMessage::Commit`] by its `update_id`.
     CommitAck(CommitAck),
+    /// One comment operation (client → server) or its canonical, stored result
+    /// (server → every subscriber, author included).
+    Comment(CommentChange),
+    /// Every visible comment of the document, sent after `Welcome` so a
+    /// reconnecting client can replace its local mirror.
+    CommentSnapshot(CommentSnapshot),
 }
 
 impl CollabMessage {
@@ -356,6 +603,19 @@ impl CollabMessage {
         CollabMessage::CommitAck(CommitAck::new(doc_id, update_id, state_vector))
     }
 
+    /// Convenience constructor for one comment operation.
+    pub fn comment(change: CommentChange) -> Self {
+        CollabMessage::Comment(change)
+    }
+
+    /// Convenience constructor for the comment snapshot of `doc_id`.
+    pub fn comment_snapshot(
+        doc_id: impl Into<String>,
+        comments: Vec<CommentRecord>,
+    ) -> Self {
+        CollabMessage::CommentSnapshot(CommentSnapshot::new(doc_id, comments))
+    }
+
     /// The document this frame is about, if any.
     pub fn doc_id(&self) -> Option<&str> {
         match self {
@@ -365,6 +625,8 @@ impl CollabMessage {
             CollabMessage::Leave(leave) => Some(leave.doc_id.as_str()),
             CollabMessage::Commit(commit) => Some(commit.doc_id.as_str()),
             CollabMessage::CommitAck(ack) => Some(ack.doc_id.as_str()),
+            CollabMessage::Comment(change) => Some(change.doc_id.as_str()),
+            CollabMessage::CommentSnapshot(snapshot) => Some(snapshot.doc_id.as_str()),
             CollabMessage::Sync(SyncMessage::Hello(hello)) => Some(hello.doc_id.as_str()),
             CollabMessage::Sync(SyncMessage::Subscribe(subscribe)) => {
                 Some(subscribe.doc_id.as_str())
@@ -416,12 +678,14 @@ impl CollabRole {
 /// Whether `role` may send `message`.
 ///
 /// Presence, join, leave, ping/pong and state-vector traffic are allowed to
-/// everyone; only an `Update` mutates the document and therefore requires a
-/// writer. Comments ride on `Update`, so the same rule covers "read-only people
-/// must never write" for comment creation, replies and resolution.
+/// everyone; an `Update`, an identified `Commit` and every comment operation
+/// mutate the document and therefore require a writer. A comment *snapshot* is
+/// server-to-client only, so no client — read-only or writer — may send one.
 pub fn frame_allowed(role: CollabRole, message: &CollabMessage) -> bool {
     match message {
         CollabMessage::Sync(SyncMessage::Update(_)) | CollabMessage::Commit(_) => role.can_write(),
+        CollabMessage::Comment(_) => role.can_write(),
+        CollabMessage::CommentSnapshot(_) => false,
         _ => true,
     }
 }
@@ -963,6 +1227,11 @@ fn clamp_chars(value: &str, max: usize) -> String {
     out
 }
 
+/// Whether a comment id is acceptable (letters, digits, `-`, `_`, `:`).
+pub fn valid_comment_id(id: &str) -> bool {
+    validate_id(id).is_ok()
+}
+
 // ---------------------------------------------------------------------------
 // Reconnect
 // ---------------------------------------------------------------------------
@@ -1360,6 +1629,25 @@ mod tests {
             writer,
             &CollabMessage::update("note", vec![0u8])
         ));
+        // N87: a comment operation is a writer-only frame; the snapshot is
+        // server-to-client only, so nobody may send one.
+        let comment = CollabMessage::comment(CommentChange::create(
+            "note",
+            1,
+            CommentRecord::root("c1", vec![1], "正文", "hi", "alice", 1),
+        ));
+        assert!(!frame_allowed(read_only, &comment));
+        assert!(frame_allowed(writer, &comment));
+        assert!(!frame_allowed(
+            read_only,
+            &CollabMessage::comment(CommentChange::resolve(
+                "note", 2, "c1", true
+            ))
+        ));
+        assert!(!frame_allowed(
+            writer,
+            &CollabMessage::comment_snapshot("note", vec![])
+        ));
         assert!(CollabRole::from_can_write(true).can_write());
         assert!(!CollabRole::from_can_write(false).can_write());
     }
@@ -1415,6 +1703,22 @@ mod tests {
             CollabMessage::ack("note", vec![4]),
             CollabMessage::commit("note", 17, vec![5, 6]),
             CollabMessage::commit_ack("note", 17, vec![7]),
+            CollabMessage::comment(CommentChange::create(
+                "note",
+                3,
+                CommentRecord::root(
+                    "c1-1",
+                    vec![0, 0, 0, 4],
+                    "引言",
+                    "这里需要补充",
+                    "alice",
+                    9,
+                ),
+            )),
+            CollabMessage::comment_snapshot(
+                "note",
+                vec![CommentRecord::root("c1-1", vec![1], "引言", "hi", "alice", 9)],
+            ),
             CollabMessage::Sync(SyncMessage::Ping { nonce: 8 }),
             CollabMessage::Sync(SyncMessage::Pong { nonce: 8 }),
         ];
@@ -1437,6 +1741,29 @@ mod tests {
         assert_eq!(variant(&CollabMessage::Sync(SyncMessage::Ping { nonce: 1 })), 4);
         assert_eq!(variant(&CollabMessage::commit("n", 1, vec![])), 5);
         assert_eq!(variant(&CollabMessage::commit_ack("n", 1, vec![])), 6);
+        // N87 appended the comment channel after every frozen variant.
+        assert_eq!(
+            variant(&CollabMessage::comment(CommentChange::resolve("n", 1, "c", true))),
+            7
+        );
+        assert_eq!(
+            variant(&CollabMessage::comment_snapshot("n", vec![])),
+            8
+        );
+        // The operation kind is its own pinned append-only order.
+        let kind = |kind: CommentOpKind| {
+            postcard::to_allocvec(&CommentChange::new(
+                "n",
+                1,
+                kind,
+                CommentRecord::root("c", vec![], "", "hi", "a", 0),
+            ))
+            .unwrap()
+        };
+        assert_eq!(kind(CommentOpKind::Create)[3], 0);
+        assert_eq!(kind(CommentOpKind::Reply)[3], 1);
+        assert_eq!(kind(CommentOpKind::Resolve)[3], 2);
+        assert_eq!(kind(CommentOpKind::Delete)[3], 3);
     }
 
     #[test]
@@ -1468,5 +1795,35 @@ mod tests {
         assert_ne!(comment_id(1, 10), comment_id(2, 10));
         assert_ne!(comment_id(1, 10), comment_id(1, 11));
         assert_eq!(comment_id(0xabc, 1), "cabc-1");
+    }
+
+    #[test]
+    fn comment_records_are_sanitized_and_validated() {
+        let ok = CommentRecord::root("c1", vec![0], "  正文  ", "  hi  ", "  ", 5)
+            .sanitized()
+            .unwrap();
+        assert_eq!(ok.author, "匿名");
+        assert_eq!(ok.body, "hi");
+        assert_eq!(ok.section, "正文");
+        assert_eq!(ok.updated_at_ms, 5);
+
+        let reply = CommentRecord::reply("c2", "c1", "yes", "bob", 6).sanitized().unwrap();
+        assert!(reply.parent_id.as_deref() == Some("c1"));
+        assert!(reply.anchor.is_empty());
+        assert!(!reply.is_root());
+
+        assert!(CommentRecord::root("bad id", vec![], "", "hi", "a", 0)
+            .sanitized()
+            .is_err());
+        assert!(CommentRecord::root("c1", vec![], "", "   ", "a", 0)
+            .sanitized()
+            .is_err());
+        let huge = "x".repeat(MAX_COMMENT_BODY + 1);
+        assert!(CommentRecord::root("c1", vec![], "", huge, "a", 0)
+            .sanitized()
+            .is_err());
+        assert!(valid_comment_id("c1-2_3:x"));
+        assert!(!valid_comment_id(""));
+        assert!(!valid_comment_id("has space"));
     }
 }

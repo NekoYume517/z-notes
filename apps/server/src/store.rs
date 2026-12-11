@@ -36,9 +36,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use znotes_sync::collab::CommentRecord;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -295,6 +296,35 @@ const MIGRATIONS: &[(i64, &str)] = &[
         ON key_envelopes (user_id, recipient_device_id, consumed_at);
     "#,
     ),
+    (
+        4,
+        r#"
+    -- Comment threads (N87). Comments are not document CRDT entries: the server
+    -- is their authority, so they live in their own table and are broadcast only
+    -- after they were written. `deleted` is a tombstone so a reconnect snapshot
+    -- can never resurrect a removed thread. The anchor bytes are opaque to the
+    -- server; `section` is the paragraph label quoted in the panel.
+    CREATE TABLE IF NOT EXISTS comments (
+        doc_id        TEXT NOT NULL,
+        id            TEXT NOT NULL,
+        parent_id     TEXT,
+        anchor        BLOB NOT NULL,
+        section       TEXT NOT NULL,
+        author        TEXT NOT NULL,
+        body          TEXT NOT NULL,
+        resolved      INTEGER NOT NULL DEFAULT 0,
+        deleted       INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (doc_id, id)
+    );
+
+    CREATE INDEX IF NOT EXISTS comments_by_doc
+        ON comments (doc_id, created_at_ms, id);
+    CREATE INDEX IF NOT EXISTS comments_by_parent
+        ON comments (doc_id, parent_id);
+    "#,
+    ),
 ];
 
 /// SQLite-backed store. Cloneable handle over one shared connection.
@@ -515,6 +545,123 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(u64::try_from(max).unwrap_or(0))
+    }
+
+    // ---- comments (N87) ---------------------------------------------------
+
+    /// Insert one comment row unless `(doc_id, id)` already exists.
+    ///
+    /// Returns `true` when a new row was written. A replay with the same id
+    /// (a duplicated frame) is a no-op, which keeps the channel idempotent
+    /// without an acknowledgement protocol: the canonical broadcast follows
+    /// either way.
+    pub fn insert_comment(&self, doc_id: &str, record: &CommentRecord) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "INSERT INTO comments
+                 (doc_id, id, parent_id, anchor, section, author, body,
+                  resolved, deleted, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(doc_id, id) DO NOTHING",
+            params![
+                doc_id,
+                record.id,
+                record.parent_id,
+                record.anchor,
+                record.section,
+                record.author,
+                record.body,
+                record.resolved as i64,
+                record.deleted as i64,
+                to_millis(record.created_at_ms),
+                to_millis(record.updated_at_ms),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// One stored comment, including a tombstone (`deleted = 1`).
+    pub fn get_comment(
+        &self,
+        doc_id: &str,
+        id: &str,
+    ) -> Result<Option<CommentRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, parent_id, anchor, section, author, body,
+                        resolved, deleted, created_at_ms, updated_at_ms
+                 FROM comments WHERE doc_id = ?1 AND id = ?2",
+                params![doc_id, id],
+                row_to_comment,
+            )
+            .optional()?)
+    }
+
+    /// Every *visible* comment of one document, oldest first.
+    ///
+    /// Tomstones are excluded: they exist so a snapshot cannot resurrect a
+    /// deleted thread, not so they are rendered.
+    pub fn list_comments(&self, doc_id: &str) -> Result<Vec<CommentRecord>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT id, parent_id, anchor, section, author, body,
+                    resolved, deleted, created_at_ms, updated_at_ms
+             FROM comments
+             WHERE doc_id = ?1 AND deleted = 0
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = statement.query_map(params![doc_id], row_to_comment)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Set a comment's resolution state; returns the updated row.
+    ///
+    /// `None` means there is no such (or only a deleted) comment for this
+    /// document, which the caller reports as a rejected operation.
+    pub fn set_comment_resolved(
+        &self,
+        doc_id: &str,
+        id: &str,
+        resolved: bool,
+        now_ms: u64,
+    ) -> Result<Option<CommentRecord>, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE comments SET resolved = ?3, updated_at_ms = ?4
+             WHERE doc_id = ?1 AND id = ?2 AND deleted = 0",
+            params![doc_id, id, resolved as i64, to_millis(now_ms)],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        drop(conn);
+        self.get_comment(doc_id, id)
+    }
+
+    /// Soft-delete a comment. The row stays so the deletion is durable and a
+    /// later snapshot cannot bring the thread back.
+    pub fn delete_comment(
+        &self,
+        doc_id: &str,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<Option<CommentRecord>, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE comments SET deleted = 1, updated_at_ms = ?3
+             WHERE doc_id = ?1 AND id = ?2",
+            params![doc_id, id, to_millis(now_ms)],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        drop(conn);
+        self.get_comment(doc_id, id)
     }
 
     // ---- encrypted archives (N69) -----------------------------------------
@@ -1350,6 +1497,30 @@ pub enum RefreshOutcome {
     Reused { user_id: String, device_id: String },
 }
 
+/// Unix milliseconds as a SQLite `INTEGER` (clamped).
+fn to_millis(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+fn row_to_comment(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommentRecord> {
+    let resolved: i64 = row.get(6)?;
+    let deleted: i64 = row.get(7)?;
+    let created_at_ms: i64 = row.get(8)?;
+    let updated_at_ms: i64 = row.get(9)?;
+    Ok(CommentRecord {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        anchor: row.get(2)?,
+        section: row.get(3)?,
+        author: row.get(4)?,
+        body: row.get(5)?,
+        resolved: resolved != 0,
+        deleted: deleted != 0,
+        created_at_ms: u64::try_from(created_at_ms).unwrap_or(0),
+        updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
+    })
+}
+
 fn is_unique_violation(err: &rusqlite::Error) -> bool {
     matches!(
         err,
@@ -1519,5 +1690,45 @@ mod tests {
         store.ping().unwrap();
         let err = Store::open("postgres://localhost/znotes").unwrap_err();
         assert!(matches!(err, StoreError::Unsupported(_)));
+    }
+
+    #[test]
+    fn comments_roundtrip_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("comments.sqlite");
+        let root = CommentRecord::root("c1", vec![0, 0, 0, 4], "引言", "补充一下", "alice", 10);
+        let reply = CommentRecord::reply("c2", "c1", "好的", "bob", 11);
+        {
+            let store = Store::open_sqlite(&path).unwrap();
+            assert!(store.insert_comment("note-1", &root).unwrap());
+            // Replaying the same id is a no-op, not a duplicate or an error.
+            assert!(!store.insert_comment("note-1", &root).unwrap());
+            assert!(store.insert_comment("note-1", &reply).unwrap());
+            assert_eq!(store.list_comments("note-1").unwrap().len(), 2);
+
+            let resolved = store
+                .set_comment_resolved("note-1", "c1", true, 20)
+                .unwrap()
+                .expect("row resolved");
+            assert!(resolved.resolved);
+            assert_eq!(resolved.updated_at_ms, 20);
+            // The same id in another document is a different row.
+            assert!(store.insert_comment("note-2", &root).unwrap());
+            assert!(store.get_comment("note-2", "c1").unwrap().is_some());
+        }
+
+        let store = Store::open_sqlite(&path).unwrap();
+        let listed = store.list_comments("note-1").unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].resolved);
+        assert_eq!(listed[1].parent_id.as_deref(), Some("c1"));
+        assert_eq!(listed[1].body, "好的");
+
+        // A tombstone leaves the snapshot but stays stored.
+        assert!(store.delete_comment("note-1", "c2", 30).unwrap().is_some());
+        assert_eq!(store.list_comments("note-1").unwrap().len(), 1);
+        assert!(store.get_comment("note-1", "c2").unwrap().unwrap().deleted);
+        assert!(store.set_comment_resolved("note-1", "c2", true, 31).unwrap().is_none());
+        assert!(store.delete_comment("note-1", "missing", 32).unwrap().is_none());
     }
 }

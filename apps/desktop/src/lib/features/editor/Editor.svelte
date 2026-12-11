@@ -114,18 +114,22 @@
   // mirror and the comment replica; this component feeds it the local
   // selection (as ProseMirror positions) and renders what comes back.
   import RemoteCursors from '../collab/RemoteCursors.svelte';
+  import CommentThreads from '../collab/CommentThreads.svelte';
   import { CollabSession, type CollabRoomConfig } from '../collab/collabSession';
   import { tauriCollabBridge, type CollabHostBridge } from '../collab/collabBridge';
   import {
     clampSelection,
     decodeCursor,
+    decodePosition,
     docRemapper,
     encodeCursor,
+    encodePosition,
     sectionForPos,
   } from '../collab/cursorAnchor';
   import {
     collabStateLabel,
     type CollabState,
+    type CommentThread,
     type Presence,
   } from '../collab/collabModel';
 
@@ -234,8 +238,13 @@
      overlay and the reconnect banner re-render on every change. */
   let collabSession = $state<CollabSession | null>(null);
   let collabPresence = $state<Presence[]>([]);
+  let collabThreads = $state<CommentThread[]>([]);
   let collabStateValue = $state<CollabState>('idle');
   let collabTick = $state(0);
+  /** Whether the comment rail is on screen (N87). */
+  let collabPanelOpen = $state(false);
+  /** The thread whose marker was last clicked, for a visible highlight. */
+  let focusedThreadId = $state<string | null>(null);
   let collabUnsub: (() => void) | null = null;
   /** Set once the ProseMirror view exists; the room effect waits for it. */
   let viewReady = $state(false);
@@ -250,6 +259,16 @@
    */
   let remoteApplyInFlight = false;
   const collabRole = $derived(collabSession ? collabSession.role : 'read');
+  /**
+   * Whether the "new comment" entry may do anything: a writer on a live room.
+   * A read-only share gets no creation entry at all, and a disconnected room
+   * cannot accept one (nothing is queued).
+   */
+  const collabCanComment = $derived(
+    collabSession !== null &&
+      collabRole === 'write' &&
+      (collabStateValue === 'online' || collabStateValue === 'syncing'),
+  );
   const collabStatusLabel = $derived(
     collabStateValue === 'offline' || collabStateValue === 'connecting'
       ? '重连中…'
@@ -821,8 +840,67 @@
   function applyCollabSnapshot(session: CollabSession): void {
     const snapshot = session.snapshot;
     collabPresence = snapshot.presence.slice();
+    collabThreads = snapshot.threads.slice();
     collabStateValue = snapshot.state;
     collabTick += 1;
+  }
+
+  /**
+   * Where a thread's marker sits in the body (N87).
+   *
+   * The anchor is the ProseMirror position captured when the thread was
+   * created; the session remaps every anchor through each local edit mapping
+   * and through the text remap after a remote fold-in, so the marker follows
+   * its sentence. A resolved thread keeps no marker (its row stays in the
+   * panel).
+   */
+  function commentMarkerPoint(thread: CommentThread): { left: number; top: number } | null {
+    void collabTick;
+    const v = view;
+    if (!v || thread.root.resolved || thread.root.deleted) return null;
+    const pos = decodePosition(thread.root.anchor);
+    if (pos === null) return null;
+    return domPointAt(Math.max(0, Math.min(v.state.doc.content.size, pos)));
+  }
+
+  function toggleCommentPanel(): void {
+    if (!collabSession) return;
+    collabPanelOpen = !collabPanelOpen;
+  }
+
+  /** Create a thread at the current selection (write + connected only). */
+  async function addCommentAtSelection(): Promise<void> {
+    const v = view;
+    const session = collabSession;
+    if (!v || !session || !collabCanComment) return;
+    const { from } = v.state.selection;
+    const section = sectionForPos(v.state.doc, from);
+    const values = await askPrompt({
+      title: '添加评论',
+      label: '评论内容',
+      placeholder: '写点什么…',
+      confirmLabel: '发布',
+    });
+    if (values === null) return;
+    const body = (values[0] ?? '').trim();
+    if (body.length === 0) return;
+    const created = session.addComment(encodePosition(from), body, section);
+    if (created === null) {
+      showNotice({ severity: 'error', message: '评论没有发出：协作连接已断开' });
+      return;
+    }
+    collabPanelOpen = true;
+  }
+
+  function replyToThread(rootId: string, body: string): void {
+    const created = collabSession?.reply(rootId, body);
+    if (collabSession && created === null) {
+      showNotice({ severity: 'error', message: '回复没有发出：协作连接已断开' });
+    }
+  }
+
+  function resolveThread(rootId: string, resolved: boolean): void {
+    collabSession?.resolve(rootId, resolved);
   }
 
   /**
@@ -862,6 +940,9 @@
     collabSession = null;
     session?.dispose();
     collabPresence = [];
+    collabThreads = [];
+    collabPanelOpen = false;
+    focusedThreadId = null;
     collabStateValue = 'idle';
     collabTick += 1;
     if (view) view.setProps({ editable: () => true });
@@ -1217,6 +1298,28 @@
         >{item.glyph}</button>
       {/each}
     {/each}
+    {#if collabSession}
+      <span class="znote-toolbar-divider" aria-hidden="true"></span>
+      {#if collabCanComment}
+        <button
+          type="button"
+          class="znote-tool"
+          data-role="comment-add"
+          aria-label="添加评论"
+          title="添加评论"
+          onclick={() => void addCommentAtSelection()}
+        >💬＋</button>
+      {/if}
+      <button
+        type="button"
+        class="znote-tool collab-toggle"
+        data-role="comment"
+        aria-label="评论"
+        aria-pressed={collabPanelOpen}
+        title="评论"
+        onclick={toggleCommentPanel}
+      >💬<span class="comment-count">{collabThreads.length}</span></button>
+    {/if}
   </div>
 
   {#if largeNoticeVisible}
@@ -1285,11 +1388,38 @@
       {/if}
       {#key collabTick}
         <RemoteCursors presence={collabPresence} positions={remotePoint} />
+        {#each collabThreads as thread (thread.root.id)}
+          {@const point = commentMarkerPoint(thread)}
+          {#if point}
+            <button
+              type="button"
+              class="comment-marker"
+              class:focused={focusedThreadId === thread.root.id}
+              data-comment-id={thread.root.id}
+              aria-label={`查看评论：${thread.root.body}`}
+              title={thread.root.section || thread.root.body}
+              style:left="{point.left}px"
+              style:top="{point.top}px"
+              onclick={() => {
+                focusedThreadId = thread.root.id;
+                collabPanelOpen = true;
+              }}
+            ></button>
+          {/if}
+        {/each}
       {/key}
-      <!-- N86: comments stay local until the server can accept them (N87);
-           this label is deliberately not a control. -->
-      <span class="collab-soon" role="note">评论即将可用</span>
     </div>
+  {/if}
+
+  {#if collabSession && collabPanelOpen}
+    <aside class="collab-panel" aria-label="评论面板">
+      <CommentThreads
+        threads={collabThreads}
+        role={collabRole}
+        onreply={replyToThread}
+        onresolve={resolveThread}
+      />
+    </aside>
   {/if}
 
   {#if linkMenu.open && linkMenu.items.length > 0}
@@ -1423,17 +1553,43 @@
     pointer-events: none;
   }
 
-  /* N86: comments are not on the wire yet; the note is a label, not a button. */
-  .collab-soon {
+  /* N87: an anchored thread shows a small marker in the body. */
+  .comment-marker {
     position: absolute;
-    right: var(--space-3);
-    bottom: var(--space-3);
-    padding: var(--space-1) var(--space-2);
-    border-radius: var(--radius-control);
-    background: var(--color-surface);
+    width: 12px;
+    height: 12px;
+    padding: 0;
+    border: 2px solid var(--color-accent, #2563eb);
+    border-radius: 50%;
+    background: var(--color-surface, #fff);
+    transform: translate(-16px, 2px);
+    pointer-events: auto;
+    cursor: pointer;
+  }
+
+  .comment-marker.focused {
+    background: var(--color-accent, #2563eb);
+  }
+
+  .collab-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    width: min(320px, 45%);
+    overflow-y: auto;
+    padding: var(--space-3);
+    border-left: var(--border-width) solid var(--color-border);
+    background: var(--color-bg);
+  }
+
+  .comment-count {
+    margin-left: 2px;
+    font-size: 0.6875rem;
     color: var(--color-text-muted);
-    font-size: var(--text-sm);
-    pointer-events: none;
   }
 
   .znote-toolbar {

@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { CommentStore, applyCommentOp, decodeCommentOp, encodeCommentOp } from './commentStore';
-import type { CommentOp } from './commentStore';
+import { CommentStore, mergeCommentRecord, replaceComments } from './commentStore';
 import type { Comment } from './collabModel';
 import { encodePosition } from './cursorAnchor';
 
@@ -10,89 +9,99 @@ function comment(id: string, overrides: Partial<Comment> = {}): Comment {
     id,
     parentId: null,
     anchor: encodePosition(5),
+    section: '正文',
     body: id,
     author: 'alice',
     createdAtMs: 1_000,
+    updatedAtMs: 1_000,
     resolved: false,
     deleted: false,
     ...overrides,
   };
 }
 
-describe('comment operation codec', () => {
-  it('round-trips an upsert with the anchor bytes intact', () => {
-    const op: CommentOp = { kind: 'upsert', comment: comment('root') };
-    expect(decodeCommentOp(encodeCommentOp(op))).toEqual(op);
-  });
-
-  it('round-trips resolve and delete operations', () => {
-    expect(decodeCommentOp(encodeCommentOp({ kind: 'resolve', id: 'r', resolved: true }))).toEqual({
-      kind: 'resolve',
-      id: 'r',
-      resolved: true,
-    });
-    expect(decodeCommentOp(encodeCommentOp({ kind: 'delete', id: 'r' }))).toEqual({
-      kind: 'delete',
-      id: 'r',
-    });
-  });
-
-  it('rejects malformed payloads', () => {
-    expect(() => decodeCommentOp(new TextEncoder().encode('not json'))).toThrow();
-    expect(() => decodeCommentOp(new TextEncoder().encode('{"k":"nope"}'))).toThrow();
-    expect(() => decodeCommentOp(new TextEncoder().encode('{"k":"upsert","c":null}'))).toThrow();
-  });
-});
-
-describe('applyCommentOp', () => {
+describe('mergeCommentRecord', () => {
   it('adds a root, a reply, resolves, and is idempotent on replay', () => {
-    let comments = applyCommentOp([], { kind: 'upsert', comment: comment('root') });
+    let comments = mergeCommentRecord([], comment('root'));
     expect(comments.map((c) => c.id)).toEqual(['root']);
 
-    comments = applyCommentOp(comments, {
-      kind: 'upsert',
-      comment: comment('reply', { parentId: 'root', createdAtMs: 2_000 }),
-    });
+    comments = mergeCommentRecord(comments, comment('reply', { parentId: 'root', createdAtMs: 2_000 }));
     expect(comments).toHaveLength(2);
 
-    const resolved = applyCommentOp(comments, { kind: 'resolve', id: 'root', resolved: true });
+    const resolved = mergeCommentRecord(
+      comments,
+      comment('root', { resolved: true, updatedAtMs: 3_000 }),
+    );
     expect(resolved.find((c) => c.id === 'root')?.resolved).toBe(true);
 
-    // Replaying the same resolve changes nothing (same array identity).
-    expect(applyCommentOp(resolved, { kind: 'resolve', id: 'root', resolved: true })).toBe(resolved);
-    // An unrelated resolve also leaves the array untouched.
-    expect(applyCommentOp(resolved, { kind: 'resolve', id: 'missing', resolved: true })).toBe(
+    // Replaying the same canonical record changes nothing (same identity).
+    expect(mergeCommentRecord(resolved, comment('root', { resolved: true, updatedAtMs: 3_000 }))).toBe(
+      resolved,
+    );
+    // An unrelated record leaves the array untouched.
+    expect(mergeCommentRecord(resolved, comment('missing', { createdAtMs: 9_000 }))).not.toBe(
       resolved,
     );
   });
 
-  it('replaces an existing record on upsert by id', () => {
-    const first = applyCommentOp([], { kind: 'upsert', comment: comment('root', { body: 'old' }) });
-    const second = applyCommentOp(first, {
-      kind: 'upsert',
-      comment: comment('root', { body: 'new' }),
-    });
+  it('replaces a record on a newer update and keeps creation order', () => {
+    const first = mergeCommentRecord([], comment('root', { body: 'old' }));
+    const second = mergeCommentRecord(first, comment('root', { body: 'new', updatedAtMs: 2_000 }));
     expect(second).toHaveLength(1);
     expect(second[0].body).toBe('new');
+
+    const withEarlier = mergeCommentRecord(
+      second,
+      comment('earlier', { createdAtMs: 500 }),
+    );
+    expect(withEarlier.map((c) => c.id)).toEqual(['earlier', 'root']);
+  });
+
+  it('never lets a stale frame undo a newer resolve or delete', () => {
+    const resolved = [comment('root', { resolved: true, updatedAtMs: 5_000 })];
+    expect(mergeCommentRecord(resolved, comment('root', { updatedAtMs: 4_000 }))).toBe(resolved);
+
+    const deleted = [comment('root', { deleted: true, updatedAtMs: 5_000 })];
+    // Same timestamp, no delete bit: the tombstone still wins.
+    expect(mergeCommentRecord(deleted, comment('root', { updatedAtMs: 5_000 }))).toBe(deleted);
+  });
+});
+
+describe('replaceComments', () => {
+  it('takes the server snapshot and detects a replay', () => {
+    const snapshot = [comment('root'), comment('reply', { parentId: 'root', createdAtMs: 2_000 })];
+    const replaced = replaceComments([], snapshot);
+    expect(replaced.map((c) => c.id)).toEqual(['root', 'reply']);
+    expect(replaceComments(replaced, snapshot)).toBe(replaced);
+    // A local record the server does not know is dropped: the server is the
+    // authority, not a merge partner.
+    expect(replaceComments([comment('phantom')], snapshot).map((c) => c.id)).toEqual([
+      'root',
+      'reply',
+    ]);
   });
 });
 
 describe('CommentStore', () => {
-  it('notifies once per real change and ignores malformed updates', () => {
+  it('notifies once per real change', () => {
     const store = new CommentStore();
     const listener = vi.fn();
     store.subscribe(listener);
 
-    expect(store.apply(encodeCommentOp({ kind: 'upsert', comment: comment('root') }))).toBe(true);
+    expect(store.upsert(comment('root'))).toBe(true);
     expect(listener).toHaveBeenCalledTimes(1);
 
-    expect(store.apply(new TextEncoder().encode('garbage'))).toBe(false);
+    expect(store.upsert(comment('root'))).toBe(false);
     expect(listener).toHaveBeenCalledTimes(1);
+
+    expect(store.replaceAll([comment('root')])).toBe(false);
+    expect(store.replaceAll([comment('root'), comment('reply', { parentId: 'root' })])).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(2);
   });
 
   it('remaps anchors through an edit without touching other fields', () => {
     const store = new CommentStore();
-    store.applyOp({ kind: 'upsert', comment: comment('root', { anchor: encodePosition(10) }) });
+    store.upsert(comment('root', { anchor: encodePosition(10) }));
     store.remapAnchors((pos) => pos + 3);
     expect(store.snapshot[0].anchor).toEqual(encodePosition(13));
     expect(store.snapshot[0].body).toBe('root');
@@ -100,11 +109,8 @@ describe('CommentStore', () => {
 
   it('clears on teardown', () => {
     const store = new CommentStore();
-    store.applyOp({ kind: 'upsert', comment: comment('root') });
+    store.upsert(comment('root'));
     store.clear();
     expect(store.snapshot).toHaveLength(0);
   });
 });
-
-
-

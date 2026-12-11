@@ -1,23 +1,28 @@
 /**
- * Collaboration session client (N32).
+ * Collaboration session client (N32 / N87).
  *
- * Owns the WebSocket connection state, the presence mirror and the comment
- * update outbox. Everything is injectable (transport factory and clock) so the
- * reconnect and read-only rules are unit-tested without a browser.
+ * Owns the WebSocket connection state, the presence mirror and the wire for
+ * comment operations.
  *
  * Design notes:
  *
- * * Document updates (comment creation / replies / resolution are `yrs`
- *   updates) are queued in a FIFO outbox and sent as `CollabMessage::Commit`
- *   frames carrying a per-connection `updateId`. The server answers each one
- *   with a `CommitAck` naming that id, so an ack removes exactly the entry it
- *   confirms; a socket lost between two acks therefore replays only the
- *   unconfirmed entries. The update itself is an unmodified `SyncMessage`
- *   payload (`yrs` update bytes), so re-sending stays idempotent.
+ * * Document updates are queued in a FIFO outbox and sent as
+ *   `CollabMessage::Commit` frames carrying a per-connection `updateId`. The
+ *   server answers each one with a `CommitAck` naming that id, so an ack removes
+ *   exactly the entry it confirms; a socket lost between two acks therefore
+ *   replays only the unconfirmed entries. (The N86 editor writes its document
+ *   through `/sync`; this path stays available and is not used for comments.)
+ * * Comments never enter that outbox. A comment operation is sent **once** as
+ *   its own `CollabMessage::Comment` frame; the server broadcasts the canonical
+ *   stored record back (to the author too), and a rejected operation closes the
+ *   socket with `1008`. Nothing is queued, so a rejection can never become a
+ *   resend loop: the comment replica is rebuilt from the server snapshot on the
+ *   next connection.
  * * `Welcome` is authoritative: remote cursors missing from it are gone.
  *   A new room epoch additionally tells the client its cached snapshot is
  *   stale, so presence is dropped before the fresh list is applied.
- * * A `read` role never puts an update on the wire, even while offline.
+ * * A `read` role never puts an update or a comment on the wire, even while
+ *   offline.
  */
 
 import {
@@ -37,11 +42,15 @@ import {
 import {
   decodeCollabMessage,
   encodeCollabMessage,
+  commentMessage,
   joinMessage,
   type CollabMessage,
+  type CommentOpKind,
+  type CommentRecord,
   type SyncMessage,
 } from './collabProtocol';
 import { COLLAB_VERSION } from './collabModel';
+import type { Comment } from './collabModel';
 
 /** The transport surface the client needs; a WebSocket or a test double. */
 export interface CollabTransport {
@@ -104,6 +113,10 @@ export interface CollabClientOptions {
   stateVector: () => Uint8Array;
   /** Apply an incoming document update to the local document. */
   onUpdate: (update: Uint8Array) => void;
+  /** One canonical comment record broadcast by the server (N87). */
+  onComment?: (record: Comment) => void;
+  /** The server's full visible comment list after Welcome / catch-up (N87). */
+  onCommentSnapshot?: (records: readonly Comment[]) => void;
   transportFactory?: TransportFactory;
   now?: () => number;
   /** Reconnect automatically after an unexpected close (default true). */
@@ -218,6 +231,8 @@ export class CollabClient {
   /** Wire update ids awaiting a `CommitAck`, mapped to their outbox entry id. */
   private inFlight = new Map<number, string>();
   private nextUpdateId = 1;
+  /** Observational id attached to each comment operation (never a retry key). */
+  private nextCommentOpId = 1;
   private lastCursor: CursorPosition | null = null;
   private lastSection = '';
   private stateValue: CollabState = 'idle';
@@ -424,10 +439,29 @@ export class CollabClient {
   }
 
   /**
+   * Send one comment operation (create / reply / resolve / delete).
+   *
+   * Returns whether it was put on the wire. Unlike {@link submitUpdate} this
+   * never queues: before the handshake (or while offline) nothing is sent and
+   * `false` is returned, so the UI can say "connect first" instead of pretending
+   * the comment exists. A server rejection closes the socket with `1008`; the
+   * operation was already sent once and is not repeated.
+   */
+  sendComment(op: CommentOpKind, record: CommentRecord): boolean {
+    if (!canWrite(this.options.role)) throw new CollabReadOnlyError();
+    if (!this.transport || !this.hasWelcomed) return false;
+    const opId = this.nextCommentOpId;
+    this.nextCommentOpId += 1;
+    this.transport.send(encodeCollabMessage(commentMessage(this.options.docId, opId, op, record)));
+    return true;
+  }
+
+  /**
    * Queue a comment CRDT update for upload.
    *
-   * Throws {@link CollabReadOnlyError} for a read-only session *before* anything
-   * is queued or sent: the local UI must not pretend the write happened.
+   * Retained for the identified document-update path (see the module docs); the
+   * comment channel must never use it. Throws {@link CollabReadOnlyError} for a
+   * read-only session *before* anything is queued or sent.
    */
   submitUpdate(id: string, update: Uint8Array): void {
     if (!canWrite(this.options.role)) throw new CollabReadOnlyError();
@@ -482,6 +516,16 @@ export class CollabClient {
         break;
       case 'commitAck':
         this.handleCommitAck(message.updateId);
+        break;
+      case 'comment':
+        this.options.onComment?.(message.record);
+        this.lastSyncedAtValue = this.now();
+        this.notify();
+        break;
+      case 'commentSnapshot':
+        this.options.onCommentSnapshot?.(message.comments);
+        this.lastSyncedAtValue = this.now();
+        this.notify();
         break;
       case 'commit':
         // Server-to-client traffic never carries identified client updates.
@@ -677,6 +721,9 @@ function messageDocId(message: CollabMessage): string | null {
     case 'leave':
     case 'commit':
     case 'commitAck':
+      return message.docId;
+    case 'comment':
+    case 'commentSnapshot':
       return message.docId;
     case 'presence':
       return message.presence.docId;

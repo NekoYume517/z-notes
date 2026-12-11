@@ -1,135 +1,85 @@
 /**
- * Comment replica for the collaboration room (N86).
+ * Comment replica for the collaboration room (N87).
  *
- * Comments are anchored into the note like a CRDT map entry: a root carries a
- * document anchor, replies point at their root, and resolution is a field
- * toggle. The Rust core keeps the authoritative map inside the note's `yrs`
- * document; on the desktop this store is the local replica, and each change is
- * an application update carried in the existing `Commit` envelope. The wire
- * envelope and postcard codec are reused unchanged; this module only defines
- * the payload of a comment operation.
+ * The server is the authority for comments: it stores them, validates the
+ * caller's permission and broadcasts the canonical record; on join (and after a
+ * catch-up) it sends the whole visible list as a snapshot. This store is the
+ * client's mirror of exactly that list — there is no local write path and no
+ * outbox, so a rejected operation can never be queued and replayed.
  *
- * Every operation is idempotent by comment id, so a replayed update after a
- * reconnect neither duplicates a thread nor flips a resolution back.
+ * Anchors are opaque to the server. The editor stores the ProseMirror document
+ * position of the commented text and moves it through each transaction mapping
+ * (and through the text remap after a remote edit), so a thread follows its
+ * sentence while the document changes.
  */
 
 import type { Comment } from './collabModel';
-import { encodePosition, decodePosition, type PositionMapper } from './cursorAnchor';
+import { decodePosition, encodePosition, type PositionMapper } from './cursorAnchor';
 
-export type CommentOpKind = 'upsert' | 'resolve' | 'delete';
-
-/** One replicated comment change. */
-export interface CommentOp {
-  kind: CommentOpKind;
-  /** Full record for `upsert` (root creation or reply). */
-  comment?: Comment;
-  /** Target id for `resolve` / `delete`. */
-  id?: string;
-  /** New resolution state for `resolve`. */
-  resolved?: boolean;
+function orderKey(comment: Comment): string {
+  // Deterministic display order: creation time, then id.
+  return `${String(comment.createdAtMs).padStart(16, '0')}\u0000${comment.id}`;
 }
 
-const OP_KINDS: readonly CommentOpKind[] = ['upsert', 'resolve', 'delete'];
-
-function encodeAnchor(anchor: Uint8Array): number[] {
-  return Array.from(anchor);
-}
-
-/**
- * Encode one comment operation.
- *
- * A compact JSON payload is enough: it is carried as an opaque application
- * update inside `Commit`, and both desktop replicas read the same shape. It is
- * never handed to the Rust core as a document update.
- */
-export function encodeCommentOp(op: CommentOp): Uint8Array {
-  const payload = {
-    k: op.kind,
-    c: op.comment
-      ? { ...op.comment, anchor: encodeAnchor(op.comment.anchor) }
-      : null,
-    i: op.id ?? null,
-    r: op.resolved ?? null,
-  };
-  return new TextEncoder().encode(JSON.stringify(payload));
-}
-
-/** Decode a comment operation, rejecting anything malformed. */
-export function decodeCommentOp(bytes: Uint8Array): CommentOp {
-  const raw: unknown = JSON.parse(new TextDecoder().decode(bytes));
-  if (!raw || typeof raw !== 'object') throw new Error('comment op is not an object');
-  const record = raw as { k?: unknown; c?: unknown; i?: unknown; r?: unknown };
-  const kind = record.k as CommentOpKind;
-  if (!OP_KINDS.includes(kind)) throw new Error(`unknown comment op ${String(kind)}`);
-  if (kind === 'upsert') {
-    const comment = decodeComment(record.c);
-    if (!comment) throw new Error('upsert without a comment record');
-    return { kind, comment };
-  }
-  if (typeof record.i !== 'string') throw new Error('comment op without an id');
-  if (kind === 'resolve') {
-    return { kind, id: record.i, resolved: record.r === true };
-  }
-  return { kind, id: record.i };
-}
-
-function decodeComment(value: unknown): Comment | null {
-  if (!value || typeof value !== 'object') return null;
-  const c = value as Record<string, unknown>;
-  if (typeof c.id !== 'string') return null;
-  const anchor = Array.isArray(c.anchor) ? Uint8Array.from(c.anchor as number[]) : new Uint8Array();
-  return {
-    id: c.id,
-    parentId: typeof c.parentId === 'string' ? c.parentId : null,
-    anchor,
-    body: typeof c.body === 'string' ? c.body : '',
-    author: typeof c.author === 'string' ? c.author : '',
-    createdAtMs: typeof c.createdAtMs === 'number' ? c.createdAtMs : 0,
-    resolved: c.resolved === true,
-    deleted: c.deleted === true,
-  };
+function sameComment(a: Comment, b: Comment): boolean {
+  return (
+    a.id === b.id &&
+    a.parentId === b.parentId &&
+    a.section === b.section &&
+    a.body === b.body &&
+    a.author === b.author &&
+    a.resolved === b.resolved &&
+    a.deleted === b.deleted &&
+    a.createdAtMs === b.createdAtMs &&
+    a.updatedAtMs === b.updatedAtMs &&
+    a.anchor.length === b.anchor.length &&
+    a.anchor.every((byte, index) => byte === b.anchor[index])
+  );
 }
 
 /**
- * Merge one operation into a comment list.
+ * Merge one canonical record into a comment list.
  *
- * Returns the *same* array when nothing changed, so callers can detect a
- * replayed update cheaply. Upserts replace by id (creation, reply edits),
- * resolve toggles one record, delete marks a tombstone.
+ * Returns the *same* array when nothing changed, so a replay is cheap to
+ * detect. The newest `updatedAtMs` wins; a tombstone is never undone by an
+ * older frame, and an equal-timestamp non-delete never resurrects a delete.
  */
-export function applyCommentOp(comments: readonly Comment[], op: CommentOp): readonly Comment[] {
-  switch (op.kind) {
-    case 'upsert': {
-      const incoming = op.comment;
-      if (!incoming) return comments;
-      const index = comments.findIndex((comment) => comment.id === incoming.id);
-      if (index === -1) return [...comments, incoming];
-      const next = comments.slice();
-      next[index] = { ...comments[index], ...incoming };
-      return next;
-    }
-    case 'resolve': {
-      let changed = false;
-      const next = comments.map((comment) => {
-        if (comment.id !== op.id || comment.resolved === (op.resolved === true)) return comment;
-        changed = true;
-        return { ...comment, resolved: op.resolved === true };
-      });
-      return changed ? next : comments;
-    }
-    case 'delete': {
-      let changed = false;
-      const next = comments.map((comment) => {
-        if (comment.id !== op.id || comment.deleted) return comment;
-        changed = true;
-        return { ...comment, deleted: true };
-      });
-      return changed ? next : comments;
-    }
+export function mergeCommentRecord(
+  comments: readonly Comment[],
+  record: Comment,
+): readonly Comment[] {
+  const index = comments.findIndex((comment) => comment.id === record.id);
+  if (index === -1) {
+    return [...comments, record].sort((a, b) =>
+      orderKey(a) < orderKey(b) ? -1 : orderKey(a) > orderKey(b) ? 1 : 0,
+    );
   }
+  const existing = comments[index];
+  if (existing.updatedAtMs > record.updatedAtMs) return comments;
+  if (record.updatedAtMs === existing.updatedAtMs && existing.deleted && !record.deleted) {
+    return comments;
+  }
+  if (sameComment(existing, record)) return comments;
+  const next = comments.slice();
+  next[index] = record;
+  return next;
 }
 
-/** The local comment replica: an observable, idempotent comment list. */
+/** Replace the whole list with the server snapshot (idempotent). */
+export function replaceComments(
+  comments: readonly Comment[],
+  snapshot: readonly Comment[],
+): readonly Comment[] {
+  const next = snapshot
+    .slice()
+    .sort((a, b) => (orderKey(a) < orderKey(b) ? -1 : orderKey(a) > orderKey(b) ? 1 : 0));
+  if (next.length === comments.length && next.every((comment, index) => sameComment(comment, comments[index]))) {
+    return comments;
+  }
+  return next;
+}
+
+/** The local mirror of the server's comment list. */
 export class CommentStore {
   private comments: readonly Comment[] = [];
   private readonly listeners = new Set<() => void>();
@@ -143,24 +93,21 @@ export class CommentStore {
     return () => this.listeners.delete(listener);
   }
 
-  /** Apply a wire update; malformed payloads are ignored, not thrown. */
-  apply(bytes: Uint8Array): boolean {
-    let op: CommentOp;
-    try {
-      op = decodeCommentOp(bytes);
-    } catch {
-      return false;
-    }
-    return this.applyOp(op);
-  }
-
-  /** Apply a decoded operation locally and notify observers on change. */
-  applyOp(op: CommentOp): boolean {
-    const next = applyCommentOp(this.comments, op);
+  private commit(next: readonly Comment[]): boolean {
     if (next === this.comments) return false;
     this.comments = next;
     for (const listener of this.listeners) listener();
     return true;
+  }
+
+  /** Apply one canonical record broadcast by the server. */
+  upsert(record: Comment): boolean {
+    return this.commit(mergeCommentRecord(this.comments, record));
+  }
+
+  /** Replace the mirror with the server's snapshot (after Welcome/catch-up). */
+  replaceAll(records: readonly Comment[]): boolean {
+    return this.commit(replaceComments(this.comments, records));
   }
 
   /** Shift every anchor through a local edit mapping. */
@@ -174,18 +121,10 @@ export class CommentStore {
       changed = true;
       return { ...comment, anchor: encodePosition(moved) };
     });
-    if (changed) {
-      this.comments = next;
-      for (const listener of this.listeners) listener();
-    }
+    if (changed) this.commit(next);
   }
 
   clear(): void {
-    if (this.comments.length === 0) return;
-    this.comments = [];
-    for (const listener of this.listeners) listener();
+    this.commit([]);
   }
 }
-
-
-

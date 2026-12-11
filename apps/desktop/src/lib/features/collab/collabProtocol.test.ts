@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   CollabCodecError,
+  commentMessage,
   decodeCollabMessage,
   encodeCollabMessage,
   joinMessage,
   type CollabMessage,
+  type CommentRecord,
 } from './collabProtocol';
 import type { Presence } from './collabModel';
 
@@ -16,6 +18,19 @@ const remote: Presence = {
   cursor: { anchor: new Uint8Array([1, 2]), head: new Uint8Array([1, 2]) },
   section: '正文',
   atMs: 1_700,
+};
+
+const record: CommentRecord = {
+  id: 'c1-1',
+  parentId: null,
+  anchor: new Uint8Array([0, 0, 0, 4]),
+  section: '引言',
+  author: 'alice',
+  body: '这里需要补充',
+  resolved: false,
+  deleted: false,
+  createdAtMs: 1_000,
+  updatedAtMs: 1_000,
 };
 
 describe('collab postcard codec', () => {
@@ -51,6 +66,23 @@ describe('collab postcard codec', () => {
         }),
       ),
     ).toEqual([6, 1, 110, 3, 1, 6]);
+    // Comment = 7, doc "n", op id 2, kind create = 0, record follows.
+    const commentBytes = Array.from(
+      encodeCollabMessage(commentMessage('n', 2, 'create', { ...record, id: 'r', anchor: new Uint8Array() })),
+    );
+    expect(commentBytes.slice(0, 5)).toEqual([7, 1, 110, 2, 0]);
+    // CommentSnapshot = 8, doc "n", no comments.
+    expect(
+      Array.from(encodeCollabMessage({ kind: 'commentSnapshot', docId: 'n', comments: [] })),
+    ).toEqual([8, 1, 110, 0]);
+  });
+
+  it('encodes the comment operation kind in the pinned order', () => {
+    for (const [index, op] of (['create', 'reply', 'resolve', 'delete'] as const).entries()) {
+      const bytes = encodeCollabMessage(commentMessage('n', 1, op, record));
+      // 7 (variant), 1+"n" (doc), 1 (op id), then the kind.
+      expect(bytes[4]).toBe(index);
+    }
   });
 
   it('round-trips every envelope variant', () => {
@@ -94,6 +126,11 @@ describe('collab postcard codec', () => {
         updateId: 17,
         stateVector: new Uint8Array([6, 7]),
       },
+      commentMessage('note-1', 3, 'create', record),
+      commentMessage('note-1', 4, 'reply', { ...record, id: 'c2', parentId: 'c1-1', anchor: new Uint8Array() }),
+      commentMessage('note-1', 5, 'resolve', { ...record, resolved: true }),
+      commentMessage('note-1', 6, 'delete', { ...record, deleted: true }),
+      { kind: 'commentSnapshot', docId: 'note-1', comments: [record, { ...record, id: 'c2' }] },
     ];
     for (const frame of frames) {
       expect(decodeCollabMessage(encodeCollabMessage(frame))).toEqual(frame);

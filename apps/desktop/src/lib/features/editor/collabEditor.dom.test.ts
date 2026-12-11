@@ -40,9 +40,10 @@ import {
   decodeCollabMessage,
   encodeCollabMessage,
   type CollabMessage,
+  type CommentRecord,
 } from '../collab/collabProtocol';
 import type { CollabTransportHooks } from '../collab/collabClient';
-import { encodeCursor } from '../collab/cursorAnchor';
+import { encodeCursor, encodePosition } from '../collab/cursorAnchor';
 import { cursorColor, type Presence } from '../collab/collabModel';
 
 interface Harness {
@@ -102,6 +103,43 @@ function welcome(): CollabMessage {
     online: [],
     stateVector: new Uint8Array(),
   };
+}
+
+function commentRecord(overrides: Partial<CommentRecord> = {}): CommentRecord {
+  return {
+    id: 'c1-1',
+    parentId: null,
+    anchor: encodePosition(1),
+    section: '第一行',
+    author: 'bob',
+    body: '这里需要补充',
+    resolved: false,
+    deleted: false,
+    createdAtMs: 1_000,
+    updatedAtMs: 1_000,
+    ...overrides,
+  };
+}
+
+/** Click the first element whose trimmed text equals `text`. */
+function clickByText(target: HTMLElement, text: string): void {
+  const match = [...target.querySelectorAll('button')].find(
+    (button) => button.textContent?.trim() === text,
+  );
+  if (!match) throw new Error(`no button labelled ${text}`);
+  flushSync(() => {
+    match.click();
+  });
+}
+
+/** Type into a bound textarea the way a user would (input event). */
+function typeInto(target: HTMLElement, text: string): void {
+  const area = target.querySelector('textarea');
+  if (!area) throw new Error('no textarea');
+  flushSync(() => {
+    area.value = text;
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 }
 
 function mountCollaborativeEditor(text: string, role: 'read' | 'write' = 'write'): Harness {
@@ -192,22 +230,80 @@ describe('editor collaboration wiring', () => {
     expect(harness.target.querySelector('.presence-rail')?.textContent).toContain('bob');
   });
 
-  it('has no comment entry that could put a comment on the wire', async () => {
+  it('renders a server comment as a body marker and a panel thread, and posts reply/resolve', async () => {
     const harness = mountCollaborativeEditor('hello world');
-    // N86: comments are not transported yet (a JSON payload inside Commit is
-    // rejected by the server with 1008), so the UI must offer no entry at all.
-    expect(harness.target.querySelector('[data-comment-id]')).toBeNull();
-    expect(harness.target.querySelector('.collab-panel')).toBeNull();
-    expect(harness.target.querySelector('.collab-toggle')).toBeNull();
-    const label = harness.target.querySelector('.collab-soon');
-    expect(label?.textContent).toContain('评论即将可用');
-
     harness.deliver({
-      kind: 'sync',
-      message: { type: 'update', docId: 'note-1', update: new Uint8Array([1, 2, 3]) },
+      kind: 'commentSnapshot',
+      docId: 'note-1',
+      comments: [commentRecord()],
     });
     await tick();
+
+    // A marker sits in the body at the anchored position.
+    expect(harness.target.querySelector('[data-comment-id="c1-1"]')).not.toBeNull();
+    // The toggle carries the thread count and opens the panel.
+    expect(harness.target.querySelector('.collab-toggle')?.textContent).toContain('1');
+    clickByText(harness.target, '💬1');
+    await tick();
+    const panel = harness.target.querySelector('.collab-panel');
+    expect(panel?.textContent).toContain('这里需要补充');
+    // The anchor context (the paragraph the thread was placed in) is quoted.
+    expect(panel?.textContent).toContain('第一行');
+
+    // Reply: composer -> textarea -> send, and the reply goes out as a Comment
+    // frame (never a document Commit).
+    clickByText(harness.target, '回复');
+    await tick();
+    typeInto(harness.target, '收到');
+    clickByText(harness.target, '发送');
+    await tick();
+    const comments = harness.sent.filter((frame) => frame.kind === 'comment');
+    expect(comments).toHaveLength(1);
+    if (comments[0].kind !== 'comment') throw new Error('expected a comment frame');
+    expect(comments[0].op).toBe('reply');
+    expect(comments[0].record.parentId).toBe('c1-1');
+    expect(comments[0].record.body).toBe('收到');
     expect(harness.sent.filter((frame) => frame.kind === 'commit')).toHaveLength(0);
+
+    // Resolve travels the same channel.
+    harness.deliver({
+      kind: 'comment',
+      docId: 'note-1',
+      opId: 1,
+      op: 'create',
+      record: commentRecord({ id: 'c2-1', body: '第二条' }),
+    });
+    await tick();
+    clickByText(harness.target, '标记解决');
+    await tick();
+    const resolveFrame = harness.sent.filter((frame) => frame.kind === 'comment').at(-1);
+    if (resolveFrame?.kind !== 'comment') throw new Error('expected a resolve frame');
+    expect(resolveFrame.op).toBe('resolve');
+    expect(resolveFrame.record.id).toBe('c1-1');
+    expect(resolveFrame.record.resolved).toBe(true);
+  });
+
+  it('gives a read-only session no posting entry and no composer', async () => {
+    const harness = mountCollaborativeEditor('hello', 'read');
+    harness.deliver({
+      kind: 'commentSnapshot',
+      docId: 'note-1',
+      comments: [commentRecord()],
+    });
+    await tick();
+    // Reading the thread is allowed; writing is not offered at all.
+    clickByText(harness.target, '💬1');
+    await tick();
+    expect(harness.target.querySelector('.collab-panel')?.textContent).toContain('这里需要补充');
+    expect(harness.target.querySelector('[data-role="comment-add"]')).toBeNull();
+    clickByText(harness.target, '回复');
+    await tick();
+    expect(harness.target.querySelector('textarea')).toBeNull();
+    const resolveButton = [...harness.target.querySelectorAll('button')].find(
+      (button) => button.textContent?.trim() === '标记解决',
+    );
+    expect(resolveButton?.disabled).toBe(true);
+    expect(harness.sent.filter((frame) => frame.kind === 'comment')).toHaveLength(0);
   });
 
   it('hands a peer document update to the host and follows it with the caret', async () => {
@@ -242,11 +338,6 @@ describe('editor collaboration wiring', () => {
     expect(harness.instance.remoteCursorPos?.(2)).toBe(9);
   });
 
-  it('offers no comment entry in a read-only session either', async () => {
-    const harness = mountCollaborativeEditor('hello', 'read');
-    expect(harness.target.querySelector('.collab-toggle')).toBeNull();
-    expect(harness.target.querySelector('textarea')).toBeNull();
-  });
 });
 
 

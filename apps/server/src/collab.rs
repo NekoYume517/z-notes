@@ -1,10 +1,11 @@
 //! Real-time collaboration endpoint (`GET /collab`).
 //!
 //! This is the realtime half of N32. It reuses the N29 sync rules for the
-//! document: a comment edit is an ordinary `yrs` update sent inside
-//! [`CollabMessage::Sync`] as [`SyncMessage::Update`], acknowledged with a state
-//! vector, and catch-up is a `missing_update` diff against the client's state
-//! vector. Authentication and authorisation are the *same* rules as `/sync`:
+//! document: a document edit is an ordinary `yrs` update sent inside
+//! [`CollabMessage::Sync`] as [`SyncMessage::Update`] (or as an identified
+//! [`CollabMessage::Commit`]), acknowledged with a state vector, and catch-up is
+//! a `missing_update` diff against the client's state vector. Authentication and
+//! authorisation are the *same* rules as `/sync`:
 //!
 //! * an account access token (`za1.…`) grants write access to the document it
 //!   names, and cross-user documents stay 404;
@@ -16,16 +17,30 @@
 //! persisted; a room's online list is rebuilt on every reconnect and a heartbeat
 //! older than [`collab::PRESENCE_TTL_MS`] is dropped.
 //!
+//! # Comments (N87)
+//!
+//! Comments do **not** ride the document CRDT. A client sends
+//! [`CollabMessage::Comment`]; the server checks the caller's live permission,
+//! writes the row into its own store and only then broadcasts the canonical
+//! record to every socket in the room (author included). After `Welcome` — and
+//! after every catch-up — the whole visible list follows as
+//! [`CollabMessage::CommentSnapshot`], so a reconnecting client rebuilds the
+//! panel from the server, not from a replay. A rejected operation closes the
+//! socket with `1008`; the client sends each operation once and never queues it.
+//!
 //! # Enforced invariants (mirroring `/sync`)
 //!
 //! * A read-only share may join, watch, move its cursor and leave, but an
-//!   `Update` frame closes the socket with `1008` and is never applied or
-//!   acknowledged. That covers comment creation, replies and resolution too.
+//!   `Update`, `Commit` or `Comment` frame closes the socket with `1008` and is
+//!   never applied, acknowledged or broadcast. That covers comment creation,
+//!   replies, resolution and deletion too.
 //! * Every frame re-reads the share row / account token; revocation, expiry and
 //!   a permission downgrade close the open socket (the same prompt paths as
 //!   `/sync` are registered in [`crate::ws::Hub`]).
 //! * A socket is scoped to one document and to the account that owns it; a
 //!   replayed frame for another document is closed with `1008`.
+//! * A comment snapshot is server-to-client only; a client that sends one is
+//!   closed with `1008`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,13 +56,13 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use znotes_sync::collab::{
-    self, CollabMessage, CollabRole, Join, Leave, PresenceUpdate, Welcome, COLLAB_VERSION,
-    PRESENCE_TTL_MS,
+    self, CollabMessage, CollabRole, CommentChange, CommentOpKind, CommentRecord, Join, Leave,
+    PresenceUpdate, Welcome, COLLAB_VERSION, PRESENCE_TTL_MS,
 };
 use znotes_sync::{SyncMessage, UpdateMessage};
 
 use crate::share::{self, AuthFailure, ADMIN_TOKEN_HEADER, SHARE_TOKEN_HEADER};
-use crate::store::Permission;
+use crate::store::{Permission, Store};
 use crate::{valid_doc_id, ApiError, AppState};
 
 /// How long a freshly upgraded socket may take to send `Join`.
@@ -611,6 +626,191 @@ async fn send_catch_up(
     .await
 }
 
+/// Send the visible comment list of the document (N87).
+///
+/// Sent after `Welcome` and after every catch-up. The client replaces its local
+/// mirror with it, so a reconnect never has to replay operations and a lost
+/// broadcast cannot leave a permanent hole.
+async fn send_comment_snapshot(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &Arc<AppState>,
+    access: &Access,
+) -> Result<(), ()> {
+    let store = Arc::clone(&state.store);
+    let doc = access.doc_id.clone();
+    let comments = tokio::task::spawn_blocking(move || store.list_comments(&doc))
+        .await
+        .map_err(|_| ())?
+        .map_err(|err| {
+            tracing::error!(error = %err, "collab comment snapshot failed");
+        })?;
+    send_frame(
+        sink,
+        &CollabMessage::comment_snapshot(access.doc_id.clone(), comments),
+    )
+    .await
+}
+
+/// Validate one incoming comment operation before it reaches the store.
+///
+/// Only the fields the operation actually uses are checked: a create needs an
+/// anchor, a reply needs a parent, and resolve/delete address an existing id.
+fn prepare_comment_change(change: &CommentChange) -> Result<CommentChange, (u16, &'static str)> {
+    let mut record = change.record.clone();
+    match change.kind {
+        CommentOpKind::Create => {
+            if record.parent_id.is_some() || record.anchor.is_empty() {
+                return Err((1008, "invalid comment anchor"));
+            }
+            record = record
+                .sanitized()
+                .map_err(|_| (1008, "invalid comment payload"))?;
+        }
+        CommentOpKind::Reply => {
+            if record.parent_id.is_none() {
+                return Err((1008, "invalid comment parent"));
+            }
+            record = record
+                .sanitized()
+                .map_err(|_| (1008, "invalid comment payload"))?;
+            // A reply inherits its root's anchor; nothing of its own is stored.
+            record.anchor = Vec::new();
+        }
+        CommentOpKind::Resolve | CommentOpKind::Delete => {
+            if !collab::valid_comment_id(&record.id) {
+                return Err((1008, "invalid comment id"));
+            }
+        }
+    }
+    Ok(CommentChange::new(
+        change.doc_id.clone(),
+        change.op_id,
+        change.kind,
+        record,
+    ))
+}
+
+/// Apply one validated operation to the store, returning the canonical row.
+///
+/// Blocking: runs on the blocking pool. `Ok(Err(reason))` is a legitimate
+/// rejection (missing parent / target); `Err` is a store failure.
+fn store_comment_op(
+    store: &Store,
+    doc_id: &str,
+    change: &CommentChange,
+    now_ms: u64,
+) -> Result<Result<CommentRecord, &'static str>, crate::store::StoreError> {
+    let mut record = change.record.clone();
+    match change.kind {
+        CommentOpKind::Create | CommentOpKind::Reply => {
+            if change.kind == CommentOpKind::Reply {
+                let parent_id = record.parent_id.clone().unwrap_or_default();
+                match store.get_comment(doc_id, &parent_id)? {
+                    Some(parent) if !parent.deleted => {}
+                    _ => return Ok(Err("comment parent not found")),
+                }
+            }
+            record.created_at_ms = now_ms;
+            record.updated_at_ms = now_ms;
+            record.deleted = false;
+            record.resolved = false;
+            if store.insert_comment(doc_id, &record)? {
+                Ok(Ok(record))
+            } else {
+                // A replayed operation (same id) is idempotent: broadcast the
+                // already stored row so every replica converges on it.
+                match store.get_comment(doc_id, &record.id)? {
+                    Some(existing) => Ok(Ok(existing)),
+                    None => Ok(Err("comment id collision")),
+                }
+            }
+        }
+        CommentOpKind::Resolve => match store.set_comment_resolved(
+            doc_id,
+            &record.id,
+            record.resolved,
+            now_ms,
+        )? {
+            Some(updated) => Ok(Ok(updated)),
+            None => Ok(Err("comment not found")),
+        },
+        CommentOpKind::Delete => {
+            match store.delete_comment(doc_id, &record.id, now_ms)? {
+                Some(updated) => Ok(Ok(updated)),
+                None => match store.get_comment(doc_id, &record.id)? {
+                    // Deleting an already deleted comment is idempotent.
+                    Some(existing) if existing.deleted => Ok(Ok(existing)),
+                    _ => Ok(Err("comment not found")),
+                },
+            }
+        }
+    }
+}
+
+/// Accept one comment operation from a writer, persist it and broadcast the
+/// canonical record to every room member (including the author).
+async fn handle_comment(
+    state: &Arc<AppState>,
+    hub: &CollabHub,
+    access: &Access,
+    change: CommentChange,
+) -> Result<(), (u16, &'static str)> {
+    if change.doc_id != access.doc_id {
+        return Err((1008, "document mismatch"));
+    }
+    // Read-only sessions may never write: no comment creation, reply,
+    // resolution or deletion.
+    if !access.permission.can_write() {
+        tracing::warn!(
+            doc_id = %access.doc_id,
+            share_id = ?access.share_id,
+            "read-only collaboration session attempted a comment operation"
+        );
+        return Err((1008, "read-only session cannot write"));
+    }
+    match live_permission(state, access).await {
+        Live::Granted(Permission::Write) => {}
+        Live::Granted(_) => return Err((1008, "share permission changed")),
+        Live::Rejected(reason) => return Err((1008, reason)),
+        Live::Unavailable => return Err((1011, "session validation unavailable")),
+    }
+    let change = prepare_comment_change(&change)?;
+    let store = Arc::clone(&state.store);
+    let doc = access.doc_id.clone();
+    let applied = tokio::task::spawn_blocking(move || {
+        store_comment_op(&store, &doc, &change, now_ms()).map(|outcome| (change, outcome))
+    })
+    .await;
+    let (change, record) = match applied {
+        Ok(Ok((change, Ok(record)))) => (change, record),
+        Ok(Ok((_, Err(reason)))) => {
+            tracing::warn!(doc_id = %access.doc_id, reason, "collab comment rejected");
+            return Err((1008, reason));
+        }
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "collab comment store failed");
+            return Err((1011, "comment store failed"));
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "collab comment task failed");
+            return Err((1011, "comment failed"));
+        }
+    };
+    // The author receives its own canonical record: the broadcast is the
+    // acknowledgement, carrying the server timestamp and state.
+    hub.broadcast_except(
+        &access.doc_id,
+        None,
+        CollabMessage::Comment(CommentChange::new(
+            access.doc_id.clone(),
+            change.op_id,
+            change.kind,
+            record,
+        )),
+    );
+    Ok(())
+}
+
 /// Wait for the prompt-close notification of a share/account session.
 async fn wait_for_close(
     receiver: &mut Option<mpsc::UnboundedReceiver<&'static str>>,
@@ -765,6 +965,11 @@ async fn handle_join(
     send_catch_up(sink, state, access, &join.state_vector)
         .await
         .map_err(|_| (1011, "catch-up failed"))?;
+    // The comment list follows the document catch-up: a client that just joined
+    // (or reconnected) rebuilds its panel from the server, never from replay.
+    send_comment_snapshot(sink, state, access)
+        .await
+        .map_err(|_| (1011, "comment snapshot failed"))?;
     Ok(())
 }
 
@@ -891,6 +1096,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                 break;
                             }
                             if send_catch_up(&mut sink, &state, &access, &[]).await.is_err() {
+                                break;
+                            }
+                            if send_comment_snapshot(&mut sink, &state, &access).await.is_err() {
                                 break;
                             }
                             continue;
@@ -1021,6 +1229,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                         if send_catch_up(&mut sink, &state, &access, &hello.state_vector).await.is_err() {
                                             break;
                                         }
+                                        if send_comment_snapshot(&mut sink, &state, &access).await.is_err() {
+                                            break;
+                                        }
                                     }
                                     SyncMessage::Subscribe(subscribe) => {
                                         if subscribe.doc_id != access.doc_id {
@@ -1032,6 +1243,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                             break;
                                         }
                                         if send_catch_up(&mut sink, &state, &access, &[]).await.is_err() {
+                                            break;
+                                        }
+                                        if send_comment_snapshot(&mut sink, &state, &access).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1068,6 +1282,19 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                             }
                             CollabMessage::CommitAck(_) => {
                                 close_with(&mut sink, 1008, "commit ack is server-to-client only").await;
+                                break;
+                            }
+                            CollabMessage::Comment(change) => {
+                                if let Err((code, reason)) =
+                                    handle_comment(&state, &hub, &access, change).await
+                                {
+                                    close_with(&mut sink, code, reason).await;
+                                    break;
+                                }
+                            }
+                            CollabMessage::CommentSnapshot(_) => {
+                                close_with(&mut sink, 1008, "comment snapshot is server-to-client only")
+                                    .await;
                                 break;
                             }
                         }
@@ -1361,8 +1588,8 @@ mod tests {
         }
     }
 
-    /// Read `Welcome`, the catch-up diff and its ack, returning the welcome.
-    async fn expect_join_flow(socket: &mut WsStream) -> Welcome {
+    /// Read `Welcome`, the catch-up diff, its ack and the comment snapshot.
+async fn expect_join_flow(socket: &mut WsStream) -> Welcome {
         let welcome = match next_collab(socket).await {
             CollabMessage::Welcome(welcome) => welcome,
             other => panic!("expected Welcome, got {other:?}"),
@@ -1375,6 +1602,13 @@ mod tests {
             next_collab(socket).await,
             CollabMessage::Sync(SyncMessage::Ack(_))
         ));
+        assert!(
+            matches!(
+                next_collab(socket).await,
+                CollabMessage::CommentSnapshot(_)
+            ),
+            "the join flow ends with the comment snapshot"
+        );
         welcome
     }
 

@@ -221,17 +221,37 @@ describe('AppShell /sync subscription and token freshness (N86 rework)', () => {
   });
 });
 
-describe('Editor collaboration wiring (N86)', () => {
-  it('renders remote cursors and no comment entry', () => {
+describe('Editor collaboration wiring (N86 / N87)', () => {
+  it('renders remote cursors, body comment markers and the comment panel', () => {
     expect(EDITOR_SOURCE).toContain("import RemoteCursors from '../collab/RemoteCursors.svelte'");
     expect(EDITOR_SOURCE).toContain('<RemoteCursors');
-    expect(EDITOR_SOURCE).toContain('collab-soon');
-    // N86: comments are not on the wire; the panel and marker are gone.
-    expect(EDITOR_SOURCE).not.toContain('CommentThreads');
-    expect(EDITOR_SOURCE).not.toContain('data-comment-id');
-    expect(EDITOR_SOURCE).not.toContain('collab-panel');
+    // N87: comments render from the server channel: a body marker per thread
+    // and a panel rail; both entries are gated on a collaboration session.
+    expect(EDITOR_SOURCE).toContain("import CommentThreads from '../collab/CommentThreads.svelte'");
+    expect(EDITOR_SOURCE).toContain('<CommentThreads');
+    expect(EDITOR_SOURCE).toContain('data-comment-id');
+    expect(EDITOR_SOURCE).toContain('comment-marker');
+    expect(EDITOR_SOURCE).toContain('collab-panel');
+    expect(EDITOR_SOURCE).toContain('data-role="comment-add"');
     // No debug caption in the online list.
     expect(REMOTE_CURSORS_SOURCE).not.toContain('你的光标 id');
+  });
+
+  it('sends comment operations on the server channel, never as a document commit', () => {
+    expect(EDITOR_SOURCE).toContain('session.addComment(encodePosition(from), body, section)');
+    expect(EDITOR_SOURCE).toContain('collabSession?.reply(rootId, body)');
+    expect(EDITOR_SOURCE).toContain('collabSession?.resolve(rootId, resolved)');
+    expect(EDITOR_SOURCE).not.toContain('submitUpdate');
+  });
+
+  it('gives a read-only session no posting entry', () => {
+    // The creation entry only exists for a connected writer; the panel is a
+    // viewer and its composer/resolve controls are disabled by the role.
+    expect(EDITOR_SOURCE).toContain("collabRole === 'write'");
+    expect(EDITOR_SOURCE).toContain('{#if collabCanComment}');
+    expect(EDITOR_SOURCE).toContain("session.role === 'read'");
+    expect(EDITOR_SOURCE).toContain('editable: () => false');
+    expect(EDITOR_SOURCE).toContain("collabRole === 'read'");
   });
 
   it('folds a remote document in place and keeps peer carets anchored to its text', () => {

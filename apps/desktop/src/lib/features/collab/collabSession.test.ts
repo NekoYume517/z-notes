@@ -4,11 +4,12 @@ import {
   decodeCollabMessage,
   encodeCollabMessage,
   type CollabMessage,
+  type CommentOpKind,
 } from './collabProtocol';
 import { CollabSession } from './collabSession';
 import type { CollabRoomConfig } from './collabSession';
 import { CommentStore } from './commentStore';
-import { cursorColor, type Presence } from './collabModel';
+import { cursorColor, type Comment, type Presence } from './collabModel';
 import { decodeCursor, encodeCursor, encodePosition } from './cursorAnchor';
 import { PRESENCE_HEARTBEAT_MS, type CollabTransportHooks } from './collabClient';
 
@@ -21,14 +22,18 @@ interface Member {
  * A minimal in-memory collaboration server for two-client tests.
  *
  * It speaks the same postcard envelope the real server does: Join -> Welcome
- * with the online snapshot, Presence fan-out, Commit -> CommitAck to the
- * author plus a Sync(Update) broadcast to the others, and comment updates
- * applied to a shared replica (the stand-in for the server's `yrs` map).
+ * with the online snapshot, then the comment snapshot; Presence fan-out;
+ * Commit -> CommitAck to the author plus a Sync(Update) broadcast to the
+ * others; and a Comment operation stored by *this* hub, which then broadcasts
+ * the canonical record to everyone **including the author** — exactly the real
+ * server's N87 channel.
  */
 class MemHub {
   private readonly rooms = new Map<string, Map<number, Member>>();
   private readonly comments = new Map<string, CommentStore>();
   readonly commitsByClient = new Map<number, number>();
+  readonly commentOpsByClient = new Map<number, number>();
+  private time = 10_000;
 
   factory(clientId: number): CollabRoomConfig['transportFactory'] {
     return (_url, _token, hooks) => {
@@ -80,6 +85,11 @@ class MemHub {
           online,
           stateVector: new Uint8Array(),
         });
+        this.send(clientId, docId, {
+          kind: 'commentSnapshot',
+          docId,
+          comments: [...this.commentStore(docId).snapshot],
+        });
         this.broadcast(docId, clientId, { kind: 'presence', presence });
         break;
       }
@@ -95,7 +105,6 @@ class MemHub {
         break;
       case 'commit': {
         this.commitsByClient.set(clientId, (this.commitsByClient.get(clientId) ?? 0) + 1);
-        this.commentStore(docId).apply(message.update);
         this.send(clientId, docId, {
           kind: 'commitAck',
           docId,
@@ -108,9 +117,43 @@ class MemHub {
         });
         break;
       }
+      case 'comment': {
+        this.commentOpsByClient.set(clientId, (this.commentOpsByClient.get(clientId) ?? 0) + 1);
+        const canonical = this.applyComment(docId, message.op, message.record);
+        // Broadcast to everyone, author included: the canonical record is the
+        // acknowledgement.
+        this.broadcast(docId, -1, {
+          kind: 'comment',
+          docId,
+          opId: message.opId,
+          op: message.op,
+          record: canonical,
+        });
+        break;
+      }
       default:
         break;
     }
+  }
+
+  private applyComment(docId: string, op: CommentOpKind, record: Comment): Comment {
+    this.time += 1;
+    const store = this.commentStore(docId);
+    const existing = store.snapshot.find((comment) => comment.id === record.id);
+    if (op === 'resolve') {
+      const next = { ...(existing ?? record), resolved: record.resolved, updatedAtMs: this.time };
+      store.upsert(next);
+      return next;
+    }
+    if (op === 'delete') {
+      const next = { ...(existing ?? record), deleted: true, updatedAtMs: this.time };
+      store.upsert(next);
+      return next;
+    }
+    if (existing) return existing;
+    const canonical = { ...record, createdAtMs: this.time, updatedAtMs: this.time };
+    store.upsert(canonical);
+    return canonical;
   }
 
   private leave(clientId: number): void {
@@ -149,6 +192,8 @@ function docIdOf(message: CollabMessage): string | null {
     case 'leave':
     case 'commit':
     case 'commitAck':
+    case 'comment':
+    case 'commentSnapshot':
       return message.docId;
     case 'presence':
       return message.presence.docId;
@@ -251,10 +296,9 @@ describe('two-client integration through the hub', () => {
     expect(seen?.section).toBe('第二段');
   });
 
-  it('keeps comments local: no comment operation ever reaches the server', () => {
-    // N86: the real server treats a Commit payload as a yrs document update and
-    // closes the socket (1008) for anything else, so comment operations must not
-    // leave the session. N87 is the node that puts them on the wire.
+  it('delivers a comment across clients through the server channel', () => {
+    // N87: comments travel as their own Comment frame, the hub is the authority
+    // and the canonical record is broadcast back to both peers (author too).
     const hub = new MemHub();
     const alice = new CollabSession(config({ clientId: 1, transportFactory: hub.factory(1) }));
     const bob = new CollabSession(
@@ -263,15 +307,126 @@ describe('two-client integration through the hub', () => {
     alice.connect();
     bob.connect();
 
-    const root = alice.addComment(encodePosition(3), '这里需要补充');
+    const root = alice.addComment(encodePosition(3), '这里需要补充', '第一段');
     expect(root).not.toBeNull();
-    // The local replica still has it (N87 uses these methods)…
-    expect(alice.snapshot.comments.map((c) => c.id)).toEqual([root!.id]);
-    // …but no frame carrying it left the client.
+    expect(hub.commentOpsByClient.get(1)).toBe(1);
+    // Neither client sends a document Commit for a comment.
     expect(hub.commitsByClient.get(1) ?? 0).toBe(0);
-    expect(hub.commitsByClient.get(2) ?? 0).toBe(0);
-    // The peer never sees a phantom thread.
-    expect(bob.snapshot.comments).toHaveLength(0);
+
+    // A sees its canonical copy; B receives and can render the same thread.
+    for (const session of [alice, bob]) {
+      const threads = session.snapshot.threads;
+      expect(threads).toHaveLength(1);
+      expect(threads[0].root.id).toBe(root!.id);
+      expect(threads[0].root.body).toBe('这里需要补充');
+      expect(threads[0].root.section).toBe('第一段');
+      expect(session.snapshot.comments[0].createdAtMs).toBeGreaterThan(0);
+    }
+
+    // B replies and resolves; both sides converge on the server's state.
+    const reply = bob.reply(root!.id, '收到', '');
+    expect(reply).not.toBeNull();
+    expect(hub.commentOpsByClient.get(2)).toBe(1);
+    for (const session of [alice, bob]) {
+      const thread = session.snapshot.threads[0];
+      expect(thread.replies.map((item) => item.body)).toEqual(['收到']);
+      expect(thread.root.resolved).toBe(false);
+    }
+
+    expect(bob.resolve(root!.id, true)).toBe(true);
+    expect(hub.commentOpsByClient.get(2)).toBe(2);
+    for (const session of [alice, bob]) {
+      expect(session.snapshot.threads[0].root.resolved).toBe(true);
+    }
+
+    // A late joiner gets the snapshot instead of a replay.
+    const late = new CollabSession(
+      config({ clientId: 3, displayName: 'carol', transportFactory: hub.factory(3) }),
+    );
+    late.connect();
+    expect(late.snapshot.threads).toHaveLength(1);
+    expect(late.snapshot.threads[0].root.resolved).toBe(true);
+    expect(late.snapshot.threads[0].replies).toHaveLength(1);
+  });
+
+  it('rebuilds the panel from the server snapshot after a reconnect', () => {
+    const hub = new MemHub();
+    const alice = new CollabSession(
+      config({ clientId: 1, autoReconnect: false, transportFactory: hub.factory(1) }),
+    );
+    const bob = new CollabSession(
+      config({ clientId: 2, displayName: 'bob', autoReconnect: false, transportFactory: hub.factory(2) }),
+    );
+    alice.connect();
+    bob.connect();
+
+    bob.addComment(encodePosition(2), '在线时新增', '');
+    expect(alice.snapshot.comments).toHaveLength(1);
+
+    // Alice drops; bob adds a second thread while she is away.
+    alice.disconnect();
+    bob.addComment(encodePosition(4), '离线期间新增', '');
+    expect(alice.snapshot.comments).toHaveLength(1);
+
+    // Rejoining replaces the mirror with the server snapshot: both threads.
+    alice.connect();
+    expect(alice.snapshot.comments.map((comment) => comment.body).sort()).toEqual([
+      '在线时新增',
+      '离线期间新增',
+    ]);
+    alice.dispose();
+    bob.dispose();
+  });
+
+  it('sends a rejected comment exactly once and never retries it', () => {
+    // The server rejects a comment with 1008; the client must not queue it or
+    // resend it after reconnecting (the N87 failure mode was an endless loop).
+    const sent: CollabMessage[] = [];
+    let hooks: CollabTransportHooks | null = null;
+    const session = new CollabSession(
+      config({
+        autoReconnect: false,
+        transportFactory: (_url, _token, h) => {
+          hooks = h;
+          h.onOpen();
+          return {
+            send: (bytes) => {
+              const message = decodeCollabMessage(bytes);
+              sent.push(message);
+              if (message.kind === 'comment') h.onClose('read-only session cannot write');
+            },
+            close: () => {},
+          };
+        },
+      }),
+    );
+    session.connect();
+    hooks!.onMessage(
+      encodeCollabMessage(welcome()),
+    );
+
+    const created = session.addComment(encodePosition(1), '被拒绝');
+    expect(created).not.toBeNull();
+    expect(sent.filter((frame) => frame.kind === 'comment')).toHaveLength(1);
+    expect(session.state).toBe('offline');
+    // The mirror never received the record: the UI shows nothing that failed.
+    expect(session.snapshot.comments).toHaveLength(0);
+
+    // Reconnecting does not replay it.
+    session.connect();
+    hooks!.onMessage(
+      encodeCollabMessage(welcome()),
+    );
+    expect(sent.filter((frame) => frame.kind === 'comment')).toHaveLength(1);
+    expect(session.snapshot.comments).toHaveLength(0);
+    session.dispose();
+  });
+
+  it('does not send a comment before the handshake completes', () => {
+    const { session, sent } = solo();
+    session.connect();
+    expect(session.addComment(encodePosition(1), '还连不上')).toBeNull();
+    expect(sent.filter((frame) => frame.kind === 'comment')).toHaveLength(0);
   });
 });
 

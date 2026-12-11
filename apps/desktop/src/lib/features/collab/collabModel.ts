@@ -31,14 +31,21 @@ export interface Presence {
   atMs: number;
 }
 
-/** One comment or reply. Mirrors the Rust `Comment` record. */
+/**
+ * One comment or reply. Mirrors the Rust `CommentRecord` the server stores and
+ * broadcasts (N87): the client replica is a mirror of that authoritative list,
+ * never a local CRDT.
+ */
 export interface Comment {
   id: string;
   parentId: string | null;
   anchor: Uint8Array;
+  /** Paragraph label at the anchor, quoted in the panel as context. */
+  section: string;
   body: string;
   author: string;
   createdAtMs: number;
+  updatedAtMs: number;
   resolved: boolean;
   deleted: boolean;
 }

@@ -1,9 +1,9 @@
 /**
- * Collaboration session for one open document (N86).
+ * Collaboration session for one open document (N87).
  *
  * This is the small orchestration layer between the wire client
- * (`collabClient`), the comment replica (`commentStore`) and the editor. It
- * owns the three rules that are easy to get wrong at the call site:
+ * (`collabClient`), the comment mirror (`commentStore`) and the editor. It
+ * owns the rules that are easy to get wrong at the call site:
  *
  * * presence is sent through the client, which already gates it until the
  *   `Welcome` handshake completes, and re-sent on a 15 s heartbeat so a
@@ -12,9 +12,11 @@
  *   the transaction mapping, so they follow the text instead of drifting;
  * * an incoming document update (the bytes a peer wrote) is handed to the host,
  *   which applies it through the same Rust pipeline a `/sync` update uses; this
- *   session never interprets those bytes as a comment.
- * * a read-only session refuses to create, reply to or resolve comments, and
- *   never queues an update.
+ *   session never interprets those bytes as a comment;
+ * * comment creation, replies, resolution and deletion travel on the server's
+ *   own comment channel, are sent exactly once, and the panel renders only what
+ *   the server broadcasts or sends as a snapshot. Nothing is queued locally;
+ * * a read-only session refuses every comment write and never sends a frame.
  */
 
 import {
@@ -24,7 +26,7 @@ import {
   type CollabClientOptions,
   type TransportFactory,
 } from './collabClient';
-import { CommentStore, type CommentOp } from './commentStore';
+import { CommentStore } from './commentStore';
 import { mapCursor, type PositionMapper } from './cursorAnchor';
 import {
   buildThreads,
@@ -102,6 +104,10 @@ export class CollabSession {
       token: config.token,
       stateVector: config.stateVector ?? (() => new Uint8Array()),
       onUpdate: (bytes) => config.onRemoteUpdate?.(bytes),
+      // The comment mirror takes exactly what the server announces: canonical
+      // records one by one, and a full replacement after a join / catch-up.
+      onComment: (record) => this.store.upsert(record),
+      onCommentSnapshot: (records) => this.store.replaceAll(records),
       now: this.now,
     };
     if (config.transportFactory) options.transportFactory = config.transportFactory;
@@ -186,68 +192,89 @@ export class CollabSession {
   }
 
   /**
-   * Anchor a new thread at a document position. Returns the created comment,
-   * or `null` for a read-only session or an invalid body.
+   * Create a thread root anchored at a document position.
+   *
+   * Returns the record that was put on the wire, or `null` for a read-only
+   * session, an invalid body, or a session that is not connected yet (nothing
+   * is queued: the comment exists only once the server stored it and broadcast
+   * it back).
    */
-  addComment(anchor: Uint8Array, body: string): Comment | null {
+  addComment(anchor: Uint8Array, body: string, section = ''): Comment | null {
     if (!canWrite(this.role) || validateComment(body) !== null) return null;
-    const createdAtMs = this.now();
-    const comment: Comment = {
-      id: `c-${this.clientId}-${createdAtMs}-${this.nextNonce()}`,
-      parentId: null,
-      anchor,
-      body: body.trim(),
-      author: this.client.displayName,
-      createdAtMs,
-      resolved: false,
-      deleted: false,
-    };
-    this.commit({ kind: 'upsert', comment });
-    return comment;
+    if (anchor.length === 0) return null;
+    const now = this.now();
+    const record = this.draftComment(null, anchor, section, body, now);
+    return this.client.sendComment('create', record) ? record : null;
   }
 
   /** Reply to an existing root thread, inheriting its anchor. */
-  reply(rootId: string, body: string): Comment | null {
+  reply(rootId: string, body: string, section = ''): Comment | null {
     if (!canWrite(this.role) || validateComment(body) !== null) return null;
     const root = this.store.snapshot.find(
-      (comment) => comment.id === rootId && comment.parentId === null,
+      (comment) => comment.id === rootId && comment.parentId === null && !comment.deleted,
     );
     if (!root) return null;
-    const createdAtMs = this.now();
-    const comment: Comment = {
-      id: `c-${this.clientId}-${createdAtMs}-${this.nextNonce()}`,
-      parentId: rootId,
-      anchor: root.anchor,
-      body: body.trim(),
-      author: this.client.displayName,
-      createdAtMs,
-      resolved: false,
-      deleted: false,
-    };
-    this.commit({ kind: 'upsert', comment });
-    return comment;
+    const now = this.now();
+    const record = this.draftComment(rootId, root.anchor, section || root.section, body, now);
+    return this.client.sendComment('reply', record) ? record : null;
   }
 
   /** Mark a thread resolved (or reopen it). */
-  resolve(rootId: string, resolved: boolean): void {
-    if (!canWrite(this.role)) return;
-    this.commit({ kind: 'resolve', id: rootId, resolved });
+  resolve(rootId: string, resolved: boolean): boolean {
+    if (!canWrite(this.role)) return false;
+    return this.client.sendComment('resolve', this.targetRecord(rootId, { resolved }));
+  }
+
+  /** Soft-delete a comment (kept as a tombstone on the server). */
+  deleteComment(id: string): boolean {
+    if (!canWrite(this.role)) return false;
+    return this.client.sendComment('delete', this.targetRecord(id, { deleted: true }));
   }
 
   /**
-   * Apply locally first, then hand the change to the room.
-   *
-   * N86 deliberately keeps comment operations **off the wire**: the real
-   * server treats a `Commit` payload as a `yrs` document update and closes the
-   * socket with `1008` when it is anything else, so a JSON comment operation
-   * would disconnect every participant. The local replica below (and the
-   * `commentStore`/`encodeCommentOp` machinery it keeps) is the base the N87
-   * end-to-end comment node builds on; nothing here can reach the socket.
+   * Build the operation payload. Timestamps are provisional: the server fills
+   * the canonical ones in the record it broadcasts back.
    */
-  private commit(op: CommentOp): void {
-    if (!canWrite(this.role)) return;
-    this.store.applyOp(op);
-    this.notify();
+  private draftComment(
+    parentId: string | null,
+    anchor: Uint8Array,
+    section: string,
+    body: string,
+    createdAtMs: number,
+  ): Comment {
+    return {
+      id: this.nextCommentId(createdAtMs),
+      parentId,
+      anchor,
+      section,
+      body: body.trim(),
+      author: this.client.displayName,
+      createdAtMs,
+      updatedAtMs: createdAtMs,
+      resolved: false,
+      deleted: false,
+    };
+  }
+
+  /** A resolve/delete operation only carries the target id and new state. */
+  private targetRecord(id: string, overrides: Partial<Comment>): Comment {
+    return {
+      id,
+      parentId: null,
+      anchor: new Uint8Array(),
+      section: '',
+      body: '',
+      author: this.client.displayName,
+      createdAtMs: 0,
+      updatedAtMs: 0,
+      resolved: false,
+      deleted: false,
+      ...overrides,
+    };
+  }
+
+  private nextCommentId(nowMs: number): string {
+    return `c${this.clientId}-${nowMs}-${this.nextNonce()}`;
   }
 
   private nextNonce(): number {
