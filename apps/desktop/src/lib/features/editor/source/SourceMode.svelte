@@ -140,6 +140,28 @@
   let initialPending = $state(untrack(() => initialSource));
   let markdown = $state('');
   let issues = $state<SourceIssue[]>([]);
+  /** The text this source session first displayed, to tell "typed" from "just looked". */
+  let enteredMarkdown = $state('');
+
+  /**
+   * True when the document has no known original spelling (N88): the source
+   * text on screen is the serializer's spelling, not necessarily what is
+   * stored. The user must be warned on the first entry and decide what an exit
+   * means instead of having the note rewritten silently.
+   */
+  const missingOriginal = $derived(
+    issues.some((issue) => issue.kind === 'missing_original'),
+  );
+  /** Degradations of the source view itself (the warning above covers N88). */
+  const conversionIssues = $derived(
+    issues.filter((issue) => issue.kind !== 'missing_original'),
+  );
+  /**
+   * Whether the user typed something. The two choices for a no-original
+   * session only make sense while the draft is untouched; once edited, the
+   * text is the user's own and the ordinary exit path applies.
+   */
+  const draftEdited = $derived(markdown !== enteredMarkdown);
 
   function enterSource(): void {
     // The host's stored bytes win when it knows them (N73): showing them makes
@@ -151,6 +173,7 @@
         : session.enter(doc, originalMarkdown);
     markdown = result.markdown;
     issues = result.issues;
+    enteredMarkdown = result.markdown;
     sourceMode = true;
     initialPending = false;
     onModeChange?.(true);
@@ -166,6 +189,7 @@
     const result = session.enterMarkdown(text);
     markdown = result.markdown;
     issues = result.issues;
+    enteredMarkdown = result.markdown;
     sourceMode = true;
     initialPending = false;
     onModeChange?.(true);
@@ -207,6 +231,42 @@
     // empty placeholder document.
     if (result.doc !== null) onDocChange?.(result.doc);
     onModeChange?.(false);
+  }
+
+  /**
+   * Leave a no-original session without touching the note (N88).
+   *
+   * The displayed text may be a normalised spelling, so "keep the original"
+   * means dropping it and returning to the rich document exactly as it was.
+   * Nothing is written: the session was untouched and no document changes.
+   */
+  function keepOriginalAndExit(): void {
+    if (!sourceMode) return;
+    if (draftTimer !== undefined) {
+      clearTimeout(draftTimer);
+      draftTimer = undefined;
+    }
+    session.cancel();
+    markdown = session.markdown;
+    issues = [];
+    enteredMarkdown = markdown;
+    sourceMode = false;
+    initialPending = false;
+    onModeChange?.(false);
+  }
+
+  /**
+   * Save the text currently displayed and leave the no-original session (N88).
+   *
+   * The displayed spelling becomes a real change, so the host's exit gate
+   * writes it once; the normal exit then parses it back into the rich view.
+   */
+  async function saveDisplayedAndExit(): Promise<void> {
+    if (!sourceMode) return;
+    session.acceptDisplayed();
+    const allowed = (await onBeforeExit?.()) ?? true;
+    if (!allowed || !sourceMode) return;
+    exitSource(false);
   }
 
   function handleInput(next: string): void {
@@ -323,6 +383,28 @@
 </script>
 
 <div class="source-mode">
+  {#if sourceMode && missingOriginal}
+    <div class="original-warning" role="status" aria-live="polite">
+      <span class="original-warning-text">
+        这篇笔记没有可直接对照的原始内容，源码里的写法可能已被整理过（例如符号、空行），退出源码时内容也可能随之改变。请选择如何离开源码模式。
+      </span>
+      {#if !draftEdited}
+        <button
+          type="button"
+          class="original-warning-action"
+          data-action="keep-original"
+          onclick={keepOriginalAndExit}
+        >保留原文退出</button>
+        <button
+          type="button"
+          class="original-warning-action"
+          data-action="save-displayed"
+          onclick={() => void saveDisplayedAndExit()}
+        >按显示内容保存</button>
+      {/if}
+    </div>
+  {/if}
+
   {#if showLargeDocNotice && largeDoc}
     <div class="large-doc-notice" role="status" aria-live="polite" data-level="huge">
       <span class="large-doc-text">
@@ -346,7 +428,7 @@
     >
       {sourceMode ? '富文本' : '源码'}
     </button>
-    {#if sourceMode && issues.length > 0}
+    {#if sourceMode && conversionIssues.length > 0}
       <span class="hint" role="status">部分内容源码未能逐字表示</span>
     {/if}
   </div>
@@ -355,7 +437,7 @@
     {#if sourceMode}
       <SourceEditor
         value={markdown}
-        {issues}
+        issues={conversionIssues}
         ariaLabel={`${ariaLabel} · Markdown 源码`}
         oninput={handleInput}
       />
@@ -380,6 +462,48 @@
     min-height: 0;
     background: var(--color-bg);
     color: var(--color-text);
+  }
+
+  .original-warning {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    border-left: 3px solid var(--color-warning);
+    background: var(--color-warning-soft, var(--color-surface-muted));
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .original-warning-text {
+    flex: 1 1 280px;
+    min-width: 0;
+  }
+
+  .original-warning-action {
+    flex: none;
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .original-warning-action:hover {
+    background: var(--color-surface-raised);
+  }
+
+  .original-warning-action:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .large-doc-notice {

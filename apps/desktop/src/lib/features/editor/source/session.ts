@@ -69,6 +69,15 @@ export interface SourceSession {
   enterMarkdown(markdown: string): { markdown: string; issues: SourceIssue[] };
   update(markdown: string): void;
   /**
+   * Treat the text currently displayed as a deliberate save (N88).
+   *
+   * Only meaningful for a session entered without original bytes, where the
+   * displayed text may be a normalised spelling. Choosing "save the displayed
+   * text" must count as a real change so the host writes it once, even though
+   * the user did not type anything.
+   */
+  acceptDisplayed(): void;
+  /**
    * Parse the current draft without leaving source mode.
    *
    * Hosts use this for the debounced autosave bridge: the editor document can
@@ -94,7 +103,12 @@ export interface SourceSession {
 export function createSourceSession(): SourceSession {
   let mode: SourceModeState = 'rich';
   let markdown = '';
-  let baseline = '';
+  /**
+   * The text the current draft is compared against. `null` means the displayed
+   * text was explicitly accepted as a change ({@link acceptDisplayed}) even
+   * though there is no original spelling to compare it with (N88).
+   */
+  let baseline: string | null = '';
   let issues: SourceIssue[] = [];
   let doc: PMNode | null = null;
   /**
@@ -159,6 +173,15 @@ export function createSourceSession(): SourceSession {
       if (mode !== 'source') return;
       markdown = next;
     },
+    acceptDisplayed() {
+      if (mode !== 'source') return;
+      // A null baseline makes `dirty` true and `exit()` re-parse the displayed
+      // text even when the user typed nothing: the "save the displayed text"
+      // choice is an explicit decision to write the canonical spelling (N88).
+      baseline = null;
+      previewMarkdown = null;
+      previewDoc = null;
+    },
     preview() {
       if (markdown === baseline && doc !== null) return doc;
       if (previewDoc !== null && previewMarkdown === markdown) return previewDoc;
@@ -196,7 +219,8 @@ export function createSourceSession(): SourceSession {
       return result;
     },
     cancel() {
-      markdown = baseline;
+      markdown = baseline ?? markdown;
+      baseline = markdown;
       issues = [];
       mode = 'rich';
       previewMarkdown = null;

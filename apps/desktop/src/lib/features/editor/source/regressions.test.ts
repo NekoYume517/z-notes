@@ -424,16 +424,15 @@ describe('lossy guard reachability', () => {
     expect(result.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(true);
   });
 
-  it('still cannot compare against text it has never been given', () => {
-    // Residual, documented fallback: with neither a registered document nor a
-    // host-supplied original there is nothing to preserve, so the canonical
-    // spelling is returned without a warning. The shell always supplies the
-    // original for a normally opened note, so this path is not the first-entry
-    // experience anymore.
+  it('warns on the first entry when no original text is available (N88)', () => {
+    // Without a registered document and without host-supplied bytes there is
+    // nothing to compare against. The source view can only show the canonical
+    // spelling, which may differ from what is stored, so it must report the
+    // missing original instead of silently presenting the normalised text.
     const registered = docOf(input);
     const unseen = editorSchema.nodes.doc.create(null, registered.content);
     const result = editorDocToSourceMarkdown(unseen);
-    expect(result.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(false);
     expect(result.markdown).toBe('*not em*\n');
+    expect(result.issues.some((issue) => issue.kind === 'missing_original')).toBe(true);
   });
 });

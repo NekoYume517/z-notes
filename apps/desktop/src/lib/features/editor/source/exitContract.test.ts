@@ -87,6 +87,12 @@ async function mountSourceMode(options: {
    * the shell does for a freshly opened note.
    */
   openedMarkdown?: string;
+  /**
+   * A document parsed by the production path *without* host-supplied bytes
+   * (N88), e.g. after a rich-text edit or a programmatic construction. The
+   * source bridge has no original spelling for it.
+   */
+  docMarkdown?: string;
   /** Present when the host opened a >5 MB note directly in source mode. */
   largeDoc?: { noteId: number; size: { bytes: number; lines: number } };
   confirmRichSwitch?: () => boolean | Promise<boolean>;
@@ -95,9 +101,10 @@ async function mountSourceMode(options: {
 }) {
   const target = document.createElement('div');
   document.body.appendChild(target);
+  const parsedText = options.openedMarkdown ?? options.docMarkdown;
   const doc =
-    options.openedMarkdown !== undefined
-      ? markdownToEditorDoc(options.openedMarkdown).doc
+    parsedText !== undefined
+      ? markdownToEditorDoc(parsedText).doc
       : sourceMarkdownToEditorDoc(options.initialMarkdown ?? '- item\n').doc;
   const calls: string[] = [];
   let view: any = null;
@@ -155,6 +162,14 @@ function clickToolbarToggle(ctx: { target: HTMLElement }): void {
   const button = ctx.target.querySelector('button.toggle') as HTMLButtonElement;
   expect(button, 'component toolbar toggle').not.toBeNull();
   flushSync(() => button.click());
+}
+
+function clickWarningAction(ctx: { target: HTMLElement }, action: string): void {
+  const button = ctx.target.querySelector(
+    `[data-action="${action}"]`,
+  ) as HTMLButtonElement | null;
+  expect(button, `warning action ${action}`).not.toBeNull();
+  flushSync(() => button!.click());
 }
 
 let cleanup: (() => void) | null = null;
@@ -262,6 +277,88 @@ describe('first entry with the stored bytes (N73)', () => {
     typeInSource(ctx, '- item\n');
     expect(ctx.view.sourceDirty()).toBe(true);
     expect(ctx.view.currentMarkdown()).toBe('- item\n');
+  });
+});
+
+describe('documents without original bytes (N88)', () => {
+  // `\*not em*` parses to the literal text `*not em*`; the canonical source
+  // spelling is `*not em*`, which re-parses as live emphasis. A rich-text edit
+  // produces exactly this kind of document with no registered original.
+  const stored = `${String.fromCharCode(92)}*not em*\n`;
+  const canonical = '*not em*\n';
+
+  it('warns on the first entry and writes nothing when the user keeps the original', async () => {
+    let writes = 0;
+    const ctx = await mountSourceMode({
+      docMarkdown: stored,
+      onBeforeExit: () => {
+        if (ctx.view.sourceDirty() !== false) writes += 1;
+        return true;
+      },
+    });
+    cleanup = () => {
+      unmount(ctx.view);
+      ctx.target.remove();
+    };
+
+    // The prompt is visible immediately, before any exit, and states both
+    // risks: the shown spelling may be normalised and an exit may rewrite.
+    const warning = ctx.target.querySelector('.original-warning');
+    expect(warning, 'missing-original warning').not.toBeNull();
+    expect(warning!.textContent).toContain('原始内容');
+    expect(warning!.textContent).toContain('可能已被整理过');
+    expect(warning!.textContent).toContain('可能随之改变');
+    expect(ctx.view.currentMarkdown()).toBe(canonical);
+    expect(ctx.view.sourceDirty()).toBe(false);
+
+    clickWarningAction(ctx, 'keep-original');
+    await vi.waitFor(() => expect(ctx.calls).toContain('rich'));
+
+    expect(ctx.gateCalls).toBe(0);
+    expect(writes).toBe(0);
+    expect(ctx.calls).not.toContain('doc');
+    expect(ctx.view.currentMarkdown()).toBeNull();
+    expect(ctx.target.querySelector('.original-warning')).toBeNull();
+  });
+
+  it('writes the displayed text exactly once when the user chooses to save it', async () => {
+    let writes = 0;
+    let disk = '';
+    let changed: any = null;
+    const ctx = await mountSourceMode({
+      docMarkdown: stored,
+      onDocChange: (doc) => {
+        changed = doc;
+      },
+      onBeforeExit: () => {
+        disk = ctx.view.currentMarkdown() ?? '';
+        writes += 1;
+        return true;
+      },
+    });
+    cleanup = () => {
+      unmount(ctx.view);
+      ctx.target.remove();
+    };
+
+    // Looking at the source is still free: only the explicit choice writes.
+    expect(writes).toBe(0);
+    clickWarningAction(ctx, 'save-displayed');
+    await vi.waitFor(() => expect(ctx.calls).toContain('rich'));
+
+    expect(writes).toBe(1);
+    expect(disk).toBe(canonical);
+    expect(ctx.calls).toEqual(['source', 'gate', 'doc', 'rich']);
+    expect(ctx.view.currentMarkdown()).toBeNull();
+    expect(changed).not.toBeNull();
+    // The saved canonical text parses as emphasis; the warning existed because
+    // that rewrite is exactly what the user was asked about.
+    let hasEm = false;
+    changed.descendants((node: any) => {
+      if (node.marks.some((mark: any) => mark.type.name === 'em')) hasEm = true;
+      return true;
+    });
+    expect(hasEm).toBe(true);
   });
 });
 

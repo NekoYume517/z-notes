@@ -232,6 +232,64 @@ describe('first entry keeps the stored bytes (N73)', () => {
   });
 });
 
+describe('Sessions without original bytes (N88)', () => {
+  // The production open path (`markdownToEditorDoc`) does not register the
+  // document in the bridge, so a rich-text edit or a programmatic document has
+  // no original spelling. `\*not em*` then shows as canonical `*not em*`,
+  // which parses back as live emphasis — a real rewrite if the displayed text
+  // is saved.
+  const input = `${String.fromCharCode(92)}*not em*\n`;
+  const canonical = '*not em*\n';
+
+  function unseenDoc() {
+    return markdownToEditorDoc(input).doc;
+  }
+
+  it('reports the missing original and stays clean until the user decides', () => {
+    const doc = unseenDoc();
+    const session = createSourceSession();
+    const entered = session.enter(doc);
+    expect(entered.markdown).toBe(canonical);
+    expect(entered.issues.some((issue) => issue.kind === 'missing_original')).toBe(true);
+    expect(session.dirty).toBe(false);
+
+    // Looking at the source and leaving writes nothing: the same document
+    // comes back and the host's clean-session gate skips the save (N73).
+    const result = session.exit();
+    expect(result.doc).toBe(doc);
+    expect(session.dirty).toBe(false);
+  });
+
+  it('only counts as a change after the displayed text is accepted', () => {
+    const doc = unseenDoc();
+    const session = createSourceSession();
+    session.enter(doc);
+    session.acceptDisplayed();
+    expect(session.dirty).toBe(true);
+
+    const result = session.exit();
+    expect(result.doc).not.toBe(doc);
+    // The canonical spelling lost the escape: the saved document now carries
+    // live emphasis, which is exactly why the warning must exist.
+    let hasEm = false;
+    result.doc!.descendants((node) => {
+      if (node.marks.some((mark) => mark.type.name === 'em')) hasEm = true;
+      return true;
+    });
+    expect(hasEm).toBe(true);
+    expect(session.dirty).toBe(false);
+  });
+
+  it('does not report a missing original when the stored bytes are known', () => {
+    const doc = markdownToEditorDoc(input).doc;
+    const session = createSourceSession();
+    const entered = session.enter(doc, input);
+    expect(entered.markdown).toBe(input);
+    expect(entered.issues.some((issue) => issue.kind === 'missing_original')).toBe(false);
+    expect(session.exit().doc).toBe(doc);
+  });
+});
+
 describe('enterMarkdown sessions (N59 huge notes)', () => {
   const markdown = '# Huge\n\nbody\n';
 

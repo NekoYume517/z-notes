@@ -75,7 +75,16 @@ export type SourceIssueKind =
    * same document. The bridge keeps the last known source text (when it has
    * one) and reports this instead of silently saving the degradation.
    */
-  | 'lossy_roundtrip';
+  | 'lossy_roundtrip'
+  /**
+   * The document has no known original spelling (N88): it was built
+   * programmatically or edited in rich text after the note was opened. The
+   * source view can only show the serializer's canonical spelling, which may
+   * differ from what is stored (list markers, blank lines, escapes), and
+   * parsing it back may turn escaped markers into live formatting. The source
+   * view warns about this on entry instead of silently showing it.
+   */
+  | 'missing_original';
 
 /** A construct the editor schema cannot represent, kept as text instead. */
 export interface SourceIssue {
@@ -934,6 +943,13 @@ export function editorDocToSourceMarkdown(
     }
     return { markdown: original, issues };
   }
+  // No original spelling is known (N88): the document came from a rich-text
+  // edit or was built by a caller that never parsed Markdown. The text above is
+  // the serializer's canonical spelling, so neither "what is shown is what is
+  // stored" nor "an exit round-trip keeps the document unchanged" can be
+  // guaranteed. Report it so the source view can warn instead of silently
+  // showing a possibly normalised body.
+  issues.push({ kind: 'missing_original', name: '原始内容', text: markdown });
   return { markdown, issues };
 }
 
