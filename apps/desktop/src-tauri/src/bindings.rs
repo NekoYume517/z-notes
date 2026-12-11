@@ -90,7 +90,6 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::devices::list_devices,
             crate::commands::devices::revoke_device,
             crate::commands::devices::revoke_all_devices,
-            crate::commands::devices::open_vault_folder,
             crate::commands::devices::app_info,
             crate::commands::vault::open_vault,
             crate::commands::vault::open_external,

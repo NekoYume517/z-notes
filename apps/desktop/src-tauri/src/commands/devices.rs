@@ -14,7 +14,16 @@
 //!   token first;
 //! * [`revoke_device`] / [`revoke_all_devices`] — `DELETE /api/devices/{id}`,
 //!   including the "sign out everywhere" action;
-//! * [`open_vault_folder`] and [`app_info`] — the storage and about sections.
+//! * [`app_info`] — the about section. (Opening the vault folder reuses the
+//!   existing vault-checked `open_external` command; there is no separate
+//!   command for it.)
+//!
+//! # When the login is dropped
+//!
+//! Only a definitive HTTP 401 — the server rejecting the access or refresh
+//! token — clears the local session. Forbidden (403), rate-limited (429), 5xx
+//! and network failures keep the cached tokens so the user can retry without
+//! signing in again; see [`AUTH_REJECTED_DETAIL`].
 //!
 //! # Transport
 //!
@@ -40,7 +49,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, State};
-use tauri_plugin_opener::OpenerExt;
 
 use znotes_core::auth::AuthStore;
 use znotes_core::transport::{parse_server_url, Scheme, ServerEndpoint};
@@ -434,6 +442,13 @@ struct ServerErrorBody {
     message: Option<String>,
 }
 
+/// Stable `detail` marker for a definitive authentication rejection (HTTP 401).
+///
+/// A 401 is the only failure that means the cached token pair can never work
+/// again. Everything else (403, 429, 5xx, network errors) is transient from the
+/// account's point of view and must leave the stored session in place.
+const AUTH_REJECTED_DETAIL: &str = "http_401";
+
 fn http_error(status: u16, body: &[u8]) -> AppError {
     let parsed = serde_json::from_slice::<ServerErrorBody>(body).ok();
     let code = parsed.as_ref().and_then(|body| body.error.clone());
@@ -442,16 +457,57 @@ fn http_error(status: u16, body: &[u8]) -> AppError {
         .and_then(|body| body.message.clone())
         .unwrap_or_else(|| format!("服务器返回 HTTP {status}"));
     match status {
+        // The token was rejected: only now may the local session be dropped.
         401 => AppError::with_detail(
             ErrorCode::InvalidQuery,
             "登录状态已失效，请重新登录",
-            code.unwrap_or_else(|| "unauthorized".to_string()),
+            AUTH_REJECTED_DETAIL,
         ),
-        403 => AppError::with_detail(ErrorCode::InvalidQuery, "服务器拒绝了这次操作", message),
+        403 => AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "服务器拒绝了这次操作",
+            code.unwrap_or_else(|| "forbidden".to_string()),
+        ),
         404 => AppError::with_detail(ErrorCode::NotFound, "设备不存在或已被撤销", message),
-        429 => AppError::new(ErrorCode::InvalidQuery, "尝试次数过多，请稍后再试"),
-        _ => AppError::with_detail(ErrorCode::InvalidQuery, message, format!("http_{status}")),
+        409 => AppError::with_detail(
+            ErrorCode::Conflict,
+            "服务器状态已经变化，请刷新后重试",
+            message,
+        ),
+        429 => AppError::with_detail(
+            ErrorCode::Io,
+            "服务器请求过于频繁，请稍后重试",
+            format!("http_429:{}", code.unwrap_or_default()),
+        ),
+        500..=599 => AppError::with_detail(
+            ErrorCode::Internal,
+            "服务器暂时不可用，请稍后重试",
+            format!("http_{status}"),
+        ),
+        400..=499 => AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            message,
+            format!("http_{status}"),
+        ),
+        _ => AppError::with_detail(ErrorCode::Internal, message, format!("http_{status}")),
     }
+}
+
+/// Whether `error` was produced by a definitive 401.
+fn auth_rejected(error: &AppError) -> bool {
+    error.detail.as_deref() == Some(AUTH_REJECTED_DETAIL)
+}
+
+/// Drop the cached session after the server definitively rejected it.
+///
+/// Transient failures are ignored: they must keep the login so the user can
+/// retry instead of being signed out by one HTTP 500 or a flaky network.
+fn clear_session_if_rejected(vault: &VaultPaths, error: &AppError) {
+    if !auth_rejected(error) {
+        return;
+    }
+    let mut account = LocalAccount::load(vault);
+    let _ = account.clear_session();
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(response: &HttpResponse) -> Result<T, AppError> {
@@ -525,9 +581,10 @@ fn refreshed_tokens(
     .map_err(|error| network_failure(endpoint, error))?;
     if response.status != 200 {
         let error = http_error(response.status, &response.body);
-        // A rejected refresh means the pair is dead; drop it so the UI shows
-        // the logged-out state instead of retrying a revoked token forever.
-        if error.code == ErrorCode::InvalidQuery {
+        // Only a rejected refresh token (401) proves the pair is dead; drop it
+        // so the UI shows the logged-out state. A 403, a rate limit, a 5xx or
+        // a dropped connection leaves the pair untouched for a later retry.
+        if auth_rejected(&error) {
             let _ = account.clear_session();
         }
         return Err(error);
@@ -787,7 +844,16 @@ pub async fn list_devices(state: State<'_, AppState>) -> Result<DeviceListDto, A
         AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库，无法读取设备列表")
     })?;
     let (_account, endpoint, bearer) = ready_account(&vault, "读取设备列表")?;
-    fetch_devices(&endpoint, bearer).await
+    match fetch_devices(&endpoint, bearer).await {
+        Ok(list) => Ok(list),
+        Err(error) => {
+            // The access token was rejected outright (the device was kicked or
+            // signed out elsewhere): reflect that locally instead of showing a
+            // signed-in page that can never load.
+            clear_session_if_rejected(&vault, &error);
+            Err(error)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -859,7 +925,13 @@ pub async fn revoke_device(
         .as_ref()
         .map(|tokens| tokens.device_id == device_id)
         .unwrap_or(false);
-    let result = revoke_one(endpoint, bearer, &device_id).await?;
+    let result = match revoke_one(endpoint, bearer, &device_id).await {
+        Ok(result) => result,
+        Err(error) => {
+            clear_session_if_rejected(&vault, &error);
+            return Err(error);
+        }
+    };
     if current {
         account.clear_session()?;
     }
@@ -883,10 +955,17 @@ pub async fn revoke_all_devices(state: State<'_, AppState>) -> Result<RevokeAllD
         .map(|tokens| tokens.device_id.clone())
         .unwrap_or_default();
 
-    let list = fetch_devices(&endpoint, bearer.clone()).await?;
+    let list = match fetch_devices(&endpoint, bearer.clone()).await {
+        Ok(list) => list,
+        Err(error) => {
+            clear_session_if_rejected(&vault, &error);
+            return Err(error);
+        }
+    };
     let mut revoked = Vec::new();
     let mut failed = Vec::new();
     let mut current_revoked = false;
+    let mut credentials_rejected = false;
     // Revoke the current device last: once its session is gone the bearer is
     // rejected, so every other device must be handled first.
     let mut rows = list.devices;
@@ -899,36 +978,23 @@ pub async fn revoke_all_devices(state: State<'_, AppState>) -> Result<RevokeAllD
                 }
                 revoked.push(result.device_id);
             }
-            Err(error) => failed.push(RevokeFailureDto {
-                device_id: device.device_id,
-                message: error.message,
-            }),
+            Err(error) => {
+                if auth_rejected(&error) {
+                    // The bearer itself was rejected while revoking: this
+                    // device is already signed out on the server.
+                    credentials_rejected = true;
+                }
+                failed.push(RevokeFailureDto {
+                    device_id: device.device_id,
+                    message: error.message,
+                })
+            }
         }
     }
-    if current_revoked {
+    if current_revoked || credentials_rejected {
         account.clear_session()?;
     }
     Ok(RevokeAllDto { revoked, failed })
-}
-
-/// Open the current vault folder in the OS file manager.
-#[tauri::command]
-pub fn open_vault_folder(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), AppError> {
-    let vault = vault_of(&state).ok_or_else(|| {
-        AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库")
-    })?;
-    app.opener()
-        .open_path(vault.vault_path.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|error| {
-            AppError::with_detail(
-                ErrorCode::Io,
-                "无法打开笔记库文件夹",
-                error.to_string(),
-            )
-        })
 }
 
 /// Version and build time for the about section.
@@ -976,5 +1042,27 @@ mod tests {
     fn device_ids_are_path_escaped() {
         assert_eq!(encode_path_component("device-a_1"), "device-a_1");
         assert_eq!(encode_path_component("a b/c"), "a%20b%2Fc");
+    }
+
+    #[test]
+    fn only_a_401_signals_a_dead_login() {
+        assert!(auth_rejected(&http_error(401, b"")));
+        for status in [403, 404, 409, 429, 500, 502, 503] {
+            assert!(
+                !auth_rejected(&http_error(status, b"")),
+                "HTTP {status} must keep the login for a retry"
+            );
+        }
+    }
+
+    #[test]
+    fn http_statuses_map_to_distinct_error_codes() {
+        assert_eq!(http_error(401, b"").code, ErrorCode::InvalidQuery);
+        assert_eq!(http_error(403, b"").code, ErrorCode::InvalidQuery);
+        assert_eq!(http_error(404, b"").code, ErrorCode::NotFound);
+        assert_eq!(http_error(409, b"").code, ErrorCode::Conflict);
+        assert_eq!(http_error(429, b"").code, ErrorCode::Io);
+        assert_eq!(http_error(500, b"").code, ErrorCode::Internal);
+        assert_eq!(http_error(503, b"").code, ErrorCode::Internal);
     }
 }

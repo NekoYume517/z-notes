@@ -71,6 +71,8 @@
   let loginError = $state<string | null>(null);
 
   let confirm = $state<{ kind: 'device' | 'all'; device?: DeviceDto_Serialize } | null>(null);
+  /** The confirmation dialog element, focused as soon as it opens. */
+  let confirmDialog = $state<HTMLDivElement | null>(null);
   let actionError = $state<string | null>(null);
   let actionBusy = $state(false);
   let openedFolder = $state(false);
@@ -83,6 +85,14 @@
       devices,
     }),
   );
+
+  // Move keyboard focus into the confirmation dialog when it opens, so its
+  // Escape handler receives the key even though the page kept focus before.
+  $effect(() => {
+    if (confirm && confirmDialog && !confirmDialog.contains(document.activeElement)) {
+      confirmDialog.focus();
+    }
+  });
 
   // Prefill the server field from the connected sync session, without
   // overwriting something the user already typed.
@@ -123,6 +133,15 @@
     } catch (error) {
       devices = null;
       devicesError = errorMessage(error);
+      // A definitive 401 (for example this device was kicked elsewhere) clears
+      // the backend session. Re-read the local snapshot so the account section
+      // shows the signed-out state instead of stale signed-in data; transient
+      // failures leave the account as it was.
+      try {
+        account = await api.accountInfo();
+      } catch {
+        // Keep the previous snapshot; the device error is already shown.
+      }
     } finally {
       devicesLoading = false;
     }
@@ -246,7 +265,7 @@
     openedFolder = false;
     actionError = null;
     try {
-      await api.openVaultFolder();
+      await api.openVaultFolder(vaultPath);
       openedFolder = true;
     } catch (error) {
       actionError = errorMessage(error);
@@ -531,6 +550,7 @@
       aria-modal="true"
       aria-labelledby="settings-confirm-title"
       tabindex="-1"
+      bind:this={confirmDialog}
       onkeydown={(event) => {
         if (event.key === 'Escape') {
           event.preventDefault();

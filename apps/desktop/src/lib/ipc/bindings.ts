@@ -295,11 +295,9 @@ export const commands = {
 	 * 
 	 * This is what lets a *reader* see a peer's typing: without it only documents
 	 * with queued local work ever open a socket, and the server fans an applied
-	 * update out to live sockets of the document
-	 * ([`crate::commands::sync`]'s supervisor opens one per desired document). The
-	 * record is in memory and needs no configured server: an offline watch simply
-	 * takes effect when the session reconnects. Opening the same document twice is
-	 * a no-op.
+	 * update out to the live sockets of its document. The record is in memory and
+	 * needs no configured server: an offline watch simply takes effect when the
+	 * session reconnects. Opening the same document twice is a no-op.
 	 */
 	syncWatchDoc: (docId: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_watch_doc", { docId }, options)),
 	/**
@@ -348,8 +346,6 @@ export const commands = {
 	 * response lists both sets so the page can tell the user exactly what happened.
 	 */
 	revokeAllDevices: (options?: InvokeOptions) => typedError<RevokeAllDto, AppError_Serialize>(__TAURI_INVOKE("revoke_all_devices", undefined, options)),
-	/** Open the current vault folder in the OS file manager. */
-	openVaultFolder: (options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("open_vault_folder", undefined, options)),
 	/** Version and build time for the about section. */
 	appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfoDto_Serialize>("app_info", undefined, options),
 	/**

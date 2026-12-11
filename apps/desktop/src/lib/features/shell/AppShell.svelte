@@ -1414,7 +1414,8 @@
   /* Panel navigation                                                       */
   /* ---------------------------------------------------------------------- */
 
-  async function enterPanel(mode: 'trash' | 'graph'): Promise<void> {    if (!notes.dbPath) {
+  async function enterPanel(mode: 'trash' | 'graph'): Promise<void> {
+    if (!notes.dbPath) {
       setNotice('尚未打开笔记库。');
       return;
     }

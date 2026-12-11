@@ -27,7 +27,11 @@ export interface SettingsApi {
   revokeAllDevices(): Promise<RevokeAllDto>;
   attachmentUsage(dbPath: string): Promise<AttachmentUsageDto>;
   appInfo(): Promise<AppInfoDto_Serialize>;
-  openVaultFolder(): Promise<void>;
+  /**
+   * Open `path` in the OS file manager. Reuses the app's vault-checked
+   * `open_external` command (N71 rework); no dedicated command exists.
+   */
+  openVaultFolder(path: string): Promise<void>;
 }
 
 export function settingsErrorText(error: Pick<AppError, 'message' | 'detail'>): string {
@@ -58,8 +62,8 @@ export function createSettingsApi(bindings = commands): SettingsApi {
     revokeAllDevices: async () => unwrap(await bindings.revokeAllDevices()),
     attachmentUsage: async (dbPath) => unwrap(await bindings.attachmentUsage(dbPath)),
     appInfo: () => bindings.appInfo(),
-    openVaultFolder: async () => {
-      unwrap(await bindings.openVaultFolder());
+    openVaultFolder: async (path) => {
+      unwrap(await bindings.openExternal(path));
     },
   };
 }

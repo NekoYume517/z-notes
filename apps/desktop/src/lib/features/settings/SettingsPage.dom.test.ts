@@ -244,4 +244,16 @@ describe('SettingsPage', () => {
     expect(target.textContent).toContain('D:/Notes');
     expect(target.textContent).toContain('0.1.0');
   });
+
+  it('opens the vault folder through the shared open-external path', async () => {
+    const api = fakeApi();
+    const target = mountPage(api);
+    await waitFor(() => {
+      expect(target.textContent).toContain('D:/Notes');
+    });
+    flushSync(() => buttonByText(target, '打开库文件夹').click());
+    await waitFor(() => {
+      expect(api.openVaultFolder).toHaveBeenCalledWith('D:/Notes');
+    });
+  });
 });

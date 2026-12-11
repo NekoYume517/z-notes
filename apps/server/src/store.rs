@@ -922,13 +922,30 @@ impl Store {
             .optional()?)
     }
 
-    /// All devices for an account, most recently active first.
+    /// Every device of an account that still has a live session, most recently
+    /// active first.
+    ///
+    /// A device row survives logout or a remote kick (the tokens only carry the
+    /// `revoked` flag), so the registry alone would keep listing a signed-out
+    /// device forever. Liveness is therefore decided by the session table in
+    /// the same single statement: only devices with at least one non-revoked
+    /// session are returned. A device that signs in again gets a fresh session
+    /// and reappears; its `last_active_at` is only touched by refreshes, never
+    /// by this listing.
     pub fn list_devices(&self, user_id: &str) -> Result<Vec<DeviceRecord>, StoreError> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT user_id, device_id, name, platform, ip_digest, created_at, last_active_at
-             FROM devices WHERE user_id = ?1
-             ORDER BY last_active_at DESC, device_id ASC",
+            "SELECT d.user_id, d.device_id, d.name, d.platform, d.ip_digest,
+                    d.created_at, d.last_active_at
+             FROM devices d
+             WHERE d.user_id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM sessions s
+                   WHERE s.user_id = d.user_id
+                     AND s.device_id = d.device_id
+                     AND s.revoked = 0
+               )
+             ORDER BY d.last_active_at DESC, d.device_id ASC",
         )?;
         let rows = statement.query_map(params![user_id], row_to_device)?;
         let mut out = Vec::new();
