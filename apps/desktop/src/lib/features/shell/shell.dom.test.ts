@@ -18,7 +18,7 @@ import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { shareEntryAvailability } from './AppShell.svelte';
+import { shareEntryAvailability, collabRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell.svelte';
 
 function readShellSource(): string {
   const relativePath = 'src/lib/features/shell/AppShell.svelte';
@@ -32,6 +32,33 @@ function readShellSource(): string {
 }
 
 const APP_SHELL_SOURCE = readShellSource();
+
+function readEditorSource(): string {
+  const relativePath = 'src/lib/features/editor/Editor.svelte';
+  const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
+    existsSync(resolve(candidate, relativePath)),
+  );
+  if (!base) {
+    throw new Error('Could not locate Editor.svelte for markup assertions');
+  }
+  return readFileSync(resolve(base, relativePath), 'utf8');
+}
+
+const EDITOR_SOURCE = readEditorSource();
+
+function readRemoteCursorsSource(): string {
+  const relativePath = 'src/lib/features/collab/RemoteCursors.svelte';
+  const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
+    existsSync(resolve(candidate, relativePath)),
+  );
+  if (!base) {
+    throw new Error('Could not locate RemoteCursors.svelte for markup assertions');
+  }
+  return readFileSync(resolve(base, relativePath), 'utf8');
+}
+
+const REMOTE_CURSORS_SOURCE = readRemoteCursorsSource();
+
 
 function cssRuleBody(source: string, selector: RegExp): string {
   const match = source.match(new RegExp(`${selector.source}[^{]*\\{([^}]*)\\}`));
@@ -111,5 +138,123 @@ describe('AppShell share entry wiring', () => {
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-header\s/)).toContain('flex-wrap: wrap');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.whiteboard-header\s/)).toContain('flex-wrap: wrap');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-title\s/)).toContain('min-width: 0');
+  });
+});
+
+describe('AppShell collaboration wiring (N86)', () => {
+  it('builds a room descriptor from the open note, server and host identity', () => {
+    expect(APP_SHELL_SOURCE).toContain("import type { CollabRoomConfig } from '../collab/collabSession'");
+    expect(APP_SHELL_SOURCE).toContain('const collabConfig = $derived<CollabRoomConfig | null>');
+    expect(APP_SHELL_SOURCE).toContain('collabRoomFor(collabIdentity, shareSyncStatus');
+    expect(APP_SHELL_SOURCE).toContain('handleSyncStatus(event.payload)');
+    expect(APP_SHELL_SOURCE).toContain('await commands.collabIdentity()');
+  });
+
+  it('turns the host identity into a room only when a note is open and the server is live', () => {
+    const identity = {
+      server_url: 'ws://hub:8787',
+      token: 'za1.aaaa.bbbb',
+      role: 'write' as const,
+      display_name: 'alice@example.com',
+    };
+    const connected = { phase: 'idle' as const, server_url: 'ws://hub:8787' };
+    expect(collabRoomFor(identity, connected, 42)).toEqual({
+      docId: 'note-42',
+      serverUrl: 'ws://hub:8787',
+      token: 'za1.aaaa.bbbb',
+      role: 'write',
+      displayName: 'alice@example.com',
+    });
+    expect(collabRoomFor(null, connected, 42)).toBeNull();
+    expect(collabRoomFor(identity, connected, null)).toBeNull();
+    expect(collabRoomFor(identity, null, 42)).toBeNull();
+    expect(collabRoomFor({ ...identity, token: '' }, connected, 42)).toBeNull();
+    expect(
+      collabRoomFor(identity, { phase: 'offline', server_url: 'ws://hub:8787' }, 42),
+    ).toBeNull();
+    expect(
+      collabRoomFor(identity, { phase: 'error', server_url: 'ws://hub:8787' }, 42),
+    ).toBeNull();
+  });
+
+  it('clears the identity when the sync connection drops', () => {
+    const handler = APP_SHELL_SOURCE.split('function handleSyncStatus')[1].split('\n  }\n')[0];
+    expect(handler).toContain("next.phase === 'offline'");
+    expect(handler).toContain('collabIdentity = null');
+  });
+
+  it('hands the room to the rich editor', () => {
+    const snippet = APP_SHELL_SOURCE.split('{#snippet richEditor()}')[1].split('{/snippet}')[0];
+    expect(snippet).toContain('<EditorComponent');
+    expect(snippet).toContain('collab={collabConfig}');
+  });
+});
+
+describe('AppShell /sync subscription and token freshness (N86 rework)', () => {
+  it('re-resolves the collaboration identity at least once a minute', () => {
+    expect(COLLAB_IDENTITY_CHECK_MS).toBeLessThanOrEqual(60_000);
+    expect(APP_SHELL_SOURCE).toContain('}, COLLAB_IDENTITY_CHECK_MS);');
+    // The old five-minute timer could leave a live socket on an already-expired
+    // access token for minutes after startup.
+    expect(APP_SHELL_SOURCE).not.toContain('5 * 60 * 1000');
+  });
+
+  it('subscribes the shown note to /sync and releases the previous one', () => {
+    // A reader that never saves has an empty outbox, so the supervisor only
+    // ever opens a session for a *watched* document.
+    expect(APP_SHELL_SOURCE).toContain('let watchedDocId: string | null = null;');
+    expect(APP_SHELL_SOURCE).toContain(
+      'const docId = showedNoteId === null ? null : docIdForNote(showedNoteId);',
+    );
+    expect(APP_SHELL_SOURCE).toContain('commands.syncWatchDoc(docId)');
+    expect(APP_SHELL_SOURCE).toContain('commands.syncUnwatchDoc(docId)');
+    // A switch or a close ends the previous note's subscription…
+    expect(APP_SHELL_SOURCE).toContain('releaseDocumentInSyncHost(previous)');
+    // …and so does unmounting the window.
+    expect(APP_SHELL_SOURCE).toContain('releaseDocumentInSyncHost(watchedDocId)');
+  });
+
+  it('re-asserts the subscription when the sync session comes online', () => {
+    const handler = APP_SHELL_SOURCE.split('function handleSyncStatus')[1].split('\n  }\n')[0];
+    expect(handler).toContain('cameOnline');
+    expect(handler).toContain('watchDocumentInSyncHost(docIdForNote(showedNoteId))');
+  });
+});
+
+describe('Editor collaboration wiring (N86)', () => {
+  it('renders remote cursors and no comment entry', () => {
+    expect(EDITOR_SOURCE).toContain("import RemoteCursors from '../collab/RemoteCursors.svelte'");
+    expect(EDITOR_SOURCE).toContain('<RemoteCursors');
+    expect(EDITOR_SOURCE).toContain('collab-soon');
+    // N86: comments are not on the wire; the panel and marker are gone.
+    expect(EDITOR_SOURCE).not.toContain('CommentThreads');
+    expect(EDITOR_SOURCE).not.toContain('data-comment-id');
+    expect(EDITOR_SOURCE).not.toContain('collab-panel');
+    // No debug caption in the online list.
+    expect(REMOTE_CURSORS_SOURCE).not.toContain('你的光标 id');
+  });
+
+  it('folds a remote document in place and keeps peer carets anchored to its text', () => {
+    expect(EDITOR_SOURCE).toContain('export function applyRemoteDocument');
+    expect(EDITOR_SOURCE).toContain('docRemapper(before, doc)');
+    expect(EDITOR_SOURCE).toContain('collabBridge.applyRemoteUpdate');
+    expect(EDITOR_SOURCE).toContain('applyLocalMapping(map)');
+  });
+
+  it('broadcasts the ProseMirror selection and maps cached cursors on edit', () => {
+    expect(EDITOR_SOURCE).toContain('encodeCursor({ anchor: next.selection.anchor, head: next.selection.head })');
+    expect(EDITOR_SOURCE).toContain('sectionForPos(next.doc, next.selection.head)');
+    expect(EDITOR_SOURCE).toContain('applyLocalMapping');
+  });
+
+  it('gates a read-only share with no editing entry', () => {
+    expect(EDITOR_SOURCE).toContain("session.role === 'read'");
+    expect(EDITOR_SOURCE).toContain('editable: () => false');
+    expect(EDITOR_SOURCE).toContain("collabRole === 'read'");
+  });
+
+  it('shows a reconnect banner while offline', () => {
+    expect(EDITOR_SOURCE).toContain('collab-reconnect');
+    expect(EDITOR_SOURCE).toContain("'重连中…'");
   });
 });

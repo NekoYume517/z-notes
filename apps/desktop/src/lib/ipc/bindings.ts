@@ -290,6 +290,43 @@ export const commands = {
 	 * no-op save, or an echo) nothing is queued, so a save never writes twice.
 	 */
 	syncApplyLocalNote: (noteId: number, markdown: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_apply_local_note", { noteId, markdown }, options)),
+	/**
+	 * Subscribe the document the editor is showing to its live `/sync` session.
+	 * 
+	 * This is what lets a *reader* see a peer's typing: without it only documents
+	 * with queued local work ever open a socket, and the server fans an applied
+	 * update out to live sockets of the document
+	 * ([`crate::commands::sync`]'s supervisor opens one per desired document). The
+	 * record is in memory and needs no configured server: an offline watch simply
+	 * takes effect when the session reconnects. Opening the same document twice is
+	 * a no-op.
+	 */
+	syncWatchDoc: (docId: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_watch_doc", { docId }, options)),
+	/**
+	 * Stop watching a document (the note was closed or another one was opened).
+	 * 
+	 * The session is released on the supervisor's next tick, so the closed note
+	 * stops receiving immediately; queued work for that document is still
+	 * delivered, which is why the socket lives until its outbox path is empty.
+	 */
+	syncUnwatchDoc: (docId: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_unwatch_doc", { docId }, options)),
+	/**
+	 * Resolve the signed-in account's collaboration identity for the open vault.
+	 * 
+	 * `None` means "stay solo": no vault, no account, an expired session, no
+	 * configured server, or a token that could not be renewed.
+	 */
+	collabIdentity: (options?: InvokeOptions) => typedError<CollabIdentityDto | null, AppError_Serialize>(__TAURI_INVOKE("collab_identity", undefined, options)),
+	/**
+	 * Apply one document update a peer sent inside `CollabMessage::Sync`.
+	 * 
+	 * The update is applied through the sync pipeline ([`sync::apply_remote_update`])
+	 * so the merged text lands in the same registry and SQLite body a `/sync`
+	 * update would, then the open note is announced with `sync:doc-update` and the
+	 * shell re-reads it. An update that changes nothing (a replay, or one the sync
+	 * socket already delivered) reports `changed: false` and stays silent.
+	 */
+	collabApplyUpdate: (docId: string, update: number[], options?: InvokeOptions) => typedError<CollabApplyDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("collab_apply_update", { docId, update }, options)),
 	/** Snapshot of the locally cached account, for the settings page. */
 	accountInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AccountInfoDto_Serialize>("account_info", undefined, options),
 	/** Sign in to an account and register this installation as a device. */
@@ -748,6 +785,54 @@ export type CleanupResultDto_Serialize = {
 	/**  Files that could not be removed, with the reason. */
 	failed: CleanupFailureDto[],
 };
+
+/**  Result of applying one peer update. */
+export type CollabApplyDto = CollabApplyDto_Serialize | CollabApplyDto_Deserialize;
+
+/**  Result of applying one peer update. */
+export type CollabApplyDto_Deserialize = {
+	/**  CRDT document that received the update (`note-<id>`). */
+	doc_id: string,
+	/**  Numeric note id, when the document names a note. */
+	note_id?: number | null,
+	/**  Whether the merged text actually changed (a replayed update does not). */
+	changed: boolean,
+};
+
+/**  Result of applying one peer update. */
+export type CollabApplyDto_Serialize = {
+	/**  CRDT document that received the update (`note-<id>`). */
+	doc_id: string,
+	/**  Numeric note id, when the document names a note. */
+	note_id: number | null,
+	/**  Whether the merged text actually changed (a replayed update does not). */
+	changed: boolean,
+};
+
+/**
+ *  Everything the webview needs to open one collaboration room.
+ * 
+ *  The token is an account **access** token (`za1.…`): short-lived, revalidated
+ *  by the server on every frame, and renewed here before it lapses. The refresh
+ *  token stays in Rust.
+ */
+export type CollabIdentityDto = {
+	/**  Connected sync server (`ws://host:port`), never including a token. */
+	server_url: string,
+	/**  Account access token for the socket handshake. */
+	token: string,
+	/**  Role the account holds on the document. */
+	role: CollabRoleDto,
+	/**  Name peers see next to the cursor. */
+	display_name: string,
+};
+
+/**  What the room may do, mirroring the desktop's `CollabRole`. */
+export type CollabRoleDto = 
+/**  Watch, move the caret and leave. */
+"read" | 
+/**  Also write document updates. */
+"write";
 
 /**  One device row from `GET /api/devices`. */
 export type DeviceDto = DeviceDto_Serialize | DeviceDto_Deserialize;

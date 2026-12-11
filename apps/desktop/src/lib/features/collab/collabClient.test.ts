@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   CollabClient,
   CollabProtocolError,
   CollabReadOnlyError,
   MAX_COLLAB_CLIENT_ID,
+  collabConnectionUrl,
   collabSocketUrl,
+  isAccountCollabToken,
   randomCollabClientId,
   type CollabTransport,
   type CollabTransportHooks,
@@ -20,12 +22,20 @@ import { CURSOR_COLORS, type CollabRole, type Presence } from './collabModel';
 class FakeTransport implements CollabTransport {
   readonly sent: Uint8Array[] = [];
   closed = false;
+  private opened = false;
 
   constructor(
     readonly url: string,
     readonly token: string,
     private readonly hooks: CollabTransportHooks,
   ) {}
+
+  /** Report the socket reached OPEN (what a real WebSocket does later). */
+  open(): void {
+    if (this.opened) return;
+    this.opened = true;
+    this.hooks.onOpen();
+  }
 
   send(bytes: Uint8Array): void {
     this.sent.push(bytes);
@@ -77,7 +87,8 @@ function commits(transport: FakeTransport): CommitMessage[] {
   return transport.frames.filter((frame): frame is CommitMessage => frame.kind === 'commit');
 }
 
-function setup(role: CollabRole = 'write') {
+function setup(role: CollabRole = 'write', options: { autoOpen?: boolean; token?: string } = {}) {
+  const { autoOpen = true, token = 'tok' } = options;
   const transports: FakeTransport[] = [];
   const applied: Uint8Array[] = [];
   const client = new CollabClient({
@@ -86,12 +97,15 @@ function setup(role: CollabRole = 'write') {
     displayName: 'alice',
     role,
     serverUrl: 'ws://sync.example:8787/sync',
-    token: 'tok',
+    token,
     stateVector: () => new Uint8Array([1, 2]),
     onUpdate: (update) => applied.push(update),
-    transportFactory: (url, token, hooks) => {
-      const transport = new FakeTransport(url, token, hooks);
+    transportFactory: (url, factoryToken, hooks) => {
+      const transport = new FakeTransport(url, factoryToken, hooks);
       transports.push(transport);
+      // A real socket reports OPEN asynchronously; opening synchronously here
+      // exercises the "join only once the socket is open" path everywhere.
+      if (autoOpen) transport.open();
       return transport;
     },
     now: () => 1_000,
@@ -105,6 +119,128 @@ describe('collabSocketUrl', () => {
     expect(collabSocketUrl('ws://h:8787')).toBe('ws://h:8787/collab');
     expect(collabSocketUrl('wss://h/sync/')).toBe('wss://h/collab');
     expect(collabSocketUrl('ws://h/collab')).toBe('ws://h/collab');
+  });
+});
+
+describe('collabConnectionUrl', () => {
+  it('names the document for an account token, which the server requires', () => {
+    expect(isAccountCollabToken('za1.abc.def')).toBe(true);
+    expect(collabConnectionUrl('ws://h:8787', 'note-42', 'za1.abc.def')).toBe(
+      'ws://h:8787/collab?doc=note-42',
+    );
+  });
+
+  it('leaves a share token URL as it was (the token carries its document)', () => {
+    expect(isAccountCollabToken('zs1.abc.def')).toBe(false);
+    expect(collabConnectionUrl('ws://h:8787', 'note-42', 'zs1.abc.def')).toBe(
+      'ws://h:8787/collab',
+    );
+  });
+});
+
+/**
+ * A stand-in for the browser `WebSocket` that behaves like the real one about
+ * the one rule that matters here: writing while still CONNECTING throws
+ * `Sent before connected`.
+ */
+class StrictSocket {
+  static instances: StrictSocket[] = [];
+  readonly sent: Uint8Array[] = [];
+  readyState = 0;
+  binaryType = '';
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: { reason: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  constructor(readonly url: string) {
+    StrictSocket.instances.push(this);
+  }
+
+  send(bytes: Uint8Array): void {
+    if (this.readyState !== 1) throw new Error('Sent before connected');
+    this.sent.push(bytes);
+  }
+
+  close(): void {
+    this.readyState = 3;
+    this.onclose?.({ reason: 'closed by test' });
+  }
+
+  /** Complete the handshake like the browser does. */
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+}
+
+const realWebSocket = globalThis.WebSocket;
+afterEach(() => {
+  globalThis.WebSocket = realWebSocket;
+  StrictSocket.instances = [];
+});
+
+describe('real transport handshake', () => {
+  it('opens the account-token URL and sends Join only once the socket is OPEN', () => {
+    globalThis.WebSocket = StrictSocket as unknown as typeof WebSocket;
+    const client = new CollabClient({
+      docId: 'note-42',
+      clientId: 7,
+      displayName: 'alice',
+      role: 'write',
+      serverUrl: 'ws://sync.example:8787',
+      token: 'za1.abc.def',
+      stateVector: () => new Uint8Array(),
+      onUpdate: () => {},
+      now: () => 0,
+      autoReconnect: false,
+    });
+    // Connecting must not throw (`Sent before connected`) and must not write.
+    expect(() => client.connect()).not.toThrow();
+    const socket = StrictSocket.instances[0];
+    expect(socket.url).toBe('ws://sync.example:8787/collab?doc=note-42&token=za1.abc.def');
+    expect(socket.sent).toHaveLength(0);
+
+    socket.open();
+    expect(socket.sent).toHaveLength(1);
+    const join = decodeCollabMessage(socket.sent[0]);
+    expect(join.kind).toBe('join');
+    if (join.kind === 'join') expect(join.docId).toBe('note-42');
+  });
+
+  it('holds queued updates until Welcome, so no write races the handshake', () => {
+    globalThis.WebSocket = StrictSocket as unknown as typeof WebSocket;
+    const client = new CollabClient({
+      docId: 'note-1',
+      clientId: 7,
+      displayName: 'alice',
+      role: 'write',
+      serverUrl: 'ws://sync.example:8787',
+      token: 'za1.abc.def',
+      stateVector: () => new Uint8Array(),
+      onUpdate: () => {},
+      now: () => 0,
+      autoReconnect: false,
+    });
+    client.connect();
+    const socket = StrictSocket.instances[0];
+    client.submitUpdate('pending-1', new Uint8Array([1, 2]));
+    expect(socket.sent).toHaveLength(0);
+    socket.open();
+    // Only the Join: the update still waits for Welcome.
+    expect(socket.sent.map((bytes) => decodeCollabMessage(bytes).kind)).toEqual(['join']);
+
+    const welcome = encodeCollabMessage({
+      kind: 'welcome',
+      protocolVersion: 1,
+      docId: 'note-1',
+      epoch: 1,
+      online: [],
+      stateVector: new Uint8Array(),
+    });
+    socket.onmessage?.({ data: welcome.buffer.slice(0) });
+    const kinds = socket.sent.map((bytes) => decodeCollabMessage(bytes).kind);
+    expect(kinds).toContain('commit');
   });
 });
 

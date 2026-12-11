@@ -82,7 +82,7 @@
    * statically from `main.ts`/`index.html`, so its ProseMirror runtime stays out
    * of the first-paint bundle. Nothing here imports it eagerly.
    */
-  import { onMount, type Component } from 'svelte';
+  import { onMount, untrack, type Component } from 'svelte';
   import { EditorState, TextSelection, type Command } from 'prosemirror-state';
   import { EditorView } from 'prosemirror-view';
   import { history, undo, redo } from 'prosemirror-history';
@@ -110,6 +110,25 @@
   import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
   import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
   import { createNodeViews } from './nodeviews';
+  // N86: real-time collaboration. The session owns the socket, the presence
+  // mirror and the comment replica; this component feeds it the local
+  // selection (as ProseMirror positions) and renders what comes back.
+  import RemoteCursors from '../collab/RemoteCursors.svelte';
+  import { CollabSession, type CollabRoomConfig } from '../collab/collabSession';
+  import { tauriCollabBridge, type CollabHostBridge } from '../collab/collabBridge';
+  import {
+    clampSelection,
+    decodeCursor,
+    docRemapper,
+    encodeCursor,
+    sectionForPos,
+  } from '../collab/cursorAnchor';
+  import {
+    collabStateLabel,
+    type CollabState,
+    type Presence,
+  } from '../collab/collabModel';
+
   import {
     createAssetResolver,
     dropIntent,
@@ -158,6 +177,10 @@
     linkApi?: LinksApi;
     /** Override the tags backend used by `#tag` completion (tests, previews). */
     tagApi?: Pick<TagsApi, 'listTags'>;
+    /** Collaboration room to join for this note; omit for a solo editor. */
+    collab?: CollabRoomConfig | null;
+    /** Host bridge for peer document updates (tests, previews). */
+    collabBridge?: CollabHostBridge;
   }
 
   let {
@@ -175,6 +198,8 @@
     onopenlink,
     linkApi,
     tagApi,
+    collab,
+    collabBridge = tauriCollabBridge,
   }: Props = $props();
 
   /**
@@ -202,6 +227,34 @@
   let mountEl: HTMLElement | undefined;
   let fileInput: HTMLInputElement | undefined;
   let view: EditorView | null = null;
+  /** Outer element; the collaboration overlay positions against it. */
+  let rootEl: HTMLElement | undefined;
+
+  /* Collaboration state (N86). Mirrors the session snapshot into runes so the
+     overlay and the reconnect banner re-render on every change. */
+  let collabSession = $state<CollabSession | null>(null);
+  let collabPresence = $state<Presence[]>([]);
+  let collabStateValue = $state<CollabState>('idle');
+  let collabTick = $state(0);
+  let collabUnsub: (() => void) | null = null;
+  /** Set once the ProseMirror view exists; the room effect waits for it. */
+  let viewReady = $state(false);
+  /** Identity of the room currently open, so a changed prop restarts cleanly. */
+  let activeRoomKey: string | null = null;
+  /**
+   * True while a remote document is being folded in.
+   *
+   * That transaction must not be treated as a local edit (no autosave mark, no
+   * local-edit cursor remap): the host reloads the note and passes the merged
+   * document, and the cursors are remapped by text instead.
+   */
+  let remoteApplyInFlight = false;
+  const collabRole = $derived(collabSession ? collabSession.role : 'read');
+  const collabStatusLabel = $derived(
+    collabStateValue === 'offline' || collabStateValue === 'connecting'
+      ? '重连中…'
+      : collabStateLabel(collabStateValue),
+  );
 
   /** Wiki-link autocomplete (N76), loaded lazily after mount. */
   const HOVER_OPEN_DELAY = 300;
@@ -682,6 +735,9 @@
   }
 
   function onSurfaceScroll(): void {
+    // The overlay anchors to viewport coordinates, so a scroll moves every
+    // remote caret and comment marker; repaint them with the surface.
+    collabTick += 1;
     // Cancel whatever is showing *or still pending*: a scroll under a waiting
     // pointer must not let a stale dwell pop a card, and the card's fixed
     // anchor is stale as soon as the surface scrolls.
@@ -761,6 +817,158 @@
    * `pos` of a heading). Exported so a host can bind the component instance and
    * keep outline navigation without reaching into ProseMirror itself.
    */
+  /** Push a session snapshot into the reactive mirrors. */
+  function applyCollabSnapshot(session: CollabSession): void {
+    const snapshot = session.snapshot;
+    collabPresence = snapshot.presence.slice();
+    collabStateValue = snapshot.state;
+    collabTick += 1;
+  }
+
+  /**
+   * A stable string for one room, so a re-rendered prop of the same room does
+   * not tear the socket down, while a new token/server/role does.
+   */
+  function roomKeyOf(config: CollabRoomConfig | null | undefined): string | null {
+    if (!config) return null;
+    return [config.docId, config.serverUrl, config.token, config.role, config.displayName].join(
+      '\u0000',
+    );
+  }
+
+  /**
+   * A peer wrote document text (`CollabMessage::Sync`).
+   *
+   * The bytes are the untouched `yrs` update; only Rust can merge them, so they
+   * go through the host bridge into the same pipeline a `/sync` update uses.
+   * Rust persists the merged body and announces it with `sync:doc-update`, and
+   * the shell re-reads the note and calls {@link applyRemoteDocument} below.
+   */
+  async function applyRemoteUpdateFromPeer(update: Uint8Array): Promise<void> {
+    const docId = collab?.docId ?? (noteId === undefined ? null : `note-${noteId}`);
+    if (!docId || update.length === 0) return;
+    try {
+      await collabBridge.applyRemoteUpdate(docId, update);
+    } catch {
+      // A rejected update (a stale or malformed frame) must not tear the
+      // session down: the next catch-up from the server repairs the text.
+    }
+  }
+
+  function stopCollaboration(): void {
+    collabUnsub?.();
+    collabUnsub = null;
+    const session = collabSession;
+    collabSession = null;
+    session?.dispose();
+    collabPresence = [];
+    collabStateValue = 'idle';
+    collabTick += 1;
+    if (view) view.setProps({ editable: () => true });
+  }
+
+  function startCollaboration(config: CollabRoomConfig): void {
+    const session = new CollabSession({
+      ...config,
+      onRemoteUpdate: (update) => {
+        void applyRemoteUpdateFromPeer(update);
+      },
+    });
+    collabSession = session;
+    collabUnsub = session.subscribe(() => applyCollabSnapshot(session));
+    applyCollabSnapshot(session);
+    session.connect();
+    // A read-only share may watch and move its caret, but must not type: make
+    // the surface non-editable so there is no write entry at all.
+    if (session.role === 'read') view?.setProps({ editable: () => false });
+  }
+
+  /**
+   * Fold a document the shell re-read after a remote change into the live view.
+   *
+   * The whole content is replaced in one transaction (so the editor keeps its
+   * state, history and the collaboration session), the local caret is carried
+   * across by mapping its text, and every cached peer caret is remapped the same
+   * way — that is what makes a peer's cursor "follow" the text instead of
+   * drifting when somebody else edits.
+   */
+  export function applyRemoteDocument(doc: PMNode): void {
+    const v = view;
+    if (!v || v.state.doc.eq(doc)) return;
+    const before = v.state.doc;
+    const map = docRemapper(before, doc);
+    const previous = v.state.selection;
+    const tr = v.state.tr.replaceWith(0, before.content.size, doc.content);
+    // The selection must resolve against the transaction's own document.
+    let moved = false;
+    try {
+      const limit = tr.doc.content.size;
+      const head = Math.max(0, Math.min(limit, map(previous.head)));
+      const anchor = Math.max(0, Math.min(limit, map(previous.from)));
+      const next = TextSelection.between(tr.doc.resolve(anchor), tr.doc.resolve(head));
+      moved = next.from !== previous.from || next.to !== previous.to;
+      tr.setSelection(next);
+    } catch {
+      moved = false;
+    }
+    remoteApplyInFlight = true;
+    try {
+      v.dispatch(tr);
+    } finally {
+      remoteApplyInFlight = false;
+    }
+    collabSession?.applyLocalMapping(map);
+    collabTick += 1;
+    if (moved && collabSession) {
+      // Keep peers in step with the caret we just moved to.
+      const selection = v.state.selection;
+      collabSession.sendSelection(
+        encodeCursor({ anchor: selection.anchor, head: selection.head }),
+        sectionForPos(v.state.doc, selection.head),
+      );
+    }
+  }
+
+  /** Viewport point for a document position, relative to the editor root. */
+  function domPointAt(pos: number): { left: number; top: number } | null {
+    const v = view;
+    if (!v) return null;
+    try {
+      const clamped = Math.max(0, Math.min(v.state.doc.content.size, Math.trunc(pos)));
+      const coords = v.coordsAtPos(clamped);
+      const rect = rootEl?.getBoundingClientRect();
+      return { left: coords.left - (rect?.left ?? 0), top: coords.top - (rect?.top ?? 0) };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Where a collaborator's caret currently sits, or `null` if unresolvable. */
+  function remotePoint(presence: Presence): { left: number; top: number } | null {
+    void collabTick;
+    const v = view;
+    if (!v || !presence.cursor) return null;
+    const decoded = decodeCursor(presence.cursor);
+    if (!decoded) return null;
+    return domPointAt(clampSelection(decoded, v.state.doc.content.size).head);
+  }
+
+  /**
+   * The document position a peer's cached caret currently resolves to.
+   *
+   * Exposed so a host (and the DOM tests) can verify that a remote caret stayed
+   * anchored to the same text across a remote edit, which the on-screen pixel
+   * position cannot express.
+   */
+  export function remoteCursorPos(clientId: number): number | null {
+    void collabTick;
+    const presence = collabPresence.find((item) => item.clientId === clientId);
+    const v = view;
+    if (!presence?.cursor || !v) return null;
+    const decoded = decodeCursor(presence.cursor);
+    return decoded ? clampSelection(decoded, v.state.doc.content.size).head : null;
+  }
+
   export function scrollToPosition(pos: number): void {
     const v = view;
     if (!v) return;
@@ -833,16 +1041,32 @@
         dispatchTransaction(tr) {
           const v = editorView;
           if (!v) return;
+          const prevSelection = v.state.selection;
           const next = v.state.apply(tr);
           v.updateState(next);
           refresh(next);
-          if (tr.docChanged) onchange?.(next.doc);
+          if (collabSession && !remoteApplyInFlight) {
+            if (!next.selection.eq(prevSelection)) {
+              collabSession.sendSelection(
+                encodeCursor({ anchor: next.selection.anchor, head: next.selection.head }),
+                sectionForPos(next.doc, next.selection.head),
+              );
+            }
+            if (tr.docChanged) {
+              collabSession.applyLocalMapping((pos, assoc) => tr.mapping.map(pos, assoc));
+              collabTick += 1;
+            }
+          }
+          // A remote fold-in updates the shell's mirror itself; marking it as a
+          // local change would schedule a write of the peer's own text.
+          if (tr.docChanged && !remoteApplyInFlight) onchange?.(next.doc);
         },
       },
     );
 
     view = editorView;
     refresh(startState);
+    viewReady = true;
 
     let disposed = false;
 
@@ -943,15 +1167,37 @@
       linkReady = false;
       tagController = null;
       tagReady = false;
+      stopCollaboration();
+      activeRoomKey = null;
+      viewReady = false;
       editorView?.destroy();
       view = null;
     };
+  });
+
+  /**
+   * Open, replace or close the room as the host re-resolves the identity.
+   *
+   * The shell clears the descriptor when the connection drops or the account
+   * signs out, so the socket, the overlay and the editable flag all go with it;
+   * a changed token or server restarts the session against the new room.
+   */
+  $effect(() => {
+    const config = collab ?? null;
+    const key = roomKeyOf(config);
+    if (!viewReady) return;
+    if (key === activeRoomKey) return;
+    activeRoomKey = key;
+    untrack(() => {
+      stopCollaboration();
+      if (config) startCollaboration(config);
+    });
   });
 </script>
 
 <svelte:window onpointerdown={onWindowPointerDown} />
 
-<div class="znote-editor" data-linkready={linkReady ? 'true' : 'false'} data-tagready={tagReady ? 'true' : 'false'}>
+<div class="znote-editor" bind:this={rootEl} data-linkready={linkReady ? 'true' : 'false'} data-tagready={tagReady ? 'true' : 'false'}>
   <div class="znote-toolbar" role="toolbar" aria-label="格式工具栏">
     {#each toolbarGroups as group, groupIndex}
       {#if groupIndex > 0}
@@ -966,6 +1212,7 @@
           aria-label={item.label}
           aria-pressed={item.active ? item.active() === true : undefined}
           title={item.label}
+          disabled={collabSession !== null && collabRole === 'read'}
           onclick={item.run}
         >{item.glyph}</button>
       {/each}
@@ -1030,6 +1277,20 @@
     aria-label={ariaLabel}
     onscroll={onSurfaceScroll}
   ></section>
+
+  {#if collabSession}
+    <div class="znote-collab" aria-live="polite">
+      {#if collabStateValue === 'offline' || collabStateValue === 'connecting' || collabStateValue === 'error'}
+        <div class="collab-reconnect" data-collab-state={collabStateValue}>{collabStatusLabel}</div>
+      {/if}
+      {#key collabTick}
+        <RemoteCursors presence={collabPresence} positions={remotePoint} />
+      {/key}
+      <!-- N86: comments stay local until the server can accept them (N87);
+           this label is deliberately not a control. -->
+      <span class="collab-soon" role="note">评论即将可用</span>
+    </div>
+  {/if}
 
   {#if linkMenu.open && linkMenu.items.length > 0}
     <div
@@ -1119,7 +1380,8 @@
       oncancel={() => settlePrompt(null)}
     />
   {/if}
-</div>
+
+  </div>
 
 <style>
   .znote-editor {
@@ -1127,9 +1389,51 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
+    position: relative;
     background: var(--color-bg);
     color: var(--color-text);
     font-family: var(--font-sans);
+  }
+
+  .znote-collab {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 20;
+  }
+
+  /* Keep the "who is online" rail in a corner instead of over the first line. */
+  .znote-collab :global(.presence-rail) {
+    position: absolute;
+    top: var(--space-2);
+    right: var(--space-2);
+    align-items: flex-end;
+  }
+
+  .collab-reconnect {
+    position: absolute;
+    top: var(--space-2);
+    left: 50%;
+    transform: translateX(-50%);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-control);
+    background: var(--color-warning-soft, #fef3c7);
+    color: var(--color-warning, #b45309);
+    font-size: var(--text-sm);
+    pointer-events: none;
+  }
+
+  /* N86: comments are not on the wire yet; the note is a label, not a button. */
+  .collab-soon {
+    position: absolute;
+    right: var(--space-3);
+    bottom: var(--space-3);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    pointer-events: none;
   }
 
   .znote-toolbar {

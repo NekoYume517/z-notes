@@ -411,6 +411,16 @@ export interface Autosave {
   keepLocal(): Promise<void>;
   /** Conflict resolution: reload the note and drop local changes. */
   discardLocal(): Promise<void>;
+  /**
+   * Adopt a remote version/content as the new baseline without writing.
+   *
+   * A collaborator's edit reaches the open note as a merge (the shell re-reads
+   * the body and folds it into the editor). The controller must then treat that
+   * text and version as what is on disk — otherwise the very next local edit
+   * would be sent with a stale expected version and report a conflict against
+   * the text the user is already looking at.
+   */
+  adoptRemote(content: string, version: string | null): void;
   /** Retry the last failed save. */
   retry(): Promise<void>;
   /**
@@ -672,6 +682,18 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     }
   }
 
+  /**
+   * Adopt a remote merge as the on-disk baseline (N86).
+   *
+   * Only meaningful while nothing local is pending: a pending edit is the
+   * user's own text and adopting over it would silently rewrite the baseline.
+   */
+  function adoptRemote(content: string, version: string | null): void {
+    if (disposed || autosavePaused() || isSavePending(state)) return;
+    lastSavedContent = content;
+    dispatch({ type: 'reset', version });
+  }
+
   function dispose(): void {
     disposed = true;
     if (debounceTimer !== null) {
@@ -699,6 +721,7 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     flush,
     keepLocal,
     discardLocal,
+    adoptRemote,
     retry,
     setTiming,
     dispose,

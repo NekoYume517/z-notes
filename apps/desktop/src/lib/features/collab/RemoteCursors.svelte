@@ -20,11 +20,9 @@
     presence: readonly Presence[];
     /** Resolve a collaborator to viewport/container coordinates, or `null`. */
     positions?: (presence: Presence) => Point | null;
-    /** Local replica id, used to caption the rail honestly. */
-    selfClientId?: number;
   }
 
-  let { presence, positions, selfClientId = 0 }: Props = $props();
+  let { presence, positions }: Props = $props();
 
   const drawable = $derived(
     presence
@@ -65,9 +63,6 @@
           </li>
         {/each}
       </ul>
-    {/if}
-    {#if selfClientId !== 0}
-      <span class="self-hint">你的光标 id 为 {selfClientId}</span>
     {/if}
   </div>
 </div>
@@ -142,9 +137,5 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     opacity: 0.75;
-  }
-
-  .self-hint {
-    opacity: 0.6;
   }
 </style>

@@ -58,7 +58,10 @@ export {
   CollabProtocolError,
   CollabReadOnlyError,
   MAX_COLLAB_CLIENT_ID,
+  PRESENCE_HEARTBEAT_MS,
+  collabConnectionUrl,
   collabSocketUrl,
+  isAccountCollabToken,
   randomCollabClientId,
   type CollabClientOptions,
   type CollabTransport,
@@ -66,6 +69,40 @@ export {
   type PendingUpdate,
   type TransportFactory,
 } from './collabClient';
+
+export {
+  clampSelection,
+  decodeCursor,
+  decodePosition,
+  docRemapper,
+  encodeCursor,
+  encodePosition,
+  mapCursor,
+  offsetForPos,
+  posForOffset,
+  projectDoc,
+  remapTextOffset,
+  sectionForPos,
+  type DocProjection,
+  type EditorSelection,
+  type PositionMapper,
+} from './cursorAnchor';
+
+export {
+  CommentStore,
+  applyCommentOp,
+  decodeCommentOp,
+  encodeCommentOp,
+  type CommentOp,
+  type CommentOpKind,
+} from './commentStore';
+
+export {
+  CollabSession,
+  type CollabRoomConfig,
+  type CollabSnapshot,
+} from './collabSession';
+
 
 export { default as CommentThreads } from './CommentThreads.svelte';
 export { default as RemoteCursors } from './RemoteCursors.svelte';

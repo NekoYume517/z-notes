@@ -23,6 +23,24 @@
 //! a flush may use it, which is what makes a genuine session (auth + document
 //! accepted) the gate for `Connected`.
 //!
+//! # Watching the open note (N86)
+//!
+//! A `/sync` socket is also the only way to *receive* another device's edits:
+//! the server fans an applied update out to every live socket of that document.
+//! Queue-driven sockets alone are not enough — a reader that never saves
+//! anything has an empty outbox, so it would never open a socket and would stay
+//! mute while a peer types.
+//!
+//! The shell therefore declares the note it shows: [`sync_watch_doc`] /
+//! [`sync_unwatch_doc`] keep an *active subscription set* beside the outbox, and
+//! the supervisor opens a live session for the union of both
+//! ([`merge_session_docs`]). A watched session says `Hello` with the local
+//! [`DocRegistry`] state vector, so the server answers only the frames this
+//! replica is missing instead of the whole document. Closing the note removes
+//! the subscription; the socket is released on the next tick, so a closed note
+//! stops receiving while an open one keeps folding remote edits in place
+//! (`sync:doc-update` → the shell's existing re-read hook).
+//!
 //! # Remote updates (N83)
 //!
 //! Frames arriving on a live socket are drained through
@@ -207,6 +225,28 @@ struct SyncRuntime {
     worker: Option<WorkerHandle>,
     /// Bumped on every new supervisor; stale workers stop writing.
     generation: u64,
+    /// Documents the open editor is showing (N86). The supervisor opens a live
+    /// session for these even with an empty outbox, so another device's edits
+    /// arrive as they are typed; an entry is removed when the note closes.
+    watched: Vec<String>,
+}
+
+impl SyncRuntime {
+    /// Add `doc_id` to the subscription set. Returns whether it was new.
+    fn watch(&mut self, doc_id: &str) -> bool {
+        if self.watched.iter().any(|id| id == doc_id) {
+            return false;
+        }
+        self.watched.push(doc_id.to_string());
+        true
+    }
+
+    /// Remove `doc_id` from the subscription set. Returns whether it was there.
+    fn unwatch(&mut self, doc_id: &str) -> bool {
+        let before = self.watched.len();
+        self.watched.retain(|id| id != doc_id);
+        self.watched.len() != before
+    }
 }
 
 fn runtime() -> &'static Mutex<SyncRuntime> {
@@ -424,9 +464,23 @@ pub fn install_transport_factory(factory: Arc<TransportFactory>) {
 }
 
 /// A document update received from the server and not yet applied locally.
+#[derive(Debug)]
 struct RemoteUpdate {
     doc_id: String,
     update: Vec<u8>,
+}
+
+/// One document the supervisor wants a live session for, with the local state
+/// vector to announce in `Hello`.
+///
+/// An empty vector means "I have nothing yet": the server answers the full
+/// document, which is how a fresh replica (an observer that has never saved)
+/// bootstraps. A replica that already holds content sends its real vector, so
+/// only missing frames come back and re-applying known text can never double it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionDoc {
+    doc_id: String,
+    state_vector: Vec<u8>,
 }
 
 /// The richer transport interface the supervisor drives.
@@ -440,8 +494,11 @@ trait LiveTransport: SyncTransport {
     fn poll_remote(&mut self) -> Result<Vec<RemoteUpdate>, String>;
     /// Send a keepalive to every open socket.
     fn keepalive(&mut self) -> Result<(), String>;
-    /// Ensure a ready session exists for each of `doc_ids`.
-    fn prepare(&mut self, doc_ids: &[String]) -> Result<(), String>;
+    /// Ensure a ready session exists for each of `docs` (idempotent).
+    fn prepare(&mut self, docs: &[SessionDoc]) -> Result<(), String>;
+    /// Drop every session whose document is not in `keep`, so a closed note
+    /// stops receiving. Sockets for `keep` documents are left untouched.
+    fn release(&mut self, keep: &[String]);
 }
 
 /// Boxed, thread-safe live transport owned by the supervisor thread.
@@ -463,9 +520,10 @@ impl LiveTransport for FactoryTransport {
     fn keepalive(&mut self) -> Result<(), String> {
         Ok(())
     }
-    fn prepare(&mut self, _doc_ids: &[String]) -> Result<(), String> {
+    fn prepare(&mut self, _docs: &[SessionDoc]) -> Result<(), String> {
         Ok(())
     }
+    fn release(&mut self, _keep: &[String]) {}
 }
 
 /// Build the transport for a session: an installed factory wins, otherwise the
@@ -541,11 +599,12 @@ impl SocketTransport {
 
     /// Open (and handshake) a session for `doc_id` if one is not already live.
     ///
-    /// The handshake is `Hello(doc, client_id, empty sv)` followed by the
-    /// server's `Update(diff)` and `Ack`. Waiting for the `Ack` is what makes a
-    /// rejected token / wrong document surface here as an error instead of
-    /// after the first flush.
-    fn open_doc(&mut self, doc_id: &str) -> Result<(), String> {
+    /// The handshake is `Hello(doc, client_id, state_vector)` followed by the
+    /// server's `Update(diff)` and `Ack`, where `state_vector` is what this
+    /// replica already holds (empty for a fresh one). Waiting for the `Ack` is
+    /// what makes a rejected token / wrong document surface here as an error
+    /// instead of after the first flush.
+    fn open_doc(&mut self, doc_id: &str, state_vector: &[u8]) -> Result<(), String> {
         if self.conns.contains_key(doc_id) {
             return Ok(());
         }
@@ -562,7 +621,7 @@ impl SocketTransport {
             Err(_) => return Err("连接同步服务器超时".to_string()),
         };
 
-        let hello = SyncMessage::hello(doc_id, client_id_for(doc_id), Vec::new());
+        let hello = SyncMessage::hello(doc_id, client_id_for(doc_id), state_vector.to_vec());
         let hello_bytes = encode(&hello).map_err(|error| error.to_string())?;
         let runtime = &self.runtime;
         runtime
@@ -620,7 +679,10 @@ impl SocketTransport {
 
 impl SyncTransport for SocketTransport {
     fn send(&mut self, doc_id: &str, payload: &[u8]) -> Result<(), String> {
-        self.open_doc(doc_id)?;
+        // The supervisor primes every session (with its state vector) before a
+        // flush, so this on-demand path only serves an op enqueued between the
+        // tick's snapshot and the flush, or a save while no session exists.
+        self.open_doc(doc_id, &[])?;
         let message = SyncMessage::update(doc_id, payload.to_vec());
         let bytes = encode(&message).map_err(|error| error.to_string())?;
         let runtime = &self.runtime;
@@ -728,11 +790,42 @@ impl LiveTransport for SocketTransport {
         Ok(())
     }
 
-    fn prepare(&mut self, doc_ids: &[String]) -> Result<(), String> {
-        for doc_id in doc_ids {
-            self.open_doc(doc_id)?;
+    fn prepare(&mut self, docs: &[SessionDoc]) -> Result<(), String> {
+        for doc in docs {
+            self.open_doc(&doc.doc_id, &doc.state_vector)?;
         }
         Ok(())
+    }
+
+    fn release(&mut self, keep: &[String]) {
+        if self.conns.is_empty() {
+            return;
+        }
+        let stale: Vec<String> = self
+            .conns
+            .keys()
+            .filter(|doc_id| !keep.iter().any(|kept| kept == *doc_id))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let drained: Vec<DocLink> = stale
+            .iter()
+            .filter_map(|doc_id| self.conns.remove(doc_id))
+            .collect();
+        if drained.is_empty() {
+            return;
+        }
+        // Closing the socket is what actually leaves the server's broadcast
+        // room: the session is scoped to one document, so there is nothing to
+        // unsubscribe from short of ending it.
+        let runtime = &self.runtime;
+        runtime.block_on(async move {
+            for mut link in drained {
+                let _ = link.stream.close(None).await;
+            }
+        });
     }
 }
 
@@ -766,6 +859,9 @@ fn ensure_runtime(rt: &mut SyncRuntime, state: &AppState) -> Result<(), AppError
         rt.docs = Some(load_docs(&docs_dir));
         rt.outbox_path = Some(outbox_path);
         rt.docs_dir = Some(docs_dir);
+        // Subscriptions name documents of the previous vault: a different
+        // vault's supervisor must not inherit (or leak) them.
+        rt.watched.clear();
     }
     rt.db_path = Some(db_path);
     if rt.docs.is_none() {
@@ -917,6 +1013,141 @@ pub fn enqueue_local_op(
     Ok(status_of(&rt))
 }
 
+/* -------------------------------------------------------------------------- */
+/* Watching the open note (N86)                                                */
+/* -------------------------------------------------------------------------- */
+
+/// Whether `doc_id` may be opened as a `/sync` session.
+///
+/// The same rule the server and `/collab` apply: a bounded, path-free id.
+fn valid_session_doc_id(doc_id: &str) -> bool {
+    !doc_id.is_empty()
+        && doc_id.len() <= 128
+        && doc_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Subscribe the document the editor is showing to its live `/sync` session.
+///
+/// This is what lets a *reader* see a peer's typing: without it only documents
+/// with queued local work ever open a socket, and the server fans an applied
+/// update out to the live sockets of its document. The record is in memory and
+/// needs no configured server: an offline watch simply takes effect when the
+/// session reconnects. Opening the same document twice is a no-op.
+#[tauri::command]
+pub fn sync_watch_doc(
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<SyncStatusDto, AppError> {
+    let doc_id = doc_id.trim().to_string();
+    if !valid_session_doc_id(&doc_id) {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "同步文档标识不正确"));
+    }
+    let mut rt = lock_runtime();
+    ensure_runtime(&mut rt, &state)?;
+    rt.watch(&doc_id);
+    Ok(status_of(&rt))
+}
+
+/// Stop watching a document (the note was closed or another one was opened).
+///
+/// The session is released on the supervisor's next tick, so the closed note
+/// stops receiving immediately; queued work for that document is still
+/// delivered, which is why the socket lives until its outbox path is empty.
+#[tauri::command]
+pub fn sync_unwatch_doc(doc_id: String) -> Result<SyncStatusDto, AppError> {
+    let doc_id = doc_id.trim().to_string();
+    if !valid_session_doc_id(&doc_id) {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "同步文档标识不正确"));
+    }
+    let mut rt = lock_runtime();
+    rt.unwatch(&doc_id);
+    Ok(status_of(&rt))
+}
+
+/* -------------------------------------------------------------------------- */
+/* Remote updates from the collaboration channel (N86)                         */
+/* -------------------------------------------------------------------------- */
+
+/// What one remote update did to the local replica.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedRemoteUpdate {
+    /// The CRDT document that received the update (`note-<id>`).
+    pub doc_id: String,
+    /// The numeric note id the document names, when it names one.
+    pub note_id: Option<i64>,
+    /// Whether the merged text actually changed. A replayed or duplicate
+    /// update applies as a no-op and reports `false`.
+    pub changed: bool,
+}
+
+/// Apply one document update that arrived over the collaboration socket.
+///
+/// This deliberately reuses the *same* pipeline the sync supervisor runs for an
+/// update drained off a `/sync` socket:
+///
+/// * the local [`DocRegistry`] is authoritative, so a later flush of a local
+///   save never loses the text a collaborator just wrote;
+/// * the merged state is persisted to `<vault>/.znotes/sync/docs/<id>.bin`, so a
+///   restart can rebuild the registry;
+/// * a changed note body is written back to the note's SQLite copy, which is
+///   what the UI re-reads.
+///
+/// The caller announces a change with the `sync:doc-update` event (the existing
+/// N83 contract), so the shell refresh path is shared too.
+pub fn apply_remote_update(
+    state: &AppState,
+    doc_id: &str,
+    update: &[u8],
+) -> Result<AppliedRemoteUpdate, AppError> {
+    if doc_id.trim().is_empty() || update.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "a collaboration update must name a document and carry bytes",
+        ));
+    }
+    let (changed, text, db_path) = {
+        let mut rt = lock_runtime();
+        ensure_runtime(&mut rt, state)?;
+        let db_path = rt.db_path.clone();
+        let docs_dir = rt.docs_dir.clone();
+        let docs = rt.docs.as_mut().expect("the document store was initialized");
+        if !docs.contains(doc_id) {
+            docs.create(doc_id);
+        }
+        let before = docs.text(doc_id).ok();
+        docs.apply_update(doc_id, update).map_err(|error| {
+            AppError::with_detail(
+                ErrorCode::Internal,
+                "协作更新无法应用",
+                error.to_string(),
+            )
+        })?;
+        let after = docs.text(doc_id).ok();
+        let changed = after != before;
+        if changed {
+            if let Some(dir) = docs_dir.as_deref() {
+                persist_doc(dir, docs, doc_id);
+            }
+        }
+        (changed, after, db_path)
+    };
+    // Filesystem and SQLite work happens outside the lock: neither should block
+    // a status read.
+    let note_id = note_id_from_doc(doc_id);
+    if changed {
+        if let (Some(db_path), Some(text)) = (db_path.as_deref(), text.as_deref()) {
+            persist_note_body(db_path, doc_id, text);
+        }
+    }
+    Ok(AppliedRemoteUpdate {
+        doc_id: doc_id.to_string(),
+        note_id,
+        changed,
+    })
+}
+
 /// Record a locally saved note body as a sync update (N83 write path).
 ///
 /// The note body is laid into the document's CRDT text field; the resulting
@@ -1014,8 +1245,48 @@ fn start_worker(rt: &mut SyncRuntime, app: &AppHandle) -> Result<(), AppError> {
 struct Step {
     phase: SyncPhase,
     pending: usize,
-    doc_ids: Vec<String>,
+    /// Documents that need a live session: queued work first, then the ones the
+    /// editor is watching (see [`merge_session_docs`]).
+    docs: Vec<SessionDoc>,
     retry_due: bool,
+}
+
+impl Step {
+    /// The document ids a session may stay open for.
+    fn doc_ids(&self) -> Vec<String> {
+        self.docs.iter().map(|doc| doc.doc_id.clone()).collect()
+    }
+}
+
+/// Union the outbox's documents with the watched ones, each with the local
+/// state vector to announce.
+///
+/// Order is stable (sorted, deduplicated) so a tick's session set only changes
+/// when the outbox or the watch set really changed. A document the local
+/// registry has never seen announces an empty vector, which is exactly the
+/// bootstrap an observing device needs; one it already holds announces its
+/// vector so the server sends only the frames this replica is missing.
+fn merge_session_docs(
+    queued: impl IntoIterator<Item = String>,
+    watched: &[String],
+    docs: Option<&DocRegistry>,
+) -> Vec<SessionDoc> {
+    let mut doc_ids: Vec<String> = queued.into_iter().collect();
+    doc_ids.extend(watched.iter().cloned());
+    doc_ids.sort();
+    doc_ids.dedup();
+    doc_ids
+        .into_iter()
+        .map(|doc_id| {
+            let state_vector = docs
+                .and_then(|docs| docs.state_vector(&doc_id).ok())
+                .unwrap_or_default();
+            SessionDoc {
+                doc_id,
+                state_vector,
+            }
+        })
+        .collect()
 }
 
 fn read_step(generation: u64, outbox_path: &Path, now: i64) -> Option<Step> {
@@ -1024,18 +1295,17 @@ fn read_step(generation: u64, outbox_path: &Path, now: i64) -> Option<Step> {
         return None;
     }
     let outbox = rt.outbox.as_ref()?;
-    let mut doc_ids: Vec<String> = outbox
+    let queued: Vec<String> = outbox
         .queue()
         .ops()
         .iter()
         .map(|op| op.doc_id().to_string())
         .collect();
-    doc_ids.sort();
-    doc_ids.dedup();
+    let docs = merge_session_docs(queued, &rt.watched, rt.docs.as_ref());
     Some(Step {
         phase: outbox.state().phase(),
         pending: outbox.state().pending_ops() as usize,
-        doc_ids,
+        docs,
         retry_due: outbox.state().retry_due(now),
     })
 }
@@ -1084,11 +1354,11 @@ fn supervisor_loop(
                         }
                     }
                 }
-                // Establish the real sessions (or, with no queued docs, at least
-                // prove the host is reachable). Only a genuine success yields
-                // `Connected`; any failure counts toward the backoff.
+                // Establish the real sessions (or, with no desired document, at
+                // least prove the host is reachable). Only a genuine success
+                // yields `Connected`; any failure counts toward the backoff.
                 let attempt: Result<(), String> = match live.as_mut() {
-                    Some(transport) if !step.doc_ids.is_empty() => transport.prepare(&step.doc_ids),
+                    Some(transport) if !step.docs.is_empty() => prepare_step(transport, &step),
                     _ => probe_server(&endpoint),
                 };
                 match attempt {
@@ -1109,6 +1379,19 @@ fn supervisor_loop(
                 }
             }
             SyncPhase::Syncing => {
+                // Keep the session set in step with the outbox *and* the open
+                // note before draining, so a peer's frames for a freshly watched
+                // document are read in this same tick.
+                if let Some(transport) = live.as_mut() {
+                    if let Err(message) = prepare_step(transport, &step) {
+                        if !apply_event(generation, &outbox_path, SyncEvent::ConnectionLost { message: Some(message) }, now) {
+                            return;
+                        }
+                        live = None;
+                        emit_current(&app);
+                        continue;
+                    }
+                }
                 if drain_remote(&app, generation, &outbox_path, live.as_mut(), docs_dir.as_deref(), db_path.as_deref()).is_err() {
                     if !apply_event(generation, &outbox_path, SyncEvent::ConnectionLost { message: None }, now) {
                         return;
@@ -1135,6 +1418,19 @@ fn supervisor_loop(
                 }
             }
             SyncPhase::Idle => {
+                // An open note keeps its socket here: with an empty outbox
+                // nothing else would ever subscribe it, and a peer's typing
+                // would never arrive.
+                if let Some(transport) = live.as_mut() {
+                    if let Err(message) = prepare_step(transport, &step) {
+                        if !apply_event(generation, &outbox_path, SyncEvent::ConnectionLost { message: Some(message) }, now) {
+                            return;
+                        }
+                        live = None;
+                        emit_current(&app);
+                        continue;
+                    }
+                }
                 if drain_remote(&app, generation, &outbox_path, live.as_mut(), docs_dir.as_deref(), db_path.as_deref()).is_err() {
                     if !apply_event(generation, &outbox_path, SyncEvent::ConnectionLost { message: None }, now) {
                         return;
@@ -1214,6 +1510,17 @@ fn keepalive(
         // probe so a server that went away is still noticed.
         None => probe_server(endpoint),
     }
+}
+
+/// Bring the transport's sessions in line with `step`: open (or reuse) one per
+/// desired document, then close every other.
+///
+/// Releasing first is what makes a closed note stop receiving on this tick;
+/// preparing then subscribes the newly opened one in the same pass. Both halves
+/// are idempotent, so a steady state costs one map lookup per document.
+fn prepare_step(transport: &mut LiveSession, step: &Step) -> Result<(), String> {
+    transport.release(&step.doc_ids());
+    transport.prepare(&step.docs)
 }
 
 /// Drain inbound frames and apply them to the local document store. Returns
@@ -1356,6 +1663,66 @@ mod tests {
         assert_eq!(status.pending_ops, 0);
     }
 
+    #[test]
+    fn the_watch_set_learns_and_forgets_idempotently() {
+        let mut rt = SyncRuntime::default();
+        assert!(rt.watch("note-1"));
+        assert!(!rt.watch("note-1"), "watching twice is a no-op");
+        assert!(rt.watch("note-2"));
+        assert_eq!(rt.watched, vec!["note-1".to_string(), "note-2".to_string()]);
+
+        assert!(rt.unwatch("note-1"));
+        assert!(!rt.unwatch("note-1"), "unwatching twice is a no-op");
+        assert_eq!(rt.watched, vec!["note-2".to_string()]);
+        assert!(rt.unwatch("note-2"));
+        assert!(rt.watched.is_empty());
+    }
+
+    #[test]
+    fn session_docs_union_the_outbox_with_the_watched_note() {
+        // Only note-1 has queued work; note-2 is merely on screen. Both need a
+        // session, otherwise a reader that never saves stays mute.
+        let mut docs = DocRegistry::new();
+        docs.create_with_client_id("note-2", 9);
+        docs.insert_text("note-2", 0, "本地已有内容")
+            .expect("seed the local replica");
+
+        let merged = merge_session_docs(
+            vec!["note-1".to_string(), "note-1".to_string()],
+            &["note-2".to_string(), "note-1".to_string()],
+            Some(&docs),
+        );
+        assert_eq!(
+            merged.iter().map(|doc| doc.doc_id.as_str()).collect::<Vec<_>>(),
+            vec!["note-1", "note-2"],
+            "sorted and deduplicated"
+        );
+        assert!(
+            merged[0].state_vector.is_empty(),
+            "a document this replica never saw announces an empty vector so the server sends it whole"
+        );
+        assert!(
+            !merged[1].state_vector.is_empty(),
+            "a replica that already holds content announces its vector and gets only the missing frames"
+        );
+
+        // No registry at all (before the outbox is opened) still names the
+        // documents, with an empty bootstrap vector.
+        let bare = merge_session_docs(Vec::<String>::new(), &["note-3".to_string()], None);
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].doc_id, "note-3");
+        assert!(bare[0].state_vector.is_empty());
+    }
+
+    #[test]
+    fn watched_document_ids_follow_the_server_rule() {
+        assert!(valid_session_doc_id("note-42"));
+        assert!(valid_session_doc_id("share:a.b_c"));
+        assert!(!valid_session_doc_id(""));
+        assert!(!valid_session_doc_id("note/42"));
+        assert!(!valid_session_doc_id(&"x".repeat(129)));
+    }
+
     /// End-to-end check of the real socket transport against a tiny in-process
     /// server: a local update reaches the "server", and the server's initial
     /// `Update` is surfaced for local application (remote reflow).
@@ -1433,7 +1800,10 @@ mod tests {
 
         // Handshake: the server's initial Update is stashed and returned here.
         transport
-            .prepare(&["note-1".to_string()])
+            .prepare(&[SessionDoc {
+                doc_id: "note-1".to_string(),
+                state_vector: Vec::new(),
+            }])
             .expect("prepare session");
         let remote = transport.poll_remote().expect("poll remote");
         assert_eq!(remote.len(), 1);
@@ -1464,6 +1834,69 @@ mod tests {
     }
 
     #[test]
+    fn collaboration_update_reaches_the_sync_registry_and_the_note_body() {
+        // N86: an update a peer sent over the collaboration socket must go
+        // through the same pipeline a `/sync` update does — the local registry
+        // (so a later local flush cannot lose it) and the note's SQLite body
+        // (which is what the editor re-reads).
+        let dir = std::env::temp_dir().join(format!(
+            "znotes-n86-collab-apply-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db_path = dir.join(".znotes").join("index.db");
+        let note_id = {
+            let conn = znotes_core::db::open_db(&db_path).expect("open the index database");
+            znotes_core::note::create_note(&conn, None, "协作笔记", Some("第一行"))
+                .expect("create the note")
+                .node
+                .id
+        };
+        let vault = crate::state::VaultPaths {
+            vault_path: dir.clone(),
+            db_path: db_path.clone(),
+            notes_dir: "notes".to_string(),
+            capture_dir: "inbox".to_string(),
+        };
+        let state = crate::state::AppState::default();
+        state.set_vault(vault);
+
+        let doc_id = doc_for_note(note_id);
+        let mut peer = DocRegistry::new();
+        peer.create_with_client_id(doc_id.clone(), 7);
+        let update = peer
+            .append_text(&doc_id, "第二行\n")
+            .expect("encode the peer update");
+
+        let applied = apply_remote_update(&state, &doc_id, &update).expect("apply the update");
+        assert_eq!(applied.note_id, Some(note_id));
+        assert_eq!(applied.doc_id, doc_id);
+        assert!(applied.changed, "the first update must change the body");
+
+        let replayed = apply_remote_update(&state, &doc_id, &update).expect("replay");
+        assert!(
+            !replayed.changed,
+            "a replayed CRDT update is a no-op, not a second write"
+        );
+
+        let conn = znotes_core::db::open_db(&db_path).expect("reopen the index database");
+        let note = znotes_core::note::get_note(&conn, note_id).expect("read the note");
+        let body: String = note
+            .blocks
+            .iter()
+            .map(|block| block.content.as_str())
+            .collect();
+        // The registry started empty (this test never recorded a local save), so
+        // the merged text is exactly the peer's update.
+        assert_eq!(body, "第二行\n");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prepare_fails_when_no_server_is_listening() {
         use znotes_core::transport::Scheme;
 
@@ -1479,8 +1912,397 @@ mod tests {
         };
         let mut transport = SocketTransport::new(&endpoint, "test-token").expect("transport");
         assert!(
-            transport.prepare(&["note-1".to_string()]).is_err(),
+            transport
+                .prepare(&[SessionDoc {
+                    doc_id: "note-1".to_string(),
+                    state_vector: Vec::new(),
+                }])
+                .is_err(),
             "a failed connection must surface as an error so the supervisor backs off"
         );
+    }
+
+    /// A watched session must receive a peer's live update, and a released one
+    /// must not.
+    ///
+    /// This pins the defect the N86 rework fixes at the transport seam: an
+    /// observer with an empty outbox is only reachable because the supervisor
+    /// opens (and later closes) a session per watched document. The server here
+    /// is a faithful miniature of `/sync`: `Hello → Ack`, and every `Update` is
+    /// fanned out verbatim to the other connections of the document.
+    #[test]
+    fn a_watched_session_receives_peer_updates_and_release_stops_them() {
+        use std::sync::mpsc as std_mpsc;
+        use std::time::Instant;
+
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::sync::mpsc as tokio_mpsc;
+        use znotes_core::transport::Scheme;
+
+        type Peers = Arc<Mutex<Vec<(u64, tokio_mpsc::UnboundedSender<Vec<u8>>)>>>;
+
+        let (ready_tx, ready_rx) = std_mpsc::channel::<u16>();
+        let peers: Peers = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_peers = Arc::clone(&peers);
+        let server_stop = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let port = listener.local_addr().expect("addr").port();
+                ready_tx.send(port).expect("report port");
+                while !server_stop.load(Ordering::Relaxed) {
+                    let Ok(accepted) =
+                        tokio::time::timeout(Duration::from_millis(100), listener.accept()).await
+                    else {
+                        continue;
+                    };
+                    let Ok((stream, _)) = accepted else { continue };
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        continue;
+                    };
+                    let peers = Arc::clone(&server_peers);
+                    tokio::spawn(async move {
+                        let (mut sink, mut frames) = ws.split();
+                        let (tx, mut outgoing) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
+                        let me = {
+                            let mut guard = peers.lock().expect("peers");
+                            let id = guard.len() as u64 + 1;
+                            guard.push((id, tx));
+                            id
+                        };
+                        loop {
+                            tokio::select! {
+                                queued = outgoing.recv() => {
+                                    let Some(bytes) = queued else { break };
+                                    if sink.send(Message::binary(bytes)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                frame = frames.next() => match frame {
+                                    Some(Ok(Message::Binary(data))) => match decode(&data) {
+                                        Ok(SyncMessage::Hello(hello)) => {
+                                            let Ok(ack) = encode(&SyncMessage::Ack(
+                                                znotes_sync::Ack::new(hello.doc_id, Vec::new()),
+                                            )) else {
+                                                break;
+                                            };
+                                            if sink.send(Message::binary(ack)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        // Fan out the exact bytes the writer sent.
+                                        Ok(SyncMessage::Update(_)) => {
+                                            let bytes = data.to_vec();
+                                            let guard = peers.lock().expect("peers");
+                                            for (id, peer) in guard.iter() {
+                                                if *id != me {
+                                                    let _ = peer.send(bytes.clone());
+                                                }
+                                            }
+                                        }
+                                        Ok(SyncMessage::Ping { nonce }) => {
+                                            let Ok(pong) = encode(&SyncMessage::Pong { nonce }) else {
+                                                break;
+                                            };
+                                            if sink.send(Message::binary(pong)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(_) | Err(_) => {}
+                                    },
+                                    Some(Ok(Message::Close(_) | Message::Pong(_) | Message::Ping(_) | Message::Frame(_)))
+                                    | Some(Ok(Message::Text(_)))
+                                    | None
+                                    | Some(Err(_)) => break,
+                                },
+                            }
+                        }
+                        peers
+                            .lock()
+                            .expect("peers")
+                            .retain(|(id, _)| *id != me);
+                    });
+                }
+            });
+        });
+
+        let port = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server ready");
+        let endpoint = ServerEndpoint {
+            scheme: Scheme::Ws,
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let mut writer = SocketTransport::new(&endpoint, "token-a").expect("writer transport");
+        let mut reader = SocketTransport::new(&endpoint, "token-b").expect("reader transport");
+        let session = |doc_id: &str| SessionDoc {
+            doc_id: doc_id.to_string(),
+            state_vector: Vec::new(),
+        };
+
+        writer
+            .prepare(&[session("note-1")])
+            .expect("writer session");
+        reader
+            .prepare(&[session("note-1")])
+            .expect("reader session");
+
+        writer.send("note-1", b"typed").expect("deliver the edit");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut seen = false;
+        while Instant::now() <= deadline {
+            let updates = reader.poll_remote().expect("reader poll");
+            if updates
+                .iter()
+                .any(|update| update.doc_id == "note-1" && update.update.as_slice() == b"typed")
+            {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            seen,
+            "an open note must receive a peer's edit without any local save"
+        );
+
+        // Closing the note must end the session, and with it the fan-out.
+        reader.release(&[]);
+        assert!(
+            reader.conns.is_empty(),
+            "releasing the watched document closes its socket"
+        );
+        writer.send("note-1", b"after-close").expect("deliver edit");
+        let quiet = Instant::now();
+        let mut leaked: Vec<RemoteUpdate> = Vec::new();
+        while quiet.elapsed() < Duration::from_millis(500) {
+            leaked.extend(reader.poll_remote().expect("reader poll"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            leaked.is_empty(),
+            "a closed note must not receive further edits: {leaked:?}"
+        );
+
+        // Release also leaves unrelated sessions alone.
+        let _ = writer.poll_remote();
+        assert!(
+            !writer.conns.is_empty(),
+            "the writer's own session survives"
+        );
+
+        drop(reader);
+        drop(writer);
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+    }
+
+    /// Read a note's body straight from the vault's SQLite copy.
+    fn note_body(db_path: &Path, note_id: i64) -> String {
+        let conn = znotes_core::db::open_db(db_path.to_string_lossy().as_ref())
+            .expect("open the index database");
+        let note = znotes_core::note::get_note(&conn, note_id).expect("read the note");
+        note.blocks
+            .iter()
+            .map(|block| block.content.as_str())
+            .collect()
+    }
+
+    /// Real server, two real device clients: an observing device sees the
+    /// writer's line within two seconds, and stops receiving once it closes the
+    /// note.
+    ///
+    /// Ignored by default because it needs a running `znotes-server` and two
+    /// signed-in device access tokens. It drives the production per-document
+    /// transport (`SocketTransport` + `LiveTransport::prepare/release/
+    /// poll_remote`) and the production apply path
+    /// ([`apply_remote_update`]), i.e. exactly the halves the supervisor wires
+    /// together. Run it with:
+    ///
+    /// ```text
+    /// ZNOTES_N86_SERVER_URL=ws://127.0.0.1:18787 \
+    /// ZNOTES_N86_TOKEN_A=za1.… ZNOTES_N86_TOKEN_B=za1.… \
+    /// cargo test -p znotes-desktop --lib \
+    ///   commands::sync::tests::real_server_observer -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs a running znotes-server plus two device tokens (see the doc comment)"]
+    fn real_server_observer_sees_typing_within_two_seconds() {
+        use std::time::Instant;
+
+        use znotes_core::transport::Scheme;
+
+        let Ok(server) = std::env::var("ZNOTES_N86_SERVER_URL") else {
+            panic!("ZNOTES_N86_SERVER_URL is not set");
+        };
+        let token_a = std::env::var("ZNOTES_N86_TOKEN_A").expect("ZNOTES_N86_TOKEN_A");
+        let token_b = std::env::var("ZNOTES_N86_TOKEN_B").expect("ZNOTES_N86_TOKEN_B");
+        let endpoint = parse_server_url(&server).expect("parse the server url");
+        assert_eq!(
+            endpoint.scheme,
+            Scheme::Ws,
+            "this build has no TLS stack; point the test at a ws:// origin"
+        );
+
+        // A fresh vault with one note: the observer opens it and never saves.
+        let dir = std::env::temp_dir().join(format!(
+            "znotes-n86-observer-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db_path = dir.join(".znotes").join("index.db");
+        let note_id = {
+            let conn = znotes_core::db::open_db(&db_path).expect("open the index database");
+            // The document id must have no history on the server. A fresh vault
+            // always numbers its first note 1, so a second run against the same
+            // server would otherwise inherit the previous run's document and
+            // "see" its old lines in the catch-up instead of this run's edit.
+            // Seeding the AUTOINCREMENT sequence gives this run a virgin id.
+            let unique = i64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos() % 1_000_000_000)
+                    .unwrap_or(0),
+            )
+            .unwrap_or(0)
+                + 1_000;
+            conn.execute_batch(&format!(
+                "INSERT INTO sqlite_sequence (name, seq) \
+                 SELECT 'nodes', {unique} \
+                 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'nodes');\
+                 UPDATE sqlite_sequence SET seq = {unique} WHERE name = 'nodes';"
+            ))
+            .expect("seed the note id sequence");
+            znotes_core::note::create_note(&conn, None, "旁观验证", Some("初始内容"))
+                .expect("create the note")
+                .node
+                .id
+        };
+        let vault = crate::state::VaultPaths {
+            vault_path: dir.clone(),
+            db_path: db_path.clone(),
+            notes_dir: "notes".to_string(),
+            capture_dir: "inbox".to_string(),
+        };
+        let state = AppState::default();
+        state.set_vault(vault);
+        let doc_id = doc_for_note(note_id);
+        let session = || SessionDoc {
+            doc_id: doc_id.clone(),
+            state_vector: Vec::new(),
+        };
+
+        // Two real devices: one socket each, both on the same document.
+        let mut writer = SocketTransport::new(&endpoint, &token_a).expect("device A");
+        let mut observer = SocketTransport::new(&endpoint, &token_b).expect("device B");
+        writer
+            .prepare(&[session()])
+            .expect("device A subscribes to the document");
+        observer
+            .prepare(&[session()])
+            .expect("device B subscribes to the document");
+        // Drain the empty-document catch-up both handshakes queued.
+        for update in writer
+            .poll_remote()
+            .expect("device A catch-up")
+            .into_iter()
+            .chain(observer.poll_remote().expect("device B catch-up"))
+        {
+            if update.update.is_empty() {
+                continue;
+            }
+            apply_remote_update(&state, &update.doc_id, &update.update).expect("apply catch-up");
+        }
+        assert!(
+            !note_body(&db_path, note_id).contains("旁观者能看到的第一行"),
+            "the document must start empty on {doc_id}"
+        );
+
+        // A types. The bytes are exactly what a flush of A's outbox sends.
+        let mut replica = DocRegistry::new();
+        replica.create_with_client_id(doc_id.clone(), 11);
+        let first = replica
+            .append_text(&doc_id, "旁观者能看到的第一行\n")
+            .expect("encode device A's edit");
+
+        let started = Instant::now();
+        writer
+            .send(&doc_id, &first)
+            .expect("device A delivers its save");
+        let mut seen_after = None;
+        while started.elapsed() < Duration::from_secs(2) {
+            for update in observer.poll_remote().expect("device B poll") {
+                if update.update.is_empty() {
+                    continue;
+                }
+                apply_remote_update(&state, &update.doc_id, &update.update)
+                    .expect("apply device A's edit on device B");
+            }
+            if note_body(&db_path, note_id).contains("旁观者能看到的第一行") {
+                seen_after = Some(started.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let seen_after = seen_after.expect("device B must show the typed line within two seconds");
+        println!(
+            "[N86] device B (observe only) showed device A's line after {:?}",
+            seen_after
+        );
+        assert!(seen_after < Duration::from_secs(2), "took {seen_after:?}");
+
+        // B closes the note: the subscription must end on the spot.
+        observer.release(&[]);
+        assert!(
+            observer.conns.is_empty(),
+            "closing the note releases the /sync session"
+        );
+
+        let second = replica
+            .append_text(&doc_id, "关闭后新增的行\n")
+            .expect("encode device A's second edit");
+        let closed_at = Instant::now();
+        writer
+            .send(&doc_id, &second)
+            .expect("device A delivers its save");
+        // A is a subscriber too, so it receives its own echo: the server really
+        // did fan the second edit out to every live session.
+        let mut echoed = false;
+        while closed_at.elapsed() < Duration::from_secs(2) && !echoed {
+            for update in writer.poll_remote().expect("device A poll") {
+                if update.update == second {
+                    echoed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(echoed, "the server published the second edit");
+        let late: Vec<RemoteUpdate> = observer.poll_remote().expect("device B poll");
+        assert!(
+            late.is_empty(),
+            "a closed note must not receive the second edit: {late:?}"
+        );
+        let body = note_body(&db_path, note_id);
+        assert!(body.contains("旁观者能看到的第一行"), "{body}");
+        assert!(
+            !body.contains("关闭后新增的行"),
+            "device B's closed note kept receiving: {body}"
+        );
+
+        drop(writer);
+        drop(observer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

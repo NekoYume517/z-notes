@@ -9,7 +9,59 @@
    * component runs (same technique as `Editor.svelte`'s module exports).
    */
   import type { FlushResult } from '../editor/autosave';
-  import type { SyncStatusDto } from '../../ipc/bindings';
+  import type { CollabIdentityDto, SyncStatusDto } from '../../ipc/bindings';
+  import type { CollabRole } from '../collab/collabModel';
+
+  /** The collaboration room the open editor should join. */
+  export interface CollabRoomChoice {
+    docId: string;
+    serverUrl: string;
+    token: string;
+    role: CollabRole;
+    displayName: string;
+  }
+
+  /**
+   * How often the shell re-resolves the collaboration identity (N86).
+   *
+   * The host rotates the access token once it is within its refresh lead time
+   * (180 s, see `REFRESH_LEEWAY_SECS` in `commands/collab.rs`), so checking at
+   * least once a minute means a rotation always happens on a check *before* the
+   * deadline. The previous five-minute timer could leave a socket on an
+   * already-expired token for minutes.
+   */
+  export const COLLAB_IDENTITY_CHECK_MS = 45_000;
+
+  /**
+   * Decide which collaboration room the open note joins (N86).
+   *
+   * The identity is resolved by the host bridge, never invented here. A room
+   * only exists when all three hold:
+   *
+   * * the host resolved an identity (a signed-in account with a usable token);
+   * * the sync server is connected — an offline server carries no live room, so
+   *   its identity is cleared instead of left pointing at a dead socket;
+   * * a note is open (the room is per document).
+   */
+  export function collabRoomFor(
+    identity: Pick<CollabIdentityDto, 'server_url' | 'token' | 'role' | 'display_name'> | null,
+    status: Pick<SyncStatusDto, 'phase' | 'server_url'> | null,
+    noteId: number | null,
+  ): CollabRoomChoice | null {
+    if (!identity || !identity.token || !identity.server_url) return null;
+    if (noteId === null || !Number.isFinite(noteId)) return null;
+    if (!status || !status.server_url) return null;
+    if (status.phase === 'offline' || status.phase === 'error') return null;
+    return {
+      // Same rule as `docIdForNote`, spelled here so the module-context helper
+      // does not depend on the instance script's imports.
+      docId: `note-${Math.trunc(noteId)}`,
+      serverUrl: identity.server_url,
+      token: identity.token,
+      role: identity.role === 'read' ? 'read' : 'write',
+      displayName: identity.display_name,
+    };
+  }
 
   /** Whether the share entry can open its panel, and why it cannot. */
   export interface ShareEntryAvailability {
@@ -173,6 +225,11 @@
   // all server I/O; the shell only decides whether the entry is usable.
   import ShareButton from '../share/ShareButton.svelte';
   import { docIdForNote } from '../share/shareModel';
+  // N86: the editor joins a collaboration room for the open note. The shell
+  // resolves the host-supplied identity (server, access token, role, display
+  // name) and builds the room descriptor; the editor owns the socket and all
+  // cursor rendering.
+  import type { CollabRoomConfig } from '../collab/collabSession';
   // N63: rebuild the block tree (parent_block_id + sort) before spelling the
   // blocks as Markdown. The previous flat join emitted every top-level block
   // first and pushed all children to the end of the note.
@@ -1171,6 +1228,9 @@
       void ensureWhiteboard();
     }
     void ensureEditorPanels();
+    // N86: a note open is when the room is (re)resolved — this also picks up a
+    // sign-out/sign-in that happened while the previous note was open.
+    void refreshCollabIdentity();
   }
 
   function retryOpenNote(): void {
@@ -1420,6 +1480,9 @@
 
   function backToNote(): void {
     viewMode = 'note';
+    // Leaving the settings page is a likely moment for the account to have
+    // changed (sign-in / sign-out), so re-resolve the room.
+    void refreshCollabIdentity();
   }
 
   /**
@@ -1602,6 +1665,116 @@
   /** Listener for `sync:status`; keeps the share entry honest after connects. */
   let unlistenSyncStatus: UnlistenFn | null = null;
   const shareAvailability = $derived(shareEntryAvailability(shareSyncStatus));
+  /**
+   * Host-resolved collaboration identity (N86).
+   *
+   * The access token never renders and is never persisted by the shell: it is
+   * fetched from the Rust bridge (which owns the vault's token store and renews
+   * it before it lapses) and handed straight to the editor. It is cleared when
+   * the account signs out or the sync server disconnects.
+   */
+  let collabIdentity = $state<{
+    server_url: string;
+    token: string;
+    role: 'read' | 'write';
+    display_name: string;
+  } | null>(null);
+  let collabIdentityEpoch = 0;
+  let collabIdentityTimer: ReturnType<typeof setInterval> | undefined;
+  /**
+   * The collaboration room for the open note, or `null` when there is no host
+   * identity or no connected server. Handed straight to the editor.
+   */
+  const collabConfig = $derived<CollabRoomConfig | null>(
+    collabRoomFor(collabIdentity, shareSyncStatus, activeNote?.node.id ?? null),
+  );
+
+  /**
+   * Ask the host for the current identity.
+   *
+   * Called on start, whenever the sync connection changes, and when a note
+   * opens, so the editor only ever holds a token that was fresh a moment ago.
+   * An out-of-order answer (an older request finishing last) is dropped.
+   */
+  async function refreshCollabIdentity(): Promise<void> {
+    const epoch = (collabIdentityEpoch += 1);
+    try {
+      const envelope = await commands.collabIdentity();
+      if (epoch !== collabIdentityEpoch) return;
+      collabIdentity = envelope.status === 'ok' ? envelope.data : null;
+    } catch {
+      if (epoch === collabIdentityEpoch) collabIdentity = null;
+    }
+  }
+
+  /**
+   * Follow the sync phase: a disconnected server ends the room, a connected one
+   * (re)resolves the identity. A signed-out account resolves to `null` on the
+   * next call, which is why returning from the settings page also refreshes it.
+   */
+  function handleSyncStatus(next: SyncStatusDto): void {
+    shareSyncStatus = next;
+    if (!next.server_url || next.phase === 'offline' || next.phase === 'error') {
+      syncSessionOnline = false;
+      collabIdentity = null;
+      return;
+    }
+    const cameOnline = !syncSessionOnline;
+    syncSessionOnline = true;
+    void refreshCollabIdentity();
+    // A reconnect re-asserts the open note's subscription: a `/sync` watch is
+    // only meaningful while a session exists, and the host keeps it in memory,
+    // but re-sending it costs nothing and heals a watch that was refused before
+    // the vault finished opening.
+    if (cameOnline && showedNoteId !== null) {
+      watchDocumentInSyncHost(docIdForNote(showedNoteId));
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* /sync subscription for the open note (N86)                             */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * The document the editor currently has subscribed, if any.
+   *
+   * The writer's edits travel over `/sync` (the `/collab` room carries presence
+   * and carets), and the supervisor only opens a `/sync` socket for a document
+   * with queued work — so a reader that never saves would never subscribe and a
+   * peer's typing would never reach it. The shell therefore declares the note on
+   * screen and releases it when the note closes.
+   */
+  let watchedDocId: string | null = null;
+  /** Whether the last seen sync status counts as a live session. */
+  let syncSessionOnline = false;
+
+  function watchDocumentInSyncHost(docId: string): void {
+    // The answer is the sync snapshot, which the status widget already shows;
+    // an error envelope (no vault yet) is healed by the next online status.
+    void commands.syncWatchDoc(docId).catch(() => {
+      /* no IPC bridge outside a Tauri webview */
+    });
+  }
+
+  function releaseDocumentInSyncHost(docId: string): void {
+    void commands.syncUnwatchDoc(docId).catch(() => {
+      /* no IPC bridge outside a Tauri webview */
+    });
+  }
+
+  /**
+   * Keep exactly the shown note subscribed: switching or closing a note
+   * releases the previous document, so a long session never accumulates
+   * subscriptions to notes the user left.
+   */
+  $effect(() => {
+    const docId = showedNoteId === null ? null : docIdForNote(showedNoteId);
+    const previous = watchedDocId;
+    if (previous === docId) return;
+    watchedDocId = docId;
+    if (previous !== null) releaseDocumentInSyncHost(previous);
+    if (docId !== null) watchDocumentInSyncHost(docId);
+  });
 
   /** Payload of the `sync:doc-update` event emitted by the supervisor. */
   interface SyncDocUpdatePayload {
@@ -1631,15 +1804,44 @@
   }
 
   /**
-   * A remote update changed a note body. Refresh the open note only when it is
-   * the affected one and no local edit is pending, so an incoming update never
-   * clobbers in-progress typing.
+   * A remote update changed a note body (N83 `/sync` or N86 collaboration).
+   *
+   * Refresh the open note only when it is the affected one and no local edit is
+   * pending, so an incoming update never clobbers in-progress typing.
+   *
+   * When the rich editor is live and the note is in a normal size class the new
+   * body is folded into that editor in place instead of remounting it: the
+   * collaboration session (and every remote caret in it) survives, and the
+   * editor itself remaps the cached carets by text. Remounting is kept for the
+   * cases that have no live rich surface (source mode, the >5 MB placeholder,
+   * the mind map) where nothing could be preserved anyway.
    */
   async function handleRemoteDocUpdate(payload: SyncDocUpdatePayload): Promise<void> {
     if (payload.note_id === null || payload.note_id !== showedNoteId) return;
     if (saveState.status !== 'saved' && saveState.status !== 'idle') return;
     const reloaded = await notes.openNote(payload.note_id);
     if (!reloaded) return;
+    const liveEditor = editorRef;
+    if (
+      editorHost &&
+      typeof liveEditor?.applyRemoteDocument === 'function' &&
+      !sourceView &&
+      !mindmapOpen &&
+      largeDocLevel !== 'huge'
+    ) {
+      try {
+        const markdown = markdownFromBlocks(reloaded.blocks);
+        const doc = editorHost.markdownToEditorDoc(markdown).doc;
+        currentDoc = doc;
+        hugePlaceholderDoc = false;
+        autosave?.adoptRemote(markdown, reloaded.node.updated_at);
+        liveEditor.applyRemoteDocument(doc);
+        setNotice('已应用协作者的更改。');
+        return;
+      } catch {
+        // A body the rich schema cannot parse falls back to a full reload below.
+      }
+    }
     await loadNoteDocument(reloaded);
     setNotice('已应用来自同步服务器的更新。');
   }
@@ -1837,8 +2039,16 @@
     // N85: follow the sync phase so the share entry flips between usable and
     // "connect first" as the user connects/disconnects.
     void refreshShareAvailability();
+    void refreshCollabIdentity();
+    // Keep the collaboration token fresh across a long editing session: the
+    // bridge renews the access token once it is inside its lead time, so this
+    // only costs a file read most of the time. Checking well inside the leeway
+    // is what keeps a live socket off an already-expired token.
+    collabIdentityTimer = setInterval(() => {
+      void refreshCollabIdentity();
+    }, COLLAB_IDENTITY_CHECK_MS);
     void listen<SyncStatusDto>('sync:status', (event) => {
-      shareSyncStatus = event.payload;
+      handleSyncStatus(event.payload);
     })
       .then((stop) => {
         unlistenSyncStatus = stop;
@@ -1861,6 +2071,17 @@
       unlistenSyncDoc = null;
       unlistenSyncStatus?.();
       unlistenSyncStatus = null;
+      if (collabIdentityTimer !== undefined) {
+        clearInterval(collabIdentityTimer);
+        collabIdentityTimer = undefined;
+      }
+      collabIdentity = null;
+      // Leave the document's `/sync` session: the host would otherwise keep
+      // receiving updates for a note this window no longer shows.
+      if (watchedDocId !== null) {
+        releaseDocumentInSyncHost(watchedDocId);
+        watchedDocId = null;
+      }
       // Unmount path: leaving source mode parses the draft back into
       // `currentDoc` synchronously, then the last content is flushed. A dirty
       // source draft is flushed while still open, so formatting-only edits
@@ -1895,6 +2116,7 @@
         openUrl={handleOpenUrl}
         onopenlink={(noteId: number) => void openNoteById(noteId)}
         onchange={handleEditorChange}
+        collab={collabConfig}
         bind:this={editorRef}
       />
     {/key}

@@ -51,6 +51,15 @@ export interface CollabTransport {
 
 /** Callbacks a transport calls back into. */
 export interface CollabTransportHooks {
+  /**
+   * Called once per socket when the connection is OPEN.
+   *
+   * A browser `WebSocket` throws `Sent before connected` if the client writes
+   * on a socket that is still {@link https://developer.mozilla.org/en-US/docs/Web/API/WebSocket/readyState CONNECTING},
+   * so the `Join` frame — the server's required first frame — is only sent from
+   * here.
+   */
+  onOpen: () => void;
   onMessage: (bytes: Uint8Array) => void;
   onClose: (reason: string) => void;
 }
@@ -111,6 +120,27 @@ export function collabSocketUrl(base: string): string {
   return `${trimmed}/collab`;
 }
 
+/** Account access tokens (`za1.…`) name their document in the query string. */
+export function isAccountCollabToken(token: string): boolean {
+  return token.trim().startsWith('za1.');
+}
+
+/**
+ * The socket URL a room is opened with, minus the token (the transport appends
+ * that).
+ *
+ * The server resolves an account access token against the `doc` query
+ * parameter and rejects the upgrade without it ("query parameter `doc` is
+ * required for account connections"). A share token (`zs1.…`) carries its own
+ * document, so its URL stays exactly as it was.
+ */
+export function collabConnectionUrl(base: string, docId: string, token: string): string {
+  const url = collabSocketUrl(base);
+  if (!isAccountCollabToken(token)) return url;
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}doc=${encodeURIComponent(docId)}`;
+}
+
 function websocketTransport(
   url: string,
   token: string,
@@ -123,6 +153,7 @@ function websocketTransport(
   const separator = url.includes('?') ? '&' : '?';
   const socket = new WebSocketImpl(`${url}${separator}token=${encodeURIComponent(token)}`);
   socket.binaryType = 'arraybuffer';
+  socket.onopen = () => hooks.onOpen();
   socket.onmessage = (event: MessageEvent) => {
     const data = event.data;
     if (data instanceof ArrayBuffer) hooks.onMessage(new Uint8Array(data));
@@ -142,6 +173,14 @@ function websocketTransport(
  * (`collabProtocol.ts`), so ids must never be drawn from the full u64 range.
  */
 export const MAX_COLLAB_CLIENT_ID = Number.MAX_SAFE_INTEGER;
+
+/**
+ * How often a live session re-announces its presence so a stationary user is
+ * not dropped from peers' online lists. The server's TTL is twice this window
+ * (see `PRESENCE_TTL_MS`), so one lost heartbeat never makes someone flicker
+ * offline.
+ */
+export const PRESENCE_HEARTBEAT_MS = 15_000;
 
 /**
  * A random collaboration client id inside the safe-integer range.
@@ -187,6 +226,18 @@ export class CollabClient {
   private lastSyncedAtValue: number | null = null;
   private errorValue: string | null = null;
   private intentionalClose = false;
+  /**
+   * Whether the server has answered our `Join` with a `Welcome`.
+   *
+   * Presence may only reach the wire after this point: the server closes a
+   * socket with `1008` if its first frame is not `Join`, and a cursor sent on
+   * the heels of a reconnect can otherwise race ahead of the handshake. Until
+   * then {@link sendCursor} only records the position, and
+   * {@link handleWelcome} re-announces it.
+   */
+  private hasWelcomed = false;
+  /** Whether the current socket reached OPEN (its `Join` may now be sent). */
+  private hasOpened = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly now: () => number;
   private readonly transportFactory: TransportFactory;
@@ -207,6 +258,19 @@ export class CollabClient {
 
   get role(): CollabRole {
     return this.options.role;
+  }
+
+  get clientId(): number {
+    return this.options.clientId;
+  }
+
+  get displayName(): string {
+    return this.options.displayName;
+  }
+
+  /** Whether the handshake completed (`Welcome` seen) on the current socket. */
+  get welcomed(): boolean {
+    return this.hasWelcomed;
   }
 
   get online(): readonly Presence[] {
@@ -252,19 +316,46 @@ export class CollabClient {
       this.transport = null;
     }
     this.intentionalClose = false;
+    this.hasWelcomed = false;
+    this.hasOpened = false;
     this.clearReconnectTimer();
     this.setState('connecting');
-    const url = collabSocketUrl(this.options.serverUrl);
+    const url = collabConnectionUrl(
+      this.options.serverUrl,
+      this.options.docId,
+      this.options.token,
+    );
+    // A fake transport may report OPEN from inside its own factory call, before
+    // the assignment below; remember that and join right after it.
+    let openedDuringFactory = false;
+    const hooks: CollabTransportHooks = {
+      onOpen: () => {
+        openedDuringFactory = true;
+        this.handleOpen();
+      },
+      onMessage: (bytes) => this.handleMessage(bytes),
+      onClose: (reason) => this.handleClose(reason),
+    };
     try {
-      this.transport = this.transportFactory(url, this.options.token, {
-        onMessage: (bytes) => this.handleMessage(bytes),
-        onClose: (reason) => this.handleClose(reason),
-      });
+      this.transport = this.transportFactory(url, this.options.token, hooks);
     } catch (error) {
       this.transport = null;
       this.setState('error', error instanceof Error ? error.message : String(error));
       return;
     }
+    if (openedDuringFactory && !this.hasOpened) this.handleOpen();
+  }
+
+  /**
+   * The socket finished connecting: send the server's required first frame.
+   *
+   * Presence may only reach the wire after this point. Sending on a socket that
+   * is still CONNECTING throws (`Sent before connected`) in the webview and the
+   * real server closes a socket whose first frame is not `Join` with `1008`.
+   */
+  private handleOpen(): void {
+    if (!this.transport || this.hasOpened) return;
+    this.hasOpened = true;
     this.sendJoin();
   }
 
@@ -276,6 +367,8 @@ export class CollabClient {
   /** Close the session and stop reconnecting. */
   disconnect(): void {
     this.intentionalClose = true;
+    this.hasWelcomed = false;
+    this.hasOpened = false;
     this.clearReconnectTimer();
     this.transport?.close();
     this.transport = null;
@@ -283,13 +376,51 @@ export class CollabClient {
     this.setState('idle');
   }
 
-  /** Broadcast the local cursor/selection. Colours are server-assigned. */
+  /**
+   * Broadcast the local cursor/selection. Colours are server-assigned.
+   *
+   * Before the handshake completes the position is only remembered: sending a
+   * presence frame before `Welcome` (and therefore before the server has
+   * registered our `Join`) is exactly what the server rejects with `1008`.
+   */
   sendCursor(cursor: CursorPosition | null, section: string): void {
     this.lastCursor = cursor;
     this.lastSection = section;
-    if (!this.transport) return;
+    if (!this.transport || !this.hasWelcomed) return;
     const frame = this.presenceFrame(cursor, section);
     this.transport.send(encodeCollabMessage(frame));
+  }
+
+  /**
+   * Re-announce the last known presence so a stationary user stays online.
+   *
+   * The session calls this on its heartbeat timer; it is a no-op until the
+   * handshake completed, so it can never race the initial `Join`.
+   */
+  heartbeat(): void {
+    if (!this.transport || !this.hasWelcomed) return;
+    this.transport.send(encodeCollabMessage(this.presenceFrame(this.lastCursor, this.lastSection)));
+  }
+
+  /**
+   * Remap every remote cursor through a ProseMirror position mapper.
+   *
+   * When *we* edit, the absolute document positions in peers' cursors shift;
+   * the editor supplies its transaction `mapping` so cached cursors (and the
+   * comment anchors) move with the text instead of drifting. Cursors whose
+   * anchor was deleted clamp to the edit boundary rather than vanishing.
+   */
+  remapPresence(mapper: (cursor: CursorPosition) => CursorPosition): void {
+    let changed = false;
+    const next = this.presence.map((presence) => {
+      if (!presence.cursor) return presence;
+      changed = true;
+      return { ...presence, cursor: mapper(presence.cursor) };
+    });
+    if (changed) {
+      this.presence = next;
+      this.notify();
+    }
   }
 
   /**
@@ -377,6 +508,8 @@ export class CollabClient {
     this.epochValue = epoch;
     this.lastSyncedAtValue = this.now();
     this.setState('syncing');
+    // The server has answered our Join; presence may now reach the wire.
+    this.hasWelcomed = true;
     // Re-announce our cursor so peers see us after the (re)join, with the last
     // position we actually reported rather than a blank one.
     this.sendCursor(this.lastCursor, this.lastSection);
@@ -433,6 +566,8 @@ export class CollabClient {
   private handleClose(reason: string): void {
     this.transport = null;
     this.inFlight = new Map();
+    this.hasWelcomed = false;
+    this.hasOpened = false;
     if (this.intentionalClose) {
       this.setState('idle');
       return;
@@ -481,7 +616,9 @@ export class CollabClient {
   }
 
   private flushOutbox(): void {
-    if (!this.transport) return;
+    // Updates only leave after the handshake: before it the socket may still be
+    // CONNECTING (writing then throws), and the server expects `Join` first.
+    if (!this.transport || !this.hasWelcomed) return;
     const sent = new Set(this.inFlight.values());
     for (const pending of this.outbox) {
       if (sent.has(pending.id)) continue;
