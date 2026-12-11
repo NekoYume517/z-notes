@@ -2008,7 +2008,7 @@
       "id": "N81",
       "title": "筛选状态生命周期与端到端测试",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "修筛选残留与列表高亮不一致，并补导图数据安全的端到端测试",
       "contract": "切换笔记库时清空 filterNoteIds；打开不在筛选结果里的笔记时清除筛选或明确提示，避免「编辑器有笔记、列表无高亮」；筛选下已加载 0 匹配但仍有后续页时文案改为「当前已加载 N 条无匹配，可加载更多」；补端到端 dom 测试：含正文笔记进导图后 onchange 为 undefined 且 readonly 为 true、触发 data_change 后正文未变",
       "files": [
@@ -2022,8 +2022,8 @@
         "N75"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/notelist",
-      "commit": "",
-      "note": "交付：换库清筛选、筛选外笔记提示、空态文案、导图只读 DOM 测试；提交 f6bc2c2",
+      "commit": "f6bc2c2",
+      "note": "复核通过：换库清筛选、四入口清理并提示、空态续页、导图只读非空转",
       "parent": "N75"
     },
     {
@@ -2179,7 +2179,7 @@
       "id": "N88",
       "title": "无原文文档的源码往返告警",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "来源不可知的文档进入源码模式时，若无法无损显示或退出会改写，必须给出提示，不能静默",
       "contract": "无原文（程序化/富文本改过）的文档进入源码模式时：若源码显示与原文不一致或退出会改写，首次即给出可见提示（可撤销或保留原文）；不改动退出不得写盘；修正 regressions.test.ts 中把静默钉为保留行为的用例；同步更新 ARCHITECTURE §5.4 与 ACCEPTANCE-LOCAL 已知限制第 4 条为当前行为；补测试：无原文的 \\* 转义文档进源码即提示、退出不静默改写",
       "files": [
@@ -2194,7 +2194,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/source",
       "commit": "",
-      "note": "",
+      "note": "派发执行代理（主工作树）",
       "parent": "N73"
     }
   ]
