@@ -87,6 +87,7 @@
   import { EditorView } from 'prosemirror-view';
   import { history, undo, redo } from 'prosemirror-history';
   import { keymap } from 'prosemirror-keymap';
+  import { baseKeymap } from 'prosemirror-commands';
   import type { Node as PMNode } from 'prosemirror-model';
 
   import type { LinksApi } from '../links/linksApi';
@@ -110,6 +111,21 @@
   import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
   import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
   import { createNodeViews } from './nodeviews';
+  // N95: Markdown-as-you-type input rules, the `/` slash menu and the selection
+  // floating toolbar. Input rules run through a `handleTextInput` prop; the
+  // slash menu is a plugin; the floating toolbar is driven by selection state.
+  import { markdownTextInput } from './inputRules';
+  import {
+    createSlashMenu,
+    type SlashMenuController,
+    type SlashSuggestionState,
+  } from './slashMenu';
+  import FloatingToolbar from './FloatingToolbar.svelte';
+  import {
+    floatingToolbarAnchor,
+    floatingToolbarVisible,
+    type FloatingCommandId,
+  } from './floatingToolbar';
   // N86: real-time collaboration. The session owns the socket, the presence
   // mirror and the comment replica; this component feeds it the local
   // selection (as ProseMirror positions) and renders what comes back.
@@ -322,6 +338,24 @@
     active: 0,
     anchor: null,
   });
+
+  /* N95: the `/` slash menu snapshot (the plugin mirrors its state here). */
+  let slashMenu = $state<SlashSuggestionState>({
+    open: false,
+    query: '',
+    items: [],
+    active: 0,
+    anchor: null,
+  });
+  let slashController: SlashMenuController | null = null;
+
+  /* N95: the selection floating toolbar (position + which marks are active). */
+  let floatBar = $state<{
+    visible: boolean;
+    left: number;
+    top: number;
+    active: Record<string, boolean>;
+  }>({ visible: false, left: 0, top: 0, active: {} });
 
   let active = $state<Record<string, boolean>>({});
   let notice = $state<ImportNotice | null>(null);
@@ -573,7 +607,84 @@
       task: inNode(state, 'task_list'),
       codeblock: inNode(state, 'code_block'),
     };
+    refreshFloating();
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Selection floating toolbar (N95)                                          */
+  /* ------------------------------------------------------------------------ */
+
+  function hideFloatBar(): void {
+    if (!floatBar.visible) return;
+    floatBar = { visible: false, left: 0, top: 0, active: {} };
+  }
+
+  /**
+   * Recompute the floating toolbar from the current selection.
+   *
+   * Called after every transaction and scroll: the bar follows the selection,
+   * shows the active inline marks, and disappears when there is no single-block
+   * text selection or no layout to anchor against.
+   */
+  function refreshFloating(): void {
+    const v = view;
+    if (!v) {
+      hideFloatBar();
+      return;
+    }
+    const state = v.state;
+    if (!floatingToolbarVisible(state)) {
+      hideFloatBar();
+      return;
+    }
+    const anchor: { left: number; top: number } = floatingToolbarAnchor(
+      v,
+      state.selection.from,
+      state.selection.to,
+    ) ?? { left: 8, top: 0 };
+    floatBar = {
+      visible: true,
+      left: anchor.left,
+      top: anchor.top,
+      active: {
+        bold: markActive(state, 'strong'),
+        italic: markActive(state, 'em'),
+        strike: markActive(state, 'strike'),
+        code: markActive(state, 'code'),
+        link: isSelectionInLink(state, editorSchema),
+      },
+    };
+  }
+
+  /** Run one floating-toolbar command against the current selection. */
+  function floatCommand(id: FloatingCommandId): void {
+    switch (id) {
+      case 'bold':
+        exec(toggleBold(editorSchema));
+        break;
+      case 'italic':
+        exec(toggleItalic(editorSchema));
+        break;
+      case 'strike':
+        exec(toggleStrike(editorSchema));
+        break;
+      case 'code':
+        exec(toggleInlineCode(editorSchema));
+        break;
+      case 'link':
+        void runLink();
+        break;
+    }
+    refreshFloating();
+  }
+
+  /** Esc hides the floating toolbar without disturbing the selection. */
+  function onWindowKeydown(event: KeyboardEvent): void {
+    if (floatBar.visible && event.key === 'Escape') {
+      hideFloatBar();
+    }
+  }
+
 
   async function runLink(): Promise<void> {
     const v = view;
@@ -822,6 +933,9 @@
     // The overlay anchors to viewport coordinates, so a scroll moves every
     // remote caret and comment marker; repaint them with the surface.
     collabTick += 1;
+    // The floating toolbar anchors to the selection, which scrolls with the
+    // text; recompute its position (or hide it if it no longer applies).
+    refreshFloating();
     // Cancel whatever is showing *or still pending*: a scroll under a waiting
     // pointer must not let a stale dwell pop a card, and the card's fixed
     // anchor is stale as soon as the surface scrolls.
@@ -859,11 +973,14 @@
       target instanceof Element &&
       (target.closest('.znote-link-menu') !== null ||
         target.closest('.znote-tag-menu') !== null ||
+        target.closest('.znote-slash-menu') !== null ||
+        target.closest('.znote-floating') !== null ||
         target.closest('.znote-menu') !== null);
     if (inMenu) return;
     if (openMenu !== null) closeMenus();
     if (linkMenu.open) linkController?.close();
     if (tagMenu.open) tagController?.close();
+    if (slashMenu.open) slashController?.close();
   }
 
   const toolbarGroups: { label: string; items: ToolbarItem[] }[] = [
@@ -1142,6 +1259,21 @@
   }
 
   /**
+   * Select a document range (used by the floating-toolbar tests and by any host
+   * that needs to drive a selection programmatically). Dispatches a real
+   * transaction so the toolbar and collaboration broadcast react normally.
+   */
+  export function selectRange(from: number, to: number): void {
+    const v = view;
+    if (!v) return;
+    const limit = v.state.doc.content.size;
+    const anchor = Math.max(0, Math.min(limit, from));
+    const head = Math.max(0, Math.min(limit, to));
+    v.dispatch(v.state.tr.setSelection(TextSelection.create(v.state.doc, anchor, head)));
+    v.focus();
+  }
+
+  /**
    * Insert plain text at the caret in one transaction.
    *
    * Exported for hosts and for the DOM tests that exercise typing-driven
@@ -1155,12 +1287,44 @@
     v.focus();
   }
 
+  /**
+   * Type `text` one character at a time through the same path the browser uses:
+   * each character is offered to the Markdown input-rule handler first, then
+   * inserted normally if no rule took it. Exposed for hosts and the DOM tests
+   * that exercise "convert as you type" without a real keyboard.
+   */
+  export function typeText(text: string): void {
+    const v = view;
+    if (!v || text.length === 0) return;
+    for (const ch of text) {
+      const { from, to } = v.state.selection;
+      if (markdownTextInput(v, from, to, ch)) continue;
+      v.dispatch(v.state.tr.insertText(ch, from, to));
+    }
+    v.focus();
+  }
+
   onMount(() => {
     if (!mountEl) return;
+
+    // N95: the slash-menu plugin owns its own key handling (↑/↓/Enter/Esc while
+    // open), so it is the first plugin — ahead of the format keymap and the base
+    // keymap — to take the keys before anything else sees them.
+    slashController = createSlashMenu({
+      onChange: (state) => {
+        slashMenu = state;
+      },
+      hooks: {
+        onLink: () => void runLink(),
+        onAttachment: () => pickAttachment(),
+      },
+    });
+
     const startState = EditorState.create({
       schema: editorSchema,
       doc: initialDoc ?? createEmptyDoc(),
       plugins: [
+        slashController.plugin,
         history(),
         keymap(
           buildKeymap(editorSchema, {
@@ -1169,6 +1333,11 @@
             onInsertLink: () => void runLink(),
           }),
         ),
+        // N95: base keymap fixes Enter for paragraphs / headings / quotes /
+        // code blocks, empty list-item exit, plus the browser-standard
+        // Backspace / Delete / Mod-a behaviours. It runs after our keymap, so
+        // the list-item Enter above still wins inside a list.
+        keymap(baseKeymap),
       ],
     });
 
@@ -1183,6 +1352,8 @@
         }),
         handlePaste,
         handleDrop,
+        // N95: convert Markdown triggers as they are typed (`# `, `- `, …).
+        handleTextInput: markdownTextInput,
         handleDOMEvents: {
           dragover(_view, event) {
             // Make the DOM a valid drop target in the browser dev server; the
@@ -1340,6 +1511,9 @@
       linkReady = false;
       tagController = null;
       tagReady = false;
+      slashController = null;
+      slashMenu = { open: false, query: '', items: [], active: 0, anchor: null };
+      floatBar = { visible: false, left: 0, top: 0, active: {} };
       stopCollaboration();
       activeRoomKey = null;
       viewReady = false;
@@ -1386,7 +1560,7 @@
   </svg>
 {/snippet}
 
-<svelte:window onpointerdown={onWindowPointerDown} />
+<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
 
 <div class="znote-editor" bind:this={rootEl} data-linkready={linkReady ? 'true' : 'false'} data-tagready={tagReady ? 'true' : 'false'}>
   <div class="znote-toolbar-wrap" class:scrollable={toolbarScrollable && !compactTools}>
@@ -1713,6 +1887,45 @@
       {/each}
       <span class="znote-tag-hint" aria-hidden="true">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
     </div>
+  {/if}
+
+  {#if slashMenu.open && slashMenu.items.length > 0}
+    <div
+      class="znote-slash-menu"
+      role="listbox"
+      aria-label="插入菜单"
+      style:left="{slashMenu.anchor?.left ?? 0}px"
+      style:top="{slashMenu.anchor?.bottom ?? 0}px"
+    >
+      {#each slashMenu.items as item, index (item.id)}
+        <button
+          type="button"
+          class="znote-slash-option"
+          class:active={index === slashMenu.active}
+          role="option"
+          aria-selected={index === slashMenu.active}
+          data-slash-id={item.id}
+          onmousedown={(event) => {
+            // Keep the editor selection/focus; run on click.
+            event.preventDefault();
+          }}
+          onclick={() => slashController?.accept(index)}
+        >
+          <span class="znote-slash-icon">{@render toolIcon(item.icon)}</span>
+          <span class="znote-slash-label">{item.label}</span>
+        </button>
+      {/each}
+      <span class="znote-slash-hint" aria-hidden="true">↑↓ 选择 · Enter 执行 · Esc 关闭</span>
+    </div>
+  {/if}
+
+  {#if floatBar.visible}
+    <FloatingToolbar
+      left={floatBar.left}
+      top={floatBar.top}
+      active={floatBar.active}
+      oncommand={floatCommand}
+    />
   {/if}
 
   {#if hover && HoverPreview && dbPath}
@@ -2510,6 +2723,81 @@
   }
 
   .znote-tag-hint {
+    flex: none;
+    padding: var(--space-1) var(--space-2) 0;
+    border-top: var(--border-width) solid var(--color-border);
+    margin-top: var(--space-1);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  /* `/` slash menu (N95). Same fixed geometry as the completion popups, but a
+     little wider so a row of icon + label fits comfortably. It anchors to the
+     `/` (the block's left text edge), so it lines up with the正文 left line. */
+  .znote-slash-menu {
+    position: fixed;
+    z-index: 32;
+    display: flex;
+    flex-direction: column;
+    width: 232px;
+    max-height: 300px;
+    padding: var(--space-1) 0;
+    overflow-y: auto;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+  }
+
+  .znote-slash-option {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .znote-slash-option.active,
+  .znote-slash-option:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .znote-slash-option:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .znote-slash-icon {
+    display: inline-flex;
+    flex: none;
+    width: var(--text-lg);
+    height: var(--text-lg);
+  }
+
+  .znote-slash-icon svg {
+    width: var(--text-lg);
+    height: var(--text-lg);
+  }
+
+  .znote-slash-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .znote-slash-hint {
     flex: none;
     padding: var(--space-1) var(--space-2) 0;
     border-top: var(--border-width) solid var(--color-border);

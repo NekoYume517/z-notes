@@ -13,7 +13,16 @@
  *   Mod-Shift-7 / 8 / 9          ordered / bullet / task list
  *   Tab / Shift-Tab              sink / lift list item
  *   Mod-Enter                    toggle the enclosing task item's checkbox
+ *   Shift-Enter                  insert a soft line break (hard_break)
  *   Mod-z / Mod-Shift-z          undo / redo
+ *
+ * The remaining Enter behaviour (paragraph / heading / quote / code-block
+ * newlines, empty list-item exit, block splitting) comes from
+ * `prosemirror-commands`' `baseKeymap`, installed as a second keymap plugin
+ * *after* this one (see `Editor.svelte`). This map owns the list-item Enter so
+ * it wins inside a list; the base map handles everything else. Keeping the two
+ * apart means the editor never loses the browser-level Backspace/Delete/Mod-a
+ * behaviours either (N95).
  */
 import { undo, redo } from 'prosemirror-history';
 import { splitListItem } from 'prosemirror-schema-list';
@@ -23,6 +32,7 @@ import type { Command } from 'prosemirror-state';
 import { setHeading, toggleBlockquote, toggleCodeBlock } from './block';
 import { toggleBulletList, toggleOrderedList, toggleTaskList, sinkList, liftList } from './lists';
 import { toggleBold, toggleItalic, toggleStrike, toggleLink } from './marks';
+import { insertHardBreak } from './hardBreak';
 import { toggleTaskChecked } from './task';
 
 /** Try each command in order; the first that returns true wins. */
@@ -89,9 +99,12 @@ export function buildKeymap(
     Tab: sinkList(schema),
     'Shift-Tab': liftList(schema),
     'Mod-Enter': toggleTaskChecked(schema),
+    'Shift-Enter': insertHardBreak(schema),
     'Mod-z': undo,
     'Mod-Shift-z': redo,
     'Mod-y': redo,
+    // The list-item Enter runs before the base keymap's general Enter; when the
+    // caret is not in a list item it declines and the base map splits the block.
     Enter: first([
       splitListItem(schema.nodes.list_item),
       splitListItem(schema.nodes.task_item),

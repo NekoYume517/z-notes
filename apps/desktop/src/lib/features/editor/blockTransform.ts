@@ -1,0 +1,165 @@
+/**
+ * Block conversions used by the Markdown input rules and the `/` slash menu
+ * (N95).
+ *
+ * Both features start from an otherwise-empty paragraph: the input rules fire
+ * while the user types a Markdown trigger at the start of a line, and the slash
+ * menu fires when the user picks an item from a menu they opened with `/`. In
+ * both cases the block holds nothing but the trigger text, so "converting" means
+ * deleting that text and re-shaping the now-empty paragraph into a heading,
+ * quote, list, code block, table or rule — all in a single transaction so one
+ * undo reverts the whole thing.
+ *
+ * Everything here is a pure function returning a `Transaction` (or `null`); it
+ * never dispatches, so it is directly unit-testable.
+ */
+import type { Node as PMNode, Schema } from 'prosemirror-model';
+import { TextSelection, type EditorState, type Transaction } from 'prosemirror-state';
+
+/** The block targets an input rule or slash-menu entry can produce. */
+export type BlockTarget =
+  | 'h1'
+  | 'h2'
+  | 'h3'
+  | 'quote'
+  | 'bullet'
+  | 'ordered'
+  | 'task'
+  | 'code'
+  | 'table'
+  | 'hr';
+
+/** Heading level for the three heading targets. */
+const HEADING_LEVEL: Record<'h1' | 'h2' | 'h3', number> = { h1: 1, h2: 2, h3: 3 };
+
+/** A rows×cols table whose first row is a header row (mirrors `insertTable`). */
+function createTable(schema: Schema, rows = 3, cols = 3): PMNode {
+  const rowNodes: PMNode[] = [];
+  for (let r = 0; r < rows; r += 1) {
+    const cells: PMNode[] = [];
+    for (let c = 0; c < cols; c += 1) {
+      const cellType = r === 0 ? schema.nodes.table_header : schema.nodes.table_cell;
+      cells.push(cellType.create(null, schema.nodes.paragraph.create()));
+    }
+    rowNodes.push(schema.nodes.table_row.create(null, cells));
+  }
+  return schema.nodes.table.create(null, rowNodes);
+}
+
+/**
+ * Park the caret in the first empty textblock at or after `fromPos`.
+ *
+ * After a conversion the editable target may be nested (a heading itself, the
+ * paragraph inside a list item, the first table cell, the paragraph after a
+ * horizontal rule), so rather than hard-code an offset we scan the freshly
+ * built document for the first empty textblock.
+ */
+function caretIntoFirstEmptyTextblock(tr: Transaction, fromPos: number): void {
+  let target = -1;
+  tr.doc.nodesBetween(fromPos, tr.doc.content.size, (node, pos) => {
+    if (target > -1) return false;
+    if (node.isTextblock && node.content.size === 0) {
+      target = pos + 1;
+      return false;
+    }
+    return true;
+  });
+  if (target > -1) {
+    tr.setSelection(TextSelection.near(tr.doc.resolve(target)));
+  }
+}
+
+/**
+ * Replace the empty paragraph at `paraPos` with the node shape `target` needs.
+ *
+ * `tr` must already hold an empty paragraph at `paraPos` (its content removed).
+ * The same transaction is returned for chaining; `null` means the node there is
+ * not a paragraph (a defensive guard, never hit by the callers).
+ */
+function shapeEmptyParagraph(
+  tr: Transaction,
+  paraPos: number,
+  target: BlockTarget,
+  schema: Schema,
+): Transaction | null {
+  const para = tr.doc.nodeAt(paraPos);
+  if (!para || para.type !== schema.nodes.paragraph) return null;
+  const end = paraPos + para.nodeSize;
+
+  switch (target) {
+    case 'h1':
+    case 'h2':
+    case 'h3':
+      tr.setBlockType(paraPos, end, schema.nodes.heading, { level: HEADING_LEVEL[target] });
+      break;
+    case 'quote':
+      tr.replaceWith(paraPos, end, schema.nodes.blockquote.create(null, para));
+      break;
+    case 'bullet':
+      tr.replaceWith(
+        paraPos,
+        end,
+        schema.nodes.bullet_list.create(null, schema.nodes.list_item.create(null, para)),
+      );
+      break;
+    case 'ordered':
+      tr.replaceWith(
+        paraPos,
+        end,
+        schema.nodes.ordered_list.create({ start: 1 }, schema.nodes.list_item.create(null, para)),
+      );
+      break;
+    case 'task':
+      tr.replaceWith(
+        paraPos,
+        end,
+        schema.nodes.task_list.create(
+          null,
+          schema.nodes.task_item.create({ checked: false }, para),
+        ),
+      );
+      break;
+    case 'code':
+      tr.setBlockType(paraPos, end, schema.nodes.code_block, {});
+      break;
+    case 'table':
+      tr.replaceWith(paraPos, end, [createTable(schema), schema.nodes.paragraph.create()]);
+      break;
+    case 'hr':
+      tr.replaceWith(paraPos, end, [schema.nodes.hr.create(), schema.nodes.paragraph.create()]);
+      break;
+    default:
+      return null;
+  }
+
+  caretIntoFirstEmptyTextblock(tr, paraPos);
+  return tr;
+}
+
+/**
+ * Build a single transaction that deletes `[deleteFrom, deleteTo)` and reshapes
+ * the paragraph it leaves behind into `target`.
+ *
+ * Both callers guarantee the paragraph holds nothing beyond the trigger, so the
+ * deletion empties it. Returns `null` when the block is not a paragraph or the
+ * range is not the paragraph's whole content — in which case nothing should
+ * happen.
+ */
+export function buildBlockTransform(
+  state: EditorState,
+  deleteFrom: number,
+  deleteTo: number,
+  target: BlockTarget,
+  schema: Schema = state.schema,
+): Transaction | null {
+  const $from = state.doc.resolve(deleteFrom);
+  const parent = $from.parent;
+  if (!parent.isTextblock || parent.type !== schema.nodes.paragraph) return null;
+  // The deletion must consume the block's entire content, so the paragraph we
+  // reshape is empty (otherwise we would silently drop real text).
+  if (deleteFrom !== $from.start() || deleteTo !== $from.start() + parent.content.size) {
+    return null;
+  }
+  const tr = state.tr.delete(deleteFrom, deleteTo);
+  return shapeEmptyParagraph(tr, deleteFrom - 1, target, schema);
+}
