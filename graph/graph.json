@@ -960,7 +960,7 @@
       "id": "N38",
       "title": "分享链接：匿名访问与权限管理",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "生成只读/可编辑分享链接，支持匿名（免登录）访问、有效期与权限随时修改、随时取消；走默认服务器",
       "contract": "只读/编辑两种链接；匿名访问免登录（token 认证）；有效期可设置/修改；权限可随时改；撤销立即生效；服务端强制校验；默认服务器承载",
       "files": [
@@ -979,8 +979,8 @@
         "N30"
       ],
       "accept": "cargo test -p znotes-sync --features share && pnpm --filter @znotes/desktop exec vitest run src/lib/features/share",
-      "commit": "",
-      "note": "交付：服务端分享策略+客户端面板；提交 9a2d6a1；界面挂载另排 N85",
+      "commit": "9a2d6a1",
+      "note": "复核通过（9 项）：匿名只读/可编辑、token 非万能钥匙、有效期、撤销即时、权限即时、不泄露存在性、附加改动最小、验收、范围",
       "parent": "N29"
     },
     {
