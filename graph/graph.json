@@ -2382,7 +2382,7 @@
       "id": "N95",
       "title": "编辑器输入体验重做",
       "type": "task",
-      "status": "doing",
+      "status": "done",
       "goal": "修复回车失效，按成熟 Markdown 编辑器补齐基础输入、Markdown 快捷输入、斜杠菜单与选区浮动工具",
       "contract": "参考 Docmost 的交互，不复制其 AGPL 源码：用现有 ProseMirror 栈重做输入体验。补 baseKeymap 修复回车（段落/标题/引用/代码块换行、列表拆项与空项退出、Shift+Enter 软换行、IME 组合期不拦截）；Markdown 输入规则（#、-、1.、>、```、--- 边打边转）；/ 斜杠菜单（标题/列表/任务/代码块/引用/表格/分割线/链接/附件，上下键/Enter/Esc，继续输入过滤）；选中文字浮出粗体/斜体/删除线/行内代码/链接；保留双链、标签、附件、评论、协作、源码往返不改写与键盘快捷键；补各块型回车、列表行为、IME、输入规则、斜杠菜单、浮出条的测试；视觉沿用现有 tokens，菜单与浮出条和正文左线对齐",
       "files": [
@@ -2393,8 +2393,8 @@
         "N91"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor --no-file-parallelism && pnpm --filter @znotes/desktop check",
-      "commit": "",
-      "note": "派发（工作树 task/N95）",
+      "commit": "c2e356e",
+      "note": "复核通过：回车各块型、列表/IME、输入规则、斜杠菜单、浮出条、无回退",
       "parent": "N91"
     }
   ]
