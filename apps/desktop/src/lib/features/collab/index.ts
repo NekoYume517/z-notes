@@ -1,0 +1,71 @@
+/**
+ * Collaboration feature public surface (N32).
+ *
+ * Pure model + postcard codec + session client + Svelte views. Import from
+ * here in the shell/editor; tests live next to each module.
+ */
+
+export {
+  COLLAB_VERSION,
+  CURSOR_COLORS,
+  MAX_COMMENT_BODY,
+  MAX_DISPLAY_NAME,
+  MAX_SECTION_LABEL,
+  PRESENCE_TTL_MS,
+  buildThreads,
+  canWrite,
+  clampChars,
+  collabStateLabel,
+  cursorColor,
+  mergePresence,
+  normalizePresence,
+  planReconnect,
+  presenceSummary,
+  prunePresence,
+  removePresence,
+  roleLabel,
+  sectionLabel,
+  threadCounts,
+  upsertPresence,
+  validateComment,
+  type CollabRole,
+  type CollabState,
+  type Comment,
+  type CommentThread,
+  type CursorPosition,
+  type Presence,
+  type ReconnectPlan,
+} from './collabModel';
+
+export {
+  CollabCodecError,
+  decodeCollabMessage,
+  encodeCollabMessage,
+  joinMessage,
+  type CollabMessage,
+  type CommitAckMessage,
+  type CommitMessage,
+  type JoinMessage,
+  type LeaveMessage,
+  type PresenceMessage,
+  type SyncEnvelope,
+  type SyncMessage,
+  type WelcomeMessage,
+} from './collabProtocol';
+
+export {
+  CollabClient,
+  CollabProtocolError,
+  CollabReadOnlyError,
+  MAX_COLLAB_CLIENT_ID,
+  collabSocketUrl,
+  randomCollabClientId,
+  type CollabClientOptions,
+  type CollabTransport,
+  type CollabTransportHooks,
+  type PendingUpdate,
+  type TransportFactory,
+} from './collabClient';
+
+export { default as CommentThreads } from './CommentThreads.svelte';
+export { default as RemoteCursors } from './RemoteCursors.svelte';

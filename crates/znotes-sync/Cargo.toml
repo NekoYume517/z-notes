@@ -14,6 +14,10 @@ path = "src/lib.rs"
 # anonymous HTTP/sync URLs. Off by default so the core sync build stays lean.
 default = []
 share = []
+# Real-time collaboration (N32): presence/cursor model, comment threads anchored
+# with sticky indices, reconnect reconciliation and the read-only gate. Pure
+# logic only; the server and desktop client layer above it carry the bytes.
+collab = []
 
 [dependencies]
 yrs = "0.28"

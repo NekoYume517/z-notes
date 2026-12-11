@@ -1,0 +1,1536 @@
+//! Real-time collaboration endpoint (`GET /collab`).
+//!
+//! This is the realtime half of N32. It reuses the N29 sync rules for the
+//! document: a comment edit is an ordinary `yrs` update sent inside
+//! [`CollabMessage::Sync`] as [`SyncMessage::Update`], acknowledged with a state
+//! vector, and catch-up is a `missing_update` diff against the client's state
+//! vector. Authentication and authorisation are the *same* rules as `/sync`:
+//!
+//! * an account access token (`za1.…`) grants write access to the document it
+//!   names, and cross-user documents stay 404;
+//! * a share token (`zs1.…`) grants exactly its stored permission and expiry;
+//! * the administrator token grants any document.
+//!
+//! On top of that it adds the ephemeral presence channel: who is online, which
+//! paragraph they are in and where their coloured cursor is. Presence is never
+//! persisted; a room's online list is rebuilt on every reconnect and a heartbeat
+//! older than [`collab::PRESENCE_TTL_MS`] is dropped.
+//!
+//! # Enforced invariants (mirroring `/sync`)
+//!
+//! * A read-only share may join, watch, move its cursor and leave, but an
+//!   `Update` frame closes the socket with `1008` and is never applied or
+//!   acknowledged. That covers comment creation, replies and resolution too.
+//! * Every frame re-reads the share row / account token; revocation, expiry and
+//!   a permission downgrade close the open socket (the same prompt paths as
+//!   `/sync` are registered in [`crate::ws::Hub`]).
+//! * A socket is scoped to one document and to the account that owns it; a
+//!   replayed frame for another document is closed with `1008`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::sync::mpsc;
+use znotes_sync::collab::{
+    self, CollabMessage, CollabRole, Join, Leave, PresenceUpdate, Welcome, COLLAB_VERSION,
+    PRESENCE_TTL_MS,
+};
+use znotes_sync::{SyncMessage, UpdateMessage};
+
+use crate::share::{self, AuthFailure, ADMIN_TOKEN_HEADER, SHARE_TOKEN_HEADER};
+use crate::store::Permission;
+use crate::{valid_doc_id, ApiError, AppState};
+
+/// How long a freshly upgraded socket may take to send `Join`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Broadcast buffer per document; a lagging subscriber is resynchronised from
+/// its state vector instead of queueing forever.
+const BROADCAST_CAPACITY: usize = 256;
+
+/// Epoch assigned to a fresh process. A reconnecting client that stored a
+/// different epoch knows its cached presence snapshot is stale.
+pub fn new_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(1)
+}
+
+/// In-memory rooms: presence plus a broadcast channel per document.
+///
+/// Only ephemeral state lives here. Document state remains in [`AppState`] and
+/// the store, so a server restart loses nothing durable.
+pub struct CollabHub {
+    rooms: Mutex<HashMap<String, Room>>,
+    epoch: u64,
+    next_session: AtomicU64,
+    next_subscription: AtomicU64,
+}
+
+struct Room {
+    presence: HashMap<u64, PresenceUpdate>,
+    /// One channel per live socket. A broadcast channel cannot target a single
+    /// subscriber, which is why the fan-out here is per subscriber: "skip the
+    /// author" must drop the frame for *that one* connection only.
+    subscribers: HashMap<u64, Subscriber>,
+}
+
+struct Subscriber {
+    /// Set once the socket sends `Join`; the author of a frame is skipped by
+    /// this id.
+    client_id: Option<u64>,
+    tx: mpsc::Sender<CollabMessage>,
+    /// Set when the bounded queue overflowed; the socket then resynchronises
+    /// from its state vector instead of queueing forever.
+    lagged: Arc<AtomicBool>,
+}
+
+/// One socket's membership in a room.
+pub struct Subscription {
+    /// Hub-assigned handle, used to `identify` / `unsubscribe`.
+    pub id: u64,
+    pub receiver: mpsc::Receiver<CollabMessage>,
+    /// Set when this subscriber overflowed and needs a catch-up.
+    pub lagged: Arc<AtomicBool>,
+}
+
+impl CollabHub {
+    pub fn new(epoch: u64) -> Self {
+        Self {
+            rooms: Mutex::new(HashMap::new()),
+            epoch,
+            next_session: AtomicU64::new(1),
+            next_subscription: AtomicU64::new(1),
+        }
+    }
+
+    /// Room generation. A client compares this with the epoch it last stored to
+    /// decide whether its remote-cursor snapshot is still meaningful.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Room>> {
+        self.rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Subscribe to a document's collaboration stream, creating the room on
+    /// first use. The socket `identify`s its subscription with its `client_id`
+    /// once the `Join` frame validated, so the hub can skip only the author.
+    pub fn subscribe(&self, doc_id: &str) -> Subscription {
+        let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
+        let (tx, receiver) = mpsc::channel(BROADCAST_CAPACITY);
+        let lagged = Arc::new(AtomicBool::new(false));
+        let mut rooms = self.lock();
+        let room = rooms.entry(doc_id.to_string()).or_insert_with(|| Room {
+            presence: HashMap::new(),
+            subscribers: HashMap::new(),
+        });
+        room.subscribers.insert(
+            id,
+            Subscriber {
+                client_id: None,
+                tx,
+                lagged: Arc::clone(&lagged),
+            },
+        );
+        Subscription {
+            id,
+            receiver,
+            lagged,
+        }
+    }
+
+    /// Attach the collaboration `client_id` to a socket's subscription. Called
+    /// after every successful `Join` (a rejoin updates it).
+    pub fn identify(&self, doc_id: &str, subscription: u64, client_id: u64) {
+        let mut rooms = self.lock();
+        if let Some(room) = rooms.get_mut(doc_id) {
+            if let Some(subscriber) = room.subscribers.get_mut(&subscription) {
+                subscriber.client_id = Some(client_id);
+            }
+        }
+    }
+
+    /// Drop a socket's subscription when its connection ends.
+    pub fn unsubscribe(&self, doc_id: &str, subscription: u64) {
+        let mut rooms = self.lock();
+        if let Some(room) = rooms.get_mut(doc_id) {
+            room.subscribers.remove(&subscription);
+        }
+    }
+
+    /// Register or refresh a collaborator. The server owns the colour: a client
+    /// cannot impersonate someone else's cursor by claiming their hex value.
+    pub fn join(&self, presence: PresenceUpdate, now_ms: u64) -> PresenceUpdate {
+        let presence = presence.normalized(now_ms);
+        let mut rooms = self.lock();
+        let room = rooms
+            .entry(presence.doc_id.clone())
+            .or_insert_with(|| Room {
+                presence: HashMap::new(),
+                subscribers: HashMap::new(),
+            });
+        room.presence.insert(presence.client_id, presence.clone());
+        presence
+    }
+
+    /// Remove a collaborator; returns its last state so callers can announce
+    /// the departure.
+    pub fn leave(&self, doc_id: &str, client_id: u64) -> Option<PresenceUpdate> {
+        let mut rooms = self.lock();
+        let room = rooms.get_mut(doc_id)?;
+        let removed = room.presence.remove(&client_id);
+        if room.presence.is_empty() {
+            // Keep the channel until the last receiver drops; removing the room
+            // here would orphan a subscriber that is still closing.
+            room.presence.shrink_to_fit();
+        }
+        removed
+    }
+
+    /// Everyone currently online in `doc_id`, sorted by client id.
+    pub fn online(&self, doc_id: &str) -> Vec<PresenceUpdate> {
+        let rooms = self.lock();
+        let Some(room) = rooms.get(doc_id) else {
+            return Vec::new();
+        };
+        let mut online: Vec<_> = room.presence.values().cloned().collect();
+        online.sort_by_key(|presence| presence.client_id);
+        online
+    }
+
+    /// Who is editing which section, for server-side operational visibility.
+    pub fn editors(&self, doc_id: &str) -> Vec<(u64, String)> {
+        self.online(doc_id)
+            .into_iter()
+            .map(|presence| (presence.client_id, presence.section))
+            .collect()
+    }
+
+    /// Publish one frame to every subscriber of `doc_id` **except** the one whose
+    /// socket belongs to `skip_client`.
+    ///
+    /// The skip is per subscriber: the author itself does not receive an echo,
+    /// while every other socket still does. (A `broadcast` channel cannot
+    /// express this — it would drop the frame for everyone when the author's id
+    /// matched, which is exactly the bug this replaced.)
+    pub fn broadcast_except(&self, doc_id: &str, skip_client: Option<u64>, message: CollabMessage) {
+        let mut rooms = self.lock();
+        let Some(room) = rooms.get_mut(doc_id) else {
+            return;
+        };
+        let mut dead = Vec::new();
+        for (id, subscriber) in room.subscribers.iter() {
+            if let Some(skip) = skip_client {
+                if subscriber.client_id == Some(skip) {
+                    continue;
+                }
+            }
+            match subscriber.tx.try_send(message.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Dropped frame: the socket notices the flag and catches up
+                    // from its state vector rather than growing the queue.
+                    subscriber.lagged.store(true, Ordering::SeqCst);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => dead.push(*id),
+            }
+        }
+        for id in dead {
+            room.subscribers.remove(&id);
+        }
+    }
+
+    /// Drop stale presence and return `(doc_id, client_id)` pairs so the caller
+    /// can broadcast a `Leave` for each.
+    pub fn prune(&self, now_ms: u64) -> Vec<(String, u64)> {
+        let mut expired = Vec::new();
+        let mut rooms = self.lock();
+        for (doc_id, room) in rooms.iter_mut() {
+            let ids: Vec<u64> = room
+                .presence
+                .iter()
+                .filter(|(_, presence)| now_ms.saturating_sub(presence.at_ms) > PRESENCE_TTL_MS)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                room.presence.remove(&id);
+                expired.push((doc_id.clone(), id));
+            }
+        }
+        expired.sort();
+        expired
+    }
+
+    /// Allocate a process-unique connection id (tests and logs).
+    pub fn next_session_id(&self) -> u64 {
+        self.next_session.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Number of live rooms (tests).
+    pub fn room_count(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+impl Default for CollabHub {
+    fn default() -> Self {
+        Self::new(new_epoch())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CollabQuery {
+    /// Document to open (required for account/admin connections; a share token
+    /// carries it).
+    pub doc: Option<String>,
+    /// Share or account token; alternatively an `X-Share-Token` /
+    /// `Authorization: Bearer` header.
+    pub token: Option<String>,
+}
+
+/// A connection's validated access scope, mirroring `ws::Access`.
+struct Access {
+    doc_id: String,
+    /// Public share id for share connections; every frame re-reads its row.
+    share_id: Option<String>,
+    account: Option<AccountAuth>,
+    expires_at: Option<i64>,
+    permission: Permission,
+}
+
+impl Access {
+    fn role(&self) -> CollabRole {
+        CollabRole::from_can_write(self.permission.can_write())
+    }
+
+    fn owner(&self) -> Option<&str> {
+        self.account.as_ref().map(|auth| auth.user_id.as_str())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AccountAuth {
+    token_hash: String,
+    session_id: String,
+    user_id: String,
+    expires_at: i64,
+}
+
+fn presented_token<'a>(query: &'a CollabQuery, headers: &'a HeaderMap) -> Option<&'a str> {
+    query
+        .token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get(SHARE_TOKEN_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+}
+
+/// Resolve the upgrade-time credential with exactly the precedence of `/sync`:
+/// account token, then share token, then administrator token (only when no
+/// token was presented).
+async fn resolve_access(
+    state: &Arc<AppState>,
+    query: &CollabQuery,
+    headers: &HeaderMap,
+) -> Result<Access, Response> {
+    let presented = presented_token(query, headers);
+
+    if let Some(raw) = presented.filter(|token| crate::auth::is_access_token(token)) {
+        let scope = crate::auth::authenticate_ws_token(state, raw, query.doc.as_deref())
+            .map_err(IntoResponse::into_response)?;
+        let session = match state.store.get_session(&scope.session_id) {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "session_revoked",
+                    "the session has been revoked",
+                )
+                .into_response())
+            }
+            Err(err) => return Err(ApiError::from(err).into_response()),
+        };
+        let user_id = session.user_id;
+        state
+            .authorize_doc(Some(&user_id), &scope.doc_id)
+            .map_err(IntoResponse::into_response)?;
+        return Ok(Access {
+            doc_id: scope.doc_id,
+            share_id: None,
+            account: Some(AccountAuth {
+                token_hash: scope.token_hash,
+                session_id: scope.session_id,
+                user_id,
+                expires_at: scope.token_expires_at,
+            }),
+            expires_at: Some(scope.token_expires_at),
+            permission: Permission::Write,
+        });
+    }
+
+    if let Some(raw) = presented {
+        let store = Arc::clone(&state.store);
+        let token = raw.to_string();
+        let resolved = tokio::task::spawn_blocking(move || {
+            share::resolve(&store, &token, crate::store::now_unix())
+        })
+        .await;
+        let record = match resolved {
+            Ok(Ok(record)) => record,
+            Ok(Err(failure)) => return Err(failure.into_response()),
+            Err(err) => {
+                tracing::error!(error = %err, "collab share lookup task failed");
+                return Err(ApiError::internal("share lookup failed").into_response());
+            }
+        };
+        if let Some(requested) = query.doc.as_deref() {
+            if requested != record.doc_id {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "doc_mismatch",
+                    "the share token does not grant access to this document",
+                )
+                .into_response());
+            }
+        }
+        return Ok(Access {
+            doc_id: record.doc_id,
+            share_id: Some(record.share_id),
+            account: None,
+            expires_at: record.expires_at,
+            permission: record.permission,
+        });
+    }
+
+    let authorized = match state.admin.as_ref() {
+        Some(admin) => headers
+            .get(ADMIN_TOKEN_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .or_else(|| {
+                headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .map(str::trim)
+            })
+            .map(|presented| !presented.is_empty() && admin.verify(presented))
+            .unwrap_or(false),
+        None => false,
+    };
+    if !authorized {
+        return Err(AuthFailure::MissingToken.into_response());
+    }
+    let doc_id = query
+        .doc
+        .as_deref()
+        .filter(|value| valid_doc_id(value))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_doc_id",
+                "query parameter `doc` is required for administrator connections",
+            )
+            .into_response()
+        })?;
+    Ok(Access {
+        doc_id: doc_id.to_string(),
+        share_id: None,
+        account: None,
+        expires_at: None,
+        permission: Permission::Write,
+    })
+}
+
+/// Outcome of re-checking a live session.
+enum Live {
+    Granted(Permission),
+    Rejected(&'static str),
+    Unavailable,
+}
+
+/// The hard path: re-read the share row or account token straight from the
+/// store. Used before every document frame (read or write) and before every
+/// presence frame.
+async fn live_permission(state: &Arc<AppState>, access: &Access) -> Live {
+    if let Some(account) = &access.account {
+        let store = Arc::clone(&state.store);
+        let hash = account.token_hash.clone();
+        let user_id = account.user_id.clone();
+        let doc = access.doc_id.clone();
+        let checked = tokio::task::spawn_blocking(
+            move || -> Result<(crate::auth::LiveTokenCheck, bool), crate::store::StoreError> {
+                let live = crate::auth::check_live_token(&store, &hash, crate::store::now_unix())?;
+                if live != crate::auth::LiveTokenCheck::Active {
+                    return Ok((live, true));
+                }
+                match store.doc_owner(&doc)? {
+                    Some(owner) => Ok((live, owner == user_id)),
+                    None => Ok((live, true)),
+                }
+            },
+        )
+        .await;
+        return match checked {
+            Ok(Ok((crate::auth::LiveTokenCheck::Active, true))) => Live::Granted(Permission::Write),
+            Ok(Ok((crate::auth::LiveTokenCheck::Active, false))) => {
+                Live::Rejected("document forbidden")
+            }
+            Ok(Ok((crate::auth::LiveTokenCheck::Revoked, _))) => Live::Rejected("session revoked"),
+            Ok(Ok((crate::auth::LiveTokenCheck::Expired, _))) => Live::Rejected("token expired"),
+            Ok(Ok((crate::auth::LiveTokenCheck::Unknown, _))) => Live::Rejected("session revoked"),
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "collab account revalidation failed");
+                Live::Unavailable
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "collab account revalidation task failed");
+                Live::Unavailable
+            }
+        };
+    }
+
+    let Some(share_id) = access.share_id.as_deref() else {
+        // Administrator connection.
+        return Live::Granted(Permission::Write);
+    };
+    let store = Arc::clone(&state.store);
+    let id = share_id.to_string();
+    let doc = access.doc_id.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        share::check_live(&store, &id, &doc, crate::store::now_unix())
+    })
+    .await;
+    match checked {
+        Ok(Ok(permission)) => Live::Granted(permission),
+        Ok(Err(failure)) => {
+            tracing::warn!(
+                share_id = %share_id,
+                doc_id = %access.doc_id,
+                reason = failure.code(),
+                "share is no longer valid for a collaboration session"
+            );
+            Live::Rejected(failure.message())
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "collab share revalidation task failed");
+            Live::Unavailable
+        }
+    }
+}
+
+async fn gate(
+    state: &Arc<AppState>,
+    access: &Access,
+    granted: Permission,
+) -> Result<(), (u16, &'static str)> {
+    match live_permission(state, access).await {
+        Live::Granted(current) if still_covers(current, granted) => Ok(()),
+        Live::Granted(_) => Err((1008, "share permission changed")),
+        Live::Rejected(reason) => Err((1008, reason)),
+        Live::Unavailable => Err((1011, "session validation unavailable")),
+    }
+}
+
+/// Whether `current` still covers the scope the session was opened with.
+fn still_covers(current: Permission, granted: Permission) -> bool {
+    match granted {
+        Permission::Read => true,
+        Permission::Write => current.can_write(),
+    }
+}
+
+async fn send_frame(
+    sink: &mut SplitSink<WebSocket, Message>,
+    message: &CollabMessage,
+) -> Result<(), ()> {
+    let bytes = collab::encode_message(message).map_err(|_| ())?;
+    sink.send(Message::Binary(bytes.into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn close_with(sink: &mut SplitSink<WebSocket, Message>, code: u16, reason: &'static str) {
+    let _ = sink
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
+}
+
+/// Send the missing document diff and the server state vector, reusing the
+/// exact N28 messages (no second document-sync format).
+async fn send_catch_up(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &Arc<AppState>,
+    access: &Access,
+    remote_state_vector: &[u8],
+) -> Result<(), ()> {
+    let app = Arc::clone(state);
+    let owner = access.owner().map(str::to_string);
+    let doc = access.doc_id.clone();
+    let vector = remote_state_vector.to_vec();
+    let result =
+        tokio::task::spawn_blocking(move || app.sync_payload_as(owner.as_deref(), &doc, &vector))
+            .await
+            .map_err(|_| ())?
+            .map_err(|err| {
+                tracing::error!(error = %err, "collab sync payload failed");
+            })?;
+    let (update, server_state_vector) = result;
+    send_frame(sink, &CollabMessage::update(access.doc_id.clone(), update)).await?;
+    send_frame(
+        sink,
+        &CollabMessage::ack(access.doc_id.clone(), server_state_vector),
+    )
+    .await
+}
+
+/// Wait for the prompt-close notification of a share/account session.
+async fn wait_for_close(
+    receiver: &mut Option<mpsc::UnboundedReceiver<&'static str>>,
+) -> &'static str {
+    match receiver {
+        Some(receiver) => receiver.recv().await.unwrap_or("session revoked"),
+        None => std::future::pending::<&'static str>().await,
+    }
+}
+
+/// Decode one client frame, answering protocol errors with the appropriate
+/// close code.
+fn decode_client_frame(bytes: &[u8]) -> Result<CollabMessage, (u16, &'static str)> {
+    collab::decode_message(bytes).map_err(|_| (1002, "invalid postcard frame"))
+}
+
+/// Accept one document update from a writer, acknowledge it and fan it out.
+///
+/// `update_id` is `Some` for a [`CollabMessage::Commit`] frame: the reply is a
+/// `CommitAck` naming exactly that id, so the client can drop only the matching
+/// outbox entry. A legacy `SyncMessage::Update` (`None`) is answered with the
+/// plain state-vector ack, unchanged from N28/N29.
+#[allow(clippy::too_many_arguments)]
+async fn handle_document_update(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &Arc<AppState>,
+    hub: &CollabHub,
+    access: &Access,
+    client_id: u64,
+    update: UpdateMessage,
+    update_id: Option<u64>,
+) -> Result<(), (u16, &'static str)> {
+    if update.doc_id != access.doc_id {
+        return Err((1008, "document mismatch"));
+    }
+    // Read-only sessions may never write: no comment creation, reply or
+    // resolution.
+    if !access.permission.can_write() {
+        tracing::warn!(
+            doc_id = %access.doc_id,
+            share_id = ?access.share_id,
+            "read-only collaboration session attempted an update"
+        );
+        return Err((1008, "read-only session cannot write"));
+    }
+    match live_permission(state, access).await {
+        Live::Granted(Permission::Write) => {}
+        Live::Granted(_) => return Err((1008, "share permission changed")),
+        Live::Rejected(reason) => return Err((1008, reason)),
+        Live::Unavailable => return Err((1011, "session validation unavailable")),
+    }
+    let app = Arc::clone(state);
+    let owner = access.owner().map(str::to_string);
+    let doc = access.doc_id.clone();
+    let payload = update.update.clone();
+    let applied =
+        tokio::task::spawn_blocking(move || app.apply_update_as(owner.as_deref(), &doc, &payload))
+            .await;
+    match applied {
+        Ok(Ok(state_vector)) => {
+            let ack = match update_id {
+                Some(id) => CollabMessage::commit_ack(access.doc_id.clone(), id, state_vector),
+                None => CollabMessage::ack(access.doc_id.clone(), state_vector),
+            };
+            send_frame(sink, &ack)
+                .await
+                .map_err(|_| (1011, "send failed"))?;
+            hub.broadcast_except(
+                &access.doc_id,
+                Some(client_id),
+                CollabMessage::Sync(SyncMessage::Update(UpdateMessage::new(
+                    &access.doc_id,
+                    update.update,
+                ))),
+            );
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "collaboration update rejected");
+            Err((1008, "update rejected"))
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "collaboration apply task failed");
+            Err((1011, "update failed"))
+        }
+    }
+}
+
+/// Accept a `Join` (or a repeated `Join`) and send `Welcome` plus catch-up.
+async fn handle_join(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &Arc<AppState>,
+    hub: &CollabHub,
+    access: &Access,
+    subscription: u64,
+    join: &Join,
+) -> Result<(), (u16, &'static str)> {
+    if !join.is_compatible() {
+        return Err((1002, "unsupported collaboration protocol version"));
+    }
+    if join.doc_id != access.doc_id {
+        return Err((1008, "document mismatch"));
+    }
+    gate(state, access, Permission::Read).await?;
+    let now_ms = now_ms();
+    let me = hub.join(
+        PresenceUpdate::new(
+            access.doc_id.clone(),
+            join.client_id,
+            join.display_name.clone(),
+            collab::cursor_color(join.client_id),
+            None,
+            String::new(),
+            now_ms,
+        ),
+        now_ms,
+    );
+    // From here on the author of a frame can be identified; every fan-out skips
+    // exactly that socket and still reaches all the others.
+    hub.identify(&access.doc_id, subscription, join.client_id);
+    let online: Vec<PresenceUpdate> = hub
+        .online(&access.doc_id)
+        .into_iter()
+        .filter(|presence| presence.client_id != join.client_id)
+        .collect();
+    let (_, state_vector) = {
+        let app = Arc::clone(state);
+        let owner = access.owner().map(str::to_string);
+        let doc = access.doc_id.clone();
+        tokio::task::spawn_blocking(move || app.sync_payload_as(owner.as_deref(), &doc, &[]))
+            .await
+            .map_err(|_| (1011, "document load failed"))?
+            .map_err(|_| (1011, "document load failed"))?
+    };
+    send_frame(
+        sink,
+        &CollabMessage::Welcome(Welcome::new(
+            access.doc_id.clone(),
+            hub.epoch(),
+            online,
+            state_vector,
+        )),
+    )
+    .await
+    .map_err(|_| (1011, "send failed"))?;
+    // Presence for everyone else; the newcomer is included in the room already.
+    hub.broadcast_except(
+        &access.doc_id,
+        Some(join.client_id),
+        CollabMessage::Presence(me),
+    );
+    send_catch_up(sink, state, access, &join.state_vector)
+        .await
+        .map_err(|_| (1011, "catch-up failed"))?;
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `GET /collab` — collaboration WebSocket upgrade.
+pub async fn collab_route(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CollabQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let access = match resolve_access(&state, &query, &headers).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    if !valid_doc_id(&access.doc_id) {
+        return ApiError::bad_request("invalid_doc_id", "the document id is not acceptable")
+            .into_response();
+    }
+    let max_message_bytes = state.max_message_bytes;
+    ws.max_message_size(max_message_bytes)
+        .max_frame_size(max_message_bytes)
+        .on_upgrade(move |socket| handle_socket(socket, state, access))
+}
+
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) {
+    let doc_id = access.doc_id.clone();
+    let hub = Arc::clone(&state.collab_hub);
+    let (mut sink, mut stream) = socket.split();
+    // Subscribe before the first diff so no fan-out slips between the snapshot
+    // and joining the room.
+    let Subscription {
+        id: subscription,
+        receiver: mut updates,
+        lagged,
+    } = hub.subscribe(&doc_id);
+
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.next()).await;
+    let join = match first {
+        Ok(Some(Ok(Message::Binary(bytes)))) => match decode_client_frame(&bytes) {
+            Ok(CollabMessage::Join(join)) => join,
+            Ok(_) => {
+                close_with(&mut sink, 1008, "join required before other messages").await;
+                hub.unsubscribe(&doc_id, subscription);
+                return;
+            }
+            Err((code, reason)) => {
+                close_with(&mut sink, code, reason).await;
+                hub.unsubscribe(&doc_id, subscription);
+                return;
+            }
+        },
+        Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+            hub.unsubscribe(&doc_id, subscription);
+            return;
+        }
+        Ok(Some(Ok(_))) => {
+            close_with(&mut sink, 1003, "binary frames only").await;
+            hub.unsubscribe(&doc_id, subscription);
+            return;
+        }
+        Err(_) => {
+            close_with(&mut sink, 1008, "join timeout").await;
+            hub.unsubscribe(&doc_id, subscription);
+            return;
+        }
+    };
+
+    // Register the prompt teardown paths shared with `/sync` before the first
+    // diff, so revocation or a device kick closes this socket too.
+    let mut share_registration = None;
+    let mut account_registration = None;
+    let mut close_rx = None;
+    if let Some(id) = access.share_id.as_deref() {
+        let (socket_id, receiver) = state.hub.register_share_session(id, access.expires_at);
+        share_registration = Some((id.to_string(), socket_id));
+        close_rx = Some(receiver);
+    } else if let Some(auth) = access.account.as_ref() {
+        let (socket_id, receiver) = state
+            .hub
+            .register_account_session(&auth.session_id, Some(auth.expires_at));
+        account_registration = Some((auth.session_id.clone(), socket_id));
+        close_rx = Some(receiver);
+    }
+
+    let mut client_id = join.client_id;
+    if let Err((code, reason)) =
+        handle_join(&mut sink, &state, &hub, &access, subscription, &join).await
+    {
+        close_with(&mut sink, code, reason).await;
+        unregister(
+            &state,
+            &share_registration,
+            &account_registration,
+            &hub,
+            &doc_id,
+            subscription,
+            client_id,
+        );
+        return;
+    }
+    tracing::debug!(doc_id = %doc_id, client_id, "collaboration session started");
+
+    loop {
+        tokio::select! {
+            reason = wait_for_close(&mut close_rx) => {
+                tracing::info!(doc_id = %doc_id, reason, "closing collaboration session");
+                close_with(&mut sink, 1008, reason).await;
+                break;
+            }
+            fanout = updates.recv() => {
+                match fanout {
+                    Some(message) => {
+                        if lagged.swap(false, Ordering::SeqCst) {
+                            tracing::warn!(doc_id = %doc_id, "collaboration subscriber lagged; resyncing");
+                            if let Err((code, reason)) = gate(&state, &access, Permission::Read).await {
+                                close_with(&mut sink, code, reason).await;
+                                break;
+                            }
+                            if send_catch_up(&mut sink, &state, &access, &[]).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        // A read delivery is sent only while the session is
+                        // still live and the permission still covers its scope.
+                        if let Err((code, reason)) =
+                            gate(&state, &access, Permission::Read).await
+                        {
+                            close_with(&mut sink, code, reason).await;
+                            break;
+                        }
+                        if send_frame(&mut sink, &message).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            incoming = stream.next() => {
+                let Some(frame) = incoming else { break };
+                let Ok(message) = frame else { break };
+                match message {
+                    Message::Binary(bytes) => {
+                        let decoded = match decode_client_frame(&bytes) {
+                            Ok(decoded) => decoded,
+                            Err((code, reason)) => {
+                                close_with(&mut sink, code, reason).await;
+                                break;
+                            }
+                        };
+                        match decoded {
+                            CollabMessage::Join(join) => {
+                                if !join.is_compatible() {
+                                    close_with(&mut sink, 1002, "unsupported collaboration protocol version").await;
+                                    break;
+                                }
+                                if join.doc_id != access.doc_id {
+                                    close_with(&mut sink, 1008, "document mismatch").await;
+                                    break;
+                                }
+                                if join.client_id != client_id {
+                                    // A rejoin with a new replica id must not
+                                    // leave the old cursor behind.
+                                    hub.leave(&access.doc_id, client_id);
+                                    hub.broadcast_except(
+                                        &access.doc_id,
+                                        Some(client_id),
+                                        CollabMessage::Leave(Leave::new(&access.doc_id, client_id)),
+                                    );
+                                }
+                                client_id = join.client_id;
+                                if let Err((code, reason)) = handle_join(
+                                    &mut sink,
+                                    &state,
+                                    &hub,
+                                    &access,
+                                    subscription,
+                                    &join,
+                                )
+                                .await
+                                {
+                                    close_with(&mut sink, code, reason).await;
+                                    break;
+                                }
+                            }
+                            CollabMessage::Presence(mut presence) => {
+                                if presence.doc_id != access.doc_id {
+                                    close_with(&mut sink, 1008, "document mismatch").await;
+                                    break;
+                                }
+                                if !collab::frame_allowed(access.role(), &CollabMessage::Presence(presence.clone())) {
+                                    close_with(&mut sink, 1008, "forbidden frame").await;
+                                    break;
+                                }
+                                if let Err((code, reason)) = gate(&state, &access, Permission::Read).await {
+                                    close_with(&mut sink, code, reason).await;
+                                    break;
+                                }
+                                presence.client_id = client_id;
+                                let normalised = hub.join(presence, now_ms());
+                                hub.broadcast_except(
+                                    &access.doc_id,
+                                    Some(client_id),
+                                    CollabMessage::Presence(normalised),
+                                );
+                            }
+                            CollabMessage::Leave(leave) => {
+                                if leave.doc_id != access.doc_id {
+                                    close_with(&mut sink, 1008, "document mismatch").await;
+                                    break;
+                                }
+                                hub.leave(&access.doc_id, leave.client_id);
+                                hub.broadcast_except(
+                                    &access.doc_id,
+                                    Some(leave.client_id),
+                                    CollabMessage::Leave(leave),
+                                );
+                                break;
+                            }
+                            CollabMessage::Sync(sync) => {
+                                match sync {
+                                    SyncMessage::Update(update) => {
+                                        if let Err((code, reason)) = handle_document_update(
+                                            &mut sink,
+                                            &state,
+                                            &hub,
+                                            &access,
+                                            client_id,
+                                            update,
+                                            None,
+                                        )
+                                        .await
+                                        {
+                                            close_with(&mut sink, code, reason).await;
+                                            break;
+                                        }
+                                    }
+                                    SyncMessage::Hello(hello) => {
+                                        if hello.doc_id != access.doc_id {
+                                            close_with(&mut sink, 1008, "document mismatch").await;
+                                            break;
+                                        }
+                                        if let Err((code, reason)) = gate(&state, &access, Permission::Read).await {
+                                            close_with(&mut sink, code, reason).await;
+                                            break;
+                                        }
+                                        if send_catch_up(&mut sink, &state, &access, &hello.state_vector).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    SyncMessage::Subscribe(subscribe) => {
+                                        if subscribe.doc_id != access.doc_id {
+                                            close_with(&mut sink, 1008, "document mismatch").await;
+                                            break;
+                                        }
+                                        if let Err((code, reason)) = gate(&state, &access, Permission::Read).await {
+                                            close_with(&mut sink, code, reason).await;
+                                            break;
+                                        }
+                                        if send_catch_up(&mut sink, &state, &access, &[]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    SyncMessage::Ping { nonce } => {
+                                        if send_frame(&mut sink, &CollabMessage::Sync(SyncMessage::Pong { nonce }))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    SyncMessage::Pong { .. } | SyncMessage::Ack(_) => {}
+                                }
+                            }
+                            CollabMessage::Welcome(_) => {
+                                close_with(&mut sink, 1008, "welcome is server-to-client only").await;
+                                break;
+                            }
+                            CollabMessage::Commit(commit) => {
+                                if let Err((code, reason)) = handle_document_update(
+                                    &mut sink,
+                                    &state,
+                                    &hub,
+                                    &access,
+                                    client_id,
+                                    UpdateMessage::new(commit.doc_id, commit.update),
+                                    Some(commit.update_id),
+                                )
+                                .await
+                                {
+                                    close_with(&mut sink, code, reason).await;
+                                    break;
+                                }
+                            }
+                            CollabMessage::CommitAck(_) => {
+                                close_with(&mut sink, 1008, "commit ack is server-to-client only").await;
+                                break;
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    Message::Ping(payload) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    unregister(
+        &state,
+        &share_registration,
+        &account_registration,
+        &hub,
+        &doc_id,
+        subscription,
+        client_id,
+    );
+}
+
+fn unregister(
+    state: &Arc<AppState>,
+    share_registration: &Option<(String, u64)>,
+    account_registration: &Option<(String, u64)>,
+    hub: &CollabHub,
+    doc_id: &str,
+    subscription: u64,
+    client_id: u64,
+) {
+    if let Some((share_id, socket_id)) = share_registration {
+        state.hub.unregister_share_session(share_id, *socket_id);
+    }
+    if let Some((session_id, socket_id)) = account_registration {
+        state.hub.unregister_account_session(session_id, *socket_id);
+    }
+    // Stop the fan-out before announcing the departure so the closing socket
+    // cannot receive its own `Leave` through a half-open queue.
+    hub.unsubscribe(doc_id, subscription);
+    if hub.leave(doc_id, client_id).is_some() {
+        hub.broadcast_except(
+            doc_id,
+            Some(client_id),
+            CollabMessage::Leave(Leave::new(doc_id, client_id)),
+        );
+    }
+}
+
+/// Periodically drop presence that stopped heartbeating. Cheap: in-memory
+/// timestamps only. Started by `main`; a no-op outside a Tokio runtime.
+pub fn spawn_presence_sweeper(hub: Arc<CollabHub>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(PRESENCE_TTL_MS / 2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            for (doc_id, client_id) in hub.prune(now_ms()) {
+                hub.broadcast_except(
+                    &doc_id,
+                    None,
+                    CollabMessage::Leave(Leave::new(&doc_id, client_id)),
+                );
+            }
+        }
+    });
+}
+
+// Keep the crate-level contract explicit: every collaboration frame is a
+// postcard-encoded `CollabMessage`; document traffic inside it is the untouched
+// N28 `SyncMessage`.
+#[allow(dead_code)]
+const _: fn(&CollabMessage) -> Option<&str> = CollabMessage::doc_id;
+#[allow(dead_code)]
+const _: u16 = COLLAB_VERSION;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use znotes_sync::collab::CursorPosition;
+    use znotes_sync::Ack;
+
+    fn presence(client_id: u64, section: &str) -> PresenceUpdate {
+        PresenceUpdate::new(
+            "note-1",
+            client_id,
+            format!("user-{client_id}"),
+            "#000000",
+            Some(CursorPosition::new(vec![1], vec![1])),
+            section,
+            1_000,
+        )
+    }
+
+    #[test]
+    fn hub_tracks_online_collaborators_and_their_sections() {
+        let hub = CollabHub::new(42);
+        assert_eq!(hub.epoch(), 42);
+        hub.join(presence(1, "开头"), 1_000);
+        hub.join(presence(2, "正文"), 1_000);
+        assert_eq!(
+            hub.online("note-1")
+                .iter()
+                .map(|p| p.client_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            hub.editors("note-1"),
+            vec![(1, "开头".to_string()), (2, "正文".to_string())]
+        );
+        // Server-derived colour, unaffected by the claimed value.
+        assert_eq!(hub.online("note-1")[0].color, collab::cursor_color(1));
+        assert!(hub.online("other").is_empty());
+    }
+
+    #[test]
+    fn hub_leave_and_prune_report_departures() {
+        let hub = CollabHub::new(1);
+        hub.join(presence(1, "a"), 1_000);
+        hub.join(presence(2, "b"), 1_000);
+        assert_eq!(hub.leave("note-1", 1).map(|p| p.client_id), Some(1));
+        assert!(hub.leave("note-1", 1).is_none());
+        assert_eq!(
+            hub.prune(1_001 + PRESENCE_TTL_MS),
+            vec![("note-1".to_string(), 2)]
+        );
+        assert!(hub.online("note-1").is_empty());
+        assert_eq!(hub.room_count(), 1);
+        assert!(hub.next_session_id() < hub.next_session_id());
+    }
+
+    #[test]
+    fn room_broadcast_reaches_other_subscribers_and_skips_only_the_author() {
+        // Production shape: two live sockets joined the room; the author (1)
+        // publishes its own presence with `skip = 1`. The peer must still
+        // receive it — the old implementation dropped the frame for everyone.
+        let hub = CollabHub::new(1);
+        let author = hub.subscribe("note-1");
+        let peer = hub.subscribe("note-1");
+        hub.identify("note-1", author.id, 1);
+        hub.identify("note-1", peer.id, 2);
+        let mut author_rx = author.receiver;
+        let mut peer_rx = peer.receiver;
+        hub.join(presence(1, "a"), 1_000);
+        hub.join(presence(2, "b"), 1_000);
+
+        let me = hub.join(presence(1, "a"), 1_001);
+        hub.broadcast_except("note-1", Some(1), CollabMessage::Presence(me));
+        let received = peer_rx
+            .try_recv()
+            .expect("the peer receives the author's presence");
+        assert!(matches!(
+            received,
+            CollabMessage::Presence(PresenceUpdate { client_id: 1, .. })
+        ));
+        assert!(
+            author_rx.try_recv().is_err(),
+            "the author does not receive its own echo"
+        );
+
+        // A peer's presence reaches the author and not its own author.
+        hub.broadcast_except(
+            "note-1",
+            Some(2),
+            CollabMessage::Presence(presence(2, "b")),
+        );
+        assert!(matches!(
+            author_rx.try_recv().expect("author sees peer presence"),
+            CollabMessage::Presence(PresenceUpdate { client_id: 2, .. })
+        ));
+        assert!(peer_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn subscription_needs_identify_to_skip_the_author_and_skips_nobody_by_default() {
+        let hub = CollabHub::new(1);
+        let mut unjoined = hub.subscribe("note-1");
+        // Before `Join` there is no author identity, so the frame is delivered.
+        hub.broadcast_except(
+            "note-1",
+            Some(1),
+            CollabMessage::Leave(Leave::new("note-1", 1)),
+        );
+        assert!(unjoined.receiver.try_recv().is_ok());
+        // `None` (the sweeper) never skips anyone.
+        hub.broadcast_except(
+            "note-1",
+            None,
+            CollabMessage::Leave(Leave::new("note-1", 2)),
+        );
+        assert!(unjoined.receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn read_only_role_is_the_same_gate_as_the_document_sync() {
+        let read_only = CollabRole::from_can_write(Permission::Read.can_write());
+        let writer = CollabRole::from_can_write(Permission::Write.can_write());
+        assert!(!read_only.can_write());
+        assert!(writer.can_write());
+        assert!(!collab::frame_allowed(
+            read_only,
+            &CollabMessage::update("note-1", vec![1, 2, 3])
+        ));
+        assert!(collab::frame_allowed(
+            read_only,
+            &CollabMessage::Presence(presence(1, "a"))
+        ));
+        assert!(collab::frame_allowed(
+            writer,
+            &CollabMessage::update("note-1", vec![1, 2, 3])
+        ));
+    }
+
+    #[test]
+    fn update_and_ack_inside_the_envelope_are_unmodified_sync_messages() {
+        let update = CollabMessage::update("note-1", vec![7, 8]);
+        let bytes = collab::encode_message(&update).unwrap();
+        assert_eq!(collab::decode_message(&bytes).unwrap(), update);
+        let ack = CollabMessage::ack("note-1", vec![9]);
+        let bytes = collab::encode_message(&ack).unwrap();
+        assert_eq!(collab::decode_message(&bytes).unwrap(), ack);
+        assert!(matches!(
+            collab::decode_message(&bytes).unwrap(),
+            CollabMessage::Sync(SyncMessage::Ack(Ack { ref doc_id, .. })) if doc_id == "note-1"
+        ));
+        // The identified commit envelope round-trips too; the frozen
+        // `SyncMessage` is untouched next to it.
+        let commit = CollabMessage::commit("note-1", 42, vec![1, 2, 3]);
+        let bytes = collab::encode_message(&commit).unwrap();
+        assert_eq!(collab::decode_message(&bytes).unwrap(), commit);
+        let commit_ack = CollabMessage::commit_ack("note-1", 42, vec![4]);
+        let bytes = collab::encode_message(&commit_ack).unwrap();
+        assert_eq!(collab::decode_message(&bytes).unwrap(), commit_ack);
+    }
+
+    // -----------------------------------------------------------------------
+    // Two real WebSocket connections over TCP: the production path, not a
+    // synthetic hub call.
+    // -----------------------------------------------------------------------
+
+    type WsStream = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn connect_admin(base: &str, doc: &str) -> WsStream {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        // `IntoClientRequest` on the URL supplies the WebSocket handshake
+        // headers (Sec-WebSocket-Key/Version); the admin credential rides as a
+        // header because the query token is resolved as a share token.
+        let mut request = format!("{base}/collab?doc={doc}")
+            .into_client_request()
+            .expect("websocket request");
+        request.headers_mut().insert(
+            crate::share::ADMIN_TOKEN_HEADER,
+            HeaderValue::from_static("admin-secret"),
+        );
+        let (socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect collaboration socket");
+        socket
+    }
+
+    async fn send_collab(socket: &mut WsStream, message: CollabMessage) {
+        let bytes = collab::encode_message(&message).expect("encode");
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::binary(bytes))
+            .await
+            .expect("send collaboration frame");
+    }
+
+    async fn next_collab(socket: &mut WsStream) -> CollabMessage {
+        loop {
+            match socket.next().await.expect("stream open").expect("frame") {
+                tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
+                    return collab::decode_message(&bytes).expect("collab frame")
+                }
+                tokio_tungstenite::tungstenite::Message::Ping(_)
+                | tokio_tungstenite::tungstenite::Message::Pong(_) => continue,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+
+    /// Read `Welcome`, the catch-up diff and its ack, returning the welcome.
+    async fn expect_join_flow(socket: &mut WsStream) -> Welcome {
+        let welcome = match next_collab(socket).await {
+            CollabMessage::Welcome(welcome) => welcome,
+            other => panic!("expected Welcome, got {other:?}"),
+        };
+        assert!(matches!(
+            next_collab(socket).await,
+            CollabMessage::Sync(SyncMessage::Update(_))
+        ));
+        assert!(matches!(
+            next_collab(socket).await,
+            CollabMessage::Sync(SyncMessage::Ack(_))
+        ));
+        welcome
+    }
+
+    #[tokio::test]
+    async fn two_live_sockets_deliver_presence_and_cursor_without_echoing_the_author() {
+        let doc = "note-live";
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let state = Arc::new(AppState::new(store, Some("admin-secret".into()), 8 * 1024 * 1024));
+        let app = crate::router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("ws://{addr}");
+
+        // Alice joins; the join broadcast is skipped for her own socket.
+        let mut alice = connect_admin(&base, doc).await;
+        send_collab(
+            &mut alice,
+            CollabMessage::Join(Join::new(doc, 11, "alice", vec![], None)),
+        )
+        .await;
+        let alice_welcome = expect_join_flow(&mut alice).await;
+        assert!(alice_welcome.online.is_empty());
+
+        // Alice reports a cursor; the hub stores it before Bob ever arrives.
+        let alice_cursor = CursorPosition::new(vec![7, 0], vec![7, 0]);
+        send_collab(
+            &mut alice,
+            CollabMessage::Presence(PresenceUpdate::new(
+                doc,
+                11,
+                "alice",
+                "#000000",
+                Some(alice_cursor.clone()),
+                "开头",
+                0,
+            )),
+        )
+        .await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let stored = state
+                .collab_hub
+                .online(doc)
+                .into_iter()
+                .find(|presence| presence.client_id == 11);
+            if let Some(stored) = stored {
+                if stored.cursor.as_ref() == Some(&alice_cursor) {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "alice's presence never reached the hub"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // No echo on the author's own socket.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), next_collab(&mut alice))
+                .await
+                .is_err(),
+            "the author received its own presence echo"
+        );
+
+        // Bob joins: Welcome.online carries Alice's last cursor, not a blank.
+        let mut bob = connect_admin(&base, doc).await;
+        send_collab(
+            &mut bob,
+            CollabMessage::Join(Join::new(doc, 12, "bob", vec![], None)),
+        )
+        .await;
+        let bob_welcome = expect_join_flow(&mut bob).await;
+        let alice_in_welcome = bob_welcome
+            .online
+            .iter()
+            .find(|presence| presence.client_id == 11)
+            .expect("welcome lists alice");
+        assert_eq!(
+            alice_in_welcome.cursor.as_ref(),
+            Some(&alice_cursor),
+            "Welcome must carry each peer's last cursor"
+        );
+
+        // Within one second Alice sees Bob's presence, through the real
+        // per-subscriber fan-out.
+        let bob_presence =
+            tokio::time::timeout(Duration::from_secs(1), next_collab(&mut alice))
+                .await
+                .expect("bob's join presence within 1s");
+        assert!(
+            matches!(
+                bob_presence,
+                CollabMessage::Presence(PresenceUpdate { client_id: 12, .. })
+            ),
+            "expected bob's presence, got {bob_presence:?}"
+        );
+
+        // Bob moves his cursor; Alice receives the move.
+        let bob_cursor = CursorPosition::new(vec![9, 0], vec![9, 0]);
+        send_collab(
+            &mut bob,
+            CollabMessage::Presence(PresenceUpdate::new(
+                doc,
+                12,
+                "bob",
+                "#000000",
+                Some(bob_cursor.clone()),
+                "正文",
+                0,
+            )),
+        )
+        .await;
+        let moved = tokio::time::timeout(Duration::from_secs(1), next_collab(&mut alice))
+            .await
+            .expect("cursor move within 1s");
+        match moved {
+            CollabMessage::Presence(PresenceUpdate {
+                client_id: 12,
+                cursor: Some(cursor),
+                ..
+            }) => assert_eq!(cursor, bob_cursor),
+            other => panic!("expected bob's cursor move, got {other:?}"),
+        }
+
+        // And Bob's own socket never sees its own presence echoed back.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), next_collab(&mut bob))
+                .await
+                .is_err(),
+            "the author received its own cursor echo"
+        );
+
+        // An identified commit is acknowledged by id on the writer's own socket
+        // and fanned out to the peer as the unmodified sync update.
+        let mut local = znotes_sync::DocRegistry::new();
+        local.create_with_client_id(doc, 12);
+        let update = local.append_text(doc, "hello").unwrap();
+        send_collab(&mut bob, CollabMessage::commit(doc, 99, update)).await;
+        match tokio::time::timeout(Duration::from_secs(1), next_collab(&mut bob))
+            .await
+            .expect("commit acknowledgement within 1s")
+        {
+            CollabMessage::CommitAck(ack) => assert_eq!(ack.update_id, 99),
+            other => panic!("expected commit ack, got {other:?}"),
+        }
+        match tokio::time::timeout(Duration::from_secs(1), next_collab(&mut alice))
+            .await
+            .expect("peer update within 1s")
+        {
+            CollabMessage::Sync(SyncMessage::Update(update)) => {
+                assert_eq!(update.doc_id, doc)
+            }
+            other => panic!("expected the fanned-out update, got {other:?}"),
+        }
+    }
+}

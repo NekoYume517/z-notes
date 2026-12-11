@@ -46,6 +46,12 @@ pub mod protocol;
 /// Share-link policy model (N38), enabled with the `share` feature.
 #[cfg(feature = "share")]
 pub mod share;
+/// Real-time collaboration model (N32), enabled with the `collab` feature:
+/// presence/cursors, comment threads, reconnect reconciliation and the
+/// read-only gate. Document updates still travel as the unmodified N28
+/// protocol messages.
+#[cfg(feature = "collab")]
+pub mod collab;
 
 pub use crypto::{
     decrypt, derive_session_key, device_fingerprint, doc_context, encrypt, exchange_transcript,

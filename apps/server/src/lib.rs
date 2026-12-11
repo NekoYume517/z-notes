@@ -27,6 +27,7 @@
 
 pub mod archive;
 pub mod auth;
+pub mod collab;
 pub mod device;
 pub mod share;
 pub mod store;
@@ -159,6 +160,8 @@ pub struct AppState {
     docs: Mutex<DocRegistry>,
     loaded: Mutex<HashSet<String>>,
     pub hub: Arc<ws::Hub>,
+    /// Ephemeral realtime rooms (N32): who is online and where their cursor is.
+    pub collab_hub: Arc<collab::CollabHub>,
     pub admin: Option<AdminAuth>,
     pub max_message_bytes: usize,
     /// Per-IP guard for the auth endpoints.
@@ -191,6 +194,7 @@ impl AppState {
             docs: Mutex::new(DocRegistry::new()),
             loaded: Mutex::new(HashSet::new()),
             hub: Arc::new(ws::Hub::new()),
+            collab_hub: Arc::new(collab::CollabHub::default()),
             admin: admin_token.map(AdminAuth::new),
             max_message_bytes: max_message_bytes.clamp(1024, MAX_MESSAGE_BYTES_LIMIT),
             rate_limiter: auth::RateLimiter::new(
@@ -363,10 +367,16 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 
 /// Build the application router. Public so tests can drive it without a socket.
 pub fn router(state: Arc<AppState>) -> Router {
+    // Start the presence TTL sweeper for the collaboration rooms; outside a
+    // Tokio runtime this is a no-op.
+    collab::spawn_presence_sweeper(Arc::clone(&state.collab_hub));
     let upload_limit = axum::extract::DefaultBodyLimit::max(archive::MAX_UPLOAD_BYTES);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/sync", get(ws::ws_route))
+        // Realtime collaboration (N32): presence/cursors on the same
+        // credential rules; document updates ride the unmodified sync protocol.
+        .route("/collab", get(collab::collab_route))
         .route(
             "/api/shares",
             get(share::list_shares).post(share::create_share),
