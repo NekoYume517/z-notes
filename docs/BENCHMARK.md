@@ -150,6 +150,7 @@ jobs:
 | — | M0 目标 | ≤6 MB | ≤150 KB | ≤400 ms | 应用 Private ≤60 MB（其余口径记录为参考） | ≤30 ms | <16 ms |
 | 2026-12-10 | M0 实测（release，空闲 45s） | 2.11 MiB（2,215,426 B） | 20.65 KB gzip | 未测 | 95.15 MB WS / 33.84 MB Private ｜ 379.42 MB WS / 191.29 MB Private | 未测 | 未测 |
 | 2026-12-11 | N50 口径决策（沿用 2026-12-10 实测，未重测） | — | — | 未测 | **应用 Private 33.84 MB → pass**（门禁 ≤60 MB）；参考：应用 WS 95.15 MB、全进程 WS 379.42 MB / Private 191.29 MB | 未测 | 未测 |
+| 2026-12-11 | v0.1.0 首版安装包（全功能：协作/分享/账号/浏览器端） | 3.06 MiB（3,208,649 B，sha256 f0609ed9…db3ca9） | 81.42 KB gzip | 未重测（沿用 2026-12-10 空闲内存实测） | 未重测 | 未重测 | 未重测 |
 
 大文档实测（2026-12-10，`cargo test -p znotes-core --test bench_large_note -- --ignored --nocapture`，debug profile）：
 

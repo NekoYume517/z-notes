@@ -184,8 +184,8 @@ pnpm --filter @znotes/desktop exec tauri dev
 
 | 指标 | 值 | 目标 |
 | --- | --- | --- |
-| 安装包 | 2.11 MB | ≤6 MB |
-| 首屏 JS | 44 KB gzip | ≤150 KB |
+| 安装包 | 3.06 MiB（3,208,649 B） | ≤6 MB |
+| 首屏 JS | 81.4 KB gzip | ≤150 KB |
 | 搜索 p95（10k 笔记） | 25 ms | ≤30 ms |
 | 中文两字搜索 | 1.8 ms | ≤30 ms |
 | 空闲内存（独占） | 34 MB | ≤60 MB |
