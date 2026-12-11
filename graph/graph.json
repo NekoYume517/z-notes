@@ -1824,7 +1824,7 @@
       "id": "N73",
       "title": "源码与富文本往返的规范化落盘",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "避免用户经源码→富文本往返后，隐式退出时把规范化文本再写一次",
       "contract": "源码模式往返落盘规范化：显式从源码切回富文本后，按用户看到的文本保存一次，尾部空行/列表符号等规范化差异要可预期且只发生一次（不重复保存、不无限增长）；并覆盖 N60 登记的缺口：正常打开笔记→首次进入源码模式→不改动→退出，不得悄悄改写正文（若确需规范化，必须给用户可见提示并可撤销）；补测试：首次进入不改动退出内容不变、把星号列表符号改成横线后按改动保存、二次进入不重复规范化；定向用例：用一篇确有损的笔记（例如星号强调无法逐字还原、或会被降级为纯文本的表格），断言首次进入源码即给出可见提示（或在打开时登记原文使告警从第一次就生效），并在「编辑一处后退出」时差异符合预期而非静默改写",
       "files": [
@@ -1837,8 +1837,8 @@
         "N59"
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/source",
-      "commit": "",
-      "note": "交付：打开即登记原文、首次不改不写盘、有损首进告警；提交 e56fe7f",
+      "commit": "e56fe7f",
+      "note": "复核通过：首次不改不写盘、有损首进告警、改一存一、二次不规范化",
       "parent": "N59"
     },
     {
@@ -2172,6 +2172,28 @@
       "commit": "",
       "note": "返工派发：服务端写作者身份（工作树 task/N87）",
       "parent": "N86"
+    },
+    {
+      "id": "N88",
+      "title": "无原文文档的源码往返告警",
+      "type": "task",
+      "status": "align",
+      "goal": "来源不可知的文档进入源码模式时，若无法无损显示或退出会改写，必须给出提示，不能静默",
+      "contract": "无原文（程序化/富文本改过）的文档进入源码模式时：若源码显示与原文不一致或退出会改写，首次即给出可见提示（可撤销或保留原文）；不改动退出不得写盘；修正 regressions.test.ts 中把静默钉为保留行为的用例；同步更新 ARCHITECTURE §5.4 与 ACCEPTANCE-LOCAL 已知限制第 4 条为当前行为；补测试：无原文的 \\* 转义文档进源码即提示、退出不静默改写",
+      "files": [
+        "apps/desktop/src/lib/features/editor/source/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "docs/ARCHITECTURE.md",
+        "docs/ACCEPTANCE-LOCAL.md"
+      ],
+      "readonly": [],
+      "deps": [
+        "N73"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/source",
+      "commit": "",
+      "note": "",
+      "parent": "N73"
     }
   ]
 }
