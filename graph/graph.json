@@ -1742,20 +1742,27 @@
       "id": "N70",
       "title": "浏览器端完整客户端",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "同一份前端产物同时服务桌面端与浏览器端，只替换 IPC 适配层",
-      "contract": "不做第二套界面：Windows 桌面端本身就是 WebView 里的网页，直接复用同一份前端构建产物作为服务端前端；把 Tauri IPC 抽成适配层（本地实现走 Tauri，远程实现走 HTTP+WebSocket），构建时按目标切换，界面代码零分叉；**分享链接必须能在浏览器直接打开并看到这篇笔记**（匿名、按链接权限只读或可编辑，过期/撤销即拒绝），链接形如 http(s)://host/api/shared/doc?token=… 或等价的查看页，不得指向 WebSocket 端点；登录后浏览器本地持久化一份解密后的笔记（IndexedDB），WebSocket 实时同步，离线可读可编辑、恢复网络后自动补传；首屏 JS ≤150KB gzip，打字与滚动体验与桌面版一致；不支持的能力（打开本地文件、窗口控制）优雅降级并说明",
+      "contract": "不做第二套界面：复用同一份前端界面代码，把 Tauri IPC 抽成可替换适配层（本地走 Tauri，浏览器走 HTTP+WebSocket），界面代码零分叉；浏览器端能登录（邮箱+密码）、看到自己的笔记列表并打开阅读、编辑并保存、通过 WebSocket 实时同步；登录后本地持久化一份笔记（IndexedDB），离线可读可编辑、恢复网络后自动补传；分享链接在浏览器直接打开就能看到这篇笔记（匿名、按链接权限只读或可编辑，过期/撤销即拒绝），不得指向 WebSocket 端点；首屏 JS ≤150KB gzip；不支持的能力（打开本地文件、窗口控制）优雅降级并说明；补测试：登录→列表→打开→编辑保存、离线编辑后恢复补传、分享链接匿名打开与只读禁写",
       "files": [
-        "apps/web/**"
+        "apps/web/**",
+        "package.json",
+        "apps/server/src/web.rs",
+        "apps/server/src/lib.rs",
+        "apps/server/tests/web.rs",
+        "apps/server/Cargo.toml",
+        "apps/desktop/src/lib/ipc/**",
+        "apps/desktop/vite.config.ts"
       ],
       "readonly": [],
       "deps": [
         "N68",
         "N69"
       ],
-      "accept": "",
+      "accept": "cargo test -p znotes-server && pnpm --filter @znotes/web build && pnpm --filter @znotes/web exec vitest run",
       "commit": "",
-      "note": "图外任务（用户新需求）",
+      "note": "派发执行代理（工作树 task/N70）",
       "parent": "N69"
     },
     {
@@ -2113,7 +2120,7 @@
       "id": "N86",
       "title": "协作接入编辑器与界面",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "让多人光标、评论、在线状态真正出现在编辑器里，用户能看到并使用协作",
       "contract": "编辑器输入/选区变化时向协作会话广播本地光标与选区（并按 15 秒间隔心跳，避免静止用户被显示离线）；接收远端光标并按文本位置渲染（他人编辑后位置随之移动），颜色按服务端指派与在线名单一致；连接建立到 Welcome 返回之间不得发 Presence（避免窄竞态被 1008）；正文评论锚点处显示评论标记，点开可回复/解决，跨设备一致；界面显示谁在线、谁在编辑哪段；只读分享会话不提供写入入口且不广播本地编辑；断线时显示重连状态并自动补齐；补测试：输入→广播→远端渲染、评论锚定→回复→解决、只读会话无写入入口",
       "files": [
@@ -2128,7 +2135,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/collab src/lib/features/shell && pnpm --filter @znotes/desktop check",
       "commit": "",
-      "note": "",
+      "note": "派发执行代理（工作树 task/N86）",
       "parent": "N32"
     }
   ]
