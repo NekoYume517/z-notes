@@ -379,8 +379,8 @@ fn resolve_identity_with(
         return Ok(None);
     }
     let profile = load_profile(meta);
-    let server = sync_server
-        .or_else(|| profile.server_url.clone())
+    let server = profile.server_url.clone()
+        .or(sync_server)
         .map(|url| url.trim().to_string())
         .filter(|url| !url.is_empty());
     let Some(server) = server else {
@@ -401,7 +401,15 @@ fn resolve_identity_with(
                 })?;
                 rotated
             }
-            Err(_) => return Ok(None),
+            Err(error) => {
+                if error.contains("HTTP 401") {
+                    store.clear().map_err(|error| {
+                        AppError::with_detail(ErrorCode::Io, "无法清除登录状态", error.to_string())
+                    })?;
+                    return Err(AppError::new(ErrorCode::InvalidQuery, "登录已失效，请重新登录"));
+                }
+                return Err(AppError::new(ErrorCode::Io, "暂时无法续期登录，将自动重试"));
+            }
         }
     } else {
         tokens
@@ -684,6 +692,24 @@ mod tests {
             1,
             "a token with 15 minutes left must not be rotated"
         );
+    }
+
+    #[test]
+    fn rejected_refresh_clears_session_but_network_failure_keeps_it() {
+        let now = 10_000;
+        let rejected = TempMeta::new("refresh-rejected");
+        sign_in(&rejected, now + 1, now + 86_400);
+        let result = resolve_identity_with(&rejected.0, Some("ws://localhost:8787".into()), now,
+            &|_, _, _| Err("刷新登录令牌失败（HTTP 401）".into()));
+        assert!(result.is_err());
+        assert!(AuthStore::at_path(rejected.0.join(AUTH_FILE)).load().unwrap().is_none());
+
+        let offline = TempMeta::new("refresh-offline");
+        sign_in(&offline, now + 1, now + 86_400);
+        let result = resolve_identity_with(&offline.0, Some("ws://localhost:8787".into()), now,
+            &|_, _, _| Err("connection refused".into()));
+        assert!(result.is_err());
+        assert!(AuthStore::at_path(offline.0.join(AUTH_FILE)).load().unwrap().is_some());
     }
 
     #[test]

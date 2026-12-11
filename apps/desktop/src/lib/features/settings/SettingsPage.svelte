@@ -39,6 +39,8 @@
     dbPath?: string | null;
     syncServerUrl?: string | null;
     onclose?: () => void;
+    onaccountchange?: (signedIn: boolean) => Promise<void>;
+    accountRevision?: number;
   }
 
   let {
@@ -48,6 +50,8 @@
     dbPath = null,
     syncServerUrl = null,
     onclose,
+    onaccountchange,
+    accountRevision = 0,
   }: Props = $props();
 
   let account = $state<AccountInfoDto_Serialize | null>(null);
@@ -92,6 +96,10 @@
     if (confirm && confirmDialog && !confirmDialog.contains(document.activeElement)) {
       confirmDialog.focus();
     }
+  });
+
+  $effect(() => {
+    if (accountRevision > 0) void loadAccount();
   });
 
   // Prefill the server field from the connected sync session, without
@@ -139,6 +147,7 @@
       // failures leave the account as it was.
       try {
         account = await api.accountInfo();
+        if (!account.signed_in) await onaccountchange?.(false);
       } catch {
         // Keep the previous snapshot; the device error is already shown.
       }
@@ -186,6 +195,7 @@
       account = await api.login(loginServer.trim(), loginEmail.trim(), loginPassword);
       loginPassword = '';
       if (account.server_url) loginServer = account.server_url;
+      await onaccountchange?.(true);
       await loadDevices();
     } catch (error) {
       loginError = errorMessage(error);
@@ -199,7 +209,11 @@
     accountBusy = true;
     accountError = null;
     try {
-      account = await api.logout();
+      try {
+        await onaccountchange?.(false);
+      } finally {
+        account = await api.logout();
+      }
       devices = null;
       devicesError = null;
       loginPassword = '';
@@ -238,6 +252,7 @@
         }
         if (account && account.device_id === target.device_id) {
           account = await api.accountInfo();
+          await onaccountchange?.(false);
           devices = null;
         }
         confirm = null;
@@ -246,6 +261,7 @@
         if (result.failed.length === 0) {
           devices = [];
           account = await api.accountInfo();
+          if (!account.signed_in) await onaccountchange?.(false);
         } else {
           await loadDevices();
           actionError =

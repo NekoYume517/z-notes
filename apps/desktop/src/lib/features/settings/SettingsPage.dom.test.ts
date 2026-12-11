@@ -84,7 +84,7 @@ function buttonByText(target: HTMLElement, text: string): HTMLButtonElement {
   return found;
 }
 
-function mountPage(api: SettingsApi, store = new SettingsStore(null)) {
+function mountPage(api: SettingsApi, store = new SettingsStore(null), onaccountchange?: (signedIn: boolean) => Promise<void>) {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const instance = mount(SettingsPage as never, {
@@ -92,6 +92,7 @@ function mountPage(api: SettingsApi, store = new SettingsStore(null)) {
     props: {
       settings: store,
       api,
+      onaccountchange,
       vaultPath: 'D:/Notes',
       dbPath: 'D:/Notes/.znotes/index.db',
     } as never,
@@ -194,7 +195,8 @@ describe('SettingsPage', () => {
   it('logs in and then loads the server device list', async () => {
     const api = fakeApi();
     api.accountInfo.mockResolvedValue({ ...ACCOUNT, signed_in: false, email: null });
-    const target = mountPage(api);
+    const onaccountchange = vi.fn().mockResolvedValue(undefined);
+    const target = mountPage(api, new SettingsStore(null), onaccountchange);
     await waitFor(() => {
       expect(target.querySelector('input[type="email"]')).not.toBeNull();
     });
@@ -215,9 +217,22 @@ describe('SettingsPage', () => {
       expect(api.login).toHaveBeenCalled();
     });
     expect(api.login.mock.calls[0][1]).toBe('alice@example.com');
+    expect(onaccountchange).toHaveBeenCalledWith(true);
+    expect(target.textContent).not.toContain('访问令牌');
     await waitFor(() => {
       expect(target.querySelectorAll('[data-testid="device-row"]').length).toBe(2);
     });
+  });
+
+  it('disconnects on logout and clears login even if disconnect fails', async () => {
+    const api = fakeApi();
+    const onaccountchange = vi.fn().mockRejectedValue(new Error('断开失败'));
+    const target = mountPage(api, new SettingsStore(null), onaccountchange);
+    await waitFor(() => expect(target.querySelector('[data-testid="account-email"]')).not.toBeNull());
+    flushSync(() => buttonByText(target, '退出登录').click());
+    await waitFor(() => expect(api.logout).toHaveBeenCalledOnce());
+    expect(onaccountchange).toHaveBeenCalledWith(false);
+    await waitFor(() => expect(target.querySelector('input[type="email"]')).not.toBeNull());
   });
 
   it('applies an autosave delay change to the store immediately', async () => {

@@ -322,6 +322,7 @@
   import type { NodeDto, NoteDto, SearchHitDto } from '../../ipc/bindings';
   // N83: sync status widget, connection dialog and the write-path seam.
   import SyncStatus from '../sync/SyncStatus.svelte';
+  import { AccountSync } from '../sync/accountSync';
   import SyncConnectDialog from '../sync/SyncConnectDialog.svelte';
   import { syncApi } from '../sync/syncApi';
   // N35 rework: install the whiteboard's IPC backend once at app init. The
@@ -709,6 +710,7 @@
       await notes.setDbPath(info.db_path);
       if (generation !== initGeneration) return;
       initState = 'ready';
+      await accountSync.signedIn();
       // Return to the note that was open when the app was last closed.
       await restoreLastNote();
     } catch (error) {
@@ -1931,13 +1933,13 @@
     // N83: connection entry from the command palette.
     registry.register({
       id: 'sync.connect',
-      title: '连接同步服务器…',
+      title: '账号与同步设置…',
       category: '同步',
       icon: 'share',
       keywords: ['sync', 'connect', 'server', 'tongbu', 'lianjie'],
       run: () => {
         palette?.close();
-        openSyncDialog();
+        void enterSettings();
       },
     });
 
@@ -1999,7 +2001,6 @@
     role: 'read' | 'write';
     display_name: string;
   } | null>(null);
-  let collabIdentityEpoch = 0;
   let collabIdentityTimer: ReturnType<typeof setInterval> | undefined;
   /**
    * The collaboration room for the open note, or `null` when there is no host
@@ -2016,15 +2017,27 @@
    * opens, so the editor only ever holds a token that was fresh a moment ago.
    * An out-of-order answer (an older request finishing last) is dropped.
    */
+  let accountSyncError = $state<string | null>(null);
+  let accountRevision = $state(0);
+  let accountName = $state<string | null>(null);
+  const accountSync = new AccountSync((identity, error) => {
+    collabIdentity = identity;
+    accountName = identity?.display_name ?? null;
+    accountSyncError = error;
+    if (error === '登录已失效，请重新登录') accountRevision += 1;
+  }, syncApi, async () => {
+    const result = await commands.collabIdentity();
+    if (result.status === 'error') throw new Error(result.error.message);
+    return result.data;
+  });
+
   async function refreshCollabIdentity(): Promise<void> {
-    const epoch = (collabIdentityEpoch += 1);
-    try {
-      const envelope = await commands.collabIdentity();
-      if (epoch !== collabIdentityEpoch) return;
-      collabIdentity = envelope.status === 'ok' ? envelope.data : null;
-    } catch {
-      if (epoch === collabIdentityEpoch) collabIdentity = null;
-    }
+    await accountSync.refresh();
+  }
+
+  async function handleAccountChange(signedIn: boolean): Promise<void> {
+    if (signedIn) await accountSync.signedIn();
+    else await accountSync.signOut();
   }
 
   /**
@@ -2686,10 +2699,16 @@
         </nav>
         {#if !layout.sidebarCompact}
           <div class="sidebar-sync">
-            <SyncStatus />
-            <button type="button" class="sidebar-sync-connect" onclick={openSyncDialog}>
-              连接同步…
-            </button>
+            <SyncStatus {accountName} onopen={() => void enterSettings()} />
+            {#if accountSyncError}
+              <span role="alert">{accountSyncError}</span>
+            {/if}
+            <details>
+              <summary>高级连接</summary>
+              <button type="button" class="sidebar-sync-connect" onclick={openSyncDialog}>
+                访问令牌连接…
+              </button>
+            </details>
           </div>
         {/if}
       </div>
@@ -2768,6 +2787,8 @@
             dbPath={notes.dbPath}
             syncServerUrl={shareAvailability.serverUrl || null}
             onclose={backToNote}
+            onaccountchange={handleAccountChange}
+            {accountRevision}
           />
         {:else if viewMode === 'trash'}
           {#if dbPath}

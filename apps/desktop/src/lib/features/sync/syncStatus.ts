@@ -70,7 +70,7 @@ const PRESENTATIONS: Record<SyncPhaseDto, SyncPresentation> = {
     tone: 'danger',
     icon: 'alert',
     retryable: true,
-    hint: '点击重试；若持续失败，请检查服务器地址与访问令牌。',
+    hint: '连接失败，可重试或在设置中检查服务器地址。',
   },
 };
 

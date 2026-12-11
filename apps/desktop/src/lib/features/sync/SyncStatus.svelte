@@ -38,9 +38,11 @@
     api?: SyncApi;
     /** Subscribe to `sync:status`; disable outside a Tauri webview. */
     live?: boolean;
+    accountName?: string | null;
+    onopen?: () => void;
   }
 
-  let { api = syncApi, live = true }: Props = $props();
+  let { api = syncApi, live = true, accountName, onopen }: Props = $props();
 
   let status = $state<SyncStatusDto>(initialSyncStatus());
   let actionError = $state<string | null>(null);
@@ -48,6 +50,7 @@
   let now = $state(Date.now());
 
   const presentation = $derived(describeSync(status));
+  const label = $derived(accountName === null ? '未登录' : status.phase === 'connecting' ? '重连中' : presentation.label);
   const tooltip = $derived(formatSyncTooltip(status, now));
   const spinning = $derived(isSpinning(status));
 
@@ -120,10 +123,10 @@
     class="sync-status"
     data-phase={status.phase}
     data-tone={presentation.tone}
-    aria-disabled={busy || !presentation.retryable}
-    aria-label="同步状态：{presentation.label}。{tooltip}"
+    aria-disabled={onopen ? false : busy || !presentation.retryable}
+    aria-label="{accountName ?? ''} 同步状态：{label}。{tooltip}"
     title={tooltip}
-    onclick={() => void retry()}
+    onclick={() => onopen ? onopen() : void retry()}
   >
     <span class="sync-icon" class:spin={spinning} aria-hidden="true">
       {#if presentation.icon === 'check'}
@@ -156,7 +159,8 @@
       {/if}
     </span>
 
-    <span class="sync-label">{busy ? '处理中…' : presentation.label}</span>
+    {#if accountName}<span class="sync-account">{accountName}</span>{/if}
+    <span class="sync-label">{busy ? '处理中…' : label}</span>
 
     {#if status.pending_ops > 0}
       <span class="sync-count" aria-hidden="true">{status.pending_ops}</span>
@@ -166,10 +170,10 @@
   </button>
 
   <span class="sync-live-region" role="status" aria-live="polite">
-    {presentation.label}，{tooltip}
+    {accountName ?? ''} {label}，{tooltip}
   </span>
 
-  {#if presentation.hint && (status.phase === 'offline' || status.phase === 'error')}
+  {#if accountName !== null && presentation.hint && (status.phase === 'offline' || status.phase === 'error')}
     <span class="sync-hint" class:error={presentation.tone === 'danger'}>
       {presentation.hint}
       {#if status.last_error}

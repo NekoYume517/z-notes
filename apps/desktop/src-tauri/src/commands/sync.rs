@@ -972,6 +972,8 @@ pub fn sync_disconnect(app: AppHandle) -> Result<SyncStatusDto, AppError> {
     let status = {
         let mut rt = lock_runtime();
         stop_worker(&mut rt);
+        rt.token = None;
+        rt.server_url = None;
         if let Some(outbox) = rt.outbox.as_mut() {
             outbox.disconnect(now).map_err(map_store_error)?;
         }
