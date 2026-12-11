@@ -27,8 +27,15 @@
   let html = $state('');
   let editing = $state(false);
   let draft = $state('');
+  let editBase = $state('');
   let saving = $state(false);
   let notice = $state('');
+
+  let editorHost = $state<any>(null);
+  let editorDoc = $state<any>(null);
+  let editorRef: any = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
 
   let renderer: ((text: string) => string) | null = null;
   let socket: WebSocket | null = null;
@@ -69,7 +76,10 @@
         error = describeStatus(response.status, body);
         return;
       }
+      await import('@desktop/app.css');
+      editorHost = await import('@desktop/lib/features/editor/host');
       data = body as ShareData;
+      editorDoc = editorHost.markdownToEditorDoc(data.text).doc;
       draft = data.text;
       await render(data.text);
       connect();
@@ -93,20 +103,40 @@
       } catch {
         return;
       }
+      if (payload?.type === 'error') {
+        error = payload.code === 'share_revoked' ? '分享链接已被撤销。' : payload.code === 'share_expired' ? '分享链接已过期。' : (payload.message || '分享链接已失效。');
+        data = null;
+        editing = false;
+        socket?.close();
+        return;
+      }
+      if (payload?.type === 'permission' && data) {
+        data = { ...data, permission: payload.permission, can_write: payload.permission === 'write' };
+        if (!data.can_write) editing = false;
+      }
       if ((payload?.type === 'snapshot' || payload?.type === 'update') && typeof payload.text === 'string') {
         if (!data) return;
+        const hasLocalChanges = editing && draft !== data.text;
         if (payload.text === data.text) return;
+        /* Apply the newest body before publishing it to the editor so "did I change it?" is judged against what it was, not what it became. */
         data = {
           ...data,
           text: payload.text,
           title: titleFromMarkdown(payload.text),
         };
         void render(payload.text);
-        if (!editing) draft = payload.text;
+        if (!hasLocalChanges) {
+          draft = payload.text;
+          editBase = payload.text;
+          if (editing && editorHost) editorRef?.applyRemoteDocument(editorHost.markdownToEditorDoc(payload.text).doc);
+        } else {
+          notice = '其他人更新了笔记。取消编辑可查看最新内容。';
+        }
       }
     });
     socket.addEventListener('close', () => {
       socket = null;
+      if (!disposed && !error) reconnectTimer = setTimeout(() => void load(), 1000);
     });
   }
 
@@ -114,21 +144,26 @@
     if (!data || saving) return;
     saving = true;
     notice = '';
+    const base = editBase;
     try {
       const response = await fetch(`/api/web/share/update?token=${encodeURIComponent(token)}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: draft }),
+        body: JSON.stringify({ text: draft, base_text: base }),
       });
       const body = await response.json().catch(() => null);
       if (!response.ok) {
+        if (response.status === 409) {
+          if (body && typeof body.text === 'string') data = { ...data, text: body.text };
+          notice = '这篇笔记刚被其他人修改。你的改动还在，可复制后取消编辑再粘贴。';
+          return;
+        }
         error = describeStatus(response.status, body);
         return;
       }
       data = { ...data, text: draft, title: titleFromMarkdown(draft) };
       await render(draft);
-      notice = '已保存，其他人会立即看到更新。';
-      socket?.send(JSON.stringify({ type: 'update', text: draft }));
+      notice = '已保存';
       editing = false;
     } catch {
       error = '保存失败：无法连接服务器。';
@@ -154,7 +189,7 @@
       return;
     }
     void load();
-    return () => socket?.close();
+    return () => { disposed = true; clearTimeout(reconnectTimer); socket?.close(); };
   });
 </script>
 
@@ -191,7 +226,7 @@
                 {saving ? '保存中…' : '保存'}
               </button>
             {:else}
-              <button type="button" class="primary" onclick={() => { editing = true; notice = ''; }}>
+              <button type="button" class="primary" onclick={() => { editorDoc = editorHost.markdownToEditorDoc(data.text).doc; editBase = data.text; editing = true; notice = ''; }}>
                 编辑
               </button>
             {/if}
@@ -202,12 +237,10 @@
       {#if notice}<p class="notice" role="status">{notice}</p>{/if}
 
       {#if editing}
-        <textarea
-          class="editor"
-          aria-label="笔记正文"
-          bind:value={draft}
-          spellcheck="false"
-        ></textarea>
+        {#if editorHost && editorDoc}
+          <editorHost.Editor initialDoc={editorDoc} ariaLabel="笔记正文" bind:this={editorRef}
+            onchange={(doc: any) => { draft = editorHost.editorDocToMarkdown(doc).markdown; }} />
+        {/if}
       {:else}
         <!-- eslint-disable-next-line svelte/no-at-html-tags -->
         <div class="markdown">{@html html}</div>
@@ -323,19 +356,6 @@
     margin: 0 0 0.75rem;
     color: #047857;
     font-size: 0.85rem;
-  }
-
-  .editor {
-    width: 100%;
-    min-height: 60vh;
-    border: 1px solid #d1d5db;
-    border-radius: 10px;
-    padding: 1rem;
-    font: inherit;
-    font-size: 0.95rem;
-    line-height: 1.65;
-    resize: vertical;
-    box-sizing: border-box;
   }
 
   .markdown {

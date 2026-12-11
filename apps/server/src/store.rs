@@ -1016,6 +1016,22 @@ impl Store {
         Ok(out)
     }
 
+    /// Share rows belonging to documents owned by one account.
+    pub fn list_shares_for_owner(&self, owner_id: &str) -> Result<Vec<ShareRecord>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT s.share_id, s.doc_id, s.token_hash, s.permission, s.expires_at, s.revoked, s.created_at
+             FROM shares s JOIN documents d ON d.doc_id = s.doc_id
+             WHERE d.owner_id = ?1 ORDER BY s.created_at DESC, s.share_id ASC",
+        )?;
+        let rows = statement.query_map(params![owner_id], row_to_share)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
     // ---- accounts, devices, sessions and tokens --------------------------
 
     /// Insert a new account. A duplicate email surfaces as [`StoreError::Conflict`].

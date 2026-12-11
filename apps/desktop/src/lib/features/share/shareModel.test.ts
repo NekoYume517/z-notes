@@ -127,23 +127,23 @@ describe('share links', () => {
     const url = new URL(link);
     expect(url.protocol).toBe('http:');
     expect(url.host).toBe('127.0.0.1:8787');
-    expect(url.pathname).toBe('/api/shared/doc');
+    expect(url.pathname).toBe('/share');
     expect(url.searchParams.get('token')).toBe(TOKEN);
     expect(url.searchParams.has('doc')).toBe(false);
   });
 
   it('never hands the user a ws:// link', () => {
     expect(buildSnapshotLink('ws://127.0.0.1:8787', TOKEN)).toMatch(
-      /^http:\/\/127\.0\.0\.1:8787\/api\/shared\/doc\?token=/,
+      /^http:\/\/127\.0\.0\.1:8787\/share\?token=/,
     );
     expect(buildSnapshotLink('wss://notes.example.com', TOKEN)).toMatch(
-      /^https:\/\/notes\.example\.com\/api\/shared\/doc\?token=/,
+      /^https:\/\/notes\.example\.com\/share\?token=/,
     );
   });
 
   it('keeps a reverse-proxy prefix in the link', () => {
     const link = buildSnapshotLink('https://notes.example.com/znotes', TOKEN);
-    expect(link.startsWith('https://notes.example.com/znotes/api/shared/doc?')).toBe(true);
+    expect(link.startsWith('https://notes.example.com/znotes/share?')).toBe(true);
   });
 
   it('extracts the token from a share link and rejects anything else', () => {

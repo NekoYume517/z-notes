@@ -24,7 +24,7 @@
     noteTitle?: string;
     api?: ShareApi;
     serverUrl?: string;
-    adminToken?: string;
+    accessToken?: string;
     /** In-app clock for deterministic tests; defaults to the wall clock. */
     now?: () => number;
     /** Injectable clipboard so the component can be driven in tests. */
@@ -40,7 +40,7 @@
     noteTitle = '',
     api,
     serverUrl = '',
-    adminToken = '',
+    accessToken = '',
     now,
     clipboard,
     disabled = false,
@@ -84,7 +84,7 @@
           {noteTitle}
           {api}
           {serverUrl}
-          {adminToken}
+          {accessToken}
           {now}
           {clipboard}
           onclose={() => (open = false)}

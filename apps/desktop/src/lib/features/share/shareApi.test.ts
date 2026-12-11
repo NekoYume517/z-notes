@@ -88,7 +88,7 @@ function issued(overrides: Record<string, unknown> = {}): Record<string, unknown
 function api(fetchImpl: FetchLike) {
   return createShareApi({
     serverUrl: 'ws://127.0.0.1:8787',
-    adminToken: 'admin-secret',
+    accessToken: 'admin-secret',
     fetchImpl,
   });
 }
@@ -104,7 +104,7 @@ describe('createShareApi', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('http://127.0.0.1:8787/api/shares');
     expect(calls[0].init.method).toBeUndefined();
-    expect(headersOf(calls[0]).get('x-admin-token')).toBe('admin-secret');
+    expect(headersOf(calls[0]).get('authorization')).toBe('Bearer admin-secret');
     expect(rows).toEqual([summary()]);
   });
 
@@ -167,7 +167,7 @@ describe('createShareApi', () => {
     const { fetchImpl, calls } = fakeFetch([() => json([])]);
     await createShareApi({
       serverUrl: 'wss://notes.example.com/znotes',
-      adminToken: 'admin',
+      accessToken: 'admin',
       fetchImpl,
     }).list();
     expect(calls[0].url).toBe('https://notes.example.com/znotes/api/shares');
@@ -185,7 +185,7 @@ describe('errors', () => {
     expect(failure).toBeInstanceOf(ShareApiError);
     expect((failure as ShareApiError).status).toBe(401);
     expect((failure as ShareApiError).code).toBe('admin_required');
-    expect(describeShareError(failure)).toBe('管理令牌无效，请检查后重试');
+    expect(describeShareError(failure)).toBe('请先登录账号，再分享笔记');
   });
 
   it('explains the remaining server failure modes in Chinese', () => {

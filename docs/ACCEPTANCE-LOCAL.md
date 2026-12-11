@@ -148,9 +148,13 @@ pnpm --filter @znotes/desktop exec tauri dev
 
 | 步骤 | 应看到 |
 | --- | --- |
-| 编辑器头部点「分享」生成链接 | 复制到的是网页链接；未登录的人打开能看到这篇笔记 |
-| 只读链接 | 对方看不到编辑入口；越过界面写入会被服务器拒绝 |
-| 改权限 / 改有效期 / 撤销 | 都立即生效；撤销后已打开的那个页面立刻失效 |
+| 登录账号后在编辑器头部点「分享」 | 自动生成默认只读链接，可复制 `http(s)://host/share?token=…`；面板不要求管理员令牌 |
+| 未登录时点分享 | 提示先在设置中登录账号 |
+| 使用账号创建、查看、修改、撤销链接 | 只能管理自己已同步到服务端的笔记；他人文档返回 404；管理员通道保留 |
+| 未登录浏览器打开只读链接 | 直接显示正文，不弹登录；没有编辑入口，所有者保存后约 1 秒更新 |
+| 可编辑链接 | 「编辑」打开桌面共用富文本编辑器，「保存」后其他连接实时收到更新；别人先改过时「保存」提示冲突并保留你的草稿，不会静默覆盖 |
+| 改只读 / 改有效期 / 撤销 | 已有连接持续校验；降级后写入返回 403，撤销或过期后清除正文并关闭编辑入口 |
+| 用分享令牌连接另一篇文档 | 服务端拒绝连接 |
 | 两人打开同一篇 | 能互相看到光标与选区、在线名单；对方输入后自己的编辑器出现文字 |
 | 评论 | 在正文位置留下评论、可回复、可标记解决；换设备后仍在 |
 | 处理别人的评论 | 只能回复，解决/删除按钮不出现；服务器也拒绝 |
@@ -191,3 +195,48 @@ pnpm --filter @znotes/desktop exec tauri dev
 | 空闲内存（独占） | 34 MB | ≤60 MB |
 | 1MB 笔记打开 | 44 ms | — |
 | 5MB 笔记打开 | 不再解析全文（43 ms） | ≤1 s |
+
+
+## N92 执行验收记录（待独立复核）
+
+2026-12-11 使用独立 18792 端口、每次新建 SQLite 临时库、两个隔离的无头 Chromium 会话。所有者在浏览器运行桌面共用工作区，访客匿名打开分享页。
+
+| 命令 | 退出码 | 原始输出摘要 |
+| --- | --- | --- |
+| `cargo test -p znotes-server` | 0 | `66 passed`、`3 passed`、`13 passed`、`10 passed`、`2 passed`、`12 passed`，各组 `0 failed` |
+| `pnpm --filter @znotes/web build` | 0 | `first-paint JS: 24.55 KB gzip (limit 150 KB)` |
+| `pnpm --filter @znotes/web test` | 0 | `Test Files 2 passed (2)` / `Tests 12 passed (12)` |
+| `pnpm --filter @znotes/desktop check` | 0 | `COMPLETED 800 FILES 0 ERRORS 0 WARNINGS 0 FILES_WITH_PROBLEMS` |
+| `pnpm --filter @znotes/desktop exec vitest run src/lib/features/share src/lib/features/shell` | 0 | `Test Files 6 passed (6)` / `Tests 187 passed (187)` |
+| `node .graph/evidence/N92/e2e.cjs` | 0 | 见下方逐行输出 |
+
+```text
+desktop origin authorization preflight: 204
+packaged CSP allows configured server schemes and keeps script-src self
+account creates read share without configured administrator: 201
+shared desktop shell generates /share link on first share click
+shared desktop shell exposes no administrator token input
+anonymous read page loads without login and has no edit entry
+owner-to-anonymous realtime milliseconds: 26
+anonymous desktop rich-editor save reaches owner live socket
+conflict keeps guest draft and refuses silent overwrite
+conflict leaves owner body intact
+live permission downgrade rejects save: 403
+share token cannot open another document socket
+revocation removes content and editing from open page
+revoked anonymous HTTP save rejected: 410
+expiry removes visible document while page remains open
+anonymous page runtime errors: 0
+E2E completed
+
+```
+
+完整原始输出与脚本保存在 `.graph/evidence/N92/`，包括 `server.log`、`web-build.log`、`web-test.log`、`desktop-check.log`、`desktop-test.log`、`e2e.log` 与 `e2e.cjs`。
+
+### 取舍与仍未验证项
+
+- 安装版桌面已允许连接用户配置的自托管服务器：`tauri.conf.json` 的 `connect-src` 增加 `http:`、`https:`、`ws:`、`wss:`，`script-src` 仍为 `'self'`，能力清单未放宽。按任务约束未启动桌面 GUI；已验证配置断言与真实服务端 Tauri 来源预检（204）。服务器地址由用户运行时填写，构建时不能列出全部主机，因此只对连接策略开放四种所需协议，脚本来源与能力权限保持原有范围。
+- 所有者验证使用浏览器中的桌面共用工作区及真实账号 socket。原生桌面应用发起修改的全流程仍待补验，既有服务端测试覆盖浏览器与原生同步协议之间的内容传递。
+- 分享阅读保留 Markdown 渲染，编辑复用桌面 ProseMirror 组件并显式保存。保存携带编辑基线正文，服务端在同一文档锁内比较并写入；已被他人改写时返回 409，页面提示冲突并保留本地草稿。旧 API 调用省略基线时沿用原有无条件写入行为。
+- 最后一轮修改后已重跑服务端测试、网页构建、桌面类型检查、share/shell 测试和双会话无头验收，退出码均为 0。
+- 独立复核尚未进行。

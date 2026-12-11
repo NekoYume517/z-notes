@@ -920,3 +920,43 @@ async fn register_and_login_same(app: &Router, first: &Account) -> Account {
         device_id: first.device_id.clone(),
     }
 }
+
+#[tokio::test]
+async fn account_share_management_is_scoped_without_administrator_configuration() {
+    let state = Arc::new(AppState::new(Arc::new(Store::open_in_memory().unwrap()), None, 8 * 1024 * 1024));
+    let app = router(state.clone());
+    let alice = register_and_login(&app).await;
+    let bob = register_and_login(&app).await;
+    state.set_doc_text_as(Some(&alice.user_id), "note-901", "Alice").unwrap();
+    let alice_auth = format!("Bearer {}", alice.access);
+    let bob_auth = format!("Bearer {}", bob.access);
+    let (status, share) = json_request(&app, "POST", "/api/shares", json!({"doc_id":"note-901","permission":"write"}), &[("authorization", &alice_auth)]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/api/shares/{}", share["share_id"].as_str().unwrap());
+    let (status, _) = json_request(&app, "POST", "/api/shares", json!({"doc_id":"note-901","permission":"read"}), &[("authorization", &bob_auth)]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, shares) = json_request(&app, "GET", "/api/shares", Value::Null, &[("authorization", &bob_auth)]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shares, json!([]));
+    let (status, _) = json_request(&app, "DELETE", &path, Value::Null, &[("authorization", &bob_auth)]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = json_request(&app, "DELETE", &path, Value::Null, &[("authorization", &alice_auth)]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn anonymous_edit_conflict_requires_a_fresh_read() {
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+    state.set_doc_text_as(Some(&account.user_id), "note-950", "Original").unwrap();
+    let (status, share) = json_request(&app, "POST", "/api/shares", json!({"doc_id":"note-950","permission":"write"}), &[("authorization", &format!("Bearer {}", account.access))]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    state.set_doc_text_as(Some(&account.user_id), "note-950", "Owner update").unwrap();
+    let (status, conflict) = json_request(&app, "POST", &format!("/api/web/share/update?token={}", share["token"].as_str().unwrap()), json!({"text":"Guest stale save","base_text":"Original"}), &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["text"], "Owner update");
+    assert_eq!(state.doc_text_as(None, "note-950").unwrap(), "Owner update");
+    let (status, _) = json_request(&app, "POST", &format!("/api/web/share/update?token={}", share["token"].as_str().unwrap()), json!({"text":"Guest fresh save","base_text":"Owner update"}), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state.doc_text_as(None, "note-950").unwrap(), "Guest fresh save");
+}

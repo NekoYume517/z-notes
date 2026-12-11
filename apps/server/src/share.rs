@@ -546,6 +546,35 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> 
     Ok(())
 }
 
+/// Account access tokens manage only documents already owned by that account.
+/// Administrator credentials retain their existing all-document scope.
+fn management_owner(state: &AppState, headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    if bearer(headers).is_some_and(crate::auth::is_access_token) {
+        return crate::auth::authenticate(state, headers).map(|context| Some(context.user_id));
+    }
+    require_admin(state, headers)?;
+    Ok(None)
+}
+
+fn require_owned_doc(state: &AppState, owner: Option<&str>, doc_id: &str) -> Result<(), ApiError> {
+    if let Some(owner) = owner {
+        if state.store.doc_owner(doc_id)?.as_deref() != Some(owner) {
+            return Err(ApiError::not_found("not_found", "document not found"));
+        }
+    }
+    Ok(())
+}
+
+fn authorize_managed_share(state: &AppState, headers: &HeaderMap, share_id: &str) -> Result<(), ApiError> {
+    let owner = management_owner(state, headers)?;
+    if owner.is_some() {
+        let share = state.store.get_share(share_id)?
+            .ok_or_else(|| ApiError::not_found("share_not_found", "no such share"))?;
+        require_owned_doc(state, owner.as_deref(), &share.doc_id)?;
+    }
+    Ok(())
+}
+
 /// View of a share that never includes the token or its hash.
 #[derive(Debug, Serialize)]
 pub struct ShareView {
@@ -588,13 +617,13 @@ pub struct CreateShareResponse {
     pub token: String,
 }
 
-/// `POST /api/shares` — administrator-only.
+/// `POST /api/shares` — account-owned document or administrator.
 pub async fn create_share(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<CreateShareRequest>,
 ) -> Result<(StatusCode, Json<CreateShareResponse>), ApiError> {
-    require_admin(&state, &headers)?;
+    let owner = management_owner(&state, &headers)?;
     let doc_id = body.doc_id.trim().to_string();
     if !valid_doc_id(&doc_id) {
         return Err(ApiError::bad_request(
@@ -602,6 +631,7 @@ pub async fn create_share(
             "doc_id must be 1-128 characters of [A-Za-z0-9._:-]",
         ));
     }
+    require_owned_doc(&state, owner.as_deref(), &doc_id)?;
     let store = Arc::clone(&state.store);
     let permission = body.permission;
     let ttl = body.expires_in_secs;
@@ -625,43 +655,42 @@ pub async fn create_share(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-/// `GET /api/shares` — administrator-only, metadata only.
+/// `GET /api/shares` — metadata only; an account sees its own documents.
 pub async fn list_shares(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ShareView>>, ApiError> {
-    require_admin(&state, &headers)?;
+    let owner = management_owner(&state, &headers)?;
     let store = Arc::clone(&state.store);
-    let shares = tokio::task::spawn_blocking(move || store.list_shares())
-        .await
-        .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
-        .map_err(ApiError::from)?;
+    let shares = match owner {
+        Some(owner) => store.list_shares_for_owner(&owner)?,
+        None => store.list_shares()?,
+    };
     Ok(Json(shares.into_iter().map(ShareView::from).collect()))
 }
 
-/// `GET /api/shares/{share_id}` — administrator-only, metadata only.
+/// `GET /api/shares/{share_id}` — account-owned share or administrator.
 pub async fn get_share(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(share_id): Path<String>,
 ) -> Result<Json<ShareView>, ApiError> {
-    require_admin(&state, &headers)?;
+    let owner = management_owner(&state, &headers)?;
     let store = Arc::clone(&state.store);
-    let share = tokio::task::spawn_blocking(move || store.get_share(&share_id))
-        .await
-        .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
-        .map_err(ApiError::from)?
+    let share = store
+        .get_share(&share_id)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "share_not_found", "no such share"))?;
+    require_owned_doc(&state, owner.as_deref(), &share.doc_id)?;
     Ok(Json(ShareView::from(share)))
 }
 
-/// `DELETE /api/shares/{share_id}` — administrator-only revoke.
+/// `DELETE /api/shares/{share_id}` — revoke a share the caller may manage.
 pub async fn revoke_share(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(share_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers)?;
+    authorize_managed_share(&state, &headers, &share_id)?;
     let store = Arc::clone(&state.store);
     let id_for_task = share_id.clone();
     let revoked = tokio::task::spawn_blocking(move || store.revoke_share(&id_for_task))
@@ -714,7 +743,7 @@ pub async fn update_share(
     Path(share_id): Path<String>,
     Json(body): Json<UpdateShareRequest>,
 ) -> Result<Json<ShareView>, ApiError> {
-    require_admin(&state, &headers)?;
+    authorize_managed_share(&state, &headers, &share_id)?;
     if body.never_expires && body.expires_in_secs.is_some() {
         return Err(ApiError::bad_request(
             "invalid_update",

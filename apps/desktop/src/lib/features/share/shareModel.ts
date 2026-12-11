@@ -162,7 +162,7 @@ export function validateAdminToken(token: string): string | null {
  * Build the link handed to a recipient — the one the dialog displays and
  * copies verbatim.
  *
- * The link is a plain `http(s)://` URL for the server's snapshot endpoint,
+ * The link is a plain `http(s)://` URL for the server's share page,
  * with the token as the only credential: the token identifies the shared
  * document and carries its read/write permission, so the recipient needs no
  * account, and opening the link in a browser shows the document instead of
@@ -171,7 +171,7 @@ export function validateAdminToken(token: string): string | null {
  */
 export function buildSnapshotLink(serverUrl: string, token: string): string {
   const base = normalizeServerBase(serverUrl).replace(/^ws/, 'http');
-  return `${base}/api/shared/doc?${new URLSearchParams({ token }).toString()}`;
+  return `${base}/share?${new URLSearchParams({ token }).toString()}`;
 }
 
 /**

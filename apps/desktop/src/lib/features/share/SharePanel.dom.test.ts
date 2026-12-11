@@ -286,7 +286,7 @@ describe('ShareButton (shell entry)', () => {
     // The one-click copy must be an http(s) URL the recipient can open, never
     // a ws(s) address or the WebSocket upgrade endpoint.
     expect(expectedLink.startsWith('http://')).toBe(true);
-    expect(new URL(expectedLink).pathname).toBe('/api/shared/doc');
+    expect(new URL(expectedLink).pathname).toBe('/share');
     expect(expectedLink).not.toContain('/sync');
     await vi.waitFor(() => {
       const input = target.querySelector<HTMLInputElement>('input.share-link');

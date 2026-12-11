@@ -2,8 +2,8 @@
   /**
    * Share panel for one note (N38).
    *
-   * Three jobs live here: connect to the default server with its administrator
-   * token, mint a read-only or editable link (copied right away, because the
+   * Three jobs live here: connect to the default server with its account
+   * identity, mint a read-only or editable link (copied right away, because the
    * plaintext token is only ever returned once), and manage this note's
    * existing links — change their permission or expiry in place, or revoke
    * them. Every change is enforced by the server on the next request; the
@@ -26,7 +26,6 @@
     permissionLabel,
     shareStatus,
     statusLabel,
-    validateAdminToken,
     type IssuedShare,
     type SharePermission,
     type ShareSummary,
@@ -40,12 +39,12 @@
     /** Sync document id (`note-<id>`) this panel manages. */
     docId: string;
     noteTitle?: string;
-    /** Management API; when omitted the panel asks for server + admin token. */
+    /** Management API; when omitted the panel asks for account identity. */
     api?: ShareApi;
     /** Prefilled address of the default server. */
     serverUrl?: string;
-    /** Prefilled administrator token. */
-    adminToken?: string;
+    /** Prefilled account access token. */
+    accessToken?: string;
     /** Clock in Unix seconds (injectable for deterministic tests). */
     now?: () => number;
     clipboard?: ClipboardLike;
@@ -57,7 +56,7 @@
     noteTitle = '',
     api,
     serverUrl = '',
-    adminToken = '',
+    accessToken = '',
     now = () => Math.floor(Date.now() / 1_000),
     clipboard,
     onclose,
@@ -65,7 +64,6 @@
 
   let activeApi = $state<ShareApi | null>(null);
   let baseUrl = $state('');
-  let tokenInput = $state('');
   let connecting = $state(false);
   let connectError = $state<string | null>(null);
 
@@ -117,19 +115,13 @@
 
   async function connect(): Promise<void> {
     if (connecting) return;
-    const token = tokenInput.trim();
-    const problem = validateAdminToken(token);
-    if (problem) {
-      connectError = problem;
-      return;
-    }
     connecting = true;
     connectError = null;
     try {
-      const next = createShareApi({ serverUrl: baseUrl, adminToken: token });
+      const next = createShareApi({ serverUrl: baseUrl, accessToken: () => accessToken });
       await refresh(next);
       activeApi = next;
-      tokenInput = '';
+      await generate();
     } catch (error) {
       connectError = errorText(error);
     } finally {
@@ -231,7 +223,7 @@
   onMount(() => {
     // Props seed the fields once; afterwards the panel owns its state.
     baseUrl = serverUrl;
-    tokenInput = adminToken;
+    if (!api && accessToken) void connect();
     clock = now();
     if (api) {
       activeApi = api;
@@ -256,40 +248,7 @@
   </header>
 
   {#if !activeApi}
-    <form
-      class="share-connect"
-      onsubmit={(event) => {
-        event.preventDefault();
-        void connect();
-      }}
-    >
-      <label class="share-field">
-        <span>服务器地址</span>
-        <input
-          type="url"
-          bind:value={baseUrl}
-          placeholder="ws://127.0.0.1:8787"
-          autocomplete="off"
-          spellcheck="false"
-          disabled={connecting}
-        />
-      </label>
-      <label class="share-field">
-        <span>管理令牌</span>
-        <input
-          type="password"
-          bind:value={tokenInput}
-          placeholder="服务器上的 ZNOTES_ADMIN_TOKEN"
-          autocomplete="off"
-          spellcheck="false"
-          disabled={connecting}
-        />
-      </label>
-      <button type="submit" class="share-primary" disabled={connecting}>
-        {connecting ? '连接中…' : '连接服务器'}
-      </button>
-      {#if connectError}<p class="share-error" role="alert">{connectError}</p>{/if}
-    </form>
+    <p class="share-hint" role="status">{connecting ? '正在连接分享服务…' : connectError || '请先在设置中登录账号，再分享笔记。'}</p>
   {:else}
     <p class="share-server">服务器：<code>{baseUrl}</code></p>
 
@@ -476,7 +435,6 @@
     color: var(--color-text);
   }
 
-  .share-connect,
   .share-create,
   .share-manage {
     display: flex;
@@ -507,7 +465,6 @@
     gap: var(--space-2);
   }
 
-  .share-field input,
   .share-field select,
   .share-row-actions select {
     min-height: var(--control-height-md);
@@ -519,7 +476,6 @@
     font: inherit;
   }
 
-  .share-field input:focus-visible,
   .share-field select:focus-visible,
   .share-row-actions select:focus-visible,
   .share-panel button:focus-visible {

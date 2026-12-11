@@ -1,7 +1,7 @@
 /**
  * Typed HTTP client for the server's share management API (N38).
  *
- * The server requires the administrator token (`X-Admin-Token`) on every
+ * The server requires the account access token (`Authorization: Bearer`) on every
  * management call; anonymous recipients use the minted token instead. This
  * module only speaks management: create, list, update and revoke.
  *
@@ -63,8 +63,11 @@ export class ShareApiError extends Error {
 export function describeShareError(error: unknown): string {
   if (error instanceof ShareApiError) {
     switch (error.code) {
+      case 'missing_token':
+      case 'invalid_token':
+      case 'session_revoked':
       case 'admin_required':
-        return '管理令牌无效，请检查后重试';
+        return '请先登录账号，再分享笔记';
       case 'sharing_disabled':
         return '服务器未启用分享管理（需要在服务器上设置 ZNOTES_ADMIN_TOKEN）';
       case 'share_revoked':
@@ -87,20 +90,20 @@ interface ApiOptions {
   /** `ws(s)://` or `http(s)://` address of the default server. */
   serverUrl: string;
   /** Administrator token configured on the server. */
-  adminToken: string;
+  accessToken: string | (() => string);
   /** Injectable transport; defaults to `globalThis.fetch`. */
   fetchImpl?: FetchLike;
 }
 
-/** Build a `ShareApi` over one server and administrator token. */
+/** Build a `ShareApi` over one server and account access token. */
 export function createShareApi(options: ApiOptions): ShareApi {
   const base = `${normalizeServerBase(options.serverUrl).replace(/^ws/, 'http')}`;
-  const adminToken = options.adminToken;
+  const accessToken = options.accessToken;
   const fetchImpl: FetchLike = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
 
   async function call(path: string, init: RequestInit = {}): Promise<unknown> {
     const headers = new Headers(init.headers);
-    headers.set('x-admin-token', adminToken);
+    headers.set('authorization', `Bearer ${typeof accessToken === 'function' ? accessToken() : accessToken}`);
     if (init.body !== undefined) headers.set('content-type', 'application/json');
     let response: Response;
     try {

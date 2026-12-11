@@ -2466,6 +2466,7 @@
       docId={docIdForNote(activeNote.node.id)}
       noteTitle={activeNote.node.title || ''}
       serverUrl={shareAvailability.serverUrl}
+      accessToken={collabIdentity?.token ?? ''}
       disabled={!shareAvailability.available}
       disabledReason={shareAvailability.reason}
     />

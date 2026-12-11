@@ -1213,6 +1213,10 @@ pub struct ShareQuery {
 #[derive(Debug, Deserialize)]
 pub struct ShareUpdateBody {
     pub text: String,
+    /// Body the editor had when it loaded. Omitted callers keep the unconditional
+    /// whole-text write.
+    #[serde(default)]
+    pub base_text: Option<String>,
 }
 
 fn presented_token<'a>(headers: &'a HeaderMap, query: &'a ShareQuery) -> Option<&'a str> {
@@ -1298,13 +1302,17 @@ pub async fn share_update(
         )
             .into_response();
     }
-    match state.set_doc_text_as(None, &record.doc_id, &body.text) {
+    match state.set_doc_text_if_current(None, &record.doc_id, &body.text, body.base_text.as_deref()) {
         Ok(_) => Json(json!({
             "ok": true,
             "doc_id": record.doc_id,
             "title": title_from_markdown(&body.text),
         }))
         .into_response(),
+        Err(AppError::Conflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"conflict", "message":"笔记已被其他人修改", "text":state.doc_text_as(None, &record.doc_id).unwrap_or_default()})),
+        ).into_response(),
         Err(error) => ApiError::internal(error.to_string()).into_response(),
     }
 }
@@ -1404,8 +1412,17 @@ struct SocketScope {
     /// `Some(user)` for an account socket (ownership enforced), `None` for a
     /// share socket (already scoped to one document).
     owner: Option<String>,
-    can_write: bool,
     permission: &'static str,
+    share_id: Option<String>,
+}
+
+impl SocketScope {
+    fn live_permission(&self, state: &AppState) -> Result<Permission, AuthFailure> {
+        match &self.share_id {
+            Some(id) => crate::share::check_live(&state.store, id, &self.doc_id, now_unix()),
+            None => Ok(Permission::Write),
+        }
+    }
 }
 
 fn resolve_socket_scope(state: &AppState, query: &SyncQuery) -> Result<SocketScope, Response> {
@@ -1443,8 +1460,8 @@ fn resolve_socket_scope(state: &AppState, query: &SyncQuery) -> Result<SocketSco
         Ok(SocketScope {
             doc_id: doc.to_string(),
             owner: Some(session.user_id),
-            can_write: true,
             permission: "write",
+            share_id: None,
         })
     } else {
         let record = resolve_share(state, token).map_err(share_error)?;
@@ -1458,8 +1475,8 @@ fn resolve_socket_scope(state: &AppState, query: &SyncQuery) -> Result<SocketSco
         Ok(SocketScope {
             doc_id: doc.to_string(),
             owner: None,
-            can_write: record.permission.can_write(),
             permission: record.permission.as_str(),
+            share_id: Some(record.share_id),
         })
     }
 }
@@ -1485,6 +1502,15 @@ fn socket_json(value: Value) -> Message {
 }
 
 async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketScope) {
+    let permission = match scope.live_permission(&state) {
+        Ok(permission) => permission,
+        Err(error) => {
+            let _ = socket.send(socket_json(json!({"type":"error", "code":error.code(), "message":error.message()}))).await;
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let mut current_permission = permission.as_str().to_string();
     let mut events = state.doc_events.subscribe();
     let mut last = state
         .doc_text_as(scope.owner.as_deref(), &scope.doc_id)
@@ -1498,6 +1524,7 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
     if socket.send(socket_json(snapshot)).await.is_err() {
         return;
     }
+    let mut policy_check = tokio::time::interval(Duration::from_millis(250));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1511,7 +1538,15 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                         };
                         match value.get("type").and_then(Value::as_str) {
                             Some("update") => {
-                                if !scope.can_write {
+                                let permission = match scope.live_permission(&state) {
+                                    Ok(permission) => permission,
+                                    Err(error) => {
+                                        let _ = socket.send(socket_json(json!({"type":"error", "code":error.code(), "message":error.message()}))).await;
+                                        let _ = socket.send(Message::Close(None)).await;
+                                        break;
+                                    }
+                                };
+                                if !permission.can_write() {
                                     let _ = socket.send(socket_json(json!({
                                         "type": "error",
                                         "code": "read_only",
@@ -1559,6 +1594,11 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
             event = events.recv() => {
                 match event {
                     Ok(DocChanged { doc_id }) if doc_id == scope.doc_id => {
+                        if let Err(error) = scope.live_permission(&state) {
+                            let _ = socket.send(socket_json(json!({"type":"error", "code":error.code(), "message":error.message()}))).await;
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
                         if let Ok(text) = state.doc_text_as(None, &scope.doc_id) {
                             if text != last {
                                 last = text.clone();
@@ -1573,6 +1613,20 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => break,
+                }
+            }
+            _ = policy_check.tick() => {
+                match scope.live_permission(&state) {
+                    Err(error) => {
+                        let _ = socket.send(socket_json(json!({"type":"error", "code":error.code(), "message":error.message()}))).await;
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
+                    Ok(permission) if permission.as_str() != current_permission => {
+                        current_permission = permission.as_str().to_string();
+                        let _ = socket.send(socket_json(json!({"type":"permission", "permission":permission.as_str()}))).await;
+                    }
+                    Ok(_) => {}
                 }
             }
             _ = heartbeat.tick() => {

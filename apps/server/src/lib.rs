@@ -87,6 +87,8 @@ pub enum AppError {
     /// disclosed.
     #[error("document access denied")]
     AccessDenied,
+    #[error("document changed since it was read")]
+    Conflict,
 }
 
 impl IntoResponse for AppError {
@@ -347,6 +349,17 @@ impl AppState {
         doc_id: &str,
         text: &str,
     ) -> Result<bool, AppError> {
+        self.set_doc_text_if_current(owner, doc_id, text, None)
+    }
+
+    /// Compare and replace under the same registry lock used by every writer.
+    pub fn set_doc_text_if_current(
+        &self,
+        owner: Option<&str>,
+        doc_id: &str,
+        text: &str,
+        expected: Option<&str>,
+    ) -> Result<bool, AppError> {
         self.ensure_doc(doc_id)?;
         let mut native_update: Option<Vec<u8>> = None;
         let changed = {
@@ -360,6 +373,9 @@ impl AppState {
                 let txn = doc.transact();
                 ytext.get_string(&txn)
             };
+            if expected.is_some_and(|base| base != current) {
+                return Err(AppError::Conflict);
+            }
             if current == text {
                 false
             } else {
@@ -502,6 +518,23 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// Permit the packaged desktop origin to call its user-configured server.
+async fn desktop_cors(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let origin = request.headers().get("origin").cloned().filter(|value| {
+        matches!(value.to_str().unwrap_or(""), "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost")
+    });
+    let preflight = request.method() == axum::http::Method::OPTIONS && origin.is_some();
+    let mut response = if preflight { StatusCode::NO_CONTENT.into_response() } else { next.run(request).await };
+    if let Some(origin) = origin {
+        let headers = response.headers_mut();
+        headers.insert("access-control-allow-origin", origin);
+        headers.append("vary", axum::http::HeaderValue::from_static("Origin"));
+        headers.insert("access-control-allow-methods", axum::http::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"));
+        headers.insert("access-control-allow-headers", axum::http::HeaderValue::from_static("authorization, content-type"));
+    }
+    response
+}
+
 /// Build the application router. Public so tests can drive it without a socket.
 pub fn router(state: Arc<AppState>) -> Router {
     // Start the presence TTL sweeper for the collaboration rooms; outside a
@@ -568,7 +601,8 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .put(archive::write_document)
                 .layer(upload_limit),
         )
-        .with_state(Arc::clone(&state));
+        .with_state(Arc::clone(&state))
+        .layer(axum::middleware::from_fn(desktop_cors));
 
     // The browser client's single-page app is the last resort: any path not
     // claimed by an API route serves `index.html` so `/share?token=…` and the

@@ -589,6 +589,15 @@ export async function invoke<T>(
       teardownSockets();
       return accountInfo() as T;
     }
+    case 'collab_identity': {
+      const session = loadSession();
+      return (session ? {
+        server_url: session.serverUrl,
+        token: session.access,
+        role: 'write',
+        display_name: session.email,
+      } : null) as T;
+    }
     case 'sync_status':
     case 'sync_connect':
     case 'sync_now':
