@@ -31,11 +31,13 @@ pub mod collab;
 pub mod device;
 pub mod share;
 pub mod store;
+pub mod web;
 pub mod ws;
 
 use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -48,6 +50,8 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use yrs::{GetString, Text, Transact};
 use znotes_sync::{DocError, DocRegistry};
 
 use crate::share::AdminAuth;
@@ -121,11 +125,7 @@ impl ApiError {
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            message,
-        )
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
     }
 
     pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
@@ -154,6 +154,16 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// A document changed in this process. Browser sockets subscribe to this so a
+/// write that arrived over the native `/sync` WebSocket (the desktop client) is
+/// pushed to open browser tabs as well. Payloads stay tiny: the text is read
+/// from the registry when a socket is about to send it, so one slow subscriber
+/// cannot pin a large buffer here.
+#[derive(Debug, Clone)]
+pub struct DocChanged {
+    pub doc_id: String,
+}
+
 /// Shared server state.
 pub struct AppState {
     pub store: Arc<Store>,
@@ -171,6 +181,14 @@ pub struct AppState {
     /// socket peer is authoritative unless the operator declares the server sits
     /// behind a trusted reverse proxy (`ZNOTES_TRUSTED_PROXY=true`).
     pub trust_forwarded_headers: bool,
+    /// Every accepted document write, regardless of transport (N70). Browser
+    /// sync sockets fan this out to open tabs.
+    pub doc_events: broadcast::Sender<DocChanged>,
+    /// Built browser client (`apps/web/dist`), served at the server root.
+    /// `None` disables static serving; tests drive the router without it.
+    /// Behind a mutex because [`serve`] fills it from [`Config`] after
+    /// `AppState::new` (main is a thin caller and does not rebuild state).
+    web_dir: Mutex<Option<PathBuf>>,
 }
 
 impl fmt::Debug for AppState {
@@ -184,11 +202,8 @@ impl fmt::Debug for AppState {
 }
 
 impl AppState {
-    pub fn new(
-        store: Arc<Store>,
-        admin_token: Option<String>,
-        max_message_bytes: usize,
-    ) -> Self {
+    pub fn new(store: Arc<Store>, admin_token: Option<String>, max_message_bytes: usize) -> Self {
+        let (doc_events, _) = broadcast::channel(256);
         Self {
             store,
             docs: Mutex::new(DocRegistry::new()),
@@ -202,7 +217,32 @@ impl AppState {
                 auth::RATE_LIMIT_WINDOW_SECS,
             ),
             trust_forwarded_headers: false,
+            doc_events,
+            web_dir: Mutex::new(None),
         }
+    }
+
+    /// Serve the built browser client from `dir` (see [`AppState::web_dir`]).
+    #[must_use]
+    pub fn with_web_dir(self, dir: Option<PathBuf>) -> Self {
+        self.set_web_dir(dir);
+        self
+    }
+
+    /// Replace the static web client directory.
+    pub fn set_web_dir(&self, dir: Option<PathBuf>) {
+        *self
+            .web_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dir;
+    }
+
+    /// Current static web client directory.
+    pub fn web_dir(&self) -> Option<PathBuf> {
+        self.web_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Declare whether forwarded client-IP headers may be trusted (see
@@ -279,15 +319,112 @@ impl AppState {
         update: &[u8],
     ) -> Result<Vec<u8>, AppError> {
         self.ensure_doc(doc_id)?;
+        let state_vector = {
+            let docs = self.lock_docs();
+            self.authorize_doc(owner, doc_id)?;
+            docs.apply_update(doc_id, update).map_err(AppError::Crdt)?;
+            let state_vector = docs.state_vector(doc_id).map_err(AppError::Crdt)?;
+            let merged = docs.full_update(doc_id).map_err(AppError::Crdt)?;
+            if !self.store.save_doc_owned(owner, doc_id, &merged)? {
+                return Err(AppError::AccessDenied);
+            }
+            state_vector
+        };
+        self.after_doc_write(owner, doc_id);
+        Ok(state_vector)
+    }
+
+    /// Whole-text replace of a document's canonical text field (N70).
+    ///
+    /// The browser client thinks in Markdown strings, not CRDT updates. This
+    /// edits the same `yrs` replica the native sync path uses — deleting the
+    /// old text and inserting the new one inside one transaction — so a browser
+    /// save and a desktop save describe the same document and converge through
+    /// the normal `/sync` protocol. Returns whether anything changed.
+    pub fn set_doc_text_as(
+        &self,
+        owner: Option<&str>,
+        doc_id: &str,
+        text: &str,
+    ) -> Result<bool, AppError> {
+        self.ensure_doc(doc_id)?;
+        let mut native_update: Option<Vec<u8>> = None;
+        let changed = {
+            let docs = self.lock_docs();
+            self.authorize_doc(owner, doc_id)?;
+            let doc = docs
+                .get(doc_id)
+                .ok_or_else(|| AppError::Crdt(DocError::NotFound(doc_id.to_string())))?;
+            let ytext = doc.get_or_insert_text(znotes_sync::doc::DEFAULT_TEXT_FIELD);
+            let current = {
+                let txn = doc.transact();
+                ytext.get_string(&txn)
+            };
+            if current == text {
+                false
+            } else {
+                let mut txn = doc.transact_mut();
+                let len = ytext.len(&txn);
+                if len > 0 {
+                    ytext.remove_range(&mut txn, 0, len);
+                }
+                if !text.is_empty() {
+                    ytext.insert(&mut txn, 0, text);
+                }
+                let update = txn.encode_update_v1();
+                drop(txn);
+                let merged = docs.full_update(doc_id).map_err(AppError::Crdt)?;
+                if !self.store.save_doc_owned(owner, doc_id, &merged)? {
+                    return Err(AppError::AccessDenied);
+                }
+                native_update = Some(update);
+                true
+            }
+        };
+        if changed {
+            // Native `/sync` subscribers (the desktop client) get the same
+            // incremental bytes they would receive from another desktop, so a
+            // browser save reaches the desktop immediately.
+            if let Some(update) = native_update {
+                if let Ok(frame) =
+                    znotes_sync::encode(&znotes_sync::SyncMessage::update(doc_id, update))
+                {
+                    self.hub.publish(doc_id, frame);
+                }
+            }
+            self.after_doc_write(owner, doc_id);
+        }
+        Ok(changed)
+    }
+
+    /// Current text of a document, on behalf of `owner`.
+    pub fn doc_text_as(&self, owner: Option<&str>, doc_id: &str) -> Result<String, AppError> {
+        self.ensure_doc(doc_id)?;
         let docs = self.lock_docs();
         self.authorize_doc(owner, doc_id)?;
-        docs.apply_update(doc_id, update).map_err(AppError::Crdt)?;
-        let state_vector = docs.state_vector(doc_id).map_err(AppError::Crdt)?;
-        let merged = docs.full_update(doc_id).map_err(AppError::Crdt)?;
-        if !self.store.save_doc_owned(owner, doc_id, &merged)? {
-            return Err(AppError::AccessDenied);
+        docs.text(doc_id).map_err(AppError::Crdt)
+    }
+
+    /// Post-write hooks shared by every transport: tell browser sockets and
+    /// keep the browser vault catalogue in step with `note-<id>` documents.
+    fn after_doc_write(&self, owner: Option<&str>, doc_id: &str) {
+        let _ = self.doc_events.send(DocChanged {
+            doc_id: doc_id.to_string(),
+        });
+        if let Some(note_id) = doc_id
+            .strip_prefix("note-")
+            .and_then(|raw| raw.parse::<u64>().ok())
+        {
+            let owner = match owner {
+                Some(owner) => Some(owner.to_string()),
+                None => self.store.doc_owner(doc_id).ok().flatten(),
+            };
+            if let Some(owner) = owner {
+                if let Ok(text) = self.doc_text_as(Some(&owner), doc_id) {
+                    web::maintain_manifest_entry(self, &owner, note_id, &text);
+                }
+            }
         }
-        Ok(state_vector)
     }
 
     /// Apply one CRDT update without an ownership constraint (administrator and
@@ -371,7 +508,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     // Tokio runtime this is a no-op.
     collab::spawn_presence_sweeper(Arc::clone(&state.collab_hub));
     let upload_limit = axum::extract::DefaultBodyLimit::max(archive::MAX_UPLOAD_BYTES);
-    Router::new()
+    let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/sync", get(ws::ws_route))
         // Realtime collaboration (N32): presence/cursors on the same
@@ -387,20 +524,31 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .patch(share::update_share)
                 .delete(share::revoke_share),
         )
-        .route("/api/shared/doc", get(share::get_shared_doc))
+        // Anonymous share access. A browser navigation (`Accept: text/html`)
+        // receives the browser client's share page; API clients keep the raw
+        // CRDT snapshot they have always received.
+        .route("/api/shared/doc", get(web::shared_doc_entry))
         .route("/api/auth/register", post(auth::register))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/refresh", post(auth::refresh))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/devices", get(device::list_devices))
         .route("/api/devices/{device_id}", delete(device::revoke_device))
+        // Browser client bridge (N70): one JSON command endpoint speaking the
+        // generated IPC command names, anonymous share read/write and a textual
+        // realtime socket. Static serving of the built client is attached below.
+        .route("/api/web/rpc/{command}", post(web::rpc))
+        .route("/api/web/share", get(web::share_json))
+        .route("/api/web/share/update", post(web::share_update))
+        .route("/api/web/sync", get(web::sync_route))
+        .route("/share", get(web::share_page))
         // Encrypted whole-vault snapshots (N69). Raw envelope bytes in, raw
         // envelope bytes out; the server never has the key.
         .route(
             "/api/archive",
             get(archive::list_snapshots)
                 .post(archive::upload_snapshot)
-                .layer(upload_limit.clone()),
+                .layer(upload_limit),
         )
         .route(
             "/api/archive/{device_id}/{version}",
@@ -411,7 +559,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/key-envelopes",
             get(archive::fetch_key_envelope)
                 .post(archive::deposit_key_envelope)
-                .layer(upload_limit.clone()),
+                .layer(upload_limit),
         )
         // Ownership-checked document read/write (HTTP counterpart of `/sync`).
         .route(
@@ -420,7 +568,15 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .put(archive::write_document)
                 .layer(upload_limit),
         )
-        .with_state(state)
+        .with_state(Arc::clone(&state));
+
+    // The browser client's single-page app is the last resort: any path not
+    // claimed by an API route serves `index.html` so `/share?token=…` and the
+    // root work on a plain browser navigation.
+    match state.web_dir() {
+        Some(dir) => app.fallback_service(web::static_service(dir)),
+        None => app,
+    }
 }
 
 /// Runtime configuration, read from the environment.
@@ -433,6 +589,9 @@ pub struct Config {
     /// Whether forwarded client-IP headers are trusted (set when running behind
     /// a trusted reverse proxy). Defaults to `false`.
     pub trusted_proxy: bool,
+    /// Directory of the built browser client (`ZNOTES_WEB_DIR`, default
+    /// `apps/web/dist` when it exists). Missing means no static serving.
+    pub web_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -441,8 +600,7 @@ impl Config {
         let bind = std::env::var("ZNOTES_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
         bind.parse::<SocketAddr>()
             .map_err(|e| format!("ZNOTES_BIND must be an ip:port address ({e})"))?;
-        let database =
-            std::env::var("ZNOTES_DB").unwrap_or_else(|_| DEFAULT_DATABASE.to_string());
+        let database = std::env::var("ZNOTES_DB").unwrap_or_else(|_| DEFAULT_DATABASE.to_string());
         let admin_token = std::env::var("ZNOTES_ADMIN_TOKEN")
             .ok()
             .map(|value| value.trim().to_string())
@@ -455,12 +613,20 @@ impl Config {
             Err(_) => DEFAULT_MAX_MESSAGE_BYTES,
         };
         let trusted_proxy = parse_bool_env("ZNOTES_TRUSTED_PROXY")?;
+        let web_dir = match std::env::var("ZNOTES_WEB_DIR") {
+            Ok(raw) if !raw.trim().is_empty() => Some(PathBuf::from(raw.trim())),
+            _ => {
+                let default = PathBuf::from("apps/web/dist");
+                default.is_dir().then_some(default)
+            }
+        };
         Ok(Self {
             bind,
             database,
             admin_token,
             max_message_bytes: max_message_bytes.clamp(1024, MAX_MESSAGE_BYTES_LIMIT),
             trusted_proxy,
+            web_dir,
         })
     }
 }
@@ -499,7 +665,9 @@ pub async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             signal.recv().await;
         } else {
             std::future::pending::<()>().await;
@@ -545,6 +713,11 @@ pub async fn health_check_cli(config: &Config) -> ExitCode {
 
 /// Bind the configured address and serve until a shutdown signal arrives.
 pub async fn serve(config: Config, state: Arc<AppState>) -> ExitCode {
+    // The browser client is optional: when a build is present it is served from
+    // the same origin as the API (no CORS, no second port).
+    if state.web_dir().is_none() {
+        state.set_web_dir(config.web_dir.clone());
+    }
     let app = router(state);
     let listener = match TcpListener::bind(&config.bind).await {
         Ok(listener) => listener,
@@ -599,7 +772,12 @@ mod tests {
     async fn healthz_reports_ok_and_schema_version() {
         let app = router(test_state());
         let response = app
-            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -613,12 +791,7 @@ mod tests {
     async fn unknown_route_is_not_found() {
         let app = router(test_state());
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/nope")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/nope").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);

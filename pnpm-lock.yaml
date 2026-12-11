@@ -90,6 +90,34 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@24.19.4)(jsdom@26.1.0)
 
+  apps/web:
+    dependencies:
+      markdown-it:
+        specifier: ^15.0.3
+        version: 15.0.3
+    devDependencies:
+      '@sveltejs/vite-plugin-svelte':
+        specifier: ^6.2.4
+        version: 6.2.4(svelte@5.60.2)(vite@7.3.8(@types/node@24.19.4))
+      '@types/node':
+        specifier: ^24.19.4
+        version: 24.19.4
+      jsdom:
+        specifier: ^26.1.0
+        version: 26.1.0
+      svelte:
+        specifier: ^5.60.2
+        version: 5.60.2
+      typescript:
+        specifier: ~5.9.3
+        version: 5.9.3
+      vite:
+        specifier: ^7.3.8
+        version: 7.3.8(@types/node@24.19.4)
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@24.19.4)(jsdom@26.1.0)
+
 packages:
 
   '@antfu/install-pkg@2.1.0':

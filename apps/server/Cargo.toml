@@ -37,6 +37,10 @@ argon2 = "0.5"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# N70: the browser bridge edits the shared note CRDT directly (whole-text
+# replace) and serves the built web client as static files.
+yrs = "0.28"
+tower-http = { version = "0.6", features = ["fs"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"

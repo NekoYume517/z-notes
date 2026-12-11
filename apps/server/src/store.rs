@@ -501,6 +501,22 @@ impl Store {
             .optional()?)
     }
 
+    /// Highest numeric id among the stored `note-<id>` documents (0 if none).
+    ///
+    /// Browser note ids are allocated above this, so a second account's new note
+    /// never collides with a `note-<id>` document another account already owns.
+    /// Non-numeric suffixes cast to 0 and are ignored by the `MAX`.
+    pub fn max_note_id(&self) -> Result<u64, StoreError> {
+        let conn = self.conn();
+        let max: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(CAST(SUBSTR(doc_id, 6) AS INTEGER)), 0)
+             FROM documents WHERE doc_id LIKE 'note-%'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(max).unwrap_or(0))
+    }
+
     // ---- encrypted archives (N69) -----------------------------------------
 
     /// Append one opaque encrypted vault snapshot for `user_id`/`device_id`.
