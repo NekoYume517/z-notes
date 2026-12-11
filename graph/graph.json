@@ -2226,7 +2226,7 @@
       "id": "N90",
       "title": "只读会话隐藏回复按钮",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "只读分享会话的评论面板不渲染任何操作按钮，包括禁用的回复",
       "contract": "只读会话的评论面板不渲染「回复」按钮（含禁用态），只保留评论内容；可写会话行为不变；更新对应 DOM 测试断言（当前测试点到禁用按钮才继续）",
       "files": [
@@ -2239,7 +2239,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/collabEditor.dom.test.ts src/lib/features/collab src/lib/features/shell",
       "commit": "",
-      "note": "派发执行代理（主工作树）",
+      "note": "交付：只读面板不渲染操作区；提交 c10a7ef",
       "parent": "N89"
     }
   ]
