@@ -2201,7 +2201,7 @@
       "id": "N89",
       "title": "评论仅作者可解决或删除",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "收紧评论权限：只有评论作者本人能解决/删除，其他人只能回复；界面只对本人显示操作入口",
       "contract": "服务端为评论记录稳定作者身份键（账号=用户 id；分享访客=分享链接 id + 显示名，登出重连后仍能管理自己的评论）；解决/删除仅当会话身份键与评论作者一致时允许，否则 1008 拒绝且不改状态、不改作者；他人仍可回复；客户端面板只对本人显示的评论渲染解决/删除入口，对他人的只显示回复；补测试：A 的评论 B 不能解决/删除（1008、状态不变）、A 可解决/删除、分享访客不能动他人评论、重连后仍能管理自己的",
       "files": [
@@ -2219,7 +2219,7 @@
       ],
       "accept": "cargo test -p znotes-server && pnpm --filter @znotes/desktop exec vitest run src/lib/features/collab src/lib/features/shell",
       "commit": "",
-      "note": "派发执行代理（主工作树）",
+      "note": "交付：服务端身份键校验+界面收敛；提交 b8827cc + 42be881",
       "parent": "N87"
     }
   ]
