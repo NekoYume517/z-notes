@@ -284,6 +284,45 @@ pub fn doc_context(document_id: &str) -> Vec<u8> {
     context
 }
 
+/// Domain-separated content context for a user's whole-vault snapshot:
+/// `znotes/vault/<user_id>`.
+///
+/// The archive upload path passes this to [`encrypt`] / [`decrypt`] so a stored
+/// snapshot is bound to the account that produced it: lifting the envelope to
+/// another account's archive (or decrypting it under a document context) fails
+/// authentication instead of yielding a readable vault.
+pub fn vault_context(user_id: &str) -> Vec<u8> {
+    let mut context = Vec::with_capacity(13 + user_id.len());
+    context.extend_from_slice(b"znotes/vault/");
+    context.extend_from_slice(user_id.as_bytes());
+    context
+}
+
+/// Encrypt a whole-vault snapshot under `key`, bound to `user_id`.
+///
+/// This is the client-side half of the encrypted archive flow: only the
+/// returned [`Envelope`] leaves the device. The server never sees `key` or the
+/// plaintext.
+pub fn encrypt_vault(
+    key: &EncryptionKey,
+    user_id: &str,
+    plaintext: &[u8],
+) -> Result<Envelope, CryptoError> {
+    encrypt(key, &vault_context(user_id), plaintext)
+}
+
+/// Decrypt and authenticate a whole-vault snapshot restored from the server.
+///
+/// Fails with [`CryptoError::Decrypt`] if the envelope was tampered with or was
+/// produced for a different account's vault context.
+pub fn decrypt_vault(
+    key: &EncryptionKey,
+    user_id: &str,
+    envelope: &Envelope,
+) -> Result<Vec<u8>, CryptoError> {
+    decrypt(key, &vault_context(user_id), envelope)
+}
+
 /// Assemble the onboarding exchange transcript that the key-confirmation tag
 /// covers: `ephemeral_public ‖ recipient_public ‖ sender_device_pub ‖
 /// recipient_device_pub`.
@@ -948,4 +987,47 @@ pub fn unwrap_master_key(
     verify_key_confirmation(&expected, &wrapped.confirmation)?;
 
     Ok(master)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> EncryptionKey {
+        MasterKey::from_bytes([7u8; KEY_LEN]).derive().unwrap().encryption_key().clone()
+    }
+
+    #[test]
+    fn vault_snapshot_roundtrips_under_its_owner_context() {
+        let key = key();
+        let plaintext = b"vault snapshot: note alpha\nnote beta";
+        let envelope = encrypt_vault(&key, "user-alice", plaintext).unwrap();
+        assert_ne!(&envelope.ciphertext[..], plaintext.as_slice());
+        assert!(!envelope
+            .to_bytes()
+            .windows(plaintext.len())
+            .any(|w| w == plaintext));
+        assert_eq!(decrypt_vault(&key, "user-alice", &envelope).unwrap(), plaintext);
+        // Bound to the account: another user's context must not decrypt it.
+        assert!(matches!(
+            decrypt_vault(&key, "user-bob", &envelope),
+            Err(CryptoError::Decrypt)
+        ));
+    }
+
+    #[test]
+    fn wrapped_key_opens_only_on_the_target_device() {
+        let master = MasterKey::from_bytes([9u8; KEY_LEN]);
+        let sender = DeviceKeyPair::generate().unwrap();
+        let recipient = DeviceKeyPair::generate().unwrap();
+        let other = DeviceKeyPair::generate().unwrap();
+        let wrapped =
+            wrap_master_key(&master, &sender.public_bytes(), &recipient.public_bytes()).unwrap();
+        let opened = unwrap_master_key(&recipient, &wrapped).unwrap();
+        assert_eq!(opened.expose(), master.expose());
+        assert!(matches!(
+            unwrap_master_key(&other, &wrapped),
+            Err(CryptoError::Decrypt)
+        ));
+    }
 }

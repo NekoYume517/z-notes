@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -134,6 +134,42 @@ pub struct NewShare {
     pub created_at: i64,
 }
 
+/// Metadata for one stored encrypted vault snapshot. The envelope bytes are
+/// deliberately absent: listing never hands them out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveSnapshotMeta {
+    pub device_id: String,
+    pub version: i64,
+    /// Envelope size in bytes (`length(envelope)`).
+    pub size: i64,
+    pub created_at: i64,
+}
+
+/// A one-time wrapped-master-key envelope handed to a new device. `Debug`
+/// redacts the envelope bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyEnvelopeRecord {
+    pub envelope_id: String,
+    pub user_id: String,
+    pub recipient_device_id: String,
+    pub sender_device_id: String,
+    pub envelope: Vec<u8>,
+    pub created_at: i64,
+}
+
+impl fmt::Debug for KeyEnvelopeRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyEnvelopeRecord")
+            .field("envelope_id", &self.envelope_id)
+            .field("user_id", &self.user_id)
+            .field("recipient_device_id", &self.recipient_device_id)
+            .field("sender_device_id", &self.sender_device_id)
+            .field("envelope", &format!("<{} bytes>", self.envelope.len()))
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 /// Unix seconds, clamped to `i64`.
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -216,6 +252,47 @@ const MIGRATIONS: &[(i64, &str)] = &[
         name  TEXT PRIMARY KEY,
         value BLOB NOT NULL
     );
+    "#,
+    ),
+    (
+        3,
+        r#"
+    -- Document ownership. Legacy rows (created through the administrator or a
+    -- share) keep NULL and remain accessible; the first signed-in account to
+    -- write an unowned document claims it, and any other account is refused.
+    ALTER TABLE documents ADD COLUMN owner_id TEXT;
+
+    CREATE INDEX IF NOT EXISTS documents_by_owner ON documents (owner_id);
+
+    -- Encrypted whole-vault snapshots, one set of versions per user+device.
+    -- The server stores the opaque envelope exactly as uploaded; it has no key.
+    CREATE TABLE IF NOT EXISTS archive_snapshots (
+        user_id    TEXT NOT NULL,
+        device_id  TEXT NOT NULL,
+        version    INTEGER NOT NULL,
+        envelope   BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, device_id, version),
+        FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS archive_snapshots_by_user
+        ON archive_snapshots (user_id, device_id, version DESC);
+
+    -- One-time wrapped-master-key envelopes addressed to a new device.
+    CREATE TABLE IF NOT EXISTS key_envelopes (
+        envelope_id         TEXT PRIMARY KEY,
+        user_id             TEXT NOT NULL,
+        recipient_device_id TEXT NOT NULL,
+        sender_device_id    TEXT NOT NULL,
+        envelope            BLOB NOT NULL,
+        created_at          INTEGER NOT NULL,
+        consumed_at         INTEGER,
+        FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS key_envelopes_pending
+        ON key_envelopes (user_id, recipient_device_id, consumed_at);
     "#,
     ),
 ];
@@ -353,21 +430,63 @@ impl Store {
         Ok(())
     }
 
-    /// Persist the merged state of a document.
+    /// Persist the merged state of a document without changing its owner.
     ///
-    /// TODO(N69): the `documents` table has no owner column yet, so any
-    /// authenticated account can read or write any `doc_id`. Document-ownership
-    /// checks (cross-user reads/writes answered 404/403) are implemented under
-    /// N69; this node deliberately does not add them.
+    /// Administrator and share-token writes use this form: they are authorised
+    /// by their own credential rather than by document ownership. Account writes
+    /// go through [`Store::save_doc_owned`], which enforces ownership.
     pub fn save_doc(&self, doc_id: &str, update_v1: &[u8]) -> Result<(), StoreError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO documents (doc_id, update_v1, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(doc_id) DO UPDATE SET update_v1 = excluded.update_v1,
-                                               updated_at = excluded.updated_at",
-            params![doc_id, update_v1, now_unix()],
-        )?;
+        let _ = self.save_doc_owned(None, doc_id, update_v1)?;
         Ok(())
+    }
+
+    /// Persist the merged state of a document, enforcing ownership.
+    ///
+    /// * `owner_id = Some(user)` inserts the row with that owner, or updates it
+    ///   only when the existing row is unowned or owned by the same user.
+    /// * `owner_id = None` (administrator / share) updates any row and never
+    ///   changes the stored owner.
+    ///
+    /// Returns `false` when the row is owned by a different user, in which case
+    /// nothing was written. The check is done inside the upsert itself, so two
+    /// concurrent writers cannot both believe they own a fresh document.
+    pub fn save_doc_owned(
+        &self,
+        owner_id: Option<&str>,
+        doc_id: &str,
+        update_v1: &[u8],
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "INSERT INTO documents (doc_id, update_v1, updated_at, owner_id)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(doc_id) DO UPDATE SET
+                 update_v1 = excluded.update_v1,
+                 updated_at = excluded.updated_at,
+                 owner_id = COALESCE(documents.owner_id, excluded.owner_id)
+             WHERE documents.owner_id IS NULL
+                OR excluded.owner_id IS NULL
+                OR documents.owner_id = excluded.owner_id",
+            params![doc_id, update_v1, now_unix(), owner_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The account that owns `doc_id`, if any.
+    ///
+    /// `None` means either the document does not exist yet or it is a legacy
+    /// unowned row created by the administrator / a share; both are accessible
+    /// to a signed-in account (which claims an absent row on its first write).
+    pub fn doc_owner(&self, doc_id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT owner_id FROM documents WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     /// Load one document's merged state, if present.
@@ -380,6 +499,166 @@ impl Store {
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?)
+    }
+
+    // ---- encrypted archives (N69) -----------------------------------------
+
+    /// Append one opaque encrypted vault snapshot for `user_id`/`device_id`.
+    ///
+    /// The version is allocated inside the transaction (`MAX + 1`), so two
+    /// concurrent uploads for the same device cannot collide. Only the most
+    /// recent `retain` versions of that device are kept; older rows are deleted
+    /// in the same transaction. The server never inspects `envelope`.
+    pub fn insert_archive_snapshot(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        envelope: &[u8],
+        retain: i64,
+    ) -> Result<i64, StoreError> {
+        let retain = retain.max(1);
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let version: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1
+             FROM archive_snapshots WHERE user_id = ?1 AND device_id = ?2",
+            params![user_id, device_id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO archive_snapshots
+                 (user_id, device_id, version, envelope, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![user_id, device_id, version, envelope, now_unix()],
+        )?;
+        tx.execute(
+            "DELETE FROM archive_snapshots
+             WHERE user_id = ?1 AND device_id = ?2 AND version <= ?3",
+            params![user_id, device_id, version - retain],
+        )?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// Metadata for every encrypted snapshot belonging to `user_id`, newest
+    /// first. Envelopes are not returned here.
+    pub fn list_archive_snapshots(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<ArchiveSnapshotMeta>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT device_id, version, length(envelope), created_at
+             FROM archive_snapshots
+             WHERE user_id = ?1
+             ORDER BY device_id ASC, version DESC",
+        )?;
+        let rows = statement.query_map(params![user_id], |row| {
+            Ok(ArchiveSnapshotMeta {
+                device_id: row.get(0)?,
+                version: row.get(1)?,
+                size: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// One stored envelope, scoped to its owning account.
+    ///
+    /// A caller can only address snapshots belonging to the account it
+    /// authenticated as; another user's `(device_id, version)` is simply absent.
+    pub fn get_archive_snapshot(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        version: i64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT envelope FROM archive_snapshots
+                 WHERE user_id = ?1 AND device_id = ?2 AND version = ?3",
+                params![user_id, device_id, version],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?)
+    }
+
+    /// Deposit a one-time wrapped-master-key envelope for a target device.
+    pub fn insert_key_envelope(
+        &self,
+        envelope_id: &str,
+        user_id: &str,
+        recipient_device_id: &str,
+        sender_device_id: &str,
+        envelope: &[u8],
+        created_at: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO key_envelopes
+                 (envelope_id, user_id, recipient_device_id, sender_device_id,
+                  envelope, created_at, consumed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![
+                envelope_id,
+                user_id,
+                recipient_device_id,
+                sender_device_id,
+                envelope,
+                created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Consume (exactly once) the oldest pending envelope for
+    /// `user_id`/`recipient_device_id`.
+    ///
+    /// The row is marked consumed inside the same transaction that reads it, so
+    /// two concurrent fetches cannot both receive the master-key envelope.
+    pub fn consume_key_envelope(
+        &self,
+        user_id: &str,
+        recipient_device_id: &str,
+    ) -> Result<Option<KeyEnvelopeRecord>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let record = tx
+            .query_row(
+                "SELECT envelope_id, sender_device_id, envelope, created_at
+                 FROM key_envelopes
+                 WHERE user_id = ?1 AND recipient_device_id = ?2
+                   AND consumed_at IS NULL
+                 ORDER BY created_at ASC, envelope_id ASC
+                 LIMIT 1",
+                params![user_id, recipient_device_id],
+                |row| {
+                    Ok(KeyEnvelopeRecord {
+                        envelope_id: row.get(0)?,
+                        user_id: user_id.to_string(),
+                        recipient_device_id: recipient_device_id.to_string(),
+                        sender_device_id: row.get(1)?,
+                        envelope: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(record) = &record {
+            tx.execute(
+                "UPDATE key_envelopes SET consumed_at = ?2
+                 WHERE envelope_id = ?1 AND consumed_at IS NULL",
+                params![record.envelope_id, now_unix()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(record)
     }
 
     /// Insert a share row. The token hash must be unique.

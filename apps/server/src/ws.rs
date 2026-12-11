@@ -428,6 +428,10 @@ struct AccountAuth {
     token_hash: String,
     /// Login session the token belongs to.
     session_id: String,
+    /// Account the session belongs to. Every document read/write re-checks that
+    /// this account owns the document, so a cross-user socket cannot read or
+    /// write another account's notes.
+    user_id: String,
     /// Access-token expiry captured at upgrade (prompt-close hint for the sweep).
     expires_at: Option<i64>,
 }
@@ -472,6 +476,25 @@ pub async fn ws_route(
             Ok(scope) => scope,
             Err(err) => return err.into_response(),
         };
+        // Resolve the account behind the session and enforce document ownership
+        // at upgrade time: another user's document is answered as `404`, exactly
+        // like a document that does not exist.
+        let session = match state.store.get_session(&scope.session_id) {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                return ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "session_revoked",
+                    "the session has been revoked",
+                )
+                .into_response();
+            }
+            Err(err) => return ApiError::from(err).into_response(),
+        };
+        let user_id = session.user_id;
+        if let Err(err) = state.authorize_doc(Some(&user_id), &scope.doc_id) {
+            return err.into_response();
+        }
         let crate::auth::WsAccountScope {
             doc_id,
             session_id,
@@ -492,6 +515,7 @@ pub async fn ws_route(
                         account: Some(AccountAuth {
                             token_hash,
                             session_id,
+                            user_id,
                             expires_at: Some(token_expires_at),
                         }),
                         expires_at: None,
@@ -601,18 +625,21 @@ async fn close_with(sink: &mut SplitSink<WebSocket, Message>, code: u16, reason:
 async fn send_catch_up(
     sink: &mut SplitSink<WebSocket, Message>,
     state: &Arc<AppState>,
+    owner: Option<&str>,
     doc_id: &str,
     remote_state_vector: &[u8],
 ) -> Result<(), ()> {
     let app = Arc::clone(state);
+    let owner = owner.map(str::to_string);
     let doc = doc_id.to_string();
     let vector = remote_state_vector.to_vec();
-    let result = tokio::task::spawn_blocking(move || app.sync_payload(&doc, &vector))
-        .await
-        .map_err(|_| ())?
-        .map_err(|err| {
-            tracing::error!(error = %err, doc_id = %doc_id, "sync payload failed");
-        })?;
+    let result =
+        tokio::task::spawn_blocking(move || app.sync_payload_as(owner.as_deref(), &doc, &vector))
+            .await
+            .map_err(|_| ())?
+            .map_err(|err| {
+                tracing::error!(error = %err, doc_id = %doc_id, "sync payload failed");
+            })?;
     let (update, server_state_vector) = result;
     send_message(
         sink,
@@ -646,21 +673,49 @@ enum LiveAccount {
     Unavailable,
 }
 
-/// Re-read the access token of an account socket straight from the store.
+/// Re-read the access token of an account socket straight from the store and
+/// re-check that the account still owns the document.
 ///
 /// This is the hard path used before every read delivery and every `Update`:
 /// logout, device kick and natural token expiry must all tear down an
-/// already-established socket, not only reject new upgrades.
-async fn revalidate_account(state: &Arc<AppState>, account: &AccountAuth) -> LiveAccount {
+/// already-established socket, not only reject new upgrades. Ownership is
+/// checked in the same blocking task so a document claimed by another account
+/// after the upgrade cannot be read or written.
+async fn revalidate_account(
+    state: &Arc<AppState>,
+    account: &AccountAuth,
+    doc_id: &str,
+) -> LiveAccount {
     let store = Arc::clone(&state.store);
     let hash = account.token_hash.clone();
-    let checked = tokio::task::spawn_blocking(move || {
-        crate::auth::check_live_token(&store, &hash, crate::store::now_unix())
-    })
+    let user_id = account.user_id.clone();
+    let doc = doc_id.to_string();
+    let checked = tokio::task::spawn_blocking(
+        move || -> Result<(crate::auth::LiveTokenCheck, bool), crate::store::StoreError> {
+            let live = crate::auth::check_live_token(&store, &hash, crate::store::now_unix())?;
+            if live != crate::auth::LiveTokenCheck::Active {
+                return Ok((live, true));
+            }
+            let owned = match store.doc_owner(&doc)? {
+                Some(owner) => owner == user_id,
+                None => true,
+            };
+            Ok((live, owned))
+        },
+    )
     .await;
     match checked {
-        Ok(Ok(crate::auth::LiveTokenCheck::Active)) => LiveAccount::Granted,
-        Ok(Ok(crate::auth::LiveTokenCheck::Revoked)) => {
+        Ok(Ok((crate::auth::LiveTokenCheck::Active, true))) => LiveAccount::Granted,
+        Ok(Ok((crate::auth::LiveTokenCheck::Active, false))) => {
+            tracing::warn!(
+                session_id = %account.session_id,
+                doc_id = %doc_id,
+                reason = "document_forbidden",
+                "account no longer owns the live document"
+            );
+            LiveAccount::Rejected("document forbidden")
+        }
+        Ok(Ok((crate::auth::LiveTokenCheck::Revoked, _))) => {
             tracing::warn!(
                 session_id = %account.session_id,
                 reason = "session_revoked",
@@ -668,7 +723,7 @@ async fn revalidate_account(state: &Arc<AppState>, account: &AccountAuth) -> Liv
             );
             LiveAccount::Rejected("session revoked")
         }
-        Ok(Ok(crate::auth::LiveTokenCheck::Expired)) => {
+        Ok(Ok((crate::auth::LiveTokenCheck::Expired, _))) => {
             tracing::warn!(
                 session_id = %account.session_id,
                 reason = "token_expired",
@@ -676,7 +731,9 @@ async fn revalidate_account(state: &Arc<AppState>, account: &AccountAuth) -> Liv
             );
             LiveAccount::Rejected("token expired")
         }
-        Ok(Ok(crate::auth::LiveTokenCheck::Unknown)) => LiveAccount::Rejected("session revoked"),
+        Ok(Ok((crate::auth::LiveTokenCheck::Unknown, _))) => {
+            LiveAccount::Rejected("session revoked")
+        }
         Ok(Err(err)) => {
             tracing::error!(error = %err, "account revalidation failed");
             LiveAccount::Unavailable
@@ -703,7 +760,7 @@ async fn revalidate_share(
     doc_id: &str,
 ) -> LiveShare {
     if let Some(account) = account {
-        return match revalidate_account(state, account).await {
+        return match revalidate_account(state, account, doc_id).await {
             LiveAccount::Granted => LiveShare::Granted(Permission::Write),
             LiveAccount::Rejected(reason) => LiveShare::Rejected(reason),
             LiveAccount::Unavailable => LiveShare::Unavailable,
@@ -844,7 +901,7 @@ async fn check_read_access(
     granted: Permission,
 ) -> Result<(), (u16, &'static str)> {
     if let Some(account) = account {
-        return match revalidate_account(state, account).await {
+        return match revalidate_account(state, account, doc_id).await {
             LiveAccount::Granted => Ok(()),
             LiveAccount::Rejected(reason) => Err((1008, reason)),
             LiveAccount::Unavailable => Err((1011, "session validation unavailable")),
@@ -866,6 +923,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
         expires_at,
         permission,
     } = access;
+    // Account sockets are constrained by document ownership on every read and
+    // write; administrator and share-token sockets are not (their own
+    // credential is the authorisation).
+    let owner = account.as_ref().map(|auth| auth.user_id.clone());
     let (mut sink, mut stream) = socket.split();
     // Subscribe before the first diff so no broadcast slips between the
     // snapshot and joining the room.
@@ -936,7 +997,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
         }
         return;
     }
-    if send_catch_up(&mut sink, &state, &doc_id, &hello.state_vector)
+    if send_catch_up(&mut sink, &state, owner.as_deref(), &doc_id, &hello.state_vector)
         .await
         .is_err()
     {
@@ -980,8 +1041,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                             break;
                         }
                         let app = Arc::clone(&state);
+                        let resync_owner = owner.clone();
                         let doc = doc_id.clone();
-                        let full = tokio::task::spawn_blocking(move || app.sync_payload(&doc, &[])).await;
+                        let full = tokio::task::spawn_blocking(move || {
+                            app.sync_payload_as(resync_owner.as_deref(), &doc, &[])
+                        })
+                        .await;
                         match full {
                             Ok(Ok((update, _))) => {
                                 let message = SyncMessage::Update(UpdateMessage::new(&doc_id, update));
@@ -1024,7 +1089,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                     close_with(&mut sink, code, reason).await;
                                     break;
                                 }
-                                if send_catch_up(&mut sink, &state, &doc_id, &hello.state_vector).await.is_err() {
+                                if send_catch_up(&mut sink, &state, owner.as_deref(), &doc_id, &hello.state_vector).await.is_err() {
                                     break;
                                 }
                             }
@@ -1039,7 +1104,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                     close_with(&mut sink, code, reason).await;
                                     break;
                                 }
-                                if send_catch_up(&mut sink, &state, &doc_id, &[]).await.is_err() {
+                                if send_catch_up(&mut sink, &state, owner.as_deref(), &doc_id, &[]).await.is_err() {
                                     break;
                                 }
                             }
@@ -1071,8 +1136,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, access: Access) 
                                 }
                                 let app = Arc::clone(&state);
                                 let doc = doc_id.clone();
+                                let write_owner = owner.clone();
                                 let payload = update.update.clone();
-                                let applied = tokio::task::spawn_blocking(move || app.apply_update(&doc, &payload)).await;
+                                let applied = tokio::task::spawn_blocking(move || {
+                                    app.apply_update_as(write_owner.as_deref(), &doc, &payload)
+                                })
+                                .await;
                                 match applied {
                                     Ok(Ok(state_vector)) => {
                                         let ack = SyncMessage::Ack(Ack::new(&doc_id, state_vector));

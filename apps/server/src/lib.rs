@@ -23,6 +23,7 @@
 // lint does not apply. Scoped here rather than editing the shared share module.
 #![allow(clippy::len_without_is_empty)]
 
+pub mod archive;
 pub mod auth;
 pub mod device;
 pub mod share;
@@ -74,12 +75,24 @@ pub enum AppError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Crdt(#[from] DocError),
+    /// The calling account does not own this document. Reported to clients as
+    /// `404 not_found` so the existence of another user's document is not
+    /// disclosed.
+    #[error("document access denied")]
+    AccessDenied,
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        tracing::error!(error = %self, "document operation failed");
-        ApiError::internal("document operation failed").into_response()
+        match self {
+            AppError::AccessDenied => {
+                ApiError::not_found("not_found", "document not found").into_response()
+            }
+            other => {
+                tracing::error!(error = %other, "document operation failed");
+                ApiError::internal("document operation failed").into_response()
+            }
+        }
     }
 }
 
@@ -110,6 +123,14 @@ impl ApiError {
             "internal_error",
             message,
         )
+    }
+
+    pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, code, message)
+    }
+
+    pub fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, code, message)
     }
 }
 
@@ -222,33 +243,64 @@ impl AppState {
         Ok(())
     }
 
-    /// Apply one CRDT update, persist the merged state and return the new state
-    /// vector. Persistence happens before the caller acknowledges the update.
+    /// Enforce document ownership for an account caller.
     ///
-    /// The registry lock is held until the save returns, so two concurrent
-    /// applies for the same document cannot interleave (which would let the
-    /// older in-memory snapshot be written *over* the newer one). An
-    /// acknowledged update is therefore always in the database and survives a
-    /// restart.
-    pub fn apply_update(&self, doc_id: &str, update: &[u8]) -> Result<Vec<u8>, AppError> {
+    /// `owner = None` covers administrator and share-token connections, which
+    /// are authorised by their own credential. An account may open a document
+    /// that does not exist yet or is a legacy unowned row; a document owned by a
+    /// *different* account is reported as [`AppError::AccessDenied`] (404), never
+    /// as a distinguishable 403, so cross-user probing learns nothing.
+    pub fn authorize_doc(&self, owner: Option<&str>, doc_id: &str) -> Result<(), AppError> {
+        let Some(user_id) = owner else {
+            return Ok(());
+        };
+        match self.store.doc_owner(doc_id)? {
+            Some(existing) if existing != user_id => Err(AppError::AccessDenied),
+            _ => Ok(()),
+        }
+    }
+
+    /// Apply one CRDT update on behalf of `owner`, persist the merged state and
+    /// return the new state vector.
+    ///
+    /// The ownership check is repeated while the registry lock is held, so a
+    /// writer cannot slip past a doc another account claimed in the meantime.
+    /// Persistence happens before the caller acknowledges the update.
+    pub fn apply_update_as(
+        &self,
+        owner: Option<&str>,
+        doc_id: &str,
+        update: &[u8],
+    ) -> Result<Vec<u8>, AppError> {
         self.ensure_doc(doc_id)?;
         let docs = self.lock_docs();
+        self.authorize_doc(owner, doc_id)?;
         docs.apply_update(doc_id, update).map_err(AppError::Crdt)?;
         let state_vector = docs.state_vector(doc_id).map_err(AppError::Crdt)?;
         let merged = docs.full_update(doc_id).map_err(AppError::Crdt)?;
-        self.store.save_doc(doc_id, &merged)?;
+        if !self.store.save_doc_owned(owner, doc_id, &merged)? {
+            return Err(AppError::AccessDenied);
+        }
         Ok(state_vector)
     }
 
+    /// Apply one CRDT update without an ownership constraint (administrator and
+    /// share-token paths).
+    pub fn apply_update(&self, doc_id: &str, update: &[u8]) -> Result<Vec<u8>, AppError> {
+        self.apply_update_as(None, doc_id, update)
+    }
+
     /// Compute the diff a peer with `remote_state_vector` is missing plus the
-    /// server's current state vector.
-    pub fn sync_payload(
+    /// server's current state vector, on behalf of `owner`.
+    pub fn sync_payload_as(
         &self,
+        owner: Option<&str>,
         doc_id: &str,
         remote_state_vector: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), AppError> {
         self.ensure_doc(doc_id)?;
         let docs = self.lock_docs();
+        self.authorize_doc(owner, doc_id)?;
         let update = if remote_state_vector.is_empty() {
             docs.full_update(doc_id)
         } else {
@@ -259,11 +311,26 @@ impl AppState {
         Ok((update, state_vector))
     }
 
-    /// Full merged state of a document (anonymous share reads).
-    pub fn doc_snapshot(&self, doc_id: &str) -> Result<Vec<u8>, AppError> {
+    /// Unconstrained [`AppState::sync_payload_as`].
+    pub fn sync_payload(
+        &self,
+        doc_id: &str,
+        remote_state_vector: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), AppError> {
+        self.sync_payload_as(None, doc_id, remote_state_vector)
+    }
+
+    /// Full merged state of a document on behalf of `owner`.
+    pub fn doc_snapshot_as(&self, owner: Option<&str>, doc_id: &str) -> Result<Vec<u8>, AppError> {
         self.ensure_doc(doc_id)?;
         let docs = self.lock_docs();
+        self.authorize_doc(owner, doc_id)?;
         docs.full_update(doc_id).map_err(AppError::Crdt)
+    }
+
+    /// Unconstrained [`AppState::doc_snapshot_as`].
+    pub fn doc_snapshot(&self, doc_id: &str) -> Result<Vec<u8>, AppError> {
+        self.doc_snapshot_as(None, doc_id)
     }
 }
 
@@ -294,6 +361,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 
 /// Build the application router. Public so tests can drive it without a socket.
 pub fn router(state: Arc<AppState>) -> Router {
+    let upload_limit = axum::extract::DefaultBodyLimit::max(archive::MAX_UPLOAD_BYTES);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/sync", get(ws::ws_route))
@@ -312,6 +380,32 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/devices", get(device::list_devices))
         .route("/api/devices/{device_id}", delete(device::revoke_device))
+        // Encrypted whole-vault snapshots (N69). Raw envelope bytes in, raw
+        // envelope bytes out; the server never has the key.
+        .route(
+            "/api/archive",
+            get(archive::list_snapshots)
+                .post(archive::upload_snapshot)
+                .layer(upload_limit.clone()),
+        )
+        .route(
+            "/api/archive/{device_id}/{version}",
+            get(archive::download_snapshot),
+        )
+        // One-time wrapped master-key envelopes for new devices.
+        .route(
+            "/api/key-envelopes",
+            get(archive::fetch_key_envelope)
+                .post(archive::deposit_key_envelope)
+                .layer(upload_limit.clone()),
+        )
+        // Ownership-checked document read/write (HTTP counterpart of `/sync`).
+        .route(
+            "/api/documents/{doc_id}",
+            get(archive::read_document)
+                .put(archive::write_document)
+                .layer(upload_limit),
+        )
         .with_state(state)
 }
 
