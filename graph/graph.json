@@ -810,7 +810,7 @@
       "id": "N32",
       "title": "协作：分享、光标与评论",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "实现单篇分享链接、多人光标、评论与权限控制",
       "contract": "WebSocket 实时协作：同一文档多人同时编辑、光标位置实时广播、选区颜色可区分；评论：在正文位置锚定评论、可回复与解决，跨设备一致；断线重连后补齐状态、不丢不重；协作状态与服务端一致（谁在线、谁在编辑哪段）；匿名分享会话按链接权限参与协作（只读不能写）；补测试：两客户端并发编辑收敛、光标广播、评论增删改、断线重连补齐",
       "files": [
@@ -829,7 +829,7 @@
       ],
       "accept": "cargo test -p znotes-sync --features collab && pnpm --filter @znotes/desktop exec vitest run src/lib/features/collab",
       "commit": "",
-      "note": "返工派发：修正广播跳过语义与逐条确认",
+      "note": "返工交付：逐订阅者广播+逐条确认；提交 3a7446f",
       "parent": "N30"
     },
     {
