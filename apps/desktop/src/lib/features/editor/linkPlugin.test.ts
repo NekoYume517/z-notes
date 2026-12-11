@@ -53,6 +53,7 @@ import {
   completionTargetAt,
   completionTransaction,
   createLinkPlugin,
+  DEFAULT_DEBOUNCE_MS,
   linkTarget,
   sanitizeLinkTitle,
   suggestionKeyAction,
@@ -548,14 +549,27 @@ describe('Editor [[ completion', () => {
       expect(target.querySelector('[data-linkready="true"]')).not.toBeNull(),
     );
 
-    (instance as unknown as { insertPlainText: (text: string) => void }).insertPlainText('[[');
+    // Deterministic completion. The plugin debounces the candidate request by
+    // `DEFAULT_DEBOUNCE_MS`, then hands the results back on a microtask that
+    // dispatches them into the editor, after which Svelte flushes the popup into
+    // the DOM. Racing a wall-clock `vi.waitFor` against that timer is what
+    // flaked under full-suite load (the 1s poll occasionally lost to the debounce
+    // plus the render flush). Fake timers must be installed *before* the insert
+    // so the plugin's debounce timer is itself fake, then we advance it and flush
+    // the microtask ourselves — the assertion never depends on machine speed.
+    vi.useFakeTimers();
+    try {
+      (instance as unknown as { insertPlainText: (text: string) => void }).insertPlainText('[[');
+      flushSync();
+      await vi.advanceTimersByTimeAsync(DEFAULT_DEBOUNCE_MS);
+    } finally {
+      vi.useRealTimers();
+    }
     flushSync();
 
-    await vi.waitFor(() => {
-      const options = Array.from(target.querySelectorAll('[role="option"]'));
-      expect(options).toHaveLength(1);
-      expect(options[0]?.textContent).toBe('项目计划');
-    });
+    const options = Array.from(target.querySelectorAll('[role="option"]'));
+    expect(options).toHaveLength(1);
+    expect(options[0]?.textContent).toBe('项目计划');
 
     const surface = target.querySelector<HTMLElement>('.ProseMirror');
     expect(surface).not.toBeNull();

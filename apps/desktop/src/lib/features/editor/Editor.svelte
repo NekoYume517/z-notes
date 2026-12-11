@@ -82,7 +82,7 @@
    * statically from `main.ts`/`index.html`, so its ProseMirror runtime stays out
    * of the first-paint bundle. Nothing here imports it eagerly.
    */
-  import { onMount, untrack, type Component } from 'svelte';
+  import { onMount, tick, untrack, type Component } from 'svelte';
   import { EditorState, TextSelection, type Command } from 'prosemirror-state';
   import { EditorView } from 'prosemirror-view';
   import { history, undo, redo } from 'prosemirror-history';
@@ -326,6 +326,64 @@
   let active = $state<Record<string, boolean>>({});
   let notice = $state<ImportNotice | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /* ------------------------------------------------------------------------ *
+   * Responsive format bar (N91 rework).
+   *
+   * The full row of 18 tools needs ~554px; on a narrow editor column it would
+   * overflow with several buttons silently cut off. Below the breakpoint the
+   * headings and the low-frequency insert actions move into explicit menus
+   * ("文本样式" / "列表" / "更多") so the primary formatting stays on screen and
+   * nothing is hidden without an entry. The threshold is checked against the
+   * *editor column* width (not the viewport): the column is what the toolbar
+   * actually has to fit in, and it shrinks when the detail drawer opens.
+   * A zero/unknown width (e.g. jsdom before layout) keeps the full row, so the
+   * component's default DOM is unchanged for tests and screen readers.
+   * ------------------------------------------------------------------------ */
+  const COMPACT_TOOLBAR_BREAKPOINT = 600;
+  let compactTools = $state(false);
+  /** True while the full (wide) toolbar scrolls horizontally; drives the fade. */
+  let toolbarScrollable = $state(false);
+  /** Which compact menu is open, if any. */
+  let openMenu = $state<'style' | 'list' | 'more' | null>(null);
+  let toolbarEl = $state<HTMLElement | undefined>(undefined);
+  let toolbarObserver: ResizeObserver | undefined;
+
+  /** The tools moved into the compact menus (order is the menu order). */
+  const COMPACT_MENUS: ReadonlyArray<{
+    id: 'style' | 'list' | 'more';
+    label: string;
+    icon: IconName;
+    keys: readonly IconName[];
+  }> = [
+    { id: 'style', label: '文本样式', icon: 'h1', keys: ['h1', 'h2', 'h3', 'codeblock', 'quote'] },
+    { id: 'list', label: '列表', icon: 'bullet', keys: ['ordered', 'bullet', 'task'] },
+    { id: 'more', label: '更多', icon: 'more', keys: ['table', 'hr', 'link', 'attachment'] },
+  ];
+  /** Tools that stay directly on the compact bar (the reading/typing core). */
+  const COMPACT_INLINE: readonly IconName[] = ['undo', 'redo', 'bold', 'italic', 'strike', 'inlinecode'];
+
+  /** Recompute compact mode + whether the wide bar scrolls, after layout. */
+  async function updateToolbarMetrics(): Promise<void> {
+    const width = rootEl?.clientWidth ?? 0;
+    const nextCompact = width > 0 && width < COMPACT_TOOLBAR_BREAKPOINT;
+    if (nextCompact !== compactTools) {
+      compactTools = nextCompact;
+      // Wait for the branch to swap before measuring the new toolbar.
+      await tick();
+    }
+    const el = toolbarEl;
+    toolbarScrollable = !!el && el.scrollWidth > el.clientWidth + 1;
+  }
+
+  /** Toggle one of the compact dropdown menus. */
+  function toggleMenu(id: 'style' | 'list' | 'more'): void {
+    openMenu = openMenu === id ? null : id;
+  }
+
+  function closeMenus(): void {
+    openMenu = null;
+  }
 
   /** The link prompt currently on screen, or `null`; the caller awaits it. */
   let linkRequest = $state<{
@@ -799,8 +857,11 @@
     const target = event.target;
     const inMenu =
       target instanceof Element &&
-      (target.closest('.znote-link-menu') !== null || target.closest('.znote-tag-menu') !== null);
+      (target.closest('.znote-link-menu') !== null ||
+        target.closest('.znote-tag-menu') !== null ||
+        target.closest('.znote-menu') !== null);
     if (inMenu) return;
+    if (openMenu !== null) closeMenus();
     if (linkMenu.open) linkController?.close();
     if (tagMenu.open) tagController?.close();
   }
@@ -834,6 +895,14 @@
       { key: 'attachment', label: '附件', run: pickAttachment },
     ] },
   ];
+
+  /** Fast lookup for one tool by its icon key (used by the compact menus). */
+  const TOOL_BY_KEY: ReadonlyMap<IconName, ToolbarItem> = new Map(
+    toolbarGroups.flatMap((group) => group.items.map((item) => [item.key, item] as const)),
+  );
+  function toolByKey(key: IconName): ToolbarItem | undefined {
+    return TOOL_BY_KEY.get(key);
+  }
 
   /**
    * Scroll the editor to a document position (the outline panel passes the
@@ -1162,6 +1231,14 @@
     refresh(startState);
     viewReady = true;
 
+    // N91: measure the editor column so the format bar can switch between the
+    // full row and the compact menus, and keep the overflow fade honest.
+    void updateToolbarMetrics();
+    if (typeof ResizeObserver !== 'undefined' && rootEl) {
+      toolbarObserver = new ResizeObserver(() => void updateToolbarMetrics());
+      toolbarObserver.observe(rootEl);
+    }
+
     let disposed = false;
 
     // Wiki-link autocomplete is loaded on demand so its logic and the links
@@ -1244,6 +1321,8 @@
 
     return () => {
       disposed = true;
+      toolbarObserver?.disconnect();
+      toolbarObserver = undefined;
       unlistenDragDrop?.();
       unlistenDragDrop = null;
       if (noticeTimer !== undefined) {
@@ -1287,6 +1366,16 @@
       if (config) startCollaboration(config);
     });
   });
+
+  // Re-measure the format bar's overflow whenever its content can change (the
+  // compact/wide branch swaps, or a collaboration entry appears/disappears).
+  $effect(() => {
+    void compactTools;
+    void collabSession;
+    void collabThreads.length;
+    void toolbarEl;
+    if (viewReady) void updateToolbarMetrics();
+  });
 </script>
 
 {#snippet toolIcon(name: IconName)}
@@ -1300,46 +1389,167 @@
 <svelte:window onpointerdown={onWindowPointerDown} />
 
 <div class="znote-editor" bind:this={rootEl} data-linkready={linkReady ? 'true' : 'false'} data-tagready={tagReady ? 'true' : 'false'}>
-  <div class="znote-toolbar" role="toolbar" aria-label="格式工具栏">
-    {#each toolbarGroups as group (group.label)}
-      <div class="znote-tool-group" role="group" aria-label={group.label}>
-      {#each group.items as item (item.key)}
-        <button
-          type="button"
-          class="znote-tool"
-          class:pressed={item.active?.() === true}
-          data-role={item.key}
-          aria-label={item.label}
-          aria-pressed={item.active ? item.active() === true : undefined}
-          title={item.label}
-          disabled={collabSession !== null && collabRole === 'read'}
-          onclick={item.run}
-        >{@render toolIcon(item.key)}</button>
-      {/each}
+  <div class="znote-toolbar-wrap" class:scrollable={toolbarScrollable && !compactTools}>
+    {#if compactTools}
+      <!-- Narrow editor column: the primary formatting stays on the bar, the
+           headings and low-frequency insert actions move into explicit menus
+           (see COMPACT_MENUS). flex-wrap means it can never overflow silently:
+           in the worst case it takes a second row instead of clipping. -->
+      <div
+        class="znote-toolbar compact"
+        role="toolbar"
+        aria-label="格式工具栏"
+        bind:this={toolbarEl}
+        onscroll={() => void updateToolbarMetrics()}
+      >
+        <div class="znote-tool-group" role="group" aria-label="文本样式">
+          {#each COMPACT_INLINE as key (key)}
+            {@const item = toolByKey(key)}
+            {#if item}
+              <button
+                type="button"
+                class="znote-tool"
+                class:pressed={item.active?.() === true}
+                data-role={item.key}
+                aria-label={item.label}
+                aria-pressed={item.active ? item.active() === true : undefined}
+                title={item.label}
+                disabled={collabSession !== null && collabRole === 'read'}
+                onclick={item.run}
+              >{@render toolIcon(item.key)}</button>
+            {/if}
+          {/each}
+        </div>
+        {#each COMPACT_MENUS as menu (menu.id)}
+          <div class="znote-menu">
+            <button
+              type="button"
+              class="znote-tool znote-menu-trigger"
+              class:open={openMenu === menu.id}
+              data-menu={menu.id}
+              aria-haspopup="menu"
+              aria-expanded={openMenu === menu.id}
+              aria-label={menu.label}
+              title={menu.label}
+              onclick={() => toggleMenu(menu.id)}
+            >{menu.label}<span class="znote-menu-caret" aria-hidden="true">▾</span></button>
+            {#if openMenu === menu.id}
+              <div class="znote-menu-list" role="menu" aria-label={menu.label}>
+                {#each menu.keys as key (key)}
+                  {@const item = toolByKey(key)}
+                  {#if item}
+                    <button
+                      type="button"
+                      class="znote-menu-item"
+                      class:pressed={item.active?.() === true}
+                      role="menuitem"
+                      data-role={item.key}
+                      aria-label={item.label}
+                      title={item.label}
+                      disabled={collabSession !== null && collabRole === 'read'}
+                      onclick={() => {
+                        item.run();
+                        closeMenus();
+                      }}
+                    >
+                      <span class="znote-menu-item-icon">{@render toolIcon(item.key)}</span>
+                      <span>{item.label}</span>
+                    </button>
+                  {/if}
+                {/each}
+                {#if menu.id === 'more' && collabSession}
+                  {#if collabCanComment}
+                    <button
+                      type="button"
+                      class="znote-menu-item"
+                      role="menuitem"
+                      data-role="comment-add"
+                      aria-label="添加评论"
+                      title="添加评论"
+                      onclick={() => {
+                        void addCommentAtSelection();
+                        closeMenus();
+                      }}
+                    >
+                      <span class="znote-menu-item-icon">{@render toolIcon('comment-add')}</span>
+                      <span>添加评论</span>
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="znote-menu-item"
+                    class:pressed={collabPanelOpen}
+                    role="menuitemcheckbox"
+                    data-role="comment"
+                    aria-label="评论"
+                    aria-checked={collabPanelOpen}
+                    title="评论"
+                    onclick={() => {
+                      toggleCommentPanel();
+                      closeMenus();
+                    }}
+                  >
+                    <span class="znote-menu-item-icon">{@render toolIcon('comment')}</span>
+                    <span>评论{#if collabThreads.length}（{collabThreads.length}）{/if}</span>
+                  </button>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/each}
       </div>
-    {/each}
-    {#if collabSession}
-      <div class="znote-tool-group" role="group" aria-label="评论">
-      {#if collabCanComment}
-        <button
-          type="button"
-          class="znote-tool"
-          data-role="comment-add"
-          aria-label="添加评论"
-          title="添加评论"
-          onclick={() => void addCommentAtSelection()}
-        >{@render toolIcon('comment-add')}</button>
-      {/if}
-      <button
-        type="button"
-        class="znote-tool collab-toggle"
-        data-role="comment"
-        aria-label="评论"
-        aria-pressed={collabPanelOpen}
-        title="评论"
-        onclick={toggleCommentPanel}
-      >{@render toolIcon('comment')}{#if collabThreads.length}<span class="comment-count">{collabThreads.length}</span>{/if}</button>
+    {:else}
+      <div
+        class="znote-toolbar"
+        role="toolbar"
+        aria-label="格式工具栏"
+        bind:this={toolbarEl}
+        onscroll={() => void updateToolbarMetrics()}
+      >
+        {#each toolbarGroups as group (group.label)}
+          <div class="znote-tool-group" role="group" aria-label={group.label}>
+          {#each group.items as item (item.key)}
+            <button
+              type="button"
+              class="znote-tool"
+              class:pressed={item.active?.() === true}
+              data-role={item.key}
+              aria-label={item.label}
+              aria-pressed={item.active ? item.active() === true : undefined}
+              title={item.label}
+              disabled={collabSession !== null && collabRole === 'read'}
+              onclick={item.run}
+            >{@render toolIcon(item.key)}</button>
+          {/each}
+          </div>
+        {/each}
+        {#if collabSession}
+          <div class="znote-tool-group" role="group" aria-label="评论">
+          {#if collabCanComment}
+            <button
+              type="button"
+              class="znote-tool"
+              data-role="comment-add"
+              aria-label="添加评论"
+              title="添加评论"
+              onclick={() => void addCommentAtSelection()}
+            >{@render toolIcon('comment-add')}</button>
+          {/if}
+          <button
+            type="button"
+            class="znote-tool collab-toggle"
+            data-role="comment"
+            aria-label="评论"
+            aria-pressed={collabPanelOpen}
+            title="评论"
+            onclick={toggleCommentPanel}
+          >{@render toolIcon('comment')}{#if collabThreads.length}<span class="comment-count">{collabThreads.length}</span>{/if}</button>
+          </div>
+        {/if}
       </div>
+    {/if}
+    {#if toolbarScrollable && !compactTools}
+      <div class="znote-toolbar-fade" aria-hidden="true"></div>
     {/if}
   </div>
 
@@ -1607,15 +1817,125 @@
     color: var(--color-text-muted);
   }
 
+  .znote-toolbar-wrap {
+    position: relative;
+    flex: none;
+    min-width: 0;
+  }
+
   .znote-toolbar {
     display: flex;
     flex: none;
     overflow-x: auto;
+    overscroll-behavior-x: contain;
     align-items: center;
     gap: var(--space-1);
+    /* N91 left-line alignment: the first icon sits --space-2 (8px) inside its
+       28px button (4px padding + 2px centring + 2px glyph inset), so the bar's
+       start padding is the writing gutter minus that inset. The result is that
+       the first icon's ink shares the exact x of the title and body text, at
+       every width (gutter is clamp()ed, the inset is fixed). */
     padding: var(--space-1) var(--writing-gutter);
+    padding-inline-start: calc(var(--writing-gutter) - var(--space-2));
     border-bottom: var(--border-width) solid var(--color-border);
     background: var(--color-surface);
+    scrollbar-width: thin;
+  }
+
+  /* Compact format bar: menus replace the overflow, so it must not clip them.
+     flex-wrap is the safety net — it can never overflow the column silently. */
+  .znote-toolbar.compact {
+    overflow: visible;
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
+  }
+
+  /* Right-edge fade, only while the wide bar actually scrolls. */
+  .znote-toolbar-fade {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: var(--space-6);
+    pointer-events: none;
+    background: linear-gradient(to right, transparent, var(--color-surface));
+  }
+
+  .znote-menu {
+    position: relative;
+    flex: none;
+    display: flex;
+    align-items: center;
+  }
+
+  .znote-menu-trigger {
+    gap: 2px;
+    padding: 0 var(--space-2);
+  }
+
+  .znote-menu-trigger.open {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .znote-menu-caret {
+    font-size: 0.7em;
+    line-height: 1;
+  }
+
+  .znote-menu-list {
+    position: absolute;
+    top: calc(100% + var(--space-1));
+    left: 0;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    min-width: 168px;
+    padding: var(--space-1) 0;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+  }
+
+  .znote-menu-item {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .znote-menu-item:hover,
+  .znote-menu-item.pressed {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .znote-menu-item:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .znote-menu-item-icon {
+    display: inline-flex;
+    flex: none;
+    width: var(--text-lg);
+    height: var(--text-lg);
+  }
+
+  .znote-menu-item-icon svg {
+    width: var(--text-lg);
+    height: var(--text-lg);
   }
 
   .znote-tool-group {

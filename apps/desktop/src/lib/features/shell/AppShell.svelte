@@ -3472,6 +3472,9 @@
     gap: var(--space-1);
     min-height: var(--control-height-lg);
     padding: 0 var(--space-2);
+    /* N91: the mode row (note type + save state) starts on the same left line
+       as the title, format bar and body, so the whole writing column is flush. */
+    padding-inline-start: var(--writing-gutter);
     border-bottom: var(--border-width) solid var(--color-border);
     background: var(--color-surface);
   }
