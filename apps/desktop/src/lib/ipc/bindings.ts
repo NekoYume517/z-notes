@@ -290,6 +290,31 @@ export const commands = {
 	 * no-op save, or an echo) nothing is queued, so a save never writes twice.
 	 */
 	syncApplyLocalNote: (noteId: number, markdown: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_apply_local_note", { noteId, markdown }, options)),
+	/** Snapshot of the locally cached account, for the settings page. */
+	accountInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AccountInfoDto_Serialize>("account_info", undefined, options),
+	/** Sign in to an account and register this installation as a device. */
+	accountLogin: (serverUrl: string, email: string, password: string, options?: InvokeOptions) => typedError<AccountInfoDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("account_login", { serverUrl, email, password }, options)),
+	/**
+	 * Sign out of the account on this device. Always clears the local session,
+	 * even when the server cannot be reached.
+	 */
+	accountLogout: (options?: InvokeOptions) => typedError<AccountInfoDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("account_logout", undefined, options)),
+	/** List the account's signed-in devices from the server. */
+	listDevices: (options?: InvokeOptions) => typedError<DeviceListDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_devices", undefined, options)),
+	/** Revoke every session of one device (kick it offline). */
+	revokeDevice: (deviceId: string, options?: InvokeOptions) => typedError<RevokeDeviceDto, AppError_Serialize>(__TAURI_INVOKE("revoke_device", { deviceId }, options)),
+	/**
+	 * Revoke every device of the account ("sign out everywhere").
+	 * 
+	 * The current device is revoked too, so a successful call leaves the local
+	 * account signed out. Devices that fail keep the account signed in; the
+	 * response lists both sets so the page can tell the user exactly what happened.
+	 */
+	revokeAllDevices: (options?: InvokeOptions) => typedError<RevokeAllDto, AppError_Serialize>(__TAURI_INVOKE("revoke_all_devices", undefined, options)),
+	/** Open the current vault folder in the OS file manager. */
+	openVaultFolder: (options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("open_vault_folder", undefined, options)),
+	/** Version and build time for the about section. */
+	appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfoDto_Serialize>("app_info", undefined, options),
 	/**
 	 * Open `path` (or the app-data default vault), initialise it if missing, and
 	 * make it the current vault.
@@ -359,6 +384,45 @@ export const tauriEvents = {
 };
 
 /* Types */
+/**  Local account snapshot rendered by the settings page. */
+export type AccountInfoDto = AccountInfoDto_Serialize | AccountInfoDto_Deserialize;
+
+/**  Local account snapshot rendered by the settings page. */
+export type AccountInfoDto_Deserialize = {
+	/**  Whether a renewable token pair is cached for this vault. */
+	signed_in: boolean,
+	/**  Account email, when the local profile remembers the login. */
+	email?: string | null,
+	/**  Account id reported by the server. */
+	user_id?: string | null,
+	/**  Device id this installation registered with. */
+	device_id?: string | null,
+	/**  Server address the account belongs to (`ws://host:port`). */
+	server_url?: string | null,
+	/**  This device's display name, as registered with the server. */
+	device_name: string,
+	/**  This device's platform label (`windows`, `macos`, `linux`). */
+	platform: string,
+};
+
+/**  Local account snapshot rendered by the settings page. */
+export type AccountInfoDto_Serialize = {
+	/**  Whether a renewable token pair is cached for this vault. */
+	signed_in: boolean,
+	/**  Account email, when the local profile remembers the login. */
+	email: string | null,
+	/**  Account id reported by the server. */
+	user_id: string | null,
+	/**  Device id this installation registered with. */
+	device_id: string | null,
+	/**  Server address the account belongs to (`ws://host:port`). */
+	server_url: string | null,
+	/**  This device's display name, as registered with the server. */
+	device_name: string,
+	/**  This device's platform label (`windows`, `macos`, `linux`). */
+	platform: string,
+};
+
 /**
  *  Unified error payload returned by every IPC command.
  * 
@@ -395,6 +459,25 @@ export type AppError_Serialize = {
 	message: string,
 	/**  Optional extra context (never contains secrets). */
 	detail?: string,
+};
+
+/**  Build information for the about section. */
+export type AppInfoDto = AppInfoDto_Serialize | AppInfoDto_Deserialize;
+
+/**  Build information for the about section. */
+export type AppInfoDto_Deserialize = {
+	/**  Application version from the Tauri package metadata. */
+	version: string,
+	/**  Unix seconds of the executable's build time (file mtime), when known. */
+	build_time?: number | null,
+};
+
+/**  Build information for the about section. */
+export type AppInfoDto_Serialize = {
+	/**  Application version from the Tauri package metadata. */
+	version: string,
+	/**  Unix seconds of the executable's build time (file mtime), when known. */
+	build_time: number | null,
 };
 
 /**
@@ -664,6 +747,60 @@ export type CleanupResultDto_Serialize = {
 	removed: string[],
 	/**  Files that could not be removed, with the reason. */
 	failed: CleanupFailureDto[],
+};
+
+/**  One device row from `GET /api/devices`. */
+export type DeviceDto = DeviceDto_Serialize | DeviceDto_Deserialize;
+
+/**  One device row from `GET /api/devices`. */
+export type DeviceDto_Deserialize = {
+	/**  Stable device id. */
+	device_id: string,
+	/**  Human name chosen at login. */
+	name: string,
+	/**  Platform reported at login. */
+	platform: string,
+	/**  Keyed digest of the last IP; never the raw address. */
+	ip_digest?: string | null,
+	/**  Unix seconds of the first registration. */
+	created_at: number | null,
+	/**  Unix seconds of the most recent activity. */
+	last_active_at: number | null,
+	/**  True for the device backing the calling token. */
+	current: boolean,
+};
+
+/**  One device row from `GET /api/devices`. */
+export type DeviceDto_Serialize = {
+	/**  Stable device id. */
+	device_id: string,
+	/**  Human name chosen at login. */
+	name: string,
+	/**  Platform reported at login. */
+	platform: string,
+	/**  Keyed digest of the last IP; never the raw address. */
+	ip_digest: string | null,
+	/**  Unix seconds of the first registration. */
+	created_at: number | null,
+	/**  Unix seconds of the most recent activity. */
+	last_active_at: number | null,
+	/**  True for the device backing the calling token. */
+	current: boolean,
+};
+
+/**  Response of [`list_devices`]. */
+export type DeviceListDto = DeviceListDto_Serialize | DeviceListDto_Deserialize;
+
+/**  Response of [`list_devices`]. */
+export type DeviceListDto_Deserialize = {
+	/**  Devices, most recently active first (server order). */
+	devices: DeviceDto_Deserialize[],
+};
+
+/**  Response of [`list_devices`]. */
+export type DeviceListDto_Serialize = {
+	/**  Devices, most recently active first (server order). */
+	devices: DeviceDto_Serialize[],
 };
 
 /**  A crash snapshot of one note. */
@@ -1089,6 +1226,30 @@ export type PingResponse = {
 export type PurgeReportDto = {
 	scanned: number,
 	purged: number,
+};
+
+/**  Response of [`revoke_all_devices`]. */
+export type RevokeAllDto = {
+	/**  Device ids the server revoked. */
+	revoked: string[],
+	/**  Devices that could not be revoked. */
+	failed: RevokeFailureDto[],
+};
+
+/**  Response of [`revoke_device`]. */
+export type RevokeDeviceDto = {
+	/**  Device that was revoked. */
+	device_id: string,
+	/**  Live sessions the server closed. */
+	revoked_sessions: number,
+};
+
+/**  One device whose revocation failed during "sign out everywhere". */
+export type RevokeFailureDto = {
+	/**  Device id that could not be revoked. */
+	device_id: string,
+	/**  User-readable reason. */
+	message: string,
 };
 
 /**

@@ -1,0 +1,247 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('svelte', async () => {
+  // @ts-expect-error -- client entry for real mounting in jsdom
+  return await import('../../../../node_modules/svelte/src/index-client.js');
+});
+vi.mock('svelte/internal/init-operations', async () => {
+  // @ts-expect-error -- client entry for real mounting in jsdom
+  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
+});
+
+// @ts-expect-error -- client entry for real mounting in jsdom
+import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
+import type { AccountInfoDto_Serialize, DeviceDto_Serialize } from '../../ipc/bindings';
+import { SettingsStore } from '../../stores/settings.svelte';
+import SettingsPage from './SettingsPage.svelte';
+import type { SettingsApi } from './devicesApi';
+
+const ACCOUNT: AccountInfoDto_Serialize = {
+  signed_in: true,
+  email: 'alice@example.com',
+  user_id: 'user-1',
+  device_id: 'device-a',
+  server_url: 'ws://127.0.0.1:8787',
+  device_name: '台式机',
+  platform: 'windows',
+};
+
+const CURRENT: DeviceDto_Serialize = {
+  device_id: 'device-a',
+  name: '台式机',
+  platform: 'windows',
+  ip_digest: null,
+  created_at: 1_700_000_000,
+  last_active_at: 1_700_000_000,
+  current: true,
+};
+
+const OTHER: DeviceDto_Serialize = {
+  device_id: 'device-b',
+  name: '笔记本',
+  platform: 'macos',
+  ip_digest: null,
+  created_at: 1_700_000_000,
+  last_active_at: 1_700_000_000,
+  current: false,
+};
+
+function fakeApi() {
+  const api = {
+    accountInfo: vi.fn(),
+    login: vi.fn(),
+    logout: vi.fn(),
+    listDevices: vi.fn(),
+    revokeDevice: vi.fn(),
+    revokeAllDevices: vi.fn(),
+    attachmentUsage: vi.fn(),
+    appInfo: vi.fn(),
+    openVaultFolder: vi.fn(),
+  };
+  api.accountInfo.mockResolvedValue(ACCOUNT);
+  api.login.mockResolvedValue(ACCOUNT);
+  api.logout.mockResolvedValue({ ...ACCOUNT, signed_in: false, email: null });
+  api.listDevices.mockResolvedValue([CURRENT, OTHER]);
+  api.revokeDevice.mockResolvedValue({ device_id: OTHER.device_id, revoked_sessions: 1 });
+  api.revokeAllDevices.mockResolvedValue({ revoked: [CURRENT.device_id, OTHER.device_id], failed: [] });
+  api.attachmentUsage.mockResolvedValue({ total_bytes: 2048, total_count: 2, kinds: [], top_notes: [] });
+  api.appInfo.mockResolvedValue({ version: '0.1.0', build_time: 1_700_000_000 });
+  api.openVaultFolder.mockResolvedValue(undefined);
+  return api as unknown as SettingsApi & typeof api;
+}
+
+const mounted: Array<{ target: HTMLElement; destroy: () => void }> = [];
+
+afterEach(() => {
+  while (mounted.length > 0) mounted.pop()?.destroy();
+});
+
+function buttonByText(target: HTMLElement, text: string): HTMLButtonElement {
+  const found = Array.from(target.querySelectorAll('button')).find(
+    (button) => button.textContent?.trim() === text,
+  );
+  if (!found) throw new Error('no button labelled ' + text);
+  return found;
+}
+
+function mountPage(api: SettingsApi, store = new SettingsStore(null)) {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const instance = mount(SettingsPage as never, {
+    target,
+    props: {
+      settings: store,
+      api,
+      vaultPath: 'D:/Notes',
+      dbPath: 'D:/Notes/.znotes/index.db',
+    } as never,
+  });
+  flushSync();
+  mounted.push({
+    target,
+    destroy: () => {
+      unmount(instance);
+      target.remove();
+    },
+  });
+  return target;
+}
+
+async function waitFor(fn: () => void): Promise<void> {
+  await vi.waitFor(fn);
+}
+
+describe('SettingsPage', () => {
+  it('shows the signed-in account and both devices', async () => {
+    const api = fakeApi();
+    const target = mountPage(api);
+    await waitFor(() => {
+      expect(target.querySelector('[data-testid="account-email"]')?.textContent).toContain(
+        'alice@example.com',
+      );
+    });
+    await waitFor(() => {
+      expect(target.querySelectorAll('[data-testid="device-row"]').length).toBe(2);
+    });
+    expect(target.textContent).toContain('当前设备');
+    expect(target.textContent).toContain('笔记本');
+  });
+
+  it('explains the signed-out state instead of showing an empty device list', async () => {
+    const api = fakeApi();
+    api.accountInfo.mockResolvedValue({ ...ACCOUNT, signed_in: false, email: null });
+    const target = mountPage(api);
+    await waitFor(() => {
+      expect(target.textContent).toContain('尚未登录');
+    });
+    expect(target.textContent).toContain('登录账号后');
+    expect(api.listDevices).not.toHaveBeenCalled();
+  });
+
+  it('shows a network error with a retry action', async () => {
+    const api = fakeApi();
+    api.listDevices.mockRejectedValueOnce(new Error('无法连接服务器（127.0.0.1:8787）'));
+    const target = mountPage(api);
+    await waitFor(() => {
+      expect(target.textContent).toContain('无法连接服务器');
+    });
+    expect(buttonByText(target, '重试')).toBeTruthy();
+    flushSync(() => buttonByText(target, '重试').click());
+    await waitFor(() => {
+      expect(target.querySelectorAll('[data-testid="device-row"]').length).toBe(2);
+    });
+  });
+
+  it('kicks a device after confirmation and removes it immediately', async () => {
+    const api = fakeApi();
+    const target = mountPage(api);
+    await waitFor(() => {
+      expect(target.querySelectorAll('[data-testid="device-row"]').length).toBe(2);
+    });
+    flushSync(() => buttonByText(target, '退出该设备').click());
+    expect(target.textContent).toContain('确认退出');
+    flushSync(() => buttonByText(target, '确认退出').click());
+    await waitFor(() => {
+      expect(api.revokeDevice).toHaveBeenCalledWith('device-b');
+    });
+    await waitFor(() => {
+      expect(target.querySelectorAll('[data-testid="device-row"]').length).toBe(1);
+    });
+    expect(target.textContent).not.toContain('笔记本');
+  });
+
+  it('signs out everywhere after confirmation', async () => {
+    const api = fakeApi();
+    api.revokeAllDevices.mockImplementation(async () => {
+      api.accountInfo.mockResolvedValue({ ...ACCOUNT, signed_in: false, email: null });
+      return { revoked: [CURRENT.device_id, OTHER.device_id], failed: [] };
+    });
+    const target = mountPage(api);
+    await waitFor(() => {
+      expect(target.querySelectorAll('[data-testid="device-row"]').length).toBe(2);
+    });
+    flushSync(() => buttonByText(target, '退出所有设备').click());
+    expect(target.textContent).toContain('所有设备');
+    flushSync(() => buttonByText(target, '确认退出').click());
+    await waitFor(() => {
+      expect(api.revokeAllDevices).toHaveBeenCalled();
+    });
+    await waitFor(() => {
+      expect(target.textContent).toContain('尚未登录');
+    });
+  });
+
+  it('logs in and then loads the server device list', async () => {
+    const api = fakeApi();
+    api.accountInfo.mockResolvedValue({ ...ACCOUNT, signed_in: false, email: null });
+    const target = mountPage(api);
+    await waitFor(() => {
+      expect(target.querySelector('input[type="email"]')).not.toBeNull();
+    });
+    const inputs = target.querySelectorAll('input');
+    flushSync(() => {
+      (target.querySelector('input[type="email"]') as HTMLInputElement).value = 'alice@example.com';
+      (target.querySelector('input[type="email"]') as HTMLInputElement).dispatchEvent(
+        new Event('input', { bubbles: true }),
+      );
+      (target.querySelector('input[type="password"]') as HTMLInputElement).value = 'secret123';
+      (target.querySelector('input[type="password"]') as HTMLInputElement).dispatchEvent(
+        new Event('input', { bubbles: true }),
+      );
+    });
+    expect(inputs.length).toBeGreaterThan(1);
+    flushSync(() => buttonByText(target, '登录').click());
+    await waitFor(() => {
+      expect(api.login).toHaveBeenCalled();
+    });
+    expect(api.login.mock.calls[0][1]).toBe('alice@example.com');
+    await waitFor(() => {
+      expect(target.querySelectorAll('[data-testid="device-row"]').length).toBe(2);
+    });
+  });
+
+  it('applies an autosave delay change to the store immediately', async () => {
+    const api = fakeApi();
+    const store = new SettingsStore(null);
+    const target = mountPage(api, store);
+    const slider = target.querySelector(
+      'input[aria-label="自动保存延迟"]',
+    ) as HTMLInputElement;
+    expect(slider.value).toBe('500');
+    flushSync(() => {
+      slider.value = '1200';
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(store.autosaveDelayMs).toBe(1200);
+  });
+
+  it('shows attachment usage and the vault path', async () => {
+    const api = fakeApi();
+    const target = mountPage(api);
+    await waitFor(() => {
+      expect(target.textContent).toContain('2 个附件');
+    });
+    expect(target.textContent).toContain('D:/Notes');
+    expect(target.textContent).toContain('0.1.0');
+  });
+});

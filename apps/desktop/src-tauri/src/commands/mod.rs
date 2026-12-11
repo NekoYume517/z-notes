@@ -7,6 +7,7 @@
 
 pub mod attachments;
 pub mod capture;
+pub mod devices;
 pub mod export;
 pub mod links;
 pub mod list;

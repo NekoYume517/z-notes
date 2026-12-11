@@ -413,6 +413,15 @@ export interface Autosave {
   discardLocal(): Promise<void>;
   /** Retry the last failed save. */
   retry(): Promise<void>;
+  /**
+   * Change the timing without recreating the controller (N71 settings).
+   *
+   * The settings page can move the autosave delay and snapshot cadence while a
+   * note is open. Pending timers are re-armed with the new values so the next
+   * save/snapshot actually follows the choice instead of waiting for the old
+   * interval.
+   */
+  setTiming(timing: { debounceMs?: number; snapshotMs?: number }): void;
   /** Cancel timers and stop notifying. */
   dispose(): void;
 }
@@ -432,8 +441,8 @@ async function bestEffort(action: () => Promise<void>): Promise<void> {
 
 /** Create the autosave controller for one open note. */
 export function createAutosave(options: AutosaveOptions): Autosave {
-  const debounceMs = options.debounceMs ?? AUTOSAVE_DEBOUNCE_MS;
-  const snapshotMs = options.snapshotMs ?? AUTOSAVE_SNAPSHOT_MS;
+  let debounceMs = options.debounceMs ?? AUTOSAVE_DEBOUNCE_MS;
+  let snapshotMs = options.snapshotMs ?? AUTOSAVE_SNAPSHOT_MS;
   const timers = options.timers ?? DEFAULT_TIMERS;
 
   let state = initialSaveState(options.version ?? null);
@@ -627,6 +636,42 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     await runSave();
   }
 
+  /**
+   * Adopt new timings while keeping the pending work.
+   *
+   * A debounce that is already counting down is restarted with the new delay;
+   * a snapshot loop that is already running is restarted with the new cadence.
+   * Values must be positive finite milliseconds; invalid input is ignored.
+   */
+  function setTiming(timing: { debounceMs?: number; snapshotMs?: number }): void {
+    const nextDebounce = timing.debounceMs;
+    if (
+      typeof nextDebounce === 'number' &&
+      Number.isFinite(nextDebounce) &&
+      nextDebounce > 0
+    ) {
+      debounceMs = Math.round(nextDebounce);
+      if (debounceTimer !== null) {
+        timers.clear(debounceTimer);
+        debounceTimer = null;
+        if (isSavePending(state) && !autosavePaused()) armDebounce();
+      }
+    }
+    const nextSnapshot = timing.snapshotMs;
+    if (
+      typeof nextSnapshot === 'number' &&
+      Number.isFinite(nextSnapshot) &&
+      nextSnapshot > 0
+    ) {
+      snapshotMs = Math.round(nextSnapshot);
+      if (snapshotTimer !== null) {
+        timers.clear(snapshotTimer);
+        snapshotTimer = null;
+        if (isSavePending(state) || state.status === 'conflict') armSnapshot();
+      }
+    }
+  }
+
   function dispose(): void {
     disposed = true;
     if (debounceTimer !== null) {
@@ -655,6 +700,7 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     keepLocal,
     discardLocal,
     retry,
+    setTiming,
     dispose,
   };
 }

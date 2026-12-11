@@ -183,8 +183,12 @@
     type DocSize,
     type LargeDocLevel,
   } from '../editor/large-doc';
+  // N71: settings page (account, devices, storage, editing, about) and the
+  // persisted editor timings it controls.
+  import SettingsPage from '../settings/SettingsPage.svelte';
+  import { SettingsStore } from '../../stores/settings.svelte';
 
-  type ViewMode = 'note' | 'trash' | 'graph' | 'whiteboard';
+  type ViewMode = 'note' | 'trash' | 'graph' | 'whiteboard' | 'settings';
   type EditorHostModule = typeof import('../editor/host');
   // Type-only derivations keep the shell free of static source/outline imports
   // (the lazy-entry tests treat even a type import as a coupling).
@@ -193,6 +197,7 @@
 
   const layout = new LayoutStore();
   const notes = new NotesStore();
+  const settings = new SettingsStore();
   const trashApi = createTrashApi(commands);
   // N84: note sub-type IPC (read the stored type, switch with migration).
   const noteTypeApi = createNoteTypeApi();
@@ -805,6 +810,10 @@
       // differs from the text on disk is a change even when it parses to the
       // same document (blank lines, `*` vs `-`, table alignment).
       initialContent: noteMarkdown,
+      // N71: the user-adjustable timings; the effect below keeps a controller
+      // created before the settings page was opened in step too.
+      debounceMs: settings.autosaveDelayMs,
+      snapshotMs: settings.snapshotIntervalMs,
       getContent: () => {
         // While the source view is open its raw text is authoritative: it is
         // what the user sees, including keystrokes newer than the debounced
@@ -1345,8 +1354,7 @@
   /* Panel navigation                                                       */
   /* ---------------------------------------------------------------------- */
 
-  async function enterPanel(mode: 'trash' | 'graph'): Promise<void> {
-    if (!notes.dbPath) {
+  async function enterPanel(mode: 'trash' | 'graph'): Promise<void> {    if (!notes.dbPath) {
       setNotice('尚未打开笔记库。');
       return;
     }
@@ -1361,6 +1369,27 @@
     viewMode = mode;
     closeMindMap();
     if (mode === 'graph') void ensureGraphView();
+  }
+
+  /**
+   * Open the settings page (N71).
+   *
+   * Settings do not need an open vault, but a note being edited must still be
+   * settled first: source mode is parsed back and the autosave controller is
+   * flushed, so opening the page can never leave unsaved text behind. A paused
+   * save keeps the user in the editor with the existing notice.
+   */
+  async function enterSettings(): Promise<void> {
+    if (!(await exitSourceModeIfNeeded())) return;
+    if (autosave) {
+      await autosave.flush();
+      if (saveState.status === 'conflict' || saveState.status === 'error') {
+        setNotice('当前笔记尚未保存，请先处理保存提示。');
+        return;
+      }
+    }
+    viewMode = 'settings';
+    closeMindMap();
   }
 
   /**
@@ -1672,7 +1701,9 @@
         ? '关系图'
         : viewMode === 'whiteboard'
           ? '白板'
-          : '编辑器',
+          : viewMode === 'settings'
+            ? '设置'
+            : '编辑器',
   );
 
   function handleViewportResize(): void {
@@ -1770,6 +1801,19 @@
     if (revision === seenRevision) return;
     seenRevision = revision;
     void invalidateGraphCache();
+  });
+
+  /*
+   * N71: apply settings changes to the controller that is already running.
+   * A note opened before the settings page uses the same values as a new one,
+   * so moving the slider changes the next save interval immediately.
+   */
+  $effect(() => {
+    const timing = {
+      debounceMs: settings.autosaveDelayMs,
+      snapshotMs: settings.snapshotIntervalMs,
+    };
+    autosave?.setTiming(timing);
   });
 
   onMount(() => {
@@ -2041,6 +2085,13 @@
             active={searchOpen}
             onclick={() => void openSearch()}
           />
+          <IconLabel
+            icon="settings"
+            label="设置"
+            compact={layout.sidebarCompact}
+            active={viewMode === 'settings'}
+            onclick={() => void enterSettings()}
+          />
         </nav>
         {#if !layout.sidebarCompact}
           <div class="sidebar-sync">
@@ -2119,6 +2170,14 @@
             </div>
             <p class="vault-hint">也可以在 Tauri 启动参数中指定默认笔记库。</p>
           </div>
+        {:else if viewMode === 'settings'}
+          <SettingsPage
+            {settings}
+            vaultPath={vaultPath}
+            dbPath={notes.dbPath}
+            syncServerUrl={shareAvailability.serverUrl || null}
+            onclose={backToNote}
+          />
         {:else if viewMode === 'trash'}
           {#if dbPath}
             <TrashPanel
