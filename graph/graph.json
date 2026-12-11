@@ -2302,6 +2302,8 @@
         "apps/server/tests/web.rs",
         "apps/desktop/src/lib/features/share/**",
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
+        "apps/desktop/src-tauri/tauri.conf.json",
+        "apps/desktop/src-tauri/capabilities/default.json",
         "apps/web/src/App.svelte",
         "apps/web/src/ShareView.svelte",
         "apps/web/src/lib/**",
