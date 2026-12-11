@@ -2356,7 +2356,7 @@
       "id": "N94",
       "title": "分享前自动同步笔记",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "点分享时如果笔记还没到服务器，先把这一篇推上去再生成链接；离线时给人话提示",
       "contract": "生成分享前确保该笔记已在服务器：本地独有的笔记先推送一次完整文档（复用同步管线的 yrs 文档与账号归属，不新建第二份存储），推送成功后创建分享；已同步的笔记不得重复推送多余更新；离线或无法同步时显示人话提示（如「这篇笔记还没有同步到服务器，连接同步后再试」）而不是原始 document not found；分享创建成功后的链接、权限、撤销行为不变；补测试：本地独有笔记→推送→分享成功且浏览器可读、已同步笔记→不重复推送、离线→提示",
       "files": [
@@ -2374,8 +2374,8 @@
         "N93"
       ],
       "accept": "cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec vitest run src/lib/features/share src/lib/features/sync src/lib/features/shell",
-      "commit": "",
-      "note": "交付：分享前确保发布；提交 2cfcd63",
+      "commit": "2cfcd63",
+      "note": "复核通过：发布后分享成功、已同步不重复推、离线人话、范围无夹带",
       "parent": "N92"
     },
     {
