@@ -2297,13 +2297,16 @@
         "apps/server/src/share.rs",
         "apps/server/src/lib.rs",
         "apps/server/src/store.rs",
+        "apps/server/src/web.rs",
         "apps/server/tests/share.rs",
+        "apps/server/tests/web.rs",
         "apps/desktop/src/lib/features/share/**",
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
         "apps/web/src/App.svelte",
         "apps/web/src/ShareView.svelte",
         "apps/web/src/lib/**",
-        "apps/web/src/styles.css"
+        "apps/web/src/styles.css",
+        "docs/ACCEPTANCE-LOCAL.md"
       ],
       "readonly": [],
       "deps": [
