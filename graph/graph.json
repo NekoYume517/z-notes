@@ -1597,7 +1597,7 @@
       "id": "N64",
       "title": "保存失败出口与安全测试加固",
       "type": "task",
-      "status": "check",
+      "status": "done",
       "goal": "保存永久失败时给用户放弃并离开的出口，并把安全测试补扎实",
       "contract": "保存永久失败（磁盘满/权限）时提供「放弃更改并离开」确认入口，避免用户被锁在当前笔记；is_inside_vault 的 dotdot 用例先创建 notes 目录再测真实逃逸、UNC 用例补真实 \\server\\share 或 \\?\\UNC 形式或改名、junction 创建失败时测试应失败而非静默通过；capability 测试同时扫描对象型 permission 的 identifier；重新生成 bindings 使 open_path 注释与实现一致",
       "files": [
@@ -1613,8 +1613,8 @@
         "N43"
       ],
       "accept": "cargo test -p znotes-desktop && pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell",
-      "commit": "",
-      "note": "交付：永久失败放弃出口+安全测试加固；提交 9052e38",
+      "commit": "9052e38",
+      "note": "复核通过：永久/临时分类、放弃出口闭环、安全测试可证伪、无回退",
       "parent": "N43"
     },
     {
@@ -2008,7 +2008,7 @@
       "id": "N81",
       "title": "筛选状态生命周期与端到端测试",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "修筛选残留与列表高亮不一致，并补导图数据安全的端到端测试",
       "contract": "切换笔记库时清空 filterNoteIds；打开不在筛选结果里的笔记时清除筛选或明确提示，避免「编辑器有笔记、列表无高亮」；筛选下已加载 0 匹配但仍有后续页时文案改为「当前已加载 N 条无匹配，可加载更多」；补端到端 dom 测试：含正文笔记进导图后 onchange 为 undefined 且 readonly 为 true、触发 data_change 后正文未变",
       "files": [
@@ -2023,7 +2023,7 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/notelist",
       "commit": "",
-      "note": "图外任务（N75）",
+      "note": "派发执行代理（主工作树）",
       "parent": "N75"
     },
     {
