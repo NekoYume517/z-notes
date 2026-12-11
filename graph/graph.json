@@ -2290,7 +2290,7 @@
       "id": "N92",
       "title": "分享：账号直接分享与浏览器实时链接",
       "type": "task",
-      "status": "doing",
+      "status": "done",
       "goal": "登录用户点分享就能拿到链接；对方在浏览器打开即可实时查看或编辑，无需登录，无需管理员令牌",
       "contract": "登录用户点分享即可创建、查看、撤销自己笔记的链接，服务端接受账号身份并校验归属，不再要求管理员令牌（管理员通道保留）；复制的是 http(s)://host/share?token=… 的实时页面地址，不是快照下载或 WebSocket 端点；未登录的接收者在浏览器打开该地址即可看到这篇笔记，内容随所有者修改实时更新，可编辑链接能直接编辑并保存，他人改动实时可见；过期或撤销时页面给出明确说明且无法编辑；修复网页分享入口加载中断的问题；补真实服务器端到端：所有者桌面修改后浏览器 2 秒内更新、浏览器编辑后所有者看到、只读链接无编辑入口",
       "files": [
@@ -2317,17 +2317,17 @@
         "N38"
       ],
       "accept": "cargo test -p znotes-server && pnpm --filter @znotes/web build && pnpm --filter @znotes/desktop exec vitest run src/lib/features/share src/lib/features/shell",
-      "commit": "",
-      "note": "派发分享流程重做",
+      "commit": "2f1daf8",
+      "note": "复核通过：账号直分享、/share 匿名实时、撤销即时、冲突不覆盖、CSP 放行；build/check 补跑通过",
       "parent": "N85"
     },
     {
       "id": "N93",
       "title": "登录即同步，不再手动粘贴令牌",
       "type": "task",
-      "status": "align",
+      "status": "doing",
       "goal": "登录账号后自动连上同步服务器；退出登录自动断开，令牌续期保持在线",
-      "contract": "",
+      "contract": "设置页登录成功后，用已保存的服务器地址与账号身份自动建立同步，用户不需要看到或粘贴访问令牌；侧栏状态显示已同步/重连中/离线与当前账号；退出登录立即断开同步并清空内存令牌；访问令牌临期时自动刷新并重连，不把用户登出；设备管理与分享不受影响；保留手动令牌连接作为高级备用入口但默认折叠；补测试：登录→自动连接→状态已同步、退出→断开、临期刷新后仍在线",
       "files": [
         "apps/desktop/src/lib/features/shell/AppShell.svelte",
         "apps/desktop/src/lib/features/sync/**",
@@ -2339,9 +2339,9 @@
       "deps": [
         "N92"
       ],
-      "accept": "",
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync src/lib/features/settings src/lib/features/shell && cargo check -p znotes-desktop",
       "commit": "",
-      "note": "",
+      "note": "派发登录即同步",
       "parent": "N92"
     }
   ]
