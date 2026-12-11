@@ -2055,7 +2055,7 @@
       "id": "N84",
       "title": "多类型笔记接入界面",
       "type": "task",
-      "status": "doing",
+      "status": "check",
       "goal": "把笔记类型徽标与切换菜单挂到界面上，并补 IPC",
       "contract": "新增 set_note_type 命令（含有损切换的 warning 返回）；NoteTypeMenu 挂到编辑器工具栏或笔记头部，切换后刷新块与列表；白板类型自动切到白板视图；补测试：菜单点击→调用命令→内容与类型更新、有损切换弹确认",
       "files": [
@@ -2072,7 +2072,7 @@
       ],
       "accept": "cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec vitest run src/lib/features/notetypes src/lib/features/shell",
       "commit": "",
-      "note": "派发执行代理（工作树 task/N84）",
+      "note": "执行交付：类型菜单挂载与切换；提交 475fd65",
       "parent": "N36"
     }
   ]
