@@ -882,7 +882,8 @@
       ],
       "accept": "cargo test -p znotes-core --test export",
       "commit": "635badc",
-      "note": "复核通过：5/5；export8；全量core测试；bindings无漂移；check0；9文件无越界；非阻塞为附件同名覆盖边界"
+      "note": "复核通过：5/5；export8；全量core测试；bindings无漂移；check0；9文件无越界；非阻塞为附件同名覆盖边界",
+      "parent": "N12"
     },
     {
       "id": "N35",
@@ -903,7 +904,8 @@
       ],
       "accept": "cargo test -p znotes-core --test whiteboard && pnpm --filter @znotes/desktop exec vitest run src/lib/features/whiteboard",
       "commit": "5b6315c",
-      "note": "复核通过（三轮）：白板章节锚点 + IPC 挂载 + 拖拽落库 + 文档限制；whiteboard 17 / 168 前端"
+      "note": "复核通过（三轮）：白板章节锚点 + IPC 挂载 + 拖拽落库 + 文档限制；whiteboard 17 / 168 前端",
+      "parent": "N13"
     },
     {
       "id": "N36",
@@ -923,7 +925,8 @@
       ],
       "accept": "cargo test -p znotes-core --test node_type && pnpm --filter @znotes/desktop exec vitest run src/lib/features/notetypes",
       "commit": "c5ad90a",
-      "note": "复核通过：多类型笔记与切换；node_type 9 / 前端 20。缺口：无 IPC、NoteTypeMenu 未挂载（并入 N84）"
+      "note": "复核通过：多类型笔记与切换；node_type 9 / 前端 20。缺口：无 IPC、NoteTypeMenu 未挂载（并入 N84）",
+      "parent": "N8"
     },
     {
       "id": "N37",
@@ -974,7 +977,8 @@
       ],
       "accept": "cargo test -p znotes-sync --features share && pnpm --filter @znotes/desktop exec vitest run src/lib/features/share",
       "commit": "",
-      "note": "派发执行代理（工作树 task/N38）"
+      "note": "派发执行代理（工作树 task/N38）",
+      "parent": "N29"
     },
     {
       "id": "N39",
@@ -1038,7 +1042,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell && pnpm --filter @znotes/desktop check && pnpm --filter @znotes/desktop exec vite build",
       "commit": "40e731c",
-      "note": "复核通过：紧凑48px、刷新保持展开；vitest64/check/build 0"
+      "note": "复核通过：紧凑48px、刷新保持展开；vitest64/check/build 0",
+      "parent": "N3"
     },
     {
       "id": "N42",
@@ -1058,7 +1063,8 @@
       ],
       "accept": "cargo metadata --no-deps --format-version 1 >/dev/null && pnpm --filter @znotes/desktop exec vite build",
       "commit": "a71b25f",
-      "note": "复核通过：default-run 与 bin 名一致，ubuntu 依赖集合与 job 顺序正确；ubuntu 侧为静态核对"
+      "note": "复核通过：default-run 与 bin 名一致，ubuntu 依赖集合与 job 顺序正确；ubuntu 侧为静态核对",
+      "parent": "N5"
     },
     {
       "id": "N43",
@@ -1093,7 +1099,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/palette && pnpm --filter @znotes/desktop exec vite build",
       "commit": "c63d968",
-      "note": "复核通过（四轮）：九项接线 + 安全校验 + 退出路径统一；143/904 测试、主 chunk 44.15KB。残余（持久失败无放弃出口、UNC 用例名不副实）转 N64"
+      "note": "复核通过（四轮）：九项接线 + 安全校验 + 退出路径统一；143/904 测试、主 chunk 44.15KB。残余（持久失败无放弃出口、UNC 用例名不副实）转 N64",
+      "parent": "N55"
     },
     {
       "id": "N44",
@@ -1139,7 +1146,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec vite build",
       "commit": "ce4d7bb",
-      "note": "复核通过（三轮）：文件选择器缺陷已修并有真实行为测试；noteDir/openUrl/Markdown 往返归入 N43/N48"
+      "note": "复核通过（三轮）：文件选择器缺陷已修并有真实行为测试；noteDir/openUrl/Markdown 往返归入 N43/N48",
+      "parent": "N16"
     },
     {
       "id": "N46",
@@ -1162,7 +1170,8 @@
       ],
       "accept": "node scripts/bench-size.mjs --bundle target/release-measure/release/bundle/nsis && cargo metadata --no-deps --format-version 1 >/dev/null",
       "commit": "bfdf308",
-      "note": "复核通过：ubuntu 固定 24.04、DEBIAN_FRONTEND、删除冗余分支；bench-size 实测安装包 2.15MiB"
+      "note": "复核通过：ubuntu 固定 24.04、DEBIAN_FRONTEND、删除冗余分支；bench-size 实测安装包 2.15MiB",
+      "parent": "N42"
     },
     {
       "id": "N47",
@@ -1185,7 +1194,8 @@
       ],
       "accept": "cargo test -p znotes-core --features ocr --test ocr && pnpm --filter @znotes/desktop exec vitest run src/lib/features/attachments",
       "commit": "ee70bea",
-      "note": "复核通过（两轮）：OCR 文本可搜、引擎失败不再伪装成功；ocr 13 / search_fts 26 / attachments 26。遗留：搜索面板命中标签未区分「附件」（并入 N72）"
+      "note": "复核通过（两轮）：OCR 文本可搜、引擎失败不再伪装成功；ocr 13 / search_fts 26 / attachments 26。遗留：搜索面板命中标签未区分「附件」（并入 N72）",
+      "parent": "N37"
     },
     {
       "id": "N48",
@@ -1218,7 +1228,8 @@
       ],
       "accept": "cargo test -p znotes-core --test md_parse && cargo test -p znotes-core --test attachments && pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor",
       "commit": "4a449a3",
-      "note": "复核通过（三轮）：note_directory 命令 + 标准 Markdown 往返 + 尖括号规则；caption 与 editor schema 桥接留后续"
+      "note": "复核通过（三轮）：note_directory 命令 + 标准 Markdown 往返 + 尖括号规则；caption 与 editor schema 桥接留后续",
+      "parent": "N12"
     },
     {
       "id": "N49",
@@ -1238,7 +1249,8 @@
       ],
       "accept": "node scripts/bench-size.mjs --bundle target/release-measure/release/bundle/nsis --require-installer",
       "commit": "17c2197",
-      "note": "复核通过：门禁由静默 skip 改为 fail-closed；JSON 向后兼容；新增字段与语义变更已备案"
+      "note": "复核通过：门禁由静默 skip 改为 fail-closed；JSON 向后兼容；新增字段与语义变更已备案",
+      "parent": "N46"
     },
     {
       "id": "N50",
@@ -1281,7 +1293,8 @@
       ],
       "accept": "pnpm test:scripts && PYTHONUTF8=1 python -c \"import yaml;yaml.safe_load(open('.github/workflows/ci.yml'))\"",
       "commit": "59f4738",
-      "note": "复核通过；收口修复 59f4738（文档归因 + 显式测试路径，缺文件时 node --test exit 1）"
+      "note": "复核通过；收口修复 59f4738（文档归因 + 显式测试路径，缺文件时 node --test exit 1）",
+      "parent": "N49"
     },
     {
       "id": "N52",
@@ -1355,7 +1368,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "d4cbeaa",
-      "note": "复核通过（四轮）：caption 桥接 + 序列化固定点；504/868 测试全绿。残留（死联合成员、块间距规范化）为非阻塞"
+      "note": "复核通过（四轮）：caption 桥接 + 序列化固定点；504/868 测试全绿。残留（死联合成员、块间距规范化）为非阻塞",
+      "parent": "N45"
     },
     {
       "id": "N55",
@@ -1386,7 +1400,8 @@
       ],
       "accept": "cargo test -p znotes-core --test note_save && cargo test -p znotes-core --test trash && cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "6b5532f",
-      "note": "复核通过（两轮）：打开笔记库 + 保存正文 + 链接重建 + DTO 完整；13/230 测试全绿。残余（reindex 失败静默、props 不校验）非阻塞"
+      "note": "复核通过（两轮）：打开笔记库 + 保存正文 + 链接重建 + DTO 完整；13/230 测试全绿。残余（reindex 失败静默、props 不校验）非阻塞",
+      "parent": "N48"
     },
     {
       "id": "N56",
@@ -1568,7 +1583,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor/blocks && cargo test -p znotes-core --test note_save",
       "commit": "60f7c14",
-      "note": "复核通过：块树重建 13 测试 + shell 90；与 md 序列化差异仅一次性规范化。建议补围栏用例、linksApi 预览仍假设一块=全文（另开 N72）"
+      "note": "复核通过：块树重建 13 测试 + shell 90；与 md 序列化差异仅一次性规范化。建议补围栏用例、linksApi 预览仍假设一块=全文（另开 N72）",
+      "parent": "N55"
     },
     {
       "id": "N64",
@@ -1617,7 +1633,8 @@
       ],
       "accept": "cargo test -p znotes-core --test trash && cargo test -p znotes-core --test attachment_manage",
       "commit": "46538ac",
-      "note": "复核通过：软删期附件不再误判、清理去重、子树恢复原样；17/16/284 测试全绿。缺两条回归（purge 后清理、真实 spawn）记为后续"
+      "note": "复核通过：软删期附件不再误判、清理去重、子树恢复原样；17/16/284 测试全绿。缺两条回归（purge 后清理、真实 spawn）记为后续",
+      "parent": "N44"
     },
     {
       "id": "N66",
@@ -1711,7 +1728,8 @@
       ],
       "accept": "cargo test -p znotes-server && cargo test -p znotes-sync",
       "commit": "8f36897",
-      "note": "复核通过（六项）：不可解密/版本保留回滚/归属 HTTP+WS/一次性信封/验收/范围；残留：不存在 id 的 200 与已占用 id 的 404 差异属上游建文档语义"
+      "note": "复核通过（六项）：不可解密/版本保留回滚/归属 HTTP+WS/一次性信封/验收/范围；残留：不存在 id 的 200 与已占用 id 的 404 差异属上游建文档语义",
+      "parent": "N31"
     },
     {
       "id": "N70",
@@ -1730,7 +1748,8 @@
       ],
       "accept": "",
       "commit": "",
-      "note": "图外任务（用户新需求）"
+      "note": "图外任务（用户新需求）",
+      "parent": "N69"
     },
     {
       "id": "N71",
@@ -1751,7 +1770,8 @@
       ],
       "accept": "",
       "commit": "",
-      "note": "图外任务（用户新需求）"
+      "note": "图外任务（用户新需求）",
+      "parent": "N68"
     },
     {
       "id": "N72",
@@ -1772,7 +1792,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/links src/lib/features/search && cargo test -p znotes-core --test search_fts",
       "commit": "b123c8f",
-      "note": "复核通过：安全高亮与链接预览；links+search 51 / search_fts 26。已知展示级瑕疵：正文成对 [ ] 会被误当标记（原 tolerant 设计）"
+      "note": "复核通过：安全高亮与链接预览；links+search 51 / search_fts 26。已知展示级瑕疵：正文成对 [ ] 会被误当标记（原 tolerant 设计）",
+      "parent": "N67"
     },
     {
       "id": "N73",
@@ -1840,7 +1861,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/tags src/lib/features/links && pnpm --filter @znotes/desktop exec vite build",
       "commit": "97030b1",
-      "note": "复核通过（两轮）：右侧详情栏 + 思维导图；164/1117 测试、主 chunk 50.57KB。残留（筛选跨库残留、打开被筛掉的笔记无高亮、端到端 dom 测试）转 N81"
+      "note": "复核通过（两轮）：右侧详情栏 + 思维导图；164/1117 测试、主 chunk 50.57KB。残留（筛选跨库残留、打开被筛掉的笔记无高亮、端到端 dom 测试）转 N81",
+      "parent": "N43"
     },
     {
       "id": "N76",
@@ -1861,7 +1883,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor src/lib/features/links && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "14245f2",
-      "note": "复核通过（两轮）：[[ 补全 + 悬停命中；636/1099 测试、首屏 49.93KB。时序打磨（持续移动不关、跨链接残留、坐标边界测试）转 N80"
+      "note": "复核通过（两轮）：[[ 补全 + 悬停命中；636/1099 测试、首屏 49.93KB。时序打磨（持续移动不关、跨链接残留、坐标边界测试）转 N80",
+      "parent": "N17"
     },
     {
       "id": "N77",
@@ -1882,7 +1905,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/shell src/lib/features/editor/autosave",
       "commit": "a72bd48",
-      "note": "复核通过：关闭窗口不再静默丢编辑；140/1402 测试、svelte-check 0"
+      "note": "复核通过：关闭窗口不再静默丢编辑；140/1402 测试、svelte-check 0",
+      "parent": "N56"
     },
     {
       "id": "N78",
@@ -1906,7 +1930,8 @@
       ],
       "accept": "cargo test -p znotes-core --test seed && cargo test -p znotes-core",
       "commit": "74a4665",
-      "note": "复核通过（两轮）：欢迎与教程种子；8/294 测试。遗留：欢迎页写「可整库导出/导入」但目前无 UI 入口 → N82；30 天清扫后仍可能重播（文档需收敛措辞）"
+      "note": "复核通过（两轮）：欢迎与教程种子；8/294 测试。遗留：欢迎页写「可整库导出/导入」但目前无 UI 入口 → N82；30 天清扫后仍可能重播（文档需收敛措辞）",
+      "parent": "N55"
     },
     {
       "id": "N79",
@@ -1928,7 +1953,8 @@
       ],
       "accept": "cargo test -p znotes-core",
       "commit": "4657fbd",
-      "note": "复核通过（两轮）：行内标签与面板标签共存；tags 20 / core 397 / editor 683"
+      "note": "复核通过（两轮）：行内标签与面板标签共存；tags 20 / core 397 / editor 683",
+      "parent": "N18"
     },
     {
       "id": "N80",
@@ -1998,7 +2024,8 @@
       ],
       "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/export src/lib/features/palette && pnpm --filter @znotes/desktop exec svelte-check --tsconfig ./tsconfig.json",
       "commit": "10f45a6",
-      "note": "复核通过（两轮）：导出导入入口 + 可取消 + 路径护栏；未做：导出目标==vault 根的保护（风险低，记为后续）"
+      "note": "复核通过（两轮）：导出导入入口 + 可取消 + 路径护栏；未做：导出目标==vault 根的保护（风险低，记为后续）",
+      "parent": "N34"
     },
     {
       "id": "N83",
@@ -2021,7 +2048,8 @@
       ],
       "accept": "cargo test -p znotes-core --test sync_state && pnpm --filter @znotes/desktop exec vitest run src/lib/features/sync && cargo test -p znotes-server",
       "commit": "6534f71",
-      "note": "复核通过：同步传输接通并挂界面；22/130/6 测试。缺口：远端回灌→SQLite→emit 全链路无自动化测试（仅代码审查），记入后续打磨"
+      "note": "复核通过：同步传输接通并挂界面；22/130/6 测试。缺口：远端回灌→SQLite→emit 全链路无自动化测试（仅代码审查），记入后续打磨",
+      "parent": "N30"
     },
     {
       "id": "N84",
