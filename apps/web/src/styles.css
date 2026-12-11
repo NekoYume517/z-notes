@@ -1,35 +1,15 @@
-:root {
-  font-family:
-    'Segoe UI',
-    'PingFang SC',
-    'Microsoft YaHei',
-    system-ui,
-    sans-serif;
-  color: #1f2328;
-  background: #f7f7f5;
-}
-
-html,
-body,
-#app {
-  height: 100%;
-  margin: 0;
-}
-
-body {
-  -webkit-font-smoothing: antialiased;
-}
+@import '../../desktop/src/styles/global.css';
 
 .boot {
   display: grid;
   place-items: center;
   height: 100%;
-  color: #6b7280;
+  color: var(--color-text-muted);
   font-size: 14px;
 }
 
 .boot-error {
   max-width: 32rem;
   padding: 1rem;
-  color: #b3261e;
+  color: var(--color-danger);
 }

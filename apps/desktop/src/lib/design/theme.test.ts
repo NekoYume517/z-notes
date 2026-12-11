@@ -242,9 +242,16 @@ describe('applying a theme', () => {
 });
 
 describe('initTheme', () => {
+  it('starts on light for a fresh profile even on a dark OS', () => {
+    installMatchMedia({ [SYSTEM_DARK_QUERY]: true });
+    const controller = initTheme({ storage: createStorage() });
+    expect(controller.getPreference()).toBe('light');
+    expect(controller.getResolved()).toBe('light');
+    controller.destroy();
+  });
   it('follows OS changes while the preference is system', () => {
     const media = installMatchMedia({ [SYSTEM_DARK_QUERY]: true });
-    const storage = createStorage();
+    const storage = createStorage({ [THEME_STORAGE_KEY]: 'system' });
     const controller = initTheme({ storage });
 
     expect(controller.getPreference()).toBe('system');
@@ -277,7 +284,7 @@ describe('initTheme', () => {
 
   it('releases the listener on destroy', () => {
     const media = installMatchMedia({ [SYSTEM_DARK_QUERY]: false });
-    const controller = initTheme({ storage: createStorage() });
+    const controller = initTheme({ storage: createStorage({ [THEME_STORAGE_KEY]: 'system' }) });
     controller.destroy();
 
     media.get(SYSTEM_DARK_QUERY)?.emit(true);
@@ -337,22 +344,22 @@ describe('design tokens', () => {
 
     expect(css).toContain("html[data-theme='dark']");
     expect(css).toContain("html[data-theme='light']");
-    expect(css).toContain('@media (prefers-color-scheme: dark)');
+    expect(css).toMatch(/:root,\s*html\[data-theme='light'\]/);
   });
 
-  it('uses an 8pt grid and 6/10 radius', () => {
-    expect(css).toMatch(/--grid-unit:\s*8px/i);
+  it('uses a 4px grid and 8/12 radius', () => {
+    expect(css).toMatch(/--grid-unit:\s*4px/i);
     expect(css).toMatch(/--space-2:\s*8px/i);
     expect(css).toMatch(/--space-4:\s*16px/i);
     expect(css).toMatch(/--space-8:\s*48px/i);
-    expect(css).toMatch(/--radius-sm:\s*6px/i);
-    expect(css).toMatch(/--radius-md:\s*10px/i);
+    expect(css).toMatch(/--radius-sm:\s*8px/i);
+    expect(css).toMatch(/--radius-md:\s*12px/i);
   });
 
-  it('uses 120–240ms motion with the shared easing', () => {
+  it('uses 120–200ms motion with the shared easing', () => {
     expect(css).toMatch(/--duration-fast:\s*120ms/i);
     expect(css).toMatch(/--duration-base:\s*160ms/i);
-    expect(css).toMatch(/--duration-slow:\s*240ms/i);
+    expect(css).toMatch(/--duration-slow:\s*200ms/i);
     expect(css).toContain('cubic-bezier(0.2, 0, 0, 1)');
   });
 

@@ -108,6 +108,7 @@
   let readOnly = $state(false);
 
   const sections = $derived(sectionsOf(markdown));
+  const needsSections = $derived(!sections.some((section) => section.level > 0));
   const cards: Card[] = $derived(buildCards(sections, placements, { persisted: stored }));
 
   // Non-reactive runtime state: the gesture in progress and the element map.
@@ -323,6 +324,7 @@
 
   function handleSurfacePointerDown(event: PointerEvent): void {
     if (event.button !== 0 && event.button !== 1) return;
+    if (event.target instanceof Element && event.target.closest('.whiteboard-guide')) return;
     const point = pointOf(event);
     stage?.setPointerCapture?.(event.pointerId);
     if (event.shiftKey || event.button === 1) {
@@ -689,8 +691,13 @@
           白板加载失败：{error}
         {/if}
       </p>
-    {:else if cards.length === 0}
-      <p class="whiteboard-state">这篇笔记还没有章节，先在编辑器里写点内容。</p>
+    {:else if needsSections}
+      <div class="whiteboard-guide">
+        <p>正文的每个章节会变成卡片。</p>
+        {#if onswitch}
+          <button type="button" onclick={onswitch}>返回正文添加标题</button>
+        {/if}
+      </div>
     {/if}
   </div>
 
@@ -877,6 +884,34 @@
     background: var(--color-accent-soft, rgba(59, 130, 246, 0.16));
     pointer-events: none;
   }
+
+  .whiteboard-guide {
+    position: absolute;
+    inset-inline: var(--space-3);
+    inset-block-end: var(--space-3);
+    margin-inline: auto;
+    width: fit-content;
+    max-width: calc(100% - 2 * var(--space-3));
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    color: var(--color-text);
+    box-shadow: var(--shadow-sm);
+    text-align: center;
+  }
+
+  .whiteboard-guide p { margin: 0 0 var(--space-2); }
+
+  .whiteboard-guide button {
+    min-height: var(--control-height-sm);
+    padding-inline: var(--space-3);
+    border-radius: var(--radius-control);
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
+  }
+
+  .whiteboard-guide button:hover { background: var(--color-accent-hover); }
 
   .whiteboard-state {
     position: absolute;

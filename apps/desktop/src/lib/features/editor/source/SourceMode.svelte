@@ -460,7 +460,7 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
-    background: var(--color-bg);
+    background: var(--color-surface);
     color: var(--color-text);
   }
 
@@ -549,7 +549,7 @@
   }
 
   .toolbar {
-    display: flex;
+    display: none;
     align-items: center;
     gap: var(--space-2);
     padding: var(--space-1) var(--space-2);

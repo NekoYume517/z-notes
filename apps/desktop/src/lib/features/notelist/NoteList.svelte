@@ -806,17 +806,24 @@
   }
 
   .actions {
+    position: absolute;
+    inset-inline-end: var(--space-2);
     visibility: hidden;
     display: flex;
+    background: var(--color-surface);
+    border-radius: var(--radius-control);
+    box-shadow: var(--shadow-sm);
     flex: none;
     gap: var(--space-1);
   }
 
-  .row:hover .actions {
+  .row:hover .actions, .row:focus-within .actions {
     visibility: visible;
   }
 
   .actions button {
+    min-height: var(--control-height-sm);
+    border-radius: var(--radius-control);
     padding: 0 var(--space-1);
     border: 0;
     background: transparent;

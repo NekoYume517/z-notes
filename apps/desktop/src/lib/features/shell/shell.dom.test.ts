@@ -232,9 +232,11 @@ describe('AppShell share entry wiring', () => {
     expect(APP_SHELL_SOURCE).toContain('unlistenSyncStatus?.()');
   });
 
-  it('lets both headers wrap so the extra action cannot overflow a narrow pane', () => {
-    expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-header\s/)).toContain('flex-wrap: wrap');
-    expect(cssRuleBody(APP_SHELL_SOURCE, /\.whiteboard-header\s/)).toContain('flex-wrap: wrap');
+  it('keeps note actions reachable without clipping the share popover', () => {
+    const editorHeader = cssRuleBody(APP_SHELL_SOURCE, /\.editor-header\s/);
+    expect(editorHeader).toContain('flex-wrap: wrap');
+    expect(editorHeader).not.toContain('overflow-x: auto');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.whiteboard-header\s/)).toContain('display: flex');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-title\s/)).toContain('min-width: 0');
   });
 });

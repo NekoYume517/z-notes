@@ -113,6 +113,7 @@
   // N86: real-time collaboration. The session owns the socket, the presence
   // mirror and the comment replica; this component feeds it the local
   // selection (as ProseMirror positions) and renders what comes back.
+  import { ICONS, type IconName } from '../../design/icon/icons';
   import RemoteCursors from '../collab/RemoteCursors.svelte';
   import CommentThreads from '../collab/CommentThreads.svelte';
   import { CollabSession, type CollabRoomConfig } from '../collab/collabSession';
@@ -128,6 +129,7 @@
   } from '../collab/cursorAnchor';
   import {
     collabStateLabel,
+    presenceSummary,
     type CollabState,
     type CommentThread,
     type Presence,
@@ -459,8 +461,7 @@
   }
 
   interface ToolbarItem {
-    key: string;
-    glyph: string;
+    key: IconName;
     label: string;
     run: () => void;
     active?: () => boolean;
@@ -804,37 +805,34 @@
     if (tagMenu.open) tagController?.close();
   }
 
-  const toolbarGroups: ToolbarItem[][] = [
-    [
-      { key: 'undo', glyph: '↶', label: '撤销 (Ctrl+Z)', run: () => exec(undo) },
-      { key: 'redo', glyph: '↷', label: '重做 (Ctrl+Shift+Z)', run: () => exec(redo) },
-    ],
-    [
-      { key: 'h1', glyph: 'H1', label: '标题 1', run: () => exec(setHeading(editorSchema, 1)), active: () => active.h1 === true },
-      { key: 'h2', glyph: 'H2', label: '标题 2', run: () => exec(setHeading(editorSchema, 2)), active: () => active.h2 === true },
-      { key: 'h3', glyph: 'H3', label: '标题 3', run: () => exec(setHeading(editorSchema, 3)), active: () => active.h3 === true },
-    ],
-    [
-      { key: 'bold', glyph: 'B', label: '粗体 (Ctrl+B)', run: () => exec(toggleBold(editorSchema)), active: () => active.bold === true },
-      { key: 'italic', glyph: 'I', label: '斜体 (Ctrl+I)', run: () => exec(toggleItalic(editorSchema)), active: () => active.italic === true },
-      { key: 'strike', glyph: 'S', label: '删除线 (Ctrl+U)', run: () => exec(toggleStrike(editorSchema)), active: () => active.strike === true },
-      { key: 'inlinecode', glyph: '`', label: '行内代码', run: () => exec(toggleInlineCode(editorSchema)), active: () => active.code === true },
-    ],
-    [
-      { key: 'codeblock', glyph: '</>', label: '代码块', run: () => exec(toggleCodeBlock(editorSchema)), active: () => active.codeblock === true },
-      { key: 'quote', glyph: '❝', label: '引用', run: () => exec(toggleBlockquote(editorSchema)), active: () => active.blockquote === true },
-    ],
-    [
-      { key: 'ordered', glyph: '1.', label: '有序列表', run: () => exec(toggleOrderedList(editorSchema)), active: () => active.ordered === true },
-      { key: 'bullet', glyph: '•', label: '无序列表', run: () => exec(toggleBulletList(editorSchema)), active: () => active.bullet === true },
-      { key: 'task', glyph: '☑', label: '任务列表', run: () => exec(toggleTaskList(editorSchema)), active: () => active.task === true },
-    ],
-    [
-      { key: 'table', glyph: '▦', label: '表格', run: () => exec(insertTable(editorSchema)) },
-      { key: 'hr', glyph: '—', label: '分割线', run: () => exec(insertHr(editorSchema)) },
-      { key: 'link', glyph: '🔗', label: '链接 (Ctrl+K)', run: runLink, active: () => active.link === true },
-      { key: 'attachment', glyph: '📎', label: '附件', run: pickAttachment },
-    ],
+  const toolbarGroups: { label: string; items: ToolbarItem[] }[] = [
+    { label: '文本样式', items: [
+      { key: 'undo', label: '撤销 (Ctrl+Z)', run: () => exec(undo) },
+      { key: 'redo', label: '重做 (Ctrl+Shift+Z)', run: () => exec(redo) },
+
+      { key: 'h1', label: '标题 1', run: () => exec(setHeading(editorSchema, 1)), active: () => active.h1 === true },
+      { key: 'h2', label: '标题 2', run: () => exec(setHeading(editorSchema, 2)), active: () => active.h2 === true },
+      { key: 'h3', label: '标题 3', run: () => exec(setHeading(editorSchema, 3)), active: () => active.h3 === true },
+
+      { key: 'bold', label: '粗体 (Ctrl+B)', run: () => exec(toggleBold(editorSchema)), active: () => active.bold === true },
+      { key: 'italic', label: '斜体 (Ctrl+I)', run: () => exec(toggleItalic(editorSchema)), active: () => active.italic === true },
+      { key: 'strike', label: '删除线 (Ctrl+U)', run: () => exec(toggleStrike(editorSchema)), active: () => active.strike === true },
+      { key: 'inlinecode', label: '行内代码', run: () => exec(toggleInlineCode(editorSchema)), active: () => active.code === true },
+
+      { key: 'codeblock', label: '代码块', run: () => exec(toggleCodeBlock(editorSchema)), active: () => active.codeblock === true },
+      { key: 'quote', label: '引用', run: () => exec(toggleBlockquote(editorSchema)), active: () => active.blockquote === true },
+    ] },
+    { label: '列表', items: [
+      { key: 'ordered', label: '有序列表', run: () => exec(toggleOrderedList(editorSchema)), active: () => active.ordered === true },
+      { key: 'bullet', label: '无序列表', run: () => exec(toggleBulletList(editorSchema)), active: () => active.bullet === true },
+      { key: 'task', label: '任务列表', run: () => exec(toggleTaskList(editorSchema)), active: () => active.task === true },
+    ] },
+    { label: '插入', items: [
+      { key: 'table', label: '表格', run: () => exec(insertTable(editorSchema)) },
+      { key: 'hr', label: '分割线', run: () => exec(insertHr(editorSchema)) },
+      { key: 'link', label: '链接 (Ctrl+K)', run: runLink, active: () => active.link === true },
+      { key: 'attachment', label: '附件', run: pickAttachment },
+    ] },
   ];
 
   /**
@@ -843,6 +841,10 @@
    * keep outline navigation without reaching into ProseMirror itself.
    */
   /** Push a session snapshot into the reactive mirrors. */
+  export function onlinePeople(): string {
+    return collabPresence.length ? presenceSummary(collabPresence) : "";
+  }
+
   function applyCollabSnapshot(session: CollabSession): void {
     const snapshot = session.snapshot;
     collabPresence = snapshot.presence.slice();
@@ -1287,15 +1289,21 @@
   });
 </script>
 
+{#snippet toolIcon(name: IconName)}
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+    {#each ICONS[name].paths as path}
+      <path d={path} />
+    {/each}
+  </svg>
+{/snippet}
+
 <svelte:window onpointerdown={onWindowPointerDown} />
 
 <div class="znote-editor" bind:this={rootEl} data-linkready={linkReady ? 'true' : 'false'} data-tagready={tagReady ? 'true' : 'false'}>
   <div class="znote-toolbar" role="toolbar" aria-label="格式工具栏">
-    {#each toolbarGroups as group, groupIndex}
-      {#if groupIndex > 0}
-        <span class="znote-toolbar-divider" aria-hidden="true"></span>
-      {/if}
-      {#each group as item (item.key)}
+    {#each toolbarGroups as group (group.label)}
+      <div class="znote-tool-group" role="group" aria-label={group.label}>
+      {#each group.items as item (item.key)}
         <button
           type="button"
           class="znote-tool"
@@ -1306,11 +1314,12 @@
           title={item.label}
           disabled={collabSession !== null && collabRole === 'read'}
           onclick={item.run}
-        >{item.glyph}</button>
+        >{@render toolIcon(item.key)}</button>
       {/each}
+      </div>
     {/each}
     {#if collabSession}
-      <span class="znote-toolbar-divider" aria-hidden="true"></span>
+      <div class="znote-tool-group" role="group" aria-label="评论">
       {#if collabCanComment}
         <button
           type="button"
@@ -1319,7 +1328,7 @@
           aria-label="添加评论"
           title="添加评论"
           onclick={() => void addCommentAtSelection()}
-        >💬＋</button>
+        >{@render toolIcon('comment-add')}</button>
       {/if}
       <button
         type="button"
@@ -1329,7 +1338,8 @@
         aria-pressed={collabPanelOpen}
         title="评论"
         onclick={toggleCommentPanel}
-      >💬<span class="comment-count">{collabThreads.length}</span></button>
+      >{@render toolIcon('comment')}{#if collabThreads.length}<span class="comment-count">{collabThreads.length}</span>{/if}</button>
+      </div>
     {/if}
   </div>
 
@@ -1385,6 +1395,10 @@
     </div>
   {/if}
 
+  {#if collabStateValue === 'offline' || collabStateValue === 'connecting' || collabStateValue === 'error'}
+    <div class="collab-reconnect" role="status" data-collab-state={collabStateValue}>{collabStatusLabel}</div>
+  {/if}
+
   <section
     class="znote-surface"
     bind:this={mountEl}
@@ -1394,9 +1408,6 @@
 
   {#if collabSession}
     <div class="znote-collab" aria-live="polite">
-      {#if collabStateValue === 'offline' || collabStateValue === 'connecting' || collabStateValue === 'error'}
-        <div class="collab-reconnect" data-collab-state={collabStateValue}>{collabStatusLabel}</div>
-      {/if}
       {#key collabTick}
         <RemoteCursors presence={collabPresence} positions={remotePoint} />
         {#each collabThreads as thread (thread.root.id)}
@@ -1533,7 +1544,7 @@
     height: 100%;
     min-height: 0;
     position: relative;
-    background: var(--color-bg);
+    background: var(--color-surface);
     color: var(--color-text);
     font-family: var(--font-sans);
   }
@@ -1545,19 +1556,10 @@
     z-index: 20;
   }
 
-  /* Keep the "who is online" rail in a corner instead of over the first line. */
-  .znote-collab :global(.presence-rail) {
-    position: absolute;
-    top: var(--space-2);
-    right: var(--space-2);
-    align-items: flex-end;
-  }
+  .znote-collab :global(.presence-rail) { display: none; }
 
   .collab-reconnect {
-    position: absolute;
-    top: var(--space-2);
-    left: 50%;
-    transform: translateX(-50%);
+    flex: none;
     padding: var(--space-1) var(--space-2);
     border-radius: var(--radius-control);
     background: var(--color-warning-soft, #fef3c7);
@@ -1596,7 +1598,7 @@
     overflow-y: auto;
     padding: var(--space-3);
     border-left: var(--border-width) solid var(--color-border);
-    background: var(--color-bg);
+    background: var(--color-surface);
   }
 
   .comment-count {
@@ -1607,26 +1609,37 @@
 
   .znote-toolbar {
     display: flex;
-    flex-wrap: wrap;
+    flex: none;
+    overflow-x: auto;
     align-items: center;
     gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
+    padding: var(--space-1) var(--writing-gutter);
     border-bottom: var(--border-width) solid var(--color-border);
     background: var(--color-surface);
   }
 
-  .znote-toolbar-divider {
-    width: var(--border-width);
-    align-self: stretch;
-    margin: var(--space-1) var(--space-1);
-    background: var(--color-border);
+  .znote-tool-group {
+    display: flex;
+    flex: none;
+    align-items: center;
+  }
+
+  .znote-tool-group + .znote-tool-group {
+    padding-inline-start: var(--space-1);
+    border-inline-start: var(--border-width) solid var(--color-border);
+  }
+
+  .znote-tool svg {
+    width: var(--text-lg);
+    height: var(--text-lg);
   }
 
   .znote-tool {
+    flex: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: var(--control-height-md);
+    min-width: calc(var(--control-height-sm) - var(--space-1));
     height: var(--control-height-md);
     padding: 0 var(--space-1);
     border: var(--border-width) solid transparent;
@@ -1643,7 +1656,9 @@
       border-color var(--duration-fast) var(--ease-standard);
   }
 
-  .znote-tool:hover {
+  .znote-tool:disabled { opacity: 0.5; }
+
+  .znote-tool:not(:disabled):hover {
     background: var(--color-surface-muted);
     color: var(--color-text);
   }
@@ -1680,51 +1695,51 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
-    padding: var(--space-5) var(--space-6);
+    padding: var(--space-5) var(--writing-gutter) var(--space-9);
+    scrollbar-gutter: stable;
   }
 
-  .znote-surface :global(.ProseMirror) {
-    min-height: 100%;
+  .znote-surface:global(.ProseMirror) {
     outline: none;
     caret-color: var(--color-accent);
     color: var(--color-text);
     font-family: var(--font-sans);
-    font-size: var(--text-md);
+    font-size: var(--text-lg);
     line-height: var(--line-relaxed);
+    overflow-wrap: anywhere;
   }
 
-  .znote-surface :global(.ProseMirror > * + *) {
-    margin-top: var(--space-3);
+  .znote-surface :global(> *) {
+    max-inline-size: var(--reading-width);
+    margin-block: 0 var(--space-3);
   }
 
-  .znote-surface :global(.ProseMirror h1) {
+  .znote-surface :global(h1) {
     font-size: var(--text-2xl);
     font-weight: var(--weight-semibold);
     line-height: var(--line-tight);
   }
 
-  .znote-surface :global(.ProseMirror h2) {
+  .znote-surface :global(h2) {
     font-size: var(--text-xl);
     font-weight: var(--weight-semibold);
     line-height: var(--line-tight);
   }
 
-  .znote-surface :global(.ProseMirror h3) {
+  .znote-surface :global(h3) {
     font-size: var(--text-lg);
     font-weight: var(--weight-semibold);
     line-height: var(--line-tight);
   }
 
-  .znote-surface :global(.ProseMirror p) {
-    margin: 0;
-  }
+  .znote-surface :global(li p) { margin: 0; }
 
-  .znote-surface :global(.ProseMirror a) {
+  .znote-surface :global(a) {
     color: var(--color-accent);
     text-decoration: underline;
   }
 
-  .znote-surface :global(.ProseMirror code) {
+  .znote-surface :global(code) {
     padding: 0 var(--space-1);
     border-radius: var(--radius-sm);
     background: var(--color-surface-muted);
@@ -1733,7 +1748,7 @@
     font-size: var(--text-sm);
   }
 
-  .znote-surface :global(.ProseMirror pre) {
+  .znote-surface :global(pre) {
     overflow-x: auto;
     padding: var(--space-3);
     border: var(--border-width) solid var(--color-border);
@@ -1743,48 +1758,58 @@
     font-size: var(--text-sm);
   }
 
-  .znote-surface :global(.ProseMirror pre code) {
+  .znote-surface :global(pre code) {
     padding: 0;
     background: transparent;
     font-size: inherit;
   }
 
-  .znote-surface :global(.ProseMirror blockquote) {
+  .znote-surface :global(blockquote) {
     margin: 0;
     padding-left: var(--space-3);
     border-left: var(--border-width) solid var(--color-border-strong);
     color: var(--color-text-muted);
   }
 
-  .znote-surface :global(.ProseMirror ul),
-  .znote-surface :global(.ProseMirror ol) {
+  .znote-surface :global(ul),
+  .znote-surface :global(ol) {
     margin: 0;
     padding-left: var(--space-5);
   }
 
-  .znote-surface :global(.ProseMirror hr) {
+  .znote-surface :global(ul) { list-style: disc; }
+  .znote-surface :global(ol) { list-style: decimal; }
+
+  .znote-surface:global([contenteditable="true"]) :global(p:only-child:has(> br.ProseMirror-trailingBreak:only-child)::before) {
+    content: "从这里开始写…";
+    position: absolute;
+    color: var(--color-text-subtle);
+    pointer-events: none;
+  }
+
+  .znote-surface :global(hr) {
     border: 0;
     border-top: var(--border-width) solid var(--color-border);
   }
 
-  .znote-surface :global(.ProseMirror img) {
+  .znote-surface :global(img) {
     max-width: 100%;
     border-radius: var(--radius-card);
   }
 
-  .znote-surface :global(.ProseMirror table) {
+  .znote-surface :global(table) {
     width: 100%;
     border-collapse: collapse;
   }
 
-  .znote-surface :global(.ProseMirror th),
-  .znote-surface :global(.ProseMirror td) {
+  .znote-surface :global(th),
+  .znote-surface :global(td) {
     padding: var(--space-1) var(--space-2);
     border: var(--border-width) solid var(--color-border);
     text-align: left;
   }
 
-  .znote-surface :global(.ProseMirror th) {
+  .znote-surface :global(th) {
     background: var(--color-surface-muted);
     font-weight: var(--weight-semibold);
   }

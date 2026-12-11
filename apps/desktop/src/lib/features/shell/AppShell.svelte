@@ -389,7 +389,6 @@
   type DetailTab = 'outline' | 'backlinks' | 'tags';
   const DETAIL_STORAGE_KEY = 'znotes.layout.detail';
   /** Below this viewport width the detail drawer starts collapsed. */
-  const DETAIL_COLLAPSE_BREAKPOINT = 960;
   const DETAIL_TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
     { id: 'outline', label: '大纲' },
     { id: 'backlinks', label: '反链' },
@@ -483,13 +482,7 @@
   let editorRef = $state<any>(null);
   let sourceModeRef = $state<any>(null);
 
-  const initialDetailPreference = readDetailPreference();
-  let detailCollapsed = $state(
-    initialDetailPreference?.collapsed ??
-      (typeof window !== 'undefined' && window.innerWidth < DETAIL_COLLAPSE_BREAKPOINT),
-  );
-  /** True once the user has toggled the drawer; auto-collapse then backs off. */
-  let detailExplicit = $state(initialDetailPreference !== null);
+  let detailCollapsed = $state(readDetailPreference()?.collapsed ?? true);
   let detailTab = $state<DetailTab>('outline');
   /**
    * Note ids returned by the tag panel's cross-filter. The middle list is a
@@ -841,16 +834,7 @@
     }
   }
 
-  function applyDetailViewport(width: number): void {
-    // An explicit choice always wins (same rule as the sidebar rail), so a
-    // narrow window never re-collapses a drawer the user opened on purpose.
-    if (detailExplicit) return;
-    const collapsed = width < DETAIL_COLLAPSE_BREAKPOINT;
-    if (collapsed !== detailCollapsed) detailCollapsed = collapsed;
-  }
-
   function setDetailCollapsed(collapsed: boolean): void {
-    detailExplicit = true;
     detailCollapsed = collapsed;
     writeDetailPreference(collapsed);
     if (!collapsed) ensureDetailPanel();
@@ -1557,6 +1541,7 @@
 
   async function openNoteById(noteId: number): Promise<void> {
     if (showedNoteId === noteId && currentDoc) {
+      mobilePane = null;
       // Re-selecting the note already on screen still reconciles the filter:
       // it may have been applied after that note was opened.
       clearFilterExcludingNote(noteId);
@@ -1593,6 +1578,7 @@
     // Persist only after the note actually loaded, so a stale id never wins
     // over a valid previous selection on the next launch.
     layout.selectNote(noteId);
+    mobilePane = null;
     await loadNoteDocument(note);
   }
 
@@ -2231,7 +2217,14 @@
   /* ---------------------------------------------------------------------- */
 
   let dragging = $state(false);
-  const listWidth = $derived(layout.listCollapsed ? 0 : layout.listWidth);
+  const narrow = $derived(layout.viewportWidth < 900);
+  let mobilePane = $state<'directory' | 'list' | null>(null);
+  const sidebarWidth = $derived(Math.min(layout.visibleSidebarWidth, layout.viewportWidth * 0.19));
+  const listWidth = $derived(layout.listCollapsed ? 0 : Math.min(layout.listWidth, layout.viewportWidth * 0.23));
+
+  function toggleMobilePane(pane: 'directory' | 'list'): void {
+    mobilePane = mobilePane === pane ? null : pane;
+  }
   const heading = $derived(
     viewMode === 'trash'
       ? '回收站'
@@ -2246,12 +2239,15 @@
 
   function handleViewportResize(): void {
     layout.setViewportWidth(window.innerWidth);
-    applyDetailViewport(window.innerWidth);
   }
 
   // Keep both pane-collapse actions keyboard accessible without duplicate
   // toolbar controls; the sidebar has its own single entry (the MenuButton).
   function handleKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape' && mobilePane) {
+      mobilePane = null;
+      return;
+    }
     // N23: Ctrl+Shift+F opens full-text search.
     if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
       if (event.code === 'KeyF' && !event.repeat) {
@@ -2263,7 +2259,8 @@
     if (!event.ctrlKey || !event.altKey || event.metaKey || event.shiftKey || event.repeat) return;
     if (event.code === 'KeyL') {
       event.preventDefault();
-      layout.toggleList();
+      if (narrow) toggleMobilePane('list');
+      else layout.toggleList();
     } else if (event.code === 'KeyE') {
       event.preventDefault();
       layout.toggleEditor();
@@ -2359,7 +2356,6 @@
     // open it, so the canvas persists layout instead of opening read-only.
     setWhiteboardApi(createWhiteboardApi());
     layout.setViewportWidth(window.innerWidth);
-    applyDetailViewport(window.innerWidth);
     installPalette();
     // N83: refresh the open note when the sync supervisor applies a remote
     // update. A missing webview event bridge (plain browser dev) is ignored.
@@ -2488,9 +2484,16 @@
 
 <svelte:window onresize={handleViewportResize} onkeydown={handleKeydown} />
 
-<div class="app-shell" class:compact={layout.sidebarCompact}>
-  <header class="shell-toolbar">
-    <div class="shell-brand" style:width="{layout.visibleSidebarWidth}px">
+<div class="app-shell" class:compact={!narrow && layout.sidebarCompact}>
+  <header class="shell-toolbar" class:narrow>
+    {#if narrow}
+      <div class="mobile-nav">
+        <button type="button" aria-expanded={mobilePane === 'directory'} onclick={() => toggleMobilePane('directory')}>目录</button>
+        <button type="button" aria-expanded={mobilePane === 'list'} onclick={() => toggleMobilePane('list')}>笔记</button>
+        <span>Z-Notes</span>
+      </div>
+    {/if}
+    <div class="shell-brand" style:width="{sidebarWidth}px">
       <MenuButton
         expanded={!layout.sidebarCompact}
         controls={navigationId}
@@ -2640,16 +2643,21 @@
     <SyncConnectDialog onclose={closeSyncDialog} />
   {/if}
 
-  <div class="panes" class:dragging class:editor-collapsed={layout.editorCollapsed}>
+  <div class="panes" class:narrow class:dragging class:editor-collapsed={layout.editorCollapsed}>
+    {#if narrow && mobilePane}
+      <button type="button" class="pane-scrim" aria-label="关闭导航" onclick={() => (mobilePane = null)}></button>
+    {/if}
     <aside
       id={navigationId}
+      class:mobile-open={mobilePane === 'directory'}
+      inert={narrow && mobilePane !== 'directory'}
       class="pane sidebar"
-      class:compact={layout.sidebarCompact}
-      style:width="{layout.visibleSidebarWidth}px"
+      class:compact={!narrow && layout.sidebarCompact}
+      style:width="{sidebarWidth}px"
       aria-label="侧边栏"
     >
       <div class="pane-inner sidebar-inner">
-        {#if !layout.sidebarCompact}
+        {#if narrow || !layout.sidebarCompact}
           <div class="sidebar-explorer">
             {#if dbPath}
               <ExplorerTree store={notes} onselectnote={(noteId) => void openNoteById(noteId)} />
@@ -2664,40 +2672,40 @@
           <IconLabel
             icon="file"
             label="笔记"
-            compact={layout.sidebarCompact}
+            compact={!narrow && layout.sidebarCompact}
             active={viewMode === 'note'}
             onclick={backToNote}
           />
           <IconLabel
             icon="trash"
             label="回收站"
-            compact={layout.sidebarCompact}
+            compact={!narrow && layout.sidebarCompact}
             active={viewMode === 'trash'}
             onclick={() => void enterPanel('trash')}
           />
           <IconLabel
             icon="graph"
             label="关系图"
-            compact={layout.sidebarCompact}
+            compact={!narrow && layout.sidebarCompact}
             active={viewMode === 'graph'}
             onclick={() => void enterPanel('graph')}
           />
           <IconLabel
             icon="search"
             label="搜索"
-            compact={layout.sidebarCompact}
+            compact={!narrow && layout.sidebarCompact}
             active={searchOpen}
             onclick={() => void openSearch()}
           />
           <IconLabel
             icon="settings"
             label="设置"
-            compact={layout.sidebarCompact}
+            compact={!narrow && layout.sidebarCompact}
             active={viewMode === 'settings'}
             onclick={() => void enterSettings()}
           />
         </nav>
-        {#if !layout.sidebarCompact}
+        {#if narrow || !layout.sidebarCompact}
           <div class="sidebar-sync">
             <SyncStatus {accountName} onopen={() => void enterSettings()} />
             {#if accountSyncError}
@@ -2714,7 +2722,7 @@
       </div>
     </aside>
 
-    {#if !layout.sidebarCompact}
+    {#if !narrow && !layout.sidebarCompact}
       <Splitter
         value={layout.sidebarWidth}
         min={SIDEBAR_MIN_WIDTH}
@@ -2727,15 +2735,16 @@
 
     <section
       class="pane list"
-      class:collapsed={layout.listCollapsed}
+      class:mobile-open={mobilePane === 'list'}
+      class:collapsed={!narrow && layout.listCollapsed}
       class:fill={layout.editorCollapsed && !layout.listCollapsed}
       style:width="{listWidth}px"
       aria-label="笔记列表"
       aria-keyshortcuts="Control+Alt+L"
-      aria-hidden={layout.listCollapsed}
-      inert={layout.listCollapsed}
+      aria-hidden={narrow ? mobilePane !== 'list' : layout.listCollapsed}
+      inert={narrow ? mobilePane !== 'list' : layout.listCollapsed}
     >
-      <div class="pane-inner" style:width="{layout.listWidth}px">
+      <div class="pane-inner">
         {#if dbPath}
           <NoteList store={notes} onselect={(noteId) => void openNoteById(noteId)} />
         {:else}
@@ -2744,7 +2753,7 @@
       </div>
     </section>
 
-    {#if !layout.listCollapsed}
+    {#if !narrow && !layout.listCollapsed}
       <Splitter
         value={layout.listWidth}
         min={LIST_MIN_WIDTH}
@@ -2838,9 +2847,6 @@
           <div class="editor-split">
             <div class="editor-column">
               <div class="editor-header" role="toolbar" aria-label="编辑器工具栏">
-                <span class="editor-title" title={activeNote.node.title}>
-                  {activeNote.node.title || '未命名'}
-                </span>
                 {@render noteTypeControl()}
                 <span class="save-status" data-status={saveState.status} aria-live="polite">
                   {saveStatusLabel(saveState)}
@@ -2893,6 +2899,14 @@
                   详情
                 </button>
                 {@render shareControl()}
+              </div>
+
+              <div class="editor-title-row">
+                <h1 class="editor-title" title={activeNote.node.title}>{activeNote.node.title || '未命名'}</h1>
+                {#if !sourceView && !mindmapOpen && editorRef?.onlinePeople?.()}
+                  {@const people = editorRef.onlinePeople()}
+                  <span class="online-chip" role="status" title={people}>{people}</span>
+                {/if}
               </div>
 
               {#if saveState.status === 'conflict'}
@@ -2991,6 +3005,7 @@
             </div>
 
             {#if !detailCollapsed}
+              <button type="button" class="detail-scrim pane-scrim" aria-label="关闭详情" onclick={toggleDetail}></button>
               <aside class="editor-aside" id={detailId} aria-label="详情栏">
                 <div class="detail-tabs" role="tablist" aria-label="详情面板">
                   {#each DETAIL_TABS as tab (tab.id)}
@@ -3013,6 +3028,7 @@
                       {/if}
                     </button>
                   {/each}
+                  <button type="button" class="detail-tab" aria-label="关闭详情" onclick={toggleDetail}>×</button>
                 </div>
                 <div
                   class="detail-body"
@@ -3240,14 +3256,14 @@
   }
 
   .list {
-    background: var(--color-surface);
+    background: var(--color-bg);
   }
 
   .editor {
     flex: 1 1 0%;
     width: auto;
     padding: 0;
-    background: var(--color-bg);
+    background: var(--color-surface);
   }
 
   .panes.editor-collapsed .editor {
@@ -3302,7 +3318,7 @@
   .navigation {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: var(--space-1);
     padding: var(--space-2);
   }
 
@@ -3411,10 +3427,8 @@
   .whiteboard-header {
     display: flex;
     flex: none;
-    flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-2);
-    row-gap: var(--space-1);
+    gap: var(--space-1);
     min-height: var(--control-height-lg);
     padding: 0 var(--space-2);
     border-bottom: var(--border-width) solid var(--color-border);
@@ -3435,6 +3449,7 @@
   }
 
   .editor-split {
+    position: relative;
     display: flex;
     flex: 1 1 auto;
     min-height: 0;
@@ -3450,23 +3465,46 @@
   }
 
   .editor-header {
+    flex-wrap: wrap;
     display: flex;
     flex: none;
-    flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-2);
-    row-gap: var(--space-1);
+    gap: var(--space-1);
     min-height: var(--control-height-lg);
     padding: 0 var(--space-2);
     border-bottom: var(--border-width) solid var(--color-border);
     background: var(--color-surface);
   }
 
+  .editor-title-row {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: var(--space-5) var(--writing-gutter) var(--space-3);
+  }
+
+  .online-chip {
+    flex: 0 0 auto;
+    max-width: 45%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-pill);
+    color: var(--color-text-muted);
+    background: var(--color-surface-muted);
+    font-size: var(--text-sm);
+  }
+
   .editor-title {
+    line-height: var(--line-tight);
+    margin: 0;
     min-width: 0;
     overflow: hidden;
     color: var(--color-text);
-    font-size: var(--text-sm);
+    font-size: var(--text-2xl);
     font-weight: var(--weight-semibold);
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -3480,6 +3518,7 @@
   }
 
   .editor-header-spacer {
+    min-width: var(--space-2);
     flex: 1 1 auto;
   }
 
@@ -3509,6 +3548,7 @@
   }
 
   .editor-action {
+    flex: none;
     flex: none;
     min-height: var(--control-height-sm);
     padding: 0 var(--space-2);
@@ -3645,8 +3685,8 @@
 
   .editor-aside {
     display: flex;
-    flex: 0 0 280px;
-    width: 280px;
+    flex: 0 0 var(--detail-width);
+    width: var(--detail-width);
     min-height: 0;
     flex-direction: column;
     border-left: var(--border-width) solid var(--color-border);
@@ -3971,5 +4011,52 @@
   .close-dialog-button:focus-visible {
     outline: var(--focus-ring-width) solid var(--color-focus-ring);
     outline-offset: var(--focus-ring-offset);
+  }
+  .mobile-nav {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding-inline: var(--space-3);
+  }
+  .mobile-nav button {
+    min-height: var(--control-height-sm);
+    border-radius: var(--radius-control);
+    color: var(--color-accent);
+  }
+  .mobile-nav button:hover, .mobile-nav button[aria-expanded='true'] {
+    background: var(--color-accent-soft);
+  }
+  .shell-toolbar.narrow .shell-brand,
+  .shell-toolbar.narrow .toolbar-panel { display: none; }
+  .panes { position: relative; }
+  .pane-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: var(--z-overlay);
+    background: var(--scrim);
+  }
+  .detail-scrim { display: none; }
+  @keyframes reveal-panel { from { opacity: 0; } to { opacity: 1; } }
+  .editor-aside, .panes.narrow .mobile-open {
+    animation: reveal-panel var(--duration-base) var(--ease-standard);
+  }
+  @media (width < 1500px) {
+    .detail-scrim { display: block; }
+    .editor-aside {
+      position: absolute;
+      inset: 0 0 0 auto;
+      z-index: calc(var(--z-overlay) + 1);
+      max-width: 88%;
+      box-shadow: var(--shadow-md);
+    }
+  }
+  .panes.narrow .pane.sidebar, .panes.narrow .pane.list { display: none; }
+  .panes.narrow .pane.sidebar.mobile-open, .panes.narrow .pane.list.mobile-open {
+    display: block;
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: calc(var(--z-overlay) + 1);
+    width: min(88%, 320px) !important;
+    box-shadow: var(--shadow-md);
   }
 </style>

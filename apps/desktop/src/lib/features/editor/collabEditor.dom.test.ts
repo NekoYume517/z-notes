@@ -49,6 +49,7 @@ import { cursorColor, type Presence } from '../collab/collabModel';
 interface Harness {
   target: HTMLElement;
   instance: {
+    onlinePeople?: () => string;
     insertPlainText?: (text: string) => void;
     applyRemoteDocument?: (doc: ReturnType<typeof paragraphs>) => void;
     remoteCursorPos?: (clientId: number) => number | null;
@@ -204,6 +205,18 @@ function presenceFrames(sent: CollabMessage[]): CollabMessage[] {
 }
 
 describe('editor collaboration wiring', () => {
+  it('labels every SVG tool and groups formatting, lists, insertion, and comments', () => {
+    const h = mountCollaborativeEditor('hello');
+    const toolbar = h.target.querySelector('[aria-label="格式工具栏"]')!;
+    const groups = [...toolbar.querySelectorAll('[role="group"]')];
+    expect(groups.map((group) => group.getAttribute('aria-label'))).toEqual(['文本样式', '列表', '插入', '评论']);
+    for (const button of toolbar.querySelectorAll('button')) {
+      expect(button.getAttribute('aria-label')).toBeTruthy();
+      expect(button.getAttribute('title')).toBeTruthy();
+      expect(button.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    }
+  });
+
   it('broadcasts a document caret when the local selection changes', () => {
     const harness = mountCollaborativeEditor('hello world');
     const before = presenceFrames(harness.sent).length;
@@ -217,8 +230,9 @@ describe('editor collaboration wiring', () => {
     expect(last.presence.cursor).not.toBeNull();
   });
 
-  it('renders a peer in the presence rail', async () => {
+  it('exposes peer presence for the title and keeps the solo state quiet', async () => {
     const harness = mountCollaborativeEditor('hello');
+    expect(harness.instance.onlinePeople?.()).toBe('');
     harness.deliver({
       kind: 'presence',
       presence: peer(2, {
@@ -227,7 +241,7 @@ describe('editor collaboration wiring', () => {
       }),
     });
     await tick();
-    expect(harness.target.querySelector('.presence-rail')?.textContent).toContain('bob');
+    expect(harness.instance.onlinePeople?.()).toContain('bob');
   });
 
   it('renders a server comment as a body marker and a panel thread, and posts reply/resolve', async () => {
@@ -243,7 +257,10 @@ describe('editor collaboration wiring', () => {
     expect(harness.target.querySelector('[data-comment-id="c1-1"]')).not.toBeNull();
     // The toggle carries the thread count and opens the panel.
     expect(harness.target.querySelector('.collab-toggle')?.textContent).toContain('1');
-    clickByText(harness.target, '💬1');
+    const commentButton = harness.target.querySelector<HTMLButtonElement>('button[aria-label="评论"]');
+    expect(commentButton?.querySelector('svg')).not.toBeNull();
+    expect(commentButton?.textContent?.trim()).toBe('1');
+    flushSync(() => commentButton?.click());
     await tick();
     const panel = harness.target.querySelector('.collab-panel');
     expect(panel?.textContent).toContain('这里需要补充');
@@ -309,7 +326,10 @@ describe('editor collaboration wiring', () => {
     });
     await tick();
     // Reading the thread is allowed; writing is not offered at all.
-    clickByText(harness.target, '💬1');
+    const commentButton = harness.target.querySelector<HTMLButtonElement>('button[aria-label="评论"]');
+    expect(commentButton?.querySelector('svg')).not.toBeNull();
+    expect(commentButton?.textContent?.trim()).toBe('1');
+    flushSync(() => commentButton?.click());
     await tick();
     expect(harness.target.querySelector('.collab-panel')?.textContent).toContain('这里需要补充');
     expect(harness.target.querySelector('[data-role="comment-add"]')).toBeNull();

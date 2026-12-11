@@ -211,7 +211,7 @@
     min-height: var(--control-height-sm);
     padding: 0 var(--space-2);
     border: var(--border-width) solid transparent;
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-control);
     background: var(--color-surface-muted);
     color: var(--color-text-muted);
     font: inherit;
@@ -272,7 +272,7 @@
   .sync-count {
     min-width: 1.5em;
     padding: 0 var(--space-1);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-control);
     background: var(--color-accent-soft);
     color: var(--color-accent);
     font-variant-numeric: tabular-nums;
@@ -291,7 +291,8 @@
     border-radius: var(--radius-control);
     background: var(--color-surface, var(--bg-card));
     color: var(--color-text);
-    white-space: nowrap;
+    white-space: normal;
+    width: min(280px, 85vw);
     box-shadow: var(--shadow-popover, 0 4px 12px rgb(0 0 0 / 12%));
     pointer-events: none;
   }

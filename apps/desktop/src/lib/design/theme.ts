@@ -82,10 +82,11 @@ function defaultStorage(): ThemeStorage | null {
 
 export function readStoredTheme(storage: ThemeStorage | null = defaultStorage()): ThemePreference {
   if (!storage) {
-    return 'system';
+    return 'light';
   }
   try {
-    return parseTheme(storage.getItem(THEME_STORAGE_KEY));
+    const stored = storage.getItem(THEME_STORAGE_KEY);
+    return stored === null ? 'light' : parseTheme(stored);
   } catch {
     return 'system';
   }

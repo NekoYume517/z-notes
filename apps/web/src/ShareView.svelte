@@ -251,7 +251,9 @@
 
 <style>
   .share-page {
-    max-width: 52rem;
+    height: 100%;
+    overflow-y: auto;
+    max-width: var(--reading-width);
     margin: 0 auto;
     padding: 0 1rem 3rem;
     min-height: 100%;
@@ -262,8 +264,8 @@
     align-items: center;
     justify-content: space-between;
     padding: 0.9rem 0;
-    border-bottom: 1px solid #e5e7eb;
-    color: #6b7280;
+    border-bottom: 1px solid var(--color-border);
+    color: var(--color-text-muted);
     font-size: 0.85rem;
   }
 
@@ -272,7 +274,7 @@
     align-items: center;
     gap: 0.5rem;
     font-weight: 600;
-    color: #111827;
+    color: var(--color-accent);
   }
 
   .mark {
@@ -281,26 +283,26 @@
     width: 1.7rem;
     height: 1.7rem;
     border-radius: 8px;
-    background: #111827;
-    color: #fff;
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
     font-size: 0.9rem;
   }
 
   .state {
     padding: 4rem 0;
     text-align: center;
-    color: #6b7280;
+    color: var(--color-text-muted);
   }
 
   .state.error h1 {
     font-size: 1.15rem;
-    color: #b3261e;
+    color: var(--color-danger);
     margin-bottom: 0.5rem;
   }
 
   .hint {
     font-size: 0.85rem;
-    color: #9ca3af;
+    color: var(--color-text-subtle);
   }
 
   .sheet {
@@ -308,6 +310,7 @@
   }
 
   .sheet-head {
+    flex-wrap: wrap;
     display: flex;
     gap: 1rem;
     align-items: flex-start;
@@ -336,8 +339,8 @@
   .primary {
     border: 0;
     padding: 0.45rem 0.9rem;
-    background: #111827;
-    color: #fff;
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
   }
 
   .primary:disabled {
@@ -346,22 +349,23 @@
   }
 
   .ghost {
-    border: 1px solid #d1d5db;
+    border: 1px solid var(--color-border-strong);
     padding: 0.45rem 0.9rem;
-    background: #fff;
-    color: #374151;
+    background: var(--color-surface);
+    color: var(--color-text);
   }
 
   .notice {
     margin: 0 0 0.75rem;
-    color: #047857;
+    color: var(--color-success);
     font-size: 0.85rem;
   }
 
   .markdown {
+    overflow-wrap: anywhere;
     font-size: 1rem;
     line-height: 1.7;
-    color: #1f2328;
+    color: var(--color-text);
     overflow-wrap: anywhere;
   }
 
@@ -373,7 +377,7 @@
   }
 
   .markdown :global(pre) {
-    background: #f3f4f6;
+    background: var(--color-surface-muted);
     border-radius: 8px;
     padding: 0.9rem;
     overflow: auto;
@@ -387,12 +391,12 @@
   .markdown :global(blockquote) {
     margin: 1em 0;
     padding-left: 0.9rem;
-    border-left: 3px solid #d1d5db;
-    color: #4b5563;
+    border-left: 3px solid var(--color-border-strong);
+    color: var(--color-text-muted);
   }
 
   .markdown :global(a) {
-    color: #4f46e5;
+    color: var(--color-accent);
   }
 
   .markdown :global(table) {
@@ -401,7 +405,10 @@
 
   .markdown :global(th),
   .markdown :global(td) {
-    border: 1px solid #e5e7eb;
+    border: 1px solid var(--color-border);
     padding: 0.4rem 0.6rem;
   }
+  .primary:hover:not(:disabled) { background: var(--color-accent-hover); }
+  .markdown :global(ul) { list-style: disc; padding-left: var(--space-5); }
+  .markdown :global(ol) { list-style: decimal; padding-left: var(--space-5); }
 </style>

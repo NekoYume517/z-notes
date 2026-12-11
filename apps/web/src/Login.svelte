@@ -110,13 +110,12 @@
     display: grid;
     place-items: center;
     height: 100%;
-    background: radial-gradient(circle at 20% 10%, #eef2ff 0, transparent 45%),
-      radial-gradient(circle at 85% 90%, #fdf2f8 0, transparent 40%), #f7f7f5;
+    background: var(--color-bg);
   }
 
   .login-card {
     width: min(24rem, calc(100vw - 2rem));
-    background: #fff;
+    background: var(--color-surface);
     border-radius: 16px;
     box-shadow: 0 18px 50px rgb(15 23 42 / 12%);
     padding: 2rem 1.75rem 1.5rem;
@@ -135,8 +134,8 @@
     width: 2.6rem;
     height: 2.6rem;
     border-radius: 12px;
-    background: #111827;
-    color: #fff;
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
     font-weight: 700;
     font-size: 1.25rem;
   }
@@ -148,7 +147,7 @@
 
   .sub {
     margin: 0.2rem 0 0;
-    color: #6b7280;
+    color: var(--color-text-muted);
     font-size: 0.85rem;
     line-height: 1.4;
   }
@@ -164,11 +163,11 @@
     flex-direction: column;
     gap: 0.35rem;
     font-size: 0.82rem;
-    color: #374151;
+    color: var(--color-text);
   }
 
   input {
-    border: 1px solid #d1d5db;
+    border: 1px solid var(--color-border-strong);
     border-radius: 9px;
     padding: 0.62rem 0.75rem;
     font: inherit;
@@ -176,7 +175,7 @@
   }
 
   input:focus {
-    outline: 2px solid #6366f1;
+    outline: 2px solid var(--color-focus-ring);
     outline-offset: 1px;
     border-color: transparent;
   }
@@ -186,8 +185,8 @@
     border: 0;
     border-radius: 9px;
     padding: 0.68rem 1rem;
-    background: #111827;
-    color: #fff;
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
     font: inherit;
     font-weight: 600;
     cursor: pointer;
@@ -200,7 +199,7 @@
 
   .error {
     margin: 0;
-    color: #b3261e;
+    color: var(--color-danger);
     font-size: 0.83rem;
   }
 
@@ -216,14 +215,15 @@
     border: 0;
     padding: 0;
     background: none;
-    color: #4f46e5;
+    color: var(--color-accent);
     font: inherit;
     cursor: pointer;
   }
 
   .server {
-    color: #9ca3af;
+    color: var(--color-text-subtle);
     font-family: ui-monospace, monospace;
     font-size: 0.72rem;
   }
+  .primary:hover:not(:disabled) { background: var(--color-accent-hover); }
 </style>

@@ -601,7 +601,7 @@
   .settings-page {
     height: 100%;
     overflow: auto;
-    padding: var(--space-5);
+    padding: var(--space-5) var(--writing-gutter);
     display: flex;
     flex-direction: column;
     gap: var(--space-5);
@@ -630,9 +630,10 @@
   }
 
   .settings-section {
+    width: min(100%, 800px);
     background: var(--bg-card);
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--radius-card);
     padding: var(--space-4);
     display: flex;
     flex-direction: column;
@@ -848,7 +849,7 @@
     width: min(420px, calc(100vw - 48px));
     background: var(--bg-card);
     border: 1px solid var(--border-strong);
-    border-radius: 10px;
+    border-radius: var(--radius-card);
     padding: var(--space-4);
     display: flex;
     flex-direction: column;

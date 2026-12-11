@@ -530,7 +530,7 @@
         class:drop-before={dragOver?.targetId === entry.node.id && dragOver?.zone === 'before'}
         class:drop-after={dragOver?.targetId === entry.node.id && dragOver?.zone === 'after'}
         class:drop-into={dragOver?.targetId === entry.node.id && dragOver?.zone === 'into'}
-        style:padding-left="{entry.depth * 16}px"
+        style:padding-left="calc({entry.depth} * var(--space-3))"
         role="treeitem"
         aria-selected={rowSelected(entry.node.id)}
         draggable="true"
@@ -701,7 +701,7 @@
     outline: var(--border-width) dashed var(--color-accent);
   }
 
-  .row:hover .actions {
+  .row:hover .actions, .row:focus-within .actions {
     visibility: visible;
   }
 
@@ -744,14 +744,23 @@
     white-space: nowrap;
   }
 
+  .row { position: relative; }
+
   .actions {
+    position: absolute;
+    inset-inline-end: var(--space-2);
     visibility: hidden;
     display: flex;
+    background: var(--color-surface);
+    border-radius: var(--radius-control);
+    box-shadow: var(--shadow-sm);
     flex: none;
     gap: var(--space-1);
   }
 
   .actions button {
+    min-height: var(--control-height-sm);
+    border-radius: var(--radius-control);
     padding: 0 var(--space-1);
     border: 0;
     background: transparent;

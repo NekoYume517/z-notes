@@ -110,32 +110,30 @@ const light = findBlock(TOKENS, "html[data-theme='light']");
  * ---------------------------------------------------------------------- */
 
 describe('dark palette', () => {
-  it('defines the near-black layered surfaces', () => {
-    expect(getVar(dark, '--bg')).toBe('#0d0d0f');
-    expect(getVar(dark, '--bg-sidebar')).toBe('#0f0f11');
-    expect(getVar(dark, '--bg-card')).toBe('#161618');
-    expect(getVar(dark, '--bg-card-hover')).toBe('#1b1b1f');
+  it('defines the ink-green layered surfaces', () => {
+    expect(getVar(dark, '--bg')).toBe('#182221');
+    expect(getVar(dark, '--bg-sidebar')).toBe('#151e1d');
+    expect(getVar(dark, '--bg-card')).toBe('#202b29');
+    expect(getVar(dark, '--bg-card-hover')).toBe('#293a36');
   });
 
   it('defines the hairline border and text hierarchy', () => {
-    expect(getVar(dark, '--border')).toBe('#2a2a2e');
-    expect(getVar(dark, '--text')).toBe('#e6e6e8');
-    expect(getVar(dark, '--text-muted')).toBe('#8a8a90');
-    expect(getVar(dark, '--text-dim')).toBe('#5a5a60');
+    expect(getVar(dark, '--border')).toBe('#384944');
+    expect(getVar(dark, '--text')).toBe('#e5eeeb');
+    expect(getVar(dark, '--text-muted')).toBe('#b4c6c0');
+    expect(getVar(dark, '--text-dim')).toBe('#9eb5ae');
   });
 
   it('defines the accent and data hues', () => {
-    expect(getVar(dark, '--accent')).toBe('#3b82f6');
-    expect(getVar(dark, '--accent-2')).toBe('#7c5cff');
-    expect(getVar(dark, '--data-pink')).toBe('#ec4899');
-    expect(getVar(dark, '--success')).toBe('#22c55e');
+    expect(getVar(dark, '--accent')).toBe('#a1d4c8');
+    expect(getVar(dark, '--accent-2')).toBe('#a6c4bc');
+    expect(getVar(dark, '--data-pink')).toBe('#f2a9cc');
+    expect(getVar(dark, '--success')).toBe('#a5d8ad');
   });
 
-  it('defines the heatmap blue ramp from #1e3a8a to #60a5fa', () => {
-    expect(getVar(dark, '--heat-1')).toBe('#1e3a8a');
-    expect(getVar(dark, '--heat-5')).toBe('#60a5fa');
-    for (const step of ['--heat-2', '--heat-3', '--heat-4']) {
-      expect(getVar(dark, step)).toMatch(/^#[0-9a-f]{6}$/i);
+  it('inherits the shared teal heatmap ramp', () => {
+    for (let step = 1; step <= 5; step++) {
+      expect(getVar(light, `--heat-${step}`)).toMatch(/^#[0-9a-f]{6}$/i);
     }
   });
 });
@@ -147,7 +145,7 @@ describe('dark palette', () => {
 describe('light theme', () => {
   it('carries its own readable surface/text values', () => {
     const bg = getVar(light, '--bg');
-    expect(bg).not.toBe('#0d0d0f');
+    expect(bg).not.toBe('#182221');
     expect(bg).toMatch(/^#[0-9a-f]{6}$/i);
     expect(getVar(light, '--bg-card')).toMatch(/^#[0-9a-f]{6}$/i);
     expect(getVar(light, '--text')).toMatch(/^#[0-9a-f]{6}$/i);
@@ -165,9 +163,9 @@ describe('light theme', () => {
  * ---------------------------------------------------------------------- */
 
 describe('radius, border and density', () => {
-  it('uses 6 / 10 / 999 radius and a 1px hairline', () => {
-    expect(TOKENS).toMatch(/--radius-sm:\s*6px/i);
-    expect(TOKENS).toMatch(/--radius-md:\s*10px/i);
+  it('uses 8 / 12 / 999 radius and a 1px hairline', () => {
+    expect(TOKENS).toMatch(/--radius-sm:\s*8px/i);
+    expect(TOKENS).toMatch(/--radius-md:\s*12px/i);
     expect(TOKENS).toMatch(/--radius-pill:\s*999px/i);
     expect(TOKENS).toMatch(/--radius-card:\s*var\(--radius-md\)/i);
     expect(TOKENS).toMatch(/--radius-control:\s*var\(--radius-sm\)/i);
@@ -207,15 +205,15 @@ describe('legacy N2 tokens', () => {
   it('keeps motion variables and the shared easing', () => {
     expect(TOKENS).toMatch(/--duration-fast:\s*120ms/i);
     expect(TOKENS).toMatch(/--duration-base:\s*160ms/i);
-    expect(TOKENS).toMatch(/--duration-slow:\s*240ms/i);
+    expect(TOKENS).toMatch(/--duration-slow:\s*200ms/i);
     expect(TOKENS).toContain('cubic-bezier(0.2, 0, 0, 1)');
   });
 
   it('maps the semantic layer and aliases the legacy shell names', () => {
-    expect(dark).toContain('--color-bg: var(--bg)');
-    expect(dark).toContain('--color-surface: var(--bg-card)');
-    expect(dark).toContain('--color-text: var(--text)');
-    expect(dark).toContain('--color-accent: var(--accent)');
+    expect(findBlock(TOKENS, ':root')).toContain('--color-bg: var(--bg)');
+    expect(findBlock(TOKENS, ':root')).toContain('--color-surface: var(--bg-card)');
+    expect(findBlock(TOKENS, ':root')).toContain('--color-text: var(--text)');
+    expect(findBlock(TOKENS, ':root')).toContain('--color-accent: var(--accent)');
     expect(TOKENS).toContain('--surface: var(--color-surface)');
     expect(TOKENS).toContain('--shadow: var(--shadow-sm)');
   });
@@ -226,10 +224,9 @@ describe('legacy N2 tokens', () => {
  * ---------------------------------------------------------------------- */
 
 describe('theme fallback and reduced motion', () => {
-  it('honors the OS preference when data-theme is absent', () => {
-    expect(TOKENS).toContain('@media (prefers-color-scheme: dark)');
-    expect(TOKENS).toContain('@media (prefers-color-scheme: light)');
-    expect(TOKENS).toContain(':root:not([data-theme])');
+  it('defaults to light without a theme attribute and supports explicit dark', () => {
+    expect(TOKENS).toMatch(/:root,\s*html\[data-theme='light'\]\s*\{\s*color-scheme: light/);
+    expect(dark).toContain('color-scheme: dark');
   });
 
   it('collapses motion tokens under prefers-reduced-motion', () => {
@@ -304,6 +301,13 @@ describe('skin preference degradation', () => {
  * ---------------------------------------------------------------------- */
 
 describe('WCAG AA contrast', () => {
+  it.each([['light', light], ['dark', dark]])('keeps prose, placeholder, and secondary text readable in %s', (_, palette) => {
+    for (const surface of ['--bg', '--bg-card', '--bg-sidebar', '--bg-card-hover']) {
+      for (const text of ['--text', '--text-muted', '--text-dim']) {
+        expect(contrast(getVar(palette, text), getVar(palette, surface))).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
   it('passes AA for text and accent on the dark surfaces', () => {
     expect(contrast(getVar(dark, '--text'), getVar(dark, '--bg'))).toBeGreaterThanOrEqual(4.5);
     expect(

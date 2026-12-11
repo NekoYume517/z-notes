@@ -5,6 +5,52 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <title>Z-Notes</title>
+    <script>
+      (function () {
+        var key = 'znotes.theme';
+        var root = document.documentElement;
+        var media = null;
+
+        function systemTheme() {
+          try {
+            media = media || window.matchMedia('(prefers-color-scheme: dark)');
+            return media.matches ? 'dark' : 'light';
+          } catch (error) {
+            return 'light';
+          }
+        }
+
+        function readPreference() {
+          try {
+            var stored = window.localStorage.getItem(key);
+            return stored === 'system' || stored === 'dark' ? stored : 'light';
+          } catch (error) {
+            return 'light';
+          }
+        }
+
+        function apply(preference) {
+          var resolved = preference === 'system' ? systemTheme() : preference;
+          root.setAttribute('data-theme', resolved);
+          root.setAttribute('data-theme-preference', preference);
+          root.style.colorScheme = resolved;
+        }
+
+        var preference = readPreference();
+        apply(preference);
+
+        if (preference === 'system' && media) {
+          var onSystemChange = function () {
+            apply('system');
+          };
+          if (typeof media.addEventListener === 'function') {
+            media.addEventListener('change', onSystemChange);
+          } else if (typeof media.addListener === 'function') {
+            media.addListener(onSystemChange);
+          }
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

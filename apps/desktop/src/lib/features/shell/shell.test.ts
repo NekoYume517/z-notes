@@ -703,10 +703,11 @@ function cssRuleBody(source: string, selector: RegExp): string {
 }
 
 describe('AppShell sidebar mode entry', () => {
-  it('makes the top-left MenuButton the only sidebar-mode control', () => {
-    const toolbar = APP_SHELL_SOURCE.split('<header class="shell-toolbar">')[1].split('</header>')[0];
-    // No raw toolbar button exists; the menu is the sole sidebar entry.
-    expect(toolbar).not.toContain('<button');
+  it('keeps the desktop rail control and exposes narrow drawer controls', () => {
+    const toolbar = APP_SHELL_SOURCE.split('<header class="shell-toolbar"')[1].split('</header>')[0];
+    expect(toolbar).toContain('{#if narrow}');
+    expect(toolbar).toContain("toggleMobilePane('directory')");
+    expect(toolbar).toContain("toggleMobilePane('list')");
     expect(toolbar).toContain('<MenuButton');
     expect(toolbar).toContain('expanded={!layout.sidebarCompact}');
     expect(toolbar).toContain('onclick={() => layout.toggleSidebar()}');
@@ -763,9 +764,9 @@ describe('AppShell pane semantics', () => {
 describe('AppShell compact sidebar contract', () => {
   it('keeps the rail visible, accessible and exactly 64px wide', () => {
     const aside = openingTag(APP_SHELL_SOURCE, 'aside');
-    expect(aside).toContain('class:compact={layout.sidebarCompact}');
-    expect(aside).toContain('layout.visibleSidebarWidth');
-    expect(aside).not.toContain('inert');
+    expect(aside).toContain('class:compact={!narrow && layout.sidebarCompact}');
+    expect(aside).toContain('style:width="{sidebarWidth}px"');
+    expect(aside).toContain("inert={narrow && mobilePane !== 'directory'}");
     expect(aside).not.toContain('aria-hidden');
     const reset = cssRuleBody(APP_SHELL_SOURCE, /\.pane\.sidebar\s/);
     expect(reset).toMatch(/padding:\s*0/);
@@ -787,13 +788,13 @@ describe('AppShell compact sidebar contract', () => {
 
   it('reuses IconLabel for clickable navigation and unclipped hover/focus labels', () => {
     expect(APP_SHELL_SOURCE).toContain('<IconLabel');
-    expect(APP_SHELL_SOURCE).toContain('compact={layout.sidebarCompact}');
+    expect(APP_SHELL_SOURCE).toContain('compact={!narrow && layout.sidebarCompact}');
     expect(APP_SHELL_SOURCE).toContain('label="回收站"');
     expect(APP_SHELL_SOURCE).toContain('label="关系图"');
     expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
     expect(APP_SHELL_SOURCE).toContain('.icon-label:focus-visible .icon-label__text');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.sidebar-inner/)).toContain('overflow: visible');
-    expect(APP_SHELL_SOURCE).toContain('{#if !layout.sidebarCompact}');
+    expect(APP_SHELL_SOURCE).toContain('{#if narrow || !layout.sidebarCompact}');
   });
 });
 
@@ -892,7 +893,7 @@ describe('AppShell note list interactions (N43 wiring)', () => {
 describe('AppShell panel alignment tokens', () => {
   it('aligns shell chrome on shared token spacing and navigation row heights', () => {
     expect(APP_SHELL_SOURCE).toContain('--shell-inset: var(--space-4)');
-    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation\s/)).toContain('gap: var(--space-2)');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation\s/)).toContain('gap: var(--space-1)');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation :global\(\.icon-label\)/)).toContain(
       'min-height: var(--control-height-lg)',
     );
@@ -999,10 +1000,10 @@ describe('AppShell N43 rework contracts', () => {
  * ---------------------------------------------------------------------- */
 
 describe('AppShell detail sidebar (N75)', () => {
-  it('renders a collapsible 280px aside with three tabs', () => {
+  it('renders a collapsible token-sized aside with three tabs', () => {
     expect(APP_SHELL_SOURCE).toContain('class="editor-aside"');
     expect(APP_SHELL_SOURCE).toContain('aria-label="详情栏"');
-    expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-aside\s/)).toContain('flex: 0 0 280px');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-aside\s/)).toContain('flex: 0 0 var(--detail-width)');
     expect(APP_SHELL_SOURCE).toContain('role="tablist"');
     expect(APP_SHELL_SOURCE).toContain('role="tabpanel"');
     expect(APP_SHELL_SOURCE).toContain('role="tab"');
@@ -1048,12 +1049,10 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain('function setDetailCollapsed(collapsed: boolean)');
   });
 
-  it('starts collapsed on narrow windows unless the user chose otherwise', () => {
-    expect(APP_SHELL_SOURCE).toContain('const DETAIL_COLLAPSE_BREAKPOINT = 960');
-    expect(APP_SHELL_SOURCE).toContain('window.innerWidth < DETAIL_COLLAPSE_BREAKPOINT');
-    expect(APP_SHELL_SOURCE).toContain('function applyDetailViewport(width: number)');
-    expect(APP_SHELL_SOURCE).toContain('if (detailExplicit) return;');
-    expect(APP_SHELL_SOURCE).toContain('applyDetailViewport(window.innerWidth)');
+  it('starts collapsed unless explicitly opened, with overlay details on narrower windows', () => {
+    expect(APP_SHELL_SOURCE).toContain('readDetailPreference()?.collapsed ?? true');
+    expect(APP_SHELL_SOURCE).toMatch(/@media \(width < 1500px\)[\s\S]*?\.editor-aside\s*\{\s*position: absolute/);
+    expect(APP_SHELL_SOURCE).toContain('aria-label="关闭详情" onclick={toggleDetail}');
   });
 
   it('supports roving-tabindex keyboard navigation between tabs', () => {
