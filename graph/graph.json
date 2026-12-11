@@ -1742,16 +1742,19 @@
       "id": "N70",
       "title": "浏览器端完整客户端",
       "type": "task",
-      "status": "check",
+      "status": "doing",
       "goal": "同一份前端产物同时服务桌面端与浏览器端，只替换 IPC 适配层",
       "contract": "不做第二套界面：复用同一份前端界面代码，把 Tauri IPC 抽成可替换适配层（本地走 Tauri，浏览器走 HTTP+WebSocket），界面代码零分叉；浏览器端能登录（邮箱+密码）、看到自己的笔记列表并打开阅读、编辑并保存、通过 WebSocket 实时同步；登录后本地持久化一份笔记（IndexedDB），离线可读可编辑、恢复网络后自动补传；分享链接在浏览器直接打开就能看到这篇笔记（匿名、按链接权限只读或可编辑，过期/撤销即拒绝），不得指向 WebSocket 端点；首屏 JS ≤150KB gzip；不支持的能力（打开本地文件、窗口控制）优雅降级并说明；补测试：登录→列表→打开→编辑保存、离线编辑后恢复补传、分享链接匿名打开与只读禁写",
       "files": [
         "apps/web/**",
         "package.json",
+        "pnpm-lock.yaml",
         "apps/server/src/web.rs",
         "apps/server/src/lib.rs",
+        "apps/server/src/store.rs",
         "apps/server/tests/web.rs",
         "apps/server/Cargo.toml",
+        "Cargo.lock",
         "apps/desktop/src/lib/ipc/**",
         "apps/desktop/vite.config.ts"
       ],
@@ -1762,7 +1765,7 @@
       ],
       "accept": "cargo test -p znotes-server && pnpm --filter @znotes/web build && pnpm --filter @znotes/web exec vitest run",
       "commit": "",
-      "note": "交付：浏览器端完整客户端（复用界面+Vite 别名）；提交 56fb9b3",
+      "note": "返工派发：版本前进、账号隔离、离线刷新、缓存头",
       "parent": "N69"
     },
     {
