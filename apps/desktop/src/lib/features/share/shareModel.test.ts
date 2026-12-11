@@ -10,7 +10,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   SHARE_TTL_OPTIONS,
-  buildShareLink,
   buildSnapshotLink,
   docIdForNote,
   formatCreatedAt,
@@ -123,39 +122,32 @@ describe('server address normalisation', () => {
 });
 
 describe('share links', () => {
-  it('builds a clickable http link carrying the token and document', () => {
-    const link = buildShareLink('http://127.0.0.1:8787/', TOKEN, 'note-7');
+  it('builds a browser-openable http link carrying only the token', () => {
+    const link = buildSnapshotLink('http://127.0.0.1:8787/', TOKEN);
     const url = new URL(link);
     expect(url.protocol).toBe('http:');
     expect(url.host).toBe('127.0.0.1:8787');
-    expect(url.pathname).toBe('/sync');
+    expect(url.pathname).toBe('/api/shared/doc');
     expect(url.searchParams.get('token')).toBe(TOKEN);
-    expect(url.searchParams.get('doc')).toBe('note-7');
+    expect(url.searchParams.has('doc')).toBe(false);
   });
 
   it('never hands the user a ws:// link', () => {
-    expect(buildShareLink('ws://127.0.0.1:8787', TOKEN, 'note-7')).toMatch(
-      /^http:\/\/127\.0\.0\.1:8787\/sync\?/,
+    expect(buildSnapshotLink('ws://127.0.0.1:8787', TOKEN)).toMatch(
+      /^http:\/\/127\.0\.0\.1:8787\/api\/shared\/doc\?token=/,
     );
-    expect(buildShareLink('wss://notes.example.com', TOKEN, 'note-7')).toMatch(
-      /^https:\/\/notes\.example\.com\/sync\?/,
+    expect(buildSnapshotLink('wss://notes.example.com', TOKEN)).toMatch(
+      /^https:\/\/notes\.example\.com\/api\/shared\/doc\?token=/,
     );
   });
 
   it('keeps a reverse-proxy prefix in the link', () => {
-    const link = buildShareLink('https://notes.example.com/znotes', TOKEN, 'note-7');
-    expect(link.startsWith('https://notes.example.com/znotes/sync?')).toBe(true);
-  });
-
-  it('builds the read-only snapshot link over http(s)', () => {
-    const link = buildSnapshotLink('ws://127.0.0.1:8787', TOKEN);
-    expect(link.startsWith('http://127.0.0.1:8787/api/shared/doc?token=')).toBe(true);
-    const secure = buildSnapshotLink('wss://notes.example.com', TOKEN);
-    expect(secure.startsWith('https://notes.example.com/api/shared/doc?')).toBe(true);
+    const link = buildSnapshotLink('https://notes.example.com/znotes', TOKEN);
+    expect(link.startsWith('https://notes.example.com/znotes/api/shared/doc?')).toBe(true);
   });
 
   it('extracts the token from a share link and rejects anything else', () => {
-    expect(tokenFromShareLink(buildShareLink('ws://host', TOKEN, 'note-1'))).toBe(TOKEN);
+    expect(tokenFromShareLink(buildSnapshotLink('ws://host', TOKEN))).toBe(TOKEN);
     expect(tokenFromShareLink('https://example.com/notes')).toBeNull();
     expect(tokenFromShareLink('not a url')).toBeNull();
     expect(tokenFromShareLink('ws://host/sync?token=abc')).toBeNull();

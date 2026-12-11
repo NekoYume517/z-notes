@@ -27,7 +27,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ShareButton from './ShareButton.svelte';
 import SharePanel from './SharePanel.svelte';
-import { buildShareLink, type IssuedShare, type ShareSummary } from './shareModel';
+import { buildSnapshotLink, type IssuedShare, type ShareSummary } from './shareModel';
 
 const NOW = 1_700_000_000;
 const TOKEN = `zs1.${'a'.repeat(32)}.${'b'.repeat(64)}`;
@@ -180,7 +180,7 @@ describe('SharePanel', () => {
       });
     });
 
-    const expectedLink = buildShareLink('ws://127.0.0.1:8787', TOKEN, DOC_ID);
+    const expectedLink = buildSnapshotLink('ws://127.0.0.1:8787', TOKEN);
     await vi.waitFor(() => {
       const input = target.querySelector<HTMLInputElement>('input.share-link');
       expect(input?.value).toBe(expectedLink);
@@ -191,6 +191,12 @@ describe('SharePanel', () => {
     await vi.waitFor(() => {
       expect(clipboard.writeText).toHaveBeenCalledWith(expectedLink);
     });
+    // The displayed link and the clipboard text are the same characters.
+    expect(target.querySelector<HTMLInputElement>('input.share-link')?.value).toBe(
+      clipboard.writeText.mock.calls[0][0],
+    );
+    // A plain-language instruction sits next to the link.
+    expect(target.textContent).toContain('在 Z-Notes 或浏览器中打开');
     await vi.waitFor(() => {
       expect(target.textContent).toContain('链接已复制');
     });
@@ -276,9 +282,12 @@ describe('ShareButton (shell entry)', () => {
       });
     });
 
-    const expectedLink = buildShareLink('ws://127.0.0.1:8787', TOKEN, DOC_ID);
-    // The one-click copy must be an http(s) address, never ws(s).
+    const expectedLink = buildSnapshotLink('ws://127.0.0.1:8787', TOKEN);
+    // The one-click copy must be an http(s) URL the recipient can open, never
+    // a ws(s) address or the WebSocket upgrade endpoint.
     expect(expectedLink.startsWith('http://')).toBe(true);
+    expect(new URL(expectedLink).pathname).toBe('/api/shared/doc');
+    expect(expectedLink).not.toContain('/sync');
     await vi.waitFor(() => {
       const input = target.querySelector<HTMLInputElement>('input.share-link');
       expect(input?.value).toBe(expectedLink);
@@ -288,6 +297,10 @@ describe('ShareButton (shell entry)', () => {
     await vi.waitFor(() => {
       expect(clipboard.writeText).toHaveBeenCalledWith(expectedLink);
     });
+    // Copy and display never drift apart.
+    expect(target.querySelector<HTMLInputElement>('input.share-link')?.value).toBe(
+      clipboard.writeText.mock.calls[0][0],
+    );
     await vi.waitFor(() => {
       expect(target.textContent).toContain('链接已复制');
     });

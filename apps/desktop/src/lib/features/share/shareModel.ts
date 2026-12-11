@@ -132,8 +132,8 @@ export function maskToken(token: string): string {
  *
  * Accepted inputs are `ws://`, `wss://`, `http://` and `https://` addresses,
  * optionally with a reverse-proxy path prefix. A pasted sync endpoint
- * (`/sync?token=…`) is reduced to its base so the copied link never nests two
- * `/sync` segments. Throws on an unusable address.
+ * (`/sync?token=…`) is reduced to its base so a rebuilt link never nests two
+ * endpoint paths. Throws on an unusable address.
  */
 export function normalizeServerBase(serverUrl: string): string {
   const trimmed = serverUrl.trim();
@@ -159,29 +159,15 @@ export function validateAdminToken(token: string): string | null {
 }
 
 /**
- * Build the link handed to a recipient.
+ * Build the link handed to a recipient — the one the dialog displays and
+ * copies verbatim.
  *
- * The link points at the server's sync endpoint with the token and document
- * id, so a Z-Notes client can open it anonymously with exactly the share's
- * permission (the token, not the client, decides read vs write).
- *
- * The address is spelled `http(s)://` even though the sync endpoint speaks
- * WebSocket: a share link is copied and sent through chat/mail, where a
- * `ws://` URL is not clickable and some chat clients refuse to linkify it.
- * The recipient's Z-Notes client upgrades the scheme when it opens the
- * socket, so the token and document still travel unchanged.
- */
-export function buildShareLink(serverUrl: string, token: string, docId: string): string {
-  const base = normalizeServerBase(serverUrl).replace(/^ws/, 'http');
-  const params = new URLSearchParams({ token, doc: docId });
-  return `${base}/sync?${params.toString()}`;
-}
-
-/**
- * Build the read-only HTTP snapshot link for the same token.
- *
- * Useful for tools that only want one HTTP GET; the sync link above is the
- * one the dialog copies.
+ * The link is a plain `http(s)://` URL for the server's snapshot endpoint,
+ * with the token as the only credential: the token identifies the shared
+ * document and carries its read/write permission, so the recipient needs no
+ * account, and opening the link in a browser shows the document instead of
+ * hitting a WebSocket upgrade endpoint. The `doc` id is deliberately absent
+ * — the server resolves it from the token.
  */
 export function buildSnapshotLink(serverUrl: string, token: string): string {
   const base = normalizeServerBase(serverUrl).replace(/^ws/, 'http');
@@ -189,7 +175,7 @@ export function buildSnapshotLink(serverUrl: string, token: string): string {
 }
 
 /**
- * Extract a share token from a pasted sync link, for tests and import flows.
+ * Extract a share token from a pasted share link, for tests and import flows.
  * Returns `null` when the text is not a share link.
  */
 export function tokenFromShareLink(link: string): string | null {

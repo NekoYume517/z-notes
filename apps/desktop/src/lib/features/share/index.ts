@@ -8,7 +8,6 @@
 export {
   SHARE_PERMISSIONS,
   SHARE_TTL_OPTIONS,
-  buildShareLink,
   buildSnapshotLink,
   docIdForNote,
   formatCreatedAt,

@@ -18,7 +18,7 @@
   import {
     SHARE_PERMISSIONS,
     SHARE_TTL_OPTIONS,
-    buildShareLink,
+    buildSnapshotLink,
     formatCreatedAt,
     formatExpiry,
     maskToken,
@@ -87,11 +87,11 @@
 
   const selectedTtl = $derived(SHARE_TTL_OPTIONS[ttlIndex]);
   const docShares = $derived(shares.filter((share) => share.doc_id === docId));
-  const createdLink = $derived(created === null ? null : tryShareLink(baseUrl, created.token, created.doc_id));
+  const createdLink = $derived(created === null ? null : tryShareLink(baseUrl, created.token));
 
-  function tryShareLink(url: string, token: string, id: string): string | null {
+  function tryShareLink(url: string, token: string): string | null {
     try {
-      return buildShareLink(url, token, id);
+      return buildSnapshotLink(url, token);
     } catch {
       return null;
     }
@@ -139,7 +139,7 @@
 
   async function generate(): Promise<void> {
     if (!activeApi || creating) return;
-    if (tryShareLink(baseUrl, 'zs1.00000000000000000000000000000000.placeholder', docId) === null) {
+    if (tryShareLink(baseUrl, 'zs1.00000000000000000000000000000000.placeholder') === null) {
       createError = '服务器地址无效，请填写 ws:// 或 http:// 地址';
       return;
     }
@@ -340,6 +340,7 @@
             aria-label="分享链接"
             onfocus={(event) => event.currentTarget.select()}
           />
+          <p class="share-hint">把链接发给别人，对方在 Z-Notes 或浏览器中打开就能查看这篇笔记。</p>
           <div class="share-created-actions">
             <button type="button" disabled={createdLink === null} onclick={() => void copyCreated()}>
               复制链接
