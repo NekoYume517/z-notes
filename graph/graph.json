@@ -1772,7 +1772,7 @@
       "id": "N71",
       "title": "设置页与登录设备管理",
       "type": "task",
-      "status": "todo",
+      "status": "doing",
       "goal": "应用内设置页，展示并管理已登录设备",
       "contract": "侧栏增加设置入口；设置页分区：账号（登录状态、邮箱、退出）、设备（列表显示名称/平台/最近活跃/当前设备标记、单台踢下线、全部退出）、存储（笔记库位置、附件占用、打开库文件夹）、编辑（自动保存延迟 可调 200ms–5s，默认 500ms；崩溃快照间隔 可调，默认 5s）、关于（版本、构建时间）；设备列表来自服务端并可刷新；踢下线二次确认；无网络时给出明确状态而不是空白；设置项即时生效并持久化",
       "files": [
@@ -1795,7 +1795,7 @@
       ],
       "accept": "cargo check -p znotes-desktop && pnpm --filter @znotes/desktop exec vitest run src/lib/features/settings src/lib/features/shell",
       "commit": "",
-      "note": "任命独立复核（opus）；返工：复核不过：(1) 踢下线后服务器只吊销会话不清 devices 行，刷新后设备复活（需服务端在设备列表反映已撤销/已踢）；(2) devices.rs 把任意非 200 映射为 InvalidQuery 并清除本地登录，500/429 会误登出，应只对 401 清会话；(3) 打开库文件夹重复造命令，应复用既有 open_external",
+      "note": "返工派发（N86 已合并，界面主文件空出）",
       "parent": "N68"
     },
     {
