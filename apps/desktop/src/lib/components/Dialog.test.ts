@@ -178,7 +178,8 @@ describe('prompt call sites', () => {
     expect(explorer.match(/confirmLabel:/g)?.length).toBe(6);
     // Note list: create / rename / move / batch tag, plus the helper parameter.
     expect(notelist.match(/confirmLabel:/g)?.length).toBe(5);
-    expect(editor.match(/confirmLabel:/g)?.length).toBe(1);
+    // Editor: link insert prompt, plus the comment publish prompt added by N87.
+    expect(editor.match(/confirmLabel:/g)?.length).toBe(2);
     expect(tags.match(/confirmLabel:/g)?.length).toBe(3);
   });
 });
