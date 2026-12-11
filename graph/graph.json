@@ -2377,6 +2377,26 @@
       "commit": "",
       "note": "派发：分享前自动同步",
       "parent": "N92"
+    },
+    {
+      "id": "N95",
+      "title": "编辑器输入体验重做",
+      "type": "task",
+      "status": "todo",
+      "goal": "修复回车失效，按成熟 Markdown 编辑器补齐基础输入、Markdown 快捷输入、斜杠菜单与选区浮动工具",
+      "contract": "修复回车：普通段落/标题/引用/代码块都能换行，列表内回车拆项、空项退出，Shift+Enter 软换行，输入法组合期间回车交给输入法；加入 Markdown 输入规则：行首 #/##/###、-/* 列表、1. 有序、> 引用、``` 代码块、--- 分割线边打边转换；加入 / 斜杠菜单（标题/列表/任务/代码块/引用/表格/分割线/链接/附件），↑↓ 选择、Enter 执行、Esc 关闭；选中文字时浮出粗体/斜体/删除线/行内代码/链接快捷菜单；空笔记显示输入引导；保留源码往返不改写、双链 [[ 补全、标签、附件、评论、协作与键盘快捷键；补测试：回车各块型、列表拆分与退出、Shift+Enter、输入法组合不误触、各输入规则、斜杠菜单过滤与执行、浮出菜单操作；视觉上沿用现有 tokens，斜杠菜单和浮出条与标题左线对齐",
+      "files": [
+        "apps/desktop/src/lib/features/editor/**",
+        "apps/desktop/src/lib/features/shell/AppShell.svelte"
+      ],
+      "readonly": [],
+      "deps": [
+        "N91"
+      ],
+      "accept": "pnpm --filter @znotes/desktop exec vitest run src/lib/features/editor --no-file-parallelism && pnpm --filter @znotes/desktop check",
+      "commit": "",
+      "note": "",
+      "parent": "N91"
     }
   ]
 }
