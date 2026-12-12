@@ -2396,6 +2396,43 @@
       "commit": "c2e356e",
       "note": "复核通过：回车各块型、列表/IME、输入规则、斜杠菜单、浮出条、无回退",
       "parent": "N91"
+    },
+    {
+      "id": "N96",
+      "title": "现代化界面与操作体验",
+      "type": "task",
+      "status": "doing",
+      "goal": "把工作区做成现代笔记产品的样子：浮动面板、清晰层级、顺手的操作，而不是现在这种平铺样式",
+      "contract": "视觉参考 Docmost/AFFiNE/Memos 的现代界面语言（只借鉴设计，不复制 AGPL 代码）：浅灰底 #F6F7F9、白色浮面、10/14/20 圆角、双层柔和阴影、靛蓝强调色、13-14px UI 字号、1.7 正文行高。布局：56px 顶部栏（面包屑+搜索胶囊+新建+分享/头像），64px 图标侧栏（悬停展开 240），300 列表，正文居中 720；详情按需抽屉。操作：列表行悬停操作固定占位不挤动标题；新建入口显眼；编辑器标题内联可改并同步改名；格式工具默认隐藏、有选区才浮出；空态给下一步。保留全部功能、快捷键、同步、分享、协作与源码往返。验收含真实浏览器截图：1920/1200/390、空态、长文、设置、深色、分享页，并与参考项目截图并排自评（层级/密度/圆角/阴影/间距/操作可达），至少迭代一轮。",
+      "files": [
+        "apps/desktop/index.html",
+        "apps/desktop/src/app.css",
+        "apps/desktop/src/styles/global.css",
+        "apps/desktop/src/lib/design/tokens.css",
+        "apps/desktop/src/lib/design/theme.ts",
+        "apps/desktop/src/lib/design/theme.test.ts",
+        "apps/desktop/src/lib/design/IconLabel.svelte",
+        "apps/desktop/src/lib/design/icon/icons.ts",
+        "apps/desktop/src/lib/stores/layout.svelte.ts",
+        "apps/desktop/src/lib/features/shell/**",
+        "apps/desktop/src/lib/features/explorer/**",
+        "apps/desktop/src/lib/features/notelist/**",
+        "apps/desktop/src/lib/features/editor/Editor.svelte",
+        "apps/desktop/src/lib/features/settings/SettingsPage.svelte",
+        "apps/desktop/src/lib/features/whiteboard/Whiteboard.svelte",
+        "apps/desktop/src/lib/features/sync/SyncStatus.svelte",
+        "apps/web/src/**",
+        "apps/web/index.html",
+        "docs/DESIGN.md"
+      ],
+      "readonly": [],
+      "deps": [
+        "N95"
+      ],
+      "accept": "pnpm --filter @znotes/desktop check && pnpm --filter @znotes/desktop exec vitest run --no-file-parallelism && pnpm --filter @znotes/web build && pnpm --filter @znotes/web test",
+      "commit": "",
+      "note": "派发：现代化界面与操作体验",
+      "parent": "N95"
     }
   ]
 }
