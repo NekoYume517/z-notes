@@ -1,0 +1,48 @@
+/* Two grips sitting on the centred reading column's edges. The column is
+   position: relative (AppShell.css); the offset mirrors `min(100%, width)` so
+   a stored width wider than the pane still parks the grip at the edge. */
+.reading-width-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  /* Above the title/body (both static) but below the header, whose buttons sit
+     exactly on the content edge and must stay clickable. */
+  z-index: 1;
+  width: 10px;
+  display: flex;
+  justify-content: center;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.reading-width-handle--left {
+  left: max(0px, calc(50% - var(--reading-width) / 2 - 5px));
+}
+
+.reading-width-handle--right {
+  right: max(0px, calc(50% - var(--reading-width) / 2 - 5px));
+}
+
+.reading-width-handle::before {
+  content: '';
+  width: 1px;
+  border-radius: 1px;
+  background: transparent;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.reading-width-handle:is(:hover, :focus-visible, [data-dragging])::before {
+  width: 2px;
+  background: var(--color-border-strong);
+}
+
+.reading-width-handle[data-dragging]::before {
+  background: var(--color-accent);
+}
+
+.reading-width-handle:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: calc(-1 * var(--focus-ring-width));
+}

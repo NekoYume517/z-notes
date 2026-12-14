@@ -1046,8 +1046,9 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain('function readDetailPreference()');
     expect(APP_SHELL_SOURCE).toContain('function writeDetailPreference(collapsed: boolean)');
     expect(APP_SHELL_SOURCE).toContain('JSON.stringify({ collapsed })');
-    expect(APP_SHELL_SOURCE).toContain('aria-expanded={!detailCollapsed}');
-    expect(APP_SHELL_SOURCE).toContain('aria-controls={detailCollapsed ? undefined : detailId}');
+    // The toggle moved into the editor "…" menu; the shell wires its state.
+    expect(APP_SHELL_SOURCE).toContain('detailOpen={!detailCollapsed}');
+    expect(APP_SHELL_SOURCE).toContain('onToggleDetail={toggleDetail}');
     expect(APP_SHELL_SOURCE).toContain('function setDetailCollapsed(collapsed: boolean)');
   });
 
@@ -1082,11 +1083,12 @@ describe('AppShell detail sidebar (N75)', () => {
 
 describe('AppShell mind map view (N75)', () => {
   it('offers a toolbar entry that mirrors recycle-bin / graph styling', () => {
-    expect(APP_SHELL_SOURCE).toContain('aria-pressed={mindmapOpen}');
-    expect(APP_SHELL_SOURCE).toContain('onClick={() => void toggleMindMap()}');
+    // The entry now lives in the "…" menu; the menu reflects the open state.
+    expect(APP_SHELL_SOURCE).toContain('mindmapOpen={mindmapOpen}');
+    expect(APP_SHELL_SOURCE).toContain('onToggleMindmap={() => void toggleMindMap()}');
     // The title now also explains why a >5 MB note cannot open the map.
     expect(APP_SHELL_SOURCE).toContain("'以思维导图查看当前笔记'");
-    expect(APP_SHELL_SOURCE).toContain('className="editor-action"');
+    expect(APP_SHELL_SOURCE).toContain('<EditorActionsMenu');
   });
 
   it('renders the map in the editor area with the open note’s Markdown', () => {
@@ -1166,7 +1168,7 @@ describe('AppShell read-only mind map guard (N75 rework)', () => {
     )[0];
     expect(enter).toContain("largeDocLevel === 'huge'");
     expect(enter).toContain('无法打开思维导图');
-    expect(APP_SHELL_SOURCE).toContain("disabled={!mindmapOpen && huge}");
+    expect(APP_SHELL_SOURCE).toContain("mindmapDisabled={!mindmapOpen && huge}");
     expect(APP_SHELL_SOURCE).toContain('笔记超过 5 MB');
   });
 

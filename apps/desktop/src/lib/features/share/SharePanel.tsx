@@ -173,22 +173,53 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
   </section>;
 }
 
-export function ShareButton({ disabled, disabledReason, ...props }: Props & { disabled?: boolean; disabledReason?: string }) {
-  const [open, setOpen] = useState(false);
+export interface ShareButtonProps extends Props {
+  disabled?: boolean;
+  disabledReason?: string;
+  /**
+   * Controlled open state. Leave undefined to keep the built-in toolbar
+   * trigger and its internal state (the whiteboard header's default).
+   */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  /**
+   * Render the toolbar trigger button. Set false when another control (the
+   * editor "more actions" menu) owns the trigger, so only the dialog remains.
+   */
+  showTrigger?: boolean;
+}
+
+export function ShareButton({
+  disabled,
+  disabledReason,
+  open: controlledOpen,
+  onOpenChange,
+  showTrigger = true,
+  ...props
+}: ShareButtonProps) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
   const modal = useRef<HTMLDialogElement>(null);
+  const changeOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setInternalOpen(next);
+    onOpenChange?.(next);
+  };
   useEffect(() => {
     const el = modal.current;
     if (!open || !el) return;
     el.showModal?.();
     return () => el.close?.();
   }, [open, disabled]);
+  const panel = open && !disabled && (
+    <dialog className="share-popover" aria-label="分享笔记" ref={modal} onCancel={() => changeOpen(false)}
+      onClick={e => { if (e.target === e.currentTarget) changeOpen(false); }}>
+      <SharePanel {...props} key={props.docId} onclose={() => changeOpen(false)} />
+    </dialog>
+  );
+  if (!showTrigger) return panel || null;
   return <div className="share-entry">
     <button className="share-trigger" aria-haspopup="dialog" aria-expanded={open && !disabled}
-      aria-disabled={!!disabled} title={disabled ? disabledReason : '分享这篇笔记'} onClick={() => setOpen(!open)}>分享</button>
-    {open && (disabled ? <div role="status" className="share-blocked">{disabledReason || '暂时无法分享'}</div> :
-      <dialog className="share-popover" aria-label="分享笔记" ref={modal} onCancel={() => setOpen(false)}
-        onClick={e => { if (e.target === e.currentTarget) setOpen(false); }}>
-        <SharePanel {...props} key={props.docId} onclose={() => setOpen(false)} />
-      </dialog>)}
+      aria-disabled={!!disabled} title={disabled ? disabledReason : '分享这篇笔记'} onClick={() => changeOpen(!open)}>分享</button>
+    {open && (disabled ? <div role="status" className="share-blocked">{disabledReason || '暂时无法分享'}</div> : panel)}
   </div>;
 }

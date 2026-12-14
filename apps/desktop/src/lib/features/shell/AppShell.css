@@ -458,6 +458,7 @@
   }
 
   .editor-column {
+    position: relative; /* anchor for the reading-width grips */
     display: flex;
     flex: 1 1 auto;
     min-width: 0;
@@ -466,6 +467,8 @@
   }
 
   .editor-header {
+    position: relative; /* keeps its buttons above the width grips */
+    z-index: 2;
     display: flex;
     flex: none;
     flex-wrap: wrap;

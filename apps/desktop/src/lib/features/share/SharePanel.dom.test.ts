@@ -1,4 +1,4 @@
-import { createElement } from 'react';
+import { createElement, type ElementType } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -66,7 +66,7 @@ afterEach(() => {
   }
 });
 
-function renderShare(Component: typeof SharePanel, overrides: Record<string, unknown>): Harness {
+function renderShare(Component: ElementType, overrides: Record<string, unknown>): Harness {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const root = createRoot(target);

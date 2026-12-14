@@ -5,11 +5,24 @@ import {
   useLayoutEffect,
   useReducer,
   useMemo,
+  useRef,
+  type CSSProperties,
   type KeyboardEvent as ReactKey,
 } from 'react';
 import { useStore } from '../../stores/externalStore';
 import Glyph from '../../design/Glyph';
 import './AppShell.css';
+// Editor header overflow menu + the reading-column width grips (N97). Both
+// are small standalone components so their interaction can be unit-tested
+// without booting the whole Tauri shell.
+import EditorActionsMenu from './EditorActionsMenu';
+import ReadingWidthHandles from './ReadingWidthHandles';
+import {
+  readReadingPreferences,
+  readingStorage,
+  writeReadingFullWidth,
+  writeReadingWidth,
+} from './readingWidth';
 import {
   COLLAB_IDENTITY_CHECK_MS,
   collabRoomFor,
@@ -171,6 +184,10 @@ function createWorkspace(shellId: string, publish: () => void) {
   const noteTypeApi = createNoteTypeApi();
   const navigationId = `${shellId}-navigation`;
   const detailId = `${shellId}-detail`;
+  // N97: reading-column width preference. Resolved once at startup; corrupt
+  // values fall back to the 720px default (see readingWidth.ts).
+  const readingStore = readingStorage();
+  const readingPreferences = readReadingPreferences(readingStore);
   let initState: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
   let initError = '',
     vaultPath = '',
@@ -204,6 +221,11 @@ function createWorkspace(shellId: string, publish: () => void) {
   let searchReturnFocus: HTMLElement | null = null;
   let detailCollapsed = readDetailPreference()?.collapsed ?? true;
   let detailTab: DetailTab = 'outline';
+  // N97: reading column width (px) and full-width mode, plus the note id whose
+  // controlled share dialog is open in the editor header menu.
+  let readingWidth = readingPreferences.width;
+  let readingFullWidth = readingPreferences.fullWidth;
+  let shareOpenNoteId: number | null = null;
   let tagFilterIds: number[] | null = null;
   let mindmapOpen = false,
     mindmapMarkdown = '',
@@ -453,6 +475,20 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   function toggleDetail(): void {
     setDetailCollapsed(!detailCollapsed);
+  }
+
+  /* N97: reading-column width. The drag already previewed the value on the
+     column element, so this only commits state + localStorage once. */
+  function commitReadingWidth(width: number): void {
+    readingWidth = width;
+    writeReadingWidth(readingStore, width);
+    publish();
+  }
+
+  function toggleReadingFullWidth(): void {
+    readingFullWidth = !readingFullWidth;
+    writeReadingFullWidth(readingStore, readingFullWidth);
+    publish();
   }
 
   function selectDetailTab(tab: DetailTab): void {
@@ -1058,6 +1094,8 @@ function createWorkspace(shellId: string, publish: () => void) {
     const noteId = note.node.id;
     showedNoteId = noteId;
     sourceView = false;
+    // A share dialog belongs to the note that opened it; never carry it over.
+    shareOpenNoteId = null;
     // A new document also ends the mind-map session (its snapshot is stale).
     closeMindMap();
     sourceDraftMissingWarned = false;
@@ -2204,6 +2242,9 @@ function createWorkspace(shellId: string, publish: () => void) {
       const timer = window.setTimeout(() => setDetailVisible(false), motionDuration());
       return () => window.clearTimeout(timer);
     }, [detailCollapsed]);
+    // N97: the column element receives the live `--reading-width` preview
+    // during a drag and is the source of the max available width.
+    const editorColumnRef = useRef<HTMLDivElement | null>(null);
     const sidebarWidth = !narrow && railCompact ? SIDEBAR_COMPACT_WIDTH : layout.sidebarWidth;
     const expandedListWidth = Math.min(layout.listWidth, layout.viewportWidth * 0.23);
     const listWidth = layout.listCollapsed ? 0 : expandedListWidth;
@@ -2266,6 +2307,27 @@ function createWorkspace(shellId: string, publish: () => void) {
         retrySync={retryShareSync}
         disabled={!shareAvailability.available}
         disabledReason={shareAvailability.reason}
+      />
+    );
+    // N97: in the editor the "…" menu owns the trigger, so ShareButton only
+    // renders its dialog here. The whiteboard keeps the default entry above.
+    const sharePopover = activeNote && (
+      <ShareButton
+        key={activeNote.node.id}
+        docId={docIdForNote(activeNote.node.id)}
+        noteTitle={activeNote.node.title || ''}
+        serverUrl={shareAvailability.serverUrl}
+        accessToken={collabIdentity?.token ?? ''}
+        ensurePublished={publishNoteBeforeShare}
+        retrySync={retryShareSync}
+        disabled={!shareAvailability.available}
+        disabledReason={shareAvailability.reason}
+        showTrigger={false}
+        open={shareOpenNoteId === activeNote.node.id}
+        onOpenChange={(next) => {
+          shareOpenNoteId = next ? activeNote.node.id : null;
+          publish();
+        }}
       />
     );
     const home = (
@@ -2449,61 +2511,69 @@ function createWorkspace(shellId: string, publish: () => void) {
       }
       return (
         <div className="editor-split">
-          <div className="editor-column">
+          <div
+            className="editor-column"
+            ref={editorColumnRef}
+            style={
+              {
+                // Full width lets the existing min(100%, …) rules resolve to
+                // the pane width and the gutter calc to 0px.
+                '--reading-width': readingFullWidth ? '100%' : `${readingWidth}px`,
+              } as CSSProperties
+            }
+          >
+            {/* N97: source / mind map / whiteboard / detail / share moved into
+                the "…" menu. The note-type control and save status stay. */}
             <div className="editor-header" role="toolbar" aria-label="编辑器工具栏">
               {noteTypeControl}
               <span className="save-status" data-status={saveState.status} aria-live="polite">
                 {saveStatusLabel(saveState)}
               </span>
               <span className="editor-header-spacer" />
-              <button
-                className="editor-action"
-                aria-pressed={sourceView}
-                disabled={mindmapOpen}
-                title={
+              <EditorActionsMenu
+                sourceView={sourceView}
+                sourceDisabled={mindmapOpen}
+                sourceTitle={
                   mindmapOpen
                     ? '请先返回编辑再查看源码'
                     : sourceView
                       ? '返回富文本编辑'
                       : '查看 Markdown 源码'
                 }
-                onClick={() => void toggleSourceView()}
-              >
-                源码
-              </button>
-              <button
-                className="editor-action"
-                aria-pressed={mindmapOpen}
-                disabled={!mindmapOpen && huge}
-                title={
+                mindmapOpen={mindmapOpen}
+                mindmapDisabled={!mindmapOpen && huge}
+                mindmapTitle={
                   huge
                     ? '笔记超过 5 MB，无法打开思维导图'
                     : mindmapOpen
                       ? '返回编辑'
                       : '以思维导图查看当前笔记'
                 }
-                onClick={() => void toggleMindMap()}
-              >
-                导图
-              </button>
-              <button
-                className="editor-action"
-                title="以白板视图摆放本笔记的章节卡片"
-                onClick={() => void enterWhiteboard()}
-              >
-                白板
-              </button>
-              <button
-                className="editor-action"
-                aria-expanded={!detailCollapsed}
-                aria-controls={detailCollapsed ? undefined : detailId}
-                title={detailCollapsed ? '展开详情栏' : '收起详情栏'}
-                onClick={toggleDetail}
-              >
-                详情
-              </button>
-              {shareControl}
+                detailOpen={!detailCollapsed}
+                shareDisabled={!shareAvailability.available}
+                shareDisabledReason={shareAvailability.reason}
+                fullWidth={readingFullWidth}
+                onToggleSource={() => void toggleSourceView()}
+                onToggleMindmap={() => void toggleMindMap()}
+                onOpenWhiteboard={() => void enterWhiteboard()}
+                onToggleDetail={toggleDetail}
+                onOpenShare={() => {
+                  shareOpenNoteId = activeNote.node.id;
+                  publish();
+                }}
+                onToggleFullWidth={toggleReadingFullWidth}
+              />
             </div>
+            {/* Only the normal rich-text view gets width grips: source, mind
+                map and whiteboard are separate layouts, and they are hidden
+                below 900px / in full-width mode. */}
+            {!sourceView && !mindmapOpen && !readingFullWidth && !narrow && (
+              <ReadingWidthHandles
+                width={readingWidth}
+                column={editorColumnRef}
+                onCommit={commitReadingWidth}
+              />
+            )}
             <div className="editor-title-row">
               <input
                 key={activeNote.node.id}
@@ -2630,6 +2700,7 @@ function createWorkspace(shellId: string, publish: () => void) {
               )}
             </div>
           </div>
+          {sharePopover}
           {detailVisible && (
             <div
               className={detailCollapsed ? 'detail-layer leaving' : 'detail-layer'}
