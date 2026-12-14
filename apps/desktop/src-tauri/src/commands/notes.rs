@@ -3,11 +3,13 @@
 //! Thin wrappers over `znotes_core::note`. Errors reuse the tree error mapping
 //! because both modules share [`znotes_core::tree::TreeError`].
 //!
-//! N48 adds [`note_directory`]: the vault-relative directory of a note, the
-//! base every attachment `href` in its body is relative to. It is computed by
-//! [`znotes_core::attachments::note_directory`] — the exact function the import
-//! commands use — so the editor's `noteDir` can never disagree with where the
-//! bytes were written.
+//! N48 adds [`note_directory`]: the base every attachment `href` in a note's
+//! body is relative to. Since attachment bytes live in the database and are
+//! materialized into a rebuildable cache, this returns the note's **cache**
+//! directory (`.znotes/cache/attachments/<id>`, see
+//! [`znotes_core::attachments::attachment_cache_dir`]) rather than the note's
+//! logical place in the tree. The editor's `noteDir` therefore keeps resolving
+//! `assets/<name>` after the note is moved or renamed.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -232,23 +234,22 @@ pub fn create_note(
 
 /// Read a note together with its blocks.
 ///
-/// Before reading, the note's attachments are reconciled with its current
-/// directory and legacy HEIC/HEIF files are converted to JPEG
-/// ([`znotes_core::attachments::normalize_note_attachments`]). This repairs
-/// notes moved between folders after an import, so their `assets/…` hrefs
-/// resolve again. The pass is best-effort: a failure is logged and the note is
-/// still returned, because an attachment repair must never make the note
-/// unopenable.
+/// Before reading, the note's attachment rows are linked to their blobs
+/// (backfilling legacy rows from disk), missing cache files are rebuilt, stale
+/// hrefs are rewritten and legacy HEIC/HEIF files are converted to JPEG
+/// ([`znotes_core::attachments::materialize_note_attachments`]). The pass is
+/// best-effort: a failure is logged and the note is still returned, because an
+/// attachment repair must never make the note unopenable.
 #[tauri::command]
 pub fn get_note(db_path: String, id: i32) -> Result<NoteDto, AppError> {
     let conn = open_db(&db_path).map_err(map_open_error)?;
     let root = vault_root(&db_path);
     let dir = notes_dir(&root);
     if let Err(error) =
-        znotes_core::attachments::normalize_note_attachments(&conn, &root, i64::from(id), &dir)
+        znotes_core::attachments::materialize_note_attachments(&conn, &root, i64::from(id), &dir)
     {
         eprintln!(
-            "get_note({id}): attachment normalization failed: {}",
+            "get_note({id}): attachment materialization failed: {}",
             map_attachment_error(error)
         );
     }
@@ -295,25 +296,22 @@ pub fn list_notes(db_path: String, page: ListNotesInputDto) -> Result<NotePageDt
         .map_err(map_tree_error)
 }
 
-/// The vault-relative directory of a note (`notes/projects`, `notes`, …).
+/// The vault-relative base directory of a note's attachment hrefs.
 ///
-/// This is the base directory an attachment `href` in the note body is
-/// relative to, so the editor can resolve `assets/x.png` to the real file at
-/// `<vault>/<note_directory>/assets/x.png`. It is computed by the same core
-/// function the attachment importer uses, so nested notes always agree with
-/// where their bytes were stored.
+/// Since attachments are stored in the database and materialized into a cache,
+/// this is `.znotes/cache/attachments/<id>` — independent of the note's
+/// position or title. The editor resolves `assets/x.png` against it, and
+/// [`znotes_core::attachments::materialize_note_attachments`] (run by
+/// [`get_note`]) guarantees the file exists there before the note is shown.
+/// The cache can be deleted at any time; opening the note rebuilds it.
 ///
-/// The returned path is also where [`znotes_core::export`] mirrors the note:
-/// export writes `<sort>-<slug>` directories under the same ancestor nesting,
-/// so a note's attachments and its exported file always describe the same
-/// subtree (see `znotes_core::export`'s module docs).
+/// Export no longer depends on this directory: it writes each attachment next
+/// to the exported note from the `blobs` table.
 #[tauri::command]
 pub fn note_directory(db_path: String, id: i32) -> Result<String, AppError> {
-    let conn = open_db(&db_path).map_err(map_open_error)?;
-    let root = vault_root(&db_path);
-    let dir = notes_dir(&root);
-    znotes_core::attachments::note_directory(&conn, i64::from(id), &dir)
-        .map_err(map_attachment_error)
+    // Keep the open/migrate check so a bad database still surfaces here.
+    let _conn = open_db(&db_path).map_err(map_open_error)?;
+    Ok(znotes_core::attachments::attachment_cache_dir(i64::from(id)))
 }
 
 /// Collects the note commands for the shared tauri-specta builder.

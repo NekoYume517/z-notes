@@ -23,18 +23,27 @@
 //! * [`duplicate_groups`] — group rows by content hash so the UI can show
 //!   "same content, several references" groups.
 //! * [`attachment_usage`] — aggregate bytes and row counts overall, by kind and
-//!   by the notes that reference the most bytes.
+//!   by the notes that reference the most bytes. Bytes count each distinct
+//!   blob once (the database footprint), never the rebuildable cache files.
+//!
+//! ## Blobs vs. cache
+//!
+//! Since schema v7 the authoritative bytes live in `blobs` and a row's
+//! `blob_hash` links to them. A blob-backed row is always reported as tracked:
+//! its cache file (under `.znotes/cache/attachments/…`) is disposable and
+//! rebuilt on the next note open, so deleting the cache is not an orphan.
+//!
+//! A row without a blob is a pre-migration reference whose file still lives on
+//! disk; the path-shape rules below decide whether it is missing or tracked.
 //!
 //! ## Path bases
 //!
-//! A row's `path` is read against a base inferred from its shape:
+//! A legacy row's `path` is read against a base inferred from its shape:
 //!
-//! * **vault-relative** — new imports
-//!   ([`crate::import::import_tree`]) and everything
-//!   [`crate::attachments::import_attachment`] writes start with the configured
-//!   notes directory (`notes/0000-project/assets/x.png`). These rows are
-//!   resolved against the vault root **only**, so a same-named copy elsewhere
-//!   (for example at the vault root) can never hide a genuinely missing file.
+//! * **vault-relative** — the attachment cache (`.znotes/cache/attachments/…`)
+//!   and the historical importer paths under the configured notes directory
+//!   (`notes/0000-project/assets/x.png`) are resolved against the vault root
+//!   **only**, so a same-named copy elsewhere can never hide a missing file.
 //! * **note-relative (legacy)** — older import rows store `assets/x.png`. They
 //!   are resolved against the note's directory in both the importer layout
 //!   (slugged ancestors) and the exporter layout (sort-prefixed ancestors), so
@@ -76,7 +85,7 @@
 //! opening the database and locating the vault root stay command-layer
 //! concerns (N19's Tauri commands do exactly that).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -141,8 +150,11 @@ pub struct AttachmentEntry {
     pub mime: Option<String>,
     /// Size in bytes.
     pub size: i64,
-    /// Vault-relative stored path.
+    /// Vault-relative cache path (or a legacy on-disk path before backfill).
     pub path: String,
+    /// Hash of the `blobs` row holding the authoritative bytes; `None` for a
+    /// legacy row that has not been backfilled yet.
+    pub blob_hash: Option<String>,
     /// Final path component of [`Self::path`].
     pub filename: String,
     pub created_at: String,
@@ -159,6 +171,7 @@ impl From<Attachment> for AttachmentEntry {
             mime: row.mime,
             size: row.size,
             path: row.path,
+            blob_hash: row.blob_hash,
             created_at: row.created_at,
         }
     }
@@ -422,17 +435,22 @@ fn absolute_key(vault_root: &Path, path: &Path) -> String {
 
 /// Whether a stored path is written against the vault root.
 ///
-/// Every producer that records a vault-relative path writes it under the
-/// configured notes directory (`notes/…`), so that prefix is the shape test.
-/// Paths that do not start with it are legacy note-relative rows and must not
-/// be read against the vault root: doing so would let an unrelated same-named
-/// file at the vault root mask a missing real file.
+/// Producers that record a vault-relative path write it under the configured
+/// notes directory (`notes/…`) or, since migration 7, under the attachment
+/// cache (`.znotes/cache/attachments/…`); those prefixes are the shape test.
+/// Paths that do not start with either are legacy note-relative rows and must
+/// not be read against the vault root: doing so would let an unrelated
+/// same-named file at the vault root mask a missing real file.
 fn is_vault_relative(stored: &str, notes_dir: &str) -> bool {
+    let stored_key = path_key(&normalize_dir(stored));
+    let config_key = path_key(crate::vault::CONFIG_DIR);
+    if stored_key == config_key || stored_key.starts_with(&format!("{config_key}/")) {
+        return true;
+    }
     let notes = normalize_dir(notes_dir);
     if notes.is_empty() {
         return false;
     }
-    let stored_key = path_key(&normalize_dir(stored));
     let notes_key = path_key(&notes);
     stored_key == notes_key || stored_key.starts_with(&format!("{notes_key}/"))
 }
@@ -663,6 +681,18 @@ pub fn find_orphan_attachments(
     let mut tracked = BTreeSet::new();
     let mut missing = Vec::new();
     for row in rows {
+        // A blob-backed row is tracked even when its cache file is gone: the
+        // database holds the authoritative bytes and every note open rebuilds
+        // the cache. The cache lives under `.znotes/`, outside the scan scope,
+        // so it never shows up as an untracked note asset either.
+        let blob_backed = match row.blob_hash.as_deref() {
+            Some(hash) => crate::db::blob_exists(conn, hash)?,
+            None => false,
+        };
+        if blob_backed {
+            continue;
+        }
+
         let note_dirs = directories.get(row.node_id);
         let candidates = candidate_paths(vault_root, note_dirs.as_ref(), &notes_dir, &row.path);
         let mut exists = false;
@@ -874,27 +904,34 @@ pub struct NoteAttachmentUsage {
 /// Aggregate attachment usage for the manager's storage overview.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentUsage {
-    /// Bytes across every attachment row.
+    /// Bytes stored in the database, counting each distinct blob once.
     pub total_bytes: u64,
-    /// Number of attachment rows.
+    /// Number of attachment rows (references, not payloads).
     pub total_count: u32,
     /// Per-kind totals, in the fixed `image`, `pdf`, `audio`, `video`, `file`
-    /// order; only kinds with at least one row are present.
+    /// order; only kinds with at least one row are present. Bytes count each
+    /// distinct blob once within its kind.
     pub kinds: Vec<AttachmentKindUsage>,
     /// The notes with the most referenced bytes, largest first, capped at
-    /// [`ATTACHMENT_USAGE_TOP_NOTES`].
+    /// [`ATTACHMENT_USAGE_TOP_NOTES`]. A blob shared by several notes counts
+    /// once per note (that is the note's referenced footprint).
     pub top_notes: Vec<NoteAttachmentUsage>,
 }
 
 /// Aggregate attachment bytes/counts overall, by kind, and by note.
 ///
-/// Sizes come from the database rows (the same number the list shows), not from
-/// re-stat'ing the disk, so a missing file still contributes its recorded size
-/// and the totals match what the manager lists.
+/// Since migration 7 the bytes live in `blobs`, so this reflects the database:
+/// total bytes sum each distinct blob once (two notes sharing one payload add
+/// it once, not twice). Legacy rows that have not been backfilled yet have no
+/// blob; they contribute their recorded row size instead, so the overview never
+/// silently drops them. Cache files are never stat'd — deleting the cache does
+/// not change these numbers.
 pub fn attachment_usage(conn: &Connection) -> Result<AttachmentUsage, AttachmentError> {
     let mut stmt = conn.prepare(
-        "SELECT a.node_id, COALESCE(n.title, ''), a.mime, a.size \
-         FROM attachments a LEFT JOIN nodes n ON n.id = a.node_id ORDER BY a.id",
+        "SELECT a.node_id, COALESCE(n.title, ''), a.mime, COALESCE(b.size, a.size), \
+                COALESCE(a.blob_hash, 'row:' || a.id) \
+         FROM attachments a LEFT JOIN nodes n ON n.id = a.node_id \
+         LEFT JOIN blobs b ON b.hash = a.blob_hash ORDER BY a.id",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -902,6 +939,7 @@ pub fn attachment_usage(conn: &Connection) -> Result<AttachmentUsage, Attachment
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
         ))
     })?;
 
@@ -915,27 +953,37 @@ pub fn attachment_usage(conn: &Connection) -> Result<AttachmentUsage, Attachment
 
     let mut total_bytes = 0u64;
     let mut total_count = 0u64;
+    let mut total_seen: HashSet<String> = HashSet::new();
     let mut kind_bytes = [0u64; 5];
     let mut kind_counts = [0u32; 5];
-    let mut notes: HashMap<i64, (String, u64, u32)> = HashMap::new();
+    let mut kind_seen: [HashSet<String>; 5] = Default::default();
+    let mut notes: HashMap<i64, (String, u64, u32, HashSet<String>)> = HashMap::new();
 
     for row in rows {
-        let (node_id, title, mime, size) = row?;
+        let (node_id, title, mime, size, blob_key) = row?;
         let size = size.max(0) as u64;
-        total_bytes += size;
         total_count += 1;
+        if total_seen.insert(blob_key.clone()) {
+            total_bytes += size;
+        }
 
         let kind = AttachmentKind::from_mime(mime.as_deref());
         let index = KINDS
             .iter()
             .position(|candidate| *candidate == kind)
             .unwrap_or(4);
-        kind_bytes[index] += size;
         kind_counts[index] += 1;
+        if kind_seen[index].insert(blob_key.clone()) {
+            kind_bytes[index] += size;
+        }
 
-        let entry = notes.entry(node_id).or_insert((title, 0, 0));
-        entry.1 += size;
+        let entry = notes
+            .entry(node_id)
+            .or_insert_with(|| (title, 0, 0, HashSet::new()));
         entry.2 += 1;
+        if entry.3.insert(blob_key) {
+            entry.1 += size;
+        }
     }
 
     let kinds = KINDS
@@ -951,7 +999,7 @@ pub fn attachment_usage(conn: &Connection) -> Result<AttachmentUsage, Attachment
 
     let mut top_notes: Vec<NoteAttachmentUsage> = notes
         .into_iter()
-        .map(|(node_id, (title, bytes, count))| NoteAttachmentUsage {
+        .map(|(node_id, (title, bytes, count, _seen))| NoteAttachmentUsage {
             node_id,
             title,
             bytes,

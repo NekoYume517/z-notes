@@ -255,14 +255,13 @@ fn render_markdown(node: &Node, body: &str, attrs: &[(String, String)]) -> Strin
     out
 }
 
-/// Copy every attachment of `node` into `<base_dir>/assets/`, reading bytes
-/// from the recorded source path.
+/// Copy every attachment of `node` into `<base_dir>/assets/`.
 ///
-/// A relative recorded path is read from the vault root when the database is
-/// file-backed (the importer records vault-relative paths, e.g.
-/// `notes/projects/assets/x.png`); otherwise it is resolved against the
-/// process working directory, which is where hand-written rows historically
-/// pointed.
+/// The authoritative bytes come from the `blobs` table. Only a row without a
+/// blob (a legacy reference that has not been backfilled yet) falls back to its
+/// recorded path: a relative path is read from the vault root when the database
+/// is file-backed, otherwise from the process working directory. The cache file
+/// is never the source of truth, so a deleted cache cannot make an export lossy.
 fn copy_attachments(
     state: &mut ExportState<'_>,
     node: &Node,
@@ -276,24 +275,37 @@ fn copy_attachments(
     fs::create_dir_all(&assets_dir)?;
 
     for attachment in attachments {
-        let recorded = PathBuf::from(&attachment.path);
-        let source = match (&state.vault_root, recorded.is_absolute()) {
-            (Some(root), false) => root.join(&recorded),
-            _ => recorded,
-        };
-        let bytes = match fs::read(&source) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                // A missing source file is not fatal; record it and continue.
-                state.stats.skipped += 1;
-                continue;
+        let bytes = attachment
+            .blob_hash
+            .as_deref()
+            .map(|hash| db::blob_bytes(state.conn, hash))
+            .transpose()?
+            .flatten();
+        let bytes = match bytes {
+            Some(bytes) => bytes,
+            None => {
+                let recorded = PathBuf::from(&attachment.path);
+                let source = match (&state.vault_root, recorded.is_absolute()) {
+                    (Some(root), false) => root.join(&recorded),
+                    _ => recorded,
+                };
+                match fs::read(&source) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        // Neither a blob nor a readable file: skip, never fail.
+                        state.stats.skipped += 1;
+                        continue;
+                    }
+                }
             }
         };
-        let name = source
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| format!("{}.bin", attachment.uid));
+
+        let name = crate::attachments::basename(&attachment.path).to_string();
+        let name = if name.is_empty() {
+            format!("{}.bin", attachment.uid)
+        } else {
+            name
+        };
         write_atomic(&assets_dir.join(name), &bytes)?;
         state.stats.assets += 1;
     }

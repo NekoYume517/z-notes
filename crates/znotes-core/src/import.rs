@@ -11,40 +11,40 @@
 //!   (`0000-my-project-1` for the title `My Project (1)`);
 //! * a `.md` file becomes a note node; its frontmatter supplies `title`,
 //!   `type`, `uid`, `sort` and attribute values, and its body becomes a block;
-//! * referenced images (`![alt](relative/path)` and `![[file]]`) are registered
-//!   as attachments with a content hash and size where the file can be found.
+//! * referenced images (`![alt](relative/path)` and `![[file]]`) are ingested
+//!   into the `blobs` table (see the storage section below) and their links are
+//!   rewritten to the stored `assets/<name>` href.
 //!
-//! ## Attachment path baseline
+//! ## Attachment storage
 //!
-//! An attachment row's `path` is only useful if the orphan reconciler can
-//! resolve it later. Import knows both the import root and the note file's
-//! directory, so when the source file lies under the vault's configured notes
-//! directory the row is written with a **vault-relative** path
-//! (`notes/0000-project/assets/pic.png`). That is the same base
-//! [`crate::attachments::import_attachment`] uses, so a single reading resolves
-//! every new row regardless of whether the note lives in a slugged or a
-//! sort-prefixed directory.
+//! Referenced files are ingested through
+//! [`crate::attachments::import_attachment`]: the bytes go into the `blobs`
+//! table, a rebuildable cache copy is written under
+//! `.znotes/cache/attachments/<note_id>/assets/`, and the body's image link is
+//! rewritten to the returned `assets/<stored_name>` href. The database, not the
+//! imported directory, is therefore the source of truth after import; the
+//! original files can be moved or deleted.
 //!
 //! The vault root is discovered from the open database
 //! ([`crate::attachments::vault_root_for_connection`], i.e. `<vault>/.znotes/`)
-//! and the notes directory from the vault config. When the source lies outside
-//! that scope (an arbitrary folder, or an in-memory database) the historical
-//! note-file-relative path (`assets/pic.png`) is kept, so old databases and
-//! out-of-vault imports still behave as before; the reconciler recognizes those
-//! rows through the note directory candidates.
+//! and the notes directory from the vault config. An in-memory database has no
+//! vault to cache into; that compatibility path still records the bytes in
+//! `blobs` but keeps the historical note-relative `path` and body link, so
+//! tests and non-vault consumers behave as before.
 //!
 //! The frontmatter reader here is a tiny, dedicated `key: value` parser (not
 //! YAML) that pairs with the writer in `export` so a round-trip is byte-stable.
 //! The parser understands `---`-delimited blocks and treats unrecognised keys
 //! as attributes, which is exactly what export writes.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
 use thiserror::Error;
 
-use crate::attachments::normalize_dir;
+use crate::attachments::{self, normalize_dir, AttachmentError};
 use crate::db::{self, attr, DbError};
 use crate::vault::{Vault, CONFIG_DIR};
 
@@ -74,6 +74,9 @@ pub enum ImportError {
     /// The source is a zip/folder without a Docmost manifest.
     #[error("not a Docmost export: missing docmost-metadata.json")]
     NotDocmost,
+    /// Attachment ingestion (blob storage, cache write) failed.
+    #[error("attachment error: {0}")]
+    Attachment(#[from] AttachmentError),
     /// The caller cancelled the import through the progress callback.
     #[error("import cancelled")]
     Cancelled,
@@ -145,19 +148,20 @@ struct ImportState<'a> {
     stats: ImportStats,
 }
 
-/// The vault root and notes directory an import can record paths against.
+/// The vault root and notes directory an import can store attachments in.
 struct StoreBase {
     /// Canonical vault root.
     root: PathBuf,
-    /// Normalized notes directory (default `notes`).
+    /// Normalized notes directory (default `notes`), used to resolve a note's
+    /// logical directory for [`crate::attachments::import_attachment`].
     notes_dir: String,
 }
 
 /// Resolve the vault root behind `conn` and its configured notes directory.
 ///
-/// Returns `None` for an in-memory database (no vault to be relative to) or a
+/// Returns `None` for an in-memory database (no vault to cache into) or a
 /// vault whose config cannot be read; import then keeps the legacy
-/// note-relative path baseline.
+/// note-relative path and stores bytes only in `blobs`.
 fn store_base(conn: &Connection) -> Option<StoreBase> {
     let root = crate::attachments::vault_root_for_connection(conn)?.canonicalize().ok()?;
     let notes_dir = Vault::open(&root)
@@ -167,25 +171,6 @@ fn store_base(conn: &Connection) -> Option<StoreBase> {
         .filter(|dir| !dir.is_empty())
         .unwrap_or_else(|| "notes".to_string());
     Some(StoreBase { root, notes_dir })
-}
-
-impl StoreBase {
-    /// The vault-relative path for `source`, but only when it lies under the
-    /// configured notes directory (the normal export → import round trip).
-    ///
-    /// Restricting the rewrite keeps the reconciler's path-shape rule exact: a
-    /// stored path under `notes_dir` is always vault-relative, everything else
-    /// is still read relative to the note's directory.
-    fn relative_for(&self, source: &Path) -> Option<String> {
-        let canonical = source.canonicalize().ok()?;
-        let relative = canonical.strip_prefix(&self.root).ok()?;
-        let relative = relative.to_string_lossy().replace('\\', "/");
-        if relative == self.notes_dir || relative.starts_with(&format!("{}/", self.notes_dir)) {
-            Some(relative)
-        } else {
-            None
-        }
-    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -326,16 +311,37 @@ fn import_note_file(
         set_attribute(state.conn, node_id, key, value)?;
     }
 
+    // Ingest every referenced file before writing the body, so the stored
+    // href can point at the name the attachment store actually chose.
+    let mut rewritten: Option<String> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    for target in image_targets(body) {
+        if !seen.insert(target.clone()) {
+            continue;
+        }
+        match register_attachment(state, node_id, path, &target) {
+            Ok(Some(href)) => {
+                state.stats.assets += 1;
+                if href != target {
+                    let body_text = rewritten.get_or_insert_with(|| body.to_string());
+                    if body_text.contains(&target) {
+                        *body_text = body_text.replace(&target, &href);
+                    }
+                }
+            }
+            Ok(None) => {}
+            // An oversized file keeps its original link; the rest of the
+            // import continues (the same rule Docmost imports use).
+            Err(ImportError::Attachment(AttachmentError::TooLarge { .. })) => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let body = rewritten.as_deref().unwrap_or(body);
     let trimmed = body.trim_end_matches('\n');
     if !trimmed.trim().is_empty() {
         insert_block(state.conn, node_id, trimmed)?;
         state.stats.blocks += 1;
-    }
-
-    for target in image_targets(body) {
-        if register_attachment(state, node_id, path, &target)? {
-            state.stats.assets += 1;
-        }
     }
 
     Ok(node_id)
@@ -433,52 +439,77 @@ fn set_attribute(
 /// Register an attachment for an image reference found in `body`.
 ///
 /// `target` is resolved relative to the note's directory (falling back to the
-/// import root). The row records a vault-relative path when the source lies
-/// under the vault's notes directory (see the module docs), and the
-/// note-relative path otherwise. Returns `true` when a new row was inserted.
+/// import root). With a file-backed vault the bytes go through
+/// [`crate::attachments::import_attachment`] (blob + cache) and the returned
+/// href replaces the old link. Without a discoverable vault the bytes are still
+/// stored in `blobs`, but the legacy note-relative path is kept so in-memory
+/// databases and external folders keep working.
+///
+/// Returns the href the body should use, or `None` when the reference is
+/// external or its file is missing.
 fn register_attachment(
     state: &mut ImportState<'_>,
     node_id: i64,
     note_path: &Path,
     target: &str,
-) -> Result<bool, ImportError> {
+) -> Result<Option<String>, ImportError> {
     let normalized = normalize_target(target);
     if normalized.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
 
     let note_dir = note_path.parent().unwrap_or(&state.root);
     let candidates = [note_dir.join(&normalized), state.root.join(&normalized)];
     let Some(source) = candidates.iter().find(|candidate| candidate.is_file()) else {
-        return Ok(false);
+        return Ok(None);
     };
 
-    let stored = state
-        .store_base
-        .as_ref()
-        .and_then(|base| base.relative_for(source))
-        .unwrap_or_else(|| normalized.clone());
+    let bytes = fs::read(source)?;
+    if let Some(base) = &state.store_base {
+        let file_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| attachments::basename(&normalized).to_string());
+        let logical_dir = attachments::note_directory(state.conn, node_id, &base.notes_dir)?;
+        let imported = attachments::import_attachment(
+            state.conn,
+            &base.root,
+            node_id,
+            &logical_dir,
+            &file_name,
+            &bytes,
+        )?;
+        return Ok(Some(imported.href));
+    }
 
-    // Skip a duplicate reference to the same path on the same node.
+    // No vault: keep the historical note-relative path and body spelling, but
+    // still make the database the source of truth for the bytes.
+    let hash = attachments::content_hash(&bytes);
     let existing: i64 = state.conn.query_row(
-        "SELECT COUNT(*) FROM attachments WHERE node_id = ?1 AND path = ?2",
-        params![node_id, stored],
+        "SELECT COUNT(*) FROM attachments WHERE node_id = ?1 AND hash = ?2",
+        params![node_id, hash],
         |row| row.get(0),
     )?;
     if existing > 0 {
-        return Ok(false);
+        return Ok(Some(normalized));
     }
-
-    let bytes = fs::read(source)?;
-    let hash = content_hash(&bytes);
-    let size = bytes.len() as i64;
-    let mime = mime_for(&normalized);
+    let mime = attachments::mime_for_file_name(&normalized);
+    db::insert_blob(state.conn, &hash, mime, bytes.len() as i64, &bytes)?;
     state.conn.execute(
-        "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![db::new_uid(), node_id, hash, mime, size, stored],
+        "INSERT INTO attachments (uid, node_id, hash, blob_hash, mime, size, path) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            db::new_uid(),
+            node_id,
+            hash,
+            hash,
+            mime,
+            bytes.len() as i64,
+            normalized
+        ],
     )?;
-    Ok(true)
+    Ok(Some(normalized))
 }
 
 /* -------------------------------------------------------------------------- */
@@ -645,38 +676,6 @@ fn normalize_target(target: &str) -> String {
         return String::new();
     }
     target.strip_prefix("./").unwrap_or(target).to_string()
-}
-
-/// A tiny, dependency-free content hash (FNV-1a, 64-bit) rendered as hex.
-fn content_hash(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x1000_0000_01b3);
-    }
-    format!("fnv1a:{hash:016x}")
-}
-
-/// Best-effort MIME type from a file extension.
-fn mime_for(path: &str) -> Option<String> {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "pdf" => "application/pdf",
-        "txt" | "md" => "text/plain",
-        "json" => "application/json",
-        _ => return None,
-    };
-    Some(mime.to_string())
 }
 
 /// List directory entries, ignoring unreadable ones.

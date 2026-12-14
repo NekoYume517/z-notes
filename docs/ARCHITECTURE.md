@@ -60,17 +60,18 @@ Z-Notes 是一个 **local-first、文件即数据** 的桌面笔记应用。它�
 ├─ notes/                     # 用户笔记，任意深度目录（与磁盘真实目录 1:1）
 │  ├─ 项目/
 │  │  ├─ 路线图.md
-│  │  └─ assets/              # 笔记同级附件目录（需求 3.4）
+│  │  └─ assets/              # v7 之前的旧附件文件（只读遗留，不再写入）
 │  │     └─ 架构图-3f9a1c2b.png
 │  └─ 日记/
-├─ assets/                    # 根级附件（跨目录引用时的回退位置）
-└─ .znotes/                   # 应用私有元数据（可删除，除 trash 外均可重建）
-   ├─ index.db                # SQLite + FTS5（可重建）
+├─ assets/                    # v7 之前的根级附件（只读遗留）
+└─ .znotes/                   # 应用私有目录
+   ├─ index.db                # SQLite + FTS5 + blobs（唯一事实来源，勿删）
    ├─ config.toml             # 工作区设置
    ├─ tags.json               # 标签颜色/层级等纯 UI 元数据
-   ├─ trash/                  # 软删除（30 天清理）
+   ├─ trash/                  # 软删除（30 天清理，勿删）
    │  └─ <ts>__<原相对路径>.json + 文件本体
    ├─ cache/
+   │  ├─ attachments/<note_id>/assets/   # 附件缓存（可随时删除、按需从 blobs 重建）
    │  ├─ thumbs/              # 缩略图（M3）
    │  └─ autosave/            # 崩溃恢复快照
    └─ sync/                   # M4：同步状态库
@@ -79,8 +80,10 @@ Z-Notes 是一个 **local-first、文件即数据** 的桌面笔记应用。它�
 **规则**
 
 - `.znotes/` 之外的任何文件都属于用户；应用不得写入未声明的隐藏文件。
-- 附件引用一律使用 **相对路径**（相对包含它的 `.md` 文件），保证整个 vault 可整体搬移/Git。
-- 删除文件一律进 `.znotes/trash/`，30 天后由启动期后台任务清理。
+- **附件字节的唯一事实来源是数据库 `blobs` 表**（v7 起）：`attachments` 行通过 `blob_hash` 引用载荷，磁盘上的 `.znotes/cache/attachments/…` 只是可随时删除、可重建的缓存。移动/重命名笔记不影响附件引用。
+- 正文中的附件引用一律使用 **相对缓存目录的 `assets/<name>`**，编辑器的 `noteDir` 即 `<vault>/.znotes/cache/attachments/<note_id>`。
+- 旧版本留在 `notes/**/assets/` 与根级 `assets/` 的文件在首次打开笔记时回填进 `blobs`，之后即可安全清理。
+- 删除文件一律进 `.znotes/trash/`，30 天后由启动期后台任务清理；`index.db` 与 `trash/` 不可删除，`cache/` 可删除。
 - 外部程序（Git、VS Code、Obsidian）修改文件后，watcher 在 ≤2s 内触发增量索引。
 
 ---
@@ -326,18 +329,26 @@ doc
 
 ## 6. 附件与回收站
 
-### 6.1 附件导入
+### 6.1 附件导入（v7：数据库 BLOB + 可重建缓存）
 
 ```
-拖拽/粘贴 → 读取字节 → blake3 全文哈希
-  ├─ 已存在同哈希附件 → 直接复用相对路径
-  └─ 否则写入 <笔记目录>/assets/<slug>-<hash8>.<ext>
-       └─ 插入 attachment/image 节点（相对路径）
+拖拽/粘贴/导入 → 读取字节 → HEIC/HEIF 可解码则先转 JPEG
+              → blake3 全文哈希
+  ├─ INSERT OR IGNORE INTO blobs(hash, mime, size, data)   # 唯一事实来源
+  ├─ attachments 行记录 blob_hash + path（缓存相对路径）
+  └─ 原子写缓存 <vault>/.znotes/cache/attachments/<note_id>/assets/<slug>-<hash8>.<ext>
+       └─ 正文引用固定为 assets/<name>（相对缓存目录，笔记移动不影响）
 ```
 
+- **schema v7**：`blobs(hash PK, mime, size, data, created_at)` + `attachments.blob_hash`（可空，旧行迁移后按需回填）+ `idx_attachments_blob`。迁移只加结构，不移动/删除任何文件。
+- **去重**：同一哈希只存一份 BLOB；跨笔记引用共享同一 BLOB，但每个笔记的缓存目录各有一份可删除副本。
+- **打开笔记（materialize）**：旧行（`blob_hash IS NULL`）先从记录路径或历史 `assets/` 目录读入 `blobs` 并回填；缓存缺失则从 BLOB 重建；跨目录旧 href 统一改写为 `assets/<name>`；旧 HEIC 行转 JPG 后替换行/blob/href。过程幂等，缺文件只跳过、不丢行。
+- **编辑器路径**：`note_directory` 命令返回缓存目录 `.znotes/cache/attachments/<id>`，前端 `assetResolver` 用「缓存目录 + assets/name」解析；真实笔记目录只用于导出层次。
+- **导出**：从 `blobs` 读取（旧行无 blob 时才回退到磁盘文件），写到导出目录 `assets/<basename>`；导入统一走 `import_attachment` 自动入库。
+- **容量统计**：设置页按 distinct blob 汇总数据库占用，不统计可重建的缓存文件。
 - 文件名为原始名 slug 化 + 哈希后缀，避免重名与特殊字符问题。
 - 图片内联预览用 Tauri `asset:` 协议（capabilities 限定 vault 目录）。
-- 孤儿扫描：对比 `links`(kind=embed) + 正文引用与 `assets/` 实际文件，M2 提供清理入口（默认只报告不删除）。
+- 孤儿扫描：blob 存在即视为受管（缓存可重建）；无 blob 的历史行才按旧路径核对文件。强制清理只删除无引用文件，默认只报告不删除。
 
 ### 6.2 回收站
 

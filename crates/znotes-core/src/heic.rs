@@ -5,9 +5,10 @@
 //!
 //! * [`crate::attachments::import_attachment`] converts a HEIC/HEIF payload
 //!   before it is hashed and stored, so newly pasted, dropped or Docmost-
-//!   imported photos are written as JPEG;
-//! * [`crate::attachments::normalize_note_attachments`] converts legacy HEIC
-//!   rows when their note is opened.
+//!   imported photos are written to `blobs` as JPEG;
+//! * [`crate::attachments::materialize_note_attachments`] converts legacy
+//!   HEIC rows when their note is opened, replacing the row, blob and href
+//!   with the JPEG versions.
 //!
 //! Decoding uses `heic-rs` (pure Rust, no C toolchain, `parallel` disabled) and
 //! encoding uses `jpeg-encoder`. A payload that cannot be decoded or encoded

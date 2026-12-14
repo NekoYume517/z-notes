@@ -34,8 +34,10 @@ use super::{AppError, ErrorCode};
 
 /// One imported attachment as exposed to the UI.
 ///
-/// `path` is vault-relative (what the database stores); `href` is relative to
-/// the importing note's directory, so it can be written into Markdown as-is.
+/// `path` is the vault-relative cache path (`.znotes/cache/attachments/<id>/
+/// assets/…`); `href` is `assets/<name>`, relative to the note's cache
+/// directory, so it can be written into Markdown as-is and never changes when
+/// the note moves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct AttachmentDto {
     pub id: i32,
@@ -46,9 +48,10 @@ pub struct AttachmentDto {
     pub mime: Option<String>,
     /// Size in bytes (attachments are capped far below `i32::MAX`).
     pub size: i32,
-    /// Vault-relative stored path.
+    /// Vault-relative cache path.
     pub path: String,
-    /// Reference relative to the note's directory, e.g. `assets/x-1a2b3c4d.png`.
+    /// Reference relative to the note's cache directory, e.g.
+    /// `assets/x-1a2b3c4d.png`.
     pub href: String,
     /// Stored file name (basename of `path`).
     pub filename: String,
@@ -149,7 +152,8 @@ pub(crate) fn map_attachment_error(error: AttachmentError) -> AppError {
 /* -------------------------------------------------------------------------- */
 
 /// Shared body of both import commands: open the database, resolve the note's
-/// directory, then let the core write/deduplicate the bytes.
+/// logical directory (validated by the core), then let the core store the blob,
+/// write the cache copy and return the `assets/<name>` href.
 fn import_bytes(
     db_path: &str,
     note_id: i32,
@@ -298,7 +302,7 @@ pub struct AttachmentEntryDto {
     pub mime: Option<String>,
     /// Size in bytes.
     pub size: i32,
-    /// Vault-relative stored path.
+    /// Vault-relative cache path (or a legacy on-disk path before backfill).
     pub path: String,
     /// Final path component of `path`.
     pub filename: String,

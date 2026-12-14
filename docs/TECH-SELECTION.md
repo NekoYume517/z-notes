@@ -19,10 +19,13 @@
 | 索引/搜索 | **SQLite 3.4x + FTS5（rusqlite bundled）** | bundled | Tantivy（~1.5MB 且需自管 segment）、Meilisearch | FTS5 足够、单文件、零外部进程；中文用双 tokenizer |
 | 文件监听 | **notify** | 8.x | 轮询 | 原生 Win32 ReadDirectoryChangesW |
 | 哈希 | **blake3** | 1.x | sha2 | 快 3–10 倍，附件去重与变更检测更快 |
+| 附件存储 | **SQLite BLOB（`blobs`）+ 可重建缓存** | schema v7 | 仅磁盘 `assets/` 文件 | 字节入库是唯一事实来源；移动/重命名不依赖路径；缓存可删、按需重建 |
 | 类型绑定 | **tauri-specta 2 + specta 2** | 2.x | ts-rs 手写封装 | 自动生成命令封装 + 事件类型，减少胶水代码 |
 | 测试 | **Vitest + cargo test + proptest** | — | — | 同步合并必须属性测试 |
 | 打包 | **NSIS（LZMA）** | tauri-bundler | MSI | 单文件、支持 WebView2 引导策略 |
 | 服务端（M4） | **axum + tokio + yrs** | 最新 | actix-web | 生态统一、WebSocket 支持成熟 |
+
+**附件存储说明（v7）**：`attachments` 行通过 `blob_hash` 指向 `blobs(hash, mime, size, data)`，相同内容只存一份 BLOB。磁盘只保留 `<vault>/.znotes/cache/attachments/<note_id>/assets/` 缓存：可随时整目录删除，打开笔记或导出时从 BLOB 重建；编辑器 `noteDir` 直接指向该缓存目录。旧版本留在 `notes/**/assets/` 的文件在首次打开笔记时回填进 `blobs`，迁移本身不移动或删除任何文件。设置页的附件占用按 distinct blob 统计，与缓存大小无关。
 
 ---
 

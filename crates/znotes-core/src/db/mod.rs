@@ -188,8 +188,10 @@ pub fn child_nodes(conn: &Connection, parent_id: Option<i64>) -> Result<Vec<Node
 pub fn get_attachment(conn: &Connection, id: i64) -> Result<Option<Attachment>, DbError> {
     Ok(conn
         .query_row(
-            "SELECT id, uid, node_id, hash, mime, size, path, created_at \
-             FROM attachments WHERE id = ?1",
+            &format!(
+                "SELECT {} FROM attachments WHERE id = ?1",
+                Attachment::COLUMNS
+            ),
             [id],
             Attachment::from_row,
         )
@@ -198,12 +200,50 @@ pub fn get_attachment(conn: &Connection, id: i64) -> Result<Option<Attachment>, 
 
 /// List attachments belonging to a node, ordered by id.
 pub fn attachments_for_node(conn: &Connection, node_id: i64) -> Result<Vec<Attachment>, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, uid, node_id, hash, mime, size, path, created_at \
-         FROM attachments WHERE node_id = ?1 ORDER BY id",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM attachments WHERE node_id = ?1 ORDER BY id",
+        Attachment::COLUMNS
+    ))?;
     let rows = stmt.query_map([node_id], Attachment::from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Insert a payload into `blobs` unless its hash is already stored.
+///
+/// The first bytes seen for a hash win: every later reference reuses the same
+/// row, which is what makes attachment de-duplication exact rather than
+/// name-based. `mime` is informational.
+pub fn insert_blob(
+    conn: &Connection,
+    hash: &str,
+    mime: Option<&str>,
+    size: i64,
+    data: &[u8],
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO blobs (hash, mime, size, data) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![hash, mime, size, data],
+    )?;
+    Ok(())
+}
+
+/// Whether a blob with `hash` exists.
+pub fn blob_exists(conn: &Connection, hash: &str) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row("SELECT 1 FROM blobs WHERE hash = ?1", [hash], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Read a blob's bytes, or `None` when it is not stored.
+pub fn blob_bytes(conn: &Connection, hash: &str) -> Result<Option<Vec<u8>>, DbError> {
+    Ok(conn
+        .query_row("SELECT data FROM blobs WHERE hash = ?1", [hash], |row| {
+            row.get(0)
+        })
+        .optional()?)
 }
 
 /// List outgoing links of a block, ordered by id.

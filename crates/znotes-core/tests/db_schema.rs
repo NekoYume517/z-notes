@@ -79,6 +79,7 @@ fn schema_contains_all_contract_tables() {
     for expected in [
         "attachments",
         "attributes",
+        "blobs",
         "blocks",
         "links",
         "node_attr_values",
@@ -113,6 +114,46 @@ fn migrations_are_idempotent() {
         })
         .unwrap();
     assert_eq!(version, LATEST_VERSION);
+}
+
+#[test]
+fn attachment_blobs_schema_is_present() {
+    let (_dir, conn) = temp_db();
+
+    // The payload table holds one row per content hash.
+    let blob_columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(blobs)")
+        .unwrap()
+        .query_map([], |row| row.get(1))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for expected in ["hash", "mime", "size", "data", "created_at"] {
+        assert!(blob_columns.iter().any(|name| name == expected), "{expected}");
+    }
+
+    // Every attachment can point at its blob; the link starts NULL on legacy
+    // rows and is backfilled later.
+    let attachment_columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(attachments)")
+        .unwrap()
+        .query_map([], |row| row.get(1))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(attachment_columns.iter().any(|name| name == "blob_hash"));
+
+    let indexes: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND name = 'idx_attachments_blob'",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(indexes, vec!["idx_attachments_blob".to_string()]);
 }
 
 #[test]

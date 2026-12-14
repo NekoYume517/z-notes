@@ -29,6 +29,7 @@ use znotes_core::import::{
     import_tree_with_cancel, validate_import_source, ImportError, ImportStats,
 };
 
+use super::attachments::map_attachment_error;
 use super::{AppError, ErrorCode};
 
 /// Frontend event name for both export and import progress.
@@ -155,6 +156,7 @@ fn map_import_error(error: ImportError) -> AppError {
             ErrorCode::InvalidQuery,
             "不是 Docmost 导出包：缺少 docmost-metadata.json",
         ),
+        ImportError::Attachment(error) => map_attachment_error(error),
         ImportError::Db(error) => {
             AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
         }

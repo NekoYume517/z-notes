@@ -1,53 +1,55 @@
-//! Attachment import: paste/drop files into the note's sibling `assets/`
-//! directory, de-duplicate them by BLAKE3 content hash, and hand the caller a
-//! relative-path reference (N16).
+//! Attachment import: store payloads in the database (`blobs`), materialize a
+//! disposable cache copy, and hand the caller a relative-path reference (N16).
 //!
 //! ## Storage layout
 //!
-//! Bytes live on disk under the vault; the database stores metadata only
-//! (`attachments` table, whose `path` column is vault-relative). A file
-//! imported for a note whose vault-relative directory is `notes/projects` is
-//! stored as `notes/projects/assets/<slug>-<hash8>.<ext>`. The reference
-//! returned to the caller (`href`) is relative to the note's directory, e.g.
-//! `assets/<slug>-<hash8>.<ext>`, so it survives moving or copying the vault.
+//! The `blobs` table (migration 7) is the single source of truth: each distinct
+//! payload is stored once, keyed by its BLAKE3 hash, and an `attachments` row
+//! records a per-note reference plus `blob_hash`. Bytes are also written to a
+//! rebuildable cache under
+//! `<vault>/.znotes/cache/attachments/<note_id>/assets/<slug>-<hash8>.<ext>`;
+//! the row's `path` column records that vault-relative cache path.
+//!
+//! The reference returned to the caller (`href`) is always
+//! `assets/<stored_name>`, relative to the note's cache directory. The desktop
+//! command layer reports that cache directory as `noteDir`, so the editor's
+//! asset resolver can render an attachment without knowing where the note
+//! logically lives. Export reads the blob (falling back to a legacy file) and
+//! writes the bytes next to the exported note.
 //!
 //! ## De-duplication
 //!
-//! The content hash is BLAKE3 over the exact bytes. When an attachment row with
-//! the same hash already points at a file that still exists **inside the same
-//! note directory**, the bytes are reused: no second copy is written, the
-//! caller receives the existing path as a relative href and
-//! `deduplicated: true`. A file in another note directory is not reused,
-//! because the resulting `../…` href is rejected by the editor's vault
-//! containment rule and the image would not render; an identical local copy is
-//! written instead. If the recorded file has since
-//! been deleted outside the app, the same path is re-materialized from the
-//! incoming bytes so the returned href never dangles (the row itself, and thus
-//! the dedupe decision, is kept). A row is still inserted for the importing
-//! note when it differs from the row that owned the file, so reference tracking
-//! stays per note.
+//! The content hash is BLAKE3 over the exact bytes and `INSERT OR IGNORE` into
+//! `blobs` reuses an existing payload. A second import of the same bytes for
+//! the same note reuses its attachment row and only re-materializes the cache
+//! file if it had been deleted. Another note that references the same bytes
+//! gets its own cache copy (the cache directory is per note) but shares the one
+//! blob, so the database never stores the payload twice.
 //!
 //! ## Directory rule
 //!
-//! The vault-relative directory a note's files live in is a pure function of
-//! the ancestor titles: `<notes_dir>/<slug(ancestor)>/…` (see
+//! The *logical* vault-relative directory of a note is a pure function of the
+//! ancestor titles: `<notes_dir>/<slug(ancestor)>/…` (see
 //! [`note_directory_from_titles`]). [`note_directory`] resolves it from the
 //! database; [`crate::export`] mirrors the same nesting for its
 //! `<sort>-<slug(title)>` directories (each carrying an `_index.md` with the
 //! authoritative title). [`slugify_component`] is the one shared rule — both
 //! modules call it, so a title can never produce two different directory
-//! names.
+//! names. Attachment bytes no longer live there; the cache rule above is
+//! independent of tree moves and renames.
 //!
-//! ## Repairs on open
+//! ## Repairs and backfill on open
 //!
-//! [`normalize_note_attachments`] reconciles a note's rows with where the note
-//! lives *now*. A note moved between folders (for example after a Docmost
-//! import) leaves its `assets/<name>` hrefs pointing at the old directory, so
-//! this pass copies the bytes next to the note, repoints the rows and rewrites
-//! stale `href`s. It also converts legacy HEIC/HEIF attachments to JPEG, so an
-//! opened note never keeps HEIC in its body when a JPEG can be produced. The
-//! pass is idempotent, tolerates missing files, and runs before the note is
-//! read by the desktop command.
+//! [`materialize_note_attachments`] reconciles a note's rows with the blob
+//! store and rebuilds missing cache files. A legacy row (`blob_hash IS NULL`)
+//! is first backfilled by reading its old file from the recorded path or the
+//! note's historical `assets/` directory; only when no file exists is the row
+//! skipped, so bytes are never dropped. The pass also rewrites stale
+//! cross-directory `href`s to the canonical `assets/<basename>` spelling and
+//! converts legacy HEIC/HEIF attachments to JPEG, so an opened note never
+//! keeps HEIC in its body when a JPEG can be produced. It is idempotent,
+//! tolerates missing files, and runs before the note is read by the desktop
+//! command. The older [`normalize_note_attachments`] name is kept as an alias.
 //!
 //! ## Limits
 //!
@@ -64,7 +66,7 @@ use thiserror::Error;
 use crate::atomic::write_atomic;
 use crate::db::{self, Attachment, Block, DbError};
 use crate::heic;
-use crate::vault::{Vault, VaultError};
+use crate::vault::{Vault, VaultError, CONFIG_DIR};
 
 /// Attachment management: filtered listing, orphan detection/cleanup and
 /// content-duplicate grouping (N19).
@@ -179,15 +181,16 @@ pub struct ImportedAttachment {
     pub deduplicated: bool,
 }
 
-/// Outcome of one [`normalize_note_attachments`] pass.
+/// Outcome of one [`materialize_note_attachments`] pass (also returned by the
+/// legacy [`normalize_note_attachments`] alias).
 ///
 /// Every counter is `0` on a vault that is already consistent, so a caller can
 /// treat an all-zero result as "nothing changed" (and the pass as idempotent).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NormalizedAttachments {
-    /// Rows whose recorded path was repointed at the note's current `assets/`
-    /// directory (bytes were copied there when they only existed at the old
-    /// path).
+    /// Rows whose `path` was repointed at the note's cache directory (legacy
+    /// rows are backfilled from disk at the same time). Rebuilding a deleted
+    /// cache file does not count: the row already pointed at the cache.
     pub moved: usize,
     /// HEIC/HEIF rows converted to JPEG and stored as a new `.jpg` row.
     pub converted: usize,
@@ -424,6 +427,30 @@ fn pick_stored_name(
 /* Directory and relative-path helpers                                         */
 /* -------------------------------------------------------------------------- */
 
+/// Vault-relative cache directory that materializes one note's attachments.
+///
+/// The value is `.znotes/cache/attachments/<note_id>` with `/` separators on
+/// every platform. The desktop command layer returns it as `noteDir`, so the
+/// editor resolves an `assets/<name>` href against it instead of the note's
+/// logical place in the tree; moving or renaming the note therefore never
+/// invalidates an attachment reference.
+///
+/// Everything under it is disposable: delete the directory at any time and
+/// the next note open (or export) rewrites the bytes from the `blobs` table.
+pub fn attachment_cache_dir(note_id: i64) -> String {
+    format!("{CONFIG_DIR}/cache/attachments/{note_id}")
+}
+
+/// Vault-relative `assets/` directory inside a note's cache directory.
+fn attachment_cache_assets_dir(note_id: i64) -> String {
+    format!("{}/{}", attachment_cache_dir(note_id), ASSETS_DIR)
+}
+
+/// Vault-relative cache path for one stored file name.
+fn attachment_cache_path(note_id: i64, name: &str) -> String {
+    format!("{}/{}", attachment_cache_assets_dir(note_id), name)
+}
+
 /// Normalize a vault-relative directory to `/`-separated form without `.`
 /// components. `..` is preserved so [`Vault::resolve`] can reject it.
 pub fn normalize_dir(dir: &str) -> String {
@@ -441,17 +468,6 @@ fn join_rel(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
-}
-
-/// Whether a stored path can be expressed without escaping `from_dir`.
-///
-/// The editor rejects `..` hrefs, so a de-duplication hit in another directory
-/// must not be reused: the caller writes a local copy instead.
-fn href_stays_inside(from_dir: &str, to: &str) -> bool {
-    if Path::new(to).is_absolute() {
-        return false;
-    }
-    !relative_href(from_dir, to).starts_with("..")
 }
 
 /// Express `to` (vault-relative, or absolute) relative to `from_dir`.
@@ -487,16 +503,19 @@ pub fn relative_href(from_dir: &str, to: &str) -> String {
     }
 }
 
-/// Vault-relative directory that owns a note's sibling `assets/` directory.
+/// The note's **logical** vault-relative directory (`notes/projects`, …).
 ///
-/// The directory is `<notes_dir>/<ancestor slugs…>` — the logical directory
-/// containing the note file, *not* including the note's own title. For a root
-/// note this is simply `notes_dir` (default `notes`). `/` separators are used
-/// throughout so the result is identical on every platform.
+/// The directory is `<notes_dir>/<ancestor slugs…>` — the place the note's file
+/// and pre-v7 sibling `assets/` directory occupy, *not* including the note's
+/// own title. For a root note this is simply `notes_dir` (default `notes`).
+/// `/` separators are used throughout so the result is identical on every
+/// platform.
 ///
-/// This is the database-backed wrapper around the pure rule in
-/// [`note_directory_from_titles`]; it is the one function the command layer
-/// (and therefore the editor's `noteDir`) calls.
+/// Since v7 this is no longer where attachment bytes are written: the editor's
+/// `noteDir` is [`attachment_cache_dir`] and export writes next to the exported
+/// note. This function remains the shared rule for import validation and the
+/// export directory layout, and [`materialize_note_attachments`] uses it to
+/// locate legacy files for backfill.
 pub fn note_directory(
     conn: &Connection,
     node_id: i64,
@@ -507,18 +526,20 @@ pub fn note_directory(
     Ok(note_directory_from_titles(notes_dir, &refs))
 }
 
-/// The two vault-relative directories a note's files can live under.
+/// The two historical vault-relative directories a note's old files can live
+/// under.
 ///
-/// * the **importer** layout — `<notes_dir>/<slug(ancestor)>/…`, the directory
-///   [`import_attachment`] writes to and [`note_directory`] returns;
+/// * the **importer** layout — `<notes_dir>/<slug(ancestor)>/…`, where
+///   pre-v7 imports wrote sibling `assets/` files and where [`note_directory`]
+///   points today;
 /// * the **exporter** layout — `<notes_dir>/<sort>-<slug(ancestor)>/…`, the
 ///   directory [`crate::export`] writes to (the sort prefix keeps sibling order
 ///   in a plain file listing).
 ///
-/// The attachment reconciler tries both for legacy note-relative rows so a
-/// vault that was exported and re-imported before the import path baseline was
-/// fixed is still recognized. New import rows store vault-relative paths and
-/// need neither.
+/// [`materialize_note_attachments`] and the orphan manager try both for legacy
+/// note-relative rows — whether from an old import, an export/re-import
+/// round-trip, or a row awaiting backfill. Since v7 new bytes live in `blobs`
+/// and neither directory receives files any more.
 ///
 /// This is a **historical** lookup: unlike [`note_directory`], a soft-deleted
 /// node and soft-deleted ancestors are accepted (N65). A trashed note keeps
@@ -599,8 +620,8 @@ fn collect_ancestor_titles(
 
 /// The on-disk directory rule, as a pure function of the ancestor titles.
 ///
-/// Every directory a note's files can land in is
-/// `<notes_dir>/<slug(ancestor 1)>/…/<slug(ancestor n)>`, where the slug is
+/// The historical logical directory of a note (and of its pre-v7 attachments)
+/// is `<notes_dir>/<slug(ancestor 1)>/…/<slug(ancestor n)>`, where the slug is
 /// [`slugify_component`]. `titles` is ordered root-first and must *not*
 /// include the note's own title.
 ///
@@ -626,15 +647,38 @@ pub fn note_directory_from_titles(notes_dir: &str, titles: &[&str]) -> String {
 /* Import                                                                      */
 /* -------------------------------------------------------------------------- */
 
+/// Write `bytes` to a note's cache file unless an identical file is present.
+///
+/// The cache is disposable, so this only ever fills a gap; an existing file is
+/// left alone (a concurrent import may have just written it). The parent
+/// directory is created on demand.
+fn ensure_cache_file(
+    vault: &Vault,
+    note_id: i64,
+    name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, AttachmentError> {
+    let assets_rel = attachment_cache_assets_dir(note_id);
+    let assets_abs = resolve_in_vault(vault, &assets_rel)?;
+    fs::create_dir_all(&assets_abs)?;
+    let target = assets_abs.join(name);
+    if !target.is_file() {
+        write_atomic(&target, bytes)?;
+    }
+    Ok(target)
+}
+
 /// Import `bytes` as an attachment of `note_id`.
 ///
-/// `note_dir` is the vault-relative directory of the note (see
-/// [`note_directory`]); files are written under `<note_dir>/assets/`. The
-/// returned href is relative to `note_dir`.
+/// The payload is stored in `blobs` (de-duplicated by BLAKE3) and materialized
+/// into the note's cache directory; the returned `href` is
+/// `assets/<stored_name>`, relative to that cache directory. `note_dir` is the
+/// note's *logical* directory (see [`note_directory`]); it is still validated
+/// so a traversal attempt fails early, but it no longer determines where the
+/// bytes are written — that is the per-note cache, independent of tree moves.
 ///
 /// Rejects payloads over [`MAX_ATTACHMENT_BYTES`] and notes that do not exist
-/// before touching the filesystem. De-duplicates by BLAKE3 hash as described in
-/// the module docs.
+/// before touching the filesystem.
 pub fn import_attachment(
     conn: &Connection,
     vault_root: impl AsRef<Path>,
@@ -687,31 +731,43 @@ pub fn import_attachment(
 
     let note_dir = normalize_dir(note_dir);
     let vault = Vault::open(vault_root.as_ref())?;
-    // Resolve once to reject traversal/symlink escapes before any lookup.
+    // Resolve once to reject traversal/symlink escapes before any lookup. The
+    // logical directory is no longer a storage location, but rejecting `..`
+    // keeps the command surface consistent.
     resolve_in_vault(&vault, &note_dir)?;
 
     let hash = content_hash(bytes);
     let mime = mime_for_file_name(file_name).map(str::to_string);
 
-    // 1) This note already references these exact bytes. The recorded file may
-    //    sit in another directory if the note was moved since; that href would
-    //    escape the editor's base, so fall through and write a local copy.
-    if let Some(existing) = attachment_for_node_hash(conn, note_id, &hash)? {
-        if href_stays_inside(&note_dir, &existing.path) {
-            // The row says the bytes are here, but they may have been removed
-            // outside the app since. Reuse the recorded path but make sure the
-            // file exists again, so a `deduplicated: true` result never points
-            // at a missing file.
-            if existing_file(&vault, &existing.path).is_none() {
-                let target = resolve_stored_path(&vault, &existing.path)?;
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                write_atomic(&target, bytes)?;
+    // The database is the source of truth: store the payload first. A repeat
+    // hash is a no-op and later references share this one row.
+    db::insert_blob(conn, &hash, mime.as_deref(), size as i64, bytes)?;
+
+    // 1) This note already references these exact bytes: reuse its row and
+    //    re-materialize the cache file if it had been deleted. A legacy row
+    //    (blob_hash NULL, old on-disk path) is upgraded here as well.
+    if let Some(mut existing) = attachment_for_node_hash(conn, note_id, &hash)? {
+        let name = basename(&existing.path).to_string();
+        if !name.is_empty() {
+            let cache_rel = attachment_cache_path(note_id, &name);
+            ensure_cache_file(&vault, note_id, &name, bytes)?;
+            if existing.blob_hash.as_deref() != Some(hash.as_str())
+                || existing.path != cache_rel
+                || existing.hash != hash
+                || existing.size != size as i64
+            {
+                conn.execute(
+                    "UPDATE attachments SET blob_hash = ?1, path = ?2, hash = ?3, size = ?4 \
+                     WHERE id = ?5",
+                    params![&hash, &cache_rel, &hash, size as i64, existing.id],
+                )?;
+                existing = db::get_attachment(conn, existing.id)?.ok_or_else(|| {
+                    AttachmentError::Sqlite(rusqlite::Error::QueryReturnedNoRows)
+                })?;
             }
             return Ok(ImportedAttachment {
-                href: relative_href(&note_dir, &existing.path),
-                filename: basename(&existing.path).to_string(),
+                href: format!("{ASSETS_DIR}/{name}"),
+                filename: name,
                 kind: AttachmentKind::from_mime(existing.mime.as_deref()),
                 attachment: existing,
                 deduplicated: true,
@@ -719,45 +775,40 @@ pub fn import_attachment(
         }
     }
 
-    // 2) Another row stores these bytes inside the same note directory: reuse
-    //    the path (content de-duplication), but track the reference per note.
-    if let Some(existing) = attachment_for_hash(conn, &hash)? {
-        if existing_file(&vault, &existing.path).is_some()
-            && href_stays_inside(&note_dir, &existing.path)
-        {
-            let reused_mime = existing.mime.as_deref().or(mime.as_deref());
-            let row = insert_attachment(conn, note_id, &hash, reused_mime, size, &existing.path)?;
-            return Ok(ImportedAttachment {
-                href: relative_href(&note_dir, &row.path),
-                filename: basename(&row.path).to_string(),
-                kind: AttachmentKind::from_mime(row.mime.as_deref()),
-                attachment: row,
-                deduplicated: true,
-            });
-        }
-    }
-
-    // 3) New content: write it next to the note and record the metadata.
-    let assets_rel = join_rel(&note_dir, ASSETS_DIR);
+    // 2) New reference for this note: choose a cache-local file name (identical
+    //    orphaned cache bytes are reused) and record the row.
+    let assets_rel = attachment_cache_assets_dir(note_id);
     let assets_abs = resolve_in_vault(&vault, &assets_rel)?;
     fs::create_dir_all(&assets_abs)?;
     let stored_name = pick_stored_name(&assets_abs, file_name, &hash)?;
     let target = assets_abs.join(&stored_name);
-    let existed = target.exists();
+    let existed = target.is_file()
+        && fs::read(&target)
+            .map(|existing| content_hash(&existing) == hash)
+            .unwrap_or(false);
     if !existed {
         write_atomic(&target, bytes)?;
     }
-    let stored_rel = join_rel(&assets_rel, &stored_name);
-    match insert_attachment(conn, note_id, &hash, mime.as_deref(), size, &stored_rel) {
+    let stored_rel = attachment_cache_path(note_id, &stored_name);
+    match insert_attachment(
+        conn,
+        note_id,
+        &hash,
+        Some(&hash),
+        mime.as_deref(),
+        size,
+        &stored_rel,
+    ) {
         Ok(row) => Ok(ImportedAttachment {
-            href: relative_href(&note_dir, &row.path),
+            href: format!("{ASSETS_DIR}/{stored_name}"),
             filename: stored_name,
             kind: AttachmentKind::from_mime(row.mime.as_deref()),
             attachment: row,
             deduplicated: existed,
         }),
         Err(err) => {
-            // Do not leave an unreferenced file behind when the row fails.
+            // The cache is disposable, but do not leave a file that no row
+            // knows about when the row itself failed to insert.
             if !existed {
                 let _ = fs::remove_file(&target);
             }
@@ -766,38 +817,99 @@ pub fn import_attachment(
     }
 }
 
-/// Reconcile one note's attachments with the note's current directory and
+/// Whether a recorded path is written against the vault root.
+///
+/// Paths under the notes directory (`notes/…`) and under `.znotes/` (the
+/// attachment cache) are vault-relative. Everything else — notably the legacy
+/// `assets/<name>` spelling — is relative to the note's directory, so reading
+/// it against the vault root could pick up an unrelated same-named file.
+fn stored_path_is_vault_relative(stored: &str, notes_dir: &str) -> bool {
+    let stored = normalize_dir(stored);
+    let config = normalize_dir(CONFIG_DIR);
+    if stored == config || stored.starts_with(&format!("{config}/")) {
+        return true;
+    }
+    let notes = normalize_dir(notes_dir);
+    !notes.is_empty() && (stored == notes || stored.starts_with(&format!("{notes}/")))
+}
+
+/// Read the bytes behind a legacy attachment row from whatever source still
+/// exists: the recorded path (absolute or vault-relative), the note-relative
+/// spelling under either historical directory, the note's sibling `assets/`,
+/// and finally the cache file itself.
+fn legacy_attachment_bytes(
+    vault: &Vault,
+    row: &Attachment,
+    name: &str,
+    notes_dir: &str,
+    importer_dir: &str,
+    exporter_dir: &str,
+    cache_abs: &Path,
+) -> Result<Option<Vec<u8>>, AttachmentError> {
+    let recorded_is_absolute = Path::new(&row.path).is_absolute();
+    if recorded_is_absolute || stored_path_is_vault_relative(&row.path, notes_dir) {
+        if let Some(path) = existing_file(vault, &row.path) {
+            return Ok(Some(fs::read(path)?));
+        }
+    }
+
+    if !recorded_is_absolute {
+        let recorded = normalize_dir(&row.path);
+        if !recorded.is_empty() && !recorded.split('/').any(|part| part == "..") {
+            for dir in [importer_dir, exporter_dir] {
+                let joined = join_rel(dir, &recorded);
+                if let Some(path) = existing_file(vault, &joined) {
+                    return Ok(Some(fs::read(path)?));
+                }
+            }
+        }
+    }
+
+    for dir in [importer_dir, exporter_dir] {
+        let joined = join_rel(&join_rel(dir, ASSETS_DIR), name);
+        if let Some(path) = existing_file(vault, &joined) {
+            return Ok(Some(fs::read(path)?));
+        }
+    }
+
+    if cache_abs.is_file() {
+        return Ok(Some(fs::read(cache_abs)?));
+    }
+    Ok(None)
+}
+
+/// Reconcile one note's attachments with the blob store, rebuild its cache and
 /// convert legacy HEIC/HEIF attachments to JPEG.
 ///
 /// `notes_dir` is the configured notes directory (the same value
 /// [`note_directory`] takes). For every `attachments` row of `note_id`:
 ///
-/// 1. The expected location is `<note dir>/assets/<basename>` (the path
-///    [`import_attachment`] writes to and the editor's `noteDir` resolves
-///    against). If the file is only at the row's recorded path, it is copied
-///    there (the old copy is kept) and the row is repointed. If the recorded
-///    file is gone but the expected file exists, only the row is repointed.
-///    When neither file exists the row is skipped — a missing file is never an
+/// 1. If `blob_hash` is `NULL`, the row is a pre-migration reference. Its bytes
+///    are read from the recorded path or the note's historical `assets/`
+///    directory (both the importer and exporter layouts), stored in `blobs`,
+///    and the row is linked (`blob_hash`, canonical BLAKE3 `hash`, `size`). A
+///    row whose bytes are nowhere on disk is skipped — never deleted, never an
 ///    error.
-/// 2. Stale `href`s in the note body are rewritten to the local
-///    `assets/<basename>` reference. Both `relative_href(note_dir, old_path)`
-///    (a `../…` path left over from an earlier move) and the bare
-///    `assets/<basename>` spelling are covered.
-/// 3. A row whose final name is HEIC/HEIF is read and converted to JPEG with
-///    [`crate::heic::convert_heic_to_jpeg`], stored through
-///    [`import_attachment`] (so size/hash/de-duplication rules are the normal
-///    ones), and the body's old `href` is replaced with the new `.jpg` href.
-///    The old row is deleted, and its file is removed only when no other
-///    attachment row still points at that path. A conversion failure leaves
-///    the HEIC row and file untouched.
+/// 2. The cache file `<vault>/.znotes/cache/attachments/<note_id>/assets/
+///    <basename>` is rebuilt from the blob when missing, and the row's `path`
+///    is repointed at it.
+/// 3. Stale cross-directory `href`s in the note body are rewritten to the
+///    canonical `assets/<basename>` reference. Both a `../…` spelling left by
+///    an earlier move and the bare `assets/<basename>` form are covered.
+/// 4. A row whose name is HEIC/HEIF is read from its blob and converted to
+///    JPEG with [`crate::heic::convert_heic_to_jpeg`], stored through
+///    [`import_attachment`], and the body's old `href` is replaced with the new
+///    `.jpg` href. The old row and its unreferenced blob/cache file are
+///    removed. A conversion failure leaves the HEIC row untouched.
 ///
-/// All database changes happen in one `IMMEDIATE` transaction; file copies and
-/// deletes are not transactional, so a crash can leave an extra copy on disk,
-/// which the next pass reuses. The whole pass is idempotent: a vault that is
-/// already consistent changes nothing and does not bump `nodes.updated_at`.
+/// All database changes happen in one `IMMEDIATE` transaction; cache writes are
+/// not transactional, so a crash can leave an extra file, which the next pass
+/// reuses. The whole pass is idempotent: a consistent vault changes nothing
+/// and does not bump `nodes.updated_at`. The cache directory can be deleted at
+/// any time; this function (run when a note opens) rebuilds it.
 ///
 /// An unknown or soft-deleted note is [`AttachmentError::NoteNotFound`].
-pub fn normalize_note_attachments(
+pub fn materialize_note_attachments(
     conn: &Connection,
     vault_root: impl AsRef<Path>,
     note_id: i64,
@@ -809,48 +921,96 @@ pub fn normalize_note_attachments(
     let vault = Vault::open(vault_root.as_ref())?;
     let tx = db::begin_immediate_unchecked(conn)?;
     let note_dir = note_directory(&tx, note_id, notes_dir)?;
+    let (importer_dir, exporter_dir) = note_directory_variants(&tx, note_id, notes_dir)?;
     let rows = db::attachments_for_node(&tx, note_id)?;
     let mut blocks = db::block::blocks_for_node(&tx, note_id)?;
     let original_contents: Vec<String> = blocks.iter().map(|block| block.content.clone()).collect();
 
-    /// One attachment row after the path-repair phase.
+    /// One attachment row after the backfill/materialize phase.
     struct Planned {
         id: i64,
-        /// Vault-relative path the bytes now live at.
-        final_path: String,
+        /// Stored file name inside the note's cache `assets/` directory.
+        name: String,
         /// Href spellings the old body might contain.
         old_hrefs: Vec<String>,
-        /// Local reference for `final_path`, relative to the note directory.
+        /// Canonical local reference (`assets/<name>`).
         new_href: String,
+        /// Blob that currently backs the row.
+        blob_hash: String,
+        /// Vault-relative cache path.
+        cache_rel: String,
+        /// Absolute cache path (already materialized).
+        cache_abs: PathBuf,
     }
 
     let mut moved = 0usize;
     let mut plans: Vec<Planned> = Vec::new();
-    for row in rows {
+    for mut row in rows {
         let name = basename(&row.path).to_string();
         if name.is_empty() {
             continue;
         }
-        let expected_rel = join_rel(&join_rel(&note_dir, ASSETS_DIR), &name);
-        let expected_abs = resolve_in_vault(&vault, &expected_rel)?;
-        let expected_exists = expected_abs.is_file();
-        let source = existing_file(&vault, &row.path);
+        let cache_rel = attachment_cache_path(note_id, &name);
+        let cache_abs = resolve_in_vault(&vault, &cache_rel)?;
 
-        if !expected_exists {
-            let Some(source) = source else {
-                // Neither the recorded path nor the expected path has bytes.
+        // Resolve the blob. Trust the recorded link, then a hash that already
+        // matches a blob (possible after a partial backfill), then the legacy
+        // file on disk.
+        let mut blob_hash = match row.blob_hash.as_deref() {
+            Some(hash) if db::blob_exists(&tx, hash)? => Some(hash.to_string()),
+            _ => None,
+        };
+        if blob_hash.is_none() && !row.hash.is_empty() && db::blob_exists(&tx, &row.hash)? {
+            blob_hash = Some(row.hash.clone());
+        }
+        if blob_hash.is_none() {
+            let Some(bytes) = legacy_attachment_bytes(
+                &vault,
+                &row,
+                &name,
+                notes_dir,
+                &importer_dir,
+                &exporter_dir,
+                &cache_abs,
+            )?
+            else {
+                // No blob and no file: keep the row untouched (never lose it).
                 continue;
             };
-            if let Some(parent) = expected_abs.parent() {
+            let hash = content_hash(&bytes);
+            let mime = row
+                .mime
+                .clone()
+                .or_else(|| mime_for_file_name(&name).map(str::to_string));
+            db::insert_blob(&tx, &hash, mime.as_deref(), bytes.len() as i64, &bytes)?;
+            tx.execute(
+                "UPDATE attachments SET hash = ?1, size = ?2, blob_hash = ?3, mime = ?4 \
+                 WHERE id = ?5",
+                params![&hash, bytes.len() as i64, &hash, &mime, row.id],
+            )?;
+            row.hash = hash.clone();
+            row.size = bytes.len() as i64;
+            row.blob_hash = Some(hash.clone());
+            row.mime = mime;
+            blob_hash = Some(hash);
+        }
+        let blob_hash = blob_hash.expect("blob resolved above");
+
+        // Rebuild the disposable cache file from the authoritative blob.
+        if !cache_abs.is_file() {
+            let Some(bytes) = db::blob_bytes(&tx, &blob_hash)? else {
+                continue;
+            };
+            if let Some(parent) = cache_abs.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&source, &expected_abs)?;
+            write_atomic(&cache_abs, &bytes)?;
         }
 
-        if normalize_dir(&row.path) != expected_rel {
+        if normalize_dir(&row.path) != cache_rel {
             tx.execute(
                 "UPDATE attachments SET path = ?1 WHERE id = ?2",
-                params![&expected_rel, row.id],
+                params![&cache_rel, row.id],
             )?;
             moved += 1;
         }
@@ -864,33 +1024,34 @@ pub fn normalize_note_attachments(
         // so replacing the shorter one first would leave the stale prefix.
         old_hrefs.sort_by_key(|href| std::cmp::Reverse(href.len()));
         old_hrefs.dedup();
-        let new_href = relative_href(&note_dir, &expected_rel);
         plans.push(Planned {
             id: row.id,
-            final_path: expected_rel,
+            name: name.clone(),
             old_hrefs,
-            new_href,
+            new_href: format!("{ASSETS_DIR}/{name}"),
+            blob_hash,
+            cache_rel,
+            cache_abs,
         });
     }
 
     for plan in &plans {
         rewrite_hrefs(&mut blocks, &plan.old_hrefs, &plan.new_href);
+        rewrite_stale_asset_hrefs(&mut blocks, &plan.name, &plan.new_href);
     }
 
     let mut converted = 0usize;
     for plan in &plans {
-        let old_name = basename(&plan.final_path).to_string();
-        if !heic::is_heic_file_name(&old_name) {
+        if !heic::is_heic_file_name(&plan.name) {
             continue;
         }
-        let source = resolve_stored_path(&vault, &plan.final_path)?;
-        let Ok(bytes) = fs::read(&source) else {
-            continue; // The move path update still happened; keep the HEIC.
+        let Some(bytes) = db::blob_bytes(&tx, &plan.blob_hash)? else {
+            continue;
         };
         let Some(jpeg) = heic::convert_heic_to_jpeg(&bytes) else {
-            continue; // Unsupported/corrupt HEIC: keep the original file.
+            continue; // Unsupported/corrupt HEIC: keep the original row + cache.
         };
-        let jpg_name = heic::jpeg_file_name(&old_name);
+        let jpg_name = heic::jpeg_file_name(&plan.name);
         let imported = import_attachment(
             &tx,
             vault_root.as_ref(),
@@ -903,17 +1064,23 @@ pub fn normalize_note_attachments(
         let mut old_hrefs = plan.old_hrefs.clone();
         old_hrefs.push(plan.new_href.clone());
         rewrite_hrefs(&mut blocks, &old_hrefs, &imported.href);
+        rewrite_stale_asset_hrefs(&mut blocks, &plan.name, &imported.href);
 
         tx.execute("DELETE FROM attachments WHERE id = ?1", [plan.id])?;
+        // Drop the source blob only when no other row still references it.
+        tx.execute(
+            "DELETE FROM blobs WHERE hash = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM attachments WHERE blob_hash = ?1)",
+            [&plan.blob_hash],
+        )?;
         let still_referenced: i64 = tx.query_row(
             "SELECT COUNT(*) FROM attachments WHERE path = ?1",
-            [&plan.final_path],
+            [&plan.cache_rel],
             |row| row.get(0),
         )?;
-        if still_referenced == 0 && !Path::new(&plan.final_path).is_absolute() {
-            // Best-effort: a failed delete only leaves an unreferenced file,
-            // which the attachment manager reports as untracked.
-            let _ = fs::remove_file(&source);
+        if still_referenced == 0 {
+            // Best-effort: the cache is disposable either way.
+            let _ = fs::remove_file(&plan.cache_abs);
         }
         converted += 1;
     }
@@ -946,6 +1113,19 @@ pub fn normalize_note_attachments(
     })
 }
 
+/// Backwards-compatible name for [`materialize_note_attachments`].
+///
+/// Older callers (and the desktop `get_note` command before this rework) used
+/// "normalize" for the same reconciliation pass. The behavior is identical.
+pub fn normalize_note_attachments(
+    conn: &Connection,
+    vault_root: impl AsRef<Path>,
+    note_id: i64,
+    notes_dir: &str,
+) -> Result<NormalizedAttachments, AttachmentError> {
+    materialize_note_attachments(conn, vault_root, note_id, notes_dir)
+}
+
 /// Replace every occurrence of each stale href in `blocks` with `new_href`.
 fn rewrite_hrefs(blocks: &mut [Block], old_hrefs: &[String], new_href: &str) {
     for block in blocks {
@@ -953,6 +1133,48 @@ fn rewrite_hrefs(blocks: &mut [Block], old_hrefs: &[String], new_href: &str) {
             if old != new_href && !old.is_empty() && block.content.contains(old.as_str()) {
                 block.content = block.content.replace(old.as_str(), new_href);
             }
+        }
+    }
+}
+
+/// Rewrite every link target that ends in `assets/<name>` to `new_href`.
+///
+/// A note that moved between folders can carry a `../old-folder/assets/<name>`
+/// target. Once the row points at the per-note cache there is no stored old
+/// directory to compute that spelling from, so this pass recognizes the stable
+/// `assets/<name>` tail and strips whatever relative prefix precedes it. Text
+/// that is already the canonical href is left byte-identical.
+fn rewrite_stale_asset_hrefs(blocks: &mut [Block], name: &str, new_href: &str) {
+    let needle = format!("{ASSETS_DIR}/{name}");
+    for block in blocks {
+        if !block.content.contains(&needle) {
+            continue;
+        }
+        let mut out = String::with_capacity(block.content.len());
+        let mut cursor = 0usize;
+        while let Some(offset) = block.content[cursor..].find(&needle) {
+            let index = cursor + offset;
+            let mut start = index;
+            while start > 0 {
+                let ch = block.content[..start].chars().next_back().unwrap();
+                if ch.is_alphanumeric()
+                    || matches!(
+                        ch,
+                        '/' | '\\' | '.' | '_' | '-' | '~' | '%' | '@' | ':' | '+'
+                    )
+                {
+                    start -= ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push_str(&block.content[cursor..start]);
+            out.push_str(new_href);
+            cursor = index + needle.len();
+        }
+        out.push_str(&block.content[cursor..]);
+        if out != block.content {
+            block.content = out;
         }
     }
 }
@@ -1000,18 +1222,6 @@ fn resolve_in_vault(vault: &Vault, rel: &str) -> Result<PathBuf, AttachmentError
     }
 }
 
-/// Resolve a stored attachment path to an absolute path.
-///
-/// Rows normally store a vault-relative path, but absolute paths are tolerated
-/// (they are honoured as-is, matching [`existing_file`]).
-fn resolve_stored_path(vault: &Vault, stored: &str) -> Result<PathBuf, AttachmentError> {
-    if Path::new(stored).is_absolute() {
-        Ok(PathBuf::from(stored))
-    } else {
-        resolve_in_vault(vault, stored)
-    }
-}
-
 /// Resolve a stored attachment path to an existing file, if it is there.
 fn existing_file(vault: &Vault, stored: &str) -> Option<PathBuf> {
     let path = Path::new(stored);
@@ -1031,22 +1241,11 @@ fn attachment_for_node_hash(
     hash: &str,
 ) -> Result<Option<Attachment>, rusqlite::Error> {
     conn.query_row(
-        "SELECT id, uid, node_id, hash, mime, size, path, created_at FROM attachments \
-         WHERE node_id = ?1 AND hash = ?2 ORDER BY id LIMIT 1",
+        &format!(
+            "SELECT {} FROM attachments WHERE node_id = ?1 AND hash = ?2 ORDER BY id LIMIT 1",
+            Attachment::COLUMNS
+        ),
         params![node_id, hash],
-        Attachment::from_row,
-    )
-    .optional()
-}
-
-fn attachment_for_hash(
-    conn: &Connection,
-    hash: &str,
-) -> Result<Option<Attachment>, rusqlite::Error> {
-    conn.query_row(
-        "SELECT id, uid, node_id, hash, mime, size, path, created_at FROM attachments \
-         WHERE hash = ?1 ORDER BY id LIMIT 1",
-        params![hash],
         Attachment::from_row,
     )
     .optional()
@@ -1056,14 +1255,15 @@ fn insert_attachment(
     conn: &Connection,
     node_id: i64,
     hash: &str,
+    blob_hash: Option<&str>,
     mime: Option<&str>,
     size: u64,
     path: &str,
 ) -> Result<Attachment, AttachmentError> {
     conn.execute(
-        "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![db::new_uid(), node_id, hash, mime, size as i64, path],
+        "INSERT INTO attachments (uid, node_id, hash, blob_hash, mime, size, path) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![db::new_uid(), node_id, hash, blob_hash, mime, size as i64, path],
     )?;
     let id = conn.last_insert_rowid();
     db::get_attachment(conn, id)?

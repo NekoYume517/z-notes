@@ -21,10 +21,10 @@ use rusqlite::{params, Connection};
 use tempfile::tempdir;
 
 use znotes_core::attachments::{
-    attachment_usage, cleanup_orphans, cleanup_orphans_with, content_hash, duplicate_groups,
-    find_orphan_attachments, import_attachment, list_attachments, AttachmentError,
-    AttachmentFilter, AttachmentKind, CleanupOptions, NoteAttachmentUsage, UntrackedFile,
-    ATTACHMENT_USAGE_TOP_NOTES, DEFAULT_ATTACHMENT_PAGE_SIZE,
+    attachment_cache_dir, attachment_usage, cleanup_orphans, cleanup_orphans_with, content_hash,
+    duplicate_groups, find_orphan_attachments, import_attachment, list_attachments,
+    AttachmentError, AttachmentFilter, AttachmentKind, CleanupOptions, NoteAttachmentUsage,
+    UntrackedFile, ATTACHMENT_USAGE_TOP_NOTES, DEFAULT_ATTACHMENT_PAGE_SIZE,
 };
 use znotes_core::db::{self, open_db};
 use znotes_core::export::export_tree;
@@ -70,6 +70,22 @@ fn count_rows(conn: &Connection) -> i64 {
 
 /// Insert an attachment row pointing at an absolute source file, so `export`
 /// can copy its bytes. Used where the row must predate an export.
+/// Detach a row from its blob and delete the blob, simulating a pre-migration
+/// row whose on-disk file has gone missing. A blob-backed row is always
+/// considered tracked (the cache is rebuildable), so "missing" only applies to
+/// a row that has no payload in the database either.
+fn make_row_file_missing(fx: &Fixture, attachment_id: i64, hash: &str) {
+    fx.conn
+        .execute(
+            "UPDATE attachments SET blob_hash = NULL WHERE id = ?1",
+            [attachment_id],
+        )
+        .unwrap();
+    fx.conn
+        .execute("DELETE FROM blobs WHERE hash = ?1", [hash])
+        .unwrap();
+}
+
 fn insert_absolute_attachment(conn: &Connection, node_id: i64, source: &std::path::Path) {
     let payload = fs::read(source).unwrap();
     conn.execute(
@@ -263,6 +279,7 @@ fn finds_rows_without_files_and_files_without_rows() {
     )
     .unwrap();
     fs::remove_file(fx.vault.join(&gone.attachment.path)).unwrap();
+    make_row_file_missing(&fx, gone.attachment.id, &content_hash(b"gone-bytes"));
 
     let kept = import_attachment(
         &fx.conn,
@@ -276,6 +293,7 @@ fn finds_rows_without_files_and_files_without_rows() {
     assert!(fx.vault.join(&kept.attachment.path).is_file());
 
     let stray_path = fx.vault.join("notes").join("assets").join("stray.bin");
+    fs::create_dir_all(stray_path.parent().unwrap()).unwrap();
     fs::write(&stray_path, b"stray").unwrap();
 
     let report = find_orphan_attachments(&fx.conn, &fx.vault).unwrap();
@@ -325,8 +343,10 @@ fn cleanup_is_read_only_by_default_and_forced_cleanup_keeps_rows() {
     )
     .unwrap();
     fs::remove_file(fx.vault.join(&gone.attachment.path)).unwrap();
+    make_row_file_missing(&fx, gone.attachment.id, &content_hash(b"gone-bytes"));
 
     let stray = fx.vault.join("notes").join("assets").join("stray.bin");
+    fs::create_dir_all(stray.parent().unwrap()).unwrap();
     fs::write(&stray, b"stray").unwrap();
 
     // The default call is a suggestion list: every field is populated but the
@@ -377,9 +397,10 @@ fn export_then_import_reports_no_orphans_and_cleanup_deletes_nothing() {
     fs::write(&source_file, b"\x89PNG\r\n\x1a\nexport-bytes").unwrap();
     insert_absolute_attachment(&fx.conn, source_note.node.id, &source_file);
 
-    // Exporting into the configured notes directory puts the asset at
-    // `<vault>/notes/assets/pic.png`.
-    let dest = fx.vault.join("notes");
+    // Export to an ordinary external directory: the note and its asset land
+    // there as Markdown + `assets/`.
+    let work = tempdir().unwrap();
+    let dest = work.path().join("out");
     export_tree(&fx.conn, &dest, |_, _| {}).unwrap();
     assert!(dest.join("assets").join("pic.png").is_file());
 
@@ -387,13 +408,27 @@ fn export_then_import_reports_no_orphans_and_cleanup_deletes_nothing() {
     let stats = import_tree(&mut imported, &dest, |_, _| {}).unwrap();
     assert_eq!(stats.assets, 1, "import must register the exported asset");
 
-    // Import records a vault-relative path (the new baseline), so a single
-    // reading resolves it no matter where the note itself sits.
-    let stored: String = imported
-        .query_row("SELECT path FROM attachments", [], |row| row.get(0))
+    // Import stores the bytes in `blobs` and materializes the per-note cache;
+    // the exported directory is no longer referenced afterwards.
+    let (stored, blob_hash, note_id): (String, Option<String>, i64) = imported
+        .query_row(
+            "SELECT path, blob_hash, node_id FROM attachments",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
         .unwrap();
-    assert_eq!(stored, "notes/assets/pic.png");
+    assert!(blob_hash.is_some(), "import must link the blob");
+    assert!(
+        stored.starts_with(&format!("{}/assets/", attachment_cache_dir(note_id))),
+        "row path is a cache path, got {stored}"
+    );
+    let blob_count: i64 = imported
+        .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blob_count, 1);
 
+    // No row resolves to the exported source directory any more, so nothing
+    // under the live vault's notes tree is involved.
     let report = find_orphan_attachments(&imported, &fx.vault).unwrap();
     assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
     assert!(report.untracked.is_empty(), "untracked: {:?}", report.untracked);
@@ -404,7 +439,7 @@ fn export_then_import_reports_no_orphans_and_cleanup_deletes_nothing() {
     assert!(cleaned.failed.is_empty());
     assert!(
         dest.join("assets").join("pic.png").is_file(),
-        "cleanup must not delete a referenced file"
+        "the external export source is untouched"
     );
 }
 
@@ -425,9 +460,9 @@ fn nested_folder_export_then_import_reports_no_orphans() {
     fs::write(&source_file, b"\x89PNG\r\n\x1a\nnested-bytes").unwrap();
     insert_absolute_attachment(&fx.conn, nested.node.id, &source_file);
 
-    // Export writes `<vault>/notes/0000-project/` (sort-prefixed) while the
-    // attachment importer's directory rule would say `notes/project`.
-    let dest = fx.vault.join("notes");
+    // Export writes the sort-prefixed `<dest>/0000-project/` folder.
+    let work = tempdir().unwrap();
+    let dest = work.path().join("out");
     export_tree(&fx.conn, &dest, |_, _| {}).unwrap();
     let exported = dest.join("0000-project").join("assets").join("pic.png");
     assert!(exported.is_file(), "export puts the asset under the prefixed folder");
@@ -436,19 +471,23 @@ fn nested_folder_export_then_import_reports_no_orphans() {
     let stats = import_tree(&mut imported, &dest, |_, _| {}).unwrap();
     assert_eq!(stats.assets, 1, "import must register the nested asset");
 
-    // The row is vault-relative, so it resolves to the exact file the sort
-    // prefix produced instead of the (nonexistent) slug-only directory.
-    let stored: String = imported
-        .query_row("SELECT path FROM attachments", [], |row| row.get(0))
+    let (stored, note_id): (String, i64) = imported
+        .query_row("SELECT path, node_id FROM attachments", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .unwrap();
-    assert_eq!(stored, "notes/0000-project/assets/pic.png");
+    assert!(
+        stored.starts_with(&format!("{}/assets/", attachment_cache_dir(note_id))),
+        "row path is a cache path, got {stored}"
+    );
+    assert!(fx.vault.join(&stored).is_file());
 
     let report = find_orphan_attachments(&imported, &fx.vault).unwrap();
     assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
     assert!(report.untracked.is_empty(), "untracked: {:?}", report.untracked);
     assert!(report.is_empty());
 
-    // Even a forced cleanup removes nothing: the file is tracked.
+    // Even a forced cleanup removes nothing: the blob is tracked.
     let cleaned = cleanup_orphans_with(&imported, &fx.vault, CleanupOptions { force: true }).unwrap();
     assert!(cleaned.removed.is_empty(), "cleanup deleted {:?}", cleaned.removed);
     assert!(cleaned.failed.is_empty());
@@ -633,22 +672,24 @@ fn rejects_a_notes_dir_that_would_scan_the_whole_vault() {
 fn tracked_matching_is_case_insensitive_on_windows() {
     let fx = fixture();
     let note = note::create_note(&fx.conn, None, "Inbox", None).unwrap();
-    let imported = import_attachment(
-        &fx.conn,
-        &fx.vault,
-        note.node.id,
-        "notes",
-        "shot.png",
-        b"case-bytes",
-    )
-    .unwrap();
+
+    // A pre-migration row whose file lives in the note-dir `assets/` folder.
+    let assets = fx.vault.join("notes").join("assets");
+    fs::create_dir_all(&assets).unwrap();
+    fs::write(assets.join("shot.png"), b"case-bytes").unwrap();
+    fx.conn
+        .execute(
+            "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
+             VALUES ('uid-case', ?1, 'hash-case', 'image/png', 10, 'notes/assets/shot.png')",
+            params![note.node.id],
+        )
+        .unwrap();
 
     // Rename `assets` to `Assets`: on Windows the recorded `assets/…` path still
     // exists (case-insensitive), but the raw string keys would differ.
-    let assets = fx.vault.join("notes").join("assets");
     let renamed = fx.vault.join("notes").join("Assets");
     fs::rename(&assets, &renamed).unwrap();
-    assert!(fx.vault.join(&imported.attachment.path).is_file());
+    assert!(fx.vault.join("notes/assets/shot.png").is_file());
 
     let report = find_orphan_attachments(&fx.conn, &fx.vault).unwrap();
     assert!(report.missing.is_empty(), "missing: {:?}", report.missing);
@@ -660,7 +701,7 @@ fn tracked_matching_is_case_insensitive_on_windows() {
 
     let cleaned = cleanup_orphans_with(&fx.conn, &fx.vault, CleanupOptions { force: true }).unwrap();
     assert!(cleaned.removed.is_empty(), "cleanup deleted {:?}", cleaned.removed);
-    assert!(renamed.join(&imported.filename).is_file());
+    assert!(renamed.join("shot.png").is_file());
 }
 
 #[cfg(windows)]
@@ -770,8 +811,9 @@ fn groups_rows_that_share_one_content_hash() {
     )
     .unwrap();
 
-    // The importer de-duplicates bytes on disk: two rows, one stored path.
-    assert_eq!(second.attachment.path, first.attachment.path);
+    // The blob is shared, while each note keeps its own cache copy.
+    assert_ne!(second.attachment.path, first.attachment.path);
+    assert_eq!(second.attachment.blob_hash, first.attachment.blob_hash);
 
     let groups = duplicate_groups(&fx.conn).unwrap();
     assert_eq!(groups.len(), 1);
@@ -783,9 +825,10 @@ fn groups_rows_that_share_one_content_hash() {
         vec![first.attachment.id, second.attachment.id]
     );
     assert_eq!(
-        group.paths,
-        vec![first.attachment.path.clone()],
-        "one shared stored path is still a mergeable duplicate group"
+        group.paths.len(),
+        2,
+        "one blob, two per-note cache paths: {:?}",
+        group.paths
     );
 
     // A vault with no repeated content has no duplicate groups.

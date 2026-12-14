@@ -6,9 +6,14 @@
 //!
 //! The contract under test:
 //!
-//! * paste/drop bytes land in `<note dir>/assets/` next to the note;
-//! * identical bytes are de-duplicated by BLAKE3 (one file on disk);
-//! * the returned reference is a relative path;
+//! * paste/drop bytes are stored in the `blobs` table and materialized into
+//!   `.znotes/cache/attachments/<note_id>/assets/`;
+//! * identical bytes are de-duplicated by BLAKE3 at the blob level;
+//! * the returned reference is `assets/<name>`, independent of the note's
+//!   logical directory;
+//! * the cache is disposable: deleting it and opening the note (materialize)
+//!   rebuilds every file from the database;
+//! * legacy rows without a blob are backfilled from their old files;
 //! * image / PDF / audio / video attachments are classified for inline cards;
 //! * oversized files are rejected with a typed error and nothing is written.
 
@@ -19,9 +24,10 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 
 use znotes_core::attachments::{
-    content_hash, import_attachment, mime_for_file_name, normalize_note_attachments,
-    note_directory, note_directory_from_titles, relative_href, slugify_component, AttachmentError,
-    AttachmentKind, NormalizedAttachments, MAX_ATTACHMENT_BYTES,
+    attachment_cache_dir, attachment_usage, content_hash, import_attachment,
+    materialize_note_attachments, mime_for_file_name, normalize_note_attachments, note_directory,
+    note_directory_from_titles, relative_href, slugify_component, AttachmentError, AttachmentKind,
+    NormalizedAttachments, MAX_ATTACHMENT_BYTES,
 };
 use znotes_core::db::{self, open_db};
 use znotes_core::heic::{convert_heic_to_jpeg, is_heic_file_name, jpeg_file_name};
@@ -65,6 +71,30 @@ fn count_attachment_rows(conn: &Connection, note_id: i64) -> i64 {
     .unwrap()
 }
 
+fn count_blobs(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn blob_data(conn: &Connection, hash: &str) -> Option<Vec<u8>> {
+    conn.query_row("SELECT data FROM blobs WHERE hash = ?1", [hash], |row| {
+        row.get(0)
+    })
+    .ok()
+}
+
+/// Absolute path of a note's cache `assets/` directory.
+fn cache_assets(fx: &Fixture, note_id: i64) -> PathBuf {
+    fx.vault
+        .join(attachment_cache_dir(note_id))
+        .join("assets")
+}
+
+/// Absolute cache path of one stored attachment name.
+fn cache_file(fx: &Fixture, note_id: i64, name: &str) -> PathBuf {
+    cache_assets(fx, note_id).join(name)
+}
+
 /// Every regular file under `dir`, recursively.
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -106,7 +136,12 @@ fn hashes_content_with_blake3() {
 /* -------------------------------------------------------------------------- */
 
 #[test]
-fn imports_into_the_notes_sibling_assets_directory() {
+fn cache_directory_is_vault_relative_and_note_scoped() {
+    assert_eq!(attachment_cache_dir(42), ".znotes/cache/attachments/42");
+}
+
+#[test]
+fn stores_bytes_in_blobs_and_materializes_a_cache_copy() {
     let fx = fixture();
     let folder = tree::create_node(&fx.conn, None, "folder", "Projects").unwrap();
     let note = note::create_note(&fx.conn, Some(folder.id), "Roadmap", None).unwrap();
@@ -125,23 +160,34 @@ fn imports_into_the_notes_sibling_assets_directory() {
     )
     .unwrap();
 
-    let hash8 = &content_hash(&bytes)[..8];
+    let hash = content_hash(&bytes);
+    let hash8 = &hash[..8];
     let expected_name = format!("my-photo-1-{hash8}.png");
-    let expected_rel = format!("notes/projects/assets/{expected_name}");
+    let expected_rel = format!(
+        "{}/assets/{expected_name}",
+        attachment_cache_dir(note.node.id)
+    );
 
     assert_eq!(imported.filename, expected_name);
     assert_eq!(imported.attachment.path, expected_rel);
+    assert_eq!(imported.attachment.blob_hash.as_deref(), Some(hash.as_str()));
     assert_eq!(imported.attachment.node_id, note.node.id);
     assert_eq!(imported.attachment.mime.as_deref(), Some("image/png"));
     assert_eq!(imported.attachment.size, bytes.len() as i64);
     assert_eq!(imported.kind, AttachmentKind::Image);
     assert!(!imported.deduplicated);
-    // The reference is relative to the note's directory, not the vault root.
+    // The reference is relative to the note's cache directory, not the tree.
     assert_eq!(imported.href, format!("assets/{expected_name}"));
     assert!(!imported.href.starts_with('/'));
 
-    let stored = fx.vault.join("notes").join("projects").join("assets").join(&expected_name);
+    // The database holds the authoritative bytes exactly once…
+    assert_eq!(blob_data(&fx.conn, &hash).as_deref(), Some(bytes.as_slice()));
+    assert_eq!(count_blobs(&fx.conn), 1);
+    // …and the cache copy exists at the recorded path.
+    let stored = fx.vault.join(&imported.attachment.path);
     assert_eq!(fs::read(stored).unwrap(), bytes);
+    // Nothing is written into the note's logical directory any more.
+    assert!(!fx.vault.join("notes/projects/assets").exists());
     assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
 }
 
@@ -163,15 +209,16 @@ fn deduplicates_identical_bytes_within_one_note() {
     assert_eq!(second.attachment.id, first.attachment.id);
     assert_eq!(second.attachment.path, first.attachment.path);
     assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
-    // Only one copy of the bytes exists on disk.
-    assert_eq!(files_under(&fx.vault.join("notes").join("assets")).len(), 1);
+    // One blob, one cache copy.
+    assert_eq!(count_blobs(&fx.conn), 1);
+    assert_eq!(files_under(&cache_assets(&fx, note.node.id)).len(), 1);
 }
 
 #[test]
-fn rematerializes_bytes_when_the_row_survives_but_the_file_is_deleted() {
-    // Regression: a same-note dedupe hit must not trust the row alone. If the
-    // file was deleted outside the app, re-importing identical bytes has to
-    // rewrite them so the returned href points at a real file again.
+fn rematerializes_bytes_when_the_row_survives_but_the_cache_file_is_deleted() {
+    // A same-note dedupe hit must not trust the cache alone. If the cache file
+    // was deleted, re-importing identical bytes has to rewrite it so the
+    // returned href points at a real file again.
     let fx = fixture();
     let note = note::create_note(&fx.conn, None, "Inbox", None).unwrap();
     let bytes = sample_png();
@@ -182,7 +229,6 @@ fn rematerializes_bytes_when_the_row_survives_but_the_file_is_deleted() {
     let stored = fx.vault.join(&first.attachment.path);
     assert!(stored.is_file());
 
-    // Delete only the file; the attachment row stays in the database.
     fs::remove_file(&stored).unwrap();
     assert!(!stored.exists());
     assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
@@ -194,15 +240,15 @@ fn rematerializes_bytes_when_the_row_survives_but_the_file_is_deleted() {
     assert!(again.deduplicated);
     assert_eq!(again.attachment.id, first.attachment.id);
     assert_eq!(again.attachment.path, first.attachment.path);
-    // The bytes are back on disk and the href resolves to them.
+    // The cache is back and the href resolves to it; the blob was not duplicated.
     assert!(stored.is_file());
     assert_eq!(fs::read(&stored).unwrap(), bytes);
     assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
-    assert_eq!(files_under(&fx.vault.join("notes").join("assets")).len(), 1);
+    assert_eq!(count_blobs(&fx.conn), 1);
 }
 
 #[test]
-fn copies_identical_bytes_next_to_a_note_in_another_directory() {
+fn lets_two_notes_share_one_blob_with_a_cache_copy_each() {
     let fx = fixture();
     let folder_a = tree::create_node(&fx.conn, None, "folder", "A").unwrap();
     let folder_b = tree::create_node(&fx.conn, None, "folder", "B").unwrap();
@@ -221,42 +267,69 @@ fn copies_identical_bytes_next_to_a_note_in_another_directory() {
         import_attachment(&fx.conn, &fx.vault, note_b.node.id, &dir_b, "arch.png", &bytes).unwrap();
 
     assert!(!first.deduplicated);
-    // A cross-directory dedupe would produce a `../` href the editor rejects,
-    // so note B gets its own copy next to it.
+    // The cache is per note, so note B gets its own copy; the payload is shared.
     assert!(!second.deduplicated);
     assert_ne!(second.attachment.path, first.attachment.path);
     assert!(second.href.starts_with("assets/"), "href: {}", second.href);
     assert!(!second.href.contains(".."), "href: {}", second.href);
     assert_eq!(count_attachment_rows(&fx.conn, note_a.node.id), 1);
     assert_eq!(count_attachment_rows(&fx.conn, note_b.node.id), 1);
-    assert_eq!(files_under(&fx.vault.join("notes")).len(), 2);
+    assert_eq!(count_blobs(&fx.conn), 1);
+    assert!(cache_file(&fx, note_a.node.id, &first.filename).is_file());
+    assert!(cache_file(&fx, note_b.node.id, &second.filename).is_file());
+    // Nothing is written into the notes tree.
+    assert!(!fx.vault.join("notes").join("assets").exists());
 }
 
 #[test]
-fn reuses_an_orphaned_file_whose_row_is_gone() {
+fn reuses_an_orphaned_cache_file_whose_row_is_gone() {
     let fx = fixture();
     let note = note::create_note(&fx.conn, None, "Inbox", None).unwrap();
     let bytes = sample_png();
     let hash = content_hash(&bytes);
-    let dir = fx.vault.join("notes").join("assets");
-    fs::create_dir_all(&dir).unwrap();
     let name = format!("arch-{}.png", &hash[..8]);
-    fs::write(dir.join(&name), &bytes).unwrap();
+    fs::create_dir_all(cache_assets(&fx, note.node.id)).unwrap();
+    fs::write(cache_file(&fx, note.node.id, &name), &bytes).unwrap();
 
     let imported =
         import_attachment(&fx.conn, &fx.vault, note.node.id, "notes", "arch.png", &bytes).unwrap();
 
     assert!(imported.deduplicated);
     assert_eq!(imported.filename, name);
-    assert_eq!(files_under(&fx.vault.join("notes")).len(), 1);
+    assert_eq!(files_under(&cache_assets(&fx, note.node.id)).len(), 1);
+    assert_eq!(count_blobs(&fx.conn), 1);
 }
 
 /* -------------------------------------------------------------------------- */
-/* Normalization on open                                                       */
+/* Materialization on open                                                     */
 /* -------------------------------------------------------------------------- */
 
 #[test]
-fn normalizes_a_moved_notes_attachments_and_rewrites_stale_hrefs() {
+fn materialize_rebuilds_a_deleted_cache_file_from_the_blob() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Inbox", None).unwrap();
+    let bytes = sample_png();
+    let imported =
+        import_attachment(&fx.conn, &fx.vault, note.node.id, "notes", "diagram.png", &bytes)
+            .unwrap();
+    let cache = fx.vault.join(&imported.attachment.path);
+    assert!(cache.is_file());
+
+    // The whole cache directory is disposable.
+    fs::remove_dir_all(fx.vault.join(attachment_cache_dir(note.node.id))).unwrap();
+    assert!(!cache.exists());
+
+    // The alias runs the same pass; rebuilding a cache file is not a "move".
+    let result = normalize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    assert_eq!(result, NormalizedAttachments::default());
+    assert!(cache.is_file());
+    assert_eq!(fs::read(&cache).unwrap(), bytes);
+    assert_eq!(count_blobs(&fx.conn), 1);
+    assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
+}
+
+#[test]
+fn materialize_does_not_depend_on_the_old_note_path_after_a_move() {
     let fx = fixture();
     let folder_a = tree::create_node(&fx.conn, None, "folder", "A").unwrap();
     let folder_b = tree::create_node(&fx.conn, None, "folder", "B").unwrap();
@@ -274,16 +347,22 @@ fn normalizes_a_moved_notes_attachments_and_rewrites_stale_hrefs() {
         &bytes,
     )
     .unwrap();
-    let old_rel = imported.attachment.path.clone();
-    assert_eq!(old_rel, format!("notes/a/assets/{}", imported.filename));
+    let cache_rel = imported.attachment.path.clone();
+    assert_eq!(
+        cache_rel,
+        format!(
+            "{}/assets/{}",
+            attachment_cache_dir(note.node.id),
+            imported.filename
+        )
+    );
 
-    // Move the note to folder B. Its attachment row and bytes stay under
-    // notes/a, which is exactly the state a Docmost import + tree move leaves.
+    // Move the note. The cache path is keyed by note id, so the href stays
+    // valid; only a stale href left over from a previous layout needs repair.
     tree::move_node(&fx.conn, note.node.id, Some(folder_b.id)).unwrap();
     let dir_b = note_directory(&fx.conn, note.node.id, "notes").unwrap();
     assert_eq!(dir_b, "notes/b");
-    let stale_href = relative_href(&dir_b, &old_rel);
-    assert_eq!(stale_href, format!("../a/assets/{}", imported.filename));
+    let stale_href = format!("../a/assets/{}", imported.filename);
     fx.conn
         .execute(
             "UPDATE blocks SET content = ?1 WHERE node_id = ?2",
@@ -291,20 +370,22 @@ fn normalizes_a_moved_notes_attachments_and_rewrites_stale_hrefs() {
         )
         .unwrap();
 
-    let result = normalize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
-    assert_eq!(result.moved, 1);
+    // Delete the cache too: the pass must rebuild it without the old notes/a file.
+    fs::remove_dir_all(fx.vault.join(attachment_cache_dir(note.node.id))).unwrap();
+
+    let result = materialize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    assert_eq!(result.moved, 0);
     assert_eq!(result.converted, 0);
     assert_eq!(result.hrefs_updated, 1);
 
-    // The file is copied next to the note and the row follows it. The old
-    // copy is deliberately kept: another note may still reference that path.
-    let expected_rel = format!("notes/b/assets/{}", imported.filename);
     let row = db::get_attachment(&fx.conn, imported.attachment.id)
         .unwrap()
         .expect("attachment row");
-    assert_eq!(row.path, expected_rel);
-    assert_eq!(fs::read(fx.vault.join(&expected_rel)).unwrap(), bytes);
-    assert!(fx.vault.join(&old_rel).is_file());
+    assert_eq!(row.path, cache_rel);
+    assert_eq!(row.blob_hash.as_deref(), Some(content_hash(&bytes).as_str()));
+    assert!(fx.vault.join(&cache_rel).is_file());
+    // The old logical directory never receives a file.
+    assert!(!fx.vault.join("notes/a/assets").exists());
 
     let content: String = fx
         .conn
@@ -325,25 +406,8 @@ fn normalizes_a_moved_notes_attachments_and_rewrites_stale_hrefs() {
             |row| row.get(0),
         )
         .unwrap();
-    let again = normalize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    let again = materialize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
     assert_eq!(again, NormalizedAttachments::default());
-    assert_eq!(
-        db::get_attachment(&fx.conn, imported.attachment.id)
-            .unwrap()
-            .expect("attachment row")
-            .path,
-        expected_rel
-    );
-    assert_eq!(
-        fx.conn
-            .query_row(
-                "SELECT content FROM blocks WHERE node_id = ?1",
-                [note.node.id],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap(),
-        format!("![pic](assets/{})", imported.filename)
-    );
     let stamp_again: String = fx
         .conn
         .query_row(
@@ -353,11 +417,90 @@ fn normalizes_a_moved_notes_attachments_and_rewrites_stale_hrefs() {
         )
         .unwrap();
     assert_eq!(stamp_again, stamp);
-    assert_eq!(files_under(&fx.vault.join("notes/b/assets")).len(), 1);
 }
 
 #[test]
-fn normalization_does_not_error_when_every_file_is_missing() {
+fn materialize_backfills_a_legacy_row_from_its_old_file() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Legacy", Some("![pic](assets/old.png)")).unwrap();
+
+    // Pre-migration state: bytes live in the note's old assets/ directory and
+    // the row has no blob link (and an older, non-BLAKE3 hash).
+    let old_dir = fx.vault.join("notes").join("assets");
+    fs::create_dir_all(&old_dir).unwrap();
+    let bytes = sample_png();
+    fs::write(old_dir.join("old.png"), &bytes).unwrap();
+    fx.conn
+        .execute(
+            "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
+             VALUES ('att-legacy', ?1, 'fnv1a:legacy', 'image/png', 3, 'assets/old.png')",
+            [note.node.id],
+        )
+        .unwrap();
+
+    let result = materialize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    assert_eq!(result.moved, 1, "the row is repointed at the cache");
+    assert_eq!(result.converted, 0);
+    assert_eq!(result.hrefs_updated, 0, "the href is already canonical");
+
+    let hash = content_hash(&bytes);
+    let row = fx
+        .conn
+        .query_row(
+            "SELECT id FROM attachments WHERE uid = 'att-legacy'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|id| db::get_attachment(&fx.conn, id).unwrap().expect("row"))
+        .unwrap();
+    assert_eq!(row.blob_hash.as_deref(), Some(hash.as_str()));
+    assert_eq!(row.hash, hash);
+    assert_eq!(row.size, bytes.len() as i64);
+    assert_eq!(
+        row.path,
+        format!("{}/assets/old.png", attachment_cache_dir(note.node.id))
+    );
+    assert_eq!(blob_data(&fx.conn, &hash).as_deref(), Some(bytes.as_slice()));
+    assert!(fx.vault.join(&row.path).is_file());
+
+    // The old file is left in place; the database is now the source of truth.
+    assert!(old_dir.join("old.png").is_file());
+}
+
+#[test]
+fn materialize_does_not_read_a_legacy_note_relative_path_from_the_vault_root() {
+    // `assets/pic.png` is relative to the note directory. A same-named file at
+    // the vault root is unrelated and must never be backfilled as its bytes.
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Inbox", None).unwrap();
+    let root_assets = fx.vault.join("assets");
+    fs::create_dir_all(&root_assets).unwrap();
+    fs::write(root_assets.join("pic.png"), b"wrong-file").unwrap();
+    fx.conn
+        .execute(
+            "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
+             VALUES ('uid-root', ?1, 'hash-root', 'image/png', 10, 'assets/pic.png')",
+            [note.node.id],
+        )
+        .unwrap();
+
+    let result = materialize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    assert_eq!(result, NormalizedAttachments::default());
+    assert_eq!(count_blobs(&fx.conn), 0);
+    let row: (Option<String>, String) = fx
+        .conn
+        .query_row(
+            "SELECT blob_hash, path FROM attachments WHERE uid = 'uid-root'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row.0, None);
+    assert_eq!(row.1, "assets/pic.png");
+}
+
+#[test]
+fn materialize_does_not_error_when_every_file_is_missing() {
     let fx = fixture();
     let note = note::create_note(&fx.conn, None, "Gone", Some("")).unwrap();
     // A row whose file was deleted outside the app: no copy, no error.
@@ -369,9 +512,56 @@ fn normalization_does_not_error_when_every_file_is_missing() {
         )
         .unwrap();
 
-    let result = normalize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    let result = materialize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
     assert_eq!(result, NormalizedAttachments::default());
     assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
+    assert_eq!(count_blobs(&fx.conn), 0);
+}
+
+#[test]
+fn usage_counts_distinct_blobs_not_cache_files() {
+    let fx = fixture();
+    let note_a = note::create_note(&fx.conn, None, "A", None).unwrap();
+    let note_b = note::create_note(&fx.conn, None, "B", None).unwrap();
+    let bytes = sample_png();
+
+    let first =
+        import_attachment(&fx.conn, &fx.vault, note_a.node.id, "notes", "shared.png", &bytes)
+            .unwrap();
+    import_attachment(
+        &fx.conn,
+        &fx.vault,
+        note_b.node.id,
+        "notes",
+        "shared.png",
+        &bytes,
+    )
+    .unwrap();
+    assert_eq!(count_blobs(&fx.conn), 1);
+
+    let usage = attachment_usage(&fx.conn).unwrap();
+    assert_eq!(usage.total_count, 2, "two references");
+    assert_eq!(
+        usage.total_bytes,
+        bytes.len() as u64,
+        "the shared payload is counted once"
+    );
+    assert_eq!(usage.kinds.len(), 1);
+    assert_eq!(usage.kinds[0].kind, "image");
+    assert_eq!(usage.kinds[0].bytes, bytes.len() as u64);
+    assert_eq!(usage.kinds[0].count, 2);
+    assert_eq!(usage.top_notes.len(), 2);
+    assert!(usage
+        .top_notes
+        .iter()
+        .all(|note| note.bytes == bytes.len() as u64 && note.count == 1));
+
+    // Deleting the disposable cache does not change the number.
+    fs::remove_dir_all(fx.vault.join(attachment_cache_dir(note_a.node.id))).unwrap();
+    fs::remove_dir_all(fx.vault.join(attachment_cache_dir(note_b.node.id))).unwrap();
+    let after = attachment_usage(&fx.conn).unwrap();
+    assert_eq!(after.total_bytes, usage.total_bytes);
+    assert!(first.attachment.blob_hash.is_some());
 }
 
 /* -------------------------------------------------------------------------- */
@@ -517,8 +707,11 @@ fn slugifies_names_and_strips_paths() {
     )
     .unwrap();
     assert!(imported.filename.starts_with("evil-"));
-    assert!(imported.attachment.path.starts_with("notes/assets/"));
-    // Nothing may be written outside the vault's notes directory.
+    assert!(imported
+        .attachment
+        .path
+        .starts_with(&format!("{}/assets/", attachment_cache_dir(note.node.id))));
+    // Nothing may be written outside the vault's cache directory.
     assert!(!fx.vault.parent().unwrap().join("evil.png").exists());
 }
 
@@ -628,7 +821,7 @@ fn database_lookup_and_the_pure_rule_agree() {
     let root_dir = note_directory(&fx.conn, root.node.id, "notes").unwrap();
     assert_eq!(root_dir, note_directory_from_titles("notes", &[]));
 
-    // The imported file lands under exactly that directory.
+    // The logical directory is still the contract, but bytes go to the cache.
     let imported = import_attachment(
         &fx.conn,
         &fx.vault,
@@ -641,12 +834,9 @@ fn database_lookup_and_the_pure_rule_agree() {
     assert!(imported
         .attachment
         .path
-        .starts_with("notes/my-project-1/周报-第3周/assets/"));
-    assert!(fx
-        .vault
-        .join("notes/my-project-1/周报-第3周/assets")
-        .join(&imported.filename)
-        .is_file());
+        .starts_with(&format!("{}/assets/", attachment_cache_dir(nested.node.id))));
+    assert!(cache_file(&fx, nested.node.id, &imported.filename).is_file());
+    assert!(!fx.vault.join("notes/my-project-1/周报-第3周/assets").exists());
 }
 
 #[test]
@@ -766,4 +956,5 @@ fn prints_attachment_metadata_for_debugging() {
         .expect("attachment row");
     assert_eq!(row.hash, content_hash(b"hello"));
     assert_eq!(row.path, imported.attachment.path);
+    assert_eq!(row.blob_hash.as_deref(), Some(content_hash(b"hello").as_str()));
 }

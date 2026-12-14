@@ -33,6 +33,14 @@
 //! Because the old block-uid rows can never resolve again (the editor's save
 //! path replaces every block row), the two anchor-keyed tables are recreated
 //! with the new column names; the viewport table is unchanged and preserved.
+//!
+//! Migration 7 ([`SCHEMA_V7`]) makes attachment bytes part of the database:
+//! the `blobs` table stores each distinct payload once (keyed by its BLAKE3
+//! hash) and `attachments.blob_hash` links a note's reference to it. The
+//! on-disk `assets/` copies become a rebuildable cache under
+//! `.znotes/cache/attachments/`, never the source of truth. The migration is
+//! structure-only: old rows keep `blob_hash = NULL` until a note open
+//! backfills them from their legacy files, so no bytes are lost.
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -130,7 +138,9 @@ CREATE TABLE IF NOT EXISTS links (
 );
 CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst_node_id);
 
--- Attachment metadata; the bytes live on disk under the vault.
+-- Attachment metadata. Since migration 7 the bytes live in `blobs`; this table
+-- is the per-note reference (an older database may still have `path`-only rows
+-- whose bytes sit on disk until a note open backfills them).
 CREATE TABLE IF NOT EXISTS attachments (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     uid        TEXT    NOT NULL UNIQUE,
@@ -399,6 +409,38 @@ CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_from ON whiteboard_edges(note_id
 CREATE INDEX IF NOT EXISTS idx_whiteboard_edges_to ON whiteboard_edges(note_id, to_anchor);
 "#;
 
+/// The attachment blob schema (migration version 7).
+///
+/// The database becomes the single source of truth for attachment bytes:
+///
+/// * `blobs` stores each distinct payload exactly once, keyed by its BLAKE3
+///   hash. `mime` is the best-known type, `size` the byte length, and `data`
+///   the payload itself;
+/// * `attachments.blob_hash` points a per-note reference at its payload. The
+///   `NULL` default is deliberate: existing rows were written when bytes only
+///   lived on disk, so they are backfilled lazily from their legacy file when
+///   their note is next opened (see
+///   [`crate::attachments::materialize_note_attachments`]). The migration never
+///   touches bytes or old files.
+/// * `idx_attachments_blob` makes "which rows reference this blob" cheap for
+///   usage accounting and blob cleanup after a HEIC conversion.
+///
+/// `path` keeps recording where the row's rebuildable cache copy belongs
+/// (vault-relative, under `.znotes/cache/attachments/<note_id>/assets/`), so
+/// the editor's `noteDir` base and a manual inspection stay meaningful.
+pub const SCHEMA_V7: &str = r#"
+CREATE TABLE IF NOT EXISTS blobs (
+    hash       TEXT    PRIMARY KEY,
+    mime       TEXT,
+    size       INTEGER NOT NULL,
+    data       BLOB    NOT NULL,
+    created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+ALTER TABLE attachments ADD COLUMN blob_hash TEXT REFERENCES blobs(hash);
+CREATE INDEX IF NOT EXISTS idx_attachments_blob ON attachments(blob_hash);
+"#;
+
 /// A node in the page tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
@@ -615,23 +657,36 @@ impl Link {
     }
 }
 
-/// Attachment metadata for a file stored in the vault.
+/// Attachment metadata for a payload stored in the database.
+///
+/// Since migration 7 the payload itself lives in `blobs` and
+/// [`Self::blob_hash`] names it. A `None` hash marks a row written before the
+/// blob migration (or by a legacy importer): its bytes are still on disk at
+/// the recorded [`Self::path`] and are backfilled on the next note open.
+/// [`Self::path`] is the vault-relative *cache* path
+/// (`.znotes/cache/attachments/<note_id>/assets/<name>`); the cache can be
+/// deleted and rebuilt from the blob at any time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub id: i64,
     pub uid: String,
     pub node_id: i64,
-    /// Content hash (algorithm chosen by the service layer).
+    /// Content hash (BLAKE3 for imports; legacy rows may carry an older scheme
+    /// until backfill rewrites it).
     pub hash: String,
     pub mime: Option<String>,
     pub size: i64,
-    /// Vault-relative path to the stored bytes.
+    /// Vault-relative path of the rebuildable cache copy.
     pub path: String,
+    /// Hash of the `blobs` row holding the authoritative bytes (`None` until
+    /// a legacy row is backfilled).
+    pub blob_hash: Option<String>,
     pub created_at: String,
 }
 
 impl Attachment {
-    pub const COLUMNS: &'static str = "id, uid, node_id, hash, mime, size, path, created_at";
+    pub const COLUMNS: &'static str =
+        "id, uid, node_id, hash, mime, size, path, blob_hash, created_at";
 
     pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Attachment {
@@ -642,6 +697,7 @@ impl Attachment {
             mime: row.get("mime")?,
             size: row.get("size")?,
             path: row.get("path")?,
+            blob_hash: row.get("blob_hash")?,
             created_at: row.get("created_at")?,
         })
     }
