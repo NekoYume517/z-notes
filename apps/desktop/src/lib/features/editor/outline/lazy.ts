@@ -13,13 +13,13 @@ export const WORD_COUNT_SIZE_HINT = '约 3 KB';
 export const outlinePanelLoader = createLazyLoader({
   name: '大纲面板',
   sizeHint: OUTLINE_SIZE_HINT,
-  load: () => import('./OutlinePanel.svelte'),
+  load: () => import('./OutlinePanel'),
 });
 
 export const wordCountLoader = createLazyLoader({
   name: '字数统计',
   sizeHint: WORD_COUNT_SIZE_HINT,
-  load: () => import('./WordCount.svelte'),
+  load: () => import('./WordCount'),
 });
 
 /** Load the lazily bundled outline panel component module. */

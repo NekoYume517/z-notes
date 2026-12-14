@@ -2,15 +2,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-/**
- * Markup/a11y contract for the dynamically imported overlay.
- *
- * This Vitest setup resolves `svelte` to the server runtime, so the component
- * cannot be mounted here (the shell test uses the same source-reading
- * approach). The logic itself is covered by paletteLogic / installPalette
- * tests; these assertions pin the structure reviewers rely on.
- */
-
 function readPaletteSource(file: string): string {
   const relativePath = `src/lib/features/palette/${file}`;
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
@@ -22,7 +13,7 @@ function readPaletteSource(file: string): string {
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
 
-const SOURCE = readPaletteSource('CommandPalette.svelte');
+const SOURCE = readPaletteSource('CommandPalette.tsx') + readPaletteSource('CommandPalette.css');
 
 describe('CommandPalette markup contract', () => {
   it('renders a modal dialog with both palette modes labelled', () => {
@@ -49,13 +40,13 @@ describe('CommandPalette markup contract', () => {
     expect(SOURCE).toContain("event.key === 'End'");
     expect(SOURCE).toContain("event.key === 'Enter'");
     expect(SOURCE).toContain("event.key === 'Escape'");
-    expect(SOURCE).toContain('if (event.isComposing)');
+    expect(SOURCE).toContain('if (event.nativeEvent.isComposing)');
   });
 
   it('binds the query to the input and focuses it on mount', () => {
-    expect(SOURCE).toContain('bind:value={query}');
-    expect(SOURCE).toContain('input?.focus()');
-    expect(SOURCE).toContain('onMount');
+    expect(SOURCE).toContain('value={query}');
+    expect(SOURCE).toContain('setQuery(event.currentTarget.value)');
+    expect(SOURCE).toContain('autoFocus');
   });
 
   it('uses design tokens, a visible focus treatment and reduced motion', () => {

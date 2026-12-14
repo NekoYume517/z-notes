@@ -15,7 +15,7 @@ import { ICONS, ICON_NAMES, type IconName } from './icon/icons';
  */
 
 const DESKTOP_ROOT = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((base) =>
-  existsSync(resolve(base, 'src/lib/design/IconLabel.svelte')),
+  existsSync(resolve(base, 'src/lib/design/IconLabel.tsx')),
 );
 
 function readDesktopFile(relativePath: string): string {
@@ -26,7 +26,7 @@ function readDesktopFile(relativePath: string): string {
 }
 
 const ICON_SOURCE = readDesktopFile('src/lib/design/icon/icons.ts');
-const COMPONENT = readDesktopFile('src/lib/design/IconLabel.svelte');
+const COMPONENT = readDesktopFile('src/lib/design/IconLabel.tsx') + readDesktopFile('src/lib/design/IconLabel.css');
 
 /* --------------------------------------------------------------------------
  * Icon set — checked against the real data
@@ -119,7 +119,7 @@ describe('IconLabel', () => {
   });
 
   it('wires the active state to a class, aria-current and a data flag', () => {
-    expect(COMPONENT).toMatch(/class:icon-label--active=\{active\}/);
+    expect(COMPONENT).toContain("active && 'icon-label--active'");
     expect(COMPONENT).toMatch(/aria-current=\{active \? 'page' : undefined\}/);
     expect(COMPONENT).toMatch(/data-active=\{active \? 'true' : 'false'\}/);
   });
@@ -129,7 +129,7 @@ describe('IconLabel', () => {
     expect(COMPONENT).toMatch(/stroke="currentColor"/);
     expect(COMPONENT).toMatch(/fill="none"/);
     expect(COMPONENT).toMatch(/aria-hidden="true"/);
-    expect(COMPONENT).toMatch(/\{#each paths as d\}/);
+    expect(COMPONENT).toContain('paths.map(d => <path');
   });
 
   it('drives color, spacing and motion from the design tokens', () => {

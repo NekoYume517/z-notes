@@ -1,8 +1,7 @@
 // Pure view logic: filtering, sorting, grouping and column mapping.
 //
 // Everything here is a plain function over plain data, so it can be unit-tested
-// in Node without a DOM or a Tauri WebView. `viewState.svelte.ts` layers
-// reactive state on top; the Svelte components call into these helpers directly.
+// in Node without a DOM or a Tauri WebView.
 
 import type {
   AttributeDef,

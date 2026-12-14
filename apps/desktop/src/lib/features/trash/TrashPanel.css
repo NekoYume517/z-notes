@@ -1,0 +1,8 @@
+.trash-page { height: 100%; overflow: auto; max-width: 1000px; margin: auto; padding: clamp(16px,4vw,48px); }
+.trash-page :is(header,li) { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 14px; }
+.trash-page li { border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.trash-page :is(p,small) { display: block; color: var(--text-muted); line-height: 1.7; }
+.trash-page header input { flex: 1; min-width: 0; }
+.trash-page header input,.trash-page :is(header,li,p)>button { background: var(--bg); border: 1px solid var(--border); padding: 9px 12px; border-radius: 9px; white-space: nowrap; }
+.trash-page button:enabled:hover { background: var(--bg-selected); }
+.trash-page button:disabled { opacity: .5; }

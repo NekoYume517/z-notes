@@ -412,7 +412,7 @@ pub fn restore_node(conn: &Connection, db_path: impl AsRef<Path>, uid: &str) -> 
 
     let parent = match record.original_parent_id {
         Some(parent_id) if parent_id != node.id => match db::get_node(conn, parent_id)? {
-            Some(parent) if !parent.deleted => Some(parent_id),
+            Some(parent) if !parent.deleted && parent.node_type == "folder" => Some(parent_id),
             _ => None,
         },
         _ => None,

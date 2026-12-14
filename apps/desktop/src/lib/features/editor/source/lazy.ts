@@ -36,7 +36,7 @@ export const SOURCE_EDITOR_SIZE_HINT = '约 98 KB（gzip 后）';
 export const sourceModeLoader = createLazyLoader({
   name: 'Markdown 源码模式',
   sizeHint: SOURCE_MODE_SIZE_HINT,
-  load: () => import('./SourceMode.svelte'),
+  load: () => import('./SourceMode'),
 });
 
 export const sourceEditorLoader = createLazyLoader({

@@ -1,0 +1,231 @@
+.whiteboard {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    min-height: 360px;
+    flex-direction: column;
+    background: var(--color-bg, #0d0d0f);
+    color: var(--color-text, #e6e6e8);
+    font-family: var(--font-sans, system-ui, sans-serif);
+  .whiteboard-toolbar {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2, 8px);
+    padding: var(--space-2, 8px) var(--space-3, 12px);
+    border-bottom: var(--border-width, 1px) solid var(--color-border, #2a2a2e);
+    background: var(--color-surface, #161618);
+  }
+
+  .title {
+    font-size: var(--text-sm, 12px);
+    font-weight: var(--weight-semibold, 600);
+  }
+
+  .counts {
+    color: var(--color-text-muted, #8a8a90);
+    font-size: var(--text-xs, 11px);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .badge {
+    padding: 0 var(--space-2, 8px);
+    border-radius: var(--radius-pill, 999px);
+    background: var(--color-accent-soft, rgba(59, 130, 246, 0.16));
+    color: var(--color-accent, #3b82f6);
+    font-size: var(--text-xs, 11px);
+    line-height: var(--control-height-sm, 24px);
+  }
+
+  .badge.warn {
+    background: var(--color-warning-soft, rgba(234, 179, 8, 0.16));
+    color: var(--color-warning, #eab308);
+  }
+
+  .badge.connect {
+    background: var(--color-warning-soft, rgba(234, 179, 8, 0.16));
+    color: var(--color-warning, #eab308);
+  }
+
+  .spacer {
+    flex: 1 1 auto;
+  }
+
+  .whiteboard-toolbar button {
+    height: var(--control-height-sm, 24px);
+    padding: 0 var(--space-3, 12px);
+    border: var(--border-width, 1px) solid var(--color-border, #2a2a2e);
+    border-radius: var(--radius-control, 6px);
+    background: var(--color-surface-raised, #1b1b1f);
+    color: var(--color-text, #e6e6e8);
+    font: var(--weight-medium, 500) var(--text-sm, 12px) / 1 var(--font-sans, system-ui, sans-serif);
+    cursor: pointer;
+  }
+
+  .whiteboard-toolbar button[aria-pressed='true'] {
+    border-color: var(--color-accent, #3b82f6);
+    background: var(--color-accent-soft, rgba(59, 130, 246, 0.16));
+    color: var(--color-accent, #3b82f6);
+  }
+
+  .whiteboard-toolbar button:disabled {
+    color: var(--color-text-subtle, #5a5a60);
+    cursor: not-allowed;
+  }
+
+  .whiteboard-stage {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 280px;
+    overflow: hidden;
+    outline: none;
+    touch-action: none;
+    cursor: grab;
+    background-image: radial-gradient(var(--color-border, #2a2a2e) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+
+  .whiteboard-stage:focus-visible {
+    outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring, #3b82f6);
+    outline-offset: calc(-1 * var(--focus-ring-width, 2px));
+  }
+
+  .whiteboard-world {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    transform-origin: 0 0;
+    will-change: transform;
+  }
+
+  .whiteboard-edges {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    overflow: visible;
+    pointer-events: none;
+  }
+
+  .whiteboard-edges path {
+    fill: none;
+    stroke: var(--color-border-strong, #3a3a40);
+    stroke-width: 2;
+  }
+
+  .whiteboard-card {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: var(--space-3, 12px);
+    border: var(--border-width, 1px) solid var(--color-border, #2a2a2e);
+    border-radius: var(--radius-card, 10px);
+    background: var(--color-surface, #161618);
+    color: var(--color-text, #e6e6e8);
+    font-size: var(--text-sm, 12px);
+    line-height: var(--line-normal, 1.5);
+    cursor: grab;
+    overflow: hidden;
+    user-select: none;
+    contain: content;
+  }
+
+  .whiteboard-card.heading {
+    border-color: var(--color-accent, #3b82f6);
+  }
+
+  .whiteboard-card.selected {
+    border-color: var(--color-accent, #3b82f6);
+    box-shadow: 0 0 0 2px var(--color-accent-soft, rgba(59, 130, 246, 0.35));
+  }
+
+  .whiteboard-card.source-connect {
+    border-style: dashed;
+    border-color: var(--color-warning, #eab308);
+  }
+
+  .card-title {
+    font-weight: var(--weight-semibold, 600);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .card-body {
+    flex: 1 1 auto;
+    overflow: hidden;
+    color: var(--color-text-muted, #8a8a90);
+    white-space: pre-wrap;
+  }
+
+  .card-kind {
+    color: var(--color-text-subtle, #5a5a60);
+    font-size: var(--text-xs, 11px);
+  }
+
+  .whiteboard-marquee {
+    position: absolute;
+    border: var(--border-width, 1px) dashed var(--color-accent, #3b82f6);
+    background: var(--color-accent-soft, rgba(59, 130, 246, 0.16));
+    pointer-events: none;
+  }
+
+  .whiteboard-guide {
+    position: absolute;
+    inset-inline: var(--space-3);
+    inset-block-end: var(--space-3);
+    margin-inline: auto;
+    width: fit-content;
+    max-width: calc(100% - 2 * var(--space-3));
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    color: var(--color-text);
+    box-shadow: var(--shadow-sm);
+    text-align: center;
+  }
+
+  .whiteboard-guide p { margin: 0 0 var(--space-2); }
+
+  .whiteboard-guide button {
+    min-height: var(--control-height-sm);
+    padding-inline: var(--space-3);
+    border-radius: var(--radius-control);
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
+  }
+
+  .whiteboard-guide button:hover { background: var(--color-accent-hover); }
+
+  .whiteboard-state {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: var(--space-4, 16px);
+    color: var(--color-text-muted, #8a8a90);
+    font-size: var(--text-sm, 12px);
+    text-align: center;
+    pointer-events: none;
+  }
+
+  .whiteboard-state.error {
+    color: var(--color-danger, #ef4444);
+  }
+
+  .whiteboard-hint {
+    flex: none;
+    margin: 0;
+    padding: var(--space-1, 4px) var(--space-3, 12px);
+    border-top: var(--border-width, 1px) solid var(--color-border, #2a2a2e);
+    color: var(--color-text-subtle, #5a5a60);
+    font-size: var(--text-xs, 11px);
+  }
+}

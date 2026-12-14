@@ -1,0 +1,16 @@
+.share-entry { position: relative; }
+.share-trigger,.share-panel :is(select,button,input[type=text]) { border: 1px solid var(--border); border-radius: 8px; padding: 7px 11px; background: var(--bg-card); color: var(--text); }
+.share-blocked { position: absolute; right: 0; width: min(240px,80vw); z-index: var(--z-overlay); padding: 12px; background: var(--bg-card); border-radius: 10px; box-shadow: var(--shadow-md); }
+.share-popover { margin: auto; padding: 0; border: 1px solid var(--border); border-radius: 16px; background: var(--bg-card); color: var(--text); box-shadow: var(--shadow-lg); width: min(460px,93vw); max-height: 85dvh; }
+.share-popover::backdrop { background: var(--scrim); }
+.share-panel { padding: 20px; display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; white-space: normal; overflow-wrap: anywhere; }
+.share-panel :is(div,header,fieldset) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+.share-panel :is(h2,p,fieldset) { margin: 0; border: 0; padding: 0; }
+.share-panel h2 { font-size: 18px; flex: 1; }
+.share-panel fieldset { justify-content: start; gap: 18px; accent-color: var(--accent); }
+.share-panel legend { margin-bottom: 10px; }
+.share-panel small { display: block; color: var(--text-muted); font-size: 13px; }
+.share-panel article { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--border); }
+.share-panel .share-link { width: 100%; background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: 8px; }
+.share-panel button.issue-link { color: var(--on-accent); background: var(--accent); }
+.share-panel button:hover,.share-trigger:hover { box-shadow: 0 0 0 1px var(--border-strong); }

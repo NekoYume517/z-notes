@@ -50,9 +50,9 @@ describe('source mode is loaded on demand', () => {
 
   it('reaches the component through import(), not a static import', () => {
     const lazySource = read(resolve(here, './lazy.ts'));
-    expect(lazySource).toContain("import('./SourceMode.svelte')");
-    expect(lazySource).not.toMatch(/from '\.\/SourceMode\.svelte'/);
-    expect(lazySource).not.toMatch(/from '\.\/SourceEditor\.svelte'/);
+    expect(lazySource).toContain("import('./SourceMode')");
+    expect(lazySource).not.toContain("from './SourceMode'");
+    expect(lazySource).not.toContain("from './SourceEditor'");
     expect(loadSourceMode).toBeTypeOf('function');
     expect(sourceModeLoader.name).toBe('Markdown 源码模式');
     expect(sourceModeLoader.sizeHint).toBe(SOURCE_MODE_SIZE_HINT);
@@ -69,7 +69,7 @@ describe('source mode is loaded on demand', () => {
   });
 
   it('keeps @codemirror out of the statically imported modules', () => {
-    for (const file of ['lazy.ts', 'SourceMode.svelte', 'SourceEditor.svelte']) {
+    for (const file of ['lazy.ts', 'SourceMode.tsx', 'SourceEditor.tsx']) {
       const source = read(resolve(here, `./${file}`));
       expect(source, `${file} statically imports CodeMirror`).not.toMatch(/from ['"]@codemirror\//);
     }
@@ -78,9 +78,9 @@ describe('source mode is loaded on demand', () => {
   it('is not statically imported by the first-paint entry points', () => {
     const entryPoints = [
       resolve(here, '../../../../main.ts'),
-      resolve(here, '../../../../App.svelte'),
-      resolve(here, '../../shell/AppShell.svelte'),
-      resolve(here, '../Editor.svelte'),
+      resolve(here, '../../capture/main.ts'),
+      resolve(here, '../../shell/AppShell.tsx'),
+      resolve(here, '../Editor.tsx'),
     ];
     for (const path of entryPoints) {
       const imports = staticImports(read(path));
@@ -93,7 +93,7 @@ describe('source mode is loaded on demand', () => {
 
 describe('source components use design tokens', () => {
   it('styles through var(--color-*) tokens, not literal colors', () => {
-    for (const file of ['SourceMode.svelte', 'SourceEditor.svelte']) {
+    for (const file of ['SourceMode.css', 'SourceEditor.css']) {
       const source = read(resolve(here, `./${file}`));
       expect(source).toContain('var(--color-');
       expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);

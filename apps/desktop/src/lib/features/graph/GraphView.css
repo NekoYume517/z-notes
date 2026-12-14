@@ -1,0 +1,11 @@
+.graph-view { display: flex; flex-direction: column; height: 100%; background: var(--bg); }
+.graph-view header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 12px; border-bottom: 1px solid var(--border); }
+.graph-view small { padding: 10px; color: var(--text-muted); }
+.graph-view header small { flex: 1 1 200px; }
+.graph-view button { padding: 7px 10px; border-radius: 8px; }
+.graph-view button:disabled { opacity: .45; }
+.graph-view button:hover,.graph-view button[aria-pressed=true] { background: var(--bg-selected); }
+.graph-stage { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.graph-stage [role=application],.graph-stage p { position: absolute; inset: 0; }
+.graph-stage p { display: grid; place-content: center; }
+.graph-stage canvas { display: block; height: 100%; width: 100%; cursor: grab; touch-action: none; }

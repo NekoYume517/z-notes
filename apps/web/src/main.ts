@@ -1,5 +1,6 @@
-import { mount } from 'svelte';
-import App from './App.svelte';
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
 import { configureBridge } from './lib/bridge';
 import './styles.css';
 
@@ -19,4 +20,4 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
 const target = document.getElementById('app');
 if (!target) throw new Error('Root element #app not found');
 
-mount(App, { target });
+createRoot(target).render(createElement(App));

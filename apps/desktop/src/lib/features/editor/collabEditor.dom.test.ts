@@ -10,14 +10,7 @@
  * * an anchored comment shows a marker, and replying / resolving emits a
  *   comment update on the wire.
  */
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
+import { flushSync, mount, tick, unmount } from './testEditor';
 
 const rangeProto = Range.prototype as Range & {
   getClientRects?: () => DOMRectList;
@@ -30,11 +23,9 @@ if (typeof rangeProto.getBoundingClientRect !== 'function') {
   rangeProto.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
 }
 
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, tick, unmount } from '../../../../node_modules/svelte/src/index-client.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import Editor from './Editor.svelte';
+import Editor from './Editor';
 import { editorSchema } from './schema';
 import {
   decodeCollabMessage,

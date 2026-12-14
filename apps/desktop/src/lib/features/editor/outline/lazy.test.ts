@@ -45,10 +45,10 @@ describe('outline panels are loaded on demand', () => {
 
   it('reach both components through import()', () => {
     const lazySource = read(resolve(here, './lazy.ts'));
-    expect(lazySource).toContain("import('./OutlinePanel.svelte')");
-    expect(lazySource).toContain("import('./WordCount.svelte')");
-    expect(lazySource).not.toMatch(/from '\.\/OutlinePanel\.svelte'/);
-    expect(lazySource).not.toMatch(/from '\.\/WordCount\.svelte'/);
+    expect(lazySource).toContain("import('./OutlinePanel')");
+    expect(lazySource).toContain("import('./WordCount')");
+    expect(lazySource).not.toMatch(/from '\.\/OutlinePanel'/);
+    expect(lazySource).not.toMatch(/from '\.\/WordCount'/);
     expect(loadOutlinePanel).toBeTypeOf('function');
     expect(loadWordCount).toBeTypeOf('function');
     expect(outlinePanelLoader.sizeHint).toBe(OUTLINE_SIZE_HINT);
@@ -58,9 +58,9 @@ describe('outline panels are loaded on demand', () => {
   it('are not statically imported by the first-paint entry points', () => {
     const entryPoints = [
       resolve(here, '../../../../main.ts'),
-      resolve(here, '../../../../App.svelte'),
-      resolve(here, '../../shell/AppShell.svelte'),
-      resolve(here, '../Editor.svelte'),
+      resolve(here, '../../capture/main.ts'),
+      resolve(here, '../../shell/AppShell.tsx'),
+      resolve(here, '../Editor.tsx'),
     ];
     for (const path of entryPoints) {
       for (const specifier of staticImports(read(path))) {
@@ -74,7 +74,7 @@ describe('outline panels are loaded on demand', () => {
 
 describe('outline components use design tokens', () => {
   it('styles through var(--color-*) tokens, not literal colors', () => {
-    for (const file of ['OutlinePanel.svelte', 'WordCount.svelte']) {
+    for (const file of ['OutlinePanel.css', 'WordCount.css']) {
       const source = read(resolve(here, `./${file}`));
       expect(source).toContain('var(--color-');
       expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);

@@ -26,6 +26,13 @@ import {
 /* Node specs                                                                  */
 /* -------------------------------------------------------------------------- */
 
+function tableAlignment(align: unknown): Record<string, string> {
+  if (align === 'left' || align === 'center' || align === 'right') {
+    return { style: `text-align: ${align}` };
+  }
+  return {};
+}
+
 const nodes: Record<string, NodeSpec> = {
   doc: {
     content: 'block+',
@@ -140,15 +147,17 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   table_header: {
+    attrs: { align: { default: null } },
     content: 'block+',
     defining: true,
-    toDOM: (): DOMOutputSpec => ['th', 0],
+    toDOM: (node): DOMOutputSpec => ['th', tableAlignment(node.attrs.align), 0],
   },
 
   table_cell: {
+    attrs: { align: { default: null } },
     content: 'block+',
     defining: true,
-    toDOM: (): DOMOutputSpec => ['td', 0],
+    toDOM: (node): DOMOutputSpec => ['td', tableAlignment(node.attrs.align), 0],
   },
 
   hr: {

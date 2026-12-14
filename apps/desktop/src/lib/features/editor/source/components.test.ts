@@ -26,7 +26,7 @@ function read(name: string): string {
 }
 
 describe('SourceMode component', () => {
-  const source = read('SourceMode.svelte');
+  const source = read('SourceMode.tsx');
 
   it('switches through the session, not a re-serialization on every toggle', () => {
     expect(source).toContain('createSourceSession');
@@ -51,12 +51,12 @@ describe('SourceMode component', () => {
     expect(inputHandler).toContain('onDraftChange?.');
     expect(inputHandler).not.toContain('session.exit()');
     // The host can also save the raw draft verbatim while the source is open.
-    expect(source).toContain('export function currentMarkdown(): string | null');
+    expect(source).toContain('currentMarkdown(): string | null');
   });
 
   it('renders the source editor only in source mode', () => {
-    expect(source).toMatch(/\{#if sourceMode\}[\s\S]*<SourceEditor/);
-    expect(source).toMatch(/\{:else if rich\}/);
+    expect(source).toContain('sourceMode ? <SourceEditor');
+    expect(source).toContain(': rich ??');
   });
 
   it('exposes the toggle state to assistive technology', () => {
@@ -76,8 +76,8 @@ describe('SourceMode component', () => {
     expect(requestBody).toContain('exitSource(largeDoc !== null)');
     // Host-owned exits skip the gate; lifecycle path stays synchronous and
     // never parses a huge body (`exitSource(false)`).
-    expect(source).toContain('export function exitSourceNow(): void');
-    expect(source).toContain('if (sourceMode) exitSource(false);');
+    expect(source).toContain('exitSourceNow(): void');
+    expect(source).toContain("if (session.mode === 'source') exitSource(false);");
   });
 
   it('works around a missing rich snippet instead of crashing', () => {
@@ -87,13 +87,13 @@ describe('SourceMode component', () => {
   it('starts the session from the stored bytes and exposes the dirty flag (N73)', () => {
     expect(source).toContain('originalMarkdown');
     expect(source).toContain('session.enter(doc, originalMarkdown)');
-    expect(source).toContain('export function sourceDirty(): boolean');
+    expect(source).toContain('sourceDirty(): boolean');
     expect(source).toContain('return session.dirty');
   });
 });
 
 describe('SourceEditor component', () => {
-  const source = read('SourceEditor.svelte');
+  const source = read('SourceEditor.tsx');
 
   it('keeps the original props contract for N43', () => {
     expect(source).toContain('value: string');
@@ -110,7 +110,7 @@ describe('SourceEditor component', () => {
   });
 
   it('reports every keystroke to the owner', () => {
-    expect(source).toContain('onChange: (next) => oninput?.(next)');
+    expect(source).toContain('onChange: next => props.current.oninput?.(next)');
   });
 
   it('warns about constructs the source view degrades', () => {
@@ -123,14 +123,14 @@ describe('shell wiring for the first source entry (N73)', () => {
   // The shell cannot be mounted in this setup, so its side of the contract is
   // pinned structurally (the same technique `shell.test.ts` uses for the
   // source-mode wiring).
-  const shell = readFileSync(resolve(here, '../../shell/AppShell.svelte'), 'utf8');
+  const shell = readFileSync(resolve(here, '../../shell/AppShell.tsx'), 'utf8');
 
   it('hands the stored bytes to the source view while the opened document is intact', () => {
-    expect(shell).toContain('let openedDoc = $state.raw<PMNode | null>(null)');
-    expect(shell).toContain('let openedMarkdown = $state');
-    expect(shell).toContain('const sourceOriginalMarkdown = $derived(');
+    expect(shell).toContain('let openedDoc: PMNode | null = null');
+    expect(shell).toContain('openedMarkdown = \'\'');
+    expect(shell).toContain('const sourceOriginalMarkdown =');
     expect(shell).toContain('currentDoc === openedDoc');
-    expect(shell).toContain('originalMarkdown={largeDocLevel ===');
+    expect(shell).toContain('originalMarkdown={huge ? undefined : sourceOriginalMarkdown}');
     // The open path records the text it parsed the document from.
     expect(shell).toContain('openedDoc = huge ? null : currentDoc');
     expect(shell).toContain('openedMarkdown = huge ? \'\' : markdown');

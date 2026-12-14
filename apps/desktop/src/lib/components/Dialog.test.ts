@@ -1,7 +1,7 @@
 /**
  * Dialog contract (N62).
  *
- * Structural checks over `Dialog.svelte`: accessibility wiring, IME guard,
+ * Structural checks over `Dialog.tsx`: accessibility wiring, IME guard,
  * backdrop dismissal and the prompt call sites. The behaviour that needs a
  * live DOM (mounting, real key events, focus) is covered in
  * `Dialog.dom.test.ts`; the framework-free rules live in `promptDialog.test.ts`.
@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(resolve(here, 'Dialog.svelte'), 'utf8');
+const style = readFileSync(resolve(here,'Dialog.css'),'utf8');
+const source = readFileSync(resolve(here,'Dialog.tsx'),'utf8') + style;
 
 describe('Dialog accessibility contract', () => {
   it('is a labelled modal dialog', () => {
@@ -24,7 +25,7 @@ describe('Dialog accessibility contract', () => {
   });
 
   it('keeps the backdrop out of the accessibility tree and the click path', () => {
-    expect(source).toContain('class="dialog-scrim" aria-hidden="true"');
+    expect(source).toContain('className="dialog-scrim" aria-hidden="true"');
     expect(source).toContain('pointer-events: none');
   });
 
@@ -60,7 +61,7 @@ describe('Dialog focus contract', () => {
 
 describe('Dialog value and keyboard contract', () => {
   it('disables confirm until the value is submittable', () => {
-    expect(source).toContain('const submittable = $derived(isPromptValuesSubmittable(config, values))');
+    expect(source).toContain('const submittable = isPromptValuesSubmittable(config, values)');
     expect(source).toContain('disabled={!submittable}');
     expect(source).toContain('!submittable');
   });
@@ -79,10 +80,10 @@ describe('Dialog value and keyboard contract', () => {
   });
 
   it('tracks composition start/end and keeps a grace window for WebKit', () => {
-    expect(source).toContain('oncompositionstart={handleCompositionStart}');
-    expect(source).toContain('oncompositionend={handleCompositionEnd}');
+    expect(source).toContain('onCompositionStart={() => { composing.current = true; }}');
+    expect(source).toContain('onCompositionEnd={');
     expect(source).toContain('COMPOSITION_GRACE_MS');
-    expect(source).toContain('ignoreEnterUntil = Date.now() + COMPOSITION_GRACE_MS');
+    expect(source).toContain('ignoreEnterUntil.current = Date.now() + COMPOSITION_GRACE_MS');
   });
 
   it('re-checks the composition state inside submit()', () => {
@@ -95,9 +96,9 @@ describe('Dialog value and keyboard contract', () => {
   });
 
   it('cancels only when both press and release happen on the layer', () => {
-    expect(source).toContain('onpointerdown={handleLayerPointerDown}');
-    expect(source).toContain('onpointerup={handleLayerPointerUp}');
-    expect(source).toContain('pressStartedOnLayer = event.target === event.currentTarget');
+    expect(source).toContain('onPointerDown={handleLayerPointerDown}');
+    expect(source).toContain('onPointerUp={handleLayerPointerUp}');
+    expect(source).toContain('pressStartedOnLayer.current = event.target === event.currentTarget');
     expect(source).toContain('const releasedOnLayer = event.target === event.currentTarget');
     expect(source).toContain('if (pressedOnLayer && releasedOnLayer)');
   });
@@ -113,24 +114,24 @@ describe('Dialog field rendering', () => {
     expect(source).toContain("config.control === 'select'");
     expect(source).toContain('<select');
     expect(source).toContain('<input');
-    expect(source).toContain('bind:value');
+    expect(source).toContain('value={values[0]}');
   });
 
   it('renders extra fields under the primary control', () => {
-    expect(source).toContain('{#each config.fields as extra, index (index)}');
-    expect(source).toContain('bind:value={values[index + 1]}');
+    expect(source).toContain('{config.fields.map((extra, index) =>');
+    expect(source).toContain('value={values[index + 1]}');
   });
 
   it('renders a colour palette instead of a free-form colour input', () => {
     expect(source).toContain("config.control === 'swatch'");
-    expect(source).toContain('class="dialog-swatches"');
+    expect(source).toContain('className="dialog-swatches"');
     expect(source).toContain('aria-pressed={values[0] === swatch}');
   });
 });
 
 describe('Dialog styling', () => {
   it('uses design tokens instead of invented colours', () => {
-    const style = source.slice(source.indexOf('<style>'));
+
     expect(style).not.toMatch(/#[0-9a-f]{3,8}\b/i);
     expect(style).not.toMatch(/\brgba?\(/i);
     expect(style).toContain('var(--color-surface)');
@@ -142,10 +143,10 @@ describe('Dialog styling', () => {
 
 describe('prompt call sites', () => {
   const files = [
-    resolve(here, '../features/explorer/ExplorerTree.svelte'),
-    resolve(here, '../features/notelist/NoteList.svelte'),
-    resolve(here, '../features/editor/Editor.svelte'),
-    resolve(here, '../features/tags/TagsPanel.svelte'),
+    resolve(here, '../features/explorer/ExplorerTree.tsx'),
+    resolve(here, '../features/notelist/NoteList.tsx'),
+    resolve(here, '../features/editor/Editor.tsx'),
+    resolve(here, '../features/tags/TagsPanel.tsx'),
   ];
 
   it('no longer uses the native window.prompt', () => {
@@ -158,14 +159,20 @@ describe('prompt call sites', () => {
   it('renders the in-app dialog and awaits its value', () => {
     for (const file of files) {
       const text = readFileSync(file, 'utf8');
-      expect(text).toContain("from '../../components/Dialog.svelte'");
+      if (!file.endsWith('Editor.tsx')) {
+        expect(text).toContain('usePrompt()');
+        expect(text).toContain('{dialog}');
+        expect(readFileSync(resolve(here, 'usePrompt.tsx'), 'utf8')).toContain('<Dialog');
+        continue;
+      }
+      expect(text).toContain("from '../../components/Dialog'");
       expect(text).toContain('<Dialog');
       expect(text).toContain('oncancel={() => settlePrompt(null)}');
     }
     // The hosts either use the shared request builder or the form variant.
     for (const file of files) {
       const text = readFileSync(file, 'utf8');
-      expect(text).toMatch(/createPromptRequest|resolvePromptConfig/);
+      expect(text).toMatch(/createPromptRequest|resolvePromptConfig|usePrompt\(\)/);
     }
   });
 
@@ -173,11 +180,11 @@ describe('prompt call sites', () => {
     const [explorer, notelist, editor, tags] = files.map((file) =>
       readFileSync(file, 'utf8'),
     );
-    // Explorer: new folder / new note / rename / move / batch tag, plus the
+    // Explorer: new folder / rename / move / batch tag, plus the
     // `askConfirm` helper's `confirmLabel` parameter (N22 added batch prompts).
-    expect(explorer.match(/confirmLabel:/g)?.length).toBe(6);
-    // Note list: create / rename / move / batch tag, plus the helper parameter.
-    expect(notelist.match(/confirmLabel:/g)?.length).toBe(5);
+    expect(explorer.match(/confirmLabel:/g)?.length).toBe(4);
+    expect(notelist.match(/confirmLabel:/g)?.length).toBe(3);
+    expect(notelist).toContain("移入回收站？', '删除'");
     // Editor: link insert prompt, plus the comment publish prompt added by N87.
     expect(editor.match(/confirmLabel:/g)?.length).toBe(2);
     expect(tags.match(/confirmLabel:/g)?.length).toBe(3);

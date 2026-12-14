@@ -1,0 +1,890 @@
+import { useState, useLayoutEffect, useReducer, type DragEvent, type MouseEvent } from 'react';
+import Glyph from '../../design/Glyph';
+import ContextMenu from '../../components/ContextMenu';
+import { usePrompt } from '../../components/usePrompt';
+import { useStore } from '../../stores/externalStore';
+import { parseMoveTarget } from '../../components/promptDialog';
+import './ExplorerTree.css';
+import type { TreeEntryDto } from '../../ipc/bindings';
+import type { NotesStore } from '../../stores/notes';
+import { tagsApi } from '../tags/tagsApi';
+import { buildBatchMoveOptions, dropNestedIds, noteIdsFrom, selectedEntries } from './batch';
+import { buildMenuItems, buildCopyLink, menuNodeFromEntry, type ContextActionId } from './contextMenu';
+import { planBatchDrop, planPreviewShifts, type DropZone, type TreeDropHint } from './dnd';
+import {
+  applyClick,
+  clearSelection,
+  createSelection,
+  pruneSelection,
+  selectAll,
+  selectOnly,
+  selectedInOrder,
+  selectionCount,
+  type SelectionState,
+} from './selection';
+import { explorerApi } from './treeApi';
+import { guideColumns, visibleEntries } from './treeLogic';
+
+interface Props {
+  store: NotesStore;
+  onfolder: (id: number) => void;
+  oncreate: (parent: number | null) => void;
+  onselectnote?: (noteId: number) => void;
+  /** Called after a mutation, so hosts can drop derived caches. */
+  onmutate?: () => void;
+}
+
+function createTree(refresh: () => void) {
+  let treeEl: HTMLUListElement | null = null;
+  let rootDropEl: HTMLDivElement | null = null;
+  let collapsed = new Set<number>();
+  let selection: SelectionState = createSelection();
+  let dragIds: number[] = [];
+  let dragOver: { targetId: number | null; zone: DropZone | 'root' } | null = null;
+  let dragGeometry = new Map<number, { top: number; height: number }>();
+  let previewShifts = new Map<number, number>();
+  let dragPoint = { x: 0, y: 0 };
+  let dragTargetPoint = { x: 0, y: 0 };
+  let dragGrab = { x: 0, y: 0 };
+  let dragStart = { x: 0, y: 0 };
+  let dragMotionFrame: number | null = null;
+  let dragRelease = new Map<number, { x: number; y: number }>();
+  let dragBadge = 0;
+  let expandTimer: ReturnType<typeof setTimeout> | null = null;
+  let menu: { x: number; y: number; ids: number[] } | null = null;
+  let showNotes = false;
+  let visible: TreeEntryDto[] = [];
+  let visibleIds: number[] = [];
+  let parentIds = new Set<number>();
+  let parentId: number | null = null;
+  let positions = new Map<string, number>();
+  function animateRows() {
+    const next = new Map<string, number>();
+    for (const row of treeEl?.querySelectorAll<HTMLElement>('[data-node]') ?? []) {
+      const key = row.dataset.node!;
+      const top = row.offsetTop;
+      const old = positions.get(key);
+      if (
+        old != null &&
+        old !== top &&
+        !dragIds.length &&
+        row.animate &&
+        !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      ) {
+        row.animate([{ translate: '0 ' + (old - top) + 'px' }, { translate: '0 0' }], {
+          duration: 180,
+          easing: 'ease-out',
+        });
+      }
+      next.set(key, top);
+    }
+    positions = next;
+  }
+  function cancelExpand(): void {
+    if (expandTimer !== null) {
+      clearTimeout(expandTimer);
+      expandTimer = null;
+    }
+  }
+
+  function refreshDragPreview(): void {
+    if (dragIds.length === 0 || !dragOver) {
+      previewShifts = new Map();
+      return;
+    }
+    const hint: TreeDropHint =
+      dragOver.targetId === null
+        ? { targetId: null, zone: 'root' }
+        : { targetId: dragOver.targetId, zone: dragOver.zone as DropZone };
+    previewShifts = planPreviewShifts(visible, dragIds, hint, dragGeometry, {
+      expanded: (id) => !collapsed.has(id),
+    });
+  }
+
+  function stepDragMotion(): void {
+    refresh();
+    const deltaX = dragTargetPoint.x - dragPoint.x;
+    const deltaY = dragTargetPoint.y - dragPoint.y;
+    if (Math.abs(deltaX) < 0.5 && Math.abs(deltaY) < 0.5) {
+      dragPoint = { ...dragTargetPoint };
+      dragMotionFrame = null;
+      return;
+    }
+    dragPoint = {
+      x: dragPoint.x + deltaX * 0.28,
+      y: dragPoint.y + deltaY * 0.28,
+    };
+    dragMotionFrame = requestAnimationFrame(stepDragMotion);
+  }
+
+  function updateDragPoint(event: DragEvent): void {
+    dragTargetPoint = {
+      x: event.clientX - dragGrab.x - dragStart.x,
+      y: event.clientY - dragGrab.y - dragStart.y,
+    };
+    if (dragMotionFrame === null) {
+      dragMotionFrame = requestAnimationFrame(stepDragMotion);
+    }
+  }
+
+  function cancelDragMotion(): void {
+    if (dragMotionFrame !== null) {
+      cancelAnimationFrame(dragMotionFrame);
+      dragMotionFrame = null;
+    }
+  }
+
+  function beginDragRelease(): void {
+    if (dragIds.length === 0) {
+      return;
+    }
+    const point = { ...dragPoint };
+    dragRelease = new Map(dragIds.map((id) => [id, point]));
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        dragRelease = new Map();
+        refresh();
+      });
+    });
+  }
+
+  function hitTestDrag(event: DragEvent): { entry: TreeEntryDto; zone: DropZone } | null {
+    if (!treeEl) {
+      return null;
+    }
+    const treeRect = treeEl.getBoundingClientRect();
+    const pointerY = event.clientY - treeRect.top + treeEl.scrollTop;
+    let closest: { entry: TreeEntryDto; zone: DropZone; distance: number } | null = null;
+    for (const entry of visible) {
+      if (dragIds.includes(entry.node.id)) {
+        continue;
+      }
+      const slot = dragGeometry.get(entry.node.id);
+      if (!slot) {
+        continue;
+      }
+      const projectedTop = slot.top + dragPreviewShift(entry.node.id);
+      const localY = pointerY - projectedTop;
+      const zone: DropZone =
+        entry.node.node_type === 'folder' && localY > slot.height * 0.25 && localY < slot.height * 0.75
+          ? 'into'
+          : localY < slot.height / 2
+            ? 'before'
+            : 'after';
+      const distance = localY < 0 ? -localY : localY > slot.height ? localY - slot.height : 0;
+      if (!closest || distance < closest.distance) {
+        closest = { entry, zone, distance };
+      }
+      if (dragOver?.targetId === entry.node.id && localY >= 0 && localY <= slot.height) {
+        closest = { entry, zone, distance: -1 };
+      }
+    }
+    return closest ? { entry: closest.entry, zone: closest.zone } : null;
+  }
+
+  /** Hovering a collapsed folder with a dragged row opens it, like Explorer. */
+  function scheduleExpand(id: number): void {
+    if (expandTimer !== null) {
+      return;
+    }
+    expandTimer = setTimeout(() => {
+      expandTimer = null;
+      if (dragOver?.targetId === id && dragOver.zone === 'into' && collapsed.has(id)) {
+        previewShifts = new Map();
+        toggle(id);
+        refresh();
+        requestAnimationFrame(() => {
+          if (dragOver?.targetId === id && dragOver.zone === 'into') {
+            dragGeometry = measureDragRows();
+            refreshDragPreview();
+            refresh();
+          }
+        });
+      }
+    }, 600);
+  }
+  function dragPreviewShift(id: number): number {
+    return previewShifts.get(id) ?? 0;
+  }
+
+  function dragTransform(id: number): string {
+    const release = dragRelease.get(id);
+    if (release) {
+      return `translate(${release.x}px, ${release.y}px)`;
+    }
+    if (dragIds.includes(id)) {
+      return `translate(${dragPoint.x}px, ${dragPoint.y}px)`;
+    }
+    return `translateY(${dragPreviewShift(id)}px)`;
+  }
+
+  function measureDragRows(): Map<number, { top: number; height: number }> {
+    const rows = new Map<number, { top: number; height: number }>();
+    for (const element of treeEl?.querySelectorAll<HTMLElement>('[data-node]') ?? []) {
+      const id = Number(element.dataset.node);
+      const top = element.offsetTop;
+      const height = element.offsetHeight;
+      if (Number.isFinite(id)) {
+        rows.set(id, { top, height });
+      }
+    }
+    return rows;
+  }
+
+  function hasChildren(id: number): boolean {
+    return parentIds.has(id);
+  }
+
+  function toggle(id: number): void {
+    const next = new Set(collapsed);
+    if (next.has(id)) {
+      next.delete(id);
+    } else {
+      next.add(id);
+    }
+    collapsed = next;
+  }
+
+  function render(
+    { store, onfolder, oncreate, onselectnote, onmutate }: Props,
+    { askPrompt, askConfirm, dialog }: ReturnType<typeof usePrompt>,
+  ) {
+    visible = visibleEntries(store.tree, collapsed).filter(
+      (entry) => showNotes || entry.node.node_type === 'folder',
+    );
+    visibleIds = visible.map((entry) => entry.node.id);
+    selection = pruneSelection(selection, visibleIds);
+    const selectedVisible = selectedInOrder(visibleIds, selection);
+    const guides = guideColumns(visible);
+    parentIds = new Set(store.tree.map((e) => e.node.parent_id).filter((id): id is number => id !== null));
+    const selected = store.tree.find((e) => e.node.id === store.selectedNodeId)?.node;
+    parentId = selected?.node_type === 'folder' ? selected.id : (selected?.parent_id ?? null);
+    const menuNodes = menu
+      ? store.tree.filter((e) => menu!.ids.includes(e.node.id)).map(menuNodeFromEntry)
+      : [];
+    const menuItems = buildMenuItems(menuNodes);
+    const isDragging = dragIds.length > 0;
+    function rowSelected(id: number): boolean {
+      return selection.selected.size > 1 ? selection.selected.has(id) : store.selectedNodeId === id;
+    }
+
+    function titleOf(id: number): string {
+      return store.tree.find((entry) => entry.node.id === id)?.node.title ?? '未命名';
+    }
+
+    function selectEntry(entry: TreeEntryDto, event: MouseEvent): void {
+      const mods = { ctrl: event.ctrlKey, meta: event.metaKey, shift: event.shiftKey };
+      const plain = !mods.ctrl && !mods.meta && !mods.shift;
+      selection = applyClick(selection, visibleIds, entry.node.id, mods);
+      store.selectNode(entry.node.id);
+      if (plain && entry.node.node_type === 'folder') {
+        if (collapsed.has(entry.node.id)) toggle(entry.node.id);
+        onfolder(entry.node.id);
+      }
+      if (plain && entry.node.node_type === 'note' && onselectnote) {
+        onselectnote(entry.node.id);
+      }
+    }
+
+    function openEntry(entry: TreeEntryDto): void {
+      selection = selectOnly(entry.node.id);
+      store.selectNode(entry.node.id);
+      if (entry.node.node_type === 'folder') {
+        onfolder(entry.node.id);
+        if (collapsed.has(entry.node.id)) {
+          toggle(entry.node.id);
+        }
+      } else {
+        onselectnote?.(entry.node.id);
+      }
+    }
+
+    function handleTreeKeydown(event: KeyboardEvent): void {
+      if (event.isComposing) return;
+      const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+      if (keys.includes(event.key) && visible.length) {
+        event.preventDefault();
+        const current = (event.target as HTMLElement).closest<HTMLElement>('[data-node]');
+        const index = Math.max(
+          0,
+          visibleIds.indexOf(current ? Number(current.dataset.node) : (store.selectedNodeId ?? -1)),
+        );
+        const { node } = visible[index];
+        let next = index;
+        if (event.key === 'ArrowUp') next--;
+        if (event.key === 'ArrowDown') next++;
+        if (event.key === 'Home') next = 0;
+        if (event.key === 'End') next = visible.length - 1;
+        if (event.key === 'ArrowLeft') {
+          if (node.node_type === 'folder' && hasChildren(node.id) && !collapsed.has(node.id)) {
+            toggle(node.id);
+          } else if (node.parent_id != null) next = visibleIds.indexOf(node.parent_id);
+        }
+        if (event.key === 'ArrowRight' && node.node_type === 'folder' && hasChildren(node.id)) {
+          if (collapsed.has(node.id)) toggle(node.id);
+          else next++;
+        }
+        const id = visibleIds[Math.max(0, Math.min(next, visible.length - 1))];
+        store.selectNode(id);
+        selection = selectOnly(id);
+        treeEl?.querySelector<HTMLButtonElement>(`[data-node="${id}"] .label`)?.focus();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+        event.preventDefault();
+        selection = selectAll(visibleIds);
+        return;
+      }
+      if (event.key === 'Escape') {
+        selection = clearSelection();
+        store.selectNode(null);
+      }
+    }
+    async function newFolder(): Promise<void> {
+      const title = await askPrompt({
+        title: '新建文件夹',
+        label: '文件夹名称',
+        confirmLabel: '创建',
+        placeholder: '未命名',
+      });
+      if (title === null || title.trim() === '') {
+        return;
+      }
+      if (parentId != null && collapsed.has(parentId)) toggle(parentId);
+      await store.createNode(parentId, 'folder', title.trim());
+      onmutate?.();
+    }
+
+    async function renameEntry(entry: TreeEntryDto): Promise<void> {
+      const kind = entry.node.node_type === 'folder' ? '文件夹' : '笔记';
+      const title = await askPrompt({
+        title: `重命名${kind}`,
+        label: '新名称',
+        initialValue: entry.node.title,
+        confirmLabel: '重命名',
+      });
+      if (title === null || title.trim() === '') {
+        return;
+      }
+      await store.renameNode(entry.node.id, title.trim());
+      onmutate?.();
+    }
+
+    /** Move a batch of rows under `parentId` (`null` = root). */
+    async function performMove(ids: number[], parentId: number | null): Promise<void> {
+      for (const id of ids) {
+        const moved = await store.moveNode(id, parentId);
+        if (!moved) {
+          break;
+        }
+      }
+      onmutate?.();
+    }
+
+    /** Move the given rows, asking for a destination folder when more than one. */
+    async function moveIds(ids: number[]): Promise<void> {
+      const moving = dropNestedIds(store.tree, ids);
+      if (moving.length === 0) {
+        return;
+      }
+      const raw = await askPrompt({
+        title: moving.length === 1 ? `移动「${titleOf(moving[0])}」` : `移动选中的 ${moving.length} 项`,
+        label: '目标文件夹',
+        confirmLabel: '移动',
+        options: buildBatchMoveOptions(store.tree, moving),
+      });
+      if (raw === null) {
+        return;
+      }
+      const target = parseMoveTarget(raw);
+      if (target === undefined) {
+        return;
+      }
+      await performMove(moving, target);
+      selection = clearSelection();
+    }
+
+    /** Soft-delete the given rows (into the vault trash), after confirming. */
+    async function deleteIds(ids: number[]): Promise<void> {
+      const roots = dropNestedIds(store.tree, ids);
+      if (roots.length === 0) {
+        return;
+      }
+      const message =
+        roots.length === 1
+          ? `删除「${titleOf(roots[0])}」及其所有子节点？它们会移入回收站。`
+          : `删除选中的 ${roots.length} 项？它们会移入回收站。`;
+      const ok = await askConfirm(message, '删除');
+      if (!ok) {
+        return;
+      }
+      for (const id of roots) {
+        await store.deleteNode(id);
+      }
+      selection = clearSelection();
+      onmutate?.();
+    }
+
+    /** Batch-add a tag to every selected note (folders are skipped). */
+    async function tagIds(ids: number[]): Promise<void> {
+      const noteIds = noteIdsFrom(selectedEntries(store.tree, new Set(ids)));
+      if (noteIds.length === 0) {
+        return;
+      }
+      const raw = await askPrompt({
+        title: `给 ${noteIds.length} 条笔记加标签`,
+        label: '标签',
+        confirmLabel: '添加',
+        placeholder: '例如 项目/计划',
+      });
+      if (raw === null || raw.trim() === '') {
+        return;
+      }
+      const dbPath = store.dbPath;
+      if (!dbPath) {
+        return;
+      }
+      const tag = raw.trim();
+      for (const id of noteIds) {
+        await tagsApi.assignTag(dbPath, id, tag);
+      }
+      await store.reloadNotes();
+      store.revision += 1;
+      selection = clearSelection();
+      onmutate?.();
+    }
+
+    async function copyLink(entry: TreeEntryDto): Promise<void> {
+      const link = buildCopyLink(menuNodeFromEntry(entry));
+      if (!link) {
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(link);
+      } catch {
+        // Clipboard access can be denied; the menu action simply does nothing.
+      }
+    }
+
+    function openMenu(entry: TreeEntryDto, event: MouseEvent): void {
+      event.preventDefault();
+      if (!selection.selected.has(entry.node.id)) {
+        selection = selectOnly(entry.node.id);
+        store.selectNode(entry.node.id);
+      }
+      const ids = selectedInOrder(visibleIds, selection);
+      const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+      menu = {
+        x: event.clientX || box.left,
+        y: event.clientY || box.bottom,
+        ids: ids.length > 0 ? ids : [entry.node.id],
+      };
+    }
+
+    async function handleMenuAction(action: ContextActionId): Promise<void> {
+      const ids = menu?.ids ?? [];
+      menu = null;
+      if (ids.length === 0) {
+        return;
+      }
+      const entry = store.tree.find((row) => row.node.id === ids[0]);
+      if (!entry) {
+        return;
+      }
+      switch (action) {
+        case 'open':
+          openEntry(entry);
+          break;
+        case 'rename':
+          await renameEntry(entry);
+          break;
+        case 'move':
+          await moveIds(ids);
+          break;
+        case 'delete':
+          await deleteIds(ids);
+          break;
+        case 'copy-link':
+          await copyLink(entry);
+          break;
+        case 'tag':
+          await tagIds(ids);
+          break;
+      }
+    }
+    function onDragStart(entry: TreeEntryDto, event: DragEvent): void {
+      cancelExpand();
+      dragGeometry = measureDragRows();
+      const row = event.currentTarget as HTMLElement;
+      const rect = row.getBoundingClientRect();
+      dragGrab = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      dragStart = { x: rect.left, y: rect.top };
+      dragTargetPoint = { x: 0, y: 0 };
+      dragPoint = { x: 0, y: 0 };
+      dragIds = dropNestedIds(
+        store.tree,
+        selection.selected.has(entry.node.id) ? selectedInOrder(visibleIds, selection) : [entry.node.id],
+      );
+      dragBadge = dragIds.length;
+      previewShifts = new Map();
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', dragIds.join(','));
+        const dragImage = document.createElement('canvas');
+        dragImage.width = 1;
+        dragImage.height = 1;
+        event.dataTransfer.setDragImage(dragImage, 0, 0);
+      }
+    }
+
+    function onDragEnd(): void {
+      cancelExpand();
+      beginDragRelease();
+      cancelDragMotion();
+      dragIds = [];
+      dragOver = null;
+      dragBadge = 0;
+      previewShifts = new Map();
+      dragGeometry = new Map();
+    }
+
+    function onTreeDragOver(event: DragEvent): void {
+      if (dragIds.length === 0) {
+        return;
+      }
+      updateDragPoint(event);
+      const hit = hitTestDrag(event);
+      if (!hit || dragIds.includes(hit.entry.node.id)) {
+        cancelExpand();
+        dragOver = null;
+        previewShifts = new Map();
+        return;
+      }
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'move';
+      }
+      const { entry, zone } = hit;
+      if (dragOver?.targetId === entry.node.id && dragOver.zone === zone) {
+        return;
+      }
+      dragOver = { targetId: entry.node.id, zone };
+      refreshDragPreview();
+      if (zone === 'into' && collapsed.has(entry.node.id) && hasChildren(entry.node.id)) {
+        scheduleExpand(entry.node.id);
+      } else {
+        cancelExpand();
+      }
+    }
+
+    function onTreeDragLeave(event: DragEvent): void {
+      const related = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+      if (!treeEl || (related && treeEl.contains(related))) {
+        return;
+      }
+      if (related && rootDropEl?.contains(related)) {
+        return;
+      }
+      if (dragOver) {
+        dragOver = null;
+        previewShifts = new Map();
+      }
+    }
+
+    function onTreeDrop(event: DragEvent): void {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelExpand();
+      beginDragRelease();
+      cancelDragMotion();
+      const hint = dragOver;
+      const ids = [...dragIds];
+      dragIds = [];
+      dragOver = null;
+      if (ids.length === 0) {
+        return;
+      }
+      if (!hint || hint.targetId === null) {
+        return;
+      }
+      void applyDrop(ids, hint.targetId, hint.zone as DropZone).finally(refresh);
+    }
+
+    function onRootDragOver(event: DragEvent): void {
+      if (dragIds.length === 0) {
+        return;
+      }
+      updateDragPoint(event);
+      event.preventDefault();
+      cancelExpand();
+      dragOver = { targetId: null, zone: 'root' };
+      refreshDragPreview();
+    }
+
+    function onRootDrop(event: DragEvent): void {
+      event.preventDefault();
+      cancelExpand();
+      beginDragRelease();
+      cancelDragMotion();
+      const ids = [...dragIds];
+      dragIds = [];
+      dragOver = null;
+      if (ids.length > 0) {
+        void performMove(ids, null).finally(refresh);
+      }
+    }
+
+    /** Apply a tree drop: move rows first when the parent changes, then renumber. */
+    async function applyDrop(ids: number[], targetId: number, zone: DropZone): Promise<void> {
+      const roots = dropNestedIds(store.tree, ids);
+      const plan = planBatchDrop(store.tree, roots, { targetId, zone });
+      if (!plan.ok) {
+        return;
+      }
+      const dbPath = store.dbPath;
+      if (!dbPath) {
+        return;
+      }
+      if (plan.movesParent) {
+        for (const id of roots) {
+          const moved = await store.moveNode(id, plan.parentId);
+          if (!moved) {
+            return;
+          }
+        }
+      }
+      for (const update of plan.sorts) {
+        await explorerApi.reorderNode(dbPath, update.id, update.sort);
+      }
+      await store.refreshTree();
+      store.revision += 1;
+      selection = clearSelection();
+      onmutate?.();
+    }
+    function run(task: Promise<void>) {
+      refresh();
+      void task.finally(refresh);
+    }
+    return (
+      <>
+        <div className="explorer">
+          <div className="toolbar">
+            <button
+              className="root"
+              title={showNotes ? '仅显示文件夹' : '显示完整目录树'}
+              aria-pressed={showNotes}
+              onClick={() => {
+                showNotes = !showNotes;
+                selection = clearSelection();
+                refresh();
+              }}
+            >
+              <strong>{showNotes ? '完整目录' : '文件夹'}</strong>
+              <Glyph name="chevron-right" size={13} />
+            </button>
+            <button title="新建文件夹" aria-label="新建文件夹" onClick={() => run(newFolder())}>
+              <Glyph name="folder" />
+            </button>
+            <button
+              title="新建笔记"
+              aria-label="新建笔记"
+              onClick={() => {
+                if (parentId != null && collapsed.has(parentId)) toggle(parentId);
+                oncreate(parentId);
+                refresh();
+              }}
+            >
+              <Glyph name="plus" />
+            </button>
+          </div>
+          {selectionCount(selection) >= 2 && (
+            <div className="batch-bar" role="toolbar" aria-label="批量操作">
+              <span className="batch-count">已选 {selectionCount(selection)} 项</span>
+              <button onClick={() => run(moveIds(selectedVisible))}>移动</button>
+              <button onClick={() => run(tagIds(selectedVisible))}>加标签</button>
+              <button className="danger" onClick={() => run(deleteIds(selectedVisible))}>
+                删除
+              </button>
+            </div>
+          )}
+          {store.error && (
+            <p className="error" role="alert">
+              {store.error}
+            </p>
+          )}
+          {!visible.length && !store.loadingTree && (
+            <button className="folder-empty" onClick={() => run(newFolder())}>
+              <Glyph name="plus" size={15} />
+              新建文件夹
+            </button>
+          )}
+          <ul
+            className="tree"
+            ref={(el) => {
+              treeEl = el;
+            }}
+            role="tree"
+            aria-label="文件夹树"
+            aria-multiselectable="true"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              handleTreeKeydown(e.nativeEvent);
+              refresh();
+            }}
+            onDragOver={(e) => {
+              onTreeDragOver(e);
+              refresh();
+            }}
+            onDrop={(e) => {
+              onTreeDrop(e);
+              refresh();
+            }}
+            onDragLeave={(e) => {
+              onTreeDragLeave(e);
+              refresh();
+            }}
+          >
+            {visible.map((entry) => {
+              const { node, depth } = entry;
+              const folder = node.node_type === 'folder';
+              const dragging = dragIds.includes(node.id);
+              const expanded = !collapsed.has(node.id);
+              const chosen = rowSelected(entry.node.id);
+              const context = (event: MouseEvent) => {
+                openMenu(entry, event);
+                refresh();
+              };
+              return (
+                <li
+                  key={node.id}
+                  role="treeitem"
+                  data-node={node.id}
+                  aria-level={depth + 1}
+                  aria-expanded={folder ? expanded : undefined}
+                  aria-selected={chosen}
+                  draggable
+                  className={[
+                    'row',
+                    dragging && 'dragging',
+                    isDragging && dragPreviewShift(node.id) !== 0 && 'preview',
+                    dragOver?.targetId === node.id && 'drop-' + dragOver.zone,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                  style={{ paddingLeft: depth * 18, transform: dragTransform(entry.node.id) }}
+                  onDragStart={(e) => {
+                    onDragStart(entry, e);
+                    refresh();
+                  }}
+                  onDragEnd={() => {
+                    onDragEnd();
+                    refresh();
+                  }}
+                >
+                  {dragging && (
+                    <span className="drag-badge" aria-hidden="true">
+                      {dragBadge}
+                    </span>
+                  )}
+                  {depth > 0 && (
+                    <span className="guides" aria-hidden="true">
+                      {guides.get(node.id)?.map((g) => (
+                        <span key={g.x} className="guide" style={{ left: g.x }} />
+                      ))}
+                      <span className="elbow" style={{ left: (depth - 1) * 18 + 9 }} />
+                    </span>
+                  )}
+                  {folder && hasChildren(node.id) ? (
+                    <button
+                      className="toggle"
+                      aria-expanded={expanded}
+                      aria-label={expanded ? '折叠' : '展开'}
+                      onClick={() => {
+                        toggle(node.id);
+                        refresh();
+                      }}
+                    >
+                      <Glyph name="chevron-right" size={12} />
+                    </button>
+                  ) : (
+                    <span className="toggle-spacer" />
+                  )}
+                  <button
+                    className={'label' + (chosen ? ' selected' : '')}
+                    onClick={(e) => {
+                      selectEntry(entry, e);
+                      refresh();
+                    }}
+                    onContextMenu={context}
+                  >
+                    <span className="icon" aria-hidden="true">
+                      <Glyph name={folder ? 'folder' : 'file'} size={16} />
+                    </span>
+                    <span className="title">{node.title || '未命名'}</span>
+                  </button>
+                  <span className="actions">
+                    <button
+                      aria-label={'更多操作：' + (node.title || '未命名')}
+                      aria-haspopup="menu"
+                      onClick={context}
+                    >
+                      <Glyph name="more" size={18} />
+                    </button>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          <div
+            className={'root-drop' + (dragOver?.zone === 'root' ? ' active' : '')}
+            hidden={!isDragging}
+            ref={(el) => {
+              rootDropEl = el;
+            }}
+            role="presentation"
+            onDragOver={(e) => {
+              onRootDragOver(e);
+              refresh();
+            }}
+            onDrop={(e) => {
+              onRootDrop(e);
+              refresh();
+            }}
+          >
+            拖到这里移到顶层
+          </div>
+        </div>
+        {dialog}
+        {menu && (
+          <ContextMenu
+            x={menu.x}
+            y={menu.y}
+            items={menuItems}
+            onaction={(id) => run(handleMenuAction(id))}
+            onclose={() => {
+              menu = null;
+              refresh();
+            }}
+          />
+        )}
+      </>
+    );
+  }
+  return {
+    render,
+    animateRows,
+    dispose: () => {
+      cancelExpand();
+      cancelDragMotion();
+    },
+  };
+}
+export default function ExplorerTree(props: Props) {
+  useStore(props.store);
+  const prompt = usePrompt();
+  const [, refresh] = useReducer((n) => n + 1, 0);
+  const [tree] = useState(() => createTree(refresh));
+  useLayoutEffect(tree.animateRows);
+  useLayoutEffect(() => tree.dispose, [tree]);
+  return tree.render(props, prompt);
+}

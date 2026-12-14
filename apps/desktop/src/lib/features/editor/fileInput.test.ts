@@ -1,7 +1,7 @@
 /**
  * N45 rework — file-picker and clipboard behavior tests.
  *
- * These call the exact functions `Editor.svelte` runs (`takePickedFiles`,
+ * These call the exact functions `Editor.tsx` runs (`takePickedFiles`,
  * `handleFileInput`, `clipboardFiles`) instead of asserting on the component
  * source. The fake input reproduces the browser behavior that caused the bug:
  * assigning `value` empties the *same* live `FileList` object in place, so
@@ -15,7 +15,7 @@ import {
   takePickedFiles,
   type ClipboardCarrier,
   type FilePicker,
-} from './Editor.svelte';
+} from './Editor';
 import type { AttachmentFile } from './attachment';
 
 /* -------------------------------------------------------------------------- */

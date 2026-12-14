@@ -440,13 +440,13 @@ function maskFootnoteDefinitions(lines: string[]): {
   lines: string[];
   rawByLine: Map<number, string>;
 } {
-  const out = lines.slice();
   const rawByLine = new Map<number, string>();
   // The protected ranges cost a second parse, so skip it entirely when no line
   // even looks like a definition (the overwhelmingly common case).
   if (!lines.some((line) => FOOTNOTE_DEFINITION.test(line))) {
-    return { lines: out, rawByLine };
+    return { lines, rawByLine };
   }
+  const out = lines.slice();
   const protectedAt = protectedTokenLines(lines);
   const { paragraphStartAt, contentIndentAt } = blockStructure(lines);
   for (let start = 0; start < lines.length; start += 1) {
@@ -843,6 +843,12 @@ function detectEol(source: string): string {
   if (source.indexOf('\r\n') !== -1) return '\r\n';
   if (source.indexOf('\r') !== -1) return '\r';
   return '\n';
+}
+
+/** Parse inline syntax without treating the text as a paragraph, table or heading. */
+export function parseInlineMarkdown(source: string): PMNode[] {
+  const [inline] = md.parseInline(source, {});
+  return convertInline(inline?.children ?? null);
 }
 
 /**

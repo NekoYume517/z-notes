@@ -28,6 +28,15 @@ export interface SortUpdate {
   sort: number;
 }
 
+/** The measured height of one visible row during a drag. */
+export interface DragRowGeometry {
+  top: number;
+  height: number;
+}
+
+/** A hover target, including the root drop strip. */
+export type TreeDropHint = DropTarget | { targetId: null; zone: 'root' };
+
 export type DropFailure = Extract<MoveCheck, { ok: false }>['reason'] | 'invalid' | 'not-folder';
 
 /** The outcome of planning a tree drop. */
@@ -105,73 +114,245 @@ export function planReorder(
 }
 
 /**
- * Plan a tree drop of `draggedId` onto `target`.
+ * Dense sort updates for a final sibling order.
  *
- * Rejects dropping a node onto itself or into its own subtree (via `canMove`),
- * dropping `into` a note (only folders accept children), and anything whose
- * target no longer exists in the current listing.
+ * `force` covers rows whose parent changed during the same operation: their
+ * old `sort` belongs to a different sibling list, so equal numbers do not mean
+ * "already in place" and the update must still be written.
  */
+function sortUpdates(
+  order: readonly number[],
+  sortById: ReadonlyMap<number, number>,
+  force: ReadonlySet<number>,
+): SortUpdate[] {
+  return order.flatMap((id, index) =>
+    sortById.get(id) !== index || force.has(id) ? [{ id, sort: index }] : [],
+  );
+}
+
+/**
+ * Plan a tree drop of one or more rows onto `target`.
+ *
+ * A gap drop inserts the whole dragged block before/after the target, so a
+ * multi-row selection keeps its order instead of collapsing into a plain
+ * "move into the parent". Rejects dropping onto a dragged row, dropping into
+ * the block's own subtree (via `canMove`), dropping `into` a note (only
+ * folders accept children), and anything whose target no longer exists.
+ */
+export function planBatchDrop(
+  entries: readonly TreeEntryDto[],
+  ids: readonly number[],
+  target: DropTarget,
+): DropPlan {
+  const byId = new Map(entries.map((entry) => [entry.node.id, entry]));
+  const targetEntry = byId.get(target.targetId);
+  const draggedIds = [...new Set(ids)];
+  if (!targetEntry || draggedIds.length === 0) {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (draggedIds.includes(target.targetId)) {
+    return { ok: false, reason: 'self' };
+  }
+
+  let parentId: number | null;
+  if (target.zone === 'into') {
+    if (targetEntry.node.node_type !== 'folder') {
+      return { ok: false, reason: 'not-folder' };
+    }
+    parentId = target.targetId;
+  } else {
+    parentId = targetEntry.node.parent_id ?? null;
+  }
+
+  for (const id of draggedIds) {
+    if (!byId.has(id)) {
+      return { ok: false, reason: 'invalid' };
+    }
+    const check = canMove(entries as TreeEntryDto[], id, parentId);
+    if (!check.ok) {
+      return { ok: false, reason: check.reason };
+    }
+  }
+
+  const dragged = new Set(draggedIds);
+  const siblings = childrenOf(entries as TreeEntryDto[], parentId)
+    .map((entry) => entry.node)
+    .filter((node) => !dragged.has(node.id))
+    .map((node) => ({ id: node.id, sort: node.sort }));
+
+  let order: number[];
+  if (target.zone === 'into') {
+    order = [...siblings.map((item) => item.id), ...draggedIds];
+  } else {
+    const targetIndex = siblings.findIndex((item) => item.id === target.targetId);
+    if (targetIndex < 0) {
+      return { ok: false, reason: 'invalid' };
+    }
+    const insertAt = target.zone === 'before' ? targetIndex : targetIndex + 1;
+    order = [
+      ...siblings.slice(0, insertAt).map((item) => item.id),
+      ...draggedIds,
+      ...siblings.slice(insertAt).map((item) => item.id),
+    ];
+  }
+
+  const moved = draggedIds.some(
+    (id) => (byId.get(id)!.node.parent_id ?? null) !== parentId,
+  );
+  const sortById = new Map(siblings.map((item) => [item.id, item.sort]));
+  return {
+    ok: true,
+    parentId,
+    movesParent: moved,
+    order,
+    sorts: sortUpdates(order, sortById, moved ? dragged : new Set()),
+  };
+}
+
+/** Plan a single-row tree drop. */
 export function planDrop(
   entries: readonly TreeEntryDto[],
   draggedId: number,
   target: DropTarget,
 ): DropPlan {
-  const byId = new Map(entries.map((entry) => [entry.node.id, entry]));
-  const dragged = byId.get(draggedId);
-  const targetEntry = byId.get(target.targetId);
-  if (!dragged || !targetEntry) {
-    return { ok: false, reason: 'invalid' };
-  }
-  if (draggedId === target.targetId) {
-    return { ok: false, reason: 'self' };
+  return planBatchDrop(entries, [draggedId], target);
+}
+
+/**
+ * Vertical offsets for a live Explorer-style drag preview.
+ *
+ * Rows keep their DOM order and their measured layout slots. Dragged subtrees
+ * become hidden blocks, while the remaining rows are translated to the places
+ * they would occupy after the drop. Because the DOM is never reordered during
+ * hover, pointer hit areas cannot oscillate the way a live reorder can.
+ */
+export function planPreviewShifts(
+  visible: readonly TreeEntryDto[],
+  draggedRootIds: readonly number[],
+  target: TreeDropHint,
+  geometry: ReadonlyMap<number, DragRowGeometry>,
+  options: { expanded?: (id: number) => boolean } = {},
+): Map<number, number> {
+  const offsets = new Map<number, number>();
+  const rootIds = [...new Set(draggedRootIds)];
+  if (rootIds.length === 0 || target.targetId === null) {
+    return offsets;
   }
 
+  const indexById = new Map(visible.map((entry, index) => [entry.node.id, index]));
+
+  const blocks: Array<{ start: number; end: number; height: number }> = [];
+  for (const id of rootIds) {
+    const start = indexById.get(id);
+    if (start === undefined) {
+      return new Map<number, number>();
+    }
+    const depth = visible[start].depth;
+    let end = start + 1;
+    while (end < visible.length && visible[end].depth > depth) {
+      end += 1;
+    }
+    let height = 0;
+    for (let index = start; index < end; index += 1) {
+      const rowHeight = geometry.get(visible[index].node.id)?.height;
+      if (rowHeight === undefined) {
+        return new Map<number, number>();
+      }
+      height += rowHeight;
+    }
+    blocks.push({ start, end, height });
+  }
+
+  blocks.sort((left, right) => left.start - right.start);
+  for (let index = 1; index < blocks.length; index += 1) {
+    if (blocks[index - 1].end > blocks[index].start) {
+      return new Map<number, number>();
+    }
+  }
+
+  const draggedIndices = new Set(blocks.flatMap((block) => {
+    const indices: number[] = [];
+    for (let index = block.start; index < block.end; index += 1) {
+      indices.push(index);
+    }
+    return indices;
+  }));
+  const remaining: number[] = [];
+  for (let index = 0; index < visible.length; index += 1) {
+    if (geometry.get(visible[index].node.id)?.height === undefined) {
+      return new Map<number, number>();
+    }
+    if (!draggedIndices.has(index)) {
+      remaining.push(index);
+    }
+  }
+
+  const targetIndex = indexById.get(target.targetId);
+  if (targetIndex === undefined || draggedIndices.has(targetIndex)) {
+    return new Map<number, number>();
+  }
+
+  let insertionIndex: number | null = null;
+  const targetRemainingIndex = remaining.indexOf(targetIndex);
+  if (targetRemainingIndex < 0) {
+    return new Map<number, number>();
+  }
   if (target.zone === 'into') {
-    if (targetEntry.node.node_type !== 'folder') {
-      return { ok: false, reason: 'not-folder' };
+    const targetEntry = visible[targetIndex];
+    if (targetEntry.node.node_type !== 'folder' || options.expanded?.(target.targetId) === false) {
+      insertionIndex = null;
+    } else {
+      let lastDescendant = targetIndex;
+      for (let index = targetIndex + 1; index < visible.length; index += 1) {
+        if (visible[index].depth <= targetEntry.depth) {
+          break;
+        }
+        if (!draggedIndices.has(index)) {
+          lastDescendant = index;
+        }
+      }
+      insertionIndex = remaining.indexOf(lastDescendant) + 1;
     }
-    const check = canMove(entries as TreeEntryDto[], draggedId, target.targetId);
-    if (!check.ok) {
-      return { ok: false, reason: check.reason };
-    }
-    const parentId = target.targetId;
-    const siblings = childrenOf(entries as TreeEntryDto[], parentId)
-      .map((entry) => entry.node)
-      .filter((node) => node.id !== draggedId)
-      .map((node) => ({ id: node.id, sort: node.sort }));
-    // Append after the last sibling; reuse planReorder by inserting after the
-    // final sibling, or build the order directly when the folder is empty.
-    const order = [...siblings.map((item) => item.id), draggedId];
-    const sortById = new Map(siblings.map((item) => [item.id, item.sort]));
-    return {
-      ok: true,
-      parentId,
-      movesParent: (dragged.node.parent_id ?? null) !== parentId,
-      order,
-      sorts: renumber(order, (id) => sortById.get(id)),
-    };
+  } else {
+    insertionIndex = target.zone === 'before' ? targetRemainingIndex : targetRemainingIndex + 1;
   }
 
-  const parentId = targetEntry.node.parent_id ?? null;
-  const check = canMove(entries as TreeEntryDto[], draggedId, parentId);
-  if (!check.ok) {
-    return { ok: false, reason: check.reason };
+  const currentTops = new Map<number, number>();
+  let cursor = 0;
+  for (let index = 0; index < visible.length; index += 1) {
+    currentTops.set(index, cursor);
+    cursor += geometry.get(visible[index].node.id)?.height ?? 0;
   }
-  const siblings = childrenOf(entries as TreeEntryDto[], parentId)
-    .map((entry) => entry.node)
-    .filter((node) => node.id !== draggedId)
-    .map((node) => ({ id: node.id, sort: node.sort }));
-  const reorder = planReorder(siblings, draggedId, target.targetId, target.zone);
-  if (!reorder.ok) {
-    return { ok: false, reason: 'invalid' };
+
+  const placeholderHeight = blocks.reduce((total, block) => total + block.height, 0);
+  const placeholderTop = remaining
+    .slice(0, insertionIndex === null ? remaining.length : insertionIndex)
+    .reduce((total, index) => total + (geometry.get(visible[index].node.id)?.height ?? 0), 0);
+
+  let projectedCursor = 0;
+  remaining.forEach((index, position) => {
+    if (insertionIndex === position) {
+      projectedCursor += placeholderHeight;
+    }
+    const height = geometry.get(visible[index].node.id)?.height ?? 0;
+    offsets.set(visible[index].node.id, projectedCursor - (currentTops.get(index) ?? 0));
+    projectedCursor += height;
+  });
+  if (insertionIndex === remaining.length) {
+    // The final row does not need an offset, but consuming the placeholder
+    // keeps this branch explicit and symmetric with the loop above.
+    projectedCursor += placeholderHeight;
   }
-  return {
-    ok: true,
-    parentId,
-    movesParent: (dragged.node.parent_id ?? null) !== parentId,
-    order: reorder.order,
-    sorts: reorder.sorts,
-  };
+  let draggedBlockTop = placeholderTop;
+  for (const block of blocks) {
+    const blockTop = currentTops.get(block.start) ?? 0;
+    const blockOffset = draggedBlockTop - blockTop;
+    for (let index = block.start; index < block.end; index += 1) {
+      offsets.set(visible[index].node.id, blockOffset);
+    }
+    draggedBlockTop += block.height;
+  }
+  return offsets;
 }
 
 /**

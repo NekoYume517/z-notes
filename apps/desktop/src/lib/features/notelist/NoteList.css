@@ -1,0 +1,48 @@
+.note-list {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  container-type: inline-size; color: var(--text); font-size: 14px;
+}
+.note-list :is(.list-heading,.controls,[role=toolbar]), .note-list .list-heading button {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.note-list .list-heading { padding: 12px 10px; }
+.note-list .list-heading button { min-width: 0; max-width: 100%; flex-wrap: nowrap; }
+.note-list :is(strong, .item span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-list :is(.controls, [role=toolbar]) { padding: 4px 5px 10px; font-size: 13px; gap: 4px; }
+.note-list :is(small, time, .item span, .controls, .note-actions, .note-viewport p) { color: var(--text-muted); }
+.note-list :is(.controls, [role=toolbar]) :is(select,button), .note-list > button {
+  padding: 7px 8px; border-radius: 8px; color: inherit; background: transparent; cursor: pointer;
+}
+.note-list select { border: 0; font: inherit; }
+.note-list select option { background: var(--bg); color: var(--text); }
+.note-list :is(.controls, [role=toolbar]) :is(button, select):hover, .note-list > button:hover { background: var(--bg-card-hover); }
+.note-list [role=toolbar] { color: var(--accent); background: var(--accent-soft); padding: 4px 8px; border-radius: 9px; }
+.note-list :is(.danger, [role=alert]) { color: var(--color-danger); }
+.note-list .note-viewport { flex: 1; min-height: 0; overflow: auto; }
+.note-list .note-viewport p { text-align: center; padding: 24px 8px; }
+.note-list .row { position: absolute; inset-inline: 0; box-sizing: border-box; display: flex; align-items: center; }
+.note-list .row[data-drop=before] { box-shadow: inset 0 2px var(--accent); }
+.note-list .row[data-drop=after] { box-shadow: inset 0 -2px var(--accent); }
+.note-list .item {
+  display: grid; align-items: center; grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 10px; width: 100%; height: calc(100% - 4px); text-align: left;
+  padding: 7px 42px 7px 10px; border-radius: 9px; transition: background-color 130ms;
+}
+.note-list .item svg { grid-row: 1 / 3; color: var(--text-muted); }
+.note-list .item strong { font-size: 14px; font-weight: 550; }
+.note-list .item span { display: none; }
+.note-list .item time { font-size: 12px; font-variant-numeric: tabular-nums; }
+.note-list .row:hover .item { background: var(--bg-card-hover); }
+.note-list .item[aria-selected=true] { background: var(--accent-soft); color: var(--accent); }
+.note-list .note-actions { position: absolute; right: 6px; padding: 7px; border-radius: 8px; }
+.note-list .note-actions:hover { color: var(--accent); background: var(--accent-soft); }
+@media (hover: hover) {
+  .note-list .row:not(:hover):not(:focus-within) .note-actions { opacity: 0; }
+}
+@container (min-width: 510px) {
+  .note-list .item { grid-template-columns: auto minmax(0,1fr) minmax(70px,22%) 100px; gap: 14px; padding-inline: 14px 48px; }
+  .note-list .item span { display: block; font-size: 13px; }
+  .note-list .item svg { grid-row: auto; }
+  .note-list .item strong { font-size: 15px; }
+  .note-list .item time { text-align: right; font-size: 13px; }
+}

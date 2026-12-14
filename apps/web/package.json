@@ -6,17 +6,23 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && node scripts/size-check.mjs",
+    "check": "tsc --noEmit",
     "preview": "vite preview",
     "test": "vitest run"
   },
   "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
     "markdown-it": "^15.0.3"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^6.2.4",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.0",
+
     "@types/node": "^24.19.4",
     "jsdom": "^26.1.0",
-    "svelte": "^5.60.2",
+
     "typescript": "~5.9.3",
     "vite": "^7.3.8",
     "vitest": "^3.2.4"

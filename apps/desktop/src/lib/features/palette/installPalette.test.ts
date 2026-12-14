@@ -317,13 +317,13 @@ function readPaletteSource(file: string): string {
 describe('panel bundle splitting', () => {
   it('imports the component only through a dynamic import', () => {
     const source = readPaletteSource('installPalette.ts');
-    expect(source).toMatch(/import\(\s*['"]\.\/CommandPalette\.svelte['"]\s*\)/u);
-    expect(source).not.toMatch(/from\s+['"]\.\/CommandPalette\.svelte['"]/u);
+    expect(source).toMatch(/import\(\s*['"]\.\/CommandPalette['"]\s*\)/u);
+    expect(source).not.toMatch(/from\s+['"]\.\/CommandPalette['"]/u);
   });
 
   it('keeps the barrel free of a static component import', () => {
     const source = readPaletteSource('index.ts');
-    expect(source).not.toMatch(/CommandPalette\.svelte/u);
+    expect(source).not.toMatch(/\/CommandPalette['"]/u);
   });
 
   it('defers the note source until the switcher opens', () => {

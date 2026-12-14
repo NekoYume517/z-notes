@@ -67,6 +67,16 @@ export const NOTE_TYPE_META: Record<NoteType, NoteTypeMeta> = {
   },
 };
 
+// The editor reads the first block as Markdown. A whiteboard needs a heading
+// for its first card and a table needs a header and a separator.
+export const INITIAL_MARKDOWN: Record<NoteType, string | null> = {
+  text: null,
+  task: '- [ ] 新任务',
+  board: '## 未完成\n\n- [ ] 新任务\n\n## 已完成',
+  whiteboard: '## 第一张卡片',
+  table: '| 项目 | 备注 |\n| --- | --- |\n|  |  |',
+};
+
 /** Whether `value` is one of the five note types. */
 export function isNoteType(value: unknown): value is NoteType {
   return (

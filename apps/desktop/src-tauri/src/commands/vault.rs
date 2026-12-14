@@ -143,6 +143,7 @@ pub fn open_vault(
     // is dropped immediately after so the startup trash sweep can take the
     // write lock.
     let conn = open_db(&db_path).map_err(map_open_error)?;
+    znotes_core::tree::repair_note_parents(&conn).map_err(super::tree::map_tree_error)?;
     if let Err(error) = seed::seed_if_empty(&conn) {
         eprintln!("vault seeding failed for `{}`: {error}", db_path.display());
     }

@@ -318,11 +318,11 @@ describe('design tokens', () => {
 
   it('defines the neutral grayscale and single accent scales', () => {
     expect(css).toMatch(/--gray-0:\s*#ffffff/i);
-    expect(css).toMatch(/--gray-50:\s*#f7f8f9/i);
-    expect(css).toMatch(/--gray-900:\s*#1e2126/i);
-    expect(css).toMatch(/--gray-950:\s*#17191c/i);
-    expect(css).toMatch(/--accent-500:\s*#2563eb/i);
-    expect(css).toMatch(/--accent-600:\s*#1d4ed8/i);
+    expect(css).toContain('--gray-50: #f7f7f7');
+    expect(css).toContain('--gray-900: #222222');
+    expect(css).toContain('--gray-950: #181818');
+    expect(css).toContain('--accent-500: var(--gray-600)');
+    expect(css).toContain('--accent-600: var(--gray-700)');
   });
 
   it('defines semantic tokens for both themes', () => {

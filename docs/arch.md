@@ -5,7 +5,7 @@
 ## 项目形态
 
 - Windows 桌面笔记应用，Tauri 2 + Rust 主进程 + WebView2 渲染进程。
-- 前端：Vite 7 + Svelte 5 + TypeScript（strict）。
+- 前端：Vite 7 + React 19 + TypeScript（strict）。
 - 数据：**SQLite 主库是唯一事实来源**（v0.2 起，已获需求方确认）。Markdown 仅作为导入/导出格式，必须支持整棵树无损批量导出为 md + 附件；开源与导出按钮保证不锁定。
 - 服务端（M4）为可选独立 crate，默认构建不包含。
 

@@ -1,36 +1,11 @@
-/**
- * Note-type menu → command → UI integration (node N84).
- *
- * Mounts the real `NoteTypeMenu` through `NoteTypeMenuHarness.svelte` over the
- * real `createNoteTypeApi` seam and a fake backend, then drives it with actual
- * DOM events:
- *
- * * choosing 任务 calls `set_note_type`, and the returned type + migrated blocks
- *   update the badge and the rendered content;
- * * choosing the lossy 看板 target asks for confirmation first (no command),
- *   then calls the command only after the user confirms, and surfaces the
- *   returned warning;
- * * the whiteboard entry stays disabled for a note without headings.
- */
-// Vitest resolves bare `svelte` through its server entry, where `mount` is
-// unavailable. Point the component's own import at the client runtime so it
-// mounts for real in jsdom (same technique as TagsPanel.dom.test.ts).
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
-
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { NodeDto, NoteBlockDto, NoteDto } from '../../ipc/bindings';
 import { createNoteTypeApi, type NoteTypeCommands } from './api';
-import NoteTypeMenuHarness from './NoteTypeMenuHarness.svelte';
+import NoteTypeMenuHarness from './NoteTypeMenuHarness';
 import type { NoteType } from './types';
 
 /* -------------------------------------------------------------------------- */
@@ -113,21 +88,20 @@ function mountMenu(
 ): Harness {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const instance = mount(NoteTypeMenuHarness as never, {
-    target,
-    props: {
+  const root = createRoot(target);
+  flushSync(() => {
+    root.render(createElement(NoteTypeMenuHarness, {
       api: createNoteTypeApi(backend),
       dbPath: '/vault/.znotes/index.db',
       noteId: 1,
       initialType,
       initialBlocks,
-    } as never,
+    }));
   });
-  flushSync();
   const harness: Harness = {
     target,
     destroy: () => {
-      unmount(instance);
+      root.unmount();
       target.remove();
     },
   };

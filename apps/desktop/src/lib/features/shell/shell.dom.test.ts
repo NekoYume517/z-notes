@@ -18,29 +18,15 @@ import { resolve } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-// Vitest resolves bare `svelte` through its server entry, where lifecycle
-// hooks and `mount` are unavailable. Point the component's own `svelte` import
-// at the client runtime so the DOM test can mount the real MindMap in jsdom
-// (same technique as `../share/SharePanel.dom.test.ts`).
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-// The compiler prepends this side-effect import; its server entry is a no-op,
-// so point it at the client one that installs the DOM operations.
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
-
-import { shareEntryAvailability, collabRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell.svelte';
+import { shareEntryAvailability, collabRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell';
 import { isOwnComment } from '../collab/collabModel';
 import { hasBodyBeyondHeadings } from '../mindmap/fromNote';
-import MindMap from '../mindmap/MindMap.svelte';
-import { NotesStore } from '../../stores/notes.svelte';
+import MindMap from '../mindmap/MindMap';
+import { NotesStore } from '../../stores/notes';
 
 /**
  * Stand-in for `simple-mind-map` (N81).
@@ -93,25 +79,25 @@ vi.mock('simple-mind-map/src/plugins/KeyboardNavigation.js', () => ({
 vi.mock('simple-mind-map/src/plugins/Select.js', () => ({ default: class SelectPlugin {} }));
 
 function readShellSource(): string {
-  const relativePath = 'src/lib/features/shell/AppShell.svelte';
+  const relativePath = 'src/lib/features/shell/AppShell.tsx';
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
   if (!base) {
-    throw new Error('Could not locate AppShell.svelte for markup assertions');
+    throw new Error('Could not locate AppShell.tsx for markup assertions');
   }
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
 
-const APP_SHELL_SOURCE = readShellSource();
+const APP_SHELL_SOURCE = readShellSource() + readFileSync(resolve(process.cwd(),'src/lib/features/shell/AppShell.css'),'utf8');
 
 function readNoteListSource(): string {
-  const relativePath = 'src/lib/features/notelist/NoteList.svelte';
+  const relativePath = 'src/lib/features/notelist/NoteList.tsx';
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
   if (!base) {
-    throw new Error('Could not locate NoteList.svelte for markup assertions');
+    throw new Error('Could not locate NoteList.tsx for markup assertions');
   }
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
@@ -119,12 +105,12 @@ function readNoteListSource(): string {
 const NOTE_LIST_SOURCE = readNoteListSource();
 
 function readEditorSource(): string {
-  const relativePath = 'src/lib/features/editor/Editor.svelte';
+  const relativePath = 'src/lib/features/editor/Editor.tsx';
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
   if (!base) {
-    throw new Error('Could not locate Editor.svelte for markup assertions');
+    throw new Error('Could not locate Editor.tsx for markup assertions');
   }
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
@@ -132,12 +118,12 @@ function readEditorSource(): string {
 const EDITOR_SOURCE = readEditorSource();
 
 function readCommentThreadsSource(): string {
-  const relativePath = 'src/lib/features/collab/CommentThreads.svelte';
+  const relativePath = 'src/lib/features/collab/CommentThreads.tsx';
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
   if (!base) {
-    throw new Error('Could not locate CommentThreads.svelte for markup assertions');
+    throw new Error('Could not locate CommentThreads.tsx for markup assertions');
   }
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
@@ -145,12 +131,12 @@ function readCommentThreadsSource(): string {
 const COMMENT_THREADS_SOURCE = readCommentThreadsSource();
 
 function readRemoteCursorsSource(): string {
-  const relativePath = 'src/lib/features/collab/RemoteCursors.svelte';
+  const relativePath = 'src/lib/features/collab/RemoteCursors.tsx';
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
   if (!base) {
-    throw new Error('Could not locate RemoteCursors.svelte for markup assertions');
+    throw new Error('Could not locate RemoteCursors.tsx for markup assertions');
   }
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
@@ -203,23 +189,23 @@ describe('shareEntryAvailability', () => {
 
 describe('AppShell share entry wiring', () => {
   it('mounts the share entry in the editor toolbar and the whiteboard header', () => {
-    expect(APP_SHELL_SOURCE).toContain("import ShareButton from '../share/ShareButton.svelte'");
+    expect(APP_SHELL_SOURCE).toContain("import { ShareButton } from '../share/SharePanel'");
     expect(APP_SHELL_SOURCE).toContain("import { docIdForNote } from '../share/shareModel'");
-    expect(APP_SHELL_SOURCE).toContain('{#snippet shareControl()}');
+    expect(APP_SHELL_SOURCE).toContain('const shareControl = activeNote &&');
     expect(APP_SHELL_SOURCE).toContain('<ShareButton');
     // One component definition, rendered by both headers.
-    expect(APP_SHELL_SOURCE.match(/\{@render shareControl\(\)\}/g) ?? []).toHaveLength(2);
-    const whiteboardHeader = APP_SHELL_SOURCE.split('class="whiteboard-header"')[1].split(
+    expect(APP_SHELL_SOURCE.match(/\{shareControl\}/g) ?? []).toHaveLength(2);
+    const whiteboardHeader = APP_SHELL_SOURCE.split('className="whiteboard-header"')[1].split(
       '</div>',
     )[0];
-    expect(whiteboardHeader).toContain('{@render noteTypeControl()}');
-    expect(whiteboardHeader).toContain('{@render shareControl()}');
+    expect(whiteboardHeader).toContain('{noteTypeControl}');
+    expect(whiteboardHeader).toContain('{shareControl}');
   });
 
   it('feeds the entry the open note, the connected server and the unavailable reason', () => {
-    const snippet = APP_SHELL_SOURCE.split('{#snippet shareControl()}')[1].split('{/snippet}')[0];
+    const snippet = APP_SHELL_SOURCE.split('<ShareButton')[1].split('/>')[0];
     expect(snippet).toContain('docId={docIdForNote(activeNote.node.id)}');
-    expect(snippet).toContain('noteTitle={activeNote.node.title || \'\'}');
+    expect(snippet).toContain("noteTitle={activeNote.node.title || ''}");
     expect(snippet).toContain('serverUrl={shareAvailability.serverUrl}');
     expect(snippet).toContain('disabled={!shareAvailability.available}');
     expect(snippet).toContain('disabledReason={shareAvailability.reason}');
@@ -244,8 +230,8 @@ describe('AppShell share entry wiring', () => {
 describe('AppShell collaboration wiring (N86)', () => {
   it('builds a room descriptor from the open note, server and host identity', () => {
     expect(APP_SHELL_SOURCE).toContain("import type { CollabRoomConfig } from '../collab/collabSession'");
-    expect(APP_SHELL_SOURCE).toContain('const collabConfig = $derived<CollabRoomConfig | null>');
-    expect(APP_SHELL_SOURCE).toContain('collabRoomFor(collabIdentity, shareSyncStatus');
+    expect(APP_SHELL_SOURCE).toContain('const collabConfig: CollabRoomConfig | null = collabRoomFor(');
+    expect(APP_SHELL_SOURCE).toMatch(/collabRoomFor\(\s*collabIdentity,\s*shareSyncStatus/);
     expect(APP_SHELL_SOURCE).toContain('handleSyncStatus(event.payload)');
     expect(APP_SHELL_SOURCE).toContain('await commands.collabIdentity()');
   });
@@ -284,9 +270,9 @@ describe('AppShell collaboration wiring (N86)', () => {
   });
 
   it('hands the room to the rich editor', () => {
-    const snippet = APP_SHELL_SOURCE.split('{#snippet richEditor()}')[1].split('{/snippet}')[0];
-    expect(snippet).toContain('<EditorComponent');
-    expect(snippet).toContain('collab={collabConfig}');
+    const snippet = APP_SHELL_SOURCE.split('<EditorComponent')[1].split('/>')[0];
+    expect(snippet).toContain('ref={bindEditor}');
+    expect(APP_SHELL_SOURCE).toContain('collab={collabConfig}');
   });
 });
 
@@ -323,11 +309,11 @@ describe('AppShell /sync subscription and token freshness (N86 rework)', () => {
 
 describe('Editor collaboration wiring (N86 / N87)', () => {
   it('renders remote cursors, body comment markers and the comment panel', () => {
-    expect(EDITOR_SOURCE).toContain("import RemoteCursors from '../collab/RemoteCursors.svelte'");
+    expect(EDITOR_SOURCE).toContain("import RemoteCursors from '../collab/RemoteCursors'");
     expect(EDITOR_SOURCE).toContain('<RemoteCursors');
     // N87: comments render from the server channel: a body marker per thread
     // and a panel rail; both entries are gated on a collaboration session.
-    expect(EDITOR_SOURCE).toContain("import CommentThreads from '../collab/CommentThreads.svelte'");
+    expect(EDITOR_SOURCE).toContain("import CommentThreads from '../collab/CommentThreads'");
     expect(EDITOR_SOURCE).toContain('<CommentThreads');
     expect(EDITOR_SOURCE).toContain('data-comment-id');
     expect(EDITOR_SOURCE).toContain('comment-marker');
@@ -347,15 +333,15 @@ describe('Editor collaboration wiring (N86 / N87)', () => {
   it('gives a read-only session no posting entry', () => {
     // The creation entry only exists for a connected writer; the panel is a
     // viewer and its composer/resolve controls are disabled by the role.
-    expect(EDITOR_SOURCE).toContain("collabRole === 'write'");
-    expect(EDITOR_SOURCE).toContain('{#if collabCanComment}');
+    expect(EDITOR_SOURCE).toContain("collabSession?.role === 'write'");
+    expect(EDITOR_SOURCE).toContain('{collabCanComment &&');
     expect(EDITOR_SOURCE).toContain("session.role === 'read'");
     expect(EDITOR_SOURCE).toContain('editable: () => false');
     expect(EDITOR_SOURCE).toContain("collabRole === 'read'");
   });
 
   it('folds a remote document in place and keeps peer carets anchored to its text', () => {
-    expect(EDITOR_SOURCE).toContain('export function applyRemoteDocument');
+    expect(EDITOR_SOURCE).toContain('function applyRemoteDocument');
     expect(EDITOR_SOURCE).toContain('docRemapper(before, doc)');
     expect(EDITOR_SOURCE).toContain('collabBridge.applyRemoteUpdate');
     expect(EDITOR_SOURCE).toContain('applyLocalMapping(map)');
@@ -393,7 +379,7 @@ describe('comment author-only actions (N89)', () => {
   });
 
   it('hands the session identity to the panel and offers resolve/delete only there', () => {
-    expect(EDITOR_SOURCE).toContain('collabSession ? collabSession.displayName');
+    expect(EDITOR_SOURCE).toContain('collabSession?.displayName');
     expect(EDITOR_SOURCE).toContain('selfAuthor={collabSelfAuthor}');
     expect(EDITOR_SOURCE).toContain('collabSession?.deleteComment(commentId)');
     // Roots: resolve and delete sit behind the ownership check, reply does not.
@@ -490,18 +476,13 @@ async function mountMap(
 ): Promise<{ fake: InstanceType<typeof mindmapFake.FakeMindMap> }> {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const instance = mount(MindMap as never, {
-    target,
-    props: {
-      markdown,
-      readonly: hasBodyBeyondHeadings(markdown),
-      onchange,
-    } as never,
-  });
-  flushSync();
+  const instance = createRoot(target);
+  flushSync(() => instance.render(createElement(MindMap, {
+    markdown, readonly: hasBodyBeyondHeadings(markdown), onchange,
+  })));
   mountedMaps.push({
     destroy: () => {
-      unmount(instance);
+      instance.unmount();
       target.remove();
     },
   });
@@ -533,7 +514,7 @@ describe('AppShell read-only mind map data safety (N81)', () => {
     // channel: the note's bytes must be untouched.
     fake.data = { data: { text: '被改掉的标题' }, children: [] };
     fake.emit('data_change');
-    flushSync();
+    flushSync(() => {});
 
     expect(hostWriteback).not.toHaveBeenCalled();
     expect(storedBody).toBe(markdown);
@@ -552,7 +533,7 @@ describe('AppShell read-only mind map data safety (N81)', () => {
     // initial snapshot, so the `data_change` handler really runs.
     fake.data = { data: { text: '一改' }, children: [] };
     fake.emit('data_change');
-    flushSync();
+    flushSync(() => {});
 
     expect(hostWriteback).toHaveBeenCalledTimes(1);
     expect(typeof hostWriteback.mock.calls[0]?.[0]).toBe('string');

@@ -2,7 +2,7 @@
  * Presentation rules for the sync status widget (N30).
  *
  * Kept free of Svelte and Tauri so the five phases, their labels/tones and the
- * tooltip wording are unit-tested without a WebView. `SyncStatus.svelte` is a
+ * tooltip wording are unit-tested without a WebView. SyncSettings is a
  * thin binding over this module.
  *
  * The five phases must stay visibly distinct even for a colour-blind user:

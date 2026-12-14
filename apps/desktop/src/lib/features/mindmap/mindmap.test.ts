@@ -195,7 +195,7 @@ describe('buildThemeConfig', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('MindMap readonly mode', () => {
-  const componentSource = readFileSync(join(here, 'MindMap.svelte'), 'utf8');
+  const componentSource = readFileSync(join(here, 'MindMap.tsx'), 'utf8');
 
   it('accepts a readonly prop and forwards it to the library', () => {
     expect(componentSource).toContain('readonly');
@@ -210,7 +210,7 @@ describe('MindMap readonly mode', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('lazy loading', () => {
-  const componentSource = readFileSync(join(here, 'MindMap.svelte'), 'utf8');
+  const componentSource = readFileSync(join(here, 'MindMap.tsx'), 'utf8');
 
   it('loads simple-mind-map (and plugins) via dynamic import()', () => {
     expect(componentSource).toMatch(/import\(\s*['"]simple-mind-map['"]\s*\)/);

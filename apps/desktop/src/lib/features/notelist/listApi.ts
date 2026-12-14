@@ -47,7 +47,7 @@ export function createNoteListApi(): NoteListApi {
       return unwrap(await commands.listNotesPage(dbPath, page));
     },
     async createNote(dbPath, parentId, title, content) {
-      return unwrap(await commands.createNote(dbPath, parentId, title, content));
+      return unwrap(await commands.createNote(dbPath, parentId, title, content, 'text'));
     },
     async updateNoteTitle(dbPath, id, title) {
       return unwrap(await commands.updateNoteTitle(dbPath, id, title));

@@ -144,6 +144,12 @@ pub(crate) fn manifest_doc_id(user_id: &str) -> String {
 /// `expectedMtime`; it changes on every save so a stale editor conflicts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ManifestEntry {
+    #[serde(default)]
+    pub parent_id: i64,
+    #[serde(default)]
+    pub note_type: String,
+    #[serde(default)]
+    pub sort: Option<i64>,
     pub id: u64,
     pub title: String,
     pub created_at: i64,
@@ -173,9 +179,35 @@ impl ManifestEntry {
     }
 }
 
+// Folder ids are negative to keep them disjoint from CRDT note ids.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WebFolder {
+    id: i64,
+    title: String,
+    parent_id: i64,
+    sort: i64,
+    created_at: i64,
+}
+
+impl WebFolder {
+    fn view(&self) -> Value {
+        let time = iso_from_unix_ms(self.created_at.saturating_mul(1000));
+        json!({
+            "id": self.id, "uid": format!("web-folder-{}", self.id),
+            "parent_id": self.parent_id, "node_type": "folder", "title": self.title,
+            "icon": null, "sort": self.sort, "created_at": time, "updated_at": time,
+            "deleted": false
+        })
+    }
+}
+
 /// The whole catalogue.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct VaultManifest {
+    #[serde(default)]
+    folders: Vec<WebFolder>,
+    #[serde(default)]
+    last_folder: i64,
     #[serde(default)]
     pub next_id: u64,
     #[serde(default)]
@@ -183,6 +215,38 @@ pub(crate) struct VaultManifest {
 }
 
 impl VaultManifest {
+    fn validate_parent(&self, mut parent: i64, moving: Option<i64>) -> Result<(), RpcError> {
+        for _ in 0..=self.folders.len() {
+            if parent == 0 { return Ok(()); }
+            if Some(parent) == moving { break; }
+            parent = self.folders.iter().find(|f| f.id == parent)
+                .ok_or_else(|| RpcError::invalid("上级必须是文件夹"))?.parent_id;
+        }
+        Err(RpcError::invalid("不能移动到自身或子目录"))
+    }
+
+    fn append_tree(&self, tree: &mut Vec<Value>) {
+        let mut children = std::collections::HashMap::<i64, Vec<Value>>::new();
+        for folder in &self.folders {
+            children.entry(folder.parent_id).or_default().push(folder.view());
+        }
+        for note in &self.notes {
+            children.entry(note.parent_id).or_default().push(node_view(note));
+        }
+        let mut stack = vec![(0_i64, 0_usize, Value::Null)];
+        while let Some((id, depth, node)) = stack.pop() {
+            if id != 0 { tree.push(json!({ "node": node, "depth": depth })); }
+            if let Some(mut rows) = children.remove(&id) {
+                rows.sort_by_key(|row| (row["sort"].as_i64(), row["id"].as_i64()));
+                for row in rows.into_iter().rev() {
+                    if let Some(child) = row["id"].as_i64() {
+                        stack.push((child, depth + 1, row));
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn entry(&self, id: u64) -> Option<&ManifestEntry> {
         self.notes.iter().find(|entry| entry.id == id)
     }
@@ -216,6 +280,9 @@ impl VaultManifest {
                 entry.body_hash = body_hash;
             }
             None => self.notes.push(ManifestEntry {
+                parent_id: 0,
+                note_type: "text".into(),
+                sort: None,
                 id,
                 title,
                 created_at,
@@ -380,11 +447,11 @@ fn node_view(entry: &ManifestEntry) -> Value {
     json!({
         "id": entry.id,
         "uid": format!("web-note-{}", entry.id),
-        "parent_id": 0,
+        "parent_id": entry.parent_id,
         "node_type": "note",
         "title": entry.title,
         "icon": null,
-        "sort": entry.id,
+        "sort": entry.sort.unwrap_or(entry.id as i64),
         "created_at": created,
         "updated_at": updated,
         "deleted": false,
@@ -397,9 +464,9 @@ fn summary_view(entry: &ManifestEntry) -> Value {
     json!({
         "id": entry.id,
         "uid": format!("web-note-{}", entry.id),
-        "parent_id": 0,
+        "parent_id": entry.parent_id,
         "title": entry.title,
-        "sort": entry.id,
+        "sort": entry.sort.unwrap_or(entry.id as i64),
         "created_at": created,
         "updated_at": updated,
     })
@@ -740,9 +807,7 @@ async fn dispatch(
                 "depth": 0,
             });
             let mut tree = vec![root];
-            for entry in sorted_entries(&manifest, "updated", true) {
-                tree.push(json!({ "node": node_view(&entry), "depth": 1 }));
-            }
+            manifest.append_tree(&mut tree);
             Ok(Value::Array(tree))
         }
         "list_notes" => {
@@ -841,6 +906,48 @@ async fn dispatch(
             Ok(note_dto(state, user_id, &manifest, &entry))
         }
         "create_note" | "create_node" => create_note(state, user_id, args, command),
+        "rename_node" | "move_node" | "reorder_node" => {
+            let id = args["id"].as_i64().ok_or_else(|| RpcError::invalid("id is required"))?;
+            let _guard = manifest_guard();
+            let mut manifest = read_manifest(state, user_id);
+            let parent = parent_arg(args, "newParentId")?;
+            let title = arg_str(args, "title").unwrap_or("").trim();
+            let sort = args["newSort"].as_i64().unwrap_or_default();
+            if command == "move_node" { manifest.validate_parent(parent, Some(id))?; }
+            if command == "rename_node" && title.is_empty() { return Err(RpcError::invalid("名称不能为空")); }
+            let node = if id < 0 {
+                let folder = manifest.folders.iter_mut().find(|f| f.id == id)
+                    .ok_or_else(|| RpcError::not_found("找不到文件夹"))?;
+                match command {
+                    "rename_node" => folder.title = title.to_owned(),
+                    "move_node" => folder.parent_id = parent,
+                    _ => folder.sort = sort,
+                }
+                folder.view()
+            } else {
+                let note = manifest.entry_mut(id as u64).ok_or_else(|| RpcError::not_found("找不到笔记"))?;
+                match command {
+                    "rename_node" => note.title = title.to_owned(),
+                    "move_node" => note.parent_id = parent,
+                    _ => note.sort = Some(sort),
+                }
+                node_view(note)
+            };
+            write_manifest(state, user_id, &manifest);
+            Ok(node)
+        }
+        "delete_node" | "trash_node" if args["id"].as_i64().is_some_and(|id| id < 0) => {
+            let id = args["id"].as_i64().unwrap_or_default();
+            let _guard = manifest_guard();
+            let mut manifest = read_manifest(state, user_id);
+            if manifest.notes.iter().any(|n| n.parent_id == id) ||
+               manifest.folders.iter().any(|f| f.parent_id == id) {
+                return Err(RpcError::invalid("请先移出文件夹中的内容"));
+            }
+            manifest.folders.retain(|f| f.id != id);
+            write_manifest(state, user_id, &manifest);
+            Ok(Value::Bool(true))
+        }
         "delete_node" | "trash_node" => {
             let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
             let _guard = manifest_guard();
@@ -852,30 +959,31 @@ async fn dispatch(
             Ok(Value::Bool(true))
         }
         "note_directory" => Ok(Value::String("notes".to_string())),
-        "get_note_type" => Ok(Value::String("text".to_string())),
-        "set_note_type" => {
+        "get_note_type" | "set_note_type" => {
             let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
-            let to = arg_str(args, "noteType").unwrap_or("text").to_string();
             let _guard = manifest_guard();
-            let manifest = read_manifest(state, user_id);
-            let entry = manifest
-                .entry(id)
-                .cloned()
-                .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+            let mut manifest = read_manifest(state, user_id);
+            let entry = manifest.entry_mut(id).ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+            let from = if entry.note_type.is_empty() { "text".to_owned() } else { entry.note_type.clone() };
+            if command == "get_note_type" { return Ok(Value::String(from)); }
+            let to = requested_kind(args)?;
+            entry.note_type = to.to_owned();
+            let updated = entry.clone();
+            write_manifest(state, user_id, &manifest);
             Ok(json!({
-                "from": "text",
+                "from": from,
                 "to": to,
                 "warnings": [],
-                "note": note_dto(state, user_id, &manifest, &entry),
+                "note": note_dto(state, user_id, &manifest, &updated),
             }))
         }
         "capture_note" => {
             let text = arg_str(args, "text").unwrap_or("");
-            create_note_with_body(state, user_id, title_from_markdown(text), text)
+            create_note_with_body(state, user_id, title_from_markdown(text), text, "text", 0)
         }
         "open_daily_note" => {
             let title = format!("日记 {}", arg_str(args, "date").unwrap_or(""));
-            let value = create_note_with_body(state, user_id, title, "")?;
+            let value = create_note_with_body(state, user_id, title, "", "text", 0)?;
             value
                 .get("node")
                 .and_then(|node| node.get("id"))
@@ -1098,24 +1206,44 @@ fn write_note_value(
 }
 
 /// Build a note DTO for a freshly created note.
+fn requested_kind(args: &Value) -> Result<&str, RpcError> {
+    match arg_str(args, "noteType").unwrap_or("text") {
+        kind @ ("text" | "task" | "board" | "table" | "whiteboard") => Ok(kind),
+        _ => Err(RpcError::invalid("未知笔记类型")),
+    }
+}
+
+fn parent_arg(args: &Value, key: &str) -> Result<i64, RpcError> {
+    if args[key].is_null() { return Ok(0); }
+    args[key].as_i64().ok_or_else(|| RpcError::invalid("文件夹编号无效"))
+}
+
 fn create_note(
     state: &Arc<AppState>,
     user_id: &str,
     args: &Value,
     command: &str,
 ) -> Result<Value, RpcError> {
-    let node_type = arg_str(args, "nodeType").unwrap_or("note");
-    if node_type == "folder" {
-        return Err(RpcError {
-            code: "INVALID_QUERY",
-            message: "浏览器端暂不支持文件夹；所有笔记平铺在列表中。".to_string(),
-            detail: None,
-        });
+    let parent_id = parent_arg(args, "parentId")?;
+    let title = arg_str(args, "title").unwrap_or("无标题笔记").trim().to_owned();
+    if title.is_empty() { return Err(RpcError::invalid("名称不能为空")); }
+    if command == "create_node" && arg_str(args, "nodeType") == Some("folder") {
+        let _guard = manifest_guard();
+        let mut manifest = read_manifest(state, user_id);
+        manifest.validate_parent(parent_id, None)?;
+        manifest.last_folder -= 1;
+        let folder = WebFolder {
+            id: manifest.last_folder, title, parent_id,
+            sort: manifest.folders.len() as i64, created_at: now_unix(),
+        };
+        let view = folder.view();
+        manifest.folders.push(folder);
+        write_manifest(state, user_id, &manifest);
+        return Ok(view);
     }
-    let title = arg_str(args, "title").unwrap_or("无标题笔记").to_string();
     let content = arg_str(args, "content").unwrap_or("");
-    let _ = command;
-    create_note_with_body(state, user_id, title, content)
+    let value = create_note_with_body(state, user_id, title, content, requested_kind(args)?, parent_id)?;
+    if command == "create_node" { Ok(value["node"].clone()) } else { Ok(value) }
 }
 
 /// Allocate the next note id and store an empty (or provided) body.
@@ -1133,11 +1261,14 @@ fn create_note_with_body(
     user_id: &str,
     title: String,
     content: &str,
+    kind: &str,
+    parent_id: i64,
 ) -> Result<Value, RpcError> {
     let now = now_unix();
     let id = {
         let _guard = manifest_guard();
         let mut manifest = read_manifest(state, user_id);
+        manifest.validate_parent(parent_id, None)?;
         let id = state
             .store
             .max_note_id()
@@ -1149,6 +1280,10 @@ fn create_note_with_body(
         // and so an empty-bodied note still has a catalogue entry (the hook only
         // fires for a genuine body change).
         manifest.record(id, title.clone(), now, now, version_for(1, id), 1, String::new());
+        if let Some(row) = manifest.entry_mut(id) {
+            row.note_type = kind.to_owned();
+            row.parent_id = parent_id;
+        }
         write_manifest(state, user_id, &manifest);
         id
     };

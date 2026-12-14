@@ -19,6 +19,10 @@ export interface IconDefinition {
 }
 
 export const ICONS = {
+  home: { paths: ['M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z'] },
+  columns: { paths: ['M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM10 4v16'] },
+  focus: { paths: ['M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5'] },
+  command: { paths: ['M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3Z'] },
   menu: { paths: ['M4 6h16M4 12h16M4 18h16'] },
   search: {
     paths: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z', 'M20 20l-4.34-4.34'],

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::block::{replace_blocks, BlockInput, SaveBlocksError};
 use crate::db::{self, Block, Node};
+use crate::db::node_type::NoteType;
 use crate::tree::{TreeError, TreeResult};
 
 /// A note and its ordered content blocks.
@@ -116,8 +117,19 @@ pub fn create_note(
     title: &str,
     content: Option<&str>,
 ) -> TreeResult<Note> {
+    create_typed_note(conn, parent_id, title, content, NoteType::Text)
+}
+
+/// Persist the kind in the initial insert. No conversion or intermediate note.
+pub fn create_typed_note(
+    conn: &Connection,
+    parent_id: Option<i64>,
+    title: &str,
+    content: Option<&str>,
+    kind: NoteType,
+) -> TreeResult<Note> {
     if let Some(parent) = parent_id {
-        crate::tree::get_node(conn, parent)?;
+        crate::tree::require_folder(conn, parent)?;
     }
     let title = title.trim();
     if title.is_empty() {
@@ -134,9 +146,9 @@ pub fn create_note(
 
     let tx = conn.unchecked_transaction()?;
     tx.execute(
-        "INSERT INTO nodes (uid, parent_id, type, title, sort) \
-         VALUES (?1, ?2, 'note', ?3, ?4)",
-        params![node_uid, parent_id, title, sort],
+        "INSERT INTO nodes (uid, parent_id, type, title, sort, note_type) \
+         VALUES (?1, ?2, 'note', ?3, ?4, ?5)",
+        params![node_uid, parent_id, title, sort, kind.as_str()],
     )?;
     let node_id = tx.last_insert_rowid();
     tx.execute(

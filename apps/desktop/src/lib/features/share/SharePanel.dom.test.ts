@@ -1,32 +1,8 @@
-/**
- * Share panel integration (N38).
- *
- * Mounts the real `SharePanel.svelte` over a fake `ShareApi` and drives it with
- * DOM events: generate + copy a link, change permission/expiry in place, and
- * revoke through the two-step confirmation. The server's own enforcement is
- * covered by the Rust tests; this file pins the UI-to-API wiring and the
- * one-time-copy behaviour.
- */
-// Vitest resolves bare `svelte` through its server entry, where lifecycle
-// hooks and `mount` are unavailable. Point the component's own `svelte` import
-// at the client runtime so it mounts for real in jsdom.
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-// The compiler prepends this side-effect import; its server entry is a no-op,
-// so point it at the client one that installs the DOM operations.
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
-
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-import ShareButton from './ShareButton.svelte';
-import SharePanel from './SharePanel.svelte';
+import SharePanel, { ShareButton } from './SharePanel';
 import { buildSnapshotLink, type IssuedShare, type ShareSummary } from './shareModel';
 
 const NOW = 1_700_000_000;
@@ -90,61 +66,27 @@ afterEach(() => {
   }
 });
 
-async function mountPanel(overrides: Record<string, unknown> = {}): Promise<Harness> {
+function renderShare(Component: typeof SharePanel, overrides: Record<string, unknown>): Harness {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const instance = mount(SharePanel as never, {
-    target,
-    props: {
-      docId: DOC_ID,
-      noteTitle: '测试笔记',
-      api,
-      serverUrl: 'ws://127.0.0.1:8787',
-      now: () => NOW,
-      clipboard,
-      ...overrides,
-    } as never,
-  });
-  flushSync();
-  const harness: Harness = {
-    target,
-    destroy: () => {
-      unmount(instance);
-      target.remove();
-    },
-  };
+  const root = createRoot(target);
+  flushSync(() => root.render(createElement(Component, {
+    docId: DOC_ID, noteTitle: '测试笔记', api, serverUrl: 'ws://127.0.0.1:8787',
+    now: () => NOW, clipboard, ...overrides,
+  })));
+  const harness = { target, destroy: () => { root.unmount(); target.remove(); } };
   mounted.push(harness);
-  await vi.waitFor(() => {
-    expect(target.querySelector('select[aria-label="修改权限"]')).not.toBeNull();
-  });
   return harness;
 }
 
-async function mountButton(overrides: Record<string, unknown> = {}): Promise<Harness> {
-  const target = document.createElement('div');
-  document.body.appendChild(target);
-  const instance = mount(ShareButton as never, {
-    target,
-    props: {
-      docId: DOC_ID,
-      noteTitle: '测试笔记',
-      api,
-      serverUrl: 'ws://127.0.0.1:8787',
-      now: () => NOW,
-      clipboard,
-      ...overrides,
-    } as never,
-  });
-  flushSync();
-  const harness: Harness = {
-    target,
-    destroy: () => {
-      unmount(instance);
-      target.remove();
-    },
-  };
-  mounted.push(harness);
+async function mountPanel(overrides: Record<string, unknown> = {}) {
+  const harness = renderShare(SharePanel, overrides);
+  await vi.waitFor(() => expect(harness.target.querySelector('select[aria-label="修改权限"]')).not.toBeNull());
   return harness;
+}
+
+function mountButton(overrides: Record<string, unknown> = {}) {
+  return renderShare(ShareButton, overrides);
 }
 
 function buttonByText(target: HTMLElement, text: string): HTMLButtonElement {
@@ -222,6 +164,7 @@ describe('SharePanel', () => {
       permission: 'write',
       expires_at: NOW + 3_600,
     });
+    await vi.waitFor(() => expect(selectByLabel(target, '修改有效期').disabled).toBe(false));
     choose(selectByLabel(target, '修改有效期'), '0');
     await vi.waitFor(() => {
       expect(api.update).toHaveBeenCalledWith(existing.share_id, { expiresInSecs: 3_600 });

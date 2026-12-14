@@ -1,0 +1,44 @@
+.note-view {
+  overflow: auto;
+  font-size: 14px;
+  color: var(--color-text);
+  border-radius: var(--radius-card);
+}
+.note-view :is(p, small, h3, thead) { color: var(--color-text-muted); }
+.note-view table { width: 100%; border-collapse: collapse; }
+.note-view :is(th, td, li) {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--color-border);
+  text-align: left;
+  white-space: nowrap;
+}
+.note-view thead { background: var(--color-surface-muted); }
+.note-view :is(h3, li) { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.note-view h3 { font-size: 13px; margin: 4px 6px 10px; }
+.note-view[data-view=board] { display: flex; align-items: start; gap: 14px; }
+.note-view[data-view=board] section {
+  flex: 0 0 240px;
+  padding: 10px;
+  border-radius: var(--radius-card);
+  background: var(--color-surface-muted);
+}
+.note-view[data-view=board] li {
+  background: var(--color-surface);
+  margin-top: 8px;
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.note-view[data-view=calendar] section {
+  display: grid;
+  grid-template-columns: minmax(90px, 25%) 1fr;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+.note-view[data-view=calendar] ul { display: flex; flex-wrap: wrap; gap: 8px; }
+.note-view[data-view=calendar] li {
+  background: var(--color-accent-soft);
+  border-radius: 8px;
+  border: none;
+  padding: 5px 10px;
+}

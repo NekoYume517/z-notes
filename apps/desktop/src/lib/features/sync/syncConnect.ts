@@ -2,7 +2,7 @@
  * Connection-form logic for the sync settings dialog (N83).
  *
  * Kept free of Svelte and Tauri so the validation rules are unit-tested without
- * a WebView. `SyncConnectDialog.svelte` is a thin binding over this module.
+ * a WebView. SyncSettings uses these rules before opening a session.
  *
  * The server only accepts `ws://` / `wss://` URLs, so a typo is caught before a
  * session is started and the previous configuration is left alone. The token is

@@ -128,6 +128,60 @@ fn collect_children(
     }
 }
 
+/// Older clients allowed a note to own children. Promote only those children
+/// to the nearest live folder, keeping the original links for recovery.
+/// This runs once per vault open, never during ordinary tree reads.
+pub fn repair_note_parents(conn: &Connection) -> TreeResult<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let legacy = {
+        let mut stmt = tx.prepare(
+            "SELECT n.id, n.uid, n.parent_id FROM nodes n JOIN nodes p ON p.id=n.parent_id
+             WHERE n.deleted=0 AND p.type <> 'folder'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !legacy.is_empty() {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS legacy_note_parents (
+                uid TEXT PRIMARY KEY, original_parent_id INTEGER NOT NULL
+            )",
+        )?;
+        for (id, uid, old) in &legacy {
+            let mut seen = std::collections::HashSet::from([*id]);
+            let mut parent = Some(*old);
+            while let Some(candidate) = parent {
+                if !seen.insert(candidate) {
+                    parent = None;
+                    break;
+                }
+                match db::get_node(&tx, candidate)? {
+                    Some(n) if n.node_type == "folder" && !n.deleted => break,
+                    Some(n) => parent = n.parent_id,
+                    None => parent = None,
+                }
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO legacy_note_parents VALUES (?1, ?2)",
+                params![uid, old],
+            )?;
+            tx.execute("UPDATE nodes SET parent_id=?1 WHERE id=?2", params![parent, id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(legacy.len())
+}
+
+/// Notes are leaves, including when the caller bypasses the explorer.
+pub(crate) fn require_folder(conn: &Connection, id: i64) -> TreeResult<()> {
+    if get_node(conn, id)?.node_type != "folder" {
+        return Err(TreeError::Invalid("parent must be a folder".into()));
+    }
+    Ok(())
+}
+
 /// Create a node under `parent_id` (`None` for a root) and return it.
 ///
 /// The new node is appended after its existing siblings. An empty `node_type`
@@ -143,7 +197,7 @@ pub fn create_node(
         return Err(TreeError::Invalid("node type must not be empty".into()));
     }
     if let Some(parent) = parent_id {
-        get_node(conn, parent)?;
+        require_folder(conn, parent)?;
     }
     let sort = next_sibling_sort(conn, parent_id)?;
     let uid = db::new_uid();
@@ -182,7 +236,7 @@ pub fn move_node(
         ));
     }
     if let Some(parent) = new_parent_id {
-        get_node(conn, parent)?;
+        require_folder(conn, parent)?;
         if is_descendant(conn, id, parent)? {
             return Err(TreeError::Invalid(
                 "cannot move a node into one of its own descendants".into(),

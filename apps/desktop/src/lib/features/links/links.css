@@ -1,0 +1,15 @@
+.backlinks { overflow: auto; height: 100%; padding: 14px; }
+.backlinks header { display: flex; justify-content: space-between; font-weight: 600; }
+.backlinks small { display: block; color: var(--color-text-muted); }
+.backlinks button, .link-completer button { width: 100%; text-align: left; padding: 10px; border-radius: 9px; }
+.backlinks button:hover, .link-completer [aria-selected=true] { background: var(--color-accent-soft); }
+.link-completer { position: relative; }
+.link-completer textarea { width: 100%; background: var(--color-surface); }
+.link-completer ul, .backlinks .hover-card {
+  padding: 10px;
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+  background: var(--color-surface);
+  overflow-wrap: anywhere;
+}
+.link-completer ul { position: absolute; inset: 100% 0 auto; z-index: var(--z-overlay); }

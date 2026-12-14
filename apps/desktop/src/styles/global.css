@@ -1,4 +1,5 @@
 @import '../lib/design/tokens.css';
+@import './motion.css';
 
 /*
  * Global baseline. Tokens own the palette, spacing, radius and motion scales;

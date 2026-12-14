@@ -214,13 +214,17 @@ pub fn create_note(
     parent_id: Option<i32>,
     title: String,
     content: Option<String>,
+    note_type: Option<String>,
 ) -> Result<NoteDto, AppError> {
     let conn = open_db(&db_path).map_err(map_open_error)?;
-    core_note::create_note(
+    let kind = znotes_core::db::node_type::NoteType::parse(note_type.as_deref().unwrap_or("text"))
+        .map_err(super::notetype::map_note_type_error)?;
+    core_note::create_typed_note(
         &conn,
         parent_id.map(i64::from),
         &title,
         content.as_deref(),
+        kind,
     )
     .map(NoteDto::from)
     .map_err(map_tree_error)

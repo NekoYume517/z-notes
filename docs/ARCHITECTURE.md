@@ -31,9 +31,9 @@ Z-Notes 是一个 **local-first、文件即数据** 的桌面笔记应用。它�
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ Renderer (Svelte 5 + TS, strict)                             │
+│ Renderer (React 19 + TS, strict)                             │
 │  shell / explorer / notelist / editor / search / palette     │
-│  stores(runes) ── ipc(tauri-specta generated) ──┐            │
+│  stores(ExternalStore) ── ipc(tauri-specta generated) ──┐    │
 └─────────────────────────────────────────────────┼────────────┘
                                                   │ postMessage / IPC
 ┌─────────────────────────────────────────────────┼────────────┐
@@ -576,7 +576,7 @@ pub fn list_notes(db: &Connection, f: &ListFilter, cursor: Option<i64>, limit: u
 | 决策 | 理由 |
 |---|---|
 | Tauri 2 而非 Electron | 安装包 ~3.2MB vs ~60MB；复用系统 WebView2 |
-| Svelte 5 而非 Solid | runtime 差距 <5KB gzip，生态与编译器成熟度更高；runes 满足 signals 要求 |
+| React 19（N96 起） | 桌面与网页共用一套组件，避免双端分叉；自研 ExternalStore 满足细粒度订阅，无需额外状态库；首屏实测 83.5KB gzip，在 150KB 预算内 |
 | ProseMirror 原生而非 Tiptap | 省 25–35KB gzip，Markdown 往返完全可控 |
 | SQLite FTS5 双索引 | 中文子串检索刚需；索引可重建，代价可接受 |
 | 索引库与文件分离 | 满足 I1；支持 Git/外部编辑器 |

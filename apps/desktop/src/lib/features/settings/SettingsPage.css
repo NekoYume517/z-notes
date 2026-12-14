@@ -1,0 +1,72 @@
+.settings-page {
+  height: 100%;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: clamp(16px, 4vw, 48px);
+  color: var(--text);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.settings-page > :is(header, nav, section, p) { max-width: 720px; margin: 0 auto 20px; }
+.settings-page :is(h1, h2, p) { margin-block: 0; }
+.settings-page h1 { font-size: 26px; }
+.settings-page h2 { font-size: 18px; }
+.settings-page small { display: block; color: var(--text-muted); line-height: 1.6; font-size: 13px; }
+.settings-page [role="alert"] { color: var(--color-danger, #d34242); }
+.settings-page .settings-row, .settings-page nav, .settings-page .settings-actions {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.settings-page .settings-row { justify-content: space-between; }
+.settings-page nav { gap: 4px; }
+.settings-page button {
+  padding: 8px 13px; border-radius: 9px; color: var(--text-muted); min-height: 36px;
+  transition: background-color 140ms, color 140ms;
+}
+.settings-page button:hover { background: var(--bg-card-hover); color: var(--text); }
+.settings-page button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
+.settings-page button.settings-primary { color: var(--on-accent); background: var(--accent); padding-inline: 24px; }
+.settings-page button.settings-primary:hover { filter: brightness(1.1); }
+.settings-page button.settings-danger { color: var(--color-danger, #d34242); }
+.settings-page button:disabled { opacity: .55; cursor: default; }
+.settings-page section:not([hidden]), .settings-page dialog {
+  padding: clamp(16px, 3vw, 28px); border: 1px solid var(--border);
+  background: var(--bg-card); color: inherit; border-radius: 16px;
+}
+.settings-page section:not([hidden]), .settings-page .settings-form, .settings-page .sync-settings {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 16px;
+}
+.settings-page button { justify-self: start; }
+.settings-page dialog { max-width: min(400px, 90vw); margin: auto; }
+.settings-page dialog p { margin: 16px 0; }
+.settings-page dialog::backdrop { background: var(--scrim); }
+.settings-page label { display: grid; gap: 7px; min-width: 0; }
+.settings-page input { min-width: 0; width: 100%; accent-color: var(--accent); }
+.settings-page input:not([type=range]) {
+  border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+  color: var(--text); background: var(--bg); box-sizing: border-box;
+}
+.settings-page input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.settings-page .theme-options { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
+.settings-page .theme-options button { width: 100%; border: 1px solid var(--border); padding: 7px; font-size: 13px; }
+.settings-page .theme-options button[aria-pressed=true] { border-color: var(--accent); }
+.theme-options [data-mode] { display: block; position: relative; height: 68px; border-radius: 6px; background: #fafafa; margin-bottom: 8px; border: 1px solid var(--border); }
+.theme-options [data-mode=dark] { background: #222; }
+.theme-options [data-mode=system] { background: linear-gradient(115deg,#fafafa 50%,#222 50%); }
+.theme-options [data-mode]::after { content: ''; position: absolute; inset: 26% 20% auto; height: 5px; background: #888; border-radius: 4px; box-shadow: 0 12px #9999, 0 24px #9999; }
+.settings-page .sync-settings { border-top: 1px solid var(--border); padding-top: 16px; gap: 10px; }
+.sync-settings .sync-state { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); }
+.sync-state svg { flex: none; }
+.sync-state[data-tone=ok] { color: var(--color-success, #18805c); }
+.sync-state[data-tone=busy] { color: var(--accent); }
+.sync-state[data-tone=danger] { color: var(--color-danger, #d34242); }
+.settings-page .advanced-toggle { display: flex; align-items: center; gap: 8px; padding-inline: 0; color: var(--accent); }
+.advanced-toggle span { display: inline-block; font-size: 19px; line-height: 1; }
+.advanced-toggle[aria-expanded=true] span { transform: rotate(90deg); }
+@media (prefers-reduced-motion: no-preference) {
+  .sync-state .turn { animation: settings-turn 1s linear infinite; }
+  .advanced-toggle span { transition: transform 160ms ease-out; }
+  .settings-page section:not([hidden]), .sync-settings form { animation: settings-enter 170ms ease-out; }
+}
+@keyframes settings-turn { to { transform: rotate(1turn); } }
+@keyframes settings-enter { from { opacity: 0; transform: translateY(4px); } }
+@media (max-width: 520px) { .settings-page nav button { padding-inline: 9px; } }

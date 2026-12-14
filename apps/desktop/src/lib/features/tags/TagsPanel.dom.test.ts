@@ -1,29 +1,6 @@
-/**
- * Tags panel integration (N66).
- *
- * Mounts the real `TagsPanel.svelte` over a fake `TagsApi` and drives the
- * in-app dialogs through actual DOM events:
- *
- * * creating a tag with the default "no colour" choice still creates it;
- * * a custom colour outside the fixed palette reaches the backend as-is;
- * * renaming a tag sends the old and new paths.
- *
- * The framework-free tag-tree helpers have their own tests in `tagTree.test.ts`;
- * this file pins the component-to-dialog-to-API wiring.
- */
-// Vitest resolves bare `svelte` through its server entry, where lifecycle
-// hooks and `mount` are unavailable. Point the component's own `svelte` import
-// at the client runtime so it mounts for real in jsdom.
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-// The compiler prepends this side-effect import; its server entry is a no-op,
-// so point it at the client one that installs the DOM operations.
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
+import { createRoot } from 'react-dom/client';
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
 
 const api = vi.hoisted(() => ({
   listTags: vi.fn(),
@@ -38,11 +15,10 @@ const api = vi.hoisted(() => ({
 
 vi.mock('./tagsApi', () => ({ tagsApi: api }));
 
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import TagsPanel from './TagsPanel.svelte';
+import TagsPanel from './TagsPanel';
 import type { TagEntryDto } from '../../ipc/bindings';
 
 const ENTRIES: TagEntryDto[] = [
@@ -74,15 +50,12 @@ afterEach(() => {
 async function mountPanel(): Promise<Harness> {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const instance = mount(TagsPanel as never, {
-    target,
-    props: { dbPath: '/vault.db' } as never,
-  });
-  flushSync();
+  const instance = createRoot(target);
+  flushSync(() => instance.render(createElement(TagsPanel, { dbPath: '/vault.db', onfilter: vi.fn() })));
   const harness: Harness = {
     target,
     destroy: () => {
-      unmount(instance);
+      instance.unmount();
       target.remove();
     },
   };

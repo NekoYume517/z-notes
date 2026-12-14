@@ -19,27 +19,27 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const shell = readFileSync(resolve(here, '../shell/AppShell.svelte'), 'utf8');
+const shell = readFileSync(resolve(here, '../shell/AppShell.tsx'), 'utf8');
 
 describe('AppShell note-type wiring', () => {
   it('renders the real menu in the editor header and the whiteboard header', () => {
-    expect(shell).toContain("import NoteTypeMenu from '../notetypes/NoteTypeMenu.svelte'");
-    expect(shell).toContain('{#snippet noteTypeControl()}');
+    expect(shell).toContain("import NoteTypeMenu from '../notetypes/NoteTypeMenu'");
+    expect(shell).toContain('const noteTypeControl = activeNote &&');
     expect(shell).toContain('<NoteTypeMenu');
     expect(shell).toContain('type={noteType}');
     expect(shell).toContain('blocks={activeNote.blocks}');
-    expect(shell).toContain('onchange={(to, warning) => void handleNoteTypeChange(to, warning)}');
+    expect(shell).toContain('onchange={handleNoteTypeChange}');
     // Rendered in the editor toolbar.
-    expect(shell).toContain('{@render noteTypeControl()}');
+    expect(shell).toContain('{noteTypeControl}');
     // Rendered above the canvas too, so the type stays switchable there.
-    expect(shell).toContain('class="whiteboard-header" role="toolbar" aria-label="笔记类型"');
-    expect(shell).toContain('class="whiteboard-stage"');
+    expect(shell).toContain('className="whiteboard-header" role="toolbar" aria-label="笔记类型"');
+    expect(shell).toContain('className="whiteboard-stage"');
   });
 
   it('reads the stored type when a note opens', () => {
     expect(shell).toContain('const noteTypeApi = createNoteTypeApi()');
     expect(shell).toContain('noteTypeApi.getNoteType(path, noteId)');
-    expect(shell).toContain("noteType = $state<NoteType>('text')");
+    expect(shell).toContain("noteType: NoteType = 'text'");
   });
 
   it('switches through set_note_type and refreshes blocks and the list', () => {

@@ -20,12 +20,12 @@ function read(name: string): string {
 }
 
 describe('OutlinePanel component', () => {
-  const source = read('OutlinePanel.svelte');
+  const source = read('OutlinePanel.tsx');
 
   it('renders the flattened heading tree', () => {
     expect(source).toContain('flattenOutline(items)');
-    expect(source).toMatch(/\{#each rows as row \(row\.item\.id\)\}/);
-    expect(source).toContain('--depth:');
+    expect(source).toContain('key={row.item.id}');
+    expect(source).toContain('row.depth');
   });
 
   it('reports clicks with the heading (whose pos the host scrolls to)', () => {
@@ -35,7 +35,7 @@ describe('OutlinePanel component', () => {
 
   it('marks the active heading for assistive technology', () => {
     expect(source).toContain("aria-current={row.item.id === activeId ? 'location' : undefined}");
-    expect(source).toContain('.entry.active');
+    expect(read('OutlinePanel.css')).toContain('[aria-current=location]');
   });
 
   it('shows an empty state', () => {
@@ -43,12 +43,12 @@ describe('OutlinePanel component', () => {
   });
 
   it('uses a navigation landmark with a label', () => {
-    expect(source).toContain('<nav class="outline" aria-label={ariaLabel}>');
+    expect(source).toContain('<nav className="outline" aria-label={ariaLabel}>');
   });
 });
 
 describe('WordCount component', () => {
-  const source = read('WordCount.svelte');
+  const source = read('WordCount.tsx');
 
   it('shows both totals', () => {
     expect(source).toContain('count.characters');
@@ -64,7 +64,7 @@ describe('WordCount component', () => {
   });
 
   it('notes excluded code blocks only when there are any', () => {
-    expect(source).toContain('{#if count.codeCharacters > 0}');
+    expect(source).toContain('{count.codeCharacters > 0 &&');
     expect(source).toContain('不含代码块');
   });
 });

@@ -1,40 +1,8 @@
-/**
- * Dialog behaviour in a real DOM (N62 rework).
- *
- * Vitest resolves bare `svelte` through its server entry, where `mount` is
- * unavailable, so this file points the component's own `svelte` import at the
- * client runtime (same technique as
- * `features/editor/source/exitContract.test.ts`). The dialog is then mounted
- * and driven through actual DOM events:
- *
- * * IME composition: Enter during, and immediately after, composition must not
- *   commit the pinyin (WebKit reports `isComposing === false` there);
- * * backdrop: a press inside the panel that ends on the backdrop keeps the
- *   draft; only presses that start and end on the backdrop dismiss;
- * * Tab cycles inside the panel, including from the panel itself;
- * * Escape closes, even when focus has left the panel;
- * * focus returns to the trigger on close;
- * * confirm is disabled while a required value is empty.
- */
-// Vitest resolves bare `svelte` through its server entry, where lifecycle
-// hooks and `mount` are unavailable. Point the component's own `svelte` import
-// at the client runtime so it mounts for real in jsdom.
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../node_modules/svelte/src/index-client.js');
-});
-// The compiler prepends this side-effect import; its server entry is a no-op,
-// so point it at the client one that installs the DOM operations.
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../node_modules/svelte/src/internal/init-operations.js');
-});
-
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, unmount } from '../../../node_modules/svelte/src/index-client.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-
-import Dialog from './Dialog.svelte';
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it } from 'vitest';
+import Dialog from './Dialog';
 import { resolvePromptConfig, type PromptDialogConfig } from './promptDialog';
 
 interface Harness {
@@ -55,15 +23,14 @@ function mountDialog(config: PromptDialogConfig): Harness {
   document.body.appendChild(target);
   const confirmed: string[][] = [];
   const cancels: number[] = [];
-  const instance = mount(Dialog as never, {
-    target,
-    props: {
+  const root = createRoot(target);
+  flushSync(() => {
+    root.render(createElement(Dialog, {
       config: resolvePromptConfig(config),
       onconfirm: (value: string, extra: string[]) => confirmed.push([value, ...extra]),
       oncancel: () => cancels.push(Date.now()),
-    } as never,
+    }));
   });
-  flushSync();
 
   let destroyed = false;
   const query = <T extends Element>(selector: string): T =>
@@ -76,7 +43,7 @@ function mountDialog(config: PromptDialogConfig): Harness {
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
-      unmount(instance);
+      root.unmount();
       target.remove();
     },
     panel: () => query<HTMLElement>('[role="dialog"]'),

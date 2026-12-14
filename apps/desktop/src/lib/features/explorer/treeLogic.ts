@@ -72,7 +72,7 @@ export function isDescendant(
 
 export type MoveCheck =
   | { ok: true }
-  | { ok: false; reason: 'self' | 'descendant' };
+  | { ok: false; reason: 'self' | 'descendant' | 'not-folder' };
 
 /** Validate moving `id` under `newParentId` (mirrors the backend rules). */
 export function canMove(
@@ -88,6 +88,9 @@ export function canMove(
   }
   if (isDescendant(entries, id, newParentId)) {
     return { ok: false, reason: 'descendant' };
+  }
+  if (!entries.some(({ node }) => node.id === newParentId && node.node_type === 'folder' && !node.deleted)) {
+    return { ok: false, reason: 'not-folder' };
   }
   return { ok: true };
 }
@@ -139,4 +142,91 @@ export function visibleEntries(
     }
     return true;
   });
+}
+
+/** One vertical guide line in the explorer's tree gutter. */
+export interface TreeGuide {
+  /** Offset from the row's left edge, in CSS pixels. */
+  x: number;
+}
+
+/**
+ * Vertical branch lines for a visible depth-first tree.
+ *
+ * A guide is drawn for an ancestor column while that ancestor still has a
+ * later direct child below the current row — the same rule an ASCII tree uses.
+ * A row's own parent column gets a full-height guide when a later sibling
+ * follows; the component's elbow supplies the corner into the row itself.
+ */
+export function guideColumns(
+  visible: readonly TreeEntryDto[],
+  indent = 18,
+): Map<number, TreeGuide[]> {
+  const byId = new Map(visible.map((entry) => [entry.node.id, entry]));
+  const lastChildIndex = new Map<number | null, number>();
+  visible.forEach((entry, index) => {
+    lastChildIndex.set(entry.node.parent_id ?? null, index);
+  });
+
+  const guides = new Map<number, TreeGuide[]>();
+  visible.forEach((entry, index) => {
+    const columns: TreeGuide[] = [];
+    let ancestorId: number | null = entry.node.parent_id ?? null;
+    let level = entry.depth - 1;
+    while (ancestorId !== null && level >= 0) {
+      const ancestor = byId.get(ancestorId);
+      if (!ancestor) {
+        break;
+      }
+      const continuesBelow = (lastChildIndex.get(ancestor.node.id) ?? -1) > index;
+      if (continuesBelow) {
+        columns.push({ x: level * indent + indent / 2 });
+      }
+      ancestorId = ancestor.node.parent_id ?? null;
+      level -= 1;
+    }
+    guides.set(entry.node.id, columns);
+  });
+  return guides;
+}
+
+/**
+ * A copy of `entries` with the direct children of `parentId` in `order`.
+ *
+ * Descendants stay attached to their parent, so a folder reorder moves its
+ * whole subtree. Unknown ids in `order` are ignored and any sibling missing
+ * from it stays after the ordered block; this keeps a stale preview from
+ * dropping rows.
+ */
+export function reorderSiblings(
+  entries: readonly TreeEntryDto[],
+  parentId: number | null,
+  order: readonly number[],
+): TreeEntryDto[] {
+  const byId = new Map(entries.map((entry) => [entry.node.id, entry]));
+  const rank = new Map(order.map((id, index) => [id, index]));
+  const out: TreeEntryDto[] = [];
+
+  const build = (currentParent: number | null): void => {
+    const children = entries.filter(
+      (entry) => (entry.node.parent_id ?? null) === currentParent,
+    );
+    if (currentParent === parentId) {
+      const fallback = order.length;
+      children.sort(
+        (a, b) =>
+          (rank.get(a.node.id) ?? fallback) - (rank.get(b.node.id) ?? fallback) ||
+          a.node.id - b.node.id,
+      );
+    }
+    for (const child of children) {
+      out.push(child);
+      build(child.node.id);
+    }
+  };
+
+  build(null);
+  return out.length === entries.length && out.every((entry) => byId.has(entry.node.id))
+    ? out
+    : [...entries];
 }

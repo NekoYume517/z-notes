@@ -1,5 +1,6 @@
 {
   "compilerOptions": {
+    "jsx": "react-jsx",
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
@@ -16,5 +17,5 @@
     "forceConsistentCasingInFileNames": true,
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "vite.config.ts"]
+  "include": ["../desktop/src/lib/features/mindmap/simple-mind-map.d.ts", "src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]
 }

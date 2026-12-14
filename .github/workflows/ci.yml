@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 1) lint：前端 svelte-check + Rust fmt/clippy
+  # 1) lint：前端 TypeScript 类型检查 + Rust fmt/clippy
   lint:
     name: lint
     runs-on: ubuntu-24.04
@@ -62,6 +62,9 @@ jobs:
 
       - name: Frontend type/lint check
         run: pnpm check
+
+      - name: Web client type check
+        run: pnpm --filter @znotes/web check
 
       - name: Rust format check
         run: cargo fmt --all -- --check
@@ -113,6 +116,14 @@ jobs:
 
       - name: Frontend tests
         run: pnpm --filter @znotes/desktop test
+
+      # 网页端与桌面端共用界面代码，但走各自的构建与桥接层；
+      # 这里同时跑网页端的单元测试和构建（含首屏体积门禁）。
+      - name: Web client tests
+        run: pnpm --filter @znotes/web test
+
+      - name: Web client build
+        run: pnpm --filter @znotes/web build
 
       # scripts/*.test.mjs 用 node:test 覆盖体积门禁脚本（递归查找、--require-installer
       # 语义、setup/installer 优先、深度上限）。不依赖构建产物，几秒内跑完。

@@ -10,12 +10,12 @@
 | 层 | 选择 | 版本基线 | 否决方案 | 核心理由 |
 |---|---|---|---|---|
 | 桌面壳 | **Tauri 2.x** | 2.9+ | Electron 33+ | 包体 1/20，内存 1/3，复用 Win11 自带 WebView2 |
-| 前端框架 | **Svelte 5（runes）** | 5.x | SolidJS、React | 编译期细粒度更新；runtime 与 Solid 差距 <5KB；TS 体验与生态更成熟 |
+| 前端框架 | **React 19** | 19.2 | SolidJS、Svelte 5 | 组件模型与生态最成熟，桌面与网页共用一套界面代码；N96 迁移后实测首屏 83.5 KB gzip，仍在 150 KB 预算内 |
 | 构建 | **Vite 7** | 7.x | webpack、rspack | 开发热更新快；生产构建输出可控；rspack 留作加速备选（需实测体积不退化） |
 | 编辑器 | **ProseMirror（自建 schema）** | 1.2x | Tiptap 3、CodeMirror 6 块渲染、Milkdown | 体积最小且 Markdown 往返完全受控（见 §3） |
 | 源码模式 | **CodeMirror 6**（按需 chunk） | 6.x | Monaco | Monaco 单 chunk ~2MB，直接否决 |
 | Markdown 解析 | **markdown-it + prosemirror-markdown**（懒加载） | 最新 | unified/remark（~100KB）、自研解析器 | 成熟、体积可控、仅在打开笔记时载入 |
-| 状态 | **Svelte runes + 自研 store** | — | Redux、Zustand、MobX | 需求明确禁止重型方案；runes 即 signals |
+| 状态 | **React 19 + 自研 ExternalStore** | — | Redux、Zustand、MobX | 需求明确禁止重型方案；`useSyncExternalStore` 足够，无需额外状态库 |
 | 索引/搜索 | **SQLite 3.4x + FTS5（rusqlite bundled）** | bundled | Tantivy（~1.5MB 且需自管 segment）、Meilisearch | FTS5 足够、单文件、零外部进程；中文用双 tokenizer |
 | 文件监听 | **notify** | 8.x | 轮询 | 原生 Win32 ReadDirectoryChangesW |
 | 哈希 | **blake3** | 1.x | sha2 | 快 3–10 倍，附件去重与变更检测更快 |
@@ -32,7 +32,7 @@
 
 | 模块 | gzip 估算 | 说明 |
 |---|---:|---|
-| Svelte 5 runtime | 12 KB | 编译器输出 + 必要 runtime |
+| React 19 + React DOM | ≈ 52 KB | 运行时；实测首屏合计见下方 |
 | 应用壳（三栏、splitter、路由、主题） | 18 KB | 自研，无 UI 库 |
 | 列表虚拟化 + 笔记列表 | 8 KB | 自研窗口化 |
 | IPC 客户端 + bindings | 6 KB | 生成代码，无运行时反射 |
@@ -40,7 +40,7 @@
 | 设计系统 CSS | 6 KB | 内联关键部分，其余按需 |
 | 图标（SVG sprite，~40 个） | 4 KB | 仅提取所需 lucide 图标 |
 | 工具函数（日期、防抖、路径） | 3 KB | 自研；禁止 lodash |
-| **首屏合计** | **≈ 67 KB** | **余量 83KB** |
+| **首屏合计** | **≈ 107 KB（估算）** | **实测 83.53 KB（桌面，2026-12-12）/ 77.02 KB（网页，2026-12-14），余量充足** |
 
 ### 2.2 按需 chunk
 
@@ -166,7 +166,7 @@ strip = true
 
 | 依赖 | 加入版本 | gzip/体积增量 | 价值 | 决定 |
 |---|---|---|---|---|
-| svelte | 5.x | 12KB | 框架运行时 | 必需 |
+| react / react-dom | 19.2 | ≈52KB（已计入首屏） | 界面运行时，桌面与网页共用 | 必需 |
 | prosemirror-* | 1.2x | ~60KB | 编辑器内核 | 必需（懒加载） |
 | markdown-it | 14.x | ~30KB | MD 解析 | 必需（懒加载） |
 | codemirror（@codemirror/*） | 6.x | ~90KB | 源码模式 | 必需（懒加载） |
@@ -191,4 +191,4 @@ strip = true
 | Tantivy | 索引质量好但 +1.5MB 二进制与更复杂生命周期；FTS5 已满足 |
 | 虚拟文件夹 | 违反"磁盘即结构"的产品原则 |
 | 私有数据库存正文 | 违反 I1 与可迁移性要求 |
-| 运行时 DOM diff 框架（React） | 体积与更新粒度均劣于 Svelte 编译输出（在同等功能下） |
+| Svelte 5（原方案） | N96 起改用 React 19：桌面与网页共用一套组件，减少双端分叉；实测首屏仍在 150KB 预算内 |

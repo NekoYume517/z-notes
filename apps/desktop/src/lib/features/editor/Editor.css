@@ -1,0 +1,858 @@
+.znote-editor {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    position: relative;
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+  }
+
+  .znote-collab {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 20;
+  }
+
+.znote-collab .presence-rail {display:none}
+
+  .collab-reconnect {
+    flex: none;
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-control);
+    background: var(--color-warning-soft, #fef3c7);
+    color: var(--color-warning, #b45309);
+    font-size: var(--text-sm);
+    pointer-events: none;
+  }
+
+  /* N87: an anchored thread shows a small marker in the body. */
+  .comment-marker {
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    padding: 0;
+    border: 2px solid var(--color-accent, #2563eb);
+    border-radius: 50%;
+    background: var(--color-surface, #fff);
+    transform: translate(-16px, 2px);
+    pointer-events: auto;
+    cursor: pointer;
+  }
+
+  .comment-marker.focused {
+    background: var(--color-accent, #2563eb);
+  }
+
+  .collab-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    width: min(320px, 45%);
+    overflow-y: auto;
+    padding: var(--space-3);
+    border-left: var(--border-width) solid var(--color-border);
+    background: var(--color-surface);
+  }
+
+  .comment-count {
+    margin-left: 2px;
+    font-size: 0.6875rem;
+    color: var(--color-text-muted);
+  }
+
+  .znote-toolbar-wrap {
+    position: relative;
+    flex: none;
+    min-width: 0;
+  }
+
+  .znote-toolbar {
+    display: flex;
+    flex: none;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    align-items: center;
+    gap: var(--space-1);
+    /* N91 left-line alignment: the first icon sits --space-2 (8px) inside its
+       28px button (4px padding + 2px centring + 2px glyph inset), so the bar's
+       start padding is the writing gutter minus that inset. The result is that
+       the first icon's ink shares the exact x of the title and body text, at
+       every width (gutter is clamp()ed, the inset is fixed). */
+    padding: var(--space-1) var(--writing-gutter);
+    padding-inline-start: calc(var(--writing-gutter) - var(--space-2));
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface);
+    scrollbar-width: thin;
+  }
+
+  /* Compact format bar: menus replace the overflow, so it must not clip them.
+     flex-wrap is the safety net — it can never overflow the column silently. */
+  .znote-toolbar.compact {
+    overflow: visible;
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
+  }
+
+  /* Right-edge fade, only while the wide bar actually scrolls. */
+  .znote-toolbar-fade {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: var(--space-6);
+    pointer-events: none;
+    background: linear-gradient(to right, transparent, var(--color-surface));
+  }
+
+  .znote-menu {
+    position: relative;
+    flex: none;
+    display: flex;
+    align-items: center;
+  }
+
+  .znote-menu-trigger {
+    gap: 2px;
+    padding: 0 var(--space-2);
+  }
+
+  .znote-menu-trigger.open {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .znote-menu-caret {
+    font-size: 0.7em;
+    line-height: 1;
+  }
+
+  .znote-menu-list {
+    position: absolute;
+    top: calc(100% + var(--space-1));
+    left: 0;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    min-width: 168px;
+    padding: var(--space-1) 0;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+  }
+
+  .znote-menu-item {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .znote-menu-item:hover,
+  .znote-menu-item.pressed {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .znote-menu-item:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .znote-menu-item-icon {
+    display: inline-flex;
+    flex: none;
+    width: var(--text-lg);
+    height: var(--text-lg);
+  }
+
+  .znote-menu-item-icon svg {
+    width: var(--text-lg);
+    height: var(--text-lg);
+  }
+
+  .znote-tool-group {
+    display: flex;
+    flex: none;
+    align-items: center;
+  }
+
+  .znote-tool-group + .znote-tool-group {
+    padding-inline-start: var(--space-1);
+    border-inline-start: var(--border-width) solid var(--color-border);
+  }
+
+  .znote-tool svg {
+    width: var(--text-lg);
+    height: var(--text-lg);
+  }
+
+  .znote-tool {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: calc(var(--control-height-sm) - var(--space-1));
+    height: var(--control-height-md);
+    padding: 0 var(--space-1);
+    border: var(--border-width) solid transparent;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--color-text-muted);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: 1;
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard);
+  }
+
+  .znote-tool:disabled { opacity: 0.5; }
+
+  .znote-tool:not(:disabled):hover {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .znote-tool:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .znote-tool.pressed {
+    background: var(--color-accent-soft);
+    border-color: var(--color-accent);
+    color: var(--color-accent);
+  }
+
+  .znote-tool[data-role='bold'] {
+    font-weight: var(--weight-semibold);
+  }
+
+  .znote-tool[data-role='italic'] {
+    font-style: italic;
+  }
+
+  .znote-tool[data-role='strike'] {
+    text-decoration: line-through;
+  }
+
+  .znote-tool[data-role='inlinecode'],
+  .znote-tool[data-role='codeblock'] {
+    font-family: var(--font-mono);
+  }
+
+  .znote-surface {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--space-5) var(--writing-gutter) var(--space-9);
+    scrollbar-gutter: stable;
+  }
+
+.znote-surface.ProseMirror {
+    outline: none;
+    caret-color: var(--color-accent);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-lg);
+    line-height: var(--line-relaxed);
+    overflow-wrap: anywhere;
+  }
+
+.znote-surface > * {
+    max-inline-size: var(--reading-width);
+    margin-block: 0 var(--space-3);
+  }
+
+.znote-surface h1 {
+    font-size: var(--text-2xl);
+    font-weight: var(--weight-semibold);
+    line-height: var(--line-tight);
+  }
+
+.znote-surface h2 {
+    font-size: var(--text-xl);
+    font-weight: var(--weight-semibold);
+    line-height: var(--line-tight);
+  }
+
+.znote-surface h3 {
+    font-size: var(--text-lg);
+    font-weight: var(--weight-semibold);
+    line-height: var(--line-tight);
+  }
+
+.znote-surface li p {margin:0}
+.znote-surface a {
+    color: var(--color-accent);
+    text-decoration: underline;
+  }
+
+.znote-surface code {
+    padding: 0 var(--space-1);
+    border-radius: var(--radius-sm);
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+  }
+
+.znote-surface pre {
+    overflow-x: auto;
+    padding: var(--space-3);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+  }
+
+.znote-surface pre code {
+    padding: 0;
+    background: transparent;
+    font-size: inherit;
+  }
+
+.znote-surface blockquote {
+    margin: 0;
+    padding-left: var(--space-3);
+    border-left: var(--border-width) solid var(--color-border-strong);
+    color: var(--color-text-muted);
+  }
+
+.znote-surface ul, .znote-surface ol {
+    margin: 0;
+    padding-left: var(--space-5);
+  }
+
+.znote-surface ul {list-style:disc}
+.znote-surface ol {list-style:decimal}
+.znote-surface[contenteditable="true"] > p:only-child:has(> br.ProseMirror-trailingBreak:only-child)::before {
+    content: "从这里开始写…";
+    position: absolute;
+    color: var(--color-text-subtle);
+    pointer-events: none;
+  }
+
+.znote-surface hr {
+    border: 0;
+    border-top: var(--border-width) solid var(--color-border);
+  }
+
+.znote-surface img {
+    max-width: 100%;
+    border-radius: var(--radius-card);
+  }
+
+.znote-surface table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+.znote-surface th, .znote-surface td {
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    text-align: left;
+  }
+
+.znote-surface th {
+    background: var(--color-surface-muted);
+    font-weight: var(--weight-semibold);
+  }
+
+.znote-surface .znote-task-list {
+    padding-left: var(--space-1);
+    list-style: none;
+  }
+
+.znote-surface .znote-task-item {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    list-style: none;
+  }
+
+.znote-surface .znote-task-checkbox {
+    flex: 0 0 auto;
+    width: var(--space-4);
+    height: var(--space-4);
+    margin-top: calc(var(--space-1) + 2px);
+    accent-color: var(--color-accent);
+    cursor: pointer;
+  }
+
+.znote-surface .znote-task-content {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+.znote-surface .znote-task-item[data-checked=true] .znote-task-content {
+    color: var(--color-text-muted);
+    text-decoration: line-through;
+  }
+
+.znote-surface .znote-image {
+    display: inline-flex;
+    max-width: 100%;
+    vertical-align: middle;
+  }
+
+.znote-surface .znote-image-el {
+    max-width: 100%;
+    border-radius: var(--radius-card);
+  }
+
+.znote-surface .znote-image-missing {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) dashed var(--color-border-strong);
+    border-radius: var(--radius-control);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+  }
+
+.znote-surface .znote-attachment {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    max-width: 100%;
+    min-height: var(--control-height-sm);
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-card);
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    vertical-align: middle;
+  }
+
+.znote-surface .znote-attachment:is([data-kind=audio],[data-kind=video],[data-kind=pdf]) {
+    display: flex;
+    width: 100%;
+  }
+
+.znote-surface .znote-attachment-icon {
+    flex: 0 0 auto;
+    font-size: var(--text-md);
+  }
+
+.znote-surface .znote-attachment-body {
+    display: inline-flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+.znote-surface .znote-attachment-name {
+    overflow: hidden;
+    max-width: 36ch;
+    color: var(--color-text);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+.znote-surface .znote-attachment-meta {
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+.znote-surface .znote-attachment-caption {
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
+  }
+
+.znote-surface .znote-attachment-open {
+    flex: 0 0 auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--color-accent);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
+.znote-surface .znote-attachment-preview {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+.znote-surface .znote-attachment-pdf {
+    display: block;
+    width: 100%;
+    height: 320px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+  }
+
+.znote-surface .znote-attachment-audio {
+    flex: 1 1 240px;
+    min-width: 180px;
+    max-width: 420px;
+  }
+
+.znote-surface .znote-attachment-video {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 560px;
+    border-radius: var(--radius-sm);
+    background: #000;
+  }
+
+  .znote-file-input {
+    display: none;
+  }
+
+  .znote-large-doc {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    border-left: 3px solid var(--color-warning);
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .znote-large-doc-huge {
+    border-left-color: var(--color-danger);
+  }
+
+  .znote-large-doc-text {
+    flex: 1 1 240px;
+    min-width: 0;
+  }
+
+  .znote-large-doc-action,
+  .znote-large-doc-dismiss {
+    flex: none;
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .znote-large-doc-action {
+    border-color: var(--color-accent);
+    color: var(--color-accent);
+  }
+
+  .znote-large-doc-action:hover,
+  .znote-large-doc-dismiss:hover {
+    background: var(--color-surface-raised);
+  }
+
+  .znote-large-doc-action:focus-visible,
+  .znote-large-doc-dismiss:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .znote-notice {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-accent-soft);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .znote-notice-error {
+    background: var(--color-surface-muted);
+    border-left: 3px solid var(--color-danger);
+  }
+
+  .znote-notice-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .znote-notice-dismiss {
+    flex: 0 0 auto;
+    min-width: var(--control-height-sm);
+    height: var(--control-height-sm);
+    padding: 0 var(--space-1);
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--color-text-muted);
+    font-size: var(--text-md);
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .znote-notice-dismiss:hover {
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+
+  .znote-notice-dismiss:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  /* Wiki-link autocomplete popup (N76). Client coordinates + fixed so it
+     follows the caret inside the scrolling surface. */
+  .znote-link-menu {
+    position: fixed;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    width: 240px;
+    max-height: 240px;
+    padding: var(--space-1) 0;
+    overflow-y: auto;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+  }
+
+  .znote-link-option {
+    flex: none;
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .znote-link-option.active,
+  .znote-link-option:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .znote-link-option:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .znote-link-hint {
+    flex: none;
+    padding: var(--space-1) var(--space-2) 0;
+    border-top: var(--border-width) solid var(--color-border);
+    margin-top: var(--space-1);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  .znote-link-hover {
+    position: fixed;
+    z-index: 40;
+    max-width: 300px;
+    cursor: pointer;
+  }
+
+  .znote-link-hover:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  /* Inline `#tag` autocomplete popup (N79). Same geometry as the link popup;
+     only the row gains a colour dot and shows the full tag path. */
+  .znote-tag-menu {
+    position: fixed;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    width: 240px;
+    max-height: 240px;
+    padding: var(--space-1) 0;
+    overflow-y: auto;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+  }
+
+  .znote-tag-option {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .znote-tag-option.active,
+  .znote-tag-option:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .znote-tag-option:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .znote-tag-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-pill);
+  }
+
+  .znote-tag-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .znote-tag-hint {
+    flex: none;
+    padding: var(--space-1) var(--space-2) 0;
+    border-top: var(--border-width) solid var(--color-border);
+    margin-top: var(--space-1);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  /* `/` slash menu (N95). Same fixed geometry as the completion popups, but a
+     little wider so a row of icon + label fits comfortably. It anchors to the
+     `/` (the block's left text edge), so it lines up with the正文 left line. */
+  .znote-slash-menu {
+    position: fixed;
+    z-index: 32;
+    display: flex;
+    flex-direction: column;
+    width: 232px;
+    max-height: 300px;
+    padding: var(--space-1) 0;
+    overflow-y: auto;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+  }
+
+  .znote-slash-option {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .znote-slash-option.active,
+  .znote-slash-option:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .znote-slash-option:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
+  }
+
+  .znote-slash-icon {
+    display: inline-flex;
+    flex: none;
+    width: var(--text-lg);
+    height: var(--text-lg);
+  }
+
+  .znote-slash-icon svg {
+    width: var(--text-lg);
+    height: var(--text-lg);
+  }
+
+  .znote-slash-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .znote-slash-hint {
+    flex: none;
+    padding: var(--space-1) var(--space-2) 0;
+    border-top: var(--border-width) solid var(--color-border);
+    margin-top: var(--space-1);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  /* Status banners sit in the same 720px reading column as the title and
+     body. The editor itself is full-width, so without this the notice hugs
+     the pane's left edge (see the oversized-attachment report). */
+  .znote-notice,
+  .znote-large-doc {
+    inline-size: min(100%, var(--reading-width));
+    flex-shrink: 0;
+    margin-inline: auto;
+    margin-block-start: var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-left: 3px solid var(--color-warning);
+    border-radius: var(--radius-control);
+  }
+  .znote-notice { border-left-color: var(--color-accent); }
+  .znote-notice-error,
+  .znote-large-doc-huge { border-left-color: var(--color-danger); }
+.znote-link-hover .hover-card {display:grid;gap:6px;padding:12px;max-width:320px;background:var(--color-surface);border:1px solid var(--color-border);border-radius:10px;box-shadow:var(--shadow-popover)}
+.znote-link-hover small {color:var(--color-text-muted);overflow-wrap:anywhere}

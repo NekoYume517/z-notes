@@ -1,0 +1,15 @@
+.outline { overflow: auto; padding: 10px; height: 100%; }
+.outline header, .outline button {
+  display: flex;
+  align-items: center;
+  padding: 9px;
+  gap: 10px;
+  width: 100%;
+  border-radius: 9px;
+}
+.outline header { justify-content: space-between; font-weight: 600; }
+.outline button { font-size: 13px; }
+.outline button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outline small, .outline p { color: var(--color-text-muted); }
+.outline button:hover { background: var(--color-surface-muted); }
+.outline button[aria-current=location] { background: var(--color-accent-soft); color: var(--color-accent); }

@@ -1,0 +1,17 @@
+.search-panel .search-syntax {
+  margin: 0;
+  padding: 10px 18px;
+  color: var(--color-text-muted);
+  text-align: left;
+  font-size: 12px;
+}
+.search-panel ul { max-height: 44dvh; }
+.search-panel li div { width: 100%; }
+.search-panel li div div { margin-top: 5px; font-size: 13px; }
+.search-panel .hover-card {
+  padding: 12px 20px;
+  border-top: 1px solid var(--color-border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

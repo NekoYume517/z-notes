@@ -12,10 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import type { NoteSummaryDto } from '../../ipc/bindings';
-import { filterNotes, normalizeFilterIds, NotesStore } from '../../stores/notes.svelte';
+import { filterNotes, normalizeFilterIds, NotesStore } from '../../stores/notes';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(resolve(here, 'NoteList.svelte'), 'utf8');
+const source = readFileSync(resolve(here, 'NoteList.tsx'), 'utf8');
 
 function summary(id: number, title = `note-${id}`): NoteSummaryDto {
   return {
@@ -33,8 +33,8 @@ describe('NoteList list semantics', () => {
   it('renders a listbox with a labelled, focusable container', () => {
     expect(source).toContain('role="listbox"');
     expect(source).toContain('aria-label="笔记列表"');
-    expect(source).toContain('tabindex="0"');
-    expect(source).toContain('onkeydown={handleListKeydown}');
+    expect(source).toContain('tabIndex={0}');
+    expect(source).toContain('onKeyDown={handleListKeydown}');
   });
 
   it('marks every row as an option with its selected state', () => {
@@ -54,7 +54,7 @@ describe('NoteList list semantics', () => {
     expect(source).toContain('const activeDescendant');
     expect(source).toContain('index < win.start || index >= win.end');
     // Selection changes scroll the row into the mounted window.
-    expect(source).toContain('$effect(');
+    expect(source).toContain('useLayoutEffect(');
     expect(source).toContain('scrollRowIntoView(index)');
   });
 
@@ -72,7 +72,7 @@ describe('NoteList list semantics', () => {
 describe('NoteList tag filtering', () => {
   it('filters the loaded page by the store filter set and keeps load-more', () => {
     expect(source).toContain('store.filteredNotes');
-    expect(source).toContain('const listNotes = $derived(store.filteredNotes)');
+    expect(source).toContain('const listNotes = useMemo(() => store.filteredNotes');
     // The virtual window and the row slice run over the filtered list, not the
     // raw store page.
     expect(source).toContain('itemCount: listNotes.length');
@@ -172,11 +172,11 @@ describe('NoteList multi-select / menu / drag wiring', () => {
   });
 
   it('opens the context menu and reorders on drop', () => {
-    expect(source).toContain("import ContextMenu from '../../components/ContextMenu.svelte'");
+    expect(source).toContain("import ContextMenu from '../../components/ContextMenu'");
     expect(source).toContain('openMenu(note, event)');
     expect(source).toContain('planReorder(');
-    expect(source).toContain('ondragstart');
-    expect(source).toContain('ondrop');
+    expect(source).toContain('onDragStart');
+    expect(source).toContain('onDrop');
   });
 
   it('prunes the selection when the visible page changes', () => {
@@ -184,9 +184,9 @@ describe('NoteList multi-select / menu / drag wiring', () => {
     // linger in the selection (otherwise the batch count overstates and batch
     // delete/move would touch hidden rows).
     expect(source).toContain(
-      'const selectedVisible = $derived(selectedInOrder(listIds, selection))',
+      'const selectedVisible = useMemo(() => selectedInOrder(listIds, selection)',
     );
-    expect(source).toContain('selection = pruneSelection(selection, listIds)');
+    expect(source).toContain('setSelection(current => pruneSelection(current, listIds))');
     // Batch actions and the menu both act on the visible selection only.
     expect(source).toContain('moveIds(selectedVisible)');
     expect(source).toContain('deleteIds(selectedVisible)');

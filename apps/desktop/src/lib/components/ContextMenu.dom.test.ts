@@ -1,27 +1,8 @@
-/**
- * Context menu behaviour in a real DOM (N22).
- *
- * Vitest resolves bare `svelte` through its server entry, where `mount` is
- * unavailable, so this file points the component's own `svelte` import at the
- * client runtime (same technique as `Dialog.dom.test.ts`). The menu is then
- * mounted and driven through real DOM events: it positions itself at the
- * cursor, steps over disabled rows with the arrow keys, activates on Enter,
- * closes on Escape, and closes on an outside press.
- */
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../node_modules/svelte/src/index-client.js');
-});
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../node_modules/svelte/src/internal/init-operations.js');
-});
-
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, unmount } from '../../../node_modules/svelte/src/index-client.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-
-import ContextMenu from './ContextMenu.svelte';
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { afterEach, describe, expect, it } from 'vitest';
+import ContextMenu from './ContextMenu';
 import type { ContextMenuItem } from '../features/explorer/contextMenu';
 
 interface Harness {
@@ -48,22 +29,17 @@ function mountMenu(
   document.body.appendChild(target);
   const actions: string[] = [];
   const closes: number[] = [];
-  const instance = mount(ContextMenu as never, {
-    target,
-    props: {
-      x: pos.x,
-      y: pos.y,
-      items,
-      onaction: (id: string) => actions.push(id),
-      onclose: () => closes.push(Date.now()),
-    } as never,
-  });
-  flushSync();
+  const instance = createRoot(target);
+  flushSync(() => instance.render(createElement(ContextMenu, {
+    ...pos, items,
+    onaction: id => actions.push(id),
+    onclose: () => closes.push(Date.now()),
+  })));
   let destroyed = false;
   const destroy = (): void => {
     if (destroyed) return;
     destroyed = true;
-    unmount(instance);
+    instance.unmount();
     target.remove();
   };
   cleanup = destroy;

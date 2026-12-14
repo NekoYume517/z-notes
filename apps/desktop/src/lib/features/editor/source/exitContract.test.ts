@@ -15,26 +15,11 @@
  * * a refused gate (`false`, e.g. a failed save) keeps the session open;
  * * the gate is awaited before `onDocChange` / `onModeChange(false)`.
  */
-// Vitest resolves bare `svelte` through its server entry (mount is unavailable
-// there). This test needs the real client runtime, so it reaches the client
-// entry by file path; the component itself is compiled in client mode by the
-// Svelte Vite plugin.
-// Vitest resolves bare `svelte` through its server entry, where lifecycle
-// hooks and `mount` are unavailable. Point the component's own `svelte` import
-// at the client runtime so it mounts for real in jsdom.
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../../node_modules/svelte/src/index-client.js');
-});
-// The compiler prepends this side-effect import; its server entry is a no-op,
-// so point it at the client one that installs the DOM operations.
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../../node_modules/svelte/src/internal/init-operations.js');
-});
-
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, tick, unmount } from '../../../../../node_modules/svelte/src/index-client.js';
+import { createElement, createRef } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+const unmount = (view: { destroy(): void }) => view.destroy();
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./lazy', () => {
@@ -69,7 +54,7 @@ vi.mock('./lazy', () => {
   return { loadSourceEditor: () => Promise.resolve({ createSourceEditor }) };
 });
 
-import SourceMode from './SourceMode.svelte';
+import SourceMode, { type SourceHandle } from './SourceMode';
 import { sourceMarkdownToEditorDoc } from './convert';
 import { markdownToEditorDoc } from '../md/toEditor';
 
@@ -118,9 +103,10 @@ async function mountSourceMode(options: {
     },
   };
 
-  view = mount(SourceMode as any, {
-    target,
-    props: {
+  const root = createRoot(target);
+  const ref = createRef<SourceHandle>();
+  flushSync(() => root.render(createElement(SourceMode, {
+      ref,
       doc,
       initialSource: true,
       initialMarkdown: options.sourceMarkdown,
@@ -140,8 +126,14 @@ async function mountSourceMode(options: {
         calls.push('gate');
         return options.onBeforeExit ? await options.onBeforeExit() : true;
       },
-    },
-  });
+  })));
+  view = {
+    destroy: () => root.unmount(),
+    currentMarkdown: () => ref.current?.currentMarkdown(),
+    sourceDirty: () => ref.current?.sourceDirty(),
+    exitSourceNow: () => flushSync(() => ref.current?.exitSourceNow()),
+    toggleSource: () => ref.current?.toggleSource(),
+  };
 
   await tick();
   // The editor runtime resolves through a dynamic import even when mocked, so

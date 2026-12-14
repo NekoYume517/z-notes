@@ -4,7 +4,9 @@ import type { TreeEntryDto } from '../../ipc/bindings';
 import {
   canReorderNotes,
   computeDropTarget,
+  planBatchDrop,
   planDrop,
+  planPreviewShifts,
   planReorder,
   renumber,
 } from './dnd';
@@ -39,11 +41,11 @@ function entry(
 // ├── C (note)
 // └── E (folder)
 const entries: TreeEntryDto[] = [
-  entry(1, null, 0, 'folder', 'A'),
-  entry(2, 1, 0, 'folder', 'B'),
-  entry(4, 2, 0, 'note', 'D'),
-  entry(3, 1, 1, 'note', 'C'),
-  entry(5, 1, 2, 'folder', 'E'),
+  { ...entry(1, null, 0, 'folder', 'A'), depth: 0 },
+  { ...entry(2, 1, 0, 'folder', 'B'), depth: 1 },
+  { ...entry(4, 2, 0, 'note', 'D'), depth: 2 },
+  { ...entry(3, 1, 1, 'note', 'C'), depth: 1 },
+  { ...entry(5, 1, 2, 'folder', 'E'), depth: 1 },
 ];
 
 describe('computeDropTarget', () => {
@@ -126,6 +128,90 @@ describe('planDrop — sibling gaps', () => {
       ok: false,
       reason: 'descendant',
     });
+  });
+});
+
+describe('planBatchDrop', () => {
+  it('keeps a multi-row block together at the gap', () => {
+    const plan = planBatchDrop(entries, [5, 3], { targetId: 2, zone: 'before' });
+    expect(plan).toMatchObject({ ok: true, parentId: 1, movesParent: false });
+    if (plan.ok) {
+      expect(plan.order).toEqual([5, 3, 2]);
+    }
+  });
+
+  it('forces a sort write for a row that changed parent', () => {
+    // D already has sort 0, the same slot it lands in under A; without the
+    // forced update it would stay appended at the end after move_node.
+    const plan = planBatchDrop(entries, [4], { targetId: 2, zone: 'before' });
+    expect(plan.ok && plan.movesParent).toBe(true);
+    if (plan.ok) {
+      expect(plan.order).toEqual([4, 2, 3, 5]);
+      expect(plan.sorts).toContainEqual({ id: 4, sort: 0 });
+    }
+  });
+
+  it('forces a sort write when moving into a folder', () => {
+    const plan = planBatchDrop(entries, [3], { targetId: 2, zone: 'into' });
+    expect(plan.ok && plan.movesParent).toBe(true);
+    if (plan.ok) {
+      expect(plan.order).toEqual([4, 3]);
+      expect(plan.sorts).toContainEqual({ id: 3, sort: 1 });
+    }
+  });
+
+  it('rejects a block that contains the target', () => {
+    expect(planBatchDrop(entries, [5, 3], { targetId: 3, zone: 'after' })).toEqual({
+      ok: false,
+      reason: 'self',
+    });
+  });
+});
+
+describe('planPreviewShifts', () => {
+  const geometry = new Map([
+    [1, { top: 0, height: 36 }],
+    [2, { top: 36, height: 36 }],
+    [4, { top: 72, height: 36 }],
+    [3, { top: 108, height: 36 }],
+    [5, { top: 144, height: 36 }],
+  ]);
+
+  it('translates the moved subtree and following rows without reordering the DOM', () => {
+    const shifts = planPreviewShifts(entries, [2], { targetId: 3, zone: 'after' }, geometry);
+    expect(shifts.get(1)).toBe(0);
+    expect(shifts.get(2)).toBe(36);
+    expect(shifts.get(4)).toBe(36);
+    expect(shifts.get(5)).toBe(0);
+    expect(shifts.get(3)).toBe(-72);
+  });
+
+  it('moves a whole subtree as one block', () => {
+    const shifts = planPreviewShifts(entries, [5], { targetId: 3, zone: 'before' }, geometry);
+    expect(shifts.get(1)).toBe(0);
+    expect(shifts.get(2)).toBe(0);
+    expect(shifts.get(4)).toBe(0);
+    expect(shifts.get(5)).toBe(-36);
+    expect(shifts.get(3)).toBe(36);
+  });
+
+  it('merges non-contiguous selections into one live placeholder', () => {
+    const shifts = planPreviewShifts(entries, [2, 5], { targetId: 3, zone: 'after' }, geometry);
+    expect(shifts.get(2)).toBe(36);
+    expect(shifts.get(4)).toBe(36);
+    expect(shifts.get(5)).toBe(0);
+    expect(shifts.get(3)).toBe(-72);
+  });
+
+  it('keeps the preview still when dropping into a collapsed folder', () => {
+    const shifts = planPreviewShifts(
+      entries,
+      [1],
+      { targetId: 2, zone: 'into' },
+      geometry,
+      { expanded: (id) => id !== 2 },
+    );
+    expect(shifts.size).toBe(0);
   });
 });
 

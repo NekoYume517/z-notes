@@ -8,7 +8,7 @@ import type {
   NoteSummaryDto,
   TreeEntryDto,
 } from '../../ipc/bindings';
-import { NotesStore } from '../../stores/notes.svelte';
+import { NotesStore } from '../../stores/notes';
 import type { ExplorerApi } from './treeApi';
 
 function node(
@@ -197,7 +197,55 @@ describe('NotesStore loading', () => {
   });
 });
 
+describe('folder scope', () => {
+  it('includes nested notes outside the loaded page and composes with tags', () => {
+    const store = new NotesStore(makeApi().api);
+    store.notes = [summary(5, 'Outside')];
+    store.tree = [
+      entry(1, null, 'folder', 'Projects'),
+      entry(2, 1, 'note', 'B'),
+      entry(3, 1, 'folder', 'Nested'),
+      { ...entry(4, 3, 'note', 'A'), depth: 2 },
+      entry(5, null, 'note', 'Outside'),
+    ];
+    store.folderId = 1;
+    store.sort = 'title';
+    store.desc = false;
+    expect(store.filteredNotes.map(n => n.id)).toEqual([4, 2]);
+    store.setFilterNoteIds([2, 5]);
+    expect(store.filteredNotes.map(n => n.id)).toEqual([2]);
+    store.folderId = null;
+    expect(store.filteredNotes.map(n => n.id)).toEqual([5]);
+  });
+});
+
 describe('NotesStore mutations', () => {
+  it('ignores an older note response that arrives after a second selection', async () => {
+    const { api } = makeApi();
+    let finish!: (note: NoteDto) => void;
+    api.getNote = async (_, id) => id === 1
+      ? new Promise<NoteDto>(resolve => { finish = resolve; })
+      : noteDto(2, 'Newer');
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    const first = store.openNote(1);
+    await store.openNote(2);
+    finish(noteDto(1, 'Older'));
+    expect(await first).toBeNull();
+    expect(store.activeNote?.node.id).toBe(2);
+    expect(store.selectedNoteId).toBe(2);
+  });
+
+  it('can create without replacing the session awaiting a save decision', async () => {
+    const { api } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    await store.openNote(1);
+    const created = await store.createNote(null, 'Next', { activate: false });
+    expect(created?.node.id).toBe(20);
+    expect(store.activeNote?.node.id).toBe(1);
+  });
+
   it('creates a note, refreshes both panes, and selects it', async () => {
     const { api, calls } = makeApi();
     const store = new NotesStore(api);

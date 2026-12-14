@@ -19,7 +19,7 @@ import {
   resolveCloseChoice,
   saveFailureKind,
   saveFailureMessage,
-} from './AppShell.svelte';
+} from './AppShell';
 
 import {
   DEFAULT_LAYOUT,
@@ -46,7 +46,7 @@ import {
   writeLayout,
   type LayoutStorage,
   type LayoutState,
-} from '../../stores/layout.svelte';
+} from '../../stores/layout';
 
 /* --------------------------------------------------------------------------
  * A minimal, well-behaved storage that records writes.
@@ -669,23 +669,24 @@ describe('editor pane collapse', () => {
  *
  * This Vitest setup compiles Svelte components for the client while `svelte`
  * resolves to the server runtime, so neither `mount` nor `render` can run the
- * shell here. Instead we assert the structural contract of AppShell.svelte
+ * shell here. Instead we assert the structural contract of AppShell.tsx
  * directly from source, the same file-reading approach theme.test.ts uses.
  * ---------------------------------------------------------------------- */
 
-function readShellSource(file = 'AppShell.svelte'): string {
+function readShellSource(file = 'AppShell.tsx'): string {
   const relativePath = `src/lib/features/shell/${file}`;
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
   if (!base) {
-    throw new Error('Could not locate AppShell.svelte for markup assertions');
+    throw new Error('Could not locate AppShell.tsx for markup assertions');
   }
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
 
-const APP_SHELL_SOURCE = readShellSource();
-const MENU_SOURCE = readShellSource('MenuButton.svelte');
+const APP_SHELL_SOURCE = readShellSource() + readShellSource('AppShell.css');
+const NAV_SOURCE = readShellSource('WorkspaceNav.tsx');
+const MENU_SOURCE = readShellSource('PaneControls.tsx');
 
 /** Return the opening-tag text of an element by its tag name (first match). */
 function openingTag(source: string, tag: string): string {
@@ -704,16 +705,16 @@ function cssRuleBody(source: string, selector: RegExp): string {
 
 describe('AppShell sidebar mode entry', () => {
   it('keeps the desktop rail control and exposes narrow drawer controls', () => {
-    const toolbar = APP_SHELL_SOURCE.split('<header class="shell-toolbar"')[1].split('</header>')[0];
-    expect(toolbar).toContain('{#if narrow}');
+    const toolbar = APP_SHELL_SOURCE.split("<header className={'shell-toolbar'")[1].split('</header>')[0];
+    expect(toolbar).toContain('{narrow && (');
     expect(toolbar).toContain("toggleMobilePane('directory')");
     expect(toolbar).toContain("toggleMobilePane('list')");
     expect(toolbar).toContain('<MenuButton');
-    expect(toolbar).toContain('expanded={!layout.sidebarCompact}');
-    expect(toolbar).toContain('onclick={() => layout.toggleSidebar()}');
+    expect(APP_SHELL_SOURCE).toContain('expanded={!layout.sidebarCompact}');
+    expect(MENU_SOURCE).toContain('onClick={toggle}');
     // Exactly one sidebar control in the markup; the palette context also
     // dispatches the same action, but no second visible toggle exists.
-    expect(APP_SHELL_SOURCE.match(/onclick=\{\(\) => layout\.toggleSidebar\(\)\}/g) ?? []).toHaveLength(
+    expect(APP_SHELL_SOURCE.match(/toggle=\{\(\) => layout\.toggleSidebar\(\)\}/g) ?? []).toHaveLength(
       1,
     );
     expect(APP_SHELL_SOURCE).toContain('toggleSidebar: () => layout.toggleSidebar()');
@@ -721,13 +722,13 @@ describe('AppShell sidebar mode entry', () => {
     expect(APP_SHELL_SOURCE).not.toMatch(/隐藏侧(边)?栏|显示侧(边)?栏|隐藏侧栏|显示侧栏/);
   });
 
-  it('keeps list/editor collapse keyboard accessible without toolbar toggle buttons', () => {
+  it('routes pane shortcuts through the shared navigation controller', () => {
     expect(APP_SHELL_SOURCE).toContain('event.ctrlKey');
     expect(APP_SHELL_SOURCE).toContain('event.altKey');
     expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyL'");
     expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyE'");
-    expect(APP_SHELL_SOURCE).toContain('layout.toggleEditor()');
-    expect(APP_SHELL_SOURCE).toContain('layout.toggleList()');
+    expect(APP_SHELL_SOURCE).toContain('navigation.toggleEditorPane()');
+    expect(APP_SHELL_SOURCE).toContain('navigation.toggleListPane()');
     expect(APP_SHELL_SOURCE).toContain('aria-keyshortcuts="Control+Alt+E"');
     expect(APP_SHELL_SOURCE).toContain('aria-keyshortcuts="Control+Alt+L"');
   });
@@ -736,25 +737,25 @@ describe('AppShell sidebar mode entry', () => {
 describe('AppShell pane semantics', () => {
   it('marks the editor pane inert + aria-hidden when collapsed', () => {
     const editorTag = openingTag(APP_SHELL_SOURCE, 'main');
-    expect(editorTag).toContain('class:collapsed={layout.editorCollapsed}');
-    expect(editorTag).toContain('aria-hidden={layout.editorCollapsed}');
-    expect(editorTag).toContain('inert={layout.editorCollapsed}');
+    expect(editorTag).toContain("editorHidden ? ' collapsed'");
+    expect(editorTag).toContain("aria-hidden={editorHidden}");
+    expect(editorTag).toContain("inert={editorHidden}");
   });
 
   it('lets the note list fill the freed space only while the editor is collapsed', () => {
     const listTag = openingTag(APP_SHELL_SOURCE, 'section');
-    expect(listTag).toContain('class:fill={layout.editorCollapsed && !layout.listCollapsed}');
+    expect(listTag).toContain("navigation.editorHidden && !navigation.listHidden && 'fill'");
     expect(listTag).toContain('aria-keyshortcuts="Control+Alt+L"');
   });
 
   it('passes LIST_MIN_WIDTH to the note-list splitter', () => {
-    expect(APP_SHELL_SOURCE).toContain('min={LIST_MIN_WIDTH}');
-    expect(APP_SHELL_SOURCE).toContain('import {\n    LIST_MAX_WIDTH,\n    LIST_MIN_WIDTH,');
+    expect(APP_SHELL_SOURCE).toContain('min={sidebar ? SIDEBAR_MIN_WIDTH : LIST_MIN_WIDTH}');
+    expect(APP_SHELL_SOURCE).toContain('import {\n  LIST_MAX_WIDTH,\n  LIST_MIN_WIDTH,');
   });
 
   it('passes SIDEBAR_MIN_WIDTH (120px) to the sidebar splitter', () => {
     expect(SIDEBAR_MIN_WIDTH).toBe(120);
-    expect(APP_SHELL_SOURCE).toContain('min={SIDEBAR_MIN_WIDTH}');
+    expect(APP_SHELL_SOURCE).toContain('min={sidebar ? SIDEBAR_MIN_WIDTH');
   });
 });
 
@@ -763,10 +764,10 @@ describe('AppShell pane semantics', () => {
 
 describe('AppShell compact sidebar contract', () => {
   it('keeps the rail visible, accessible and exactly 64px wide', () => {
-    const aside = openingTag(APP_SHELL_SOURCE, 'aside');
-    expect(aside).toContain('class:compact={!narrow && layout.sidebarCompact}');
-    expect(aside).toContain('style:width="{sidebarWidth}px"');
-    expect(aside).toContain("inert={narrow && mobilePane !== 'directory'}");
+    const aside = openingTag(APP_SHELL_SOURCE.slice(APP_SHELL_SOURCE.indexOf('<aside\n')), 'aside');
+    expect(aside).toContain("!narrow && railCompact && 'compact'");
+    expect(aside).toContain('style={{ width: sidebarWidth }}');
+    expect(aside).toContain("inert={narrow ? navigation.mobilePane !== 'directory' : navigation.focused}");
     expect(aside).not.toContain('aria-hidden');
     const reset = cssRuleBody(APP_SHELL_SOURCE, /\.pane\.sidebar\s/);
     expect(reset).toMatch(/padding:\s*0/);
@@ -781,20 +782,20 @@ describe('AppShell compact sidebar contract', () => {
     expect(MENU_SOURCE).toContain('type="button"');
     expect(MENU_SOURCE).toContain('aria-expanded={expanded}');
     expect(MENU_SOURCE).toContain('aria-controls={controls}');
-    expect(MENU_SOURCE).toContain('ICONS.menu.paths');
-    expect(MENU_SOURCE).toContain('aria-hidden="true"');
+    expect(MENU_SOURCE).toContain('<Glyph name="menu"');
+    expect(APP_SHELL_SOURCE).toContain('controls={navigationId}');
     expect(APP_SHELL_SOURCE).toContain('expanded={!layout.sidebarCompact}');
   });
 
   it('reuses IconLabel for clickable navigation and unclipped hover/focus labels', () => {
-    expect(APP_SHELL_SOURCE).toContain('<IconLabel');
-    expect(APP_SHELL_SOURCE).toContain('compact={!narrow && layout.sidebarCompact}');
-    expect(APP_SHELL_SOURCE).toContain('label="回收站"');
-    expect(APP_SHELL_SOURCE).toContain('label="关系图"');
+    expect(NAV_SOURCE).toContain('<IconLabel');
+    expect(APP_SHELL_SOURCE).toContain('compact={railCompact && !narrow}');
+    expect(NAV_SOURCE).toContain('label="回收站"');
+    expect(NAV_SOURCE).toContain('label="关系图"');
     expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
     expect(APP_SHELL_SOURCE).toContain('.icon-label:focus-visible .icon-label__text');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.sidebar-inner/)).toContain('overflow: visible');
-    expect(APP_SHELL_SOURCE).toContain('{#if narrow || !layout.sidebarCompact}');
+    expect(APP_SHELL_SOURCE).toContain('hidden={!narrow && railCompact}');
   });
 });
 
@@ -802,13 +803,13 @@ describe('AppShell compact nav highlight width', () => {
   it('makes each compact nav button a fixed 48px block centred in the rail', () => {
     // Exact `.compact .navigation` rule (the negative lookahead skips the
     // `.compact .navigation :global(...)` descendant rules further down).
-    const rail = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation(?! :global)/);
+    const rail = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation(?=\s*\{)/);
     const inset = rail.match(/padding-inline:\s*([^;]+);/)?.[1]?.trim() ?? '';
     const insetPx = inset === '0' || inset === '0px' ? 0 : Number.parseFloat(inset);
     expect(Number.isNaN(insetPx)).toBe(false);
     expect(insetPx).toBe(0);
 
-    const item = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation :global\(\.icon-label\)/);
+    const item = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation \.icon-label\b/);
     const width = item.match(/width:\s*([^;]+);/)?.[1]?.trim() ?? '';
     const widthPx = width === '48px' ? 48 : Number.parseFloat(width);
     expect(widthPx).toBe(48);
@@ -821,12 +822,13 @@ describe('AppShell compact nav highlight width', () => {
 });
 
 describe('AppShell left navigation', () => {
-  it('puts the vault explorer in the left pane with the workspace tools below it', () => {
-    expect(APP_SHELL_SOURCE).toContain('<ExplorerTree store={notes}');
-    expect(APP_SHELL_SOURCE).toContain('onselectnote={(noteId) => void openNoteById(noteId)}');
-    expect(APP_SHELL_SOURCE).toContain('label="笔记"');
-    expect(APP_SHELL_SOURCE).toContain('label="回收站"');
-    expect(APP_SHELL_SOURCE).toContain('label="关系图"');
+  it('provides separate home and library destinations alongside the explorer', () => {
+    expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
+    expect(APP_SHELL_SOURCE).toContain('onselectnote={openNoteById}');
+    expect(NAV_SOURCE).toContain('label="全部笔记"');
+    expect(NAV_SOURCE).toContain('label="首页"');
+    expect(NAV_SOURCE).toContain('label="回收站"');
+    expect(NAV_SOURCE).toContain('label="关系图"');
     // The old secondary nav set must not creep back in.
     expect(APP_SHELL_SOURCE).not.toContain("label: '收件箱'");
     expect(APP_SHELL_SOURCE).not.toContain("label: '项目'");
@@ -845,8 +847,8 @@ describe('AppShell left navigation', () => {
 
 describe('AppShell note list interactions (N43 wiring)', () => {
   it('renders the shared NotesStore through NoteList instead of a local array', () => {
-    expect(APP_SHELL_SOURCE).toContain('<NoteList store={notes}');
-    expect(APP_SHELL_SOURCE).toContain('onselect={(noteId) => void openNoteById(noteId)}');
+    expect(APP_SHELL_SOURCE).toContain('<NoteList');
+    expect(APP_SHELL_SOURCE).toContain('<NoteList store={notes} onselect={openNoteById}');
     expect(APP_SHELL_SOURCE).toContain('const notes = new NotesStore()');
     expect(APP_SHELL_SOURCE).not.toContain('const notes: NoteSummary[]');
   });
@@ -874,7 +876,7 @@ describe('AppShell note list interactions (N43 wiring)', () => {
     expect(APP_SHELL_SOURCE).toContain("await import('../editor/host')");
     expect(APP_SHELL_SOURCE).toContain("await import('../editor/source/lazy')");
     expect(APP_SHELL_SOURCE).toContain("await import('../editor/outline/lazy')");
-    expect(APP_SHELL_SOURCE).toContain("await import('../graph/GraphView.svelte')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../graph/GraphView')");
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/editor\/source\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/editor\/outline\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/graph\//);
@@ -894,7 +896,7 @@ describe('AppShell panel alignment tokens', () => {
   it('aligns shell chrome on shared token spacing and navigation row heights', () => {
     expect(APP_SHELL_SOURCE).toContain('--shell-inset: var(--space-4)');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation\s/)).toContain('gap: var(--space-1)');
-    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation :global\(\.icon-label\)/)).toContain(
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation \.icon-label\b/)).toContain(
       'min-height: var(--control-height-lg)',
     );
     expect(APP_SHELL_SOURCE).toContain('padding-inline: var(--shell-inset)');
@@ -965,11 +967,11 @@ describe('AppShell N43 rework contracts', () => {
     expect(syncBody).not.toContain('toggleSource');
     // A refused save must abort note switching / panel navigation.
     expect(APP_SHELL_SOURCE).toContain('if (!(await exitSourceModeIfNeeded())) return false;');
-    expect(APP_SHELL_SOURCE).toContain('if (!(await exitSourceModeIfNeeded())) return;');
+    expect(APP_SHELL_SOURCE).toContain('if (!(await settleEditor())) return;');
   });
 
   it('surfaces a failed editor/markdown load instead of the empty placeholder', () => {
-    expect(APP_SHELL_SOURCE).toContain('class="editor-error" role="alert"');
+    expect(APP_SHELL_SOURCE).toContain('className="editor-empty" role="alert"');
     expect(APP_SHELL_SOURCE).toContain('retryOpenNote');
   });
 
@@ -982,8 +984,8 @@ describe('AppShell N43 rework contracts', () => {
     expect(APP_SHELL_SOURCE).toContain('function warnSourceDraftMissing()');
     expect(APP_SHELL_SOURCE).toContain('warnSourceDraftMissing();');
     // The fallback is read-only, so there is nothing to save from it either.
-    expect(APP_SHELL_SOURCE).toContain('{#if sourceView && !SourceModeComponent}');
-    expect(APP_SHELL_SOURCE).toContain('正在加载源码视图…');
+    expect(APP_SHELL_SOURCE).toContain('sourceView && <p className="editor-empty">');
+    expect(APP_SHELL_SOURCE).toContain('正在打开源码…');
   });
 
   it('routes the shell toggle through the component session (N59 huge confirm)', () => {
@@ -1001,7 +1003,7 @@ describe('AppShell N43 rework contracts', () => {
 
 describe('AppShell detail sidebar (N75)', () => {
   it('renders a collapsible token-sized aside with three tabs', () => {
-    expect(APP_SHELL_SOURCE).toContain('class="editor-aside"');
+    expect(APP_SHELL_SOURCE).toContain('className="editor-aside"');
     expect(APP_SHELL_SOURCE).toContain('aria-label="详情栏"');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-aside\s/)).toContain('flex: 0 0 var(--detail-width)');
     expect(APP_SHELL_SOURCE).toContain('role="tablist"');
@@ -1023,17 +1025,17 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain('<OutlinePanelComponent items={outlineItems}');
     expect(APP_SHELL_SOURCE).toContain('<BacklinksPanelComponent');
     expect(APP_SHELL_SOURCE).toContain('noteId={activeNote.node.id}');
-    expect(APP_SHELL_SOURCE).toContain('onopen={(noteId: number) => void openNoteById(noteId)}');
+    expect(APP_SHELL_SOURCE).toContain('onopen={openNoteById}');
     expect(APP_SHELL_SOURCE).toContain('<TagsPanelComponent');
     expect(APP_SHELL_SOURCE).toContain('onfilter={handleTagFilter}');
     // The cross-filter result is surfaced even while another tab is active.
-    expect(APP_SHELL_SOURCE).toContain('function handleTagFilter(ids: number[])');
+    expect(APP_SHELL_SOURCE).toContain('function handleTagFilter(ids: number[], active = false)');
     expect(APP_SHELL_SOURCE).toContain('标签筛选 {tagFilterIds.length}');
   });
 
   it('keeps the outline in sync with the shared document', () => {
     expect(APP_SHELL_SOURCE).toContain(
-      'return editorHost.outlineOf(currentDoc);',
+      'editorHost.outlineOf(currentDoc)',
     );
     expect(APP_SHELL_SOURCE).toContain('onselect={jumpToHeading}');
     expect(APP_SHELL_SOURCE).toContain('editorRef?.scrollToPosition?.(item.pos)');
@@ -1052,7 +1054,7 @@ describe('AppShell detail sidebar (N75)', () => {
   it('starts collapsed unless explicitly opened, with overlay details on narrower windows', () => {
     expect(APP_SHELL_SOURCE).toContain('readDetailPreference()?.collapsed ?? true');
     expect(APP_SHELL_SOURCE).toMatch(/@media \(width < 1500px\)[\s\S]*?\.editor-aside\s*\{\s*position: absolute/);
-    expect(APP_SHELL_SOURCE).toContain('aria-label="关闭详情" onclick={toggleDetail}');
+    expect(APP_SHELL_SOURCE).toContain('aria-label="关闭详情" onClick={toggleDetail}');
   });
 
   it('supports roving-tabindex keyboard navigation between tabs', () => {
@@ -1061,13 +1063,13 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain("event.key === 'ArrowLeft'");
     expect(APP_SHELL_SOURCE).toContain("event.key === 'Home'");
     expect(APP_SHELL_SOURCE).toContain("event.key === 'End'");
-    expect(APP_SHELL_SOURCE).toContain('tabindex={detailTab === tab.id ? 0 : -1}');
+    expect(APP_SHELL_SOURCE).toContain('tabIndex={detailTab === tab.id ? 0 : -1}');
   });
 
   it('loads every new panel on demand, never from the first-paint chunk', () => {
-    expect(APP_SHELL_SOURCE).toContain("await import('../links/BacklinksPanel.svelte')");
-    expect(APP_SHELL_SOURCE).toContain("await import('../tags/TagsPanel.svelte')");
-    expect(APP_SHELL_SOURCE).toContain("await import('../mindmap/MindMap.svelte')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../links/BacklinksPanel')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../tags/TagsPanel')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../mindmap/MindMap')");
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/links\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/tags\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/mindmap\//);
@@ -1081,10 +1083,10 @@ describe('AppShell detail sidebar (N75)', () => {
 describe('AppShell mind map view (N75)', () => {
   it('offers a toolbar entry that mirrors recycle-bin / graph styling', () => {
     expect(APP_SHELL_SOURCE).toContain('aria-pressed={mindmapOpen}');
-    expect(APP_SHELL_SOURCE).toContain('onclick={() => void toggleMindMap()}');
+    expect(APP_SHELL_SOURCE).toContain('onClick={() => void toggleMindMap()}');
     // The title now also explains why a >5 MB note cannot open the map.
     expect(APP_SHELL_SOURCE).toContain("'以思维导图查看当前笔记'");
-    expect(APP_SHELL_SOURCE).toContain('class="editor-action"');
+    expect(APP_SHELL_SOURCE).toContain('className="editor-action"');
   });
 
   it('renders the map in the editor area with the open note’s Markdown', () => {
@@ -1094,7 +1096,7 @@ describe('AppShell mind map view (N75)', () => {
     // opens read-only and passes no onchange.
     expect(APP_SHELL_SOURCE).toContain('onchange={mindmapReadonly ? undefined : handleMindMapChange}');
     expect(APP_SHELL_SOURCE).toContain('mindmapMarkdown = markdown');
-    expect(APP_SHELL_SOURCE).toContain('{#if mindmapOpen}');
+    expect(APP_SHELL_SOURCE).toContain('{mindmapOpen ? (');
   });
 
   it('writes edits back through the shared document and the existing autosave', () => {
@@ -1119,7 +1121,7 @@ describe('AppShell mind map view (N75)', () => {
 describe('AppShell link preview hand-off (N76)', () => {
   it('passes the same open-note handler the backlinks panel uses', () => {
     expect(APP_SHELL_SOURCE).toContain(
-      'onopenlink={(noteId: number) => void openNoteById(noteId)}',
+      'onopenlink={openNoteById}',
     );
   });
 });
@@ -1138,7 +1140,7 @@ describe('AppShell real tag filtering (N75 rework)', () => {
     expect(body).toContain('coversEverything');
     expect(body).toContain('ids.length === 0 || coversEverything ? null : ids');
     // The badge is bound to the same value, so "清除筛选" removes it.
-    expect(APP_SHELL_SOURCE).toContain('{#if tagFilterIds !== null}');
+    expect(APP_SHELL_SOURCE).toContain('{tagFilterIds !== null && (');
     expect(APP_SHELL_SOURCE).toContain('标签筛选 {tagFilterIds.length}');
   });
 
@@ -1164,7 +1166,7 @@ describe('AppShell read-only mind map guard (N75 rework)', () => {
     )[0];
     expect(enter).toContain("largeDocLevel === 'huge'");
     expect(enter).toContain('无法打开思维导图');
-    expect(APP_SHELL_SOURCE).toContain("disabled={!mindmapOpen && largeDocLevel === 'huge'}");
+    expect(APP_SHELL_SOURCE).toContain("disabled={!mindmapOpen && huge}");
     expect(APP_SHELL_SOURCE).toContain('笔记超过 5 MB');
   });
 
@@ -1182,16 +1184,16 @@ describe('AppShell read-only mind map guard (N75 rework)', () => {
 
 describe('AppShell full-text search entry (N23)', () => {
   it('adds a sidebar entry and a Ctrl+Shift+F shortcut', () => {
-    expect(APP_SHELL_SOURCE).toContain('label="搜索"');
-    expect(APP_SHELL_SOURCE).toContain('icon="search"');
-    expect(APP_SHELL_SOURCE).toContain('onclick={() => void openSearch()}');
+    expect(NAV_SOURCE).toContain('label="搜索"');
+    expect(NAV_SOURCE).toContain('icon="search"');
+    expect(NAV_SOURCE).toContain('onClick={openSearch}');
     expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyF'");
     expect(APP_SHELL_SOURCE).toContain('event.shiftKey');
     expect(APP_SHELL_SOURCE).toContain('async function openSearch()');
   });
 
   it('loads the panel on demand, never from the first-paint chunk', () => {
-    expect(APP_SHELL_SOURCE).toContain("await import('../search/SearchPanel.svelte')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../search/SearchPanel')");
     expect(APP_SHELL_SOURCE).toContain('function ensureSearchPanel');
     expect(APP_SHELL_SOURCE).toContain('<SearchPanelComponent');
     // No static import of any search module in the shell.
@@ -1203,9 +1205,7 @@ describe('AppShell full-text search entry (N23)', () => {
     expect(APP_SHELL_SOURCE).toContain('await openNoteById(hit.node_id)');
     expect(APP_SHELL_SOURCE).toContain("hit.matched === 'body'");
     expect(APP_SHELL_SOURCE).toContain('function locateSearchHit');
-    expect(APP_SHELL_SOURCE).toContain(
-      'onopen={(hit: SearchHitDto) => void handleSearchOpen(hit)}',
-    );
+    expect(APP_SHELL_SOURCE).toContain('onopen={handleSearchOpen}');
     expect(APP_SHELL_SOURCE).toContain('onclose={closeSearch}');
   });
 
@@ -1413,9 +1413,9 @@ describe('AppShell N77 close guard wiring', () => {
   });
 
   it('renders an in-app dialog with the three actions, never window.confirm', () => {
-    expect(APP_SHELL_SOURCE).toContain('{#if closeDialog}');
+    expect(APP_SHELL_SOURCE).toContain('{(closeDialog || abandonDialog) &&');
     expect(APP_SHELL_SOURCE).toContain('role="alertdialog"');
-    expect(APP_SHELL_SOURCE).toContain('{#each CLOSE_PAUSED_ACTIONS as action');
+    expect(APP_SHELL_SOURCE).toContain('CLOSE_PAUSED_ACTIONS.map((action)');
     expect(APP_SHELL_SOURCE).toContain('settleCloseChoice(action.choice)');
     expect(APP_SHELL_SOURCE).not.toMatch(/window\.confirm\s*\(/);
   });
@@ -1451,8 +1451,8 @@ describe('AppShell N77 close guard wiring', () => {
  * ---------------------------------------------------------------------- */
 
 const errorBannerSource = (): string =>
-  APP_SHELL_SOURCE.split("{:else if saveState.status === 'error'}")[1].split(
-    '{#if lazyError}',
+  APP_SHELL_SOURCE.split("{saveState.status === 'error' &&")[1].split(
+    '{lazyError &&',
   )[0];
 
 describe('N64 save failure classification', () => {
@@ -1501,7 +1501,7 @@ describe('N64 permanent failure exit', () => {
     // The error banner carries both the explanation and the exit, gated on
     // the permanent classification; the retry button stays available.
     const banner = errorBannerSource();
-    expect(banner).toContain('{#if permanentSaveFailure}');
+    expect(banner).toContain('{permanentSaveFailure &&');
     expect(banner).toContain('{PERMANENT_SAVE_PROMPT}');
     expect(banner).toContain('data-action="abandon-save"');
     expect(banner).toContain('{ABANDON_SAVE_ACTIONS.abandon}');
@@ -1564,7 +1564,7 @@ describe('N64 permanent failure exit', () => {
 describe('N64 temporary failure keeps retrying without the exit', () => {
   it('gates the discard exit and its hint on the permanent classification', () => {
     const banner = errorBannerSource();
-    const gate = banner.indexOf('{#if permanentSaveFailure}');
+    const gate = banner.indexOf('{permanentSaveFailure &&');
     const exit = banner.indexOf('data-action="abandon-save"');
     const hint = banner.indexOf('{PERMANENT_SAVE_PROMPT}');
     expect(gate).toBeGreaterThan(-1);
@@ -1572,7 +1572,7 @@ describe('N64 temporary failure keeps retrying without the exit', () => {
     expect(exit).toBeGreaterThan(gate);
     // The exit's own block closes after it, so it cannot leak to a temporary
     // failure (where the banner only renders retry).
-    expect(banner.indexOf('{/if}', exit)).toBeGreaterThan(exit);
+    expect(banner.slice(gate)).toMatch(/\{permanentSaveFailure && \(\s*<button[^>]*data-action="abandon-save"[\s\S]*?<\/button>\s*\)\}/);
   });
 
   it('retries a temporary error through the existing path until it saves', async () => {

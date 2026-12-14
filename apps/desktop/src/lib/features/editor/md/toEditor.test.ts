@@ -304,20 +304,16 @@ describe('mark mapping', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('unknown nodes', () => {
-  it('degrades an md raw block (GFM table) to a paragraph and records it', () => {
+  it('opens a GFM table as an editable table', () => {
     const source = '| A | B |\n| --- | --- |\n| 1 | 2 |\n';
     const mdDoc = parseMarkdown(source);
     expect(nodesOfType(mdDoc, 'raw_block')).toHaveLength(1);
 
     const { doc: editorDoc, issues } = mdDocToEditorDoc(mdDoc);
-    expect(issues.map((issue) => issue.name)).toEqual(['raw_block']);
-    expect(issues[0].kind).toBe('unknown_node');
-    expect(issues[0].text).toContain('| A | B |');
-
+    expect(issues).toEqual([]);
     expect(() => editorDoc.check()).not.toThrow();
-    expect(editorDoc.childCount).toBe(1);
-    expect(editorDoc.firstChild?.type.name).toBe('paragraph');
-    expect(editorDoc.textContent).toContain('| 1 | 2 |');
+    expect(editorDoc.firstChild?.type.name).toBe('table');
+    expect(editorDocToMarkdown(editorDoc).markdown).toBe(source);
   });
 
   it('carries an md html block through as a verbatim node', () => {
@@ -359,25 +355,25 @@ describe('unknown nodes', () => {
     expect(serializeMarkdown(doc)).toBe(`${value}\n`);
   });
 
-  it('degrades editor-only task lists to paragraphs and records them', () => {
+  it('saves edited task items without dropping their checked state', () => {
     const doc = editorSchema.nodes.doc.create(null, [
       editorSchema.nodes.paragraph.create(null, [editorSchema.text('正文')]),
       editorSchema.nodes.task_list.create(null, [
-        editorSchema.nodes.task_item.create({ checked: false }, [
+        editorSchema.nodes.task_item.create({ checked: true }, [
           editorSchema.nodes.paragraph.create(null, [editorSchema.text('待办事项')]),
         ]),
       ]),
     ]);
 
     const { doc: mdDoc, issues } = editorDocToMdDoc(doc);
-    expect(issues).toEqual([
-      { kind: 'unknown_node', name: 'task_list', text: '待办事项' },
-    ]);
+    expect(issues).toEqual([]);
     expect(() => mdDoc.check()).not.toThrow();
-    expect(serializeMarkdown(mdDoc)).toBe('正文\n\n待办事项\n');
+    const markdown = serializeMarkdown(mdDoc);
+    expect(markdown).toBe('正文\n\n- [x] 待办事项\n');
+    expect(nodesOfType(markdownToEditorDoc(markdown).doc, 'task_item')[0].attrs.checked).toBe(true);
   });
 
-  it('keeps a degraded raw block a fixed point across saves', () => {
+  it('keeps a GFM table a fixed point across saves', () => {
     const source = '| A | B |\n| --- | --- |\n| 1 | 2 |\n';
     const first = roundtrip(source).markdown;
     const second = roundtrip(first).markdown;
@@ -544,7 +540,7 @@ describe('unknown nodes', () => {
     expect(serializeMarkdown(parseMarkdown(markdown))).toBe(markdown);
   });
 
-  it('carries a nested attachment out of a degraded table as text', () => {
+  it('keeps an attachment inside a table cell', () => {
     const cell = (children: PMNode[]) =>
       editorSchema.nodes.table_cell.create(null, [
         editorSchema.nodes.paragraph.create(null, children),
@@ -565,15 +561,15 @@ describe('unknown nodes', () => {
     ]);
 
     const { doc: mdDoc, issues } = editorDocToMdDoc(doc);
-    expect(issues.map((issue) => issue.name)).toEqual(['table', 'attachment']);
+    expect(issues).toEqual([]);
     const markdown = serializeMarkdown(mdDoc);
-    expect(markdown).toBe('[report.pdf](assets/report.pdf)\n');
+    expect(markdown).toBe('| [report.pdf](assets/report.pdf) |\n| --- |\n');
 
     // The text spells the atom again, so a re-parse restores the card.
-    expect(attachments(parseMarkdown(markdown))).toHaveLength(1);
+    expect(attachments(markdownToEditorDoc(markdown).doc)).toHaveLength(1);
   });
 
-  it('carries a nested image out of a degraded task item as text', () => {
+  it('keeps an image inside a task item', () => {
     const doc = editorSchema.nodes.doc.create(null, [
       editorSchema.nodes.task_list.create(null, [
         editorSchema.nodes.task_item.create({ checked: false }, [
@@ -586,14 +582,14 @@ describe('unknown nodes', () => {
     ]);
 
     const { doc: mdDoc, issues } = editorDocToMdDoc(doc);
-    expect(issues.map((issue) => issue.name)).toEqual(['task_list', 'image']);
+    expect(issues).toEqual([]);
     const markdown = serializeMarkdown(mdDoc);
     expect(markdown).toContain('![图](assets/图.png)');
 
     expect(nodesOfType(parseMarkdown(markdown), 'image')).toHaveLength(1);
   });
 
-  it('degrades editor tables to one text paragraph and records them', () => {
+  it('writes table columns and line breaks in cells', () => {
     const cell = (text: string) =>
       editorSchema.nodes.table_cell.create(null, [
         editorSchema.nodes.paragraph.create(null, [editorSchema.text(text)]),
@@ -613,8 +609,18 @@ describe('unknown nodes', () => {
     ]);
 
     const { doc: mdDoc, issues } = editorDocToMdDoc(doc);
-    expect(issues.map((issue) => issue.name)).toEqual(['table']);
+    expect(issues).toEqual([]);
     expect(mdDoc.childCount).toBe(1);
-    expect(mdDoc.textContent).toBe('列甲列乙12');
+    expect(serializeMarkdown(mdDoc)).toBe('| 列甲 | 列乙 |\n| --- | --- |\n| 1 | 2 |\n');
   });
+});
+
+it('preserves table alignment, inline marks and cell breaks across ordinary saves', () => {
+  const source = '| 项目 | 备注 |\n| :--- | ---: |\n| **计划**<br>确认 | # **内容** |\n';
+  const { doc } = markdownToEditorDoc(source);
+  const cells = nodesOfType(doc, 'table_cell');
+  expect(cells.map((cell) => cell.attrs.align)).toEqual(['left', 'right']);
+  expect(nodesOfType(doc, 'hard_break')).toHaveLength(1);
+  expect(cells[1].firstChild?.lastChild?.marks[0].type.name).toBe('strong');
+  expect(editorDocToMarkdown(doc).markdown).toBe(source);
 });

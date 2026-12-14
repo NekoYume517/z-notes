@@ -1,0 +1,53 @@
+:root {
+  --ease-arrive: cubic-bezier(.2, .8, .2, 1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes zn-rise {
+    from { opacity: 0; translate: 0 7px; }
+  }
+  @keyframes zn-reveal {
+    from { opacity: 0; scale: .975; translate: 0 4px; }
+  }
+  @keyframes zn-check {
+    from { opacity: 0; scale: .75; }
+    70% { scale: 1.08; }
+  }
+  .workspace-home .home-banner, .workspace-home .home-actions,
+  .workspace-home .home-recent, .login-page .login-card,
+  .app-shell .pane.library .pane-inner, .app-shell .editor-title-row,
+  .app-shell .detail-body > :first-child {
+    animation: zn-rise 210ms var(--ease-arrive) backwards;
+  }
+  .workspace-home .home-actions { animation-delay: 35ms; }
+  .workspace-home .home-recent:nth-of-type(1) { animation-delay: 60ms; }
+  .workspace-home .home-recent:nth-of-type(2) { animation-delay: 90ms; }
+  .workspace-home .home-recent:nth-of-type(n+3) { animation-delay: 120ms; }
+  .create-note[open], .dialog-layer .dialog, .note-type-list {
+    animation: zn-reveal 165ms var(--ease-arrive);
+  }
+  .note-type-list { transform-origin: top left; }
+  .create-note label:has(:checked) > svg:last-child,
+  .capture[data-status=saved] footer { animation: zn-check 175ms var(--ease-arrive); }
+  :is(.workspace-home, .shell-toolbar, .navigation, .create-note, .dialog-actions, .login-page) button {
+    transition: scale 120ms var(--ease-arrive), background-color 140ms ease-out, color 140ms ease-out;
+  }
+  :is(.workspace-home, .shell-toolbar, .navigation, .create-note, .dialog-actions, .login-page) button:active:enabled {
+    scale: .975;
+  }
+  .home-landscape, .home-recent > svg { transition: translate 200ms var(--ease-arrive); }
+  @media (hover: hover) and (pointer: fine) {
+    .home-banner:hover .home-landscape { translate: 0 -3px; }
+    .home-recent:hover > svg { translate: 3px 0; opacity: 1; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #app *, #app *::before, #app *::after, .znotes-palette-host * {
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -6,11 +6,11 @@
  *
  *   pnpm --filter @znotes/desktop exec vitest run --config vitest.bench.config.ts
  */
-import { svelte } from '@sveltejs/vite-plugin-svelte';
+import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [react()],
   test: {
     environment: 'jsdom',
     include: ['bench/**/*.bench.ts'],

@@ -18,7 +18,7 @@
  *   source-only attributes are not carried, and their defaults apply instead).
  * * **Marks** are aliased where the names differ (`strikethrough` <-> `strike`).
  * * **Unknown nodes are never dropped.** A block the target cannot model (an
- *   md `raw_block`, an editor `task_list` / `table`) becomes one paragraph
+ *   non-table md `raw_block`) becomes one paragraph
  *   holding its text (lines separated by hard breaks) and is recorded in
  *   {@link ConversionResult.issues}. Unknown marks are dropped but likewise
  *   recorded, so a caller can surface the degradation. An md `html_block` is
@@ -55,6 +55,7 @@
 import type { Attrs, Mark, Node as PMNode, Schema } from 'prosemirror-model';
 
 import { editorSchema } from '../schema';
+import { bulletListToEditor, isTaskList, parseGfmTable, tableToGfm, taskListToMd, type SourceIssue } from '../source/convert';
 import {
   renderImageMarkdown,
   renderLinkMarkdown,
@@ -279,7 +280,32 @@ function convertNode(ctx: ConversionContext, source: PMNode): PMNode[] {
     return [ctx.target.text(text, convertMarks(ctx, source.marks, text))];
   }
 
-  const type = ctx.target.nodes[source.type.name];
+  const name = source.type.name;
+  if (ctx.target === editorSchema && (name === 'raw_block' || (name === 'bullet_list' && isTaskList(source)))) {
+    const issues: SourceIssue[] = [];
+    const converted = name === 'bullet_list'
+      ? bulletListToEditor(source, issues)
+      : parseGfmTable(String(source.attrs.value ?? ''), issues);
+    if (converted) {
+      for (const issue of issues) {
+        ctx.issues.push({ ...issue, kind: issue.kind === 'unknown_mark' ? 'unknown_mark' : 'unknown_node' });
+      }
+      return [converted];
+    }
+  }
+  if (ctx.target === mdSchema) {
+    if (name === 'table') return [mdSchema.nodes.raw_block.create({ value: tableToGfm(source) })];
+    if (name === 'task_list') {
+      const issues: SourceIssue[] = [];
+      const list = taskListToMd(source, issues);
+      for (const issue of issues) {
+        ctx.issues.push({ ...issue, kind: issue.kind === 'unknown_mark' ? 'unknown_mark' : 'unknown_node' });
+      }
+      return [list];
+    }
+  }
+
+  const type = ctx.target.nodes[name];
   if (!type) return degradeNode(ctx, source);
 
   const attrs = filterAttrs(type.spec, source.attrs);

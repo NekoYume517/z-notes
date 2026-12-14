@@ -6,19 +6,7 @@
  * key handling all run for real. The last block mounts the actual `Editor.svelte`
  * and walks the wiring: type `#` → candidates appear → Enter inserts `#tag `.
  */
-// Vitest resolves bare `svelte` through its server entry, where lifecycle
-// hooks and `mount` are unavailable. Point the component's own `svelte` import
-// at the client runtime so it mounts for real in jsdom.
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-// The compiler prepends this side-effect import; its server entry is a no-op,
-// so point it at the client one that installs the DOM operations.
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
+import { flushSync, mount, tick, unmount } from './testEditor';
 
 // jsdom implements client rects for elements but not for Ranges, and
 // ProseMirror queries Range rects while syncing the DOM selection.
@@ -33,15 +21,13 @@ if (typeof rangeProto.getBoundingClientRect !== 'function') {
   rangeProto.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
 }
 
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, tick, unmount } from '../../../../node_modules/svelte/src/index-client.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Node as PMNode } from 'prosemirror-model';
 import { EditorState, TextSelection, type Plugin } from 'prosemirror-state';
 import { EditorView } from 'prosemirror-view';
 
 import type { TagEntryDto } from '../../ipc/bindings';
-import Editor from './Editor.svelte';
+import Editor from './Editor';
 import {
   createTagPlugin,
   filterTagCompletions,

@@ -11,7 +11,7 @@
  * Module boundary: import this ONLY through `import('../editor/host')` from the
  * shell. A static import from a first-paint module would defeat the split.
  */
-export { default as Editor } from './Editor.svelte';
+export { default as Editor, type EditorHandle } from './Editor';
 export {
   editorDocToMarkdown,
   markdownToEditorDoc,

@@ -1,0 +1,6 @@
+.mindmap { display: flex; height: 100%; flex-direction: column; min-height: 360px; background: var(--bg); }
+.mindmap header { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.mindmap header span { flex: 1; color: var(--text-muted); }
+.mindmap header button { padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.mindmap header button:hover { background: var(--bg-card-hover); }
+.mindmap-canvas { flex: 1; min-height: 0; overflow: hidden; position: relative; }

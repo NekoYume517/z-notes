@@ -63,6 +63,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::export::cancel_transfer,
             crate::commands::ocr::ocr_attachment,
             crate::commands::attachments::import_attachment,
+            crate::commands::attachments::import_attachment_binary,
             crate::commands::attachments::import_attachment_from_path,
             crate::commands::attachments::list_attachments,
             crate::commands::attachments::find_orphan_attachments,

@@ -1,47 +1,56 @@
 import { afterEach, expect, it, vi } from 'vitest';
-vi.mock('svelte', async () => {
-  // @ts-expect-error client runtime for mounting
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error client runtime for mounting
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
-// @ts-expect-error client runtime for mounting
-import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
-import SyncStatus from './SyncStatus.svelte';
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import SyncSettings from './SyncSettings';
 import { initialSyncStatus } from './syncStatus';
 const cleanup: Array<() => void> = [];
-afterEach(() => cleanup.splice(0).forEach((fn) => fn()));
-async function render(accountName: string | null, phase = 'idle') {
+afterEach(() => cleanup.splice(0).forEach(fn => fn()));
+
+async function render(accountName: string | null, phase = 'idle', server_url: string | null = null) {
   const target = document.createElement('div');
   document.body.append(target);
-  const onopen = vi.fn();
-  const api = { status: vi.fn().mockResolvedValue({ ...initialSyncStatus(), phase }), now: vi.fn() };
-  const component = mount(SyncStatus as never, { target, props: { api, accountName, onopen, live: false } as never });
-  cleanup.push(() => { unmount(component); target.remove(); });
-  flushSync();
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  flushSync();
-  return { target, onopen, api };
+  const api = {
+    status: vi.fn().mockResolvedValue({ ...initialSyncStatus(), phase, server_url }),
+    now: vi.fn().mockResolvedValue({ ...initialSyncStatus(), phase: 'idle' }),
+    connect: vi.fn(), disconnect: vi.fn(),
+  };
+  const root = createRoot(target);
+  cleanup.push(() => { root.unmount(); target.remove(); });
+  flushSync(() => root.render(createElement(SyncSettings, { api, accountName, live: false })));
+  await vi.waitFor(() => expect(target.querySelector('[role=status]')?.getAttribute('data-tone'))
+    .toBe(phase === 'idle' ? 'ok' : phase === 'offline' ? 'offline' : 'busy'));
+  return { target, api };
 }
-it('shows the account and synced status and opens settings', async () => {
-  const { target, onopen, api } = await render('alice@example.com');
+
+it('keeps token fields collapsed until advanced connection is opened', async () => {
+  const { target, api } = await render('alice@example.com');
   expect(target.textContent).toContain('alice@example.com');
   expect(target.textContent).toContain('已同步');
-  target.querySelector('button')!.click();
-  expect(onopen).toHaveBeenCalledOnce();
-  expect(api.now).not.toHaveBeenCalled();
   expect(target.querySelector('input')).toBeNull();
+  flushSync(() => target.querySelector('button')!.click());
+  expect(target.querySelector('input[type=password]')).toBeTruthy();
+  expect(api.now).not.toHaveBeenCalled();
 });
+
 it('shows signed-out status', async () => {
   const { target } = await render(null, 'offline');
   expect(target.textContent).toContain('未登录');
   expect(target.textContent).not.toContain('访问令牌');
 });
-it('shows reconnecting and offline states', async () => {
+
+it('shows reconnecting and retries offline sessions', async () => {
   const reconnecting = await render('alice@example.com', 'connecting');
   expect(reconnecting.target.textContent).toContain('重连中');
   const offline = await render('alice@example.com', 'offline');
   expect(offline.target.textContent).toContain('离线');
+  flushSync(() => offline.target.querySelector('button')!.click());
+  expect(offline.api.now).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(offline.target.textContent).toContain('已同步'));
+});
+
+it('keeps token-only connections visible when no account is signed in', async () => {
+  const { target } = await render(null, 'idle', 'wss://example.com');
+  expect(target.textContent).toContain('已同步');
+  expect(target.textContent).not.toContain('未登录');
 });

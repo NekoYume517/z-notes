@@ -5,13 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "svelte-check --tsconfig ./tsconfig.json && vite build",
+    "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "check": "tsc --noEmit",
     "test": "vitest run",
     "tauri": "tauri"
   },
   "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
     "@codemirror/lang-markdown": "^6.5.3",
     "@codemirror/language": "^6.13.1",
     "@codemirror/state": "^6.7.6",
@@ -31,12 +33,15 @@
     "simple-mind-map": "0.14.0-fix.3"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^6.2.4",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.0",
+
     "@tauri-apps/cli": "^2.13.0",
     "@types/node": "^24.19.4",
     "jsdom": "^26.1.0",
-    "svelte": "^5.60.2",
-    "svelte-check": "^4.7.9",
+
+
     "typescript": "~5.9.3",
     "vite": "^7.3.8",
     "vitest": "^3.2.4"

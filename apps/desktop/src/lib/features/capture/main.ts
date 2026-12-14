@@ -4,9 +4,9 @@
 // out of `main.ts` / `AppShell` means the mini window never pulls in the shell
 // or the editor, and keeping it as a real HTML entry means Vite builds it as a
 // separate page that the Tauri window can load by `capture.html`.
-import { mount } from 'svelte';
-
-import CaptureApp from './CaptureApp.svelte';
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import CaptureApp from './CaptureApp';
 
 const target = document.getElementById('app');
 
@@ -14,6 +14,7 @@ if (!target) {
   throw new Error('Root element #app not found');
 }
 
-const app = mount(CaptureApp, { target });
+const app = createRoot(target);
+app.render(createElement(CaptureApp));
 
 export default app;

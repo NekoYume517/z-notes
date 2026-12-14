@@ -44,9 +44,10 @@
         var preference = readPreference();
         apply(preference);
 
-        if (preference === 'system' && media) {
+        if (typeof window.matchMedia === 'function') {
+          media = media || window.matchMedia('(prefers-color-scheme: dark)');
           var onSystemChange = function () {
-            apply('system');
+            if (root.getAttribute('data-theme-preference') === 'system') apply('system');
           };
           if (typeof media.addEventListener === 'function') {
             media.addEventListener('change', onSystemChange);

@@ -15,7 +15,7 @@ import {
   normalizeSettings,
   parseSettings,
   type SettingsStorage,
-} from '../../stores/settings.svelte';
+} from '../../stores/settings';
 
 function storage(initial: Record<string, string> = {}): SettingsStorage & {
   data: Map<string, string>;

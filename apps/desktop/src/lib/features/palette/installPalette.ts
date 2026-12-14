@@ -22,7 +22,8 @@
  *   });
  */
 
-import { mount, unmount, type Component } from 'svelte';
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 
 import {
   CommandRegistry,
@@ -63,8 +64,6 @@ export interface InstallPaletteOptions {
   targetDocument?: Document;
 }
 
-type PaletteComponent = Component<PaletteOverlayProps>;
-
 /**
  * Default overlay: dynamic import + mount into a host element. Exporting the
  * component only through `import()` keeps it out of the initial chunk.
@@ -73,17 +72,16 @@ async function defaultCreateOverlay(
   props: PaletteOverlayProps,
   doc: Document,
 ): Promise<PaletteOverlay> {
-  const module = (await import('./CommandPalette.svelte')) as unknown as {
-    default: PaletteComponent;
-  };
+  const { default: CommandPalette } = await import('./CommandPalette');
   const host = doc.createElement('div');
   host.className = PALETTE_HOST_CLASS;
   doc.body.append(host);
   try {
-    const component = mount(module.default, { target: host, props });
+    const root = createRoot(host);
+    root.render(createElement(CommandPalette, props));
     return {
       destroy() {
-        unmount(component);
+        root.unmount();
         host.remove();
       },
     };

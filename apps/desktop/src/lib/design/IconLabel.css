@@ -1,0 +1,24 @@
+.icon-label {
+  position: relative; display: inline-flex; align-items: center; white-space: nowrap;
+  color: var(--text-muted); padding-inline: var(--space-3); border-radius: 9px;
+  transition: background-color var(--duration-fast), color var(--duration-fast);
+}
+.icon-label__icon { flex: none; }
+.icon-label:hover { color: var(--text); background: var(--bg-card-hover); }
+.icon-label--active, .icon-label--active:hover { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.icon-label__text { overflow: hidden; text-overflow: ellipsis; }
+.icon-label--compact { justify-content: center; }
+.icon-label--compact .icon-label__text {
+  position: absolute; pointer-events: none; opacity: 0; z-index: var(--z-overlay);
+  padding: var(--space-1) var(--space-2); background: var(--bg-card); color: var(--text);
+  border: 1px solid var(--border); border-radius: 7px; box-shadow: var(--shadow-md);
+  font-size: var(--text-sm); transition: opacity var(--duration-fast);
+}
+.icon-label--compact:hover .icon-label__text,
+.icon-label--compact:focus-visible .icon-label__text { opacity: 1; transition-delay: var(--duration-base); }
+@container iconlabel (max-width: 120px) {
+  .icon-label:not(:hover,:focus-visible) .icon-label__text { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .icon-label, .icon-label__text { transition: none; }
+}

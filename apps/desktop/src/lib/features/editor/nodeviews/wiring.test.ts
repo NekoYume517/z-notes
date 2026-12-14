@@ -25,7 +25,7 @@ function read(path: string): string {
   return readFileSync(path, 'utf8');
 }
 
-const editorSource = read(resolve(here, '../Editor.svelte'));
+const editorSource = read(resolve(here, '../Editor.tsx'));
 
 describe('editor event wiring', () => {
   it('binds paste and drop to the import pipeline', () => {

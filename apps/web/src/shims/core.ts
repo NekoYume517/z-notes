@@ -26,3 +26,6 @@ export function invoke<T>(
 export function convertFileSrc(path: string, _protocol = 'asset'): string {
   return path;
 }
+export function isTauri(): boolean {
+  return false;
+}

@@ -19,12 +19,7 @@
  * for spaces, bracket escaping, MIME in the title slot, caption fallback) is
  * shared with the save path rather than reimplemented here.
  *
- * `md/toEditor.ts` (N54) also moves documents between the schemas, but it is
- * the *save* adapter: it intentionally degrades editor-only blocks (a task
- * list or table becomes a text paragraph) because the Markdown schema has no
- * node for them. Source mode cannot accept that — switching views must not
- * destroy a checklist — so this module adds the two conversions above around
- * the same name/attribute mapping instead of calling `convertDoc`.
+ * The regular editor and source mode share the table and task conversions.
  *
  * | direction        | step                                            |
  * |------------------|-------------------------------------------------|
@@ -42,8 +37,7 @@
  * serializer is told explicitly which siblings need one — see
  * {@link spacedListBlocks}), list markers become `-` / `.`, a code block keeps
  * the fence it was read with and grows it when its content would close a
- * shorter one (see {@link fenceFor}), and a table's alignment row becomes
- * `---` because the editor schema stores no alignment. Raw HTML is carried as
+ * shorter one (see {@link fenceFor}). Raw HTML is carried as
  * an opaque `html_block` in both
  * directions, so it survives the switch byte-for-byte; footnote definitions
  * come back as text paragraphs and are reported in `issues`.
@@ -54,7 +48,7 @@
 import type { Mark, Node as PMNode } from 'prosemirror-model';
 
 import { editorSchema } from '../schema';
-import { mdSchema, parseMarkdown } from '../md/parse';
+import { mdSchema, parseInlineMarkdown, parseMarkdown } from '../md/parse';
 import { serializeMarkdown } from '../md/serialize';
 
 /* -------------------------------------------------------------------------- */
@@ -173,7 +167,7 @@ function toMdInline(node: PMNode): PMNode[] {
   if (node.isText) return [mdSchema.text(node.text ?? '', toMdMarks(node.marks))];
   switch (node.type.name) {
     case 'hard_break':
-      return [mdSchema.nodes.hard_break.create()];
+      return [mdSchema.nodes.hard_break.create({ soft: node.attrs.soft })];
     case 'image':
       return [mdSchema.nodes.image.create(filterAttrs(mdSchema.nodes.image.spec, node.attrs))];
     case 'attachment':
@@ -280,7 +274,7 @@ function withBlankBefore(block: PMNode, blankBefore: boolean): PMNode {
  * paragraph starts with `[ ] ` / `[x] `. Anything after that paragraph keeps
  * its own block structure, so nested lists survive.
  */
-function taskListToMd(node: PMNode, issues: SourceIssue[]): PMNode {
+export function taskListToMd(node: PMNode, issues: SourceIssue[]): PMNode {
   const items: PMNode[] = [];
   node.forEach((item) => {
     const checked = item.attrs.checked === true;
@@ -347,7 +341,7 @@ function textLines(text: string): PMNode[] {
 /* -------------------------------------------------------------------------- */
 
 /** Render an editor table as a GFM pipe table (header row first). */
-function tableToGfm(table: PMNode): string {
+export function tableToGfm(table: PMNode): string {
   const rows: string[][] = [];
   table.forEach((row) => {
     const cells: string[] = [];
@@ -361,9 +355,17 @@ function tableToGfm(table: PMNode): string {
     while (copy.length < width) copy.push('');
     return copy;
   });
+  const header = table.firstChild;
+  const separators = padded[0].map((_, column) => {
+    const align = header && column < header.childCount ? header.child(column).attrs.align : null;
+    if (align === 'left') return ':---';
+    if (align === 'right') return '---:';
+    if (align === 'center') return ':---:';
+    return '---';
+  });
   const lines = [
     gfmRow(padded[0]),
-    gfmRow(padded[0].map(() => '---')),
+    gfmRow(separators),
     ...padded.slice(1).map((row) => gfmRow(row)),
   ];
   return lines.join('\n');
@@ -385,11 +387,18 @@ function cellToMarkdown(cell: PMNode): string {
   const parts: string[] = [];
   cell.forEach((block) => {
     if (block.type.name === 'paragraph') {
-      const paragraph = mdSchema.nodes.paragraph.create(null, inlineOf(block));
-      const doc = mdSchema.nodes.doc.create(null, [paragraph]);
-      // Inline context: the cell's text does not start a block, so `# foo` or
-      // `1. foo` must stay literal instead of gaining a block escape.
-      parts.push(escapeLiteralBr(serializeMarkdown(doc, { inline: true }).replace(/\n$/, '')));
+      let inline: PMNode[] = [];
+      const flush = (): void => {
+        const paragraph = mdSchema.nodes.paragraph.create(null, inline);
+        const doc = mdSchema.nodes.doc.create(null, [paragraph]);
+        parts.push(escapeLiteralBr(serializeMarkdown(doc, { inline: true }).replace(/\n$/, '')));
+        inline = [];
+      };
+      block.forEach((node) => {
+        if (node.type.name === 'hard_break') flush();
+        else inline.push(...toMdInline(node));
+      });
+      flush();
     } else {
       parts.push(escapeLiteralBr(block.textContent));
     }
@@ -557,7 +566,7 @@ function toEditorInline(node: PMNode, issues: SourceIssue[]): PMNode[] {
   }
   switch (node.type.name) {
     case 'hard_break':
-      return [editorSchema.nodes.hard_break.create()];
+      return [editorSchema.nodes.hard_break.create({ soft: node.attrs.soft })];
     case 'image': {
       // `parseMarkdown` (N12) already resolved CommonMark escapes in the alt
       // label, so the value is the visible text `escapeLinkText` expects.
@@ -675,7 +684,11 @@ function editorInlineCode(node: PMNode): PMNode[] {
  * item of a bullet list does, the list is a task list. Mixed lists keep their
  * literal markers as ordinary bullet items.
  */
-function bulletListToEditor(node: PMNode, issues: SourceIssue[]): PMNode {
+export function isTaskList(node: PMNode): boolean {
+  return node.childCount > 0 && collectChildren(node).every((item) => taskPrefixOf(item) !== null);
+}
+
+export function bulletListToEditor(node: PMNode, issues: SourceIssue[]): PMNode {
   const items = collectChildren(node);
   const prefixes = items.map((item) => taskPrefixOf(item));
   const allTasks = items.length > 0 && prefixes.every((prefix) => prefix !== null);
@@ -780,7 +793,7 @@ function paragraphLines(node: PMNode): string {
 /* GFM table -> table nodes                                                    */
 /* -------------------------------------------------------------------------- */
 
-function parseGfmTable(value: string, issues: SourceIssue[]): PMNode | null {
+export function parseGfmTable(value: string, issues: SourceIssue[]): PMNode | null {
   const lines = value.split(/\r?\n/);
   while (lines.length > 0 && lines[0].trim().length === 0) lines.shift();
   while (lines.length > 0 && lines[lines.length - 1].trim().length === 0) lines.pop();
@@ -796,10 +809,14 @@ function parseGfmTable(value: string, issues: SourceIssue[]): PMNode | null {
   const rows: PMNode[] = [];
   rowCells.forEach((cells, rowIndex) => {
     const normalized = header.map((_, column) => cells[column] ?? '');
-    const cellNodes = normalized.map((cellText) => {
+    const cellNodes = normalized.map((cellText, column) => {
       const type =
         rowIndex === 0 ? editorSchema.nodes.table_header : editorSchema.nodes.table_cell;
-      return type.create(null, [editorSchema.nodes.paragraph.create(null, cellInline(cellText, issues))]);
+      const marker = delimiter[column];
+      const left = marker.startsWith(':');
+      const right = marker.endsWith(':');
+      const align = left && right ? 'center' : left ? 'left' : right ? 'right' : null;
+      return type.create({ align }, [editorSchema.nodes.paragraph.create(null, cellInline(cellText, issues))]);
     });
     rows.push(editorSchema.nodes.table_row.create(null, cellNodes));
   });
@@ -873,12 +890,8 @@ function cellInline(text: string, issues: SourceIssue[]): PMNode[] {
     if (index > 0) out.push(editorSchema.nodes.hard_break.create());
     const trimmed = segment.trim();
     if (trimmed.length === 0) return;
-    const blocks = toEditorBlocks(parseMarkdown(trimmed), issues);
-    const paragraph = blocks.find((block) => block.type === editorSchema.nodes.paragraph);
-    if (paragraph) {
-      paragraph.forEach((child) => out.push(child));
-    } else {
-      out.push(editorSchema.text(trimmed));
+    for (const child of parseInlineMarkdown(trimmed)) {
+      out.push(...toEditorInline(child, issues));
     }
   });
   return out;
@@ -917,11 +930,7 @@ export function editorDocToSourceMarkdown(
   //
   // Two independent tests decide "this note is lossy":
   //
-  // * `originalFaithful` — the original text describes this document through
-  //   the source bridge's own parser. This is false for a document the
-  //   production save adapter intentionally down-converted (a task list or a
-  //   table degraded to paragraphs): the source view still shows the original
-  //   bytes, but the rich view cannot represent them until the user edits.
+  // * `originalFaithful` — the original text describes the current rich document.
   // * `canonicalFaithful` — the serializer's own spelling re-parses to the same
   //   document. This is false for e.g. an escaped `\*` that the serializer
   //   drops, which would become live emphasis on the next parse.
@@ -929,8 +938,7 @@ export function editorDocToSourceMarkdown(
   // Either being false means the byte spelling and the rich document do not
   // correspond one-to-one, so the caller gets a `lossy_roundtrip` issue and the
   // original text is returned. When both hold, the spelling only differs in
-  // non-semantic normalisations (list markers, blank lines, a table's alignment
-  // row) and the original bytes are still returned so they stay untouched.
+  // non-semantic normalisations (list markers or blank lines) and the original bytes are still returned so they stay untouched.
   const original = originalMarkdown ?? sourceByDoc.get(doc);
   if (original !== undefined) {
     const canonicalFaithful = sameDocument(doc, markdown);

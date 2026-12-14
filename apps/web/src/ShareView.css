@@ -1,0 +1,16 @@
+.share-page { height: 100%; overflow: auto; padding: 0 20px 4rem; color: var(--text); }
+.share-page > * { max-width: 800px; margin: auto; }
+.share-page header, .share-heading { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-block: 20px; }
+.share-page header { color: var(--text-muted); font-size: 14px; justify-content: space-between; border-bottom: 1px solid var(--border); }
+.share-page header strong, .share-page [role=status] { color: var(--accent); }
+.share-page [role=alert] { padding-block: 3rem; }
+.share-heading h1 { flex: 1 1 220px; margin: 0; overflow-wrap: anywhere; font-size: 24px; }
+.share-heading button { border: 1px solid var(--border); padding: 8px 14px; border-radius: 9px; }
+.share-heading .share-primary { background: var(--accent); color: var(--on-accent); }
+.shared-markdown { overflow-wrap: anywhere; line-height: 1.8; }
+.shared-markdown img { max-width: 100%; }
+.shared-markdown pre, .shared-markdown table { display: block; overflow: auto; }
+.shared-markdown pre { background: var(--bg-card-hover); border-radius: 10px; padding: 16px; }
+.shared-markdown :is(td,th) { padding: 6px 12px; border: 1px solid var(--border); }
+.shared-markdown blockquote { border-inline-start: 3px solid var(--accent); padding-inline-start: 1rem; margin-inline: 0; color: var(--text-muted); }
+.shared-markdown a { color: var(--accent); text-decoration: underline; }

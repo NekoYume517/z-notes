@@ -1,7 +1,7 @@
 /**
  * Whiteboard component integration (N35 rework).
  *
- * Mounts the real `Whiteboard.svelte` over a fake `WhiteboardApi` and checks the
+ * Mounts the real `Whiteboard.tsx` over a fake `WhiteboardApi` and checks the
  * wiring the unit tests cannot: cards are rendered from the note's *sections*,
  * the connect flow uses section anchors, a card cannot be linked to itself, and
  * — the regression that motivated the rework — dragging an auto-placed card
@@ -11,23 +11,12 @@
  * The gesture maths (coordinate transforms, marquee hits, throttling) are pinned
  * in `camera.test.ts`, `scene.test.ts`, `layout.test.ts` and `scheduler.test.ts`.
  */
-// Vitest resolves bare `svelte` through its server entry, where lifecycle hooks
-// and `mount` are unavailable. Point the component's own `svelte` import at the
-// client runtime so it mounts for real in jsdom.
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
-
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import Whiteboard from './Whiteboard.svelte';
+import Whiteboard from './Whiteboard';
 import type { WhiteboardApi } from './whiteboardApi';
 import type { WhiteboardSnapshot } from './types';
 
@@ -63,18 +52,16 @@ const ANCHOR_TWO = 'section:1:标题二#0';
 async function mountBoard(api: WhiteboardApi): Promise<Harness> {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const instance = mount(Whiteboard as never, {
-    target,
-    props: { dbPath: '/v.db', noteId: 1, markdown: MARKDOWN, api } as never,
-  });
-  flushSync();
+  const instance = createRoot(target);
+  flushSync(()=>instance.render(createElement(Whiteboard,{dbPath:'/v.db', noteId:1,markdown:MARKDOWN,api})));
   await vi.waitFor(() => {
+    expect(target.querySelector('.whiteboard')?.getAttribute('data-status')).toBe('ready');
     expect(target.querySelectorAll('.whiteboard-card').length).toBe(2);
   });
   const harness: Harness = {
     target,
     destroy: () => {
-      unmount(instance);
+      instance.unmount();
       target.remove();
     },
   };

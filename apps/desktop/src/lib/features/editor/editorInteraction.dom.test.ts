@@ -8,15 +8,7 @@
  * toolbar (appears / applies a mark / Esc hides). It also checks that an IME
  * composition is not intercepted.
  */
-// Route `svelte` at its client runtime so lifecycle hooks work under jsdom.
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- file-path import of the package's client entry
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
+import { flushSync, mount, unmount } from './testEditor';
 
 // jsdom lacks Range rects; a single zero rect is enough for ProseMirror to sync.
 const rangeProto = Range.prototype as Range & {
@@ -39,12 +31,10 @@ if (typeof Element !== 'undefined') {
   Element.prototype.scrollIntoView = () => {};
 }
 
-// @ts-expect-error -- file-path import of the package's client entry
-import { flushSync, mount, tick, unmount } from '../../../../node_modules/svelte/src/index-client.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { Node as PMNode } from 'prosemirror-model';
 
-import Editor from './Editor.svelte';
+import Editor from './Editor';
 import { editorSchema } from './schema';
 
 interface Harness {

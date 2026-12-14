@@ -110,30 +110,17 @@ const light = findBlock(TOKENS, "html[data-theme='light']");
  * ---------------------------------------------------------------------- */
 
 describe('dark palette', () => {
-  it('defines the ink-green layered surfaces', () => {
-    expect(getVar(dark, '--bg')).toBe('#182221');
-    expect(getVar(dark, '--bg-sidebar')).toBe('#151e1d');
-    expect(getVar(dark, '--bg-card')).toBe('#202b29');
-    expect(getVar(dark, '--bg-card-hover')).toBe('#293a36');
-  });
-
-  it('defines the hairline border and text hierarchy', () => {
-    expect(getVar(dark, '--border')).toBe('#384944');
-    expect(getVar(dark, '--text')).toBe('#e5eeeb');
-    expect(getVar(dark, '--text-muted')).toBe('#b4c6c0');
-    expect(getVar(dark, '--text-dim')).toBe('#9eb5ae');
-  });
-
-  it('defines the accent and data hues', () => {
-    expect(getVar(dark, '--accent')).toBe('#a1d4c8');
-    expect(getVar(dark, '--accent-2')).toBe('#a6c4bc');
-    expect(getVar(dark, '--data-pink')).toBe('#f2a9cc');
-    expect(getVar(dark, '--success')).toBe('#a5d8ad');
-  });
-
-  it('inherits the shared teal heatmap ramp', () => {
-    for (let step = 1; step <= 5; step++) {
-      expect(getVar(light, `--heat-${step}`)).toMatch(/^#[0-9a-f]{6}$/i);
+  it('uses neutral grays for both themes and distinguishes surfaces', () => {
+    for (const palette of [light, dark]) {
+      for (const hex of palette.match(/#[0-9a-f]{6}/gi) ?? []) {
+        expect(new Set(hex.slice(1).match(/../g)).size, hex).toBe(1);
+      }
+      const layers = ['--bg-sidebar','--bg','--bg-card','--bg-card-hover','--bg-selected'];
+      expect(new Set(layers.map(key => getVar(palette, key))).size).toBe(layers.length);
+      expect(contrast(getVar(palette,'--accent'),getVar(palette,'--on-accent'))).toBeGreaterThan(7);
+      const ramp = [1,2,3,4,5].map(i => getVar(palette, '--heat-' + i));
+      expect(new Set(ramp).size).toBe(5);
+      expect(ramp).toEqual(palette === light ? [...ramp].sort().reverse() : [...ramp].sort());
     }
   });
 });
@@ -145,7 +132,7 @@ describe('dark palette', () => {
 describe('light theme', () => {
   it('carries its own readable surface/text values', () => {
     const bg = getVar(light, '--bg');
-    expect(bg).not.toBe('#182221');
+    expect(bg).not.toBe(getVar(dark, '--bg'));
     expect(bg).toMatch(/^#[0-9a-f]{6}$/i);
     expect(getVar(light, '--bg-card')).toMatch(/^#[0-9a-f]{6}$/i);
     expect(getVar(light, '--text')).toMatch(/^#[0-9a-f]{6}$/i);
@@ -197,9 +184,9 @@ describe('radius, border and density', () => {
 describe('legacy N2 tokens', () => {
   it('keeps the raw scales the shell references', () => {
     expect(TOKENS).toMatch(/--gray-0:\s*#ffffff/i);
-    expect(TOKENS).toMatch(/--gray-950:\s*#17191c/i);
-    expect(TOKENS).toMatch(/--accent-500:\s*#2563eb/i);
-    expect(TOKENS).toMatch(/--accent-600:\s*#1d4ed8/i);
+    expect(TOKENS).toContain('--gray-950: #181818');
+    expect(TOKENS).toContain('--accent-500: var(--gray-600)');
+    expect(TOKENS).toContain('--accent-600: var(--gray-700)');
   });
 
   it('keeps motion variables and the shared easing', () => {

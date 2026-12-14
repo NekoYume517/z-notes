@@ -21,6 +21,59 @@ fn count(conn: &Connection, sql: &str, id: i64) -> i64 {
 }
 
 #[test]
+fn upgrades_legacy_note_chains_without_losing_content() {
+    let (_dir, conn) = temp_db();
+    let folder = tree::create_node(&conn, None, "folder", "Root").unwrap().id;
+    let mut previous = folder;
+    for title in ["First", "Second", "Third"] {
+        let row = note::create_note(&conn, None, title, Some("kept")).unwrap();
+        conn.execute("UPDATE nodes SET parent_id=?1 WHERE id=?2", params![previous, row.node.id]).unwrap();
+        previous = row.node.id;
+    }
+    assert_eq!(tree::repair_note_parents(&conn).unwrap(), 2);
+    assert_eq!(tree::repair_note_parents(&conn).unwrap(), 0);
+    let tree = tree::list_tree(&conn).unwrap();
+    assert_eq!(tree.len(), 4);
+    for row in &tree[1..] {
+        assert_eq!(row.node.parent_id, Some(folder));
+        assert_eq!(row.depth, 1);
+        assert_eq!(note::get_note(&conn, row.node.id).unwrap().blocks[0].content, "kept");
+    }
+}
+
+#[test]
+fn each_kind_is_present_on_first_read() {
+    use znotes_core::db::node_type::{get_note_type, NOTE_TYPES};
+    let (_dir, conn) = temp_db();
+    for kind in NOTE_TYPES {
+        let created = note::create_typed_note(&conn, None, "New", Some("seed"), kind).unwrap();
+        assert_eq!(get_note_type(&conn, created.node.id).unwrap(), kind);
+        assert_eq!(created.blocks[0].content, "seed");
+    }
+}
+
+#[test]
+fn notes_cannot_be_parents() {
+    let (_dir, conn) = temp_db();
+    let leaf = note::create_note(&conn, None, "Leaf", None).unwrap().node.id;
+    let folder = tree::create_node(&conn, None, "folder", "Folder").unwrap();
+    assert!(matches!(
+        note::create_note(&conn, Some(leaf), "Child", None),
+        Err(TreeError::Invalid(_))
+    ));
+    assert!(matches!(
+        tree::create_node(&conn, Some(leaf), "folder", "Child"),
+        Err(TreeError::Invalid(_))
+    ));
+    assert!(matches!(
+        tree::move_node(&conn, folder.id, Some(leaf)),
+        Err(TreeError::Invalid(_))
+    ));
+    assert_eq!(tree::list_tree(&conn).unwrap().len(), 2);
+    assert_eq!(tree::get_node(&conn, folder.id).unwrap().parent_id, None);
+}
+
+#[test]
 fn builds_an_unbounded_depth_first_tree() {
     let (_dir, conn) = temp_db();
 

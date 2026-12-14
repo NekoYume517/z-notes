@@ -1,0 +1,11 @@
+.transfer-dialog { width: min(460px,92vw); margin: auto; padding: 0; color: var(--text); background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-lg); }
+.transfer-dialog::backdrop { background: var(--scrim); }
+.transfer-dialog form { display: grid; gap: 16px; padding: 22px; }
+.transfer-dialog header,.transfer-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.transfer-dialog footer { justify-content: flex-end; }
+.transfer-dialog :is(h2,p) { margin: 0; }
+.transfer-dialog :is(input,progress) { display: block; width: 100%; margin-top: 8px; accent-color: var(--accent); }
+.transfer-dialog input { background: var(--bg); border: 1px solid var(--border); }
+.transfer-dialog :is(input,button) { padding: 9px 12px; border-radius: 8px; }
+.transfer-dialog button:hover { background: var(--bg-selected); }
+.transfer-dialog button[type=submit] { background: var(--accent); color: var(--on-accent); }

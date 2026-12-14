@@ -2,20 +2,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-/**
- * Structural contract for SearchPanel.svelte (N23).
- *
- * This Vitest setup compiles Svelte for the client while `svelte` resolves to
- * the server runtime, so mounting the component is not reliable here. Like the
- * shell markup tests, we assert the source contract directly.
- */
-function readPanelSource(file = 'SearchPanel.svelte'): string {
+function readPanelSource(file = 'SearchPanel.tsx'): string {
   const relativePath = `src/lib/features/search/${file}`;
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
   if (!base) {
-    throw new Error('Could not locate SearchPanel.svelte for markup assertions');
+    throw new Error('Could not locate SearchPanel.tsx for markup assertions');
   }
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
@@ -49,21 +42,21 @@ describe('SearchPanel structure', () => {
     // The snippet markup comes from `highlightSnippetHtml`, which escapes each
     // text run before it inserts the trusted <mark> tags. The old per-segment
     // loop that interpolated the raw text is gone.
-    expect(SOURCE).toContain('{@html highlightSnippetHtml(hit.snippet)}');
+    expect(SOURCE).toContain('__html: highlightSnippetHtml(hit.snippet)');
     expect(SOURCE).not.toContain('<mark class="search-match">{segment.text}');
   });
 
   it('shows a hover preview for a result via delegated events (N72)', () => {
     expect(SOURCE).toContain('data-preview-index');
-    expect(SOURCE).toContain('onmouseover={handlePreviewOver}');
+    expect(SOURCE).toContain('onMouseOver={handlePreviewOver}');
     expect(SOURCE).toContain('<NoteHoverPreview');
-    expect(SOURCE).toContain('title={hit.title}');
+    expect(SOURCE).toContain('title={hits[preview].title}');
   });
 
   it('offers an actionable empty hint and one-line grammar help', () => {
     expect(SOURCE).toContain('EMPTY_RESULT_HINT');
     expect(SOURCE).toContain('SYNTAX_HELP');
-    expect(SOURCE).toContain('<p class="search-syntax">{SYNTAX_HELP}</p>');
+    expect(SOURCE).toContain('<p className="search-syntax">{SYNTAX_HELP}</p>');
   });
 
   it('binds aria-expanded to the real listbox state, not a constant true', () => {

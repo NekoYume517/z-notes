@@ -1,0 +1,262 @@
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import ContextMenu from '../../components/ContextMenu';
+import { usePrompt } from '../../components/usePrompt';
+import { parseMoveTarget } from '../../components/promptDialog';
+import Glyph from '../../design/Glyph';
+import type { NoteSummaryDto } from '../../ipc/bindings';
+import type { NotesStore } from '../../stores/notes';
+import { useStore } from '../../stores/externalStore';
+import { tagsApi } from '../tags/tagsApi';
+import { buildBatchMoveOptions } from '../explorer/batch';
+import { buildCopyLink, buildMenuItems, menuNodeFromNote, type ContextActionId } from '../explorer/contextMenu';
+import { planReorder } from '../explorer/dnd';
+import { explorerApi } from '../explorer/treeApi';
+import { navigationKey, nextSelectedIndex } from './listSelection';
+import { applyNoteClick, clearSelection, createSelection, pruneSelection, selectAllNotes, selectOnly, selectedInOrder, selectionCount } from './selection';
+import { computeVirtualWindow, OVERSCAN, ROW_HEIGHT } from './virtualList';
+import './NoteList.css';
+
+interface Props {
+  store: NotesStore;
+  onselect: (noteId: number) => void;
+}
+
+export default function NoteList({ store, onselect }: Props) {
+  useStore(store);
+  const { askPrompt, askConfirm, dialog } = usePrompt();
+  const viewport = useRef<HTMLDivElement>(null);
+  const [scrollTop, setTop] = useState(0);
+  const [viewportHeight, setHeight] = useState(0);
+  const [selection, setSelection] = useState(createSelection);
+  const [menu, setMenu] = useState<{ x: number; y: number; ids: number[] }>();
+  const [hint, setHint] = useState<{ id: number; zone: 'before' | 'after' }>();
+  const drag = useRef<number | null>(null);
+  const [error, setError] = useState('');
+  const listNotes = useMemo(() => store.filteredNotes,
+    [store, store.notes, store.tree, store.folderId, store.filterNoteIds, store.sort, store.desc, store.revision]);
+  const folderNames = useMemo(() => new Map(store.tree.map(({ node }) => [node.id, node.title])), [store.tree]);
+  const listIds = useMemo(() => listNotes.map(note => note.id), [listNotes]);
+  const selectedVisible = useMemo(() => selectedInOrder(listIds, selection), [listIds, selection]);
+  const canLoadMore = !store.folder && store.hasMore;
+  const win = computeVirtualWindow({ scrollTop, viewportHeight, rowHeight: ROW_HEIGHT, itemCount: listNotes.length, overscan: OVERSCAN });
+  const visible = listNotes.slice(win.start, win.end);
+  const index = store.selectedNoteId == null ? -1 : listIds.indexOf(store.selectedNoteId);
+  const activeDescendant = index < win.start || index >= win.end ? undefined : 'note-option-' + store.selectedNoteId;
+  const menuNotes = menu ? listNotes.filter(note => menu.ids.includes(note.id)) : [];
+
+  useLayoutEffect(() => {
+    const el = viewport.current!;
+    const measure = () => setHeight(el.clientHeight);
+    measure();
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    observer?.observe(el);
+    if (store.dbPath && !store.notes.length && !store.loadingNotes) void store.reloadNotes();
+    return () => observer?.disconnect();
+  }, [store]);
+
+  useLayoutEffect(() => {
+    viewport.current!.scrollTop = 0;
+    setTop(0);
+    setMenu(undefined);
+    setSelection(clearSelection());
+  }, [store.folderId, store.filterNoteIds, store.sort, store.desc]);
+
+  useLayoutEffect(() => {
+    setSelection(current => pruneSelection(current, listIds));
+  }, [listIds]);
+
+  function scrollRowIntoView(position: number) {
+    const el = viewport.current;
+    if (!el || !el.clientHeight || position < 0) return;
+    const top = position * ROW_HEIGHT;
+    if (top < el.scrollTop) el.scrollTop = top;
+    else if (top + ROW_HEIGHT > el.scrollTop + el.clientHeight) el.scrollTop = top + ROW_HEIGHT - el.clientHeight;
+    setTop(el.scrollTop);
+  }
+
+  useLayoutEffect(() => {
+    scrollRowIntoView(index);
+  }, [store.selectedNoteId]);
+
+  function rowSelected(id: number) {
+    return selection.selected.size > 1 ? selection.selected.has(id) : id === store.selectedNoteId;
+  }
+
+  function select(note: NoteSummaryDto, event?: MouseEvent) {
+    const mods = { ctrl: !!event?.ctrlKey, meta: !!event?.metaKey, shift: !!event?.shiftKey };
+    setSelection(event ? applyNoteClick(selection, listNotes, note.id, mods) : selectOnly(note.id));
+    store.selectNote(note.id);
+    if (!mods.ctrl && !mods.meta && !mods.shift) onselect(note.id);
+  }
+
+  function handleListKeydown(event: KeyboardEvent) {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      setSelection(selectAllNotes(listNotes));
+      return;
+    }
+    if (event.key === 'Escape') {
+      setSelection(clearSelection());
+      return;
+    }
+    const key = navigationKey(event.key);
+    if (!key) return;
+    const current = index;
+    const next = nextSelectedIndex(current, listNotes.length, key);
+    if (next === null || !listNotes[next]) return;
+    event.preventDefault();
+    select(listNotes[next]);
+    scrollRowIntoView(next);
+  }
+
+  async function run(task: () => Promise<void>) {
+    setError('');
+    try { await task(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+  }
+
+  function subject(ids: number[]) {
+    return ids.length === 1 ? '「' + (listNotes.find(note => note.id === ids[0])?.title || '未命名') + '」' : '选中的 ' + ids.length + ' 条笔记';
+  }
+
+  async function moveIds(ids: number[]) {
+    const result = await askPrompt({ title: '移动' + subject(ids), label: '目标文件夹', confirmLabel: '移动',
+      options: buildBatchMoveOptions(store.tree, ids) });
+    if (result === null) return;
+    const target = parseMoveTarget(result);
+    if (target === undefined) return;
+    for (const id of ids) await store.moveNode(id, target);
+    await store.reloadNotes();
+    setSelection(clearSelection());
+  }
+
+  async function deleteIds(ids: number[]) {
+    if (!await askConfirm('将' + subject(ids) + '移入回收站？', '删除')) return;
+    for (const id of ids) await store.deleteNode(id);
+    setSelection(clearSelection());
+  }
+
+  async function tagIds(ids: number[]) {
+    const tag = (await askPrompt({ title: '给 ' + ids.length + ' 条笔记加标签', label: '标签', confirmLabel: '添加', placeholder: '例如 项目/计划' }))?.trim();
+    if (!tag || !store.dbPath) return;
+    for (const id of ids) await tagsApi.assignTag(store.dbPath, id, tag);
+    await store.reloadNotes();
+    store.revision++;
+    setSelection(clearSelection());
+  }
+
+  function openMenu(note: NoteSummaryDto, event: MouseEvent) {
+    event.preventDefault();
+    const group = selection.selected.has(note.id);
+    if (!group) {
+      setSelection(selectOnly(note.id));
+      store.selectNote(note.id);
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    setMenu({ x: event.clientX || rect.left, y: event.clientY || rect.bottom, ids: group ? selectedVisible : [note.id] });
+  }
+
+  async function act(action: ContextActionId) {
+    const note = menuNotes[0];
+    const ids = menuNotes.map(item => item.id);
+    setMenu(undefined);
+    if (!note) return;
+    switch (action) {
+      case 'open': return select(note);
+      case 'rename': {
+        const title = (await askPrompt({ title: '重命名笔记', label: '新标题', initialValue: note.title, confirmLabel: '重命名' }))?.trim();
+        if (title) await store.renameNode(note.id, title);
+        break;
+      }
+      case 'move': return moveIds(ids);
+      case 'delete': return deleteIds(ids);
+      case 'copy-link': {
+        const link = buildCopyLink(menuNodeFromNote(note));
+        if (link) await navigator.clipboard.writeText(link);
+      }
+    }
+  }
+
+  async function drop(target: NoteSummaryDto) {
+    const dragged = listNotes.find(note => note.id === drag.current);
+    drag.current = null;
+    setHint(undefined);
+    if (!store.dbPath || !dragged || dragged.id === target.id) return;
+    if (dragged.parent_id !== target.parent_id) {
+      if (await store.moveNode(dragged.id, target.parent_id ?? null)) await store.reloadNotes();
+      return;
+    }
+    const siblings = (store.folderNotes ?? store.notes).filter(note => note.parent_id === dragged.parent_id);
+    const plan = planReorder(siblings, dragged.id, target.id, hint?.id === target.id ? hint.zone : 'after');
+    if (!plan.ok) return;
+    for (const update of plan.sorts) await explorerApi.reorderNode(store.dbPath, update.id, update.sort);
+    await store.refreshTree();
+    store.revision++;
+  }
+
+  return <div className="note-list">
+    <div className="list-heading">
+      {store.folder ? <button onClick={() => { store.folderId = null; }} title="返回全部笔记">
+        <Glyph name="folder" /><strong>{store.folder.title}</strong><Glyph name="close" size={14} />
+      </button> : <strong>{store.filterActive ? '筛选结果' : '全部笔记'}</strong>}
+      <small aria-live="polite">{store.filterActive && !store.folder ?
+        <>已加载 {store.notes.length} 条中 {listNotes.length} 条匹配</> :
+        <>{canLoadMore ? '已加载' : '共'} {listNotes.length} 条</>}</small>
+    </div>
+    <div className="controls">
+      <select aria-label="排序字段" value={store.sort} onChange={e => void store.setSort(e.target.value as NotesStore['sort'], store.desc)}>
+        <option value="updated">最近更新</option><option value="created">创建时间</option><option value="title">标题</option>
+      </select>
+      <button aria-label="切换排序方向" onClick={() => void store.setSort(store.sort, !store.desc)}>{store.desc ? '↓ 降序' : '↑ 升序'}</button>
+    </div>
+    {selectionCount(selection) >= 2 && <div role="toolbar" aria-label="批量操作">
+      已选 {selectedVisible.length} 条
+      <button onClick={() => void run(() => moveIds(selectedVisible))}>移动</button>
+      <button onClick={() => void run(() => tagIds(selectedVisible))}>加标签</button>
+      <button className="danger" onClick={() => void run(() => deleteIds(selectedVisible))}>删除</button>
+      <button aria-label="取消选择" onClick={() => setSelection(clearSelection())}><Glyph name="close" size={14} /></button>
+    </div>}
+    {(error || store.error) && <p role="alert">{error || store.error}</p>}
+    <div className="note-viewport" ref={viewport} onScroll={({ currentTarget: el }) => {
+      setTop(el.scrollTop);
+      if (canLoadMore && !store.loadingNotes && el.scrollTop + el.clientHeight >= (listNotes.length - 6) * ROW_HEIGHT) void store.loadMore();
+    }}>
+      {!listNotes.length && !store.loadingNotes ? <p>{store.filterActive && canLoadMore ?
+        `当前已加载 ${store.notes.length} 条无匹配，可加载更多` : store.filterActive ? '没有匹配此标签的笔记' : '暂无笔记'}</p> :
+        <div role="listbox" aria-label="笔记列表" aria-multiselectable="true" aria-activedescendant={activeDescendant}
+          tabIndex={0} onKeyDown={handleListKeydown} style={{ position: 'relative', height: win.totalHeight }}>
+          {visible.map((note, offset) => <div className="row" key={note.id}
+            style={{ top: (win.start + offset) * ROW_HEIGHT, height: ROW_HEIGHT }}
+            draggable data-drop={hint?.id === note.id ? hint.zone : undefined}
+            onDragStart={event => {
+              drag.current = note.id;
+              event.dataTransfer.effectAllowed = 'move';
+              event.dataTransfer.setData('text/plain', String(note.id));
+            }}
+            onDragEnd={() => { drag.current = null; setHint(undefined); }}
+            onDragOver={event => {
+              if (drag.current === null || drag.current === note.id) return;
+              event.preventDefault();
+              const box = event.currentTarget.getBoundingClientRect();
+              setHint({ id: note.id, zone: event.clientY < box.top + box.height / 2 ? 'before' : 'after' });
+            }}
+            onDrop={event => { event.preventDefault(); void run(() => drop(note)); }}>
+            <button className="item" role="option" id={'note-option-' + note.id} aria-selected={rowSelected(note.id)}
+              onClick={event => select(note, event)} onContextMenu={event => openMenu(note, event)}>
+              <Glyph name="file" size={16} />
+              <strong>{note.title || '未命名'}</strong>
+              <span>{note.parent_id == null ? '根目录' : folderNames.get(note.parent_id)}</span>
+              <time>{(store.sort === 'created' ? note.created_at : note.updated_at).slice(0, 10)}</time>
+            </button>
+            <button className="note-actions" aria-haspopup="menu" aria-label={'更多操作：' + (note.title || '未命名')}
+              onClick={event => openMenu(note, event)}><Glyph name="more" /></button>
+          </div>)}
+        </div>}
+      {store.loadingNotes && <p role="status">加载中…</p>}
+    </div>
+    {canLoadMore && <button disabled={store.loadingNotes} onClick={() => void store.loadMore()}>加载更多</button>}
+    {menu && menuNotes.length > 0 && <ContextMenu x={menu.x} y={menu.y} items={buildMenuItems(menuNotes.map(menuNodeFromNote))}
+      onaction={action => void run(() => act(action))} onclose={() => setMenu(undefined)} />}
+    {dialog}
+  </div>;
+}

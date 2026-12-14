@@ -5,8 +5,10 @@ import {
   buildForest,
   canMove,
   childrenOf,
+  guideColumns,
   isDescendant,
   nextSortFor,
+  reorderSiblings,
   sortEntries,
   subtreeIds,
   visibleEntries,
@@ -18,9 +20,10 @@ function entry(
   sort: number,
   title = `n${id}`,
   nodeType = 'folder',
+  depth = 0,
 ): TreeEntryDto {
   return {
-    depth: 0,
+    depth,
     node: {
       id,
       uid: `uid-${id}`,
@@ -76,6 +79,10 @@ describe('subtreeIds / isDescendant', () => {
 });
 
 describe('canMove', () => {
+  it('never accepts a note as a parent', () => {
+    const rows = [...entries, entry(5, null, 0, 'Leaf', 'note')];
+    expect(canMove(rows, 2, 5)).toEqual({ ok: false, reason: 'not-folder' });
+  });
   it('allows moving to root', () => {
     expect(canMove(entries, 4, null)).toEqual({ ok: true });
   });
@@ -121,5 +128,55 @@ describe('visibleEntries', () => {
   it('hides descendants of a collapsed node', () => {
     expect(visibleEntries(entries, new Set([1])).map((e) => e.node.id)).toEqual([1]);
     expect(visibleEntries(entries, new Set([2])).map((e) => e.node.id)).toEqual([1, 2, 3]);
+  });
+});
+
+describe('reorderSiblings', () => {
+  it('moves a sibling with its whole subtree', () => {
+    const tree = [
+      entry(1, null, 0, 'A', 'folder', 0),
+      entry(2, 1, 0, 'B', 'folder', 1),
+      entry(4, 2, 0, 'D', 'note', 2),
+      entry(3, 1, 1, 'C', 'note', 1),
+    ];
+    const reordered = reorderSiblings(tree, 1, [3, 2]);
+    expect(reordered.map((entry) => entry.node.id)).toEqual([1, 3, 2, 4]);
+    expect(reordered[2].depth).toBe(1);
+    expect(reordered[3].depth).toBe(2);
+  });
+
+  it('leaves other parents alone and keeps unknown ids out', () => {
+    expect(
+      reorderSiblings(entries, 2, [4, 99]).map((entry) => entry.node.id),
+    ).toEqual([1, 2, 4, 3]);
+    expect(
+      reorderSiblings(entries, 1, [99]).map((entry) => entry.node.id),
+    ).toEqual([1, 2, 4, 3]);
+  });
+});
+
+describe('guideColumns', () => {
+  it('continues an ancestor column only while it has rows below', () => {
+    const tree = [
+      entry(1, null, 0, 'A', 'folder', 0),
+      entry(2, 1, 0, 'B', 'folder', 1),
+      entry(4, 2, 0, 'D', 'note', 2),
+      entry(3, 1, 1, 'C', 'note', 1),
+    ];
+    expect(guideColumns(tree).get(4)).toEqual([{ x: 9 }]);
+    expect(guideColumns(tree).get(3)).toEqual([]);
+    expect(guideColumns(tree).get(2)).toEqual([{ x: 9 }]);
+  });
+
+  it('draws the parent column for a deeper descendant', () => {
+    const deep = [
+      entry(1, null, 0, 'A', 'folder', 0),
+      entry(2, 1, 0, 'B', 'folder', 1),
+      entry(4, 2, 0, 'D', 'folder', 2),
+      entry(5, 4, 0, 'E', 'note', 3),
+      entry(3, 1, 1, 'C', 'note', 1),
+    ];
+    const columns = guideColumns(deep).get(5) ?? [];
+    expect(columns.map((guide) => guide.x)).toEqual([9]);
   });
 });

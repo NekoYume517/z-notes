@@ -106,5 +106,5 @@ export {
 } from './collabSession';
 
 
-export { default as CommentThreads } from './CommentThreads.svelte';
-export { default as RemoteCursors } from './RemoteCursors.svelte';
+export { default as CommentThreads } from './CommentThreads';
+export { default as RemoteCursors } from './RemoteCursors';

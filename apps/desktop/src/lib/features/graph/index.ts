@@ -3,7 +3,7 @@
 // `GraphView` is the mountable Canvas component; the remaining modules are the
 // pure logic layer, exported so hosts and tests can compose them directly.
 
-export { default as GraphView } from './GraphView.svelte';
+export { default as GraphView } from './GraphView';
 
 export type {
   Camera,

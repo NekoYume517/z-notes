@@ -197,15 +197,14 @@ describe('first entry keeps the stored bytes (N73)', () => {
     }
   });
 
-  it('reports a degraded table on the first entry and upgrades it on a real edit', () => {
+  it('keeps the table editable before and after switching to source', () => {
     const original = '| A |\n| --- |\n| b |\n';
     const doc = opened(original);
 
     const session = createSourceSession();
     const entered = session.enter(doc, original);
-    // Visible hint: the rich document is the save adapter's text fallback, so
-    // the source text and the rich document do not correspond one-to-one.
-    expect(entered.issues.some((issue) => issue.kind === 'lossy_roundtrip')).toBe(true);
+    expect(doc.firstChild?.type.name).toBe('table');
+    expect(entered.issues).toEqual([]);
     expect(entered.markdown).toBe(original);
     // Viewing it changes nothing.
     expect(session.exit().doc).toBe(doc);

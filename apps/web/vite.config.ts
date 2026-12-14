@@ -1,6 +1,7 @@
+import react from '@vitejs/plugin-react';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
-import { svelte } from '@sveltejs/vite-plugin-svelte';
+
 
 const resolvePath = (relative: string): string =>
   fileURLToPath(new URL(relative, import.meta.url));
@@ -8,14 +9,14 @@ const resolvePath = (relative: string): string =>
 /**
  * Browser build of the Z-Notes desktop frontend.
  *
- * The application code is the desktop's own Svelte tree (`apps/desktop/src`);
+ * The application code is the desktop's own React tree (`apps/desktop/src`);
  * nothing is copied. Only the Tauri platform modules are aliased to the HTTP
  * adapter in `src/shims`, which is the entire "build for browser" switch the
  * N70 contract asks for. Keeping the desktop source untouched is what makes
  * desktop and browser one interface instead of two.
  */
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [react()],
   resolve: {
     alias: {
       '@tauri-apps/api/core': resolvePath('./src/shims/core.ts'),

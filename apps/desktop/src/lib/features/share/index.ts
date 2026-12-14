@@ -40,5 +40,4 @@ export {
 } from './shareApi';
 
 export { createShareCommand } from './shareCommand';
-export { default as ShareButton } from './ShareButton.svelte';
-export { default as SharePanel } from './SharePanel.svelte';
+export { ShareButton, default as SharePanel } from './SharePanel';

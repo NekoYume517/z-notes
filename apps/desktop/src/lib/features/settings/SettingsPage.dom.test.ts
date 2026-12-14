@@ -1,19 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('svelte', async () => {
-  // @ts-expect-error -- client entry for real mounting in jsdom
-  return await import('../../../../node_modules/svelte/src/index-client.js');
-});
-vi.mock('svelte/internal/init-operations', async () => {
-  // @ts-expect-error -- client entry for real mounting in jsdom
-  return await import('../../../../node_modules/svelte/src/internal/init-operations.js');
-});
-
-// @ts-expect-error -- client entry for real mounting in jsdom
-import { flushSync, mount, unmount } from '../../../../node_modules/svelte/src/index-client.js';
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import type { AccountInfoDto_Serialize, DeviceDto_Serialize } from '../../ipc/bindings';
-import { SettingsStore } from '../../stores/settings.svelte';
-import SettingsPage from './SettingsPage.svelte';
+import { SettingsStore } from '../../stores/settings';
+import SettingsPage from './SettingsPage';
 import type { SettingsApi } from './devicesApi';
 
 const ACCOUNT: AccountInfoDto_Serialize = {
@@ -87,21 +79,15 @@ function buttonByText(target: HTMLElement, text: string): HTMLButtonElement {
 function mountPage(api: SettingsApi, store = new SettingsStore(null), onaccountchange?: (signedIn: boolean) => Promise<void>) {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const instance = mount(SettingsPage as never, {
-    target,
-    props: {
-      settings: store,
-      api,
-      onaccountchange,
-      vaultPath: 'D:/Notes',
-      dbPath: 'D:/Notes/.znotes/index.db',
-    } as never,
-  });
-  flushSync();
+  const instance = createRoot(target);
+  flushSync(() => instance.render(createElement(SettingsPage, {
+    settings: store, api, onaccountchange,
+    vaultPath: 'D:/Notes', dbPath: 'D:/Notes/.znotes/index.db',
+  })));
   mounted.push({
     target,
     destroy: () => {
-      unmount(instance);
+      instance.unmount();
       target.remove();
     },
   });

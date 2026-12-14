@@ -25,7 +25,7 @@ M2 与 M3 可并行（若有两名工程师），但共享编辑器与索引接�
 
 ### 范围
 
-1. pnpm + Cargo workspace 初始化；Tauri 2 + Vite 7 + Svelte 5 + TS strict。
+1. pnpm + Cargo workspace 初始化；Tauri 2 + Vite 7 + React 19 + TS strict。
 2. 设计系统：tokens（8pt 栅格、灰阶 + 1 强调色、圆角 6/10）、深/浅主题、无闪白注入。
 3. 三栏布局：可折叠、可拖拽调宽、宽度持久化；空状态与骨架屏。
 4. 命令注册框架 + 快捷键分发（Ctrl+P / Ctrl+Shift+P 占位）。

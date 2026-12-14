@@ -5,6 +5,7 @@
 // envelope into a value or a thrown error. Components and the store depend on
 // the `ExplorerApi` interface, which tests can replace with a fake.
 
+import type { NoteType } from '../notetypes/types';
 import { commands } from '../../ipc/bindings';
 import type {
   AppError,
@@ -42,6 +43,7 @@ export interface ExplorerApi {
     parentId: number | null,
     title: string,
     content: string | null,
+    noteType?: NoteType,
   ): Promise<NoteDto>;
   getNote(dbPath: string, id: number): Promise<NoteDto>;
   updateNoteTitle(dbPath: string, id: number, title: string): Promise<NoteDto>;
@@ -69,8 +71,8 @@ export function createExplorerApi(): ExplorerApi {
     async deleteNode(dbPath, id) {
       return unwrap(await commands.deleteNode(dbPath, id));
     },
-    async createNote(dbPath, parentId, title, content) {
-      return unwrap(await commands.createNote(dbPath, parentId, title, content));
+    async createNote(dbPath, parentId, title, content, noteType = 'text') {
+      return unwrap(await commands.createNote(dbPath, parentId, title, content, noteType));
     },
     async getNote(dbPath, id) {
       return unwrap(await commands.getNote(dbPath, id));

@@ -1,4 +1,4 @@
-export { default as Whiteboard } from './Whiteboard.svelte';
+export { default as Whiteboard } from './Whiteboard';
 export * from './types';
 export * from './camera';
 export * from './layout';

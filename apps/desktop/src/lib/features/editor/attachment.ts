@@ -30,7 +30,7 @@
  * {@link ImportResult} with `ok: false`, so a bad paste cannot break editing.
  */
 
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke as invokeCommand, isTauri } from '@tauri-apps/api/core';
 import type { Node as PMNode, Schema } from 'prosemirror-model';
 import type { EditorState, Transaction } from 'prosemirror-state';
 
@@ -398,9 +398,19 @@ export function noticeForResults(results: readonly ImportResult[]): ImportNotice
 
   if (tooLarge.length > 0) {
     const extra = failed.length > 0 ? `，另有 ${failed.length} 个导入失败` : '';
+    // Include the actual size whenever it is known: the old message only said
+    // "over the limit", which made a false rejection impossible to diagnose.
+    const first = tooLarge[0];
+    const limit = first.maxBytes ?? MAX_ATTACHMENT_BYTES;
+    const detail =
+      first.size === null
+        ? `上限 ${formatBytes(limit)}`
+        : `${formatBytes(first.size)}，上限 ${formatBytes(limit)}`;
     return {
       severity: 'error',
-      message: `文件过大，未导入 ${tooLarge.length} 个文件（上限 ${formatBytes(MAX_ATTACHMENT_BYTES)}）${extra}`,
+      message: tooLarge.length === 1
+        ? `文件过大，未导入 1 个文件（${detail}）${extra}`
+        : `文件过大，未导入 ${tooLarge.length} 个文件（单个上限 ${formatBytes(MAX_ATTACHMENT_BYTES)}）${extra}`,
     };
   }
   if (failed.length > 0) {
@@ -479,13 +489,13 @@ function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-function tooLarge(size: number | null): ImportResult {
+function tooLarge(size: number | null, maxBytes = MAX_ATTACHMENT_BYTES): ImportResult {
   return {
     ok: false,
     reason: 'too_large',
-    message: `文件过大：上限 ${formatBytes(MAX_ATTACHMENT_BYTES)}`,
+    message: `文件过大（${size === null ? '大小未知' : formatBytes(size)}，上限 ${formatBytes(maxBytes)}）`,
     size,
-    maxBytes: MAX_ATTACHMENT_BYTES,
+    maxBytes,
   };
 }
 
@@ -516,7 +526,20 @@ async function runImport(
     };
   }
   if (envelope.status === 'error') {
-    if (isTooLargeError(envelope.error)) return tooLarge(knownSize);
+    if (isTooLargeError(envelope.error)) {
+      const size = /\bsize=(\d+)/.exec(envelope.error.detail ?? '');
+      const max = /\bmax=(\d+)/.exec(envelope.error.detail ?? '');
+      const actual = size ? Number(size[1]) : knownSize;
+      const limit = max ? Number(max[1]) : MAX_ATTACHMENT_BYTES;
+      if (actual === null || actual > limit) return tooLarge(actual, limit);
+      return {
+        ok: false,
+        reason: 'error',
+        message: `传输未完成（文件 ${formatBytes(actual)}，上限 ${formatBytes(limit)}）`,
+        size: actual,
+        maxBytes: limit,
+      };
+    }
     return {
       ok: false,
       reason: 'error',
@@ -526,6 +549,25 @@ async function runImport(
     };
   }
   return { ok: true, attachment: envelope.data };
+}
+
+async function importBinary(
+  dbPath: string, noteId: number, fileName: string, bytes: Uint8Array,
+): Promise<ImportEnvelope> {
+  const metadata = new TextEncoder().encode(JSON.stringify({ dbPath, noteId, fileName }));
+  const packet = new Uint8Array(4 + metadata.length + bytes.length);
+  new DataView(packet.buffer).setUint32(0, metadata.length, true);
+  packet.set(metadata, 4);
+  packet.set(bytes, 4 + metadata.length);
+  try {
+    const data = await invokeCommand<AttachmentDto>('import_attachment_binary', packet);
+    return { status: 'ok', data };
+  } catch (cause) {
+    if (cause && typeof cause === 'object' && 'code' in cause && 'message' in cause) {
+      return { status: 'error', error: cause as AppError };
+    }
+    throw cause;
+  }
 }
 
 /**
@@ -558,7 +600,9 @@ export async function importAttachmentFile(
 
   const fileName = suggestFileName(file.name, file.type);
   return runImport(
-    () => invoke(dbPath, noteId, fileName, Array.from(bytes)),
+    () => invoke === invokeBytes && isTauri()
+      ? importBinary(dbPath, noteId, fileName, bytes)
+      : invoke(dbPath, noteId, fileName, Array.from(bytes)),
     bytes.byteLength,
   );
 }

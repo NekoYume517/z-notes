@@ -186,6 +186,36 @@ pub fn import_attachment(
     import_bytes(&db_path, note_id, &file_name, &bytes)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryAttachmentMetadata {
+    db_path: String,
+    note_id: i32,
+    file_name: String,
+}
+
+/// Import raw file bytes without serializing each byte as a JSON number.
+/// Only the length-prefixed metadata is JSON.
+#[tauri::command]
+pub fn import_attachment_binary(request: tauri::ipc::Request<'_>) -> Result<AttachmentDto, AppError> {
+    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "attachment requires binary IPC"));
+    };
+    import_attachment_packet(body)
+}
+
+fn import_attachment_packet(body: &[u8]) -> Result<AttachmentDto, AppError> {
+    let invalid = || AppError::new(ErrorCode::InvalidQuery, "invalid attachment metadata");
+    let (length, payload) = body.split_first_chunk::<4>().ok_or_else(invalid)?;
+    let metadata_len = u32::from_le_bytes(*length) as usize;
+    let (metadata, bytes) = payload.split_at_checked(metadata_len).ok_or_else(invalid)?;
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(too_large(bytes.len() as u64));
+    }
+    let metadata: BinaryAttachmentMetadata = serde_json::from_slice(metadata).map_err(|_| invalid())?;
+    import_bytes(&metadata.db_path, metadata.note_id, &metadata.file_name, bytes)
+}
+
 /// Import an attachment from an absolute OS path (native drag/drop).
 ///
 /// The size limit is enforced on the file metadata *before* the bytes are read,
@@ -617,4 +647,43 @@ pub fn attachment_usage(db_path: String) -> Result<AttachmentUsageDto, AppError>
     let conn = open_db(&db_path).map_err(map_open_error)?;
     let usage = core_manage::attachment_usage(&conn).map_err(map_attachment_error)?;
     Ok(usage.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(metadata: &[u8], bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + metadata.len() + bytes.len());
+        body.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+        body.extend_from_slice(metadata);
+        body.extend_from_slice(bytes);
+        body
+    }
+
+    #[test]
+    fn binary_packet_requires_a_length_prefix() {
+        let error = import_attachment_packet(&[0, 1, 2]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidQuery);
+    }
+
+    #[test]
+    fn binary_packet_rejects_metadata_past_the_end() {
+        let error = import_attachment_packet(&packet(&[1, 2, 3], &[])).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidQuery);
+    }
+
+    #[test]
+    fn binary_packet_rejects_invalid_metadata_json() {
+        let error = import_attachment_packet(&packet(b"{}", b"payload")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidQuery);
+    }
+
+    #[test]
+    fn binary_packet_checks_size_before_touching_the_database() {
+        let body = packet(&[], &vec![0; MAX_ATTACHMENT_BYTES as usize + 1]);
+        let error = import_attachment_packet(&body).unwrap_err();
+        assert_eq!(error.code, ErrorCode::TooLarge);
+        assert!(error.detail.unwrap().contains("max="));
+    }
 }

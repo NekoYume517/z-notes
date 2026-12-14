@@ -960,3 +960,21 @@ async fn anonymous_edit_conflict_requires_a_fresh_read() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(state.doc_text_as(None, "note-950").unwrap(), "Guest fresh save");
 }
+
+#[tokio::test]
+async fn typed_note_in_folder_is_visible_on_first_read() {
+    let (app, _state) = build();
+    let account = register_and_login(&app).await;
+    let folder = rpc_ok(&app, &account, "create_node", json!({
+        "title": "Work", "nodeType": "folder", "parentId": null
+    })).await;
+    let created = rpc_ok(&app, &account, "create_note", json!({
+        "title": "Tasks", "parentId": folder["id"], "noteType": "task", "content": "- [ ] test"
+    })).await;
+    let id = &created["node"]["id"];
+    assert_eq!(created["node"]["parent_id"], folder["id"]);
+    assert_eq!(rpc_ok(&app, &account, "get_note_type", json!({"id": id})).await, "task");
+    let tree = rpc_ok(&app, &account, "list_tree", json!({})).await;
+    assert_eq!(tree[2]["depth"], 2);
+    assert_eq!(tree[2]["node"]["id"], *id);
+}
