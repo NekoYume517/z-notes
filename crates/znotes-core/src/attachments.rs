@@ -14,9 +14,13 @@
 //! ## De-duplication
 //!
 //! The content hash is BLAKE3 over the exact bytes. When an attachment row with
-//! the same hash already points at a file that still exists, the bytes are
-//! reused: no second copy is written, the caller receives the existing path as
-//! a relative href and `deduplicated: true`. If the recorded file has since
+//! the same hash already points at a file that still exists **inside the same
+//! note directory**, the bytes are reused: no second copy is written, the
+//! caller receives the existing path as a relative href and
+//! `deduplicated: true`. A file in another note directory is not reused,
+//! because the resulting `../…` href is rejected by the editor's vault
+//! containment rule and the image would not render; an identical local copy is
+//! written instead. If the recorded file has since
 //! been deleted outside the app, the same path is re-materialized from the
 //! incoming bytes so the returned href never dangles (the row itself, and thus
 //! the dedupe decision, is kept). A row is still inserted for the importing
@@ -411,6 +415,17 @@ fn join_rel(dir: &str, name: &str) -> String {
     }
 }
 
+/// Whether a stored path can be expressed without escaping `from_dir`.
+///
+/// The editor rejects `..` hrefs, so a de-duplication hit in another directory
+/// must not be reused: the caller writes a local copy instead.
+fn href_stays_inside(from_dir: &str, to: &str) -> bool {
+    if Path::new(to).is_absolute() {
+        return false;
+    }
+    !relative_href(from_dir, to).starts_with("..")
+}
+
 /// Express `to` (vault-relative, or absolute) relative to `from_dir`.
 ///
 /// The result always uses `/` separators and never a leading slash, so it can
@@ -622,32 +637,38 @@ pub fn import_attachment(
     let hash = content_hash(bytes);
     let mime = mime_for_file_name(file_name).map(str::to_string);
 
-    // 1) This note already references these exact bytes.
+    // 1) This note already references these exact bytes. The recorded file may
+    //    sit in another directory if the note was moved since; that href would
+    //    escape the editor's base, so fall through and write a local copy.
     if let Some(existing) = attachment_for_node_hash(conn, note_id, &hash)? {
-        // The row says the bytes are here, but they may have been removed
-        // outside the app since. Reuse the recorded path but make sure the file
-        // exists again, so a `deduplicated: true` result never points at a
-        // missing file.
-        if existing_file(&vault, &existing.path).is_none() {
-            let target = resolve_stored_path(&vault, &existing.path)?;
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+        if href_stays_inside(&note_dir, &existing.path) {
+            // The row says the bytes are here, but they may have been removed
+            // outside the app since. Reuse the recorded path but make sure the
+            // file exists again, so a `deduplicated: true` result never points
+            // at a missing file.
+            if existing_file(&vault, &existing.path).is_none() {
+                let target = resolve_stored_path(&vault, &existing.path)?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                write_atomic(&target, bytes)?;
             }
-            write_atomic(&target, bytes)?;
+            return Ok(ImportedAttachment {
+                href: relative_href(&note_dir, &existing.path),
+                filename: basename(&existing.path).to_string(),
+                kind: AttachmentKind::from_mime(existing.mime.as_deref()),
+                attachment: existing,
+                deduplicated: true,
+            });
         }
-        return Ok(ImportedAttachment {
-            href: relative_href(&note_dir, &existing.path),
-            filename: basename(&existing.path).to_string(),
-            kind: AttachmentKind::from_mime(existing.mime.as_deref()),
-            attachment: existing,
-            deduplicated: true,
-        });
     }
 
-    // 2) Another note stores these bytes and the file is still present: reuse
+    // 2) Another row stores these bytes inside the same note directory: reuse
     //    the path (content de-duplication), but track the reference per note.
     if let Some(existing) = attachment_for_hash(conn, &hash)? {
-        if existing_file(&vault, &existing.path).is_some() {
+        if existing_file(&vault, &existing.path).is_some()
+            && href_stays_inside(&note_dir, &existing.path)
+        {
             let reused_mime = existing.mime.as_deref().or(mime.as_deref());
             let row = insert_attachment(conn, note_id, &hash, reused_mime, size, &existing.path)?;
             return Ok(ImportedAttachment {

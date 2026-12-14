@@ -201,7 +201,7 @@ fn rematerializes_bytes_when_the_row_survives_but_the_file_is_deleted() {
 }
 
 #[test]
-fn deduplicates_identical_bytes_across_notes() {
+fn copies_identical_bytes_next_to_a_note_in_another_directory() {
     let fx = fixture();
     let folder_a = tree::create_node(&fx.conn, None, "folder", "A").unwrap();
     let folder_b = tree::create_node(&fx.conn, None, "folder", "B").unwrap();
@@ -220,14 +220,15 @@ fn deduplicates_identical_bytes_across_notes() {
         import_attachment(&fx.conn, &fx.vault, note_b.node.id, &dir_b, "arch.png", &bytes).unwrap();
 
     assert!(!first.deduplicated);
-    assert!(second.deduplicated);
-    // The bytes live in note A's assets; note B points at the same file.
-    assert_eq!(second.attachment.path, first.attachment.path);
-    assert_eq!(second.href, format!("../a/{}", first.href));
+    // A cross-directory dedupe would produce a `../` href the editor rejects,
+    // so note B gets its own copy next to it.
+    assert!(!second.deduplicated);
+    assert_ne!(second.attachment.path, first.attachment.path);
+    assert!(second.href.starts_with("assets/"), "href: {}", second.href);
+    assert!(!second.href.contains(".."), "href: {}", second.href);
     assert_eq!(count_attachment_rows(&fx.conn, note_a.node.id), 1);
     assert_eq!(count_attachment_rows(&fx.conn, note_b.node.id), 1);
-    // Only note A's assets directory holds the bytes.
-    assert_eq!(files_under(&fx.vault.join("notes")).len(), 1);
+    assert_eq!(files_under(&fx.vault.join("notes")).len(), 2);
 }
 
 #[test]
