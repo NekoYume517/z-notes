@@ -17,7 +17,13 @@ import { createImageNodeView, isHeicSrc, type ImageNodeViewOptions } from './ima
 
 const { convertMock } = vi.hoisted(() => ({ convertMock: vi.fn() }));
 
-vi.mock('heic2any', () => ({ default: convertMock }));
+vi.mock('heic-decode', () => ({ default: convertMock }));
+
+const decoded = () => ({
+  width: 2,
+  height: 2,
+  data: new Uint8ClampedArray(16).fill(128),
+});
 
 const convertPath = (path: string): string => `asset://localhost/${path}`;
 /** The real resolver, rooted at a fixed vault, so containment rules apply. */
@@ -32,7 +38,17 @@ function view(node: PMNode, options: ImageNodeViewOptions = { resolveAsset }) {
   return createImageNodeView(node, null, null, options);
 }
 
-const heicBlob = (): Blob => new Blob([new Uint8Array([0, 0, 0, 24])], { type: 'image/heic' });
+const heicBlob = (): Blob => {
+  const bytes = new Uint8Array([0, 0, 0, 24]);
+  const blob = new Blob([bytes], { type: 'image/heic' });
+  // jsdom's Blob does not always expose arrayBuffer; the decoder path needs it.
+  if (typeof blob.arrayBuffer !== 'function') {
+    Object.defineProperty(blob, 'arrayBuffer', {
+      value: async () => bytes.buffer.slice(0),
+    });
+  }
+  return blob;
+};
 const jpegBlob = (): Blob => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/jpeg' });
 
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -42,8 +58,31 @@ let originalCreateObjectUrl: typeof URL.createObjectURL | undefined;
 beforeEach(() => {
   objectUrlSeq = 0;
   convertMock.mockReset();
+  convertMock.mockResolvedValue(decoded());
   fetchMock = vi.fn(async () => ({ ok: true, blob: async () => heicBlob() }));
   vi.stubGlobal('fetch', fetchMock);
+
+  // jsdom has no canvas backend; the node view only needs these two calls.
+  Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+    configurable: true,
+    writable: true,
+    value: vi.fn(() => ({ putImageData: vi.fn(), drawImage: vi.fn() })),
+  });
+  Object.defineProperty(HTMLCanvasElement.prototype, 'toBlob', {
+    configurable: true,
+    writable: true,
+    value: vi.fn((callback: BlobCallback) => callback(jpegBlob())),
+  });
+  vi.stubGlobal(
+    'ImageData',
+    class {
+      constructor(
+        readonly data: Uint8ClampedArray,
+        readonly width: number,
+        readonly height: number,
+      ) {}
+    },
+  );
 
   originalCreateObjectUrl = URL.createObjectURL;
   Object.defineProperty(URL, 'createObjectURL', {
@@ -134,7 +173,6 @@ describe('image error fallback', () => {
 
 describe('HEIC decoding', () => {
   it('converts a HEIC asset to a JPEG blob URL on demand', async () => {
-    convertMock.mockResolvedValue(jpegBlob());
     const { dom } = view(image({ src: 'assets/IMG_0001.heic', alt: 'IMG_0001.heic' }), {
       resolveAsset,
     });
@@ -150,15 +188,13 @@ describe('HEIC decoding', () => {
     await vi.waitFor(() => expect(img.getAttribute('src')).toBe('blob:znotes/1'));
     expect(fetchMock).toHaveBeenCalledWith('asset://localhost/C:/vault/assets/IMG_0001.heic');
     expect(convertMock).toHaveBeenCalledTimes(1);
-    const conversion = convertMock.mock.calls[0]?.[0] as { blob: Blob; toType?: string };
-    expect(conversion.blob).toBeInstanceOf(Blob);
-    expect(conversion.toType).toBe('image/jpeg');
+    const conversion = convertMock.mock.calls[0]?.[0] as { buffer: Uint8Array };
+    expect(conversion.buffer).toBeInstanceOf(Uint8Array);
     expect(img.hidden).toBe(false);
     expect(fallback.hidden).toBe(true);
   });
 
   it('reuses one decoded object URL per source across node views', async () => {
-    convertMock.mockResolvedValue(jpegBlob());
     const first = view(image({ src: 'assets/IMG_0002.heic' }), { resolveAsset });
     await vi.waitFor(() =>
       expect(first.dom.querySelector('img')!.getAttribute('src')).toBe('blob:znotes/1'),
@@ -202,9 +238,9 @@ describe('HEIC decoding', () => {
   });
 
   it('ignores a late decode result after the source changed', async () => {
-    let resolveConvert: ((value: Blob) => void) | undefined;
+    let resolveConvert: ((value: ReturnType<typeof decoded>) => void) | undefined;
     convertMock.mockImplementation(
-      () => new Promise<Blob>((resolve) => {
+      () => new Promise<ReturnType<typeof decoded>>((resolve) => {
         resolveConvert = resolve;
       }),
     );
@@ -215,7 +251,7 @@ describe('HEIC decoding', () => {
     // its result is still pending.
     await vi.waitFor(() => expect(convertMock).toHaveBeenCalledTimes(1));
     nodeView.update?.(image({ src: 'assets/other.jpg' }), [], DecorationSet.empty);
-    resolveConvert?.(jpegBlob());
+    resolveConvert?.(decoded());
     await Promise.resolve();
     await Promise.resolve();
 

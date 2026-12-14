@@ -12,15 +12,13 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
     "@codemirror/lang-markdown": "^6.5.3",
     "@codemirror/language": "^6.13.1",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
-    "heic2any": "^0.0.4",
+    "heic-decode": "^2.1.0",
     "katex": "^0.16.11",
     "markdown-it": "^15.0.3",
     "mermaid": "^11.4.0",
@@ -31,18 +29,17 @@
     "prosemirror-schema-list": "^1.5.1",
     "prosemirror-state": "^1.4.3",
     "prosemirror-view": "^1.38.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
     "simple-mind-map": "0.14.0-fix.3"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/node": "^24.19.4",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.1.0",
-
-    "@tauri-apps/cli": "^2.13.0",
-    "@types/node": "^24.19.4",
     "jsdom": "^26.1.0",
-
-
     "typescript": "~5.9.3",
     "vite": "^7.3.8",
     "vitest": "^3.2.4"

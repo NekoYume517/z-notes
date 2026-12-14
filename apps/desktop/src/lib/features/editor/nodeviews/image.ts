@@ -8,9 +8,9 @@
  *
  * WebView2 / Chromium cannot decode HEIC/HEIF, so those assets are converted:
  * the bytes are read from the `asset:` URL, decoded on demand by a dynamically
- * imported browser-side decoder (`heic2any`, a separate chunk that never loads
- * for ordinary images) and shown as a JPEG blob URL. The decoded URL is cached
- * per source for the session, so the same photo is converted once.
+ * imported browser-side decoder (`heic-decode`, a separate chunk that never
+ * loads for ordinary images) and drawn to a JPEG blob URL. The decoded URL is
+ * cached per source for the session, so the same photo is converted once.
  *
  * When conversion or decoding still fails, an image `error` event (or the
  * failed decode) replaces the broken-image icon with a compact card that names
@@ -41,13 +41,13 @@ export function isHeicSrc(src: string | null | undefined): boolean {
   return /\.(?:heic|heif)(?:[?#]|$)/i.test(raw);
 }
 
-type HeicConverter = (options: {
-  blob: Blob;
-  toType?: string;
-  quality?: number;
-  multiple?: boolean;
-  gifInterval?: number;
-}) => Promise<Blob | Blob[]>;
+interface HeicDecoded {
+  width: number;
+  height: number;
+  data: Uint8Array | Uint8ClampedArray;
+}
+
+type HeicDecoder = (input: { buffer: Uint8Array }) => Promise<HeicDecoded>;
 
 /** One JPEG object URL per resolved HEIC source, reused for the session. */
 const heicUrlCache = new Map<string, string>();
@@ -55,13 +55,15 @@ const heicUrlCache = new Map<string, string>();
 /** In-flight conversions, so two views of one photo share the work. */
 const heicPending = new Map<string, Promise<string | null>>();
 
-async function loadHeicConverter(): Promise<HeicConverter | null> {
+async function loadHeicDecoder(): Promise<HeicDecoder | null> {
   try {
-    // Dynamic import keeps the ~1.3 MB decoder out of the first-screen bundle;
+    // Dynamic import keeps the ~2 MB decoder out of the first-screen bundle;
     // Vite emits it as a separate chunk loaded only when a HEIC is seen.
-    const mod = (await import('heic2any')) as { default?: HeicConverter };
-    const convert = mod.default;
-    return typeof convert === 'function' ? convert : null;
+    const mod = (await import('heic-decode')) as {
+      default?: HeicDecoder;
+    } & HeicDecoder;
+    const decode = typeof mod.default === 'function' ? mod.default : mod;
+    return typeof decode === 'function' ? decode : null;
   } catch {
     return null;
   }
@@ -80,6 +82,47 @@ async function readAssetBytes(src: string): Promise<Blob | null> {
   }
 }
 
+/** Draw the decoded RGBA pixels onto a canvas and encode a JPEG. */
+async function pixelsToJpeg(decoded: HeicDecoded): Promise<Blob | null> {
+  const { width, height, data } = decoded;
+  if (!width || !height) return null;
+  const full = document.createElement('canvas');
+  full.width = width;
+  full.height = height;
+  const context = full.getContext('2d');
+  if (!context) return null;
+  // The decoder may hand back a SharedArrayBuffer-backed view; ImageData
+  // requires an ArrayBuffer-backed one, so copy into a fresh view.
+  const pixels = new Uint8ClampedArray(data.length);
+  pixels.set(data);
+  context.putImageData(new ImageData(pixels, width, height), 0, 0);
+
+  // Phones produce 12+ MP photos; cap the preview's long edge so a single
+  // HEIC does not hold a 50 MB canvas for the whole session.
+  const maxEdge = 2400;
+  const scale = Math.min(1, maxEdge / Math.max(width, height));
+  let output = full;
+  if (scale < 1) {
+    const small = document.createElement('canvas');
+    small.width = Math.max(1, Math.round(width * scale));
+    small.height = Math.max(1, Math.round(height * scale));
+    const smallContext = small.getContext('2d');
+    if (!smallContext) return null;
+    smallContext.drawImage(full, 0, 0, small.width, small.height);
+    output = small;
+  }
+  const jpeg = await new Promise<Blob | null>((resolve) => {
+    output.toBlob(resolve, 'image/jpeg', 0.85);
+  });
+  full.width = 0;
+  full.height = 0;
+  if (output !== full) {
+    output.width = 0;
+    output.height = 0;
+  }
+  return jpeg;
+}
+
 /**
  * Decode one HEIC asset into a JPEG object URL.
  *
@@ -95,11 +138,12 @@ export function decodeHeicToJpeg(src: string): Promise<string | null> {
   const job = (async (): Promise<string | null> => {
     const blob = await readAssetBytes(src);
     if (blob === null) return null;
-    const convert = await loadHeicConverter();
-    if (convert === null) return null;
+    const decode = await loadHeicDecoder();
+    if (decode === null) return null;
     try {
-      const result = await convert({ blob, toType: 'image/jpeg', quality: 0.9 });
-      const jpeg = Array.isArray(result) ? result[0] : result;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const decoded = await decode({ buffer: bytes });
+      const jpeg = await pixelsToJpeg(decoded);
       if (!jpeg) return null;
       const url = URL.createObjectURL(jpeg);
       heicUrlCache.set(src, url);
