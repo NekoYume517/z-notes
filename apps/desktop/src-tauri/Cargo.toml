@@ -31,6 +31,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+# Single-instance guard: a second launch exits and asks the first instance to
+# bring its main window to the foreground. Registered first in `run()`.
+tauri-plugin-single-instance = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
@@ -49,3 +52,15 @@ yrs = "0.28"
 tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
+
+# Windows foreground restore: `SetForegroundWindow` is rate-limited by the
+# system foreground lock, so `show_main_window` also attaches to the current
+# foreground thread's input queue. These features are already enabled by
+# `tauri`'s own `windows` dependency (same 0.62 release), so this adds no new
+# crate to the build graph.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+] }

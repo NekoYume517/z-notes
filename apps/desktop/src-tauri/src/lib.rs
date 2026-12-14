@@ -65,13 +65,48 @@ fn toggle_capture_window(app: &tauri::AppHandle) {
 
 /// Bring a hidden or minimized main window back into view and focus it.
 ///
-/// The main window is only hidden on close (see `on_window_event` below), so the
-/// same window instance can be shown again without recreating its webview.
+/// The main window is hidden on close (see the close guard in the frontend and
+/// `on_window_event` below), so the same window instance can be shown again
+/// without recreating its webview. If the window is missing for any reason
+/// (for example an earlier abnormal destroy), rebuild it from the
+/// `tauri.conf.json` main-window definition so tray / single-instance recall
+/// never silently does nothing.
 fn show_main_window(app: &tauri::AppHandle) {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
-        eprintln!("main window not found");
-        return;
+    let window = match app.get_webview_window(MAIN_WINDOW_LABEL) {
+        Some(window) => window,
+        None => match recreate_main_window(app) {
+            Some(window) => window,
+            None => {
+                eprintln!("main window not found and could not be recreated");
+                return;
+            }
+        },
     };
+    present_main_window(&window);
+}
+
+/// Recreate the main window from its `tauri.conf.json` configuration.
+fn recreate_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|config| config.label == MAIN_WINDOW_LABEL)?
+        .clone();
+    match tauri::WebviewWindowBuilder::from_config(app, &config)
+        .and_then(|builder| builder.build())
+    {
+        Ok(window) => Some(window),
+        Err(error) => {
+            eprintln!("failed to recreate the main window: {error}");
+            None
+        }
+    }
+}
+
+/// Unminimize, show and focus a main window instance.
+fn present_main_window(window: &tauri::WebviewWindow) {
     if let Err(error) = window.unminimize() {
         eprintln!("failed to unminimize the main window: {error}");
     }
@@ -80,6 +115,57 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
     if let Err(error) = window.set_focus() {
         eprintln!("failed to focus the main window: {error}");
+    }
+    // On Windows `show` + `set_focus` alone can stay behind the foreground
+    // window because of the system foreground lock.
+    #[cfg(target_os = "windows")]
+    force_foreground(window);
+}
+
+/// Force the window to the foreground on Windows.
+///
+/// `SetForegroundWindow` is refused for background processes unless they own
+/// the foreground or are granted permission. Tray clicks and the
+/// single-instance callback can both arrive while another app is active, so
+/// after showing/restoring the window we attach to the current foreground
+/// thread's input queue to issue the focus request, then detach again.
+#[cfg(target_os = "windows")]
+fn force_foreground(window: &tauri::WebviewWindow) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    unsafe {
+        let command = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, command);
+        if SetForegroundWindow(hwnd).as_bool() {
+            return;
+        }
+
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let current_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0
+            && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        }
     }
 }
 
@@ -112,15 +198,17 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             TRAY_QUIT_ID => app.exit(0),
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
-                show_main_window(tray.app_handle());
             }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => show_main_window(tray.app_handle()),
+            _ => {}
         })
         .build(app)?;
 
@@ -132,6 +220,12 @@ pub fn run() {
     let builder = bindings::builder();
 
     tauri::Builder::default()
+        // Single instance must be registered first (per plugin docs) so a
+        // second launch is intercepted before any plugin/window work runs:
+        // the new process exits and the running instance is summoned.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         // N43: attachment cards open web/mail links with the OS default
         // program. Tauri's `OnNewWindow` is `Deny`, so a plain `window.open`
         // in the webview is silently cancelled; the opener plugin is the
@@ -156,14 +250,14 @@ pub fn run() {
         .manage(AppState::default())
         // 主窗口关闭时隐藏到托盘而不是销毁：捕获窗口常驻让进程继续在后台运行，
         // 主窗口若被销毁，托盘的“显示主窗口”就无法再把它显示出来（只能重建并丢失
-        // 当前 webview 状态）。因此仅拦截 main 窗口的 CloseRequested，捕获窗口行为不变。
+        // 当前 webview 状态）。这里只做 prevent_close 兜底，真正的隐藏由前端 N77
+        // 关闭守卫在保存检查/冲突对话框结束后调用 `window.hide()` 完成——
+        // 这样关闭时遇到保存冲突，对话框不会被后端在守卫完成前就提前隐藏。
+        // 仅拦截 main 窗口的 CloseRequested，捕获窗口行为不变。
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == MAIN_WINDOW_LABEL {
                     api.prevent_close();
-                    if let Err(error) = window.hide() {
-                        eprintln!("failed to hide the main window: {error}");
-                    }
                 }
             }
         })

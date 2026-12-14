@@ -965,20 +965,51 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   /**
+   * Hide the main window to the tray once a close is allowed to proceed.
+   *
+   * The window must stay alive (hidden, not destroyed): Tauri's JS
+   * `onCloseRequested` wrapper calls `destroy()` whenever the handler returns
+   * without `preventDefault()`, which is what previously left the tray's
+   * "show main window" action with no window to show. Hiding preserves the
+   * webview state and the same window instance can be recalled from the tray
+   * (or by launching the exe again via single-instance). Real quit goes through
+   * the tray's "退出" item (`app.exit(0)`), bypassing this guard.
+   */
+  async function hideMainWindowToTray(): Promise<void> {
+    try {
+      await getCurrentWindow().hide();
+    } catch {
+      // If the hide call is unavailable, the backend CloseRequested handler
+      // still prevents the close, so the window is never destroyed here.
+    }
+  }
+
+  /**
    * Tauri window-close interception (N77).
    *
    * `beforeunload` cannot await an async in-app dialog, so the real guard lives
-   * here: register on the window's `close-requested` event, ask the three-way
-   * question, and let the framework destroy the window only when the choice
-   * allowed it. `preventDefault()` is called *after* the dialog settles — the
-   * Tauri handler destroys only when it was not called — which is exactly the
-   * "block, ask, then close" flow the in-app dialog needs.
+   * here: register on the window's `close-requested` event, finish the save
+   * check / three-way dialog, and only then let the close proceed. Proceeding
+   * means hiding the window to the tray (`preventDefault()` + `hide()`), never
+   * closing/destroying it, so tray recall keeps working. Cancelling the dialog
+   * keeps the window open with `preventDefault()` and leaves the pending edits
+   * untouched.
    */
   async function handleWindowCloseRequested(event: CloseRequestedEvent): Promise<void> {
     const controller = autosave;
     const result = await flushBeforeClose();
-    if (result.saved) return; // clean: Tauri destroys the window
-    if (!('paused' in result) || !controller) return; // disposed: nothing to do
+    if (result.saved) {
+      // clean: hide to the tray instead of letting the JS wrapper destroy the window
+      event.preventDefault();
+      await hideMainWindowToTray();
+      return;
+    }
+    if (!('paused' in result) || !controller) {
+      // disposed: nothing left to guard, so treat it like a clean close
+      event.preventDefault();
+      await hideMainWindowToTray();
+      return;
+    }
     const reason = result.paused;
     const choice = await askCloseChoice(reason);
     const proceed = await resolveCloseChoice(choice, closeChoiceHandlers(controller, reason));
@@ -987,7 +1018,10 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (choice === 'keep-local') {
         setNotice('未能保存，窗口保持打开。请先处理保存冲突或重试。');
       }
+      return;
     }
+    event.preventDefault();
+    await hideMainWindowToTray();
   }
 
   let unlistenCloseRequested: (() => void) | null = null;
