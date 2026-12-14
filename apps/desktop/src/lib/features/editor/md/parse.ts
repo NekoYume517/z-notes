@@ -439,12 +439,15 @@ function footnoteDefinitionEnd(
 function maskFootnoteDefinitions(lines: string[]): {
   lines: string[];
   rawByLine: Map<number, string>;
+  /** Exclusive end line of each masked definition, keyed by its start line. */
+  endByLine: Map<number, number>;
 } {
   const rawByLine = new Map<number, string>();
+  const endByLine = new Map<number, number>();
   // The protected ranges cost a second parse, so skip it entirely when no line
   // even looks like a definition (the overwhelmingly common case).
   if (!lines.some((line) => FOOTNOTE_DEFINITION.test(line))) {
-    return { lines, rawByLine };
+    return { lines, rawByLine, endByLine };
   }
   const out = lines.slice();
   const protectedAt = protectedTokenLines(lines);
@@ -478,13 +481,16 @@ function maskFootnoteDefinitions(lines: string[]): {
         .map((line) => stripIndent(line, contentIndent))
         .join('\n'),
     );
+    // 记录定义实际占用的源码行范围：占位符 token 的 map 只有第一行，后续续行被
+    // 抹成了空行，计算顶层块之间的空行数时必须把整个定义算进块内。
+    endByLine.set(start, end);
     // Keep the original indentation in front of the placeholder so the block
     // stays inside its list item instead of being lifted to the document root.
     out[start] = `${' '.repeat(baseIndent)}${marker}`;
     for (let i = start + 1; i < end; i += 1) out[i] = '';
     start = end - 1;
   }
-  return { lines: out, rawByLine };
+  return { lines: out, rawByLine, endByLine };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -879,6 +885,81 @@ export function parseInlineMarkdown(source: string): PMNode[] {
   return convertInline(inline?.children ?? null);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Empty paragraphs from blank-line counts                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 空段落（`paragraph` 且没有内联内容）用额外的空白行表示。
+ *
+ * 映射规则（只作用于顶层块，代码块 / raw / HTML 块内部的空行在 token.map 之内，
+ * 永远不会参与计数）：
+ *
+ *  - 两个非空块之间：1 个空行是普通的块间分隔（`blankBefore`），每多 1 个空行
+ *    代表 1 个空段落；
+ *  - 文档开头：每个空行代表 1 个空段落；
+ *  - 文档结尾：最后一个块之后、文档末尾换行之前的每个空行代表 1 个空段落；
+ *  - 整篇只有空段落：K 个空段落写成 K 个换行（1 个空段落仍是 `"\n"`，与既有
+ *    空文档归一化契约一致）。
+ *
+ * 这样普通文档（块间恰好 1 个空行）的字节输出完全不变，而连续空段落也能在不引入
+ * 可见占位符的前提下往返。
+ */
+interface ScopeRange {
+  /** Start source line (inclusive). */
+  start: number;
+  /** End source line (exclusive), trailing blank lines excluded. */
+  end: number;
+}
+
+/**
+ * 顶层块在源码中的行范围，顺序与 `buildBlocks` 产出的块一一对应。
+ *
+ * 两处需要修正 markdown-it 的 `token.map`：
+ *  - 列表的容器 map 会把列表末尾的空行也算进去，这里把它们退回去，否则列表后的
+ *    空段落会被当成列表的一部分而丢失；
+ *  - 被掩码的脚注定义只留下第一行的占位符 token，范围延伸到定义的真实结尾，避免
+ *    定义内部的空行被误判成块间空段落。
+ */
+function topLevelBlockRanges(
+  tokens: Token[],
+  sourceLines: string[],
+  footnoteEndByLine: Map<number, number>,
+): ScopeRange[] {
+  const ranges: ScopeRange[] = [];
+  let depth = 0;
+  for (const token of tokens) {
+    if (depth === 0 && token.map && token.nesting !== -1 && token.type !== 'inline') {
+      const start = token.map[0];
+      let end = token.map[1];
+      const footnoteEnd = footnoteEndByLine.get(start);
+      if (footnoteEnd !== undefined) end = Math.max(end, footnoteEnd);
+      while (end > start && (sourceLines[end - 1] ?? '').trim() === '') end -= 1;
+      ranges.push({ start, end });
+    }
+    depth += token.nesting;
+  }
+  return ranges;
+}
+
+/** 统计 `sourceLines[from, to)` 中的空白行数。 */
+function blankLineCount(sourceLines: string[], from: number, to: number): number {
+  let count = 0;
+  const end = Math.min(to, sourceLines.length);
+  for (let i = Math.max(0, from); i < end; i += 1) {
+    if (sourceLines[i].trim() === '') count += 1;
+  }
+  return count;
+}
+
+function emptyParagraph(): PMNode {
+  return mdSchema.nodes.paragraph.create({ blankBefore: true });
+}
+
+function pushEmptyParagraphs(out: PMNode[], count: number): void {
+  for (let i = 0; i < count; i += 1) out.push(emptyParagraph());
+}
+
 /**
  * Parse a Markdown string into a ProseMirror document using {@link mdSchema}.
  * Constructs outside the schema are kept verbatim as `raw_block` / `html_block`
@@ -903,9 +984,46 @@ export function parseMarkdown(source: string): PMNode {
   };
 
   const blocks = buildBlocks(ctx, 0, tokens.length);
-
-  return mdSchema.nodes.doc.create(
-    { eol },
-    blocks.length ? blocks : [mdSchema.nodes.paragraph.create()],
+  const ranges = topLevelBlockRanges(
+    tokens,
+    sourceLines,
+    masked.endByLine,
   );
+
+  let content: PMNode[];
+  if (blocks.length === 0) {
+    // 没有块 token：整篇都是空白行（或空串）。K 个换行对应 K 个空段落，
+    // 空串仍保留 schema 要求的 1 个空段落（与既有 `serializeMarkdown(parseMarkdown(''))`
+    // 得到 `"\n"` 的契约一致）。
+    const newlineCount = (normalized.match(/\n/g) ?? []).length;
+    content = [];
+    pushEmptyParagraphs(content, Math.max(1, newlineCount));
+  } else if (ranges.length !== blocks.length) {
+    // Defensive fallback: token 映射与节点对不上时不猜测空段落。
+    content = blocks;
+  } else {
+    content = [];
+    // 源码末尾的换行在 split('\n') 里会留下一个哨兵空串，它不是一个空行。
+    const lastRealLine =
+      normalized.endsWith('\n') && normalized.length > 0
+        ? sourceLines.length - 1
+        : sourceLines.length;
+
+    const leading = blankLineCount(sourceLines, 0, ranges[0].start);
+    pushEmptyParagraphs(content, leading);
+    content.push(blocks[0]);
+
+    for (let i = 1; i < blocks.length; i += 1) {
+      const blanks = blankLineCount(sourceLines, ranges[i - 1].end, ranges[i].start);
+      // 1 个空行是块间的标准分隔，额外的空行才代表空段落。
+      pushEmptyParagraphs(content, Math.max(0, blanks - 1));
+      content.push(blocks[i]);
+    }
+
+    const lastRange = ranges[ranges.length - 1];
+    const trailing = blankLineCount(sourceLines, lastRange.end, lastRealLine);
+    pushEmptyParagraphs(content, trailing);
+  }
+
+  return mdSchema.nodes.doc.create({ eol }, content.length ? content : [emptyParagraph()]);
 }

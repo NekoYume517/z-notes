@@ -61,15 +61,56 @@ interface SerializeContext {
 }
 
 /**
+ * 空段落：没有任何内联内容的 paragraph。它是用户在富文本里按 Enter 产生的空白行，
+ * 不是块间分隔符。
+ */
+function isEmptyParagraph(node: PMNode): boolean {
+  return node.type.name === 'paragraph' && node.childCount === 0;
+}
+
+/**
  * Join sibling blocks, reproducing the source's blank-line spacing via the
  * `blankBefore` attribute recorded during parsing.
+ *
+ * 连续空段落由额外的空白行表示（解析规则见 `./parse.ts`）：
+ *  - 非空块之间每有 K 个空段落，在正常的块间分隔（有 `blankBefore` 时是 2 个换行）
+ *    之后再多写 K 个换行；没有空段落时与旧行为字节一致；
+ *  - 文档开头的 K 个空段落写成 K 个前导换行，结尾的 K 个空段落写成 K 个尾随换行；
+ *  - 整篇只有空段落时，K 个空段落写成 K-1 个换行（`serializeMarkdown` 末尾统一再
+ *    补 1 个换行，所以 1 个空段落仍是 `"\n"`）。
+ *
+ * 空段落自身的 `blankBefore` 不参与间距计算：只要中间夹着空段落，就必须至少用
+ * 一个真正的空行分隔，否则 CommonMark 会把相邻块合并。
  */
 function joinBlocks(children: PMNode[], ctx: SerializeContext): string {
-  let out = '';
-  children.forEach((child, index) => {
-    if (index > 0) out += child.attrs.blankBefore === true ? '\n\n' : '\n';
-    out += serializeBlock(child, ctx);
-  });
+  const blocks: PMNode[] = [];
+  const gaps: number[] = [];
+  let leading = 0;
+  let pending = 0;
+  for (const child of children) {
+    if (isEmptyParagraph(child)) {
+      pending += 1;
+      continue;
+    }
+    if (blocks.length === 0) leading = pending;
+    else gaps.push(pending);
+    pending = 0;
+    blocks.push(child);
+  }
+  if (blocks.length === 0) {
+    return '\n'.repeat(Math.max(0, children.length - 1));
+  }
+  const trailing = pending;
+
+  let out = '\n'.repeat(leading) + serializeBlock(blocks[0], ctx);
+  for (let i = 1; i < blocks.length; i += 1) {
+    const gap = gaps[i - 1];
+    const spaced = blocks[i].attrs.blankBefore === true || gap > 0;
+    out += spaced ? '\n\n' : '\n';
+    out += '\n'.repeat(gap);
+    out += serializeBlock(blocks[i], ctx);
+  }
+  out += '\n'.repeat(trailing);
   return out;
 }
 
