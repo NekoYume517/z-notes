@@ -17,6 +17,7 @@ import {
   type ContextMenuTooltipPosition,
   type EditorContextMenuCommand,
   type EditorContextMenuGroup,
+  type EditorContextMenuLayout,
 } from './contextMenu';
 
 export type EditorContextMenuCloseReason = 'dismiss' | 'outside' | 'resize';
@@ -43,6 +44,11 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
   const menu = useRef<HTMLDivElement>(null);
   const tooltip = useRef<HTMLDivElement>(null);
   const items = flattenEditorContextMenu(groups);
+  /** Layout of each flat item, used to show tooltips only for icon rows. */
+  const layouts: EditorContextMenuLayout[] = [];
+  for (const group of groups) {
+    for (let i = 0; i < group.items.length; i += 1) layouts.push(group.layout);
+  }
   const [active, setActive] = useState(() => firstEnabledItemIndex(items));
   /** Row the hover/keyboard tooltip describes; null hides the tooltip. */
   const [tooltipIndex, setTooltipIndex] = useState<number | null>(null);
@@ -96,7 +102,7 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
   }, [active]);
 
   useLayoutEffect(() => {
-    if (tooltipIndex === null) {
+    if (tooltipIndex === null || layouts[tooltipIndex] !== 'row') {
       setTooltipPosition(null);
       return;
     }
@@ -126,7 +132,9 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
       const next = moveContextMenuFocus(groups, active, action);
       if (next >= 0) {
         setActive(next);
-        setTooltipIndex(next);
+        // Icon rows explain themselves with a bubble; list rows already show
+        // their label next to the icon.
+        setTooltipIndex(layouts[next] === 'row' ? next : null);
       }
       return;
     }
@@ -143,7 +151,8 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
     }
   }
 
-  const tooltipItem = tooltipIndex !== null ? items[tooltipIndex] : undefined;
+  const tooltipItem =
+    tooltipIndex !== null && layouts[tooltipIndex] === 'row' ? items[tooltipIndex] : undefined;
   let flatIndex = -1;
   return (
     <>
@@ -161,53 +170,109 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
         {groups.map((group, groupIndex) => (
           <Fragment key={group.id}>
             {groupIndex > 0 && <div className="znote-context-menu-separator" role="separator" />}
-            <div className="znote-context-menu-group" role="group" aria-label={group.label}>
+            <div
+              className={`znote-context-menu-group znote-context-menu-group-${group.layout}`}
+              role="group"
+              aria-label={group.label}
+              data-layout={group.layout}
+            >
               {group.items.map((item) => {
                 flatIndex += 1;
                 const index = flatIndex;
                 const checked = item.checked === true;
                 const tooltipText = contextMenuItemTooltip(item);
-                return (
-                  <span
-                    key={item.id}
-                    className={'znote-context-menu-cell' + (item.disabled ? ' disabled' : '')}
-                    onMouseEnter={() => {
-                      setActive(index);
-                      setTooltipIndex(index);
-                    }}
-                  >
-                    <button
-                      type="button"
-                      role={item.checkable ? 'menuitemcheckbox' : 'menuitem'}
-                      aria-checked={item.checkable ? checked : undefined}
-                      aria-disabled={item.disabled ? true : undefined}
-                      aria-label={contextMenuItemName(item)}
-                      disabled={item.disabled === true}
-                      tabIndex={-1}
-                      data-context-command={item.id}
-                      data-index={index}
-                      data-tooltip={tooltipText}
-                      className={
-                        'znote-context-menu-item' +
-                        (index === active ? ' active' : '') +
-                        (item.danger ? ' danger' : '') +
-                        (checked ? ' checked' : '')
-                      }
-                      title={tooltipText}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onFocus={() => {
+                if (group.layout === 'row') {
+                  return (
+                    <span
+                      key={item.id}
+                      className={'znote-context-menu-cell' + (item.disabled ? ' disabled' : '')}
+                      onMouseEnter={() => {
                         setActive(index);
                         setTooltipIndex(index);
                       }}
-                      onClick={() => {
-                        if (!item.disabled) oncommand(item.id);
-                      }}
                     >
-                      <span className="znote-context-menu-icon" aria-hidden="true">
-                        <Glyph name={item.icon} size={18} />
+                      <button
+                        type="button"
+                        role={item.checkable ? 'menuitemcheckbox' : 'menuitem'}
+                        aria-checked={item.checkable ? checked : undefined}
+                        aria-disabled={item.disabled ? true : undefined}
+                        aria-label={contextMenuItemName(item)}
+                        disabled={item.disabled === true}
+                        tabIndex={-1}
+                        data-context-command={item.id}
+                        data-index={index}
+                        data-tooltip={tooltipText}
+                        className={
+                          'znote-context-menu-item znote-context-menu-item-row' +
+                          (index === active ? ' active' : '') +
+                          (item.danger ? ' danger' : '') +
+                          (checked ? ' checked' : '')
+                        }
+                        title={tooltipText}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onFocus={() => {
+                          setActive(index);
+                          setTooltipIndex(index);
+                        }}
+                        onClick={() => {
+                          if (!item.disabled) oncommand(item.id);
+                        }}
+                      >
+                        <span className="znote-context-menu-icon" aria-hidden="true">
+                          <Glyph name={item.icon} size={18} />
+                        </span>
+                      </button>
+                    </span>
+                  );
+                }
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role={item.checkable ? 'menuitemcheckbox' : 'menuitem'}
+                    aria-checked={item.checkable ? checked : undefined}
+                    aria-disabled={item.disabled ? true : undefined}
+                    aria-label={contextMenuItemName(item)}
+                    disabled={item.disabled === true}
+                    tabIndex={-1}
+                    data-context-command={item.id}
+                    data-index={index}
+                    data-tooltip={tooltipText}
+                    className={
+                      'znote-context-menu-item znote-context-menu-item-vertical' +
+                      (index === active ? ' active' : '') +
+                      (item.danger ? ' danger' : '') +
+                      (checked ? ' checked' : '')
+                    }
+                    title={tooltipText}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onMouseEnter={() => {
+                      setActive(index);
+                      setTooltipIndex(null);
+                    }}
+                    onFocus={() => {
+                      setActive(index);
+                      setTooltipIndex(null);
+                    }}
+                    onClick={() => {
+                      if (!item.disabled) oncommand(item.id);
+                    }}
+                  >
+                    <span className="znote-context-menu-icon" aria-hidden="true">
+                      <Glyph name={item.icon} size={16} />
+                    </span>
+                    <span className="znote-context-menu-label">{item.label}</span>
+                    {item.checkable && checked && (
+                      <span className="znote-context-menu-check" aria-hidden="true">
+                        <Glyph name="check" size={14} />
                       </span>
-                    </button>
-                  </span>
+                    )}
+                    {item.shortcut && (
+                      <kbd className="znote-context-menu-shortcut" aria-hidden="true">
+                        {item.shortcut}
+                      </kbd>
+                    )}
+                  </button>
                 );
               })}
             </div>

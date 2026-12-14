@@ -269,7 +269,7 @@ describe('editor context menu', () => {
     expect(h.surface.querySelector('table')).not.toBeNull();
   });
 
-  it('renders each group as one horizontal row of icon-only buttons', () => {
+  it('uses horizontal icon rows for headings, marks and lists, and labelled vertical rows for edit, block and insert', () => {
     const h = mountEditor(makeDoc(paragraph('hello')));
     pointAt(2);
     openMenuAt(h, 40, 40);
@@ -284,24 +284,36 @@ describe('editor context menu', () => {
       '列表',
       '插入',
     ]);
+    expect(groups.map((group) => group.getAttribute('data-layout'))).toEqual([
+      'list',
+      'row',
+      'row',
+      'list',
+      'row',
+      'list',
+    ]);
     expect(groups.map((group) => group.querySelectorAll('[data-context-command]').length)).toEqual([
       2, 3, 4, 2, 3, 4,
     ]);
-    for (const group of groups) {
+
+    const rowGroups = groups.filter((group) => group.getAttribute('data-layout') === 'row');
+    expect(rowGroups.map((group) => group.getAttribute('aria-label'))).toEqual([
+      '标题',
+      '文字样式',
+      '列表',
+    ]);
+    for (const group of rowGroups) {
       const cells = Array.from(group.children);
       expect(cells.every((cell) => cell.classList.contains('znote-context-menu-cell'))).toBe(true);
       expect(cells).toHaveLength(group.querySelectorAll('[data-context-command]').length);
-    }
-
-    const buttons = Array.from(menu.querySelectorAll<HTMLButtonElement>('[data-context-command]'));
-    expect(buttons).toHaveLength(18);
-    for (const button of buttons) {
-      expect(button.textContent?.trim()).toBe('');
-      expect(button.querySelector('svg')).not.toBeNull();
-      expect(button.getAttribute('aria-label')).toBeTruthy();
-      expect(button.getAttribute('title')).toBeTruthy();
-      expect(button.querySelector('.znote-context-menu-label')).toBeNull();
-      expect(button.querySelector('kbd')).toBeNull();
+      for (const button of Array.from(group.querySelectorAll<HTMLButtonElement>('button'))) {
+        expect(button.textContent?.trim()).toBe('');
+        expect(button.querySelector('svg')).not.toBeNull();
+        expect(button.getAttribute('aria-label')).toBeTruthy();
+        expect(button.getAttribute('title')).toBeTruthy();
+        expect(button.querySelector('.znote-context-menu-label')).toBeNull();
+        expect(button.querySelector('kbd')).toBeNull();
+      }
     }
     expect(menu.querySelector('[data-context-command="bold"]')?.getAttribute('aria-label')).toBe(
       '粗体',
@@ -309,16 +321,80 @@ describe('editor context menu', () => {
     expect(menu.querySelector('[data-context-command="h1"]')?.getAttribute('aria-label')).toBe(
       '标题 1',
     );
+
+    const listGroups = groups.filter((group) => group.getAttribute('data-layout') === 'list');
+    expect(listGroups.map((group) => group.getAttribute('aria-label'))).toEqual([
+      '编辑',
+      '块',
+      '插入',
+    ]);
+    const groupByLabel = (label: string): HTMLElement =>
+      groups.find((group) => group.getAttribute('aria-label') === label)!;
+    const labelsOf = (label: string): string[] =>
+      Array.from(groupByLabel(label).querySelectorAll<HTMLElement>('.znote-context-menu-label')).map(
+        (element) => element.textContent ?? '',
+      );
+    expect(labelsOf('编辑')).toEqual(['撤销', '重做']);
+    expect(labelsOf('块')).toEqual(['代码块', '引用']);
+    expect(labelsOf('插入')).toEqual(['表格', '分割线', '链接…', '附件']);
+    for (const group of listGroups) {
+      expect(group.querySelector('.znote-context-menu-cell')).toBeNull();
+      for (const button of Array.from(group.querySelectorAll<HTMLButtonElement>('button'))) {
+        expect(button.textContent?.trim()).not.toBe('');
+        expect(button.querySelector('svg')).not.toBeNull();
+        expect(button.querySelector('.znote-context-menu-label')?.textContent).toBeTruthy();
+      }
+    }
+    const shortcutOf = (id: string): string | null =>
+      menu
+        .querySelector<HTMLElement>(`[data-context-command="${id}"] .znote-context-menu-shortcut`)
+        ?.textContent ?? null;
+    expect(shortcutOf('undo')).toBe('Ctrl+Z');
+    expect(shortcutOf('redo')).toBe('Ctrl+Shift+Z');
+    expect(shortcutOf('link')).toBe('Ctrl+K');
     expect(menu.querySelector('[data-context-command="link"]')?.getAttribute('aria-label')).toBe(
       '链接…',
     );
   });
 
-  it('shows the command name in a tooltip on hover and keyboard navigation', async () => {
+  it('runs commands from the vertical labelled groups on click', () => {
+    const h = mountEditor(makeDoc(paragraph('hello')));
+    pointAt(2);
+    openMenuAt(h, 40, 40);
+    clickCommand(h, 'quote');
+    expect(menuOf(h)).toBeNull();
+    expect(h.surface.querySelector('blockquote')?.textContent).toBe('hello');
+
+    pointAt(2);
+    openMenuAt(h, 40, 40);
+    clickCommand(h, 'hr');
+    expect(menuOf(h)).toBeNull();
+    expect(h.surface.querySelector('hr')).not.toBeNull();
+  });
+
+  it('shows the checked state for vertical block toggles', () => {
+    const h = mountEditor();
+    h.instance.typeText!('> ');
+    flushSync();
+    pointAt(2);
+    openMenuAt(h, 40, 40);
+    const quote = h.target.querySelector<HTMLButtonElement>('[data-context-command="quote"]')!;
+    expect(quote.getAttribute('role')).toBe('menuitemcheckbox');
+    expect(quote.getAttribute('aria-checked')).toBe('true');
+    expect(quote.classList.contains('checked')).toBe(true);
+    expect(quote.querySelector('.znote-context-menu-check svg')).not.toBeNull();
+  });
+
+  it('shows tooltips for icon rows on hover and keyboard navigation, but not for labelled rows', async () => {
     const h = mountEditor(makeDoc(paragraph('hello')));
     pointAt(2);
     openMenuAt(h, 40, 40);
     const menu = menuOf(h)!;
+    expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
+
+    // Vertical items already show their label, so no bubble appears.
+    await hoverCommand(h, 'undo');
+    expect(activeCommand(menu)).toBe('undo');
     expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
 
     await hoverCommand(h, 'bold');
@@ -332,7 +408,7 @@ describe('editor context menu', () => {
     tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
     expect(tip?.textContent).toBe('标题 2');
 
-    // Keyboard navigation moves the highlight and shows the new name too.
+    // Keyboard navigation inside the horizontal rows moves the highlight and shows the new name too.
     pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('italic');
     tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
@@ -369,27 +445,65 @@ describe('editor context menu', () => {
     ).toBe('false');
   });
 
-  it('navigates the icon grid with arrow keys and activates with Enter', () => {
+  it('navigates the mixed layout with arrow keys', () => {
     const h = mountEditor(makeDoc(paragraph('hello')));
     pointAt(2);
     openMenuAt(h, 40, 40);
     const menu = menuOf(h)!;
 
     expect(activeCommand(menu)).toBe('undo');
+    // Edit rows are vertical: left/right stays on the same item.
     pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('undo');
+    pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('redo');
     pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('h2');
-    pressMenuKey(menu, 'ArrowLeft');
     expect(activeCommand(menu)).toBe('h1');
     expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('标题 1');
-    pressMenuKey(menu, 'Enter');
-
-    expect(menuOf(h)).toBeNull();
-    expect(h.surface.querySelector('h1')?.textContent).toBe('hello');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('h2');
+    // Dropping from the heading row keeps the column in the mark row.
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('italic');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('斜体');
+    pressMenuKey(menu, 'ArrowLeft');
+    expect(activeCommand(menu)).toBe('bold');
+    // Leaving the horizontal row for a block-list item hides the tooltip bubble.
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('codeblock');
+    expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('quote');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('ordered');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('有序列表');
+    pressMenuKey(menu, 'ArrowUp');
+    expect(activeCommand(menu)).toBe('quote');
   });
 
-  it('disables and ignores the link cell for cross-paragraph selections', async () => {
+  it('activates the highlighted item with Enter or Space', () => {
+    const h = mountEditor(makeDoc(paragraph('hello')));
+    pointAt(2);
+    openMenuAt(h, 40, 40);
+    let menu = menuOf(h)!;
+    pressMenuKey(menu, 'ArrowDown'); // redo
+    pressMenuKey(menu, 'ArrowDown'); // h1
+    pressMenuKey(menu, 'Enter');
+    expect(menuOf(h)).toBeNull();
+    expect(h.surface.querySelector('h1')?.textContent).toBe('hello');
+
+    const h2 = mountEditor(makeDoc(paragraph('world')));
+    pointAt(2);
+    openMenuAt(h2, 40, 40);
+    menu = menuOf(h2)!;
+    pressMenuKey(menu, 'ArrowDown');
+    pressMenuKey(menu, 'ArrowDown');
+    pressMenuKey(menu, ' ');
+    expect(menuOf(h2)).toBeNull();
+    expect(h2.surface.querySelector('h1')?.textContent).toBe('world');
+  });
+
+  it('disables and ignores the link row for cross-paragraph selections', async () => {
     const doc = makeDoc(paragraph('first line'), paragraph('second line'));
     const h = mountEditor(doc);
     h.instance.selectRange!(1, textPos(doc, 'second', 0));
@@ -402,19 +516,20 @@ describe('editor context menu', () => {
     expect(link!.disabled).toBe(true);
     expect(link!.getAttribute('aria-disabled')).toBe('true');
     expect(link!.getAttribute('role')).toBe('menuitemcheckbox');
+    expect(link!.getAttribute('title')).toContain('跨段落选区暂不支持添加链接');
+    expect(link!.querySelector('.znote-context-menu-label')?.textContent).toBe('链接…');
 
-    // The disabled cell still explains itself on hover.
+    // Vertical rows show their label directly (no bubble), while title keeps the reason.
     await hoverCommand(h, 'link');
-    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toContain(
-      '跨段落选区暂不支持添加链接',
-    );
+    expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
+    expect(link!.getAttribute('title')).toContain('跨段落选区暂不支持添加链接');
 
     flushSync(() => link!.click());
     expect(menuOf(h)).not.toBeNull();
     expect(h.target.querySelector('[role="dialog"]')).toBeNull();
   });
 
-  it('skips the disabled link cell when moving horizontally', () => {
+  it('skips the disabled link row when moving vertically', () => {
     const doc = makeDoc(paragraph('first line'), paragraph('second line'));
     const h = mountEditor(doc);
     h.instance.selectRange!(1, textPos(doc, 'second', 0));
@@ -423,15 +538,14 @@ describe('editor context menu', () => {
     pointAt(textPos(doc, 'first', 1));
     openMenuAt(h, 80, 60);
     const menu = menuOf(h)!;
-    // undo row -> Up wraps to the insert row col 0 (table), right -> hr,
-    // right skips the disabled link -> attachment.
+    // Undo up wraps to the last visual row (attachment); up again skips the
+    // disabled link row to hr; down skips it again to attachment.
     pressMenuKey(menu, 'ArrowUp');
-    expect(activeCommand(menu)).toBe('table');
-    pressMenuKey(menu, 'ArrowRight');
-    expect(activeCommand(menu)).toBe('hr');
-    pressMenuKey(menu, 'ArrowRight');
     expect(activeCommand(menu)).toBe('attachment');
-    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('附件');
+    pressMenuKey(menu, 'ArrowUp');
+    expect(activeCommand(menu)).toBe('hr');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('attachment');
   });
 });
 
@@ -529,6 +643,8 @@ describe('editor context menu table commands', () => {
 
     const groups = menu.querySelectorAll('[role="group"]');
     expect(groups[0].getAttribute('aria-label')).toBe('表格');
+    expect(groups[0].getAttribute('data-layout')).toBe('row');
+    expect(menu.querySelectorAll('[role="group"]')[0].getAttribute('aria-label')).toBe('表格');
     expect(
       Array.from(groups[0].querySelectorAll('[data-context-command]')).map((element) =>
         element.getAttribute('data-context-command'),

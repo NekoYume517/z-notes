@@ -4,6 +4,7 @@
   display: flex;
   flex-direction: column;
   width: max-content;
+  min-width: 200px;
   max-width: calc(100vw - 8px);
   max-height: calc(100dvh - 8px);
   overflow-y: auto;
@@ -19,9 +20,20 @@
 
 .znote-context-menu-group {
   display: flex;
+}
+
+/* Horizontal strip of icon-only buttons (headings, marks, lists, table). */
+.znote-context-menu-group-row {
   flex-direction: row;
   align-items: center;
   gap: 2px;
+}
+
+/* Vertical stack of full menu rows (edit, block, insert). */
+.znote-context-menu-group-list {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
 }
 
 .znote-context-menu-separator {
@@ -31,9 +43,9 @@
   background: var(--color-border);
 }
 
-/* Fixed-size hover/pointer target also receives hover for disabled buttons
-   (the disabled button itself has pointer-events: none so its reason tooltip
-   still shows). */
+/* Fixed-size hover/pointer target. It also receives hover for disabled icon
+   buttons (the disabled button itself has pointer-events: none so its reason
+   tooltip still shows). */
 .znote-context-menu-cell {
   display: inline-flex;
   flex: none;
@@ -47,20 +59,36 @@
 
 .znote-context-menu-item {
   position: relative;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
   padding: 0;
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--color-text-muted);
+  color: var(--color-text);
+  font-family: var(--font-sans);
   cursor: pointer;
   transition:
     background-color var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard);
+}
+
+.znote-context-menu-item-row {
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  color: var(--color-text-muted);
+}
+
+.znote-context-menu-item-vertical {
+  width: 100%;
+  height: 30px;
+  gap: 8px;
+  padding: 0 8px;
+  font-size: var(--text-sm);
+  line-height: var(--line-normal);
+  text-align: left;
+  white-space: nowrap;
 }
 
 .znote-context-menu-item.active,
@@ -72,11 +100,15 @@
 .znote-context-menu-item.checked {
   background: var(--color-accent-soft);
   color: var(--color-accent);
+}
+
+/* Row icons get an inset ring so the checked state reads at a glance. */
+.znote-context-menu-group-row .znote-context-menu-item.checked {
   box-shadow: inset 0 0 0 1px var(--color-accent);
 }
 
 /* Small dot so a checked toggle still reads as active while hovered/keyed. */
-.znote-context-menu-item.checked::after {
+.znote-context-menu-group-row .znote-context-menu-item.checked::after {
   content: '';
   position: absolute;
   top: 4px;
@@ -100,6 +132,9 @@
 .znote-context-menu-item:disabled {
   opacity: 0.38;
   cursor: not-allowed;
+}
+
+.znote-context-menu-group-row .znote-context-menu-item:disabled {
   pointer-events: none;
 }
 
@@ -115,6 +150,42 @@
   justify-content: center;
   width: 18px;
   height: 18px;
+}
+
+.znote-context-menu-item-vertical .znote-context-menu-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.znote-context-menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.znote-context-menu-shortcut {
+  flex: none;
+  margin-left: 8px;
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: 1;
+  color: var(--color-text-muted);
+}
+
+.znote-context-menu-item.active .znote-context-menu-shortcut,
+.znote-context-menu-item:not(:disabled):hover .znote-context-menu-shortcut {
+  color: inherit;
+  opacity: 0.85;
+}
+
+.znote-context-menu-check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
 }
 
 .znote-context-menu-tooltip {

@@ -61,6 +61,16 @@ describe('buildEditorContextMenu', () => {
       ['ordered', 'bullet', 'task'],
       ['table', 'hr', 'link', 'attachment'],
     ]);
+    // Mixed layout: headings, marks and lists are icon rows; edit, block and
+    // insert are regular vertical menu lists.
+    expect(groups.map((group) => group.layout)).toEqual([
+      'list',
+      'row',
+      'row',
+      'list',
+      'row',
+      'list',
+    ]);
   });
 
   it('gives every row a label and an icon from the shared icon set', () => {
@@ -157,6 +167,16 @@ describe('buildEditorContextMenu', () => {
     const withTable = buildEditorContextMenu({}, {}, { inTable: true });
     expect(withTable[0].id).toBe('table');
     expect(withTable[0].label).toBe('表格');
+    expect(withTable[0].layout).toBe('row');
+    expect(withTable.map((group) => group.layout)).toEqual([
+      'row',
+      'list',
+      'row',
+      'row',
+      'list',
+      'row',
+      'list',
+    ]);
     expect(withTable.map((group) => group.id)).toEqual([
       'table',
       'edit',
@@ -287,7 +307,7 @@ describe('keyboard navigation helpers', () => {
   });
 });
 
-describe('grid keyboard navigation (moveContextMenuFocus)', () => {
+describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
   function setup(disabled: Record<string, string> = {}) {
     const groups = buildEditorContextMenu({}, disabled as never);
     const items = flattenEditorContextMenu(groups);
@@ -295,35 +315,53 @@ describe('grid keyboard navigation (moveContextMenuFocus)', () => {
     return { groups, indexOf };
   }
 
-  it('moves left/right within the row, wraps, and skips disabled cells', () => {
-    const { groups, indexOf } = setup({ link: '跨段落选区暂不支持添加链接' });
+  it('moves left/right inside horizontal icon rows, wrapping and skipping disabled cells', () => {
+    const { groups, indexOf } = setup();
     expect(moveContextMenuFocus(groups, indexOf('h1'), 'right')).toBe(indexOf('h2'));
     expect(moveContextMenuFocus(groups, indexOf('h3'), 'right')).toBe(indexOf('h1'));
     expect(moveContextMenuFocus(groups, indexOf('h1'), 'left')).toBe(indexOf('h3'));
-    expect(moveContextMenuFocus(groups, indexOf('hr'), 'right')).toBe(indexOf('attachment'));
-    expect(moveContextMenuFocus(groups, indexOf('link') + 1, 'left')).toBe(indexOf('hr'));
-    expect(moveContextMenuFocus(groups, indexOf('attachment'), 'right')).toBe(indexOf('table'));
-    expect(moveContextMenuFocus(groups, indexOf('table'), 'left')).toBe(indexOf('attachment'));
+    expect(moveContextMenuFocus(groups, indexOf('bold'), 'left')).toBe(indexOf('code'));
+    expect(moveContextMenuFocus(groups, indexOf('code'), 'right')).toBe(indexOf('bold'));
+    // Vertical menu rows have no horizontal neighbour.
+    expect(moveContextMenuFocus(groups, indexOf('undo'), 'right')).toBe(indexOf('undo'));
+    expect(moveContextMenuFocus(groups, indexOf('hr'), 'left')).toBe(indexOf('hr'));
+
+    // A disabled cell in a horizontal row is skipped.
+    const patched = groups.map((group) =>
+      group.id === 'heading'
+        ? {
+            ...group,
+            items: group.items.map((item) =>
+              item.id === 'h2' ? { ...item, disabled: true } : item,
+            ),
+          }
+        : group,
+    );
+    expect(moveContextMenuFocus(patched, indexOf('h1'), 'right')).toBe(indexOf('h3'));
+    expect(moveContextMenuFocus(patched, indexOf('h3'), 'left')).toBe(indexOf('h1'));
   });
 
-  it('moves up/down between group rows, keeping the column and clamping shorter rows', () => {
+  it('moves up/down between visual rows: vertical items and horizontal icon strips', () => {
     const { groups, indexOf } = setup();
-    expect(moveContextMenuFocus(groups, indexOf('undo'), 'down')).toBe(indexOf('h1'));
-    expect(moveContextMenuFocus(groups, indexOf('redo'), 'down')).toBe(indexOf('h2'));
-    expect(moveContextMenuFocus(groups, indexOf('h1'), 'down')).toBe(indexOf('bold'));
-    expect(moveContextMenuFocus(groups, indexOf('quote'), 'down')).toBe(indexOf('bullet'));
-    // Column 3 clamps to the last cell of the 3-icon list row.
-    expect(moveContextMenuFocus(groups, indexOf('attachment'), 'up')).toBe(indexOf('task'));
-    // Wrap around top/bottom.
-    expect(moveContextMenuFocus(groups, indexOf('undo'), 'up')).toBe(indexOf('table'));
-    expect(moveContextMenuFocus(groups, indexOf('table'), 'down')).toBe(indexOf('undo'));
+    // Edit is a list: each item is its own visual row.
+    expect(moveContextMenuFocus(groups, indexOf('undo'), 'down')).toBe(indexOf('redo'));
+    expect(moveContextMenuFocus(groups, indexOf('redo'), 'down')).toBe(indexOf('h1'));
+    // Heading is one horizontal row; moving down preserves the column into the mark row.
+    expect(moveContextMenuFocus(groups, indexOf('h2'), 'down')).toBe(indexOf('italic'));
+    expect(moveContextMenuFocus(groups, indexOf('h3'), 'down')).toBe(indexOf('strike'));
+    expect(moveContextMenuFocus(groups, indexOf('code'), 'down')).toBe(indexOf('codeblock'));
+    expect(moveContextMenuFocus(groups, indexOf('codeblock'), 'down')).toBe(indexOf('quote'));
+    expect(moveContextMenuFocus(groups, indexOf('quote'), 'down')).toBe(indexOf('ordered'));
+    // Wrap around top/bottom through the insert list rows.
+    expect(moveContextMenuFocus(groups, indexOf('attachment'), 'down')).toBe(indexOf('undo'));
+    expect(moveContextMenuFocus(groups, indexOf('undo'), 'up')).toBe(indexOf('attachment'));
+    expect(moveContextMenuFocus(groups, indexOf('attachment'), 'up')).toBe(indexOf('link'));
   });
 
-  it('skips a disabled cell in the target row when moving vertically', () => {
+  it('skips a disabled vertical item when moving up/down', () => {
     const { groups, indexOf } = setup({ link: '跨段落选区暂不支持添加链接' });
-    // From list col 2 (task) down would land on the disabled link (insert col 2);
-    // it continues to the next enabled cell in that row (attachment).
-    expect(moveContextMenuFocus(groups, indexOf('task'), 'down')).toBe(indexOf('attachment'));
+    expect(moveContextMenuFocus(groups, indexOf('hr'), 'down')).toBe(indexOf('attachment'));
+    expect(moveContextMenuFocus(groups, indexOf('attachment'), 'up')).toBe(indexOf('hr'));
   });
 
   it('falls back to the first enabled item for an invalid index and handles empty menus', () => {
@@ -403,9 +441,10 @@ describe('clampContextMenuPosition', () => {
     expect(clampContextMenuPosition(0, 0, 220, 300, 1024, 768, 8)).toEqual({ left: 8, top: 8 });
   });
 
-  it('sizes the fallback width/height for a seven-icon table row', () => {
+  it('sizes the fallback width/height for the mixed menu (seven-icon table row + vertical lists)', () => {
     // 7 cells × 32px + 6 gaps × 2px + padding/border.
     expect(EDITOR_CONTEXT_MENU_WIDTH).toBeGreaterThanOrEqual(7 * 32 + 6 * 2);
-    expect(EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT).toBeGreaterThanOrEqual(7 * 32);
+    expect(EDITOR_CONTEXT_MENU_WIDTH).toBeGreaterThanOrEqual(250);
+    expect(EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT).toBeGreaterThanOrEqual(400);
   });
 });

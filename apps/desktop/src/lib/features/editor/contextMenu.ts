@@ -45,6 +45,13 @@ export type EditorContextMenuGroupId =
   | 'list'
   | 'insert';
 
+/**
+ * How a group is laid out: `row` is a horizontal strip of icon-only buttons
+ * (with hover tooltips), `list` is a vertical stack of full menu rows showing
+ * icon + label + shortcut.
+ */
+export type EditorContextMenuLayout = 'row' | 'list';
+
 /** One rendered menu row. */
 export interface EditorContextMenuItem {
   id: EditorContextMenuCommand;
@@ -67,6 +74,7 @@ export interface EditorContextMenuItem {
 export interface EditorContextMenuGroup {
   id: EditorContextMenuGroupId;
   label: string;
+  layout: EditorContextMenuLayout;
   items: EditorContextMenuItem[];
 }
 
@@ -93,6 +101,7 @@ function buildTableGroup(): EditorContextMenuGroup {
   return {
     id: 'table',
     label: '表格',
+    layout: 'row',
     items: TABLE_COMMANDS.map((cmd) => ({
       id: cmd.id,
       label: cmd.label,
@@ -106,11 +115,13 @@ function buildTableGroup(): EditorContextMenuGroup {
 const MENU_GROUPS: readonly {
   id: Exclude<EditorContextMenuGroupId, 'table'>;
   label: string;
+  layout: EditorContextMenuLayout;
   items: readonly MenuItemDefinition[];
 }[] = [
   {
     id: 'edit',
     label: '编辑',
+    layout: 'list',
     items: [
       { id: 'undo', label: '撤销', icon: 'undo', shortcut: 'Ctrl+Z' },
       { id: 'redo', label: '重做', icon: 'redo', shortcut: 'Ctrl+Shift+Z' },
@@ -119,6 +130,7 @@ const MENU_GROUPS: readonly {
   {
     id: 'heading',
     label: '标题',
+    layout: 'row',
     items: [
       { id: 'h1', label: '标题 1', icon: 'h1', activeKey: 'h1' },
       { id: 'h2', label: '标题 2', icon: 'h2', activeKey: 'h2' },
@@ -128,6 +140,7 @@ const MENU_GROUPS: readonly {
   {
     id: 'mark',
     label: '文字样式',
+    layout: 'row',
     items: [
       { id: 'bold', label: '粗体', icon: 'bold', shortcut: 'Ctrl+B', activeKey: 'bold' },
       { id: 'italic', label: '斜体', icon: 'italic', shortcut: 'Ctrl+I', activeKey: 'italic' },
@@ -138,6 +151,7 @@ const MENU_GROUPS: readonly {
   {
     id: 'block',
     label: '块',
+    layout: 'list',
     items: [
       { id: 'codeblock', label: '代码块', icon: 'codeblock', activeKey: 'codeblock' },
       { id: 'quote', label: '引用', icon: 'quote', activeKey: 'blockquote' },
@@ -146,6 +160,7 @@ const MENU_GROUPS: readonly {
   {
     id: 'list',
     label: '列表',
+    layout: 'row',
     items: [
       { id: 'ordered', label: '有序列表', icon: 'ordered', activeKey: 'ordered' },
       { id: 'bullet', label: '无序列表', icon: 'bullet', activeKey: 'bullet' },
@@ -155,6 +170,7 @@ const MENU_GROUPS: readonly {
   {
     id: 'insert',
     label: '插入',
+    layout: 'list',
     items: [
       { id: 'table', label: '表格', icon: 'table' },
       { id: 'hr', label: '分割线', icon: 'hr' },
@@ -190,6 +206,7 @@ export function buildEditorContextMenu(
     groups.push({
       id: group.id,
       label: group.label,
+      layout: group.layout,
       items: group.items.map((item) => {
         const activeKey = item.activeKey;
         const checkable = activeKey !== undefined;
@@ -280,42 +297,65 @@ export function nextEnabledItemIndex(
   return current;
 }
 
-/** Arrow direction for the icon-grid menu. */
+/** Arrow direction for the context menu. */
 export type ContextMenuDirection = 'left' | 'right' | 'up' | 'down';
 
+interface VisualRowCell {
+  flatIndex: number;
+  item: EditorContextMenuItem;
+}
+
 /**
- * Move keyboard focus through the horizontal rows of the compact menu.
+ * Build the menu's visual rows for keyboard navigation: a `row`-layout group
+ * is one horizontal row, while every item of a `list`-layout group is its own
+ * visual row.
+ */
+function buildVisualRows(
+  groups: readonly EditorContextMenuGroup[],
+): { cells: VisualRowCell[] }[] {
+  const rows: { cells: VisualRowCell[] }[] = [];
+  let flatIndex = 0;
+  for (const group of groups) {
+    if (group.layout === 'row') {
+      const cells = group.items.map((item) => ({ flatIndex: flatIndex++, item }));
+      if (cells.length > 0) rows.push({ cells });
+    } else {
+      for (const item of group.items) {
+        rows.push({ cells: [{ flatIndex: flatIndex++, item }] });
+      }
+    }
+  }
+  return rows;
+}
+
+/**
+ * Move keyboard focus through the mixed-layout menu.
  *
- * Left/Right stay inside the current group row and wrap around it; Up/Down
- * move between group rows and wrap, keeping the column when possible and
- * clamping to the target row's length. Disabled rows/cells are skipped; when
- * a row has no enabled cells the search continues to the next row. The
- * returned value is the flat item index (row-major order). A missing/invalid
- * current index falls back to the first enabled item.
+ * Left/Right move inside a horizontal icon row (wrapping, skipping disabled
+ * cells); on a vertical single-item row they keep the current item. Up/Down
+ * move between visual rows (wrapping): each vertical item is its own row and
+ * each horizontal icon group is one row. Moving into a horizontal row keeps
+ * the column when possible (clamped to that row's width), otherwise lands on
+ * the first enabled cell; disabled cells/rows are skipped. Returns the flat
+ * item index in row-major group order, or the current index if no move is
+ * possible; an invalid current index falls back to the first enabled item.
  */
 export function moveContextMenuFocus(
   groups: readonly EditorContextMenuGroup[],
   current: number,
   direction: ContextMenuDirection,
 ): number {
-  const rows = groups.map((group) => group.items);
-  const offsets: number[] = [];
-  let total = 0;
-  for (const row of rows) {
-    offsets.push(total);
-    total += row.length;
-  }
-  if (total === 0) {
+  const rows = buildVisualRows(groups);
+  if (rows.length === 0) {
     return -1;
   }
-
   let rowIndex = -1;
   let colIndex = -1;
   for (let r = 0; r < rows.length; r += 1) {
-    const length = rows[r].length;
-    if (current >= offsets[r] && current < offsets[r] + length) {
+    const col = rows[r].cells.findIndex((cell) => cell.flatIndex === current);
+    if (col >= 0) {
       rowIndex = r;
-      colIndex = current - offsets[r];
+      colIndex = col;
       break;
     }
   }
@@ -323,14 +363,14 @@ export function moveContextMenuFocus(
     return firstEnabledItemIndex(flattenEditorContextMenu(groups));
   }
 
+  const row = rows[rowIndex].cells;
   if (direction === 'left' || direction === 'right') {
-    const row = rows[rowIndex];
+    if (row.length <= 1) return current;
     const step = direction === 'right' ? 1 : -1;
     for (let offset = 1; offset <= row.length; offset += 1) {
       const col = (colIndex + step * offset + row.length * 1000) % row.length;
-      if (!row[col]?.disabled) {
-        return offsets[rowIndex] + col;
-      }
+      const cell = row[col];
+      if (!cell.item.disabled) return cell.flatIndex;
     }
     return current;
   }
@@ -338,15 +378,13 @@ export function moveContextMenuFocus(
   const rowStep = direction === 'down' ? 1 : -1;
   const rowCount = rows.length;
   for (let offset = 1; offset < rowCount; offset += 1) {
-    const nextRowIndex = (rowIndex + rowStep * offset + rowCount * 1000) % rowCount;
-    const nextRow = rows[nextRowIndex];
+    const nextRow = rows[(rowIndex + rowStep * offset + rowCount * 1000) % rowCount].cells;
     if (nextRow.length === 0) continue;
-    const preferred = Math.min(Math.max(colIndex, 0), nextRow.length - 1);
+    const preferred = nextRow.length === 1 ? 0 : Math.min(colIndex, nextRow.length - 1);
     for (let step = 0; step < nextRow.length; step += 1) {
       const col = (preferred + step) % nextRow.length;
-      if (!nextRow[col]?.disabled) {
-        return offsets[nextRowIndex] + col;
-      }
+      const cell = nextRow[col];
+      if (!cell.item.disabled) return cell.flatIndex;
     }
   }
   return current;
@@ -419,14 +457,20 @@ export function clampContextMenuPosition(
  * Fallback menu width before layout (and in jsdom).
  *
  * One row of seven table icons: 7 × 32px cells + 6 × 2px gaps = 236px
- * content, plus 2 × 6px padding and 1px borders on each side = 250px.
+ * content, plus 2 × 6px padding and 1px borders on each side = 250px. The
+ * mixed menu's min-width is 200px (vertical rows fit inside that or stretch
+ * to the 250px table row).
  */
 export const EDITOR_CONTEXT_MENU_WIDTH = 250;
 /**
- * Fallback menu height before layout (and in jsdom): the tallest case has
- * seven 32px rows + six 7px dividers + padding + borders = 280px.
+ * Fallback menu height before layout (and in jsdom).
+ *
+ * Tallest case (inside a table): table row 32 + edit list 2 × 30 + 1px gap +
+ * heading row 32 + mark row 32 + block list 2 × 30 + 1px + list row 32 +
+ * insert list 4 × 30 + 3 × 1 = 373px content, plus six 7px dividers (42),
+ * 12px padding and 2px borders = 429px, rounded up to 430px.
  */
-export const EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT = 280;
+export const EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT = 430;
 
 /** Fallback tooltip size before layout (and in jsdom). */
 export const EDITOR_CONTEXT_MENU_TOOLTIP_WIDTH = 80;
