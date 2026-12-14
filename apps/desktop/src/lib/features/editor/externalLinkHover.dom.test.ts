@@ -235,6 +235,26 @@ describe('Editor external-link hover card', () => {
     await vi.waitFor(() => expect(urlCard(target)).toBeNull(), { timeout: 1500 });
   });
 
+  it('stays open when ProseMirror mouseleave arrives after the card mouseenter', async () => {
+    // Real browsers dispatch React's card `mouseenter` before ProseMirror's
+    // delegated `mouseleave` handler; the leave event must not re-arm the
+    // close timer when the pointer landed on the card, or the card vanishes
+    // before its arrow can be clicked.
+    const { target, surface } = await mountHoverEditor();
+    const card = await openUrlCard(target, surface);
+
+    flushSync(() =>
+      card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: surface })),
+    );
+    flushSync(() =>
+      surface.dispatchEvent(new MouseEvent('mouseleave', { relatedTarget: card })),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    flushSync();
+    expect(urlCard(target)).not.toBeNull();
+  });
+
   it('closes after moving off the link to plain text', async () => {
     const { target, surface } = await mountHoverEditor();
     await openUrlCard(target, surface);

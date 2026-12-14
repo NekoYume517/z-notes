@@ -947,9 +947,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   /** Leaving the surface (e.g. onto the card) starts the close grace. */
-  function onSurfaceMouseLeave(): void {
+  function onSurfaceMouseLeave(event?: MouseEvent): void {
     // A trailing hit test would otherwise fire after the pointer is gone.
     cancelHoverMoveTrailing();
+    // Moving from the surface onto the hover card must keep it open. In the
+    // real browser React's card `mouseenter` fires *before* ProseMirror's
+    // `mouseleave` handler; the card has already cancelled the close grace by
+    // then, so re-arming it here would close the card under the pointer before
+    // its button could be clicked. `relatedTarget` names the element entered.
+    const next = event?.relatedTarget;
+    if (next instanceof Element && next.closest('.znote-link-hover') !== null) return;
     if (hover !== null || hoverTimer !== undefined || hoverKey !== null) {
       scheduleHoverClose();
     }
@@ -1486,10 +1493,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
             onSurfaceMouseMove(event);
             return false;
           },
-          mouseleave() {
+          mouseleave(_view, event) {
             // Leaving the surface starts the 200 ms close grace; the hover card
             // (rendered outside the surface) cancels it on mouseenter.
-            onSurfaceMouseLeave();
+            onSurfaceMouseLeave(event as MouseEvent);
             return false;
           },
         },
