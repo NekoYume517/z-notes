@@ -87,6 +87,23 @@ const sourceEditorTheme = EditorView.theme({
 });
 
 /**
+ * The CSP nonce Tauri stamps on its own inline `<style>` in `index.html`.
+ *
+ * The production CSP carries a nonce, and a browser ignores `'unsafe-inline'`
+ * as soon as a nonce is present. CodeMirror injects its base theme through a
+ * runtime `<style>` tag (style-mod), so without the same nonce that stylesheet
+ * is blocked and the editor renders unstyled — the line-number gutter becomes a
+ * full-width block stacked above the text. Plain browsers/previews have no
+ * nonced element and keep the empty nonce, where `'unsafe-inline'` still
+ * applies.
+ */
+export function readCspNonce(doc?: Document): string {
+  if (typeof document === 'undefined') return '';
+  const holder = (doc ?? document).querySelector<HTMLElement>('style[nonce], script[nonce]');
+  return holder?.nonce ?? '';
+}
+
+/**
  * Mount a CodeMirror source editor into `parent`.
  *
  * The view is created synchronously; the caller owns the returned handle and
@@ -100,6 +117,8 @@ export function createSourceEditor(
   const state = EditorState.create({
     doc: options.doc,
     extensions: [
+      // Runtime-injected styles need Tauri's CSP nonce (see `readCspNonce`).
+      EditorView.cspNonce.of(readCspNonce()),
       lineNumbers(),
       highlightActiveLineGutter(),
       highlightActiveLine(),

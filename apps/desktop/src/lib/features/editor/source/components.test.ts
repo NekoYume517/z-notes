@@ -174,4 +174,11 @@ describe('CodeMirror runtime module', () => {
     expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(source).not.toMatch(/rgb\(|hsl\(/);
   });
+
+  it('reuses the Tauri CSP nonce for its runtime-injected stylesheet', () => {
+    // Without this the production CSP blocks style-mod's <style> tag and the
+    // source view falls back to unstyled block layout (gutter above text).
+    expect(source).toContain('EditorView.cspNonce.of(readCspNonce())');
+    expect(source).toContain("querySelector<HTMLElement>('style[nonce], script[nonce]')");
+  });
 });
