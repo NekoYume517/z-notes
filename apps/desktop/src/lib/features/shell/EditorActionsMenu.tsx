@@ -124,7 +124,7 @@ export default function EditorActionsMenu({
         title="更多操作"
         onClick={() => setOpen(!open)}
       >
-        <Glyph name="more" size={18} />
+        <Glyph name="more" size={20} />
       </button>
       {open && (
         <div className="editor-actions-menu" role="menu" aria-label="笔记操作" id={menuId}>

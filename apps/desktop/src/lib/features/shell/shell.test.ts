@@ -863,7 +863,8 @@ describe('AppShell note list interactions (N43 wiring)', () => {
   it('mounts the editor with autosave, save status and conflict actions', () => {
     expect(APP_SHELL_SOURCE).toContain('createAutosave({');
     expect(APP_SHELL_SOURCE).toContain('createTauriAutosaveBackend(path, noteId)');
-    expect(APP_SHELL_SOURCE).toContain('saveStatusLabel(saveState)');
+    // The header chip was removed; conflicts still surface through the banner.
+    expect(APP_SHELL_SOURCE).toContain("saveState.status === 'conflict'");
     expect(APP_SHELL_SOURCE).toContain('autosave?.keepLocal()');
     expect(APP_SHELL_SOURCE).toContain('autosave?.discardLocal()');
     expect(APP_SHELL_SOURCE).toContain('CONFLICT_ACTIONS.keepLocal');

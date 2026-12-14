@@ -78,7 +78,6 @@ import {
   createAutosave,
   createTauriAutosaveBackend,
   initialSaveState,
-  saveStatusLabel,
   type Autosave,
   type AutosaveBackend,
   type SaveState,
@@ -2523,12 +2522,10 @@ function createWorkspace(shellId: string, publish: () => void) {
             }
           >
             {/* N97: source / mind map / whiteboard / detail / share moved into
-                the "…" menu. The note-type control and save status stay. */}
+                the "…" menu. The left-hand note-type chip and save-status chip
+                were removed at the product owner's request; the conflict
+                banner below still surfaces anything that needs attention. */}
             <div className="editor-header" role="toolbar" aria-label="编辑器工具栏">
-              {noteTypeControl}
-              <span className="save-status" data-status={saveState.status} aria-live="polite">
-                {saveStatusLabel(saveState)}
-              </span>
               <span className="editor-header-spacer" />
               <EditorActionsMenu
                 sourceView={sourceView}

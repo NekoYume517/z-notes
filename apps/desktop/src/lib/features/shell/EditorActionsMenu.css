@@ -8,6 +8,14 @@
   align-items: center;
   justify-content: center;
   padding-inline: var(--space-1);
+  /* The three dots are the only header control left, so they must not fade
+     into the background: full text colour and a heavier stroke than the
+     1.75 default every other glyph uses. */
+  color: var(--color-text);
+}
+
+.editor-actions-trigger svg {
+  stroke-width: 2.75;
 }
 
 .editor-actions-trigger[aria-expanded='true'] {
