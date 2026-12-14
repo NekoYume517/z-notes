@@ -36,7 +36,7 @@ import type { CollabTransportHooks } from '../collab/collabClient';
 import Editor from './Editor';
 import { editorSchema } from './schema';
 import { cellTextPosition } from './commands/table';
-import { TABLE_COMMANDS } from './tableBar';
+import { TABLE_COMMANDS } from './tableCommands';
 
 interface Harness {
   target: HTMLElement;
@@ -161,6 +161,25 @@ function clickCommand(h: Harness, id: string): void {
   });
 }
 
+function activeCommand(menu: HTMLElement): string | null {
+  return (
+    menu
+      .querySelector('.znote-context-menu-item.active')
+      ?.getAttribute('data-context-command') ?? null
+  );
+}
+
+/** Hover a menu button the way a pointer does (React defers mouseover work a tick). */
+async function hoverCommand(h: Harness, id: string): Promise<void> {
+  const button = h.target.querySelector<HTMLButtonElement>(
+    `[role="menu"] [data-context-command="${id}"]`,
+  );
+  if (!button) throw new Error(`no context menu item: ${id}`);
+  button.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+  await tick();
+  flushSync();
+}
+
 /* -------------------------------------------------------------------------- */
 /* Opening, selection and commands                                             */
 /* -------------------------------------------------------------------------- */
@@ -250,25 +269,127 @@ describe('editor context menu', () => {
     expect(h.surface.querySelector('table')).not.toBeNull();
   });
 
-  it('navigates with the arrow keys and activates with Enter', () => {
+  it('renders each group as one horizontal row of icon-only buttons', () => {
     const h = mountEditor(makeDoc(paragraph('hello')));
     pointAt(2);
     openMenuAt(h, 40, 40);
     const menu = menuOf(h)!;
 
-    // First row (undo) is active; two steps down reaches the first heading.
+    const groups = Array.from(menu.querySelectorAll<HTMLElement>('[role="group"]'));
+    expect(groups.map((group) => group.getAttribute('aria-label'))).toEqual([
+      '编辑',
+      '标题',
+      '文字样式',
+      '块',
+      '列表',
+      '插入',
+    ]);
+    expect(groups.map((group) => group.querySelectorAll('[data-context-command]').length)).toEqual([
+      2, 3, 4, 2, 3, 4,
+    ]);
+    for (const group of groups) {
+      const cells = Array.from(group.children);
+      expect(cells.every((cell) => cell.classList.contains('znote-context-menu-cell'))).toBe(true);
+      expect(cells).toHaveLength(group.querySelectorAll('[data-context-command]').length);
+    }
+
+    const buttons = Array.from(menu.querySelectorAll<HTMLButtonElement>('[data-context-command]'));
+    expect(buttons).toHaveLength(18);
+    for (const button of buttons) {
+      expect(button.textContent?.trim()).toBe('');
+      expect(button.querySelector('svg')).not.toBeNull();
+      expect(button.getAttribute('aria-label')).toBeTruthy();
+      expect(button.getAttribute('title')).toBeTruthy();
+      expect(button.querySelector('.znote-context-menu-label')).toBeNull();
+      expect(button.querySelector('kbd')).toBeNull();
+    }
+    expect(menu.querySelector('[data-context-command="bold"]')?.getAttribute('aria-label')).toBe(
+      '粗体',
+    );
+    expect(menu.querySelector('[data-context-command="h1"]')?.getAttribute('aria-label')).toBe(
+      '标题 1',
+    );
+    expect(menu.querySelector('[data-context-command="link"]')?.getAttribute('aria-label')).toBe(
+      '链接…',
+    );
+  });
+
+  it('shows the command name in a tooltip on hover and keyboard navigation', async () => {
+    const h = mountEditor(makeDoc(paragraph('hello')));
+    pointAt(2);
+    openMenuAt(h, 40, 40);
+    const menu = menuOf(h)!;
+    expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
+
+    await hoverCommand(h, 'bold');
+    expect(activeCommand(menu)).toBe('bold');
+    let tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
+    expect(tip?.textContent).toBe('粗体');
+    expect(tip?.style.left).not.toBe('');
+    expect(tip?.style.top).not.toBe('');
+
+    await hoverCommand(h, 'h2');
+    tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
+    expect(tip?.textContent).toBe('标题 2');
+
+    // Keyboard navigation moves the highlight and shows the new name too.
     pressMenuKey(menu, 'ArrowDown');
-    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('italic');
+    tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
+    expect(tip?.textContent).toBe('斜体');
+
+    flushSync(() => {
+      menu.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+    });
+    await tick();
+    flushSync();
+    expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
+  it('marks checked toggles with aria-checked and a checked class', () => {
+    const h = mountEditor(makeDoc(paragraph('hello')));
+    h.instance.selectRange!(1, 6);
+    flushSync();
+    pointAt(3);
+    openMenuAt(h, 40, 40);
+    const bold = h.target.querySelector<HTMLButtonElement>('[data-context-command="bold"]')!;
+    expect(bold.getAttribute('role')).toBe('menuitemcheckbox');
+    expect(bold.getAttribute('aria-checked')).toBe('false');
+    expect(bold.classList.contains('checked')).toBe(false);
+    clickCommand(h, 'bold');
+
+    pointAt(3);
+    openMenuAt(h, 40, 40);
+    const reopened = menuOf(h)!;
+    const checkedBold = reopened.querySelector<HTMLButtonElement>('[data-context-command="bold"]')!;
+    expect(checkedBold.getAttribute('aria-checked')).toBe('true');
+    expect(checkedBold.classList.contains('checked')).toBe(true);
     expect(
-      menu.querySelector('.znote-context-menu-item.active')?.getAttribute('data-context-command'),
-    ).toBe('h1');
+      reopened.querySelector('[data-context-command="h1"]')?.getAttribute('aria-checked'),
+    ).toBe('false');
+  });
+
+  it('navigates the icon grid with arrow keys and activates with Enter', () => {
+    const h = mountEditor(makeDoc(paragraph('hello')));
+    pointAt(2);
+    openMenuAt(h, 40, 40);
+    const menu = menuOf(h)!;
+
+    expect(activeCommand(menu)).toBe('undo');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('redo');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('h2');
+    pressMenuKey(menu, 'ArrowLeft');
+    expect(activeCommand(menu)).toBe('h1');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('标题 1');
     pressMenuKey(menu, 'Enter');
 
     expect(menuOf(h)).toBeNull();
     expect(h.surface.querySelector('h1')?.textContent).toBe('hello');
   });
 
-  it('disables and ignores the link row for cross-paragraph selections', () => {
+  it('disables and ignores the link cell for cross-paragraph selections', async () => {
     const doc = makeDoc(paragraph('first line'), paragraph('second line'));
     const h = mountEditor(doc);
     h.instance.selectRange!(1, textPos(doc, 'second', 0));
@@ -282,9 +403,35 @@ describe('editor context menu', () => {
     expect(link!.getAttribute('aria-disabled')).toBe('true');
     expect(link!.getAttribute('role')).toBe('menuitemcheckbox');
 
+    // The disabled cell still explains itself on hover.
+    await hoverCommand(h, 'link');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toContain(
+      '跨段落选区暂不支持添加链接',
+    );
+
     flushSync(() => link!.click());
     expect(menuOf(h)).not.toBeNull();
     expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('skips the disabled link cell when moving horizontally', () => {
+    const doc = makeDoc(paragraph('first line'), paragraph('second line'));
+    const h = mountEditor(doc);
+    h.instance.selectRange!(1, textPos(doc, 'second', 0));
+    flushSync();
+
+    pointAt(textPos(doc, 'first', 1));
+    openMenuAt(h, 80, 60);
+    const menu = menuOf(h)!;
+    // undo row -> Up wraps to the insert row col 0 (table), right -> hr,
+    // right skips the disabled link -> attachment.
+    pressMenuKey(menu, 'ArrowUp');
+    expect(activeCommand(menu)).toBe('table');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('hr');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('attachment');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('附件');
   });
 });
 
@@ -362,7 +509,7 @@ describe('editor context menu dismissal', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('editor context menu table commands', () => {
-  it('shows the table group at the top inside a table and inserts a row below', () => {
+  it('shows the table group at the top inside a table and inserts a row below', async () => {
     const before = paragraph('before');
     const table = tableNode();
     const doc = makeDoc(before, table);
@@ -371,14 +518,14 @@ describe('editor context menu table commands', () => {
     const cellPos = cellTextPosition(tablePos, table, 1, 0);
     h.instance.selectRange!(cellPos, cellPos);
     flushSync();
-    expect(h.target.querySelector('[data-table-toolbar]')).not.toBeNull();
+    // Table commands live only in the right-click menu; selecting a cell no
+    // longer raises a floating table toolbar.
+    expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
 
     pointAt(cellPos);
     openMenuAt(h, 80, 90);
     const menu = menuOf(h)!;
     expect(menu).not.toBeNull();
-    // The floating table toolbar must not overlap the context menu.
-    expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
 
     const groups = menu.querySelectorAll('[role="group"]');
     expect(groups[0].getAttribute('aria-label')).toBe('表格');
@@ -392,13 +539,26 @@ describe('editor context menu table commands', () => {
         .querySelector('[data-context-command="delete-table"]')
         ?.classList.contains('danger'),
     ).toBe(true);
+    const tableButtons = Array.from(groups[0].querySelectorAll<HTMLButtonElement>('button'));
+    expect(tableButtons).toHaveLength(7);
+    for (const button of tableButtons) {
+      expect(button.textContent?.trim()).toBe('');
+      expect(button.querySelector('svg')).not.toBeNull();
+    }
+    const deleteTable = groups[0].querySelector<HTMLButtonElement>(
+      '[data-context-command="delete-table"]',
+    )!;
+    expect(deleteTable.getAttribute('aria-label')).toBe('删除整个表格');
+    await hoverCommand(h, 'delete-table');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('删除整个表格');
+    expect(activeCommand(menu)).toBe('delete-table');
 
     expect(h.surface.querySelectorAll('table tr').length).toBe(2);
     clickCommand(h, 'insert-row-below');
     expect(menuOf(h)).toBeNull();
     expect(h.surface.querySelectorAll('table tr').length).toBe(3);
-    // The caret landed in the table, so the floating table toolbar returns.
-    expect(h.target.querySelector('[data-table-toolbar]')).not.toBeNull();
+    // Still no floating table toolbar after the command.
+    expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
   });
 
   it('opens the table group when right-clicking a cell from outside the table', () => {
@@ -418,7 +578,7 @@ describe('editor context menu table commands', () => {
     expect(menu.querySelector('[data-context-command="insert-row-below"]')).not.toBeNull();
   });
 
-  it('hides the table toolbar while the menu is open and restores it on Escape', () => {
+  it('closes the table menu on Escape without raising a floating toolbar', () => {
     const before = paragraph('before');
     const table = tableNode();
     const doc = makeDoc(before, table);
@@ -426,14 +586,13 @@ describe('editor context menu table commands', () => {
     const cellPos = cellTextPosition(before.nodeSize, table, 1, 0);
     h.instance.selectRange!(cellPos, cellPos);
     flushSync();
-    expect(h.target.querySelector('[data-table-toolbar]')).not.toBeNull();
 
     pointAt(cellPos);
     openMenuAt(h, 80, 90);
-    expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
+    expect(menuOf(h)).not.toBeNull();
     pressMenuKey(menuOf(h)!, 'Escape');
     expect(menuOf(h)).toBeNull();
-    expect(h.target.querySelector('[data-table-toolbar]')).not.toBeNull();
+    expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
   });
 
   it('omits the table group outside a table', () => {

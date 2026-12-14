@@ -10,7 +10,7 @@
  */
 import type { Selection } from 'prosemirror-state';
 import type { IconName } from '../../design/icon/icons';
-import { TABLE_COMMANDS, type TableCommandId } from './tableBar';
+import { TABLE_COMMANDS, type TableCommandId } from './tableCommands';
 
 /** Commands the editor's own groups can dispatch. */
 export type EditorContextCommand =
@@ -80,13 +80,13 @@ interface MenuItemDefinition {
 }
 
 const TABLE_ICONS: Readonly<Record<TableCommandId, IconName>> = {
-  'insert-row-above': 'plus',
-  'insert-row-below': 'plus',
-  'insert-col-left': 'plus',
-  'insert-col-right': 'plus',
-  'delete-row': 'trash',
-  'delete-col': 'trash',
-  'delete-table': 'trash',
+  'insert-row-above': 'row-add-above',
+  'insert-row-below': 'row-add-below',
+  'insert-col-left': 'col-add-left',
+  'insert-col-right': 'col-add-right',
+  'delete-row': 'row-delete',
+  'delete-col': 'col-delete',
+  'delete-table': 'table-delete',
 };
 
 function buildTableGroup(): EditorContextMenuGroup {
@@ -208,6 +208,19 @@ export function buildEditorContextMenu(
   return groups;
 }
 
+/** Accessible name for an icon-only row (long table title when present). */
+export function contextMenuItemName(item: EditorContextMenuItem): string {
+  return item.title ?? item.label;
+}
+
+/** Hover / keyboard tooltip text: the name plus the disabled reason. */
+export function contextMenuItemTooltip(item: EditorContextMenuItem): string {
+  const name = contextMenuItemName(item);
+  return item.disabled && item.disabledReason
+    ? `${name}（${item.disabledReason}）`
+    : name;
+}
+
 /**
  * Commands unavailable for the current selection.
  *
@@ -267,16 +280,99 @@ export function nextEnabledItemIndex(
   return current;
 }
 
+/** Arrow direction for the icon-grid menu. */
+export type ContextMenuDirection = 'left' | 'right' | 'up' | 'down';
+
+/**
+ * Move keyboard focus through the horizontal rows of the compact menu.
+ *
+ * Left/Right stay inside the current group row and wrap around it; Up/Down
+ * move between group rows and wrap, keeping the column when possible and
+ * clamping to the target row's length. Disabled rows/cells are skipped; when
+ * a row has no enabled cells the search continues to the next row. The
+ * returned value is the flat item index (row-major order). A missing/invalid
+ * current index falls back to the first enabled item.
+ */
+export function moveContextMenuFocus(
+  groups: readonly EditorContextMenuGroup[],
+  current: number,
+  direction: ContextMenuDirection,
+): number {
+  const rows = groups.map((group) => group.items);
+  const offsets: number[] = [];
+  let total = 0;
+  for (const row of rows) {
+    offsets.push(total);
+    total += row.length;
+  }
+  if (total === 0) {
+    return -1;
+  }
+
+  let rowIndex = -1;
+  let colIndex = -1;
+  for (let r = 0; r < rows.length; r += 1) {
+    const length = rows[r].length;
+    if (current >= offsets[r] && current < offsets[r] + length) {
+      rowIndex = r;
+      colIndex = current - offsets[r];
+      break;
+    }
+  }
+  if (rowIndex < 0 || colIndex < 0) {
+    return firstEnabledItemIndex(flattenEditorContextMenu(groups));
+  }
+
+  if (direction === 'left' || direction === 'right') {
+    const row = rows[rowIndex];
+    const step = direction === 'right' ? 1 : -1;
+    for (let offset = 1; offset <= row.length; offset += 1) {
+      const col = (colIndex + step * offset + row.length * 1000) % row.length;
+      if (!row[col]?.disabled) {
+        return offsets[rowIndex] + col;
+      }
+    }
+    return current;
+  }
+
+  const rowStep = direction === 'down' ? 1 : -1;
+  const rowCount = rows.length;
+  for (let offset = 1; offset < rowCount; offset += 1) {
+    const nextRowIndex = (rowIndex + rowStep * offset + rowCount * 1000) % rowCount;
+    const nextRow = rows[nextRowIndex];
+    if (nextRow.length === 0) continue;
+    const preferred = Math.min(Math.max(colIndex, 0), nextRow.length - 1);
+    for (let step = 0; step < nextRow.length; step += 1) {
+      const col = (preferred + step) % nextRow.length;
+      if (!nextRow[col]?.disabled) {
+        return offsets[nextRowIndex] + col;
+      }
+    }
+  }
+  return current;
+}
+
 /** Keyboard intent for the menu. */
-export type ContextMenuKeyAction = 'next' | 'prev' | 'activate' | 'close' | 'none';
+export type ContextMenuKeyAction =
+  | 'left'
+  | 'right'
+  | 'up'
+  | 'down'
+  | 'activate'
+  | 'close'
+  | 'none';
 
 /** Map a keydown key to a menu action (Tab closes the menu like Escape). */
 export function contextMenuKeyAction(key: string): ContextMenuKeyAction {
   switch (key) {
-    case 'ArrowDown':
-      return 'next';
+    case 'ArrowLeft':
+      return 'left';
+    case 'ArrowRight':
+      return 'right';
     case 'ArrowUp':
-      return 'prev';
+      return 'up';
+    case 'ArrowDown':
+      return 'down';
     case 'Enter':
     case ' ':
       return 'activate';
@@ -319,7 +415,67 @@ export function clampContextMenuPosition(
   };
 }
 
-/** Fallback menu width before layout (and in jsdom). */
-export const EDITOR_CONTEXT_MENU_WIDTH = 224;
-/** Fallback menu height before layout (and in jsdom). */
-export const EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT = 320;
+/**
+ * Fallback menu width before layout (and in jsdom).
+ *
+ * One row of seven table icons: 7 × 32px cells + 6 × 2px gaps = 236px
+ * content, plus 2 × 6px padding and 1px borders on each side = 250px.
+ */
+export const EDITOR_CONTEXT_MENU_WIDTH = 250;
+/**
+ * Fallback menu height before layout (and in jsdom): the tallest case has
+ * seven 32px rows + six 7px dividers + padding + borders = 280px.
+ */
+export const EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT = 280;
+
+/** Fallback tooltip size before layout (and in jsdom). */
+export const EDITOR_CONTEXT_MENU_TOOLTIP_WIDTH = 80;
+export const EDITOR_CONTEXT_MENU_TOOLTIP_HEIGHT = 24;
+/** Gap between the hovered cell and its tooltip. */
+export const EDITOR_CONTEXT_MENU_TOOLTIP_GAP = 6;
+/** Keep tooltips this far from the viewport edges. */
+export const EDITOR_CONTEXT_MENU_TOOLTIP_EDGE = 8;
+
+export interface ContextMenuTooltipPosition {
+  left: number;
+  top: number;
+  placement: 'top' | 'bottom';
+}
+
+/**
+ * Position a tooltip above (preferred) or below an anchor cell, centred on
+ * it and clamped inside the viewport on both axes.
+ */
+export function placeContextMenuTooltip(
+  anchor: { left: number; top: number; width: number; height: number },
+  tooltipWidth: number,
+  tooltipHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  gap = EDITOR_CONTEXT_MENU_TOOLTIP_GAP,
+  edge = EDITOR_CONTEXT_MENU_TOOLTIP_EDGE,
+): ContextMenuTooltipPosition {
+  const center = anchor.left + anchor.width / 2;
+  const maxLeft = Math.max(edge, viewportWidth - tooltipWidth - edge);
+  const left = Math.max(edge, Math.min(center - tooltipWidth / 2, maxLeft));
+
+  const anchorBottom = anchor.top + anchor.height;
+  const aboveTop = anchor.top - tooltipHeight - gap;
+  const belowTop = anchorBottom + gap;
+  const fitsAbove = aboveTop >= edge;
+  const fitsBelow = belowTop + tooltipHeight <= viewportHeight - edge;
+  let placement: 'top' | 'bottom';
+  if (fitsAbove) {
+    placement = 'top';
+  } else if (fitsBelow) {
+    placement = 'bottom';
+  } else {
+    const spaceAbove = anchor.top - edge;
+    const spaceBelow = viewportHeight - edge - anchorBottom;
+    placement = spaceAbove >= spaceBelow ? 'top' : 'bottom';
+  }
+  const rawTop = placement === 'top' ? aboveTop : belowTop;
+  const maxTop = Math.max(edge, viewportHeight - tooltipHeight - edge);
+  const top = Math.max(edge, Math.min(rawTop, maxTop));
+  return { left, top, placement };
+}

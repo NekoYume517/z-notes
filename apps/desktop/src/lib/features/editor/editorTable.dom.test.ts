@@ -22,8 +22,9 @@ if (typeof window !== 'undefined') {
   window.scrollBy = () => {};
 }
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Node as PMNode } from 'prosemirror-model';
+import { EditorView } from 'prosemirror-view';
 
 import Editor from './Editor';
 import { editorSchema } from './schema';
@@ -95,71 +96,68 @@ function pointer(type: string, init: MouseEventInit = {}): MouseEvent {
   return new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, ...init });
 }
 
-describe('table toolbar in the mounted editor', () => {
-  it('shows when the caret enters a table and hides when it leaves', () => {
+describe('table commands in the mounted editor', () => {
+  it('never shows a floating table toolbar when the caret enters a table', () => {
     const doc = editorSchema.nodes.doc.create(null, [paragraph('before'), table()]);
     const h = mountEditor(doc);
     const tablePos = doc.child(0).nodeSize;
     h.instance.selectRange!(1, 1);
     expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
 
-    h.instance.selectRange!(
-      cellTextPosition(tablePos, table(), 0, 0),
-      cellTextPosition(tablePos, table(), 0, 0),
-    );
-    const toolbar = h.target.querySelector<HTMLElement>('[data-table-toolbar]');
-    expect(toolbar).not.toBeNull();
-    expect(toolbar?.getAttribute('role')).toBe('toolbar');
-    expect(toolbar?.getAttribute('aria-label')).toBe('表格操作');
-    const buttons = Array.from(toolbar!.querySelectorAll<HTMLButtonElement>('.znote-table-btn'));
-    expect(buttons.map((button) => button.getAttribute('data-table-action'))).toEqual([
-      'insert-row-above',
-      'insert-row-below',
-      'insert-col-left',
-      'insert-col-right',
-      'delete-row',
-      'delete-col',
-      'delete-table',
-    ]);
-    expect(buttons.map((button) => button.getAttribute('title'))).toEqual([
-      '在上方插入行',
-      '在下方插入行',
-      '在左侧插入列',
-      '在右侧插入列',
-      '删除当前行',
-      '删除当前列',
-      '删除整个表格',
-    ]);
-    for (const button of buttons) {
-      expect(button.getAttribute('aria-label')).toBe(button.getAttribute('title'));
-      expect(button.textContent?.length).toBeGreaterThan(0);
-    }
+    const cellPos = cellTextPosition(tablePos, table(), 0, 0);
+    h.instance.selectRange!(cellPos, cellPos);
+    flushSync();
+    expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
   });
 
-  it('runs insert-row-below and delete-table from the toolbar', () => {
+  it('runs insert-row-below and delete-table from the context menu', () => {
     const doc = editorSchema.nodes.doc.create(null, [table()]);
     const h = mountEditor(doc);
     const cellPos = cellTextPosition(0, table(), 0, 1);
-    h.instance.selectRange!(cellPos, cellPos);
-    const addRow = h.target.querySelector<HTMLButtonElement>(
-      '[data-table-action="insert-row-below"]',
-    )!;
-    flushSync(() => addRow.click());
-    expect(h.surface.querySelectorAll('table tr')).toHaveLength(3);
-    expect(h.surface.querySelectorAll('table th')).toHaveLength(2);
-    expect(h.surface.querySelectorAll('table td')).toHaveLength(4);
-    expect(h.docs.length).toBeGreaterThan(0);
-    expect(() => h.docs[h.docs.length - 1].check()).not.toThrow();
+    const spy = vi.spyOn(EditorView.prototype, 'posAtCoords').mockImplementation(() => ({
+      pos: cellPos,
+      inside: cellPos,
+      affinity: 0,
+    }));
+    try {
+      h.instance.selectRange!(cellPos, cellPos);
+      flushSync();
+      const openMenu = () => {
+        flushSync(() => {
+          h.surface.dispatchEvent(
+            new MouseEvent('contextmenu', {
+              bubbles: true,
+              cancelable: true,
+              clientX: 80,
+              clientY: 90,
+            }),
+          );
+        });
+      };
+      const clickCommand = (id: string) => {
+        const button = h.target.querySelector<HTMLButtonElement>(
+          `[data-context-command="${id}"]`,
+        );
+        expect(button).not.toBeNull();
+        flushSync(() => button!.click());
+      };
 
-    const toolbar = h.target.querySelector<HTMLElement>('[data-table-toolbar]');
-    expect(toolbar).not.toBeNull();
-    const deleteTable = toolbar!.querySelector<HTMLButtonElement>(
-      '[data-table-action="delete-table"]',
-    )!;
-    flushSync(() => deleteTable.click());
-    expect(h.surface.querySelector('table')).toBeNull();
-    expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
-    expect(() => h.docs[h.docs.length - 1].check()).not.toThrow();
+      openMenu();
+      clickCommand('insert-row-below');
+      expect(h.surface.querySelectorAll('table tr')).toHaveLength(3);
+      expect(h.surface.querySelectorAll('table th')).toHaveLength(2);
+      expect(h.surface.querySelectorAll('table td')).toHaveLength(4);
+      expect(h.docs.length).toBeGreaterThan(0);
+      expect(() => h.docs[h.docs.length - 1].check()).not.toThrow();
+
+      openMenu();
+      clickCommand('delete-table');
+      expect(h.surface.querySelector('table')).toBeNull();
+      expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
+      expect(() => h.docs[h.docs.length - 1].check()).not.toThrow();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('keeps cell typing and Tab working inside a table', () => {

@@ -112,7 +112,6 @@ import { createNodeViews } from './nodeviews';
 import { markdownTextInput } from './inputRules';
 import { createSlashMenu, type SlashMenuController, type SlashSuggestionState } from './slashMenu';
 import SelectionToolbar from './SelectionToolbar';
-import TableToolbar from './TableToolbar';
 import EditorContextMenu from './EditorContextMenu';
 import {
   buildEditorContextMenu,
@@ -120,7 +119,7 @@ import {
   type EditorContextMenuCommand,
   type EditorContextMenuGroup,
 } from './contextMenu';
-import { tableBarAnchor, type TableCommandId } from './tableBar';
+import { type TableCommandId } from './tableCommands';
 import { floatingToolbarAnchor, floatingToolbarVisible, type FloatingCommandId } from './floatingToolbar';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
@@ -293,8 +292,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     active: {} as Record<string, boolean>,
     disabled: {} as Partial<Record<FloatingCommandId, string>>,
   };
-  let tableBar = { visible: false, left: 0, top: 0 };
-  /** Custom right-click menu; non-null while it is open. */
+  /** Custom right-click menu — the only entry point for table structure commands. */
   let ctxMenu: {
     x: number;
     y: number;
@@ -525,30 +523,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
       codeblock: inNode(state, 'code_block'),
     };
     refreshFloating();
-    refreshTableBar(state);
     publish();
   }
 
-  /* ------------------------------------------------------------------------ */
-  /* Table toolbar                                                            */
-  /* ------------------------------------------------------------------------ */
-
-  function refreshTableBar(state: EditorState): void {
-    const v = view;
-    // While the context menu is open the table toolbar stays out of its way.
-    if (!v || ctxMenu !== null) {
-      tableBar = { visible: false, left: 0, top: 0 };
-      return;
-    }
-    const anchor = tableBarAnchor(v, state);
-    if (anchor === null) {
-      tableBar = { visible: false, left: 0, top: 0 };
-      return;
-    }
-    tableBar = { visible: true, left: anchor.left, top: anchor.top };
-  }
-
-  /** Run one table-structure command from the table toolbar. */
+  /** Run one table-structure command from the context menu. */
   function tableCommand(id: TableCommandId): void {
     switch (id) {
       case 'insert-row-above':
@@ -669,16 +647,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
     return !!collabSession && collabSession.role === 'read';
   }
 
-  /** Close the menu; optionally return focus to the editor and restore bars. */
-  function closeContextMenu(
-    options: { focusEditor?: boolean; restoreBars?: boolean } = {},
-  ): void {
+  /** Close the menu; optionally return focus to the editor and restore the floating bar. */
+  function closeContextMenu(options: { focusEditor?: boolean } = {}): void {
     if (ctxMenu === null) return;
     ctxMenu = null;
-    if (options.restoreBars !== false) {
-      refreshFloating();
-      if (view) refreshTableBar(view.state);
-    }
+    refreshFloating();
     publish();
     if (options.focusEditor) view?.focus();
   }
@@ -736,10 +709,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
       }
     }
 
-    // The selection and table floating toolbars must not overlap the menu;
-    // both refresh helpers also keep them hidden while `ctxMenu` is set.
+    // The selection floating toolbar must not overlap the menu; the refresh
+    // helper also keeps it hidden while `ctxMenu` is set.
     hideFloatBar();
-    tableBar = { visible: false, left: 0, top: 0 };
 
     const state = editorView.state;
     ctxMenuToken += 1;
@@ -1155,8 +1127,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
 
   function onSurfaceScroll(): void {
     // A scroll invalidates the menu's fixed anchor; dismiss it before the
-    // floating bars are recomputed below.
-    if (ctxMenu !== null) closeContextMenu({ restoreBars: false });
+    // floating bar is recomputed below.
+    if (ctxMenu !== null) closeContextMenu();
     // The overlay anchors to viewport coordinates, so a scroll moves every
     // remote caret and comment marker; repaint them with the surface.
     collabTick += 1;
@@ -1164,7 +1136,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // The floating toolbar anchors to the selection, which scrolls with the
     // text; recompute its position (or hide it if it no longer applies).
     refreshFloating();
-    if (view) refreshTableBar(view.state);
     // Cancel whatever is showing *or still pending*: a scroll under a waiting
     // pointer must not let a stale dwell pop a card, and the card's fixed
     // anchor is stale as soon as the surface scrolls.
@@ -1852,7 +1823,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
       slashController = null;
       slashMenu = { open: false, query: '', items: [], active: 0, anchor: null };
       floatBar = { visible: false, left: 0, top: 0, active: {}, disabled: {} };
-      tableBar = { visible: false, left: 0, top: 0 };
       ctxMenu = null;
       ctxMenuToken = 0;
       stopCollaboration();
@@ -2211,9 +2181,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
         )}
         {floatBar.visible && !readonly && (
           <SelectionToolbar {...floatBar} oncommand={floatCommand} />
-        )}
-        {tableBar.visible && !readonly && !floatBar.visible && (
-          <TableToolbar left={tableBar.left} top={tableBar.top} oncommand={tableCommand} />
         )}
         {ctxMenu && !readonly && (
           <EditorContextMenu

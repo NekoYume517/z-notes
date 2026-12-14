@@ -1,10 +1,13 @@
 .znote-context-menu {
   position: fixed;
   z-index: var(--z-modal);
-  min-width: 224px;
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  max-width: calc(100vw - 8px);
   max-height: calc(100dvh - 8px);
   overflow-y: auto;
-  padding: 5px;
+  padding: 6px;
   border: 1px solid var(--color-border);
   border-radius: 13px;
   background: var(--color-surface);
@@ -16,53 +19,88 @@
 
 .znote-context-menu-group {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
 }
 
 .znote-context-menu-separator {
+  flex: none;
   height: 1px;
-  margin: 4px 6px;
+  margin: 3px 4px;
   background: var(--color-border);
 }
 
+/* Fixed-size hover/pointer target also receives hover for disabled buttons
+   (the disabled button itself has pointer-events: none so its reason tooltip
+   still shows). */
+.znote-context-menu-cell {
+  display: inline-flex;
+  flex: none;
+  width: 32px;
+  height: 32px;
+}
+
+.znote-context-menu-cell.disabled {
+  cursor: not-allowed;
+}
+
 .znote-context-menu-item {
-  display: flex;
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 10px;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--color-text);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
-  line-height: var(--line-normal);
-  text-align: left;
-  white-space: nowrap;
+  color: var(--color-text-muted);
   cursor: pointer;
   transition:
     background-color var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard);
 }
 
-.znote-context-menu-item.active {
+.znote-context-menu-item.active,
+.znote-context-menu-item:not(:disabled):hover {
   background: var(--color-accent-soft);
   color: var(--color-accent);
+}
+
+.znote-context-menu-item.checked {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  box-shadow: inset 0 0 0 1px var(--color-accent);
+}
+
+/* Small dot so a checked toggle still reads as active while hovered/keyed. */
+.znote-context-menu-item.checked::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .znote-context-menu-item.danger {
   color: var(--color-danger);
 }
 
-.znote-context-menu-item.danger.active {
-  background: var(--color-surface-muted);
+.znote-context-menu-item.danger.active,
+.znote-context-menu-item.danger:not(:disabled):hover {
+  background: var(--color-danger-soft);
   color: var(--color-danger);
 }
 
 .znote-context-menu-item:disabled {
-  opacity: 0.45;
+  opacity: 0.38;
   cursor: not-allowed;
+  pointer-events: none;
 }
 
 .znote-context-menu-item:focus-visible {
@@ -75,36 +113,27 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
 }
 
-.znote-context-menu-label {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.znote-context-menu-shortcut {
-  flex: none;
-  margin-left: 12px;
+.znote-context-menu-tooltip {
+  position: fixed;
+  z-index: calc(var(--z-modal) + 1);
+  pointer-events: none;
+  max-width: min(240px, calc(100vw - 16px));
+  padding: 4px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover, 0 2px 4px rgb(0 0 0 / 12%));
+  color: var(--color-text);
   font-family: var(--font-sans);
   font-size: var(--text-xs);
-  line-height: 1;
-  color: var(--color-text-muted);
-}
-
-.znote-context-menu-item.active .znote-context-menu-shortcut {
-  color: inherit;
-  opacity: 0.8;
-}
-
-.znote-context-menu-check {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
+  line-height: 1.35;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 @media (prefers-reduced-motion: no-preference) {
