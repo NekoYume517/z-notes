@@ -81,7 +81,7 @@ const sourceEditorTheme = EditorView.theme({
   '.cm-activeLine': { backgroundColor: 'var(--color-surface-muted)' },
   '.cm-activeLineGutter': { backgroundColor: 'var(--color-surface-muted)' },
   '.cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection': {
-    backgroundColor: 'var(--color-accent-soft)',
+    backgroundColor: 'var(--color-selection)',
   },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--color-accent)' },
 });

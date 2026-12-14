@@ -112,7 +112,11 @@ const light = findBlock(TOKENS, "html[data-theme='light']");
 describe('dark palette', () => {
   it('uses neutral grays for both themes and distinguishes surfaces', () => {
     for (const palette of [light, dark]) {
-      for (const hex of palette.match(/#[0-9a-f]{6}/gi) ?? []) {
+      // Text selection is the one deliberate hue in the neutral palette: a
+      // soft slate blue the product owner asked for so selections stay
+      // visible without glaring. Everything else stays strictly neutral.
+      const neutral = palette.replace(/--selection-bg\s*:[^;]+;/g, '');
+      for (const hex of neutral.match(/#[0-9a-f]{6}/gi) ?? []) {
         expect(new Set(hex.slice(1).match(/../g)).size, hex).toBe(1);
       }
       const layers = ['--bg-sidebar','--bg','--bg-card','--bg-card-hover','--bg-selected'];

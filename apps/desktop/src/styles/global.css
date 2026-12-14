@@ -86,8 +86,8 @@ svg {
 }
 
 ::selection {
-  background: var(--color-accent-soft);
-  color: var(--color-accent-strong);
+  background: var(--color-selection);
+  color: var(--color-text);
 }
 
 /* Respect the OS motion preference even for hard-coded transitions. */

@@ -131,6 +131,7 @@
   --color-accent-strong: var(--accent);
   --color-accent-hover: var(--accent-hover);
   --color-accent-soft: var(--accent-soft);
+  --color-selection: var(--selection-bg);
   --color-accent-contrast: var(--on-accent);
   --color-focus-ring: var(--accent);
 
@@ -219,6 +220,9 @@ html[data-theme='light'] {
   --warning: #444444;
   --danger: #101010;
   --accent-soft: #e1e1e1;
+  /* Text-selection highlight: a soft, slightly desaturated blue that stays
+     clearly visible on the light canvas without glaring like a pure accent. */
+  --selection-bg: #c9d7e8;
   --accent-2-soft: #ebebeb;
   --data-pink-soft: #eeeeee;
   --success-soft: #efefef;
@@ -254,6 +258,9 @@ html[data-theme='dark'] {
   --warning: #dedede;
   --danger: #ffffff;
   --accent-soft: #363636;
+  /* Text-selection highlight for the dark canvas: muted slate blue, visible
+     against #171717 yet gentle on the eyes. */
+  --selection-bg: #3c4d64;
   --accent-2-soft: #303030;
   --data-pink-soft: #292929;
   --success-soft: #303030;
