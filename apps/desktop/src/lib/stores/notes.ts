@@ -20,6 +20,7 @@ import {
   explorerApi,
   type ExplorerApi,
 } from '../features/explorer/treeApi';
+import { createdAtApi, type CreatedAtApi } from '../features/notes/createdAtApi';
 import type { NoteType } from '../features/notetypes/types';
 import { canMove } from '../features/explorer/treeLogic';
 
@@ -132,8 +133,9 @@ export class NotesStore extends ExternalStore {
   revision = 0;
 
   #api: ExplorerApi;
+  #createdAtApi: CreatedAtApi;
 
-  constructor(api: ExplorerApi = explorerApi) {
+  constructor(api: ExplorerApi = explorerApi, createdAt: CreatedAtApi = createdAtApi) {
     super();
     this.observe([
       'dbPath', 'tree', 'notes', 'activeNote', 'selectedNodeId', 'selectedNoteId',
@@ -141,6 +143,7 @@ export class NotesStore extends ExternalStore {
       'loadingTree', 'loadingNotes', 'error', 'revision',
     ]);
     this.#api = api;
+    this.#createdAtApi = createdAt;
   }
 
   /** The selected row in `notes`, if any. */
@@ -472,9 +475,46 @@ export class NotesStore extends ExternalStore {
     this.revision += 1;
   }
 
+  /**
+   * Correct a node's creation timestamp and keep every cached view in sync.
+   *
+   * The backend validates and normalises the UTC ISO timestamp; on success the
+   * returned row replaces the node in the open note, the tree (which backs
+   * folder scopes) and the loaded note summaries. When the list is ordered by
+   * creation time the first page is refetched so the new position is correct.
+   * A rejected write leaves all cached state untouched and stores the error.
+   */
+  async setCreatedAt(id: number, createdAt: string): Promise<boolean> {
+    const dbPath = this.#requirePath();
+    try {
+      const node = await this.#createdAtApi.setNodeCreatedAt(dbPath, id, createdAt);
+      if (this.activeNote && this.activeNote.node.id === id) {
+        this.activeNote = { ...this.activeNote, node };
+      }
+      this.tree = this.tree.map((entry) =>
+        entry.node.id === id ? { ...entry, node } : entry,
+      );
+      this.patchSummaryCreatedAt(id, node.created_at);
+      if (this.sort === 'created') {
+        await this.reloadNotes();
+      }
+      this.revision += 1;
+      return true;
+    } catch (error) {
+      this.error = errorMessage(error);
+      return false;
+    }
+  }
+
   private patchSummaryTitle(id: number, title: string): void {
     this.notes = this.notes.map((note) =>
       note.id === id ? { ...note, title } : note,
+    );
+  }
+
+  private patchSummaryCreatedAt(id: number, createdAt: string): void {
+    this.notes = this.notes.map((note) =>
+      note.id === id ? { ...note, created_at: createdAt } : note,
     );
   }
 

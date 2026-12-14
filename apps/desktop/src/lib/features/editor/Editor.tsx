@@ -1,4 +1,5 @@
 import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref } from 'react';
+import { createPortal } from 'react-dom';
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
 import Dialog from '../../components/Dialog';
@@ -196,6 +197,12 @@ interface Props {
   collabBridge?: CollabHostBridge;
   /** Mirrors the live presence list so the shell can show collaborator avatars. */
   onpresence?: (people: Array<{ id: number; name: string; color: string }>) => void;
+  /**
+   * Host element for the format toolbar (the shell's editor header slot).
+   * When omitted the toolbar stays inline above the surface, which keeps the
+   * component self-contained for tests and standalone mounts.
+   */
+  toolbarSlot?: HTMLElement | null;
 }
 
 export type EditorHandle = ReturnType<typeof createEditorSession>['commands'];
@@ -323,6 +330,17 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let openMenu: 'style' | 'list' | 'more' | null = null;
   let toolbarEl: HTMLElement | undefined;
   let toolbarObserver: ResizeObserver | undefined;
+  /** External host the toolbar is portaled into (`toolbarSlot` prop). */
+  let toolbarSlotEl: HTMLElement | null = props.toolbarSlot ?? null;
+  let observedToolbarSlot: HTMLElement | null = null;
+
+  function observeToolbarTargets(): void {
+    if (!toolbarObserver) return;
+    toolbarObserver.disconnect();
+    if (rootEl) toolbarObserver.observe(rootEl);
+    if (toolbarSlotEl) toolbarObserver.observe(toolbarSlotEl);
+    observedToolbarSlot = toolbarSlotEl;
+  }
 
   /** The tools moved into the compact menus (order is the menu order). */
   const COMPACT_MENUS: ReadonlyArray<{
@@ -338,7 +356,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Tools that stay directly on the compact bar (the reading/typing core). */
   const COMPACT_INLINE: readonly IconName[] = ['undo', 'redo', 'bold', 'italic', 'strike', 'inlinecode'];
   function updateToolbarMetrics() {
-    const width = rootEl?.clientWidth ?? 0;
+    // When the bar is portaled into the header slot, the editor column is
+    // wider than the bar's real container (reading-width header minus the "…"
+    // button), so measure the toolbar itself first and fall back to the
+    // editor column only while the toolbar has not laid out yet.
+    const width = (toolbarEl?.clientWidth ?? 0) || (rootEl?.clientWidth ?? 0);
     const compact = width > 0 && width < COMPACT_TOOLBAR_BREAKPOINT;
     const scrollable = !!toolbarEl && toolbarEl.scrollWidth > toolbarEl.clientWidth + 1;
     if (compact === compactTools && scrollable === toolbarScrollable) return;
@@ -1708,7 +1730,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     void updateToolbarMetrics();
     if (typeof ResizeObserver !== 'undefined' && rootEl) {
       toolbarObserver = new ResizeObserver(() => void updateToolbarMetrics());
-      toolbarObserver.observe(rootEl);
+      observeToolbarTargets();
     }
 
     let disposed = false;
@@ -1803,6 +1825,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       disposed = true;
       toolbarObserver?.disconnect();
       toolbarObserver = undefined;
+      observedToolbarSlot = null;
       unlistenDragDrop?.();
       unlistenDragDrop = null;
       if (noticeTimer !== undefined) {
@@ -1834,6 +1857,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
   function update(next: Props) {
     ({ onchange, onopenlink, openUrl, onpresence, collab } = next);
+    const nextToolbarSlot = next.toolbarSlot ?? null;
+    toolbarSlotEl = nextToolbarSlot;
+    if (toolbarObserver && observedToolbarSlot !== nextToolbarSlot) {
+      observeToolbarTargets();
+    }
     updateToolbarMetrics();
     const config = next.collab ?? null;
     const key = roomKeyOf(config);
@@ -1844,7 +1872,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (config) startCollaboration(config);
   }
 
-  function render({ bodyBytes, bodyLines, onswitchsource, ariaLabel = '笔记正文' }: Props) {
+  function render({ bodyBytes, bodyLines, onswitchsource, ariaLabel = '笔记正文', toolbarSlot }: Props) {
     const docSize: DocSize = { bytes: bodyBytes ?? 0, lines: bodyLines ?? 0 };
     const largeLevel = classifyDoc(docSize);
     const collabRole = collabSession?.role ?? 'read';
@@ -1931,6 +1959,69 @@ function createEditorSession(props: Props, invalidate: () => void) {
         </>
       );
     }
+    // The format bar is rendered once and either portaled into the shell's
+    // header slot (above the title) or, without a slot, kept inline above the
+    // surface as before.
+    const toolbar = (
+      <div className={'znote-toolbar-wrap' + (scrollable ? ' scrollable' : '')}>
+        <div
+          className={'znote-toolbar' + (compactTools ? ' compact' : '')}
+          role="toolbar"
+          aria-label="格式工具栏"
+          ref={(node) => {
+            toolbarEl = node ?? undefined;
+          }}
+          onScroll={updateToolbarMetrics}
+        >
+          {compactTools ? (
+            <>
+              <div className="znote-tool-group" role="group" aria-label="文本样式">
+                {COMPACT_INLINE.map((key) => tool(toolByKey(key)))}
+              </div>
+              {COMPACT_MENUS.map((menu) => (
+                <div className="znote-menu" key={menu.id}>
+                  <button
+                    type="button"
+                    className={'znote-tool znote-menu-trigger' + (openMenu === menu.id ? ' open' : '')}
+                    data-menu={menu.id}
+                    aria-haspopup="menu"
+                    aria-expanded={openMenu === menu.id}
+                    aria-label={menu.label}
+                    title={menu.label}
+                    onClick={() => toggleMenu(menu.id)}
+                  >
+                    {menu.label}
+                    <span className="znote-menu-caret" aria-hidden="true">
+                      ▾
+                    </span>
+                  </button>
+                  {openMenu === menu.id && (
+                    <div className="znote-menu-list" role="menu" aria-label={menu.label}>
+                      {menu.keys.map((key) => tool(toolByKey(key), true))}
+                      {menu.id === 'more' && comments(true)}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </>
+          ) : (
+            <>
+              {toolbarGroups.map((group) => (
+                <div key={group.label} className="znote-tool-group" role="group" aria-label={group.label}>
+                  {group.items.map((item) => tool(item))}
+                </div>
+              ))}
+              {collabSession && (
+                <div className="znote-tool-group" role="group" aria-label="评论">
+                  {comments(false)}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+        {scrollable && <div className="znote-toolbar-fade" aria-hidden="true" />}
+      </div>
+    );
     return (
       <div
         className="znote-editor"
@@ -1940,64 +2031,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         data-linkready={linkReady}
         data-tagready={tagReady}
       >
-        <div className={'znote-toolbar-wrap' + (scrollable ? ' scrollable' : '')}>
-          <div
-            className={'znote-toolbar' + (compactTools ? ' compact' : '')}
-            role="toolbar"
-            aria-label="格式工具栏"
-            ref={(node) => {
-              toolbarEl = node ?? undefined;
-            }}
-            onScroll={updateToolbarMetrics}
-          >
-            {compactTools ? (
-              <>
-                <div className="znote-tool-group" role="group" aria-label="文本样式">
-                  {COMPACT_INLINE.map((key) => tool(toolByKey(key)))}
-                </div>
-                {COMPACT_MENUS.map((menu) => (
-                  <div className="znote-menu" key={menu.id}>
-                    <button
-                      type="button"
-                      className={'znote-tool znote-menu-trigger' + (openMenu === menu.id ? ' open' : '')}
-                      data-menu={menu.id}
-                      aria-haspopup="menu"
-                      aria-expanded={openMenu === menu.id}
-                      aria-label={menu.label}
-                      title={menu.label}
-                      onClick={() => toggleMenu(menu.id)}
-                    >
-                      {menu.label}
-                      <span className="znote-menu-caret" aria-hidden="true">
-                        ▾
-                      </span>
-                    </button>
-                    {openMenu === menu.id && (
-                      <div className="znote-menu-list" role="menu" aria-label={menu.label}>
-                        {menu.keys.map((key) => tool(toolByKey(key), true))}
-                        {menu.id === 'more' && comments(true)}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </>
-            ) : (
-              <>
-                {toolbarGroups.map((group) => (
-                  <div key={group.label} className="znote-tool-group" role="group" aria-label={group.label}>
-                    {group.items.map((item) => tool(item))}
-                  </div>
-                ))}
-                {collabSession && (
-                  <div className="znote-tool-group" role="group" aria-label="评论">
-                    {comments(false)}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-          {scrollable && <div className="znote-toolbar-fade" aria-hidden="true" />}
-        </div>
+        {toolbarSlot ? createPortal(toolbar, toolbarSlot) : toolbar}
         {largeLevel !== 'none' && !largeNoticeDismissed && !isLargeDocNoticeDismissed(noteId ?? -1) && (
           <div
             className={'znote-large-doc' + (largeLevel === 'huge' ? ' znote-large-doc-huge' : '')}

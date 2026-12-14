@@ -554,6 +554,31 @@
     flex: 1 1 auto;
   }
 
+  /* Host for the rich editor's format toolbar, now rendered above the title
+     row. It fills the header left of the "…" menu and stays in place (empty)
+     in source / mind map views so the menu remains right-aligned. */
+  .editor-header-toolbar-slot {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    align-items: center;
+    min-height: var(--control-height-md);
+  }
+
+  /* Once portaled into the header the bar no longer owns its full-width
+     strip padding or bottom border; it aligns flush with the title column
+     and the header keeps the single divider line. */
+  .editor-header-toolbar-slot .znote-toolbar-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .editor-header-toolbar-slot .znote-toolbar {
+    padding: 0;
+    border-bottom: 0;
+    background: transparent;
+  }
+
   .save-status {
     flex: none;
     padding: 0 var(--space-2);
@@ -1177,6 +1202,7 @@
   .editor-split { padding-inline: clamp(12px, 2.5vw, 40px); }
   .editor-column { --writing-gutter: max(0px, (100% - var(--reading-width)) / 2); }
 .panes.writing .editor-header,.panes.writing .znote-toolbar-wrap {display:none}
+  .panes.writing .created-at-field { display: none; }
   .panes.writing .editor-title-row { padding-top: 7vh; }
   .editor-header { padding-block: 12px; border-bottom: 1px solid var(--color-border); }
   .editor-title-row { padding-top: clamp(16px, 4vh, 42px); }

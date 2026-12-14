@@ -16,6 +16,7 @@ import './AppShell.css';
 // are small standalone components so their interaction can be unit-tested
 // without booting the whole Tauri shell.
 import EditorActionsMenu from './EditorActionsMenu';
+import CreatedAtField from './CreatedAtField';
 import ReadingWidthHandles from './ReadingWidthHandles';
 import {
   readReadingPreferences,
@@ -2278,6 +2279,10 @@ function createWorkspace(shellId: string, publish: () => void) {
     // N97: the column element receives the live `--reading-width` preview
     // during a drag and is the source of the max available width.
     const editorColumnRef = useRef<HTMLDivElement | null>(null);
+    // The editor's format toolbar is portaled into the header slot above the
+    // title; state (not a ref) so the Editor receives the element as a prop
+    // once the slot mounts.
+    const [toolbarSlot, setToolbarSlot] = useState<HTMLDivElement | null>(null);
     const sidebarWidth = !narrow && railCompact ? SIDEBAR_COMPACT_WIDTH : layout.sidebarWidth;
     const expandedListWidth = Math.min(layout.listWidth, layout.viewportWidth * 0.23);
     const listWidth = layout.listCollapsed ? 0 : expandedListWidth;
@@ -2560,7 +2565,12 @@ function createWorkspace(shellId: string, publish: () => void) {
                 were removed at the product owner's request; the conflict
                 banner below still surfaces anything that needs attention. */}
             <div className="editor-header" role="toolbar" aria-label="编辑器工具栏">
-              <span className="editor-header-spacer" />
+              <div
+                className="editor-header-toolbar-slot"
+                // The setter is stable; an inline arrow ref would detach and
+                // reattach on every render and churn the portal target.
+                ref={setToolbarSlot}
+              />
               <EditorActionsMenu
                 sourceView={sourceView}
                 sourceDisabled={mindmapOpen}
@@ -2630,6 +2640,11 @@ function createWorkspace(shellId: string, publish: () => void) {
                 </span>
               )}
             </div>
+            <CreatedAtField
+              key={activeNote.node.id}
+              value={activeNote.node.created_at}
+              onChange={(iso) => notes.setCreatedAt(activeNote.node.id, iso)}
+            />
             {saveState.status === 'conflict' && (
               <div className="save-banner conflict" role="alert">
                 <p>{CONFLICT_PROMPT}</p>
@@ -2723,6 +2738,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                         onchange={handleEditorChange}
                         collab={collabConfig}
                         onpresence={onPresence}
+                        toolbarSlot={toolbarSlot}
                       />
                     ) : (
                       <p className="editor-empty">正在加载编辑器…</p>

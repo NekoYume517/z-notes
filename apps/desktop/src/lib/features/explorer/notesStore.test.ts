@@ -365,3 +365,107 @@ describe('NotesStore mutations', () => {
     expect(store.activeNote?.node.id).toBe(1);
   });
 });
+
+describe('NotesStore.setCreatedAt', () => {
+  it('patches the open note, tree row and summary with the normalised timestamp', async () => {
+    const { api, calls } = makeApi();
+    const createCalls: Array<[string, number, string]> = [];
+    const createdAt = {
+      async setNodeCreatedAt(dbPath: string, id: number, iso: string) {
+        createCalls.push([dbPath, id, iso]);
+        return {
+          ...node(id, 1, 'note', 'Note'),
+          created_at: '2023-05-06T07:08:09.000Z',
+          updated_at: '2024-01-01T00:00:00.000Z',
+        };
+      },
+    };
+    const store = new NotesStore(api, createdAt);
+    await store.setDbPath('db');
+    await store.openNote(2);
+    const before = store.revision;
+    calls.length = 0;
+
+    const ok = await store.setCreatedAt(2, '2023-05-06T07:08:09Z');
+
+    expect(ok).toBe(true);
+    expect(createCalls).toEqual([['db', 2, '2023-05-06T07:08:09Z']]);
+    expect(store.activeNote?.node.created_at).toBe('2023-05-06T07:08:09.000Z');
+    expect(store.activeNote?.node.title).toBe('Note');
+    expect(store.activeNote?.node.updated_at).toBe('2024-01-01T00:00:00.000Z');
+    expect(store.tree.find((entry) => entry.node.id === 2)?.node.created_at).toBe(
+      '2023-05-06T07:08:09.000Z',
+    );
+    expect(store.notes[0].created_at).toBe('2023-05-06T07:08:09.000Z');
+    expect(store.revision).toBe(before + 1);
+    expect(calls).not.toContain('listNotes');
+  });
+
+  it('leaves another open note alone while still updating the tree and summaries', async () => {
+    const { api } = makeApi();
+    const createdAt = {
+      async setNodeCreatedAt() {
+        return {
+          ...node(3, 2, 'note', 'Grandchild'),
+          created_at: '2022-02-03T04:05:06.007Z',
+        };
+      },
+    };
+    const store = new NotesStore(api, createdAt);
+    await store.setDbPath('db');
+    await store.openNote(2);
+
+    expect(await store.setCreatedAt(3, '2022-02-03T04:05:06.007Z')).toBe(true);
+    expect(store.activeNote?.node.id).toBe(2);
+    expect(store.activeNote?.node.created_at).toBe('2024-01-01T00:00:00.000Z');
+    expect(store.tree.find((entry) => entry.node.id === 3)?.node.created_at).toBe(
+      '2022-02-03T04:05:06.007Z',
+    );
+  });
+
+  it('reloads the notes page when ordered by creation time', async () => {
+    const { api, calls } = makeApi();
+    const createdAt = {
+      async setNodeCreatedAt(_db: string, id: number) {
+        return {
+          ...node(id, 1, 'note', 'Note'),
+          created_at: '2020-01-01T00:00:00.000Z',
+        };
+      },
+    };
+    const store = new NotesStore(api, createdAt);
+    await store.setDbPath('db');
+    store.sort = 'created';
+    store.desc = false;
+    calls.length = 0;
+
+    expect(await store.setCreatedAt(2, '2020-01-01T00:00:00Z')).toBe(true);
+    expect(calls).toContain('listNotes');
+  });
+
+  it('keeps state unchanged and stores the error when the backend rejects', async () => {
+    const { api } = makeApi();
+    const createdAt = {
+      async setNodeCreatedAt() {
+        throw new Error('invalid created_at timestamp: bad');
+      },
+    };
+    const store = new NotesStore(api, createdAt);
+    await store.setDbPath('db');
+    await store.openNote(2);
+    const beforeTree = store.tree;
+    const beforeNotes = store.notes;
+    const beforeActive = store.activeNote;
+    const beforeRevision = store.revision;
+
+    const ok = await store.setCreatedAt(2, 'bad');
+
+    expect(ok).toBe(false);
+    expect(store.error).toBe('invalid created_at timestamp: bad');
+    expect(store.activeNote).toBe(beforeActive);
+    expect(store.activeNote?.node.created_at).toBe('2024-01-01T00:00:00.000Z');
+    expect(store.tree).toBe(beforeTree);
+    expect(store.notes).toBe(beforeNotes);
+    expect(store.revision).toBe(beforeRevision);
+  });
+});

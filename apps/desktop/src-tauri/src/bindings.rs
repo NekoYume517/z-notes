@@ -19,6 +19,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::tree::list_tree,
             crate::commands::tree::create_node,
             crate::commands::tree::rename_node,
+            crate::commands::tree::set_node_created_at,
             crate::commands::tree::move_node,
             crate::commands::tree::reorder_node,
             crate::commands::tree::delete_node,

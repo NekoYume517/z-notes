@@ -381,3 +381,141 @@ fn creates_reads_and_renames_notes_and_nodes() {
         Err(TreeError::NotFound(_))
     ));
 }
+
+#[test]
+fn updates_created_at_with_validation_and_normalisation() {
+    let (_dir, conn) = temp_db();
+    let created = note::create_note(&conn, None, "日记", Some("正文")).unwrap();
+    // Make sure updated_at can be distinguished from the new created_at.
+    conn.execute(
+        "UPDATE nodes SET updated_at = '2024-06-01T12:34:56.789Z' WHERE id = ?1",
+        [created.node.id],
+    )
+    .unwrap();
+    let before = tree::get_node(&conn, created.node.id).unwrap();
+    assert_eq!(before.updated_at, "2024-06-01T12:34:56.789Z");
+
+    // Seconds-only input is normalised to the millisecond form SQLite uses.
+    let updated =
+        tree::set_node_created_at(&conn, created.node.id, "2023-05-06T07:08:09Z").unwrap();
+    assert_eq!(updated.created_at, "2023-05-06T07:08:09.000Z");
+    assert_eq!(updated.updated_at, "2024-06-01T12:34:56.789Z");
+    assert_eq!(updated.title, "日记");
+
+    // Millisecond input is preserved; leap day and fractional milliseconds
+    // in a leap year are accepted.
+    let updated =
+        tree::set_node_created_at(&conn, created.node.id, "2024-02-29T23:59:59.007Z").unwrap();
+    assert_eq!(updated.created_at, "2024-02-29T23:59:59.007Z");
+    assert_eq!(updated.updated_at, "2024-06-01T12:34:56.789Z");
+
+    // Existing fields survive and the row persists in the database.
+    let fetched = tree::get_node(&conn, created.node.id).unwrap();
+    assert_eq!(fetched.created_at, "2024-02-29T23:59:59.007Z");
+    assert_eq!(fetched.updated_at, "2024-06-01T12:34:56.789Z");
+    assert_eq!(
+        note::get_note(&conn, created.node.id).unwrap().blocks[0].content,
+        "正文"
+    );
+    // Folders (tree nodes) work the same way.
+    let folder = tree::create_node(&conn, None, "folder", "文件夹").unwrap();
+    let folder_updated =
+        tree::set_node_created_at(&conn, folder.id, "2020-01-02T03:04:05.006Z").unwrap();
+    assert_eq!(folder_updated.created_at, "2020-01-02T03:04:05.006Z");
+}
+
+#[test]
+fn rejects_malformed_created_at_timestamps() {
+    let (_dir, conn) = temp_db();
+    let node = tree::create_node(&conn, None, "folder", "A").unwrap();
+    let original = node.created_at.clone();
+    for invalid in [
+        "",
+        "not-a-date",
+        "2024-01-01",
+        "2024-01-01T00:00:00",            // missing Z (not UTC)
+        "2024-01-01T00:00:00+00:00",      // numeric offset
+        "2024-01-01T00:00:00.000+00:00",  // numeric offset with millis
+        "2024-01-01 00:00:00Z",           // space instead of T
+        "2024-01-01t00:00:00Z",           // lowercase t
+        "2024-01-01T00:00:00z",           // lowercase z
+        "2024-01-01T00:00:00.00Z",        // two fractional digits
+        "2024-01-01T00:00:00.0000Z",      // four fractional digits
+        "2024-01-01T00:00:00.000",        // no Z
+        "2024-13-01T00:00:00Z",           // month out of range
+        "2024-00-10T00:00:00Z",           // month zero
+        "2024-04-31T00:00:00Z",           // April has 30 days
+        "2023-02-29T00:00:00Z",           // not a leap year
+        "1900-02-29T00:00:00Z",           // century non-leap year
+        "2024-02-30T00:00:00Z",           // one past leap day
+        "2024-01-00T00:00:00Z",           // day zero
+        "0000-01-01T00:00:00Z",           // year zero
+        "2024-01-01T24:00:00Z",           // hour out of range
+        "2024-01-01T00:60:00Z",           // minute out of range
+        "2024-01-01T00:00:60Z",           // second 60 rejected
+        "2024-01-01T00:00:0aZ",           // non-digit
+        " 2024-01-01T00:00:00Z",          // leading whitespace
+        "2024-01-01T00:00:00Z ",          // trailing whitespace
+        "２０２４-01-01T00:00:00Z",       // full-width digits
+        "2024-01-01T00:00:00.000ZZ",      // trailing garbage
+    ] {
+        let result = tree::set_node_created_at(&conn, node.id, invalid);
+        assert!(
+            matches!(result, Err(TreeError::Invalid(_))),
+            "expected Invalid for {invalid:?}, got {result:?}"
+        );
+    }
+    // Rejected writes leave the stored timestamp untouched.
+    assert_eq!(tree::get_node(&conn, node.id).unwrap().created_at, original);
+}
+
+#[test]
+fn setting_created_at_rejects_missing_or_trashed_nodes() {
+    let (_dir, conn) = temp_db();
+    match tree::set_node_created_at(&conn, 9999, "2024-01-01T00:00:00Z") {
+        Err(TreeError::NotFound(_)) => {}
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    let (dir2, conn2) = temp_db();
+    let node = tree::create_node(&conn2, None, "folder", "Trashed").unwrap();
+    let db_path = dir2.path().join(".znotes").join("index.db");
+    tree::delete_node(&conn2, &db_path, node.id).unwrap();
+    match tree::set_node_created_at(&conn2, node.id, "2024-01-01T00:00:00Z") {
+        Err(TreeError::NotFound(_)) => {}
+        other => panic!("expected NotFound for trashed node, got {other:?}"),
+    }
+}
+
+#[test]
+fn created_at_updates_drive_created_sort_order() {
+    let (_dir, conn) = temp_db();
+    let a = note::create_note(&conn, None, "a", None).unwrap();
+    let b = note::create_note(&conn, None, "b", None).unwrap();
+    conn.execute(
+        "UPDATE nodes SET created_at = '2024-01-01T00:00:00.000Z' WHERE id = ?1",
+        [a.node.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE nodes SET created_at = '2024-01-02T00:00:00.000Z' WHERE id = ?1",
+        [b.node.id],
+    )
+    .unwrap();
+    tree::set_node_created_at(&conn, b.node.id, "2023-12-31T00:00:00Z").unwrap();
+    let titles: Vec<String> = note::list_notes(
+        &conn,
+        &note::NoteQuery {
+            sort: note::NoteSort::Created,
+            desc: false,
+            limit: 10,
+            cursor: None,
+        },
+    )
+    .unwrap()
+    .notes
+    .into_iter()
+    .map(|summary| summary.title)
+    .collect();
+    assert_eq!(titles, vec!["b", "a"]);
+}

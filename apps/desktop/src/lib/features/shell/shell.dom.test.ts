@@ -572,3 +572,35 @@ describe('AppShell read-only mind map data safety (N81)', () => {
     expect(typeof hostWriteback.mock.calls[0]?.[0]).toBe('string');
   });
 });
+
+describe('AppShell format toolbar slot and created-at row', () => {
+  it('puts the format toolbar slot in the editor header left of the "…" menu', () => {
+    const header = APP_SHELL_SOURCE.split('className="editor-header"')[1].split('</div>')[0];
+    expect(header).toContain('className="editor-header-toolbar-slot"');
+    expect(header.indexOf('editor-header-toolbar-slot')).toBeLessThan(
+      header.indexOf('<EditorActionsMenu'),
+    );
+    expect(APP_SHELL_SOURCE).toContain('toolbarSlot={toolbarSlot}');
+    expect(APP_SHELL_SOURCE).toContain('const [toolbarSlot, setToolbarSlot] = useState<HTMLDivElement | null>(null)');
+    // The bar styles are overridden inside the header slot (flush padding/no
+    // extra bottom border) while the header keeps its single divider.
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-header-toolbar-slot \.znote-toolbar\s/)).toContain(
+      'border-bottom: 0',
+    );
+    expect(APP_SHELL_SOURCE).toContain('.panes.writing .editor-header,.panes.writing .znote-toolbar-wrap {display:none}');
+  });
+
+  it('renders the CreatedAtField under the title row and writes through notes.setCreatedAt', () => {
+    expect(APP_SHELL_SOURCE).toContain("import CreatedAtField from './CreatedAtField'");
+    const snippet = APP_SHELL_SOURCE.split('<CreatedAtField')[1].split('/>')[0];
+    expect(snippet).toContain('key={activeNote.node.id}');
+    expect(snippet).toContain('value={activeNote.node.created_at}');
+    expect(snippet).toContain('notes.setCreatedAt(activeNote.node.id, iso)');
+    const titleIndex = APP_SHELL_SOURCE.indexOf('className="editor-title-row"');
+    const createdIndex = APP_SHELL_SOURCE.indexOf('<CreatedAtField');
+    const bodyIndex = APP_SHELL_SOURCE.indexOf('className="editor-body"');
+    expect(createdIndex).toBeGreaterThan(titleIndex);
+    expect(createdIndex).toBeLessThan(bodyIndex);
+    expect(APP_SHELL_SOURCE).toContain('.panes.writing .created-at-field { display: none; }');
+  });
+});

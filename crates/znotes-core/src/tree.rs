@@ -220,6 +220,92 @@ pub fn rename_node(conn: &Connection, id: i64, title: &str) -> TreeResult<Node> 
     get_node(conn, id)
 }
 
+/// Validate an ISO-8601 UTC timestamp and normalise it to
+/// `YYYY-MM-DDTHH:MM:SS.sssZ`.
+///
+/// Only `YYYY-MM-DDTHH:MM:SSZ` and `YYYY-MM-DDTHH:MM:SS.sssZ` are accepted:
+/// UTC only (no numeric offsets), no other fractional widths, calendar dates
+/// checked including leap years, and clock fields in range (no leap second).
+/// The fixed-width millisecond form matches SQLite's
+/// `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` default so `created_at` keeps
+/// sorting chronologically as plain text.
+fn normalize_created_at(input: &str) -> TreeResult<String> {
+    let invalid = || TreeError::Invalid(format!("invalid created_at timestamp: {input}"));
+    if !input.is_ascii() {
+        return Err(invalid());
+    }
+    let bytes = input.as_bytes();
+    let with_millis = match bytes.len() {
+        20 => false,
+        24 => true,
+        _ => return Err(invalid()),
+    };
+    if bytes.last() != Some(&b'Z') {
+        return Err(invalid());
+    }
+    for (pos, expected) in [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')] {
+        if bytes[pos] != expected {
+            return Err(invalid());
+        }
+    }
+    if with_millis && bytes[19] != b'.' {
+        return Err(invalid());
+    }
+    let digits = |start: usize, end: usize| -> TreeResult<u32> {
+        let slice = &input[start..end];
+        if !slice.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        slice.parse::<u32>().map_err(|_| invalid())
+    };
+    let year = digits(0, 4)?;
+    let month = digits(5, 7)?;
+    let day = digits(8, 10)?;
+    let hour = digits(11, 13)?;
+    let minute = digits(14, 16)?;
+    let second = digits(17, 19)?;
+    let millis = if with_millis { digits(20, 23)? } else { 0 };
+
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if year == 0 || day == 0 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
+    ))
+}
+
+/// Set a node's creation time from a UTC ISO-8601 timestamp and return it.
+///
+/// Only `created_at` is updated. `updated_at` is deliberately left alone:
+/// it tracks content and structure edits (saves, renames, moves) and is what
+/// "最近更新" sorting keys on, so correcting the creation date of an untouched
+/// note must not move it to the top of that list (or make sync treat it as a
+/// freshly edited row). The timestamp is validated and normalised to
+/// millisecond precision by [`normalize_created_at`]; malformed input yields
+/// [`TreeError::Invalid`], and a missing / trashed node yields
+/// [`TreeError::NotFound`].
+pub fn set_node_created_at(
+    conn: &Connection,
+    id: i64,
+    created_at: &str,
+) -> TreeResult<Node> {
+    get_node(conn, id)?;
+    let normalized = normalize_created_at(created_at)?;
+    conn.execute(
+        "UPDATE nodes SET created_at = ?1 WHERE id = ?2",
+        params![normalized, id],
+    )?;
+    get_node(conn, id)
+}
+
 /// Move a node under `new_parent_id` (`None` for the root), appending it after
 /// the new siblings.
 ///

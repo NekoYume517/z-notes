@@ -19,6 +19,8 @@ export const commands = {
 	createNode: (dbPath: string, parentId: number | null, nodeType: string, title: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_node", { dbPath, parentId, nodeType, title }, options)),
 	/** Rename a node and return the updated row. */
 	renameNode: (dbPath: string, id: number, title: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("rename_node", { dbPath, id, title }, options)),
+	/** Set a node's creation timestamp (UTC ISO-8601) and return the updated row. */
+	setNodeCreatedAt: (dbPath: string, id: number, createdAt: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("set_node_created_at", { dbPath, id, createdAt }, options)),
 	/** Move a node under a new parent (`None` for the root) and return it. */
 	moveNode: (dbPath: string, id: number, newParentId: number | null, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("move_node", { dbPath, id, newParentId }, options)),
 	/** Set a node's sort position among its siblings and return it. */

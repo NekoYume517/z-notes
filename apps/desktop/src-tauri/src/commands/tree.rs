@@ -104,6 +104,19 @@ pub fn rename_node(db_path: String, id: i32, title: String) -> Result<NodeDto, A
         .map_err(map_tree_error)
 }
 
+/// Set a node's creation timestamp (UTC ISO-8601) and return the updated row.
+#[tauri::command]
+pub fn set_node_created_at(
+    db_path: String,
+    id: i32,
+    created_at: String,
+) -> Result<NodeDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_tree::set_node_created_at(&conn, i64::from(id), &created_at)
+        .map(NodeDto::from)
+        .map_err(map_tree_error)
+}
+
 /// Move a node under a new parent (`None` for the root) and return it.
 #[tauri::command]
 pub fn move_node(
@@ -143,6 +156,7 @@ pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
         list_tree,
         create_node,
         rename_node,
+        set_node_created_at,
         move_node,
         reorder_node,
         delete_node
