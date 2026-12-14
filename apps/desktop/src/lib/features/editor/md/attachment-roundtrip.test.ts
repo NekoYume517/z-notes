@@ -492,6 +492,17 @@ describe('attachment markdown round-trip', () => {
     });
   });
 
+  it('round-trips an imported card whose label omits the stored hash suffix', () => {
+    const doc = parseMarkdown('[clip.mp4](assets/clip-0123456789abcdef.mp4)\n');
+    const text = serializeMarkdown(doc);
+    expect(text).toBe('[clip.mp4](assets/clip-0123456789abcdef.mp4)\n');
+    const [back] = attachments(parseMarkdown(text));
+    expect(back.attrs).toMatchObject({
+      href: 'assets/clip-0123456789abcdef.mp4',
+      filename: 'clip.mp4',
+    });
+  });
+
   it('writes the caption when a card has no MIME type', () => {
     const node = mdSchema.nodes.attachment.create({
       href: 'assets/report.pdf',
