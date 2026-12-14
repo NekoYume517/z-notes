@@ -94,6 +94,15 @@ import {
   isSelectionInLink,
 } from './commands/marks';
 import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
+import {
+  insertRowAbove,
+  insertRowBelow,
+  insertColumnLeft,
+  insertColumnRight,
+  deleteRow,
+  deleteColumn,
+  deleteTable,
+} from './commands/table';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
 import { createNodeViews } from './nodeviews';
 // N95: Markdown-as-you-type input rules, the `/` slash menu and the selection
@@ -102,6 +111,8 @@ import { createNodeViews } from './nodeviews';
 import { markdownTextInput } from './inputRules';
 import { createSlashMenu, type SlashMenuController, type SlashSuggestionState } from './slashMenu';
 import SelectionToolbar from './SelectionToolbar';
+import TableToolbar from './TableToolbar';
+import { tableBarAnchor, type TableCommandId } from './tableBar';
 import { floatingToolbarAnchor, floatingToolbarVisible, type FloatingCommandId } from './floatingToolbar';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
@@ -274,6 +285,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     active: {} as Record<string, boolean>,
     disabled: {} as Partial<Record<FloatingCommandId, string>>,
   };
+  let tableBar = { visible: false, left: 0, top: 0 };
   let active: Record<string, boolean> = {};
   let notice: ImportNotice | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -497,7 +509,53 @@ function createEditorSession(props: Props, invalidate: () => void) {
       codeblock: inNode(state, 'code_block'),
     };
     refreshFloating();
+    refreshTableBar(state);
     publish();
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Table toolbar                                                            */
+  /* ------------------------------------------------------------------------ */
+
+  function refreshTableBar(state: EditorState): void {
+    const v = view;
+    if (!v) {
+      tableBar = { visible: false, left: 0, top: 0 };
+      return;
+    }
+    const anchor = tableBarAnchor(v, state);
+    if (anchor === null) {
+      tableBar = { visible: false, left: 0, top: 0 };
+      return;
+    }
+    tableBar = { visible: true, left: anchor.left, top: anchor.top };
+  }
+
+  /** Run one table-structure command from the table toolbar. */
+  function tableCommand(id: TableCommandId): void {
+    switch (id) {
+      case 'insert-row-above':
+        exec(insertRowAbove(editorSchema));
+        break;
+      case 'insert-row-below':
+        exec(insertRowBelow(editorSchema));
+        break;
+      case 'insert-col-left':
+        exec(insertColumnLeft(editorSchema));
+        break;
+      case 'insert-col-right':
+        exec(insertColumnRight(editorSchema));
+        break;
+      case 'delete-row':
+        exec(deleteRow(editorSchema));
+        break;
+      case 'delete-col':
+        exec(deleteColumn(editorSchema));
+        break;
+      case 'delete-table':
+        exec(deleteTable(editorSchema));
+        break;
+    }
   }
 
   /* ------------------------------------------------------------------------ */
@@ -905,6 +963,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // The floating toolbar anchors to the selection, which scrolls with the
     // text; recompute its position (or hide it if it no longer applies).
     refreshFloating();
+    if (view) refreshTableBar(view.state);
     // Cancel whatever is showing *or still pending*: a scroll under a waiting
     // pointer must not let a stale dwell pop a card, and the card's fixed
     // anchor is stale as soon as the surface scrolls.
@@ -1584,6 +1643,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       slashController = null;
       slashMenu = { open: false, query: '', items: [], active: 0, anchor: null };
       floatBar = { visible: false, left: 0, top: 0, active: {}, disabled: {} };
+      tableBar = { visible: false, left: 0, top: 0 };
       stopCollaboration();
       activeRoomKey = null;
       viewReady = false;
@@ -1940,6 +2000,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
         )}
         {floatBar.visible && !readonly && (
           <SelectionToolbar {...floatBar} oncommand={floatCommand} />
+        )}
+        {tableBar.visible && !readonly && !floatBar.visible && (
+          <TableToolbar left={tableBar.left} top={tableBar.top} oncommand={tableCommand} />
         )}
         {hover && hover.kind === 'note' && HoverPreview && dbPath && (
           <div

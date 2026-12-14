@@ -369,15 +369,116 @@
     border-collapse: collapse;
   }
 
+.znote-surface .znote-table-wrap {
+    position: relative;
+    max-width: 100%;
+  }
+
+.znote-surface .znote-table-scroll {
+    position: relative;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
 .znote-surface th, .znote-surface td {
     padding: var(--space-1) var(--space-2);
     border: var(--border-width) solid var(--color-border);
     text-align: left;
+    overflow-wrap: anywhere;
   }
 
 .znote-surface th {
     background: var(--color-surface-muted);
     font-weight: var(--weight-semibold);
+  }
+
+  /* Column / row resize handles: thin hit strips positioned over the column's
+     right border and the row's bottom border. Hidden until the table is
+     hovered/focused or a drag is active; always visible on touch screens. */
+  .znote-surface .znote-table-handles {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 3;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+  }
+
+  .znote-surface .znote-col-handle,
+  .znote-surface .znote-row-handle {
+    position: absolute;
+    pointer-events: auto;
+    opacity: 0;
+    touch-action: none;
+    transition: opacity var(--duration-fast) var(--ease-standard);
+  }
+
+  .znote-surface .znote-col-handle {
+    width: 7px;
+    cursor: col-resize;
+  }
+
+  .znote-surface .znote-row-handle {
+    height: 7px;
+    cursor: row-resize;
+  }
+
+  .znote-surface .znote-col-handle::after,
+  .znote-surface .znote-row-handle::after {
+    content: "";
+    position: absolute;
+    background: var(--color-accent);
+    border-radius: var(--radius-pill, 999px);
+  }
+
+  .znote-surface .znote-col-handle::after {
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 1px;
+  }
+
+  .znote-surface .znote-row-handle::after {
+    right: 0;
+    bottom: 0;
+    left: 0;
+    height: 1px;
+  }
+
+  .znote-surface .znote-table-wrap:hover .znote-col-handle,
+  .znote-surface .znote-table-wrap:hover .znote-row-handle,
+  .znote-surface .znote-table-wrap:focus-within .znote-col-handle,
+  .znote-surface .znote-table-wrap:focus-within .znote-row-handle,
+  .znote-surface .znote-table-wrap[data-resizing] .znote-col-handle,
+  .znote-surface .znote-table-wrap[data-resizing] .znote-row-handle,
+  .znote-surface .znote-col-handle:focus-visible,
+  .znote-surface .znote-row-handle:focus-visible {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .znote-surface .znote-col-handle,
+    .znote-surface .znote-row-handle {
+      opacity: 0.45;
+    }
+  }
+
+  body.znote-table-resizing,
+  body.znote-table-resizing * {
+    user-select: none !important;
+    -webkit-user-select: none !important;
+  }
+
+  body.znote-table-resizing-col,
+  body.znote-table-resizing-col * {
+    cursor: col-resize !important;
+  }
+
+  body.znote-table-resizing-row,
+  body.znote-table-resizing-row * {
+    cursor: row-resize !important;
   }
 
 .znote-surface .znote-task-list {

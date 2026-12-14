@@ -48,6 +48,7 @@
 import type { Mark, Node as PMNode } from 'prosemirror-model';
 
 import { editorSchema } from '../schema';
+import { parseTableSidecar, tableSidecarFor, type TableLayout } from '../tableLayout';
 import { mdSchema, parseInlineMarkdown, parseMarkdown } from '../md/parse';
 import { serializeMarkdown } from '../md/serialize';
 
@@ -368,6 +369,8 @@ export function tableToGfm(table: PMNode): string {
     gfmRow(separators),
     ...padded.slice(1).map((row) => gfmRow(row)),
   ];
+  const sidecar = tableSidecarFor(table.attrs.colWidths, table.attrs.rowHeights);
+  if (sidecar !== null) lines.push(sidecar);
   return lines.join('\n');
 }
 
@@ -597,7 +600,28 @@ function editorInlineOf(node: PMNode, issues: SourceIssue[]): PMNode[] {
 
 function toEditorBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
   const out: PMNode[] = [];
-  node.forEach((child) => out.push(...toEditorBlock(child, issues)));
+  const children = collectChildren(node);
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    // A GFM table followed directly by our layout sidecar comment is one
+    // table document; consume both blocks together.
+    if (child.type.name === 'raw_block') {
+      const next = children[i + 1];
+      const layout =
+        next && next.type.name === 'html_block'
+          ? parseTableSidecar(String(next.attrs.value ?? ''))
+          : null;
+      if (layout !== null) {
+        const table = parseGfmTable(String(child.attrs.value ?? ''), issues, layout);
+        if (table !== null) {
+          out.push(table);
+          i += 1;
+          continue;
+        }
+      }
+    }
+    out.push(...toEditorBlock(child, issues));
+  }
   return out;
 }
 
@@ -793,7 +817,11 @@ function paragraphLines(node: PMNode): string {
 /* GFM table -> table nodes                                                    */
 /* -------------------------------------------------------------------------- */
 
-export function parseGfmTable(value: string, issues: SourceIssue[]): PMNode | null {
+export function parseGfmTable(
+  value: string,
+  issues: SourceIssue[],
+  layout: TableLayout | null = null,
+): PMNode | null {
   const lines = value.split(/\r?\n/);
   while (lines.length > 0 && lines[0].trim().length === 0) lines.shift();
   while (lines.length > 0 && lines[lines.length - 1].trim().length === 0) lines.pop();
@@ -820,7 +848,13 @@ export function parseGfmTable(value: string, issues: SourceIssue[]): PMNode | nu
     });
     rows.push(editorSchema.nodes.table_row.create(null, cellNodes));
   });
-  return editorSchema.nodes.table.create(null, rows);
+  return editorSchema.nodes.table.create(
+    {
+      colWidths: layout?.colWidths ?? null,
+      rowHeights: layout?.rowHeights ?? null,
+    },
+    rows,
+  );
 }
 
 /** Split a pipe-table row, honouring `\|` escapes and trimming outer pipes. */

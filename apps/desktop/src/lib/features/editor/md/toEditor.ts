@@ -55,6 +55,7 @@
 import type { Attrs, Mark, Node as PMNode, Schema } from 'prosemirror-model';
 
 import { editorSchema } from '../schema';
+import { parseTableSidecar, type TableLayout } from '../tableLayout';
 import { bulletListToEditor, isTaskList, parseGfmTable, tableToGfm, taskListToMd, type SourceIssue } from '../source/convert';
 import {
   renderImageMarkdown,
@@ -282,11 +283,9 @@ function convertNode(ctx: ConversionContext, source: PMNode): PMNode[] {
   }
 
   const name = source.type.name;
-  if (ctx.target === editorSchema && (name === 'raw_block' || (name === 'bullet_list' && isTaskList(source)))) {
+  if (ctx.target === editorSchema && name === 'bullet_list' && isTaskList(source)) {
     const issues: SourceIssue[] = [];
-    const converted = name === 'bullet_list'
-      ? bulletListToEditor(source, issues)
-      : parseGfmTable(String(source.attrs.value ?? ''), issues);
+    const converted = bulletListToEditor(source, issues);
     if (converted) {
       for (const issue of issues) {
         ctx.issues.push({ ...issue, kind: issue.kind === 'unknown_mark' ? 'unknown_mark' : 'unknown_node' });
@@ -348,9 +347,34 @@ function mdListItemChildren(children: PMNode[]): PMNode[] {
 
 function convertChildren(ctx: ConversionContext, source: PMNode): PMNode[] {
   const out: PMNode[] = [];
-  source.forEach((child) => {
+  const children: PMNode[] = [];
+  source.forEach((child) => children.push(child));
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (ctx.target === editorSchema && child.type.name === 'raw_block') {
+      // A GFM table followed by our layout sidecar comment (an md html_block)
+      // becomes one table node carrying the widths/heights.
+      const next = children[i + 1];
+      const layout: TableLayout | null =
+        next && next.type.name === 'html_block'
+          ? parseTableSidecar(String(next.attrs.value ?? ''))
+          : null;
+      const issues: SourceIssue[] = [];
+      const converted = parseGfmTable(String(child.attrs.value ?? ''), issues, layout);
+      if (converted) {
+        for (const issue of issues) {
+          ctx.issues.push({
+            ...issue,
+            kind: issue.kind === 'unknown_mark' ? 'unknown_mark' : 'unknown_node',
+          });
+        }
+        out.push(converted);
+        if (layout !== null) i += 1;
+        continue;
+      }
+    }
     out.push(...convertNode(ctx, child));
-  });
+  }
   return out;
 }
 

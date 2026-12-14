@@ -11,6 +11,7 @@ import type { EditorView, NodeView, NodeViewConstructor } from 'prosemirror-view
 
 import { createAttachmentNodeView } from './attachment';
 import { createImageNodeView } from './image';
+import { createTableNodeView, createTableRowNodeView } from './table';
 import { createTaskItemNodeView } from './taskItem';
 import type { NodeViewAssetOptions } from './assets';
 
@@ -32,6 +33,8 @@ export function createNodeViews(options: NodeViewOptions = {}): Record<string, N
     attachment: (node, view, getPos) =>
       createAttachmentNodeView(node, view, getPos, options),
     image: (node, view, getPos) => createImageNodeView(node, view, getPos, options),
+    table: createTableNodeView,
+    table_row: createTableRowNodeView,
   };
 }
 
@@ -41,5 +44,7 @@ export const nodeViews: Record<string, NodeViewConstructor> = createNodeViews();
 export {
   createAttachmentNodeView,
   createImageNodeView,
+  createTableNodeView,
+  createTableRowNodeView,
   createTaskItemNodeView,
 };

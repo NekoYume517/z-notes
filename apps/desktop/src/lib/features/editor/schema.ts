@@ -24,6 +24,8 @@ import {
   type NodeSpec,
 } from 'prosemirror-model';
 
+import { dimensionAttr, parseDimensionAttr } from './tableLayout';
+
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -314,11 +316,34 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   table: {
+    // Optional layout: per-column widths / per-row heights in CSS pixels.
+    // `null` means the table has no stored layout and renders as a plain
+    // full-width GFM table. Arrays keep their positions aligned with cells
+    // across row/column edits (see `tableLayout.ts`).
+    attrs: {
+      colWidths: { default: null },
+      rowHeights: { default: null },
+    },
     content: 'table_row+',
     group: 'block',
     isolating: true,
-    toDOM: (): DOMOutputSpec => ['table', ['tbody', 0]],
-    parseDOM: [{ tag: 'table' }],
+    toDOM: (node): DOMOutputSpec => {
+      const attrs: Record<string, string> = {};
+      const cols = dimensionAttr(node.attrs.colWidths, 'cols');
+      const rows = dimensionAttr(node.attrs.rowHeights, 'rows');
+      if (cols !== null) attrs['data-col-widths'] = cols;
+      if (rows !== null) attrs['data-row-heights'] = rows;
+      return ['table', attrs, ['tbody', 0]];
+    },
+    parseDOM: [
+      {
+        tag: 'table',
+        getAttrs: (dom: HTMLElement) => ({
+          colWidths: parseDimensionAttr(dom.getAttribute('data-col-widths'), 'cols'),
+          rowHeights: parseDimensionAttr(dom.getAttribute('data-row-heights'), 'rows'),
+        }),
+      },
+    ],
   },
 
   table_row: {
