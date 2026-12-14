@@ -349,7 +349,7 @@ fn http_request(
         .map_err(|error| error.to_string())?;
 
     let body = json_body
-        .map(|value| serde_json::to_vec(value))
+        .map(serde_json::to_vec)
         .transpose()
         .map_err(|error| error.to_string())?;
     let mut request = format!(

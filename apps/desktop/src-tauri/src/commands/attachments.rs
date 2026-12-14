@@ -212,7 +212,10 @@ fn import_attachment_packet(body: &[u8]) -> Result<AttachmentDto, AppError> {
     let invalid = || AppError::new(ErrorCode::InvalidQuery, "invalid attachment metadata");
     let (length, payload) = body.split_first_chunk::<4>().ok_or_else(invalid)?;
     let metadata_len = u32::from_le_bytes(*length) as usize;
-    let (metadata, bytes) = payload.split_at_checked(metadata_len).ok_or_else(invalid)?;
+    if metadata_len > payload.len() {
+        return Err(invalid());
+    }
+    let (metadata, bytes) = payload.split_at(metadata_len);
     if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
         return Err(too_large(bytes.len() as u64));
     }

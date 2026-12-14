@@ -653,15 +653,15 @@ mod tests {
 
         // The brief's floor: a check at most every 60 s and at least 120 s of
         // lead time, so a check always *precedes* the deadline.
-        assert!(
+        const _: () = assert!(
             IDENTITY_CHECK_SECS <= 60,
             "the shell must re-resolve at least once a minute"
         );
-        assert!(
+        const _: () = assert!(
             REFRESH_LEEWAY_SECS >= 2 * IDENTITY_CHECK_SECS,
             "the lead time must cover whole check intervals, not half of one"
         );
-        assert!(REFRESH_LEEWAY_SECS >= 120);
+        const _: () = assert!(REFRESH_LEEWAY_SECS >= 120);
 
         let now = 10_000;
         let calls = Arc::new(AtomicUsize::new(0));

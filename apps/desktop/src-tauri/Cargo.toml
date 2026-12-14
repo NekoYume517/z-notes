@@ -30,7 +30,7 @@ ocr-ocrs = ["ocr", "znotes-core/ocr-ocrs"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
