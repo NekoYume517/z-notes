@@ -287,4 +287,24 @@ describe('floating selection toolbar', () => {
     });
     expect(h.target.querySelector('[data-floating-toolbar]')).toBeNull();
   });
+
+  it('shows across paragraphs, keeps inline marks, and disables the link button', () => {
+    // p1 "first line" spans 1..11; p2 text starts at 12 ("second line").
+    const h = mountEditor(doc(paragraph('first line'), paragraph('second line')));
+    h.instance.selectRange!(1, 18);
+    flushSync();
+    expect(h.target.querySelector('[data-floating-toolbar]')).not.toBeNull();
+    const link = h.target.querySelector<HTMLButtonElement>(
+      '[data-floating-toolbar] [data-role="link"]',
+    );
+    expect(link).not.toBeNull();
+    expect(link!.disabled).toBe(true);
+    const bold = h.target.querySelector<HTMLButtonElement>(
+      '[data-floating-toolbar] [data-role="bold"]',
+    );
+    flushSync(() => bold!.click());
+    // Each paragraph's selected words gain their own mark; structure survives.
+    expect(h.surface.querySelectorAll('strong').length).toBe(2);
+    expect(h.surface.querySelectorAll('p').length).toBe(2);
+  });
 });

@@ -9,21 +9,23 @@
  * (task lists, tables, attachments) only this schema grows.
  *
  * Every node carries a `toDOM` so the editor can render before any custom node
- * view is installed; `parseDOM` is omitted because the editor initialises from
- * a ProseMirror document rather than from pasted DOM.
+ * view is installed. `parseDOM` mirrors those renderings (plus tolerant rules
+ * for HTML copied from web pages, Word and Google Docs) so rich-text paste and
+ * ProseMirror's own clipboard round-trip reconstruct the nodes and marks.
  *
  * Module boundary: this module is imported only by the lazily-loaded editor
  * (`createEditor` / `Editor.svelte`), never by the first-paint bundle.
  */
 import {
   Schema,
+  type Attrs,
   type DOMOutputSpec,
   type MarkSpec,
   type NodeSpec,
 } from 'prosemirror-model';
 
 /* -------------------------------------------------------------------------- */
-/* Node specs                                                                  */
+/* Helpers                                                                     */
 /* -------------------------------------------------------------------------- */
 
 function tableAlignment(align: unknown): Record<string, string> {
@@ -32,6 +34,122 @@ function tableAlignment(align: unknown): Record<string, string> {
   }
   return {};
 }
+
+/* -------------------------------------------------------------------------- */
+/* Clipboard parsing helpers                                                   */
+/* -------------------------------------------------------------------------- */
+
+/** Block-level descendants that make a `div` a container rather than a paragraph. */
+const BLOCK_CHILD_SELECTOR =
+  'p,div,h1,h2,h3,h4,h5,h6,blockquote,pre,ul,ol,li,table,thead,tbody,tfoot,tr,td,th,hr,section,article,header,footer,aside,nav,figure,figcaption,dl,dt,dd,address,fieldset,form';
+
+/**
+ * A property from an element's inline style, read through the CSSOM when
+ * available and falling back to the raw `style` attribute (Word and Google
+ * Docs HTML is not always normalised by jsdom / older WebViews).
+ */
+function inlineStyle(dom: Element, prop: string): string {
+  const el = dom as HTMLElement;
+  let value = '';
+  try {
+    value = el.style?.getPropertyValue(prop) ?? '';
+  } catch {
+    value = '';
+  }
+  if (!value) {
+    const raw = dom.getAttribute('style') ?? '';
+    const wanted = prop.toLowerCase();
+    for (const part of raw.split(';')) {
+      const colon = part.indexOf(':');
+      if (colon < 0) continue;
+      if (part.slice(0, colon).trim().toLowerCase() === wanted) {
+        value = part.slice(colon + 1).replace(/!important/gi, '').trim();
+        break;
+      }
+    }
+  }
+  return value.trim().toLowerCase();
+}
+
+function weightIsBold(value: string): boolean {
+  const v = value.trim().toLowerCase();
+  if (v === 'bold' || v === 'bolder') return true;
+  if (v === 'normal' || v === 'lighter') return false;
+  const numeric = Number(v);
+  return Number.isFinite(numeric) && numeric >= 600;
+}
+
+/** `<b style="font-weight:normal">` (Google Docs' document wrapper) is not bold. */
+function styleRejectsBold(dom: Element): boolean {
+  const weight = inlineStyle(dom, 'font-weight');
+  return weight.length > 0 && !weightIsBold(weight);
+}
+
+function styleIsItalic(value: string): boolean {
+  const v = value.trim().toLowerCase();
+  return v === 'italic' || v === 'oblique' || v.startsWith('oblique ');
+}
+
+function styleRejectsItalic(dom: Element): boolean {
+  const style = inlineStyle(dom, 'font-style');
+  return style.length > 0 && !styleIsItalic(style);
+}
+
+function styleRejectsStrike(dom: Element): boolean {
+  const decoration =
+    inlineStyle(dom, 'text-decoration') || inlineStyle(dom, 'text-decoration-line');
+  return decoration.length > 0 && !/line-through/i.test(decoration);
+}
+
+function headingLevelFromWord(dom: Element): number | null {
+  const cls = dom.getAttribute('class') ?? '';
+  const match = /(?:^|\s)(?:Mso)?Heading([1-6])(?:\s|$)/i.exec(cls);
+  if (match) return Number(match[1]);
+  const outline = /mso-outline-level\s*:\s*([1-6])/i.exec(dom.getAttribute('style') ?? '');
+  return outline ? Number(outline[1]) : null;
+}
+
+function codeBlockAttrs(dom: HTMLElement): Attrs {
+  const code = dom.querySelector('code');
+  const source = code ?? dom;
+  const className = `${source.getAttribute('class') ?? ''} ${dom.getAttribute('class') ?? ''}`;
+  const match = /(?:^|\s)(?:language|lang)-([^\s]+)/i.exec(className);
+  const params =
+    source.getAttribute('data-params') ??
+    dom.getAttribute('data-params') ??
+    match?.[1] ??
+    source.getAttribute('data-language') ??
+    dom.getAttribute('data-language') ??
+    '';
+  return { params: params.trim(), fence: '```' };
+}
+
+function cellAlignAttrs(dom: HTMLElement): Attrs {
+  const raw = (inlineStyle(dom, 'text-align') || dom.getAttribute('align') || '')
+    .trim()
+    .toLowerCase();
+  const align = raw === 'left' || raw === 'center' || raw === 'right' ? raw : null;
+  return { align };
+}
+
+function taskItemAttrs(dom: HTMLElement): Attrs {
+  const dataChecked = dom.getAttribute('data-checked');
+  if (dataChecked !== null) {
+    return { checked: dataChecked.trim().toLowerCase() === 'true' };
+  }
+  const box = dom.querySelector('input[type="checkbox"]') as HTMLInputElement | null;
+  return { checked: box !== null && (box.hasAttribute('checked') || box.checked === true) };
+}
+
+function optionalInteger(raw: string | null): number | null {
+  if (raw === null || raw.trim() === '') return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Node specs                                                                  */
+/* -------------------------------------------------------------------------- */
 
 const nodes: Record<string, NodeSpec> = {
   doc: {
@@ -43,6 +161,17 @@ const nodes: Record<string, NodeSpec> = {
     content: 'inline*',
     group: 'block',
     toDOM: (): DOMOutputSpec => ['p', 0],
+    parseDOM: [
+      { tag: 'p' },
+      // Word wraps every paragraph in `<div>`, but a div that holds real
+      // blocks (e.g. Word's `<div class=WordSection1><p>…`) is a transparent
+      // container: rejecting the rule lets the parser unwrap its children.
+      {
+        tag: 'div',
+        getAttrs: (dom: HTMLElement) =>
+          dom.querySelector(BLOCK_CHILD_SELECTOR) !== null ? false : null,
+      },
+    ],
   },
 
   heading: {
@@ -51,6 +180,22 @@ const nodes: Record<string, NodeSpec> = {
     group: 'block',
     defining: true,
     toDOM: (node): DOMOutputSpec => [`h${Number(node.attrs.level) || 1}`, 0],
+    parseDOM: [
+      { tag: 'h1', getAttrs: () => ({ level: 1 }) },
+      { tag: 'h2', getAttrs: () => ({ level: 2 }) },
+      { tag: 'h3', getAttrs: () => ({ level: 3 }) },
+      { tag: 'h4', getAttrs: () => ({ level: 4 }) },
+      { tag: 'h5', getAttrs: () => ({ level: 5 }) },
+      { tag: 'h6', getAttrs: () => ({ level: 6 }) },
+      {
+        tag: 'p',
+        priority: 60,
+        getAttrs: (dom: HTMLElement) => {
+          const level = headingLevelFromWord(dom);
+          return level === null ? false : { level };
+        },
+      },
+    ],
   },
 
   text: {
@@ -66,6 +211,7 @@ const nodes: Record<string, NodeSpec> = {
     group: 'inline',
     selectable: false,
     toDOM: (): DOMOutputSpec => ['br'],
+    parseDOM: [{ tag: 'br' }],
   },
 
   blockquote: {
@@ -73,12 +219,14 @@ const nodes: Record<string, NodeSpec> = {
     group: 'block',
     defining: true,
     toDOM: (): DOMOutputSpec => ['blockquote', 0],
+    parseDOM: [{ tag: 'blockquote' }],
   },
 
   bullet_list: {
     content: 'list_item+',
     group: 'block',
     toDOM: (): DOMOutputSpec => ['ul', 0],
+    parseDOM: [{ tag: 'ul' }],
   },
 
   ordered_list: {
@@ -86,6 +234,15 @@ const nodes: Record<string, NodeSpec> = {
     content: 'list_item+',
     group: 'block',
     toDOM: (node): DOMOutputSpec => ['ol', { start: Number(node.attrs.start) || 1 }, 0],
+    parseDOM: [
+      {
+        tag: 'ol',
+        getAttrs: (dom: HTMLElement) => {
+          const start = Number.parseInt(dom.getAttribute('start') ?? '', 10);
+          return { start: Number.isFinite(start) && start > 0 ? start : 1 };
+        },
+      },
+    ],
   },
 
   list_item: {
@@ -93,6 +250,7 @@ const nodes: Record<string, NodeSpec> = {
     group: 'block',
     defining: true,
     toDOM: (): DOMOutputSpec => ['li', 0],
+    parseDOM: [{ tag: 'li' }],
   },
 
   task_list: {
@@ -100,6 +258,12 @@ const nodes: Record<string, NodeSpec> = {
     group: 'block',
     defining: true,
     toDOM: (): DOMOutputSpec => ['ul', { class: 'znote-task-list' }, 0],
+    parseDOM: [
+      { tag: 'ul.znote-task-list', priority: 60 },
+      // Common exported task-list markup (GitHub / TipTap).
+      { tag: 'ul.contains-task-list', priority: 60 },
+      { tag: 'ul[data-type="taskList"]', priority: 60 },
+    ],
   },
 
   task_item: {
@@ -111,6 +275,11 @@ const nodes: Record<string, NodeSpec> = {
       'li',
       { class: 'znote-task-item', 'data-checked': String(node.attrs.checked === true) },
       0,
+    ],
+    parseDOM: [
+      { tag: 'li.znote-task-item', priority: 60, getAttrs: taskItemAttrs },
+      { tag: 'li.task-list-item', priority: 60, getAttrs: taskItemAttrs },
+      { tag: 'li[data-type="taskItem"]', priority: 60, getAttrs: taskItemAttrs },
     ],
   },
 
@@ -127,11 +296,21 @@ const nodes: Record<string, NodeSpec> = {
     defining: true,
     toDOM: (node): DOMOutputSpec => {
       const params = String(node.attrs.params ?? '').trim();
+      const language = params.split(/\s+/)[0];
       const codeAttrs: Record<string, string> = params.length
-        ? { class: `language-${params.split(/\s+/)[0]}` }
+        ? { class: `language-${language}` }
         : {};
+      // Keep extra fence info (e.g. `ts title="a"`) across an HTML copy.
+      if (params.length > 0 && params !== language) codeAttrs['data-params'] = params;
       return ['pre', ['code', codeAttrs, 0]];
     },
+    parseDOM: [
+      {
+        tag: 'pre',
+        preserveWhitespace: 'full',
+        getAttrs: (dom: HTMLElement) => codeBlockAttrs(dom),
+      },
+    ],
   },
 
   table: {
@@ -139,11 +318,13 @@ const nodes: Record<string, NodeSpec> = {
     group: 'block',
     isolating: true,
     toDOM: (): DOMOutputSpec => ['table', ['tbody', 0]],
+    parseDOM: [{ tag: 'table' }],
   },
 
   table_row: {
     content: '(table_header | table_cell)+',
     toDOM: (): DOMOutputSpec => ['tr', 0],
+    parseDOM: [{ tag: 'tr' }],
   },
 
   table_header: {
@@ -151,6 +332,7 @@ const nodes: Record<string, NodeSpec> = {
     content: 'block+',
     defining: true,
     toDOM: (node): DOMOutputSpec => ['th', tableAlignment(node.attrs.align), 0],
+    parseDOM: [{ tag: 'th', getAttrs: cellAlignAttrs }],
   },
 
   table_cell: {
@@ -158,11 +340,13 @@ const nodes: Record<string, NodeSpec> = {
     content: 'block+',
     defining: true,
     toDOM: (node): DOMOutputSpec => ['td', tableAlignment(node.attrs.align), 0],
+    parseDOM: [{ tag: 'td', getAttrs: cellAlignAttrs }],
   },
 
   hr: {
     group: 'block',
     toDOM: (): DOMOutputSpec => ['hr'],
+    parseDOM: [{ tag: 'hr' }],
   },
 
   /**
@@ -182,6 +366,13 @@ const nodes: Record<string, NodeSpec> = {
       { class: 'znote-html-block' },
       String(node.attrs.value ?? ''),
     ],
+    parseDOM: [
+      {
+        tag: 'pre.znote-html-block',
+        priority: 60,
+        getAttrs: (dom: HTMLElement) => ({ value: dom.textContent ?? '' }),
+      },
+    ],
   },
 
   image: {
@@ -195,6 +386,29 @@ const nodes: Record<string, NodeSpec> = {
         src: String(node.attrs.src ?? ''),
         alt: String(node.attrs.alt ?? ''),
         title: node.attrs.title == null ? null : String(node.attrs.title),
+      },
+    ],
+    parseDOM: [
+      {
+        tag: 'img',
+        getAttrs: (dom: HTMLElement) => {
+          const direct = (dom.getAttribute('src') ?? '').trim();
+          const lazy = (
+            dom.getAttribute('data-src') ??
+            dom.getAttribute('data-original') ??
+            ''
+          ).trim();
+          // Lazy-loaded article images (WeChat, etc.) often carry a tiny
+          // data: placeholder in `src` and the real address in `data-src`.
+          const placeholder = /^data:image\/(?:gif|svg\+xml)/i.test(direct);
+          const src = lazy.length > 0 && (direct.length === 0 || placeholder) ? lazy : direct || lazy;
+          if (src.length === 0) return false;
+          return {
+            src,
+            alt: dom.getAttribute('alt') ?? '',
+            title: dom.getAttribute('title'),
+          };
+        },
       },
     ],
   },
@@ -215,6 +429,8 @@ const nodes: Record<string, NodeSpec> = {
     toDOM: (node): DOMOutputSpec => {
       const filename = String(node.attrs.filename ?? '');
       const caption = String(node.attrs.caption ?? '');
+      const href = String(node.attrs.href ?? '');
+      const mime = String(node.attrs.mime ?? '');
       const attrs: Record<string, string> = {
         class: 'znote-attachment',
         'data-filename': filename,
@@ -222,8 +438,27 @@ const nodes: Record<string, NodeSpec> = {
       // Keep the static fallback identical to before when there is no caption,
       // but never lose one that the Markdown layer carried in.
       if (caption.length > 0) attrs['data-caption'] = caption;
+      // Carry the stored metadata through clipboard HTML so copying and
+      // pasting an attachment inside the editor rebuilds the same card.
+      if (href.length > 0) attrs['data-href'] = href;
+      if (mime.length > 0) attrs['data-mime'] = mime;
+      if (node.attrs.size !== null && node.attrs.size !== undefined) {
+        attrs['data-size'] = String(node.attrs.size);
+      }
       return ['span', attrs, filename];
     },
+    parseDOM: [
+      {
+        tag: 'span.znote-attachment',
+        getAttrs: (dom: HTMLElement) => ({
+          href: dom.getAttribute('data-href') ?? '',
+          filename: dom.getAttribute('data-filename') ?? (dom.textContent ?? '').trim(),
+          mime: dom.getAttribute('data-mime') ?? '',
+          caption: dom.getAttribute('data-caption') ?? '',
+          size: optionalInteger(dom.getAttribute('data-size')),
+        }),
+      },
+    ],
   },
 };
 
@@ -234,16 +469,67 @@ const nodes: Record<string, NodeSpec> = {
 const marks: Record<string, MarkSpec> = {
   strong: {
     toDOM: (): DOMOutputSpec => ['strong', 0],
+    parseDOM: [
+      {
+        tag: 'strong',
+        getAttrs: (dom: HTMLElement) => (styleRejectsBold(dom) ? false : null),
+      },
+      {
+        tag: 'b',
+        getAttrs: (dom: HTMLElement) => (styleRejectsBold(dom) ? false : null),
+      },
+      {
+        style: 'font-weight',
+        getAttrs: (value: string) => (weightIsBold(value) ? null : false),
+      },
+    ],
   },
   em: {
     toDOM: (): DOMOutputSpec => ['em', 0],
+    parseDOM: [
+      {
+        tag: 'em',
+        getAttrs: (dom: HTMLElement) => (styleRejectsItalic(dom) ? false : null),
+      },
+      {
+        tag: 'i',
+        getAttrs: (dom: HTMLElement) => (styleRejectsItalic(dom) ? false : null),
+      },
+      {
+        style: 'font-style',
+        getAttrs: (value: string) => (styleIsItalic(value) ? null : false),
+      },
+    ],
   },
   strike: {
     toDOM: (): DOMOutputSpec => ['s', 0],
+    parseDOM: [
+      {
+        tag: 's',
+        getAttrs: (dom: HTMLElement) => (styleRejectsStrike(dom) ? false : null),
+      },
+      {
+        tag: 'del',
+        getAttrs: (dom: HTMLElement) => (styleRejectsStrike(dom) ? false : null),
+      },
+      {
+        tag: 'strike',
+        getAttrs: (dom: HTMLElement) => (styleRejectsStrike(dom) ? false : null),
+      },
+      {
+        style: 'text-decoration',
+        getAttrs: (value: string) => (/line-through/i.test(value) ? null : false),
+      },
+      {
+        style: 'text-decoration-line',
+        getAttrs: (value: string) => (/line-through/i.test(value) ? null : false),
+      },
+    ],
   },
   code: {
     code: true,
     toDOM: (): DOMOutputSpec => ['code', 0],
+    parseDOM: [{ tag: 'code' }],
   },
   link: {
     attrs: { href: {}, title: { default: null } },
@@ -255,6 +541,17 @@ const marks: Record<string, MarkSpec> = {
         title: mark.attrs.title == null ? null : String(mark.attrs.title),
       },
       0,
+    ],
+    parseDOM: [
+      {
+        tag: 'a',
+        getAttrs: (dom: HTMLElement) => {
+          const href = dom.getAttribute('href');
+          if (href === null || href.trim() === '') return false;
+          const title = dom.getAttribute('title');
+          return { href, title: title === null || title === '' ? null : title };
+        },
+      },
     ],
   },
 };

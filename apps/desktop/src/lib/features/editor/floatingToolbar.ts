@@ -6,7 +6,7 @@
  * helpers live here so they can be unit-tested; `FloatingToolbar.svelte` draws
  * the buttons and `Editor.svelte` runs the commands.
  */
-import type { EditorState } from 'prosemirror-state';
+import { TextSelection, type EditorState } from 'prosemirror-state';
 import type { EditorView } from 'prosemirror-view';
 
 /** Toolbar commands shown on a text selection, in display order. */
@@ -35,14 +35,24 @@ export const FLOATING_EDGE = 8;
 /**
  * Whether a floating toolbar should be shown for the current selection.
  *
- * Only a non-empty selection inside a single text block qualifies: a node
- * selection, a multi-block selection, or a collapsed caret gets no toolbar.
+ * Any non-empty text range whose two endpoints sit inside text blocks
+ * (paragraphs, headings, code blocks, paragraphs inside list items, table
+ * cells, ...) qualifies — including selections spanning multiple blocks.
+ * Node selections, AllSelection, gap cursors, collapsed carets, and ranges
+ * with an endpoint at a container boundary (where the resolved parent is
+ * `doc`, a table, ... rather than a textblock) get no toolbar.
  */
 export function floatingToolbarVisible(state: EditorState): boolean {
   const { selection } = state;
   if (selection.empty) return false;
+  // Only TextSelection describes an inline text range; NodeSelection,
+  // AllSelection and GapCursor are never eligible.
+  if (!(selection instanceof TextSelection)) return false;
   const { $from, $to } = selection;
-  return $from.parent.isTextblock && $from.sameParent($to);
+  // `isTextblock` means a block node with inline content (so it already
+  // implies `inlineContent`). Checking both endpoints keeps boundary
+  // selections (endpoint parent = doc/table/list) from showing the bar.
+  return $from.parent.isTextblock && $to.parent.isTextblock;
 }
 
 /**
@@ -60,7 +70,16 @@ export function floatingToolbarAnchor(
     const start = view.coordsAtPos(from);
     const end = view.coordsAtPos(to);
     if (!start || !end) return null;
-    const center = (Math.min(start.left, end.left) + Math.max(start.right, end.right)) / 2;
+    // A selection stays on one line when both endpoint rects share top and
+    // height; tolerate sub-pixel rounding. Multi-line/multi-block selections
+    // centre on the first line only, so a short or differently-indented last
+    // line cannot drag the toolbar sideways.
+    const sameLine =
+      Math.abs(start.top - end.top) <= 1 &&
+      Math.abs((start.bottom - start.top) - (end.bottom - end.top)) <= 1;
+    const center = sameLine
+      ? (Math.min(start.left, end.left) + Math.max(start.right, end.right)) / 2
+      : (start.left + start.right) / 2;
     const left = Math.max(
       FLOATING_EDGE,
       Math.min(center - FLOATING_WIDTH / 2, viewportWidth - FLOATING_WIDTH - FLOATING_EDGE),

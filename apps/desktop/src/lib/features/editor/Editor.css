@@ -983,3 +983,55 @@
   .znote-large-doc-huge { border-left-color: var(--color-danger); }
 .znote-link-hover .hover-card {display:grid;gap:6px;padding:12px;max-width:320px;background:var(--color-surface);border:1px solid var(--color-border);border-radius:10px;box-shadow:var(--shadow-popover)}
 .znote-link-hover small {color:var(--color-text-muted);overflow-wrap:anywhere}
+
+/* External-link hover card: the URL plus a button that opens it in the OS
+   browser. Keeps the note-preview card's placement and hide/show lifecycle. */
+.znote-link-hover.znote-url-hover {
+  cursor: default;
+  max-width: 340px;
+}
+
+.znote-url-hover .hover-card {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  max-width: 340px;
+}
+
+.znote-url-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--line-normal);
+  overflow-wrap: anywhere;
+}
+
+.znote-url-open {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-height-sm);
+  height: var(--control-height-sm);
+  padding: 0;
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.znote-url-open:hover {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.znote-url-open:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}

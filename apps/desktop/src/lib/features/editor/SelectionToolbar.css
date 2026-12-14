@@ -38,6 +38,16 @@
     color: var(--color-text);
   }
 
+  .znote-float-btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+  }
+
+  .znote-float-btn:disabled:hover {
+    background: transparent;
+    color: var(--color-text-muted);
+  }
+
   .znote-float-btn.pressed {
     background: var(--color-accent-soft);
     border-color: var(--color-accent);

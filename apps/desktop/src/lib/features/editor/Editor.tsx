@@ -82,6 +82,8 @@ import {
   type ResolvedPromptConfig,
 } from '../../components/promptDialog';
 import { createEmptyDoc, editorSchema } from './schema';
+import { clipboardText, createClipboardParser } from './clipboard';
+import { externalLinkAt, type ExternalLinkHit } from './externalLink';
 import { buildKeymap } from './commands/keymap';
 import {
   toggleBold,
@@ -162,7 +164,7 @@ interface Props {
   resolveAssetUrl?: (href: string | null | undefined) => string | null;
   /** Called after every transaction that changed the document (autosave, outline). */
   onchange?: (doc: PMNode) => void;
-  /** Custom "open" handler for attachment cards (PDF / files). */
+  /** Custom "open" handler for attachment cards and external-link hover cards. */
   openUrl?: (url: string) => void;
   /** Open the note behind a `[[wiki link]]` (hover card click); wired by the shell. */
   onopenlink?: (noteId: number) => void;
@@ -240,7 +242,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let linkController: LinkCompletionController | null = null;
   let linkReady = false;
   let linkMenu: LinkSuggestionState = { open: false, items: [], active: 0, anchor: null };
-  let hover: { noteId: number; left: number; top: number } | null = null;
+  const URL_HOVER_CARD_HEIGHT = 52;
+  const URL_HOVER_CARD_WIDTH = 340;
+  type HoverState =
+    | { kind: 'note'; noteId: number; left: number; top: number }
+    | { kind: 'url'; url: string; left: number; top: number };
+  /** A hover target waiting on the 300 ms dwell: wiki link or external URL. */
+  type HoverHit =
+    | { kind: 'note'; hit: WikiLinkHit; key: string }
+    | { kind: 'url'; hit: ExternalLinkHit; key: string };
+  let hover: HoverState | null = null;
   let HoverPreview: typeof import('../links/NoteHoverPreview').default | null = null;
   let hoverKey: string | null = null;
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
@@ -256,7 +267,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let tagMenu: TagSuggestionState = { open: false, items: [], active: 0, anchor: null };
   let slashMenu: SlashSuggestionState = { open: false, query: '', items: [], active: 0, anchor: null };
   let slashController: SlashMenuController | null = null;
-  let floatBar = { visible: false, left: 0, top: 0, active: {} as Record<string, boolean> };
+  let floatBar = {
+    visible: false,
+    left: 0,
+    top: 0,
+    active: {} as Record<string, boolean>,
+    disabled: {} as Partial<Record<FloatingCommandId, string>>,
+  };
   let active: Record<string, boolean> = {};
   let notice: ImportNotice | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -489,7 +506,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
 
   function hideFloatBar(): void {
     if (!floatBar.visible) return;
-    floatBar = { visible: false, left: 0, top: 0, active: {} };
+    floatBar = { visible: false, left: 0, top: 0, active: {}, disabled: {} };
     publish();
   }
 
@@ -497,8 +514,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
    * Recompute the floating toolbar from the current selection.
    *
    * Called after every transaction and scroll: the bar follows the selection,
-   * shows the active inline marks, and disappears when there is no single-block
-   * text selection or no layout to anchor against.
+   * shows the active inline marks, and disappears when there is no text
+   * selection or no layout to anchor against. Cross-block selections keep the
+   * bar for inline marks, but their link button is disabled: turning a
+   * multi-paragraph selection into a single link would replace the whole range
+   * with one text run and destroy the block structure.
    */
   function refreshFloating(): void {
     const v = view;
@@ -516,6 +536,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       state.selection.from,
       state.selection.to,
     ) ?? { left: 8, top: 0 };
+    const singleBlock = state.selection.$from.sameParent(state.selection.$to);
     floatBar = {
       visible: true,
       left: anchor.left,
@@ -527,6 +548,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
         code: markActive(state, 'code'),
         link: isSelectionInLink(state, editorSchema),
       },
+      disabled: singleBlock
+        ? {}
+        : { link: '跨段落选区暂不支持添加链接' },
     };
   }
 
@@ -562,6 +586,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
   async function runLink(): Promise<void> {
     const v = view;
     if (!v) return;
+    // Guard the keyboard shortcut too: wrapping a multi-paragraph selection in
+    // one link would replace its paragraphs with a single text run.
+    if (!v.state.selection.empty && !v.state.selection.$from.sameParent(v.state.selection.$to)) {
+      return;
+    }
     if (isSelectionInLink(v.state, editorSchema)) {
       exec(removeLink(editorSchema));
       return;
@@ -657,8 +686,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   /** Arm the 300 ms dwell timer for a link under the pointer. */
-  function armHover(hit: WikiLinkHit): void {
-    const key = `${hit.from}:${hit.title}`;
+  function armHover(target: HoverHit): void {
+    const key = target.key;
     const sameLink = hoverKey === key;
     cancelHoverClose();
     // Moving inside the same link must neither restart the dwell timer nor
@@ -678,8 +707,17 @@ function createEditorSession(props: Props, invalidate: () => void) {
     hoverKey = key;
     hoverTimer = setTimeout(() => {
       hoverTimer = undefined;
-      void showHover(hit, token);
+      if (target.kind === 'note') void showHover(target.hit, token);
+      else showUrlHover(target.hit, token);
     }, HOVER_OPEN_DELAY);
+  }
+
+  function armWikiHover(hit: WikiLinkHit): void {
+    armHover({ kind: 'note', hit, key: `note:${hit.from}:${hit.title}` });
+  }
+
+  function armUrlHover(hit: ExternalLinkHit): void {
+    armHover({ kind: 'url', hit, key: `url:${hit.from}:${hit.to}:${hit.url}` });
   }
 
   /**
@@ -698,6 +736,21 @@ function createEditorSession(props: Props, invalidate: () => void) {
       if (!coords || coords.inside < 0) return false;
       const current = kit.wikiLinkAt(v.state, coords.pos);
       return current !== null && current.from === hit.from && current.title === hit.title;
+    } catch {
+      // No layout (jsdom) — trust the armed hit.
+      return true;
+    }
+  }
+
+  /** Whether the pointer is still over the external link `hit` describes. */
+  function pointerStillOnUrl(hit: ExternalLinkHit): boolean {
+    const v = view;
+    if (!v) return true;
+    try {
+      const coords = v.posAtCoords({ left: lastPointer.x, top: lastPointer.y });
+      if (!coords || coords.inside < 0) return false;
+      const current = externalLinkAt(v.state, coords.pos);
+      return current !== null && current.url === hit.url;
     } catch {
       // No layout (jsdom) — trust the armed hit.
       return true;
@@ -733,7 +786,40 @@ function createEditorSession(props: Props, invalidate: () => void) {
     } catch {
       // No layout (jsdom): fall back to the pointer position.
     }
-    hover = { noteId, left, top };
+    hover = { kind: 'note', noteId, left, top };
+    publish();
+  }
+
+  /** Show the URL card below the external link (flipping above if needed). */
+  function showUrlHover(hit: ExternalLinkHit, token: number): void {
+    const v = view;
+    if (!v || token !== hoverToken) return;
+    if (!pointerStillOnUrl(hit)) return;
+    let left = lastPointer.x;
+    let top = lastPointer.y + 16;
+    let anchorTop: number | null = null;
+    try {
+      const start = v.coordsAtPos(hit.from);
+      const end = v.coordsAtPos(hit.to);
+      left = Math.min(start.left, end.left);
+      top = Math.max(start.bottom, end.bottom) + 6;
+      anchorTop = Math.min(start.top, end.top);
+    } catch {
+      // No layout (jsdom): fall back to the pointer position.
+    }
+    if (typeof window !== 'undefined') {
+      if (window.innerWidth > 0) {
+        left = Math.max(8, Math.min(left, window.innerWidth - URL_HOVER_CARD_WIDTH - 8));
+      }
+      if (window.innerHeight > 0 && top + URL_HOVER_CARD_HEIGHT > window.innerHeight) {
+        top =
+          anchorTop !== null
+            ? anchorTop - URL_HOVER_CARD_HEIGHT - 6
+            : window.innerHeight - URL_HOVER_CARD_HEIGHT - 8;
+        top = Math.max(8, top);
+      }
+    }
+    hover = { kind: 'url', url: hit.url, left, top };
     publish();
   }
 
@@ -747,8 +833,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
    */
   function hitTestHover(clientX: number, clientY: number): void {
     const v = view;
-    const kit = linkKit;
-    if (!v || !kit) return;
+    if (!v) return;
     let coords: { pos: number; inside: number } | null = null;
     try {
       coords = v.posAtCoords({ left: clientX, top: clientY });
@@ -756,9 +841,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
       // No layout engine (jsdom) — nothing to hover.
       return;
     }
-    const hit = coords && coords.inside >= 0 ? kit.wikiLinkAt(v.state, coords.pos) : null;
-    if (hit) {
-      armHover(hit);
+    const pos = coords && coords.inside >= 0 ? coords.pos : null;
+    // Wiki links stay plain text and keep priority for the note preview card.
+    const wikiHit = pos !== null && linkKit ? linkKit.wikiLinkAt(v.state, pos) : null;
+    if (wikiHit) {
+      armWikiHover(wikiHit);
+      return;
+    }
+    const urlHit = pos !== null ? externalLinkAt(v.state, pos) : null;
+    if (urlHit) {
+      armUrlHover(urlHit);
       return;
     }
     // Miss: start the close grace only when something is armed or showing, so
@@ -831,7 +923,17 @@ function createEditorSession(props: Props, invalidate: () => void) {
     publish();
     hoverKey = null;
     cancelHoverClose();
-    if (target) onopenlink?.(target.noteId);
+    if (target && target.kind === 'note') onopenlink?.(target.noteId);
+  }
+
+  /** Arrow button on the external-link card: open in the system browser. */
+  function openHoverUrl(url: string): void {
+    hover = null;
+    publish();
+    hoverKey = null;
+    cancelHoverOpen();
+    cancelHoverClose();
+    openUrl?.(url);
   }
 
   /** Insert a completion picked with the mouse (mousedown keeps focus). */
@@ -1304,6 +1406,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
           resolveAsset: (href) => assetResolver(href),
           openUrl,
         }),
+        // Rich-text paste: normalise external HTML fragments, then parse via
+        // the schema's parseDOM rules. Pure text paste still takes the plain
+        // path in ProseMirror. Copy HTML uses the default DOMSerializer built
+        // from each node/mark's toDOM; plain text gets readable leaf labels.
+        clipboardParser: createClipboardParser(editorSchema),
+        clipboardTextSerializer: clipboardText,
         handlePaste,
         handleDrop,
         // N95: convert Markdown triggers as they are typed (`# `, `- `, …).
@@ -1475,7 +1583,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       tagReady = false;
       slashController = null;
       slashMenu = { open: false, query: '', items: [], active: 0, anchor: null };
-      floatBar = { visible: false, left: 0, top: 0, active: {} };
+      floatBar = { visible: false, left: 0, top: 0, active: {}, disabled: {} };
       stopCollaboration();
       activeRoomKey = null;
       viewReady = false;
@@ -1830,8 +1938,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
             </span>
           </div>
         )}
-        {floatBar.visible && !readonly && <SelectionToolbar {...floatBar} oncommand={floatCommand} />}
-        {hover && HoverPreview && dbPath && (
+        {floatBar.visible && !readonly && (
+          <SelectionToolbar {...floatBar} oncommand={floatCommand} />
+        )}
+        {hover && hover.kind === 'note' && HoverPreview && dbPath && (
           <div
             className="znote-link-hover"
             style={{ left: hover.left, top: hover.top }}
@@ -1849,6 +1959,37 @@ function createEditorSession(props: Props, invalidate: () => void) {
             }}
           >
             <HoverPreview key={hover.noteId} dbPath={dbPath} noteId={hover.noteId} api={linkApi} />
+          </div>
+        )}
+        {hover && hover.kind === 'url' && (
+          <div
+            className="znote-link-hover znote-url-hover"
+            style={{ left: hover.left, top: hover.top }}
+            role="group"
+            aria-label="外部链接"
+            onMouseEnter={keepHoverOpen}
+            onMouseLeave={() => scheduleHoverClose()}
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            <div className="hover-card znote-url-card">
+              <span className="znote-url-text" role="tooltip">
+                {hover.url}
+              </span>
+              <button
+                type="button"
+                className="znote-url-open"
+                aria-label="在浏览器中打开"
+                title="在浏览器中打开"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (hover && hover.kind === 'url') openHoverUrl(hover.url);
+                }}
+              >
+                ↗
+              </button>
+            </div>
           </div>
         )}
         {linkRequest && (
