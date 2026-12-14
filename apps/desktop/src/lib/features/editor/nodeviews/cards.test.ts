@@ -135,6 +135,24 @@ describe('attachment card kinds', () => {
     expect(video?.getAttribute('src')).toBe('asset://localhost/C:/vault/assets/clip.mp4');
   });
 
+  it('renders a video imported under a content-hash name', () => {
+    // Docmost/folder imports store the bytes as `a-23de8590.mp4` but keep the
+    // link label `a.mp4`; the card must still be a player, not a file chip.
+    const node = attachment({
+      href: 'assets/a54917b7cad4cd88b7876327a1e6ed2e-23de8590.mp4',
+      filename: 'a54917b7cad4cd88b7876327a1e6ed2e.mp4',
+    });
+    const { dom } = view(node, { resolveAsset });
+
+    expect(dom.getAttribute('data-kind')).toBe('video');
+    const video = dom.querySelector('video');
+    expect(video).not.toBeNull();
+    expect(video?.hasAttribute('controls')).toBe(true);
+    expect(video?.getAttribute('src')).toBe(
+      'asset://localhost/C:/vault/assets/a54917b7cad4cd88b7876327a1e6ed2e-23de8590.mp4',
+    );
+  });
+
   it('falls back to a file chip for unknown kinds', () => {
     const node = attachment({
       href: 'assets/archive.zip',

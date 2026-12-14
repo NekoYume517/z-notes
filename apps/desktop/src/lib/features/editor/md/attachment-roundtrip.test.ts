@@ -289,6 +289,37 @@ describe('parsing attachment references', () => {
     expect(node.attrs.href).toBe('../a/assets/共享.pdf');
   });
 
+  it('recognises an imported attachment whose stored name carries a hash suffix', () => {
+    // The Docmost/folder importer stores `a.mp4` as `a-23de8590.mp4` but
+    // leaves the link label as `a.mp4`; the pair is still one attachment.
+    const doc = parseMarkdown(
+      '[a54917b7cad4cd88b7876327a1e6ed2e.mp4](assets/a54917b7cad4cd88b7876327a1e6ed2e-23de8590.mp4)\n',
+    );
+    const [node] = attachments(doc);
+    expect(node.type.name).toBe('attachment');
+    expect(node.attrs).toMatchObject({
+      href: 'assets/a54917b7cad4cd88b7876327a1e6ed2e-23de8590.mp4',
+      filename: 'a54917b7cad4cd88b7876327a1e6ed2e.mp4',
+      mime: '',
+    });
+  });
+
+  it('recognises a longer hash prefix and keeps the MIME title', () => {
+    const doc = parseMarkdown(
+      '[clip.mp4](assets/clip-0123456789abcdef0123456789abcdef.mp4 "video/mp4")\n',
+    );
+    const [node] = attachments(doc);
+    expect(node.attrs).toMatchObject({
+      filename: 'clip.mp4',
+      mime: 'video/mp4',
+    });
+  });
+
+  it('does not treat a hash-suffixed link with a human label as an attachment', () => {
+    const doc = parseMarkdown('[点击查看](assets/report-1a2b3c4d.pdf)\n');
+    expect(attachments(doc)).toHaveLength(0);
+  });
+
   it('leaves a plain link with a human label as a link', () => {
     const doc = parseMarkdown('[点击查看报告](assets/report.pdf)\n');
     const nodes = firstParagraph(doc);

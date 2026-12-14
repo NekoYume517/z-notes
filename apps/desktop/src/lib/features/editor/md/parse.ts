@@ -604,8 +604,9 @@ function convertInline(children: Token[] | null): PMNode[] {
  *
  * The markdown schema only models ordinary links, so a stored non-image
  * attachment (`[报告.pdf](assets/报告.pdf "application/pdf")`) arrives as a
- * link-wrapped text run. When the label is exactly the destination's file
- * name and the destination is a relative attachment path, the link *is* the
+ * link-wrapped text run. When the label matches the destination's file name —
+ * exactly, or after removing the content-hash suffix the importer appends —
+ * and the destination is a relative attachment path, the link *is* the
  * attachment: the run is replaced with one atom node carrying the metadata the
  * card needs. Anything else stays a normal link, so unknown syntax and
  * hand-written links are never rewritten.
@@ -634,8 +635,14 @@ function replacePlainLinkWithAttachment(
   const href = String(mark.attrs.href ?? '');
   // The display-width fragment (`#znotes-w=…`) is not part of the file name;
   // the href keeps it so a save writes the width back verbatim.
-  const filename = stripWidthRef(href).split(/[\\/]/).pop() ?? '';
-  if (label.length === 0 || filename !== label || !isAttachmentHref(href)) {
+  const storedName = stripWidthRef(href).split(/[\\/]/).pop() ?? '';
+  // The importer stores bytes as `<stem>-<content-hash>.<ext>` but leaves the
+  // link text as the user's original name, so the two differ by exactly that
+  // suffix. Recognising it is what makes an imported video/PDF a card; a
+  // hand-written link with an unrelated label still stays a link.
+  const labelMatches =
+    label === storedName || label === withoutContentSuffix(storedName);
+  if (label.length === 0 || !labelMatches || !isAttachmentHref(href)) {
     keep();
     return;
   }
@@ -643,11 +650,30 @@ function replacePlainLinkWithAttachment(
   out.push(
     mdSchema.nodes.attachment.create({
       href,
-      filename,
+      // Keep the author's label: the card should read `a.mp4`, not the stored
+      // `a-1a2b3c4d.mp4` the importer had to pick.
+      filename: label,
       mime: mimeFromTitle(title) ?? '',
       caption: captionFromTitle(title),
     }),
   );
+}
+
+/**
+ * Remove the content-hash suffix the attachment importer appends to new names.
+ *
+ * `import_attachment` stores `<stem>-<blake3 prefix>.<ext>` (8, 16 or 32 hex
+ * characters, see `pick_stored_name` in the core crate) so two different files
+ * with the same name can coexist, while the Markdown label keeps the original
+ * name. `a.mp4` vs `a-1a2b3c4d.mp4` is therefore the same attachment, and an
+ * imported video or PDF still becomes a card on reopen.
+ */
+function withoutContentSuffix(name: string): string {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  const stripped = stem.replace(/-[0-9a-f]{8,32}$/i, '');
+  return stripped === stem ? name : `${stripped}${ext}`;
 }
 
 /**
