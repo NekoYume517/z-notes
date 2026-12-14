@@ -1,6 +1,7 @@
 import { useState, useLayoutEffect, useReducer, type DragEvent, type MouseEvent } from 'react';
 import Glyph from '../../design/Glyph';
 import ContextMenu from '../../components/ContextMenu';
+import InlineRename from '../../components/InlineRename';
 import { usePrompt } from '../../components/usePrompt';
 import { useStore } from '../../stores/externalStore';
 import { parseMoveTarget } from '../../components/promptDialog';
@@ -56,6 +57,8 @@ function createTree(refresh: () => void) {
   let dragBadge = 0;
   let expandTimer: ReturnType<typeof setTimeout> | null = null;
   let menu: { x: number; y: number; ids: number[] } | null = null;
+  /** Row currently being renamed in place (null when not editing). */
+  let editingId: number | null = null;
   let showNotes = false;
   let visible: TreeEntryDto[] = [];
   let visibleIds: number[] = [];
@@ -328,6 +331,9 @@ function createTree(refresh: () => void) {
       (entry) => showNotes || entry.node.node_type === 'folder',
     );
     visibleIds = visible.map((entry) => entry.node.id);
+    if (editingId !== null && !visibleIds.includes(editingId)) {
+      editingId = null;
+    }
     selection = pruneSelection(selection, visibleIds);
     const selectedVisible = selectedInOrder(visibleIds, selection);
     const guides = guideColumns(visible);
@@ -345,6 +351,51 @@ function createTree(refresh: () => void) {
 
     function titleOf(id: number): string {
       return store.tree.find((entry) => entry.node.id === id)?.node.title ?? '未命名';
+    }
+
+    /** Put keyboard focus back on the row after an inline rename ends. */
+    function focusRowSoon(id: number): void {
+      const focus = () => {
+        if (editingId === id) {
+          return;
+        }
+        treeEl
+          ?.querySelector<HTMLButtonElement>(`[data-node="${id}"] .label`)
+          ?.focus();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(focus);
+      } else {
+        setTimeout(focus, 0);
+      }
+    }
+
+    /** Turn a row's label into the in-place rename input. */
+    function startRename(entry: TreeEntryDto): void {
+      editingId = entry.node.id;
+      refresh();
+    }
+
+    function cancelRename(id: number): void {
+      editingId = null;
+      refresh();
+      focusRowSoon(id);
+    }
+
+    function commitRename(id: number, title: string): void {
+      editingId = null;
+      refresh();
+      focusRowSoon(id);
+      void (async () => {
+        try {
+          await store.renameNode(id, title);
+          onmutate?.();
+        } catch (reason) {
+          store.error = reason instanceof Error ? reason.message : String(reason);
+        } finally {
+          refresh();
+        }
+      })();
     }
 
     function selectEntry(entry: TreeEntryDto, event: MouseEvent): void {
@@ -410,6 +461,18 @@ function createTree(refresh: () => void) {
         selection = selectAll(visibleIds);
         return;
       }
+      if (event.key === 'F2') {
+        const current = (event.target as HTMLElement).closest<HTMLElement>('[data-node]');
+        const fallbackId =
+          selection.selected.size === 1 ? [...selection.selected][0] : null;
+        const id = current ? Number(current.dataset.node) : (store.selectedNodeId ?? fallbackId);
+        const entry = id != null ? store.tree.find((row) => row.node.id === id) : undefined;
+        if (entry && visibleIds.includes(entry.node.id)) {
+          event.preventDefault();
+          startRename(entry);
+        }
+        return;
+      }
       if (event.key === 'Escape') {
         selection = clearSelection();
         store.selectNode(null);
@@ -432,21 +495,6 @@ function createTree(refresh: () => void) {
 
     function newFolder(): Promise<void> {
       return newFolderIn(parentId);
-    }
-
-    async function renameEntry(entry: TreeEntryDto): Promise<void> {
-      const kind = entry.node.node_type === 'folder' ? '文件夹' : '笔记';
-      const title = await askPrompt({
-        title: `重命名${kind}`,
-        label: '新名称',
-        initialValue: entry.node.title,
-        confirmLabel: '重命名',
-      });
-      if (title === null || title.trim() === '') {
-        return;
-      }
-      await store.renameNode(entry.node.id, title.trim());
-      onmutate?.();
     }
 
     /** Move a batch of rows under `parentId` (`null` = root). */
@@ -577,7 +625,19 @@ function createTree(refresh: () => void) {
           openEntry(entry);
           break;
         case 'rename':
-          await renameEntry(entry);
+          startRename(entry);
+          break;
+        case 'new-note':
+          if (entry.node.node_type === 'folder') {
+            if (collapsed.has(entry.node.id)) toggle(entry.node.id);
+            oncreate(entry.node.id);
+            refresh();
+          }
+          break;
+        case 'new-folder':
+          if (entry.node.node_type === 'folder') {
+            await newFolderIn(entry.node.id);
+          }
           break;
         case 'move':
           await moveIds(ids);
@@ -848,6 +908,7 @@ function createTree(refresh: () => void) {
               const dragging = dragIds.includes(node.id);
               const expanded = !collapsed.has(node.id);
               const chosen = rowSelected(entry.node.id);
+              const editing = editingId === node.id;
               const context = (event: MouseEvent) => {
                 openMenu(entry, event);
                 refresh();
@@ -860,16 +921,37 @@ function createTree(refresh: () => void) {
                   aria-level={depth + 1}
                   aria-expanded={folder ? expanded : undefined}
                   aria-selected={chosen}
-                  draggable
+                  draggable={!editing}
                   className={[
                     'row',
+                    editing && 'editing',
                     dragging && 'dragging',
                     dragOver?.targetId === node.id && 'drop-' + dragOver.zone,
                   ]
                     .filter(Boolean)
                     .join(' ')}
                   style={{ paddingLeft: depth * 18, transform: dragTransform(entry.node.id) }}
+                  onContextMenu={(e) => {
+                    if ((e.target as HTMLElement).closest('input')) {
+                      return;
+                    }
+                    context(e);
+                  }}
+                  onDoubleClick={(e) => {
+                    if (editing) {
+                      return;
+                    }
+                    if ((e.target as HTMLElement).closest('.actions, .toggle, input')) {
+                      return;
+                    }
+                    e.preventDefault();
+                    startRename(entry);
+                  }}
                   onDragStart={(e) => {
+                    if (editing) {
+                      e.preventDefault();
+                      return;
+                    }
                     onDragStart(entry, e);
                     refresh();
                   }}
@@ -906,19 +988,33 @@ function createTree(refresh: () => void) {
                   ) : (
                     <span className="toggle-spacer" />
                   )}
-                  <button
-                    className={'label' + (chosen ? ' selected' : '')}
-                    onClick={(e) => {
-                      selectEntry(entry, e);
-                      refresh();
-                    }}
-                    onContextMenu={context}
-                  >
-                    <span className="icon" aria-hidden="true">
-                      <Glyph name={folder ? 'folder' : 'file'} size={16} />
-                    </span>
-                    <span className="title">{node.title || '未命名'}</span>
-                  </button>
+                  {editing ? (
+                    <div className={'label editing' + (chosen ? ' selected' : '')}>
+                      <span className="icon" aria-hidden="true">
+                        <Glyph name={folder ? 'folder' : 'file'} size={16} />
+                      </span>
+                      <InlineRename
+                        key={node.id}
+                        initialValue={node.title || '未命名'}
+                        ariaLabel={`重命名${folder ? '文件夹' : '笔记'}「${node.title || '未命名'}」`}
+                        onCommit={(title) => commitRename(node.id, title)}
+                        onCancel={() => cancelRename(node.id)}
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      className={'label' + (chosen ? ' selected' : '')}
+                      onClick={(e) => {
+                        selectEntry(entry, e);
+                        refresh();
+                      }}
+                    >
+                      <span className="icon" aria-hidden="true">
+                        <Glyph name={folder ? 'folder' : 'file'} size={16} />
+                      </span>
+                      <span className="title">{node.title || '未命名'}</span>
+                    </button>
+                  )}
                   <span className="actions">
                     {folder && (
                       <>

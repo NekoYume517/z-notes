@@ -663,6 +663,11 @@
     color: var(--color-danger);
   }
 
+  .save-actions .save-abandon:is(:hover, :active) {
+    background: var(--color-danger-soft);
+    color: var(--color-danger);
+  }
+
   .save-actions button:hover {
     background: var(--color-surface-muted);
   }
@@ -1061,6 +1066,12 @@
   /* N64: the destructive confirmation reads as destructive. */
   .close-dialog-button[data-choice='abandon'] {
     border-color: var(--color-danger);
+    color: var(--color-danger);
+  }
+
+  .close-dialog-button[data-choice='abandon']:is(:hover, :active) {
+    border-color: var(--color-danger);
+    background: var(--color-danger-soft);
     color: var(--color-danger);
   }
 

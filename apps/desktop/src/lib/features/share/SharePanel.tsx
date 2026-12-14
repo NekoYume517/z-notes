@@ -163,9 +163,9 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
               void update(id, seconds === null ? { neverExpires: true } : { expiresInSecs: seconds });
             }}><option value="">修改有效期…</option>{options}</select>
             {pending === id ? <>
-              <button disabled={!!busy} onClick={() => void update(id)}>确认撤销</button>
+              <button className="danger" disabled={!!busy} onClick={() => void update(id)}>确认撤销</button>
               <button onClick={() => setPending('')}>取消</button>
-            </> : <button disabled={!!busy} onClick={() => setPending(id)}>撤销</button>}
+            </> : <button className="danger" disabled={!!busy} onClick={() => setPending(id)}>撤销</button>}
           </div>}
         </article>;
       })}

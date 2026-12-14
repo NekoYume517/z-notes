@@ -341,4 +341,18 @@ describe('Dialog value contract', () => {
 
     expect(h.cancels).toHaveLength(1);
   });
+
+  it('marks a destructive confirmation button with the danger class', () => {
+    const h = mountDialog({ title: '删除？', confirmLabel: '删除', danger: true });
+    cleanup = h.destroy;
+
+    expect(h.confirmButton().classList.contains('danger')).toBe(true);
+  });
+
+  it('leaves non-destructive prompt confirm buttons unmarked', () => {
+    const h = mountDialog({ title: '重命名', initialValue: '旧名', confirmLabel: '重命名' });
+    cleanup = h.destroy;
+
+    expect(h.confirmButton().classList.contains('danger')).toBe(false);
+  });
 });

@@ -179,6 +179,26 @@ describe('NoteList multi-select / menu / drag wiring', () => {
     expect(source).toContain('onDrop');
   });
 
+  it('opens the context menu from the whole row, not only the item button', () => {
+    expect(source).toMatch(/<div className="row"[\s\S]*?onContextMenu=/);
+    expect(source).toContain("closest('input')");
+  });
+
+  it('renames in place on double-click, F2 and the menu without a prompt', () => {
+    expect(source).toContain("import InlineRename from '../../components/InlineRename'");
+    expect(source).toContain('onDoubleClick={');
+    expect(source).toContain('startRename(note)');
+    expect(source).toContain("event.key === 'F2'");
+    expect(source).toContain('store.renameNode(note.id, title)');
+    expect(source).not.toContain("title: '重命名笔记'");
+  });
+
+  it('keeps the batch delete button in the danger colour', () => {
+    const css = readFileSync(resolve(here, 'NoteList.css'), 'utf8');
+    expect(source).toContain('className="danger"');
+    expect(css).toContain('var(--color-danger)');
+  });
+
   it('prunes the selection when the visible page changes', () => {
     // Filter/page changes narrow the visible ids; ids that dropped out must not
     // linger in the selection (otherwise the batch count overstates and batch

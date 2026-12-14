@@ -8,3 +8,6 @@
 .tags-panel :is(li,header) button:hover { background: var(--bg-selected); }
 .tags-panel header button:first-child { background: var(--accent); color: var(--on-accent); }
 .tags-panel :is(p,li button) { color: var(--text-muted); font-size: 13px; }
+.tags-panel [role="alert"] { color: var(--color-danger); }
+.tags-panel li button.danger,
+.tags-panel li button.danger:is(:hover, :active) { background: var(--color-danger-soft); color: var(--color-danger); }

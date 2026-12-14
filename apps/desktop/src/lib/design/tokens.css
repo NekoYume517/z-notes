@@ -136,6 +136,7 @@
   --color-focus-ring: var(--accent);
 
   --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
   --color-success: var(--success);
   --color-warning: var(--warning);
 
@@ -218,7 +219,10 @@ html[data-theme='light'] {
   --data-pink: #636363;
   --success: #393939;
   --warning: #444444;
-  --danger: #101010;
+  /* Product requirement: destructive actions read as red text, not a neutral
+     gray. --danger-soft is the matching pale red wash for active/hover states
+     and danger buttons so the red text keeps AA contrast. */
+  --danger: #c62828;
   --accent-soft: #e1e1e1;
   /* Text-selection highlight: a soft, slightly desaturated blue that stays
      clearly visible on the light canvas without glaring like a pure accent. */
@@ -227,7 +231,7 @@ html[data-theme='light'] {
   --data-pink-soft: #eeeeee;
   --success-soft: #efefef;
   --warning-soft: #eaeaea;
-  --danger-soft: #e1e1e1;
+  --danger-soft: #fbeaea;
   --glass-bg: rgb(255 255 255 / 90%);
   --scrim: rgb(0 0 0 / 30%);
   --heat-1: #eaeaea;
@@ -256,7 +260,9 @@ html[data-theme='dark'] {
   --data-pink: #bdbdbd;
   --success: #d5d5d5;
   --warning: #dedede;
-  --danger: #ffffff;
+  /* Product requirement: destructive actions read as soft red text in dark
+     mode too; --danger-soft keeps the red readable behind active/hover states. */
+  --danger: #f87171;
   --accent-soft: #363636;
   /* Text-selection highlight for the dark canvas: muted slate blue, visible
      against #171717 yet gentle on the eyes. */
@@ -265,7 +271,7 @@ html[data-theme='dark'] {
   --data-pink-soft: #292929;
   --success-soft: #303030;
   --warning-soft: #343434;
-  --danger-soft: #404040;
+  --danger-soft: #3a1f1f;
   --glass-bg: rgb(30 30 30 / 90%);
   --scrim: rgb(0 0 0 / 55%);
   --heat-1: #323232;

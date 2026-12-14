@@ -180,10 +180,14 @@ describe('prompt call sites', () => {
     const [explorer, notelist, editor, tags] = files.map((file) =>
       readFileSync(file, 'utf8'),
     );
-    // Explorer: new folder / rename / move / batch tag, plus the
-    // `askConfirm` helper's `confirmLabel` parameter (N22 added batch prompts).
-    expect(explorer.match(/confirmLabel:/g)?.length).toBe(4);
-    expect(notelist.match(/confirmLabel:/g)?.length).toBe(3);
+    // Explorer: new folder / move / batch tag, plus the `askConfirm` helper's
+    // `confirmLabel` parameter (N22 added batch prompts). Renames are now in
+    // place, so they no longer open a prompt dialog.
+    expect(explorer.match(/confirmLabel:/g)?.length).toBe(3);
+    expect(explorer).not.toContain('重命名${kind}');
+    // NoteList: move / tag; rename is inline now as well.
+    expect(notelist.match(/confirmLabel:/g)?.length).toBe(2);
+    expect(notelist).not.toContain("title: '重命名笔记'");
     expect(notelist).toContain("移入回收站？', '删除'");
     // Editor: link insert prompt, plus the comment publish prompt added by N87.
     expect(editor.match(/confirmLabel:/g)?.length).toBe(2);

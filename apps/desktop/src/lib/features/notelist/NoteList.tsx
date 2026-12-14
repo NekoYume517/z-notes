@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import ContextMenu from '../../components/ContextMenu';
+import InlineRename from '../../components/InlineRename';
 import { usePrompt } from '../../components/usePrompt';
 import { parseMoveTarget } from '../../components/promptDialog';
 import Glyph from '../../design/Glyph';
@@ -29,6 +30,7 @@ export default function NoteList({ store, onselect }: Props) {
   const [viewportHeight, setHeight] = useState(0);
   const [selection, setSelection] = useState(createSelection);
   const [menu, setMenu] = useState<{ x: number; y: number; ids: number[] }>();
+  const [renamingId, setRenamingId] = useState<number | null>(null);
   const [hint, setHint] = useState<{ id: number; zone: 'before' | 'after' }>();
   const drag = useRef<number | null>(null);
   const [error, setError] = useState('');
@@ -58,6 +60,7 @@ export default function NoteList({ store, onselect }: Props) {
     viewport.current!.scrollTop = 0;
     setTop(0);
     setMenu(undefined);
+    setRenamingId(null);
     setSelection(clearSelection());
   }, [store.folderId, store.filterNoteIds, store.sort, store.desc]);
 
@@ -90,9 +93,18 @@ export default function NoteList({ store, onselect }: Props) {
   }
 
   function handleListKeydown(event: KeyboardEvent) {
+    if (event.nativeEvent.isComposing) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
       event.preventDefault();
       setSelection(selectAllNotes(listNotes));
+      return;
+    }
+    if (event.key === 'F2') {
+      const note = listNotes.find((item) => item.id === store.selectedNoteId);
+      if (note) {
+        event.preventDefault();
+        startRename(note);
+      }
       return;
     }
     if (event.key === 'Escape') {
@@ -145,6 +157,28 @@ export default function NoteList({ store, onselect }: Props) {
     setSelection(clearSelection());
   }
 
+  function focusRowSoon(id: number): void {
+    const focus = () => document.getElementById('note-option-' + id)?.focus();
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
+    else setTimeout(focus, 0);
+  }
+
+  function startRename(note: NoteSummaryDto) {
+    setMenu(undefined);
+    setRenamingId(note.id);
+  }
+
+  function cancelRename(id: number) {
+    setRenamingId(null);
+    focusRowSoon(id);
+  }
+
+  function commitRename(note: NoteSummaryDto, title: string) {
+    setRenamingId(null);
+    focusRowSoon(note.id);
+    void run(async () => { await store.renameNode(note.id, title); });
+  }
+
   function openMenu(note: NoteSummaryDto, event: MouseEvent) {
     event.preventDefault();
     const group = selection.selected.has(note.id);
@@ -163,11 +197,9 @@ export default function NoteList({ store, onselect }: Props) {
     if (!note) return;
     switch (action) {
       case 'open': return select(note);
-      case 'rename': {
-        const title = (await askPrompt({ title: '重命名笔记', label: '新标题', initialValue: note.title, confirmLabel: '重命名' }))?.trim();
-        if (title) await store.renameNode(note.id, title);
+      case 'rename':
+        startRename(note);
         break;
-      }
       case 'move': return moveIds(ids);
       case 'delete': return deleteIds(ids);
       case 'copy-link': {
@@ -225,32 +257,61 @@ export default function NoteList({ store, onselect }: Props) {
         `当前已加载 ${store.notes.length} 条无匹配，可加载更多` : store.filterActive ? '没有匹配此标签的笔记' : '暂无笔记'}</p> :
         <div role="listbox" aria-label="笔记列表" aria-multiselectable="true" aria-activedescendant={activeDescendant}
           tabIndex={0} onKeyDown={handleListKeydown} style={{ position: 'relative', height: win.totalHeight }}>
-          {visible.map((note, offset) => <div className="row" key={note.id}
-            style={{ top: (win.start + offset) * ROW_HEIGHT, height: ROW_HEIGHT }}
-            draggable data-drop={hint?.id === note.id ? hint.zone : undefined}
-            onDragStart={event => {
-              drag.current = note.id;
-              event.dataTransfer.effectAllowed = 'move';
-              event.dataTransfer.setData('text/plain', String(note.id));
-            }}
-            onDragEnd={() => { drag.current = null; setHint(undefined); }}
-            onDragOver={event => {
-              if (drag.current === null || drag.current === note.id) return;
-              event.preventDefault();
-              const box = event.currentTarget.getBoundingClientRect();
-              setHint({ id: note.id, zone: event.clientY < box.top + box.height / 2 ? 'before' : 'after' });
-            }}
-            onDrop={event => { event.preventDefault(); void run(() => drop(note)); }}>
-            <button className="item" role="option" id={'note-option-' + note.id} aria-selected={rowSelected(note.id)}
-              onClick={event => select(note, event)} onContextMenu={event => openMenu(note, event)}>
+          {visible.map((note, offset) => {
+            const editing = renamingId === note.id;
+            const meta = <>
               <Glyph name="file" size={16} />
-              <strong>{note.title || '未命名'}</strong>
               <span>{note.parent_id == null ? '根目录' : folderNames.get(note.parent_id)}</span>
               <time>{(store.sort === 'created' ? note.created_at : note.updated_at).slice(0, 10)}</time>
-            </button>
-            <button className="note-actions" aria-haspopup="menu" aria-label={'更多操作：' + (note.title || '未命名')}
-              onClick={event => openMenu(note, event)}><Glyph name="more" /></button>
-          </div>)}
+            </>;
+            return <div className="row" key={note.id}
+              style={{ top: (win.start + offset) * ROW_HEIGHT, height: ROW_HEIGHT }}
+              draggable={!editing} data-drop={hint?.id === note.id ? hint.zone : undefined}
+              onContextMenu={event => {
+                if ((event.target as HTMLElement).closest('input')) return;
+                openMenu(note, event);
+              }}
+              onDragStart={event => {
+                if (editing) { event.preventDefault(); return; }
+                drag.current = note.id;
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('text/plain', String(note.id));
+              }}
+              onDragEnd={() => { drag.current = null; setHint(undefined); }}
+              onDragOver={event => {
+                if (drag.current === null || drag.current === note.id) return;
+                event.preventDefault();
+                const box = event.currentTarget.getBoundingClientRect();
+                setHint({ id: note.id, zone: event.clientY < box.top + box.height / 2 ? 'before' : 'after' });
+              }}
+              onDrop={event => { event.preventDefault(); void run(() => drop(note)); }}>
+              {editing ? (
+                <div className="item editing" role="option" id={'note-option-' + note.id} aria-selected={rowSelected(note.id)}>
+                  <Glyph name="file" size={16} />
+                  <InlineRename key={note.id}
+                    initialValue={note.title || '未命名'}
+                    ariaLabel={'重命名笔记「' + (note.title || '未命名') + '」'}
+                    onCommit={title => commitRename(note, title)}
+                    onCancel={() => cancelRename(note.id)} />
+                  {meta}
+                </div>
+              ) : (
+                <button className="item" role="option" id={'note-option-' + note.id} aria-selected={rowSelected(note.id)}
+                  onClick={event => select(note, event)}>
+                  <Glyph name="file" size={16} />
+                  <strong onDoubleClick={event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    startRename(note);
+                  }}>{note.title || '未命名'}</strong>
+                  <span>{note.parent_id == null ? '根目录' : folderNames.get(note.parent_id)}</span>
+                  <time>{(store.sort === 'created' ? note.created_at : note.updated_at).slice(0, 10)}</time>
+                </button>
+              )}
+              <button className="note-actions" aria-haspopup="menu" aria-label={'更多操作：' + (note.title || '未命名')}
+                onClick={event => openMenu(note, event)}><Glyph name="more" /></button>
+            </div>;
+          })}
         </div>}
       {store.loadingNotes && <p role="status">加载中…</p>}
     </div>

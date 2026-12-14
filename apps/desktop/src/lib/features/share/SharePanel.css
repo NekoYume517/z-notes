@@ -14,3 +14,6 @@
 .share-panel .share-link { width: 100%; background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: 8px; }
 .share-panel button.issue-link { color: var(--on-accent); background: var(--accent); }
 .share-panel button:hover,.share-trigger:hover { box-shadow: 0 0 0 1px var(--border-strong); }
+.share-panel button.danger,
+.share-panel button.danger:is(:hover, :active) { color: var(--color-danger); border-color: var(--color-danger); }
+.share-panel button.danger:is(:hover, :active) { background: var(--color-danger-soft); }

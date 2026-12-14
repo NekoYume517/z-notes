@@ -26,7 +26,8 @@
 .settings-page button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
 .settings-page button.settings-primary { color: var(--on-accent); background: var(--accent); padding-inline: 24px; }
 .settings-page button.settings-primary:hover { filter: brightness(1.1); }
-.settings-page button.settings-danger { color: var(--color-danger, #d34242); }
+.settings-page button.settings-danger,
+.settings-page button.settings-danger:is(:hover, :active) { color: var(--color-danger, #d34242); }
 .settings-page button:disabled { opacity: .55; cursor: default; }
 .settings-page section:not([hidden]), .settings-page dialog {
   padding: clamp(16px, 3vw, 28px); border: 1px solid var(--border);

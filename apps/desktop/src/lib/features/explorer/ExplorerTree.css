@@ -40,15 +40,17 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .batch-bar button.danger {
-    color: var(--color-danger, #c0392b);
+  .batch-bar button.danger,
+  .batch-bar button.danger:is(:hover, :active) {
+    background: var(--color-danger-soft);
+    color: var(--color-danger);
   }
 
   .error {
     flex: none;
     margin: 0;
     padding: 0 var(--space-2);
-    color: var(--color-danger, #c0392b);
+    color: var(--color-danger);
     font-size: var(--text-xs);
   }
 
@@ -286,6 +288,24 @@
 
   .label.selected {
     background: var(--color-accent-soft);
+  }
+
+  .label.editing {
+    cursor: default;
+    padding-inline-end: 6px;
+  }
+
+  .label .inline-rename-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: auto;
+    padding: 1px 5px;
+    font-size: inherit;
+  }
+
+  .row.editing .actions {
+    opacity: 0;
+    pointer-events: none;
   }
 
   .title {

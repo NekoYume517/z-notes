@@ -6,3 +6,6 @@
 .trash-page header input,.trash-page :is(header,li,p)>button { background: var(--bg); border: 1px solid var(--border); padding: 9px 12px; border-radius: 9px; white-space: nowrap; }
 .trash-page button:enabled:hover { background: var(--bg-selected); }
 .trash-page button:disabled { opacity: .5; }
+.trash-page [role="alert"] { color: var(--color-danger); }
+.trash-page button.danger,
+.trash-page button.danger:enabled:is(:hover, :active) { background: var(--color-danger-soft); color: var(--color-danger); }

@@ -127,6 +127,25 @@ describe('ExplorerTree context menu and drag', () => {
     expect(source).toContain('openMenu(entry, event)');
   });
 
+  it('opens the context menu from the whole row, not only the label', () => {
+    expect(source).toMatch(/<li[\s\S]*?onContextMenu=/);
+    expect(source).toContain("closest('input')");
+    expect(source).toContain('oncreate(entry.node.id)');
+    expect(source).toContain('newFolderIn(entry.node.id)');
+    expect(source).toContain("case 'new-note':");
+    expect(source).toContain("case 'new-folder':");
+  });
+
+  it('renames in place on double-click, F2 and the context menu without a prompt', () => {
+    expect(source).toContain("import InlineRename from '../../components/InlineRename'");
+    expect(source).toContain('onDoubleClick={');
+    expect(source).toContain('startRename(entry)');
+    expect(source).toContain("event.key === 'F2'");
+    expect(source).toContain('store.renameNode(id, title)');
+    expect(source).toContain('onmutate?.()');
+    expect(source).not.toContain('renameEntry(');
+  });
+
   it('plans drops with the canMove-backed dnd helper', () => {
     expect(source).toContain('planBatchDrop(store.tree, roots');
     expect(source).toContain('onDragStart=');

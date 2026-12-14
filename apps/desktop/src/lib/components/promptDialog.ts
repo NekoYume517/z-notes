@@ -50,6 +50,8 @@ export interface PromptDialogConfig {
   /** The imperative action, e.g. 「重命名」 — never a bare 「确定」. */
   confirmLabel?: string;
   cancelLabel?: string;
+  /** Destructive confirmation: render the confirm button in the danger colour. */
+  danger?: boolean;
   placeholder?: string;
   /** Secondary explanation under the field (also exposed via `aria-describedby`). */
   hint?: string;
@@ -72,6 +74,7 @@ export interface ResolvedPromptConfig {
   initialValue: string;
   confirmLabel: string;
   cancelLabel: string;
+  danger: boolean;
   placeholder: string | null;
   hint: string | null;
   options: PromptOption[] | null;
@@ -126,6 +129,7 @@ export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptC
     initialValue,
     confirmLabel: config.confirmLabel ?? DEFAULT_CONFIRM_LABEL,
     cancelLabel: config.cancelLabel ?? DEFAULT_CANCEL_LABEL,
+    danger: config.danger ?? false,
     placeholder: config.placeholder ?? null,
     hint: config.hint ?? null,
     options,

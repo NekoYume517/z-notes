@@ -17,24 +17,41 @@ const note: MenuNode = { id: 1, title: '项目计划', nodeType: 'note' };
 const folder: MenuNode = { id: 2, title: '工作', nodeType: 'folder' };
 
 describe('single-row menu items', () => {
-  it('offers open / rename / move / delete / copy-link for a note', () => {
+  it('offers open / rename / move / copy-link / delete for a note', () => {
     const items = buildSingleMenuItems(note);
     expect(items.map((item) => item.id)).toEqual([
       'open',
       'rename',
       'move',
-      'delete',
       'copy-link',
+      'delete',
     ]);
     const copy = items.find((item) => item.id === 'copy-link');
     expect(copy?.disabled).toBe(false);
     const del = items.find((item) => item.id === 'delete');
     expect(del?.danger).toBe(true);
+    expect(del?.shortcut).toBe('Del');
+    expect(del).toBe(items[items.length - 1]);
   });
 
-  it('disables copy-link for a folder', () => {
-    const copy = buildSingleMenuItems(folder).find((item) => item.id === 'copy-link');
+  it('offers new note / new folder / rename / move / copy-link / delete for a folder', () => {
+    const items = buildSingleMenuItems(folder);
+    expect(items.map((item) => item.id)).toEqual([
+      'new-note',
+      'new-folder',
+      'rename',
+      'move',
+      'copy-link',
+      'delete',
+    ]);
+    expect(items.find((item) => item.id === 'new-note')?.label).toBe('新建笔记');
+    expect(items.find((item) => item.id === 'new-folder')?.label).toBe('新建文件夹');
+    expect(items.find((item) => item.id === 'rename')?.shortcut).toBe('F2');
+    const copy = items.find((item) => item.id === 'copy-link');
     expect(copy?.disabled).toBe(true);
+    const del = items.find((item) => item.id === 'delete');
+    expect(del?.danger).toBe(true);
+    expect(del).toBe(items[items.length - 1]);
   });
 });
 

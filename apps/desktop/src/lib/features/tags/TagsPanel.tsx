@@ -90,7 +90,7 @@ export default function TagsPanel({ dbPath, noteId, onfilter }: Props) {
           <div>
             {noteId != null && <button onClick={() => action('assign', path)}>标记</button>}
             <button onClick={() => action('rename', path)}>改名</button>
-            <button onClick={() => action('delete', path)}>删除</button>
+            <button className="danger" onClick={() => action('delete', path)}>删除</button>
           </div>
         </li>)}</ul>}
     {dialog}

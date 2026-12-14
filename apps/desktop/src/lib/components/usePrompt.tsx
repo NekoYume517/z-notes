@@ -21,7 +21,9 @@ export function usePrompt() {
   }
 
   async function askConfirm(message: string, confirmLabel: string) {
-    return isConfirmed(await askPrompt(buildConfirmConfig(message, confirmLabel)));
+    // Every confirmation asked through this helper guards a destructive action
+    // (delete / purge), so its confirm button reads as danger.
+    return isConfirmed(await askPrompt(buildConfirmConfig(message, confirmLabel, '取消', true)));
   }
 
   function settlePrompt(value: string | null) {

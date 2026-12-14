@@ -62,7 +62,7 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
       : '删除的笔记会在这里保留 ' + retentionDays + ' 天，恢复时保持原路径。'}</p>
     <header>
       <input type="search" placeholder="筛选标题或原路径" aria-label="筛选回收站" value={query} onChange={e => setQuery(e.target.value)} />
-      <button disabled={!!busy || !entries.length} onClick={purge}>{busy === 'purging' ? '正在清理…' : '清理过期内容'}</button>
+      <button className="danger" disabled={!!busy || !entries.length} onClick={purge}>{busy === 'purging' ? '正在清理…' : '清理过期内容'}</button>
     </header>
     {error && <p role="alert">{error} <button onClick={() => reload(n => n + 1)}>重试</button></p>}
     {busy === 'loading' ? <p role="status">正在读取回收站…</p> : !visible.length && !error ?

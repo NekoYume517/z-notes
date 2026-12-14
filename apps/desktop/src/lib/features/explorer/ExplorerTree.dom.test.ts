@@ -1,0 +1,337 @@
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type {
+  NodeDto,
+  NoteDto,
+  NotePageDto,
+  NoteSummaryDto,
+  TreeEntryDto,
+} from '../../ipc/bindings';
+import { NotesStore } from '../../stores/notes';
+import ExplorerTree from './ExplorerTree';
+import type { ExplorerApi } from './treeApi';
+
+function node(
+  id: number,
+  parentId: number | null,
+  nodeType: string,
+  title: string,
+): NodeDto {
+  return {
+    id,
+    uid: `uid-${id}`,
+    parent_id: parentId,
+    node_type: nodeType,
+    title,
+    icon: null,
+    sort: 0,
+    created_at: '2024-01-01T00:00:00.000Z',
+    updated_at: '2024-01-01T00:00:00.000Z',
+    deleted: false,
+  };
+}
+
+function entry(
+  id: number,
+  parentId: number | null,
+  nodeType: string,
+  title: string,
+  depth = 0,
+): TreeEntryDto {
+  return { node: node(id, parentId, nodeType, title), depth };
+}
+
+function summary(id: number, title: string): NoteSummaryDto {
+  return {
+    id,
+    uid: `uid-${id}`,
+    parent_id: null,
+    title,
+    sort: 0,
+    created_at: '2024-01-01T00:00:00.000Z',
+    updated_at: '2024-01-02T00:00:00.000Z',
+  };
+}
+
+function noteDto(id: number, title: string): NoteDto {
+  return { node: node(id, null, 'note', title), blocks: [] };
+}
+
+function initialTree(): TreeEntryDto[] {
+  return [
+    entry(1, null, 'folder', '工作'),
+    entry(2, null, 'note', '子笔记'),
+    entry(3, null, 'folder', '归档'),
+  ];
+}
+
+interface Harness {
+  target: HTMLElement;
+  store: NotesStore;
+  spies: {
+    listTree: ReturnType<typeof vi.fn>;
+    renameNode: ReturnType<typeof vi.fn>;
+    onfolder: ReturnType<typeof vi.fn>;
+    oncreate: ReturnType<typeof vi.fn>;
+    onselectnote: ReturnType<typeof vi.fn>;
+    onmutate: ReturnType<typeof vi.fn>;
+  };
+  destroy: () => void;
+}
+
+let cleanup: (() => void) | null = null;
+
+afterEach(() => {
+  cleanup?.();
+  cleanup = null;
+  document.body.innerHTML = '';
+});
+
+function mount(options: { selectedNodeId?: number | null } = {}): Harness {
+  let tree = initialTree();
+  const listTree = vi.fn(async () => tree.map((row) => ({ ...row, node: { ...row.node } })));
+  const renameNode = vi.fn(async (_db: string, id: number, title: string) => {
+    tree = tree.map((row) =>
+      row.node.id === id ? { ...row, node: { ...row.node, title } } : row,
+    );
+    return tree.find((row) => row.node.id === id)!.node;
+  });
+  const createNode = vi.fn(async (_db: string, parentId: number | null, nodeType: string, title: string) =>
+    node(99, parentId, nodeType, title),
+  );
+  const api: ExplorerApi = {
+    listTree,
+    createNode,
+    renameNode,
+    moveNode: async (_db, id, newParentId) => node(id, newParentId, 'folder', 'x'),
+    reorderNode: async (_db, id, newSort) => node(id, null, 'folder', `sort-${newSort}`),
+    deleteNode: async () => true,
+    createNote: async (_db, _parentId, title) => noteDto(20, title),
+    getNote: async (_db, id) => noteDto(id, 'Loaded'),
+    updateNoteTitle: async (_db, id, title) => noteDto(id, title),
+    listNotes: async (): Promise<NotePageDto> => ({
+      notes: [summary(2, '子笔记')],
+      next_cursor: null,
+      has_more: false,
+    }),
+  };
+  const store = new NotesStore(api);
+  store.dbPath = 'db';
+  store.tree = tree.map((row) => ({ ...row, node: { ...row.node } }));
+  store.selectedNodeId = options.selectedNodeId ?? null;
+  const onfolder = vi.fn();
+  const oncreate = vi.fn();
+  const onselectnote = vi.fn();
+  const onmutate = vi.fn();
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const root = createRoot(target);
+  flushSync(() =>
+    root.render(
+      createElement(ExplorerTree, {
+        store,
+        onfolder,
+        oncreate,
+        onselectnote,
+        onmutate,
+      }),
+    ),
+  );
+  const destroy = () => {
+    root.unmount();
+    target.remove();
+  };
+  cleanup = destroy;
+  return {
+    target,
+    store,
+    spies: { listTree, renameNode, onfolder, oncreate, onselectnote, onmutate },
+    destroy,
+  };
+}
+
+const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+
+function type(input: HTMLInputElement, value: string): void {
+  flushSync(() => {
+    setNativeValue.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function dblclick(element: Element): void {
+  flushSync(() =>
+    element.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true })),
+  );
+}
+
+function contextmenu(element: Element, x = 40, y = 60): void {
+  flushSync(() =>
+    element.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x, clientY: y }),
+    ),
+  );
+}
+
+function keydown(element: Element, key: string, init: KeyboardEventInit = {}): void {
+  flushSync(() =>
+    element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })),
+  );
+}
+
+function click(element: Element): void {
+  flushSync(() => (element as HTMLElement).click());
+}
+
+function menuItems(target: HTMLElement): HTMLButtonElement[] {
+  return Array.from(target.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+}
+
+function inputFor(target: HTMLElement, id: number): HTMLInputElement | null {
+  return target.querySelector<HTMLInputElement>(`[data-node="${id}"] input.inline-rename-input`);
+}
+
+describe('ExplorerTree inline rename', () => {
+  it('turns a double-clicked folder into an input and renames on Enter', async () => {
+    const h = mount();
+    const label = h.target.querySelector('[data-node="1"] .label')!;
+    dblclick(label);
+
+    const input = inputFor(h.target, 1);
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe('工作');
+    expect(document.activeElement).toBe(input);
+    expect(input!.selectionStart).toBe(0);
+    expect(input!.selectionEnd).toBe(2);
+    expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+
+    type(input!, '项目');
+    keydown(input!, 'Enter');
+
+    expect(inputFor(h.target, 1)).toBeNull();
+    await vi.waitFor(() => {
+      expect(h.spies.renameNode).toHaveBeenCalledWith('db', 1, '项目');
+    });
+    await vi.waitFor(() => {
+      expect(h.target.querySelector('[data-node="1"] .title')?.textContent).toBe('项目');
+      expect(h.spies.onmutate).toHaveBeenCalled();
+    });
+  });
+
+  it('also renames a note row in place when the tree shows notes', () => {
+    const h = mount();
+    click(h.target.querySelector('.toolbar .root')!);
+    dblclick(h.target.querySelector('[data-node="2"] .label')!);
+    const input = inputFor(h.target, 2);
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe('子笔记');
+  });
+
+  it('cancels on Escape and restores the original title', () => {
+    const h = mount();
+    dblclick(h.target.querySelector('[data-node="1"]')!);
+    const input = inputFor(h.target, 1)!;
+    type(input, '不要了');
+    keydown(input, 'Escape');
+
+    expect(inputFor(h.target, 1)).toBeNull();
+    expect(h.spies.renameNode).not.toHaveBeenCalled();
+    expect(h.target.querySelector('[data-node="1"] .title')?.textContent).toBe('工作');
+    expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('commits on blur (focus leaving the input)', async () => {
+    const h = mount();
+    dblclick(h.target.querySelector('[data-node="1"] .label')!);
+    const input = inputFor(h.target, 1)!;
+    type(input, '改名');
+    flushSync(() => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+
+    await vi.waitFor(() => {
+      expect(h.spies.renameNode).toHaveBeenCalledWith('db', 1, '改名');
+    });
+  });
+
+  it('does not submit an empty name on blur', () => {
+    const h = mount();
+    dblclick(h.target.querySelector('[data-node="1"] .label')!);
+    const input = inputFor(h.target, 1)!;
+    type(input, '   ');
+    flushSync(() => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+
+    expect(inputFor(h.target, 1)).toBeNull();
+    expect(h.spies.renameNode).not.toHaveBeenCalled();
+    expect(h.target.querySelector('[data-node="1"] .title')?.textContent).toBe('工作');
+  });
+
+  it('starts the same in-place edit from F2 without opening a prompt', () => {
+    const h = mount({ selectedNodeId: 1 });
+    const tree = h.target.querySelector('ul.tree')!;
+    keydown(tree, 'F2');
+
+    const input = inputFor(h.target, 1);
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe('工作');
+    expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('starts the same in-place edit from the context menu rename item', () => {
+    const h = mount();
+    contextmenu(h.target.querySelector('[data-node="1"]')!);
+    const rename = menuItems(h.target).find((item) => item.textContent?.includes('重命名'))!;
+    click(rename);
+
+    const input = inputFor(h.target, 1);
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe('工作');
+    expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+  });
+});
+
+describe('ExplorerTree row context menu', () => {
+  it('opens from anywhere on the row and selects an unselected row', () => {
+    const h = mount();
+    const row = h.target.querySelector('[data-node="1"]')!;
+    contextmenu(row);
+
+    const menu = h.target.querySelector('[role="menu"]');
+    expect(menu).not.toBeNull();
+    expect(h.store.selectedNodeId).toBe(1);
+
+    const labels = menuItems(h.target).map((item) => item.textContent ?? '');
+    expect(labels.some((label) => label.includes('新建笔记'))).toBe(true);
+    expect(labels.some((label) => label.includes('新建文件夹'))).toBe(true);
+    expect(labels.some((label) => label.includes('重命名'))).toBe(true);
+    expect(labels.some((label) => label.includes('移动到…'))).toBe(true);
+    expect(labels.some((label) => label.includes('复制链接'))).toBe(true);
+    expect(labels.some((label) => label.includes('删除'))).toBe(true);
+
+    const copy = menuItems(h.target).find((item) => item.textContent?.includes('复制链接'))!;
+    expect(copy.disabled).toBe(true);
+    const del = menuItems(h.target).find((item) => item.textContent?.includes('删除'))!;
+    expect(del.classList.contains('danger')).toBe(true);
+  });
+
+  it('creates a note inside the folder from the menu', () => {
+    const h = mount();
+    contextmenu(h.target.querySelector('[data-node="1"]')!);
+    const newNote = menuItems(h.target).find((item) => item.textContent?.includes('新建笔记'))!;
+    click(newNote);
+
+    expect(h.spies.oncreate).toHaveBeenCalledWith(1);
+  });
+
+  it('opens the new-folder prompt scoped to that folder from the menu', async () => {
+    const h = mount();
+    contextmenu(h.target.querySelector('[data-node="1"]')!);
+    const newFolder = menuItems(h.target).find((item) => item.textContent?.includes('新建文件夹'))!;
+    click(newFolder);
+
+    await vi.waitFor(() => {
+      expect(h.target.querySelector('[role="dialog"] h2')?.textContent).toBe('新建文件夹');
+    });
+  });
+});

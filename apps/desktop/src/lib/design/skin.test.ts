@@ -112,10 +112,15 @@ const light = findBlock(TOKENS, "html[data-theme='light']");
 describe('dark palette', () => {
   it('uses neutral grays for both themes and distinguishes surfaces', () => {
     for (const palette of [light, dark]) {
-      // Text selection is the one deliberate hue in the neutral palette: a
-      // soft slate blue the product owner asked for so selections stay
-      // visible without glaring. Everything else stays strictly neutral.
-      const neutral = palette.replace(/--selection-bg\s*:[^;]+;/g, '');
+      // Text selection and destructive actions are the deliberate hues in the
+      // neutral palette: selection is a soft slate blue the product owner
+      // asked for so selections stay visible without glaring; danger (and its
+      // soft wash) is red by product requirement so every delete action reads
+      // as destructive in both themes. Everything else stays strictly neutral.
+      const neutral = palette.replace(
+        /--(?:selection-bg|danger|danger-soft)\s*:[^;]+;/g,
+        '',
+      );
       for (const hex of neutral.match(/#[0-9a-f]{6}/gi) ?? []) {
         expect(new Set(hex.slice(1).match(/../g)).size, hex).toBe(1);
       }
@@ -146,6 +151,38 @@ describe('light theme', () => {
   it('overrides the accent for readable links on a light surface', () => {
     expect(getVar(light, '--accent')).toMatch(/^#[0-9a-f]{6}$/i);
     expect(getVar(light, '--accent')).not.toBe(getVar(dark, '--accent'));
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * Danger red
+ * ---------------------------------------------------------------------- */
+
+describe('danger color', () => {
+  it('is a red distinct from the neutral palette in both themes', () => {
+    for (const palette of [light, dark]) {
+      const danger = getVar(palette, '--danger');
+      expect(danger).toMatch(/^#[0-9a-f]{6}$/i);
+      const [r, g, b] = hexToRgb(danger);
+      expect(r).toBeGreaterThan(g);
+      expect(r).toBeGreaterThan(b);
+      // The soft wash also carries a red tint so active danger rows read as
+      // destructive rather than as a neutral selection.
+      const soft = getVar(palette, '--danger-soft');
+      const [sr, sg, sb] = hexToRgb(soft);
+      expect(sr).toBeGreaterThan(sg);
+      expect(sr).toBeGreaterThan(sb);
+    }
+  });
+
+  it('passes AA contrast on the main surfaces and its soft wash', () => {
+    for (const palette of [light, dark]) {
+      const danger = getVar(palette, '--danger');
+      for (const surface of ['--bg', '--bg-card', '--bg-sidebar', '--bg-card-hover']) {
+        expect(contrast(danger, getVar(palette, surface))).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(contrast(danger, getVar(palette, '--danger-soft'))).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });
 

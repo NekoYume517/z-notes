@@ -98,7 +98,7 @@ export default function CommentThreads({
                         <button className="action" onClick={() => onresolve?.(root.id, !root.resolved)}>
                           {root.resolved ? '重新打开' : '标记解决'}
                         </button>
-                        <button className="action" onClick={() => ondelete?.(thread.root.id)}>
+                        <button className="action danger" onClick={() => ondelete?.(thread.root.id)}>
                           删除
                         </button>
                       </>
@@ -117,7 +117,7 @@ export default function CommentThreads({
                       <p className="body">{reply.body}</p>
                       {writable && isOwnComment(reply, selfAuthor) && (
                         <div className="actions">
-                          <button className="action" onClick={() => ondelete?.(reply.id)}>
+                          <button className="action danger" onClick={() => ondelete?.(reply.id)}>
                             删除
                           </button>
                         </div>

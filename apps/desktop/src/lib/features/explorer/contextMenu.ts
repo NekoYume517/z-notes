@@ -9,7 +9,15 @@ import type { NoteSummaryDto, TreeEntryDto } from '../../ipc/bindings';
 import { sanitizeLinkTitle } from './linkTitle';
 
 /** Actions a context menu can dispatch. */
-export type ContextActionId = 'open' | 'rename' | 'move' | 'delete' | 'copy-link' | 'tag';
+export type ContextActionId =
+  | 'open'
+  | 'rename'
+  | 'move'
+  | 'delete'
+  | 'copy-link'
+  | 'tag'
+  | 'new-note'
+  | 'new-folder';
 
 /** One rendered menu row. */
 export interface ContextMenuItem {
@@ -42,15 +50,31 @@ export function menuNodeFromNote(note: NoteSummaryDto): MenuNode {
   return { id: note.id, title: note.title, nodeType: 'note' };
 }
 
-/** The single-row menu: 打开 / 重命名 / 移动 / 删除 / 复制链接. */
+/**
+ * The single-row menu.
+ *
+ * Folders lead with "new note / new folder inside this folder"; notes open in
+ * place. The destructive "删除" row is always last and marked `danger` so it is
+ * rendered in red.
+ */
 export function buildSingleMenuItems(node: MenuNode): ContextMenuItem[] {
   const isFolder = node.nodeType === 'folder';
+  if (isFolder) {
+    return [
+      { id: 'new-note', label: '新建笔记' },
+      { id: 'new-folder', label: '新建文件夹' },
+      { id: 'rename', label: '重命名', shortcut: 'F2' },
+      { id: 'move', label: '移动到…' },
+      { id: 'copy-link', label: '复制链接', disabled: true },
+      { id: 'delete', label: '删除', shortcut: 'Del', danger: true },
+    ];
+  }
   return [
     { id: 'open', label: '打开' },
     { id: 'rename', label: '重命名', shortcut: 'F2' },
     { id: 'move', label: '移动到…' },
+    { id: 'copy-link', label: '复制链接', disabled: false },
     { id: 'delete', label: '删除', shortcut: 'Del', danger: true },
-    { id: 'copy-link', label: '复制链接', disabled: isFolder },
   ];
 }
 

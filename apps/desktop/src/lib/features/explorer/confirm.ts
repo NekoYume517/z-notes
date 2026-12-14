@@ -20,11 +20,13 @@ export function buildConfirmConfig(
   title: string,
   confirmLabel: string,
   cancelLabel = '取消',
+  danger = false,
 ): PromptDialogConfig {
   return {
     title,
     confirmLabel,
     cancelLabel,
+    danger,
     options: [{ value: CONFIRM_VALUE, label: confirmLabel }],
   };
 }

@@ -39,6 +39,8 @@
 .dialog-actions { display: flex; justify-content: flex-end; margin-top: 12px; gap: 8px; }
 .dialog-actions button { padding: 8px 18px; border-radius: 10px; background: var(--color-surface-muted); }
 .dialog-actions button[type=submit] { background: var(--color-accent); color: var(--color-accent-contrast); }
+.dialog-actions button[type=submit].danger,
+.dialog-actions button[type=submit].danger:is(:hover, :active) { background: var(--color-danger-soft); color: var(--color-danger); }
 .dialog-actions button:disabled { opacity: .5; }
 .dialog-swatches {
   border: 0;

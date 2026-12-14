@@ -159,7 +159,7 @@ export default function Dialog({ config, onconfirm, oncancel }: Props) {
           {config.hint && <p id={hintId}>{config.hint}</p>}
           <div className="dialog-actions">
             <button type="button" onClick={oncancel}>{config.cancelLabel}</button>
-            <button type="submit" disabled={!submittable}>{config.confirmLabel}</button>
+            <button type="submit" className={config.danger ? 'danger' : undefined} disabled={!submittable}>{config.confirmLabel}</button>
           </div>
         </form>
       </div>

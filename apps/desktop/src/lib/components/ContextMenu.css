@@ -22,6 +22,8 @@
 }
 .context-menu .active { background: var(--color-accent-soft); color: var(--color-accent); }
 .context-menu .danger { color: var(--color-danger); }
+.context-menu .menu-item.danger:is(:hover, .active) { background: var(--color-danger-soft); color: var(--color-danger); }
+.context-menu .danger kbd { color: var(--color-danger); }
 .context-menu button:disabled { opacity: .5; }
 .context-menu kbd { font: 12px var(--font-sans); color: var(--color-text-muted); }
 @media (prefers-reduced-motion: no-preference) {
