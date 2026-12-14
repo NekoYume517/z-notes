@@ -235,7 +235,20 @@ export function joinVaultPath(base: string, relative: string): string {
   if (trimmedBase.length === 0) return trimmedRelative;
   if (trimmedRelative.length === 0) return trimmedBase;
   const separator = trimmedBase.includes('\\') && !trimmedBase.includes('/') ? '\\' : '/';
-  return `${trimmedBase}${separator}${trimmedRelative}`;
+  // A Windows base must not be joined with forward slashes: `\\?\C:\…\notes/x`
+  // is not a valid path for canonicalization or the asset protocol.
+  const normalizedRelative =
+    separator === '\\' ? trimmedRelative.replace(/\//g, '\\') : trimmedRelative;
+  return `${trimmedBase}${separator}${normalizedRelative}`;
+}
+
+/** Strip Windows' extended-length prefix (`\\?\` / `//?/`) and UNC spelling. */
+export function stripExtendedPathPrefix(path: string): string {
+  if (path.startsWith('\\\\?\\UNC\\')) return `\\\\${path.slice(8)}`;
+  if (path.startsWith('\\\\?\\')) return path.slice(4);
+  if (path.startsWith('//?/UNC/')) return `//${path.slice(8)}`;
+  if (path.startsWith('//?/')) return path.slice(4);
+  return path;
 }
 
 /**
@@ -251,7 +264,10 @@ export function vaultRootOf(dbPath: string): string {
     if (cut <= 0) return '';
     current = current.slice(0, cut);
   }
-  return current;
+  // The backend canonicalizes the vault path, so `dbPath` can arrive as
+  // `\\?\C:\…`. That prefix is valid for std::fs but not for Chromium's asset
+  // URL or for a mixed-separator join; strip it before building asset paths.
+  return stripExtendedPathPrefix(current);
 }
 
 /**

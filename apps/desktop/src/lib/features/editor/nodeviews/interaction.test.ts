@@ -267,13 +267,17 @@ describe('vault-scoped asset resolution', () => {
   it('locates the vault root two levels above the index database', () => {
     expect(vaultRootOf('C:/vault/.znotes/index.db')).toBe('C:/vault');
     expect(vaultRootOf('C:\\vault\\.znotes\\index.db')).toBe('C:\\vault');
+    expect(vaultRootOf('\\\\?\\C:\\vault\\.znotes\\index.db')).toBe('C:\\vault');
     expect(vaultRootOf('/vault/.znotes/index.db')).toBe('/vault');
     expect(vaultRootOf('index.db')).toBe('');
   });
 
   it('joins paths keeping the base separator style', () => {
     expect(joinVaultPath('C:/vault', 'assets/a.png')).toBe('C:/vault/assets/a.png');
-    expect(joinVaultPath('C:\\vault', 'assets/a.png')).toBe('C:\\vault\\assets/a.png');
+    expect(joinVaultPath('C:\\vault', 'assets/a.png')).toBe('C:\\vault\\assets\\a.png');
+    expect(joinVaultPath('C:\\vault', 'notes/日记/assets/a.png')).toBe(
+      'C:\\vault\\notes\\日记\\assets\\a.png',
+    );
     expect(joinVaultPath('C:/vault/', '/assets/a.png')).toBe('C:/vault/assets/a.png');
     expect(joinVaultPath('', 'assets/a.png')).toBe('assets/a.png');
   });
