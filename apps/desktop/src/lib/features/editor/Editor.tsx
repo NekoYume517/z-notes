@@ -102,6 +102,7 @@ import {
   deleteRow,
   deleteColumn,
   deleteTable,
+  findTableContext,
 } from './commands/table';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
 import { createNodeViews } from './nodeviews';
@@ -112,6 +113,13 @@ import { markdownTextInput } from './inputRules';
 import { createSlashMenu, type SlashMenuController, type SlashSuggestionState } from './slashMenu';
 import SelectionToolbar from './SelectionToolbar';
 import TableToolbar from './TableToolbar';
+import EditorContextMenu from './EditorContextMenu';
+import {
+  buildEditorContextMenu,
+  contextMenuDisabledForSelection,
+  type EditorContextMenuCommand,
+  type EditorContextMenuGroup,
+} from './contextMenu';
 import { tableBarAnchor, type TableCommandId } from './tableBar';
 import { floatingToolbarAnchor, floatingToolbarVisible, type FloatingCommandId } from './floatingToolbar';
 import RemoteCursors from '../collab/RemoteCursors';
@@ -286,6 +294,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
     disabled: {} as Partial<Record<FloatingCommandId, string>>,
   };
   let tableBar = { visible: false, left: 0, top: 0 };
+  /** Custom right-click menu; non-null while it is open. */
+  let ctxMenu: {
+    x: number;
+    y: number;
+    token: number;
+    groups: EditorContextMenuGroup[];
+  } | null = null;
+  let ctxMenuToken = 0;
   let active: Record<string, boolean> = {};
   let notice: ImportNotice | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -519,7 +535,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
 
   function refreshTableBar(state: EditorState): void {
     const v = view;
-    if (!v) {
+    // While the context menu is open the table toolbar stays out of its way.
+    if (!v || ctxMenu !== null) {
       tableBar = { visible: false, left: 0, top: 0 };
       return;
     }
@@ -585,7 +602,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       return;
     }
     const state = v.state;
-    if (!floatingToolbarVisible(state)) {
+    if (ctxMenu !== null || !floatingToolbarVisible(state)) {
       hideFloatBar();
       return;
     }
@@ -636,8 +653,182 @@ function createEditorSession(props: Props, invalidate: () => void) {
 
   /** Esc hides the floating toolbar without disturbing the selection. */
   function onWindowKeydown(event: KeyboardEvent): void {
+    // The context menu owns every key while it is open (Escape closes it).
+    if (ctxMenu !== null) return;
     if (floatBar.visible && event.key === 'Escape') {
       hideFloatBar();
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Custom right-click menu                                                  */
+  /* ------------------------------------------------------------------------ */
+
+  /** Shared readonly predicate: a read-only collab share never edits. */
+  function isReadonly(): boolean {
+    return !!collabSession && collabSession.role === 'read';
+  }
+
+  /** Close the menu; optionally return focus to the editor and restore bars. */
+  function closeContextMenu(
+    options: { focusEditor?: boolean; restoreBars?: boolean } = {},
+  ): void {
+    if (ctxMenu === null) return;
+    ctxMenu = null;
+    if (options.restoreBars !== false) {
+      refreshFloating();
+      if (view) refreshTableBar(view.state);
+    }
+    publish();
+    if (options.focusEditor) view?.focus();
+  }
+
+  /**
+   * Right-click inside the rich-text surface: suppress the native menu and
+   * open the custom editor menu at the pointer.
+   *
+   * Read-only shares keep the native browser menu (we do not take over right
+   * clicks when the user cannot edit).
+   */
+  function handleContextMenu(editorView: EditorView, event: MouseEvent): boolean {
+    if (isReadonly()) return false;
+    event.preventDefault();
+    const x = Number.isFinite(event.clientX) ? event.clientX : 0;
+    const y = Number.isFinite(event.clientY) ? event.clientY : 0;
+
+    // Opening the context menu dismisses the other transient popups/cards.
+    if (openMenu !== null) openMenu = null;
+    if (linkMenu.open) linkController?.close();
+    if (tagMenu.open) tagController?.close();
+    if (slashMenu.open) slashController?.close();
+    cancelHoverOpen();
+    cancelHoverMoveTrailing();
+    if (hover !== null || hoverTimer !== undefined || hoverKey !== null) {
+      cancelHoverClose();
+      hover = null;
+      hoverKey = null;
+      hoverToken += 1;
+    }
+
+    // Resolve the right-click point: inside a non-empty selection keep the
+    // selection (inline commands act on the selected range); otherwise move
+    // the caret to the clicked position so block commands target that block.
+    let coords: { pos: number; inside: number } | null = null;
+    try {
+      coords = editorView.posAtCoords({ left: x, top: y });
+    } catch {
+      coords = null;
+    }
+    const selection = editorView.state.selection;
+    const insideSelection =
+      !selection.empty &&
+      coords !== null &&
+      coords.pos >= selection.from &&
+      coords.pos <= selection.to;
+    if (!insideSelection && coords !== null && Number.isFinite(coords.pos)) {
+      const limit = editorView.state.doc.content.size;
+      const clamped = Math.max(0, Math.min(limit, Math.trunc(coords.pos)));
+      try {
+        const next = TextSelection.near(editorView.state.doc.resolve(clamped));
+        editorView.dispatch(editorView.state.tr.setSelection(next));
+      } catch {
+        // Out-of-range coordinates: keep the selection and still open the menu.
+      }
+    }
+
+    // The selection and table floating toolbars must not overlap the menu;
+    // both refresh helpers also keep them hidden while `ctxMenu` is set.
+    hideFloatBar();
+    tableBar = { visible: false, left: 0, top: 0 };
+
+    const state = editorView.state;
+    ctxMenuToken += 1;
+    ctxMenu = {
+      x,
+      y,
+      token: ctxMenuToken,
+      groups: buildEditorContextMenu(
+        active,
+        contextMenuDisabledForSelection(state.selection),
+        { inTable: findTableContext(state) !== null },
+      ),
+    };
+    publish();
+    return true;
+  }
+
+  /** Run one command from the context menu, then close it and refocus. */
+  function runContextCommand(id: EditorContextMenuCommand): void {
+    const v = view;
+    // Refocus the editor before the command runs: `exec` focuses anyway, and
+    // for the link prompt this leaves the Dialog with the editor as its
+    // previous-focus target so cancelling returns the caret there.
+    closeContextMenu({ focusEditor: true });
+    if (!v) return;
+    switch (id) {
+      case 'undo':
+        exec(undo);
+        break;
+      case 'redo':
+        exec(redo);
+        break;
+      case 'h1':
+        exec(setHeading(editorSchema, 1));
+        break;
+      case 'h2':
+        exec(setHeading(editorSchema, 2));
+        break;
+      case 'h3':
+        exec(setHeading(editorSchema, 3));
+        break;
+      case 'bold':
+        exec(toggleBold(editorSchema));
+        break;
+      case 'italic':
+        exec(toggleItalic(editorSchema));
+        break;
+      case 'strike':
+        exec(toggleStrike(editorSchema));
+        break;
+      case 'code':
+        exec(toggleInlineCode(editorSchema));
+        break;
+      case 'codeblock':
+        exec(toggleCodeBlock(editorSchema));
+        break;
+      case 'quote':
+        exec(toggleBlockquote(editorSchema));
+        break;
+      case 'ordered':
+        exec(toggleOrderedList(editorSchema));
+        break;
+      case 'bullet':
+        exec(toggleBulletList(editorSchema));
+        break;
+      case 'task':
+        exec(toggleTaskList(editorSchema));
+        break;
+      case 'table':
+        exec(insertTable(editorSchema));
+        break;
+      case 'hr':
+        exec(insertHr(editorSchema));
+        break;
+      case 'link':
+        void runLink();
+        break;
+      case 'attachment':
+        pickAttachment();
+        break;
+      case 'insert-row-above':
+      case 'insert-row-below':
+      case 'insert-col-left':
+      case 'insert-col-right':
+      case 'delete-row':
+      case 'delete-col':
+      case 'delete-table':
+        tableCommand(id);
+        break;
     }
   }
 
@@ -963,6 +1154,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   function onSurfaceScroll(): void {
+    // A scroll invalidates the menu's fixed anchor; dismiss it before the
+    // floating bars are recomputed below.
+    if (ctxMenu !== null) closeContextMenu({ restoreBars: false });
     // The overlay anchors to viewport coordinates, so a scroll moves every
     // remote caret and comment marker; repaint them with the surface.
     collabTick += 1;
@@ -1021,12 +1215,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
         target.closest('.znote-tag-menu') !== null ||
         target.closest('.znote-slash-menu') !== null ||
         target.closest('.znote-floating') !== null ||
-        target.closest('.znote-menu') !== null);
+        target.closest('.znote-menu') !== null ||
+        target.closest('.znote-context-menu') !== null);
     if (inMenu) return;
     if (openMenu !== null) closeMenus();
     if (linkMenu.open) linkController?.close();
     if (tagMenu.open) tagController?.close();
     if (slashMenu.open) slashController?.close();
+    if (ctxMenu !== null) closeContextMenu();
   }
 
   const toolbarGroups: { label: string; items: ToolbarItem[] }[] = [
@@ -1278,7 +1474,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
     session.connect();
     // A read-only share may watch and move its caret, but must not type: make
     // the surface non-editable so there is no write entry at all.
-    if (session.role === 'read') view?.setProps({ editable: () => false });
+    if (session.role === 'read') {
+      closeContextMenu();
+      view?.setProps({ editable: () => false });
+    }
   }
 
   /**
@@ -1499,6 +1698,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
             onSurfaceMouseLeave(event as MouseEvent);
             return false;
           },
+          contextmenu(editorView, event) {
+            return handleContextMenu(editorView, event as MouseEvent);
+          },
         },
         dispatchTransaction(tr) {
           const v = editorView;
@@ -1651,6 +1853,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       slashMenu = { open: false, query: '', items: [], active: 0, anchor: null };
       floatBar = { visible: false, left: 0, top: 0, active: {}, disabled: {} };
       tableBar = { visible: false, left: 0, top: 0 };
+      ctxMenu = null;
+      ctxMenuToken = 0;
       stopCollaboration();
       activeRoomKey = null;
       viewReady = false;
@@ -2010,6 +2214,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
         )}
         {tableBar.visible && !readonly && !floatBar.visible && (
           <TableToolbar left={tableBar.left} top={tableBar.top} oncommand={tableCommand} />
+        )}
+        {ctxMenu && !readonly && (
+          <EditorContextMenu
+            key={ctxMenu.token}
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            groups={ctxMenu.groups}
+            oncommand={runContextCommand}
+            onclose={(reason) => closeContextMenu({ focusEditor: reason === 'dismiss' })}
+          />
         )}
         {hover && hover.kind === 'note' && HoverPreview && dbPath && (
           <div
