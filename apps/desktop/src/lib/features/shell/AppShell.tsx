@@ -1,4 +1,12 @@
-import { useId, useState, useLayoutEffect, useReducer, useMemo, type KeyboardEvent as ReactKey } from 'react';
+import {
+  Fragment,
+  useId,
+  useState,
+  useLayoutEffect,
+  useReducer,
+  useMemo,
+  type KeyboardEvent as ReactKey,
+} from 'react';
 import { useStore } from '../../stores/externalStore';
 import Glyph from '../../design/Glyph';
 import './AppShell.css';
@@ -2686,16 +2694,16 @@ function createWorkspace(shellId: string, publish: () => void) {
                     首页
                   </button>
                   {breadcrumbs().map((folder) => (
-                    <button key={folder.id} className="crumb" onClick={() => void browseFolder(folder.id)}>
-                      {' '}
-                      / {folder.title}
-                    </button>
+                    <Fragment key={folder.id}>
+                      <span className="crumb-sep" aria-hidden="true">/</span>
+                      <button className="crumb" onClick={() => void browseFolder(folder.id)}>
+                        {folder.title}
+                      </button>
+                    </Fragment>
                   ))}
                   {activeNote && (
                     <>
-                      <span className="crumb-sep" aria-hidden="true">
-                        /
-                      </span>
+                      <span className="crumb-sep" aria-hidden="true">/</span>
                       <span className="crumb crumb-current" title={activeNote.node.title}>
                         {activeNote.node.title || '未命名'}
                       </span>

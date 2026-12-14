@@ -10,6 +10,7 @@ import {
   nextSortFor,
   reorderSiblings,
   sortEntries,
+  subtreeDragIds,
   subtreeIds,
   visibleEntries,
 } from './treeLogic';
@@ -128,6 +129,37 @@ describe('visibleEntries', () => {
   it('hides descendants of a collapsed node', () => {
     expect(visibleEntries(entries, new Set([1])).map((e) => e.node.id)).toEqual([1]);
     expect(visibleEntries(entries, new Set([2])).map((e) => e.node.id)).toEqual([1, 2, 3]);
+  });
+});
+
+describe('subtreeDragIds', () => {
+  const tree = [
+    entry(1, null, 0, 'A', 'folder', 0),
+    entry(2, 1, 0, 'B', 'folder', 1),
+    entry(4, 2, 0, 'D', 'note', 2),
+    entry(3, 1, 1, 'C', 'note', 1),
+    entry(5, null, 1, 'E', 'folder', 0),
+    entry(6, 5, 0, 'F', 'note', 1),
+  ];
+
+  it('expands a dragged root to its whole visible subtree', () => {
+    expect(subtreeDragIds(tree, [1])).toEqual([1, 2, 4, 3]);
+    expect(subtreeDragIds(tree, [2])).toEqual([2, 4]);
+    expect(subtreeDragIds(tree, [3])).toEqual([3]);
+  });
+
+  it('keeps several roots in tree order and stops each subtree at its depth', () => {
+    expect(subtreeDragIds(tree, [2, 5])).toEqual([2, 4, 5, 6]);
+    expect(subtreeDragIds(tree, [5, 1])).toEqual([1, 2, 4, 3, 5, 6]);
+  });
+
+  it('only includes rows that are visible', () => {
+    const shown = visibleEntries(tree, new Set([1]));
+    expect(subtreeDragIds(shown, [1])).toEqual([1]);
+  });
+
+  it('ignores roots that are not in the listing', () => {
+    expect(subtreeDragIds(tree, [99])).toEqual([]);
   });
 });
 

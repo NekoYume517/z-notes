@@ -70,6 +70,56 @@ describe('ExplorerTree drag feel', () => {
   });
 });
 
+describe('ExplorerTree root-tail drop', () => {
+  it('treats the blank area below the last row as a root drop', () => {
+    expect(source).toContain('function isBelowLastRow(');
+    expect(source).toMatch(/if \(isBelowLastRow\(event\.clientY\)\) \{/);
+    expect(source).toContain("dragOver = { targetId: null, zone: 'root' }");
+  });
+
+  it('never treats a pointer inside a row as the root tail', () => {
+    expect(source).toContain('return pointerY > lastBottom;');
+    expect(source).toContain(
+      'dragOver?.targetId === entry.node.id && localY >= 0 && localY <= slot.height',
+    );
+  });
+
+  it('moves to root when the drop hint has no target row', () => {
+    expect(source).toMatch(
+      /if \(hint\.targetId === null\) \{\s*void performMove\(ids, null\)/,
+    );
+  });
+});
+
+describe('ExplorerTree subtree drag preview', () => {
+  it('expands dragged roots to their visible descendants for the preview', () => {
+    expect(source).toContain('subtreeDragIds(visible, dragRoots)');
+    expect(source).toContain('dragBadge = dragIds.length');
+    expect(source).toContain('dragging && dragRoots.includes(node.id)');
+  });
+
+  it('still moves only the top-most rows', () => {
+    expect(source).toMatch(/for \(const id of dropNestedIds\(store\.tree, ids\)\)/);
+  });
+});
+
+describe('ExplorerTree layout edges', () => {
+  it('hides horizontal overflow but keeps vertical scrolling', () => {
+    expect(source).toMatch(/\.tree \{[^}]*overflow-x: hidden;[^}]*overflow-y: auto;/);
+    expect(source).toMatch(/\.row \{[^}]*min-width: 0;[^}]*max-width: 100%;/);
+    expect(source).toMatch(/\.label \{[^}]*min-width: 0;[^}]*max-width: 100%;/);
+  });
+
+  it('centers the row action group and its icon buttons', () => {
+    expect(source).toMatch(
+      /\.actions \{[^}]*top: 50%;[^}]*transform: translateY\(-50%\);/,
+    );
+    expect(source).toMatch(
+      /\.actions button \{[^}]*display: inline-flex;[^}]*align-items: center;[^}]*justify-content: center;[^}]*width: 28px;[^}]*height: 28px;[^}]*padding: 0;[^}]*line-height: 0;/,
+    );
+  });
+});
+
 describe('ExplorerTree context menu and drag', () => {
   it('mounts the shared ContextMenu and builds items from the selection', () => {
     expect(source).toContain("import ContextMenu from '../../components/ContextMenu'");

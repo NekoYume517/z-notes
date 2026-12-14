@@ -23,7 +23,7 @@ import {
   type SelectionState,
 } from './selection';
 import { explorerApi } from './treeApi';
-import { guideColumns, visibleEntries } from './treeLogic';
+import { guideColumns, subtreeDragIds, visibleEntries } from './treeLogic';
 
 interface Props {
   store: NotesStore;
@@ -40,6 +40,7 @@ function createTree(refresh: () => void) {
   let collapsed = new Set<number>();
   let selection: SelectionState = createSelection();
   let dragIds: number[] = [];
+  let dragRoots: number[] = [];
   let dragOver: { targetId: number | null; zone: DropZone | 'root' } | null = null;
   let dragGeometry = new Map<number, { top: number; height: number }>();
   let dragPoint = { x: 0, y: 0 };
@@ -170,12 +171,17 @@ function createTree(refresh: () => void) {
     if (dragMotionFrame === null) {
       dragMotionFrame = requestAnimationFrame(stepDragMotion);
     }
-    const hit = hitTestAt(lastDragClientY);
-    dragOver = hit ? { targetId: hit.entry.node.id, zone: hit.zone } : null;
-    if (hit && hit.zone === 'into' && collapsed.has(hit.entry.node.id) && hasChildren(hit.entry.node.id)) {
-      scheduleExpand(hit.entry.node.id);
-    } else {
+    if (isBelowLastRow(lastDragClientY)) {
+      dragOver = { targetId: null, zone: 'root' };
       cancelExpand();
+    } else {
+      const hit = hitTestAt(lastDragClientY);
+      dragOver = hit ? { targetId: hit.entry.node.id, zone: hit.zone } : null;
+      if (hit && hit.zone === 'into' && collapsed.has(hit.entry.node.id) && hasChildren(hit.entry.node.id)) {
+        scheduleExpand(hit.entry.node.id);
+      } else {
+        cancelExpand();
+      }
     }
     refresh();
     autoScrollFrame = requestAnimationFrame(autoScrollStep);
@@ -200,6 +206,24 @@ function createTree(refresh: () => void) {
         refresh();
       });
     });
+  }
+
+  /**
+   * True when the pointer is below the bottom of the last visible row. The
+   * blank tail of the tree acts as the root drop zone (append at root level),
+   * while a pointer inside any row — including the dragged one — never does.
+   */
+  function isBelowLastRow(clientY: number): boolean {
+    if (!treeEl || dragGeometry.size === 0) {
+      return false;
+    }
+    let lastBottom = 0;
+    for (const slot of dragGeometry.values()) {
+      lastBottom = Math.max(lastBottom, slot.top + slot.height);
+    }
+    const treeRect = treeEl.getBoundingClientRect();
+    const pointerY = clientY - treeRect.top + treeEl.scrollTop;
+    return pointerY > lastBottom;
   }
 
   function hitTestDrag(event: DragEvent): { entry: TreeEntryDto; zone: DropZone } | null {
@@ -427,7 +451,9 @@ function createTree(refresh: () => void) {
 
     /** Move a batch of rows under `parentId` (`null` = root). */
     async function performMove(ids: number[], parentId: number | null): Promise<void> {
-      for (const id of ids) {
+      // Drag ids include visible descendants for the preview; moving a root
+      // already carries its subtree, so only the top-most rows are moved.
+      for (const id of dropNestedIds(store.tree, ids)) {
         const moved = await store.moveNode(id, parentId);
         if (!moved) {
           break;
@@ -578,10 +604,13 @@ function createTree(refresh: () => void) {
       stopAutoScroll();
       dragTargetPoint = { x: 0, y: 0 };
       dragPoint = { x: 0, y: 0 };
-      dragIds = dropNestedIds(
+      dragRoots = dropNestedIds(
         store.tree,
         selection.selected.has(entry.node.id) ? selectedInOrder(visibleIds, selection) : [entry.node.id],
       );
+      // Expand the preview to every visible descendant so the whole subtree
+      // follows the pointer; the move itself still applies to the roots only.
+      dragIds = subtreeDragIds(visible, dragRoots);
       dragBadge = dragIds.length;
       if (event.dataTransfer) {
         event.dataTransfer.effectAllowed = 'move';
@@ -599,6 +628,7 @@ function createTree(refresh: () => void) {
       beginDragRelease();
       cancelDragMotion();
       dragIds = [];
+      dragRoots = [];
       dragOver = null;
       dragBadge = 0;
       dragGeometry = new Map();
@@ -609,6 +639,16 @@ function createTree(refresh: () => void) {
         return;
       }
       updateDragPoint(event);
+      if (isBelowLastRow(event.clientY)) {
+        // The blank tail below the last row drops at the end of the root.
+        event.preventDefault();
+        if (event.dataTransfer) {
+          event.dataTransfer.dropEffect = 'move';
+        }
+        cancelExpand();
+        dragOver = { targetId: null, zone: 'root' };
+        return;
+      }
       const hit = hitTestDrag(event);
       if (!hit || dragIds.includes(hit.entry.node.id)) {
         cancelExpand();
@@ -655,11 +695,13 @@ function createTree(refresh: () => void) {
       const hint = dragOver;
       const ids = [...dragIds];
       dragIds = [];
+      dragRoots = [];
       dragOver = null;
-      if (ids.length === 0) {
+      if (ids.length === 0 || !hint) {
         return;
       }
-      if (!hint || hint.targetId === null) {
+      if (hint.targetId === null) {
+        void performMove(ids, null).finally(refresh);
         return;
       }
       void applyDrop(ids, hint.targetId, hint.zone as DropZone).finally(refresh);
@@ -683,6 +725,7 @@ function createTree(refresh: () => void) {
       cancelDragMotion();
       const ids = [...dragIds];
       dragIds = [];
+      dragRoots = [];
       dragOver = null;
       if (ids.length > 0) {
         void performMove(ids, null).finally(refresh);
@@ -835,7 +878,7 @@ function createTree(refresh: () => void) {
                     refresh();
                   }}
                 >
-                  {dragging && (
+                  {dragging && dragRoots.includes(node.id) && (
                     <span className="drag-badge" aria-hidden="true">
                       {dragBadge}
                     </span>

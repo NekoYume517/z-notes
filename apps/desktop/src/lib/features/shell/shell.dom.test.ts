@@ -227,6 +227,33 @@ describe('AppShell share entry wiring', () => {
   });
 });
 
+describe('AppShell breadcrumb markup', () => {
+  function breadcrumbNav(): string {
+    return APP_SHELL_SOURCE.split('<nav className="breadcrumbs" aria-label="位置">')[1].split('</nav>')[0] ?? '';
+  }
+
+  it('renders each separator as its own element and keeps crumb text title-only', () => {
+    const nav = breadcrumbNav();
+    // Folder rows: one standalone separator, then a button whose text is only
+    // the folder title (no leading space or inline slash).
+    expect(nav).toMatch(
+      /<span className="crumb-sep" aria-hidden="true">\/<\/span>\s*<button className="crumb" onClick=\{\(\) => void browseFolder\(folder\.id\)\}>\s*\{folder\.title\}\s*<\/button>/,
+    );
+    // One separator per folder plus the one before the current note.
+    expect(nav.match(/className="crumb-sep"/g) ?? []).toHaveLength(2);
+    expect(nav).not.toContain("{' '}");
+    expect(nav).not.toContain('/ {folder.title}');
+    expect(nav).toContain('<span className="crumb crumb-current" title={activeNote.node.title}>');
+    expect(APP_SHELL_SOURCE).toContain('<nav className="breadcrumbs" aria-label="位置">');
+  });
+
+  it('spaces every crumb and separator with the same gap and no horizontal padding', () => {
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.breadcrumbs\s/)).toContain('gap: var(--space-1)');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.crumb\s/)).toContain('padding: 3px 0');
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.crumb-sep\s/)).not.toContain('padding');
+  });
+});
+
 describe('AppShell collaboration wiring (N86)', () => {
   it('builds a room descriptor from the open note, server and host identity', () => {
     expect(APP_SHELL_SOURCE).toContain("import type { CollabRoomConfig } from '../collab/collabSession'");

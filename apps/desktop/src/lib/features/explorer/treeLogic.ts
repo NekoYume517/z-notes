@@ -144,6 +144,34 @@ export function visibleEntries(
   });
 }
 
+/**
+ * Expand dragged root ids to every visible descendant, in depth-first order.
+ *
+ * The drag preview uses this so a whole subtree travels with the pointer.
+ * Hidden descendants (beneath a collapsed folder) are not included because
+ * they have no row to move; the actual move still operates on the roots only.
+ */
+export function subtreeDragIds(
+  visible: readonly TreeEntryDto[],
+  rootIds: readonly number[],
+): number[] {
+  const roots = new Set(rootIds);
+  const out: number[] = [];
+  let rootDepth: number | null = null;
+  for (const entry of visible) {
+    if (rootDepth !== null && entry.depth > rootDepth) {
+      out.push(entry.node.id);
+      continue;
+    }
+    rootDepth = null;
+    if (roots.has(entry.node.id)) {
+      rootDepth = entry.depth;
+      out.push(entry.node.id);
+    }
+  }
+  return out;
+}
+
 /** One vertical guide line in the explorer's tree gutter. */
 export interface TreeGuide {
   /** Offset from the row's left edge, in CSS pixels. */

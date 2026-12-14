@@ -74,10 +74,13 @@
     white-space: nowrap;
   }
 
+  /* Spacing between crumbs comes only from `.breadcrumbs`'s gap, so every
+     crumb/separator pair is spaced identically. No horizontal padding: it
+     would add an extra asymmetric-looking inset around the hover surface. */
   .crumb {
     min-width: 0;
     overflow: hidden;
-    padding: 3px var(--space-1);
+    padding: 3px 0;
     border-radius: var(--radius-sm);
     color: var(--color-text-muted);
     font-size: var(--text-sm);

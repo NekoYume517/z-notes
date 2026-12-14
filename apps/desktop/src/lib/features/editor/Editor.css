@@ -433,6 +433,55 @@
     font-size: var(--text-sm);
   }
 
+  /* The `hidden` state must win over the inline-flex card displays above. */
+  .znote-surface .znote-image-missing[hidden],
+  .znote-surface .znote-image-fallback[hidden] {
+    display: none;
+  }
+
+  /* Compact replacement for the browser's broken-image icon (HEIC / decode
+     failure). Text plus the "打开" action, so the original file stays one
+     click away. */
+  .znote-surface .znote-image-fallback {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    max-width: 100%;
+    min-height: var(--control-height-sm);
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface-muted);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+    vertical-align: middle;
+  }
+
+  .znote-surface .znote-image-fallback-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .znote-surface .znote-image-open {
+    flex: none;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--color-accent);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
+  .znote-surface .znote-image-open:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
 .znote-surface .znote-attachment {
     display: inline-flex;
     flex-wrap: wrap;
