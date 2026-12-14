@@ -36,6 +36,16 @@ describe('ExplorerTree multi-select wiring', () => {
   });
 });
 
+describe('ExplorerTree folder quick actions', () => {
+  it('puts create-folder and create-note actions on every folder row', () => {
+    expect(source).toContain('在此文件夹新建文件夹');
+    expect(source).toContain('在此文件夹新建笔记');
+    expect(source).toContain('folder-add');
+    expect(source).toContain('file-add');
+    expect(source).toContain('newFolderIn(node.id)');
+  });
+});
+
 describe('ExplorerTree batch operations', () => {
   it('exposes a batch toolbar for a multi-row selection', () => {
     expect(source).toContain('selectionCount(selection) >= 2');
@@ -48,6 +58,15 @@ describe('ExplorerTree batch operations', () => {
     expect(source).not.toContain('window.confirm');
     expect(source).toContain('usePrompt()');
     expect(source).toContain('askConfirm(');
+  });
+});
+
+describe('ExplorerTree drag feel', () => {
+  it('keeps a stable drop marker and auto-scrolls at the edges', () => {
+    expect(source).toContain('updateAutoScroll');
+    expect(source).toContain('autoScrollStep');
+    expect(source).toContain('dragScrollStart');
+    expect(source).not.toContain('previewShifts');
   });
 });
 
@@ -66,11 +85,10 @@ describe('ExplorerTree context menu and drag', () => {
     expect(source).toContain('explorerApi.reorderNode');
     expect(source).toContain('row.animate(');
     expect(source).toContain('guideColumns(visible)');
-    expect(source).toContain('planPreviewShifts(visible, dragIds, hint, dragGeometry');
     expect(source).toContain('transform: dragTransform(entry.node.id)');
     expect(source).toContain('className="drag-badge"');
     expect(source).toContain('function hitTestDrag(');
-    expect(source).toContain('refreshDragPreview()');
+    expect(source).toContain('updateAutoScroll');
     expect(source).toContain('requestAnimationFrame(() => {');
     expect(source).toContain('setDragImage(dragImage, 0, 0)');
   });

@@ -68,9 +68,11 @@ fn write_export(root: &Path) {
     write_file(
         root,
         "2026年/3月/3月4日.md",
-        "# 3月4日\n\n今天 **很好**。\n\n![](files/u1/pic.png)\n".as_bytes(),
+        "# 3月4日\n\n今天 **很好**。\n\n![](files/u1/pic.png)\n\n[video](files/u1/clip.mp4)\n"
+            .as_bytes(),
     );
     write_file(root, "2026年/3月/files/u1/pic.png", b"png-bytes");
+    write_file(root, "2026年/3月/files/u1/clip.mp4", b"mp4-bytes");
 
     // A page with children and its own text: folder + `正文` note.
     write_file(
@@ -98,7 +100,7 @@ fn imports_a_docmost_directory_with_folders_timestamps_and_attachments() {
     // 2026年, 3月, 3月4日, 华为笔记, 正文, 2022.7.21
     assert_eq!(stats.nodes, 6);
     assert_eq!(stats.blocks, 3);
-    assert_eq!(stats.assets, 1);
+    assert_eq!(stats.assets, 2);
 
     let folder_id: i64 = conn
         .query_row(
@@ -146,6 +148,7 @@ fn imports_a_docmost_directory_with_folders_timestamps_and_attachments() {
         body.contains("assets/"),
         "attachment href rewritten: {body}"
     );
+    assert!(body.contains("video/mp4"), "file link becomes a card: {body}");
     assert!(!body.contains("files/u1"), "source path is gone: {body}");
     assert_eq!(parent, folder_id_of(&conn, "3月"));
 
@@ -271,6 +274,19 @@ fn imports_a_real_docmost_export_when_provided() {
         )
         .unwrap();
     assert!(body.contains("assets/"), "real image rewritten: {body}");
+
+    let video_body: String = conn
+        .query_row(
+            "SELECT b.content FROM nodes n JOIN blocks b ON b.node_id=n.id \
+             WHERE n.title='3月4日'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        video_body.contains("\"video/mp4\""),
+        "real video becomes a card: {video_body}"
+    );
 }
 
 fn folder_id_of(conn: &Connection, title: &str) -> i64 {

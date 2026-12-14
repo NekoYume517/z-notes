@@ -10,7 +10,7 @@ import type { NotesStore } from '../../stores/notes';
 import { tagsApi } from '../tags/tagsApi';
 import { buildBatchMoveOptions, dropNestedIds, noteIdsFrom, selectedEntries } from './batch';
 import { buildMenuItems, buildCopyLink, menuNodeFromEntry, type ContextActionId } from './contextMenu';
-import { planBatchDrop, planPreviewShifts, type DropZone, type TreeDropHint } from './dnd';
+import { planBatchDrop, type DropZone } from './dnd';
 import {
   applyClick,
   clearSelection,
@@ -42,12 +42,15 @@ function createTree(refresh: () => void) {
   let dragIds: number[] = [];
   let dragOver: { targetId: number | null; zone: DropZone | 'root' } | null = null;
   let dragGeometry = new Map<number, { top: number; height: number }>();
-  let previewShifts = new Map<number, number>();
   let dragPoint = { x: 0, y: 0 };
   let dragTargetPoint = { x: 0, y: 0 };
   let dragGrab = { x: 0, y: 0 };
   let dragStart = { x: 0, y: 0 };
   let dragMotionFrame: number | null = null;
+  let dragScrollStart = 0;
+  let autoScrollFrame: number | null = null;
+  let autoScrollVelocity = 0;
+  let lastDragClientY = 0;
   let dragRelease = new Map<number, { x: number; y: number }>();
   let dragBadge = 0;
   let expandTimer: ReturnType<typeof setTimeout> | null = null;
@@ -87,44 +90,95 @@ function createTree(refresh: () => void) {
     }
   }
 
-  function refreshDragPreview(): void {
-    if (dragIds.length === 0 || !dragOver) {
-      previewShifts = new Map();
-      return;
-    }
-    const hint: TreeDropHint =
-      dragOver.targetId === null
-        ? { targetId: null, zone: 'root' }
-        : { targetId: dragOver.targetId, zone: dragOver.zone as DropZone };
-    previewShifts = planPreviewShifts(visible, dragIds, hint, dragGeometry, {
-      expanded: (id) => !collapsed.has(id),
-    });
+  function stepDragMotion(): void {
+    // Follow the pointer exactly on the next frame. The previous easing made
+    // the row lag behind the cursor, which is the main source of "heavy drag".
+    dragPoint = { ...dragTargetPoint };
+    dragMotionFrame = null;
+    refresh();
   }
 
-  function stepDragMotion(): void {
-    refresh();
-    const deltaX = dragTargetPoint.x - dragPoint.x;
-    const deltaY = dragTargetPoint.y - dragPoint.y;
-    if (Math.abs(deltaX) < 0.5 && Math.abs(deltaY) < 0.5) {
-      dragPoint = { ...dragTargetPoint };
-      dragMotionFrame = null;
-      return;
-    }
-    dragPoint = {
-      x: dragPoint.x + deltaX * 0.28,
-      y: dragPoint.y + deltaY * 0.28,
+  /** Recompute the ghost's translate for a pointer position. */
+  function setDragTarget(clientY: number): void {
+    lastDragClientY = clientY;
+    // Scrolling moves the row's layout slot; the translate must grow by the
+    // same amount or the ghost drifts away from the pointer.
+    const scrollDelta = (treeEl?.scrollTop ?? 0) - dragScrollStart;
+    dragTargetPoint = {
+      x: dragTargetPoint.x,
+      y: clientY - dragGrab.y - dragStart.y + scrollDelta,
     };
-    dragMotionFrame = requestAnimationFrame(stepDragMotion);
   }
 
   function updateDragPoint(event: DragEvent): void {
-    dragTargetPoint = {
-      x: event.clientX - dragGrab.x - dragStart.x,
-      y: event.clientY - dragGrab.y - dragStart.y,
-    };
+    setDragTarget(event.clientY);
+    dragTargetPoint.x = event.clientX - dragGrab.x - dragStart.x;
+    updateAutoScroll(event.clientY);
     if (dragMotionFrame === null) {
       dragMotionFrame = requestAnimationFrame(stepDragMotion);
     }
+  }
+
+  function stopAutoScroll(): void {
+    if (autoScrollFrame !== null) {
+      cancelAnimationFrame(autoScrollFrame);
+      autoScrollFrame = null;
+    }
+    autoScrollVelocity = 0;
+  }
+
+  /** Edge auto-scroll: speed grows from 0 to 16px/frame near the edges. */
+  function updateAutoScroll(clientY: number): void {
+    const rect = treeEl?.getBoundingClientRect();
+    if (!rect) {
+      return;
+    }
+    const edge = 44;
+    const maxVelocity = 16;
+    const fromTop = clientY - rect.top;
+    const fromBottom = rect.bottom - clientY;
+    let velocity = 0;
+    if (fromTop < edge) {
+      velocity = -Math.ceil((1 - Math.max(0, fromTop) / edge) * maxVelocity);
+    } else if (fromBottom < edge) {
+      velocity = Math.ceil((1 - Math.max(0, fromBottom) / edge) * maxVelocity);
+    }
+    autoScrollVelocity = velocity;
+    if (velocity !== 0 && autoScrollFrame === null) {
+      autoScrollFrame = requestAnimationFrame(autoScrollStep);
+    } else if (velocity === 0 && autoScrollFrame !== null) {
+      cancelAnimationFrame(autoScrollFrame);
+      autoScrollFrame = null;
+    }
+  }
+
+  function autoScrollStep(): void {
+    const tree = treeEl;
+    if (!tree || autoScrollVelocity === 0) {
+      autoScrollFrame = null;
+      return;
+    }
+    const before = tree.scrollTop;
+    tree.scrollTop = before + autoScrollVelocity;
+    if (tree.scrollTop === before) {
+      // Reached either end; stop spinning until the pointer moves again.
+      autoScrollFrame = null;
+      autoScrollVelocity = 0;
+      return;
+    }
+    setDragTarget(lastDragClientY);
+    if (dragMotionFrame === null) {
+      dragMotionFrame = requestAnimationFrame(stepDragMotion);
+    }
+    const hit = hitTestAt(lastDragClientY);
+    dragOver = hit ? { targetId: hit.entry.node.id, zone: hit.zone } : null;
+    if (hit && hit.zone === 'into' && collapsed.has(hit.entry.node.id) && hasChildren(hit.entry.node.id)) {
+      scheduleExpand(hit.entry.node.id);
+    } else {
+      cancelExpand();
+    }
+    refresh();
+    autoScrollFrame = requestAnimationFrame(autoScrollStep);
   }
 
   function cancelDragMotion(): void {
@@ -149,11 +203,15 @@ function createTree(refresh: () => void) {
   }
 
   function hitTestDrag(event: DragEvent): { entry: TreeEntryDto; zone: DropZone } | null {
+    return hitTestAt(event.clientY);
+  }
+
+  function hitTestAt(clientY: number): { entry: TreeEntryDto; zone: DropZone } | null {
     if (!treeEl) {
       return null;
     }
     const treeRect = treeEl.getBoundingClientRect();
-    const pointerY = event.clientY - treeRect.top + treeEl.scrollTop;
+    const pointerY = clientY - treeRect.top + treeEl.scrollTop;
     let closest: { entry: TreeEntryDto; zone: DropZone; distance: number } | null = null;
     for (const entry of visible) {
       if (dragIds.includes(entry.node.id)) {
@@ -163,8 +221,7 @@ function createTree(refresh: () => void) {
       if (!slot) {
         continue;
       }
-      const projectedTop = slot.top + dragPreviewShift(entry.node.id);
-      const localY = pointerY - projectedTop;
+      const localY = pointerY - slot.top;
       const zone: DropZone =
         entry.node.node_type === 'folder' && localY > slot.height * 0.25 && localY < slot.height * 0.75
           ? 'into'
@@ -190,23 +247,17 @@ function createTree(refresh: () => void) {
     expandTimer = setTimeout(() => {
       expandTimer = null;
       if (dragOver?.targetId === id && dragOver.zone === 'into' && collapsed.has(id)) {
-        previewShifts = new Map();
         toggle(id);
         refresh();
         requestAnimationFrame(() => {
           if (dragOver?.targetId === id && dragOver.zone === 'into') {
             dragGeometry = measureDragRows();
-            refreshDragPreview();
             refresh();
           }
         });
       }
     }, 600);
   }
-  function dragPreviewShift(id: number): number {
-    return previewShifts.get(id) ?? 0;
-  }
-
   function dragTransform(id: number): string {
     const release = dragRelease.get(id);
     if (release) {
@@ -215,7 +266,7 @@ function createTree(refresh: () => void) {
     if (dragIds.includes(id)) {
       return `translate(${dragPoint.x}px, ${dragPoint.y}px)`;
     }
-    return `translateY(${dragPreviewShift(id)}px)`;
+    return '';
   }
 
   function measureDragRows(): Map<number, { top: number; height: number }> {
@@ -340,7 +391,7 @@ function createTree(refresh: () => void) {
         store.selectNode(null);
       }
     }
-    async function newFolder(): Promise<void> {
+    async function newFolderIn(parent: number | null): Promise<void> {
       const title = await askPrompt({
         title: '新建文件夹',
         label: '文件夹名称',
@@ -350,9 +401,13 @@ function createTree(refresh: () => void) {
       if (title === null || title.trim() === '') {
         return;
       }
-      if (parentId != null && collapsed.has(parentId)) toggle(parentId);
-      await store.createNode(parentId, 'folder', title.trim());
+      if (parent != null && collapsed.has(parent)) toggle(parent);
+      await store.createNode(parent, 'folder', title.trim());
       onmutate?.();
+    }
+
+    function newFolder(): Promise<void> {
+      return newFolderIn(parentId);
     }
 
     async function renameEntry(entry: TreeEntryDto): Promise<void> {
@@ -519,6 +574,8 @@ function createTree(refresh: () => void) {
       const rect = row.getBoundingClientRect();
       dragGrab = { x: event.clientX - rect.left, y: event.clientY - rect.top };
       dragStart = { x: rect.left, y: rect.top };
+      dragScrollStart = treeEl?.scrollTop ?? 0;
+      stopAutoScroll();
       dragTargetPoint = { x: 0, y: 0 };
       dragPoint = { x: 0, y: 0 };
       dragIds = dropNestedIds(
@@ -526,7 +583,6 @@ function createTree(refresh: () => void) {
         selection.selected.has(entry.node.id) ? selectedInOrder(visibleIds, selection) : [entry.node.id],
       );
       dragBadge = dragIds.length;
-      previewShifts = new Map();
       if (event.dataTransfer) {
         event.dataTransfer.effectAllowed = 'move';
         event.dataTransfer.setData('text/plain', dragIds.join(','));
@@ -539,12 +595,12 @@ function createTree(refresh: () => void) {
 
     function onDragEnd(): void {
       cancelExpand();
+      stopAutoScroll();
       beginDragRelease();
       cancelDragMotion();
       dragIds = [];
       dragOver = null;
       dragBadge = 0;
-      previewShifts = new Map();
       dragGeometry = new Map();
     }
 
@@ -557,7 +613,6 @@ function createTree(refresh: () => void) {
       if (!hit || dragIds.includes(hit.entry.node.id)) {
         cancelExpand();
         dragOver = null;
-        previewShifts = new Map();
         return;
       }
       event.preventDefault();
@@ -569,7 +624,6 @@ function createTree(refresh: () => void) {
         return;
       }
       dragOver = { targetId: entry.node.id, zone };
-      refreshDragPreview();
       if (zone === 'into' && collapsed.has(entry.node.id) && hasChildren(entry.node.id)) {
         scheduleExpand(entry.node.id);
       } else {
@@ -585,9 +639,9 @@ function createTree(refresh: () => void) {
       if (related && rootDropEl?.contains(related)) {
         return;
       }
+      stopAutoScroll();
       if (dragOver) {
         dragOver = null;
-        previewShifts = new Map();
       }
     }
 
@@ -595,6 +649,7 @@ function createTree(refresh: () => void) {
       event.preventDefault();
       event.stopPropagation();
       cancelExpand();
+      stopAutoScroll();
       beginDragRelease();
       cancelDragMotion();
       const hint = dragOver;
@@ -618,12 +673,12 @@ function createTree(refresh: () => void) {
       event.preventDefault();
       cancelExpand();
       dragOver = { targetId: null, zone: 'root' };
-      refreshDragPreview();
     }
 
     function onRootDrop(event: DragEvent): void {
       event.preventDefault();
       cancelExpand();
+      stopAutoScroll();
       beginDragRelease();
       cancelDragMotion();
       const ids = [...dragIds];
@@ -766,7 +821,6 @@ function createTree(refresh: () => void) {
                   className={[
                     'row',
                     dragging && 'dragging',
-                    isDragging && dragPreviewShift(node.id) !== 0 && 'preview',
                     dragOver?.targetId === node.id && 'drop-' + dragOver.zone,
                   ]
                     .filter(Boolean)
@@ -823,6 +877,32 @@ function createTree(refresh: () => void) {
                     <span className="title">{node.title || '未命名'}</span>
                   </button>
                   <span className="actions">
+                    {folder && (
+                      <>
+                        <button
+                          title="在此文件夹新建文件夹"
+                          aria-label={`在「${node.title || '未命名'}」中新建文件夹`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            run(newFolderIn(node.id));
+                          }}
+                        >
+                          <Glyph name="folder-add" size={16} />
+                        </button>
+                        <button
+                          title="在此文件夹新建笔记"
+                          aria-label={`在「${node.title || '未命名'}」中新建笔记`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (collapsed.has(node.id)) toggle(node.id);
+                            oncreate(node.id);
+                            refresh();
+                          }}
+                        >
+                          <Glyph name="file-add" size={16} />
+                        </button>
+                      </>
+                    )}
                     <button
                       aria-label={'更多操作：' + (node.title || '未命名')}
                       aria-haspopup="menu"

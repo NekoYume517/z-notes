@@ -80,12 +80,10 @@
       scale var(--duration-fast) var(--ease-standard);
   }
 
-  .row.preview {
-    z-index: 1;
-  }
-
   .row.dragging {
     z-index: 3;
+    /* The ghost must follow the pointer without the 200ms transform ease. */
+    transition: none;
     border-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
     background:
       linear-gradient(

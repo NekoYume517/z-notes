@@ -49,7 +49,7 @@ use serde::Deserialize;
 use zip::ZipArchive;
 
 use crate::attachments::{
-    self, import_attachment as store_attachment, normalize_dir, AttachmentError,
+    self, import_attachment as store_attachment, normalize_dir, AttachmentError, AttachmentKind,
     MAX_ATTACHMENT_BYTES,
 };
 use crate::db;
@@ -475,8 +475,8 @@ impl Importer<'_> {
             return Ok(String::new());
         }
         let page_dir = page_path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-        rewrite_links(body, |target| {
-            self.import_attachment(node_id, page_dir, target)
+        rewrite_links(body, |target, is_image| {
+            self.import_attachment(node_id, page_dir, target, is_image)
         })
     }
 
@@ -487,6 +487,7 @@ impl Importer<'_> {
         node_id: i64,
         page_dir: &str,
         target: &str,
+        is_image: bool,
     ) -> Result<Option<String>, ImportError> {
         let target = target.trim();
         if target.is_empty() || is_external(target) {
@@ -518,7 +519,21 @@ impl Importer<'_> {
         match store_attachment(self.conn, vault_root, node_id, &note_dir, file_name, &bytes) {
             Ok(imported) => {
                 self.stats.assets += 1;
-                Ok(Some(imported.href))
+                // A plain link to a non-image file becomes an attachment card
+                // when the MIME type rides in the title slot; images keep the
+                // ordinary `![alt](href)` spelling.
+                if is_image || imported.kind == AttachmentKind::Image {
+                    Ok(Some(imported.href))
+                } else if let Some(mime) = imported
+                    .attachment
+                    .mime
+                    .as_deref()
+                    .filter(|m| !m.is_empty())
+                {
+                    Ok(Some(format!("{} \"{}\"", imported.href, mime)))
+                } else {
+                    Ok(Some(imported.href))
+                }
             }
             // Oversized files are left as links; the rest of the import goes on.
             Err(AttachmentError::TooLarge { .. }) => Ok(None),
@@ -542,12 +557,17 @@ fn attachment_error(error: AttachmentError) -> ImportError {
 /// followed by an optional quoted title (`![x](path "title")`).
 fn rewrite_links<F>(body: &str, mut resolve: F) -> Result<String, ImportError>
 where
-    F: FnMut(&str) -> Result<Option<String>, ImportError>,
+    F: FnMut(&str, bool) -> Result<Option<String>, ImportError>,
 {
     let mut out = String::with_capacity(body.len());
     let mut cursor = 0usize;
     while let Some(offset) = body[cursor..].find("](") {
         let open = cursor + offset;
+        // `](` starts a link; an immediately preceding `[` marks its opening
+        // bracket, and a `!` before that makes it an image.
+        let is_image = body[..open]
+            .rfind('[')
+            .is_some_and(|bracket| bracket > 0 && body.as_bytes()[bracket - 1] == b'!');
         out.push_str(&body[cursor..open + 2]);
         let target_start = open + 2;
         let Some(close_offset) = body[target_start..].find(')') else {
@@ -557,12 +577,14 @@ where
         let close = target_start + close_offset;
         let raw = &body[target_start..close];
         let (leading, target, trailing) = split_target(raw);
-        out.push_str(leading);
-        match resolve(target)? {
-            Some(rewritten) => out.push_str(&rewritten),
-            None => out.push_str(target),
+        match resolve(target, is_image)? {
+            Some(replacement) => out.push_str(&replacement),
+            None => {
+                out.push_str(leading);
+                out.push_str(target);
+                out.push_str(trailing);
+            }
         }
-        out.push_str(trailing);
         out.push(')');
         cursor = close + 1;
     }
