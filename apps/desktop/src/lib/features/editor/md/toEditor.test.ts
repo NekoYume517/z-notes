@@ -121,6 +121,23 @@ describe('md -> editor -> md round-trip', () => {
     expect(back.attrs.caption).toBe('Weekly report');
   });
 
+  it('preserves a stored display width on images and video cards', () => {
+    const image = roundtrip('![x](assets/a.jpg#znotes-w=420)\n');
+    expect(image.issues).toEqual([]);
+    expect(image.markdown).toBe('![x](assets/a.jpg#znotes-w=420)\n');
+    // The width rides on the ordinary src/href attribute, so it survives the
+    // editor schema without a dedicated width attribute.
+    const [imageNode] = nodesOfType(image.editorDoc, 'image');
+    expect(imageNode.attrs.src).toBe('assets/a.jpg#znotes-w=420');
+
+    const video = roundtrip('[clip.mp4](assets/clip.mp4#znotes-w=600 "video/mp4")\n');
+    expect(video.issues).toEqual([]);
+    expect(video.markdown).toBe('[clip.mp4](assets/clip.mp4#znotes-w=600 "video/mp4")\n');
+    const [videoNode] = attachments(video.editorDoc);
+    expect(videoNode.attrs.href).toBe('assets/clip.mp4#znotes-w=600');
+    expect(videoNode.attrs.filename).toBe('clip.mp4');
+  });
+
   it('preserves a CJK caption and a MIME type', () => {
     const cases = [
       '[周报.pdf](assets/周报.pdf "第一周进展")\n',

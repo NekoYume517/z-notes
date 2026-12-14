@@ -39,7 +39,7 @@
 import MarkdownIt, { type Token } from 'markdown-it';
 import { Schema, type Mark, type Node as PMNode, type NodeSpec, type MarkSpec } from 'prosemirror-model';
 
-import { isAttachmentHref, mimeFromTitle, unescapeLinkText } from './attachment-markdown';
+import { isAttachmentHref, mimeFromTitle, stripWidthRef, unescapeLinkText } from './attachment-markdown';
 
 /* -------------------------------------------------------------------------- */
 /* Minimal, reusable ProseMirror schema                                        */
@@ -632,7 +632,9 @@ function replacePlainLinkWithAttachment(
   }
   const label = nodes.map((node) => node.text ?? '').join('');
   const href = String(mark.attrs.href ?? '');
-  const filename = href.split(/[\\/]/).pop() ?? '';
+  // The display-width fragment (`#znotes-w=…`) is not part of the file name;
+  // the href keeps it so a save writes the width back verbatim.
+  const filename = stripWidthRef(href).split(/[\\/]/).pop() ?? '';
   if (label.length === 0 || filename !== label || !isAttachmentHref(href)) {
     keep();
     return;

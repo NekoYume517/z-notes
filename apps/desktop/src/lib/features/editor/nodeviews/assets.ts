@@ -7,7 +7,12 @@
  * conversion outside the node views means tests can assert exact URLs without
  * a Tauri host, and an unsafe href degrades to a missing card instead of a
  * request outside the vault.
+ *
+ * The editor-only `#znotes-w=<px>` width fragment stays on the stored attribute
+ * but never reaches the resolver: the rendered element requests the plain file
+ * so a file open can never mistake the fragment for part of the name.
  */
+import { stripWidthRef } from '../md/attachment-markdown';
 
 /** Maps a stored (relative, or already displayable) reference to a loadable URL. */
 export type AssetUrlResolver = (href: string | null | undefined) => string | null;
@@ -31,7 +36,7 @@ export function resolveAssetSrc(
 ): string | null {
   const resolver = resolve ?? passthroughAssetResolver;
   try {
-    return resolver(href);
+    return resolver(stripWidthRef(href ?? ''));
   } catch {
     return null;
   }

@@ -59,6 +59,7 @@ import { bulletListToEditor, isTaskList, parseGfmTable, tableToGfm, taskListToMd
 import {
   renderImageMarkdown,
   renderLinkMarkdown,
+  stripWidthRef,
   type AttachmentMarkdown,
 } from './attachment-markdown';
 import { mdSchema, parseMarkdown } from './parse';
@@ -214,7 +215,7 @@ function atomMarkdown(source: PMNode): string | null {
 
 /** Final path component of an href (the serializer's fallback label rule). */
 function filenameOf(href: string): string {
-  return href.split(/[\\/]/).pop() ?? href;
+  return stripWidthRef(href).split(/[\\/]/).pop() ?? href;
 }
 
 /**

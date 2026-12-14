@@ -1,5 +1,5 @@
 /**
- * Node view for `image` (N45).
+ * Node view for `image` (N45, width handle N-new).
  *
  * The document keeps the note-relative `src` (so Markdown export stays
  * portable), while the rendered `<img>` gets a resolved `asset:` URL.
@@ -14,12 +14,29 @@
  *   image icon is replaced by a compact card with an "打开" action, which the
  *   editor routes through `openUrl` to the OS default application.
  *
+ * Display width
+ * -------------
+ * A user-chosen width is stored on the *document attribute* as a trailing
+ * `#znotes-w=<px>` fragment (`assets/a.jpg#znotes-w=420`), so Markdown remains
+ * an ordinary image link and any other viewer ignores the fragment. A thin
+ * separator on the right edge previews the new width while dragging and
+ * commits one `setNodeMarkup` transaction on pointerup, keeping undo history
+ * clean. Without a stored width the CSS default (`min(100%, 720px)`) applies,
+ * so a large photo is not forced to fill the whole reading column.
+ *
  * Styling lives in Editor.css behind `.znote-image`.
  */
 import type { Node as PMNode } from 'prosemirror-model';
-import type { NodeView } from 'prosemirror-view';
+import type { EditorView, NodeView } from 'prosemirror-view';
 
+import { parseWidthRef, withWidthRef } from '../md/attachment-markdown';
 import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
+import {
+  attachWidthResizer,
+  DEFAULT_MAX_WIDTH,
+  measureContentWidth,
+  MIN_IMAGE_WIDTH,
+} from './resize';
 
 export interface ImageNodeViewOptions extends NodeViewAssetOptions {
   /** "打开" handler for the fallback card; the default is a plain anchor. */
@@ -35,8 +52,8 @@ export function isHeicSrc(src: string | null | undefined): boolean {
 
 export function createImageNodeView(
   node: PMNode,
-  _view: unknown,
-  _getPos: unknown,
+  view: EditorView | null,
+  getPos: (() => number | undefined) | null,
   options: ImageNodeViewOptions = {},
 ): NodeView {
   let current = node;
@@ -59,10 +76,63 @@ export function createImageNodeView(
   fallbackText.className = 'znote-image-fallback-text';
   fallback.append(fallbackText);
 
+  const resizeHandle = document.createElement('span');
+  resizeHandle.className = 'znote-resize-handle';
+  resizeHandle.setAttribute('role', 'separator');
+  resizeHandle.setAttribute('aria-label', '调整图片宽度');
+  resizeHandle.setAttribute('aria-orientation', 'vertical');
+  resizeHandle.setAttribute('title', '拖动调整图片宽度');
+  resizeHandle.draggable = false;
+  resizeHandle.hidden = true;
+
   let fallbackAction: HTMLElement | null = null;
   let actionUrl: string | null = null;
 
-  dom.append(img, missing, fallback);
+  dom.append(img, missing, fallback, resizeHandle);
+
+  const storedSrc = (): string => String(current.attrs.src ?? '');
+
+  /** Apply a width to the rendered image only (never the stored attribute). */
+  const applyWidth = (width: number | null): void => {
+    if (width === null) {
+      img.style.width = '';
+    } else {
+      img.style.width = `${Math.round(width)}px`;
+    }
+  };
+
+  /** Width the next drag starts from, in CSS pixels. */
+  const currentDisplayWidth = (): number => {
+    const stored = parseWidthRef(storedSrc());
+    if (stored !== null) return stored;
+    const rect = img.getBoundingClientRect().width;
+    if (rect > 0) return rect;
+    const natural = img.naturalWidth || 0;
+    if (natural > 0) return natural;
+    return DEFAULT_MAX_WIDTH;
+  };
+
+  const commitWidth = (width: number): void => {
+    const pos = getPos?.();
+    if (view === null || pos === undefined) return;
+    const before = storedSrc();
+    const next = withWidthRef(before, width);
+    if (next === before) return;
+    view.dispatch(
+      view.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, src: next }),
+    );
+  };
+
+  const disposeResizer = attachWidthResizer({
+    handle: resizeHandle,
+    container: dom,
+    min: MIN_IMAGE_WIDTH,
+    max: () => measureContentWidth(dom, view?.dom ?? null),
+    currentWidth: currentDisplayWidth,
+    preview: applyWidth,
+    commit: commitWidth,
+    cancel: () => applyWidth(parseWidthRef(storedSrc())),
+  });
 
   const setState = (next: typeof state): void => {
     state = next;
@@ -71,6 +141,8 @@ export function createImageNodeView(
     } else {
       dom.removeAttribute('data-image-error');
     }
+    // Only a visible image can be resized.
+    resizeHandle.hidden = next !== 'ok';
     if (next === 'ok') {
       img.hidden = false;
       missing.hidden = true;
@@ -135,10 +207,13 @@ export function createImageNodeView(
     const nextAlt = String(next.attrs.alt ?? '');
     const title = next.attrs.title == null ? '' : String(next.attrs.title);
     const href = String(next.attrs.src ?? '');
+    // The resolver gets the plain path (the width fragment is editor state);
+    // the stored attribute keeps `#znotes-w=…` so a save writes it back.
     const nextSrc = resolveAssetSrc(options.resolveAsset, href);
 
     altText = nextAlt;
     img.alt = nextAlt;
+    applyWidth(parseWidthRef(href));
     if (title.length > 0) {
       img.title = title;
     } else {
@@ -193,9 +268,18 @@ export function createImageNodeView(
       return true;
     },
     stopEvent(event: Event): boolean {
-      // Let the "打开" action receive clicks instead of selecting the node.
+      // Let the resize handle and the "打开" action receive their events
+      // instead of ProseMirror selecting the node.
       const target = event.target;
-      return target instanceof Element && target.closest('.znote-image-fallback') !== null;
+      if (!(target instanceof Element)) return false;
+      return (
+        target.closest('.znote-resize-handle') !== null ||
+        target.closest('.znote-image-fallback') !== null
+      );
+    },
+    destroy(): void {
+      disposeResizer();
+      fallbackAction?.remove();
     },
   };
 }

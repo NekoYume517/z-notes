@@ -70,6 +70,53 @@ export interface AttachmentMarkdown {
   title: string | null;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Display width fragment                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The editor-only display width is persisted as a trailing URL fragment,
+ * `#znotes-w=<integer px>`, on the stored `src` / `href`:
+ *
+ *     ![图](assets/a.jpg#znotes-w=420)
+ *     [clip.mp4](assets/a.mp4#znotes-w=600 "video/mp4")
+ *
+ * Why a fragment: the destination stays a valid Markdown path, so any other
+ * viewer still opens the file and simply ignores the fragment, and export keeps
+ * the ordinary spelling. Only the exact trailing marker is recognised — an
+ * unrelated query or fragment (`?x=1`, `#section`) is left untouched, including
+ * when it precedes the width marker (`assets/a.jpg?x=1#znotes-w=420`).
+ */
+const WIDTH_FRAGMENT = /#znotes-w=(\d+)$/;
+
+/** Read a stored display width in px, or `null` when none is recorded. */
+export function parseWidthRef(ref: string): number | null {
+  const match = WIDTH_FRAGMENT.exec(ref);
+  if (!match) return null;
+  const width = Number(match[1]);
+  return Number.isFinite(width) && width > 0 ? width : null;
+}
+
+/**
+ * Remove a trailing `#znotes-w=<px>` fragment, keeping every other part of the
+ * reference (query, unrelated fragment and the path itself) byte-identical.
+ */
+export function stripWidthRef(ref: string): string {
+  return ref.replace(WIDTH_FRAGMENT, '');
+}
+
+/**
+ * Store a display width on a reference.
+ *
+ * An existing width is replaced (never doubled) and `null` removes the marker,
+ * returning the plain reference. Values are persisted as whole pixels.
+ */
+export function withWidthRef(ref: string, width: number | null): string {
+  const base = stripWidthRef(ref);
+  if (width === null || !Number.isFinite(width) || width <= 0) return base;
+  return `${base}#znotes-w=${Math.round(width)}`;
+}
+
 /** Whitespace splits a bare destination from the title slot. */
 const WHITESPACE = /\s/;
 
@@ -224,7 +271,9 @@ export function mimeFromTitle(title: string | null | undefined): string | null {
  * links are not attachments, so the editor leaves them as ordinary links.
  */
 export function isAttachmentHref(href: string): boolean {
-  const raw = href.trim();
+  // The display-width fragment is editor UI state, not part of the path, so a
+  // width-bearing reference classifies exactly like the bare file reference.
+  const raw = stripWidthRef(href.trim());
   if (raw.length === 0 || raw.startsWith('#') || raw.startsWith('/')) return false;
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return false;
   const lastSegment = raw.split(/[\\/]/).pop() ?? '';

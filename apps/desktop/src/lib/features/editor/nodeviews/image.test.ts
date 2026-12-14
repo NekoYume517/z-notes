@@ -7,7 +7,8 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import type { Node as PMNode } from 'prosemirror-model';
-import { DecorationSet } from 'prosemirror-view';
+import { EditorState, type Transaction } from 'prosemirror-state';
+import { DecorationSet, type EditorView } from 'prosemirror-view';
 
 import { editorSchema } from '../schema';
 import { createAssetResolver } from '../attachment';
@@ -34,6 +35,118 @@ describe('isHeicSrc', () => {
     expect(isHeicSrc('assets/photo.jpg')).toBe(false);
     expect(isHeicSrc('')).toBe(false);
     expect(isHeicSrc(null)).toBe(false);
+  });
+});
+
+/**
+ * A minimal host for the node view: real editor state (so `setNodeMarkup`
+ * actually applies) and a dispatch that keeps `state` current.
+ */
+function hostFor(node: PMNode): { view: EditorView; state: () => EditorState } {
+  const doc = editorSchema.nodes.doc.create(null, [
+    editorSchema.nodes.paragraph.create(null, [node]),
+  ]);
+  let state = EditorState.create({ schema: editorSchema, doc });
+  const view = {
+    get state() {
+      return state;
+    },
+    dispatch(transaction: Transaction) {
+      state = state.apply(transaction);
+    },
+  } as unknown as EditorView;
+  return { view, state: () => state };
+}
+
+/** Fire the three pointer events a drag consists of. */
+function drag(handle: Element, fromX: number, toX: number): void {
+  handle.dispatchEvent(
+    new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: fromX }),
+  );
+  handle.dispatchEvent(
+    new MouseEvent('pointermove', { bubbles: true, cancelable: true, clientX: toX }),
+  );
+  handle.dispatchEvent(
+    new MouseEvent('pointerup', { bubbles: true, cancelable: true, clientX: toX }),
+  );
+}
+
+describe('image width resizing', () => {
+  it('renders a separator handle with an accessible label', () => {
+    const { dom } = view(image({ src: 'assets/photo.jpg' }), { resolveAsset });
+    const handle = dom.querySelector('.znote-resize-handle')!;
+    expect(handle.getAttribute('role')).toBe('separator');
+    expect(handle.getAttribute('aria-label')).toBe('调整图片宽度');
+    expect(handle.getAttribute('title')).toBe('拖动调整图片宽度');
+  });
+
+  it('previews the drag width and commits it into src on pointerup', () => {
+    const node = image({ src: 'assets/photo.jpg#znotes-w=300', alt: 'photo' });
+    const { view: host, state } = hostFor(node);
+    const nodeView = createImageNodeView(node, host, () => 1, { resolveAsset });
+    const img = nodeView.dom.querySelector('img')!;
+    const handle = nodeView.dom.querySelector('.znote-resize-handle')!;
+
+    handle.dispatchEvent(
+      new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 100 }),
+    );
+    expect(nodeView.dom.getAttribute('data-resizing')).toBe('true');
+    expect(document.body.classList.contains('znote-width-resizing')).toBe(true);
+
+    handle.dispatchEvent(
+      new MouseEvent('pointermove', { bubbles: true, cancelable: true, clientX: 220 }),
+    );
+    // Live preview without touching the document yet.
+    expect(img.style.width).toBe('420px');
+    expect(state().doc.child(0).child(0).attrs.src).toBe('assets/photo.jpg#znotes-w=300');
+
+    handle.dispatchEvent(
+      new MouseEvent('pointerup', { bubbles: true, cancelable: true, clientX: 220 }),
+    );
+    expect(state().doc.child(0).child(0).attrs.src).toBe('assets/photo.jpg#znotes-w=420');
+    expect(nodeView.dom.hasAttribute('data-resizing')).toBe(false);
+    expect(document.body.classList.contains('znote-width-resizing')).toBe(false);
+  });
+
+  it('clamps the width to the 80px minimum', () => {
+    const node = image({ src: 'assets/photo.jpg#znotes-w=120' });
+    const { view: host, state } = hostFor(node);
+    const nodeView = createImageNodeView(node, host, () => 1, { resolveAsset });
+    const handle = nodeView.dom.querySelector('.znote-resize-handle')!;
+
+    drag(handle, 300, -500);
+    expect(state().doc.child(0).child(0).attrs.src).toBe('assets/photo.jpg#znotes-w=80');
+  });
+
+  it('does not write a width when the handle is merely clicked', () => {
+    const node = image({ src: 'assets/photo.jpg' });
+    const { view: host, state } = hostFor(node);
+    const nodeView = createImageNodeView(node, host, () => 1, { resolveAsset });
+    const handle = nodeView.dom.querySelector('.znote-resize-handle')!;
+
+    drag(handle, 100, 100);
+    expect(state().doc.child(0).child(0).attrs.src).toBe('assets/photo.jpg');
+  });
+
+  it('releases the drag state when the view is destroyed mid-drag', () => {
+    const node = image({ src: 'assets/photo.jpg#znotes-w=300' });
+    const nodeView = view(node, { resolveAsset });
+    const handle = nodeView.dom.querySelector('.znote-resize-handle')!;
+
+    handle.dispatchEvent(
+      new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 100 }),
+    );
+    expect(document.body.classList.contains('znote-width-resizing')).toBe(true);
+    nodeView.destroy?.();
+    expect(document.body.classList.contains('znote-width-resizing')).toBe(false);
+    expect(nodeView.dom.hasAttribute('data-resizing')).toBe(false);
+  });
+
+  it('hides the handle when the image cannot be displayed', () => {
+    const { dom } = view(image({ src: '../outside.png', alt: 'lost.png' }), {
+      resolveAsset,
+    });
+    expect(dom.querySelector<HTMLElement>('.znote-resize-handle')!.hidden).toBe(true);
   });
 });
 

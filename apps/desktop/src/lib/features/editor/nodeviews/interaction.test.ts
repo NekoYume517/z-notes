@@ -292,6 +292,22 @@ describe('vault-scoped asset resolution', () => {
     expect(safeRelativeHref('   ')).toBeNull();
   });
 
+  it('drops the editor-only width fragment before resolving a path', () => {
+    expect(safeRelativeHref('assets/a.png#znotes-w=420')).toBe('assets/a.png');
+    expect(safeRelativeHref('assets/video.mp4#znotes-w=600')).toBe('assets/video.mp4');
+    const resolve = createAssetResolver('C:/vault/.znotes/index.db', 'notes', convert);
+    expect(resolve('assets/a.png#znotes-w=420')).toBe(
+      'asset://localhost/C:/vault/notes/assets/a.png',
+    );
+    expect(resolve('assets/clip.mp4#znotes-w=600')).toBe(
+      'asset://localhost/C:/vault/notes/assets/clip.mp4',
+    );
+    // An unrelated fragment is still part of the reference and is kept.
+    expect(resolve('assets/page.pdf#section')).toBe(
+      'asset://localhost/C:/vault/notes/assets/page.pdf#section',
+    );
+  });
+
   it('resolves note-relative hrefs under the note directory', () => {
     const resolve = createAssetResolver('C:/vault/.znotes/index.db', 'notes/项目', convert);
     expect(resolve('assets/photo.png')).toBe(

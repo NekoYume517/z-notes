@@ -8,7 +8,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { Node as PMNode } from 'prosemirror-model';
-import { DecorationSet } from 'prosemirror-view';
+import { EditorState, type Transaction } from 'prosemirror-state';
+import { DecorationSet, type EditorView } from 'prosemirror-view';
 
 import { editorSchema } from '../schema';
 import { createAssetResolver } from '../attachment';
@@ -32,8 +33,36 @@ function attachment(attrs: Record<string, unknown>): PMNode {
 }
 
 function view(node: PMNode, options = {} as { resolveAsset?: typeof resolveAsset }) {
-  // The view/getPos arguments are unused by these node views.
   return createAttachmentNodeView(node, null, null, options);
+}
+
+/** A minimal host: real editor state so `setNodeMarkup` actually applies. */
+function hostFor(node: PMNode): { view: EditorView; state: () => EditorState } {
+  const doc = editorSchema.nodes.doc.create(null, [
+    editorSchema.nodes.paragraph.create(null, [node]),
+  ]);
+  let state = EditorState.create({ schema: editorSchema, doc });
+  const host = {
+    get state() {
+      return state;
+    },
+    dispatch(transaction: Transaction) {
+      state = state.apply(transaction);
+    },
+  } as unknown as EditorView;
+  return { view: host, state: () => state };
+}
+
+function drag(handle: Element, fromX: number, toX: number): void {
+  handle.dispatchEvent(
+    new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: fromX }),
+  );
+  handle.dispatchEvent(
+    new MouseEvent('pointermove', { bubbles: true, cancelable: true, clientX: toX }),
+  );
+  handle.dispatchEvent(
+    new MouseEvent('pointerup', { bubbles: true, cancelable: true, clientX: toX }),
+  );
 }
 
 describe('attachment card kinds', () => {
@@ -87,8 +116,23 @@ describe('attachment card kinds', () => {
     const video = dom.querySelector('video');
     expect(video).not.toBeNull();
     expect(video?.hasAttribute('controls')).toBe(true);
+    expect(video?.hasAttribute('playsinline')).toBe(true);
+    expect(video?.getAttribute('preload')).toBe('metadata');
     expect(video?.getAttribute('src')).toBe('asset://localhost/C:/vault/assets/clip.mp4');
     expect(dom.textContent).toContain('视频 · 4.0 KB');
+  });
+
+  it('renders a video player when the link carries no mime title', () => {
+    // The Markdown title is optional; the file extension still classifies the
+    // card, so `[clip.mp4](assets/clip.mp4)` must preview, not show a chip.
+    const node = attachment({ href: 'assets/clip.mp4', filename: 'clip.mp4' });
+    const { dom } = view(node, { resolveAsset });
+
+    expect(dom.getAttribute('data-kind')).toBe('video');
+    const video = dom.querySelector('video');
+    expect(video).not.toBeNull();
+    expect(video?.hasAttribute('controls')).toBe(true);
+    expect(video?.getAttribute('src')).toBe('asset://localhost/C:/vault/assets/clip.mp4');
   });
 
   it('falls back to a file chip for unknown kinds', () => {
@@ -220,6 +264,84 @@ describe('attachment caption', () => {
     const cleared = attachment({ href: 'assets/a.pdf', filename: 'a.pdf' });
     expect(nodeView.update?.(cleared, [], DecorationSet.empty)).toBe(true);
     expect(nodeView.dom.querySelector('.znote-attachment-caption')).toBeNull();
+  });
+});
+
+describe('video width resizing', () => {
+  it('renders a separator handle only for videos', () => {
+    const videoCard = view(
+      attachment({ href: 'assets/clip.mp4', filename: 'clip.mp4', mime: 'video/mp4' }),
+      { resolveAsset },
+    );
+    const handle = videoCard.dom.querySelector<HTMLElement>('.znote-resize-handle')!;
+    expect(handle.getAttribute('role')).toBe('separator');
+    expect(handle.getAttribute('aria-label')).toBe('调整视频宽度');
+    expect(handle.hidden).toBe(false);
+    expect(videoCard.dom.getAttribute('data-resizable')).toBe('true');
+
+    const audioCard = view(
+      attachment({ href: 'assets/a.mp3', filename: 'a.mp3', mime: 'audio/mpeg' }),
+      { resolveAsset },
+    );
+    expect(audioCard.dom.querySelector('.znote-resize-handle')).toBeNull();
+    expect(audioCard.dom.hasAttribute('data-resizable')).toBe(false);
+  });
+
+  it('applies a stored width to the player', () => {
+    const node = attachment({
+      href: 'assets/clip.mp4#znotes-w=420',
+      filename: 'clip.mp4',
+      mime: 'video/mp4',
+    });
+    const { dom } = view(node, { resolveAsset });
+    const video = dom.querySelector('video')!;
+
+    expect(dom.getAttribute('data-kind')).toBe('video');
+    expect(video.style.width).toBe('420px');
+    // The fragment never reaches the asset URL.
+    expect(video.getAttribute('src')).toBe('asset://localhost/C:/vault/assets/clip.mp4');
+    expect(dom.querySelector('.znote-attachment-name')?.textContent).toBe('clip.mp4');
+  });
+
+  it('previews the drag and commits the width into the href', () => {
+    const node = attachment({
+      href: 'assets/clip.mp4#znotes-w=300',
+      filename: 'clip.mp4',
+      mime: 'video/mp4',
+    });
+    const { view: host, state } = hostFor(node);
+    const nodeView = createAttachmentNodeView(node, host, () => 1, { resolveAsset });
+    const video = nodeView.dom.querySelector('video')!;
+    const handle = nodeView.dom.querySelector('.znote-resize-handle')!;
+
+    handle.dispatchEvent(
+      new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 100 }),
+    );
+    handle.dispatchEvent(
+      new MouseEvent('pointermove', { bubbles: true, cancelable: true, clientX: 260 }),
+    );
+    expect(video.style.width).toBe('460px');
+    expect(state().doc.child(0).child(0).attrs.href).toBe('assets/clip.mp4#znotes-w=300');
+
+    handle.dispatchEvent(
+      new MouseEvent('pointerup', { bubbles: true, cancelable: true, clientX: 260 }),
+    );
+    expect(state().doc.child(0).child(0).attrs.href).toBe('assets/clip.mp4#znotes-w=460');
+    expect(nodeView.dom.hasAttribute('data-resizing')).toBe(false);
+  });
+
+  it('clamps the video width to the 160px minimum', () => {
+    const node = attachment({
+      href: 'assets/clip.mp4#znotes-w=300',
+      filename: 'clip.mp4',
+      mime: 'video/mp4',
+    });
+    const { view: host, state } = hostFor(node);
+    const nodeView = createAttachmentNodeView(node, host, () => 1, { resolveAsset });
+    const handle = nodeView.dom.querySelector('.znote-resize-handle')!;
+
+    drag(handle, 400, -400);
+    expect(state().doc.child(0).child(0).attrs.href).toBe('assets/clip.mp4#znotes-w=160');
   });
 });
 

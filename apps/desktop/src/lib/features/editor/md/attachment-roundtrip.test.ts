@@ -21,10 +21,13 @@ import {
   isAttachmentHref,
   mimeFromTitle,
   needsAngleDestination,
+  parseWidthRef,
   renderAttachmentMarkdown,
   renderDestination,
   renderImageMarkdown,
   renderLinkMarkdown,
+  stripWidthRef,
+  withWidthRef,
 } from './attachment-markdown';
 
 /* -------------------------------------------------------------------------- */
@@ -183,7 +186,81 @@ describe('attachment markdown spelling', () => {
 /* Parse: links become attachment nodes                                        */
 /* -------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------- */
+/* Display width fragment                                                      */
+/* -------------------------------------------------------------------------- */
+
+describe('display width fragment', () => {
+  it('reads a trailing integer pixel width', () => {
+    expect(parseWidthRef('assets/a.jpg#znotes-w=420')).toBe(420);
+    expect(parseWidthRef('assets/a.mp4#znotes-w=600')).toBe(600);
+    expect(parseWidthRef('assets/a.jpg?x=1#znotes-w=300')).toBe(300);
+    expect(parseWidthRef('assets/a.jpg')).toBeNull();
+    expect(parseWidthRef('assets/a.jpg#znotes-w=')).toBeNull();
+    expect(parseWidthRef('assets/a.jpg#znotes-w=abc')).toBeNull();
+    expect(parseWidthRef('assets/a.jpg#znotes-w=0')).toBeNull();
+    expect(parseWidthRef('assets/a.jpg#znotes-w=420&x=1')).toBeNull();
+    expect(parseWidthRef('assets/a.jpg#other')).toBeNull();
+  });
+
+  it('strips only the exact trailing fragment, keeping other parts', () => {
+    expect(stripWidthRef('assets/a.jpg#znotes-w=420')).toBe('assets/a.jpg');
+    expect(stripWidthRef('assets/a.jpg?x=1#znotes-w=420')).toBe('assets/a.jpg?x=1');
+    expect(stripWidthRef('assets/a.jpg#other')).toBe('assets/a.jpg#other');
+    expect(stripWidthRef('assets/a.jpg')).toBe('assets/a.jpg');
+    expect(stripWidthRef('assets/a.jpg#znotes-w=420&x=1')).toBe(
+      'assets/a.jpg#znotes-w=420&x=1',
+    );
+  });
+
+  it('writes a width, replaces an existing one, and removes it for null', () => {
+    expect(withWidthRef('assets/a.jpg', 420)).toBe('assets/a.jpg#znotes-w=420');
+    expect(withWidthRef('assets/a.jpg#znotes-w=300', 420.4)).toBe(
+      'assets/a.jpg#znotes-w=420',
+    );
+    expect(withWidthRef('assets/a.jpg?x=1', 360)).toBe(
+      'assets/a.jpg?x=1#znotes-w=360',
+    );
+    expect(withWidthRef('assets/a.jpg#znotes-w=420', null)).toBe('assets/a.jpg');
+    // A non-positive width means "no explicit width" and only strips.
+    expect(withWidthRef('assets/a.jpg#znotes-w=420', 0)).toBe('assets/a.jpg');
+  });
+
+  it('classifies a width-bearing reference as an attachment', () => {
+    expect(isAttachmentHref('assets/clip.mp4#znotes-w=600')).toBe(true);
+    expect(isAttachmentHref('assets/图.png#znotes-w=420')).toBe(true);
+    expect(isAttachmentHref('https://e.com/x.mp4#znotes-w=600')).toBe(false);
+  });
+});
+
 describe('parsing attachment references', () => {
+  it('keeps the width fragment on href while the file name stays clean', () => {
+    const doc = parseMarkdown(
+      '[clip.mp4](assets/clip.mp4#znotes-w=600 "video/mp4")\n',
+    );
+    const [node] = attachments(doc);
+    expect(node.attrs).toMatchObject({
+      href: 'assets/clip.mp4#znotes-w=600',
+      filename: 'clip.mp4',
+      mime: 'video/mp4',
+    });
+  });
+
+  it('keeps the width fragment on an untitled video link', () => {
+    const doc = parseMarkdown('[clip.mp4](assets/clip.mp4#znotes-w=600)\n');
+    const [node] = attachments(doc);
+    expect(node.attrs).toMatchObject({
+      href: 'assets/clip.mp4#znotes-w=600',
+      filename: 'clip.mp4',
+    });
+  });
+
+  it('keeps the width fragment on an image src', () => {
+    const [node] = firstParagraph(parseMarkdown('![图](assets/图.png#znotes-w=420)\n'));
+    expect(node.type.name).toBe('image');
+    expect(node.attrs.src).toBe('assets/图.png#znotes-w=420');
+  });
+
   it('turns a titled card link into one attachment atom', () => {
     const doc = parseMarkdown('[报告-1a2b3c4d.pdf](assets/报告-1a2b3c4d.pdf "application/pdf")\n');
     const nodes = firstParagraph(doc);
@@ -285,11 +362,28 @@ describe('parsing attachment references', () => {
 describe('attachment markdown round-trip', () => {
   const cases: Array<{ name: string; source: string }> = [
     { name: 'image', source: '![图](assets/图-1a2b3c4d.png)\n' },
+    { name: 'image with width', source: '![x](assets/a.jpg#znotes-w=420)\n' },
+    {
+      name: 'image with width and caption',
+      source: '![架构图](assets/架构.png#znotes-w=360 "系统架构")\n',
+    },
+    {
+      name: 'image with spaced path and width',
+      source: '![图](<assets/图 1.png#znotes-w=420>)\n',
+    },
     { name: 'image with caption', source: '![架构图](assets/架构.png "系统架构")\n' },
     { name: 'empty alt', source: '![](assets/x.png)\n' },
     { name: 'pdf card', source: '[报告.pdf](assets/报告.pdf "application/pdf")\n' },
     { name: 'audio card', source: '[录音.mp3](assets/录音.mp3 "audio/mpeg")\n' },
     { name: 'video card', source: '[clip.mp4](assets/clip.mp4 "video/mp4")\n' },
+    {
+      name: 'video card with width',
+      source: '[clip.mp4](assets/clip.mp4#znotes-w=600 "video/mp4")\n',
+    },
+    {
+      name: 'untitled video card with width',
+      source: '[clip.mp4](assets/clip.mp4#znotes-w=600)\n',
+    },
     { name: 'file card', source: '[数据.csv](assets/数据.csv "text/csv")\n' },
     { name: 'card without title', source: '[bundle.zip](assets/bundle.zip)\n' },
     { name: 'card with caption', source: '[report.pdf](assets/report.pdf "Weekly report")\n' },

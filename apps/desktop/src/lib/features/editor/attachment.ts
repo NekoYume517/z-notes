@@ -36,6 +36,7 @@ import type { EditorState, Transaction } from 'prosemirror-state';
 
 import { commands } from '../../ipc/bindings';
 import type { AppError, AttachmentDto } from '../../ipc/bindings';
+import { stripWidthRef } from './md/attachment-markdown';
 
 /** Mirrors `znotes_core::attachments::MAX_ATTACHMENT_BYTES` (50 MiB). */
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
@@ -220,7 +221,9 @@ function isAbsolutePath(value: string): boolean {
  * editor never asks the asset protocol for a path outside the vault.
  */
 export function safeRelativeHref(href: string | null | undefined): string | null {
-  const raw = (href ?? '').trim();
+  // `#znotes-w=…` is editor display state, never part of the file path; remove
+  // it before containment checks and before the path is joined or opened.
+  const raw = stripWidthRef((href ?? '').trim());
   if (raw.length === 0 || raw.includes('\0')) return null;
   if (isAbsolutePath(raw)) return null;
   const segments = raw.split(/[\\/]+/).filter((segment) => segment.length > 0 && segment !== '.');
@@ -290,7 +293,10 @@ export function createAssetResolver(
   const safeNoteDir = noteDir ? safeRelativeHref(noteDir) : null;
   const base = safeNoteDir ? joinVaultPath(root, safeNoteDir) : root;
   return (href) => {
-    const raw = (href ?? '').trim();
+    // Strip the editor-only width fragment first: `assets/a.mp4#znotes-w=600`
+    // must resolve (and open) as `assets/a.mp4`, never as a file named after
+    // the fragment.
+    const raw = stripWidthRef((href ?? '').trim());
     if (raw.length === 0) return null;
     if (DISPLAYABLE_SCHEME.test(raw)) return raw;
     if (base.length === 0) return null;

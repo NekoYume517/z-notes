@@ -412,13 +412,17 @@
   }
 
 .znote-surface .znote-image {
+    position: relative;
     display: inline-flex;
     max-width: 100%;
     vertical-align: middle;
   }
 
-.znote-surface .znote-image-el {
-    max-width: 100%;
+  /* Without a stored width a large photo gets a comfortable cap instead of
+     being stretched across the whole reading column; an explicit width is set
+     inline by the node view and `max-width` keeps it inside the column. */
+  .znote-surface .znote-image-el {
+    max-width: min(100%, 720px);
     border-radius: var(--radius-card);
   }
 
@@ -499,9 +503,19 @@
     vertical-align: middle;
   }
 
-.znote-surface .znote-attachment:is([data-kind=audio],[data-kind=video],[data-kind=pdf]) {
+.znote-surface .znote-attachment:is([data-kind=audio],[data-kind=pdf]) {
     display: flex;
     width: 100%;
+  }
+
+  /* A video card wraps its player, so it can shrink to the player's chosen
+     width instead of always spanning the reading column. */
+  .znote-surface .znote-attachment[data-kind=video] {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    width: fit-content;
+    max-width: 100%;
   }
 
 .znote-surface .znote-attachment-icon {
@@ -570,9 +584,73 @@
 .znote-surface .znote-attachment-video {
     flex: 1 1 100%;
     width: 100%;
-    max-width: 560px;
+    max-width: min(100%, 720px);
     border-radius: var(--radius-sm);
     background: #000;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Resize handle (image + video)                                            */
+  /* ------------------------------------------------------------------------ */
+
+  /* A thin separator on the media's right edge. Hidden until the media is
+     hovered, focused or being dragged; always visible on touch screens where
+     there is no hover. `touch-action: none` lets a finger drag it. */
+  .znote-surface .znote-resize-handle {
+    position: absolute;
+    top: 6px;
+    right: 3px;
+    bottom: 6px;
+    z-index: 2;
+    width: 7px;
+    border-radius: var(--radius-pill, 999px);
+    background: var(--color-accent, #2563eb);
+    opacity: 0;
+    cursor: ew-resize;
+    touch-action: none;
+    transition: opacity var(--duration-fast) var(--ease-standard);
+  }
+
+  .znote-surface .znote-resize-handle::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 3px;
+    height: 24px;
+    border-radius: var(--radius-pill, 999px);
+    background: rgb(255 255 255 / 70%);
+    transform: translate(-50%, -50%);
+  }
+
+  .znote-surface .znote-resize-handle[hidden] {
+    display: none;
+  }
+
+  .znote-surface .znote-image:hover > .znote-resize-handle,
+  .znote-surface .znote-image:focus-within > .znote-resize-handle,
+  .znote-surface .znote-image[data-resizing=true] > .znote-resize-handle,
+  .znote-surface .znote-attachment:hover > .znote-resize-handle,
+  .znote-surface .znote-attachment:focus-within > .znote-resize-handle,
+  .znote-surface .znote-attachment[data-resizing=true] > .znote-resize-handle {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .znote-surface .znote-resize-handle {
+      right: 2px;
+      width: 10px;
+      opacity: 0.6;
+    }
+  }
+
+  /* While a drag is active, text selection and the text cursor would fight the
+     resize gesture; the class is added by the node view and removed on end. */
+  body.znote-width-resizing,
+  body.znote-width-resizing * {
+    cursor: ew-resize !important;
+    user-select: none !important;
+    -webkit-user-select: none !important;
   }
 
   .znote-file-input {

@@ -29,6 +29,7 @@ import {
   renderDestination,
   renderImageMarkdown,
   renderLinkMarkdown,
+  stripWidthRef,
   type AttachmentMarkdown,
 } from './attachment-markdown';
 
@@ -308,9 +309,15 @@ function attachmentOf(node: PMNode, hrefAttr: 'src' | 'href'): AttachmentMarkdow
   return { href, text, title };
 }
 
-/** Final path component of a stored href (used when a label is missing). */
+/**
+ * Final path component of a stored href (used when a label is missing).
+ *
+ * The editor-only width fragment is not part of the name, so a card whose
+ * `filename` attribute is empty never gains a `#znotes-w=…` suffix in its
+ * visible label (the href itself is still written verbatim, width included).
+ */
 function filenameOf(href: string): string {
-  return href.split(/[\\/]/).pop() ?? href;
+  return stripWidthRef(href).split(/[\\/]/).pop() ?? href;
 }
 
 /* -------------------------------------------------------------------------- */
