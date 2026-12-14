@@ -13,6 +13,7 @@ pub mod daily;
 pub mod db;
 pub mod docmost;
 pub mod export;
+pub mod heic;
 pub mod import;
 pub mod index;
 pub mod md;
@@ -42,9 +43,10 @@ pub use db::whiteboard::{
     sections_of, Section, WhiteboardCard, WhiteboardEdge, WhiteboardLayout, WhiteboardViewport,
 };
 pub use attachments::{
-    import_attachment, note_directory, AttachmentError, AttachmentKind, ImportedAttachment,
-    MAX_ATTACHMENT_BYTES,
+    import_attachment, note_directory, normalize_note_attachments, AttachmentError,
+    AttachmentKind, ImportedAttachment, NormalizedAttachments, MAX_ATTACHMENT_BYTES,
 };
+pub use heic::{convert_heic_to_jpeg, is_heic_file_name, jpeg_file_name};
 pub use index::backlinks::{Backlink, BacklinkReport, LinkCompletion, UnresolvedLink};
 pub use md::{parse_document, Frontmatter, Heading, Link, ParsedDocument};
 pub use note::{Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};

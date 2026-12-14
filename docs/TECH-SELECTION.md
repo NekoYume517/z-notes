@@ -170,6 +170,8 @@ strip = true
 | prosemirror-* | 1.2x | ~60KB | 编辑器内核 | 必需（懒加载） |
 | markdown-it | 14.x | ~30KB | MD 解析 | 必需（懒加载） |
 | zip（+ flate2 解压后端） | 4.x | ~40KB + ~90KB | 读取 Docmost 导出包（`.zip`） | 必需（仅解压，按需在导入时使用） |
+| heic-rs（`default-features=false`, `std`） | 0.1.5 | ~185KB（opt-z + LTO + strip 实测） | 纯 Rust 解码 iPhone HEIC/HEIF，不引入 C/libheif；关闭 `parallel` 不拉 rayon | 必需（导入与打开笔记时转 JPG） |
+| jpeg-encoder | 0.6 | ~23KB（同配置实测） | 把解码后的 RGB 编码为 JPEG（质量 85） | 必需（HEIC 转换的输出端） |
 | codemirror（@codemirror/*） | 6.x | ~90KB | 源码模式 | 必需（懒加载） |
 | d3-force | 3.x | 12KB | 关系图 | 可选（懒加载，M3 评估） |
 | highlight.js core | 11.x | ~8KB + 语言包 | 代码高亮 | M2 评估，优先用 Lezer |

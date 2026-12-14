@@ -19,11 +19,12 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 
 use znotes_core::attachments::{
-    content_hash, import_attachment, mime_for_file_name, note_directory,
-    note_directory_from_titles, relative_href, slugify_component, AttachmentError, AttachmentKind,
-    MAX_ATTACHMENT_BYTES,
+    content_hash, import_attachment, mime_for_file_name, normalize_note_attachments,
+    note_directory, note_directory_from_titles, relative_href, slugify_component, AttachmentError,
+    AttachmentKind, NormalizedAttachments, MAX_ATTACHMENT_BYTES,
 };
 use znotes_core::db::{self, open_db};
+use znotes_core::heic::{convert_heic_to_jpeg, is_heic_file_name, jpeg_file_name};
 use znotes_core::note;
 use znotes_core::tree;
 
@@ -248,6 +249,199 @@ fn reuses_an_orphaned_file_whose_row_is_gone() {
     assert!(imported.deduplicated);
     assert_eq!(imported.filename, name);
     assert_eq!(files_under(&fx.vault.join("notes")).len(), 1);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Normalization on open                                                       */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn normalizes_a_moved_notes_attachments_and_rewrites_stale_hrefs() {
+    let fx = fixture();
+    let folder_a = tree::create_node(&fx.conn, None, "folder", "A").unwrap();
+    let folder_b = tree::create_node(&fx.conn, None, "folder", "B").unwrap();
+    let note = note::create_note(&fx.conn, Some(folder_a.id), "Moved", Some("")).unwrap();
+    let dir_a = note_directory(&fx.conn, note.node.id, "notes").unwrap();
+    assert_eq!(dir_a, "notes/a");
+
+    let bytes = sample_png();
+    let imported = import_attachment(
+        &fx.conn,
+        &fx.vault,
+        note.node.id,
+        &dir_a,
+        "photo.png",
+        &bytes,
+    )
+    .unwrap();
+    let old_rel = imported.attachment.path.clone();
+    assert_eq!(old_rel, format!("notes/a/assets/{}", imported.filename));
+
+    // Move the note to folder B. Its attachment row and bytes stay under
+    // notes/a, which is exactly the state a Docmost import + tree move leaves.
+    tree::move_node(&fx.conn, note.node.id, Some(folder_b.id)).unwrap();
+    let dir_b = note_directory(&fx.conn, note.node.id, "notes").unwrap();
+    assert_eq!(dir_b, "notes/b");
+    let stale_href = relative_href(&dir_b, &old_rel);
+    assert_eq!(stale_href, format!("../a/assets/{}", imported.filename));
+    fx.conn
+        .execute(
+            "UPDATE blocks SET content = ?1 WHERE node_id = ?2",
+            rusqlite::params![format!("![pic]({stale_href})"), note.node.id],
+        )
+        .unwrap();
+
+    let result = normalize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    assert_eq!(result.moved, 1);
+    assert_eq!(result.converted, 0);
+    assert_eq!(result.hrefs_updated, 1);
+
+    // The file is copied next to the note and the row follows it. The old
+    // copy is deliberately kept: another note may still reference that path.
+    let expected_rel = format!("notes/b/assets/{}", imported.filename);
+    let row = db::get_attachment(&fx.conn, imported.attachment.id)
+        .unwrap()
+        .expect("attachment row");
+    assert_eq!(row.path, expected_rel);
+    assert_eq!(fs::read(fx.vault.join(&expected_rel)).unwrap(), bytes);
+    assert!(fx.vault.join(&old_rel).is_file());
+
+    let content: String = fx
+        .conn
+        .query_row(
+            "SELECT content FROM blocks WHERE node_id = ?1",
+            [note.node.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(content, format!("![pic](assets/{})", imported.filename));
+
+    // Idempotent: a second pass changes nothing, including updated_at.
+    let stamp: String = fx
+        .conn
+        .query_row(
+            "SELECT updated_at FROM nodes WHERE id = ?1",
+            [note.node.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let again = normalize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    assert_eq!(again, NormalizedAttachments::default());
+    assert_eq!(
+        db::get_attachment(&fx.conn, imported.attachment.id)
+            .unwrap()
+            .expect("attachment row")
+            .path,
+        expected_rel
+    );
+    assert_eq!(
+        fx.conn
+            .query_row(
+                "SELECT content FROM blocks WHERE node_id = ?1",
+                [note.node.id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        format!("![pic](assets/{})", imported.filename)
+    );
+    let stamp_again: String = fx
+        .conn
+        .query_row(
+            "SELECT updated_at FROM nodes WHERE id = ?1",
+            [note.node.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamp_again, stamp);
+    assert_eq!(files_under(&fx.vault.join("notes/b/assets")).len(), 1);
+}
+
+#[test]
+fn normalization_does_not_error_when_every_file_is_missing() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Gone", Some("")).unwrap();
+    // A row whose file was deleted outside the app: no copy, no error.
+    fx.conn
+        .execute(
+            "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
+             VALUES ('att-gone', ?1, 'hash', 'image/png', 3, 'notes/assets/gone.png')",
+            [note.node.id],
+        )
+        .unwrap();
+
+    let result = normalize_note_attachments(&fx.conn, &fx.vault, note.node.id, "notes").unwrap();
+    assert_eq!(result, NormalizedAttachments::default());
+    assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
+}
+
+/* -------------------------------------------------------------------------- */
+/* HEIC / HEIF                                                                 */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn recognises_heic_names_and_rejects_undecodable_bytes() {
+    assert!(is_heic_file_name("IMG_0001.HEIC"));
+    assert!(is_heic_file_name("portrait.Heif"));
+    assert!(!is_heic_file_name("photo.jpg"));
+    assert!(!is_heic_file_name("heic"));
+    assert!(!is_heic_file_name("IMG_0001.heic.jpg"));
+
+    assert_eq!(jpeg_file_name("IMG_0001.HEIC"), "IMG_0001.jpg");
+    assert_eq!(jpeg_file_name("photo"), "photo.jpg");
+    assert_eq!(jpeg_file_name(".heic"), ".heic.jpg");
+
+    // Garbage input is reported as "cannot convert", never a panic.
+    assert!(convert_heic_to_jpeg(b"").is_none());
+    assert!(convert_heic_to_jpeg(b"definitely not a HEIC file").is_none());
+}
+
+#[test]
+fn keeps_undecodable_heic_bytes_under_the_original_name() {
+    // A failed conversion must not lose the attachment: the bytes are stored
+    // with their original .heic name and MIME type.
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "HEIC", Some("")).unwrap();
+    let bytes = b"not a real heic payload".to_vec();
+    let imported = import_attachment(
+        &fx.conn,
+        &fx.vault,
+        note.node.id,
+        "notes",
+        "IMG_0001.heic",
+        &bytes,
+    )
+    .unwrap();
+    assert!(
+        imported.filename.ends_with(".heic"),
+        "{}",
+        imported.filename
+    );
+    assert_eq!(imported.attachment.mime.as_deref(), Some("image/heic"));
+    assert_eq!(
+        fs::read(fx.vault.join(&imported.attachment.path)).unwrap(),
+        bytes
+    );
+}
+
+/// Real-sample conversion check.
+///
+/// Point `ZNOTES_HEIC_SAMPLE` at an actual HEIC/HEIF file (never committed to
+/// the repository) and run:
+///
+/// ```text
+/// cargo test --offline -p znotes-core --test attachments -- --ignored
+/// ```
+#[test]
+#[ignore = "requires ZNOTES_HEIC_SAMPLE to point at a real HEIC/HEIF sample"]
+fn converts_a_real_heic_sample_to_jpeg() {
+    let Ok(sample) = std::env::var("ZNOTES_HEIC_SAMPLE") else {
+        eprintln!("ZNOTES_HEIC_SAMPLE is not set; skipping");
+        return;
+    };
+    let bytes = fs::read(&sample).expect("read HEIC sample");
+    let jpeg = convert_heic_to_jpeg(&bytes).expect("convert HEIC sample");
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]), "not a JPEG: {jpeg:?}");
+    assert!(jpeg.len() > 2);
 }
 
 /* -------------------------------------------------------------------------- */

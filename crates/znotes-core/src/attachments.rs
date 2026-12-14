@@ -38,6 +38,17 @@
 //! modules call it, so a title can never produce two different directory
 //! names.
 //!
+//! ## Repairs on open
+//!
+//! [`normalize_note_attachments`] reconciles a note's rows with where the note
+//! lives *now*. A note moved between folders (for example after a Docmost
+//! import) leaves its `assets/<name>` hrefs pointing at the old directory, so
+//! this pass copies the bytes next to the note, repoints the rows and rewrites
+//! stale `href`s. It also converts legacy HEIC/HEIF attachments to JPEG, so an
+//! opened note never keeps HEIC in its body when a JPEG can be produced. The
+//! pass is idempotent, tolerates missing files, and runs before the note is
+//! read by the desktop command.
+//!
 //! ## Limits
 //!
 //! Files larger than [`MAX_ATTACHMENT_BYTES`] are rejected with
@@ -51,7 +62,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
 use crate::atomic::write_atomic;
-use crate::db::{self, Attachment, DbError};
+use crate::db::{self, Attachment, Block, DbError};
+use crate::heic;
 use crate::vault::{Vault, VaultError};
 
 /// Attachment management: filtered listing, orphan detection/cleanup and
@@ -165,6 +177,22 @@ pub struct ImportedAttachment {
     /// The bytes may still have been rewritten if the recorded file had been
     /// deleted outside the app.
     pub deduplicated: bool,
+}
+
+/// Outcome of one [`normalize_note_attachments`] pass.
+///
+/// Every counter is `0` on a vault that is already consistent, so a caller can
+/// treat an all-zero result as "nothing changed" (and the pass as idempotent).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NormalizedAttachments {
+    /// Rows whose recorded path was repointed at the note's current `assets/`
+    /// directory (bytes were copied there when they only existed at the old
+    /// path).
+    pub moved: usize,
+    /// HEIC/HEIF rows converted to JPEG and stored as a new `.jpg` row.
+    pub converted: usize,
+    /// Blocks whose content changed because a stale `href` was rewritten.
+    pub hrefs_updated: usize,
 }
 
 /* -------------------------------------------------------------------------- */
@@ -615,6 +643,34 @@ pub fn import_attachment(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<ImportedAttachment, AttachmentError> {
+    // Reject an oversized payload before any HEIC decode: decoding is far more
+    // expensive than the length check, and a converted JPEG is checked again
+    // below because it can be larger than its HEIC source.
+    let original_size = bytes.len() as u64;
+    if original_size > MAX_ATTACHMENT_BYTES {
+        return Err(AttachmentError::TooLarge {
+            size: original_size,
+            max: MAX_ATTACHMENT_BYTES,
+        });
+    }
+
+    // HEIC/HEIF is not renderable in the editor's webview. Convert it to JPEG
+    // *before* hashing and storing, so new paste/drop/Docmost imports never
+    // write HEIC. A failed conversion keeps the original name and bytes; the
+    // attachment must never be lost because a decoder hit an unsupported file.
+    let mut jpeg_name = None;
+    let mut jpeg_bytes = None;
+    if heic::is_heic_file_name(file_name) {
+        if let Some(converted) = heic::convert_heic_to_jpeg(bytes) {
+            jpeg_name = Some(heic::jpeg_file_name(file_name));
+            jpeg_bytes = Some(converted);
+        }
+    }
+    let (file_name, bytes) = match (jpeg_name.as_deref(), jpeg_bytes.as_deref()) {
+        (Some(name), Some(payload)) => (name, payload),
+        _ => (file_name, bytes),
+    };
+
     let size = bytes.len() as u64;
     if size > MAX_ATTACHMENT_BYTES {
         return Err(AttachmentError::TooLarge {
@@ -706,6 +762,197 @@ pub fn import_attachment(
                 let _ = fs::remove_file(&target);
             }
             Err(err)
+        }
+    }
+}
+
+/// Reconcile one note's attachments with the note's current directory and
+/// convert legacy HEIC/HEIF attachments to JPEG.
+///
+/// `notes_dir` is the configured notes directory (the same value
+/// [`note_directory`] takes). For every `attachments` row of `note_id`:
+///
+/// 1. The expected location is `<note dir>/assets/<basename>` (the path
+///    [`import_attachment`] writes to and the editor's `noteDir` resolves
+///    against). If the file is only at the row's recorded path, it is copied
+///    there (the old copy is kept) and the row is repointed. If the recorded
+///    file is gone but the expected file exists, only the row is repointed.
+///    When neither file exists the row is skipped — a missing file is never an
+///    error.
+/// 2. Stale `href`s in the note body are rewritten to the local
+///    `assets/<basename>` reference. Both `relative_href(note_dir, old_path)`
+///    (a `../…` path left over from an earlier move) and the bare
+///    `assets/<basename>` spelling are covered.
+/// 3. A row whose final name is HEIC/HEIF is read and converted to JPEG with
+///    [`crate::heic::convert_heic_to_jpeg`], stored through
+///    [`import_attachment`] (so size/hash/de-duplication rules are the normal
+///    ones), and the body's old `href` is replaced with the new `.jpg` href.
+///    The old row is deleted, and its file is removed only when no other
+///    attachment row still points at that path. A conversion failure leaves
+///    the HEIC row and file untouched.
+///
+/// All database changes happen in one `IMMEDIATE` transaction; file copies and
+/// deletes are not transactional, so a crash can leave an extra copy on disk,
+/// which the next pass reuses. The whole pass is idempotent: a vault that is
+/// already consistent changes nothing and does not bump `nodes.updated_at`.
+///
+/// An unknown or soft-deleted note is [`AttachmentError::NoteNotFound`].
+pub fn normalize_note_attachments(
+    conn: &Connection,
+    vault_root: impl AsRef<Path>,
+    note_id: i64,
+    notes_dir: &str,
+) -> Result<NormalizedAttachments, AttachmentError> {
+    db::get_node(conn, note_id)?
+        .filter(|node| !node.deleted)
+        .ok_or(AttachmentError::NoteNotFound(note_id))?;
+    let vault = Vault::open(vault_root.as_ref())?;
+    let tx = db::begin_immediate_unchecked(conn)?;
+    let note_dir = note_directory(&tx, note_id, notes_dir)?;
+    let rows = db::attachments_for_node(&tx, note_id)?;
+    let mut blocks = db::block::blocks_for_node(&tx, note_id)?;
+    let original_contents: Vec<String> = blocks.iter().map(|block| block.content.clone()).collect();
+
+    /// One attachment row after the path-repair phase.
+    struct Planned {
+        id: i64,
+        /// Vault-relative path the bytes now live at.
+        final_path: String,
+        /// Href spellings the old body might contain.
+        old_hrefs: Vec<String>,
+        /// Local reference for `final_path`, relative to the note directory.
+        new_href: String,
+    }
+
+    let mut moved = 0usize;
+    let mut plans: Vec<Planned> = Vec::new();
+    for row in rows {
+        let name = basename(&row.path).to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let expected_rel = join_rel(&join_rel(&note_dir, ASSETS_DIR), &name);
+        let expected_abs = resolve_in_vault(&vault, &expected_rel)?;
+        let expected_exists = expected_abs.is_file();
+        let source = existing_file(&vault, &row.path);
+
+        if !expected_exists {
+            let Some(source) = source else {
+                // Neither the recorded path nor the expected path has bytes.
+                continue;
+            };
+            if let Some(parent) = expected_abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&source, &expected_abs)?;
+        }
+
+        if normalize_dir(&row.path) != expected_rel {
+            tx.execute(
+                "UPDATE attachments SET path = ?1 WHERE id = ?2",
+                params![&expected_rel, row.id],
+            )?;
+            moved += 1;
+        }
+
+        let mut old_hrefs = vec![
+            relative_href(&note_dir, &row.path),
+            format!("{ASSETS_DIR}/{name}"),
+        ];
+        old_hrefs.retain(|href| !href.is_empty());
+        // Longest first: a `../…` variant contains the bare `assets/…` tail,
+        // so replacing the shorter one first would leave the stale prefix.
+        old_hrefs.sort_by_key(|href| std::cmp::Reverse(href.len()));
+        old_hrefs.dedup();
+        let new_href = relative_href(&note_dir, &expected_rel);
+        plans.push(Planned {
+            id: row.id,
+            final_path: expected_rel,
+            old_hrefs,
+            new_href,
+        });
+    }
+
+    for plan in &plans {
+        rewrite_hrefs(&mut blocks, &plan.old_hrefs, &plan.new_href);
+    }
+
+    let mut converted = 0usize;
+    for plan in &plans {
+        let old_name = basename(&plan.final_path).to_string();
+        if !heic::is_heic_file_name(&old_name) {
+            continue;
+        }
+        let source = resolve_stored_path(&vault, &plan.final_path)?;
+        let Ok(bytes) = fs::read(&source) else {
+            continue; // The move path update still happened; keep the HEIC.
+        };
+        let Some(jpeg) = heic::convert_heic_to_jpeg(&bytes) else {
+            continue; // Unsupported/corrupt HEIC: keep the original file.
+        };
+        let jpg_name = heic::jpeg_file_name(&old_name);
+        let imported = import_attachment(
+            &tx,
+            vault_root.as_ref(),
+            note_id,
+            &note_dir,
+            &jpg_name,
+            &jpeg,
+        )?;
+
+        let mut old_hrefs = plan.old_hrefs.clone();
+        old_hrefs.push(plan.new_href.clone());
+        rewrite_hrefs(&mut blocks, &old_hrefs, &imported.href);
+
+        tx.execute("DELETE FROM attachments WHERE id = ?1", [plan.id])?;
+        let still_referenced: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM attachments WHERE path = ?1",
+            [&plan.final_path],
+            |row| row.get(0),
+        )?;
+        if still_referenced == 0 && !Path::new(&plan.final_path).is_absolute() {
+            // Best-effort: a failed delete only leaves an unreferenced file,
+            // which the attachment manager reports as untracked.
+            let _ = fs::remove_file(&source);
+        }
+        converted += 1;
+    }
+
+    let mut hrefs_updated = 0usize;
+    for (block, original) in blocks.iter().zip(original_contents.iter()) {
+        if block.content == *original {
+            continue;
+        }
+        tx.execute(
+            "UPDATE blocks SET content = ?1 WHERE id = ?2",
+            params![&block.content, block.id],
+        )?;
+        hrefs_updated += 1;
+    }
+
+    if moved > 0 || converted > 0 || hrefs_updated > 0 {
+        tx.execute(
+            "UPDATE nodes SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE id = ?1",
+            [note_id],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(NormalizedAttachments {
+        moved,
+        converted,
+        hrefs_updated,
+    })
+}
+
+/// Replace every occurrence of each stale href in `blocks` with `new_href`.
+fn rewrite_hrefs(blocks: &mut [Block], old_hrefs: &[String], new_href: &str) {
+    for block in blocks {
+        for old in old_hrefs {
+            if old != new_href && !old.is_empty() && block.content.contains(old.as_str()) {
+                block.content = block.content.replace(old.as_str(), new_href);
+            }
         }
     }
 }

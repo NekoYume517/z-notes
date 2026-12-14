@@ -231,9 +231,27 @@ pub fn create_note(
 }
 
 /// Read a note together with its blocks.
+///
+/// Before reading, the note's attachments are reconciled with its current
+/// directory and legacy HEIC/HEIF files are converted to JPEG
+/// ([`znotes_core::attachments::normalize_note_attachments`]). This repairs
+/// notes moved between folders after an import, so their `assets/…` hrefs
+/// resolve again. The pass is best-effort: a failure is logged and the note is
+/// still returned, because an attachment repair must never make the note
+/// unopenable.
 #[tauri::command]
 pub fn get_note(db_path: String, id: i32) -> Result<NoteDto, AppError> {
     let conn = open_db(&db_path).map_err(map_open_error)?;
+    let root = vault_root(&db_path);
+    let dir = notes_dir(&root);
+    if let Err(error) =
+        znotes_core::attachments::normalize_note_attachments(&conn, &root, i64::from(id), &dir)
+    {
+        eprintln!(
+            "get_note({id}): attachment normalization failed: {}",
+            map_attachment_error(error)
+        );
+    }
     core_note::get_note(&conn, i64::from(id))
         .map(NoteDto::from)
         .map_err(map_tree_error)

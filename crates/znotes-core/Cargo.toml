@@ -44,6 +44,12 @@ sha2 = "0.11"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 # Content hashing for attachment de-duplication (N16, see docs/TECH-SELECTION.md).
 blake3 = "1"
+# HEIC/HEIF decoding in pure Rust (no C toolchain). `parallel` is turned off so
+# the default build does not pull rayon; the decoder then runs serially.
+heic-rs = { version = "0.1.5", default-features = false, features = ["std"] }
+# JPEG encoding for the HEIC → JPEG conversion done on import and when a note
+# carrying legacy HEIC attachments is opened.
+jpeg-encoder = "0.6"
 
 # Optional OCR dependencies (never in the default build).
 ocrs = { version = "0.14", optional = true }
