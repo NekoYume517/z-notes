@@ -169,7 +169,7 @@ export function transferMessage(state: TransferState): string {
     case 'idle':
       return state.kind === 'export'
         ? '输入目标目录后开始导出。'
-        : '输入要导入的 Markdown 目录后开始。';
+        : '输入要导入的 Markdown 目录或 Docmost 导出包后开始。';
     case 'running': {
       const progress = state.progress;
       if (!progress || progress.total <= 0) {

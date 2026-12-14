@@ -11,6 +11,7 @@ pub mod attachments;
 pub mod auth;
 pub mod daily;
 pub mod db;
+pub mod docmost;
 pub mod export;
 pub mod import;
 pub mod index;

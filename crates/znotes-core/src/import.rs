@@ -71,6 +71,9 @@ pub enum ImportError {
     /// The source contained no Markdown files to import.
     #[error("no Markdown files found in the import source")]
     NoMarkdownFiles,
+    /// The source is a zip/folder without a Docmost manifest.
+    #[error("not a Docmost export: missing docmost-metadata.json")]
+    NotDocmost,
     /// The caller cancelled the import through the progress callback.
     #[error("import cancelled")]
     Cancelled,

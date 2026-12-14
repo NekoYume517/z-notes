@@ -12,13 +12,14 @@ path = "src/lib.rs"
 [features]
 # Nothing extra is built by default. The optional attachment-OCR module lives
 # behind the `ocr` feature; the default build (and its dependency graph) never
-# compiles it, so no OCR/decoding dependency ships in a plain build.
+# compiles OCR or decoding dependencies. `flate2` itself is now a normal
+# dependency because Docmost zip imports always need a deflate backend.
 default = []
 # Lightweight attachment OCR plumbing: the injectable `OcrEngine` trait, the
 # timeout-bounded `extract_text` pipeline, and FTS ingestion/search. Embedded
-# text (PDF text layers, PNG tEXt/iTXt/zTXt) is extracted without a recogniser;
-# pulls only `flate2` for zlib. Pixel recognition lives behind `ocr-ocrs`.
-ocr = ["dep:flate2"]
+# text (PDF text layers, PNG tEXt/iTXt/zTXt) is extracted without a recogniser.
+# Pixel recognition lives behind `ocr-ocrs`.
+ocr = []
 # Heavy, pure-Rust neural OCR engine (`ocrs`). Deliberately NOT part of `ocr`:
 # enabling this is an explicit opt-in and brings the large `rten` / `image`
 # dependency trees. Provide the model files at runtime (see `ocr.rs`).
@@ -26,9 +27,15 @@ ocr-ocrs = ["ocr", "dep:ocrs", "dep:rten", "dep:image"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 toml = "1"
 tempfile = "3"
+# Docmost space exports are delivered as a .zip; only decompression is needed.
+# `zip` keeps its deflate backend optional, so flate2 is also a direct
+# dependency here to select the pure-Rust backend for the whole graph.
+flate2 = { version = "1", features = ["rust_backend"] }
+zip = { version = "4.2", default-features = false, features = ["deflate-flate2"] }
 # Stable, collision-resistant hashing for trash snapshot file names (N21). A
 # snapshot is stored as `<hex sha-256 of uid>.toml`, so an arbitrary imported
 # uid can never steer the write outside the trash directory and the name stays
@@ -39,7 +46,6 @@ rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"
 blake3 = "1"
 
 # Optional OCR dependencies (never in the default build).
-flate2 = { version = "1", optional = true }
 ocrs = { version = "0.14", optional = true }
 rten = { version = "0.28", optional = true }
 image = { version = "0.25", optional = true }

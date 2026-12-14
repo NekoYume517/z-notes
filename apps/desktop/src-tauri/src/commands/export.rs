@@ -151,6 +151,10 @@ fn map_import_error(error: ImportError) -> AppError {
         ImportError::NoMarkdownFiles => {
             AppError::new(ErrorCode::InvalidQuery, "未找到 Markdown 文件")
         }
+        ImportError::NotDocmost => AppError::new(
+            ErrorCode::InvalidQuery,
+            "不是 Docmost 导出包：缺少 docmost-metadata.json",
+        ),
         ImportError::Db(error) => {
             AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
         }
@@ -227,11 +231,27 @@ pub async fn import_tree(
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = open_db(&db_path).map_err(map_open_error)?;
-        validate_import_source(&conn, Path::new(&src)).map_err(map_import_error)?;
-        let stats = import_tree_with_cancel(&mut conn, Path::new(&src), |processed, total| {
+        let source = Path::new(&src);
+        validate_import_source(&conn, source).map_err(map_import_error)?;
+        let progress = |processed: usize, total: usize| {
             emit_progress(&app, "import", processed, total);
             !IMPORT_CANCELLED.load(Ordering::SeqCst)
-        })
+        };
+        let stats = if znotes_core::docmost::is_docmost_export(source) {
+            let vault_root = znotes_core::attachments::vault_root_for_connection(&conn);
+            znotes_core::docmost::import_docmost_with_cancel(
+                &mut conn,
+                vault_root.as_deref(),
+                source,
+                progress,
+            )
+        } else if source.is_file() {
+            // A plain file is never a Markdown directory; say so instead of
+            // letting the directory walk report a confusing I/O error.
+            Err(ImportError::NotADirectory(source.to_path_buf()))
+        } else {
+            import_tree_with_cancel(&mut conn, source, progress)
+        }
         .map_err(map_import_error)?;
         Ok::<ImportStatsDto, AppError>(stats.into())
     })

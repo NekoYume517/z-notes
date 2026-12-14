@@ -21,7 +21,7 @@ export default function TransferDialog({ kind, dbPath, defaultPath, onimported, 
   const finished = ['done','cancelled','error'].includes(state.status);
   const exporting = kind === 'export';
   const action = exporting ? '导出' : '导入';
-  const field = exporting ? '目标目录' : '源目录';
+  const field = exporting ? '目标目录' : '源目录或 Docmost 导出包（.zip）';
 
   useLayoutEffect(() => {
     const el = modal.current!;
@@ -49,11 +49,11 @@ export default function TransferDialog({ kind, dbPath, defaultPath, onimported, 
     onCancel={event => { event.preventDefault(); void close(); }}
     onClick={event => { if (event.target === event.currentTarget) void close(); }}>
     <form onSubmit={event => { event.preventDefault(); void start(); }}>
-      <header><h2 id="transfer-title">{exporting ? '导出笔记库' : '导入 Markdown 目录'}</h2>
+      <header><h2 id="transfer-title">{exporting ? '导出笔记库' : '导入 Markdown 目录或 Docmost 导出包'}</h2>
         <button type="button" aria-label="关闭" onClick={close}>×</button>
       </header>
       <label>{field}<input value={path} disabled={running || state.status === 'done'} aria-invalid={!!error}
-        placeholder="例如 D:\Backups\znotes-export" onChange={event => { setPath(event.target.value); setError(''); }} /></label>
+        placeholder="例如 D:\Backups\znotes-export 或 D:\Downloads\日记-space-export.zip" onChange={event => { setPath(event.target.value); setError(''); }} /></label>
       {error && <p role="alert">{error}</p>}
       <p role="status">{transferMessage(state)}</p>
       {running && <progress aria-label="传输进度" value={progressFraction(state)} max={1} />}

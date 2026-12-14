@@ -169,6 +169,7 @@ strip = true
 | react / react-dom | 19.2 | ≈52KB（已计入首屏） | 界面运行时，桌面与网页共用 | 必需 |
 | prosemirror-* | 1.2x | ~60KB | 编辑器内核 | 必需（懒加载） |
 | markdown-it | 14.x | ~30KB | MD 解析 | 必需（懒加载） |
+| zip（+ flate2 解压后端） | 4.x | ~40KB + ~90KB | 读取 Docmost 导出包（`.zip`） | 必需（仅解压，按需在导入时使用） |
 | codemirror（@codemirror/*） | 6.x | ~90KB | 源码模式 | 必需（懒加载） |
 | d3-force | 3.x | 12KB | 关系图 | 可选（懒加载，M3 评估） |
 | highlight.js core | 11.x | ~8KB + 语言包 | 代码高亮 | M2 评估，优先用 Lezer |

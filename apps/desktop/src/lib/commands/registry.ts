@@ -419,10 +419,10 @@ export function createDefaultCommands(): CommandDefinition[] {
     },
     {
       id: 'library.import',
-      title: '导入 Markdown 目录…',
+      title: '导入 Markdown 目录或 Docmost 导出包…',
       category: '数据',
       icon: 'folder',
-      keywords: ['import', 'markdown', 'restore', 'daoru', '导入'],
+      keywords: ['import', 'markdown', 'docmost', 'restore', 'daoru', '导入'],
       run: (context) => context?.importLibrary?.(),
     },
   ];

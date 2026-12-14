@@ -22,7 +22,7 @@ describe('library export/import commands (N82)', () => {
     expect(exportCommand?.category).toBe('数据');
 
     const importCommand = registry.get('library.import');
-    expect(importCommand?.title).toBe('导入 Markdown 目录…');
+    expect(importCommand?.title).toBe('导入 Markdown 目录或 Docmost 导出包…');
     expect(importCommand?.category).toBe('数据');
   });
 
