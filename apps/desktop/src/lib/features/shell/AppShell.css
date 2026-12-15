@@ -1389,3 +1389,97 @@
   .rail-tab span { display: none; }
   .workspace-middle { flex-basis: 190px; }
 }
+
+/* Full-page tab stage + collapsible right editor pane (side-by-side split,
+   default collapsed; the content pane expands to full width when closed). */
+.workspace-stage {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+.workspace-split {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.workspace-content {
+  display: flex;
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  transition: width var(--duration-slow) var(--ease-standard);
+}
+.workspace-split.editor-open .workspace-content {
+  width: clamp(300px, 30%, 400px);
+}
+.workspace-content > .workspace-tab-panel { flex: 1 1 auto; min-width: 0; height: 100%; }
+.editor-sheet {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border-left: var(--border-width) solid transparent;
+  background: var(--color-surface);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity var(--duration-slow) var(--ease-standard),
+    border-color var(--duration-slow) var(--ease-standard),
+    visibility 0s linear var(--duration-slow);
+}
+.editor-sheet.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  border-left-color: var(--color-border);
+  transition:
+    opacity var(--duration-slow) var(--ease-standard),
+    border-color var(--duration-slow) var(--ease-standard),
+    visibility 0s;
+}
+.editor-sheet > .editor-split,
+.editor-sheet > .editor-placeholder { flex: 1 1 auto; min-width: 0; min-height: 0; }
+.editor-close { flex: none; margin-left: 2px; }
+.browse-page {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: clamp(16px, 3vh, 32px) clamp(16px, 3vw, 32px);
+  overflow: hidden;
+}
+.browse-page .explorer {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 16px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+}
+.search-page {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  justify-content: center;
+  padding: clamp(16px, 3vh, 32px) clamp(16px, 3vw, 32px);
+  overflow: hidden;
+}
+.workspace-split.editor-open .browse-page,
+.workspace-split.editor-open .search-page { padding: 12px; }
+.workspace-split.editor-open .home-content { width: calc(100% - 24px); }
+.app-shell.writing .workspace-content { display: none !important; }
+.app-shell.writing .editor-sheet { border-left-color: transparent; }

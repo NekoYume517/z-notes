@@ -715,13 +715,15 @@ describe('AppShell functional rail and three-pane workspace', () => {
     expect(rail).toMatch(/width:\s*88px/);
   });
 
-  it('keeps all three panes mounted and hides inactive panels instead of unmounting', () => {
-    expect(APP_SHELL_SOURCE).toContain('<div className="split-main" hidden={!editorTab}>');
-    expect(APP_SHELL_SOURCE).toContain('className="workspace-middle"');
+  it('keeps every full-page tab mounted and hides inactive panels instead of unmounting', () => {
+    expect(APP_SHELL_SOURCE).toContain('<div className="workspace-stage">');
     expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'home\'}');
     expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'browse\'}');
     expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'search\'}');
-    expect(APP_SHELL_SOURCE).toContain('className="workspace-editor"');
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'trash\'}');
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'settings\'}');
+    expect(APP_SHELL_SOURCE).not.toContain('className="split-main"');
+    expect(APP_SHELL_SOURCE).not.toContain('className="workspace-middle"');
     expect(APP_SHELL_SOURCE).toContain('.workspace-main [hidden] { display: none !important; }');
   });
 
@@ -755,24 +757,62 @@ describe('AppShell functional rail and three-pane workspace', () => {
   });
 });
 
-describe('AppShell opening Home split view', () => {
-  it('opens on the home tab with the recent-edits list and the editor pane side by side', () => {
+describe('AppShell full-page home and slide-in editor sheet', () => {
+  it('opens on the full-page welcome Home tab with the editor sheet closed', () => {
     expect(APP_SHELL_SOURCE).toContain("let activeTab: WorkspaceTab = 'home';");
+    expect(APP_SHELL_SOURCE).toContain('home: false,');
     expect(APP_SHELL_SOURCE).toContain('<WorkspaceHome');
-    expect(APP_SHELL_SOURCE).toContain('activeNoteId={activeNote?.node.id ?? null}');
-    expect(APP_SHELL_SOURCE).toContain('open={(id) => void openNoteById(id)}');
+    expect(APP_SHELL_SOURCE).toContain('store={notes}');
     expect(APP_SHELL_SOURCE).toContain('create={() => newNote(null)}');
-    // Restoring the last note keeps the Home tab active (two-pane split).
-    const restore = APP_SHELL_SOURCE.split('async function restoreLastNote')[1].split(
-      'async function openNoteFromPalette',
-    )[0];
-    expect(restore).not.toContain("activeTab = 'browse'");
-    expect(restore).toContain('await loadNoteDocument(note)');
+    expect(APP_SHELL_SOURCE).toContain('open={(id) => void openNoteById(id)}');
+    expect(APP_SHELL_SOURCE).toContain("switchNote={() => void palette?.open('notes')}");
+    expect(APP_SHELL_SOURCE).toContain("commands={() => void palette?.open('commands')}");
+    // Startup no longer auto-opens the last note: Home is a full-page welcome.
+    expect(APP_SHELL_SOURCE).not.toContain('restoreLastNote');
+    expect(APP_SHELL_SOURCE).toContain('Startup always lands on the full-page welcome Home tab');
+    expect(APP_SHELL_SOURCE).toContain("className={'editor-sheet' + (editorVisible ? ' open' : '')}");
+    expect(APP_SHELL_SOURCE).toContain('aria-hidden={!editorVisible}');
   });
 
-  it('shows a recent-edits list sorted by last modification', () => {
-    expect(NAV_SOURCE).toContain("label: '首页'");
-    expect(APP_SHELL_SOURCE).toContain('<WorkspaceHome');
+  it('opens and closes the shared editor sheet from the right', () => {
+    expect(APP_SHELL_SOURCE).toContain('const editorOpenTabs');
+    expect(APP_SHELL_SOURCE).toContain('function markEditorOpen(): void');
+    expect(APP_SHELL_SOURCE).toContain('function markEditorClosed(): void');
+    const openFn = APP_SHELL_SOURCE.split('async function openNoteById')[1].split('async function openNoteFromPalette')[0];
+    expect(openFn).toContain('markEditorOpen();');
+    const closeFn = APP_SHELL_SOURCE.split('async function closeEditor')[1].split('async function openNoteById')[0];
+    expect(closeFn).toContain('if (!(await settleEditor())) return;');
+    expect(closeFn).toContain('markEditorClosed();');
+    expect(closeFn).toContain('publish();');
+    expect(APP_SHELL_SOURCE).toContain('className="editor-action editor-close"');
+    expect(APP_SHELL_SOURCE).toContain('aria-label="关闭编辑器"');
+    expect(APP_SHELL_SOURCE).toContain("className={'workspace-split' + (editorVisible ? ' editor-open' : '')}");
+    expect(APP_SHELL_SOURCE).not.toContain('editor-scrim');
+  });
+
+  it('gives Browse and Search full-page shells while the editor splits in from the right', () => {
+    expect(APP_SHELL_SOURCE).toContain('className="browse-page" aria-label="资源浏览器"');
+    expect(APP_SHELL_SOURCE).toContain('className="search-page" aria-label="全文搜索"');
+    expect(APP_SHELL_SOURCE).toContain('.browse-page .explorer');
+    expect(APP_SHELL_SOURCE).toContain('.workspace-content {');
+    expect(APP_SHELL_SOURCE).toContain('transition: width var(--duration-slow) var(--ease-standard);');
+    expect(APP_SHELL_SOURCE).toMatch(
+      /\.workspace-split\.editor-open \.workspace-content \{[^}]*width: clamp\(300px, 30%, 400px\);/,
+    );
+    expect(APP_SHELL_SOURCE).toContain('.editor-sheet {');
+    expect(APP_SHELL_SOURCE).not.toContain('editor-scrim');
+    expect(APP_SHELL_SOURCE).not.toContain('translateX(calc(100% + 24px))');
+  });
+
+  it('keeps per-tab editor-open state when switching tabs and back', () => {
+    expect(APP_SHELL_SOURCE).toContain(
+      'const editorOpenTabs: Record<\'home\' | \'browse\' | \'search\', boolean> = {',
+    );
+    expect(APP_SHELL_SOURCE).toContain('function editorOpenFor(tab: WorkspaceTab): boolean');
+    expect(APP_SHELL_SOURCE).toContain('const editorVisible = editorTab && editorOpenFor(activeTab);');
+    const switchFn = APP_SHELL_SOURCE.split('function switchTab(next: WorkspaceTab)')[1].split('let settingsSection')[0];
+    expect(switchFn).not.toContain('markEditorClosed');
+    expect(switchFn).not.toContain('editorOpenTabs[next] = false');
   });
 });
 
@@ -793,11 +833,11 @@ describe('AppShell left navigation', () => {
     expect(APP_SHELL_SOURCE).not.toContain("label: '归档'");
   });
 
-  it('does not duplicate the navigation tabs inside the middle or editor panes', () => {
+  it('does not duplicate the navigation tabs inside the stage content panes', () => {
     expect(NAV_SOURCE.match(/className=\{?'rail-tab'/g)?.length ?? 0).toBeGreaterThan(0);
-    const middle = APP_SHELL_SOURCE.split('className="workspace-middle"')[1].split('workspace-editor')[0];
-    expect(middle).not.toContain('<WorkspaceNav');
-    expect(middle).not.toContain('rail-tab');
+    const stage = APP_SHELL_SOURCE.split('className="workspace-stage"')[1].split('editor-sheet')[0];
+    expect(stage).not.toContain('<WorkspaceNav');
+    expect(stage).not.toContain('rail-tab');
   });
 });
 
@@ -901,11 +941,10 @@ describe('AppShell N43 rework contracts', () => {
     expect(handler).not.toMatch(/window\.open\s*\(/);
   });
 
-  it('persists the open note and restores it on the next launch', () => {
+  it('remembers the last open note without auto-opening the editor on launch', () => {
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(noteId)');
-    expect(APP_SHELL_SOURCE).toContain('restoreLastNote()');
-    expect(APP_SHELL_SOURCE).toContain('layout.selectedNoteId');
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(null)');
+    expect(APP_SHELL_SOURCE).not.toContain('restoreLastNote');
   });
 
   it('bridges source-mode drafts to autosave before flushing on teardown', () => {

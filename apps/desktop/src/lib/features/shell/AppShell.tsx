@@ -110,6 +110,9 @@ const TAB_LABELS: Record<WorkspaceTab, string> = {
   trash: '回收站',
   settings: '设置',
 };
+function isContentTab(tab: WorkspaceTab): boolean {
+  return tab === 'home' || tab === 'browse' || tab === 'search';
+}
 type EditorHostModule = typeof import('../editor/host');
 // Type-only derivations keep the shell free of static source/outline imports
 // (the lazy-entry tests treat even a type import as a coupling).
@@ -177,6 +180,19 @@ function createWorkspace(shellId: string, publish: () => void) {
     vaultPathInput = '',
     initGeneration = 0;
   let activeTab: WorkspaceTab = 'home';
+  /** Per-tab editor sheet visibility: each full-page tab remembers whether
+      its right-side editor is open, so switching tabs and back resumes it. */
+  const editorOpenTabs: Record<'home' | 'browse' | 'search', boolean> = {
+    home: false,
+    browse: false,
+    search: false,
+  };
+  function editorOpenFor(tab: WorkspaceTab): boolean {
+    if (tab === 'home') return editorOpenTabs.home;
+    if (tab === 'browse') return editorOpenTabs.browse;
+    if (tab === 'search') return editorOpenTabs.search;
+    return false;
+  }
   /** Last content tab left for Trash/Settings, used to restore editor focus. */
   let lastEditorTab: WorkspaceTab | null = null;
   const visitedTabs = { search: false, trash: false, settings: false };
@@ -293,8 +309,8 @@ function createWorkspace(shellId: string, publish: () => void) {
       initState = 'ready';
       publish();
       await accountSync.signedIn();
-      // Return to the note that was open when the app was last closed.
-      await restoreLastNote();
+      // Startup always lands on the full-page welcome Home tab; notes open in
+      // the slide-in editor sheet only after the user clicks one.
     } catch (error) {
       if (generation !== initGeneration) return;
       initState = 'error';
@@ -1039,13 +1055,31 @@ function createWorkspace(shellId: string, publish: () => void) {
     }
   }
 
-  function ensureEditorTab(): void {
+  function markEditorOpen(): void {
     if (activeTab === 'trash' || activeTab === 'settings') activeTab = 'browse';
+    if (activeTab === 'home') editorOpenTabs.home = true;
+    else if (activeTab === 'browse') editorOpenTabs.browse = true;
+    else if (activeTab === 'search') editorOpenTabs.search = true;
+  }
+
+  function markEditorClosed(): void {
+    if (activeTab === 'home') editorOpenTabs.home = false;
+    else if (activeTab === 'browse') editorOpenTabs.browse = false;
+    else if (activeTab === 'search') editorOpenTabs.search = false;
+  }
+
+  async function closeEditor(): Promise<void> {
+    if (!isContentTab(activeTab) || !editorOpenFor(activeTab)) return;
+    // Flush the draft before sliding out; a paused/conflicting save keeps the
+    // sheet open so no edit is silently lost.
+    if (!(await settleEditor())) return;
+    markEditorClosed();
+    publish();
   }
 
   async function openNoteById(noteId: number): Promise<void> {
     if (showedNoteId === noteId && currentDoc) {
-      ensureEditorTab();
+      markEditorOpen();
       notes.selectNode(noteId);
       notes.selectNote(noteId);
       clearFilterExcludingNote(noteId);
@@ -1068,7 +1102,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     noteDirReady = false;
     saveState = initialSaveState();
     documentGeneration += 1;
-    ensureEditorTab();
+    markEditorOpen();
     notes.selectNote(noteId);
     notes.selectNode(noteId);
     publish();
@@ -1084,26 +1118,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Persist only after the note actually loaded, so a stale id never wins
     // over a valid previous selection on the next launch.
     layout.selectNote(noteId);
-    await loadNoteDocument(note);
-  }
-
-  /** Re-open the note persisted by the previous session, if it still exists. */
-  async function restoreLastNote(): Promise<void> {
-    const last = layout.selectedNoteId;
-    // The user may have picked a note while the vault was still bootstrapping.
-    if (last === null || showedNoteId !== null) return;
-    const request = documentGeneration;
-    const note = await notes.openNote(last);
-    if (request !== documentGeneration) return;
-    if (!note) {
-      // The note was deleted (or the vault changed) since last time.
-      layout.selectNote(null);
-      notes.selectNote(null);
-      return;
-    }
-    notes.selectNode(last);
-    notes.selectNote(last);
-    publish();
     await loadNoteDocument(note);
   }
 
@@ -1230,7 +1244,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       await openNoteById(note.node.id);
       await tick();
       if (showedNoteId === note.node.id) {
-        document.querySelector<HTMLElement>('.workspace-editor .editor-body .ProseMirror')?.focus();
+        document.querySelector<HTMLElement>('.editor-sheet .editor-body .ProseMirror')?.focus();
       }
     } finally {
       creating = false;
@@ -1264,8 +1278,8 @@ function createWorkspace(shellId: string, publish: () => void) {
   function switchTab(next: WorkspaceTab): void {
     if (next === activeTab) return;
     const leavingSettings = activeTab === 'settings';
-    const fromContent = activeTab === 'home' || activeTab === 'browse' || activeTab === 'search';
-    const toContent = next === 'home' || next === 'browse' || next === 'search';
+    const fromContent = isContentTab(activeTab);
+    const toContent = isContentTab(next);
     if (fromContent && !toContent) lastEditorTab = activeTab;
     activeTab = next;
     if (next === 'search' || next === 'trash' || next === 'settings') {
@@ -1281,12 +1295,13 @@ function createWorkspace(shellId: string, publish: () => void) {
       !fromContent &&
       lastEditorTab === next &&
       next !== 'search' &&
+      editorOpenFor(next) &&
       showedNoteId !== null
     ) {
       const targetTab = next;
       requestAnimationFrame(() => {
         if (activeTab !== targetTab) return;
-        document.querySelector<HTMLElement>('.workspace-editor .editor-body .ProseMirror')?.focus();
+        document.querySelector<HTMLElement>('.editor-sheet .editor-body .ProseMirror')?.focus();
       });
     }
   }
@@ -1917,8 +1932,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     // title; state (not a ref) so the Editor receives the element as a prop
     // once the slot mounts.
     const [toolbarSlot, setToolbarSlot] = useState<HTMLDivElement | null>(null);
-    const editorTab = activeTab === 'home' || activeTab === 'browse' || activeTab === 'search';
-    const writing = navigation.focused && editorTab && !!currentDoc;
+    const editorTab = isContentTab(activeTab);
+    const editorVisible = editorTab && editorOpenFor(activeTab);
+    const writing = navigation.focused && editorVisible && !!currentDoc;
     const shareAvailability = shareEntryAvailability(shareSyncStatus);
     const collabConfig: CollabRoomConfig | null = collabRoomFor(
       collabIdentity,
@@ -2143,6 +2159,15 @@ function createWorkspace(shellId: string, publish: () => void) {
                 }}
                 onToggleFullWidth={toggleReadingFullWidth}
               />
+              <button
+                type="button"
+                className="editor-action editor-close"
+                aria-label="关闭编辑器"
+                title="关闭编辑器"
+                onClick={() => void closeEditor()}
+              >
+                <Glyph name="close" size={16} />
+              </button>
             </div>
             {/* Only the normal rich-text view gets width grips: source mode is
                 a separate layout and grips are hidden below 900px / in
@@ -2301,7 +2326,7 @@ function createWorkspace(shellId: string, publish: () => void) {
             </div>
             <nav className="breadcrumbs" aria-label="位置">
               <span className="crumb crumb-current">{heading}</span>
-              {editorTab && activeNote && (
+              {editorVisible && activeNote && (
                 <>
                   {breadcrumbs().map((folder) => (
                     <Fragment key={folder.id}>
@@ -2328,7 +2353,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                 <Glyph name="command" />
               </button>
             )}
-            {editorTab && activeNote && currentDoc && (
+            {editorVisible && activeNote && currentDoc && (
               <button
                 className="tool"
                 title={navigation.focused ? '退出专注 (Esc)' : '专注写作'}
@@ -2352,7 +2377,7 @@ function createWorkspace(shellId: string, publish: () => void) {
               <Glyph name="plus" size={16} />
               <span className="new-note-label">新建</span>
             </button>
-            {!!collaborators.length && editorTab && <AvatarStack people={collaborators} />}
+            {!!collaborators.length && editorVisible && <AvatarStack people={collaborators} />}
           </div>
         </header>
         {notice && (
@@ -2445,80 +2470,92 @@ function createWorkspace(shellId: string, publish: () => void) {
         ) : (
           <div className={'workspace-main' + (writing ? ' focused' : '')} data-tab={activeTab}>
             <WorkspaceNav tab={activeTab} onselect={switchTab} />
-            <div className="split-main" hidden={!editorTab}>
-              <div className="workspace-middle" aria-label="目录与导航">
-                <div className="workspace-tab-panel" hidden={activeTab !== 'home'}>
-                  <WorkspaceHome
-                    store={notes}
-                    activeNoteId={activeNote?.node.id ?? null}
-                    create={() => newNote(null)}
-                    open={(id) => void openNoteById(id)}
-                  />
-                </div>
-                <div className="workspace-tab-panel" hidden={activeTab !== 'browse'}>
-                  {dbPath ? (
-                    <ExplorerTree
+            <div className="workspace-stage">
+              <div className={'workspace-split' + (editorVisible ? ' editor-open' : '')}>
+                <div className="workspace-content">
+                  <div className="workspace-tab-panel" hidden={activeTab !== 'home'}>
+                    <WorkspaceHome
                       store={notes}
-                      onfolder={(id) => {
-                        notes.selectNode(id);
-                        publish();
-                      }}
-                      oncreate={(parent) => newNote(parent)}
-                      onselectnote={(id) => void openNoteById(id)}
+                      create={() => newNote(null)}
+                      open={(id) => void openNoteById(id)}
+                      switchNote={() => void palette?.open('notes')}
+                      commands={() => void palette?.open('commands')}
                     />
-                  ) : (
-                    <p className="sidebar-hint">
-                      {initState === 'loading' ? '正在打开笔记库…' : '尚未打开笔记库'}
-                    </p>
+                  </div>
+                  <div className="workspace-tab-panel" hidden={activeTab !== 'browse'}>
+                    {dbPath ? (
+                      <div className="browse-page" aria-label="资源浏览器">
+                        <ExplorerTree
+                          store={notes}
+                          onfolder={(id) => {
+                            notes.selectNode(id);
+                            publish();
+                          }}
+                          oncreate={(parent) => newNote(parent)}
+                          onselectnote={(id) => void openNoteById(id)}
+                        />
+                      </div>
+                    ) : (
+                      <p className="sidebar-hint">
+                        {initState === 'loading' ? '正在打开笔记库…' : '尚未打开笔记库'}
+                      </p>
+                    )}
+                  </div>
+                  <div className="workspace-tab-panel" hidden={activeTab !== 'search'}>
+                    {SearchPanelComponent && dbPath ? (
+                      <div className="search-page" aria-label="全文搜索">
+                        <SearchPanelComponent
+                          dbPath={dbPath}
+                          tree={notes.tree}
+                          onopen={(hit) => void handleSearchOpen(hit)}
+                          onclose={closeSearch}
+                          embedded
+                          active={activeTab === 'search'}
+                        />
+                      </div>
+                    ) : (
+                      <p className="sidebar-hint">
+                        {initState === 'loading' ? '正在打开笔记库…' : '正在加载搜索…'}
+                      </p>
+                    )}
+                  </div>
+                  {visitedTabs.trash && (
+                    <div className="workspace-tab-panel" hidden={activeTab !== 'trash'}>
+                      {dbPath && (
+                        <TrashPanel
+                          dbPath={dbPath}
+                          api={trashApi}
+                          onrestore={restoreFromTrash}
+                          active={activeTab === 'trash'}
+                        />
+                      )}
+                    </div>
+                  )}
+                  {visitedTabs.settings && (
+                    <div className="workspace-tab-panel" hidden={activeTab !== 'settings'}>
+                      <SettingsPage
+                        initialSection={settingsSection}
+                        settings={settings}
+                        vaultPath={vaultPath}
+                        dbPath={dbPath}
+                        syncServerUrl={shareAvailability.serverUrl || null}
+                        onaccountchange={handleAccountChange}
+                        accountRevision={accountRevision}
+                        accountSyncError={accountSyncError}
+                      />
+                    </div>
                   )}
                 </div>
-                <div className="workspace-tab-panel" hidden={activeTab !== 'search'}>
-                  {SearchPanelComponent && dbPath ? (
-                    <SearchPanelComponent
-                      dbPath={dbPath}
-                      tree={notes.tree}
-                      onopen={(hit) => void handleSearchOpen(hit)}
-                      onclose={closeSearch}
-                      embedded
-                      active={activeTab === 'search'}
-                    />
-                  ) : (
-                    <p className="sidebar-hint">
-                      {initState === 'loading' ? '正在打开笔记库…' : '正在加载搜索…'}
-                    </p>
-                  )}
-                </div>
+                <aside
+                  className={'editor-sheet' + (editorVisible ? ' open' : '')}
+                  aria-label="笔记编辑与查看"
+                  aria-hidden={!editorVisible}
+                  inert={!editorVisible}
+                >
+                  {editorPane()}
+                </aside>
               </div>
-              <section className="workspace-editor" aria-label="笔记编辑与查看">
-                {editorPane()}
-              </section>
             </div>
-            {visitedTabs.trash && (
-              <div className="workspace-page" hidden={activeTab !== 'trash'}>
-                {dbPath && (
-                  <TrashPanel
-                    dbPath={dbPath}
-                    api={trashApi}
-                    onrestore={restoreFromTrash}
-                    active={activeTab === 'trash'}
-                  />
-                )}
-              </div>
-            )}
-            {visitedTabs.settings && (
-              <div className="workspace-page" hidden={activeTab !== 'settings'}>
-                <SettingsPage
-                  initialSection={settingsSection}
-                  settings={settings}
-                  vaultPath={vaultPath}
-                  dbPath={dbPath}
-                  syncServerUrl={shareAvailability.serverUrl || null}
-                  onaccountchange={handleAccountChange}
-                  accountRevision={accountRevision}
-                  accountSyncError={accountSyncError}
-                />
-              </div>
-            )}
           </div>
         )}
       </div>

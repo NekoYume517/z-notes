@@ -40,11 +40,13 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-function mount(tree: TreeEntryDto[], activeNoteId: number | null = null) {
+function mount(tree: TreeEntryDto[]) {
   const store = new NotesStore({} as never, {} as never);
   store.tree = tree;
   const open = vi.fn();
   const create = vi.fn();
+  const switchNote = vi.fn();
+  const commands = vi.fn();
   const target = document.createElement('div');
   document.body.appendChild(target);
   const root = createRoot(target);
@@ -52,9 +54,10 @@ function mount(tree: TreeEntryDto[], activeNoteId: number | null = null) {
     root.render(
       createElement(WorkspaceHome, {
         store,
-        activeNoteId,
-        open,
         create,
+        open,
+        switchNote,
+        commands,
       }),
     ),
   );
@@ -62,43 +65,41 @@ function mount(tree: TreeEntryDto[], activeNoteId: number | null = null) {
     root.unmount();
     target.remove();
   };
-  return { target, open, create };
+  return { target, open, create, switchNote, commands };
 }
 
-describe('WorkspaceHome recent edits pane', () => {
-  it('lists every note by latest edit, including root-level notes, with its folder path', () => {
+describe('WorkspaceHome welcome page', () => {
+  it('shows the welcome banner and opens a recent note when clicked', () => {
     const tree = [
       entry(node(1, null, 'folder', '项目'), 0),
-      entry(node(2, 1, 'folder', '子目录'), 1),
-      entry(node(3, 2, 'note', '深层笔记', '2026-12-16T03:00:00.000Z'), 2),
-      entry(node(4, 1, 'note', '项目笔记', '2026-12-16T02:00:00.000Z'), 1),
-      entry(node(5, null, 'note', '根目录笔记', '2026-12-16T01:00:00.000Z'), 0),
+      entry(node(3, 1, 'note', '项目笔记', '2026-12-16T03:00:00.000Z'), 1),
+      entry(node(4, null, 'note', '根目录笔记', '2026-12-16T02:00:00.000Z'), 0),
+      entry(node(5, null, 'note', '更早的笔记', '2026-12-15T02:00:00.000Z'), 0),
     ];
-    const h = mount(tree, 5);
-    expect(h.target.querySelector('h1')?.textContent).toBe('最近编辑');
-    expect(h.target.querySelector('.home-count')?.textContent).toBe('3 篇');
-    const rows = Array.from(h.target.querySelectorAll<HTMLButtonElement>('.home-note'));
-    expect(rows.map((row) => row.querySelector('strong')?.textContent)).toEqual([
-      '深层笔记',
+    const h = mount(tree);
+    expect(h.target.querySelector('.home-banner h1')?.textContent).toBe('我的笔记');
+    const rows = Array.from(h.target.querySelectorAll<HTMLButtonElement>('.home-recent'));
+    expect(rows.map((row) => row.querySelector('span:nth-child(2)')?.textContent)).toEqual([
       '项目笔记',
       '根目录笔记',
+      '更早的笔记',
     ]);
-    expect(rows.map((row) => row.querySelector('small')?.textContent)).toEqual([
-      '项目 / 子目录',
-      '项目',
-      '根目录',
-    ]);
-    expect(rows[2].classList.contains('selected')).toBe(true);
-    expect(rows[2].getAttribute('aria-current')).toBe('page');
+    expect(rows[0].querySelector('small')?.textContent).toBe('项目');
 
-    flushSync(() => rows[0].click());
-    expect(h.open).toHaveBeenCalledWith(3);
+    flushSync(() => rows[1].click());
+    expect(h.open).toHaveBeenCalledWith(4);
+
+    flushSync(() => h.target.querySelector<HTMLButtonElement>('.home-actions button')!.click());
+    expect(h.switchNote).toHaveBeenCalledOnce();
+    flushSync(() => h.target.querySelectorAll<HTMLButtonElement>('.home-actions button')[1].click());
+    expect(h.commands).toHaveBeenCalledOnce();
   });
 
-  it('creates the first note from the empty state', () => {
+  it('shows the welcome title and creates the first note from the empty state', () => {
     const h = mount([]);
-    expect(h.target.querySelector('.home-empty')?.textContent).toContain('还没有笔记');
-    flushSync(() => h.target.querySelector<HTMLButtonElement>('.home-new')!.click());
+    expect(h.target.querySelector('.home-banner h1')?.textContent).toBe('欢迎使用 Z-Notes');
+    expect(h.target.textContent).toContain('新建第一篇笔记');
+    flushSync(() => h.target.querySelector<HTMLButtonElement>('.home-create')!.click());
     expect(h.create).toHaveBeenCalledOnce();
   });
 });
