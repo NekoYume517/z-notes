@@ -86,6 +86,41 @@ export function hasDimensionValues(list: DimensionList | null | undefined): bool
   return Array.isArray(list) && list.some((value) => typeof value === 'number');
 }
 
+/**
+ * Scale stored column widths down proportionally when their total exceeds the
+ * available reading width, so a table sized in a wider pane never shows a
+ * horizontal scrollbar in a narrower one.
+ *
+ * Returns percentage strings (summing to exactly `100%`) for the `<col>`
+ * elements, or `null` when the widths already fit and should keep their exact
+ * pixel sizes. A non-positive `available` (unmeasured / jsdom) also returns
+ * `null` so tests and first paints keep the stored pixels.
+ */
+export function fitColumnWidths(
+  widths: readonly number[],
+  available: number,
+): string[] | null {
+  if (!(available > 0) || widths.length === 0) return null;
+  let total = 0;
+  for (const width of widths) {
+    if (!Number.isFinite(width) || width <= 0) return null;
+    total += width;
+  }
+  if (total <= available) return null;
+  const percents: string[] = [];
+  let used = 0;
+  for (let i = 0; i < widths.length; i += 1) {
+    if (i === widths.length - 1) {
+      percents.push(`${Math.max(0, 100 - used).toFixed(4)}%`);
+    } else {
+      const pct = Math.round((widths[i] / total) * 100 * 10000) / 10000;
+      used += pct;
+      percents.push(`${pct}%`);
+    }
+  }
+  return percents;
+}
+
 export function sameDimensionList(a: DimensionList | null, b: DimensionList | null): boolean {
   if (a === b) return true;
   if (a === null || b === null) return false;

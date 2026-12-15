@@ -28,6 +28,7 @@ import {
   DEFAULT_ROW_HEIGHT,
   clampColumnWidth,
   clampRowHeight,
+  fitColumnWidths,
   hasDimensionValues,
   normalizeColWidths,
   normalizeRowHeights,
@@ -163,6 +164,7 @@ export function createTableNodeView(
   function applyColumnWidthsOverride(widths: readonly number[] | null): void {
     while (colgroup.firstChild) colgroup.removeChild(colgroup.firstChild);
     const cols = columnCountOf(current);
+    let effective: number[];
     if (widths === null) {
       const normalized = normalizeColWidths(current.attrs.colWidths);
       if (!hasDimensionValues(normalized) || cols === 0) {
@@ -171,26 +173,32 @@ export function createTableNodeView(
         delete wrap.dataset.sized;
         return;
       }
-      const effective: number[] = [];
+      effective = [];
       for (let i = 0; i < cols; i += 1) {
         const stored = normalized?.[i];
         effective.push(typeof stored === 'number' ? stored : DEFAULT_COL_WIDTH);
       }
-      applyColumnWidthsOverride(effective);
-      return;
+    } else {
+      effective = [];
+      for (let i = 0; i < cols; i += 1) {
+        effective.push(clampColumnWidth(widths[i] ?? DEFAULT_COL_WIDTH));
+      }
     }
+    // Stored widths may have been set in a wider pane. When their total
+    // exceeds the current reading width, scale the columns proportionally to
+    // fit instead of showing a horizontal scrollbar under the table.
+    const fitted = fitColumnWidths(effective, scroll.clientWidth);
     let total = 0;
     for (let i = 0; i < cols; i += 1) {
-      const raw = widths[i] ?? DEFAULT_COL_WIDTH;
-      const width = clampColumnWidth(raw);
-      total += width;
+      const width = clampColumnWidth(effective[i]);
+      if (!fitted) total += width;
       const col = document.createElement('col');
-      col.style.width = `${width}px`;
+      col.style.width = fitted ? fitted[i] : `${width}px`;
       col.dataset.col = String(i);
       colgroup.appendChild(col);
     }
     table.style.tableLayout = 'fixed';
-    table.style.width = `${total}px`;
+    table.style.width = fitted ? '100%' : `${total}px`;
     wrap.dataset.sized = 'true';
   }
 
@@ -276,15 +284,17 @@ export function createTableNodeView(
   /* ------------------------------------------------------------------------ */
 
   function columnWidth(col: number): number {
-    const stored = normalizeColWidths(current.attrs.colWidths);
-    const value = stored?.[col];
-    if (typeof value === 'number' && value > 0) return clampColumnWidth(value);
+    // Prefer the rendered width: when stored widths are scaled to fit a
+    // narrower pane, a drag must start from what the user actually sees.
     const rows = rowElements(tbody);
     for (const row of rows) {
       const cell = row.children[col] as HTMLElement | undefined;
       const width = cell?.getBoundingClientRect().width ?? 0;
       if (width > 0) return clampColumnWidth(width);
     }
+    const stored = normalizeColWidths(current.attrs.colWidths);
+    const value = stored?.[col];
+    if (typeof value === 'number' && value > 0) return clampColumnWidth(value);
     return DEFAULT_COL_WIDTH;
   }
 
@@ -409,9 +419,24 @@ export function createTableNodeView(
   handles.addEventListener('pointerdown', onHandlePointerDown);
 
   function onWindowResize(): void {
+    if (destroyed) return;
+    if (!resizeController.isDragging()) applyTableLayout();
     scheduleSync();
   }
   if (typeof window !== 'undefined') window.addEventListener('resize', onWindowResize);
+
+  // Reading width drags / the detail drawer / window resizes change the
+  // table's available width without a window resize event; re-fit the
+  // columns whenever the scroll container's box changes.
+  let resizeObserver: ResizeObserver | undefined;
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      if (destroyed) return;
+      if (!resizeController.isDragging()) applyTableLayout();
+      scheduleSync();
+    });
+    resizeObserver.observe(scroll);
+  }
 
   if (typeof MutationObserver !== 'undefined') {
     observer = new MutationObserver(() => scheduleSync());
@@ -457,6 +482,8 @@ export function createTableNodeView(
       observer?.disconnect();
       observer = undefined;
       if (typeof window !== 'undefined') window.removeEventListener('resize', onWindowResize);
+      resizeObserver?.disconnect();
+      resizeObserver = undefined;
       handles.removeEventListener('pointerdown', onHandlePointerDown);
       resizeController.dispose();
       while (colHandles.length > 0) colHandles.pop()?.remove();

@@ -1,6 +1,10 @@
-/* Two grips sitting on the centred reading column's edges. The column is
-   position: relative (AppShell.css); the offset mirrors `min(100%, width)` so
-   a stored width wider than the pane still parks the grip at the edge. */
+/* Two grips sitting in the gutter just outside the centred reading column.
+   The strip is wide (24px) for an easy grab and parked entirely OUTSIDE the
+   column edge, so the hover line sits 12px away from the text instead of
+   running through the first character. When the column fills the pane the
+   strip clamps to the left/right of the column (inside the editor-split
+   padding) rather than sliding over the content. The column is position:
+   relative (AppShell.css); the offset mirrors `min(100%, width)`. */
 .reading-width-handle {
   position: absolute;
   top: 0;
@@ -8,7 +12,7 @@
   /* Above the title/body (both static) but below the header, whose buttons sit
      exactly on the content edge and must stay clickable. */
   z-index: 1;
-  width: 10px;
+  width: 24px;
   display: flex;
   justify-content: center;
   background: transparent;
@@ -18,11 +22,11 @@
 }
 
 .reading-width-handle--left {
-  left: max(0px, calc(50% - var(--reading-width) / 2 - 5px));
+  left: max(-24px, calc(50% - var(--reading-width) / 2 - 24px));
 }
 
 .reading-width-handle--right {
-  right: max(0px, calc(50% - var(--reading-width) / 2 - 5px));
+  right: max(-24px, calc(50% - var(--reading-width) / 2 - 24px));
 }
 
 .reading-width-handle::before {

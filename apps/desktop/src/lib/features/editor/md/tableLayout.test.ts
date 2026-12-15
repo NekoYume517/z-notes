@@ -9,6 +9,7 @@ import { editorDocToMarkdown, markdownToEditorDoc, mdDocToEditorDoc } from './to
 import {
   MIN_COL_WIDTH,
   MIN_ROW_HEIGHT,
+  fitColumnWidths,
   normalizeColWidths,
   normalizeRowHeights,
   parseTableSidecar,
@@ -180,6 +181,27 @@ describe('layout sidecar round-trip', () => {
     );
     expect(canonical.markdown).toContain('<!-- znotes-table {"cols":[90,90],"rows":[40]} -->');
     expect(sourceMarkdownToEditorDoc(canonical.markdown).doc.eq(editorDoc(tableNode({ colWidths: [90, 90], rowHeights: [40] })))).toBe(true);
+  });
+});
+
+describe('fitColumnWidths', () => {
+  it('scales columns proportionally to percentages summing to 100% when they overflow', () => {
+    const fitted = fitColumnWidths([233, 233, 193], 597);
+    expect(fitted).not.toBeNull();
+    expect(fitted).toHaveLength(3);
+    expect(fitted![0].endsWith('%')).toBe(true);
+    const values = fitted!.map((entry) => Number.parseFloat(entry));
+    expect(values[0]).toBeCloseTo((233 / 659) * 100, 3);
+    expect(values[1]).toBeCloseTo((233 / 659) * 100, 3);
+    expect(values[2]).toBeCloseTo((193 / 659) * 100, 3);
+    expect(values[0] + values[1] + values[2]).toBeCloseTo(100, 6);
+  });
+
+  it('keeps exact pixel widths when the table already fits or the container is unmeasured', () => {
+    expect(fitColumnWidths([120, 200], 400)).toBeNull();
+    expect(fitColumnWidths([120, 200], 320)).toBeNull();
+    expect(fitColumnWidths([120, 200], 0)).toBeNull();
+    expect(fitColumnWidths([], 100)).toBeNull();
   });
 });
 

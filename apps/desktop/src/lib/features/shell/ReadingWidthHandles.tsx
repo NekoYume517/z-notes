@@ -33,7 +33,8 @@ interface DragState {
 const KEYBOARD_STEP = 16;
 
 /**
- * Two invisible vertical grips on the reading column's edges.
+ * Two invisible vertical grips in the gutter just outside the reading column's
+ * edges (wide hit strip, hover line kept clear of the text).
  *
  * The column is centred, so dragging either edge by Δx changes the total
  * width by 2Δx (both sides grow/shrink symmetrically). During the drag we

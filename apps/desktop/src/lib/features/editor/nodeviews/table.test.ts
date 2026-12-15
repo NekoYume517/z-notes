@@ -247,4 +247,34 @@ describe('table node view resizing', () => {
     expect(cols.map((col) => col.style.width)).toEqual(['150px', '150px']);
     expect(nodeView.dom.querySelector('table')!.style.width).toBe('300px');
   });
+
+  it('fits stored column widths into a narrower container instead of overflowing', async () => {
+    const node = tableNode({ colWidths: [400, 400] });
+    const { nodeView } = mountView(node);
+    const scroll = nodeView.dom.querySelector<HTMLElement>('.znote-table-scroll')!;
+    let available = 400;
+    Object.defineProperty(scroll, 'clientWidth', {
+      configurable: true,
+      get: () => available,
+    });
+    window.dispatchEvent(new Event('resize'));
+    await settle();
+
+    const table = nodeView.dom.querySelector('table')!;
+    expect(table.style.width).toBe('100%');
+    const scaled = Array.from(nodeView.dom.querySelectorAll<HTMLTableColElement>('colgroup col'));
+    const scaledWidths = scaled.map((col) => col.style.width);
+    expect(scaledWidths.every((entry) => entry.endsWith('%'))).toBe(true);
+    expect(scaledWidths.map((entry) => Number.parseFloat(entry))).toEqual([50, 50]);
+
+    // Widening the pane again restores the stored pixel widths.
+    available = 1000;
+    window.dispatchEvent(new Event('resize'));
+    await settle();
+    expect(table.style.width).toBe('800px');
+    const restored = Array.from(nodeView.dom.querySelectorAll<HTMLTableColElement>('colgroup col'));
+    expect(restored.map((col) => col.style.width)).toEqual(['400px', '400px']);
+    // The stored layout is display-only and never rewritten by fitting.
+    expect(node.attrs.colWidths).toEqual([400, 400]);
+  });
 });
