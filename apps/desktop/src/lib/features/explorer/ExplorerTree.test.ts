@@ -121,6 +121,22 @@ describe('ExplorerTree layout edges', () => {
       /\.actions button \{[^}]*display: inline-flex;[^}]*align-items: center;[^}]*justify-content: center;[^}]*width: 28px;[^}]*height: 28px;[^}]*padding: 0;[^}]*line-height: 0;/,
     );
   });
+
+  it('keeps the explorer on the same 10px gutter and text rail as the sidebar nav', () => {
+    expect(source).toMatch(/\.tree \{[^}]*padding: 4px 10px 8px;/);
+    expect(source).toMatch(/\.toolbar \{[^}]*padding: 14px 10px 8px;/);
+    expect(source).toMatch(
+      /\.label \{[^}]*gap: 8px;[^}]*min-height: 38px;[^}]*padding: 0 36px 0 2px;/,
+    );
+    expect(source).toMatch(
+      /\.row \{[^}]*min-height: var\(--control-height-lg\);[^}]*border-radius: 9px;/,
+    );
+    expect(source).toMatch(/\.row\.selected,[\s\S]*?background: var\(--row-bg\);/);
+    expect(source).toMatch(/\.row:hover:not\(\.selected\),[\s\S]*?background: var\(--row-bg\);/);
+    // Hidden hover actions must not steal clicks from the row label.
+    expect(source).toMatch(/\.actions \{[^}]*pointer-events: none;/);
+    expect(source).toMatch(/\.row:hover \.actions, \.row:focus-within \.actions \{[^}]*pointer-events: auto;/);
+  });
 });
 
 describe('ExplorerTree context menu and drag', () => {

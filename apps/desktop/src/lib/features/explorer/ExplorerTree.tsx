@@ -974,6 +974,7 @@ function createTree(refresh: () => void) {
                   draggable={!editing}
                   className={[
                     'row',
+                    chosen && 'selected',
                     editing && 'editing',
                     dragging && 'dragging',
                     dragOver?.targetId === node.id && 'drop-' + dragOver.zone,

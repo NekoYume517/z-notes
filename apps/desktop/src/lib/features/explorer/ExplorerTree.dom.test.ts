@@ -308,6 +308,26 @@ describe('ExplorerTree inline rename', () => {
   });
 });
 
+describe('ExplorerTree visual alignment', () => {
+  it('marks the whole row as selected so the pill covers chevron, label and actions', () => {
+    const h = mount({ selectedNodeId: 1 });
+    const row = h.target.querySelector('[data-node="1"]')!;
+    expect(row.classList.contains('selected')).toBe(true);
+    expect(row.querySelector('.label')?.classList.contains('selected')).toBe(true);
+    expect(h.target.querySelector('[data-node="3"]')?.classList.contains('selected')).toBe(false);
+  });
+
+  it('keeps nested rows indented by 18px from the shared gutter', () => {
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'folder', '子目录', 1)],
+    });
+    const root = h.target.querySelector<HTMLElement>('[data-node="1"]')!;
+    const child = h.target.querySelector<HTMLElement>('[data-node="4"]')!;
+    expect(root.style.paddingLeft).toBe('0px');
+    expect(child.style.paddingLeft).toBe('18px');
+  });
+});
+
 describe('ExplorerTree row context menu', () => {
   it('opens from anywhere on the row and selects an unselected row', () => {
     const h = mount();

@@ -364,9 +364,11 @@
     border: 0;
   }
 
-  /* Center each 20px SVG in the same 32px column as the menu control. */
+  /* Center each 20px SVG in the same 32px column as the menu control, with no
+     trailing margin: the 8px flex gap then puts the label at the same 54px
+     text rail as the explorer tree titles below. */
 .navigation .icon-label__icon {
-    margin-inline: calc((var(--control-height-md) - 20px) / 2);
+    margin-inline: calc((var(--control-height-md) - 20px) / 2) 0;
   }
 
 .compact .navigation .icon-label__icon {

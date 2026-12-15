@@ -31,7 +31,7 @@
     flex: none;
     align-items: center;
     gap: var(--space-1);
-    padding: 0 var(--space-2) var(--space-1);
+    padding: 0 10px var(--space-2);
   }
 
   .batch-count {
@@ -50,7 +50,7 @@
   .error {
     flex: none;
     margin: 0;
-    padding: 0 var(--space-2);
+    padding: 0 10px;
     color: var(--color-danger);
     font-size: var(--text-xs);
   }
@@ -63,7 +63,9 @@
     position: relative;
     flex: 1 1 auto;
     margin: 0;
-    padding: var(--space-1) var(--space-1) var(--space-2);
+    /* Same 10px left/right gutter as the workspace navigation above, so the
+       lower explorer section shares one vertical rail with the upper tabs. */
+    padding: 4px 10px 8px;
     overflow-x: hidden;
     overflow-y: auto;
     list-style: none;
@@ -79,16 +81,33 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: 0;
     min-width: 0;
     max-width: 100%;
-    min-height: var(--control-height-md);
-    border-radius: var(--radius-control);
+    min-height: var(--control-height-lg);
+    border-radius: 9px;
+    /* One full-width pill per row (like the nav tabs above and note cards on
+       the right): selected/hover fills cover the chevron, label and actions. */
+    --row-bg: transparent;
+    background: var(--row-bg);
     transition:
       background-color var(--duration-fast) var(--ease-standard),
       box-shadow var(--duration-fast) var(--ease-standard),
       transform var(--duration-slow, 200ms) var(--ease-standard),
       scale var(--duration-fast) var(--ease-standard);
+  }
+
+  .row:hover:not(.selected),
+  .row:focus-within:not(.selected) {
+    --row-bg: var(--color-surface-muted);
+    background: var(--row-bg);
+  }
+
+  .row.selected,
+  .row.selected:hover,
+  .row.selected:focus-within {
+    --row-bg: var(--color-accent-soft);
+    background: var(--row-bg);
   }
 
   .row.dragging {
@@ -262,6 +281,11 @@
 
   .row:hover .actions, .row:focus-within .actions {
     opacity: 1;
+    pointer-events: auto;
+  }
+
+  .row.dragging .actions {
+    pointer-events: none;
   }
 
   .toggle,
@@ -283,19 +307,21 @@
     min-width: 0;
     max-width: 100%;
     align-items: center;
-    gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
-    border: var(--border-width) solid transparent;
+    gap: 8px;
+    min-height: 38px;
+    padding: 0 36px 0 2px;
+    border: 0;
     border-radius: var(--radius-control);
     background: transparent;
     color: var(--color-text);
     font-size: var(--text-sm);
+    line-height: 1.35;
     text-align: left;
     cursor: pointer;
   }
 
   .label.selected {
-    background: var(--color-accent-soft);
+    background: transparent;
   }
 
   .label.editing {
@@ -353,16 +379,18 @@
 
   .actions {
     position: absolute;
-    inset-inline-end: var(--space-2);
+    inset-inline-end: 4px;
     top: 50%;
     opacity: 0;
+    pointer-events: none;
     display: flex;
     align-items: center;
-    background: var(--color-surface);
-    border-radius: var(--radius-control);
+    gap: var(--space-1);
+    padding-left: 10px;
+    border-radius: 0 9px 9px 0;
+    background: linear-gradient(90deg, transparent, var(--row-bg) 10px);
     box-shadow: none;
     flex: none;
-    gap: var(--space-1);
     transform: translateY(-50%);
   }
 
@@ -383,9 +411,9 @@
      showing it never changes the tree height (no layout jump mid-drag). */
   .root-drop {
     position: absolute;
-    right: var(--space-2);
-    bottom: var(--space-2);
-    left: var(--space-2);
+    right: 10px;
+    bottom: 10px;
+    left: 10px;
     z-index: 5;
     margin: 0;
     padding: var(--space-1) var(--space-2);
@@ -421,7 +449,6 @@
       background: color-mix(in srgb, var(--color-accent) 16%, var(--color-surface));
     }
   }
-  .actions { background: transparent; }
   .actions button {
     display: inline-flex;
     align-items: center;
@@ -434,22 +461,19 @@
   .actions button:hover { background: var(--color-border); }
   .batch-bar { flex-wrap: wrap; }
   @media (hover: none) { .actions { opacity: 1; } }
-  .toolbar { align-items: center; padding: 14px; gap: 4px; }
-  .toolbar .root { display: flex; align-items: center; gap: 4px; margin-right: auto; padding-inline: 2px; font-size: 13px; color: var(--color-text-muted); }
+  .toolbar { align-items: center; padding: 14px 10px 8px; gap: 4px; }
+  .toolbar .root { display: flex; align-items: center; gap: 4px; margin-right: auto; padding-inline: 0; font-size: 13px; color: var(--color-text-muted); }
   .root-drop[hidden] { display: none; }
-  .folder-empty { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; padding: 10px; margin: 0 12px; border: 1px dashed var(--color-border-strong); border-radius: 10px; color: var(--color-text-muted); }
+  .folder-empty { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; padding: 10px; margin: 0 10px; border: 1px dashed var(--color-border-strong); border-radius: 10px; color: var(--color-text-muted); }
   .folder-empty:hover { color: var(--color-accent); background: var(--color-accent-soft); }
   .toolbar button { flex: none; padding: 6px; border: none; background: transparent; }
-  .toolbar button:hover, .label:hover { background: var(--color-surface-muted); }
-  .label { padding: 9px 36px 9px 6px; gap: 8px; }
-  .icon { color: var(--color-text-muted); }
+  .toolbar button:hover { background: var(--color-surface-muted); }
+  .icon { display: inline-flex; flex: none; align-items: center; justify-content: center; color: var(--color-text-muted); }
   .label.selected, .label.selected .icon { color: var(--color-accent); }
-  .row { gap: 1px; }
   .row[aria-expanded] .icon { color: var(--color-accent); }
   .row[aria-expanded] .title { font-weight: 600; }
   .toggle { display: grid; place-items: center; border-radius: 5px; }
   .toggle svg { transition: transform var(--duration-fast) var(--ease-standard); }
   .toggle[aria-expanded='true'] svg { transform: rotate(90deg); }
   .toggle:hover { background: var(--color-border); }
-  .label { padding-block: 7px; }
 }

@@ -916,6 +916,11 @@ describe('AppShell panel alignment tokens', () => {
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation \.icon-label\b/)).toContain(
       'min-height: var(--control-height-lg)',
     );
+    // No trailing icon margin: nav labels land on the same 54px text rail as
+    // the explorer tree titles below (the lower section shares the 10px gutter).
+    expect(cssRuleBody(APP_SHELL_SOURCE, /\.navigation \.icon-label__icon\s/)).toMatch(
+      /margin-inline:\s*calc\(\(var\(--control-height-md\) - 20px\) \/ 2\) 0;/,
+    );
     expect(APP_SHELL_SOURCE).toContain('padding-inline: var(--shell-inset)');
     // Unified hairline borders come from tokens, not literal colors.
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.shell-toolbar\s/)).toContain(
