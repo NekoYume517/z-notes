@@ -1,24 +1,48 @@
 /**
  * List commands for the Z-Notes editor (N13).
  *
- * Bullet / ordered / task lists wrap the current block with `wrapInList` from
- * prosemirror-schema-list. Tab / Shift-Tab sink and lift the enclosing list
- * item; both list shapes are tried so nested task items work too.
+ * Bullet / ordered / task list buttons are true toggles: when the selection is
+ * already inside the same kind of list, the command lifts the selected list
+ * items back to plain paragraphs (`liftListItem`); otherwise it wraps the
+ * selected blocks with `wrapInList` from prosemirror-schema-list. Tab /
+ * Shift-Tab sink and lift the enclosing list item; both list shapes are tried
+ * so nested task items work too.
  */
 import { liftListItem, sinkListItem, wrapInList } from 'prosemirror-schema-list';
-import type { Schema } from 'prosemirror-model';
-import type { Command } from 'prosemirror-state';
+import type { NodeType, Schema } from 'prosemirror-model';
+import type { Command, EditorState } from 'prosemirror-state';
+
+/** Whether the selection starts or ends inside a node of `type`. */
+function selectionInside(state: EditorState, type: NodeType): boolean {
+  const { $from, $to } = state.selection;
+  for (const $pos of [$from, $to]) {
+    for (let depth = $pos.depth; depth > 0; depth -= 1) {
+      if ($pos.node(depth).type === type) return true;
+    }
+  }
+  return false;
+}
+
+/** Toggle a list kind: lift out of the same list, otherwise wrap. */
+function toggleList(listType: NodeType, itemType: NodeType): Command {
+  return (state, dispatch, view) => {
+    if (selectionInside(state, listType)) {
+      return liftListItem(itemType)(state, dispatch, view);
+    }
+    return wrapInList(listType)(state, dispatch, view);
+  };
+}
 
 export function toggleBulletList(schema: Schema): Command {
-  return wrapInList(schema.nodes.bullet_list);
+  return toggleList(schema.nodes.bullet_list, schema.nodes.list_item);
 }
 
 export function toggleOrderedList(schema: Schema): Command {
-  return wrapInList(schema.nodes.ordered_list);
+  return toggleList(schema.nodes.ordered_list, schema.nodes.list_item);
 }
 
 export function toggleTaskList(schema: Schema): Command {
-  return wrapInList(schema.nodes.task_list);
+  return toggleList(schema.nodes.task_list, schema.nodes.task_item);
 }
 
 /** Tab: indent the current list item one level (plain list first, then task). */

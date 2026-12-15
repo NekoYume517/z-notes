@@ -116,3 +116,54 @@ describe('toolbar orientation persistence', () => {
     expect(readToolbarOrientation(null)).toBe('horizontal');
   });
 });
+
+
+describe('weighted overflow selection', () => {
+  const weighted = [
+    {
+      label: 'A',
+      items: [
+        { key: 'high', weight: 100 },
+        { key: 'low', weight: 10 },
+        { key: 'mid', weight: 50 },
+      ],
+    },
+    {
+      label: 'B',
+      items: [
+        { key: 'lowest', weight: 1 },
+        { key: 'high2', weight: 90 },
+      ],
+    },
+  ];
+
+  it('hides the lowest-weight tools first while keeping the original order of the rest', () => {
+    const plan = planToolbarOverflow(weighted, 'horizontal', 114, (item: { weight: number }) => item.weight);
+    const visibleKeys = plan.visibleGroups.flatMap((group) =>
+      group.items.map((item) => item.key),
+    );
+    const hiddenKeys = plan.hiddenGroups.flatMap((group) => group.items.map((item) => item.key));
+    expect(visibleKeys).toEqual(['high', 'high2']);
+    expect(hiddenKeys).toEqual(['low', 'mid', 'lowest']);
+  });
+
+  it('stops hiding as soon as the remaining set plus More fits', () => {
+    const plan = planToolbarOverflow(weighted, 'horizontal', 146, (item: { weight: number }) => item.weight);
+    const visibleKeys = plan.visibleGroups.flatMap((group) =>
+      group.items.map((item) => item.key),
+    );
+    expect(visibleKeys).toEqual(['high', 'mid', 'high2']);
+    expect(plan.hiddenCount).toBe(2);
+  });
+
+  it('removes whole-group separators smoothly when a group becomes empty', () => {
+    const groups = [
+      { label: 'A', items: [{ key: 'a', weight: 90 }] },
+      { label: 'B', items: [{ key: 'b', weight: 1 }, { key: 'c', weight: 2 }] },
+    ];
+    const plan = planToolbarOverflow(groups, 'horizontal', 100, (item: { weight: number }) => item.weight);
+    expect(plan.visibleGroups.map((group) => group.label)).toEqual(['A']);
+    expect(plan.visibleGroups[0].items.map((item) => item.key)).toEqual(['a']);
+    expect(plan.hiddenGroups.map((group) => group.label)).toEqual(['B']);
+  });
+});

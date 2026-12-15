@@ -185,7 +185,7 @@
   }
 
   .znote-toolbar-wrap.vertical .znote-toolbar-handle {
-    width: 28px;
+    width: 32px;
     height: 14px;
   }
 
@@ -200,7 +200,7 @@
     flex: 1 1 auto;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
+    gap: 0;
     min-width: 0;
     overflow: visible;
     padding: 0;
@@ -213,18 +213,38 @@
     align-items: center;
   }
 
-  .znote-toolbar-wrap.vertical .znote-tool-group + .znote-tool-group {
-    padding-inline-start: 0;
-    padding-top: 3px;
-    border-inline-start: 0;
-    border-top: var(--border-width) solid var(--color-border);
+  .znote-toolbar-wrap.vertical .znote-tool {
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    padding: 0;
   }
 
-  .znote-toolbar-wrap.vertical .znote-tool {
-    width: 28px;
-    min-width: 28px;
-    height: 28px;
-    padding: 0;
+  .znote-toolbar-wrap.vertical .znote-toolbar-sep {
+    width: 32px;
+    height: 8px;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-toolbar-sep::before {
+    top: 4px;
+    right: 4px;
+    bottom: auto;
+    left: 4px;
+    width: auto;
+    height: var(--border-width);
+  }
+
+  .znote-toolbar-wrap.vertical .znote-toolbar-sep.collapsed {
+    width: 32px;
+    height: 0;
+    opacity: 0;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-tool.collapsed {
+    width: 32px;
+    min-width: 32px;
+    height: 0;
+    transform: scale(0.8);
   }
 
   .znote-toolbar-wrap.vertical .znote-toolbar-overflow svg {
@@ -266,9 +286,9 @@
     min-width: 0;
     overflow: hidden;
     align-items: center;
-    gap: var(--space-1);
+    gap: 0;
     /* N91 left-line alignment: the first icon sits --space-2 (8px) inside its
-       28px button (4px padding + 2px centring + 2px glyph inset), so the bar's
+       32px button (7px padding + 2px centring + 2px glyph inset), so the bar's
        start padding is the writing gutter minus that inset. The result is that
        the first icon's ink shares the exact x of the title and body text, at
        every width (gutter is clamp()ed, the inset is fixed). */
@@ -285,9 +305,33 @@
     align-items: center;
   }
 
-  .znote-tool-group + .znote-tool-group {
-    padding-inline-start: var(--space-1);
-    border-inline-start: var(--border-width) solid var(--color-border);
+  /* Explicit separators can collapse smoothly when a whole group hides. */
+  .znote-toolbar-sep {
+    position: relative;
+    flex: none;
+    align-self: center;
+    width: 9px;
+    height: 20px;
+    overflow: hidden;
+    transition:
+      width var(--duration-base) var(--ease-standard),
+      height var(--duration-base) var(--ease-standard),
+      opacity var(--duration-fast) var(--ease-standard);
+  }
+
+  .znote-toolbar-sep::before {
+    content: '';
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    left: 4px;
+    width: var(--border-width);
+    background: var(--color-border);
+  }
+
+  .znote-toolbar-sep.collapsed {
+    width: 0;
+    opacity: 0;
   }
 
   .znote-tool svg {
@@ -300,9 +344,11 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: calc(var(--control-height-sm) - var(--space-1));
-    height: var(--control-height-md);
-    padding: 0 var(--space-1);
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    padding: 0;
+    overflow: hidden;
     border: var(--border-width) solid transparent;
     border-radius: var(--radius-control);
     background: transparent;
@@ -311,13 +357,34 @@
     font-size: var(--text-sm);
     line-height: 1;
     cursor: pointer;
+    transform-origin: center;
     transition:
+      width var(--duration-base) var(--ease-standard),
+      min-width var(--duration-base) var(--ease-standard),
+      height var(--duration-base) var(--ease-standard),
+      opacity var(--duration-fast) var(--ease-standard),
+      transform var(--duration-base) var(--ease-standard),
       background-color var(--duration-fast) var(--ease-standard),
       color var(--duration-fast) var(--ease-standard),
       border-color var(--duration-fast) var(--ease-standard);
   }
 
   .znote-tool:disabled { opacity: 0.5; }
+
+  /* Tools moved into "更多" stay mounted but collapse to zero size; the
+     width/height transition makes icons slide/fade in and out smoothly while
+     the toolbar is being resized. */
+  .znote-tool.collapsed {
+    width: 0;
+    min-width: 0;
+    opacity: 0;
+    transform: scale(0.6);
+    pointer-events: none;
+  }
+
+  .znote-tool.collapsed:disabled {
+    opacity: 0;
+  }
 
   .znote-tool:not(:disabled):hover {
     background: var(--color-surface-muted);
@@ -334,9 +401,11 @@
     outline-offset: var(--focus-ring-offset);
   }
 
+  /* Active tools use the same gray-scale fill as a checked context-menu row:
+     no outline box around the icon. */
   .znote-tool.pressed {
     background: var(--color-accent-soft);
-    border-color: var(--color-accent);
+    border-color: transparent;
     color: var(--color-accent);
   }
 
@@ -355,6 +424,14 @@
   .znote-tool[data-role='inlinecode'],
   .znote-tool[data-role='codeblock'] {
     font-family: var(--font-mono);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .znote-tool,
+    .znote-toolbar-sep,
+    .znote-toolbar-resize::before {
+      transition: none;
+    }
   }
 
   .znote-surface {

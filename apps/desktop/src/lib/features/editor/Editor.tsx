@@ -1,4 +1,4 @@
-import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Fragment, useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
@@ -149,7 +149,7 @@ import {
   type ToolbarOrientation,
   type ToolbarPosition,
 } from './toolbarPosition';
-import { planToolbarOverflow } from './toolbarOverflow';
+import { TOOLBAR_TOOL_SIZE, planToolbarOverflow } from './toolbarOverflow';
 import ToolbarOverflowMenu from './ToolbarOverflowMenu';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
@@ -235,6 +235,32 @@ interface Props {
 }
 
 export type EditorHandle = ReturnType<typeof createEditorSession>['commands'];
+
+/**
+ * Internal importance weights for the format toolbar. Visual order is fixed by
+ * `toolbarGroups`; when the bar shrinks, the lowest-weight tools move into the
+ * "更多" menu first. Ties (and unknown keys) fall back to hiding later tools.
+ */
+const TOOLBAR_TOOL_WEIGHTS: Partial<Record<IconName, number>> = {
+  undo: 100,
+  redo: 96,
+  bold: 92,
+  italic: 88,
+  bullet: 84,
+  ordered: 82,
+  h1: 80,
+  h2: 78,
+  link: 74,
+  inlinecode: 68,
+  h3: 64,
+  task: 60,
+  strike: 56,
+  quote: 52,
+  codeblock: 48,
+  table: 44,
+  attachment: 30,
+  hr: 20,
+};
 
 function createEditorSession(props: Props, invalidate: () => void) {
   const {
@@ -576,8 +602,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function toolbarNaturalHeight(): number {
     const items = toolbarGroups.reduce((sum, group) => sum + group.items.length, 0);
     const groupCount = toolbarGroups.filter((group) => group.items.length > 0).length;
-    const comments = collabSession ? (canComment() ? 2 : 1) * 28 + 8 : 0;
-    return 24 + items * 28 + Math.max(0, groupCount - 1) * 8 + comments;
+    const comments = collabSession ? (canComment() ? 2 : 1) * TOOLBAR_TOOL_SIZE + 8 : 0;
+    return 24 + items * TOOLBAR_TOOL_SIZE + Math.max(0, groupCount - 1) * 8 + comments;
   }
   function toolbarMaxHeightForResize(top: number): number {
     const bounds = toolbarHostBounds();
@@ -842,7 +868,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
           : slotWidth
         : slotWidth);
     if (wrapWidth <= 0) return 0;
-    return Math.max(0, wrapWidth - 26);
+    return Math.max(0, wrapWidth - 28);
   }
   let linkRequest: { config: ResolvedPromptConfig; resolve: (values: string[] | null) => void } | null = null;
   function askPrompt(config: PromptDialogConfig): Promise<string[] | null> {
@@ -2570,18 +2596,22 @@ function createEditorSession(props: Props, invalidate: () => void) {
       collabStateValue === 'offline' || collabStateValue === 'connecting'
         ? '重连中…'
         : collabStateLabel(collabStateValue);
-    function tool(item: ToolbarItem | undefined) {
+    function tool(item: ToolbarItem | undefined, collapsed = false) {
       if (!item) return null;
       const pressed = item.active?.() === true;
       return (
         <button
           type="button"
           key={item.key}
-          className={'znote-tool' + (pressed ? ' pressed' : '')}
+          className={
+            'znote-tool' + (pressed ? ' pressed' : '') + (collapsed ? ' collapsed' : '')
+          }
           data-role={item.key}
           aria-label={item.label}
           title={item.label}
           aria-pressed={item.active ? pressed : undefined}
+          aria-hidden={collapsed || undefined}
+          tabIndex={collapsed ? -1 : undefined}
           disabled={readonly}
           onClick={() => item.run()}
         >
@@ -2623,16 +2653,22 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const toolbarCommentCount = collabSession ? (collabCanComment ? 2 : 1) : 0;
     const toolbarCommentReserve =
       toolbarCommentCount > 0
-        ? toolbarCommentCount * 28 + (toolbarOrientation === 'vertical' ? 8 : 9)
+        ? toolbarCommentCount * TOOLBAR_TOOL_SIZE + (toolbarOrientation === 'vertical' ? 8 : 9)
         : 0;
     const toolbarAvailable = toolbarAvailableLength();
     const toolbarPlan = planToolbarOverflow(
       toolbarGroups,
       toolbarOrientation,
       toolbarAvailable > 0 ? Math.max(1, toolbarAvailable - toolbarCommentReserve) : 0,
+      (item: ToolbarItem) => TOOLBAR_TOOL_WEIGHTS[item.key] ?? 0,
     );
     const hiddenToolbarItems = toolbarPlan.hiddenGroups.flatMap((group) => group.items);
+    const hiddenToolKeys = new Set(hiddenToolbarItems.map((item) => item.key));
     const hasHiddenTools = hiddenToolbarItems.length > 0;
+    const groupHasVisible = toolbarGroups.map((group) =>
+      group.items.some((item) => !hiddenToolKeys.has(item.key)),
+    );
+    const anyVisibleGroup = groupHasVisible.some(Boolean);
     if (!hasHiddenTools && toolbarOverflowOpen) {
       toolbarOverflowOpen = false;
       toolbarOverflowAnchor = null;
@@ -2694,40 +2730,79 @@ function createEditorSession(props: Props, invalidate: () => void) {
           aria-label="格式工具栏"
           aria-orientation={toolbarOrientation}
         >
-          {toolbarPlan.visibleGroups.map((group) => (
-            <div key={group.label} className="znote-tool-group" role="group" aria-label={group.label}>
-              {group.items.map((item) => tool(item))}
-            </div>
-          ))}
-          {hasHiddenTools && (
-            <div className="znote-tool-group znote-toolbar-overflow-group" role="group" aria-label="更多">
-              <button
-                type="button"
-                className={'znote-tool znote-toolbar-overflow' + (toolbarOverflowOpen ? ' open' : '')}
-                data-role="overflow"
-                aria-haspopup="menu"
-                aria-expanded={toolbarOverflowOpen}
-                aria-label="更多工具"
-                title="更多工具"
-                disabled={readonly}
-                onClick={(event) => {
-                  if (toolbarOverflowOpen) {
-                    closeToolbarOverflow();
-                    return;
-                  }
-                  toolbarOverflowAnchor = event.currentTarget.getBoundingClientRect();
-                  toolbarOverflowOpen = true;
-                  publish();
-                }}
-              >
-                <Glyph name="more" />
-              </button>
-            </div>
-          )}
+          {toolbarGroups.map((group, groupIndex) => {
+            const hasVisible = groupHasVisible[groupIndex];
+            const showSeparator =
+              hasVisible && groupHasVisible.slice(0, groupIndex).some(Boolean);
+            return (
+              <Fragment key={group.label}>
+                {groupIndex > 0 && (
+                  <span
+                    className={'znote-toolbar-sep' + (showSeparator ? '' : ' collapsed')}
+                    aria-hidden="true"
+                  />
+                )}
+                <div className="znote-tool-group" role="group" aria-label={group.label}>
+                  {group.items.map((item) => tool(item, hiddenToolKeys.has(item.key)))}
+                </div>
+              </Fragment>
+            );
+          })}
+          <span
+            className={
+              'znote-toolbar-sep' +
+              (hasHiddenTools && anyVisibleGroup ? '' : ' collapsed')
+            }
+            aria-hidden="true"
+          />
+          <div
+            className="znote-tool-group znote-toolbar-overflow-group"
+            role={hasHiddenTools ? 'group' : undefined}
+            aria-label={hasHiddenTools ? '更多' : undefined}
+            aria-hidden={hasHiddenTools ? undefined : true}
+          >
+            <button
+              type="button"
+              className={
+                'znote-tool znote-toolbar-overflow' +
+                (toolbarOverflowOpen ? ' open' : '') +
+                (hasHiddenTools ? '' : ' collapsed')
+              }
+              data-role="overflow"
+              aria-haspopup="menu"
+              aria-expanded={toolbarOverflowOpen}
+              aria-label="更多工具"
+              title="更多工具"
+              aria-hidden={!hasHiddenTools || undefined}
+              tabIndex={hasHiddenTools ? undefined : -1}
+              disabled={readonly}
+              onClick={(event) => {
+                if (!hasHiddenTools) return;
+                if (toolbarOverflowOpen) {
+                  closeToolbarOverflow();
+                  return;
+                }
+                toolbarOverflowAnchor = event.currentTarget.getBoundingClientRect();
+                toolbarOverflowOpen = true;
+                publish();
+              }}
+            >
+              <Glyph name="more" />
+            </button>
+          </div>
           {collabSession && (
-            <div className="znote-tool-group" role="group" aria-label="评论">
-              {comments()}
-            </div>
+            <>
+              <span
+                className={
+                  'znote-toolbar-sep' +
+                  (anyVisibleGroup || hasHiddenTools ? '' : ' collapsed')
+                }
+                aria-hidden="true"
+              />
+              <div className="znote-tool-group" role="group" aria-label="评论">
+                {comments()}
+              </div>
+            </>
           )}
         </div>
         <div

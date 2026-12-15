@@ -18,7 +18,7 @@ import { createEmptyDoc, editorSchema } from './schema';
 import { REQUIRED_KEYMAP_KEYS, buildKeymap } from './commands/keymap';
 import { toggleBold } from './commands/marks';
 import { insertHr, insertTable, setHeading } from './commands/block';
-import { toggleBulletList, toggleTaskList } from './commands/lists';
+import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
 import { toggleTaskChecked } from './commands/task';
 import { nodeViews } from './nodeviews';
 
@@ -66,6 +66,17 @@ function taskState(): EditorState {
     return true;
   });
   return base.apply(base.tr.setSelection(TextSelection.create(base.doc, target)));
+}
+
+/** A state with the cursor inside the first text node of `doc`. */
+function stateWithCursor(doc: PMNode): EditorState {
+  let target: number | null = null;
+  doc.descendants((node, pos) => {
+    if (target === null && node.isText) target = pos;
+    return target === null;
+  });
+  const base = EditorState.create({ schema: editorSchema, doc });
+  return base.apply(base.tr.setSelection(TextSelection.create(base.doc, target ?? 1)));
 }
 
 function findFirst(root: PMNode, name: string): PMNode | null {
@@ -178,6 +189,38 @@ describe('commands construct transactions', () => {
     expect(ok).toBe(true);
     expect(findFirst(tr!.doc, 'bullet_list')).not.toBeNull();
     expect(() => tr!.doc.check()).not.toThrow();
+  });
+
+  it('toggleBulletList lifts the same list back to a paragraph', () => {
+    const wrapped = capture(toggleBulletList(editorSchema), textState());
+    const inner = stateWithCursor(wrapped.tr!.doc);
+    const lifted = capture(toggleBulletList(editorSchema), inner);
+    expect(lifted.ok).toBe(true);
+    expect(findFirst(lifted.tr!.doc, 'bullet_list')).toBeNull();
+    expect(findFirst(lifted.tr!.doc, 'paragraph')).not.toBeNull();
+    expect(lifted.tr!.doc.textContent).toBe('hello');
+    expect(() => lifted.tr!.doc.check()).not.toThrow();
+  });
+
+  it('toggleOrderedList wraps and lifts back to a paragraph', () => {
+    const wrapped = capture(toggleOrderedList(editorSchema), textState());
+    expect(wrapped.ok).toBe(true);
+    expect(findFirst(wrapped.tr!.doc, 'ordered_list')).not.toBeNull();
+    const lifted = capture(toggleOrderedList(editorSchema), stateWithCursor(wrapped.tr!.doc));
+    expect(lifted.ok).toBe(true);
+    expect(findFirst(lifted.tr!.doc, 'ordered_list')).toBeNull();
+    expect(findFirst(lifted.tr!.doc, 'paragraph')).not.toBeNull();
+    expect(() => lifted.tr!.doc.check()).not.toThrow();
+  });
+
+  it('toggleTaskList lifts a task list back to plain paragraphs', () => {
+    const lifted = capture(toggleTaskList(editorSchema), taskState());
+    expect(lifted.ok).toBe(true);
+    expect(findFirst(lifted.tr!.doc, 'task_list')).toBeNull();
+    expect(findFirst(lifted.tr!.doc, 'task_item')).toBeNull();
+    expect(findFirst(lifted.tr!.doc, 'paragraph')).not.toBeNull();
+    expect(lifted.tr!.doc.textContent).toBe('todo');
+    expect(() => lifted.tr!.doc.check()).not.toThrow();
   });
 
   it('toggleTaskList wraps the block in a task list with an unchecked item', () => {

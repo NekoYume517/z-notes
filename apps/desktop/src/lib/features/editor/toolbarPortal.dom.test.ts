@@ -126,31 +126,49 @@ describe('editor format toolbar portal', () => {
     );
 
     const toolbar = slot.querySelector<HTMLElement>('[aria-label="格式工具栏"]')!;
-    expect(toolbar.querySelector('[aria-label="更多工具"]')).toBeNull();
-    expect(toolbar.querySelector('[data-role="attachment"]')).not.toBeNull();
+    const moreButton = () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="更多工具"]')!;
+    expect(moreButton().classList.contains('collapsed')).toBe(true);
+    expect(toolbar.querySelector('[data-role="attachment"]')?.classList.contains('collapsed')).toBe(
+      false,
+    );
     const observer = FakeResizeObserver.instances[0];
 
-    // Narrow host: the trailing tools collapse into the "更多" trigger.
+    // Narrow host: the lowest-weight tools collapse into "更多" (staying mounted
+    // so the CSS width/opacity transitions can animate smoothly).
     setWidths(slot, 360, 360);
     flushSync(() => observer.trigger());
-    const trigger = toolbar.querySelector<HTMLButtonElement>('[aria-label="更多工具"]');
-    expect(trigger).not.toBeNull();
-    expect(toolbar.querySelector('[data-role="undo"]')).not.toBeNull();
-    expect(toolbar.querySelector('[data-role="attachment"]')).toBeNull();
+    expect(moreButton().classList.contains('collapsed')).toBe(false);
+    expect(moreButton().getAttribute('aria-hidden')).toBeNull();
+    expect(toolbar.querySelector('[data-role="undo"]')?.classList.contains('collapsed')).toBe(false);
+    // hr / attachment / table / codeblock / quote / strike / task / h3 / inlinecode are hidden.
+    for (const key of ['hr', 'attachment', 'table', 'codeblock', 'quote', 'strike', 'task', 'h3', 'inlinecode', 'link']) {
+      const button = toolbar.querySelector<HTMLElement>(`[data-role="${key}"]`)!;
+      expect(button.classList.contains('collapsed'), key).toBe(true);
+      expect(button.getAttribute('aria-hidden'), key).toBe('true');
+      expect(button.tabIndex, key).toBe(-1);
+    }
+    // Original visual order is preserved.
+    const visibleRoles = [...toolbar.querySelectorAll<HTMLElement>('button[data-role]')]
+      .filter((button) => !button.classList.contains('collapsed') && button.dataset.role !== 'overflow')
+      .map((button) => button.dataset.role);
+    expect(visibleRoles).toEqual(['undo', 'redo', 'h1', 'h2', 'bold', 'italic', 'ordered', 'bullet']);
 
-    flushSync(() => trigger?.click());
+    flushSync(() => moreButton().click());
     const menu = document.querySelector<HTMLElement>('.znote-toolbar-overflow-menu');
     expect(menu).not.toBeNull();
     expect(menu?.classList.contains('znote-context-menu')).toBe(true);
     expect(menu?.textContent).toContain('附件');
-    expect(menu?.querySelectorAll('.znote-context-menu-item-vertical').length).toBeGreaterThan(0);
+    expect(menu?.querySelectorAll('.znote-context-menu-item-vertical').length).toBe(10);
     flushSync(() => menu?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(document.querySelector('.znote-toolbar-overflow-menu')).toBeNull();
 
-    // Wide again: every tool is back and the overflow trigger disappears.
+    // Wide again: every tool is back and the overflow trigger collapses.
     setWidths(slot, 700, 700);
     flushSync(() => observer.trigger());
-    expect(toolbar.querySelector('[aria-label="更多工具"]')).toBeNull();
-    expect(toolbar.querySelector('[data-role="attachment"]')).not.toBeNull();
+    expect(moreButton().classList.contains('collapsed')).toBe(true);
+    expect(toolbar.querySelector('[data-role="attachment"]')?.classList.contains('collapsed')).toBe(
+      false,
+    );
   });
 });
