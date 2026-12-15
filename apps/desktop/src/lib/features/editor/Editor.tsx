@@ -435,13 +435,18 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let toolbarOrientation: ToolbarOrientation = readToolbarOrientation(toolbarStorage());
   let toolbarResize: {
     pointerId: number | undefined;
-    startX: number;
-    startY: number;
+    moved: boolean;
+    /** Orientation of the current (possibly switched) phase. */
+    phase: ToolbarOrientation;
+    /** Pointer position where the current phase began. */
+    phaseX: number;
+    phaseY: number;
     startWidth: number;
     startHeight: number;
     maxWidth: number;
     maxHeight: number;
-    moved: boolean;
+    /** Last horizontal width, so a vertical->horizontal switch restores it. */
+    horizontalWidth: number;
   } | null = null;
   let toolbarOverflowOpen = false;
   let toolbarOverflowAnchor: DOMRect | null = null;
@@ -605,14 +610,17 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const comments = collabSession ? (canComment() ? 2 : 1) * TOOLBAR_TOOL_SIZE + 8 : 0;
     return 24 + items * TOOLBAR_TOOL_SIZE + Math.max(0, groupCount - 1) * 8 + comments;
   }
+  /** Natural full width of the horizontal bar with every tool visible. */
+  function toolbarNaturalWidth(): number {
+    const items = toolbarGroups.reduce((sum, group) => sum + group.items.length, 0);
+    const groupCount = toolbarGroups.filter((group) => group.items.length > 0).length;
+    const comments = collabSession ? (canComment() ? 2 : 1) * TOOLBAR_TOOL_SIZE + 9 : 0;
+    return 28 + items * TOOLBAR_TOOL_SIZE + Math.max(0, groupCount - 1) * 9 + comments;
+  }
   function toolbarMaxHeightForResize(top: number): number {
     const bounds = toolbarHostBounds();
-    const natural = toolbarNaturalHeight();
-    if (!bounds) return natural;
-    return Math.max(
-      TOOLBAR_MIN_HEIGHT,
-      Math.min(natural, bounds.bottom - TOOLBAR_EDGE_MARGIN - top),
-    );
+    if (!bounds) return toolbarNaturalHeight();
+    return Math.max(TOOLBAR_MIN_HEIGHT, bounds.bottom - TOOLBAR_EDGE_MARGIN - top);
   }
   function persistToolbarHeight(next: number | null): void {
     writeToolbarHeight(toolbarStorage(), next);
@@ -626,11 +634,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
     persistToolbarHeight(next);
     publish();
   }
-  function setToolbarOrientation(next: ToolbarOrientation): void {
+  /**
+   * Flip the orientation without ending an in-flight pointer drag. Pointer
+   * capture stays on the same resize strip DOM node while CSS moves the strip
+   * to the right/bottom edge, so the same held button keeps driving the size.
+   */
+  function applyToolbarOrientation(next: ToolbarOrientation): void {
     if (next === toolbarOrientation) return;
     toolbarOverflowOpen = false;
     toolbarOverflowAnchor = null;
-    toolbarResize = null;
     toolbarOrientation = next;
     writeToolbarOrientation(toolbarStorage(), next);
     if (next === 'vertical' && !toolbarPosition) {
@@ -666,15 +678,22 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!wrap) return;
     event.preventDefault();
     const rect = wrap.getBoundingClientRect();
+    const left = toolbarLeftForResize(rect.left);
+    const maxWidth = toolbarMaxWidthForResize(left);
     toolbarResize = {
       pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      startWidth: rect.width,
-      startHeight: rect.height,
-      maxWidth: toolbarMaxWidthForResize(toolbarLeftForResize(rect.left)),
-      maxHeight: toolbarMaxHeightForResize(toolbarPosition?.top ?? rect.top),
       moved: false,
+      phase: toolbarOrientation,
+      phaseX: event.clientX,
+      phaseY: event.clientY,
+      startWidth: rect.width,
+      startHeight: toolbarHeight ?? rect.height,
+      maxWidth,
+      maxHeight: toolbarMaxHeightForResize(toolbarPosition?.top ?? rect.top),
+      horizontalWidth:
+        toolbarOrientation === 'horizontal'
+          ? rect.width
+          : clampToolbarWidth(toolbarWidth ?? Math.min(toolbarNaturalWidth(), maxWidth), maxWidth),
     };
     event.currentTarget.dataset.dragging = 'true';
     if (typeof event.currentTarget.setPointerCapture === 'function') {
@@ -688,14 +707,38 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function moveToolbarResize(event: ReactPointerEvent<HTMLElement>): void {
     const resize = toolbarResize;
     if (!resize || resize.pointerId !== event.pointerId) return;
-    const dx = event.clientX - resize.startX;
-    const dy = event.clientY - resize.startY;
-    if (toolbarOrientation === 'vertical') {
+    const dx = event.clientX - resize.phaseX;
+    const dy = event.clientY - resize.phaseY;
+    const wrap = toolbarWrapEl;
+    const toolbarNode = wrap?.querySelector<HTMLElement>('.znote-toolbar');
+
+    if (resize.phase === 'vertical') {
       // Dragging the bottom edge toward the upper-right corner flips back to
-      // the horizontal bar.
-      if (dx > 24 && dy < -24) {
-        releaseToolbarPointer(event);
-        setToolbarOrientation('horizontal');
+      // the horizontal bar without releasing the pointer.
+      if (dx >= 18 && dy <= -18) {
+        const rect = wrap?.getBoundingClientRect();
+        const left = toolbarLeftForResize(rect?.left ?? 0);
+        const maxWidth = toolbarMaxWidthForResize(left);
+        const base = toolbarWidth ?? resize.horizontalWidth;
+        const width0 = clampToolbarWidth(base > 0 ? base : Math.min(toolbarNaturalWidth(), maxWidth), maxWidth);
+        toolbarWidth = width0;
+        resize.moved = true;
+        resize.phase = 'horizontal';
+        resize.phaseX = event.clientX;
+        resize.phaseY = event.clientY;
+        resize.startWidth = width0;
+        resize.maxWidth = maxWidth;
+        resize.horizontalWidth = width0;
+        // Apply visually at once (pointermove renders are async); the same
+        // captured strip element moves to the right edge and keeps the drag.
+        if (wrap) {
+          wrap.classList.remove('vertical');
+          wrap.classList.add('floating');
+          wrap.style.height = '';
+          wrap.style.width = `${width0}px`;
+          toolbarNode?.classList.remove('vertical');
+        }
+        applyToolbarOrientation('horizontal');
         return;
       }
       if (!resize.moved && Math.abs(dy) < 3) return;
@@ -705,25 +748,58 @@ function createEditorSession(props: Props, invalidate: () => void) {
       toolbarHeight = height;
       toolbarOverflowOpen = false;
       toolbarOverflowAnchor = null;
-      const wrap = toolbarWrapEl;
       if (wrap) wrap.style.height = `${height}px`;
       publish();
       return;
     }
-    // A mostly-vertical drag on the right edge flips to the vertical icon bar.
-    if (dy > 36 && dy > Math.abs(dx) * 1.4) {
-      releaseToolbarPointer(event);
-      setToolbarOrientation('vertical');
+
+    // Horizontal phase: dragging down flips to the vertical icon bar. Keep
+    // the pointer captured and continue the same gesture as a height resize.
+    if (dy >= 20 && dy >= Math.abs(dx) * 0.25) {
+      const rect = wrap?.getBoundingClientRect();
+      if (!toolbarPosition && rect) {
+        toolbarPosition = clampToolbarPoint(
+          { left: rect.left, top: rect.top },
+          Math.min(rect.width, 48),
+          rect.height,
+        );
+        persistToolbarPosition(toolbarPosition);
+      }
+      const top = toolbarPosition?.top ?? rect?.top ?? 0;
+      const maxHeight = toolbarMaxHeightForResize(top);
+      const height0 = clampToolbarHeight(
+        toolbarHeight ?? Math.min(toolbarNaturalHeight(), maxHeight),
+        maxHeight,
+      );
+      if (rect) resize.horizontalWidth = rect.width;
+      toolbarHeight = height0;
+      resize.moved = true;
+      resize.phase = 'vertical';
+      resize.phaseX = event.clientX;
+      resize.phaseY = event.clientY;
+      resize.startHeight = height0;
+      resize.maxHeight = maxHeight;
+      if (wrap) {
+        wrap.classList.add('vertical', 'floating');
+        if (toolbarPosition) {
+          wrap.style.left = `${toolbarPosition.left}px`;
+          wrap.style.top = `${toolbarPosition.top}px`;
+        }
+        wrap.style.width = '';
+        wrap.style.height = `${height0}px`;
+        toolbarNode?.classList.add('vertical');
+      }
+      applyToolbarOrientation('vertical');
       return;
     }
     if (!resize.moved && Math.abs(dx) < 3) return;
     resize.moved = true;
     const width = clampToolbarWidth(resize.startWidth + dx, resize.maxWidth);
+    resize.horizontalWidth = width;
     if (width === toolbarWidth) return;
     toolbarWidth = width;
     toolbarOverflowOpen = false;
     toolbarOverflowAnchor = null;
-    const wrap = toolbarWrapEl;
     if (wrap) wrap.style.width = `${width}px`;
     publish();
   }
@@ -733,11 +809,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     toolbarResize = null;
     releaseToolbarPointer(event);
     if (!resize.moved) return;
-    if (toolbarOrientation === 'vertical') {
-      if (toolbarHeight !== null) persistToolbarHeight(toolbarHeight);
-    } else if (toolbarWidth !== null) {
-      persistToolbarWidth(toolbarWidth);
-    }
+    if (toolbarWidth !== null) persistToolbarWidth(toolbarWidth);
+    if (toolbarHeight !== null) persistToolbarHeight(toolbarHeight);
     publish();
   }
   function resetToolbarWidth(): void {

@@ -291,6 +291,41 @@ describe('format toolbar vertical mode', () => {
     expect(wrap.classList.contains('vertical')).toBe(true);
   });
 
+  it('keeps one continuous drag through horizontal -> vertical height -> horizontal width', async () => {
+    const { wrap, resize } = mountToolbar();
+    const settle = () =>
+      Promise.all([new Promise((r) => setTimeout(r, 0)), new Promise((r) => setTimeout(r, 0))]);
+
+    pointer('pointerdown', resize, 10, 10);
+    // 1) Pull down from the right edge: flips to vertical, still holding.
+    pointer('pointermove', resize, 10, 60);
+    await settle();
+    expect(wrap.classList.contains('vertical')).toBe(true);
+    expect(wrap.style.height).toBe('616px');
+
+    // 2) Keep dragging up without releasing: vertical height follows 1:1.
+    pointer('pointermove', resize, 10, 0);
+    await settle();
+    expect(wrap.style.height).toBe('556px');
+
+    // 3) Swing toward the upper-right corner: flips back horizontal, still holding.
+    pointer('pointermove', resize, 80, -30);
+    await settle();
+    expect(wrap.classList.contains('vertical')).toBe(false);
+    expect(wrap.style.height).toBe('');
+    expect(wrap.style.width).toBe('500px');
+
+    // 4) Keep moving right: horizontal width follows 1:1 with no re-grab.
+    pointer('pointermove', resize, 140, -30);
+    await settle();
+    expect(wrap.style.width).toBe('560px');
+    pointer('pointerup', resize, 140, -30);
+    await settle();
+    expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBe('560');
+    expect(window.localStorage.getItem(TOOLBAR_HEIGHT_STORAGE_KEY)).toBe('556');
+    expect(window.localStorage.getItem(TOOLBAR_ORIENTATION_STORAGE_KEY)).toBe('horizontal');
+  });
+
   it('returns to horizontal when the bottom edge is dragged toward the upper-right corner', async () => {
     const { wrap, resize } = mountToolbar();
     pointer('pointerdown', resize, 10, 10);
