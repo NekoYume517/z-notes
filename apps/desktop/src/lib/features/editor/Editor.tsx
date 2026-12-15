@@ -505,7 +505,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
         // Pointer capture is best-effort (synthetic events / unsupported host).
       }
     }
-    event.currentTarget.focus({ preventScroll: true });
   }
   function moveToolbarDrag(event: ReactPointerEvent<HTMLButtonElement>): void {
     const drag = toolbarDrag;
@@ -581,7 +580,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
         // Pointer capture is best-effort (synthetic events / unsupported host).
       }
     }
-    event.currentTarget.focus({ preventScroll: true });
   }
   function moveToolbarResize(event: ReactPointerEvent<HTMLButtonElement>): void {
     const resize = toolbarResize;
