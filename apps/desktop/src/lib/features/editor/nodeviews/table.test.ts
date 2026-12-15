@@ -278,7 +278,7 @@ describe('table node view resizing', () => {
     expect(node.attrs.colWidths).toEqual([400, 400]);
   });
 
-  it('reveals only the resize handles for the hovered column and row', async () => {
+  it('reveals only the resize handle whose border strip is hovered', async () => {
     const { nodeView } = mountView(tableNode({ colWidths: [120, 200] }));
     const tbody = appendRows(nodeView);
     const wrap = nodeView.dom as HTMLElement;
@@ -289,27 +289,32 @@ describe('table node view resizing', () => {
     };
     const hot = (elements: HTMLElement[]) => elements.map((el) => el.dataset.hot ?? null);
 
-    // Hovering a cell lights up its column handle and its row handle only.
+    // Hovering the interior of a cell shows nothing.
     const cell = tbody.querySelectorAll('tr')[1].children[1] as HTMLElement;
     move(cell);
-    expect(hot(colHandles)).toEqual([null, 'true']);
-    expect(hot(rowHandles)).toEqual([null, 'true']);
+    expect(hot(colHandles)).toEqual([null, null]);
+    expect(hot(rowHandles)).toEqual([null, null]);
 
-    // Moving to another cell moves both highlights.
-    const other = tbody.querySelectorAll('tr')[0].children[0] as HTMLElement;
-    move(other);
-    expect(hot(colHandles)).toEqual(['true', null]);
-    expect(hot(rowHandles)).toEqual(['true', null]);
-
-    // Hovering a handle directly shows only that handle.
+    // Entering a column border strip lights up only that border line.
     move(colHandles[1]);
     expect(hot(colHandles)).toEqual([null, 'true']);
     expect(hot(rowHandles)).toEqual([null, null]);
+
+    move(colHandles[0]);
+    expect(hot(colHandles)).toEqual(['true', null]);
+    expect(hot(rowHandles)).toEqual([null, null]);
+
+    // Entering a row border strip lights up only that row line.
     move(rowHandles[0]);
     expect(hot(colHandles)).toEqual([null, null]);
     expect(hot(rowHandles)).toEqual(['true', null]);
 
-    // Leaving the table clears every highlight.
+    // Moving back into the cell interior clears the highlight; leaving does too.
+    move(cell);
+    expect(hot(colHandles)).toEqual([null, null]);
+    expect(hot(rowHandles)).toEqual([null, null]);
+    move(colHandles[0]);
+    expect(hot(colHandles)).toEqual(['true', null]);
     move(wrap, 'pointerleave');
     expect(hot(colHandles)).toEqual([null, null]);
     expect(hot(rowHandles)).toEqual([null, null]);

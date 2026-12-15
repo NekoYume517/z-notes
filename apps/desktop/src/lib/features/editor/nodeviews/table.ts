@@ -41,7 +41,7 @@ import {
   type PointerEventLike,
 } from './tableResize';
 
-const HANDLE_SIZE = 7;
+const HANDLE_SIZE = 16;
 
 function columnCountOf(node: PMNode): number {
   let count = 0;
@@ -115,10 +115,10 @@ export function createTableNodeView(
   const rowHandles: HTMLElement[] = [];
 
   /**
-   * Light up only the handles for the column/row under the pointer (or the
-   * single handle being hovered directly). Hovering anywhere in the table no
-   * longer reveals every resize line at once — like the reading-width grip,
-   * the affordance follows the pointer.
+   * Light up only the handle strip that is actually under the pointer (or
+   * being dragged). Hovering the interior of a cell shows nothing — the resize
+   * affordance appears only when the pointer reaches the border hit zone, just
+   * like the reading-width grip.
    */
   function setHot(col: number | null, row: number | null): void {
     colHandles.forEach((handle, index) => {
@@ -445,18 +445,6 @@ export function createTableNodeView(
 
   handles.addEventListener('pointerdown', onHandlePointerDown);
 
-  function cellUnderTarget(target: EventTarget | null): { col: number; row: number } | null {
-    if (!(target instanceof Element)) return null;
-    const cell = target.closest('td, th');
-    if (!cell || !tbody.contains(cell)) return null;
-    const rowEl = cell.closest('tr');
-    if (!rowEl || !tbody.contains(rowEl)) return null;
-    const row = rowElements(tbody).indexOf(rowEl as HTMLElement);
-    const col = Array.from(rowEl.children).indexOf(cell as HTMLElement);
-    if (row < 0 || col < 0) return null;
-    return { col, row };
-  }
-
   function onPointerMove(event: Event): void {
     if (destroyed || resizeController.isDragging()) return;
     const target = event.target;
@@ -471,9 +459,7 @@ export function createTableNodeView(
         return;
       }
     }
-    const cell = cellUnderTarget(target);
-    if (cell) setHot(cell.col, cell.row);
-    else clearHot();
+    clearHot();
   }
 
   function onPointerLeave(): void {
