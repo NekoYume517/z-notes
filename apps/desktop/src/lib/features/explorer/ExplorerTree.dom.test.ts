@@ -73,6 +73,7 @@ interface Harness {
   store: NotesStore;
   spies: {
     listTree: ReturnType<typeof vi.fn>;
+    createNode: ReturnType<typeof vi.fn>;
     renameNode: ReturnType<typeof vi.fn>;
     onfolder: ReturnType<typeof vi.fn>;
     oncreate: ReturnType<typeof vi.fn>;
@@ -90,8 +91,8 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-function mount(options: { selectedNodeId?: number | null } = {}): Harness {
-  let tree = initialTree();
+function mount(options: { selectedNodeId?: number | null; tree?: TreeEntryDto[] } = {}): Harness {
+  let tree = options.tree ?? initialTree();
   const listTree = vi.fn(async () => tree.map((row) => ({ ...row, node: { ...row.node } })));
   const renameNode = vi.fn(async (_db: string, id: number, title: string) => {
     tree = tree.map((row) =>
@@ -99,9 +100,25 @@ function mount(options: { selectedNodeId?: number | null } = {}): Harness {
     );
     return tree.find((row) => row.node.id === id)!.node;
   });
-  const createNode = vi.fn(async (_db: string, parentId: number | null, nodeType: string, title: string) =>
-    node(99, parentId, nodeType, title),
-  );
+  let nextId = 100;
+  const createNode = vi.fn(async (_db: string, parentId: number | null, nodeType: string, title: string) => {
+    const created = node(nextId, parentId, nodeType, title);
+    nextId += 1;
+    const parentIndex = parentId == null ? -1 : tree.findIndex((row) => row.node.id === parentId);
+    const parentDepth = parentIndex >= 0 ? tree[parentIndex].depth : -1;
+    let insertAt = tree.length;
+    if (parentIndex >= 0) {
+      let cursor = parentIndex + 1;
+      while (cursor < tree.length && tree[cursor].depth > tree[parentIndex].depth) cursor += 1;
+      insertAt = cursor;
+    }
+    tree = [
+      ...tree.slice(0, insertAt),
+      entry(created.id, parentId, nodeType, title, parentDepth + 1),
+      ...tree.slice(insertAt),
+    ];
+    return created;
+  });
   const api: ExplorerApi = {
     listTree,
     createNode,
@@ -148,7 +165,7 @@ function mount(options: { selectedNodeId?: number | null } = {}): Harness {
   return {
     target,
     store,
-    spies: { listTree, renameNode, onfolder, oncreate, onselectnote, onmutate },
+    spies: { listTree, createNode, renameNode, onfolder, oncreate, onselectnote, onmutate },
     destroy,
   };
 }
@@ -324,14 +341,132 @@ describe('ExplorerTree row context menu', () => {
     expect(h.spies.oncreate).toHaveBeenCalledWith(1);
   });
 
-  it('opens the new-folder prompt scoped to that folder from the menu', async () => {
+  it('creates a folder inside the right-clicked folder and starts renaming in place', async () => {
     const h = mount();
     contextmenu(h.target.querySelector('[data-node="1"]')!);
     const newFolder = menuItems(h.target).find((item) => item.textContent?.includes('新建文件夹'))!;
     click(newFolder);
 
     await vi.waitFor(() => {
-      expect(h.target.querySelector('[role="dialog"] h2')?.textContent).toBe('新建文件夹');
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', 1, 'folder', '新建文件夹');
     });
+    const input = await vi.waitFor(() => {
+      const found = inputFor(h.target, 100);
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(input.value).toBe('新建文件夹');
+    expect(document.activeElement).toBe(input);
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe('新建文件夹'.length);
+    expect(h.target.querySelector('[data-node="100"] .label')?.classList.contains('selected')).toBe(true);
+  });
+});
+
+describe('ExplorerTree new folder', () => {
+  it('creates at the root from the toolbar and lets the user type over the default name', async () => {
+    const h = mount();
+    click(h.target.querySelector('.toolbar button[aria-label="新建文件夹"]')!);
+
+    await vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', null, 'folder', '新建文件夹');
+    });
+    const input = await vi.waitFor(() => {
+      const found = inputFor(h.target, 100);
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(h.target.querySelector('[data-node="100"]')?.classList.contains('editing')).toBe(true);
+    expect(document.activeElement).toBe(input);
+
+    type(input, '项目资料');
+    keydown(input, 'Enter');
+
+    expect(inputFor(h.target, 100)).toBeNull();
+    await vi.waitFor(() => {
+      expect(h.spies.renameNode).toHaveBeenCalledWith('db', 100, '项目资料');
+    });
+    await vi.waitFor(() => {
+      expect(h.target.querySelector('[data-node="100"] .title')?.textContent).toBe('项目资料');
+    });
+    expect(h.spies.onmutate).toHaveBeenCalled();
+  });
+
+  it('creates under the selected folder from the toolbar', async () => {
+    const h = mount({ selectedNodeId: 1 });
+    click(h.target.querySelector('.toolbar button[aria-label="新建文件夹"]')!);
+
+    await vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', 1, 'folder', '新建文件夹');
+    });
+    await vi.waitFor(() => {
+      expect(inputFor(h.target, 100)).not.toBeNull();
+    });
+  });
+
+  it('creates inside a folder from its quick action and expands a collapsed parent', async () => {
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'folder', '子目录', 1)],
+    });
+    click(h.target.querySelector('[data-node="1"] .toggle')!);
+    expect(h.target.querySelector('[data-node="4"]')).toBeNull();
+
+    click(h.target.querySelector('[data-node="1"] .actions button[aria-label*="新建文件夹"]')!);
+
+    await vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', 1, 'folder', '新建文件夹');
+    });
+    await vi.waitFor(() => {
+      expect(inputFor(h.target, 100)).not.toBeNull();
+    });
+    expect(h.target.querySelector('[data-node="4"]')).not.toBeNull();
+  });
+
+  it('keeps the default name on Escape', async () => {
+    const h = mount();
+    click(h.target.querySelector('.toolbar button[aria-label="新建文件夹"]')!);
+    const first = await vi.waitFor(() => {
+      const found = inputFor(h.target, 100);
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    keydown(first, 'Escape');
+
+    expect(inputFor(h.target, 100)).toBeNull();
+    expect(h.target.querySelector('[data-node="100"] .title')?.textContent).toBe('新建文件夹');
+    expect(h.spies.renameNode).not.toHaveBeenCalled();
+  });
+
+  it('numbers repeated sibling folders like a file manager', async () => {
+    const h = mount({ tree: [entry(1, null, 'folder', '新建文件夹')] });
+    click(h.target.querySelector('.toolbar button[aria-label="新建文件夹"]')!);
+
+    await vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', null, 'folder', '新建文件夹 (2)');
+    });
+    const input = await vi.waitFor(() => {
+      const found = inputFor(h.target, 100);
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    expect(input.value).toBe('新建文件夹 (2)');
+  });
+
+  it('keeps the default name when the input is blurred unchanged', async () => {
+    const h = mount();
+    click(h.target.querySelector('.toolbar button[aria-label="新建文件夹"]')!);
+    const input = await vi.waitFor(() => {
+      const found = inputFor(h.target, 100);
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    type(input, '');
+    flushSync(() => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+
+    expect(inputFor(h.target, 100)).toBeNull();
+    expect(h.target.querySelector('[data-node="100"] .title')?.textContent).toBe('新建文件夹');
+    expect(h.spies.renameNode).not.toHaveBeenCalled();
   });
 });

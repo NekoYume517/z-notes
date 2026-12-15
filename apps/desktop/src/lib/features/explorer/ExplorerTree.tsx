@@ -24,7 +24,7 @@ import {
   type SelectionState,
 } from './selection';
 import { explorerApi } from './treeApi';
-import { guideColumns, subtreeDragIds, visibleEntries } from './treeLogic';
+import { guideColumns, nextFolderTitle, subtreeDragIds, visibleEntries } from './treeLogic';
 
 interface Props {
   store: NotesStore;
@@ -356,7 +356,9 @@ function createTree(refresh: () => void) {
     /** Put keyboard focus back on the row after an inline rename ends. */
     function focusRowSoon(id: number): void {
       const focus = () => {
-        if (editingId === id) {
+        // A newer inline rename (for example a freshly created folder) may
+        // have started before this frame; never steal its focus.
+        if (editingId !== null) {
           return;
         }
         treeEl
@@ -479,18 +481,18 @@ function createTree(refresh: () => void) {
       }
     }
     async function newFolderIn(parent: number | null): Promise<void> {
-      const title = await askPrompt({
-        title: '新建文件夹',
-        label: '文件夹名称',
-        confirmLabel: '创建',
-        placeholder: '未命名',
-      });
-      if (title === null || title.trim() === '') {
+      // File-manager flow: create the folder immediately with a default name
+      // and turn its row into the in-place rename input — no dialog.
+      if (parent != null && collapsed.has(parent)) toggle(parent);
+      const title = nextFolderTitle(store.tree, parent);
+      const folder = await store.createNode(parent, 'folder', title);
+      if (!folder) {
         return;
       }
-      if (parent != null && collapsed.has(parent)) toggle(parent);
-      await store.createNode(parent, 'folder', title.trim());
+      selection = selectOnly(folder.id);
+      editingId = folder.id;
       onmutate?.();
+      refresh();
     }
 
     function newFolder(): Promise<void> {

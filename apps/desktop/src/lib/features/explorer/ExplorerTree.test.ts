@@ -149,6 +149,14 @@ describe('ExplorerTree context menu and drag', () => {
     expect(source).not.toContain('renameEntry(');
   });
 
+  it('creates a new folder immediately and opens its row in the in-place rename input', () => {
+    expect(source).toContain('nextFolderTitle(store.tree, parent)');
+    expect(source).toContain("store.createNode(parent, 'folder', title)");
+    expect(source).toContain('editingId = folder.id');
+    expect(source).toContain('selection = selectOnly(folder.id)');
+    expect(source).not.toMatch(/newFolderIn[\s\S]*?title:\s*'新建文件夹'[\s\S]*?askPrompt/);
+  });
+
   it('plans drops with the canMove-backed dnd helper', () => {
     expect(source).toContain('planBatchDrop(store.tree, roots');
     expect(source).toContain('onDragStart=');

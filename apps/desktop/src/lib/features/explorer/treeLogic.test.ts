@@ -7,6 +7,8 @@ import {
   childrenOf,
   guideColumns,
   isDescendant,
+  NEW_FOLDER_TITLE,
+  nextFolderTitle,
   nextSortFor,
   reorderSiblings,
   sortEntries,
@@ -98,6 +100,35 @@ describe('canMove', () => {
 
   it('allows moving into an unrelated branch', () => {
     expect(canMove(entries, 4, 3)).toEqual({ ok: true });
+  });
+});
+
+describe('nextFolderTitle', () => {
+  it('uses the plain default name when no sibling has it', () => {
+    expect(nextFolderTitle(entries, null)).toBe(NEW_FOLDER_TITLE);
+    expect(nextFolderTitle(entries, 1)).toBe(NEW_FOLDER_TITLE);
+  });
+
+  it('numbers repeated siblings like a file manager', () => {
+    const siblings = [
+      entry(10, null, 0, '新建文件夹'),
+      entry(11, null, 1, '新建文件夹 (2)'),
+      entry(12, null, 2, '其他'),
+      entry(13, 1, 0, '新建文件夹', 'note'),
+    ];
+    expect(nextFolderTitle(siblings, null)).toBe('新建文件夹 (3)');
+    expect(nextFolderTitle(siblings, 1)).toBe('新建文件夹');
+  });
+
+  it('skips a duplicate whose number is missing and ignores deleted rows', () => {
+    const siblings = [
+      entry(10, null, 0, '新建文件夹'),
+      entry(11, null, 1, '新建文件夹 (3)'),
+    ];
+    expect(nextFolderTitle(siblings, null)).toBe('新建文件夹 (2)');
+    const deleted = entry(10, null, 0, '新建文件夹');
+    deleted.node.deleted = true;
+    expect(nextFolderTitle([deleted], null)).toBe('新建文件夹');
   });
 });
 

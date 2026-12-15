@@ -180,10 +180,10 @@ describe('prompt call sites', () => {
     const [explorer, notelist, editor, tags] = files.map((file) =>
       readFileSync(file, 'utf8'),
     );
-    // Explorer: new folder / move / batch tag, plus the `askConfirm` helper's
-    // `confirmLabel` parameter (N22 added batch prompts). Renames are now in
-    // place, so they no longer open a prompt dialog.
-    expect(explorer.match(/confirmLabel:/g)?.length).toBe(3);
+    // Explorer: move / batch tag, plus the `askConfirm` helper's
+    // `confirmLabel` parameter (N22 added batch prompts). Renames and new
+    // folders are now in place, so neither opens a prompt dialog.
+    expect(explorer.match(/confirmLabel:/g)?.length).toBe(2);
     expect(explorer).not.toContain('重命名${kind}');
     // NoteList: move / tag; rename is inline now as well.
     expect(notelist.match(/confirmLabel:/g)?.length).toBe(2);

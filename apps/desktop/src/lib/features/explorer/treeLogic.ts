@@ -95,6 +95,40 @@ export function canMove(
   return { ok: true };
 }
 
+/** Default title of a freshly created folder, like the system file manager. */
+export const NEW_FOLDER_TITLE = '新建文件夹';
+
+/**
+ * Next default folder title among the siblings under `parentId`.
+ *
+ * Uses `新建文件夹` when it is free, then `新建文件夹 (2)`, `新建文件夹 (3)` …
+ * so repeated creation never produces indistinguishable sibling rows.
+ */
+export function nextFolderTitle(
+  entries: readonly TreeEntryDto[],
+  parentId: number | null,
+): string {
+  const taken = new Set(
+    entries
+      .filter(
+        (entry) =>
+          entry.node.node_type === 'folder' &&
+          !entry.node.deleted &&
+          (entry.node.parent_id ?? null) === parentId,
+      )
+      .map((entry) => entry.node.title.trim()),
+  );
+  if (!taken.has(NEW_FOLDER_TITLE)) {
+    return NEW_FOLDER_TITLE;
+  }
+  for (let index = 2; ; index += 1) {
+    const candidate = `${NEW_FOLDER_TITLE} (${index})`;
+    if (!taken.has(candidate)) {
+      return candidate;
+    }
+  }
+}
+
 /** The `sort` a newly created child of `parentId` should receive. */
 export function nextSortFor(
   entries: TreeEntryDto[],
