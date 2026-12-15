@@ -84,10 +84,13 @@ describe('ExplorerTree root-tail drop', () => {
     );
   });
 
-  it('moves to root when the drop hint has no target row', () => {
+  it('moves and sorts to the root end when the drop hint has no target row', () => {
+    expect(source).toContain('planRootDrop');
+    expect(source).toContain('async function applyRootDrop(');
     expect(source).toMatch(
-      /if \(hint\.targetId === null\) \{\s*void performMove\(ids, null\)/,
+      /if \(hint\.targetId === null\) \{[\s\S]*?void applyRootDrop\(ids\)/,
     );
+    expect(source).toMatch(/function onRootDrop\(event: DragEvent\): void \{[\s\S]*?void applyRootDrop\(ids\)/);
   });
 });
 

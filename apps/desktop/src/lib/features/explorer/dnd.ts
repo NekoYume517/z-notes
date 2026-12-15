@@ -219,6 +219,50 @@ export function planDrop(
 }
 
 /**
+ * Plan a drop on the trailing root zone (the "move to top level" strip / blank
+ * tail below the last row): the dragged rows become the LAST root-level
+ * siblings, in their existing relative order. Unlike a plain `move_node` to
+ * root this also reorders rows that already live at the root, so dragging a
+ * root-level folder to the bottom actually sorts it to the end.
+ */
+export function planRootDrop(
+  entries: readonly TreeEntryDto[],
+  ids: readonly number[],
+): DropPlan {
+  const byId = new Map(entries.map((entry) => [entry.node.id, entry]));
+  const draggedIds = [...new Set(ids)];
+  if (draggedIds.length === 0) {
+    return { ok: false, reason: 'invalid' };
+  }
+  for (const id of draggedIds) {
+    if (!byId.has(id)) {
+      return { ok: false, reason: 'invalid' };
+    }
+    const check = canMove(entries as TreeEntryDto[], id, null);
+    if (!check.ok) {
+      return { ok: false, reason: check.reason };
+    }
+  }
+  const dragged = new Set(draggedIds);
+  const siblings = childrenOf(entries as TreeEntryDto[], null)
+    .map((entry) => entry.node)
+    .filter((node) => !dragged.has(node.id))
+    .map((node) => ({ id: node.id, sort: node.sort }));
+  const order = [...siblings.map((item) => item.id), ...draggedIds];
+  const moved = draggedIds.some(
+    (id) => (byId.get(id)!.node.parent_id ?? null) !== null,
+  );
+  const sortById = new Map(siblings.map((item) => [item.id, item.sort]));
+  return {
+    ok: true,
+    parentId: null,
+    movesParent: moved,
+    order,
+    sorts: sortUpdates(order, sortById, moved ? dragged : new Set()),
+  };
+}
+
+/**
  * Vertical offsets for a live Explorer-style drag preview.
  *
  * Rows keep their DOM order and their measured layout slots. Dragged subtrees

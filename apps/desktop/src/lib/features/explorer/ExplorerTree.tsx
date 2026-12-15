@@ -1,4 +1,4 @@
-import { useState, useLayoutEffect, useReducer, type DragEvent, type MouseEvent } from 'react';
+import { useState, useLayoutEffect, useReducer, type CSSProperties, type DragEvent, type MouseEvent } from 'react';
 import Glyph from '../../design/Glyph';
 import ContextMenu from '../../components/ContextMenu';
 import InlineRename from '../../components/InlineRename';
@@ -11,7 +11,7 @@ import type { NotesStore } from '../../stores/notes';
 import { tagsApi } from '../tags/tagsApi';
 import { buildBatchMoveOptions, dropNestedIds, noteIdsFrom, selectedEntries } from './batch';
 import { buildMenuItems, buildCopyLink, menuNodeFromEntry, type ContextActionId } from './contextMenu';
-import { planBatchDrop, type DropZone } from './dnd';
+import { planBatchDrop, planRootDrop, type DropZone } from './dnd';
 import {
   applyClick,
   clearSelection,
@@ -761,7 +761,9 @@ function createTree(refresh: () => void) {
         return;
       }
       if (hint.targetId === null) {
-        void performMove(ids, null).finally(refresh);
+        // Root tail: move to the top level AND sort to the very end of the
+        // root siblings (works even when the rows already live at the root).
+        void applyRootDrop(ids).finally(refresh);
         return;
       }
       void applyDrop(ids, hint.targetId, hint.zone as DropZone).finally(refresh);
@@ -773,8 +775,21 @@ function createTree(refresh: () => void) {
       }
       updateDragPoint(event);
       event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'move';
+      }
       cancelExpand();
       dragOver = { targetId: null, zone: 'root' };
+    }
+
+    function onRootDragLeave(event: DragEvent): void {
+      const related = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+      if (related && (rootDropEl?.contains(related) || treeEl?.contains(related))) {
+        return;
+      }
+      if (dragOver?.targetId === null) {
+        dragOver = null;
+      }
     }
 
     function onRootDrop(event: DragEvent): void {
@@ -788,8 +803,41 @@ function createTree(refresh: () => void) {
       dragRoots = [];
       dragOver = null;
       if (ids.length > 0) {
-        void performMove(ids, null).finally(refresh);
+        void applyRootDrop(ids).finally(refresh);
       }
+    }
+
+    /**
+     * Apply a drop on the root tail: move nested rows to the top level first,
+     * then renumber the root siblings so the dragged rows end up last.
+     */
+    async function applyRootDrop(ids: number[]): Promise<void> {
+      const roots = dropNestedIds(store.tree, ids);
+      const plan = planRootDrop(store.tree, roots);
+      if (!plan.ok) {
+        return;
+      }
+      const dbPath = store.dbPath;
+      if (!dbPath) {
+        return;
+      }
+      if (plan.movesParent) {
+        for (const id of roots) {
+          const entry = store.tree.find((row) => row.node.id === id);
+          if (entry && (entry.node.parent_id ?? null) === null) continue;
+          const moved = await store.moveNode(id, null);
+          if (!moved) {
+            return;
+          }
+        }
+      }
+      for (const update of plan.sorts) {
+        await explorerApi.reorderNode(dbPath, update.id, update.sort);
+      }
+      await store.refreshTree();
+      store.revision += 1;
+      selection = clearSelection();
+      onmutate?.();
     }
 
     /** Apply a tree drop: move rows first when the parent changes, then renumber. */
@@ -930,7 +978,11 @@ function createTree(refresh: () => void) {
                   ]
                     .filter(Boolean)
                     .join(' ')}
-                  style={{ paddingLeft: depth * 18, transform: dragTransform(entry.node.id) }}
+                  style={{
+                    paddingLeft: depth * 18,
+                    '--indent': `${depth * 18}px`,
+                    transform: dragTransform(entry.node.id),
+                  } as CSSProperties}
                   onContextMenu={(e) => {
                     if ((e.target as HTMLElement).closest('input')) {
                       return;
@@ -1065,12 +1117,16 @@ function createTree(refresh: () => void) {
               onRootDragOver(e);
               refresh();
             }}
+            onDragLeave={(e) => {
+              onRootDragLeave(e);
+              refresh();
+            }}
             onDrop={(e) => {
               onRootDrop(e);
               refresh();
             }}
           >
-            拖到这里移到顶层
+            拖到这里移到顶层末尾
           </div>
         </div>
         {dialog}

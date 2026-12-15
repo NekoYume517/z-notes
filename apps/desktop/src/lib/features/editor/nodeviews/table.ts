@@ -41,7 +41,9 @@ import {
   type PointerEventLike,
 } from './tableResize';
 
-const HANDLE_SIZE = 16;
+/** Hit zone width/height centred on the border line (±16px on each side). */
+const HANDLE_SIZE = 32;
+const HANDLE_HALF = HANDLE_SIZE / 2;
 
 function columnCountOf(node: PMNode): number {
   let count = 0;
@@ -267,9 +269,9 @@ export function createTableNodeView(
         }
       }
       if (!cellRect) continue;
-      // Keep the hit strip just inside the table's right edge so the last
-      // column's handle is never clipped by the scroll container.
-      handle.style.left = `${cellRect.right - baseLeft - HANDLE_SIZE}px`;
+      // The strip is centred on the column's right border (16px on each side);
+      // the drawn line sits in its middle.
+      handle.style.left = `${cellRect.right - baseLeft - HANDLE_HALF}px`;
       handle.style.top = `${tableRect.top - baseTop}px`;
       handle.style.height = `${tableRect.height}px`;
     }
@@ -280,7 +282,7 @@ export function createTableNodeView(
       if (!row) continue;
       const rect = row.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) continue;
-      handle.style.top = `${rect.bottom - baseTop - HANDLE_SIZE}px`;
+      handle.style.top = `${rect.bottom - baseTop - HANDLE_HALF}px`;
       handle.style.left = `${tableRect.left - baseLeft}px`;
       handle.style.width = `${tableRect.width}px`;
     }

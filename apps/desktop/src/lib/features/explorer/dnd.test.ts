@@ -8,6 +8,7 @@ import {
   planDrop,
   planPreviewShifts,
   planReorder,
+  planRootDrop,
   renumber,
 } from './dnd';
 
@@ -165,6 +166,45 @@ describe('planBatchDrop', () => {
       ok: false,
       reason: 'self',
     });
+  });
+});
+
+describe('planRootDrop — trailing root zone', () => {
+  const roots: TreeEntryDto[] = [
+    entry(1, null, 0, 'folder', 'A'),
+    entry(2, null, 1, 'folder', 'B'),
+    entry(3, null, 2, 'note', 'C'),
+    entry(4, 2, 0, 'note', 'D'),
+  ];
+
+  it('sorts a root-level item to the end of the root siblings', () => {
+    const plan = planRootDrop(roots, [1]);
+    expect(plan).toMatchObject({ ok: true, parentId: null, movesParent: false });
+    if (plan.ok) {
+      expect(plan.order).toEqual([2, 3, 1]);
+      expect(plan.sorts).toEqual([
+        { id: 2, sort: 0 },
+        { id: 3, sort: 1 },
+        { id: 1, sort: 2 },
+      ]);
+    }
+  });
+
+  it('moves a nested item to the top level at the very end', () => {
+    const plan = planRootDrop(roots, [4]);
+    expect(plan).toMatchObject({ ok: true, parentId: null, movesParent: true });
+    if (plan.ok) {
+      expect(plan.order).toEqual([1, 2, 3, 4]);
+      expect(plan.sorts).toContainEqual({ id: 4, sort: 3 });
+    }
+  });
+
+  it('keeps the relative order of a multi-row block and rejects unknown ids', () => {
+    const plan = planRootDrop(roots, [2, 1]);
+    expect(plan).toMatchObject({ ok: true });
+    if (plan.ok) expect(plan.order).toEqual([3, 2, 1]);
+    expect(planRootDrop(roots, [999])).toEqual({ ok: false, reason: 'invalid' });
+    expect(planRootDrop(roots, [])).toEqual({ ok: false, reason: 'invalid' });
   });
 });
 

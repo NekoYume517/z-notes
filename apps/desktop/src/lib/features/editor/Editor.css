@@ -393,11 +393,11 @@
     font-weight: var(--weight-semibold);
   }
 
-  /* Column / row resize handles: transparent hit strips (16px) hugging the
-     column's right border and the row's bottom border. Moving into a cell's
-     interior shows nothing; only entering a strip (or dragging it) reveals
-     that border line, like the reading-width grip. Touch screens keep every
-     handle faintly visible. */
+  /* Column / row resize handles: transparent 32px hit strips centred on the
+     column's right border and the row's bottom border (±16px on each side).
+     Moving into a cell's interior shows nothing; only entering a strip (or
+     dragging it) reveals that border line, like the reading-width grip. Touch
+     screens keep every handle faintly visible. */
   .znote-surface .znote-table-handles {
     position: absolute;
     top: 0;
@@ -418,12 +418,12 @@
   }
 
   .znote-surface .znote-col-handle {
-    width: 16px;
+    width: 32px;
     cursor: col-resize;
   }
 
   .znote-surface .znote-row-handle {
-    height: 16px;
+    height: 32px;
     cursor: row-resize;
   }
 
@@ -437,14 +437,14 @@
 
   .znote-surface .znote-col-handle::after {
     top: 0;
-    right: 0;
     bottom: 0;
+    left: calc(50% - 1px);
     width: 2px;
   }
 
   .znote-surface .znote-row-handle::after {
+    top: calc(50% - 1px);
     right: 0;
-    bottom: 0;
     left: 0;
     height: 2px;
   }
