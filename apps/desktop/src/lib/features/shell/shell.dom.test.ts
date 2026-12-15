@@ -232,10 +232,10 @@ describe('AppShell breadcrumb markup', () => {
 
   it('renders each separator as its own element and keeps crumb text title-only', () => {
     const nav = breadcrumbNav();
-    // Folder rows: one standalone separator, then a button whose text is only
-    // the folder title (no leading space or inline slash).
+    // Each folder crumb is a plain location label (the 浏览 tab owns browsing);
+    // its text is only the folder title, with the separator as its own span.
     expect(nav).toMatch(
-      /<span className="crumb-sep" aria-hidden="true">\/<\/span>\s*<button className="crumb" onClick=\{\(\) => void browseFolder\(folder\.id\)\}>\s*\{folder\.title\}\s*<\/button>/,
+      /<span className="crumb-sep" aria-hidden="true">\/<\/span>\s*<span className="crumb">\{folder\.title\}<\/span>/,
     );
     // One separator per folder plus the one before the current note.
     expect(nav.match(/className="crumb-sep"/g) ?? []).toHaveLength(2);

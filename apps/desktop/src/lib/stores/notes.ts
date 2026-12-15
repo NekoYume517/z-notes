@@ -455,6 +455,11 @@ export class NotesStore extends ExternalStore {
       return { ...note, updated_at: updatedAt };
     });
     if (!changed) return;
+    this.tree = this.tree.map((entry) =>
+      entry.node.id === id && entry.node.updated_at !== updatedAt
+        ? { ...entry, node: { ...entry.node, updated_at: updatedAt } }
+        : entry,
+    );
     if (this.sort === 'updated') {
       const direction = this.desc ? -1 : 1;
       this.notes = [...this.notes].sort(

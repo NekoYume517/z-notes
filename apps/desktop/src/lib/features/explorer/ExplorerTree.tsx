@@ -59,7 +59,10 @@ function createTree(refresh: () => void) {
   let menu: { x: number; y: number; ids: number[] } | null = null;
   /** Row currently being renamed in place (null when not editing). */
   let editingId: number | null = null;
-  let showNotes = false;
+  /** Browse tab middle pane has two persistent modes. */
+  let browseMode: 'tree' | 'directory' = 'tree';
+  let currentDir: number | null = null;
+  let dirHistory: Array<number | null> = [];
   let visible: TreeEntryDto[] = [];
   let visibleIds: number[] = [];
   let parentIds = new Set<number>();
@@ -327,9 +330,20 @@ function createTree(refresh: () => void) {
     { store, onfolder, oncreate, onselectnote, onmutate }: Props,
     { askPrompt, askConfirm, dialog }: ReturnType<typeof usePrompt>,
   ) {
-    visible = visibleEntries(store.tree, collapsed).filter(
-      (entry) => showNotes || entry.node.node_type === 'folder',
-    );
+    if (browseMode === 'directory') {
+      if (currentDir !== null) {
+        const current = store.tree.find(({ node }) => node.id === currentDir)?.node;
+        if (!current || current.node_type !== 'folder' || current.deleted) {
+          currentDir = null;
+          dirHistory = [];
+        }
+      }
+      visible = store.tree
+        .filter(({ node }) => (node.parent_id ?? null) === currentDir && !node.deleted)
+        .map((entry) => ({ ...entry, depth: 0 }));
+    } else {
+      visible = visibleEntries(store.tree, collapsed);
+    }
     visibleIds = visible.map((entry) => entry.node.id);
     if (editingId !== null && !visibleIds.includes(editingId)) {
       editingId = null;
@@ -339,7 +353,11 @@ function createTree(refresh: () => void) {
     const guides = guideColumns(visible);
     parentIds = new Set(store.tree.map((e) => e.node.parent_id).filter((id): id is number => id !== null));
     const selected = store.tree.find((e) => e.node.id === store.selectedNodeId)?.node;
-    parentId = selected?.node_type === 'folder' ? selected.id : (selected?.parent_id ?? null);
+    parentId = browseMode === 'directory'
+      ? currentDir
+      : selected?.node_type === 'folder'
+        ? selected.id
+        : (selected?.parent_id ?? null);
     const menuNodes = menu
       ? store.tree.filter((e) => menu!.ids.includes(e.node.id)).map(menuNodeFromEntry)
       : [];
@@ -400,12 +418,67 @@ function createTree(refresh: () => void) {
       })();
     }
 
+    function directoryPathLabel(id: number | null): string {
+      if (id === null) return '根目录';
+      const byId = new Map(store.tree.map(({ node }) => [node.id, node]));
+      const titles: string[] = [];
+      let current: number | null = id;
+      const seen = new Set<number>();
+      while (current !== null && !seen.has(current)) {
+        seen.add(current);
+        const node = byId.get(current);
+        if (!node) break;
+        titles.unshift(node.title || '未命名');
+        current = node.parent_id ?? null;
+      }
+      return ['根目录', ...titles].join(' / ');
+    }
+
+    function enterDirectory(id: number): void {
+      dirHistory = [...dirHistory, currentDir];
+      currentDir = id;
+      selection = clearSelection();
+      editingId = null;
+      menu = null;
+      store.selectNode(id);
+      onfolder(id);
+      if (treeEl) treeEl.scrollTop = 0;
+      refresh();
+    }
+
+    function goBackDirectory(): void {
+      if (dirHistory.length === 0) return;
+      const previous = dirHistory[dirHistory.length - 1];
+      dirHistory = dirHistory.slice(0, -1);
+      currentDir = previous;
+      selection = clearSelection();
+      editingId = null;
+      menu = null;
+      store.selectNode(previous);
+      if (treeEl) treeEl.scrollTop = 0;
+      refresh();
+    }
+
+    function setBrowseMode(next: 'tree' | 'directory'): void {
+      if (browseMode === next) return;
+      browseMode = next;
+      selection = clearSelection();
+      editingId = null;
+      menu = null;
+      dragOver = null;
+      refresh();
+    }
+
     function selectEntry(entry: TreeEntryDto, event: MouseEvent): void {
       const mods = { ctrl: event.ctrlKey, meta: event.metaKey, shift: event.shiftKey };
       const plain = !mods.ctrl && !mods.meta && !mods.shift;
       selection = applyClick(selection, visibleIds, entry.node.id, mods);
       store.selectNode(entry.node.id);
       if (plain && entry.node.node_type === 'folder') {
+        if (browseMode === 'directory') {
+          enterDirectory(entry.node.id);
+          return;
+        }
         if (collapsed.has(entry.node.id)) toggle(entry.node.id);
         onfolder(entry.node.id);
       }
@@ -415,6 +488,10 @@ function createTree(refresh: () => void) {
     }
 
     function openEntry(entry: TreeEntryDto): void {
+      if (entry.node.node_type === 'folder' && browseMode === 'directory') {
+        enterDirectory(entry.node.id);
+        return;
+      }
       selection = selectOnly(entry.node.id);
       store.selectNode(entry.node.id);
       if (entry.node.node_type === 'folder') {
@@ -444,11 +521,22 @@ function createTree(refresh: () => void) {
         if (event.key === 'Home') next = 0;
         if (event.key === 'End') next = visible.length - 1;
         if (event.key === 'ArrowLeft') {
-          if (node.node_type === 'folder' && hasChildren(node.id) && !collapsed.has(node.id)) {
+          if (browseMode === 'directory') {
+            if (dirHistory.length) {
+              event.preventDefault();
+              goBackDirectory();
+              return;
+            }
+          } else if (node.node_type === 'folder' && hasChildren(node.id) && !collapsed.has(node.id)) {
             toggle(node.id);
           } else if (node.parent_id != null) next = visibleIds.indexOf(node.parent_id);
         }
-        if (event.key === 'ArrowRight' && node.node_type === 'folder' && hasChildren(node.id)) {
+        if (event.key === 'ArrowRight' && browseMode === 'directory' && node.node_type === 'folder') {
+          event.preventDefault();
+          enterDirectory(node.id);
+          return;
+        }
+        if (event.key === 'ArrowRight' && browseMode === 'tree' && node.node_type === 'folder' && hasChildren(node.id)) {
           if (collapsed.has(node.id)) toggle(node.id);
           else next++;
         }
@@ -701,7 +789,7 @@ function createTree(refresh: () => void) {
         return;
       }
       updateDragPoint(event);
-      if (isBelowLastRow(event.clientY)) {
+      if (browseMode === 'tree' && isBelowLastRow(event.clientY)) {
         // The blank tail below the last row drops at the end of the root.
         event.preventDefault();
         if (event.dataTransfer) {
@@ -877,19 +965,24 @@ function createTree(refresh: () => void) {
       <>
         <div className="explorer">
           <div className="toolbar">
-            <button
-              className="root"
-              title={showNotes ? '仅显示文件夹' : '显示完整目录树'}
-              aria-pressed={showNotes}
-              onClick={() => {
-                showNotes = !showNotes;
-                selection = clearSelection();
-                refresh();
-              }}
-            >
-              <strong>{showNotes ? '完整目录' : '文件夹'}</strong>
-              <Glyph name="chevron-right" size={13} />
-            </button>
+            {browseMode === 'directory' ? (
+              <button
+                type="button"
+                className="dir-back"
+                aria-label="返回上一个目录"
+                title="返回上一个目录"
+                disabled={dirHistory.length === 0}
+                onClick={() => {
+                  goBackDirectory();
+                  refresh();
+                }}
+              >
+                <Glyph name="chevron-left" size={15} />
+                <span>返回上一个目录</span>
+              </button>
+            ) : (
+              <strong className="explorer-title">全部目录</strong>
+            )}
             <button title="新建文件夹" aria-label="新建文件夹" onClick={() => run(newFolder())}>
               <Glyph name="folder" />
             </button>
@@ -897,13 +990,45 @@ function createTree(refresh: () => void) {
               title="新建笔记"
               aria-label="新建笔记"
               onClick={() => {
-                if (parentId != null && collapsed.has(parentId)) toggle(parentId);
-                oncreate(parentId);
+                const target = browseMode === 'directory' ? currentDir : parentId;
+                if (browseMode === 'tree' && target != null && collapsed.has(target)) toggle(target);
+                oncreate(target);
                 refresh();
               }}
             >
               <Glyph name="plus" />
             </button>
+          </div>
+          <div className="browse-subhead">
+            <div className="browse-mode-switch" role="group" aria-label="浏览模式">
+              <button
+                type="button"
+                aria-pressed={browseMode === 'tree'}
+                className={browseMode === 'tree' ? 'active' : ''}
+                onClick={() => {
+                  setBrowseMode('tree');
+                  refresh();
+                }}
+              >
+                目录树
+              </button>
+              <button
+                type="button"
+                aria-pressed={browseMode === 'directory'}
+                className={browseMode === 'directory' ? 'active' : ''}
+                onClick={() => {
+                  setBrowseMode('directory');
+                  refresh();
+                }}
+              >
+                文件管理
+              </button>
+            </div>
+            {browseMode === 'directory' && (
+              <span className="dir-path" title={directoryPathLabel(currentDir)}>
+                {directoryPathLabel(currentDir)}
+              </span>
+            )}
           </div>
           {selectionCount(selection) >= 2 && (
             <div className="batch-bar" role="toolbar" aria-label="批量操作">
@@ -921,10 +1046,25 @@ function createTree(refresh: () => void) {
             </p>
           )}
           {!visible.length && !store.loadingTree && (
-            <button className="folder-empty" onClick={() => run(newFolder())}>
-              <Glyph name="plus" size={15} />
-              新建文件夹
-            </button>
+            <div className="browse-empty">
+              <p>{browseMode === 'directory' ? '这个目录还没有文件夹或笔记' : '还没有文件夹或笔记'}</p>
+              <div className="browse-empty-actions">
+                <button className="folder-empty" onClick={() => run(newFolder())}>
+                  <Glyph name="plus" size={15} />
+                  新建文件夹
+                </button>
+                <button
+                  className="folder-empty"
+                  onClick={() => {
+                    oncreate(browseMode === 'directory' ? currentDir : parentId);
+                    refresh();
+                  }}
+                >
+                  <Glyph name="plus" size={15} />
+                  新建笔记
+                </button>
+              </div>
+            </div>
           )}
           <ul
             className="tree"
@@ -932,7 +1072,7 @@ function createTree(refresh: () => void) {
               treeEl = el;
             }}
             role="tree"
-            aria-label="文件夹树"
+            aria-label={browseMode === 'directory' ? '当前目录内容' : '全部目录树'}
             aria-multiselectable="true"
             tabIndex={0}
             onKeyDown={(e) => {
@@ -969,7 +1109,7 @@ function createTree(refresh: () => void) {
                   role="treeitem"
                   data-node={node.id}
                   aria-level={depth + 1}
-                  aria-expanded={folder ? expanded : undefined}
+                  aria-expanded={folder && browseMode === 'tree' ? expanded : undefined}
                   aria-selected={chosen}
                   draggable={!editing}
                   className={[
@@ -997,6 +1137,12 @@ function createTree(refresh: () => void) {
                       return;
                     }
                     if ((e.target as HTMLElement).closest('.actions, .toggle, input')) {
+                      return;
+                    }
+                    if (browseMode === 'directory') {
+                      e.preventDefault();
+                      if (folder) enterDirectory(node.id);
+                      else onselectnote?.(node.id);
                       return;
                     }
                     e.preventDefault();
@@ -1028,7 +1174,14 @@ function createTree(refresh: () => void) {
                       <span className="elbow" style={{ left: (depth - 1) * 18 + 9 }} />
                     </span>
                   )}
-                  {folder && hasChildren(node.id) ? (
+                  {browseMode === 'directory' ? (
+                    <span
+                      className={'toggle-spacer' + (folder ? ' dir-arrow' : '')}
+                      aria-hidden="true"
+                    >
+                      {folder && <Glyph name="chevron-right" size={12} />}
+                    </span>
+                  ) : folder && hasChildren(node.id) ? (
                     <button
                       className="toggle"
                       aria-expanded={expanded}
@@ -1111,7 +1264,7 @@ function createTree(refresh: () => void) {
           </ul>
           <div
             className={'root-drop' + (dragOver?.zone === 'root' ? ' active' : '')}
-            hidden={!isDragging}
+            hidden={!isDragging || browseMode === 'directory'}
             ref={(el) => {
               rootDropEl = el;
             }}

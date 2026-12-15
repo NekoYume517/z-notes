@@ -1250,3 +1250,142 @@
 @keyframes shade-in {from{opacity:0}to{opacity:1}}
 @keyframes detail-slide {from{translate:100% 0}to{translate:0 0}}
 @keyframes detail-out {from{translate:0 0}to{translate:100% 0}}
+
+/* --------------------------------------------------------------------------
+ * Three-pane workspace: functional rail | persistent middle tab | editor.
+ * Every tab panel stays mounted; inactive ones are hidden so directory,
+ * search, trash and editor state survive tab switches.
+ * ------------------------------------------------------------------------ */
+.app-shell .shell-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.app-shell .toolbar-left { flex: 1 1 auto; min-width: 0; }
+.app-shell .shell-toolbar .brand-mark { padding: 0; border: 0; cursor: pointer; }
+.workspace-main {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+.workspace-main[hidden],
+.workspace-main [hidden] { display: none !important; }
+.workspace-rail {
+  display: flex;
+  flex: none;
+  width: 88px;
+  min-height: 0;
+  flex-direction: column;
+  padding: 12px 8px;
+  border-right: var(--border-width) solid var(--color-border);
+  background: var(--color-bg-sidebar);
+}
+.rail-tabs { display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; gap: 4px; }
+.rail-tab {
+  display: flex;
+  flex: none;
+  height: 58px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+.rail-tab svg { flex: none; }
+.rail-tab:hover { background: var(--color-surface-muted); color: var(--color-text); }
+.rail-tab.active, .rail-tab.active:hover { background: var(--color-accent-soft); color: var(--color-accent); font-weight: 600; }
+.rail-tab:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus-ring); outline-offset: 2px; }
+.rail-tab[data-tab='settings'] { margin-top: auto; }
+.split-main {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.workspace-middle {
+  display: flex;
+  flex: 0 0 clamp(210px, 24vw, 310px);
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border-right: var(--border-width) solid var(--color-border);
+  background: var(--color-bg);
+}
+.workspace-tab-panel {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+.workspace-editor {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--color-surface);
+}
+.workspace-editor > .editor-split { flex: 1 1 auto; min-height: 0; }
+.workspace-editor > .editor-placeholder { flex: 1 1 auto; }
+.workspace-page {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+.workspace-page > * { flex: 1 1 auto; min-height: 0; }
+.editor-placeholder-mark {
+  display: grid;
+  width: 46px;
+  height: 46px;
+  margin-bottom: var(--space-1);
+  place-items: center;
+  border-radius: 13px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+}
+.editor-placeholder .editor-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.app-shell.writing .workspace-rail,
+.app-shell.writing .workspace-middle { display: none !important; }
+.app-shell.writing .editor-header,
+.app-shell.writing .znote-toolbar-wrap,
+.app-shell.writing .created-at-field { display: none !important; }
+.app-shell.writing .editor-title-row { padding-top: 7vh; }
+@media (max-width: 900px) {
+  .workspace-rail { width: 72px; padding: 10px 6px; }
+  .rail-tab { height: 52px; font-size: 10.5px; }
+  .workspace-middle { flex-basis: 220px; }
+}
+@media (max-width: 640px) {
+  .workspace-rail { width: 56px; padding: 8px 4px; }
+  .rail-tab { height: 46px; }
+  .rail-tab span { display: none; }
+  .workspace-middle { flex-basis: 190px; }
+}

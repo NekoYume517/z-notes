@@ -18,9 +18,12 @@ interface Props {
   api: TrashApi;
   retentionDays?: number;
   onrestore?: (node: NodeDto) => void;
+  /** True while the Trash tab is active; changing it refreshes entries without
+      resetting the local filter query. */
+  active?: boolean;
 }
 
-export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS, onrestore }: Props) {
+export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS, onrestore, active = true }: Props) {
   const [entries, setEntries] = useState<TrashEntryDto[]>([]);
   const [query, setQuery] = useState('');
   const [error, setError] = useState('');
@@ -39,7 +42,7 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
       if (mounted) setError(String(reason));
     }).finally(() => { if (mounted) setBusy(''); });
     return () => { mounted = false; };
-  }, [dbPath, api, revision]);
+  }, [dbPath, api, revision, active]);
 
   async function purge() {
     if (!await askConfirm('清理 ' + retentionDays + ' 天前的回收站内容？此操作不可撤销。', '永久清理')) return;

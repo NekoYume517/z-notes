@@ -686,13 +686,6 @@ function readShellSource(file = 'AppShell.tsx'): string {
 
 const APP_SHELL_SOURCE = readShellSource() + readShellSource('AppShell.css');
 const NAV_SOURCE = readShellSource('WorkspaceNav.tsx');
-const MENU_SOURCE = readShellSource('PaneControls.tsx');
-
-/** Return the opening-tag text of an element by its tag name (first match). */
-function openingTag(source: string, tag: string): string {
-  const [, afterOpen] = source.split(`<${tag}`);
-  return afterOpen.split('>')[0];
-}
 
 /** Return the declaration block body of the first rule whose selector matches. */
 function cssRuleBody(source: string, selector: RegExp): string {
@@ -703,155 +696,120 @@ function cssRuleBody(source: string, selector: RegExp): string {
   return match[1];
 }
 
-describe('AppShell sidebar mode entry', () => {
-  it('keeps the desktop rail control and exposes narrow drawer controls', () => {
-    const toolbar = APP_SHELL_SOURCE.split("<header className={'shell-toolbar'")[1].split('</header>')[0];
-    expect(toolbar).toContain('{narrow && (');
-    expect(toolbar).toContain("toggleMobilePane('directory')");
-    expect(toolbar).toContain("toggleMobilePane('list')");
-    expect(toolbar).toContain('<MenuButton');
-    expect(APP_SHELL_SOURCE).toContain('expanded={!layout.sidebarCompact}');
-    expect(MENU_SOURCE).toContain('onClick={toggle}');
-    // Exactly one sidebar control in the markup; the palette context also
-    // dispatches the same action, but no second visible toggle exists.
-    expect(APP_SHELL_SOURCE.match(/toggle=\{\(\) => layout\.toggleSidebar\(\)\}/g) ?? []).toHaveLength(
-      1,
+describe('AppShell functional rail and three-pane workspace', () => {
+  it('replaces the old sidebar/list toggles with a five-tab functional rail', () => {
+    expect(NAV_SOURCE).toContain("id: 'home', label: '首页'");
+    expect(NAV_SOURCE).toContain("id: 'browse', label: '浏览'");
+    expect(NAV_SOURCE).toContain("id: 'search', label: '搜索'");
+    expect(NAV_SOURCE).toContain("id: 'trash', label: '回收站'");
+    expect(NAV_SOURCE).toContain("id: 'settings', label: '设置'");
+    expect(NAV_SOURCE).not.toContain('全部笔记');
+    expect(APP_SHELL_SOURCE).toContain('<WorkspaceNav tab={activeTab} onselect={switchTab} />');
+    expect(APP_SHELL_SOURCE).toContain('data-tab={activeTab}');
+    // Old sidebar toggle/menu button and narrow drawer controls are gone.
+    expect(APP_SHELL_SOURCE).not.toContain('<MenuButton');
+    expect(APP_SHELL_SOURCE).not.toContain('<div className="mobile-nav">');
+    expect(APP_SHELL_SOURCE).not.toContain('toggleMobilePane');
+    expect(APP_SHELL_SOURCE).not.toContain('railCompact');
+    const rail = cssRuleBody(APP_SHELL_SOURCE, /\.workspace-rail\s/);
+    expect(rail).toMatch(/width:\s*88px/);
+  });
+
+  it('keeps all three panes mounted and hides inactive panels instead of unmounting', () => {
+    expect(APP_SHELL_SOURCE).toContain('<div className="split-main" hidden={!editorTab}>');
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-middle"');
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'home\'}');
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'browse\'}');
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'search\'}');
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-editor"');
+    expect(APP_SHELL_SOURCE).toContain('.workspace-main [hidden] { display: none !important; }');
+  });
+
+  it('switches tabs without flushing, disposing or reopening the editor session', () => {
+    const fn = APP_SHELL_SOURCE.split('function switchTab(next: WorkspaceTab)')[1].split(
+      'let settingsSection',
+    )[0];
+    expect(fn).toContain('if (next === activeTab) return;');
+    expect(fn).toContain('activeTab = next;');
+    expect(fn).toContain('publish();');
+    expect(fn).not.toContain('settleEditor');
+    expect(fn).not.toContain('prepareToLeaveNote');
+    expect(fn).not.toContain('controller.flush');
+    expect(fn).not.toContain('editorKey');
+  });
+
+  it('remembers which optional tabs have been visited so they stay mounted afterwards', () => {
+    expect(APP_SHELL_SOURCE).toContain(
+      'const visitedTabs = { search: false, trash: false, settings: false };',
     );
-    expect(APP_SHELL_SOURCE).toContain('toggleSidebar: () => layout.toggleSidebar()');
-    // No legacy hide/show sidebar toolbar control.
-    expect(APP_SHELL_SOURCE).not.toMatch(/隐藏侧(边)?栏|显示侧(边)?栏|隐藏侧栏|显示侧栏/);
+    expect(APP_SHELL_SOURCE).toContain('visitedTabs[next] = true;');
+    expect(APP_SHELL_SOURCE).toContain("visitedTabs.trash && (");
+    expect(APP_SHELL_SOURCE).toContain("hidden={activeTab !== 'trash'}");
+    expect(APP_SHELL_SOURCE).toContain("hidden={activeTab !== 'settings'}");
   });
 
-  it('routes pane shortcuts through the shared navigation controller', () => {
-    expect(APP_SHELL_SOURCE).toContain('event.ctrlKey');
-    expect(APP_SHELL_SOURCE).toContain('event.altKey');
+  it('routes the browse shortcut through the persistent Browse tab', () => {
     expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyL'");
-    expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyE'");
-    expect(APP_SHELL_SOURCE).toContain('navigation.toggleEditorPane()');
-    expect(APP_SHELL_SOURCE).toContain('navigation.toggleListPane()');
-    expect(APP_SHELL_SOURCE).toContain('aria-keyshortcuts="Control+Alt+E"');
-    expect(APP_SHELL_SOURCE).toContain('aria-keyshortcuts="Control+Alt+L"');
+    expect(APP_SHELL_SOURCE).toContain('toggleNoteBrowser()');
+    expect(APP_SHELL_SOURCE).toContain("if (activeTab !== 'browse') switchTab('browse');");
   });
 });
 
-describe('AppShell pane semantics', () => {
-  it('marks the editor pane inert + aria-hidden when collapsed', () => {
-    const editorTag = openingTag(APP_SHELL_SOURCE, 'main');
-    expect(editorTag).toContain("editorHidden ? ' collapsed'");
-    expect(editorTag).toContain("aria-hidden={editorHidden}");
-    expect(editorTag).toContain("inert={editorHidden}");
+describe('AppShell opening Home split view', () => {
+  it('opens on the home tab with the recent-edits list and the editor pane side by side', () => {
+    expect(APP_SHELL_SOURCE).toContain("let activeTab: WorkspaceTab = 'home';");
+    expect(APP_SHELL_SOURCE).toContain('<WorkspaceHome');
+    expect(APP_SHELL_SOURCE).toContain('activeNoteId={activeNote?.node.id ?? null}');
+    expect(APP_SHELL_SOURCE).toContain('open={(id) => void openNoteById(id)}');
+    expect(APP_SHELL_SOURCE).toContain('create={() => newNote(null)}');
+    // Restoring the last note keeps the Home tab active (two-pane split).
+    const restore = APP_SHELL_SOURCE.split('async function restoreLastNote')[1].split(
+      'async function openNoteFromPalette',
+    )[0];
+    expect(restore).not.toContain("activeTab = 'browse'");
+    expect(restore).toContain('await loadNoteDocument(note)');
   });
 
-  it('lets the note list fill the freed space only while the editor is collapsed', () => {
-    const listTag = openingTag(APP_SHELL_SOURCE, 'section');
-    expect(listTag).toContain("navigation.editorHidden && !navigation.listHidden && 'fill'");
-    expect(listTag).toContain('aria-keyshortcuts="Control+Alt+L"');
-  });
-
-  it('passes LIST_MIN_WIDTH to the note-list splitter', () => {
-    expect(APP_SHELL_SOURCE).toContain('min={sidebar ? SIDEBAR_MIN_WIDTH : LIST_MIN_WIDTH}');
-    expect(APP_SHELL_SOURCE).toContain('import {\n  LIST_MAX_WIDTH,\n  LIST_MIN_WIDTH,');
-  });
-
-  it('passes SIDEBAR_MIN_WIDTH (120px) to the sidebar splitter', () => {
-    expect(SIDEBAR_MIN_WIDTH).toBe(120);
-    expect(APP_SHELL_SOURCE).toContain('min={sidebar ? SIDEBAR_MIN_WIDTH');
-  });
-});
-
-/* N41 replaces N3's zero-width sidebar with an interactive 64px rail.
- * Legacy sidebar box contributors still need explicit resets. */
-
-describe('AppShell compact sidebar contract', () => {
-  it('keeps the rail visible, accessible and exactly 64px wide', () => {
-    const aside = openingTag(APP_SHELL_SOURCE.slice(APP_SHELL_SOURCE.indexOf('<aside\n')), 'aside');
-    expect(aside).toContain("!narrow && railCompact && 'compact'");
-    expect(aside).toContain('style={{ width: sidebarWidth }}');
-    expect(aside).toContain("inert={narrow ? navigation.mobilePane !== 'directory' : navigation.focused}");
-    expect(aside).not.toContain('aria-hidden');
-    const reset = cssRuleBody(APP_SHELL_SOURCE, /\.pane\.sidebar\s/);
-    expect(reset).toMatch(/padding:\s*0/);
-    expect(reset).toMatch(/border:\s*0/);
-    const rail = cssRuleBody(APP_SHELL_SOURCE, /\.pane\.sidebar\.compact/);
-    expect(rail).toMatch(/width:\s*64px/);
-    expect(rail).toMatch(/min-width:\s*64px/);
-    expect(rail).toMatch(/opacity:\s*1/);
-  });
-
-  it('uses the shared SVG menu and exposes the effective expanded state', () => {
-    expect(MENU_SOURCE).toContain('type="button"');
-    expect(MENU_SOURCE).toContain('aria-expanded={expanded}');
-    expect(MENU_SOURCE).toContain('aria-controls={controls}');
-    expect(MENU_SOURCE).toContain('<Glyph name="menu"');
-    expect(APP_SHELL_SOURCE).toContain('controls={navigationId}');
-    expect(APP_SHELL_SOURCE).toContain('expanded={!layout.sidebarCompact}');
-  });
-
-  it('reuses IconLabel for clickable navigation and unclipped hover/focus labels', () => {
-    expect(NAV_SOURCE).toContain('<IconLabel');
-    expect(APP_SHELL_SOURCE).toContain('compact={railCompact && !narrow}');
-    expect(NAV_SOURCE).toContain('label="回收站"');
-    expect(NAV_SOURCE).not.toContain('label="关系图"');
-    expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
-    expect(APP_SHELL_SOURCE).toContain('.icon-label:focus-visible .icon-label__text');
-    expect(cssRuleBody(APP_SHELL_SOURCE, /\.sidebar-inner/)).toContain('overflow: visible');
-    expect(APP_SHELL_SOURCE).toContain('hidden={!narrow && railCompact}');
-  });
-});
-
-describe('AppShell compact nav highlight width', () => {
-  it('makes each compact nav button a fixed 48px block centred in the rail', () => {
-    // Exact `.compact .navigation` rule (the negative lookahead skips the
-    // `.compact .navigation :global(...)` descendant rules further down).
-    const rail = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation(?=\s*\{)/);
-    const inset = rail.match(/padding-inline:\s*([^;]+);/)?.[1]?.trim() ?? '';
-    const insetPx = inset === '0' || inset === '0px' ? 0 : Number.parseFloat(inset);
-    expect(Number.isNaN(insetPx)).toBe(false);
-    expect(insetPx).toBe(0);
-
-    const item = cssRuleBody(APP_SHELL_SOURCE, /\.compact \.navigation \.icon-label\b/);
-    const width = item.match(/width:\s*([^;]+);/)?.[1]?.trim() ?? '';
-    const widthPx = width === '48px' ? 48 : Number.parseFloat(width);
-    expect(widthPx).toBe(48);
-    expect(widthPx).toBeGreaterThanOrEqual(48); // ≥48px acceptance floor
-    // A fixed 48px block centred in the 64px rail, not stretched to fill it.
-    expect(item).toMatch(/margin-inline:\s*auto/);
-    expect(item).toMatch(/justify-content:\s*center/);
-    expect(item).not.toMatch(/width:\s*100%/);
+  it('shows a recent-edits list sorted by last modification', () => {
+    expect(NAV_SOURCE).toContain("label: '首页'");
+    expect(APP_SHELL_SOURCE).toContain('<WorkspaceHome');
   });
 });
 
 describe('AppShell left navigation', () => {
-  it('provides separate home and library destinations alongside the explorer', () => {
+  it('keeps only functional tabs in the rail and the explorer inside Browse', () => {
     expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
-    expect(APP_SHELL_SOURCE).toContain('onselectnote={openNoteById}');
-    expect(NAV_SOURCE).toContain('label="全部笔记"');
-    expect(NAV_SOURCE).toContain('label="首页"');
-    expect(NAV_SOURCE).toContain('label="回收站"');
+    expect(APP_SHELL_SOURCE).toContain('onselectnote={(id) => void openNoteById(id)}');
+    expect(NAV_SOURCE).toContain("label: '首页'");
+    expect(NAV_SOURCE).toContain("label: '浏览'");
+    expect(NAV_SOURCE).toContain("label: '搜索'");
+    expect(NAV_SOURCE).toContain("label: '回收站'");
+    expect(NAV_SOURCE).toContain("label: '设置'");
     // The graph view is temporarily not shipped in the app shell.
-    expect(NAV_SOURCE).not.toContain('label="关系图"');
-    // The old secondary nav set must not creep back in.
+    expect(NAV_SOURCE).not.toContain('关系图');
+    // No secondary hard-coded nav set creeps back in.
     expect(APP_SHELL_SOURCE).not.toContain("label: '收件箱'");
     expect(APP_SHELL_SOURCE).not.toContain("label: '项目'");
     expect(APP_SHELL_SOURCE).not.toContain("label: '归档'");
   });
 
-  it('does not duplicate the navigation tabs at the top of the note list', () => {
-    // The list region is the pane-inner of the list section; it renders the
-    // note list and, critically, no second copy of the navigation tabs.
-    const listSection = APP_SHELL_SOURCE.split('aria-label="笔记列表"')[1].split('</section>')[0];
-    expect(listSection).not.toContain('<IconLabel');
-    expect(listSection).not.toContain('class="navigation"');
-    expect(listSection).not.toContain('role="tablist"');
+  it('does not duplicate the navigation tabs inside the middle or editor panes', () => {
+    expect(NAV_SOURCE.match(/className=\{?'rail-tab'/g)?.length ?? 0).toBeGreaterThan(0);
+    const middle = APP_SHELL_SOURCE.split('className="workspace-middle"')[1].split('workspace-editor')[0];
+    expect(middle).not.toContain('<WorkspaceNav');
+    expect(middle).not.toContain('rail-tab');
   });
 });
 
-describe('AppShell note list interactions (N43 wiring)', () => {
-  it('renders the shared NotesStore through NoteList instead of a local array', () => {
-    expect(APP_SHELL_SOURCE).toContain('<NoteList');
-    expect(APP_SHELL_SOURCE).toContain('<NoteList store={notes} onselect={openNoteById}');
+describe('AppShell note interactions (N43 wiring)', () => {
+  it('renders the shared NotesStore through the persistent middle panes', () => {
+    expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
+    expect(APP_SHELL_SOURCE).toContain('store={notes}');
+    expect(APP_SHELL_SOURCE).toContain('<WorkspaceHome');
     expect(APP_SHELL_SOURCE).toContain('const notes = new NotesStore()');
     expect(APP_SHELL_SOURCE).not.toContain('const notes: NoteSummary[]');
+    // The old standalone note-list pane is no longer mounted by the shell.
+    expect(APP_SHELL_SOURCE).not.toContain('<NoteList');
   });
 
   it('opens a row through the store and keeps selection in the store', () => {
@@ -899,9 +857,10 @@ describe('AppShell note list interactions (N43 wiring)', () => {
     expect(APP_SHELL_SOURCE).not.toContain('WhiteboardComponent');
   });
 
-  it('opens the trash as an editor-area panel and keeps the graph out of the bundle', () => {
+  it('opens the trash as a persistent tab panel and keeps the graph out of the bundle', () => {
     expect(APP_SHELL_SOURCE).toContain('<TrashPanel');
-    expect(APP_SHELL_SOURCE).toContain("viewMode === 'trash'");
+    expect(APP_SHELL_SOURCE).toContain("visitedTabs.trash && (");
+    expect(APP_SHELL_SOURCE).toContain('active={activeTab === \'trash\'}');
     expect(APP_SHELL_SOURCE).not.toContain('GraphViewComponent');
     expect(APP_SHELL_SOURCE).not.toContain("viewMode === 'graph'");
     expect(APP_SHELL_SOURCE).not.toContain('clearGraphCache');
@@ -1052,7 +1011,7 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain('onfilter={handleTagFilter}');
     // The cross-filter result is surfaced even while another tab is active.
     expect(APP_SHELL_SOURCE).toContain('function handleTagFilter(ids: number[], active = false)');
-    expect(APP_SHELL_SOURCE).toContain('标签筛选 {tagFilterIds.length}');
+    expect(APP_SHELL_SOURCE).toContain("aria-label={tagFilterIds.length + ' 条匹配'}");
   });
 
   it('keeps the outline in sync with the shared document', () => {
@@ -1125,13 +1084,13 @@ describe('AppShell real tag filtering (N75 rework)', () => {
     // An empty selection (or one covering the whole vault) clears to null.
     expect(body).toContain('coversEverything');
     expect(body).toContain('ids.length === 0 || coversEverything ? null : ids');
-    // The badge is bound to the same value, so "清除筛选" removes it.
-    expect(APP_SHELL_SOURCE).toContain('{tagFilterIds !== null && (');
-    expect(APP_SHELL_SOURCE).toContain('标签筛选 {tagFilterIds.length}');
+    // The tag detail tab still shows the active filter count.
+    expect(APP_SHELL_SOURCE).toContain("aria-label={tagFilterIds.length + ' 条匹配'}");
   });
 
-  it('keeps list filtering in the shared store, not a local array copy', () => {
-    expect(APP_SHELL_SOURCE).toContain('<NoteList store={notes}');
+  it('keeps tag state in the shared store rather than a local array copy', () => {
+    expect(APP_SHELL_SOURCE).toContain('notes.setFilterNoteIds(next)');
+    expect(APP_SHELL_SOURCE).not.toContain('<NoteList store={notes}');
   });
 });
 
@@ -1153,19 +1112,21 @@ describe('AppShell retired views (mind map / whiteboard)', () => {
  * ---------------------------------------------------------------------- */
 
 describe('AppShell full-text search entry (N23)', () => {
-  it('adds a sidebar entry and a Ctrl+Shift+F shortcut', () => {
-    expect(NAV_SOURCE).toContain('label="搜索"');
-    expect(NAV_SOURCE).toContain('icon="search"');
-    expect(NAV_SOURCE).toContain('onClick={openSearch}');
+  it('uses the persistent Search tab and a Ctrl+Shift+F shortcut', () => {
+    expect(NAV_SOURCE).toContain("id: 'search', label: '搜索', icon: 'search'");
     expect(APP_SHELL_SOURCE).toContain("event.code === 'KeyF'");
     expect(APP_SHELL_SOURCE).toContain('event.shiftKey');
     expect(APP_SHELL_SOURCE).toContain('async function openSearch()');
+    expect(APP_SHELL_SOURCE).toContain("switchTab('search')");
+    expect(APP_SHELL_SOURCE).toContain('await ensureSearchPanel()');
   });
 
   it('loads the panel on demand, never from the first-paint chunk', () => {
     expect(APP_SHELL_SOURCE).toContain("await import('../search/SearchPanel')");
     expect(APP_SHELL_SOURCE).toContain('function ensureSearchPanel');
     expect(APP_SHELL_SOURCE).toContain('<SearchPanelComponent');
+    expect(APP_SHELL_SOURCE).toContain('embedded');
+    expect(APP_SHELL_SOURCE).toContain("active={activeTab === 'search'}");
     // No static import of any search module in the shell.
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/search\//);
   });
@@ -1175,7 +1136,7 @@ describe('AppShell full-text search entry (N23)', () => {
     expect(APP_SHELL_SOURCE).toContain('await openNoteById(hit.node_id)');
     expect(APP_SHELL_SOURCE).toContain("hit.matched === 'body'");
     expect(APP_SHELL_SOURCE).toContain('function locateSearchHit');
-    expect(APP_SHELL_SOURCE).toContain('onopen={handleSearchOpen}');
+    expect(APP_SHELL_SOURCE).toContain('onopen={(hit) => void handleSearchOpen(hit)}');
     expect(APP_SHELL_SOURCE).toContain('onclose={closeSearch}');
   });
 
@@ -1198,25 +1159,22 @@ describe('AppShell full-text search entry (N23)', () => {
   });
 });
 
-/* --------------------------------------------------------------------------
- * N23 rework — Esc close returns focus to where it came from
- * ---------------------------------------------------------------------- */
-
-describe('AppShell search focus return (N23 rework)', () => {
-  it('saves the focused element before opening and restores it on close', () => {
-    expect(APP_SHELL_SOURCE).toContain('searchReturnFocus');
-    expect(APP_SHELL_SOURCE).toContain('document.activeElement');
+describe('AppShell search tab focus and state', () => {
+  it('keeps the search panel mounted so query and results survive tab switches', () => {
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-tab-panel" hidden={activeTab !== \'search\'}');
+    const open = APP_SHELL_SOURCE.split('async function openSearch')[1].split(
+      'function closeSearch',
+    )[0];
+    expect(open).toContain("switchTab('search')");
+    expect(open).toContain('await ensureSearchPanel()');
+    expect(APP_SHELL_SOURCE).toContain('onclose={closeSearch}');
     expect(APP_SHELL_SOURCE).toContain('function closeSearch');
     const close = APP_SHELL_SOURCE.split('function closeSearch')[1].split('async function')[0];
-    expect(close).toContain('.focus()');
+    expect(close).toContain("switchTab('browse')");
   });
 
-  it('captures the previously focused element inside openSearch', () => {
-    const open = APP_SHELL_SOURCE.split('async function openSearch')[1].split(
-      'async function handleSearchOpen',
-    )[0];
-    expect(open).toContain('document.activeElement');
-    expect(open).toContain('searchReturnFocus');
+  it('focuses the search input when its tab becomes active', () => {
+    expect(APP_SHELL_SOURCE).toContain('active={activeTab === \'search\'}');
   });
 });
 

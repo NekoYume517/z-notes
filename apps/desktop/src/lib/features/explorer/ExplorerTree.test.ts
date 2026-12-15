@@ -71,9 +71,9 @@ describe('ExplorerTree drag feel', () => {
 });
 
 describe('ExplorerTree root-tail drop', () => {
-  it('treats the blank area below the last row as a root drop', () => {
+  it('treats the blank area below the last row as a root drop in tree mode', () => {
     expect(source).toContain('function isBelowLastRow(');
-    expect(source).toMatch(/if \(isBelowLastRow\(event\.clientY\)\) \{/);
+    expect(source).toMatch(/if \(browseMode === 'tree' && isBelowLastRow\(event\.clientY\)\) \{/);
     expect(source).toContain("dragOver = { targetId: null, zone: 'root' }");
   });
 
@@ -136,6 +136,20 @@ describe('ExplorerTree layout edges', () => {
     // Hidden hover actions must not steal clicks from the row label.
     expect(source).toMatch(/\.actions \{[^}]*pointer-events: none;/);
     expect(source).toMatch(/\.row:hover \.actions, \.row:focus-within \.actions \{[^}]*pointer-events: auto;/);
+  });
+
+  it('offers two persistent browse modes: full tree and file manager', () => {
+    expect(source).toContain('browseMode');
+    expect(source).toContain("browseMode: 'tree' | 'directory'");
+    expect(source).toContain('返回上一个目录');
+    expect(source).toContain('目录树');
+    expect(source).toContain('文件管理');
+    expect(source).toContain('function enterDirectory(');
+    expect(source).toContain('function goBackDirectory(');
+    // The old folders-only / complete-tree toggle is gone.
+    expect(source).not.toContain('显示完整目录树');
+    expect(source).not.toContain('仅显示文件夹');
+    expect(source).not.toContain('完整目录');
   });
 });
 

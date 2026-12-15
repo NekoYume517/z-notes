@@ -238,9 +238,8 @@ describe('ExplorerTree inline rename', () => {
     });
   });
 
-  it('also renames a note row in place when the tree shows notes', () => {
+  it('also renames a note row in place (the full tree always includes notes)', () => {
     const h = mount();
-    click(h.target.querySelector('.toolbar .root')!);
     dblclick(h.target.querySelector('[data-node="2"] .label')!);
     const input = inputFor(h.target, 2);
     expect(input).not.toBeNull();
@@ -305,6 +304,67 @@ describe('ExplorerTree inline rename', () => {
     expect(input).not.toBeNull();
     expect(input!.value).toBe('工作');
     expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+  });
+});
+
+describe('ExplorerTree browse modes', () => {
+  it('switches between the full tree and a file-manager view of the current directory', () => {
+    const h = mount({
+      tree: [
+        entry(1, null, 'folder', '工作'),
+        entry(4, 1, 'folder', '子目录', 1),
+        entry(5, 4, 'note', '深层笔记', 2),
+        entry(6, null, 'note', '根目录笔记'),
+      ],
+    });
+    // Full tree mode shows folders and notes at every depth, including root notes.
+    const treeTexts = () =>
+      Array.from(h.target.querySelectorAll('.row')).map((row) => row.textContent?.trim() ?? '');
+    expect(treeTexts().some((text) => text.includes('根目录笔记'))).toBe(true);
+    expect(treeTexts().some((text) => text.includes('深层笔记'))).toBe(true);
+
+    const modeButton = (label: string) =>
+      Array.from(h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button')).find(
+        (button) => button.textContent?.trim() === label,
+      )!;
+    click(modeButton('文件管理'));
+
+    // Root of the file-manager view: only direct children, folders and root notes.
+    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['工作', '根目录笔记']);
+    const back = h.target.querySelector<HTMLButtonElement>('.dir-back')!;
+    expect(back.textContent).toContain('返回上一个目录');
+    expect(back.disabled).toBe(true);
+    expect(h.target.querySelector('.dir-path')?.textContent).toBe('根目录');
+
+    // Entering a folder shows only its direct children and enables back.
+    click(h.target.querySelector('[data-node="1"] .label')!);
+    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['子目录']);
+    expect(back.disabled).toBe(false);
+    expect(h.target.querySelector('.dir-path')?.textContent).toBe('根目录 / 工作');
+
+    click(h.target.querySelector('[data-node="4"] .label')!);
+    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['深层笔记']);
+    expect(h.target.querySelector('.dir-path')?.textContent).toBe('根目录 / 工作 / 子目录');
+
+    // Back returns to the previous directory, then disables at root.
+    click(h.target.querySelector('.dir-back')!);
+    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['子目录']);
+    click(h.target.querySelector('.dir-back')!);
+    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['工作', '根目录笔记']);
+    expect(h.target.querySelector<HTMLButtonElement>('.dir-back')?.disabled).toBe(true);
+  });
+
+  it('opens notes from either browse mode through onselectnote', () => {
+    const h = mount({ tree: [entry(2, null, 'note', '根目录笔记')] });
+    click(h.target.querySelector('[data-node="2"] .label')!);
+    expect(h.spies.onselectnote).toHaveBeenCalledWith(2);
+
+    const dirMode = Array.from(
+      h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button'),
+    ).find((button) => button.textContent?.trim() === '文件管理')!;
+    click(dirMode);
+    click(h.target.querySelector('[data-node="2"] .label')!);
+    expect(h.spies.onselectnote).toHaveBeenCalledTimes(2);
   });
 });
 

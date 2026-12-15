@@ -13,9 +13,13 @@ interface Props {
   tree: TreeEntryDto[];
   onopen: (hit: SearchHitDto) => void;
   onclose: () => void;
+  /** Rendered inside the persistent Search workspace tab instead of a modal. */
+  embedded?: boolean;
+  /** Whether the Search tab is currently showing; focuses the input on entry. */
+  active?: boolean;
 }
 
-export default function SearchPanel({ dbPath, tree, onopen, onclose }: Props) {
+export default function SearchPanel({ dbPath, tree, onopen, onclose, embedded = false, active = true }: Props) {
   const listId = useId();
   const input = useRef<HTMLInputElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -27,6 +31,10 @@ export default function SearchPanel({ dbPath, tree, onopen, onclose }: Props) {
   const [error, setError] = useState('');
   const listOpen = !loading && !error && hits.length > 0;
   const optionId = (index: number) => `${listId}-${index}`;
+
+  useEffect(() => {
+    if (active) input.current?.focus();
+  }, [active, embedded]);
 
   useEffect(() => {
     setHits([]);
@@ -55,8 +63,13 @@ export default function SearchPanel({ dbPath, tree, onopen, onclose }: Props) {
     if (event.nativeEvent.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
-      onclose();
-    } else if (event.key === 'Tab') {
+      if (embedded) {
+        if (query) setQuery('');
+        else (document.activeElement as HTMLElement | null)?.blur();
+      } else {
+        onclose();
+      }
+    } else if (event.key === 'Tab' && !embedded) {
       event.preventDefault();
       const next = event.target === input.current ? close : input;
       next.current?.focus();
@@ -86,40 +99,52 @@ export default function SearchPanel({ dbPath, tree, onopen, onclose }: Props) {
     if (row) setPreview(Number(row.dataset.previewIndex));
   }
 
+  const content = (
+    <>
+      <header>
+        <Glyph name="search" size={21} />
+        <input ref={input} autoFocus={!embedded} value={query} onChange={event => setQuery(event.currentTarget.value)}
+          role="combobox" aria-expanded={listOpen} aria-controls={listId} aria-autocomplete="list"
+          aria-activedescendant={listOpen ? optionId(activeIndex) : undefined}
+          aria-label="全文搜索" autoComplete="off" autoCapitalize="off" spellCheck={false}
+          placeholder="搜索正文、标题与标签…" />
+        {!embedded && <button ref={close} aria-label="关闭" onClick={onclose}><Glyph name="close" /></button>}
+      </header>
+      <p className="search-syntax">{SYNTAX_HELP}</p>
+      {loading ? <p role="status">搜索中…</p> : error ? <p role="alert">{error}</p> :
+        !listOpen && query.trim() ? <p role="status">{EMPTY_RESULT_HINT}</p> : null}
+      <ul id={listId} hidden={!listOpen} role="listbox" aria-label="搜索结果"
+        onMouseOver={handlePreviewOver} onFocus={handlePreviewOver} onMouseLeave={() => setPreview(null)}>
+        {hits.map((hit, index) => (
+          <li key={hit.node_id} id={optionId(index)} role="option" aria-selected={index === activeIndex}
+            data-preview-index={index} onClick={() => choose(index)} onMouseMove={() => setActiveIndex(index)}>
+            <div>
+              <strong>{hit.title || '未命名'}</strong>
+              <small>{directoryPath(tree, hit.node_id)} · {matchKindLabel(hit.matched)}</small>
+              {hit.snippet && <div dangerouslySetInnerHTML={{ __html: highlightSnippetHtml(hit.snippet) }} />}
+            </div>
+          </li>
+        ))}
+      </ul>
+      {preview !== null && hits[preview] && (
+        <NoteHoverPreview key={hits[preview].node_id} dbPath={dbPath} title={hits[preview].title} />
+      )}
+      <footer aria-hidden="true">↑↓ 选择　 Enter 打开　 Esc {embedded ? '清空' : '关闭'}</footer>
+    </>
+  );
+  if (embedded) {
+    return (
+      <section className="palette search-panel workspace-search-panel" aria-label="全文搜索" onKeyDown={handleKey}>
+        {content}
+      </section>
+    );
+  }
   return (
     <div className="palette-backdrop" onClick={event => {
       if (event.currentTarget === event.target) onclose();
     }}>
       <section className="palette search-panel" role="dialog" aria-modal="true" aria-label="全文搜索" onKeyDown={handleKey}>
-        <header>
-          <Glyph name="search" size={21} />
-          <input ref={input} autoFocus value={query} onChange={event => setQuery(event.currentTarget.value)}
-            role="combobox" aria-expanded={listOpen} aria-controls={listId} aria-autocomplete="list"
-            aria-activedescendant={listOpen ? optionId(activeIndex) : undefined}
-            aria-label="全文搜索" autoComplete="off" autoCapitalize="off" spellCheck={false}
-            placeholder="搜索正文、标题与标签…" />
-          <button ref={close} aria-label="关闭" onClick={onclose}><Glyph name="close" /></button>
-        </header>
-        <p className="search-syntax">{SYNTAX_HELP}</p>
-        {loading ? <p role="status">搜索中…</p> : error ? <p role="alert">{error}</p> :
-          !listOpen && query.trim() ? <p role="status">{EMPTY_RESULT_HINT}</p> : null}
-        <ul id={listId} hidden={!listOpen} role="listbox" aria-label="搜索结果"
-          onMouseOver={handlePreviewOver} onFocus={handlePreviewOver} onMouseLeave={() => setPreview(null)}>
-          {hits.map((hit, index) => (
-            <li key={hit.node_id} id={optionId(index)} role="option" aria-selected={index === activeIndex}
-              data-preview-index={index} onClick={() => choose(index)} onMouseMove={() => setActiveIndex(index)}>
-              <div>
-                <strong>{hit.title || '未命名'}</strong>
-                <small>{directoryPath(tree, hit.node_id)} · {matchKindLabel(hit.matched)}</small>
-                {hit.snippet && <div dangerouslySetInnerHTML={{ __html: highlightSnippetHtml(hit.snippet) }} />}
-              </div>
-            </li>
-          ))}
-        </ul>
-        {preview !== null && hits[preview] && (
-          <NoteHoverPreview key={hits[preview].node_id} dbPath={dbPath} title={hits[preview].title} />
-        )}
-        <footer aria-hidden="true">↑↓ 选择　 Enter 打开　 Esc 关闭</footer>
+        {content}
       </section>
     </div>
   );

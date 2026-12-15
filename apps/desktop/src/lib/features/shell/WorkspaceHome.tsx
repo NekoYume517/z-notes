@@ -2,18 +2,15 @@ import { useMemo } from 'react';
 import type { NotesStore } from '../../stores/notes';
 import { useStore } from '../../stores/externalStore';
 import Glyph from '../../design/Glyph';
-import Landscape from '../../design/Landscape';
 import './WorkspaceHome.css';
 
 export interface HomeProps {
   store: NotesStore;
+  activeNoteId: number | null;
   create: () => void;
   open: (id: number) => void;
-  switchNote: () => void;
-  commands: () => void;
 }
 
-const today = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
 const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
 
 function updatedLabel(value: string) {
@@ -23,48 +20,94 @@ function updatedLabel(value: string) {
   if (date.toDateString() === now.toDateString()) {
     return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   }
-  return date.getFullYear() === now.getFullYear() ? shortDate.format(date) : date.toLocaleDateString('zh-CN');
+  return date.getFullYear() === now.getFullYear()
+    ? shortDate.format(date)
+    : date.toLocaleDateString('zh-CN');
 }
 
-export default function WorkspaceHome({ store, create, open, switchNote, commands }: HomeProps) {
+/**
+ * Home tab, left half of the opening split view: every note ordered by its
+ * latest edit. Clicking a row opens it in the persistent editor pane on the
+ * right, so the landing screen doubles as a quick-resume list.
+ */
+export default function WorkspaceHome({ store, activeNoteId, create, open }: HomeProps) {
   const { tree } = useStore(store);
   const recent = useMemo(() => {
-    const folders = new Map(tree.filter(({ node }) => node.node_type === 'folder')
-      .map(({ node }) => [node.id, node.title]));
-    return tree.filter(({ node }) => node.node_type === 'note' && !node.deleted)
-      .sort((first, second) => second.node.updated_at.localeCompare(first.node.updated_at))
-      .slice(0, 6)
-      .map(({ node }) => ({ node, folder: node.parent_id == null ? '' : folders.get(node.parent_id) }));
+    const byId = new Map(tree.map(({ node }) => [node.id, node]));
+    function folderPath(parentId: number | null): string {
+      const titles: string[] = [];
+      let current = parentId;
+      const seen = new Set<number>();
+      while (current !== null && !seen.has(current)) {
+        seen.add(current);
+        const node = byId.get(current);
+        if (!node) break;
+        titles.unshift(node.title || '未命名');
+        current = node.parent_id ?? null;
+      }
+      return titles.length ? titles.join(' / ') : '根目录';
+    }
+    return tree
+      .filter(({ node }) => node.node_type === 'note' && !node.deleted)
+      .sort(
+        (first, second) =>
+          second.node.updated_at.localeCompare(first.node.updated_at) ||
+          second.node.id - first.node.id,
+      )
+      .map(({ node }) => ({
+        node,
+        path: folderPath(node.parent_id ?? null),
+      }));
   }, [tree]);
 
   return (
-    <div className="workspace-home">
-      <div className="home-content">
-        <header className="home-banner">
-          <div className="home-landscape"><Landscape /></div>
-          <time>{today.format(new Date())}</time>
-          <h1>{recent.length ? '我的笔记' : '欢迎使用 Z-Notes'}</h1>
-          <button className="home-create" onClick={create}><Glyph name="plus" />新建笔记</button>
-        </header>
-        <div className="home-actions">
-          <button onClick={switchNote}><Glyph name="search" />快速打开<kbd>Ctrl P</kbd></button>
-          <button onClick={commands}><Glyph name="command" />命令面板<kbd>Ctrl ⇧ P</kbd></button>
+    <section className="home-recent-pane" aria-label="最近编辑">
+      <header className="home-pane-head">
+        <div>
+          <h1>最近编辑</h1>
+          <p>按最近修改排序，点击接着写</p>
         </div>
-        {recent.length ? (
-          <section aria-label="最近更新">
-            <h2>最近更新</h2>
-            {recent.map(({ node, folder }) => (
-              <button className="home-recent" key={node.id} onClick={() => open(node.id)}>
-                <span className="home-file"><Glyph name="file" /></span>
-                <span>{node.title || '未命名'}</span>
-                <small>{folder}</small>
+        <span className="home-count">{recent.length} 篇</span>
+      </header>
+      {recent.length ? (
+        <div className="home-list" role="list">
+          {recent.map(({ node, path }) => {
+            const title = node.title || '未命名';
+            const active = activeNoteId === node.id;
+            return (
+              <button
+                key={node.id}
+                type="button"
+                role="listitem"
+                className={'home-note' + (active ? ' selected' : '')}
+                aria-current={active ? 'page' : undefined}
+                onClick={() => open(node.id)}
+              >
+                <span className="home-note-icon" aria-hidden="true">
+                  <Glyph name="file" size={16} />
+                </span>
+                <span className="home-note-main">
+                  <strong title={title}>{title}</strong>
+                  <small title={path}>{path}</small>
+                </span>
                 <time dateTime={node.updated_at}>{updatedLabel(node.updated_at)}</time>
-                <Glyph name="chevron-right" size={15} />
               </button>
-            ))}
-          </section>
-        ) : <p>新建第一篇笔记，或在命令面板中搜索“导入”。</p>}
-      </div>
-    </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="home-empty">
+          <span className="home-empty-icon" aria-hidden="true">
+            <Glyph name="file" size={22} />
+          </span>
+          <strong>还没有笔记</strong>
+          <p>新建第一篇笔记开始记录。</p>
+          <button type="button" className="home-new" onClick={create}>
+            <Glyph name="plus" size={15} />
+            新建笔记
+          </button>
+        </div>
+      )}
+    </section>
   );
 }

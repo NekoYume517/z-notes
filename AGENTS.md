@@ -10,6 +10,37 @@
 - 独立版构建产物：`target/release/znotes-desktop.exe`（只构建 `--no-bundle`，不生成安装包）。
 - 用户是产品经理：汇报用中文、讲产品效果与用户影响，不堆代码术语；不要破坏用户真实笔记库（测试用隔离笔记库或只读验证）。
 
+## 1.5 当前三栏架构与状态保持（2026-12-16 重构）
+
+用户确认的结构：**最左功能栏（首页 / 浏览 / 搜索 / 回收站 / 设置）+ 中间页签内容栏 + 最右持久化编辑器**；首页/开屏为「最近编辑 + 编辑器」两栏分屏。
+
+### 修改要点
+
+- `WorkspaceNav.tsx`：左侧 88px 功能栏，5 个页签按钮（图标在上文字在下，设置固定在底部），点击调用 `AppShell` 的 `switchTab`。
+- `WorkspaceHome.tsx/.css`：重写为首页左侧「最近编辑」列表，按 `updated_at` 倒序列出全部笔记（含根目录笔记）、父级路径与时间，点击 `openNoteById` 在右侧编辑器打开；空态提供新建。
+- `ExplorerTree.tsx/.css`：中间浏览栏有两种常驻模式（内部 `browseMode: 'tree' | 'directory'`）：
+  - `tree`：完整目录树（文件夹 + 各级笔记，根目录笔记直接可见），移除旧的「文件夹/完整目录」切换；
+  - `directory`：类似文件管理器，只显示当前目录直属项；顶部「‹ 返回上一个目录」按钮（`dirHistory` 栈，根目录禁用）+ 当前路径；`enterDirectory/goBackDirectory` 处理进入与返回；空态有新建按钮。
+- `SearchPanel.tsx/.css`：新增 `embedded`/`active` props，搜索从全屏模态改成搜索页签里的嵌入面板；输入自动聚焦，点击结果打开笔记但不关闭搜索；Esc 在嵌入态清空关键词。
+- `TrashPanel.tsx`：新增 `active` prop，切回回收站页签时重新拉取列表但不重置本地筛选词。
+- `AppShell.tsx`：
+  - `activeTab: WorkspaceTab` 取代旧 `viewMode`；`switchTab(next)` 只切换 tab + `publish()`，**不调用** `settleEditor()` / flush / dispose，不卸载编辑器；
+  - 三栏布局：`split-main` 内含始终挂载的 `workspace-middle`（首页/浏览/搜索三个 `workspace-tab-panel` 用 `hidden` 切换）与 `workspace-editor`（首页、浏览、搜索共用同一编辑器会话）；回收站/设置首次访问后也保持挂载，用 `hidden` 切换；
+  - `restoreLastNote` 不再切到 note 视图，启动默认停在 `home` 并把上次笔记载入右侧；
+  - 顶栏去掉旧搜索胶囊和移动端抽屉，保留品牌/面包屑/命令面板/专注写作/新建；
+  - `openNoteById` 不再改变页签（只在从回收站/设置打开时切回浏览）；`handleSearchOpen` 打开结果后留在搜索页签。
+- `stores/notes.ts`：`patchSavedNote` 保存后同步 `tree` 节点的 `updated_at`，让首页最近编辑排序即时更新。
+- 测试：`ExplorerTree.dom.test.ts` 覆盖双模式/进入返回/根目录笔记；`WorkspaceHome.dom.test.ts` 覆盖最近编辑列表；`shell.test.ts`、`shell.dom.test.ts`、`settingsShell.test.ts` 改为新三栏/页签契约；`SearchPanel` 保持原结构断言。
+
+### 如何验证页签状态不重置（真实应用）
+
+1. 隔离测试库启动应用（同 3.4 的临时 vault + fetch 注入）。
+2. 首页点最近编辑，在右侧编辑器输入文字（可记住 `window.__ed = document.querySelector('.workspace-editor .ProseMirror')`）。
+3. 点功能栏「回收站」：确认 `.split-main` hidden、`.workspace-editor` 不可见但 `window.__ed.isConnected === true`；再点「浏览」：确认同一个 `window.__ed` 仍在、文本还在且自动获得焦点；浏览的文件管理模式与当前子目录路径也保持不变。
+4. 搜索页签输入关键词 → 点击结果打开右侧笔记 → 切到首页再切回搜索：输入框值、结果数量不变。
+5. 回收站页签输入筛选词 → 切到浏览删除一条笔记 → 回回收站：列表刷新但筛选词仍在。
+6. 设置页签切到「编辑」→ 切到浏览再回来：仍停在「编辑」。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

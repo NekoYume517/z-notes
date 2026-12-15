@@ -15,23 +15,21 @@ function readShell(): string {
 const SHELL = readShell();
 
 describe('settings entry in the shell', () => {
-  it('adds a settings entry to the sidebar navigation', () => {
+  it('adds a persistent settings tab to the functional rail', () => {
     expect(SHELL).toContain("import SettingsPage from '../settings/SettingsPage'");
     expect(SHELL).toContain("import { SettingsStore } from '../../stores/settings'");
-    expect(SHELL).toContain('icon="settings"');
-    expect(SHELL).toMatch(/label="设置"/);
-    expect(SHELL).toContain("active={viewMode === 'settings'}");
-    expect(SHELL).toContain('onClick={enterSettings}');
+    expect(SHELL).toContain("id: 'settings', label: '设置', icon: 'settings'");
+    expect(SHELL).toContain('const active = item.id === tab;');
+    expect(SHELL).toContain('onClick={() => onselect(item.id)}');
   });
 
   it('mounts the page with vault, database and sync server props', () => {
-    const branch = SHELL.split("if (viewMode === 'settings')")[1].split("if (viewMode === 'trash')")[0];
+    const branch = SHELL.split("visitedTabs.settings && (")[1].split('</div>')[0];
     expect(branch).toContain('<SettingsPage');
     const mount = branch.replace(/\s+/g, ' ');
     expect(mount).toContain('<SettingsPage');
     expect(mount).toContain('settings={settings} vaultPath={vaultPath} dbPath={dbPath}');
     expect(mount).toContain('syncServerUrl={shareAvailability.serverUrl || null}');
-    expect(mount).toContain('viewMode = previousPage');
     expect(mount).toContain('accountRevision={accountRevision} accountSyncError={accountSyncError}');
     expect(SHELL).not.toMatch(/sidebar-sync|account-button|高级连接/);
     expect(SHELL).toContain("void enterSettings('account')");
@@ -43,18 +41,17 @@ describe('settings entry in the shell', () => {
     expect(SHELL).toContain('autosave?.setTiming(timing)');
   });
 
-  it('flushes an open note before opening settings', () => {
+  it('switches to settings without flushing or unmounting the editor session', () => {
     const fn = SHELL.split('async function enterSettings(')[1].split('\n  }')[0];
-    const guard = SHELL.split('async function settleEditor(')[1].split('\n  }')[0];
-    expect(guard).toContain('exitSourceModeIfNeeded');
-    expect(guard).toContain('controller.flush()');
-    expect(guard).toContain('!result.saved');
-    expect(fn).toContain('if (!(await settleEditor())) return;');
-    expect(fn).toContain("viewMode = 'settings'");
+    expect(fn).toContain('settingsSection = section');
+    expect(fn).toContain("switchTab('settings')");
+    expect(fn).not.toContain('settleEditor');
+    expect(fn).not.toContain('controller.flush');
   });
 
-  it('publishes immediately when entering settings so the tab never looks dead', () => {
-    const fn = SHELL.split('async function enterSettings(')[1].split('\n  }')[0];
-    expect(fn).toMatch(/viewMode = 'settings';[\s\S]*publish\(\);/);
+  it('keeps the persistent settings panel mounted and hidden when inactive', () => {
+    expect(SHELL).toContain("visitedTabs.settings && (");
+    expect(SHELL).toContain("hidden={activeTab !== 'settings'}");
+    expect(SHELL).toContain("const visitedTabs = { search: false, trash: false, settings: false };");
   });
 });
