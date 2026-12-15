@@ -197,7 +197,7 @@
 
   .znote-toolbar-wrap.vertical .znote-toolbar,
   .editor-header-toolbar-slot .znote-toolbar-wrap.vertical .znote-toolbar {
-    flex: 0 1 auto;
+    flex: 1 1 auto;
     flex-direction: column;
     align-items: center;
     gap: 4px;
@@ -229,6 +229,35 @@
 
   .znote-toolbar-wrap.vertical .znote-toolbar-overflow svg {
     transform: rotate(90deg);
+  }
+
+  /* With an explicit height, keep the collapsed "更多" trigger at the bottom. */
+  .znote-toolbar-wrap.vertical .znote-toolbar-overflow-group {
+    margin-top: auto;
+  }
+
+  /* In vertical mode the resize strip moves to the bottom edge: a horizontal
+     hover line (like the page-width grip rotated) adjusts the bar height. */
+  .znote-toolbar-wrap.vertical .znote-toolbar-resize {
+    top: auto;
+    right: -8px;
+    bottom: -6px;
+    left: -8px;
+    align-items: center;
+    justify-content: center;
+    width: auto;
+    height: 12px;
+    cursor: row-resize;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-toolbar-resize::before {
+    width: calc(100% - 16px);
+    height: 1px;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-toolbar-resize:is(:hover, :focus-visible, [data-dragging])::before {
+    width: calc(100% - 16px);
+    height: 2px;
   }
 
   .znote-toolbar {

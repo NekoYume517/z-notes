@@ -1,15 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
   TOOLBAR_EDGE_MARGIN,
+  TOOLBAR_HEIGHT_STORAGE_KEY,
+  TOOLBAR_MIN_HEIGHT,
   TOOLBAR_MIN_WIDTH,
   TOOLBAR_POSITION_STORAGE_KEY,
   TOOLBAR_WIDTH_STORAGE_KEY,
+  clampToolbarHeight,
   clampToolbarPosition,
   clampToolbarWidth,
+  parseToolbarHeight,
   parseToolbarPosition,
   parseToolbarWidth,
+  readToolbarHeight,
   readToolbarPosition,
   readToolbarWidth,
+  writeToolbarHeight,
   writeToolbarPosition,
   writeToolbarWidth,
   type ToolbarPositionStorage,
@@ -153,5 +159,31 @@ describe('toolbar width persistence', () => {
     expect(() => writeToolbarWidth(throwing, 400)).not.toThrow();
     expect(readToolbarWidth(null)).toBeNull();
     expect(() => writeToolbarWidth(null, 400)).not.toThrow();
+  });
+});
+
+
+describe('clampToolbarHeight and persistence', () => {
+  it('clamps heights into the allowed range', () => {
+    expect(clampToolbarHeight(320.6, 600)).toBe(321);
+    expect(clampToolbarHeight(50, 600)).toBe(TOOLBAR_MIN_HEIGHT);
+    expect(clampToolbarHeight(900, 600)).toBe(600);
+    expect(clampToolbarHeight(Number.NaN, 600)).toBe(TOOLBAR_MIN_HEIGHT);
+    expect(clampToolbarHeight(500, 100)).toBe(TOOLBAR_MIN_HEIGHT);
+  });
+
+  it('parses and round-trips vertical height with safe fallbacks', () => {
+    expect(parseToolbarHeight(null)).toBeNull();
+    expect(parseToolbarHeight('abc')).toBeNull();
+    expect(parseToolbarHeight('0')).toBeNull();
+    expect(parseToolbarHeight('-10')).toBeNull();
+    expect(parseToolbarHeight('360')).toBe(360);
+    const storage = memoryStorage();
+    writeToolbarHeight(storage, 360.4);
+    expect(storage.data.get(TOOLBAR_HEIGHT_STORAGE_KEY)).toBe('360');
+    expect(readToolbarHeight(storage)).toBe(360);
+    writeToolbarHeight(storage, null);
+    expect(readToolbarHeight(storage)).toBeNull();
+    expect(readToolbarHeight(null)).toBeNull();
   });
 });

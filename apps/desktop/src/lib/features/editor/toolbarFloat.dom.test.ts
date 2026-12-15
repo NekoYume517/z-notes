@@ -26,6 +26,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import Editor from './Editor';
 import {
+  TOOLBAR_HEIGHT_STORAGE_KEY,
+  TOOLBAR_MIN_HEIGHT,
   TOOLBAR_MIN_WIDTH,
   TOOLBAR_ORIENTATION_STORAGE_KEY,
   TOOLBAR_POSITION_STORAGE_KEY,
@@ -240,21 +242,69 @@ describe('format toolbar width resize', () => {
 
 
 describe('format toolbar vertical mode', () => {
-  it('turns into a vertical icon bar when the right edge is dragged down, and back on drag up', async () => {
+  const settle = () =>
+    Promise.all([new Promise((r) => setTimeout(r, 0)), new Promise((r) => setTimeout(r, 0))]);
+
+  it('turns into a vertical icon bar when the right edge is dragged down, and bottom strip resizes height', async () => {
     const { wrap, resize } = mountToolbar();
     pointer('pointerdown', resize, 10, 10);
-    pointer('pointermove', resize, 10, 80); // dy = +70, mostly vertical
-    await Promise.all([new Promise((r) => setTimeout(r, 0)), new Promise((r) => setTimeout(r, 0))]);
+    pointer('pointermove', resize, 10, 90); // dy=+80
+    await settle();
     expect(wrap.classList.contains('vertical')).toBe(true);
     expect(wrap.classList.contains('floating')).toBe(true);
     expect(window.localStorage.getItem(TOOLBAR_ORIENTATION_STORAGE_KEY)).toBe('vertical');
-    pointer('pointerup', resize, 10, 80);
+    expect(resize.getAttribute('aria-orientation')).toBe('horizontal');
+    expect(resize.getAttribute('aria-label')).toBe('调整格式工具栏高度');
+    expect(resize.getAttribute('title')).toBe(
+      '上下拖动调整高度，向右上角拖动恢复横排，双击恢复自适应高度',
+    );
+    pointer('pointerup', resize, 10, 90);
 
+    // Bottom edge drag adjusts the explicit height and persists it.
+    wrap.getBoundingClientRect = () => rect(120, 62, 156, 562); // 36 x 500
     pointer('pointerdown', resize, 10, 10);
-    pointer('pointermove', resize, 10, -80); // dy = -90, drag up restores horizontal
-    await Promise.all([new Promise((r) => setTimeout(r, 0)), new Promise((r) => setTimeout(r, 0))]);
+    pointer('pointermove', resize, 10, 60); // +50 from mocked 500px height -> clamped to natural max
+    await settle();
+    expect(wrap.style.height).not.toBe('');
+    expect(Number.parseInt(wrap.style.height, 10)).toBeGreaterThanOrEqual(220);
+    pointer('pointerup', resize, 10, 60);
+    expect(window.localStorage.getItem(TOOLBAR_HEIGHT_STORAGE_KEY)).toBe(
+      wrap.style.height.replace('px', ''),
+    );
+
+    // Dragging far up clamps to the minimum height.
+    pointer('pointerdown', resize, 10, 10);
+    pointer('pointermove', resize, 10, -900);
+    await settle();
+    expect(wrap.style.height).toBe(`${TOOLBAR_MIN_HEIGHT}px`);
+    pointer('pointerup', resize, 10, -900);
+    expect(window.localStorage.getItem(TOOLBAR_HEIGHT_STORAGE_KEY)).toBe(
+      String(TOOLBAR_MIN_HEIGHT),
+    );
+
+    // Double-click the bottom edge resets height to auto but keeps vertical mode.
+    flushSync(() => {
+      resize.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    });
+    expect(wrap.style.height).toBe('');
+    expect(window.localStorage.getItem(TOOLBAR_HEIGHT_STORAGE_KEY)).toBeNull();
+    expect(wrap.classList.contains('vertical')).toBe(true);
+  });
+
+  it('returns to horizontal when the bottom edge is dragged toward the upper-right corner', async () => {
+    const { wrap, resize } = mountToolbar();
+    pointer('pointerdown', resize, 10, 10);
+    pointer('pointermove', resize, 10, 90);
+    await settle();
+    expect(wrap.classList.contains('vertical')).toBe(true);
+    pointer('pointerup', resize, 10, 90);
+
+    pointer('pointerdown', resize, 80, 80);
+    pointer('pointermove', resize, 160, 10); // dx=+80, dy=-70 -> upper right
+    await settle();
     expect(wrap.classList.contains('vertical')).toBe(false);
     expect(window.localStorage.getItem(TOOLBAR_ORIENTATION_STORAGE_KEY)).toBe('horizontal');
-    pointer('pointerup', resize, 10, -80);
+    pointer('pointerup', resize, 160, 10);
   });
 });
+

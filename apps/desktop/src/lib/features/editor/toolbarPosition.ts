@@ -40,6 +40,9 @@ export const TOOLBAR_WIDTH_STORAGE_KEY = 'znotes.formatToolbar.width';
 /** localStorage key for the toolbar orientation (absent = horizontal). */
 export const TOOLBAR_ORIENTATION_STORAGE_KEY = 'znotes.formatToolbar.orientation';
 
+/** localStorage key for a user-chosen vertical height (absent = auto). */
+export const TOOLBAR_HEIGHT_STORAGE_KEY = 'znotes.formatToolbar.height';
+
 /** Horizontal bar by default; dragging the right edge downward flips it to a
  * vertical icon bar (dragging upward or double-clicking returns horizontal). */
 export type ToolbarOrientation = 'horizontal' | 'vertical';
@@ -52,6 +55,12 @@ export const TOOLBAR_MIN_WIDTH = 220;
 
 /** Largest toolbar width when no editor bounds are available (fallback). */
 export const TOOLBAR_MAX_WIDTH = 960;
+
+/** Smallest vertical toolbar height the bottom-edge resize strip allows. */
+export const TOOLBAR_MIN_HEIGHT = 220;
+
+/** Largest vertical toolbar height when no editor bounds are available. */
+export const TOOLBAR_MAX_HEIGHT = 960;
 
 /** The storage subset the helpers need (window.localStorage or a fake). */
 export interface ToolbarPositionStorage {
@@ -119,6 +128,52 @@ export function writeToolbarOrientation(
     storage.setItem(TOOLBAR_ORIENTATION_STORAGE_KEY, orientation);
   } catch {
     // Private mode / full quota: the flip still works for this session.
+  }
+}
+
+/**
+ * Clamp a vertical resize-handle height to `[TOOLBAR_MIN_HEIGHT, maxHeight]`.
+ */
+export function clampToolbarHeight(height: number, maxHeight = TOOLBAR_MAX_HEIGHT): number {
+  const ceiling = Math.max(TOOLBAR_MIN_HEIGHT, Math.floor(maxHeight));
+  if (!Number.isFinite(height)) return TOOLBAR_MIN_HEIGHT;
+  return Math.round(Math.min(Math.max(height, TOOLBAR_MIN_HEIGHT), ceiling));
+}
+
+/** Parse a persisted height, returning `null` for anything invalid. */
+export function parseToolbarHeight(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return value;
+}
+
+/** Read the remembered vertical height; storage errors degrade to auto. */
+export function readToolbarHeight(
+  storage: ToolbarPositionStorage | null | undefined,
+): number | null {
+  if (!storage) return null;
+  try {
+    return parseToolbarHeight(storage.getItem(TOOLBAR_HEIGHT_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+/** Persist a height in px, or remove it when `height` is null (= auto). */
+export function writeToolbarHeight(
+  storage: ToolbarPositionStorage | null | undefined,
+  height: number | null,
+): void {
+  if (!storage) return;
+  try {
+    if (height === null) {
+      storage.removeItem(TOOLBAR_HEIGHT_STORAGE_KEY);
+    } else {
+      storage.setItem(TOOLBAR_HEIGHT_STORAGE_KEY, String(Math.round(height)));
+    }
+  } catch {
+    // Private mode / full quota: the resize still works for this session.
   }
 }
 

@@ -133,11 +133,15 @@ import { floatingToolbarAnchor, floatingToolbarVisible, type FloatingCommandId }
 import {
   TOOLBAR_EDGE_MARGIN,
   TOOLBAR_MAX_WIDTH,
+  TOOLBAR_MIN_HEIGHT,
+  clampToolbarHeight,
   clampToolbarPosition,
   clampToolbarWidth,
+  readToolbarHeight,
   readToolbarOrientation,
   readToolbarPosition,
   readToolbarWidth,
+  writeToolbarHeight,
   writeToolbarOrientation,
   writeToolbarPosition,
   writeToolbarWidth,
@@ -401,13 +405,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let toolbarClampFrame: number | undefined;
   /** User-chosen toolbar width (px); null = auto/content width. */
   let toolbarWidth: number | null = readToolbarWidth(toolbarStorage());
+  let toolbarHeight: number | null = readToolbarHeight(toolbarStorage());
   let toolbarOrientation: ToolbarOrientation = readToolbarOrientation(toolbarStorage());
   let toolbarResize: {
     pointerId: number | undefined;
     startX: number;
     startY: number;
     startWidth: number;
+    startHeight: number;
     maxWidth: number;
+    maxHeight: number;
     moved: boolean;
   } | null = null;
   let toolbarOverflowOpen = false;
@@ -560,9 +567,38 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function scheduleToolbarLayout(): void {
     if (typeof requestAnimationFrame !== 'function') return;
     requestAnimationFrame(() => {
+      clampVerticalToolbarHeight();
       clampFloatingToolbar();
       publish();
     });
+  }
+  /** Natural full height of the vertical bar with every tool visible. */
+  function toolbarNaturalHeight(): number {
+    const items = toolbarGroups.reduce((sum, group) => sum + group.items.length, 0);
+    const groupCount = toolbarGroups.filter((group) => group.items.length > 0).length;
+    const comments = collabSession ? (canComment() ? 2 : 1) * 28 + 8 : 0;
+    return 24 + items * 28 + Math.max(0, groupCount - 1) * 8 + comments;
+  }
+  function toolbarMaxHeightForResize(top: number): number {
+    const bounds = toolbarHostBounds();
+    const natural = toolbarNaturalHeight();
+    if (!bounds) return natural;
+    return Math.max(
+      TOOLBAR_MIN_HEIGHT,
+      Math.min(natural, bounds.bottom - TOOLBAR_EDGE_MARGIN - top),
+    );
+  }
+  function persistToolbarHeight(next: number | null): void {
+    writeToolbarHeight(toolbarStorage(), next);
+  }
+  function clampVerticalToolbarHeight(): void {
+    if (toolbarOrientation !== 'vertical' || toolbarHeight === null) return;
+    const top = toolbarPosition?.top ?? toolbarWrapEl?.getBoundingClientRect().top ?? 0;
+    const next = clampToolbarHeight(toolbarHeight, toolbarMaxHeightForResize(top));
+    if (next === toolbarHeight) return;
+    toolbarHeight = next;
+    persistToolbarHeight(next);
+    publish();
   }
   function setToolbarOrientation(next: ToolbarOrientation): void {
     if (next === toolbarOrientation) return;
@@ -609,7 +645,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
       startX: event.clientX,
       startY: event.clientY,
       startWidth: rect.width,
+      startHeight: rect.height,
       maxWidth: toolbarMaxWidthForResize(toolbarLeftForResize(rect.left)),
+      maxHeight: toolbarMaxHeightForResize(toolbarPosition?.top ?? rect.top),
       moved: false,
     };
     event.currentTarget.dataset.dragging = 'true';
@@ -626,19 +664,32 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!resize || resize.pointerId !== event.pointerId) return;
     const dx = event.clientX - resize.startX;
     const dy = event.clientY - resize.startY;
-    // A mostly-vertical drag flips the bar between horizontal and vertical
-    // icon-menu layouts; horizontal drags adjust the width.
-    if (toolbarOrientation === 'horizontal' && dy > 36 && dy > Math.abs(dx) * 1.4) {
+    if (toolbarOrientation === 'vertical') {
+      // Dragging the bottom edge toward the upper-right corner flips back to
+      // the horizontal bar.
+      if (dx > 24 && dy < -24) {
+        releaseToolbarPointer(event);
+        setToolbarOrientation('horizontal');
+        return;
+      }
+      if (!resize.moved && Math.abs(dy) < 3) return;
+      resize.moved = true;
+      const height = clampToolbarHeight(resize.startHeight + dy, resize.maxHeight);
+      if (height === toolbarHeight) return;
+      toolbarHeight = height;
+      toolbarOverflowOpen = false;
+      toolbarOverflowAnchor = null;
+      const wrap = toolbarWrapEl;
+      if (wrap) wrap.style.height = `${height}px`;
+      publish();
+      return;
+    }
+    // A mostly-vertical drag on the right edge flips to the vertical icon bar.
+    if (dy > 36 && dy > Math.abs(dx) * 1.4) {
       releaseToolbarPointer(event);
       setToolbarOrientation('vertical');
       return;
     }
-    if (toolbarOrientation === 'vertical' && dy < -36 && Math.abs(dy) > Math.abs(dx) * 1.4) {
-      releaseToolbarPointer(event);
-      setToolbarOrientation('horizontal');
-      return;
-    }
-    if (toolbarOrientation === 'vertical') return;
     if (!resize.moved && Math.abs(dx) < 3) return;
     resize.moved = true;
     const width = clampToolbarWidth(resize.startWidth + dx, resize.maxWidth);
@@ -655,10 +706,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!resize || resize.pointerId !== event.pointerId) return;
     toolbarResize = null;
     releaseToolbarPointer(event);
-    if (resize.moved && toolbarWidth !== null) {
+    if (!resize.moved) return;
+    if (toolbarOrientation === 'vertical') {
+      if (toolbarHeight !== null) persistToolbarHeight(toolbarHeight);
+    } else if (toolbarWidth !== null) {
       persistToolbarWidth(toolbarWidth);
-      publish();
     }
+    publish();
   }
   function resetToolbarWidth(): void {
     toolbarResize = null;
@@ -668,28 +722,47 @@ function createEditorSession(props: Props, invalidate: () => void) {
     persistToolbarWidth(null);
     publish();
   }
+  function resetToolbarHeight(): void {
+    toolbarResize = null;
+    toolbarHeight = null;
+    toolbarOverflowOpen = false;
+    toolbarOverflowAnchor = null;
+    persistToolbarHeight(null);
+    publish();
+  }
   function handleToolbarReset(): void {
     if (toolbarOrientation === 'vertical') {
-      setToolbarOrientation('horizontal');
+      resetToolbarHeight();
     } else {
       resetToolbarWidth();
     }
   }
   function handleToolbarResizeKeydown(event: ReactKeyboardEvent<HTMLElement>): void {
+    const step = event.shiftKey ? 48 : 16;
+    const wrap = toolbarWrapEl;
+    if (!wrap) return;
     if (toolbarOrientation === 'vertical') {
-      if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        setToolbarOrientation('horizontal');
-      }
+      let delta = 0;
+      if (event.key === 'ArrowUp') delta = -step;
+      else if (event.key === 'ArrowDown') delta = step;
+      else return;
+      event.preventDefault();
+      const rect = wrap.getBoundingClientRect();
+      const top = toolbarPosition?.top ?? rect.top;
+      const maxHeight = toolbarMaxHeightForResize(top);
+      const height = clampToolbarHeight((toolbarHeight ?? rect.height) + delta, maxHeight);
+      if (height === toolbarHeight) return;
+      toolbarHeight = height;
+      toolbarOverflowOpen = false;
+      toolbarOverflowAnchor = null;
+      persistToolbarHeight(height);
+      publish();
       return;
     }
-    const step = event.shiftKey ? 48 : 16;
     let delta = 0;
     if (event.key === 'ArrowLeft') delta = -step;
     else if (event.key === 'ArrowRight') delta = step;
     else return;
-    const wrap = toolbarWrapEl;
-    if (!wrap) return;
     event.preventDefault();
     const rect = wrap.getBoundingClientRect();
     const maxWidth = toolbarMaxWidthForResize(toolbarLeftForResize(rect.left));
@@ -748,9 +821,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function toolbarAvailableLength(): number {
     if (toolbarOrientation === 'vertical') {
       const host = toolbarHostBounds();
-      if (!host) return 0;
+      if (!host) return toolbarHeight !== null ? Math.max(0, toolbarHeight - 24) : 0;
       const top = toolbarPosition?.top ?? host.top;
-      return host.bottom - TOOLBAR_EDGE_MARGIN - top - 24;
+      const hostMax = host.bottom - TOOLBAR_EDGE_MARGIN - top - 24;
+      const chosen = toolbarHeight !== null ? toolbarHeight - 24 : hostMax;
+      const available = hostMax > 0 ? Math.min(chosen, hostMax) : chosen;
+      return available > 0 ? available : 0;
     }
     const slotWidth =
       (toolbarSlotEl?.clientWidth ?? 0) > 0
@@ -2580,11 +2656,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
           (toolbarPosition ? ' floating' : '')
         }
         style={
-          toolbarPosition || (toolbarWidth !== null && toolbarOrientation === 'horizontal')
+          toolbarPosition ||
+          (toolbarWidth !== null && toolbarOrientation === 'horizontal') ||
+          (toolbarHeight !== null && toolbarOrientation === 'vertical')
             ? {
                 ...(toolbarPosition ? { left: toolbarPosition.left, top: toolbarPosition.top } : {}),
                 ...(toolbarWidth !== null && toolbarOrientation === 'horizontal'
                   ? { width: toolbarWidth }
+                  : {}),
+                ...(toolbarHeight !== null && toolbarOrientation === 'vertical'
+                  ? { height: toolbarHeight }
                   : {}),
               }
             : undefined
@@ -2652,11 +2733,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
         <div
           className="znote-toolbar-resize"
           role="separator"
-          aria-orientation="vertical"
-          aria-label="调整格式工具栏宽度"
+          aria-orientation={toolbarOrientation === 'vertical' ? 'horizontal' : 'vertical'}
+          aria-label={
+            toolbarOrientation === 'vertical' ? '调整格式工具栏高度' : '调整格式工具栏宽度'
+          }
           title={
             toolbarOrientation === 'vertical'
-              ? '向上拖动恢复横排，双击恢复横排'
+              ? '上下拖动调整高度，向右上角拖动恢复横排，双击恢复自适应高度'
               : '左右拖动调整宽度，向下拖动切换竖排，双击恢复自适应'
           }
           tabIndex={0}
