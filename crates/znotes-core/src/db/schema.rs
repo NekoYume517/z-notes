@@ -41,6 +41,11 @@
 //! `.znotes/cache/attachments/`, never the source of truth. The migration is
 //! structure-only: old rows keep `blob_hash = NULL` until a note open
 //! backfills them from their legacy files, so no bytes are lost.
+//!
+//! Migration 8 ([`SCHEMA_V8`]) adds the `note_embeddings` cache table used by
+//! the semantic-relatedness experiment. The table persists even while the
+//! graph view is not shipped, so vaults opened by such a build remain readable
+//! by this version (and the cache is ready if the feature returns).
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -439,6 +444,27 @@ CREATE TABLE IF NOT EXISTS blobs (
 
 ALTER TABLE attachments ADD COLUMN blob_hash TEXT REFERENCES blobs(hash);
 CREATE INDEX IF NOT EXISTS idx_attachments_blob ON attachments(blob_hash);
+"#;
+
+/// The semantic-relatedness embedding cache (migration version 8).
+///
+/// One row per active note that has a cached sentence embedding, keyed by
+/// `node_id` and validated against the model id + content hash. The table
+/// cascades from `nodes` and is a pure cache: deleting it only costs a rebuild.
+///
+/// The migration is kept even while the graph view is not shipped: vaults
+/// opened by a test build that included semantic relatedness are already at
+/// schema version 8, and an older binary must still be able to open them.
+pub const SCHEMA_V8: &str = r#"
+CREATE TABLE IF NOT EXISTS note_embeddings (
+    node_id      INTEGER PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    model        TEXT    NOT NULL,
+    content_hash TEXT    NOT NULL,
+    dim          INTEGER NOT NULL,
+    vector       BLOB    NOT NULL,
+    updated_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_note_embeddings_model ON note_embeddings(model);
 "#;
 
 /// A node in the page tree.

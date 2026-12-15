@@ -84,6 +84,7 @@ fn schema_contains_all_contract_tables() {
         "links",
         "node_attr_values",
         "nodes",
+        "note_embeddings",
         "relations",
         "schema_version",
         "views",
