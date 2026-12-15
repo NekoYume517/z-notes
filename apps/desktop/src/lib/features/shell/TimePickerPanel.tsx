@@ -60,8 +60,9 @@ const CENTER = 94;
 const LABEL_RADIUS = 64;
 const DOT_RADIUS = 84;
 const HIT_RADIUS = 100;
-/** How long the selection dot takes to glide around the dial (ms). */
-const DOT_ANIMATION_MS = 200;
+/** Smoothing time constants for the selection dot's circular glide (ms). */
+const DOT_TAU_IDLE = 46;
+const DOT_TAU_DRAG = 28;
 
 /** Shortest signed angle from `from` to `to`, in (-180, 180]. */
 function shortestAngleDelta(from: number, to: number): number {
@@ -105,60 +106,67 @@ export default function TimePickerPanel({
   const dragModeRef = useRef<'hour' | 'minute'>('hour');
   const [indicator, setIndicator] = useState({ left: 0, top: 0, width: 0, height: 0 });
 
-  // The selection dot follows the dial's circle when the value changes by
-  // keyboard, stepper, a digit switch or a click; while dragging it tracks the
-  // pointer directly (no lag).
+  // The selection dot follows the dial's circle smoothly for every change —
+  // clicks, keyboard, stepper and dragging alike. During drag a shorter time
+  // constant keeps it glued to the pointer while still gliding around the arc.
   const dotTargetAngle = mode === 'hour' ? hour * 15 : minute * 6;
   const [dotAngle, setDotAngle] = useState(dotTargetAngle);
   const dotAngleRef = useRef(dotTargetAngle);
+  const dotTargetRef = useRef(dotTargetAngle);
+  dotTargetRef.current = dotTargetAngle;
   const dotRafRef = useRef<number | undefined>(undefined);
 
   useLayoutEffect(() => {
-    const from = dotAngleRef.current;
-    const to = dotTargetAngle;
-    const delta = shortestAngleDelta(from, to);
-    if (Math.abs(delta) < 0.01) return;
+    const target = dotTargetAngle;
+    if (Math.abs(shortestAngleDelta(dotAngleRef.current, target)) < 0.01) return;
     const reduced =
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (
-      draggingRef.current ||
-      reduced ||
-      typeof requestAnimationFrame !== 'function'
-    ) {
+    if (reduced || typeof requestAnimationFrame !== 'function') {
       if (dotRafRef.current !== undefined) cancelAnimationFrame(dotRafRef.current);
       dotRafRef.current = undefined;
-      dotAngleRef.current = to;
-      setDotAngle(to);
+      dotAngleRef.current = target;
+      setDotAngle(target);
       return;
     }
-    if (dotRafRef.current !== undefined) cancelAnimationFrame(dotRafRef.current);
-    // Start the clock from the first animation frame's timestamp so the rAF
-    // clock and any test environment share one timebase.
-    let startTime: number | null = null;
+    // One continuous frame loop reads the latest target every frame, so
+    // pointer moves during a drag only update the target without restarting
+    // (or stuttering) the animation.
+    if (dotRafRef.current !== undefined) return;
+    let last: number | null = null;
     const tick = (now: number) => {
-      if (startTime === null) startTime = now;
-      const t = Math.min(1, Math.max(0, (now - startTime) / DOT_ANIMATION_MS));
-      // Strong ease-out, matching the shared --ease-standard feel.
-      const eased = 1 - Math.pow(1 - t, 3);
-      const angle = t >= 1 ? to : from + delta * eased;
-      dotAngleRef.current = angle;
-      setDotAngle(angle);
-      if (t < 1) {
-        dotRafRef.current = requestAnimationFrame(tick);
-      } else {
+      const goal = dotTargetRef.current;
+      const current = dotAngleRef.current;
+      const delta = shortestAngleDelta(current, goal);
+      if (Math.abs(delta) < 0.2) {
+        dotAngleRef.current = goal;
+        setDotAngle(goal);
         dotRafRef.current = undefined;
+        return;
       }
+      if (last === null) last = now;
+      const dt = Math.min(50, Math.max(0, now - last));
+      last = now;
+      const tau = draggingRef.current ? DOT_TAU_DRAG : DOT_TAU_IDLE;
+      const alpha = 1 - Math.exp(-dt / tau);
+      const next = current + delta * alpha;
+      dotAngleRef.current = next;
+      setDotAngle(next);
+      dotRafRef.current = requestAnimationFrame(tick);
     };
     dotRafRef.current = requestAnimationFrame(tick);
-    return () => {
+  }, [dotTargetAngle]);
+
+  useLayoutEffect(
+    () => () => {
       if (dotRafRef.current !== undefined) {
         cancelAnimationFrame(dotRafRef.current);
         dotRafRef.current = undefined;
       }
-    };
-  }, [dotTargetAngle]);
+    },
+    [],
+  );
 
   // Slide the white active chip between the hour and minute boxes.
   useLayoutEffect(() => {

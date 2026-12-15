@@ -443,8 +443,11 @@ describe('TimePickerPanel', () => {
     await settle();
     expect(panel(container).querySelector('.dtp-minute')?.textContent).toBe('38');
     const dot = slider.querySelector('.dtp-dial-dot')!;
-    expect(Number(dot.getAttribute('cx'))).toBeCloseTo(point38.x, 5);
-    expect(Number(dot.getAttribute('cy'))).toBeCloseTo(point38.y, 5);
+    // The dot glides around the circle toward the pointer during the drag.
+    await vi.waitFor(() => {
+      expect(Number(dot.getAttribute('cx'))).toBeCloseTo(point38.x, 5);
+      expect(Number(dot.getAttribute('cy'))).toBeCloseTo(point38.y, 5);
+    });
 
     pointer(slider, 'pointerup', point38.x, point38.y);
     expect(dial(container).classList.contains('is-minute')).toBe(true);
