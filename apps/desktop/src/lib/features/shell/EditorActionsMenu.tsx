@@ -4,18 +4,12 @@ import './EditorActionsMenu.css';
 
 export interface EditorActionsMenuProps {
   sourceView: boolean;
-  sourceDisabled: boolean;
   sourceTitle: string;
-  mindmapOpen: boolean;
-  mindmapDisabled: boolean;
-  mindmapTitle: string;
   detailOpen: boolean;
   shareDisabled: boolean;
   shareDisabledReason: string;
   fullWidth: boolean;
   onToggleSource: () => void;
-  onToggleMindmap: () => void;
-  onOpenWhiteboard: () => void;
   onToggleDetail: () => void;
   onOpenShare: () => void;
   onToggleFullWidth: () => void;
@@ -53,8 +47,8 @@ function MenuItem({ role, label, checked, disabled, title, onSelect }: ItemProps
 }
 
 /**
- * The editor header's overflow menu. It replaces the old row of source /
- * mind map / whiteboard / detail / share buttons with a single "…" trigger.
+ * The editor header's overflow menu: source / detail / share / full width
+ * behind a single "…" trigger.
  *
  * Interaction follows the note-type menu: aria-haspopup, click-outside and
  * Escape dismissal with focus returned to the trigger, and every selection
@@ -62,18 +56,12 @@ function MenuItem({ role, label, checked, disabled, title, onSelect }: ItemProps
  */
 export default function EditorActionsMenu({
   sourceView,
-  sourceDisabled,
   sourceTitle,
-  mindmapOpen,
-  mindmapDisabled,
-  mindmapTitle,
   detailOpen,
   shareDisabled,
   shareDisabledReason,
   fullWidth,
   onToggleSource,
-  onToggleMindmap,
-  onOpenWhiteboard,
   onToggleDetail,
   onOpenShare,
   onToggleFullWidth,
@@ -132,23 +120,8 @@ export default function EditorActionsMenu({
             role="menuitemcheckbox"
             label="源码"
             checked={sourceView}
-            disabled={sourceDisabled}
             title={sourceTitle}
             onSelect={() => choose(onToggleSource)}
-          />
-          <MenuItem
-            role="menuitemcheckbox"
-            label="导图"
-            checked={mindmapOpen}
-            disabled={mindmapDisabled}
-            title={mindmapTitle}
-            onSelect={() => choose(onToggleMindmap)}
-          />
-          <MenuItem
-            role="menuitem"
-            label="白板"
-            title="以白板视图摆放本笔记的章节卡片"
-            onSelect={() => choose(onOpenWhiteboard)}
           />
           <MenuItem
             role="menuitemcheckbox"

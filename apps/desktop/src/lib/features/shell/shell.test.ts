@@ -895,7 +895,8 @@ describe('AppShell note list interactions (N43 wiring)', () => {
     // Legacy note types never open a different editor; the whiteboard stays an
     // opt-in canvas view from the actions menu.
     expect(APP_SHELL_SOURCE).not.toContain("if (noteType === 'whiteboard')");
-    expect(APP_SHELL_SOURCE).toContain('enterWhiteboard');
+    expect(APP_SHELL_SOURCE).not.toContain('MindMapComponent');
+    expect(APP_SHELL_SOURCE).not.toContain('WhiteboardComponent');
   });
 
   it('opens the trash as an editor-area panel and keeps the graph out of the bundle', () => {
@@ -1086,49 +1087,11 @@ describe('AppShell detail sidebar (N75)', () => {
   it('loads every new panel on demand, never from the first-paint chunk', () => {
     expect(APP_SHELL_SOURCE).toContain("await import('../links/BacklinksPanel')");
     expect(APP_SHELL_SOURCE).toContain("await import('../tags/TagsPanel')");
-    expect(APP_SHELL_SOURCE).toContain("await import('../mindmap/MindMap')");
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/links\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/tags\//);
-    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/mindmap\//);
-  });
-});
-
-/* --------------------------------------------------------------------------
- * N75 — mind-map view
- * ---------------------------------------------------------------------- */
-
-describe('AppShell mind map view (N75)', () => {
-  it('offers a toolbar entry that mirrors recycle-bin / graph styling', () => {
-    // The entry now lives in the "…" menu; the menu reflects the open state.
-    expect(APP_SHELL_SOURCE).toContain('mindmapOpen={mindmapOpen}');
-    expect(APP_SHELL_SOURCE).toContain('onToggleMindmap={() => void toggleMindMap()}');
-    // The title now also explains why a >5 MB note cannot open the map.
-    expect(APP_SHELL_SOURCE).toContain("'以思维导图查看当前笔记'");
-    expect(APP_SHELL_SOURCE).toContain('<EditorActionsMenu');
-  });
-
-  it('renders the map in the editor area with the open note’s Markdown', () => {
-    expect(APP_SHELL_SOURCE).toContain('<MindMapComponent');
-    expect(APP_SHELL_SOURCE).toContain('markdown={mindmapMarkdown}');
-    // Write-back is only wired for editable (pure-outline) notes; a body note
-    // opens read-only and passes no onchange.
-    expect(APP_SHELL_SOURCE).toContain('onchange={mindmapReadonly ? undefined : handleMindMapChange}');
-    expect(APP_SHELL_SOURCE).toContain('mindmapMarkdown = markdown');
-    expect(APP_SHELL_SOURCE).toContain('{mindmapOpen ? (');
-  });
-
-  it('writes edits back through the shared document and the existing autosave', () => {
-    const body = APP_SHELL_SOURCE.split('function handleMindMapChange')[1].split(
-      'function closeMindMap',
-    )[0];
-    expect(body).toContain('editorHost.markdownToEditorDoc(markdown)');
-    expect(body).toContain('currentDoc = doc');
-    expect(body).toContain('autosave?.change()');
-    // Never bypass the debounced autosave with a direct write.
-    expect(body).not.toContain('createTauriAutosaveBackend');
-    expect(body).not.toContain('invoke(');
-    // A new note or panel destination ends the map session.
-    expect(APP_SHELL_SOURCE).toContain('closeMindMap();');
+    // The retired mind-map and whiteboard views are not imported at all.
+    expect(APP_SHELL_SOURCE).not.toContain("'../mindmap/");
+    expect(APP_SHELL_SOURCE).not.toContain("'../whiteboard/");
   });
 });
 
@@ -1151,7 +1114,7 @@ describe('AppShell link preview hand-off (N76)', () => {
 describe('AppShell real tag filtering (N75 rework)', () => {
   it('drives the shared store filter instead of only badge counts', () => {
     const body = APP_SHELL_SOURCE.split('function handleTagFilter')[1].split(
-      'async function enterMindMap',
+      'function handleSaveState',
     )[0];
     expect(body).toContain('notes.setFilterNoteIds(next)');
     // An empty selection (or one covering the whole vault) clears to null.
@@ -1167,32 +1130,16 @@ describe('AppShell real tag filtering (N75 rework)', () => {
   });
 });
 
-describe('AppShell read-only mind map guard (N75 rework)', () => {
-  it('detects body content lazily and opens the map read-only with a notice', () => {
-    expect(APP_SHELL_SOURCE).toContain("await import('../mindmap/fromNote')");
-    expect(APP_SHELL_SOURCE).toContain('hasBodyBeyondHeadings(markdown)');
-    expect(APP_SHELL_SOURCE).toContain('mindmapReadonly');
-    expect(APP_SHELL_SOURCE).toContain('这篇笔记含正文，导图仅用于查看大纲，编辑请在正文中进行');
-    // The map gets the readonly flag; onchange is withheld in that mode.
-    expect(APP_SHELL_SOURCE).toContain('readonly={mindmapReadonly}');
-    expect(APP_SHELL_SOURCE).toContain('onchange={mindmapReadonly ? undefined : handleMindMapChange}');
-  });
-
-  it('blocks entering the map for >5 MB notes and disables the button', () => {
-    const enter = APP_SHELL_SOURCE.split('async function enterMindMap')[1].split(
-      'function exitMindMap',
-    )[0];
-    expect(enter).toContain("largeDocLevel === 'huge'");
-    expect(enter).toContain('无法打开思维导图');
-    expect(APP_SHELL_SOURCE).toContain("mindmapDisabled={!mindmapOpen && huge}");
-    expect(APP_SHELL_SOURCE).toContain('笔记超过 5 MB');
-  });
-
-  it('flushes pending edits when leaving the map', () => {
-    const exit = APP_SHELL_SOURCE.split('function exitMindMap')[1].split(
-      'async function toggleMindMap',
-    )[0];
-    expect(exit).toContain('void autosave?.flush()');
+describe('AppShell retired views (mind map / whiteboard)', () => {
+  it('keeps both display modes out of the shell and the "…" menu', () => {
+    expect(APP_SHELL_SOURCE).not.toContain('mindmapOpen');
+    expect(APP_SHELL_SOURCE).not.toContain('enterMindMap');
+    expect(APP_SHELL_SOURCE).not.toContain('enterWhiteboard');
+    expect(APP_SHELL_SOURCE).not.toContain("viewMode === 'whiteboard'");
+    expect(APP_SHELL_SOURCE).not.toContain('MindMapComponent');
+    expect(APP_SHELL_SOURCE).not.toContain('WhiteboardComponent');
+    expect(APP_SHELL_SOURCE).not.toContain('onToggleMindmap');
+    expect(APP_SHELL_SOURCE).not.toContain('onOpenWhiteboard');
   });
 });
 

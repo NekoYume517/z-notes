@@ -13,18 +13,12 @@ afterEach(() => {
 function defaults(overrides: Partial<EditorActionsMenuProps> = {}): EditorActionsMenuProps {
   return {
     sourceView: false,
-    sourceDisabled: false,
     sourceTitle: '查看 Markdown 源码',
-    mindmapOpen: false,
-    mindmapDisabled: false,
-    mindmapTitle: '以思维导图查看当前笔记',
     detailOpen: false,
     shareDisabled: false,
     shareDisabledReason: '',
     fullWidth: false,
     onToggleSource: vi.fn(),
-    onToggleMindmap: vi.fn(),
-    onOpenWhiteboard: vi.fn(),
     onToggleDetail: vi.fn(),
     onOpenShare: vi.fn(),
     onToggleFullWidth: vi.fn(),
@@ -75,8 +69,8 @@ describe('EditorActionsMenu', () => {
     expect(button.getAttribute('aria-expanded')).toBe('true');
     expect(target.querySelector('[role="menu"]')).not.toBeNull();
 
-    flushSync(() => item(target, '白板').click());
-    expect(props.onOpenWhiteboard).toHaveBeenCalledTimes(1);
+    flushSync(() => item(target, '详情').click());
+    expect(props.onToggleDetail).toHaveBeenCalledTimes(1);
     expect(target.querySelector('[role="menu"]')).toBeNull();
     // The trigger regains focus so keyboard users are not dropped into body.
     expect(document.activeElement).toBe(button);
@@ -103,35 +97,38 @@ describe('EditorActionsMenu', () => {
   });
 
   it('reflects active states and the full-width checkbox', () => {
-    const { target } = mount({ sourceView: true, mindmapOpen: true, detailOpen: true, fullWidth: true });
+    const { target } = mount({ sourceView: true, detailOpen: true, fullWidth: true });
     flushSync(() => trigger(target).click());
     expect(item(target, '源码').getAttribute('data-active')).toBe('true');
-    expect(item(target, '导图').getAttribute('data-active')).toBe('true');
     expect(item(target, '详情').getAttribute('data-active')).toBe('true');
     const full = item(target, '全宽');
     expect(full.getAttribute('role')).toBe('menuitemcheckbox');
     expect(full.getAttribute('aria-checked')).toBe('true');
   });
 
+  it('offers only source, detail, share and full width — no mind map or whiteboard', () => {
+    const { target } = mount();
+    flushSync(() => trigger(target).click());
+    const labels = Array.from(target.querySelectorAll('[role^="menuitem"]')).map(
+      (button) => button.textContent?.replace('✓', '').trim(),
+    );
+    expect(labels).toEqual(['源码', '详情', '分享…', '全宽']);
+    expect(labels).not.toContain('导图');
+    expect(labels).not.toContain('白板');
+  });
+
   it('disables items with their reasons instead of firing them', () => {
     const { target, props } = mount({
-      mindmapDisabled: true,
-      mindmapTitle: '笔记超过 5 MB，无法打开思维导图',
       shareDisabled: true,
       shareDisabledReason: '先连接同步服务器才能分享',
     });
     flushSync(() => trigger(target).click());
-    const mindmap = item(target, '导图');
-    expect(mindmap.disabled).toBe(true);
-    expect(mindmap.getAttribute('title')).toBe('笔记超过 5 MB，无法打开思维导图');
     const share = item(target, '分享…');
     expect(share.disabled).toBe(true);
     expect(share.getAttribute('title')).toBe('先连接同步服务器才能分享');
     flushSync(() => {
-      mindmap.click();
       share.click();
     });
-    expect(props.onToggleMindmap).not.toHaveBeenCalled();
     expect(props.onOpenShare).not.toHaveBeenCalled();
     // Disabled items do not close the menu.
     expect(target.querySelector('[role="menu"]')).not.toBeNull();

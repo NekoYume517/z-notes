@@ -188,24 +188,16 @@ describe('shareEntryAvailability', () => {
 });
 
 describe('AppShell share entry wiring', () => {
-  it('mounts the share entry in the editor toolbar and the whiteboard header', () => {
+  it('mounts the share entry in the editor toolbar via the "…" menu', () => {
     expect(APP_SHELL_SOURCE).toContain("import { ShareButton } from '../share/SharePanel'");
     expect(APP_SHELL_SOURCE).toContain("import { docIdForNote } from '../share/shareModel'");
-    expect(APP_SHELL_SOURCE).toContain('const shareControl = activeNote &&');
+    expect(APP_SHELL_SOURCE).not.toContain('const shareControl = activeNote');
     expect(APP_SHELL_SOURCE).toContain('<ShareButton');
-    // The whiteboard keeps the standalone entry; the editor header routes its
-    // dialog through the "…" menu, so only the popover is mounted there.
-    expect(APP_SHELL_SOURCE.match(/\{shareControl\}/g) ?? []).toHaveLength(1);
     expect(APP_SHELL_SOURCE).toContain('{sharePopover}');
     expect(APP_SHELL_SOURCE).toContain('showTrigger={false}');
-    const whiteboardHeader = APP_SHELL_SOURCE.split('className="whiteboard-header"')[1].split(
-      '</div>',
-    )[0];
-    expect(whiteboardHeader).not.toContain('{noteTypeControl}');
-    expect(whiteboardHeader).toContain('{shareControl}');
+    expect(APP_SHELL_SOURCE).not.toContain('className="whiteboard-header"');
     const editorHeader = APP_SHELL_SOURCE.split('className="editor-header"')[1].split('</div>')[0];
     expect(editorHeader).toContain('<EditorActionsMenu');
-    expect(editorHeader).not.toContain('{shareControl}');
   });
 
   it('feeds the entry the open note, the connected server and the unavailable reason', () => {

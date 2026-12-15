@@ -91,10 +91,6 @@ import type { NodeDto, NoteDto, SearchHitDto, SyncStatusDto } from '../../ipc/bi
 // Account and background sync stay active independently of settings.
 import { AccountSync } from '../sync/accountSync';
 import { syncApi } from '../sync/syncApi';
-// N35 rework: install the whiteboard's IPC backend once at app init. The
-// component itself is a lazy chunk; only the light seam module is imported
-// statically (it pulls in no editor code).
-import { createWhiteboardApi, setWhiteboardApi } from '../whiteboard/whiteboardApi';
 import CreateNote from '../notetypes/CreateNote';
 // N85: the share entry and the doc-id rule it needs. The panel itself keeps
 // all server I/O; the shell only decides whether the entry is usable.
@@ -116,7 +112,7 @@ import { classifyDoc, measureDoc, type DocSize, type LargeDocLevel } from '../ed
 import SettingsPage from '../settings/SettingsPage';
 import { SettingsStore } from '../../stores/settings';
 
-type ViewMode = 'home' | 'library' | 'note' | 'trash' | 'whiteboard' | 'settings';
+type ViewMode = 'home' | 'library' | 'note' | 'trash' | 'settings';
 type EditorHostModule = typeof import('../editor/host');
 // Type-only derivations keep the shell free of static source/outline imports
 // (the lazy-entry tests treat even a type import as a coupling).
@@ -194,11 +190,9 @@ function createWorkspace(shellId: string, publish: () => void) {
   let SourceModeComponent: typeof import('../editor/source/SourceMode').default | null = null;
   let OutlinePanelComponent: typeof import('../editor/outline/OutlinePanel').default | null = null;
   let WordCountComponent: typeof import('../editor/outline/WordCount').default | null = null;
-  let WhiteboardComponent: typeof import('../whiteboard/Whiteboard').default | null = null;
   let SearchPanelComponent: typeof import('../search/SearchPanel').default | null = null;
   let BacklinksPanelComponent: typeof import('../links/BacklinksPanel').default | null = null;
   let TagsPanelComponent: typeof import('../tags/TagsPanel').default | null = null;
-  let MindMapComponent: typeof import('../mindmap/MindMap').default | null = null;
   let editorRef: EditorHandle | null = null;
   const bindEditor = (ref: EditorHandle | null) => {
     editorRef = ref;
@@ -217,9 +211,6 @@ function createWorkspace(shellId: string, publish: () => void) {
   let readingFullWidth = readingPreferences.fullWidth;
   let shareOpenNoteId: number | null = null;
   let tagFilterIds: number[] | null = null;
-  let mindmapOpen = false,
-    mindmapMarkdown = '',
-    mindmapReadonly = false;
   let currentDoc: PMNode | null = null,
     showedNoteId: number | null = null,
     noteDir: string | null = null;
@@ -242,19 +233,6 @@ function createWorkspace(shellId: string, publish: () => void) {
   let abandonDialog = false;
   const closeDialogTitleId = `${shellId}-close-title`;
   const abandonDialogTitleId = `${shellId}-abandon-title`;
-  function boardMarkdown() {
-    const activeNote = notes.activeNote;
-    if (largeDocLevel === 'huge') return largeDocMarkdown;
-    if (editorHost && currentDoc) {
-      try {
-        return editorHost.editorDocToMarkdown(currentDoc).markdown;
-      } catch {
-        // Fall through to the stored body below.
-      }
-    }
-    if (activeNote) return markdownFromBlocks(activeNote.blocks);
-    return '';
-  }
   function tick() {
     publish();
     return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -369,18 +347,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     }
   }
 
-  /** N35 rework: the whiteboard canvas is its own lazy chunk. */
-  async function ensureWhiteboard(): Promise<void> {
-    if (WhiteboardComponent) return;
-    try {
-      const module = await import('../whiteboard/Whiteboard');
-      WhiteboardComponent = module.default;
-    } catch (error) {
-      lazyError = `白板加载失败：${errorMessage(error)}`;
-    }
-    publish();
-  }
-
   /** N23: the search panel is its own lazy chunk. */
   async function ensureSearchPanel(): Promise<void> {
     if (SearchPanelComponent) return;
@@ -417,18 +383,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
   }
 
-  async function ensureMindMap(): Promise<void> {
-    if (MindMapComponent) return;
-    try {
-      const module = await import('../mindmap/MindMap');
-      MindMapComponent = module.default;
-    } catch (error) {
-      lazyError = `思维导图加载失败：${errorMessage(error)}`;
-    }
-    publish();
-  }
-
   /* ---------------------------------------------------------------------- */
+  /* Detail drawer (N75)                                                     */
+  /* ---------------------------------------------------------------------- */  /* ---------------------------------------------------------------------- */
   /* Detail drawer + mind map (N75)                                         */
   /* ---------------------------------------------------------------------- */
 
@@ -511,88 +468,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (navigation.narrow) navigation.mobilePane = 'list';
       else if (navigation.listHidden) navigation.toggleListPane();
     }
-  }
-
-  /**
-   * Enter the mind-map view for the open note.
-   *
-   * A >5 MB note is refused: it holds the empty placeholder document until it
-   * is parsed, and rendering/writing the map would bypass the N59 placeholder
-   * protection. Notes with body content open read-only (the map only knows
-   * headings/lists); pure-outline notes stay editable with write-back.
-   */
-  async function enterMindMap(): Promise<void> {
-    if (!editorHost || !currentDoc) return;
-    if (largeDocLevel === 'huge') {
-      setNotice('笔记超过 5 MB，为避免破坏占位保护，无法打开思维导图。');
-      return;
-    }
-    if (!(await exitSourceModeIfNeeded())) return;
-    if (!MindMapComponent) await ensureMindMap();
-    if (!MindMapComponent) {
-      setNotice(lazyError ?? '思维导图尚不可用');
-      return;
-    }
-    const markdown = editorHost.editorDocToMarkdown(currentDoc).markdown;
-    // Detect body content lazily (never a static import: the mindmap chunk must
-    // stay out of the first-paint bundle).
-    try {
-      const { hasBodyBeyondHeadings } = await import('../mindmap/fromNote');
-      mindmapReadonly = hasBodyBeyondHeadings(markdown);
-    } catch {
-      // If the guard module cannot load, be conservative and keep it read-only.
-      mindmapReadonly = true;
-    }
-    mindmapMarkdown = markdown;
-    mindmapOpen = true;
-    publish();
-    ensureDetailPanel();
-  }
-
-  function exitMindMap(): void {
-    mindmapOpen = false;
-    publish();
-    // Persist any pending map edit immediately instead of waiting for the
-    // debounce; a read-only map has nothing pending, so this is a no-op there.
-    void autosave?.flush();
-  }
-
-  async function toggleMindMap(): Promise<void> {
-    if (mindmapOpen) {
-      exitMindMap();
-    } else {
-      await enterMindMap();
-    }
-  }
-
-  /**
-   * Write a map edit back into the shared document and let the existing
-   * autosave debounce persist it. The `mindmapMarkdown` prop is deliberately
-   * not updated: the map already holds the edit, and echoing it back could
-   * oscillate on Markdown normalization differences.
-   */
-  function handleMindMapChange(markdown: string): void {
-    if (!editorHost) return;
-    let doc: PMNode;
-    try {
-      doc = editorHost.markdownToEditorDoc(markdown).doc;
-    } catch (error) {
-      setNotice(`思维导图内容无法回写：${errorMessage(error)}`);
-      return;
-    }
-    const same = currentDoc?.eq(doc) ?? false;
-    currentDoc = doc;
-    hugePlaceholderDoc = false;
-    editorKey += 1;
-    publish();
-    if (!same) autosave?.change();
-  }
-
-  function closeMindMap(): void {
-    mindmapOpen = false;
-    mindmapReadonly = false;
-    mindmapMarkdown = '';
-    publish();
   }
 
   /* ---------------------------------------------------------------------- */
@@ -890,7 +765,6 @@ function createWorkspace(shellId: string, publish: () => void) {
         // the pressed exit must still work.
       }
     }
-    closeMindMap();
     documentGeneration += 1;
     sourceDraftMissingWarned = false;
     currentDoc = null;
@@ -1095,7 +969,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     // A share dialog belongs to the note that opened it; never carry it over.
     shareOpenNoteId = null;
     // A new document also ends the mind-map session (its snapshot is stale).
-    closeMindMap();
     sourceDraftMissingWarned = false;
     lazyError = null;
     // A fresh document also means a fresh source session; the keyed block
@@ -1150,10 +1023,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     noteDirReady = true;
 
     if (recreateAutosave) createAutosaveFor(note);
-    // Every note opens in the default editor, regardless of any legacy stored
-    // sub-type: task / board / table / whiteboard were retired as separate
-    // editors. The whiteboard canvas remains an optional view opened from the
-    // editor's “更多操作” menu.
+    // Every note opens in the default editor; legacy stored note sub-types
+    // (task / board / table / whiteboard) are ignored. Mind map and whiteboard
+    // views are not mounted in this build.
     void ensureEditorPanels();
     // N86: a note open is when the room is (re)resolved — this also picks up a
     // sign-out/sign-in that happened while the previous note was open.
@@ -1178,7 +1050,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     notes.folderId = id;
     notes.selectNode(id);
     handleTagFilter([]);
-    closeMindMap();
     navigation.focused = false;
     navigation.revealEditor();
     viewMode = 'library';
@@ -1204,7 +1075,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       // Re-selecting the note already on screen still reconciles the filter:
       // it may have been applied after that note was opened.
       clearFilterExcludingNote(noteId);
-      exitMindMap();
       viewMode = 'note';
       publish();
       return;
@@ -1443,7 +1313,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     navigation.revealEditor();
     viewMode = mode;
     publish();
-    closeMindMap();
   }
 
   /**
@@ -1462,27 +1331,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (viewMode !== 'settings') previousPage = viewMode;
     settingsSection = section;
     viewMode = 'settings';
-    closeMindMap();
-  }
-
-  /**
-   * Show the open note on the whiteboard canvas (N35 rework).
-   *
-   * Autosave is flushed first so the persisted Markdown — which the board's
-   * section anchors are derived from and the backend re-reads for orphan
-   * detection — matches what the user currently sees. The canvas is a lazy
-   * chunk, so it is loaded on demand.
-   */
-  async function enterWhiteboard(): Promise<void> {
-    if (!notes.dbPath || !notes.activeNote) {
-      setNotice('尚未打开笔记库或笔记。');
-      return;
-    }
-    if (!(await settleEditor())) return;
-    navigation.focused = false;
-    viewMode = 'whiteboard';
-    closeMindMap();
-    void ensureWhiteboard();
   }
 
   function backToNote(): void {
@@ -1788,7 +1636,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       editorHost &&
       typeof liveEditor?.applyRemoteDocument === 'function' &&
       !sourceView &&
-      !mindmapOpen &&
       largeDocLevel !== 'huge'
     ) {
       try {
@@ -2004,7 +1851,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       saveState = initialSaveState();
       editorSessionKey += 1;
       layout.selectNote(null);
-      if (viewMode === 'note' || viewMode === 'whiteboard') viewMode = 'library';
+      if (viewMode === 'note') viewMode = 'library';
       publish();
     }
     syncWatch();
@@ -2025,7 +1872,6 @@ function createWorkspace(shellId: string, publish: () => void) {
   function mount() {
     window.addEventListener('keydown', handleKeydown);
     window.addEventListener('resize', handleViewportResize);
-    setWhiteboardApi(createWhiteboardApi());
     // Show the folder tree by default and respect an explicit compact preference.
     if (layout.listCollapsed && layout.editorCollapsed) layout.setEditorCollapsed(false);
     if (!layout.sidebarModeExplicit) {
@@ -2199,25 +2045,10 @@ function createWorkspace(shellId: string, publish: () => void) {
             ? '回收站'
             : viewMode === 'settings'
               ? '设置'
-              : viewMode === 'whiteboard'
-                ? '白板'
-                : activeNote?.node.title || '笔记';
+              : activeNote?.node.title || '笔记';
     const people = editorRef?.onlinePeople();
-    const shareControl = activeNote && (
-      <ShareButton
-        key={activeNote.node.id}
-        docId={docIdForNote(activeNote.node.id)}
-        noteTitle={activeNote.node.title || ''}
-        serverUrl={shareAvailability.serverUrl}
-        accessToken={collabIdentity?.token ?? ''}
-        ensurePublished={publishNoteBeforeShare}
-        retrySync={retryShareSync}
-        disabled={!shareAvailability.available}
-        disabledReason={shareAvailability.reason}
-      />
-    );
-    // N97: in the editor the "…" menu owns the trigger, so ShareButton only
-    // renders its dialog here. The whiteboard keeps the default entry above.
+    // N97: in the editor the "…" menu owns the trigger, so ShareButton only    // N97: the "…" menu owns the trigger, so ShareButton only renders its
+    // dialog here.
     const sharePopover = activeNote && (
       <ShareButton
         key={activeNote.node.id}
@@ -2375,25 +2206,6 @@ function createWorkspace(shellId: string, publish: () => void) {
         );
       if (viewMode === 'trash')
         return dbPath && <TrashPanel dbPath={dbPath} api={trashApi} onrestore={restoreFromTrash} />;
-      if (viewMode === 'whiteboard')
-        return dbPath && activeNote && WhiteboardComponent ? (
-          <div className="whiteboard-page">
-            <div className="whiteboard-header" role="toolbar" aria-label="笔记操作">
-              <span className="editor-header-spacer" />
-              {shareControl}
-            </div>
-            <div className="whiteboard-stage">
-              <WhiteboardComponent
-                dbPath={dbPath}
-                noteId={activeNote.node.id}
-                markdown={boardMarkdown()}
-                onswitch={backToNote}
-              />
-            </div>
-          </div>
-        ) : (
-          <p className="editor-empty">{lazyError || '正在加载白板…'}</p>
-        );
       if (viewMode === 'home') return home;
       if (!activeNote || !currentDoc) {
         if (lazyError)
@@ -2422,10 +2234,10 @@ function createWorkspace(shellId: string, publish: () => void) {
               } as CSSProperties
             }
           >
-            {/* N97: source / mind map / whiteboard / detail / share moved into
-                the "…" menu. The left-hand note-type chip and save-status chip
-                were removed at the product owner's request; the conflict
-                banner below still surfaces anything that needs attention. */}
+            {/* N97: source / detail / share / full width live in the "…"
+                menu. The left-hand note-type chip and save-status chip were
+                removed at the product owner's request; the conflict banner
+                below still surfaces anything that needs attention. */}
             <div className="editor-header" role="toolbar" aria-label="编辑器工具栏">
               <div
                 className="editor-header-toolbar-slot"
@@ -2435,30 +2247,12 @@ function createWorkspace(shellId: string, publish: () => void) {
               />
               <EditorActionsMenu
                 sourceView={sourceView}
-                sourceDisabled={mindmapOpen}
-                sourceTitle={
-                  mindmapOpen
-                    ? '请先返回编辑再查看源码'
-                    : sourceView
-                      ? '返回富文本编辑'
-                      : '查看 Markdown 源码'
-                }
-                mindmapOpen={mindmapOpen}
-                mindmapDisabled={!mindmapOpen && huge}
-                mindmapTitle={
-                  huge
-                    ? '笔记超过 5 MB，无法打开思维导图'
-                    : mindmapOpen
-                      ? '返回编辑'
-                      : '以思维导图查看当前笔记'
-                }
+                sourceTitle={sourceView ? '返回富文本编辑' : '查看 Markdown 源码'}
                 detailOpen={!detailCollapsed}
                 shareDisabled={!shareAvailability.available}
                 shareDisabledReason={shareAvailability.reason}
                 fullWidth={readingFullWidth}
                 onToggleSource={() => void toggleSourceView()}
-                onToggleMindmap={() => void toggleMindMap()}
-                onOpenWhiteboard={() => void enterWhiteboard()}
                 onToggleDetail={toggleDetail}
                 onOpenShare={() => {
                   shareOpenNoteId = activeNote.node.id;
@@ -2467,10 +2261,10 @@ function createWorkspace(shellId: string, publish: () => void) {
                 onToggleFullWidth={toggleReadingFullWidth}
               />
             </div>
-            {/* Only the normal rich-text view gets width grips: source, mind
-                map and whiteboard are separate layouts, and they are hidden
-                below 900px / in full-width mode. */}
-            {!sourceView && !mindmapOpen && !readingFullWidth && !narrow && (
+            {/* Only the normal rich-text view gets width grips: source mode is
+                a separate layout and grips are hidden below 900px / in
+                full-width mode. */}
+            {!sourceView && !readingFullWidth && !narrow && (
               <ReadingWidthHandles
                 width={readingWidth}
                 column={editorColumnRef}
@@ -2496,7 +2290,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                 onBlur={() => void commitTitle()}
                 onKeyDown={handleTitleKeydown}
               />
-              {!sourceView && !mindmapOpen && people && (
+              {!sourceView && people && (
                 <span className="online-chip" role="status" title={people}>
                   {people}
                 </span>
@@ -2545,24 +2339,6 @@ function createWorkspace(shellId: string, publish: () => void) {
               </p>
             )}
             <div className="editor-body" key={editorSessionKey}>
-              {mindmapOpen ? (
-                MindMapComponent && (
-                  <div className="mindmap-host">
-                    {mindmapReadonly && (
-                      <div className="mindmap-readonly" role="status">
-                        这篇笔记含正文，导图仅用于查看大纲，编辑请在正文中进行
-                      </div>
-                    )}
-                    <div className="mindmap-host-body">
-                      <MindMapComponent
-                        markdown={mindmapMarkdown}
-                        readonly={mindmapReadonly}
-                        onchange={mindmapReadonly ? undefined : handleMindMapChange}
-                      />
-                    </div>
-                  </div>
-                )
-              ) : (
                 <>
                   {SourceModeComponent ? (
                     <SourceModeComponent
@@ -2606,7 +2382,6 @@ function createWorkspace(shellId: string, publish: () => void) {
                       <p className="editor-empty">正在加载编辑器…</p>
                     ))}
                 </>
-              )}
             </div>
           </div>
           {sharePopover}
@@ -2668,7 +2443,7 @@ function createWorkspace(shellId: string, publish: () => void) {
               )}
             </div>
             <nav className="breadcrumbs" aria-label="位置">
-              {viewMode === 'note' || viewMode === 'whiteboard' ? (
+              {viewMode === 'note' ? (
                 <>
                   <button className="crumb crumb-root" onClick={() => void enterPanel('home')}>
                     首页
