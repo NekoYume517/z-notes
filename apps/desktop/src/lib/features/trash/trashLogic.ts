@@ -60,6 +60,29 @@ export function daysLeft(iso: string, now = Date.now(), retentionDays = RETENTIO
   return Math.max(0, retentionDays - Math.floor(elapsed / DAY_MS));
 }
 
+/**
+ * Parent location shown under a trashed entry.
+ *
+ * `original_path` is the full breadcrumb including the entry's own title
+ * (`父目录 / 标题`); the row already shows the title, so stripping the trailing
+ * segment leaves a readable location such as `inbox` or `根目录`.
+ */
+export function parentPath(entry: Pick<TrashEntryLike, 'title' | 'original_path'>): string {
+  const path = entry.original_path.trim();
+  const title = entry.title.trim();
+  if (!path) {
+    return '根目录';
+  }
+  if (title && path === title) {
+    return '根目录';
+  }
+  const suffix = title ? ` / ${title}` : '';
+  if (suffix && path.endsWith(suffix)) {
+    return path.slice(0, -suffix.length).trim() || '根目录';
+  }
+  return path;
+}
+
 /** Case-insensitive filter over title, original path and node type. */
 export function filterEntries<T extends TrashEntryLike>(entries: T[], query: string): T[] {
   const needle = query.trim().toLocaleLowerCase();

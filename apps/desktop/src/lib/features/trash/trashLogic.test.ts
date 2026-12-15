@@ -5,6 +5,7 @@ import {
   daysLeft,
   describeAge,
   filterEntries,
+  parentPath,
   RETENTION_DAYS,
   trashSummary,
 } from './trashLogic';
@@ -69,5 +70,13 @@ describe('trash helpers', () => {
         entry({ uid: 'b', node_count: 1, block_count: 2 }),
       ]),
     ).toEqual({ count: 2, nodes: 4, blocks: 7 });
+  });
+
+  it('derives the parent location without repeating the entry title', () => {
+    expect(parentPath({ title: '路线图', original_path: '项目 / 路线图' })).toBe('项目');
+    expect(parentPath({ title: '日记', original_path: '2026年 / 7月 / 日记' })).toBe('2026年 / 7月');
+    expect(parentPath({ title: '123', original_path: '123' })).toBe('根目录');
+    expect(parentPath({ title: '根目录笔记', original_path: '' })).toBe('根目录');
+    expect(parentPath({ title: '未命名', original_path: 'inbox / 已改名' })).toBe('inbox / 已改名');
   });
 });

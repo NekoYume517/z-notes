@@ -1,7 +1,15 @@
 import { useEffect, useState } from 'react';
 import type { NodeDto } from '../../ipc/bindings';
+import Glyph from '../../design/Glyph';
 import { usePrompt } from '../../components/usePrompt';
-import { daysLeft, describeAge, filterEntries, RETENTION_DAYS, trashSummary } from './trashLogic';
+import {
+  daysLeft,
+  describeAge,
+  filterEntries,
+  parentPath,
+  RETENTION_DAYS,
+  trashSummary,
+} from './trashLogic';
 import type { TrashApi, TrashEntryDto } from './trashApi';
 import './TrashPanel.css';
 
@@ -56,27 +64,123 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
     finally { setBusy(''); }
   }
 
+  const trimmedQuery = query.trim();
   return <section className="trash-page">
-    <h1>回收站</h1>
-    <p>{summary.count ? summary.count + ' 项 · ' + summary.nodes + ' 个节点 · ' + summary.blocks + ' 个块'
-      : '删除的笔记会在这里保留 ' + retentionDays + ' 天，恢复时保持原路径。'}</p>
-    <header>
-      <input type="search" placeholder="筛选标题或原路径" aria-label="筛选回收站" value={query} onChange={e => setQuery(e.target.value)} />
-      <button className="danger" disabled={!!busy || !entries.length} onClick={purge}>{busy === 'purging' ? '正在清理…' : '清理过期内容'}</button>
-    </header>
-    {error && <p role="alert">{error} <button onClick={() => reload(n => n + 1)}>重试</button></p>}
-    {busy === 'loading' ? <p role="status">正在读取回收站…</p> : !visible.length && !error ?
-      <p>{entries.length ? '没有匹配的回收站项' : '回收站为空'}</p> :
-      <ul aria-label="回收站列表">{visible.map(entry => <li key={entry.uid}>
-        <div><strong>{entry.title}</strong>
-          <small>{entry.original_path || entry.node_type}</small>
-          <small>{describeAge(entry.deleted_at)} · {daysLeft(entry.deleted_at, Date.now(), retentionDays)} 天后清理
-            {entry.node_count > 1 && ' · ' + entry.node_count + ' 个节点'}</small>
+    <div className="trash-shell">
+      <header className="trash-head">
+        <div className="trash-heading">
+          <span className="trash-heading-icon" aria-hidden="true"><Glyph name="trash" size={20} /></span>
+          <div className="trash-heading-text">
+            <h1>回收站</h1>
+            <p className="trash-summary">
+              {summary.count
+                ? summary.count + ' 项 · ' + summary.nodes + ' 个节点 · ' + summary.blocks + ' 个块'
+                : '删除的笔记会在这里保留 ' + retentionDays + ' 天，恢复时保持原路径。'}
+            </p>
+          </div>
         </div>
-        <button disabled={!!busy} aria-label={'恢复 ' + entry.title} onClick={() => restore(entry.uid)}>
-          {busy === entry.uid ? '恢复中…' : '恢复'}
-        </button>
-      </li>)}</ul>}
+        <span className="trash-retention">
+          <Glyph name="clock" size={14} />
+          <span>保留 {retentionDays} 天</span>
+        </span>
+      </header>
+      <div className="trash-toolbar">
+        <div className="trash-search">
+          <Glyph name="search" size={16} />
+          <input
+            type="search"
+            placeholder="筛选标题或原路径"
+            aria-label="筛选回收站"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Escape' && query) {
+                e.stopPropagation();
+                setQuery('');
+              }
+            }}
+          />
+          {query && (
+            <button type="button" className="trash-search-clear" aria-label="清空筛选" onClick={() => setQuery('')}>
+              <Glyph name="close" size={14} />
+            </button>
+          )}
+        </div>
+        <button className="danger" disabled={!!busy || !entries.length} onClick={purge}>{busy === 'purging' ? '正在清理…' : '清理过期内容'}</button>
+      </div>
+      {error && (
+        <div className="trash-error" role="alert">
+          <span>{error}</span>
+          <button type="button" onClick={() => reload(n => n + 1)}>重试</button>
+        </div>
+      )}
+      {busy === 'loading' ? (
+        <div className="trash-state" role="status">
+          <span className="trash-state-icon" aria-hidden="true"><Glyph name="clock" size={22} /></span>
+          <strong>正在读取回收站…</strong>
+        </div>
+      ) : !visible.length && !error ? (
+        <div className="trash-state">
+          <span className="trash-state-icon" aria-hidden="true">
+            <Glyph name={entries.length ? 'search' : 'trash'} size={22} />
+          </span>
+          <strong>{entries.length ? '没有匹配的回收站项' : '回收站为空'}</strong>
+          <p>
+            {entries.length
+              ? '没有找到包含“' + trimmedQuery + '”的内容。'
+              : '删除的笔记会在这里保留 ' + retentionDays + ' 天，恢复时保持原路径。'}
+          </p>
+          {entries.length > 0 && (
+            <button type="button" className="trash-state-action" onClick={() => setQuery('')}>清空筛选</button>
+          )}
+        </div>
+      ) : (
+        <ul className="trash-list" aria-label="回收站列表">
+          {visible.map(entry => {
+            const title = entry.title || '未命名';
+            const folder = entry.node_type === 'folder';
+            const location = parentPath(entry);
+            const left = daysLeft(entry.deleted_at, Date.now(), retentionDays);
+            return <li className="trash-row" key={entry.uid}>
+              <span className={'trash-row-icon' + (folder ? ' is-folder' : '')} aria-hidden="true">
+                <Glyph name={folder ? 'folder' : 'file'} size={18} />
+              </span>
+              <div className="trash-row-main">
+                <div className="trash-row-title">
+                  <strong title={title}>{title}</strong>
+                  {entry.node_count > 1 && (
+                    <span className="trash-badge">{entry.node_count} 个节点</span>
+                  )}
+                </div>
+                <div className="trash-row-meta">
+                  <span className="trash-location" title={entry.original_path || location}>
+                    <Glyph name="folder" size={13} />
+                    <span>{location}</span>
+                  </span>
+                  <span className="trash-meta-sep" aria-hidden="true">·</span>
+                  <span>{describeAge(entry.deleted_at)}</span>
+                </div>
+              </div>
+              <div className="trash-row-side">
+                <span className={'trash-expiry' + (left <= 3 ? ' urgent' : '')}>
+                  {left === 0 ? '即将清理' : left + ' 天后清理'}
+                </span>
+                <button
+                  type="button"
+                  className="trash-restore"
+                  disabled={!!busy}
+                  aria-label={'恢复 ' + title}
+                  onClick={() => restore(entry.uid)}
+                >
+                  <Glyph name="undo" size={15} />
+                  <span>{busy === entry.uid ? '恢复中…' : '恢复'}</span>
+                </button>
+              </div>
+            </li>;
+          })}
+        </ul>
+      )}
+    </div>
     {dialog}
   </section>;
 }
