@@ -48,12 +48,13 @@ import type { Node as PMNode } from 'prosemirror-model';
 
 import WorkspaceNav, { type WorkspaceTab } from './WorkspaceNav';
 import AvatarStack from '../../components/AvatarStack';
+import { Splitter } from './PaneControls';
 function motionDuration() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 220;
 }
 import { WorkspaceNavigation } from './navigation';
 import WorkspaceHome from './WorkspaceHome';
-import { LayoutStore } from '../../stores/layout';
+import { LayoutStore, LIST_MIN_WIDTH } from '../../stores/layout';
 import { NotesStore } from '../../stores/notes';
 import ExplorerTree from '../explorer/ExplorerTree';
 import TrashPanel from '../trash/TrashPanel';
@@ -1724,6 +1725,14 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   let creating = false;
+  let dragging = false;
+  function handleContentResize(width: number, commit: boolean): void {
+    layout.setListWidth(width, { persist: commit });
+  }
+  function handleDragChange(next: boolean): void {
+    dragging = next;
+    publish();
+  }
   function toggleNoteBrowser() {
     if (activeTab !== 'browse') switchTab('browse');
   }
@@ -1935,6 +1944,20 @@ function createWorkspace(shellId: string, publish: () => void) {
     const editorTab = isContentTab(activeTab);
     const editorVisible = editorTab && editorOpenFor(activeTab);
     const writing = navigation.focused && editorVisible && !!currentDoc;
+    const viewportWidth = Number.isFinite(layout.viewportWidth)
+      ? layout.viewportWidth
+      : typeof window !== 'undefined'
+        ? window.innerWidth
+        : 1200;
+    const railWidth = viewportWidth <= 640 ? 56 : viewportWidth <= 900 ? 72 : 88;
+    const workspaceStageWidth = Math.max(0, viewportWidth - railWidth);
+    // Keep at least ~360px for the editor; the content pane can be dragged
+    // between LIST_MIN_WIDTH and min(LIST_MAX_WIDTH, remaining stage width).
+    const contentMaxWidth = Math.max(
+      LIST_MIN_WIDTH,
+      Math.min(480, workspaceStageWidth - 6 - 360),
+    );
+    const contentWidth = Math.min(layout.listWidth, contentMaxWidth);
     const shareAvailability = shareEntryAvailability(shareSyncStatus);
     const collabConfig: CollabRoomConfig | null = collabRoomFor(
       collabIdentity,
@@ -2471,8 +2494,17 @@ function createWorkspace(shellId: string, publish: () => void) {
           <div className={'workspace-main' + (writing ? ' focused' : '')} data-tab={activeTab}>
             <WorkspaceNav tab={activeTab} onselect={switchTab} />
             <div className="workspace-stage">
-              <div className={'workspace-split' + (editorVisible ? ' editor-open' : '')}>
-                <div className="workspace-content">
+              <div
+                className={
+                  'workspace-split' +
+                  (editorVisible ? ' editor-open' : '') +
+                  (dragging ? ' dragging' : '')
+                }
+              >
+                <div
+                  className="workspace-content"
+                  style={editorVisible ? { width: contentWidth } : undefined}
+                >
                   <div className="workspace-tab-panel" hidden={activeTab !== 'home'}>
                     <WorkspaceHome
                       store={notes}
@@ -2546,6 +2578,16 @@ function createWorkspace(shellId: string, publish: () => void) {
                     </div>
                   )}
                 </div>
+                {editorVisible && (
+                  <Splitter
+                    value={contentWidth}
+                    min={LIST_MIN_WIDTH}
+                    max={contentMaxWidth}
+                    label="调整内容栏宽度"
+                    resize={handleContentResize}
+                    onDragChange={handleDragChange}
+                  />
+                )}
                 <aside
                   className={'editor-sheet' + (editorVisible ? ' open' : '')}
                   aria-label="笔记编辑与查看"

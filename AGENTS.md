@@ -27,6 +27,7 @@
   - `activeTab: WorkspaceTab` 取代旧 `viewMode`；`switchTab(next)` 只切换 tab + `publish()`，**不调用** `settleEditor()` / flush / dispose，不卸载编辑器；
   - **侧边分栏折叠**：`workspace-split`  flex 行内包含 `.workspace-content`（width 100%，transition width）与 `.editor-sheet`（flex:1，min-width:0，默认 opacity 0 / visibility hidden / pointer-events none）。编辑器打开时 `.workspace-split.editor-open .workspace-content { width: clamp(300px, 30%, 400px); }`，编辑器占右侧剩余宽度；关闭后内容恢复 100% 全宽。没有遮罩 / 定位浮层；
   - 每个内容页签各自记住编辑器开合：`editorOpenTabs = { home: false, browse: false, search: false }` 默认全收起；`editorOpenFor(tab)` 读取；`markEditorOpen()` 在 `openNoteById` 调用时置 true；`markEditorClosed()` 在 `closeEditor()` 通过 `settleEditor()` flush 成功后置 false；`markEditorOpen` 在从回收站/设置触发打开时切回浏览页签；
+  - **分栏宽度调节**：编辑器打开时在 `.workspace-content` 与 `.editor-sheet` 之间渲染现有 `Splitter`（`label="调整内容栏宽度"`），值来自 `LayoutStore.listWidth`（默认 300，范围 `LIST_MIN_WIDTH=176` 到 `min(480, stageWidth - 6 - 360)`），`handleContentResize` 调 `layout.setListWidth(width, { persist: commit })` 持久化到 `znotes.layout`；`.workspace-content` 行内样式 `width: contentWidth`（仅编辑器可见时），拖动期间 `.workspace-split.dragging` 关闭宽度过渡，`.workspace-split .splitter` 复用 6px 竖线、悬停 3px 强调色、`col-resize` 的旧样式；
   - 编辑器头部 `EditorActionsMenu` 右侧新增关闭按钮 `.editor-close`（`aria-label="关闭编辑器"`）；
   - `bootstrapVault` 不再调用 `restoreLastNote`（已删除）：启动始终显示全宽欢迎页、编辑器默认收起；`layout.selectNote` 仍记录上次笔记；
   - 其余：顶栏去掉旧搜索胶囊和移动端抽屉，保留品牌/面包屑/命令面板/专注写作/新建；`handleSearchOpen` 打开结果后留在搜索页签；`restoreFromTrash` 恢复笔记切回浏览并打开编辑器。

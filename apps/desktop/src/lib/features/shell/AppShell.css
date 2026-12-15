@@ -1416,10 +1416,22 @@
   overflow: hidden;
   transition: width var(--duration-slow) var(--ease-standard);
 }
-.workspace-split.editor-open .workspace-content {
-  width: clamp(300px, 30%, 400px);
-}
 .workspace-content > .workspace-tab-panel { flex: 1 1 auto; min-width: 0; height: 100%; }
+.workspace-split.dragging .workspace-content { transition: none; }
+.workspace-split .splitter {
+  flex: 0 0 6px;
+  display: grid;
+  justify-content: center;
+  background: var(--color-bg-sidebar);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.workspace-split .splitter::before { content: ''; width: 1px; background: var(--color-border); }
+.workspace-split .splitter:is(:hover, :focus-visible, :active)::before {
+  width: 3px;
+  background: var(--color-accent);
+}
 .editor-sheet {
   display: flex;
   flex: 1 1 auto;

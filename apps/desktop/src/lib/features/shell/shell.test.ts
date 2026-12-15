@@ -786,7 +786,8 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(closeFn).toContain('publish();');
     expect(APP_SHELL_SOURCE).toContain('className="editor-action editor-close"');
     expect(APP_SHELL_SOURCE).toContain('aria-label="关闭编辑器"');
-    expect(APP_SHELL_SOURCE).toContain("className={'workspace-split' + (editorVisible ? ' editor-open' : '')}");
+    expect(APP_SHELL_SOURCE).toContain("'workspace-split' +");
+    expect(APP_SHELL_SOURCE).toContain("(editorVisible ? ' editor-open' : '')");
     expect(APP_SHELL_SOURCE).not.toContain('editor-scrim');
   });
 
@@ -796,12 +797,27 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(APP_SHELL_SOURCE).toContain('.browse-page .explorer');
     expect(APP_SHELL_SOURCE).toContain('.workspace-content {');
     expect(APP_SHELL_SOURCE).toContain('transition: width var(--duration-slow) var(--ease-standard);');
-    expect(APP_SHELL_SOURCE).toMatch(
-      /\.workspace-split\.editor-open \.workspace-content \{[^}]*width: clamp\(300px, 30%, 400px\);/,
-    );
+    expect(APP_SHELL_SOURCE).toContain('style={editorVisible ? { width: contentWidth } : undefined}');
     expect(APP_SHELL_SOURCE).toContain('.editor-sheet {');
     expect(APP_SHELL_SOURCE).not.toContain('editor-scrim');
     expect(APP_SHELL_SOURCE).not.toContain('translateX(calc(100% + 24px))');
+  });
+
+  it('adds the same draggable width splitter between content and editor when open', () => {
+    expect(APP_SHELL_SOURCE).toContain('className="workspace-content"');
+    expect(APP_SHELL_SOURCE).toContain('{editorVisible && (');
+    expect(APP_SHELL_SOURCE).toContain('<Splitter');
+    expect(APP_SHELL_SOURCE).toContain('label="调整内容栏宽度"');
+    expect(APP_SHELL_SOURCE).toContain('min={LIST_MIN_WIDTH}');
+    expect(APP_SHELL_SOURCE).toContain('max={contentMaxWidth}');
+    expect(APP_SHELL_SOURCE).toContain('resize={handleContentResize}');
+    expect(APP_SHELL_SOURCE).toContain('layout.setListWidth(width, { persist: commit })');
+    expect(APP_SHELL_SOURCE).toContain("(dragging ? ' dragging' : '')");
+    expect(APP_SHELL_SOURCE).toContain('.workspace-split.dragging .workspace-content { transition: none; }');
+    expect(APP_SHELL_SOURCE).toContain('.workspace-split .splitter {');
+    expect(APP_SHELL_SOURCE).toContain('cursor: col-resize;');
+    // The content pane keeps at least ~360px for the editor.
+    expect(APP_SHELL_SOURCE).toContain('workspaceStageWidth - 6 - 360');
   });
 
   it('keeps per-tab editor-open state when switching tabs and back', () => {
