@@ -52,4 +52,9 @@ describe('settings entry in the shell', () => {
     expect(fn).toContain('if (!(await settleEditor())) return;');
     expect(fn).toContain("viewMode = 'settings'");
   });
+
+  it('publishes immediately when entering settings so the tab never looks dead', () => {
+    const fn = SHELL.split('async function enterSettings(')[1].split('\n  }')[0];
+    expect(fn).toMatch(/viewMode = 'settings';[\s\S]*publish\(\);/);
+  });
 });

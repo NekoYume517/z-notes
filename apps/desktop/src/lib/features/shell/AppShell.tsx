@@ -1331,6 +1331,10 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (viewMode !== 'settings') previousPage = viewMode;
     settingsSection = section;
     viewMode = 'settings';
+    // Publishing is required even when focus/drawer state did not change:
+    // otherwise the sidebar「设置」entry can look dead until some unrelated
+    // background update happens to re-render the workspace.
+    publish();
   }
 
   function backToNote(): void {
