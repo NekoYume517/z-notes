@@ -131,9 +131,14 @@ import {
 import { type TableCommandId } from './tableCommands';
 import { floatingToolbarAnchor, floatingToolbarVisible, type FloatingCommandId } from './floatingToolbar';
 import {
+  TOOLBAR_EDGE_MARGIN,
+  TOOLBAR_MAX_WIDTH,
   clampToolbarPosition,
+  clampToolbarWidth,
   readToolbarPosition,
+  readToolbarWidth,
   writeToolbarPosition,
+  writeToolbarWidth,
   type ToolbarBounds,
   type ToolbarPosition,
 } from './toolbarPosition';
@@ -368,7 +373,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
    * A zero/unknown width (e.g. jsdom before layout) keeps the full row, so the
    * component's default DOM is unchanged for tests and screen readers.
    * ------------------------------------------------------------------------ */
-  const COMPACT_TOOLBAR_BREAKPOINT = 600;
+  const COMPACT_TOOLBAR_BREAKPOINT = 520;
   let compactTools = false;
   let toolbarScrollable = false;
   let openMenu: 'style' | 'list' | 'more' | null = null;
@@ -407,6 +412,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
   } | null = null;
   let toolbarWrapEl: HTMLDivElement | undefined;
   let toolbarClampFrame: number | undefined;
+  /** User-chosen toolbar width (px); null = auto/content width. */
+  let toolbarWidth: number | null = readToolbarWidth(toolbarStorage());
+  let toolbarResize: {
+    pointerId: number | undefined;
+    startX: number;
+    startWidth: number;
+    maxWidth: number;
+    moved: boolean;
+  } | null = null;
 
   function toolbarHostBounds(): ToolbarBounds | null {
     const host = (rootEl?.closest('.editor-column') as HTMLElement | null) ?? rootEl;
@@ -425,6 +439,22 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
   function persistToolbarPosition(next: ToolbarPosition | null): void {
     writeToolbarPosition(toolbarStorage(), next);
+  }
+  function persistToolbarWidth(next: number | null): void {
+    writeToolbarWidth(toolbarStorage(), next);
+  }
+  function toolbarLeftForResize(fallbackLeft: number): number {
+    return toolbarPosition?.left ?? fallbackLeft;
+  }
+  function toolbarMaxWidthForResize(left: number): number {
+    // Docked: stay inside the header slot left of the "…" menu.
+    if (!toolbarPosition) {
+      const slotRect = toolbarSlotEl?.getBoundingClientRect();
+      if (slotRect && slotRect.width > 0) return slotRect.right - left;
+    }
+    const bounds = toolbarHostBounds();
+    if (!bounds) return TOOLBAR_MAX_WIDTH;
+    return bounds.right - TOOLBAR_EDGE_MARGIN - left;
   }
   function clampFloatingToolbar(): void {
     if (!toolbarPosition) return;
@@ -531,6 +561,87 @@ function createEditorSession(props: Props, invalidate: () => void) {
     persistToolbarPosition(null);
     publish();
   }
+  function startToolbarResize(event: ReactPointerEvent<HTMLButtonElement>): void {
+    if (event.button !== 0) return;
+    const wrap = toolbarWrapEl;
+    if (!wrap) return;
+    event.preventDefault();
+    const rect = wrap.getBoundingClientRect();
+    toolbarResize = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: rect.width,
+      maxWidth: toolbarMaxWidthForResize(toolbarLeftForResize(rect.left)),
+      moved: false,
+    };
+    if (typeof event.currentTarget.setPointerCapture === 'function') {
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Pointer capture is best-effort (synthetic events / unsupported host).
+      }
+    }
+    event.currentTarget.focus({ preventScroll: true });
+  }
+  function moveToolbarResize(event: ReactPointerEvent<HTMLButtonElement>): void {
+    const resize = toolbarResize;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    const dx = event.clientX - resize.startX;
+    if (!resize.moved && Math.abs(dx) < 3) return;
+    resize.moved = true;
+    const width = clampToolbarWidth(resize.startWidth + dx, resize.maxWidth);
+    if (width === toolbarWidth) return;
+    toolbarWidth = width;
+    // Resize imperatively so the edge tracks the pointer without waiting for a
+    // React render; layout (compact menus / scroll fade) follows immediately.
+    const wrap = toolbarWrapEl;
+    if (wrap) wrap.style.width = `${width}px`;
+    updateToolbarMetrics();
+  }
+  function endToolbarResize(event: ReactPointerEvent<HTMLButtonElement>): void {
+    const resize = toolbarResize;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    toolbarResize = null;
+    if (typeof event.currentTarget.hasPointerCapture === 'function') {
+      try {
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // The capture may already be gone after a cancelled pointer.
+      }
+    }
+    if (resize.moved && toolbarWidth !== null) {
+      persistToolbarWidth(toolbarWidth);
+      updateToolbarMetrics();
+      publish();
+    }
+  }
+  function resetToolbarWidth(): void {
+    toolbarResize = null;
+    toolbarWidth = null;
+    persistToolbarWidth(null);
+    updateToolbarMetrics();
+    publish();
+  }
+  function handleToolbarResizeKeydown(event: ReactKeyboardEvent<HTMLButtonElement>): void {
+    const step = event.shiftKey ? 48 : 16;
+    let delta = 0;
+    if (event.key === 'ArrowLeft') delta = -step;
+    else if (event.key === 'ArrowRight') delta = step;
+    else return;
+    const wrap = toolbarWrapEl;
+    if (!wrap) return;
+    event.preventDefault();
+    const rect = wrap.getBoundingClientRect();
+    const maxWidth = toolbarMaxWidthForResize(toolbarLeftForResize(rect.left));
+    const width = clampToolbarWidth((toolbarWidth ?? rect.width) + delta, maxWidth);
+    if (width === toolbarWidth) return;
+    toolbarWidth = width;
+    persistToolbarWidth(width);
+    updateToolbarMetrics();
+    publish();
+  }
   function handleToolbarHandleKeydown(event: ReactKeyboardEvent<HTMLButtonElement>): void {
     const step = event.shiftKey ? 32 : 8;
     let dx = 0;
@@ -591,12 +702,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // The floating bar is sized to its content, so measuring the bar itself
     // would always report a narrow width and switch it to compact menus. Use
     // the host slot (or the editor column when inline) as the available width.
-    const width =
+    const availableWidth =
       (toolbarSlotEl?.clientWidth ?? 0) > 0
         ? toolbarSlotEl!.clientWidth
         : (rootEl?.clientWidth ?? 0) > 0
           ? rootEl!.clientWidth
           : (toolbarEl?.clientWidth ?? 0);
+    // Once the user drags the right edge, the chosen width (not the window
+    // width) drives the compact-vs-full layout; otherwise use the available
+    // header width as before.
+    const width = toolbarWidth ?? availableWidth;
     const compact = width > 0 && width < COMPACT_TOOLBAR_BREAKPOINT;
     const scrollable = !!toolbarEl && toolbarEl.scrollWidth > toolbarEl.clientWidth + 1;
     if (compact === compactTools && scrollable === toolbarScrollable) return;
@@ -2265,6 +2380,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       toolbarObserver = undefined;
       observedToolbarSlot = null;
       toolbarDrag = null;
+      toolbarResize = null;
       toolbarWrapEl = undefined;
       if (toolbarClampFrame !== undefined) {
         cancelAnimationFrame(toolbarClampFrame);
@@ -2420,7 +2536,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
           (scrollable ? ' scrollable' : '') +
           (toolbarPosition ? ' floating' : '')
         }
-        style={toolbarPosition ? { left: toolbarPosition.left, top: toolbarPosition.top } : undefined}
+        style={
+          toolbarPosition || toolbarWidth !== null
+            ? {
+                ...(toolbarPosition ? { left: toolbarPosition.left, top: toolbarPosition.top } : {}),
+                ...(toolbarWidth !== null ? { width: toolbarWidth } : {}),
+              }
+            : undefined
+        }
         ref={(node) => {
           toolbarWrapEl = node ?? undefined;
         }}
@@ -2465,7 +2588,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
                     title={menu.label}
                     onClick={() => toggleMenu(menu.id)}
                   >
-                    {menu.label}
+                    <span className="znote-menu-label">{menu.label}</span>
                     <span className="znote-menu-caret" aria-hidden="true">
                       ▾
                     </span>
@@ -2494,6 +2617,20 @@ function createEditorSession(props: Props, invalidate: () => void) {
             </>
           )}
         </div>
+        <button
+          type="button"
+          className="znote-toolbar-resize"
+          aria-label="调整格式工具栏宽度"
+          title="拖动调整工具栏宽度，双击恢复自适应"
+          onPointerDown={startToolbarResize}
+          onPointerMove={moveToolbarResize}
+          onPointerUp={endToolbarResize}
+          onPointerCancel={endToolbarResize}
+          onDoubleClick={resetToolbarWidth}
+          onKeyDown={handleToolbarResizeKeydown}
+        >
+          <Glyph name="grip" />
+        </button>
         {scrollable && <div className="znote-toolbar-fade" aria-hidden="true" />}
       </div>
     );

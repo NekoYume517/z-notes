@@ -1,11 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   TOOLBAR_EDGE_MARGIN,
+  TOOLBAR_MIN_WIDTH,
   TOOLBAR_POSITION_STORAGE_KEY,
+  TOOLBAR_WIDTH_STORAGE_KEY,
   clampToolbarPosition,
+  clampToolbarWidth,
   parseToolbarPosition,
+  parseToolbarWidth,
   readToolbarPosition,
+  readToolbarWidth,
   writeToolbarPosition,
+  writeToolbarWidth,
   type ToolbarPositionStorage,
 } from './toolbarPosition';
 
@@ -92,5 +98,60 @@ describe('toolbar position persistence', () => {
     expect(() => writeToolbarPosition(throwing, { left: 1, top: 2 })).not.toThrow();
     expect(readToolbarPosition(null)).toBeNull();
     expect(() => writeToolbarPosition(null, { left: 1, top: 2 })).not.toThrow();
+  });
+});
+
+
+describe('clampToolbarWidth', () => {
+  it('keeps widths inside the allowed range, rounding and clamping', () => {
+    expect(clampToolbarWidth(420.6, 700)).toBe(421);
+    expect(clampToolbarWidth(50, 700)).toBe(TOOLBAR_MIN_WIDTH);
+    expect(clampToolbarWidth(900, 700)).toBe(700);
+    expect(clampToolbarWidth(Number.NaN, 700)).toBe(TOOLBAR_MIN_WIDTH);
+  });
+
+  it('never inverts the range when the available width is smaller than the minimum', () => {
+    expect(clampToolbarWidth(500, 120)).toBe(TOOLBAR_MIN_WIDTH);
+  });
+});
+
+describe('toolbar width persistence', () => {
+  it('parses only finite positive widths', () => {
+    expect(parseToolbarWidth(null)).toBeNull();
+    expect(parseToolbarWidth('')).toBeNull();
+    expect(parseToolbarWidth('abc')).toBeNull();
+    expect(parseToolbarWidth('0')).toBeNull();
+    expect(parseToolbarWidth('-40')).toBeNull();
+    expect(parseToolbarWidth('Infinity')).toBeNull();
+    expect(parseToolbarWidth('560')).toBe(560);
+  });
+
+  it('round-trips through storage and removes the key for auto width', () => {
+    const storage = memoryStorage();
+    expect(readToolbarWidth(storage)).toBeNull();
+    writeToolbarWidth(storage, 512.4);
+    expect(storage.data.get(TOOLBAR_WIDTH_STORAGE_KEY)).toBe('512');
+    expect(readToolbarWidth(storage)).toBe(512);
+    writeToolbarWidth(storage, null);
+    expect(storage.data.has(TOOLBAR_WIDTH_STORAGE_KEY)).toBe(false);
+    expect(readToolbarWidth(storage)).toBeNull();
+  });
+
+  it('degrades to auto width when storage throws', () => {
+    const throwing: ToolbarPositionStorage = {
+      getItem: () => {
+        throw new Error('blocked');
+      },
+      setItem: () => {
+        throw new Error('quota');
+      },
+      removeItem: () => {
+        throw new Error('blocked');
+      },
+    };
+    expect(readToolbarWidth(throwing)).toBeNull();
+    expect(() => writeToolbarWidth(throwing, 400)).not.toThrow();
+    expect(readToolbarWidth(null)).toBeNull();
+    expect(() => writeToolbarWidth(null, 400)).not.toThrow();
   });
 });

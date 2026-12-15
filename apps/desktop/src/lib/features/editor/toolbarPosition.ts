@@ -34,8 +34,17 @@ export interface ToolbarSize {
 /** localStorage key for the free-floating position (absent = docked top). */
 export const TOOLBAR_POSITION_STORAGE_KEY = 'znotes.formatToolbar.position';
 
+/** localStorage key for a user-chosen toolbar width (absent = auto width). */
+export const TOOLBAR_WIDTH_STORAGE_KEY = 'znotes.formatToolbar.width';
+
 /** Minimum gap between the floating bar and the editor column edges. */
 export const TOOLBAR_EDGE_MARGIN = 8;
+
+/** Smallest toolbar width the right-edge resize handle allows. */
+export const TOOLBAR_MIN_WIDTH = 220;
+
+/** Largest toolbar width when no editor bounds are available (fallback). */
+export const TOOLBAR_MAX_WIDTH = 960;
 
 /** The storage subset the helpers need (window.localStorage or a fake). */
 export interface ToolbarPositionStorage {
@@ -63,6 +72,54 @@ export function clampToolbarPosition(
     left: Math.round(Math.min(Math.max(point.left, minLeft), maxLeft)),
     top: Math.round(Math.min(Math.max(point.top, minTop), maxTop)),
   };
+}
+
+/**
+ * Clamp a resize-handle width to `[TOOLBAR_MIN_WIDTH, maxWidth]`. When the
+ * editor bounds are tighter than the minimum, the minimum still wins so the
+ * toolbar never collapses to an unusable sliver.
+ */
+export function clampToolbarWidth(width: number, maxWidth = TOOLBAR_MAX_WIDTH): number {
+  const ceiling = Math.max(TOOLBAR_MIN_WIDTH, Math.floor(maxWidth));
+  if (!Number.isFinite(width)) return TOOLBAR_MIN_WIDTH;
+  return Math.round(Math.min(Math.max(width, TOOLBAR_MIN_WIDTH), ceiling));
+}
+
+/** Parse a persisted width, returning `null` for anything invalid. */
+export function parseToolbarWidth(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return value;
+}
+
+/** Read the remembered width; storage errors degrade to auto width. */
+export function readToolbarWidth(
+  storage: ToolbarPositionStorage | null | undefined,
+): number | null {
+  if (!storage) return null;
+  try {
+    return parseToolbarWidth(storage.getItem(TOOLBAR_WIDTH_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+/** Persist a width in px, or remove it when `width` is null (= auto width). */
+export function writeToolbarWidth(
+  storage: ToolbarPositionStorage | null | undefined,
+  width: number | null,
+): void {
+  if (!storage) return;
+  try {
+    if (width === null) {
+      storage.removeItem(TOOLBAR_WIDTH_STORAGE_KEY);
+    } else {
+      storage.setItem(TOOLBAR_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    }
+  } catch {
+    // Private mode / full quota: the resize still works for this session.
+  }
 }
 
 /** Parse a persisted payload, returning `null` for anything invalid. */

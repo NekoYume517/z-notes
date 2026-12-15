@@ -25,7 +25,11 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import Editor from './Editor';
-import { TOOLBAR_POSITION_STORAGE_KEY } from './toolbarPosition';
+import {
+  TOOLBAR_MIN_WIDTH,
+  TOOLBAR_POSITION_STORAGE_KEY,
+  TOOLBAR_WIDTH_STORAGE_KEY,
+} from './toolbarPosition';
 
 const cleanups: Array<() => void> = [];
 
@@ -70,7 +74,8 @@ function mountToolbar() {
   const wrap = slot.querySelector<HTMLDivElement>('.znote-toolbar-wrap')!;
   wrap.getBoundingClientRect = () => rect(120, 62, 620, 98);
   const handle = slot.querySelector<HTMLButtonElement>('.znote-toolbar-handle')!;
-  return { column, slot, wrap, handle };
+  const resize = slot.querySelector<HTMLButtonElement>('.znote-toolbar-resize')!;
+  return { column, slot, wrap, handle, resize };
 }
 
 function pointer(type: string, target: Element, x: number, y: number): void {
@@ -89,13 +94,17 @@ function pointer(type: string, target: Element, x: number, y: number): void {
 }
 
 describe('floating format toolbar', () => {
-  it('docks at the top by default with a visible left grip handle', () => {
-    const { wrap, handle } = mountToolbar();
+  it('docks at the top by default with visible left and right grip handles', () => {
+    const { wrap, handle, resize } = mountToolbar();
     expect(handle.getAttribute('aria-label')).toBe('移动格式工具栏');
     expect(handle.getAttribute('title')).toBe('拖动移动工具栏，双击回到顶部');
     expect(handle.querySelector('svg')).not.toBeNull();
+    expect(resize.getAttribute('aria-label')).toBe('调整格式工具栏宽度');
+    expect(resize.getAttribute('title')).toBe('拖动调整工具栏宽度，双击恢复自适应');
+    expect(resize.querySelector('svg')).not.toBeNull();
     expect(wrap.classList.contains('floating')).toBe(false);
     expect(wrap.style.left).toBe('');
+    expect(wrap.style.width).toBe('');
   });
 
   it('drags from the handle into a clamped fixed position and persists it', () => {
@@ -170,5 +179,55 @@ describe('floating format toolbar', () => {
       );
     });
     expect(wrap.style.top).toBe('94px');
+  });
+});
+
+
+describe('format toolbar width resize', () => {
+  it('drags the right edge with the mouse, clamps and persists the width', () => {
+    const { wrap, resize } = mountToolbar();
+    pointer('pointerdown', resize, 10, 10);
+    pointer('pointermove', resize, 110, 10); // +100 from mocked 500px width
+    expect(wrap.style.width).toBe('600px');
+    pointer('pointerup', resize, 110, 10);
+    expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBe('600');
+
+    // Cannot shrink below the minimum usable width.
+    pointer('pointerdown', resize, 10, 10);
+    pointer('pointermove', resize, -500, 10);
+    expect(wrap.style.width).toBe(`${TOOLBAR_MIN_WIDTH}px`);
+    pointer('pointerup', resize, -500, 10);
+    expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBe(
+      String(TOOLBAR_MIN_WIDTH),
+    );
+  });
+
+  it('restores a saved width and double-click resets to auto width', () => {
+    window.localStorage.setItem(TOOLBAR_WIDTH_STORAGE_KEY, '540');
+    const { wrap, resize } = mountToolbar();
+    expect(wrap.style.width).toBe('540px');
+    flushSync(() => {
+      resize.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    });
+    expect(wrap.style.width).toBe('');
+    expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBeNull();
+  });
+
+  it('adjusts width with the arrow keys and ignores sub-threshold wiggles', () => {
+    const { wrap, resize } = mountToolbar();
+    pointer('pointerdown', resize, 10, 10);
+    pointer('pointermove', resize, 11, 10);
+    pointer('pointerup', resize, 11, 10);
+    expect(wrap.style.width).toBe('');
+    expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBeNull();
+
+    resize.focus();
+    flushSync(() => {
+      resize.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(wrap.style.width).toBe('516px'); // mocked wrap width 500 + 16
+    expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBe('516');
   });
 });

@@ -117,6 +117,42 @@
     height: 16px;
   }
 
+  /* Right-edge resize grip: drag with the mouse to choose the toolbar width
+     (the width no longer tracks the window automatically). */
+  .znote-toolbar-resize {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--color-text-subtle, var(--color-text-muted));
+    cursor: ew-resize;
+    touch-action: none;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
+  }
+
+  .znote-toolbar-resize:hover {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .znote-toolbar-resize:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: -2px;
+  }
+
+  .znote-toolbar-resize svg {
+    width: 14px;
+    height: 14px;
+  }
+
   /* Dragged state: viewport-fixed and clamped inside the editor column, with
      the popover elevation used by the other floating bars. */
   .znote-toolbar-wrap.floating {
@@ -162,10 +198,11 @@
   /* Right-edge fade, only while the wide bar actually scrolls. */
   .znote-toolbar-fade {
     position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
+    top: 3px;
+    right: 18px;
+    bottom: 3px;
     width: var(--space-6);
+    border-radius: var(--radius-control);
     pointer-events: none;
     background: linear-gradient(to right, transparent, var(--color-surface));
   }
@@ -182,12 +219,31 @@
     padding: 0 var(--space-2);
   }
 
+  /* Compact menu triggers are tighter and use a smaller fixed type size, so
+     labels like "更多" stay compact regardless of the toolbar width. */
+  .znote-toolbar.compact .znote-menu-trigger {
+    gap: 1px;
+    padding: 0 5px;
+    font-size: 12px;
+  }
+
+  /* Text and caret share the same centered inline-flex line as the icon
+     glyphs; the label is an explicit flex item (not an anonymous text box) so
+     every browser centers it on the same vertical midline. */
+  .znote-menu-label {
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+  }
+
   .znote-menu-trigger.open {
     background: var(--color-surface-muted);
     color: var(--color-text);
   }
 
   .znote-menu-caret {
+    display: inline-flex;
+    align-items: center;
     font-size: 0.7em;
     line-height: 1;
   }
