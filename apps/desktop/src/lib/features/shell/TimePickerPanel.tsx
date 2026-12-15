@@ -60,6 +60,14 @@ const CENTER = 94;
 const LABEL_RADIUS = 64;
 const DOT_RADIUS = 84;
 const HIT_RADIUS = 100;
+/** How long the selection dot takes to glide around the dial (ms). */
+const DOT_ANIMATION_MS = 200;
+
+/** Shortest signed angle from `from` to `to`, in (-180, 180]. */
+function shortestAngleDelta(from: number, to: number): number {
+  const raw = (((to - from) % 360) + 360) % 360;
+  return raw > 180 ? raw - 360 : raw;
+}
 
 export interface TimePickerPanelProps {
   /** Local 24-hour `HH:mm` time. */
@@ -96,6 +104,61 @@ export default function TimePickerPanel({
   const draggingRef = useRef(false);
   const dragModeRef = useRef<'hour' | 'minute'>('hour');
   const [indicator, setIndicator] = useState({ left: 0, top: 0, width: 0, height: 0 });
+
+  // The selection dot follows the dial's circle when the value changes by
+  // keyboard, stepper, a digit switch or a click; while dragging it tracks the
+  // pointer directly (no lag).
+  const dotTargetAngle = mode === 'hour' ? hour * 15 : minute * 6;
+  const [dotAngle, setDotAngle] = useState(dotTargetAngle);
+  const dotAngleRef = useRef(dotTargetAngle);
+  const dotRafRef = useRef<number | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    const from = dotAngleRef.current;
+    const to = dotTargetAngle;
+    const delta = shortestAngleDelta(from, to);
+    if (Math.abs(delta) < 0.01) return;
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (
+      draggingRef.current ||
+      reduced ||
+      typeof requestAnimationFrame !== 'function'
+    ) {
+      if (dotRafRef.current !== undefined) cancelAnimationFrame(dotRafRef.current);
+      dotRafRef.current = undefined;
+      dotAngleRef.current = to;
+      setDotAngle(to);
+      return;
+    }
+    if (dotRafRef.current !== undefined) cancelAnimationFrame(dotRafRef.current);
+    // Start the clock from the first animation frame's timestamp so the rAF
+    // clock and any test environment share one timebase.
+    let startTime: number | null = null;
+    const tick = (now: number) => {
+      if (startTime === null) startTime = now;
+      const t = Math.min(1, Math.max(0, (now - startTime) / DOT_ANIMATION_MS));
+      // Strong ease-out, matching the shared --ease-standard feel.
+      const eased = 1 - Math.pow(1 - t, 3);
+      const angle = t >= 1 ? to : from + delta * eased;
+      dotAngleRef.current = angle;
+      setDotAngle(angle);
+      if (t < 1) {
+        dotRafRef.current = requestAnimationFrame(tick);
+      } else {
+        dotRafRef.current = undefined;
+      }
+    };
+    dotRafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (dotRafRef.current !== undefined) {
+        cancelAnimationFrame(dotRafRef.current);
+        dotRafRef.current = undefined;
+      }
+    };
+  }, [dotTargetAngle]);
 
   // Slide the white active chip between the hour and minute boxes.
   useLayoutEffect(() => {
@@ -245,9 +308,11 @@ export default function TimePickerPanel({
     }
   }
 
-  const dotAngle = mode === 'hour' ? hour * 15 : minute * 6;
   const dot = dialPoint(dotAngle, DOT_RADIUS, CENTER, CENTER);
-  const labelCount = mode === 'hour' ? 24 : 12;
+  const labelValues =
+    mode === 'hour'
+      ? Array.from({ length: 8 }, (_, index) => index * 3)
+      : Array.from({ length: 12 }, (_, index) => index * 5);
   const indicatorStyle: CSSProperties = {
     width: `${indicator.width}px`,
     height: `${indicator.height}px`,
@@ -337,18 +402,17 @@ export default function TimePickerPanel({
         >
           <svg className="dtp-dial-svg" viewBox="0 0 188 188" aria-hidden="true" focusable="false">
             <circle cx={CENTER} cy={CENTER} r={92} fill="var(--color-surface-muted)" />
-            {Array.from({ length: labelCount }, (_, index) => {
-              const value = mode === 'hour' ? index : index * 5;
+            {labelValues.map((value, index) => {
               const selected = mode === 'hour' ? value === hour : value === minute;
               const angle = mode === 'hour' ? value * 15 : index * 30;
               const point = dialPoint(angle, LABEL_RADIUS, CENTER, CENTER);
               return (
                 <text
-                  key={index}
+                  key={value}
                   className={'dtp-dial-label' + (selected ? ' selected' : '')}
                   x={point.x}
                   y={point.y}
-                  fontSize={mode === 'hour' ? 10 : 12}
+                  fontSize={12}
                   fontWeight={selected ? 600 : undefined}
                   fill={selected ? 'var(--color-accent)' : 'var(--color-text-muted)'}
                   textAnchor="middle"

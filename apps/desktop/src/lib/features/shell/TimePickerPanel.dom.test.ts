@@ -241,14 +241,13 @@ describe('TimePickerPanel', () => {
     expect(background.getAttribute('r')).toBe('92');
     expect(background.getAttribute('fill')).toBe('var(--color-surface-muted)');
 
-    expect(labels(container)).toEqual(
-      Array.from({ length: 24 }, (_, index) => String(index)),
-    );
+    // Hour labels are every 3 hours so the dial stays airy.
+    expect(labels(container)).toEqual(['0', '3', '6', '9', '12', '15', '18', '21']);
     const selectedLabel = slider.querySelector('.dtp-dial-label.selected')!;
     expect(selectedLabel.textContent).toBe('21');
     expect(selectedLabel.getAttribute('fill')).toBe('var(--color-accent)');
     expect(selectedLabel.getAttribute('font-weight')).toBe('600');
-    expect(selectedLabel.getAttribute('font-size')).toBe('10');
+    expect(selectedLabel.getAttribute('font-size')).toBe('12');
 
     const valueText = slider.querySelector('.dtp-dial-value')!;
     expect(valueText.textContent).toBe('21');
@@ -268,7 +267,7 @@ describe('TimePickerPanel', () => {
     expect(dot.getAttribute('fill')).toBe('var(--color-accent)');
   });
 
-  it('switches to the minute dial when the minute digit is clicked', () => {
+  it('switches to the minute dial when the minute digit is clicked', async () => {
     const { container } = mount({ initialTime: '21:38' });
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-minute')!.click());
 
@@ -304,14 +303,18 @@ describe('TimePickerPanel', () => {
 
     const dot = slider.querySelector('.dtp-dial-dot')!;
     const expected = dialPoint(38 * 6, 84, 94, 94);
-    expect(Number(dot.getAttribute('cx'))).toBeCloseTo(expected.x, 5);
-    expect(Number(dot.getAttribute('cy'))).toBeCloseTo(expected.y, 5);
+    // The dot glides around the dial circle to the new angle.
+    await vi.waitFor(() => {
+      expect(Number(dot.getAttribute('cx'))).toBeCloseTo(expected.x, 5);
+      expect(Number(dot.getAttribute('cy'))).toBeCloseTo(expected.y, 5);
+    });
 
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-minute')!.click());
     expect(dial(container).classList.contains('is-minute')).toBe(true);
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-hour')!.click());
     expect(dial(container).classList.contains('is-hour')).toBe(true);
-    expect(labels(container)[23]).toBe('23');
+    expect(labels(container).length).toBe(8);
+    expect(labels(container)[7]).toBe('21');
 
     // A multiple-of-five minute highlights its matching label.
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-minute')!.click());
@@ -319,6 +322,14 @@ describe('TimePickerPanel', () => {
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-step-inc')!.click());
     expect(labels(container).length).toBe(12);
     expect(panel(container).querySelector('.dtp-dial-label.selected')?.textContent).toBe('40');
+
+    // A non-multiple-of-3 hour highlights no label (the centre value + dot
+    // still show the exact hour).
+    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-hour')!.click());
+    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-step-inc')!.click());
+    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-step-inc')!.click());
+    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('23');
+    expect(panel(container).querySelector('.dtp-dial-label.selected')).toBeNull();
   });
 
   it('slides the active digit indicator between the hour and minute boxes', () => {
