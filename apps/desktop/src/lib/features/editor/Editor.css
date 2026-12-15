@@ -117,40 +117,45 @@
     height: 16px;
   }
 
-  /* Right-edge resize grip: drag with the mouse to choose the toolbar width
-     (the width no longer tracks the window automatically). */
+  /* Invisible right-edge resize strip — the same interaction as the reading
+     width grips: a line appears only on hover/focus/drag, no permanent icon. */
   .znote-toolbar-resize {
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 14px;
-    height: 28px;
-    padding: 0;
-    border: 0;
-    border-radius: 6px;
+    position: absolute;
+    top: -3px;
+    right: 0;
+    bottom: -3px;
+    z-index: 2;
+    display: flex;
+    align-items: stretch;
+    justify-content: flex-end;
+    width: 16px;
     background: transparent;
-    color: var(--color-text-subtle, var(--color-text-muted));
-    cursor: ew-resize;
+    cursor: col-resize;
     touch-action: none;
-    transition:
-      background-color var(--duration-fast) var(--ease-standard),
-      color var(--duration-fast) var(--ease-standard);
   }
 
-  .znote-toolbar-resize:hover {
-    background: var(--color-surface-muted);
-    color: var(--color-text);
+  .znote-toolbar-resize::before {
+    content: '';
+    width: 1px;
+    margin-right: 3px;
+    border-radius: 1px;
+    background: transparent;
+    transition: background-color var(--duration-fast) var(--ease-standard);
+  }
+
+  .znote-toolbar-resize:is(:hover, :focus-visible, [data-dragging])::before {
+    width: 2px;
+    background: var(--color-border-strong);
+  }
+
+  .znote-toolbar-resize[data-dragging]::before {
+    background: var(--color-accent);
   }
 
   .znote-toolbar-resize:focus-visible {
     outline: var(--focus-ring-width) solid var(--color-focus-ring);
-    outline-offset: -2px;
-  }
-
-  .znote-toolbar-resize svg {
-    width: 14px;
-    height: 14px;
+    outline-offset: calc(-1 * var(--focus-ring-width));
+    border-radius: 8px;
   }
 
   /* Dragged state: viewport-fixed and clamped inside the editor column, with
@@ -167,12 +172,71 @@
     max-width: calc(100vw - 16px);
   }
 
+  /* Vertical icon bar: dragged downward from the right edge. The move handle
+     rotates to a horizontal grip at the top; groups stack with separators and
+     any tools that do not fit collapse into the bottom "更多" trigger. */
+  .znote-toolbar-wrap.vertical,
+  .editor-header-toolbar-slot .znote-toolbar-wrap.vertical {
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    width: auto;
+    max-width: none;
+    padding: 3px;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-toolbar-handle {
+    width: 28px;
+    height: 14px;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-toolbar-handle svg {
+    width: 16px;
+    height: 16px;
+    transform: rotate(90deg);
+  }
+
+  .znote-toolbar-wrap.vertical .znote-toolbar,
+  .editor-header-toolbar-slot .znote-toolbar-wrap.vertical .znote-toolbar {
+    flex: 0 1 auto;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow: visible;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-tool-group {
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-tool-group + .znote-tool-group {
+    padding-inline-start: 0;
+    padding-top: 3px;
+    border-inline-start: 0;
+    border-top: var(--border-width) solid var(--color-border);
+  }
+
+  .znote-toolbar-wrap.vertical .znote-tool {
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+
+  .znote-toolbar-wrap.vertical .znote-toolbar-overflow svg {
+    transform: rotate(90deg);
+  }
+
   .znote-toolbar {
     display: flex;
     flex: 1 1 auto;
     min-width: 0;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
+    overflow: hidden;
     align-items: center;
     gap: var(--space-1);
     /* N91 left-line alignment: the first icon sits --space-2 (8px) inside its
@@ -193,18 +257,6 @@
     overflow: visible;
     flex-wrap: wrap;
     row-gap: var(--space-1);
-  }
-
-  /* Right-edge fade, only while the wide bar actually scrolls. */
-  .znote-toolbar-fade {
-    position: absolute;
-    top: 3px;
-    right: 18px;
-    bottom: 3px;
-    width: var(--space-6);
-    border-radius: var(--radius-control);
-    pointer-events: none;
-    background: linear-gradient(to right, transparent, var(--color-surface));
   }
 
   .znote-menu {
@@ -346,6 +398,11 @@
   .znote-tool:not(:disabled):hover {
     background: var(--color-surface-muted);
     color: var(--color-text);
+  }
+
+  .znote-toolbar-overflow.open {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
   }
 
   .znote-tool:focus-visible {

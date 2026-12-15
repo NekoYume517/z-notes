@@ -110,7 +110,7 @@ describe('editor format toolbar portal', () => {
     expect(observer.observed).toContain(slot);
   });
 
-  it('switches to compact menus and overflow fade based on the toolbar width', () => {
+  it('collapses trailing tools into a context-menu-styled overflow popup when the host is narrow', () => {
     globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
     const target = document.createElement('div');
     const slot = document.createElement('div');
@@ -126,26 +126,31 @@ describe('editor format toolbar portal', () => {
     );
 
     const toolbar = slot.querySelector<HTMLElement>('[aria-label="格式工具栏"]')!;
-    expect(toolbar.classList.contains('compact')).toBe(false);
+    expect(toolbar.querySelector('[aria-label="更多工具"]')).toBeNull();
+    expect(toolbar.querySelector('[data-role="attachment"]')).not.toBeNull();
     const observer = FakeResizeObserver.instances[0];
 
-    // Narrow header slot: compact menus replace the overflowing full row.
-    setWidths(toolbar, 420, 620);
+    // Narrow host: the trailing tools collapse into the "更多" trigger.
+    setWidths(slot, 360, 360);
     flushSync(() => observer.trigger());
-    expect(toolbar.classList.contains('compact')).toBe(true);
-    expect(toolbar.querySelector('[data-menu="style"]')).not.toBeNull();
-    expect(toolbar.querySelector('[data-menu="more"]')).not.toBeNull();
-    expect(slot.querySelector('.znote-toolbar-fade')).toBeNull();
+    const trigger = toolbar.querySelector<HTMLButtonElement>('[aria-label="更多工具"]');
+    expect(trigger).not.toBeNull();
+    expect(toolbar.querySelector('[data-role="undo"]')).not.toBeNull();
+    expect(toolbar.querySelector('[data-role="attachment"]')).toBeNull();
 
-    // Wide but still overflowing (e.g. collaborative extras): full row + fade.
-    setWidths(toolbar, 680, 760);
-    flushSync(() => observer.trigger());
-    expect(toolbar.classList.contains('compact')).toBe(false);
-    expect(slot.querySelector('.znote-toolbar-fade')).not.toBeNull();
+    flushSync(() => trigger?.click());
+    const menu = document.querySelector<HTMLElement>('.znote-toolbar-overflow-menu');
+    expect(menu).not.toBeNull();
+    expect(menu?.classList.contains('znote-context-menu')).toBe(true);
+    expect(menu?.textContent).toContain('附件');
+    expect(menu?.querySelectorAll('.znote-context-menu-item-vertical').length).toBeGreaterThan(0);
+    flushSync(() => menu?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(document.querySelector('.znote-toolbar-overflow-menu')).toBeNull();
 
-    // Wide enough to fit: no fade.
-    setWidths(toolbar, 680, 680);
+    // Wide again: every tool is back and the overflow trigger disappears.
+    setWidths(slot, 700, 700);
     flushSync(() => observer.trigger());
-    expect(slot.querySelector('.znote-toolbar-fade')).toBeNull();
+    expect(toolbar.querySelector('[aria-label="更多工具"]')).toBeNull();
+    expect(toolbar.querySelector('[data-role="attachment"]')).not.toBeNull();
   });
 });

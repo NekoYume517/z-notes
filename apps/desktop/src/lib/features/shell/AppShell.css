@@ -583,6 +583,11 @@
     box-shadow: var(--shadow-popover);
   }
 
+  .editor-header-toolbar-slot .znote-toolbar-wrap.vertical {
+    padding: 3px;
+    max-width: none;
+  }
+
   .editor-header-toolbar-slot .znote-toolbar {
     flex: 1 1 auto;
     min-width: 0;

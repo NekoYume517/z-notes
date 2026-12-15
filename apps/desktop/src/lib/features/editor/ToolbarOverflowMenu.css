@@ -1,0 +1,5 @@
+/* The overflow popup reuses the editor context-menu classes for its panel,
+   rows, checked state and reveal animation; only its anchor differs. */
+.znote-toolbar-overflow-menu {
+  z-index: var(--z-modal);
+}

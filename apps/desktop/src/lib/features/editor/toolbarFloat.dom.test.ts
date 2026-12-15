@@ -27,6 +27,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import Editor from './Editor';
 import {
   TOOLBAR_MIN_WIDTH,
+  TOOLBAR_ORIENTATION_STORAGE_KEY,
   TOOLBAR_POSITION_STORAGE_KEY,
   TOOLBAR_WIDTH_STORAGE_KEY,
 } from './toolbarPosition';
@@ -94,15 +95,20 @@ function pointer(type: string, target: Element, x: number, y: number): void {
 }
 
 describe('floating format toolbar', () => {
-  it('docks at the top by default with visible left and right grip handles', () => {
+  it('docks at the top by default with a move grip and an invisible right resize edge', () => {
     const { wrap, handle, resize } = mountToolbar();
     expect(handle.getAttribute('aria-label')).toBe('移动格式工具栏');
     expect(handle.getAttribute('title')).toBe('拖动移动工具栏，双击回到顶部');
     expect(handle.querySelector('svg')).not.toBeNull();
+    expect(resize.tagName).toBe('DIV');
+    expect(resize.getAttribute('role')).toBe('separator');
     expect(resize.getAttribute('aria-label')).toBe('调整格式工具栏宽度');
-    expect(resize.getAttribute('title')).toBe('拖动调整工具栏宽度，双击恢复自适应');
-    expect(resize.querySelector('svg')).not.toBeNull();
+    expect(resize.getAttribute('title')).toBe(
+      '左右拖动调整宽度，向下拖动切换竖排，双击恢复自适应',
+    );
+    expect(resize.querySelector('svg')).toBeNull();
     expect(wrap.classList.contains('floating')).toBe(false);
+    expect(wrap.classList.contains('vertical')).toBe(false);
     expect(wrap.style.left).toBe('');
     expect(wrap.style.width).toBe('');
   });
@@ -229,5 +235,26 @@ describe('format toolbar width resize', () => {
     });
     expect(wrap.style.width).toBe('516px'); // mocked wrap width 500 + 16
     expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBe('516');
+  });
+});
+
+
+describe('format toolbar vertical mode', () => {
+  it('turns into a vertical icon bar when the right edge is dragged down, and back on drag up', async () => {
+    const { wrap, resize } = mountToolbar();
+    pointer('pointerdown', resize, 10, 10);
+    pointer('pointermove', resize, 10, 80); // dy = +70, mostly vertical
+    await Promise.all([new Promise((r) => setTimeout(r, 0)), new Promise((r) => setTimeout(r, 0))]);
+    expect(wrap.classList.contains('vertical')).toBe(true);
+    expect(wrap.classList.contains('floating')).toBe(true);
+    expect(window.localStorage.getItem(TOOLBAR_ORIENTATION_STORAGE_KEY)).toBe('vertical');
+    pointer('pointerup', resize, 10, 80);
+
+    pointer('pointerdown', resize, 10, 10);
+    pointer('pointermove', resize, 10, -80); // dy = -90, drag up restores horizontal
+    await Promise.all([new Promise((r) => setTimeout(r, 0)), new Promise((r) => setTimeout(r, 0))]);
+    expect(wrap.classList.contains('vertical')).toBe(false);
+    expect(window.localStorage.getItem(TOOLBAR_ORIENTATION_STORAGE_KEY)).toBe('horizontal');
+    pointer('pointerup', resize, 10, -80);
   });
 });

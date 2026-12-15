@@ -37,6 +37,13 @@ export const TOOLBAR_POSITION_STORAGE_KEY = 'znotes.formatToolbar.position';
 /** localStorage key for a user-chosen toolbar width (absent = auto width). */
 export const TOOLBAR_WIDTH_STORAGE_KEY = 'znotes.formatToolbar.width';
 
+/** localStorage key for the toolbar orientation (absent = horizontal). */
+export const TOOLBAR_ORIENTATION_STORAGE_KEY = 'znotes.formatToolbar.orientation';
+
+/** Horizontal bar by default; dragging the right edge downward flips it to a
+ * vertical icon bar (dragging upward or double-clicking returns horizontal). */
+export type ToolbarOrientation = 'horizontal' | 'vertical';
+
 /** Minimum gap between the floating bar and the editor column edges. */
 export const TOOLBAR_EDGE_MARGIN = 8;
 
@@ -83,6 +90,36 @@ export function clampToolbarWidth(width: number, maxWidth = TOOLBAR_MAX_WIDTH): 
   const ceiling = Math.max(TOOLBAR_MIN_WIDTH, Math.floor(maxWidth));
   if (!Number.isFinite(width)) return TOOLBAR_MIN_WIDTH;
   return Math.round(Math.min(Math.max(width, TOOLBAR_MIN_WIDTH), ceiling));
+}
+
+/** Parse a persisted orientation; anything unknown means horizontal. */
+export function parseToolbarOrientation(raw: string | null | undefined): ToolbarOrientation {
+  return raw === 'vertical' ? 'vertical' : 'horizontal';
+}
+
+/** Read the remembered orientation; storage errors degrade to horizontal. */
+export function readToolbarOrientation(
+  storage: ToolbarPositionStorage | null | undefined,
+): ToolbarOrientation {
+  if (!storage) return 'horizontal';
+  try {
+    return parseToolbarOrientation(storage.getItem(TOOLBAR_ORIENTATION_STORAGE_KEY));
+  } catch {
+    return 'horizontal';
+  }
+}
+
+/** Persist the chosen orientation. */
+export function writeToolbarOrientation(
+  storage: ToolbarPositionStorage | null | undefined,
+  orientation: ToolbarOrientation,
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(TOOLBAR_ORIENTATION_STORAGE_KEY, orientation);
+  } catch {
+    // Private mode / full quota: the flip still works for this session.
+  }
 }
 
 /** Parse a persisted width, returning `null` for anything invalid. */

@@ -135,13 +135,18 @@ import {
   TOOLBAR_MAX_WIDTH,
   clampToolbarPosition,
   clampToolbarWidth,
+  readToolbarOrientation,
   readToolbarPosition,
   readToolbarWidth,
+  writeToolbarOrientation,
   writeToolbarPosition,
   writeToolbarWidth,
   type ToolbarBounds,
+  type ToolbarOrientation,
   type ToolbarPosition,
 } from './toolbarPosition';
+import { planToolbarOverflow } from './toolbarOverflow';
+import ToolbarOverflowMenu from './ToolbarOverflowMenu';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
 import { CollabSession, type CollabRoomConfig } from '../collab/collabSession';
@@ -360,24 +365,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let notice: ImportNotice | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
-  /* ------------------------------------------------------------------------ *
-   * Responsive format bar (N91 rework).
-   *
-   * The full row of 18 tools needs ~554px; on a narrow editor column it would
-   * overflow with several buttons silently cut off. Below the breakpoint the
-   * headings and the low-frequency insert actions move into explicit menus
-   * ("文本样式" / "列表" / "更多") so the primary formatting stays on screen and
-   * nothing is hidden without an entry. The threshold is checked against the
-   * *editor column* width (not the viewport): the column is what the toolbar
-   * actually has to fit in, and it shrinks when the detail drawer opens.
-   * A zero/unknown width (e.g. jsdom before layout) keeps the full row, so the
-   * component's default DOM is unchanged for tests and screen readers.
-   * ------------------------------------------------------------------------ */
-  const COMPACT_TOOLBAR_BREAKPOINT = 520;
-  let compactTools = false;
-  let toolbarScrollable = false;
-  let openMenu: 'style' | 'list' | 'more' | null = null;
-  let toolbarEl: HTMLElement | undefined;
   let toolbarObserver: ResizeObserver | undefined;
   /** External host the toolbar is portaled into (`toolbarSlot` prop). */
   let toolbarSlotEl: HTMLElement | null = props.toolbarSlot ?? null;
@@ -414,13 +401,17 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let toolbarClampFrame: number | undefined;
   /** User-chosen toolbar width (px); null = auto/content width. */
   let toolbarWidth: number | null = readToolbarWidth(toolbarStorage());
+  let toolbarOrientation: ToolbarOrientation = readToolbarOrientation(toolbarStorage());
   let toolbarResize: {
     pointerId: number | undefined;
     startX: number;
+    startY: number;
     startWidth: number;
     maxWidth: number;
     moved: boolean;
   } | null = null;
+  let toolbarOverflowOpen = false;
+  let toolbarOverflowAnchor: DOMRect | null = null;
 
   function toolbarHostBounds(): ToolbarBounds | null {
     const host = (rootEl?.closest('.editor-column') as HTMLElement | null) ?? rootEl;
@@ -560,46 +551,43 @@ function createEditorSession(props: Props, invalidate: () => void) {
     persistToolbarPosition(null);
     publish();
   }
-  function startToolbarResize(event: ReactPointerEvent<HTMLButtonElement>): void {
-    if (event.button !== 0) return;
-    const wrap = toolbarWrapEl;
-    if (!wrap) return;
-    event.preventDefault();
-    const rect = wrap.getBoundingClientRect();
-    toolbarResize = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startWidth: rect.width,
-      maxWidth: toolbarMaxWidthForResize(toolbarLeftForResize(rect.left)),
-      moved: false,
-    };
-    if (typeof event.currentTarget.setPointerCapture === 'function') {
-      try {
-        event.currentTarget.setPointerCapture(event.pointerId);
-      } catch {
-        // Pointer capture is best-effort (synthetic events / unsupported host).
+  function closeToolbarOverflow(): void {
+    if (!toolbarOverflowOpen) return;
+    toolbarOverflowOpen = false;
+    toolbarOverflowAnchor = null;
+    publish();
+  }
+  function scheduleToolbarLayout(): void {
+    if (typeof requestAnimationFrame !== 'function') return;
+    requestAnimationFrame(() => {
+      clampFloatingToolbar();
+      publish();
+    });
+  }
+  function setToolbarOrientation(next: ToolbarOrientation): void {
+    if (next === toolbarOrientation) return;
+    toolbarOverflowOpen = false;
+    toolbarOverflowAnchor = null;
+    toolbarResize = null;
+    toolbarOrientation = next;
+    writeToolbarOrientation(toolbarStorage(), next);
+    if (next === 'vertical' && !toolbarPosition) {
+      // A vertical bar overlays the editor instead of stretching the header.
+      const rect = toolbarWrapEl?.getBoundingClientRect();
+      if (rect) {
+        toolbarPosition = clampToolbarPoint(
+          { left: rect.left, top: rect.top },
+          Math.min(rect.width, 48),
+          rect.height,
+        );
+        persistToolbarPosition(toolbarPosition);
       }
     }
+    publish();
+    scheduleToolbarLayout();
   }
-  function moveToolbarResize(event: ReactPointerEvent<HTMLButtonElement>): void {
-    const resize = toolbarResize;
-    if (!resize || resize.pointerId !== event.pointerId) return;
-    const dx = event.clientX - resize.startX;
-    if (!resize.moved && Math.abs(dx) < 3) return;
-    resize.moved = true;
-    const width = clampToolbarWidth(resize.startWidth + dx, resize.maxWidth);
-    if (width === toolbarWidth) return;
-    toolbarWidth = width;
-    // Resize imperatively so the edge tracks the pointer without waiting for a
-    // React render; layout (compact menus / scroll fade) follows immediately.
-    const wrap = toolbarWrapEl;
-    if (wrap) wrap.style.width = `${width}px`;
-    updateToolbarMetrics();
-  }
-  function endToolbarResize(event: ReactPointerEvent<HTMLButtonElement>): void {
-    const resize = toolbarResize;
-    if (!resize || resize.pointerId !== event.pointerId) return;
-    toolbarResize = null;
+  function releaseToolbarPointer(event: ReactPointerEvent<HTMLElement>): void {
+    delete event.currentTarget.dataset.dragging;
     if (typeof event.currentTarget.hasPointerCapture === 'function') {
       try {
         if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -609,20 +597,92 @@ function createEditorSession(props: Props, invalidate: () => void) {
         // The capture may already be gone after a cancelled pointer.
       }
     }
+  }
+  function startToolbarResize(event: ReactPointerEvent<HTMLElement>): void {
+    if (event.button !== 0) return;
+    const wrap = toolbarWrapEl;
+    if (!wrap) return;
+    event.preventDefault();
+    const rect = wrap.getBoundingClientRect();
+    toolbarResize = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startWidth: rect.width,
+      maxWidth: toolbarMaxWidthForResize(toolbarLeftForResize(rect.left)),
+      moved: false,
+    };
+    event.currentTarget.dataset.dragging = 'true';
+    if (typeof event.currentTarget.setPointerCapture === 'function') {
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Pointer capture is best-effort (synthetic events / unsupported host).
+      }
+    }
+  }
+  function moveToolbarResize(event: ReactPointerEvent<HTMLElement>): void {
+    const resize = toolbarResize;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    const dx = event.clientX - resize.startX;
+    const dy = event.clientY - resize.startY;
+    // A mostly-vertical drag flips the bar between horizontal and vertical
+    // icon-menu layouts; horizontal drags adjust the width.
+    if (toolbarOrientation === 'horizontal' && dy > 36 && dy > Math.abs(dx) * 1.4) {
+      releaseToolbarPointer(event);
+      setToolbarOrientation('vertical');
+      return;
+    }
+    if (toolbarOrientation === 'vertical' && dy < -36 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+      releaseToolbarPointer(event);
+      setToolbarOrientation('horizontal');
+      return;
+    }
+    if (toolbarOrientation === 'vertical') return;
+    if (!resize.moved && Math.abs(dx) < 3) return;
+    resize.moved = true;
+    const width = clampToolbarWidth(resize.startWidth + dx, resize.maxWidth);
+    if (width === toolbarWidth) return;
+    toolbarWidth = width;
+    toolbarOverflowOpen = false;
+    toolbarOverflowAnchor = null;
+    const wrap = toolbarWrapEl;
+    if (wrap) wrap.style.width = `${width}px`;
+    publish();
+  }
+  function endToolbarResize(event: ReactPointerEvent<HTMLElement>): void {
+    const resize = toolbarResize;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    toolbarResize = null;
+    releaseToolbarPointer(event);
     if (resize.moved && toolbarWidth !== null) {
       persistToolbarWidth(toolbarWidth);
-      updateToolbarMetrics();
       publish();
     }
   }
   function resetToolbarWidth(): void {
     toolbarResize = null;
     toolbarWidth = null;
+    toolbarOverflowOpen = false;
+    toolbarOverflowAnchor = null;
     persistToolbarWidth(null);
-    updateToolbarMetrics();
     publish();
   }
-  function handleToolbarResizeKeydown(event: ReactKeyboardEvent<HTMLButtonElement>): void {
+  function handleToolbarReset(): void {
+    if (toolbarOrientation === 'vertical') {
+      setToolbarOrientation('horizontal');
+    } else {
+      resetToolbarWidth();
+    }
+  }
+  function handleToolbarResizeKeydown(event: ReactKeyboardEvent<HTMLElement>): void {
+    if (toolbarOrientation === 'vertical') {
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setToolbarOrientation('horizontal');
+      }
+      return;
+    }
     const step = event.shiftKey ? 48 : 16;
     let delta = 0;
     if (event.key === 'ArrowLeft') delta = -step;
@@ -636,8 +696,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const width = clampToolbarWidth((toolbarWidth ?? rect.width) + delta, maxWidth);
     if (width === toolbarWidth) return;
     toolbarWidth = width;
+    toolbarOverflowOpen = false;
+    toolbarOverflowAnchor = null;
     persistToolbarWidth(width);
-    updateToolbarMetrics();
     publish();
   }
   function handleToolbarHandleKeydown(event: ReactKeyboardEvent<HTMLButtonElement>): void {
@@ -679,52 +740,33 @@ function createEditorSession(props: Props, invalidate: () => void) {
     observedToolbarSlot = toolbarSlotEl;
   }
 
-  /** The tools moved into the compact menus (order is the menu order). */
-  const COMPACT_MENUS: ReadonlyArray<{
-    id: 'style' | 'list' | 'more';
-    label: string;
-    icon: IconName;
-    keys: readonly IconName[];
-  }> = [
-    { id: 'style', label: '文本样式', icon: 'h1', keys: ['h1', 'h2', 'h3', 'codeblock', 'quote'] },
-    { id: 'list', label: '列表', icon: 'bullet', keys: ['ordered', 'bullet', 'task'] },
-    { id: 'more', label: '更多', icon: 'more', keys: ['table', 'hr', 'link', 'attachment'] },
-  ];
-  /** Tools that stay directly on the compact bar (the reading/typing core). */
-  const COMPACT_INLINE: readonly IconName[] = ['undo', 'redo', 'bold', 'italic', 'strike', 'inlinecode'];
-  function updateToolbarMetrics() {
-    // When the bar is portaled into the header slot, the editor column is
-    // wider than the bar's real container (reading-width header minus the "…"
-    // button), so measure the toolbar itself first and fall back to the
-    // editor column only while the toolbar has not laid out yet.
-    // The floating bar is sized to its content, so measuring the bar itself
-    // would always report a narrow width and switch it to compact menus. Use
-    // the host slot (or the editor column when inline) as the available width.
-    const availableWidth =
+  /**
+   * Space available to tool groups along the main axis (content box, excluding
+   * the toolbar's own padding and move handle). 0 means "not measured yet":
+   * every tool stays visible (jsdom / first paint).
+   */
+  function toolbarAvailableLength(): number {
+    if (toolbarOrientation === 'vertical') {
+      const host = toolbarHostBounds();
+      if (!host) return 0;
+      const top = toolbarPosition?.top ?? host.top;
+      return host.bottom - TOOLBAR_EDGE_MARGIN - top - 24;
+    }
+    const slotWidth =
       (toolbarSlotEl?.clientWidth ?? 0) > 0
         ? toolbarSlotEl!.clientWidth
         : (rootEl?.clientWidth ?? 0) > 0
           ? rootEl!.clientWidth
-          : (toolbarEl?.clientWidth ?? 0);
-    // Once the user drags the right edge, the chosen width (not the window
-    // width) drives the compact-vs-full layout; otherwise use the available
-    // header width as before.
-    const width = toolbarWidth ?? availableWidth;
-    const compact = width > 0 && width < COMPACT_TOOLBAR_BREAKPOINT;
-    const scrollable = !!toolbarEl && toolbarEl.scrollWidth > toolbarEl.clientWidth + 1;
-    if (compact === compactTools && scrollable === toolbarScrollable) return;
-    compactTools = compact;
-    toolbarScrollable = scrollable;
-    publish();
-  }
-  function toggleMenu(id: 'style' | 'list' | 'more'): void {
-    openMenu = openMenu === id ? null : id;
-    publish();
-  }
-
-  function closeMenus(): void {
-    openMenu = null;
-    publish();
+          : 0;
+    const wrapWidth =
+      toolbarWidth ??
+      (toolbarPosition
+        ? typeof window !== 'undefined'
+          ? window.innerWidth - 16
+          : slotWidth
+        : slotWidth);
+    if (wrapWidth <= 0) return 0;
+    return Math.max(0, wrapWidth - 26);
   }
   let linkRequest: { config: ResolvedPromptConfig; resolve: (values: string[] | null) => void } | null = null;
   function askPrompt(config: PromptDialogConfig): Promise<string[] | null> {
@@ -1041,7 +1083,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const y = Number.isFinite(event.clientY) ? event.clientY : 0;
 
     // Opening the context menu dismisses the other transient popups/cards.
-    if (openMenu !== null) openMenu = null;
+    if (toolbarOverflowOpen) {
+      toolbarOverflowOpen = false;
+      toolbarOverflowAnchor = null;
+    }
     if (linkMenu.open) linkController?.close();
     if (tagMenu.open) tagController?.close();
     if (slashMenu.open) slashController?.close();
@@ -1733,7 +1778,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
         target.closest('.znote-menu') !== null ||
         target.closest('.znote-context-menu') !== null);
     if (inMenu) return;
-    if (openMenu !== null) closeMenus();
     if (linkMenu.open) linkController?.close();
     if (tagMenu.open) tagController?.close();
     if (slashMenu.open) slashController?.close();
@@ -1839,13 +1883,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
     },
   ];
 
-  /** Fast lookup for one tool by its icon key (used by the compact menus). */
-  const TOOL_BY_KEY: ReadonlyMap<IconName, ToolbarItem> = new Map(
-    toolbarGroups.flatMap((group) => group.items.map((item) => [item.key, item] as const)),
-  );
-  function toolByKey(key: IconName): ToolbarItem | undefined {
-    return TOOL_BY_KEY.get(key);
-  }
   function onlinePeople(): string {
     return collabPresence.length ? presenceSummary(collabPresence) : '';
   }
@@ -2272,14 +2309,22 @@ function createEditorSession(props: Props, invalidate: () => void) {
     refresh(startState);
     viewReady = true;
 
-    // N91: measure the editor column so the format bar can switch between the
-    // full row and the compact menus, and keep the overflow fade honest.
-    void updateToolbarMetrics();
+    if (toolbarOrientation === 'vertical' && !toolbarPosition) {
+      const rect = toolbarWrapEl?.getBoundingClientRect();
+      if (rect && rect.width > 0) {
+        toolbarPosition = clampToolbarPoint(
+          { left: rect.left, top: rect.top },
+          Math.min(rect.width, 48),
+          rect.height,
+        );
+        persistToolbarPosition(toolbarPosition);
+      }
+    }
     scheduleFloatingClamp();
     if (typeof ResizeObserver !== 'undefined' && rootEl) {
       toolbarObserver = new ResizeObserver(() => {
-        void updateToolbarMetrics();
-        scheduleFloatingClamp();
+        clampFloatingToolbar();
+        publish();
       });
       observeToolbarTargets();
     }
@@ -2379,6 +2424,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       observedToolbarSlot = null;
       toolbarDrag = null;
       toolbarResize = null;
+      toolbarOverflowOpen = false;
+      toolbarOverflowAnchor = null;
       toolbarWrapEl = undefined;
       if (toolbarClampFrame !== undefined) {
         cancelAnimationFrame(toolbarClampFrame);
@@ -2426,8 +2473,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     toolbarSlotEl = nextToolbarSlot;
     if (toolbarObserver && observedToolbarSlot !== nextToolbarSlot) {
       observeToolbarTargets();
+      publish();
     }
-    updateToolbarMetrics();
     const config = next.collab ?? null;
     const key = roomKeyOf(config);
     if (!viewReady) return;
@@ -2448,82 +2495,81 @@ function createEditorSession(props: Props, invalidate: () => void) {
       collabStateValue === 'offline' || collabStateValue === 'connecting'
         ? '重连中…'
         : collabStateLabel(collabStateValue);
-    const scrollable = toolbarScrollable && !compactTools;
-    function tool(item: ToolbarItem | undefined, menu = false) {
+    function tool(item: ToolbarItem | undefined) {
       if (!item) return null;
       const pressed = item.active?.() === true;
       return (
         <button
           type="button"
           key={item.key}
-          className={(menu ? 'znote-menu-item' : 'znote-tool') + (pressed ? ' pressed' : '')}
+          className={'znote-tool' + (pressed ? ' pressed' : '')}
           data-role={item.key}
           aria-label={item.label}
           title={item.label}
-          role={menu ? 'menuitem' : undefined}
-          aria-pressed={item.active && !menu ? pressed : undefined}
+          aria-pressed={item.active ? pressed : undefined}
           disabled={readonly}
-          onClick={() => {
-            item.run();
-            if (menu) closeMenus();
-          }}
+          onClick={() => item.run()}
         >
-          {menu ? (
-            <>
-              <span className="znote-menu-item-icon">
-                <Glyph name={item.key} />
-              </span>
-              <span>{item.label}</span>
-            </>
-          ) : (
-            <Glyph name={item.key} />
-          )}
+          <Glyph name={item.key} />
         </button>
       );
     }
-    function comments(menu: boolean) {
+    function comments() {
       if (!collabSession) return null;
-      const style = menu ? 'znote-menu-item' : 'znote-tool';
       return (
         <>
           {collabCanComment && (
             <button
               type="button"
-              className={style}
+              className="znote-tool"
               data-role="comment-add"
               aria-label="添加评论"
               title="添加评论"
-              role={menu ? 'menuitem' : undefined}
-              onClick={() => {
-                void addCommentAtSelection();
-                closeMenus();
-              }}
+              onClick={() => void addCommentAtSelection()}
             >
               <Glyph name="comment-add" />
-              {menu && '添加评论'}
             </button>
           )}
           <button
             type="button"
-            className={style + ' collab-toggle' + (collabPanelOpen ? ' pressed' : '')}
+            className={'znote-tool collab-toggle' + (collabPanelOpen ? ' pressed' : '')}
             data-role="comment"
             aria-label="评论"
             title="评论"
-            role={menu ? 'menuitemcheckbox' : undefined}
-            aria-pressed={menu ? undefined : collabPanelOpen}
-            aria-checked={menu ? collabPanelOpen : undefined}
-            onClick={() => {
-              toggleCommentPanel();
-              closeMenus();
-            }}
+            aria-pressed={collabPanelOpen}
+            onClick={toggleCommentPanel}
           >
             <Glyph name="comment" />
-            {menu && '评论'}
             {!!collabThreads.length && <span className="comment-count">{collabThreads.length}</span>}
           </button>
         </>
       );
     }
+    const toolbarCommentCount = collabSession ? (collabCanComment ? 2 : 1) : 0;
+    const toolbarCommentReserve =
+      toolbarCommentCount > 0
+        ? toolbarCommentCount * 28 + (toolbarOrientation === 'vertical' ? 8 : 9)
+        : 0;
+    const toolbarAvailable = toolbarAvailableLength();
+    const toolbarPlan = planToolbarOverflow(
+      toolbarGroups,
+      toolbarOrientation,
+      toolbarAvailable > 0 ? Math.max(1, toolbarAvailable - toolbarCommentReserve) : 0,
+    );
+    const hiddenToolbarItems = toolbarPlan.hiddenGroups.flatMap((group) => group.items);
+    const hasHiddenTools = hiddenToolbarItems.length > 0;
+    if (!hasHiddenTools && toolbarOverflowOpen) {
+      toolbarOverflowOpen = false;
+      toolbarOverflowAnchor = null;
+    }
+    const overflowMenuGroups = toolbarPlan.hiddenGroups.map((group) => ({
+      label: group.label,
+      items: group.items.map((item) => ({
+        key: item.key,
+        label: item.label,
+        active: item.active ? item.active() === true : undefined,
+      })),
+    }));
     // The format bar is rendered once and either portaled into the shell's
     // header slot (above the title) or, without a slot, kept inline above the
     // surface as before.
@@ -2531,14 +2577,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
       <div
         className={
           'znote-toolbar-wrap' +
-          (scrollable ? ' scrollable' : '') +
+          (toolbarOrientation === 'vertical' ? ' vertical' : '') +
           (toolbarPosition ? ' floating' : '')
         }
         style={
-          toolbarPosition || toolbarWidth !== null
+          toolbarPosition || (toolbarWidth !== null && toolbarOrientation === 'horizontal')
             ? {
                 ...(toolbarPosition ? { left: toolbarPosition.left, top: toolbarPosition.top } : {}),
-                ...(toolbarWidth !== null ? { width: toolbarWidth } : {}),
+                ...(toolbarWidth !== null && toolbarOrientation === 'horizontal'
+                  ? { width: toolbarWidth }
+                  : {}),
               }
             : undefined
         }
@@ -2561,75 +2609,65 @@ function createEditorSession(props: Props, invalidate: () => void) {
           <Glyph name="grip" />
         </button>
         <div
-          className={'znote-toolbar' + (compactTools ? ' compact' : '')}
+          className={'znote-toolbar' + (toolbarOrientation === 'vertical' ? ' vertical' : '')}
           role="toolbar"
           aria-label="格式工具栏"
-          ref={(node) => {
-            toolbarEl = node ?? undefined;
-          }}
-          onScroll={updateToolbarMetrics}
+          aria-orientation={toolbarOrientation}
         >
-          {compactTools ? (
-            <>
-              <div className="znote-tool-group" role="group" aria-label="文本样式">
-                {COMPACT_INLINE.map((key) => tool(toolByKey(key)))}
-              </div>
-              {COMPACT_MENUS.map((menu) => (
-                <div className="znote-menu" key={menu.id}>
-                  <button
-                    type="button"
-                    className={'znote-tool znote-menu-trigger' + (openMenu === menu.id ? ' open' : '')}
-                    data-menu={menu.id}
-                    aria-haspopup="menu"
-                    aria-expanded={openMenu === menu.id}
-                    aria-label={menu.label}
-                    title={menu.label}
-                    onClick={() => toggleMenu(menu.id)}
-                  >
-                    <span className="znote-menu-label">{menu.label}</span>
-                    <span className="znote-menu-caret" aria-hidden="true">
-                      ▾
-                    </span>
-                  </button>
-                  {openMenu === menu.id && (
-                    <div className="znote-menu-list" role="menu" aria-label={menu.label}>
-                      {menu.keys.map((key) => tool(toolByKey(key), true))}
-                      {menu.id === 'more' && comments(true)}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </>
-          ) : (
-            <>
-              {toolbarGroups.map((group) => (
-                <div key={group.label} className="znote-tool-group" role="group" aria-label={group.label}>
-                  {group.items.map((item) => tool(item))}
-                </div>
-              ))}
-              {collabSession && (
-                <div className="znote-tool-group" role="group" aria-label="评论">
-                  {comments(false)}
-                </div>
-              )}
-            </>
+          {toolbarPlan.visibleGroups.map((group) => (
+            <div key={group.label} className="znote-tool-group" role="group" aria-label={group.label}>
+              {group.items.map((item) => tool(item))}
+            </div>
+          ))}
+          {hasHiddenTools && (
+            <div className="znote-tool-group znote-toolbar-overflow-group" role="group" aria-label="更多">
+              <button
+                type="button"
+                className={'znote-tool znote-toolbar-overflow' + (toolbarOverflowOpen ? ' open' : '')}
+                data-role="overflow"
+                aria-haspopup="menu"
+                aria-expanded={toolbarOverflowOpen}
+                aria-label="更多工具"
+                title="更多工具"
+                disabled={readonly}
+                onClick={(event) => {
+                  if (toolbarOverflowOpen) {
+                    closeToolbarOverflow();
+                    return;
+                  }
+                  toolbarOverflowAnchor = event.currentTarget.getBoundingClientRect();
+                  toolbarOverflowOpen = true;
+                  publish();
+                }}
+              >
+                <Glyph name="more" />
+              </button>
+            </div>
+          )}
+          {collabSession && (
+            <div className="znote-tool-group" role="group" aria-label="评论">
+              {comments()}
+            </div>
           )}
         </div>
-        <button
-          type="button"
+        <div
           className="znote-toolbar-resize"
+          role="separator"
+          aria-orientation="vertical"
           aria-label="调整格式工具栏宽度"
-          title="拖动调整工具栏宽度，双击恢复自适应"
+          title={
+            toolbarOrientation === 'vertical'
+              ? '向上拖动恢复横排，双击恢复横排'
+              : '左右拖动调整宽度，向下拖动切换竖排，双击恢复自适应'
+          }
+          tabIndex={0}
           onPointerDown={startToolbarResize}
           onPointerMove={moveToolbarResize}
           onPointerUp={endToolbarResize}
           onPointerCancel={endToolbarResize}
-          onDoubleClick={resetToolbarWidth}
+          onDoubleClick={handleToolbarReset}
           onKeyDown={handleToolbarResizeKeydown}
-        >
-          <Glyph name="grip" />
-        </button>
-        {scrollable && <div className="znote-toolbar-fade" aria-hidden="true" />}
+        />
       </div>
     );
     return (
@@ -2642,6 +2680,23 @@ function createEditorSession(props: Props, invalidate: () => void) {
         data-tagready={tagReady}
       >
         {toolbarSlot ? createPortal(toolbar, toolbarSlot) : toolbar}
+        {toolbarOverflowOpen && toolbarOverflowAnchor && hasHiddenTools && (
+          <ToolbarOverflowMenu
+            anchor={toolbarOverflowAnchor}
+            orientation={toolbarOrientation}
+            groups={overflowMenuGroups}
+            onselect={(key) => {
+              toolbarOverflowOpen = false;
+              toolbarOverflowAnchor = null;
+              publish();
+              toolbarGroups
+                .flatMap((group) => group.items)
+                .find((item) => item.key === key)
+                ?.run();
+            }}
+            onclose={closeToolbarOverflow}
+          />
+        )}
         {largeLevel !== 'none' && !largeNoticeDismissed && !isLargeDocNoticeDismissed(noteId ?? -1) && (
           <div
             className={'znote-large-doc' + (largeLevel === 'huge' ? ' znote-large-doc-huge' : '')}
