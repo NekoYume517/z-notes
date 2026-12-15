@@ -28,7 +28,12 @@ import { EditorView } from 'prosemirror-view';
 import type { LinkCompletionDto } from '../../ipc/bindings';
 import type { LinksApi } from '../links/linksApi';
 import Editor from './Editor';
-import { externalLinkAt, externalUrl } from './externalLink';
+import {
+  createExternalLinkHrefTransaction,
+  externalLinkAt,
+  externalUrl,
+  normalizeEditedExternalUrl,
+} from './externalLink';
 import { editorSchema } from './schema';
 
 /* -------------------------------------------------------------------------- */
@@ -71,6 +76,117 @@ describe('externalLink helpers', () => {
     expect(externalLinkAt(state, 5)).toBeNull();
     expect(externalLinkAt(state, 8)).toBeNull();
     expect(externalLinkAt(state, 9)).toMatchObject({ url: 'https://example.com' });
+  });
+
+  it('normalizes edited external URLs and rejects unsupported schemes', () => {
+    expect(normalizeEditedExternalUrl('example.com/a')).toBe('https://example.com/a');
+    expect(normalizeEditedExternalUrl('  example.com/a  ')).toBe('https://example.com/a');
+    expect(normalizeEditedExternalUrl('http://example.com')).toBe('http://example.com');
+    expect(normalizeEditedExternalUrl('https://example.com/a?b=1')).toBe(
+      'https://example.com/a?b=1',
+    );
+    expect(normalizeEditedExternalUrl('mailto:a@example.com')).toBe('mailto:a@example.com');
+    expect(normalizeEditedExternalUrl('  HTTPS://Example.com/Path  ')).toBe(
+      'HTTPS://Example.com/Path',
+    );
+    expect(normalizeEditedExternalUrl('ftp://example.com')).toBeNull();
+    expect(normalizeEditedExternalUrl('file:///tmp/a.txt')).toBeNull();
+    expect(normalizeEditedExternalUrl('asset://localhost/x')).toBeNull();
+    expect(normalizeEditedExternalUrl('javascript:alert(1)')).toBeNull();
+    expect(normalizeEditedExternalUrl('javascript:123')).toBeNull();
+    expect(normalizeEditedExternalUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
+    expect(normalizeEditedExternalUrl('tel:+123456')).toBeNull();
+    expect(normalizeEditedExternalUrl('hello world')).toBeNull();
+    expect(normalizeEditedExternalUrl('https://example.com/a b')).toBeNull();
+    expect(normalizeEditedExternalUrl('mailto:a b@example.com')).toBeNull();
+    expect(normalizeEditedExternalUrl('localhost:3000')).toBe('https://localhost:3000');
+    expect(normalizeEditedExternalUrl('localhost:3000/example.com:8080')).toBe(
+      'https://localhost:3000/example.com:8080',
+    );
+    expect(normalizeEditedExternalUrl('example.com:8080/path')).toBe(
+      'https://example.com:8080/path',
+    );
+    expect(normalizeEditedExternalUrl('')).toBeNull();
+    expect(normalizeEditedExternalUrl('   ')).toBeNull();
+    expect(normalizeEditedExternalUrl('https://')).toBeNull();
+    expect(normalizeEditedExternalUrl('mailto:')).toBeNull();
+  });
+
+  it('rewrites matching link marks across a run while preserving title and other marks', () => {
+    const old = 'https://old.example/a';
+    const doc = paragraph(
+      editorSchema.text('前缀'),
+      editorSchema.text('查看', [
+        editorSchema.marks.link.create({ href: old, title: '示例' }),
+        editorSchema.marks.strong.create(),
+      ]),
+      editorSchema.text('文档', [editorSchema.marks.link.create({ href: old })]),
+      editorSchema.text('尾', [
+        editorSchema.marks.link.create({ href: 'https://other.example' }),
+      ]),
+    );
+    // Positions: '前缀' 1..3, '查看' 3..5, '文档' 5..7, '尾' 7..8.
+    const state = EditorState.create({ schema: editorSchema, doc });
+    const nextUrl = 'https://new.example/b';
+    const tr = createExternalLinkHrefTransaction(state, 3, 7, old, nextUrl);
+    expect(tr).not.toBeNull();
+    const next = state.apply(tr!);
+
+    const nodes: PMNode[] = [];
+    next.doc.descendants((node) => {
+      if (node.isText) nodes.push(node);
+    });
+    const byText = (text: string) => nodes.find((node) => node.text === text)!;
+    const linkOf = (node: PMNode) => node.marks.find((mark) => mark.type === editorSchema.marks.link);
+
+    expect(linkOf(byText('查看'))?.attrs).toMatchObject({ href: nextUrl, title: '示例' });
+    expect(byText('查看').marks.some((mark) => mark.type === editorSchema.marks.strong)).toBe(true);
+    expect(linkOf(byText('文档'))?.attrs.href).toBe(nextUrl);
+    expect(linkOf(byText('文档'))?.attrs.title).toBeNull();
+    expect(linkOf(byText('尾'))?.attrs.href).toBe('https://other.example');
+    expect(byText('前缀').marks).toHaveLength(0);
+  });
+
+  it('returns null when the range no longer holds the previous link or is invalid', () => {
+    const old = 'https://old.example/a';
+    const doc = paragraph(
+      editorSchema.text('查看', [editorSchema.marks.link.create({ href: old })]),
+    );
+    // '查看' = 1..3.
+    const state = EditorState.create({ schema: editorSchema, doc });
+    const next = 'https://new.example';
+    expect(createExternalLinkHrefTransaction(state, 1, 3, 'https://gone.example', next)).toBeNull();
+    expect(createExternalLinkHrefTransaction(state, 1, 3, old, 'ftp://example.com')).toBeNull();
+    expect(createExternalLinkHrefTransaction(state, 3, 1, old, next)).toBeNull();
+    expect(createExternalLinkHrefTransaction(state, 0, 99, old, next)).toBeNull();
+    expect(createExternalLinkHrefTransaction(state, -1, 3, old, next)).toBeNull();
+    // Non-link text holds no matching mark.
+    expect(createExternalLinkHrefTransaction(state, 0, 1, old, next)).toBeNull();
+  });
+
+  it('rejects partial, spanning or shifted ranges so a link is never split', () => {
+    const old = 'https://old.example/a';
+    const other = 'https://other.example';
+    const doc = paragraph(
+      editorSchema.text('查看', [editorSchema.marks.link.create({ href: old })]),
+      editorSchema.text('尾', [editorSchema.marks.link.create({ href: other })]),
+    );
+    // '查看' = 1..3, '尾' = 3..4.
+    const state = EditorState.create({ schema: editorSchema, doc });
+    const next = 'https://new.example';
+    expect(createExternalLinkHrefTransaction(state, 1, 2, old, next)).toBeNull();
+    expect(createExternalLinkHrefTransaction(state, 2, 3, old, next)).toBeNull();
+    expect(createExternalLinkHrefTransaction(state, 1, 4, old, next)).toBeNull();
+    expect(createExternalLinkHrefTransaction(state, 1, 3, other, next)).toBeNull();
+
+    // Stale range after a remote insert before the link: '前' = 1..2, '外链' = 2..4.
+    const shifted = paragraph(
+      editorSchema.text('前'),
+      editorSchema.text('外链', [editorSchema.marks.link.create({ href: old })]),
+    );
+    const shiftedState = EditorState.create({ schema: editorSchema, doc: shifted });
+    expect(createExternalLinkHrefTransaction(shiftedState, 1, 3, old, next)).toBeNull();
+    expect(createExternalLinkHrefTransaction(shiftedState, 2, 4, old, next)).not.toBeNull();
   });
 });
 
@@ -132,11 +248,13 @@ async function mountHoverEditor(options: { withWiki?: boolean } = {}) {
 
   const openedUrls: string[] = [];
   const openedNotes: number[] = [];
+  const changes: PMNode[] = [];
   const target = document.createElement('div');
   document.body.appendChild(target);
   const props: Record<string, unknown> = {
     initialDoc: makeDoc(),
     openUrl: (url: string) => openedUrls.push(url),
+    onchange: (doc: PMNode) => changes.push(doc),
   };
   if (options.withWiki) {
     props.dbPath = '/vault.db';
@@ -157,7 +275,7 @@ async function mountHoverEditor(options: { withWiki?: boolean } = {}) {
   }
   const surface = target.querySelector<HTMLElement>('.ProseMirror');
   if (!surface) throw new Error('editor surface not mounted');
-  return { target, surface, openedUrls, openedNotes };
+  return { target, surface, instance, openedUrls, openedNotes, changes };
 }
 
 function move(surface: HTMLElement, pos: number, inside: number = pos): void {
@@ -176,6 +294,44 @@ async function openUrlCard(target: HTMLElement, surface: HTMLElement): Promise<H
   move(surface, LINK_POS);
   await vi.waitFor(() => expect(urlCard(target)).not.toBeNull(), { timeout: 3000 });
   return urlCard(target)!;
+}
+
+const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+
+function typeInto(input: HTMLInputElement, value: string): void {
+  flushSync(() => {
+    setNativeValue.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function pressKey(target: EventTarget, key: string): void {
+  flushSync(() =>
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })),
+  );
+}
+
+function click(target: EventTarget): void {
+  flushSync(() =>
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })),
+  );
+}
+
+function hoverCard(card: HTMLElement, related: HTMLElement): void {
+  flushSync(() =>
+    card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: related })),
+  );
+}
+
+async function openUrlEditor(target: HTMLElement, surface: HTMLElement) {
+  const card = await openUrlCard(target, surface);
+  hoverCard(card, surface);
+  const edit = card.querySelector<HTMLButtonElement>('.znote-url-edit');
+  if (!edit) throw new Error('edit button missing');
+  click(edit);
+  const input = card.querySelector<HTMLInputElement>('.znote-url-input');
+  if (!input) throw new Error('url input missing');
+  return { card, input };
 }
 
 describe('Editor external-link hover card', () => {
@@ -253,6 +409,246 @@ describe('Editor external-link hover card', () => {
     await new Promise((resolve) => setTimeout(resolve, 350));
     flushSync();
     expect(urlCard(target)).not.toBeNull();
+  });
+
+  it('clicks the URL text into a focused, fully selected input without touching the document', async () => {
+    const { target, surface, changes } = await mountHoverEditor();
+    const card = await openUrlCard(target, surface);
+    const edit = card.querySelector<HTMLButtonElement>('.znote-url-edit')!;
+    expect(edit).not.toBeNull();
+    expect(edit.getAttribute('aria-label')).toBe('编辑链接地址');
+    expect(edit.getAttribute('title')).toBe('点击编辑链接地址');
+    expect(edit.textContent).toBe(URL);
+
+    hoverCard(card, surface);
+    click(edit);
+    const input = card.querySelector<HTMLInputElement>('.znote-url-input')!;
+    expect(input).not.toBeNull();
+    expect(input.getAttribute('aria-label')).toBe('链接地址');
+    expect(input.value).toBe(URL);
+    expect(document.activeElement).toBe(input);
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe(URL.length);
+    // Nothing reaches the document before the edit is committed.
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(URL);
+    expect(changes).toHaveLength(0);
+  });
+
+  it('saves a new href on Enter, updates the card and keeps it open', async () => {
+    const { target, surface, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    const next = 'https://example.org/new?x=1';
+    typeInto(input, next);
+    expect(changes).toHaveLength(0);
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(URL);
+
+    pressKey(input, 'Enter');
+    const anchor = surface.querySelector('a')!;
+    expect(anchor.getAttribute('href')).toBe(next);
+    expect(anchor.getAttribute('title')).toBe('示例');
+    expect(changes).toHaveLength(1);
+    expect(card.querySelector('.znote-url-input')).toBeNull();
+    expect(card.querySelector('.znote-url-edit')?.textContent).toBe(next);
+    expect(urlCard(target)).toBe(card);
+    expect(document.activeElement).toBe(surface);
+  });
+
+  it('prepends https:// to a scheme-less input on save', async () => {
+    const { target, surface, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    typeInto(input, '  example.com/path  ');
+    pressKey(input, 'Enter');
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe('https://example.com/path');
+    expect(changes).toHaveLength(1);
+    expect(card.querySelector('.znote-url-edit')?.textContent).toBe('https://example.com/path');
+  });
+
+  it('keeps editing and shows an inline error for an invalid URL on Enter', async () => {
+    const { target, surface, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    typeInto(input, 'ftp://example.com/file');
+    pressKey(input, 'Enter');
+    const error = card.querySelector('.znote-url-error');
+    expect(error?.getAttribute('role')).toBe('alert');
+    expect(error?.textContent).toBe('请输入有效的网址（以 http://、https:// 或 mailto: 开头）');
+    expect(card.querySelector('.znote-url-input')).toBe(input);
+    expect(changes).toHaveLength(0);
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(URL);
+  });
+
+  it('cancels on Escape without changing the document and refocuses the editor', async () => {
+    const { target, surface, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    typeInto(input, 'https://changed.example');
+    pressKey(input, 'Escape');
+    expect(changes).toHaveLength(0);
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(URL);
+    expect(card.querySelector('.znote-url-input')).toBeNull();
+    expect(card.querySelector('.znote-url-edit')?.textContent).toBe(URL);
+    expect(document.activeElement).toBe(surface);
+  });
+
+  it('saves a valid change on blur without stealing focus back to the editor', async () => {
+    const { target, surface, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    typeInto(input, 'https://blur.example/page');
+    flushSync(() => input.blur());
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe('https://blur.example/page');
+    expect(changes).toHaveLength(1);
+    expect(card.querySelector('.znote-url-edit')?.textContent).toBe('https://blur.example/page');
+    expect(document.activeElement).not.toBe(surface);
+  });
+
+  it('abandons an invalid edit silently on blur', async () => {
+    const { target, surface, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    typeInto(input, 'ftp://bad.example');
+    flushSync(() => input.blur());
+    expect(changes).toHaveLength(0);
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(URL);
+    expect(card.querySelector('.znote-url-error')).toBeNull();
+    expect(card.querySelector('.znote-url-edit')?.textContent).toBe(URL);
+  });
+
+  it('stays open while editing across surface leave, move and scroll, then closes when editing ends', async () => {
+    const { target, surface } = await mountHoverEditor();
+    const card = await openUrlCard(target, surface);
+    click(card.querySelector<HTMLButtonElement>('.znote-url-edit')!);
+
+    flushSync(() => surface.dispatchEvent(new MouseEvent('mouseleave')));
+    move(surface, PLAIN_POS);
+    const section = target.querySelector<HTMLElement>('.znote-surface');
+    flushSync(() => section!.dispatchEvent(new Event('scroll')));
+
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    flushSync();
+    expect(urlCard(target)).toBe(card);
+    expect(card.querySelector('.znote-url-input')).not.toBeNull();
+
+    // Pointer is not over the card, so leaving edit mode starts the close grace.
+    pressKey(card.querySelector<HTMLInputElement>('.znote-url-input')!, 'Escape');
+    expect(card.querySelector('.znote-url-edit')).not.toBeNull();
+    await vi.waitFor(() => expect(urlCard(target)).toBeNull(), { timeout: 1500 });
+  });
+
+  it('opens the saved new URL from the arrow while editing', async () => {
+    const { target, surface, openedUrls, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    const next = 'https://example.org/opened';
+    typeInto(input, next);
+    const open = card.querySelector<HTMLButtonElement>('.znote-url-open')!;
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    flushSync(() => open.dispatchEvent(down));
+    expect(down.defaultPrevented).toBe(true);
+    click(open);
+    expect(openedUrls).toEqual([next]);
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(next);
+    expect(changes).toHaveLength(1);
+    expect(urlCard(target)).toBeNull();
+  });
+
+  it('does not open from the arrow while editing an invalid draft', async () => {
+    const { target, surface, openedUrls, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    typeInto(input, 'ftp://bad.example');
+    const open = card.querySelector<HTMLButtonElement>('.znote-url-open')!;
+    click(open);
+    expect(openedUrls).toEqual([]);
+    expect(changes).toHaveLength(0);
+    expect(card.querySelector('.znote-url-error')?.textContent).toBe(
+      '请输入有效的网址（以 http://、https:// 或 mailto: 开头）',
+    );
+    expect(card.querySelector('.znote-url-input')).toBe(input);
+  });
+
+  it('tracks the link across a remote document change while the URL input is open', async () => {
+    const { target, surface, instance, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    const shifted = paragraph(
+      editorSchema.text('前'),
+      editorSchema.text(LINK_TEXT, [
+        editorSchema.marks.link.create({ href: URL, title: '示例' }),
+      ]),
+      editorSchema.text(PLAIN_TEXT),
+      editorSchema.text(WIKI_TEXT),
+    );
+    instance.applyRemoteDocument(shifted);
+
+    expect(card.querySelector('.znote-url-input')).toBe(input);
+    const next = 'https://example.org/shifted';
+    typeInto(input, next);
+    pressKey(input, 'Enter');
+
+    const anchors = Array.from(surface.querySelectorAll('a'));
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0].getAttribute('href')).toBe(next);
+    expect(anchors[0].getAttribute('title')).toBe('示例');
+    expect(anchors[0].textContent).toBe(LINK_TEXT);
+    expect(changes).toHaveLength(1);
+    expect(card.querySelector('.znote-url-error')).toBeNull();
+  });
+
+  it('resyncs the card when the document link reverts so editing still works', async () => {
+    const { target, surface, instance, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    const edited = 'https://example.org/edited';
+    typeInto(input, edited);
+    pressKey(input, 'Enter');
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(edited);
+
+    // Undo / peer change reverts the href while the card stays open.
+    instance.applyRemoteDocument(makeDoc());
+    expect(urlCard(target)).toBe(card);
+    expect(card.querySelector('.znote-url-edit')?.textContent).toBe(URL);
+
+    const edit = card.querySelector<HTMLButtonElement>('.znote-url-edit')!;
+    click(edit);
+    const nextInput = card.querySelector<HTMLInputElement>('.znote-url-input')!;
+    expect(nextInput.value).toBe(URL);
+    const again = 'https://example.org/again';
+    typeInto(nextInput, again);
+    pressKey(nextInput, 'Enter');
+    expect(card.querySelector('.znote-url-error')).toBeNull();
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(again);
+    expect(changes).toHaveLength(2);
+  });
+
+  it('opens the current document URL from the arrow after the link href reverts', async () => {
+    const { target, surface, instance, openedUrls } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    typeInto(input, 'https://example.org/edited');
+    pressKey(input, 'Enter');
+
+    instance.applyRemoteDocument(makeDoc());
+    expect(card.querySelector('.znote-url-edit')?.textContent).toBe(URL);
+    click(card.querySelector<HTMLButtonElement>('.znote-url-open')!);
+    expect(openedUrls).toEqual([URL]);
+  });
+
+  it('tracks the link across a local edit before it while the card is open', async () => {
+    const { target, surface, instance, changes } = await mountHoverEditor();
+    const { card, input } = await openUrlEditor(target, surface);
+    const edited = 'https://example.org/edited';
+    typeInto(input, edited);
+    pressKey(input, 'Enter');
+    expect(surface.querySelector('a')?.getAttribute('href')).toBe(edited);
+
+    instance.selectRange(1, 1);
+    instance.typeText('前');
+    expect(card.querySelector('.znote-url-edit')?.textContent).toBe(edited);
+
+    click(card.querySelector<HTMLButtonElement>('.znote-url-edit')!);
+    const nextInput = card.querySelector<HTMLInputElement>('.znote-url-input')!;
+    const again = 'https://example.org/again';
+    typeInto(nextInput, again);
+    pressKey(nextInput, 'Enter');
+
+    const anchors = Array.from(surface.querySelectorAll('a'));
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0].getAttribute('href')).toBe(again);
+    expect(anchors[0].textContent).toBe(LINK_TEXT);
+    // First save, the local edit before the link, and the second save.
+    expect(changes).toHaveLength(3);
   });
 
   it('closes after moving off the link to plain text', async () => {

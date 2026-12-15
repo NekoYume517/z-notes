@@ -84,7 +84,14 @@ import {
 } from '../../components/promptDialog';
 import { createEmptyDoc, editorSchema } from './schema';
 import { clipboardText, createClipboardParser } from './clipboard';
-import { externalLinkAt, type ExternalLinkHit } from './externalLink';
+import {
+  createExternalLinkHrefTransaction,
+  externalLinkAt,
+  externalLinkRunAtRange,
+  externalLinkRuns,
+  type ExternalLinkHit,
+} from './externalLink';
+import UrlHoverCard from './UrlHoverCard';
 import { buildKeymap } from './commands/keymap';
 import {
   toggleBold,
@@ -267,11 +274,23 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let linkController: LinkCompletionController | null = null;
   let linkReady = false;
   let linkMenu: LinkSuggestionState = { open: false, items: [], active: 0, anchor: null };
-  const URL_HOVER_CARD_HEIGHT = 52;
+  /** Tallest the URL card gets (with its inline error row) when flipping. */
+  const URL_HOVER_CARD_HEIGHT = 96;
   const URL_HOVER_CARD_WIDTH = 340;
   type HoverState =
     | { kind: 'note'; noteId: number; left: number; top: number }
-    | { kind: 'url'; url: string; left: number; top: number };
+    | {
+        kind: 'url';
+        /** Stable per-card id so range/url resyncs do not remount the input. */
+        id: number;
+        url: string;
+        from: number;
+        to: number;
+        left: number;
+        top: number;
+        /** Anchored by its bottom edge above the link (top = link top - gap). */
+        above?: boolean;
+      };
   /** A hover target waiting on the 300 ms dwell: wiki link or external URL. */
   type HoverHit =
     | { kind: 'note'; hit: WikiLinkHit; key: string }
@@ -284,6 +303,19 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Trailing hit test owed at the end of the current throttle window. */
   let hoverMoveTrailing: ReturnType<typeof setTimeout> | undefined;
   let hoverToken = 0;
+  /** True while the URL card's inline URL editor is open. */
+  let hoverEditing = false;
+  /** True while the pointer is over the hover card itself. */
+  let hoverCardHovered = false;
+  /** Monotonic id so a URL card keeps its React instance across hover resyncs. */
+  let hoverCardSeq = 0;
+  /** True while saveHoverUrl dispatches its own href transaction. */
+  let hoverSaveInFlight = false;
+  /**
+   * Hover link resolved for a remote document fold-in (undefined when the
+   * remote apply is not resolving a URL card; null when it should close).
+   */
+  let remoteHoverTarget: ExternalLinkHit | null | undefined;
   let lastPointer = { x: 0, y: 0 };
 
   /** Inline `#tag` autocomplete (N79), loaded lazily after mount. */
@@ -702,6 +734,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       cancelHoverClose();
       hover = null;
       hoverKey = null;
+      hoverEditing = false;
+      hoverCardHovered = false;
       hoverToken += 1;
     }
 
@@ -911,6 +945,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
    * paragraph would otherwise postpone the close indefinitely.
    */
   function scheduleHoverClose(delay = HOVER_CLOSE_DELAY): void {
+    // An open inline URL editor owns the card until it settles.
+    if (hoverEditing) return;
     // A pending dwell can no longer open the card once the pointer has left.
     cancelHoverOpen();
     // Invalidate a pending "open" so a slow lookup cannot show a stale card.
@@ -919,6 +955,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     hoverCloseTimer = setTimeout(() => {
       hoverCloseTimer = undefined;
       hover = null;
+      hoverEditing = false;
+      hoverCardHovered = false;
       publish();
       hoverKey = null;
     }, delay);
@@ -926,6 +964,120 @@ function createEditorSession(props: Props, invalidate: () => void) {
 
   function keepHoverOpen(): void {
     cancelHoverClose();
+  }
+
+  /**
+   * Toggle the URL card's inline-editing hold. While editing, close timers,
+   * hit-tests and scroll dismissal must leave the card (and its input) alone.
+   */
+  function setHoverEditing(editing: boolean): void {
+    hoverEditing = editing;
+    if (editing) {
+      cancelHoverOpen();
+      cancelHoverClose();
+      return;
+    }
+    if (hover !== null && !hoverCardHovered) {
+      scheduleHoverClose();
+    }
+  }
+
+  /** Dismiss the hover card and clear every bit of hover state. */
+  function dismissHover(): void {
+    cancelHoverOpen();
+    cancelHoverMoveTrailing();
+    cancelHoverClose();
+    hover = null;
+    hoverKey = null;
+    hoverEditing = false;
+    hoverCardHovered = false;
+    hoverToken += 1;
+  }
+
+  /**
+   * Revalidate an open URL card against the current document. Resyncs its URL
+   * and range when the same link is still there; closes it when the link is
+   * gone, or when the destination changed while the inline editor is open.
+   */
+  function applyUrlHoverRange(next: EditorState, hit: ExternalLinkHit | null): void {
+    if (hover === null || hover.kind !== 'url') return;
+    const run = hit ? externalLinkRunAtRange(next, hit.from, hit.to) : null;
+    if (!run) {
+      dismissHover();
+      return;
+    }
+    const urlChanged = run.url !== hover.url;
+    if (urlChanged && hoverEditing) {
+      dismissHover();
+      return;
+    }
+    if (urlChanged || run.from !== hover.from || run.to !== hover.to) {
+      hover = { ...hover, url: run.url, from: run.from, to: run.to };
+      hoverKey = `url:${run.from}:${run.to}:${run.url}`;
+    }
+  }
+
+  /** Revalidate an open URL card after a local document transaction. */
+  function syncUrlHoverAfterTransaction(
+    next: EditorState,
+    mapPos: (pos: number, assoc: number) => number,
+  ): void {
+    if (hover === null || hover.kind !== 'url' || hoverSaveInFlight) return;
+    applyUrlHoverRange(next, {
+      url: hover.url,
+      from: mapPos(hover.from, 1),
+      to: mapPos(hover.to, -1),
+    });
+  }
+
+  /**
+   * Find where an open URL card's link went in a remotely folded document.
+   * Matches the link by href + text first, then by text alone (so an href-only
+   * change resyncs), and only falls back to the same href when not editing;
+   * returns null to close when the link cannot be identified.
+   */
+  function resolveRemoteHoverTarget(
+    before: EditorState,
+    afterDoc: PMNode,
+    map: (pos: number) => number,
+  ): ExternalLinkHit | null | undefined {
+    if (hover === null || hover.kind !== 'url') return undefined;
+    const hoverUrl = hover.url;
+    const runs = externalLinkRuns(afterDoc, before.schema.marks.link);
+    if (runs.length === 0) return null;
+    const mappedFrom = map(hover.from);
+    const mappedTo = map(hover.to);
+    const textOf = (run: ExternalLinkHit): string => {
+      try {
+        return afterDoc.textBetween(run.from, run.to, '\n', '\n');
+      } catch {
+        return '';
+      }
+    };
+    let oldText = '';
+    try {
+      oldText = before.doc.textBetween(hover.from, hover.to, '\n', '\n');
+    } catch {
+      oldText = '';
+    }
+    const distance = (run: ExternalLinkHit): number =>
+      Math.abs(run.from - mappedFrom) + Math.abs(run.to - mappedTo);
+    const closest = (list: ExternalLinkHit[]): ExternalLinkHit =>
+      list.reduce((best, run) => (distance(run) < distance(best) ? run : best));
+
+    const sameUrlAndText = runs.filter(
+      (run) => run.url === hoverUrl && (oldText.length === 0 || textOf(run) === oldText),
+    );
+    if (sameUrlAndText.length > 0) return closest(sameUrlAndText);
+    if (oldText.length > 0) {
+      const sameText = runs.filter((run) => textOf(run) === oldText);
+      if (sameText.length > 0) return closest(sameText);
+    }
+    if (!hoverEditing) {
+      const sameUrl = runs.filter((run) => run.url === hoverUrl);
+      if (sameUrl.length > 0) return closest(sameUrl);
+    }
+    return null;
   }
 
   /** Arm the 300 ms dwell timer for a link under the pointer. */
@@ -943,6 +1095,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // immediately, so it cannot linger while the new link's dwell runs.
     if (!sameLink) {
       hover = null;
+      hoverEditing = false;
+      hoverCardHovered = false;
       publish();
       hoverKey = null;
     }
@@ -1030,6 +1184,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       // No layout (jsdom): fall back to the pointer position.
     }
     hover = { kind: 'note', noteId, left, top };
+    hoverEditing = false;
+    hoverCardHovered = false;
     publish();
   }
 
@@ -1041,6 +1197,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     let left = lastPointer.x;
     let top = lastPointer.y + 16;
     let anchorTop: number | null = null;
+    let above = false;
     try {
       const start = v.coordsAtPos(hit.from);
       const end = v.coordsAtPos(hit.to);
@@ -1055,14 +1212,28 @@ function createEditorSession(props: Props, invalidate: () => void) {
         left = Math.max(8, Math.min(left, window.innerWidth - URL_HOVER_CARD_WIDTH - 8));
       }
       if (window.innerHeight > 0 && top + URL_HOVER_CARD_HEIGHT > window.innerHeight) {
-        top =
-          anchorTop !== null
-            ? anchorTop - URL_HOVER_CARD_HEIGHT - 6
-            : window.innerHeight - URL_HOVER_CARD_HEIGHT - 8;
-        top = Math.max(8, top);
+        // Flip above by the card's bottom edge so a growing error row never
+        // clips off the bottom of the viewport.
+        if (anchorTop !== null && anchorTop - 6 - URL_HOVER_CARD_HEIGHT >= 8) {
+          above = true;
+          top = anchorTop - 6;
+        } else {
+          top = Math.max(8, window.innerHeight - URL_HOVER_CARD_HEIGHT - 8);
+        }
       }
     }
-    hover = { kind: 'url', url: hit.url, left, top };
+    hover = {
+      kind: 'url',
+      id: ++hoverCardSeq,
+      url: hit.url,
+      from: hit.from,
+      to: hit.to,
+      left,
+      top,
+      above,
+    };
+    hoverEditing = false;
+    hoverCardHovered = false;
     publish();
   }
 
@@ -1075,6 +1246,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
    * the pointer, so it counts as a miss.
    */
   function hitTestHover(clientX: number, clientY: number): void {
+    // The pointer is allowed to leave the link while its URL is being edited.
+    if (hoverEditing) return;
     const v = view;
     if (!v) return;
     let coords: { pos: number; inside: number } | null = null;
@@ -1160,19 +1333,25 @@ function createEditorSession(props: Props, invalidate: () => void) {
     refreshFloating();
     // Cancel whatever is showing *or still pending*: a scroll under a waiting
     // pointer must not let a stale dwell pop a card, and the card's fixed
-    // anchor is stale as soon as the surface scrolls.
+    // anchor is stale as soon as the surface scrolls. An open inline URL editor
+    // keeps its card in place.
+    if (hoverEditing) return;
     if (hover === null && hoverTimer === undefined && hoverKey === null) return;
     cancelHoverMoveTrailing();
     cancelHoverClose();
     cancelHoverOpen();
     hover = null;
     hoverKey = null;
+    hoverEditing = false;
+    hoverCardHovered = false;
     hoverToken += 1;
   }
 
   function openHoverNote(): void {
     const target = hover;
     hover = null;
+    hoverEditing = false;
+    hoverCardHovered = false;
     publish();
     hoverKey = null;
     cancelHoverClose();
@@ -1182,11 +1361,37 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Arrow button on the external-link card: open in the system browser. */
   function openHoverUrl(url: string): void {
     hover = null;
+    hoverEditing = false;
+    hoverCardHovered = false;
     publish();
     hoverKey = null;
     cancelHoverOpen();
     cancelHoverClose();
     openUrl?.(url);
+  }
+
+  /**
+   * Save an edited URL on the hovered external link through the normal
+   * transaction path (onchange / autosave / collab), keeping the card open
+   * with the new URL. Returns false when the link can no longer be updated.
+   */
+  function saveHoverUrl(nextUrl: string): boolean {
+    const v = view;
+    if (!v || isReadonly()) return false;
+    if (hover === null || hover.kind !== 'url') return false;
+    const { from, to, url: previousUrl } = hover;
+    const tr = createExternalLinkHrefTransaction(v.state, from, to, previousUrl, nextUrl);
+    if (!tr) return false;
+    hoverSaveInFlight = true;
+    try {
+      v.dispatch(tr);
+    } finally {
+      hoverSaveInFlight = false;
+    }
+    hover = { ...hover, url: nextUrl };
+    hoverKey = `url:${from}:${to}:${nextUrl}`;
+    publish();
+    return true;
   }
 
   /** Insert a completion picked with the mouse (mousedown keeps focus). */
@@ -1501,11 +1706,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
     } catch {
       moved = false;
     }
+    remoteHoverTarget = resolveRemoteHoverTarget(v.state, doc, map);
     remoteApplyInFlight = true;
     try {
       v.dispatch(tr);
     } finally {
       remoteApplyInFlight = false;
+      remoteHoverTarget = undefined;
     }
     collabSession?.applyLocalMapping(map);
     collabTick += 1;
@@ -1701,6 +1908,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
           const prevSelection = v.state.selection;
           const next = v.state.apply(tr);
           v.updateState(next);
+          if (tr.docChanged && !hoverSaveInFlight && hover !== null && hover.kind === 'url') {
+            if (remoteApplyInFlight) {
+              if (remoteHoverTarget !== undefined) applyUrlHoverRange(next, remoteHoverTarget);
+            } else {
+              syncUrlHoverAfterTransaction(next, (pos, assoc) => tr.mapping.map(pos, assoc));
+            }
+          }
           refresh(next);
           if (collabSession && !remoteApplyInFlight) {
             if (!next.selection.eq(prevSelection)) {
@@ -1838,6 +2052,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       hoverToken += 1;
       hover = null;
       hoverKey = null;
+      hoverEditing = false;
+      hoverCardHovered = false;
       linkController = null;
       linkKit = null;
       linkReady = false;
@@ -2249,31 +2465,32 @@ function createEditorSession(props: Props, invalidate: () => void) {
         {hover && hover.kind === 'url' && (
           <div
             className="znote-link-hover znote-url-hover"
-            style={{ left: hover.left, top: hover.top }}
+            style={
+              hover.above
+                ? { left: hover.left, top: hover.top, transform: 'translateY(-100%)' }
+                : { left: hover.left, top: hover.top }
+            }
             role="group"
             aria-label="外部链接"
-            onMouseEnter={keepHoverOpen}
-            onMouseLeave={() => scheduleHoverClose()}
-            onMouseDown={(e) => e.preventDefault()}
+            onMouseEnter={() => {
+              hoverCardHovered = true;
+              keepHoverOpen();
+            }}
+            onMouseLeave={() => {
+              hoverCardHovered = false;
+              scheduleHoverClose();
+            }}
           >
             <div className="hover-card znote-url-card">
-              <span className="znote-url-text" role="tooltip">
-                {hover.url}
-              </span>
-              <button
-                type="button"
-                className="znote-url-open"
-                aria-label="在浏览器中打开"
-                title="在浏览器中打开"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (hover && hover.kind === 'url') openHoverUrl(hover.url);
-                }}
-              >
-                ↗
-              </button>
+              <UrlHoverCard
+                key={hover.id}
+                url={hover.url}
+                readonly={readonly}
+                onOpen={openHoverUrl}
+                onSave={saveHoverUrl}
+                onEditingChange={setHoverEditing}
+                onFocusEditor={() => view?.focus()}
+              />
             </div>
           </div>
         )}
