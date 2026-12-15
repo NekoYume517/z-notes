@@ -1,3 +1,5 @@
+/* Modern note-list pane: compact header, pill controls, evenly inset rounded
+   rows (56px cards inside the 64px virtual row), and gray-scale selection. */
 .note-list {
   flex: 1; min-height: 0; display: flex; flex-direction: column;
   container-type: inline-size; color: var(--text); font-size: 14px;
@@ -5,49 +7,141 @@
 .note-list :is(.list-heading,.controls,[role=toolbar]), .note-list .list-heading button {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
 }
-.note-list .list-heading { padding: 12px 10px; }
-.note-list .list-heading button { min-width: 0; max-width: 100%; flex-wrap: nowrap; }
-.note-list :is(strong, .item span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.note-list :is(.controls, [role=toolbar]) { padding: 4px 5px 10px; font-size: 13px; gap: 4px; }
-.note-list :is(small, time, .item span, .controls, .note-actions, .note-viewport p) { color: var(--text-muted); }
-.note-list :is(.controls, [role=toolbar]) :is(select,button), .note-list > button {
-  padding: 7px 8px; border-radius: 8px; color: inherit; background: transparent; cursor: pointer;
+.note-list .list-heading {
+  padding: 14px 16px 10px; gap: 6px 8px;
 }
-.note-list select { border: 0; font: inherit; }
-.note-list select option { background: var(--bg); color: var(--text); }
-.note-list :is(.controls, [role=toolbar]) :is(button, select):hover, .note-list > button:hover { background: var(--bg-card-hover); }
-.note-list [role=toolbar] { color: var(--accent); background: var(--accent-soft); padding: 4px 8px; border-radius: 9px; }
+.note-list .list-heading > strong {
+  font-size: 15px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.2;
+}
+.note-list .list-heading small {
+  padding: 2px 8px; border-radius: 999px; background: var(--bg-card-hover);
+  color: var(--text-muted); font-size: 12px; font-weight: 500; line-height: 1.3;
+  white-space: nowrap;
+}
+.note-list .list-heading button {
+  min-width: 0; max-width: 100%; flex-wrap: nowrap; height: 28px;
+  padding: 0 8px 0 6px; gap: 6px; border-radius: 8px; background: transparent;
+  transition: background-color 140ms var(--ease-standard);
+}
+.note-list .list-heading button:hover { background: var(--bg-card-hover); }
+.note-list .list-heading button strong { font-size: 14px; font-weight: 600; }
+.note-list .list-heading button svg:last-child { color: var(--text-muted); }
+.note-list :is(strong, .item span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-list :is(.controls, [role=toolbar]) { padding: 0 12px 10px; font-size: 12px; gap: 6px; }
+.note-list .controls { margin-bottom: 4px; box-shadow: 0 1px 0 var(--color-border); }
+.note-list :is(small, time, .item span, .controls, .note-actions, .note-viewport p) { color: var(--text-muted); }
+.note-list .controls select, .note-list .controls button {
+  display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px;
+  border: 1px solid var(--color-border); border-radius: 8px; background: var(--bg-card);
+  color: var(--text-muted); font: inherit; font-size: 12px; font-weight: 500; line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-standard), color 140ms var(--ease-standard),
+    border-color 140ms var(--ease-standard);
+}
+.note-list .controls select { padding-right: 4px; }
+.note-list .controls select option { background: var(--bg); color: var(--text); }
+.note-list .controls :is(button, select):hover {
+  background: var(--bg-card-hover); color: var(--text); border-color: var(--color-border-strong);
+}
+.note-list .list-heading button:focus-visible,
+.note-list .controls :is(button, select):focus-visible,
+.note-list .note-actions:focus-visible,
+.note-list > button:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+.note-list [role=toolbar] {
+  margin: 0 12px 8px; padding: 6px 8px; border-radius: 10px;
+  color: var(--accent); background: var(--accent-soft); font-size: 12px; gap: 4px;
+}
+.note-list [role=toolbar] button {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 26px; padding: 0 8px; border-radius: 7px; font: inherit; font-weight: 500;
+  color: inherit; cursor: pointer;
+}
+.note-list [role=toolbar] button:hover { background: var(--bg-card-hover); }
 .note-list :is(.danger, [role=alert]) { color: var(--color-danger); }
 .note-list [role=toolbar] button.danger,
 .note-list [role=toolbar] button.danger:is(:hover, :active) { background: var(--color-danger-soft); color: var(--color-danger); }
-.note-list .note-viewport { flex: 1; min-height: 0; overflow: auto; }
-.note-list .note-viewport p { text-align: center; padding: 24px 8px; }
+.note-list .note-viewport {
+  flex: 1; min-height: 0; overflow: auto; padding: 2px 0 4px;
+  scrollbar-width: thin; scrollbar-color: var(--color-border-strong) transparent;
+}
+.note-list .note-viewport > [role=listbox] { margin-inline: 8px; }
+.note-list .note-viewport p { text-align: center; padding: 32px 16px; font-size: 13px; line-height: 1.6; }
 .note-list .row { position: absolute; inset-inline: 0; box-sizing: border-box; display: flex; align-items: center; }
 .note-list .row[data-drop=before] { box-shadow: inset 0 2px var(--accent); }
 .note-list .row[data-drop=after] { box-shadow: inset 0 -2px var(--accent); }
 .note-list .item {
-  display: grid; align-items: center; grid-template-columns: auto minmax(0, 1fr);
-  gap: 4px 10px; width: 100%; height: calc(100% - 4px); text-align: left;
-  padding: 7px 42px 7px 10px; border-radius: 9px; transition: background-color 130ms;
+  display: grid; align-items: center; grid-template-columns: 16px minmax(0, 1fr);
+  grid-template-rows: auto auto; column-gap: 10px; row-gap: 2px;
+  width: 100%; height: 56px; text-align: left; padding: 8px 40px 8px 12px;
+  border: 0; border-radius: 10px; background: transparent; color: var(--text);
+  font: inherit; cursor: pointer;
+  transition: background-color 140ms var(--ease-standard), color 140ms var(--ease-standard);
 }
-.note-list .item svg { grid-row: 1 / 3; color: var(--text-muted); }
-.note-list .item strong { font-size: 14px; font-weight: 550; }
-.note-list .item .inline-rename-input { grid-column: 2; min-width: 0; width: 100%; height: 26px; padding: 2px 6px; border-radius: 6px; background: var(--bg); color: var(--text); font-size: 14px; font-weight: 550; }
-.note-list .item.editing { cursor: default; }
+.note-list .item > svg { grid-row: 1 / 3; align-self: center; color: var(--text-muted); opacity: 0.85; }
+.note-list .item strong {
+  grid-column: 2; align-self: end; min-width: 0; font-size: 14px; font-weight: 600;
+  line-height: 1.35; letter-spacing: -0.005em;
+}
 .note-list .item span { display: none; }
-.note-list .item time { font-size: 12px; font-variant-numeric: tabular-nums; }
+.note-list .item time {
+  grid-column: 2; align-self: start; font-size: 12px; line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+.note-list .item .inline-rename-input {
+  grid-column: 2; align-self: center; min-width: 0; width: 100%; height: 28px;
+  padding: 2px 8px; border: 1px solid var(--color-border-strong); border-radius: 8px;
+  background: var(--bg); color: var(--text); font-size: 14px; font-weight: 600;
+}
+.note-list .item.editing { cursor: default; }
 .note-list .row:hover .item { background: var(--bg-card-hover); }
-.note-list .item[aria-selected=true] { background: var(--accent-soft); color: var(--accent); }
-.note-list .note-actions { position: absolute; right: 6px; padding: 7px; border-radius: 8px; }
-.note-list .note-actions:hover { color: var(--accent); background: var(--accent-soft); }
+.note-list .item[aria-selected=true],
+.note-list .item[aria-selected=true]:hover {
+  background: var(--surface-selected); color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--color-border);
+}
+.note-list .item[aria-selected=true] strong { font-weight: 650; }
+.note-list .note-actions {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; border-radius: 8px;
+  color: var(--text-muted); background: transparent; cursor: pointer;
+  transition: background-color 140ms var(--ease-standard), color 140ms var(--ease-standard),
+    opacity 140ms var(--ease-standard);
+}
+.note-list .note-actions:hover { color: var(--text); background: var(--accent-soft); }
 @media (hover: hover) {
   .note-list .row:not(:hover):not(:focus-within) .note-actions { opacity: 0; }
 }
+.note-list > button {
+  height: 34px; margin: 4px 12px 12px; padding: 0 12px;
+  border: 1px solid var(--color-border); border-radius: 10px; background: var(--bg-card);
+  color: var(--text-muted); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer;
+  transition: background-color 140ms var(--ease-standard), color 140ms var(--ease-standard),
+    border-color 140ms var(--ease-standard);
+}
+.note-list > button:hover:not(:disabled) {
+  background: var(--bg-card-hover); color: var(--text); border-color: var(--color-border-strong);
+}
+.note-list > button:disabled { opacity: 0.55; cursor: default; }
 @container (min-width: 510px) {
-  .note-list .item { grid-template-columns: auto minmax(0,1fr) minmax(70px,22%) 100px; gap: 14px; padding-inline: 14px 48px; }
-  .note-list .item span { display: block; font-size: 13px; }
-  .note-list .item svg { grid-row: auto; }
-  .note-list .item strong { font-size: 15px; }
-  .note-list .item .inline-rename-input { font-size: 15px; }
-  .note-list .item time { text-align: right; font-size: 13px; }
+  .note-list .list-heading { padding-inline: 18px; }
+  .note-list .controls { padding-inline: 14px; }
+  .note-list .note-viewport > [role=listbox] { margin-inline: 10px; }
+  .note-list .item {
+    grid-template-columns: 16px minmax(0, 1fr) minmax(64px, 20%) auto;
+    grid-template-rows: 1fr; column-gap: 12px; padding: 8px 44px 8px 14px;
+  }
+  .note-list .item > svg { grid-row: auto; }
+  .note-list .item strong { grid-column: 2; align-self: center; font-size: 14px; }
+  .note-list .item span {
+    display: block; grid-column: 3; align-self: center; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; font-size: 12px;
+  }
+  .note-list .item time {
+    grid-column: 4; align-self: center; justify-self: end; font-size: 12px; white-space: nowrap;
+  }
+  .note-list .item .inline-rename-input { grid-column: 2; align-self: center; }
 }
