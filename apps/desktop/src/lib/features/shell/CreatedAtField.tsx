@@ -1,5 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import Glyph from '../../design/Glyph';
+import DatePickerPanel from './DatePickerPanel';
+import TimePickerPanel from './TimePickerPanel';
 import './CreatedAtField.css';
 
 /**
@@ -79,7 +81,7 @@ export interface CreatedAtFieldProps {
   value: string;
   /**
    * Persist a new UTC ISO timestamp. Return `false` (or reject) when the save
-   * failed; the field then shows an inline error under the row.
+   * failed; the open picker then shows an inline error.
    */
   onChange: (iso: string) => Promise<boolean | void> | boolean | void;
 }
@@ -89,136 +91,64 @@ type PartKind = 'date' | 'time';
 /**
  * Creation timestamp line under the note title.
  *
- * Renders two separate clickable parts — `[calendar] YYYY-MM-DD` and
- * `[clock] HH:mm` in local time. Each button opens the native date or time
- * picker for its own hidden input (via `showPicker()`), and a picker change
- * saves immediately: the changed half is combined with the other half of the
+ * Renders two clickable parts — `[calendar] YYYY-MM-DD` and `[clock] HH:mm`
+ * in local time. Each opens a hand-written picker panel anchored beneath its
+ * trigger; confirming combines the changed half with the other half of the
  * current value (defaulting a missing time to 00:00 and a missing date to
- * today) and converted to UTC before being handed to `onChange`.
+ * today) and converts to UTC before being handed to `onChange`.
  */
 export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps) {
-  const [errorText, setErrorText] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [openPanel, setOpenPanel] = useState<PartKind | null>(null);
 
   const root = useRef<HTMLDivElement>(null);
-  const dateRef = useRef<HTMLInputElement>(null);
-  const timeRef = useRef<HTMLInputElement>(null);
-  const valueRef = useRef(value);
-  const onChangeRef = useRef(onChange);
-  const savingRef = useRef(false);
-  valueRef.current = value;
-  onChangeRef.current = onChange;
+  const dateTriggerRef = useRef<HTMLButtonElement>(null);
+  const timeTriggerRef = useRef<HTMLButtonElement>(null);
 
   const parsed = parseCreatedAt(value);
-  const localDate = parsed ? localDateInput(parsed) : '';
-  const localTime = parsed ? localTimeInput(parsed) : '';
   const dateText = formatDatePart(value);
   const timeText = formatTimePart(value);
+  const initialDate = parsed ? localDateInput(parsed) : '';
+  const initialTime = parsed ? localTimeInput(parsed) : localTimeInput(new Date());
 
-  /** Current prop split into local date/time input values ('' if invalid). */
-  function currentLocalParts(): { date: string; time: string } {
-    const current = parseCreatedAt(valueRef.current);
-    return {
-      date: current ? localDateInput(current) : '',
-      time: current ? localTimeInput(current) : '',
-    };
+  function togglePanel(kind: PartKind) {
+    setOpenPanel((current) => (current === kind ? null : kind));
   }
 
-  // Keep the hidden native inputs in sync with the stored value. They are
-  // uncontrolled so the native picker is the single source while open.
-  useLayoutEffect(() => {
-    if (dateRef.current) dateRef.current.value = localDate;
-    if (timeRef.current) timeRef.current.value = localTime;
-  }, [localDate, localTime]);
-
-  async function commitParts(kind: PartKind, nextValue: string) {
-    if (savingRef.current) return;
-    const current = parseCreatedAt(valueRef.current);
-    const currentDate = current ? localDateInput(current) : '';
-    const currentTime = current ? localTimeInput(current) : '';
-    const dateValue = kind === 'date' ? nextValue : currentDate || localDateInput(new Date());
-    const timeValue = kind === 'time' ? nextValue : currentTime || '00:00';
-    const iso = combineLocalDateTime(dateValue, timeValue);
-    if (!iso) {
-      setErrorText('请选择有效的日期和时间');
-      return;
-    }
-    if (iso === valueRef.current) {
-      setErrorText('');
-      return;
-    }
-    if (savingRef.current) return;
-    savingRef.current = true;
-    setSaving(true);
-    setErrorText('');
-    try {
-      const result = await onChangeRef.current(iso);
-      if (result === false) {
-        setErrorText('修改失败，请重试');
-      }
-    } catch (error) {
-      setErrorText(
-        error instanceof Error && error.message ? error.message : '修改失败，请重试',
-      );
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
+  function closePanel(kind: PartKind, refocus = true) {
+    setOpenPanel((current) => (current === kind ? null : current));
+    if (refocus) {
+      const trigger = kind === 'date' ? dateTriggerRef.current : timeTriggerRef.current;
+      trigger?.focus();
     }
   }
 
-  // The native pickers commit on `change`; listen natively so a picker that
-  // emits `input` repeatedly while the user spins fields only saves once.
-  useEffect(() => {
-    const dateEl = dateRef.current;
-    const timeEl = timeRef.current;
-    if (!dateEl || !timeEl) return;
-
-    function onDateChange() {
-      if (!dateEl) return;
-      const next = dateEl.value;
-      if (!next) {
-        dateEl.value = currentLocalParts().date;
-        return;
-      }
-      void commitParts('date', next);
+  async function confirmDate(localDate: string): Promise<boolean> {
+    const current = parseCreatedAt(value);
+    if (current && localDateInput(current) === localDate) {
+      closePanel('date');
+      return true;
     }
+    const iso = combineLocalDateTime(localDate, current ? localTimeInput(current) : '00:00');
+    if (!iso) return false;
+    const result = await onChange(iso);
+    if (result === false) return false;
+    closePanel('date');
+    return true;
+  }
 
-    function onTimeChange() {
-      if (!timeEl) return;
-      const next = timeEl.value;
-      if (!next) {
-        timeEl.value = currentLocalParts().time;
-        return;
-      }
-      void commitParts('time', next);
+  async function confirmTime(localTime: string): Promise<boolean> {
+    const current = parseCreatedAt(value);
+    if (current && localTimeInput(current) === localTime) {
+      closePanel('time');
+      return true;
     }
-
-    dateEl.addEventListener('change', onDateChange);
-    timeEl.addEventListener('change', onTimeChange);
-    return () => {
-      dateEl.removeEventListener('change', onDateChange);
-      timeEl.removeEventListener('change', onTimeChange);
-    };
-    // Mount-only: handlers read the latest value/onChange through refs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  function openPicker(kind: PartKind) {
-    if (savingRef.current) return;
-    setErrorText('');
-    const input = kind === 'date' ? dateRef.current : timeRef.current;
-    if (!input) return;
-    const current = currentLocalParts();
-    input.value = kind === 'date' ? current.date : current.time;
-    if (typeof input.showPicker === 'function') {
-      try {
-        input.showPicker();
-        return;
-      } catch {
-        // Fall through to focusing the native input.
-      }
-    }
-    input.focus();
+    const datePart = current ? localDateInput(current) : localDateInput(new Date());
+    const iso = combineLocalDateTime(datePart, localTime);
+    if (!iso) return false;
+    const result = await onChange(iso);
+    if (result === false) return false;
+    closePanel('time');
+    return true;
   }
 
   return (
@@ -226,50 +156,54 @@ export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps)
       <div className="created-at-parts">
         <div className="created-at-control">
           <button
+            ref={dateTriggerRef}
             type="button"
             className="created-at-trigger created-at-date"
             aria-label={`修改创建日期，当前 ${dateText}`}
             title="点击修改日期"
-            aria-disabled={saving || undefined}
-            onClick={() => openPicker('date')}
+            aria-haspopup="dialog"
+            aria-expanded={openPanel === 'date'}
+            onClick={() => togglePanel('date')}
           >
             <Glyph name="calendar" size={14} />
             <span className="created-at-text">{dateText}</span>
           </button>
-          <input
-            ref={dateRef}
-            className="created-at-native"
-            type="date"
-            tabIndex={-1}
-            aria-hidden="true"
-          />
         </div>
         <div className="created-at-control">
           <button
+            ref={timeTriggerRef}
             type="button"
             className="created-at-trigger created-at-time"
             aria-label={`修改创建时间，当前 ${timeText}`}
             title="点击修改时间"
-            aria-disabled={saving || undefined}
-            onClick={() => openPicker('time')}
+            aria-haspopup="dialog"
+            aria-expanded={openPanel === 'time'}
+            onClick={() => togglePanel('time')}
           >
             <Glyph name="clock" size={14} />
             <span className="created-at-text">{timeText}</span>
           </button>
-          <input
-            ref={timeRef}
-            className="created-at-native"
-            type="time"
-            step={60}
-            tabIndex={-1}
-            aria-hidden="true"
-          />
         </div>
       </div>
-      {errorText && (
-        <p className="created-at-error" role="alert">
-          {errorText}
-        </p>
+      {openPanel === 'date' && (
+        <DatePickerPanel
+          key="date"
+          initialDate={initialDate}
+          anchorRef={dateTriggerRef}
+          containerRef={root}
+          onCancel={() => closePanel('date')}
+          onConfirm={confirmDate}
+        />
+      )}
+      {openPanel === 'time' && (
+        <TimePickerPanel
+          key="time"
+          initialTime={initialTime}
+          anchorRef={timeTriggerRef}
+          containerRef={root}
+          onCancel={() => closePanel('time')}
+          onConfirm={confirmTime}
+        />
       )}
     </div>
   );

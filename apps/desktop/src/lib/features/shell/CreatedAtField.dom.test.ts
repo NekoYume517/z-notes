@@ -13,6 +13,8 @@ import CreatedAtField, {
   parseCreatedAt,
   type CreatedAtFieldProps,
 } from './CreatedAtField';
+import { formatDateKey } from './DatePickerPanel';
+import { fromDraftTime, toDraftTime } from './TimePickerPanel';
 
 const STORED = '2026-12-15T03:00:00.000Z';
 
@@ -20,15 +22,6 @@ const mounted: Array<() => void> = [];
 afterEach(() => {
   while (mounted.length) mounted.pop()?.();
 });
-
-const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-
-function pick(input: HTMLInputElement, value: string): void {
-  flushSync(() => {
-    setNativeValue.call(input, value);
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-}
 
 function pad(value: number): string {
   return String(value).padStart(2, '0');
@@ -74,21 +67,19 @@ function timeButton(target: HTMLElement): HTMLButtonElement {
   return button;
 }
 
-function dateInput(target: HTMLElement): HTMLInputElement {
-  const input = target.querySelector<HTMLInputElement>('input[type="date"]');
-  if (!input) throw new Error('no date input');
-  return input;
+function dialog(target: HTMLElement): HTMLElement | null {
+  return target.querySelector<HTMLElement>('[role="dialog"]');
 }
 
-function timeInput(target: HTMLElement): HTMLInputElement {
-  const input = target.querySelector<HTMLInputElement>('input[type="time"]');
-  if (!input) throw new Error('no time input');
-  return input;
+function dayCell(target: HTMLElement, key: string): HTMLButtonElement {
+  const button = target.querySelector<HTMLButtonElement>(`.dtp-day[data-date="${key}"]`);
+  if (!button) throw new Error(`no day ${key}`);
+  return button;
 }
 
-function stubShowPicker(input: HTMLInputElement, spy = vi.fn()): ReturnType<typeof vi.fn> {
-  Object.defineProperty(input, 'showPicker', { value: spy, configurable: true });
-  return spy;
+/** Pick an in-month date different from `localDate` (day 01 or 02). */
+function differentDayKey(localDate: string): string {
+  return `${localDate.slice(0, 8)}${localDate.endsWith('-01') ? '02' : '01'}`;
 }
 
 describe('CreatedAtField helpers', () => {
@@ -142,271 +133,344 @@ describe('CreatedAtField helpers', () => {
 });
 
 describe('CreatedAtField', () => {
-  it('renders separate date and time buttons with calendar/clock icons and no combined label', () => {
+  it('renders separate date and time trigger buttons without native inputs', () => {
     const { target } = mount();
     const local = localParts(new Date(STORED));
 
     expect(target.querySelectorAll('.created-at-trigger')).toHaveLength(2);
     expect(target.textContent).not.toContain('创建于');
-    expect(target.querySelector('.created-at-popover')).toBeNull();
+    expect(target.querySelector('input')).toBeNull();
+    expect(target.querySelector('input[type="date"]')).toBeNull();
+    expect(target.querySelector('input[type="time"]')).toBeNull();
+    expect(dialog(target)).toBeNull();
 
     const dateBtn = dateButton(target);
     expect(dateBtn.textContent).toBe(local.date);
     expect(dateBtn.getAttribute('aria-label')).toBe(`修改创建日期，当前 ${local.date}`);
     expect(dateBtn.getAttribute('title')).toBe('点击修改日期');
+    expect(dateBtn.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(dateBtn.getAttribute('aria-expanded')).toBe('false');
     expect(dateBtn.querySelector('svg path')?.getAttribute('d')).toBe(ICONS.calendar.paths[0]);
 
     const timeBtn = timeButton(target);
     expect(timeBtn.textContent).toBe(local.time);
     expect(timeBtn.getAttribute('aria-label')).toBe(`修改创建时间，当前 ${local.time}`);
     expect(timeBtn.getAttribute('title')).toBe('点击修改时间');
+    expect(timeBtn.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(timeBtn.getAttribute('aria-expanded')).toBe('false');
     expect(timeBtn.querySelector('svg path')?.getAttribute('d')).toBe(ICONS.clock.paths[0]);
-
-    expect(dateInput(target).value).toBe(local.date);
-    expect(timeInput(target).value).toBe(local.time);
   });
 
-  it('opens only its own native picker when each part is clicked', () => {
+  it('opens the date dialog on the month and day of the stored value', () => {
     const { target } = mount();
-    const showDate = stubShowPicker(dateInput(target));
-    const showTime = stubShowPicker(timeInput(target));
+    const local = localParts(new Date(STORED));
+    const [year, month] = local.date.split('-').map(Number);
+    const dateBtn = dateButton(target);
+
+    flushSync(() => dateBtn.click());
+    const panel = dialog(target);
+    expect(panel).not.toBeNull();
+    expect(panel!.getAttribute('aria-label')).toBe('日期');
+    expect(panel!.classList.contains('dtp-panel--date')).toBe(true);
+    expect(panel!.querySelector('.dtp-month-label')?.textContent).toBe(`${year}年${month}月`);
+    const selected = panel!.querySelector<HTMLButtonElement>('.dtp-day.selected');
+    expect(selected?.dataset.date).toBe(local.date);
+    expect(selected?.getAttribute('aria-pressed')).toBe('true');
+    expect(dateBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(timeButton(target).getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(panel);
+  });
+
+  it('opens the time dialog initialized from the stored value', () => {
+    const { target } = mount();
+    const local = localParts(new Date(STORED));
+    const draft = toDraftTime(local.time);
+    const timeBtn = timeButton(target);
+
+    flushSync(() => timeBtn.click());
+    const panel = dialog(target);
+    expect(panel).not.toBeNull();
+    expect(panel!.getAttribute('aria-label')).toBe('时间');
+    expect(panel!.classList.contains('dtp-panel--time')).toBe(true);
+    expect(panel!.querySelector('.dtp-hour')?.textContent).toBe(pad(draft.hour12));
+    expect(panel!.querySelector('.dtp-minute')?.textContent).toBe(pad(draft.minute));
+    expect(panel!.querySelector('.dtp-am')?.classList.contains('active')).toBe(
+      draft.period === 'am',
+    );
+    expect(panel!.querySelector('.dtp-pm')?.classList.contains('active')).toBe(
+      draft.period === 'pm',
+    );
+    expect(panel!.querySelector('.dtp-dial')?.getAttribute('aria-valuenow')).toBe(
+      String(draft.hour12),
+    );
+    expect(timeBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(dateButton(target).getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('switches directly between the date and time panels', () => {
+    const { target } = mount();
+    flushSync(() => dateButton(target).click());
+    expect(target.querySelector('.dtp-panel--date')).not.toBeNull();
+    expect(target.querySelector('.dtp-panel--time')).toBeNull();
+    expect(dateButton(target).getAttribute('aria-expanded')).toBe('true');
+    expect(timeButton(target).getAttribute('aria-expanded')).toBe('false');
+
+    // Pressing the other trigger (inside the field root) switches panels
+    // rather than counting as an outside click.
+    flushSync(() => {
+      timeButton(target).dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      timeButton(target).click();
+    });
+    expect(target.querySelector('.dtp-panel--date')).toBeNull();
+    expect(target.querySelector('.dtp-panel--time')).not.toBeNull();
+    expect(target.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+    expect(dateButton(target).getAttribute('aria-expanded')).toBe('false');
+    expect(timeButton(target).getAttribute('aria-expanded')).toBe('true');
 
     flushSync(() => dateButton(target).click());
-    expect(showDate).toHaveBeenCalledTimes(1);
-    expect(showTime).not.toHaveBeenCalled();
+    expect(target.querySelector('.dtp-panel--date')).not.toBeNull();
+    expect(target.querySelector('.dtp-panel--time')).toBeNull();
+    expect(target.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+  });
+
+  it('toggles a panel closed when its trigger is clicked again', () => {
+    const { target } = mount();
+    flushSync(() => dateButton(target).click());
+    expect(dialog(target)).not.toBeNull();
+    flushSync(() => dateButton(target).click());
+    expect(dialog(target)).toBeNull();
+    expect(dateButton(target).getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('confirms a date with the current local time, closes the panel and refocuses the trigger', async () => {
+    const onChange = vi.fn(async () => true);
+    const { target } = mount({ onChange });
+    const local = localParts(new Date(STORED));
+    const chosen = differentDayKey(local.date);
+
+    flushSync(() => dateButton(target).click());
+    flushSync(() => dayCell(target, chosen).click());
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-confirm')!.click());
+
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    expect(onChange).toHaveBeenCalledWith(combineLocalDateTime(chosen, local.time));
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
+    expect(dateButton(target).getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(dateButton(target));
+  });
+
+  it('confirms a time with the current local date, closes the panel and refocuses the trigger', async () => {
+    const onChange = vi.fn(async () => true);
+    const { target } = mount({ onChange });
+    const local = localParts(new Date(STORED));
+    const draft = toDraftTime(local.time);
+    const expectedTime = fromDraftTime((draft.hour12 + 1) % 12, draft.minute, draft.period);
+    expect(expectedTime).not.toBe(local.time);
 
     flushSync(() => timeButton(target).click());
-    expect(showTime).toHaveBeenCalledTimes(1);
-    expect(showDate).toHaveBeenCalledTimes(1);
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-step-inc')!.click());
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-confirm')!.click());
+
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    expect(onChange).toHaveBeenCalledWith(combineLocalDateTime(local.date, expectedTime));
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
+    expect(timeButton(target).getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(timeButton(target));
   });
 
-  it('falls back to focusing the native input when showPicker is unavailable', () => {
-    const { target } = mount();
-    Object.defineProperty(dateInput(target), 'showPicker', { value: undefined, configurable: true });
-    Object.defineProperty(timeInput(target), 'showPicker', { value: undefined, configurable: true });
-
-    expect(() => flushSync(() => dateButton(target).click())).not.toThrow();
-    expect(document.activeElement).toBe(dateInput(target));
-
-    expect(() => flushSync(() => timeButton(target).click())).not.toThrow();
-    expect(document.activeElement).toBe(timeInput(target));
-  });
-
-  it('commits a picked date together with the current local time', async () => {
+  it('cancels the date panel via 取消 and the close button without saving', () => {
     const onChange = vi.fn(async () => true);
     const { target } = mount({ onChange });
-    const local = localParts(new Date(STORED));
 
-    pick(dateInput(target), '2026-01-02');
+    flushSync(() => dateButton(target).click());
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-cancel')!.click());
+    expect(dialog(target)).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(dateButton(target));
 
-    await vi.waitFor(() => {
-      expect(onChange).toHaveBeenCalledTimes(1);
-    });
-    expect(onChange).toHaveBeenCalledWith(combineLocalDateTime('2026-01-02', local.time));
+    flushSync(() => dateButton(target).click());
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-close')!.click());
+    expect(dialog(target)).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(dateButton(target));
   });
 
-  it('commits a picked time together with the current local date', async () => {
+  it('closes on Escape and outside clicks without saving', () => {
     const onChange = vi.fn(async () => true);
     const { target } = mount({ onChange });
-    const local = localParts(new Date(STORED));
 
-    pick(timeInput(target), '09:05');
-
-    await vi.waitFor(() => {
-      expect(onChange).toHaveBeenCalledTimes(1);
+    flushSync(() => timeButton(target).click());
+    const escape = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
     });
-    expect(onChange).toHaveBeenCalledWith(combineLocalDateTime(local.date, '09:05'));
+    flushSync(() => {
+      dialog(target)!.dispatchEvent(escape);
+    });
+    expect(escape.defaultPrevented).toBe(true);
+    expect(dialog(target)).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(timeButton(target));
+
+    flushSync(() => dateButton(target).click());
+    expect(dialog(target)).not.toBeNull();
+    // A pointerdown inside the field root (on a trigger) does not dismiss.
+    flushSync(() => {
+      timeButton(target).dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+    expect(dialog(target)).not.toBeNull();
+    // An outside pointerdown dismisses without saving.
+    flushSync(() => {
+      document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+    expect(dialog(target)).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(dateButton(target));
   });
 
-  it('ignores clearing a native input and restores the current local value', async () => {
+  it('shows fallback dashes for an invalid stored value and still opens working pickers', async () => {
     const onChange = vi.fn(async () => true);
-    const { target } = mount({ onChange });
-    const local = localParts(new Date(STORED));
+    const { target } = mount({ value: 'broken', onChange });
+    expect(dateButton(target).textContent).toBe('—');
+    expect(timeButton(target).textContent).toBe('—');
 
-    pick(dateInput(target), '');
-    expect(onChange).not.toHaveBeenCalled();
-    expect(dateInput(target).value).toBe(local.date);
+    const now = new Date();
+    flushSync(() => dateButton(target).click());
+    const dateDialog = dialog(target)!;
+    expect(dateDialog.getAttribute('aria-label')).toBe('日期');
+    expect(dateDialog.querySelector('.dtp-month-label')?.textContent).toBe(
+      `${now.getFullYear()}年${now.getMonth() + 1}月`,
+    );
+    expect(dateDialog.querySelector('.dtp-day.selected')).toBeNull();
 
-    pick(timeInput(target), '');
+    flushSync(() => dateDialog.querySelector<HTMLButtonElement>('.dtp-confirm')!.click());
+    expect(dateDialog.querySelector('.dtp-error')?.textContent).toBe('请选择日期');
     expect(onChange).not.toHaveBeenCalled();
-    expect(timeInput(target).value).toBe(local.time);
 
-    await Promise.resolve();
-    expect(onChange).not.toHaveBeenCalled();
+    // Selecting today fills the missing time half with 00:00.
+    flushSync(() => dateDialog.querySelector<HTMLButtonElement>('.dtp-today')!.click());
+    const todayKey = formatDateKey(new Date());
+    expect(
+      dateDialog.querySelector<HTMLButtonElement>('.dtp-day.selected')?.dataset.date,
+    ).toBe(todayKey);
+    flushSync(() => dateDialog.querySelector<HTMLButtonElement>('.dtp-confirm')!.click());
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    expect(onChange).toHaveBeenLastCalledWith(combineLocalDateTime(todayKey, '00:00'));
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
+
+    // Opening the time picker on an invalid stored value defaults to now.
+    const before = toDraftTime(localTimeInput(new Date()));
+    flushSync(() => timeButton(target).click());
+    const after = toDraftTime(localTimeInput(new Date()));
+    const timeDialog = dialog(target);
+    expect(timeDialog).not.toBeNull();
+    expect(timeDialog!.getAttribute('aria-label')).toBe('时间');
+    const hourText = timeDialog!.querySelector('.dtp-hour')?.textContent ?? '';
+    const minuteText = timeDialog!.querySelector('.dtp-minute')?.textContent ?? '';
+    const pmActive = timeDialog!.querySelector('.dtp-pm')!.classList.contains('active');
+    const matches = (draft: { hour12: number; minute: number; period: string }) =>
+      hourText === pad(draft.hour12) &&
+      minuteText === pad(draft.minute) &&
+      pmActive === (draft.period === 'pm');
+    expect(matches(before) || matches(after)).toBe(true);
   });
 
-  it('does not save when the picked value matches the stored one', async () => {
-    const onChange = vi.fn(async () => true);
-    const { target } = mount({ onChange });
-    const local = localParts(new Date(STORED));
-
-    pick(dateInput(target), local.date);
-    pick(timeInput(target), local.time);
-
-    await Promise.resolve();
-    expect(onChange).not.toHaveBeenCalled();
-    expect(target.querySelector('[role="alert"]')).toBeNull();
-  });
-
-  it('shows an inline error when saving fails and clears it on a later success', async () => {
-    const onChange = vi
-      .fn()
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
-    const { target } = mount({ onChange });
-    const local = localParts(new Date(STORED));
-
-    pick(dateInput(target), '2026-01-02');
-
-    await vi.waitFor(() => {
-      expect(target.querySelector('[role="alert"]')?.textContent).toBe('修改失败，请重试');
-    });
-    expect(dateButton(target).textContent).toBe(local.date);
-    expect(timeButton(target).textContent).toBe(local.time);
-    expect(dateButton(target).getAttribute('aria-disabled')).toBeNull();
-    expect(timeButton(target).getAttribute('aria-disabled')).toBeNull();
-
-    pick(dateInput(target), '2026-01-03');
-
-    await vi.waitFor(() => {
-      expect(onChange).toHaveBeenCalledTimes(2);
-      expect(target.querySelector('[role="alert"]')).toBeNull();
-    });
-    expect(onChange).toHaveBeenLastCalledWith(combineLocalDateTime('2026-01-03', local.time));
-  });
-
-  it('resyncs the native input and clears the error before reopening the picker', async () => {
+  it('keeps the panel open with an error when saving fails, then closes on retry', async () => {
     const onChange = vi.fn(async () => false);
     const { target } = mount({ onChange });
     const local = localParts(new Date(STORED));
-    pick(dateInput(target), '2026-01-02');
-    await vi.waitFor(() => {
-      expect(target.querySelector('[role="alert"]')).not.toBeNull();
-    });
-    expect(dateInput(target).value).toBe('2026-01-02');
-
-    let valueAtOpen = '';
-    const showDate = vi.fn(() => {
-      valueAtOpen = dateInput(target).value;
-    });
-    Object.defineProperty(dateInput(target), 'showPicker', {
-      value: showDate,
-      configurable: true,
-    });
+    const chosen = differentDayKey(local.date);
 
     flushSync(() => dateButton(target).click());
-    expect(showDate).toHaveBeenCalledTimes(1);
-    expect(valueAtOpen).toBe(local.date);
-    expect(dateInput(target).value).toBe(local.date);
-    expect(target.querySelector('[role="alert"]')).toBeNull();
+    flushSync(() => dayCell(target, chosen).click());
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-confirm')!.click());
+
+    await vi.waitFor(() => {
+      expect(dialog(target)?.querySelector('.dtp-error')?.textContent).toBe('修改失败，请重试');
+    });
+    expect(dialog(target)).not.toBeNull();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(combineLocalDateTime(chosen, local.time));
+    expect(
+      dialog(target)!.querySelector('.dtp-confirm')?.getAttribute('aria-disabled'),
+    ).toBeNull();
+
+    onChange.mockResolvedValueOnce(true);
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-confirm')!.click());
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(dateButton(target));
   });
 
-  it('shows the thrown error message, falling back to the generic message', async () => {
+  it('shows thrown error messages in the open panel, falling back to the generic one', async () => {
     const failing = vi.fn(async () => {
       throw new Error('网络错误');
     });
     const first = mount({ onChange: failing });
-    pick(dateInput(first.target), '2026-01-02');
+    const local = localParts(new Date(STORED));
+    flushSync(() => dateButton(first.target).click());
+    flushSync(() => dayCell(first.target, differentDayKey(local.date)).click());
+    flushSync(() =>
+      dialog(first.target)!.querySelector<HTMLButtonElement>('.dtp-confirm')!.click(),
+    );
     await vi.waitFor(() => {
-      expect(first.target.querySelector('[role="alert"]')?.textContent).toBe('网络错误');
+      expect(dialog(first.target)?.querySelector('.dtp-error')?.textContent).toBe('网络错误');
     });
+    expect(dialog(first.target)).not.toBeNull();
 
     const throwingString = vi.fn(async () => {
       throw 'boom';
     });
     const second = mount({ onChange: throwingString });
-    pick(timeInput(second.target), '09:05');
+    flushSync(() => timeButton(second.target).click());
+    flushSync(() =>
+      dialog(second.target)!.querySelector<HTMLButtonElement>('.dtp-step-inc')!.click(),
+    );
+    flushSync(() =>
+      dialog(second.target)!.querySelector<HTMLButtonElement>('.dtp-confirm')!.click(),
+    );
     await vi.waitFor(() => {
-      expect(second.target.querySelector('[role="alert"]')?.textContent).toBe('修改失败，请重试');
+      expect(dialog(second.target)?.querySelector('.dtp-error')?.textContent).toBe(
+        '修改失败，请重试',
+      );
     });
+    expect(dialog(second.target)).not.toBeNull();
   });
 
-  it('shows fallback dashes for an invalid stored value and fills the missing half on pick', async () => {
-    const onChangeDate = vi.fn(async () => true);
-    const dateMount = mount({ value: 'broken', onChange: onChangeDate });
-    expect(dateButton(dateMount.target).textContent).toBe('—');
-    expect(timeButton(dateMount.target).textContent).toBe('—');
-    expect(dateInput(dateMount.target).value).toBe('');
-    expect(timeInput(dateMount.target).value).toBe('');
+  it('does not call onChange when confirming the unchanged date or time', async () => {
+    const onChange = vi.fn(async () => true);
+    const { target } = mount({ onChange });
 
-    pick(dateInput(dateMount.target), '2026-03-04');
+    flushSync(() => dateButton(target).click());
+    expect(dialog(target)).not.toBeNull();
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-confirm')!.click());
     await vi.waitFor(() => {
-      expect(onChangeDate).toHaveBeenCalledTimes(1);
+      expect(dialog(target)).toBeNull();
     });
-    expect(onChangeDate).toHaveBeenLastCalledWith(
-      combineLocalDateTime('2026-03-04', '00:00'),
-    );
+    expect(onChange).not.toHaveBeenCalled();
+    expect(target.querySelector('[role="alert"]')).toBeNull();
 
-    const onChangeTime = vi.fn(async () => true);
-    const timeMount = mount({ value: 'broken', onChange: onChangeTime });
-    pick(timeInput(timeMount.target), '09:30');
+    flushSync(() => timeButton(target).click());
+    expect(dialog(target)).not.toBeNull();
+    flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-confirm')!.click());
     await vi.waitFor(() => {
-      expect(onChangeTime).toHaveBeenCalledTimes(1);
+      expect(dialog(target)).toBeNull();
     });
-    expect(onChangeTime).toHaveBeenLastCalledWith(
-      combineLocalDateTime(localDateInput(new Date()), '09:30'),
-    );
+    expect(onChange).not.toHaveBeenCalled();
+    expect(target.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('re-renders the displayed parts and resyncs the hidden inputs when the value prop changes', () => {
+  it('re-renders the displayed parts when the value prop changes', () => {
     const { target, render } = mount();
     const other = new Date(2025, 5, 7, 18, 45, 0, 0);
 
     render({ value: 'broken' });
     expect(dateButton(target).textContent).toBe('—');
     expect(timeButton(target).textContent).toBe('—');
-    expect(dateInput(target).value).toBe('');
-    expect(timeInput(target).value).toBe('');
 
     render({ value: other.toISOString() });
     expect(dateButton(target).textContent).toBe('2025-06-07');
     expect(timeButton(target).textContent).toBe('18:45');
-    expect(dateInput(target).value).toBe('2025-06-07');
-    expect(timeInput(target).value).toBe('18:45');
-  });
-
-  it('marks the triggers aria-disabled while a save is pending, ignores further changes, and keeps focus', async () => {
-    let resolveSave!: (value: boolean) => void;
-    const onChange = vi.fn(
-      () =>
-        new Promise<boolean>((resolve) => {
-          resolveSave = resolve;
-        }),
-    );
-    const { target } = mount({ onChange });
-    const dateBtn = dateButton(target);
-    const timeBtn = timeButton(target);
-    dateBtn.focus();
-    expect(document.activeElement).toBe(dateBtn);
-
-    pick(dateInput(target), '2026-01-02');
-    expect(onChange).toHaveBeenCalledTimes(1);
-    expect(dateBtn.getAttribute('aria-disabled')).toBe('true');
-    expect(timeBtn.getAttribute('aria-disabled')).toBe('true');
-    // Native `disabled` would blur the focused trigger, so it must stay enabled.
-    expect(dateBtn.disabled).toBe(false);
-    expect(timeBtn.disabled).toBe(false);
-    expect(document.activeElement).toBe(dateBtn);
-
-    const showDate = stubShowPicker(dateInput(target));
-    const showTime = stubShowPicker(timeInput(target));
-    flushSync(() => dateBtn.click());
-    flushSync(() => timeBtn.click());
-    expect(showDate).not.toHaveBeenCalled();
-    expect(showTime).not.toHaveBeenCalled();
-
-    pick(dateInput(target), '2026-01-03');
-    pick(timeInput(target), '09:05');
-    await Promise.resolve();
-    expect(onChange).toHaveBeenCalledTimes(1);
-    expect(document.activeElement).toBe(dateBtn);
-
-    resolveSave(true);
-    await vi.waitFor(() => {
-      expect(dateBtn.getAttribute('aria-disabled')).toBeNull();
-      expect(timeBtn.getAttribute('aria-disabled')).toBeNull();
-    });
-    expect(document.activeElement).toBe(dateBtn);
-    expect(onChange).toHaveBeenCalledTimes(1);
   });
 });
