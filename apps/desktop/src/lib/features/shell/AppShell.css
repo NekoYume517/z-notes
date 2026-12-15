@@ -565,15 +565,27 @@
     min-height: var(--control-height-md);
   }
 
-  /* Once portaled into the header the bar no longer owns its full-width
-     strip padding or bottom border; it aligns flush with the title column
-     and the header keeps the single divider line. */
+  /* Docked default: a compact floating card aligned with the reading column,
+     with the grip handle on the left. It no longer stretches across the header
+     or draws its own bottom divider; the header keeps the single divider. */
   .editor-header-toolbar-slot .znote-toolbar-wrap {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-width: 0;
+    max-width: 100%;
+    padding: 3px 4px 3px 2px;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: 12px;
+    background: var(--color-surface);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .editor-header-toolbar-slot .znote-toolbar-wrap.floating {
+    box-shadow: var(--shadow-popover);
   }
 
   .editor-header-toolbar-slot .znote-toolbar {
+    flex: 0 1 auto;
+    min-width: 0;
     padding: 0;
     border-bottom: 0;
     background: transparent;

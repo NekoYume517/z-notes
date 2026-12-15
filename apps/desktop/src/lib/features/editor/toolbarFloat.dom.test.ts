@@ -1,0 +1,174 @@
+/**
+ * Floating format toolbar DOM contract.
+ *
+ * The bar is docked at the top of the editor column by default; dragging its
+ * left grip lifts it into a fixed position clamped inside the editor column
+ * and persists the spot, while double-clicking the grip docks it back at top.
+ */
+import { flushSync } from './testEditor';
+
+const rangeProto = Range.prototype as Range & {
+  getClientRects?: () => DOMRectList;
+  getBoundingClientRect?: () => DOMRect;
+};
+if (typeof rangeProto.getClientRects !== 'function') {
+  rangeProto.getClientRects = () => [new DOMRect(8, 20, 40, 18)] as unknown as DOMRectList;
+}
+if (typeof rangeProto.getBoundingClientRect !== 'function') {
+  rangeProto.getBoundingClientRect = () => new DOMRect(8, 20, 40, 18);
+}
+if (typeof window !== 'undefined') window.scrollBy = () => {};
+if (typeof Element !== 'undefined') Element.prototype.scrollIntoView = () => {};
+
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import Editor from './Editor';
+import { TOOLBAR_POSITION_STORAGE_KEY } from './toolbarPosition';
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()?.();
+  try {
+    window.localStorage.clear();
+  } catch {
+    // ignore storage restrictions
+  }
+});
+
+function rect(left: number, top: number, right: number, bottom: number): DOMRect {
+  return {
+    left,
+    top,
+    right,
+    bottom,
+    width: right - left,
+    height: bottom - top,
+    x: left,
+    y: top,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
+function mountToolbar() {
+  const column = document.createElement('div');
+  column.className = 'editor-column';
+  column.getBoundingClientRect = () => rect(100, 50, 900, 750);
+  const target = document.createElement('div');
+  const slot = document.createElement('div');
+  slot.className = 'editor-header-toolbar-slot';
+  column.append(target, slot);
+  document.body.append(column);
+  const root = createRoot(target);
+  flushSync(() => root.render(createElement(Editor, { toolbarSlot: slot } as never)));
+  cleanups.push(() => {
+    flushSync(() => root.unmount());
+    column.remove();
+  });
+  const wrap = slot.querySelector<HTMLDivElement>('.znote-toolbar-wrap')!;
+  wrap.getBoundingClientRect = () => rect(120, 62, 620, 98);
+  const handle = slot.querySelector<HTMLButtonElement>('.znote-toolbar-handle')!;
+  return { column, slot, wrap, handle };
+}
+
+function pointer(type: string, target: Element, x: number, y: number): void {
+  flushSync(() => {
+    const event = new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      buttons: 1,
+      clientX: x,
+      clientY: y,
+    });
+    Object.defineProperty(event, 'pointerId', { value: 1 });
+    target.dispatchEvent(event);
+  });
+}
+
+describe('floating format toolbar', () => {
+  it('docks at the top by default with a visible left grip handle', () => {
+    const { wrap, handle } = mountToolbar();
+    expect(handle.getAttribute('aria-label')).toBe('移动格式工具栏');
+    expect(handle.getAttribute('title')).toBe('拖动移动工具栏，双击回到顶部');
+    expect(handle.querySelector('svg')).not.toBeNull();
+    expect(wrap.classList.contains('floating')).toBe(false);
+    expect(wrap.style.left).toBe('');
+  });
+
+  it('drags from the handle into a clamped fixed position and persists it', () => {
+    const { wrap, handle } = mountToolbar();
+    pointer('pointerdown', handle, 10, 10);
+    pointer('pointermove', handle, 110, 60); // dx=100, dy=50 from (120,62)
+    expect(wrap.classList.contains('floating')).toBe(true);
+    expect(wrap.style.left).toBe('220px');
+    expect(wrap.style.top).toBe('112px');
+    pointer('pointerup', handle, 110, 60);
+    expect(window.localStorage.getItem(TOOLBAR_POSITION_STORAGE_KEY)).toBe(
+      '{"left":220,"top":112}',
+    );
+
+    // Dragging far outside the column clamps the bar against the 8px margin.
+    pointer('pointerdown', handle, 10, 10);
+    pointer('pointermove', handle, -900, -900);
+    expect(wrap.style.left).toBe('108px'); // column.left 100 + margin 8
+    expect(wrap.style.top).toBe('58px'); // column.top 50 + margin 8
+    pointer('pointerup', handle, -900, -900);
+    expect(window.localStorage.getItem(TOOLBAR_POSITION_STORAGE_KEY)).toBe(
+      '{"left":108,"top":58}',
+    );
+  });
+
+  it('ignores a tiny pointer wiggle until the drag threshold is crossed', () => {
+    const { wrap, handle } = mountToolbar();
+    pointer('pointerdown', handle, 10, 10);
+    pointer('pointermove', handle, 11, 11);
+    expect(wrap.classList.contains('floating')).toBe(false);
+    pointer('pointerup', handle, 11, 11);
+    expect(window.localStorage.getItem(TOOLBAR_POSITION_STORAGE_KEY)).toBeNull();
+  });
+
+  it('restores a remembered position and docks back to the top on double-click', () => {
+    window.localStorage.setItem(
+      TOOLBAR_POSITION_STORAGE_KEY,
+      JSON.stringify({ left: 300, top: 200 }),
+    );
+    const { wrap, handle } = mountToolbar();
+    expect(wrap.classList.contains('floating')).toBe(true);
+    expect(wrap.style.left).toBe('300px');
+    expect(wrap.style.top).toBe('200px');
+
+    flushSync(() => {
+      handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    });
+    expect(wrap.classList.contains('floating')).toBe(false);
+    expect(wrap.style.left).toBe('');
+    expect(window.localStorage.getItem(TOOLBAR_POSITION_STORAGE_KEY)).toBeNull();
+  });
+
+  it('moves the floating bar with arrow keys for keyboard users', () => {
+    const { wrap, handle } = mountToolbar();
+    handle.focus();
+    flushSync(() => {
+      handle.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(wrap.classList.contains('floating')).toBe(true);
+    expect(wrap.style.left).toBe('128px');
+    expect(wrap.style.top).toBe('62px');
+    flushSync(() => {
+      handle.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(wrap.style.top).toBe('94px');
+  });
+});

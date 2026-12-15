@@ -1,4 +1,4 @@
-import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref } from 'react';
+import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
@@ -130,6 +130,13 @@ import {
 } from './contextMenu';
 import { type TableCommandId } from './tableCommands';
 import { floatingToolbarAnchor, floatingToolbarVisible, type FloatingCommandId } from './floatingToolbar';
+import {
+  clampToolbarPosition,
+  readToolbarPosition,
+  writeToolbarPosition,
+  type ToolbarBounds,
+  type ToolbarPosition,
+} from './toolbarPosition';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
 import { CollabSession, type CollabRoomConfig } from '../collab/collabSession';
@@ -371,6 +378,172 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let toolbarSlotEl: HTMLElement | null = props.toolbarSlot ?? null;
   let observedToolbarSlot: HTMLElement | null = null;
 
+  /* ------------------------------------------------------------------------ *
+   * Floating format toolbar.
+   *
+   * `toolbarPosition === null` means docked at the top of the editor header
+   * (the default). Dragging the left handle lifts the bar into a viewport-
+   * fixed position inside the editor column; the position is remembered in
+   * localStorage so switching notes keeps it where it was dropped. Double-
+   * clicking the handle clears the stored position and docks it back at top.
+   * ------------------------------------------------------------------------ */
+  function toolbarStorage(): Storage | null {
+    try {
+      return typeof window === 'undefined' ? null : window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+  let toolbarPosition: ToolbarPosition | null = readToolbarPosition(toolbarStorage());
+  let toolbarDrag: {
+    pointerId: number | undefined;
+    startX: number;
+    startY: number;
+    originLeft: number;
+    originTop: number;
+    width: number;
+    height: number;
+    moved: boolean;
+  } | null = null;
+  let toolbarWrapEl: HTMLDivElement | undefined;
+
+  function toolbarHostBounds(): ToolbarBounds | null {
+    const host = (rootEl?.closest('.editor-column') as HTMLElement | null) ?? rootEl;
+    const rect = host?.getBoundingClientRect();
+    if (!rect || rect.width < 1 || rect.height < 1) return null;
+    return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+  }
+  function clampToolbarPoint(
+    point: ToolbarPosition,
+    width: number,
+    height: number,
+  ): ToolbarPosition {
+    const bounds = toolbarHostBounds();
+    if (!bounds) return { left: Math.round(point.left), top: Math.round(point.top) };
+    return clampToolbarPosition(point, bounds, { width, height });
+  }
+  function persistToolbarPosition(next: ToolbarPosition | null): void {
+    writeToolbarPosition(toolbarStorage(), next);
+  }
+  function clampFloatingToolbar(): void {
+    if (!toolbarPosition) return;
+    const rect = toolbarWrapEl?.getBoundingClientRect();
+    const next = clampToolbarPoint(toolbarPosition, rect?.width ?? 0, rect?.height ?? 0);
+    if (next.left === toolbarPosition.left && next.top === toolbarPosition.top) return;
+    toolbarPosition = next;
+    persistToolbarPosition(next);
+    publish();
+  }
+  function startToolbarDrag(event: ReactPointerEvent<HTMLButtonElement>): void {
+    if (event.button !== 0) return;
+    const wrap = toolbarWrapEl;
+    if (!wrap) return;
+    event.preventDefault();
+    const rect = wrap.getBoundingClientRect();
+    toolbarDrag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originLeft: toolbarPosition?.left ?? rect.left,
+      originTop: toolbarPosition?.top ?? rect.top,
+      width: rect.width,
+      height: rect.height,
+      moved: false,
+    };
+    if (typeof event.currentTarget.setPointerCapture === 'function') {
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Pointer capture is best-effort (synthetic events / unsupported host).
+      }
+    }
+    event.currentTarget.focus({ preventScroll: true });
+  }
+  function moveToolbarDrag(event: ReactPointerEvent<HTMLButtonElement>): void {
+    const drag = toolbarDrag;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+    drag.moved = true;
+    const next = clampToolbarPoint(
+      { left: drag.originLeft + dx, top: drag.originTop + dy },
+      drag.width,
+      drag.height,
+    );
+    if (
+      toolbarPosition &&
+      toolbarPosition.left === next.left &&
+      toolbarPosition.top === next.top
+    ) {
+      return;
+    }
+    toolbarPosition = next;
+    // Apply immediately instead of waiting for React's next render: pointermove
+    // is a continuous event, so dragging must stay glued to the pointer even
+    // when several moves arrive before a frame renders.
+    const wrap = toolbarWrapEl;
+    if (wrap) {
+      wrap.classList.add('floating');
+      wrap.style.left = `${next.left}px`;
+      wrap.style.top = `${next.top}px`;
+    }
+  }
+  function endToolbarDrag(event: ReactPointerEvent<HTMLButtonElement>): void {
+    const drag = toolbarDrag;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    toolbarDrag = null;
+    if (typeof event.currentTarget.hasPointerCapture === 'function') {
+      try {
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // The capture may already be gone after a cancelled pointer.
+      }
+    }
+    if (drag.moved && toolbarPosition) {
+      persistToolbarPosition(toolbarPosition);
+      publish();
+    }
+  }
+  function resetToolbarPosition(): void {
+    toolbarDrag = null;
+    toolbarPosition = null;
+    persistToolbarPosition(null);
+    publish();
+  }
+  function handleToolbarHandleKeydown(event: ReactKeyboardEvent<HTMLButtonElement>): void {
+    const step = event.shiftKey ? 32 : 8;
+    let dx = 0;
+    let dy = 0;
+    if (event.key === 'ArrowLeft') dx = -step;
+    else if (event.key === 'ArrowRight') dx = step;
+    else if (event.key === 'ArrowUp') dy = -step;
+    else if (event.key === 'ArrowDown') dy = step;
+    else return;
+    const wrap = toolbarWrapEl;
+    if (!wrap) return;
+    event.preventDefault();
+    const rect = wrap.getBoundingClientRect();
+    const base = toolbarPosition ?? { left: rect.left, top: rect.top };
+    const next = clampToolbarPoint(
+      { left: base.left + dx, top: base.top + dy },
+      rect.width,
+      rect.height,
+    );
+    if (
+      toolbarPosition &&
+      toolbarPosition.left === next.left &&
+      toolbarPosition.top === next.top
+    ) {
+      return;
+    }
+    toolbarPosition = next;
+    persistToolbarPosition(next);
+    publish();
+  }
+
   function observeToolbarTargets(): void {
     if (!toolbarObserver) return;
     toolbarObserver.disconnect();
@@ -397,7 +570,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // wider than the bar's real container (reading-width header minus the "…"
     // button), so measure the toolbar itself first and fall back to the
     // editor column only while the toolbar has not laid out yet.
-    const width = (toolbarEl?.clientWidth ?? 0) || (rootEl?.clientWidth ?? 0);
+    // The floating bar is sized to its content, so measuring the bar itself
+    // would always report a narrow width and switch it to compact menus. Use
+    // the host slot (or the editor column when inline) as the available width.
+    const width =
+      (toolbarSlotEl?.clientWidth ?? 0) > 0
+        ? toolbarSlotEl!.clientWidth
+        : (rootEl?.clientWidth ?? 0) > 0
+          ? rootEl!.clientWidth
+          : (toolbarEl?.clientWidth ?? 0);
     const compact = width > 0 && width < COMPACT_TOOLBAR_BREAKPOINT;
     const scrollable = !!toolbarEl && toolbarEl.scrollWidth > toolbarEl.clientWidth + 1;
     if (compact === compactTools && scrollable === toolbarScrollable) return;
@@ -1963,8 +2144,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // N91: measure the editor column so the format bar can switch between the
     // full row and the compact menus, and keep the overflow fade honest.
     void updateToolbarMetrics();
+    clampFloatingToolbar();
     if (typeof ResizeObserver !== 'undefined' && rootEl) {
-      toolbarObserver = new ResizeObserver(() => void updateToolbarMetrics());
+      toolbarObserver = new ResizeObserver(() => {
+        clampFloatingToolbar();
+        void updateToolbarMetrics();
+      });
       observeToolbarTargets();
     }
 
@@ -2061,6 +2246,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       toolbarObserver?.disconnect();
       toolbarObserver = undefined;
       observedToolbarSlot = null;
+      toolbarDrag = null;
+      toolbarWrapEl = undefined;
       unlistenDragDrop?.();
       unlistenDragDrop = null;
       if (noticeTimer !== undefined) {
@@ -2205,7 +2392,31 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // header slot (above the title) or, without a slot, kept inline above the
     // surface as before.
     const toolbar = (
-      <div className={'znote-toolbar-wrap' + (scrollable ? ' scrollable' : '')}>
+      <div
+        className={
+          'znote-toolbar-wrap' +
+          (scrollable ? ' scrollable' : '') +
+          (toolbarPosition ? ' floating' : '')
+        }
+        style={toolbarPosition ? { left: toolbarPosition.left, top: toolbarPosition.top } : undefined}
+        ref={(node) => {
+          toolbarWrapEl = node ?? undefined;
+        }}
+      >
+        <button
+          type="button"
+          className="znote-toolbar-handle"
+          aria-label="移动格式工具栏"
+          title="拖动移动工具栏，双击回到顶部"
+          onPointerDown={startToolbarDrag}
+          onPointerMove={moveToolbarDrag}
+          onPointerUp={(event) => endToolbarDrag(event)}
+          onPointerCancel={endToolbarDrag}
+          onDoubleClick={resetToolbarPosition}
+          onKeyDown={handleToolbarHandleKeydown}
+        >
+          <Glyph name="grip" />
+        </button>
         <div
           className={'znote-toolbar' + (compactTools ? ' compact' : '')}
           role="toolbar"

@@ -71,11 +71,70 @@
     position: relative;
     flex: none;
     min-width: 0;
+    max-width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  /* Left grip: drag to move the floating toolbar, double-click to dock it back
+     at the top of the editor column. */
+  .znote-toolbar-handle {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--color-text-subtle, var(--color-text-muted));
+    cursor: grab;
+    touch-action: none;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
+  }
+
+  .znote-toolbar-handle:hover {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .znote-toolbar-handle:active {
+    cursor: grabbing;
+  }
+
+  .znote-toolbar-handle:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: -2px;
+  }
+
+  .znote-toolbar-handle svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  /* Dragged state: viewport-fixed and clamped inside the editor column, with
+     the popover elevation used by the other floating bars. */
+  .znote-toolbar-wrap.floating {
+    position: fixed;
+    z-index: 60;
+    margin: 0;
+    padding: 3px 4px 3px 2px;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: 12px;
+    background: var(--color-surface);
+    box-shadow: var(--shadow-popover);
+    max-width: calc(100vw - 16px);
   }
 
   .znote-toolbar {
     display: flex;
-    flex: none;
+    flex: 1 1 auto;
+    min-width: 0;
     overflow-x: auto;
     overscroll-behavior-x: contain;
     align-items: center;
@@ -145,7 +204,7 @@
     border: var(--border-width) solid var(--color-border);
     border-radius: var(--radius-control);
     background: var(--color-surface);
-    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+    box-shadow: var(--shadow-popover);
   }
 
   .znote-menu-item {
@@ -875,7 +934,7 @@
     border: var(--border-width) solid var(--color-border);
     border-radius: var(--radius-control);
     background: var(--color-surface);
-    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+    box-shadow: var(--shadow-popover);
   }
 
   .znote-link-option {
@@ -937,7 +996,7 @@
     border: var(--border-width) solid var(--color-border);
     border-radius: var(--radius-control);
     background: var(--color-surface);
-    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+    box-shadow: var(--shadow-popover);
   }
 
   .znote-tag-option {

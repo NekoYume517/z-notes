@@ -129,6 +129,7 @@ export const ICONS = {
   'comment': { paths: ['M4 4h16v13H9l-5 4z'] },
   'comment-add': { paths: ['M4 4h16v13H9l-5 4zM9 10h6m-3-3v6'] },
   more: { paths: ['M5 12h.01M12 12h.01M19 12h.01'] },
+  grip: { paths: ['M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01'] },
   'chevron-left': { paths: ['M15 18l-6-6 6-6'] },
   'chevron-right': { paths: ['M9 18l6-6-6-6'] },
   check: { paths: ['M20 6L9 17l-5-5'] },
