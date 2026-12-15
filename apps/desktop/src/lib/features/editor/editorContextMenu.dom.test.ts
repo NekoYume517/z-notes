@@ -310,7 +310,11 @@ describe('editor context menu', () => {
         expect(button.textContent?.trim()).toBe('');
         expect(button.querySelector('svg')).not.toBeNull();
         expect(button.getAttribute('aria-label')).toBeTruthy();
-        expect(button.getAttribute('title')).toBeTruthy();
+        // Enabled icon buttons rely on the shared hover bubble instead of a
+        // native title tooltip (which would duplicate it); disabled buttons
+        // keep title so the reason is still exposed.
+        if (button.disabled) expect(button.getAttribute('title')).toBeTruthy();
+        else expect(button.getAttribute('title')).toBeNull();
         expect(button.querySelector('.znote-context-menu-label')).toBeNull();
         expect(button.querySelector('kbd')).toBeNull();
       }

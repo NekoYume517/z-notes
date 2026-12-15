@@ -394,8 +394,9 @@
   }
 
   /* Column / row resize handles: thin hit strips positioned over the column's
-     right border and the row's bottom border. Hidden until the table is
-     hovered/focused or a drag is active; always visible on touch screens. */
+     right border and the row's bottom border. Only the handle(s) matching the
+     hovered column/row (or the directly hovered handle) become visible, like
+     the reading-width grip; touch screens keep them faintly visible. */
   .znote-surface .znote-table-handles {
     position: absolute;
     top: 0;
@@ -447,12 +448,10 @@
     height: 1px;
   }
 
-  .znote-surface .znote-table-wrap:hover .znote-col-handle,
-  .znote-surface .znote-table-wrap:hover .znote-row-handle,
-  .znote-surface .znote-table-wrap:focus-within .znote-col-handle,
-  .znote-surface .znote-table-wrap:focus-within .znote-row-handle,
-  .znote-surface .znote-table-wrap[data-resizing] .znote-col-handle,
-  .znote-surface .znote-table-wrap[data-resizing] .znote-row-handle,
+  .znote-surface .znote-col-handle[data-hot='true'],
+  .znote-surface .znote-row-handle[data-hot='true'],
+  .znote-surface .znote-col-handle:hover,
+  .znote-surface .znote-row-handle:hover,
   .znote-surface .znote-col-handle:focus-visible,
   .znote-surface .znote-row-handle:focus-visible {
     opacity: 1;
@@ -991,62 +990,134 @@
     font-size: var(--text-xs);
   }
 
-  /* `/` slash menu (N95). Same fixed geometry as the completion popups, but a
-     little wider so a row of icon + label fits comfortably. It anchors to the
-     `/` (the block's left text edge), so it lines up with the正文 left line. */
+  /* `/` slash menu (N95). The option list scrolls inside its own region while
+     the keyboard hint stays pinned to the card's bottom edge; the whole card
+     is clamped inside the viewport like the editor context menu. */
+  /* `/` slash menu (N95). Shares the picker card language: rounded surface
+     card with shadow-lg, a soft gray-scale highlight that slides with the
+     selection, a scrollable option region with the hint pinned to the bottom,
+     and the same enter / exit motion. Clamped inside the viewport like the
+     editor context menu. */
   .znote-slash-menu {
     position: fixed;
     z-index: 32;
     display: flex;
     flex-direction: column;
-    width: 232px;
-    max-height: 300px;
-    padding: var(--space-1) 0;
-    overflow-y: auto;
+    width: min(244px, calc(100vw - 8px));
+    max-height: min(316px, calc(100dvh - 8px));
+    overflow: hidden;
     border: var(--border-width) solid var(--color-border);
-    border-radius: var(--radius-control);
+    border-radius: var(--radius-lg);
     background: var(--color-surface);
-    box-shadow: var(--shadow-popover, 0 6px 20px rgb(0 0 0 / 12%));
+    box-shadow: var(--shadow-lg);
+    animation: znote-slash-in var(--duration-base) var(--ease-standard);
+  }
+
+  .znote-slash-menu.znote-slash-leaving {
+    animation: znote-slash-out 150ms var(--ease-standard) forwards;
+    pointer-events: none;
+  }
+
+  @keyframes znote-slash-in {
+    from {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes znote-slash-out {
+    from {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.985);
+    }
+  }
+
+  .znote-slash-list {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--space-2);
+    scrollbar-width: thin;
+  }
+
+  .znote-slash-options {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .znote-slash-highlight {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 0;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface-muted);
+    pointer-events: none;
+    transition:
+      transform var(--duration-base) var(--ease-standard),
+      height var(--duration-base) var(--ease-standard);
+    will-change: transform;
   }
 
   .znote-slash-option {
+    position: relative;
+    z-index: 1;
     display: flex;
     flex: none;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--space-3);
     width: 100%;
-    padding: var(--space-1) var(--space-2);
+    height: 36px;
+    padding: 0 var(--space-2);
     border: 0;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--color-text);
     font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    line-height: var(--line-normal);
+    font-size: var(--text-md);
+    line-height: 1;
     text-align: left;
     cursor: pointer;
-  }
-
-  .znote-slash-option.active,
-  .znote-slash-option:hover {
-    background: var(--color-accent-soft);
-    color: var(--color-accent);
+    transition: color var(--duration-fast) var(--ease-standard);
   }
 
   .znote-slash-option:focus-visible {
     outline: var(--focus-ring-width) solid var(--color-focus-ring);
-    outline-offset: calc(-1 * var(--focus-ring-offset));
+    outline-offset: -2px;
   }
 
   .znote-slash-icon {
     display: inline-flex;
     flex: none;
-    width: var(--text-lg);
-    height: var(--text-lg);
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    color: var(--color-text-muted);
+    transition: color var(--duration-fast) var(--ease-standard);
+  }
+
+  .znote-slash-option.active .znote-slash-icon,
+  .znote-slash-option:hover .znote-slash-icon {
+    color: var(--color-text);
   }
 
   .znote-slash-icon svg {
-    width: var(--text-lg);
-    height: var(--text-lg);
+    width: 18px;
+    height: 18px;
   }
 
   .znote-slash-label {
@@ -1059,11 +1130,19 @@
 
   .znote-slash-hint {
     flex: none;
-    padding: var(--space-1) var(--space-2) 0;
+    padding: var(--space-2) var(--space-3);
     border-top: var(--border-width) solid var(--color-border);
-    margin-top: var(--space-1);
+    background: var(--color-surface);
     color: var(--color-text-muted);
     font-size: var(--text-xs);
+    line-height: var(--line-normal);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .znote-slash-menu,
+    .znote-slash-menu.znote-slash-leaving {
+      animation: none;
+    }
   }
 
   /* Status banners sit in the same 720px reading column as the title and

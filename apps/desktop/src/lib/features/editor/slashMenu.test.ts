@@ -58,6 +58,44 @@ describe('slashTargetAt', () => {
     const withSlash = s.apply(s.tr.insertText('/', 1));
     expect(slashTargetAt(withSlash)).toBeNull();
   });
+
+  it('opens inside a heading so the slash entries can reshape it', () => {
+    const doc = editorSchema.node('doc', null, [
+      editorSchema.node('heading', { level: 2 }, [editorSchema.text('/')]),
+    ]);
+    const base = EditorState.create({ schema: editorSchema, doc });
+    const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 2)));
+    expect(slashTargetAt(state)).not.toBeNull();
+
+    let nextDoc: typeof doc | null = null;
+    const ran = applySlashItem('h1', state, (tr) => {
+      nextDoc = tr.doc;
+    });
+    expect(ran).toBe(true);
+    expect(nextDoc!.firstChild!.type.name).toBe('heading');
+    expect(nextDoc!.firstChild!.attrs.level).toBe(1);
+    expect(() => nextDoc!.check()).not.toThrow();
+
+    let listDoc: typeof doc | null = null;
+    applySlashItem('bullet', state, (tr) => {
+      listDoc = tr.doc;
+    });
+    expect(listDoc!.firstChild!.type.name).toBe('bullet_list');
+    expect(() => listDoc!.check()).not.toThrow();
+  });
+
+  it('does not open inside a list/task item paragraph that cannot be reshaped', () => {
+    const doc = editorSchema.node('doc', null, [
+      editorSchema.node('bullet_list', null, [
+        editorSchema.node('list_item', null, [
+          editorSchema.node('paragraph', null, [editorSchema.text('/')]),
+        ]),
+      ]),
+    ]);
+    const base = EditorState.create({ schema: editorSchema, doc });
+    const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 4)));
+    expect(slashTargetAt(state)).toBeNull();
+  });
 });
 
 describe('filterSlashItems', () => {

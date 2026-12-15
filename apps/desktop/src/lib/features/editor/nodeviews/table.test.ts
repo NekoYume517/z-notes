@@ -277,4 +277,41 @@ describe('table node view resizing', () => {
     // The stored layout is display-only and never rewritten by fitting.
     expect(node.attrs.colWidths).toEqual([400, 400]);
   });
+
+  it('reveals only the resize handles for the hovered column and row', async () => {
+    const { nodeView } = mountView(tableNode({ colWidths: [120, 200] }));
+    const tbody = appendRows(nodeView);
+    const wrap = nodeView.dom as HTMLElement;
+    const colHandles = Array.from(nodeView.dom.querySelectorAll<HTMLElement>('.znote-col-handle'));
+    const rowHandles = Array.from(nodeView.dom.querySelectorAll<HTMLElement>('.znote-row-handle'));
+    const move = (target: EventTarget, type = 'pointermove') => {
+      target.dispatchEvent(new MouseEvent(type, { bubbles: true }));
+    };
+    const hot = (elements: HTMLElement[]) => elements.map((el) => el.dataset.hot ?? null);
+
+    // Hovering a cell lights up its column handle and its row handle only.
+    const cell = tbody.querySelectorAll('tr')[1].children[1] as HTMLElement;
+    move(cell);
+    expect(hot(colHandles)).toEqual([null, 'true']);
+    expect(hot(rowHandles)).toEqual([null, 'true']);
+
+    // Moving to another cell moves both highlights.
+    const other = tbody.querySelectorAll('tr')[0].children[0] as HTMLElement;
+    move(other);
+    expect(hot(colHandles)).toEqual(['true', null]);
+    expect(hot(rowHandles)).toEqual(['true', null]);
+
+    // Hovering a handle directly shows only that handle.
+    move(colHandles[1]);
+    expect(hot(colHandles)).toEqual([null, 'true']);
+    expect(hot(rowHandles)).toEqual([null, null]);
+    move(rowHandles[0]);
+    expect(hot(colHandles)).toEqual([null, null]);
+    expect(hot(rowHandles)).toEqual(['true', null]);
+
+    // Leaving the table clears every highlight.
+    move(wrap, 'pointerleave');
+    expect(hot(colHandles)).toEqual([null, null]);
+    expect(hot(rowHandles)).toEqual([null, null]);
+  });
 });

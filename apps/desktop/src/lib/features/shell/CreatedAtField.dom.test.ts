@@ -192,16 +192,11 @@ describe('CreatedAtField', () => {
     expect(panel).not.toBeNull();
     expect(panel!.getAttribute('aria-label')).toBe('时间');
     expect(panel!.classList.contains('dtp-panel--time')).toBe(true);
-    expect(panel!.querySelector('.dtp-hour')?.textContent).toBe(pad(draft.hour12));
+    expect(panel!.querySelector('.dtp-hour')?.textContent).toBe(pad(draft.hour));
     expect(panel!.querySelector('.dtp-minute')?.textContent).toBe(pad(draft.minute));
-    expect(panel!.querySelector('.dtp-am')?.classList.contains('active')).toBe(
-      draft.period === 'am',
-    );
-    expect(panel!.querySelector('.dtp-pm')?.classList.contains('active')).toBe(
-      draft.period === 'pm',
-    );
+    expect(panel!.querySelector('.dtp-period')).toBeNull();
     expect(panel!.querySelector('.dtp-dial')?.getAttribute('aria-valuenow')).toBe(
-      String(draft.hour12),
+      String(draft.hour),
     );
     expect(timeBtn.getAttribute('aria-expanded')).toBe('true');
     expect(dateButton(target).getAttribute('aria-expanded')).toBe('false');
@@ -233,12 +228,14 @@ describe('CreatedAtField', () => {
     expect(target.querySelectorAll('[role="dialog"]')).toHaveLength(1);
   });
 
-  it('toggles a panel closed when its trigger is clicked again', () => {
+  it('toggles a panel closed when its trigger is clicked again', async () => {
     const { target } = mount();
     flushSync(() => dateButton(target).click());
     expect(dialog(target)).not.toBeNull();
     flushSync(() => dateButton(target).click());
-    expect(dialog(target)).toBeNull();
+    // The exit animation plays before the panel unmounts.
+    expect(dialog(target)?.classList.contains('dtp-leaving')).toBe(true);
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
     expect(dateButton(target).getAttribute('aria-expanded')).toBe('false');
   });
 
@@ -264,7 +261,7 @@ describe('CreatedAtField', () => {
     const { target } = mount({ onChange });
     const local = localParts(new Date(STORED));
     const draft = toDraftTime(local.time);
-    const expectedTime = fromDraftTime((draft.hour12 + 1) % 12, draft.minute, draft.period);
+    const expectedTime = fromDraftTime((draft.hour + 1) % 24, draft.minute);
     expect(expectedTime).not.toBe(local.time);
 
     flushSync(() => timeButton(target).click());
@@ -278,24 +275,25 @@ describe('CreatedAtField', () => {
     expect(document.activeElement).toBe(timeButton(target));
   });
 
-  it('cancels the date panel via 取消 and the close button without saving', () => {
+  it('cancels the date panel via 取消 and the close button without saving', async () => {
     const onChange = vi.fn(async () => true);
     const { target } = mount({ onChange });
 
     flushSync(() => dateButton(target).click());
     flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-cancel')!.click());
-    expect(dialog(target)).toBeNull();
+    expect(dialog(target)?.classList.contains('dtp-leaving')).toBe(true);
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
     expect(onChange).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(dateButton(target));
 
     flushSync(() => dateButton(target).click());
     flushSync(() => dialog(target)!.querySelector<HTMLButtonElement>('.dtp-close')!.click());
-    expect(dialog(target)).toBeNull();
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
     expect(onChange).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(dateButton(target));
   });
 
-  it('closes on Escape and outside clicks without saving', () => {
+  it('closes on Escape and outside clicks without saving', async () => {
     const onChange = vi.fn(async () => true);
     const { target } = mount({ onChange });
 
@@ -309,7 +307,8 @@ describe('CreatedAtField', () => {
       dialog(target)!.dispatchEvent(escape);
     });
     expect(escape.defaultPrevented).toBe(true);
-    expect(dialog(target)).toBeNull();
+    expect(dialog(target)?.classList.contains('dtp-leaving')).toBe(true);
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
     expect(onChange).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(timeButton(target));
 
@@ -324,7 +323,8 @@ describe('CreatedAtField', () => {
     flushSync(() => {
       document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
     });
-    expect(dialog(target)).toBeNull();
+    expect(dialog(target)?.classList.contains('dtp-leaving')).toBe(true);
+    await vi.waitFor(() => expect(dialog(target)).toBeNull());
     expect(onChange).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(dateButton(target));
   });
@@ -368,11 +368,8 @@ describe('CreatedAtField', () => {
     expect(timeDialog!.getAttribute('aria-label')).toBe('时间');
     const hourText = timeDialog!.querySelector('.dtp-hour')?.textContent ?? '';
     const minuteText = timeDialog!.querySelector('.dtp-minute')?.textContent ?? '';
-    const pmActive = timeDialog!.querySelector('.dtp-pm')!.classList.contains('active');
-    const matches = (draft: { hour12: number; minute: number; period: string }) =>
-      hourText === pad(draft.hour12) &&
-      minuteText === pad(draft.minute) &&
-      pmActive === (draft.period === 'pm');
+    const matches = (draft: { hour: number; minute: number }) =>
+      hourText === pad(draft.hour) && minuteText === pad(draft.minute);
     expect(matches(before) || matches(after)).toBe(true);
   });
 

@@ -1,8 +1,11 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Glyph from '../../design/Glyph';
 import DatePickerPanel from './DatePickerPanel';
 import TimePickerPanel from './TimePickerPanel';
 import './CreatedAtField.css';
+
+/** Must match the `dtp-panel-out` animation duration in DateTimePicker.css. */
+const LEAVE_DURATION_MS = 150;
 
 /**
  * Parse a stored UTC ISO timestamp. Returns `null` for an empty or malformed
@@ -99,6 +102,9 @@ type PartKind = 'date' | 'time';
  */
 export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps) {
   const [openPanel, setOpenPanel] = useState<PartKind | null>(null);
+  const [leaving, setLeaving] = useState(false);
+  const leavingRef = useRef(false);
+  const leaveTimer = useRef<number | undefined>(undefined);
 
   const root = useRef<HTMLDivElement>(null);
   const dateTriggerRef = useRef<HTMLButtonElement>(null);
@@ -110,16 +116,54 @@ export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps)
   const initialDate = parsed ? localDateInput(parsed) : '';
   const initialTime = parsed ? localTimeInput(parsed) : localTimeInput(new Date());
 
-  function togglePanel(kind: PartKind) {
-    setOpenPanel((current) => (current === kind ? null : kind));
+  useEffect(
+    () => () => {
+      if (leaveTimer.current !== undefined) window.clearTimeout(leaveTimer.current);
+    },
+    [],
+  );
+
+  function cancelLeaving() {
+    if (leaveTimer.current !== undefined) {
+      window.clearTimeout(leaveTimer.current);
+      leaveTimer.current = undefined;
+    }
+    leavingRef.current = false;
+    setLeaving(false);
   }
 
+  function openPanelFor(kind: PartKind) {
+    cancelLeaving();
+    setOpenPanel(kind);
+  }
+
+  function togglePanel(kind: PartKind) {
+    if (openPanel === kind) {
+      closePanel(kind);
+      return;
+    }
+    openPanelFor(kind);
+  }
+
+  /**
+   * Play the exit animation, then unmount the panel. All close paths (取消,
+   * ✕, Esc, outside click, confirm) go through here so the enter and exit
+   * animations stay symmetric.
+   */
   function closePanel(kind: PartKind, refocus = true) {
-    setOpenPanel((current) => (current === kind ? null : current));
+    if (openPanel !== kind || leavingRef.current) return;
     if (refocus) {
       const trigger = kind === 'date' ? dateTriggerRef.current : timeTriggerRef.current;
       trigger?.focus();
     }
+    leavingRef.current = true;
+    setLeaving(true);
+    leaveTimer.current = window.setTimeout(() => {
+      leaveTimer.current = undefined;
+      leavingRef.current = false;
+      setLeaving(false);
+      setOpenPanel((current) => (current === kind ? null : current));
+    }, LEAVE_DURATION_MS);
   }
 
   async function confirmDate(localDate: string): Promise<boolean> {
@@ -191,6 +235,7 @@ export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps)
           initialDate={initialDate}
           anchorRef={dateTriggerRef}
           containerRef={root}
+          leaving={leaving}
           onCancel={() => closePanel('date')}
           onConfirm={confirmDate}
         />
@@ -201,6 +246,7 @@ export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps)
           initialTime={initialTime}
           anchorRef={timeTriggerRef}
           containerRef={root}
+          leaving={leaving}
           onCancel={() => closePanel('time')}
           onConfirm={confirmTime}
         />

@@ -11,6 +11,8 @@ export interface PickerFrameProps {
   saving?: boolean;
   confirmDisabled?: boolean;
   error?: string | null;
+  /** Play the exit animation while the parent keeps the panel mounted. */
+  leaving?: boolean;
   className?: string;
   footerStart?: ReactNode;
   children: ReactNode;
@@ -38,6 +40,7 @@ export default function PickerFrame({
   saving = false,
   confirmDisabled = false,
   error,
+  leaving = false,
   className,
   footerStart,
   children,
@@ -47,6 +50,8 @@ export default function PickerFrame({
 
   const savingRef = useRef(saving);
   savingRef.current = saving;
+  const leavingRef = useRef(leaving);
+  leavingRef.current = leaving;
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
 
@@ -85,9 +90,10 @@ export default function PickerFrame({
       if (event.key !== 'Escape') return;
       event.preventDefault();
       event.stopPropagation();
-      if (!savingRef.current) onCancelRef.current();
+      if (!savingRef.current && !leavingRef.current) onCancelRef.current();
     }
     function handlePointerDown(event: PointerEvent) {
+      if (leavingRef.current) return;
       const target = event.target;
       if (target instanceof Node) {
         const container = containerRef.current;
@@ -114,7 +120,9 @@ export default function PickerFrame({
 
   return (
     <div
-      className={className ? `dtp-panel ${className}` : 'dtp-panel'}
+      className={
+        (className ? `dtp-panel ${className}` : 'dtp-panel') + (leaving ? ' dtp-leaving' : '')
+      }
       role="dialog"
       aria-label={title}
       tabIndex={-1}

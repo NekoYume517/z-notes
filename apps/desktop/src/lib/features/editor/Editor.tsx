@@ -118,6 +118,7 @@ import { createNodeViews } from './nodeviews';
 // floating toolbar. Input rules run through a `handleTextInput` prop; the
 // slash menu is a plugin; the floating toolbar is driven by selection state.
 import { markdownTextInput } from './inputRules';
+import SlashCommandMenu from './SlashCommandMenu';
 import { createSlashMenu, type SlashMenuController, type SlashSuggestionState } from './slashMenu';
 import SelectionToolbar from './SelectionToolbar';
 import EditorContextMenu from './EditorContextMenu';
@@ -323,6 +324,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let tagReady = false;
   let tagMenu: TagSuggestionState = { open: false, items: [], active: 0, anchor: null };
   let slashMenu: SlashSuggestionState = { open: false, query: '', items: [], active: 0, anchor: null };
+  /** Snapshot kept briefly so the `/` menu plays its exit animation. */
+  let slashMenuClosing: SlashSuggestionState | null = null;
+  let slashMenuCloseTimer: ReturnType<typeof setTimeout> | undefined;
+  const SLASH_MENU_EXIT_MS = 150;
   let slashController: SlashMenuController | null = null;
   let floatBar = {
     visible: false,
@@ -1832,6 +1837,22 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // keymap — to take the keys before anything else sees them.
     slashController = createSlashMenu({
       onChange: (state) => {
+        if (slashMenu.open && !state.open && slashMenu.items.length > 0) {
+          // Freeze the last open snapshot and play the shared exit animation.
+          if (slashMenuCloseTimer !== undefined) clearTimeout(slashMenuCloseTimer);
+          slashMenuClosing = slashMenu;
+          slashMenuCloseTimer = setTimeout(() => {
+            slashMenuCloseTimer = undefined;
+            slashMenuClosing = null;
+            publish();
+          }, SLASH_MENU_EXIT_MS);
+        } else if (state.open) {
+          if (slashMenuCloseTimer !== undefined) {
+            clearTimeout(slashMenuCloseTimer);
+            slashMenuCloseTimer = undefined;
+          }
+          slashMenuClosing = null;
+        }
         slashMenu = state;
         publish();
       },
@@ -2060,6 +2081,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
       tagController = null;
       tagReady = false;
       slashController = null;
+      if (slashMenuCloseTimer !== undefined) {
+        clearTimeout(slashMenuCloseTimer);
+        slashMenuCloseTimer = undefined;
+      }
+      slashMenuClosing = null;
       slashMenu = { open: false, query: '', items: [], active: 0, anchor: null };
       floatBar = { visible: false, left: 0, top: 0, active: {}, disabled: {} };
       ctxMenu = null;
@@ -2401,34 +2427,22 @@ function createEditorSession(props: Props, invalidate: () => void) {
             </span>
           </div>
         )}
-        {slashMenu.open && !!slashMenu.items.length && (
-          <div
-            className="znote-slash-menu"
-            role="listbox"
-            aria-label="插入菜单"
-            style={{ left: slashMenu.anchor?.left ?? 0, top: slashMenu.anchor?.bottom ?? 0 }}
-          >
-            {slashMenu.items.map((item, index) => (
-              <button
-                key={item.id}
-                className={'znote-slash-option' + (index === slashMenu.active ? ' active' : '')}
-                role="option"
-                aria-selected={index === slashMenu.active}
-                data-slash-id={item.id}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => slashController?.accept(index)}
-              >
-                <span className="znote-slash-icon">
-                  <Glyph name={item.icon} />
-                </span>
-                <span className="znote-slash-label">{item.label}</span>
-              </button>
-            ))}
-            <span className="znote-slash-hint" aria-hidden="true">
-              ↑↓ 选择 · Enter 执行 · Esc 关闭
-            </span>
-          </div>
-        )}
+        {slashMenu.open && !!slashMenu.items.length ? (
+          <SlashCommandMenu
+            anchor={slashMenu.anchor}
+            items={slashMenu.items}
+            active={slashMenu.active}
+            onAccept={(index) => slashController?.accept(index)}
+          />
+        ) : slashMenuClosing ? (
+          <SlashCommandMenu
+            anchor={slashMenuClosing.anchor}
+            items={slashMenuClosing.items}
+            active={slashMenuClosing.active}
+            onAccept={() => {}}
+            leaving
+          />
+        ) : null}
         {floatBar.visible && !readonly && (
           <SelectionToolbar {...floatBar} oncommand={floatCommand} />
         )}

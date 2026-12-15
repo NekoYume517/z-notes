@@ -25,6 +25,7 @@ import {
   moveContextMenuFocus,
   nextEnabledItemIndex,
   placeContextMenuTooltip,
+  placeContextMenuTooltipBeside,
   type EditorContextMenuCommand,
   type EditorContextMenuItem,
 } from './contextMenu';
@@ -420,6 +421,49 @@ describe('placeContextMenuTooltip', () => {
     );
     expect(position.top).toBeGreaterThanOrEqual(EDITOR_CONTEXT_MENU_TOOLTIP_EDGE);
     expect(position.top + 100).toBeLessThanOrEqual(120 - EDITOR_CONTEXT_MENU_TOOLTIP_EDGE);
+  });
+});
+
+describe('placeContextMenuTooltipBeside', () => {
+  const menu = { left: 20, top: 40, right: 270, bottom: 470 };
+
+  it('sits to the right of the menu, vertically centred on the hovered icon', () => {
+    expect(
+      placeContextMenuTooltipBeside(
+        { left: 40, top: 132, width: 32, height: 32 },
+        menu,
+        72,
+        26,
+        1024,
+        768,
+      ),
+    ).toEqual({ left: 276, top: 135, placement: 'right' });
+  });
+
+  it('flips to the left when there is no room on the right and clamps vertically', () => {
+    expect(
+      placeContextMenuTooltipBeside(
+        { left: 300, top: 2, width: 32, height: 32 },
+        { left: 280, top: 0, right: 600, bottom: 400 },
+        80,
+        24,
+        640,
+        100,
+      ),
+    ).toEqual({ left: 194, top: 8, placement: 'left' });
+  });
+
+  it('stays clamped inside the viewport when neither side fits', () => {
+    expect(
+      placeContextMenuTooltipBeside(
+        { left: 50, top: 100, width: 32, height: 32 },
+        { left: 20, top: 40, right: 390, bottom: 470 },
+        80,
+        24,
+        400,
+        768,
+      ),
+    ).toEqual({ left: 312, top: 104, placement: 'right' });
   });
 });
 

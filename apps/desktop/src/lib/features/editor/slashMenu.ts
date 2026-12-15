@@ -94,7 +94,19 @@ export function slashTargetAt(state: EditorState): SlashTarget | null {
   if (!selection.empty) return null;
   const $from = selection.$from;
   const parent = $from.parent;
-  if (!parent.isTextblock || parent.type.name === 'code_block') return null;
+  // Paragraphs and headings can be reshaped by the block entries. A paragraph
+  // that IS a list / task item can't be replaced by a non-paragraph block
+  // (their schema requires a leading paragraph), so don't offer a dead menu
+  // there; headings, blockquotes and table cells all accept the transforms.
+  const isParagraph = parent.type.name === 'paragraph';
+  const isHeading = parent.type.name === 'heading';
+  if (!parent.isTextblock || (!isParagraph && !isHeading)) return null;
+  if (isParagraph) {
+    const container = $from.depth >= 2 ? $from.node($from.depth - 1) : null;
+    if (container && (container.type.name === 'list_item' || container.type.name === 'task_item')) {
+      return null;
+    }
+  }
   if ($from.parentOffset !== parent.content.size) return null;
   const before = parent.textBetween(0, $from.parentOffset, '\n', '￼');
   if (!before.startsWith('/')) return null;

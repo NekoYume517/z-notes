@@ -31,7 +31,7 @@ if (typeof Element !== 'undefined') {
   Element.prototype.scrollIntoView = () => {};
 }
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Node as PMNode } from 'prosemirror-model';
 
 import Editor from './Editor';
@@ -221,14 +221,18 @@ describe('slash menu', () => {
     expect(ids).toEqual(['h2']);
   });
 
-  it('executes the highlighted entry on Enter and removes the "/"', () => {
+  it('executes the highlighted entry on Enter and removes the "/"', async () => {
     const h = mountEditor();
     h.instance.typeText!('/h2');
     flushSync();
     press(h, 'Enter');
     const heading = h.surface.querySelector('h2');
     expect(heading).not.toBeNull();
-    expect(h.target.querySelector('.znote-slash-menu')).toBeNull();
+    // The card stays mounted briefly to play the shared exit animation.
+    expect(h.target.querySelector('.znote-slash-menu')?.classList.contains('znote-slash-leaving')).toBe(true);
+    await vi.waitFor(() => {
+      expect(h.target.querySelector('.znote-slash-menu')).toBeNull();
+    });
     expect(h.surface.textContent).not.toContain('/');
   });
 
@@ -244,12 +248,15 @@ describe('slash menu', () => {
     expect(Number(heading!.tagName.slice(1))).toBe(2);
   });
 
-  it('closes on Escape without inserting anything', () => {
+  it('closes on Escape without inserting anything', async () => {
     const h = mountEditor();
     h.instance.typeText!('/');
     flushSync();
     press(h, 'Escape');
-    expect(h.target.querySelector('.znote-slash-menu')).toBeNull();
+    expect(h.target.querySelector('.znote-slash-menu')?.classList.contains('znote-slash-leaving')).toBe(true);
+    await vi.waitFor(() => {
+      expect(h.target.querySelector('.znote-slash-menu')).toBeNull();
+    });
     // The literal "/" the user typed stays.
     expect(h.surface.textContent).toContain('/');
   });

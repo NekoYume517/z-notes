@@ -26,15 +26,18 @@
 .created-at-trigger {
   display: inline-flex;
   align-items: center;
+  /* Fixed row height + line-height: 1 so the 14px icon and the text share the
+     exact same vertical centre (see docs/DESIGN.md — alignment rule). */
+  height: 24px;
   gap: var(--space-1);
-  padding: 2px var(--space-1);
+  padding: 0 var(--space-1);
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-muted);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
-  line-height: var(--line-normal);
+  line-height: 1;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   transition:
@@ -62,8 +65,11 @@
 }
 
 .created-at-text {
+  display: inline-flex;
+  align-items: center;
   min-width: 0;
   overflow: hidden;
+  line-height: 1;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

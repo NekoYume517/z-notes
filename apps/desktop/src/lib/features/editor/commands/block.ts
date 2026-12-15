@@ -11,7 +11,17 @@ import type { Command } from 'prosemirror-state';
 
 /** Turn the current block into a heading of the given level (1–6). */
 export function setHeading(schema: Schema, level: number): Command {
-  return setBlockType(schema.nodes.heading, { level });
+  const asHeading = setBlockType(schema.nodes.heading, { level });
+  const asParagraph = setBlockType(schema.nodes.paragraph);
+  return (state, dispatch, view) => {
+    const { $from } = state.selection;
+    // Clicking the heading level the caret already sits in toggles it back to
+    // a normal paragraph (same behaviour as bold/italic and the H1–H3 buttons).
+    if ($from.parent.type === schema.nodes.heading && $from.parent.attrs.level === level) {
+      return asParagraph(state, dispatch, view);
+    }
+    return asHeading(state, dispatch, view);
+  };
 }
 
 export function setParagraph(schema: Schema): Command {

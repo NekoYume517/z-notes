@@ -44,7 +44,7 @@ function mount(overrides: Partial<TimePickerPanelProps> = {}) {
     root.unmount();
     container.remove();
   });
-  return { container, anchor, host, props };
+  return { container, anchor, host, props, root };
 }
 
 function panel(container: HTMLElement): HTMLElement {
@@ -122,26 +122,31 @@ function settle(): Promise<void> {
   });
 }
 
+/** A point at `angle` degrees clockwise from the top, 60px from the centre. */
+function pointAt(angle: number): { x: number; y: number } {
+  return dialPoint(angle, 60, 94, 94);
+}
+
 describe('TimePickerPanel helpers', () => {
-  it('converts 24-hour HH:mm into 12-hour draft parts', () => {
-    expect(toDraftTime('00:05')).toEqual({ hour12: 0, minute: 5, period: 'am' });
-    expect(toDraftTime('09:38')).toEqual({ hour12: 9, minute: 38, period: 'am' });
-    expect(toDraftTime('12:00')).toEqual({ hour12: 0, minute: 0, period: 'pm' });
-    expect(toDraftTime('12:30')).toEqual({ hour12: 0, minute: 30, period: 'pm' });
-    expect(toDraftTime('21:38')).toEqual({ hour12: 9, minute: 38, period: 'pm' });
-    expect(toDraftTime('23:59')).toEqual({ hour12: 11, minute: 59, period: 'pm' });
+  it('converts a 24-hour HH:mm string into draft parts', () => {
+    expect(toDraftTime('00:05')).toEqual({ hour: 0, minute: 5 });
+    expect(toDraftTime('09:38')).toEqual({ hour: 9, minute: 38 });
+    expect(toDraftTime('12:00')).toEqual({ hour: 12, minute: 0 });
+    expect(toDraftTime('21:38')).toEqual({ hour: 21, minute: 38 });
+    expect(toDraftTime('23:59')).toEqual({ hour: 23, minute: 59 });
     for (const bad of ['', 'bad', '24:00', '12:60', '9:05', '09:5']) {
-      expect(toDraftTime(bad), bad).toEqual({ hour12: 0, minute: 0, period: 'am' });
+      expect(toDraftTime(bad), bad).toEqual({ hour: 0, minute: 0 });
     }
   });
 
-  it('converts 12-hour draft parts back into 24-hour HH:mm', () => {
-    expect(fromDraftTime(9, 38, 'pm')).toBe('21:38');
-    expect(fromDraftTime(0, 5, 'am')).toBe('00:05');
-    expect(fromDraftTime(0, 0, 'pm')).toBe('12:00');
-    expect(fromDraftTime(11, 59, 'am')).toBe('11:59');
-    expect(fromDraftTime(11, 59, 'pm')).toBe('23:59');
-    expect(fromDraftTime(12, 0, 'am')).toBe('00:00');
+  it('converts 24-hour draft parts back into HH:mm with wrapping', () => {
+    expect(fromDraftTime(21, 38)).toBe('21:38');
+    expect(fromDraftTime(0, 5)).toBe('00:05');
+    expect(fromDraftTime(12, 0)).toBe('12:00');
+    expect(fromDraftTime(23, 59)).toBe('23:59');
+    expect(fromDraftTime(24, 0)).toBe('00:00');
+    expect(fromDraftTime(25, 61)).toBe('01:01');
+    expect(fromDraftTime(-1, -1)).toBe('23:59');
   });
 
   it('computes clockwise dial angles from top', () => {
@@ -155,13 +160,15 @@ describe('TimePickerPanel helpers', () => {
     ).toBeCloseTo(45, 5);
   });
 
-  it('snaps angles to hours and minutes', () => {
+  it('snaps angles to 24-hour values and minutes', () => {
     expect(hourFromAngle(0)).toBe(0);
+    expect(hourFromAngle(7)).toBe(0);
+    expect(hourFromAngle(8)).toBe(1);
     expect(hourFromAngle(15)).toBe(1);
-    expect(hourFromAngle(30)).toBe(1);
-    expect(hourFromAngle(90)).toBe(3);
-    expect(hourFromAngle(270)).toBe(9);
-    expect(hourFromAngle(345)).toBe(0);
+    expect(hourFromAngle(90)).toBe(6);
+    expect(hourFromAngle(180)).toBe(12);
+    expect(hourFromAngle(270)).toBe(18);
+    expect(hourFromAngle(345)).toBe(23);
     expect(hourFromAngle(359)).toBe(0);
 
     expect(minuteFromAngle(0)).toBe(0);
@@ -175,48 +182,41 @@ describe('TimePickerPanel helpers', () => {
     expect(minuteFromAngle(359)).toBe(0);
   });
 
-  it('finds dial points clockwise from the top', () => {
+  it('finds dial points clockwise from an angle', () => {
     const top = dialPoint(0, 82, 94, 94);
     expect(top.x).toBeCloseTo(94, 5);
     expect(top.y).toBeCloseTo(12, 5);
-    const right = dialPoint(3, 82, 94, 94);
+    const right = dialPoint(90, 82, 94, 94);
     expect(right.x).toBeCloseTo(176, 5);
     expect(right.y).toBeCloseTo(94, 5);
-    const bottom = dialPoint(6, 82, 94, 94);
+    const bottom = dialPoint(180, 82, 94, 94);
     expect(bottom.x).toBeCloseTo(94, 5);
     expect(bottom.y).toBeCloseTo(176, 5);
-    const left = dialPoint(9, 82, 94, 94);
+    const left = dialPoint(270, 82, 94, 94);
     expect(left.x).toBeCloseTo(12, 5);
     expect(left.y).toBeCloseTo(94, 5);
   });
 });
 
 describe('TimePickerPanel', () => {
-  it('renders 21:38 as 下午 09:38 on the hour dial', () => {
+  it('renders 21:38 in 24-hour form on the hour dial without any period toggle', () => {
     const { container } = mount({ initialTime: '21:38' });
     const dialog = panel(container);
     expect(dialog.getAttribute('role')).toBe('dialog');
     expect(dialog.getAttribute('aria-label')).toBe('时间');
     expect(dialog.classList.contains('dtp-panel--time')).toBe(true);
     expect(dialog.querySelector('.dtp-title')?.textContent).toBe('时间');
-
-    const am = dialog.querySelector<HTMLButtonElement>('.dtp-am')!;
-    const pm = dialog.querySelector<HTMLButtonElement>('.dtp-pm')!;
-    expect(am.textContent).toBe('上午');
-    expect(pm.textContent).toBe('下午');
-    expect(pm.classList.contains('active')).toBe(true);
-    expect(pm.getAttribute('aria-pressed')).toBe('true');
-    expect(am.classList.contains('active')).toBe(false);
-    expect(am.getAttribute('aria-pressed')).toBe('false');
-    expect(dialog.querySelector('.dtp-period')?.getAttribute('aria-label')).toBe('上午或下午');
+    expect(dialog.querySelector('.dtp-period')).toBeNull();
+    expect(dialog.querySelector('.dtp-am')).toBeNull();
+    expect(dialog.querySelector('.dtp-pm')).toBeNull();
 
     const hourDigit = dialog.querySelector<HTMLButtonElement>('.dtp-hour')!;
     const minuteDigit = dialog.querySelector<HTMLButtonElement>('.dtp-minute')!;
-    expect(hourDigit.textContent).toBe('09');
+    expect(hourDigit.textContent).toBe('21');
     expect(minuteDigit.textContent).toBe('38');
     expect(hourDigit.classList.contains('active')).toBe(true);
     expect(hourDigit.getAttribute('aria-pressed')).toBe('true');
-    expect(hourDigit.getAttribute('aria-label')).toBe('小时 9');
+    expect(hourDigit.getAttribute('aria-label')).toBe('小时 21');
     expect(minuteDigit.classList.contains('active')).toBe(false);
     expect(minuteDigit.getAttribute('aria-pressed')).toBe('false');
     expect(minuteDigit.getAttribute('aria-label')).toBe('分钟 38');
@@ -227,9 +227,9 @@ describe('TimePickerPanel', () => {
     expect(slider.classList.contains('is-hour')).toBe(true);
     expect(slider.getAttribute('aria-label')).toBe('小时');
     expect(slider.getAttribute('aria-valuemin')).toBe('0');
-    expect(slider.getAttribute('aria-valuemax')).toBe('11');
-    expect(slider.getAttribute('aria-valuenow')).toBe('9');
-    expect(slider.getAttribute('aria-valuetext')).toBe('9 小时');
+    expect(slider.getAttribute('aria-valuemax')).toBe('23');
+    expect(slider.getAttribute('aria-valuenow')).toBe('21');
+    expect(slider.getAttribute('aria-valuetext')).toBe('21 小时');
     expect(slider.style.width).toBe('188px');
     expect(slider.style.height).toBe('188px');
 
@@ -241,27 +241,17 @@ describe('TimePickerPanel', () => {
     expect(background.getAttribute('r')).toBe('92');
     expect(background.getAttribute('fill')).toBe('var(--color-surface-muted)');
 
-    expect(labels(container)).toEqual([
-      '0',
-      '1',
-      '2',
-      '3',
-      '4',
-      '5',
-      '6',
-      '7',
-      '8',
-      '9',
-      '10',
-      '11',
-    ]);
+    expect(labels(container)).toEqual(
+      Array.from({ length: 24 }, (_, index) => String(index)),
+    );
     const selectedLabel = slider.querySelector('.dtp-dial-label.selected')!;
-    expect(selectedLabel.textContent).toBe('9');
+    expect(selectedLabel.textContent).toBe('21');
     expect(selectedLabel.getAttribute('fill')).toBe('var(--color-accent)');
     expect(selectedLabel.getAttribute('font-weight')).toBe('600');
+    expect(selectedLabel.getAttribute('font-size')).toBe('10');
 
     const valueText = slider.querySelector('.dtp-dial-value')!;
-    expect(valueText.textContent).toBe('9');
+    expect(valueText.textContent).toBe('21');
     expect(valueText.getAttribute('font-size')).toBe('28');
     expect(valueText.getAttribute('font-weight')).toBe('600');
     expect(valueText.getAttribute('fill')).toBe('var(--color-text)');
@@ -271,7 +261,7 @@ describe('TimePickerPanel', () => {
     expect(unitText.getAttribute('fill')).toBe('var(--color-text-muted)');
 
     const dot = slider.querySelector('.dtp-dial-dot')!;
-    const expectedDot = dialPoint(9, 82, 94, 94);
+    const expectedDot = dialPoint(21 * 15, 84, 94, 94);
     expect(Number(dot.getAttribute('cx'))).toBeCloseTo(expectedDot.x, 5);
     expect(Number(dot.getAttribute('cy'))).toBeCloseTo(expectedDot.y, 5);
     expect(dot.getAttribute('r')).toBe('5');
@@ -306,39 +296,55 @@ describe('TimePickerPanel', () => {
       '50',
       '55',
     ]);
-    expect(panel(container).querySelector('.dtp-dial-label.selected')?.textContent).toBe('40');
+    // 38 is not a multiple of 5, so no label is highlighted; the dot still
+    // follows the exact minute angle.
+    expect(panel(container).querySelector('.dtp-dial-label.selected')).toBeNull();
     expect(panel(container).querySelector('.dtp-dial-value')?.textContent).toBe('38');
     expect(panel(container).querySelector('.dtp-dial-unit')?.textContent).toBe('分钟');
 
-    // The dot follows the exact minute angle (38 * 6 = 228°).
     const dot = slider.querySelector('.dtp-dial-dot')!;
-    const expected = dialPoint(38 / 5, 82, 94, 94);
+    const expected = dialPoint(38 * 6, 84, 94, 94);
     expect(Number(dot.getAttribute('cx'))).toBeCloseTo(expected.x, 5);
     expect(Number(dot.getAttribute('cy'))).toBeCloseTo(expected.y, 5);
 
+    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-minute')!.click());
+    expect(dial(container).classList.contains('is-minute')).toBe(true);
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-hour')!.click());
     expect(dial(container).classList.contains('is-hour')).toBe(true);
-    expect(labels(container)[11]).toBe('11');
+    expect(labels(container)[23]).toBe('23');
+
+    // A multiple-of-five minute highlights its matching label.
+    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-minute')!.click());
+    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-step-inc')!.click());
+    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-step-inc')!.click());
+    expect(labels(container).length).toBe(12);
+    expect(panel(container).querySelector('.dtp-dial-label.selected')?.textContent).toBe('40');
   });
 
-  it('toggles between 上午 and 下午', () => {
+  it('slides the active digit indicator between the hour and minute boxes', () => {
     const { container } = mount({ initialTime: '21:38' });
-    const am = () => panel(container).querySelector<HTMLButtonElement>('.dtp-am')!;
-    const pm = () => panel(container).querySelector<HTMLButtonElement>('.dtp-pm')!;
-    expect(panel(container).querySelector('[role="group"]')?.getAttribute('aria-label')).toBe(
-      '上午或下午',
-    );
+    const hourBtn = panel(container).querySelector<HTMLButtonElement>('.dtp-hour')!;
+    const minuteBtn = panel(container).querySelector<HTMLButtonElement>('.dtp-minute')!;
+    Object.defineProperty(hourBtn, 'offsetLeft', { configurable: true, value: 4 });
+    Object.defineProperty(hourBtn, 'offsetTop', { configurable: true, value: 8 });
+    Object.defineProperty(hourBtn, 'offsetWidth', { configurable: true, value: 36 });
+    Object.defineProperty(hourBtn, 'offsetHeight', { configurable: true, value: 41 });
+    Object.defineProperty(minuteBtn, 'offsetLeft', { configurable: true, value: 58 });
+    Object.defineProperty(minuteBtn, 'offsetTop', { configurable: true, value: 8 });
+    Object.defineProperty(minuteBtn, 'offsetWidth', { configurable: true, value: 36 });
+    Object.defineProperty(minuteBtn, 'offsetHeight', { configurable: true, value: 41 });
 
-    flushSync(() => am().click());
-    expect(am().classList.contains('active')).toBe(true);
-    expect(am().getAttribute('aria-pressed')).toBe('true');
-    expect(pm().classList.contains('active')).toBe(false);
-    expect(pm().getAttribute('aria-pressed')).toBe('false');
+    // Re-render to measure the mocked layout for each mode.
+    const indicator = () => panel(container).querySelector<HTMLElement>('.dtp-digit-indicator')!;
+    expect(indicator()).not.toBeNull();
 
-    flushSync(() => pm().click());
-    expect(pm().classList.contains('active')).toBe(true);
-    expect(pm().getAttribute('aria-pressed')).toBe('true');
-    expect(am().getAttribute('aria-pressed')).toBe('false');
+    flushSync(() => minuteBtn.click());
+    expect(indicator().style.transform).toBe('translate(58px, 8px)');
+    expect(indicator().style.width).toBe('36px');
+
+    flushSync(() => hourBtn.click());
+    expect(indicator().style.transform).toBe('translate(4px, 8px)');
+    expect(indicator().style.width).toBe('36px');
   });
 
   it('steps the active unit with the −/+ pill and wraps around', () => {
@@ -351,13 +357,14 @@ describe('TimePickerPanel', () => {
     expect(inc().getAttribute('aria-label')).toBe('增加小时');
 
     flushSync(() => inc().click());
-    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('10');
+    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('22');
     flushSync(() => inc().click());
+    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('23');
     flushSync(() => inc().click());
     expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('00');
     flushSync(() => dec().click());
-    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('11');
-    expect(panel(container).querySelector('.dtp-dial-value')?.textContent).toBe('11');
+    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('23');
+    expect(panel(container).querySelector('.dtp-dial-value')?.textContent).toBe('23');
 
     const second = mount({ initialTime: '23:59' });
     flushSync(() => panel(second.container).querySelector<HTMLButtonElement>('.dtp-minute')!.click());
@@ -373,23 +380,24 @@ describe('TimePickerPanel', () => {
     expect(panel(second.container).querySelector('.dtp-minute')?.textContent).toBe('59');
   });
 
-  it('picks hours on the dial, follows drags and auto-advances to minutes on release', async () => {
+  it('picks hours on the 24-hour dial, follows drags and auto-advances to minutes on release', async () => {
     const { container } = mount({ initialTime: '21:38' });
     let slider = dial(container);
     mockDialRect(slider);
 
-    pointer(slider, 'pointerdown', 94, 10); // 12 o'clock
+    pointer(slider, 'pointerdown', 94, 10); // 12 o'clock → 00
     expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('00');
     expect(dial(container).getAttribute('aria-valuenow')).toBe('0');
     expect(panel(container).querySelector('.dtp-dial-value')?.textContent).toBe('0');
     expect(dial(container).classList.contains('is-hour')).toBe(true);
 
-    pointer(slider, 'pointermove', 178, 94); // drag to 3 o'clock
+    const six = pointAt(90); // 3 o'clock → 06 on a 24-hour dial
+    pointer(slider, 'pointermove', six.x, six.y);
     await settle();
-    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('03');
-    expect(panel(container).querySelector('.dtp-dial-value')?.textContent).toBe('3');
+    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('06');
+    expect(panel(container).querySelector('.dtp-dial-value')?.textContent).toBe('6');
 
-    pointer(slider, 'pointerup', 178, 94);
+    pointer(slider, 'pointerup', six.x, six.y);
     expect(dial(container).classList.contains('is-minute')).toBe(true);
     expect(dial(container).getAttribute('aria-label')).toBe('分钟');
     expect(panel(container).querySelector('.dtp-minute')?.classList.contains('active')).toBe(true);
@@ -397,9 +405,10 @@ describe('TimePickerPanel', () => {
     const second = mount({ initialTime: '21:38' });
     slider = dial(second.container);
     mockDialRect(slider);
-    pointer(slider, 'pointerdown', 178, 94);
+    const three = pointAt(45); // between 45° → hour 3
+    pointer(slider, 'pointerdown', three.x, three.y);
     expect(panel(second.container).querySelector('.dtp-hour')?.textContent).toBe('03');
-    pointer(slider, 'pointerup', 178, 94);
+    pointer(slider, 'pointerup', three.x, three.y);
     expect(dial(second.container).classList.contains('is-minute')).toBe(true);
   });
 
@@ -418,7 +427,7 @@ describe('TimePickerPanel', () => {
     await settle();
     expect(panel(container).querySelector('.dtp-minute')?.textContent).toBe('15');
 
-    const point38 = dialPoint(38 / 5, 82, 94, 94);
+    const point38 = dialPoint(38 * 6, 84, 94, 94);
     pointer(slider, 'pointermove', point38.x, point38.y);
     await settle();
     expect(panel(container).querySelector('.dtp-minute')?.textContent).toBe('38');
@@ -437,7 +446,7 @@ describe('TimePickerPanel', () => {
 
     pointer(slider, 'pointerdown', 1, 1);
     pointer(slider, 'pointerup', 1, 1);
-    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('09');
+    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('21');
     expect(dial(container).classList.contains('is-hour')).toBe(true);
 
     pointer(slider, 'pointerdown', 94, 10);
@@ -450,7 +459,7 @@ describe('TimePickerPanel', () => {
     const fresh = mount({ initialTime: '21:38' });
     slider = dial(fresh.container);
     pointer(slider, 'pointerdown', 94, 10);
-    expect(panel(fresh.container).querySelector('.dtp-hour')?.textContent).toBe('09');
+    expect(panel(fresh.container).querySelector('.dtp-hour')?.textContent).toBe('21');
   });
 
   it('changes the active value with keyboard controls without switching mode', () => {
@@ -459,21 +468,21 @@ describe('TimePickerPanel', () => {
     const minuteText = () => panel(container).querySelector('.dtp-minute')?.textContent;
 
     expect(pressKey(dial(container), 'ArrowUp').defaultPrevented).toBe(true);
-    expect(hourText()).toBe('10');
+    expect(hourText()).toBe('22');
     pressKey(dial(container), 'ArrowDown');
-    expect(hourText()).toBe('09');
+    expect(hourText()).toBe('21');
     pressKey(dial(container), 'ArrowRight');
-    expect(hourText()).toBe('10');
+    expect(hourText()).toBe('22');
     pressKey(dial(container), 'ArrowLeft');
-    expect(hourText()).toBe('09');
+    expect(hourText()).toBe('21');
     pressKey(dial(container), 'Home');
     expect(hourText()).toBe('00');
     pressKey(dial(container), 'End');
-    expect(hourText()).toBe('11');
+    expect(hourText()).toBe('23');
     pressKey(dial(container), 'ArrowUp');
     expect(hourText()).toBe('00');
     pressKey(dial(container), 'PageDown');
-    expect(hourText()).toBe('11');
+    expect(hourText()).toBe('23');
     pressKey(dial(container), 'PageUp');
     expect(hourText()).toBe('00');
     expect(dial(container).classList.contains('is-hour')).toBe(true);
@@ -523,22 +532,29 @@ describe('TimePickerPanel', () => {
     await vi.waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
     expect(onConfirm).toHaveBeenLastCalledWith('21:38');
 
-    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-am')!.click());
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-step-inc')!.click());
     flushSync(() => confirmButton(container).click());
     await vi.waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(2));
-    expect(onConfirm).toHaveBeenLastCalledWith('10:38');
+    expect(onConfirm).toHaveBeenLastCalledWith('22:38');
   });
 
-  it('confirms midnight and noon period conversions', async () => {
+  it('confirms midnight and noon without any period control', async () => {
     const midnight = mount({ initialTime: '00:05' });
     flushSync(() => confirmButton(midnight.container).click());
     await vi.waitFor(() => expect(midnight.props.onConfirm).toHaveBeenCalledWith('00:05'));
 
-    const noon = mount({ initialTime: '00:05' });
-    flushSync(() => panel(noon.container).querySelector<HTMLButtonElement>('.dtp-pm')!.click());
+    const noon = mount({ initialTime: '12:05' });
     flushSync(() => confirmButton(noon.container).click());
     await vi.waitFor(() => expect(noon.props.onConfirm).toHaveBeenCalledWith('12:05'));
+  });
+
+  it('adds the leaving class while the exit animation plays', () => {
+    const { container, root, props } = mount();
+    expect(panel(container).classList.contains('dtp-leaving')).toBe(false);
+    flushSync(() =>
+      root.render(createElement(TimePickerPanel, { ...props, leaving: true })),
+    );
+    expect(panel(container).classList.contains('dtp-leaving')).toBe(true);
   });
 
   it('cancels from 取消 without confirming', () => {
@@ -619,11 +635,9 @@ describe('TimePickerPanel', () => {
     );
 
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-step-inc')!.click());
-    flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-am')!.click());
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-minute')!.click());
     pressKey(dial(container), 'ArrowUp');
-    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('09');
-    expect(panel(container).querySelector('.dtp-pm')?.classList.contains('active')).toBe(true);
+    expect(panel(container).querySelector('.dtp-hour')?.textContent).toBe('21');
     expect(dial(container).classList.contains('is-hour')).toBe(true);
 
     flushSync(() => panel(container).querySelector<HTMLButtonElement>('.dtp-cancel')!.click());

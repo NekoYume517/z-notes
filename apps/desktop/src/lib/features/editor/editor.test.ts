@@ -146,6 +146,21 @@ describe('commands construct transactions', () => {
     expect(() => tr!.doc.check()).not.toThrow();
   });
 
+  it('setHeading toggles the same heading level back to a paragraph', () => {
+    const doc = editorSchema.node('doc', null, [
+      editorSchema.node('heading', { level: 2 }, [editorSchema.text('hello')]),
+    ]);
+    const state = EditorState.create({ schema: editorSchema, doc });
+    const { ok, tr } = capture(setHeading(editorSchema, 2), state);
+    expect(ok).toBe(true);
+    expect(tr?.docChanged).toBe(true);
+    expect(findFirst(tr!.doc, 'heading')).toBeNull();
+    expect(findFirst(tr!.doc, 'paragraph')).not.toBeNull();
+    // A different level still switches the heading level.
+    const other = capture(setHeading(editorSchema, 3), state);
+    expect(Number(findFirst(other.tr!.doc, 'heading')!.attrs.level)).toBe(3);
+  });
+
   it('toggleBold adds a strong mark across the selection', () => {
     const { ok, tr } = capture(toggleBold(editorSchema), textState());
     expect(ok).toBe(true);

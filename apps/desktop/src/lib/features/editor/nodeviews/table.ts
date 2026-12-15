@@ -114,6 +114,27 @@ export function createTableNodeView(
   const colHandles: HTMLElement[] = [];
   const rowHandles: HTMLElement[] = [];
 
+  /**
+   * Light up only the handles for the column/row under the pointer (or the
+   * single handle being hovered directly). Hovering anywhere in the table no
+   * longer reveals every resize line at once — like the reading-width grip,
+   * the affordance follows the pointer.
+   */
+  function setHot(col: number | null, row: number | null): void {
+    colHandles.forEach((handle, index) => {
+      if (col === index) handle.dataset.hot = 'true';
+      else delete handle.dataset.hot;
+    });
+    rowHandles.forEach((handle, index) => {
+      if (row === index) handle.dataset.hot = 'true';
+      else delete handle.dataset.hot;
+    });
+  }
+
+  function clearHot(): void {
+    setHot(null, null);
+  }
+
   /* ------------------------------------------------------------------------ */
   /* Handle DOM                                                                */
   /* ------------------------------------------------------------------------ */
@@ -379,8 +400,12 @@ export function createTableNodeView(
     commit: commitChange,
     cancel: cancelChange,
     onDragStateChange(axis) {
-      if (axis === null) delete wrap.dataset.resizing;
-      else wrap.dataset.resizing = axis;
+      if (axis === null) {
+        delete wrap.dataset.resizing;
+        clearHot();
+      } else {
+        wrap.dataset.resizing = axis;
+      }
     },
   });
 
@@ -394,13 +419,15 @@ export function createTableNodeView(
     if (!editable()) return;
     const widths = currentColumnWidths();
     if (index >= widths.length) return;
-    resizeController.start('column', index, event, widths);
+    const started = resizeController.start('column', index, event, widths);
+    if (started) setHot(index, null);
   }
 
   function startRowDrag(event: PointerEventLike, index: number): void {
     if (!editable()) return;
     if (index >= current.childCount) return;
-    resizeController.start('row', index, event, [currentRowHeight(index)]);
+    const started = resizeController.start('row', index, event, [currentRowHeight(index)]);
+    if (started) setHot(null, index);
   }
 
   function onHandlePointerDown(event: Event): void {
@@ -417,6 +444,45 @@ export function createTableNodeView(
   }
 
   handles.addEventListener('pointerdown', onHandlePointerDown);
+
+  function cellUnderTarget(target: EventTarget | null): { col: number; row: number } | null {
+    if (!(target instanceof Element)) return null;
+    const cell = target.closest('td, th');
+    if (!cell || !tbody.contains(cell)) return null;
+    const rowEl = cell.closest('tr');
+    if (!rowEl || !tbody.contains(rowEl)) return null;
+    const row = rowElements(tbody).indexOf(rowEl as HTMLElement);
+    const col = Array.from(rowEl.children).indexOf(cell as HTMLElement);
+    if (row < 0 || col < 0) return null;
+    return { col, row };
+  }
+
+  function onPointerMove(event: Event): void {
+    if (destroyed || resizeController.isDragging()) return;
+    const target = event.target;
+    if (target instanceof Element) {
+      const handle = target.closest('.znote-col-handle, .znote-row-handle');
+      if (handle instanceof HTMLElement && handles.contains(handle)) {
+        if (handle.classList.contains('znote-col-handle')) {
+          setHot(Number(handle.dataset.col), null);
+        } else {
+          setHot(null, Number(handle.dataset.row));
+        }
+        return;
+      }
+    }
+    const cell = cellUnderTarget(target);
+    if (cell) setHot(cell.col, cell.row);
+    else clearHot();
+  }
+
+  function onPointerLeave(): void {
+    if (destroyed || resizeController.isDragging()) return;
+    clearHot();
+  }
+
+  wrap.addEventListener('pointermove', onPointerMove);
+  wrap.addEventListener('pointerleave', onPointerLeave);
 
   function onWindowResize(): void {
     if (destroyed) return;
@@ -485,6 +551,8 @@ export function createTableNodeView(
       resizeObserver?.disconnect();
       resizeObserver = undefined;
       handles.removeEventListener('pointerdown', onHandlePointerDown);
+      wrap.removeEventListener('pointermove', onPointerMove);
+      wrap.removeEventListener('pointerleave', onPointerLeave);
       resizeController.dispose();
       while (colHandles.length > 0) colHandles.pop()?.remove();
       while (rowHandles.length > 0) rowHandles.pop()?.remove();

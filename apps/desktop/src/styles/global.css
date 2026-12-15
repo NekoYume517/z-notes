@@ -90,6 +90,25 @@ svg {
   color: var(--color-text);
 }
 
+/* Only the note body and text-entry controls may select text; menus, picker
+   panels, buttons, the sidebar and other chrome stay non-selectable so a drag
+   never highlights UI labels. */
+body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+input,
+textarea,
+[contenteditable='true'],
+.znote-surface,
+.znote-surface *,
+.cm-editor,
+.cm-editor * {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 /* Respect the OS motion preference even for hard-coded transitions. */
 @media (prefers-reduced-motion: reduce) {
   *,

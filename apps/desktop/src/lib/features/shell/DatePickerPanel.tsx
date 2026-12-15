@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import Glyph from '../../design/Glyph';
 import PickerFrame from './PickerFrame';
@@ -76,7 +76,11 @@ export interface DatePickerPanelProps {
   containerRef: RefObject<HTMLElement | null>;
   onCancel: () => void;
   onConfirm: (localDate: string) => Promise<boolean>;
+  /** Play the exit animation while the parent keeps the panel mounted. */
+  leaving?: boolean;
 }
+
+type MonthDirection = 'next' | 'prev';
 
 /** Hand-written calendar popover for editing a note's creation date. */
 export default function DatePickerPanel({
@@ -85,44 +89,89 @@ export default function DatePickerPanel({
   containerRef,
   onCancel,
   onConfirm,
+  leaving = false,
 }: DatePickerPanelProps) {
   const parsedInitial = parseDateKey(initialDate);
   const initialView = parsedInitial ?? new Date();
 
   const [viewYear, setViewYear] = useState(initialView.getFullYear());
   const [viewMonth, setViewMonth] = useState(initialView.getMonth());
+  const [direction, setDirection] = useState<MonthDirection | null>(null);
   const [selected, setSelected] = useState<string | null>(
     parsedInitial ? formatDateKey(parsedInitial) : null,
   );
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const [indicator, setIndicator] = useState({
+    left: 0,
+    top: 0,
+    width: 0,
+    height: 0,
+    visible: false,
+  });
 
   const cells = buildMonthGrid(viewYear, viewMonth);
+
+  /** Move the viewed month and remember which way the grid should slide. */
+  function goToMonth(year: number, monthIndex: number) {
+    const delta = year * 12 + monthIndex - (viewYear * 12 + viewMonth);
+    if (delta === 0) return;
+    setDirection(delta > 0 ? 'next' : 'prev');
+    setViewYear(year);
+    setViewMonth(monthIndex);
+  }
 
   function shiftMonth(delta: number) {
     if (savingRef.current) return;
     const total = viewYear * 12 + viewMonth + delta;
-    setViewYear(Math.floor(total / 12));
-    setViewMonth(((total % 12) + 12) % 12);
+    goToMonth(Math.floor(total / 12), ((total % 12) + 12) % 12);
   }
 
   function selectDay(key: string, date: Date) {
     if (savingRef.current) return;
     setSelected(key);
-    setViewYear(date.getFullYear());
-    setViewMonth(date.getMonth());
+    goToMonth(date.getFullYear(), date.getMonth());
     setError(null);
   }
 
   function selectToday() {
     if (savingRef.current) return;
     const today = new Date();
-    setViewYear(today.getFullYear());
-    setViewMonth(today.getMonth());
+    goToMonth(today.getFullYear(), today.getMonth());
     setSelected(formatDateKey(today));
     setError(null);
   }
+
+  // Slide the selected-day circle between cells of the visible month.
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    const cell =
+      grid && selected
+        ? grid.querySelector<HTMLElement>(`[data-date="${selected}"]`)
+        : null;
+    if (!cell) {
+      setIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const next = {
+      left: cell.offsetLeft,
+      top: cell.offsetTop,
+      width: cell.offsetWidth,
+      height: cell.offsetHeight,
+      visible: true,
+    };
+    setIndicator((prev) =>
+      prev.left === next.left &&
+      prev.top === next.top &&
+      prev.width === next.width &&
+      prev.height === next.height &&
+      prev.visible === next.visible
+        ? prev
+        : next,
+    );
+  }, [selected, viewYear, viewMonth]);
 
   async function handleConfirm() {
     if (savingRef.current) return;
@@ -155,6 +204,7 @@ export default function DatePickerPanel({
       onConfirm={handleConfirm}
       saving={saving}
       error={error}
+      leaving={leaving}
       className="dtp-panel--date"
       footerStart={
         <button
@@ -177,7 +227,7 @@ export default function DatePickerPanel({
         >
           <Glyph name="chevron-left" size={16} />
         </button>
-        <span className="dtp-month-label">
+        <span className="dtp-month-label" key={`${viewYear}-${viewMonth}`}>
           {viewYear}年{viewMonth + 1}月
         </span>
         <button
@@ -197,7 +247,21 @@ export default function DatePickerPanel({
           </span>
         ))}
       </div>
-      <div className="dtp-grid" role="grid">
+      <div
+        key={`${viewYear}-${viewMonth}`}
+        ref={gridRef}
+        className={'dtp-grid' + (direction ? ` dtp-grid--${direction}` : '')}
+        role="grid"
+      >
+        <span
+          className={'dtp-day-indicator' + (indicator.visible ? ' visible' : '')}
+          aria-hidden="true"
+          style={{
+            width: `${indicator.width}px`,
+            height: `${indicator.height}px`,
+            transform: `translate(${indicator.left}px, ${indicator.top}px)`,
+          }}
+        />
         {cells.map((cell) => {
           const isSelected = cell.key === selected;
           const classes =

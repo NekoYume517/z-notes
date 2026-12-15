@@ -83,8 +83,16 @@ function shapeEmptyParagraph(
   schema: Schema,
 ): Transaction | null {
   const para = tr.doc.nodeAt(paraPos);
-  if (!para || para.type !== schema.nodes.paragraph) return null;
+  // Paragraphs are the normal source; an existing heading can also be
+  // re-shaped (e.g. an H2 switched to H1, a list or a quote from `/`).
+  if (
+    !para ||
+    (para.type !== schema.nodes.paragraph && para.type !== schema.nodes.heading)
+  ) {
+    return null;
+  }
   const end = paraPos + para.nodeSize;
+  const freshParagraph = (): PMNode => schema.nodes.paragraph.create();
 
   switch (target) {
     case 'h1':
@@ -93,20 +101,30 @@ function shapeEmptyParagraph(
       tr.setBlockType(paraPos, end, schema.nodes.heading, { level: HEADING_LEVEL[target] });
       break;
     case 'quote':
-      tr.replaceWith(paraPos, end, schema.nodes.blockquote.create(null, para));
+      tr.replaceWith(
+        paraPos,
+        end,
+        schema.nodes.blockquote.create(null, freshParagraph()),
+      );
       break;
     case 'bullet':
       tr.replaceWith(
         paraPos,
         end,
-        schema.nodes.bullet_list.create(null, schema.nodes.list_item.create(null, para)),
+        schema.nodes.bullet_list.create(
+          null,
+          schema.nodes.list_item.create(null, freshParagraph()),
+        ),
       );
       break;
     case 'ordered':
       tr.replaceWith(
         paraPos,
         end,
-        schema.nodes.ordered_list.create({ start: 1 }, schema.nodes.list_item.create(null, para)),
+        schema.nodes.ordered_list.create(
+          { start: 1 },
+          schema.nodes.list_item.create(null, freshParagraph()),
+        ),
       );
       break;
     case 'task':
@@ -115,7 +133,7 @@ function shapeEmptyParagraph(
         end,
         schema.nodes.task_list.create(
           null,
-          schema.nodes.task_item.create({ checked: false }, para),
+          schema.nodes.task_item.create({ checked: false }, freshParagraph()),
         ),
       );
       break;
@@ -123,10 +141,10 @@ function shapeEmptyParagraph(
       tr.setBlockType(paraPos, end, schema.nodes.code_block, {});
       break;
     case 'table':
-      tr.replaceWith(paraPos, end, [createTable(schema), schema.nodes.paragraph.create()]);
+      tr.replaceWith(paraPos, end, [createTable(schema), freshParagraph()]);
       break;
     case 'hr':
-      tr.replaceWith(paraPos, end, [schema.nodes.hr.create(), schema.nodes.paragraph.create()]);
+      tr.replaceWith(paraPos, end, [schema.nodes.hr.create(), freshParagraph()]);
       break;
     default:
       return null;
@@ -154,7 +172,12 @@ export function buildBlockTransform(
 ): Transaction | null {
   const $from = state.doc.resolve(deleteFrom);
   const parent = $from.parent;
-  if (!parent.isTextblock || parent.type !== schema.nodes.paragraph) return null;
+  if (
+    !parent.isTextblock ||
+    (parent.type !== schema.nodes.paragraph && parent.type !== schema.nodes.heading)
+  ) {
+    return null;
+  }
   // The deletion must consume the block's entire content, so the paragraph we
   // reshape is empty (otherwise we would silently drop real text).
   if (deleteFrom !== $from.start() || deleteTo !== $from.start() + parent.content.size) {

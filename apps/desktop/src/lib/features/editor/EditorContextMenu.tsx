@@ -14,7 +14,9 @@ import {
   flattenEditorContextMenu,
   moveContextMenuFocus,
   placeContextMenuTooltip,
+  placeContextMenuTooltipBeside,
   type ContextMenuTooltipPosition,
+  type ContextMenuSideTooltipPosition,
   type EditorContextMenuCommand,
   type EditorContextMenuGroup,
   type EditorContextMenuLayout,
@@ -52,7 +54,9 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
   const [active, setActive] = useState(() => firstEnabledItemIndex(items));
   /** Row the hover/keyboard tooltip describes; null hides the tooltip. */
   const [tooltipIndex, setTooltipIndex] = useState<number | null>(null);
-  const [tooltipPosition, setTooltipPosition] = useState<ContextMenuTooltipPosition | null>(null);
+  const [tooltipPosition, setTooltipPosition] = useState<
+    ContextMenuTooltipPosition | ContextMenuSideTooltipPosition | null
+  >(null);
   const [position, setPosition] = useState(() => {
     const viewport = viewportSize();
     return clampContextMenuPosition(
@@ -122,7 +126,19 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
     const width = tooltipEl?.offsetWidth || EDITOR_CONTEXT_MENU_TOOLTIP_WIDTH;
     const height = tooltipEl?.offsetHeight || EDITOR_CONTEXT_MENU_TOOLTIP_HEIGHT;
     const viewport = viewportSize();
-    setTooltipPosition(placeContextMenuTooltip(anchor, width, height, viewport.width, viewport.height));
+    const menuRect = menuEl.getBoundingClientRect();
+    setTooltipPosition(
+      menuRect.width > 0 || menuRect.height > 0
+        ? placeContextMenuTooltipBeside(
+            anchor,
+            menuRect,
+            width,
+            height,
+            viewport.width,
+            viewport.height,
+          )
+        : placeContextMenuTooltip(anchor, width, height, viewport.width, viewport.height),
+    );
   }, [tooltipIndex, active, position.left, position.top, groups]);
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -208,7 +224,7 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
                           (item.danger ? ' danger' : '') +
                           (checked ? ' checked' : '')
                         }
-                        title={tooltipText}
+                        title={item.disabled ? tooltipText : undefined}
                         onMouseDown={(event) => event.preventDefault()}
                         onFocus={() => {
                           setActive(index);
@@ -244,7 +260,7 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
                       (item.danger ? ' danger' : '') +
                       (checked ? ' checked' : '')
                     }
-                    title={tooltipText}
+                    title={item.disabled ? tooltipText : undefined}
                     onMouseDown={(event) => event.preventDefault()}
                     onMouseEnter={() => {
                       setActive(index);

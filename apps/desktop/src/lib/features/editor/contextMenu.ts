@@ -523,3 +523,45 @@ export function placeContextMenuTooltip(
   const top = Math.max(edge, Math.min(rawTop, maxTop));
   return { left, top, placement };
 }
+
+export interface ContextMenuSideTooltipPosition {
+  left: number;
+  top: number;
+  placement: 'right' | 'left';
+}
+
+/**
+ * Place the hover label beside the menu, vertically centred on the hovered
+ * icon button — never covering the neighbouring menu rows. Prefers the right
+ * side and flips to the left when there is no room, always clamped inside the
+ * viewport.
+ */
+export function placeContextMenuTooltipBeside(
+  anchor: { left: number; top: number; width: number; height: number },
+  menu: { left: number; top: number; right: number; bottom: number },
+  tooltipWidth: number,
+  tooltipHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  gap = EDITOR_CONTEXT_MENU_TOOLTIP_GAP,
+  edge = EDITOR_CONTEXT_MENU_TOOLTIP_EDGE,
+): ContextMenuSideTooltipPosition {
+  const rightLeft = menu.right + gap;
+  const leftLeft = menu.left - tooltipWidth - gap;
+  let placement: 'right' | 'left';
+  let left: number;
+  if (rightLeft + tooltipWidth <= viewportWidth - edge) {
+    placement = 'right';
+    left = rightLeft;
+  } else if (leftLeft >= edge) {
+    placement = 'left';
+    left = leftLeft;
+  } else {
+    placement = 'right';
+    left = Math.max(edge, Math.min(rightLeft, viewportWidth - tooltipWidth - edge));
+  }
+  const centered = anchor.top + anchor.height / 2 - tooltipHeight / 2;
+  const maxTop = Math.max(edge, viewportHeight - tooltipHeight - edge);
+  const top = Math.max(edge, Math.min(centered, maxTop));
+  return { left, top, placement };
+}
