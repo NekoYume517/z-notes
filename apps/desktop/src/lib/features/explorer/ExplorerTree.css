@@ -56,6 +56,11 @@
   }
 
   .tree {
+    /* Positioned so row.offsetTop is measured from the tree's own padding
+       edge — the same coordinate space as the drag hit-test pointerY.
+       Without this, offsetTop is relative to .explorer and includes the
+       toolbar height, making drop targets land above the cursor. */
+    position: relative;
     flex: 1 1 auto;
     margin: 0;
     padding: var(--space-1) var(--space-1) var(--space-2);
