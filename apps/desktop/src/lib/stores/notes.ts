@@ -21,7 +21,6 @@ import {
   type ExplorerApi,
 } from '../features/explorer/treeApi';
 import { createdAtApi, type CreatedAtApi } from '../features/notes/createdAtApi';
-import type { NoteType } from '../features/notetypes/types';
 import { canMove } from '../features/explorer/treeLogic';
 
 /** The columns the note list can be ordered by. */
@@ -313,19 +312,15 @@ export class NotesStore extends ExternalStore {
     }
   }
 
-  /** Create a note, refresh both panes, and open it. */
+  /** Create a default-editor note, refresh both panes, and open it. */
   async createNote(
     parentId: number | null,
     title: string,
-    { activate = true, type = 'text', content = null }: {
-      activate?: boolean;
-      type?: NoteType;
-      content?: string | null;
-    } = {},
+    { activate = true }: { activate?: boolean } = {},
   ): Promise<NoteDto | null> {
     const dbPath = this.#requirePath();
     try {
-      const note = await this.#api.createNote(dbPath, parentId, title, content, type);
+      const note = await this.#api.createNote(dbPath, parentId, title);
       await Promise.all([this.refreshTree(), this.reloadNotes()]);
       // A shell with an open editor must flush that session before switching.
       if (activate) {

@@ -885,6 +885,19 @@ describe('AppShell note list interactions (N43 wiring)', () => {
     expect(APP_SHELL_SOURCE).not.toContain("from '../editor/Editor.svelte'");
   });
 
+  it('creates every note with the default editor only', () => {
+    expect(APP_SHELL_SOURCE).toContain("import CreateNote from '../notetypes/CreateNote'");
+    expect(APP_SHELL_SOURCE).not.toContain('NoteTypeMenu');
+    expect(APP_SHELL_SOURCE).not.toContain('getNoteType');
+    expect(APP_SHELL_SOURCE).not.toContain('setNoteType');
+    expect(APP_SHELL_SOURCE).not.toContain('handleNoteTypeChange');
+    expect(APP_SHELL_SOURCE).toContain('notes.createNote(parent, title, { activate: false })');
+    // Legacy note types never open a different editor; the whiteboard stays an
+    // opt-in canvas view from the actions menu.
+    expect(APP_SHELL_SOURCE).not.toContain("if (noteType === 'whiteboard')");
+    expect(APP_SHELL_SOURCE).toContain('enterWhiteboard');
+  });
+
   it('opens the trash as an editor-area panel and keeps the graph out of the bundle', () => {
     expect(APP_SHELL_SOURCE).toContain('<TrashPanel');
     expect(APP_SHELL_SOURCE).toContain("viewMode === 'trash'");

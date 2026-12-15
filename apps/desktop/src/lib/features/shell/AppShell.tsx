@@ -95,14 +95,7 @@ import { syncApi } from '../sync/syncApi';
 // component itself is a lazy chunk; only the light seam module is imported
 // statically (it pulls in no editor code).
 import { createWhiteboardApi, setWhiteboardApi } from '../whiteboard/whiteboardApi';
-// N84: the note-type badge / switch menu and its IPC seam. The menu is a
-// small token-only component; the seam module only imports the generated
-// bindings, so neither pulls the editor chunks into first paint.
-import NoteTypeMenu from '../notetypes/NoteTypeMenu';
-import { createNoteTypeApi } from '../notetypes/api';
-import { INITIAL_MARKDOWN, type NoteType } from '../notetypes/types';
 import CreateNote from '../notetypes/CreateNote';
-import type { SwitchWarning } from '../notetypes/switchPlan';
 // N85: the share entry and the doc-id rule it needs. The panel itself keeps
 // all server I/O; the shell only decides whether the entry is usable.
 import { ShareButton } from '../share/SharePanel';
@@ -180,8 +173,6 @@ function createWorkspace(shellId: string, publish: () => void) {
   const notes = new NotesStore();
   const settings = new SettingsStore();
   const trashApi = createTrashApi(commands);
-  // N84: note sub-type IPC (read the stored type, switch with migration).
-  const noteTypeApi = createNoteTypeApi();
   const navigationId = `${shellId}-navigation`;
   const detailId = `${shellId}-detail`;
   // N97: reading-column width preference. Resolved once at startup; corrupt
@@ -233,8 +224,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     showedNoteId: number | null = null,
     noteDir: string | null = null;
   let noteDirReady = false;
-  let noteType: NoteType = 'text',
-    noteTypeBusy = false;
   let editorSessionKey = 0,
     editorKey = 0,
     sourceView = false;
@@ -1096,9 +1085,9 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   async function loadNoteDocument(
     note: NoteDto,
-    options: { recreateAutosave?: boolean; type?: NoteType } = {},
+    options: { recreateAutosave?: boolean } = {},
   ): Promise<void> {
-    const { recreateAutosave = true, type } = options;
+    const { recreateAutosave = true } = options;
     const generation = (documentGeneration += 1);
     const noteId = note.node.id;
     showedNoteId = noteId;
@@ -1160,29 +1149,11 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (generation !== documentGeneration) return;
     noteDirReady = true;
 
-    // N84: the sub-type is a `nodes` column, so it is fetched alongside the
-    // body. A caller that just switched the type passes the committed value
-    // instead, avoiding a second read. A failure degrades to text, matching
-    // the backend's lenient read.
-    if (type !== undefined) {
-      noteType = type;
-    } else if (path) {
-      try {
-        noteType = await noteTypeApi.getNoteType(path, noteId);
-      } catch {
-        noteType = 'text';
-      }
-      if (generation !== documentGeneration) return;
-    }
-
     if (recreateAutosave) createAutosaveFor(note);
-    // N84: a whiteboard-type note opens on the canvas, not in the prose editor.
-    // The canvas is still a view (N35), so the body stays untouched.
-    if (noteType === 'whiteboard') {
-      navigation.focused = false;
-      viewMode = 'whiteboard';
-      void ensureWhiteboard();
-    }
+    // Every note opens in the default editor, regardless of any legacy stored
+    // sub-type: task / board / table / whiteboard were retired as separate
+    // editors. The whiteboard canvas remains an optional view opened from the
+    // editor's “更多操作” menu.
     void ensureEditorPanels();
     // N86: a note open is when the room is (re)resolved — this also picks up a
     // sign-out/sign-in that happened while the previous note was open.
@@ -1420,7 +1391,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
   }
 
-  async function createSelectedNote(type: NoteType, title: string): Promise<void> {
+  async function createSelectedNote(title: string): Promise<void> {
     if (!pendingCreate || creating) return;
     const { parent } = pendingCreate;
     pendingCreate = null;
@@ -1428,11 +1399,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
     try {
       if (!(await settleEditor())) return;
-      const note = await notes.createNote(parent, title, {
-        activate: false,
-        type,
-        content: INITIAL_MARKDOWN[type],
-      });
+      const note = await notes.createNote(parent, title, { activate: false });
       if (!note) {
         setNotice(notes.error ?? '新建笔记失败');
         return;
@@ -1525,58 +1492,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Leaving the settings page is a likely moment for the account to have
     // changed (sign-in / sign-out), so re-resolve the room.
     void refreshCollabIdentity();
-  }
-
-  /**
-   * Apply a note-type switch chosen in the menu (N84).
-   *
-   * Order matters: source mode must be exited and pending edits flushed first,
-   * because the backend migrates the *stored* blocks and would otherwise leave
-   * unsaved editor text describing the old shape. The command returns the
-   * committed note, so the editor document is rebuilt from the migrated blocks
-   * (turning list items into tasks, tasks into board columns, …) and the tree /
-   * note list are reloaded so their `updated_at` ordering is fresh. A whiteboard
-   * target opens the canvas; any other target returns to the prose editor.
-   */
-  async function handleNoteTypeChange(to: NoteType, warning: SwitchWarning | null): Promise<void> {
-    const path = notes.dbPath;
-    const noteId = showedNoteId;
-    if (!path || noteId === null || noteTypeBusy || to === noteType) return;
-    if (!(await exitSourceModeIfNeeded())) return;
-    if (autosave) {
-      await autosave.flush();
-      if (saveState.status === 'conflict' || saveState.status === 'error') {
-        setNotice('当前笔记尚未保存，请先处理保存提示，再切换类型。');
-        return;
-      }
-    }
-    noteTypeBusy = true;
-    publish();
-    try {
-      const result = await noteTypeApi.setNoteType(path, noteId, to);
-      noteType = result.to;
-      // Adopt the committed body so the open note and its autosave baseline
-      // describe the migrated content, then rebuild the editing surface.
-      notes.activeNote = result.note;
-      await loadNoteDocument(result.note, { type: result.to });
-      if (result.to === 'whiteboard') {
-        navigation.focused = false;
-        viewMode = 'whiteboard';
-        void ensureWhiteboard();
-      } else {
-        viewMode = 'note';
-      }
-      // The switch advances `updated_at`, so both panes refresh. The list order
-      // and the explorer title stay in step with the stored row.
-      await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
-      const message = result.warnings[0]?.message ?? warning?.message ?? null;
-      if (message) setNotice(message);
-    } catch (error) {
-      setNotice(`切换笔记类型失败：${errorMessage(error)}`);
-    } finally {
-      noteTypeBusy = false;
-      publish();
-    }
   }
 
   async function handleOpenUrl(url: string): Promise<void> {
@@ -2086,7 +2001,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       noteDirReady = false;
       showedNoteId = null;
       sourceView = false;
-      noteType = 'text';
       saveState = initialSaveState();
       editorSessionKey += 1;
       layout.selectNote(null);
@@ -2289,14 +2203,6 @@ function createWorkspace(shellId: string, publish: () => void) {
                 ? '白板'
                 : activeNote?.node.title || '笔记';
     const people = editorRef?.onlinePeople();
-    const noteTypeControl = activeNote && (
-      <NoteTypeMenu
-        key={activeNote.node.id}
-        type={noteType}
-        blocks={activeNote.blocks}
-        onchange={handleNoteTypeChange}
-      />
-    );
     const shareControl = activeNote && (
       <ShareButton
         key={activeNote.node.id}
@@ -2472,8 +2378,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (viewMode === 'whiteboard')
         return dbPath && activeNote && WhiteboardComponent ? (
           <div className="whiteboard-page">
-            <div className="whiteboard-header" role="toolbar" aria-label="笔记类型">
-              {noteTypeControl}
+            <div className="whiteboard-header" role="toolbar" aria-label="笔记操作">
               <span className="editor-header-spacer" />
               {shareControl}
             </div>

@@ -5,7 +5,6 @@
 // envelope into a value or a thrown error. Components and the store depend on
 // the `ExplorerApi` interface, which tests can replace with a fake.
 
-import type { NoteType } from '../notetypes/types';
 import { commands } from '../../ipc/bindings';
 import type {
   AppError,
@@ -38,13 +37,7 @@ export interface ExplorerApi {
   moveNode(dbPath: string, id: number, newParentId: number | null): Promise<NodeDto>;
   reorderNode(dbPath: string, id: number, newSort: number): Promise<NodeDto>;
   deleteNode(dbPath: string, id: number): Promise<boolean>;
-  createNote(
-    dbPath: string,
-    parentId: number | null,
-    title: string,
-    content: string | null,
-    noteType?: NoteType,
-  ): Promise<NoteDto>;
+  createNote(dbPath: string, parentId: number | null, title: string): Promise<NoteDto>;
   getNote(dbPath: string, id: number): Promise<NoteDto>;
   updateNoteTitle(dbPath: string, id: number, title: string): Promise<NoteDto>;
   listNotes(dbPath: string, page: ListNotesInputDto_Deserialize): Promise<NotePageDto>;
@@ -71,8 +64,10 @@ export function createExplorerApi(): ExplorerApi {
     async deleteNode(dbPath, id) {
       return unwrap(await commands.deleteNode(dbPath, id));
     },
-    async createNote(dbPath, parentId, title, content, noteType = 'text') {
-      return unwrap(await commands.createNote(dbPath, parentId, title, content, noteType));
+    async createNote(dbPath, parentId, title) {
+      // The retired note types are never created again: every note uses the
+      // default rich-text editor (stored as `text`).
+      return unwrap(await commands.createNote(dbPath, parentId, title, null, 'text'));
     },
     async getNote(dbPath, id) {
       return unwrap(await commands.getNote(dbPath, id));

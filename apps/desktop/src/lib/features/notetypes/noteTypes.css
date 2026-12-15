@@ -1,47 +1,13 @@
-.note-type-menu { position: relative; }
-.note-type-trigger, .note-type-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--color-text-muted);
-  font-size: 13px;
-}
-.note-type-trigger { padding: 6px 10px; border-radius: 8px; background: var(--color-surface-muted); }
-.note-type-list, .create-note {
+.create-note {
   background: var(--color-surface);
   color: var(--color-text);
   border: 1px solid var(--color-border);
   box-shadow: var(--shadow-lg);
   border-radius: 15px;
 }
-.note-type-list {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: var(--z-popover, 100);
-  width: min(300px, 80vw);
-  max-height: 70dvh;
-  overflow: auto;
-  padding: 6px;
-}
-.note-type-option, .create-note label {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 10px 12px;
-  border-radius: 10px;
-  cursor: pointer;
-}
-.note-type-option:disabled { opacity: .55; }
-.note-type-option:hover:enabled, .create-note label:hover, .create-note button:hover { background: var(--color-surface-muted); }
-.note-type-option[aria-checked=true], .create-note label:has(:checked) {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-}
-.note-type-option small, .create-note small { display: block; color: var(--color-text-muted); margin-top: 3px; }
 .create-note { width: min(460px, 94vw); max-height: 92dvh; padding: clamp(16px, 4vw, 26px); }
 .create-note::backdrop { background: var(--scrim); backdrop-filter: blur(5px); }
-.create-note :is(header, footer, .create-location, label) { display: flex; align-items: center; gap: 12px; }
+.create-note :is(header, footer, .create-location) { display: flex; align-items: center; gap: 12px; }
 .create-note header { justify-content: space-between; }
 .create-note h2 { margin: 0; font-size: 20px; }
 .create-location { font-size: 13px; color: var(--color-text-muted); margin: 4px 0 16px; }
@@ -54,12 +20,8 @@
   background: transparent;
   font-size: 16px;
 }
-.create-note fieldset { min-width: 0; border: 0; margin: 18px 0; padding: 0; }
-.create-note legend { color: var(--color-text-muted); margin-bottom: 6px; }
-.create-note label input { position: absolute; width: 1px; opacity: 0; }
-.create-note label:focus-within, .note-type-option:focus-visible { outline: 2px solid var(--color-focus-ring); }
-.create-note label span { flex: 1; }
-.create-note footer { justify-content: flex-end; }
+.create-note footer { justify-content: flex-end; margin-top: 18px; }
 .create-note button { border-radius: 9px; padding: 8px 14px; }
+.create-note button:hover { background: var(--color-surface-muted); }
 .create-note button[type=submit] { color: var(--color-accent-contrast); background: var(--color-accent); }
 .create-note button[type=submit]:hover { background: var(--color-accent-hover); }

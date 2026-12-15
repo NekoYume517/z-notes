@@ -201,7 +201,7 @@ describe('AppShell share entry wiring', () => {
     const whiteboardHeader = APP_SHELL_SOURCE.split('className="whiteboard-header"')[1].split(
       '</div>',
     )[0];
-    expect(whiteboardHeader).toContain('{noteTypeControl}');
+    expect(whiteboardHeader).not.toContain('{noteTypeControl}');
     expect(whiteboardHeader).toContain('{shareControl}');
     const editorHeader = APP_SHELL_SOURCE.split('className="editor-header"')[1].split('</div>')[0];
     expect(editorHeader).toContain('<EditorActionsMenu');
