@@ -171,4 +171,50 @@ describe('editor format toolbar portal', () => {
       false,
     );
   });
+
+  it('caps a remembered width to the docked slot but does not cap it while floating', () => {
+    globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
+    const mountSlot = (position: string | null) => {
+      window.localStorage.setItem('znotes.formatToolbar.width', '700');
+      if (position) {
+        window.localStorage.setItem('znotes.formatToolbar.position', position);
+      }
+      const target = document.createElement('div');
+      const slot = document.createElement('div');
+      slot.className = 'editor-header-toolbar-slot';
+      document.body.append(target, slot);
+      const root = createRoot(target);
+      flushSync(() => root.render(createElement(Editor, { toolbarSlot: slot } as never)));
+      cleanups.push(() => {
+        flushSync(() => root.unmount());
+        target.remove();
+        slot.remove();
+      });
+      const wrap = slot.querySelector<HTMLElement>('.znote-toolbar-wrap')!;
+      const toolbar = slot.querySelector<HTMLElement>('[aria-label="格式工具栏"]')!;
+      const observer = FakeResizeObserver.instances[FakeResizeObserver.instances.length - 1];
+      setWidths(slot, 360, 360);
+      flushSync(() => observer.trigger());
+      return { wrap, toolbar };
+    };
+
+    // Docked: a 700px remembered width is clamped to the 360px slot and the
+    // lower-weight tools move into "更多" so the bar remains one row.
+    const docked = mountSlot(null);
+    expect(docked.wrap.classList.contains('floating')).toBe(false);
+    expect(docked.wrap.style.width).toBe('360px');
+    expect(
+      docked.toolbar.querySelector('[data-role="attachment"]')?.classList.contains('collapsed'),
+    ).toBe(true);
+
+    // Floating: the same 700px width is kept untouched (not capped to 360px)
+    // and every tool stays visible because the bar itself is unbounded.
+    window.localStorage.clear();
+    const floating = mountSlot(JSON.stringify({ left: 40, top: 40 }));
+    expect(floating.wrap.classList.contains('floating')).toBe(true);
+    expect(floating.wrap.style.width).toBe('700px');
+    expect(
+      floating.toolbar.querySelector('[data-role="attachment"]')?.classList.contains('collapsed'),
+    ).toBe(false);
+  });
 });

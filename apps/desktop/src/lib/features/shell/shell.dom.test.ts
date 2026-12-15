@@ -216,9 +216,9 @@ describe('AppShell share entry wiring', () => {
     expect(APP_SHELL_SOURCE).toContain('unlistenSyncStatus?.()');
   });
 
-  it('keeps note actions reachable without clipping the share popover', () => {
+  it('keeps note actions on the same single line as the toolbar without clipping the share popover', () => {
     const editorHeader = cssRuleBody(APP_SHELL_SOURCE, /\.editor-header\s/);
-    expect(editorHeader).toContain('flex-wrap: wrap');
+    expect(editorHeader).toContain('flex-wrap: nowrap');
     expect(editorHeader).not.toContain('overflow-x: auto');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.whiteboard-header\s/)).toContain('display: flex');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-title\s/)).toContain('min-width: 0');
@@ -580,6 +580,15 @@ describe('AppShell format toolbar slot and created-at row', () => {
       'border-bottom: 0',
     );
     expect(APP_SHELL_SOURCE).toContain('.panes.writing .editor-header,.panes.writing .znote-toolbar-wrap {display:none}');
+    // Docked header stays one line: no wrap, slot shrinks with flex-basis 0.
+    const headerRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-header\s/);
+    expect(headerRule).toContain('flex-wrap: nowrap');
+    const slotRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-header-toolbar-slot\s/);
+    expect(slotRule).toMatch(/flex:\s*1 1 0/);
+    // Floating bars are not width-capped to the slot.
+    expect(
+      cssRuleBody(APP_SHELL_SOURCE, /\.editor-header-toolbar-slot \.znote-toolbar-wrap\.floating\s/),
+    ).toContain('max-width: none');
   });
 
   it('renders the CreatedAtField under the title row and writes through notes.setCreatedAt', () => {

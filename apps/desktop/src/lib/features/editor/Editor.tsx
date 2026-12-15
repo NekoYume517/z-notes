@@ -471,18 +471,28 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function persistToolbarWidth(next: number | null): void {
     writeToolbarWidth(toolbarStorage(), next);
   }
-  function toolbarLeftForResize(fallbackLeft: number): number {
-    return toolbarPosition?.left ?? fallbackLeft;
-  }
-  function toolbarMaxWidthForResize(left: number): number {
-    // Docked: stay inside the header slot left of the "…" menu.
-    if (!toolbarPosition) {
-      const slotRect = toolbarSlotEl?.getBoundingClientRect();
-      if (slotRect && slotRect.width > 0) return slotRect.right - left;
+  /**
+   * Width available to a docked toolbar: the header slot to the left of the
+   * "…" menu. Docked width is capped here so the toolbar can never grow past
+   * its single-line row; floating width is intentionally unbounded.
+   */
+  function dockedToolbarWidth(): number {
+    const slot = toolbarSlotEl;
+    if (slot) {
+      if (slot.clientWidth > 0) return slot.clientWidth;
+      const rect = slot.getBoundingClientRect();
+      if (rect.width > 0) return rect.width;
     }
+    if (rootEl && rootEl.clientWidth > 0) return rootEl.clientWidth;
     const bounds = toolbarHostBounds();
-    if (!bounds) return TOOLBAR_MAX_WIDTH;
-    return bounds.right - TOOLBAR_EDGE_MARGIN - left;
+    if (bounds) return Math.max(0, bounds.right - bounds.left);
+    return TOOLBAR_MAX_WIDTH;
+  }
+  function toolbarMaxWidthForResize(): number {
+    // Docked: only up to the full available row width.
+    if (!toolbarPosition) return Math.max(TOOLBAR_MIN_WIDTH, dockedToolbarWidth());
+    // Floating: no artificial maximum; the pointer/window is the only limit.
+    return Number.POSITIVE_INFINITY;
   }
   function clampFloatingToolbar(): void {
     if (!toolbarPosition || toolbarResize) return;
@@ -708,7 +718,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         event.clientX - left >= TOOLBAR_MIN_WIDTH &&
         resize.maxY - event.clientY >= 18
       ) {
-        const maxWidth = toolbarMaxWidthForResize(left);
+        const maxWidth = toolbarMaxWidthForResize();
         const width0 = clampToolbarWidth(event.clientX - left, maxWidth);
         toolbarWidth = width0;
         resize.moved = true;
@@ -786,10 +796,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
     }
     if (!resize.moved && Math.abs(dx) < 3) return;
     resize.moved = true;
-    const left = toolbarLeftForResize(rect?.left ?? 0);
+    const left = toolbarPosition?.left ?? rect?.left ?? 0;
     const width = clampToolbarWidth(
       event.clientX - left,
-      toolbarMaxWidthForResize(left),
+      toolbarMaxWidthForResize(),
     );
     if (width === toolbarWidth) return;
     toolbarWidth = width;
@@ -859,7 +869,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     else return;
     event.preventDefault();
     const rect = wrap.getBoundingClientRect();
-    const maxWidth = toolbarMaxWidthForResize(toolbarLeftForResize(rect.left));
+    const maxWidth = toolbarMaxWidthForResize();
     const width = clampToolbarWidth((toolbarWidth ?? rect.width) + delta, maxWidth);
     if (width === toolbarWidth) return;
     toolbarWidth = width;
@@ -922,21 +932,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
       const available = hostMax > 0 ? Math.min(chosen, hostMax) : chosen;
       return available > 0 ? available : 0;
     }
-    const slotWidth =
-      (toolbarSlotEl?.clientWidth ?? 0) > 0
-        ? toolbarSlotEl!.clientWidth
-        : (rootEl?.clientWidth ?? 0) > 0
-          ? rootEl!.clientWidth
-          : 0;
-    const wrapWidth =
-      toolbarWidth ??
-      (toolbarPosition
-        ? typeof window !== 'undefined'
-          ? window.innerWidth - 16
-          : slotWidth
-        : slotWidth);
-    if (wrapWidth <= 0) return 0;
-    return Math.max(0, wrapWidth - 28);
+    // Docked: the toolbar can never exceed the single-line header slot, even
+    // if a larger floating width is remembered. Floating: no upper limit.
+    if (!toolbarPosition) {
+      const slotWidth = dockedToolbarWidth();
+      const wrapWidth = toolbarWidth !== null ? Math.min(toolbarWidth, slotWidth) : slotWidth;
+      if (wrapWidth <= 0) return 0;
+      return Math.max(0, wrapWidth - 28);
+    }
+    if (toolbarWidth === null) return Number.POSITIVE_INFINITY;
+    return Math.max(0, toolbarWidth - 28);
   }
   let linkRequest: { config: ResolvedPromptConfig; resolve: (values: string[] | null) => void } | null = null;
   function askPrompt(config: PromptDialogConfig): Promise<string[] | null> {
@@ -2749,6 +2754,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
         active: item.active ? item.active() === true : undefined,
       })),
     }));
+    // Docked width is capped to the slot even when a wider floating width is
+    // remembered; the stored preference is kept for the next floating session.
+    const renderedToolbarWidth =
+      toolbarWidth !== null && toolbarOrientation === 'horizontal'
+        ? toolbarPosition
+          ? toolbarWidth
+          : Math.min(toolbarWidth, dockedToolbarWidth())
+        : null;
     // The format bar is rendered once and either portaled into the shell's
     // header slot (above the title) or, without a slot, kept inline above the
     // surface as before.
@@ -2761,12 +2774,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
         }
         style={
           toolbarPosition ||
-          (toolbarWidth !== null && toolbarOrientation === 'horizontal') ||
+          renderedToolbarWidth !== null ||
           (toolbarHeight !== null && toolbarOrientation === 'vertical')
             ? {
                 ...(toolbarPosition ? { left: toolbarPosition.left, top: toolbarPosition.top } : {}),
-                ...(toolbarWidth !== null && toolbarOrientation === 'horizontal'
-                  ? { width: toolbarWidth }
+                ...(renderedToolbarWidth !== null
+                  ? { width: renderedToolbarWidth }
                   : {}),
                 ...(toolbarHeight !== null && toolbarOrientation === 'vertical'
                   ? { height: toolbarHeight }

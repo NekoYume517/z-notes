@@ -240,6 +240,34 @@ describe('format toolbar width resize', () => {
     expect(wrap.style.width).toBe('516px'); // mocked wrap width 500 + 16
     expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBe('516');
   });
+
+  it('caps a docked resize to the available slot width but leaves floating width unbounded', () => {
+    const { slot, wrap, resize, handle } = mountToolbar();
+    // Docked slot spans x=120..520 (400px wide): the maximum docked width.
+    Object.defineProperty(slot, 'clientWidth', { configurable: true, value: 400 });
+    slot.getBoundingClientRect = () => rect(120, 62, 520, 98);
+
+    pointer('pointerdown', resize, 620, 80);
+    pointer('pointermove', resize, 900, 80); // wants 780px, capped to the 400px slot
+    expect(wrap.style.width).toBe('400px');
+    pointer('pointerup', resize, 900, 80);
+    expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBe('400');
+
+    // Lift into floating: left moves from 120 to 220.
+    pointer('pointerdown', handle, 10, 10);
+    pointer('pointermove', handle, 110, 60);
+    pointer('pointerup', handle, 110, 60);
+    expect(wrap.classList.contains('floating')).toBe(true);
+    expect(wrap.style.left).toBe('220px');
+
+    // Floating is not capped by the slot or the old editor-column ceiling:
+    // right edge at 1000 → width 780 (column right is only 900).
+    pointer('pointerdown', resize, 620, 80);
+    pointer('pointermove', resize, 1000, 80);
+    expect(wrap.style.width).toBe('780px');
+    pointer('pointerup', resize, 1000, 80);
+    expect(window.localStorage.getItem(TOOLBAR_WIDTH_STORAGE_KEY)).toBe('780');
+  });
 });
 
 describe('format toolbar vertical mode', () => {

@@ -471,7 +471,9 @@
     z-index: 2;
     display: flex;
     flex: none;
-    flex-wrap: wrap;
+    /* Docked toolbar + "…" menu always share one line; when the pane narrows
+       the toolbar shrinks and moves tools into "更多" instead of wrapping. */
+    flex-wrap: nowrap;
     width: min(100%, var(--reading-width));
     min-height: var(--control-height-md);
     align-items: center;
@@ -559,7 +561,7 @@
      in source / mind map views so the menu remains right-aligned. */
   .editor-header-toolbar-slot {
     display: flex;
-    flex: 1 1 auto;
+    flex: 1 1 0%;
     min-width: 0;
     align-items: center;
     min-height: var(--control-height-md);
@@ -580,6 +582,7 @@
   }
 
   .editor-header-toolbar-slot .znote-toolbar-wrap.floating {
+    max-width: none;
     box-shadow: var(--shadow-popover);
   }
 

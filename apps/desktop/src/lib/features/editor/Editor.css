@@ -168,7 +168,8 @@
     border-radius: 12px;
     background: var(--color-surface);
     box-shadow: var(--shadow-popover);
-    max-width: calc(100vw - 16px);
+    /* Floating bars are not width-capped by the editor column or viewport. */
+    max-width: none;
   }
 
   /* Vertical icon bar: dragged downward from the right edge. The move handle
@@ -283,6 +284,7 @@
   .znote-toolbar {
     display: flex;
     flex: 1 1 auto;
+    flex-wrap: nowrap;
     min-width: 0;
     overflow: hidden;
     align-items: center;
