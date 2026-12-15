@@ -181,7 +181,7 @@
     gap: 2px;
     width: auto;
     max-width: none;
-    padding: 3px;
+    padding: 1px 3px;
   }
 
   .znote-toolbar-wrap.vertical .znote-toolbar-handle {

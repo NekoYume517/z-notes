@@ -51,13 +51,13 @@ export type ToolbarOrientation = 'horizontal' | 'vertical';
 export const TOOLBAR_EDGE_MARGIN = 8;
 
 /** Smallest toolbar width the right-edge resize handle allows. */
-export const TOOLBAR_MIN_WIDTH = 220;
+export const TOOLBAR_MIN_WIDTH = 60;
 
 /** Largest toolbar width when no editor bounds are available (fallback). */
 export const TOOLBAR_MAX_WIDTH = 960;
 
 /** Smallest vertical toolbar height the bottom-edge resize strip allows. */
-export const TOOLBAR_MIN_HEIGHT = 220;
+export const TOOLBAR_MIN_HEIGHT = 52;
 
 /** Largest vertical toolbar height when no editor bounds are available. */
 export const TOOLBAR_MAX_HEIGHT = 960;

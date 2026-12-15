@@ -584,7 +584,7 @@
   }
 
   .editor-header-toolbar-slot .znote-toolbar-wrap.vertical {
-    padding: 3px;
+    padding: 1px 3px;
     max-width: none;
   }
 

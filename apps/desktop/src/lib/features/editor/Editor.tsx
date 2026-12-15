@@ -134,6 +134,7 @@ import {
   TOOLBAR_EDGE_MARGIN,
   TOOLBAR_MAX_WIDTH,
   TOOLBAR_MIN_HEIGHT,
+  TOOLBAR_MIN_WIDTH,
   clampToolbarHeight,
   clampToolbarPosition,
   clampToolbarWidth,
@@ -441,12 +442,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
     /** Pointer position where the current phase began. */
     phaseX: number;
     phaseY: number;
-    startWidth: number;
-    startHeight: number;
-    maxWidth: number;
-    maxHeight: number;
-    /** Last horizontal width, so a vertical->horizontal switch restores it. */
-    horizontalWidth: number;
+    /** Extremes reached in this phase, used to detect a direction reversal. */
+    minY: number;
+    maxY: number;
+    minX: number;
   } | null = null;
   let toolbarOverflowOpen = false;
   let toolbarOverflowAnchor: DOMRect | null = null;
@@ -486,7 +485,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     return bounds.right - TOOLBAR_EDGE_MARGIN - left;
   }
   function clampFloatingToolbar(): void {
-    if (!toolbarPosition) return;
+    if (!toolbarPosition || toolbarResize) return;
     const rect = toolbarWrapEl?.getBoundingClientRect();
     const next = clampToolbarPoint(toolbarPosition, rect?.width ?? 0, rect?.height ?? 0);
     if (next.left === toolbarPosition.left && next.top === toolbarPosition.top) return;
@@ -608,14 +607,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const items = toolbarGroups.reduce((sum, group) => sum + group.items.length, 0);
     const groupCount = toolbarGroups.filter((group) => group.items.length > 0).length;
     const comments = collabSession ? (canComment() ? 2 : 1) * TOOLBAR_TOOL_SIZE + 8 : 0;
-    return 24 + items * TOOLBAR_TOOL_SIZE + Math.max(0, groupCount - 1) * 8 + comments;
-  }
-  /** Natural full width of the horizontal bar with every tool visible. */
-  function toolbarNaturalWidth(): number {
-    const items = toolbarGroups.reduce((sum, group) => sum + group.items.length, 0);
-    const groupCount = toolbarGroups.filter((group) => group.items.length > 0).length;
-    const comments = collabSession ? (canComment() ? 2 : 1) * TOOLBAR_TOOL_SIZE + 9 : 0;
-    return 28 + items * TOOLBAR_TOOL_SIZE + Math.max(0, groupCount - 1) * 9 + comments;
+    return 20 + items * TOOLBAR_TOOL_SIZE + Math.max(0, groupCount - 1) * 8 + comments;
   }
   function toolbarMaxHeightForResize(top: number): number {
     const bounds = toolbarHostBounds();
@@ -677,23 +669,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const wrap = toolbarWrapEl;
     if (!wrap) return;
     event.preventDefault();
-    const rect = wrap.getBoundingClientRect();
-    const left = toolbarLeftForResize(rect.left);
-    const maxWidth = toolbarMaxWidthForResize(left);
     toolbarResize = {
       pointerId: event.pointerId,
       moved: false,
       phase: toolbarOrientation,
       phaseX: event.clientX,
       phaseY: event.clientY,
-      startWidth: rect.width,
-      startHeight: toolbarHeight ?? rect.height,
-      maxWidth,
-      maxHeight: toolbarMaxHeightForResize(toolbarPosition?.top ?? rect.top),
-      horizontalWidth:
-        toolbarOrientation === 'horizontal'
-          ? rect.width
-          : clampToolbarWidth(toolbarWidth ?? Math.min(toolbarNaturalWidth(), maxWidth), maxWidth),
+      minY: event.clientY,
+      maxY: event.clientY,
+      minX: event.clientX,
     };
     event.currentTarget.dataset.dragging = 'true';
     if (typeof event.currentTarget.setPointerCapture === 'function') {
@@ -711,26 +695,29 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const dy = event.clientY - resize.phaseY;
     const wrap = toolbarWrapEl;
     const toolbarNode = wrap?.querySelector<HTMLElement>('.znote-toolbar');
+    const rect = wrap?.getBoundingClientRect();
 
     if (resize.phase === 'vertical') {
-      // Dragging the bottom edge toward the upper-right corner flips back to
-      // the horizontal bar without releasing the pointer.
-      if (dx >= 18 && dy <= -18) {
-        const rect = wrap?.getBoundingClientRect();
-        const left = toolbarLeftForResize(rect?.left ?? 0);
+      resize.maxY = Math.max(resize.maxY, event.clientY);
+      resize.minX = Math.min(resize.minX, event.clientX);
+      const left = toolbarPosition?.left ?? rect?.left ?? 0;
+      // Switch back to horizontal once the pointer has moved up from the
+      // lowest point and there is room for the horizontal bar with its right
+      // control edge exactly under the pointer.
+      if (
+        event.clientX - left >= TOOLBAR_MIN_WIDTH &&
+        resize.maxY - event.clientY >= 18
+      ) {
         const maxWidth = toolbarMaxWidthForResize(left);
-        const base = toolbarWidth ?? resize.horizontalWidth;
-        const width0 = clampToolbarWidth(base > 0 ? base : Math.min(toolbarNaturalWidth(), maxWidth), maxWidth);
+        const width0 = clampToolbarWidth(event.clientX - left, maxWidth);
         toolbarWidth = width0;
         resize.moved = true;
         resize.phase = 'horizontal';
         resize.phaseX = event.clientX;
         resize.phaseY = event.clientY;
-        resize.startWidth = width0;
-        resize.maxWidth = maxWidth;
-        resize.horizontalWidth = width0;
-        // Apply visually at once (pointermove renders are async); the same
-        // captured strip element moves to the right edge and keeps the drag.
+        resize.minY = event.clientY;
+        resize.maxY = event.clientY;
+        resize.minX = event.clientX;
         if (wrap) {
           wrap.classList.remove('vertical');
           wrap.classList.add('floating');
@@ -743,7 +730,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       }
       if (!resize.moved && Math.abs(dy) < 3) return;
       resize.moved = true;
-      const height = clampToolbarHeight(resize.startHeight + dy, resize.maxHeight);
+      const top = toolbarPosition?.top ?? rect?.top ?? 0;
+      const height = clampToolbarHeight(event.clientY - top, toolbarMaxHeightForResize(top));
       if (height === toolbarHeight) return;
       toolbarHeight = height;
       toolbarOverflowOpen = false;
@@ -753,38 +741,42 @@ function createEditorSession(props: Props, invalidate: () => void) {
       return;
     }
 
-    // Horizontal phase: dragging down flips to the vertical icon bar. Keep
-    // the pointer captured and continue the same gesture as a height resize.
-    if (dy >= 20 && dy >= Math.abs(dx) * 0.25) {
-      const rect = wrap?.getBoundingClientRect();
-      if (!toolbarPosition && rect) {
-        toolbarPosition = clampToolbarPoint(
-          { left: rect.left, top: rect.top },
-          Math.min(rect.width, 48),
-          rect.height,
-        );
-        persistToolbarPosition(toolbarPosition);
-      }
-      const top = toolbarPosition?.top ?? rect?.top ?? 0;
+    // Horizontal phase: dragging down flips to the vertical icon bar. The
+    // vertical bar is positioned so its bottom control edge sits exactly under
+    // the pointer, and keeps tracking it as the drag continues.
+    resize.minY = Math.min(resize.minY, event.clientY);
+    if (event.clientY - resize.minY >= 28) {
+      const pointerX = event.clientX;
+      const pointerY = event.clientY;
+      const host = toolbarHostBounds();
+      const left = toolbarPosition?.left ?? rect?.left ?? 0;
+      const currentTop = toolbarPosition?.top ?? rect?.top ?? 0;
+      let top = Math.min(currentTop, pointerY - TOOLBAR_MIN_HEIGHT);
+      if (host) top = Math.max(host.top + TOOLBAR_EDGE_MARGIN, top);
+      let height0 = pointerY - top;
       const maxHeight = toolbarMaxHeightForResize(top);
-      const height0 = clampToolbarHeight(
-        toolbarHeight ?? Math.min(toolbarNaturalHeight(), maxHeight),
-        maxHeight,
-      );
-      if (rect) resize.horizontalWidth = rect.width;
+      if (height0 > maxHeight) {
+        height0 = maxHeight;
+        top = pointerY - height0;
+      }
+      if (height0 < TOOLBAR_MIN_HEIGHT) {
+        height0 = TOOLBAR_MIN_HEIGHT;
+        top = pointerY - height0;
+      }
+      toolbarPosition = { left, top };
+      persistToolbarPosition(toolbarPosition);
       toolbarHeight = height0;
       resize.moved = true;
       resize.phase = 'vertical';
-      resize.phaseX = event.clientX;
-      resize.phaseY = event.clientY;
-      resize.startHeight = height0;
-      resize.maxHeight = maxHeight;
+      resize.phaseX = pointerX;
+      resize.phaseY = pointerY;
+      resize.minY = pointerY;
+      resize.maxY = pointerY;
+      resize.minX = pointerX;
       if (wrap) {
         wrap.classList.add('vertical', 'floating');
-        if (toolbarPosition) {
-          wrap.style.left = `${toolbarPosition.left}px`;
-          wrap.style.top = `${toolbarPosition.top}px`;
-        }
+        wrap.style.left = `${left}px`;
+        wrap.style.top = `${top}px`;
         wrap.style.width = '';
         wrap.style.height = `${height0}px`;
         toolbarNode?.classList.add('vertical');
@@ -794,8 +786,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
     }
     if (!resize.moved && Math.abs(dx) < 3) return;
     resize.moved = true;
-    const width = clampToolbarWidth(resize.startWidth + dx, resize.maxWidth);
-    resize.horizontalWidth = width;
+    const left = toolbarLeftForResize(rect?.left ?? 0);
+    const width = clampToolbarWidth(
+      event.clientX - left,
+      toolbarMaxWidthForResize(left),
+    );
     if (width === toolbarWidth) return;
     toolbarWidth = width;
     toolbarOverflowOpen = false;
@@ -920,10 +915,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function toolbarAvailableLength(): number {
     if (toolbarOrientation === 'vertical') {
       const host = toolbarHostBounds();
-      if (!host) return toolbarHeight !== null ? Math.max(0, toolbarHeight - 24) : 0;
+      if (!host) return toolbarHeight !== null ? Math.max(0, toolbarHeight - 20) : 0;
       const top = toolbarPosition?.top ?? host.top;
-      const hostMax = host.bottom - TOOLBAR_EDGE_MARGIN - top - 24;
-      const chosen = toolbarHeight !== null ? toolbarHeight - 24 : hostMax;
+      const hostMax = host.bottom - TOOLBAR_EDGE_MARGIN - top - 20;
+      const chosen = toolbarHeight !== null ? toolbarHeight - 20 : hostMax;
       const available = hostMax > 0 ? Math.min(chosen, hostMax) : chosen;
       return available > 0 ? available : 0;
     }

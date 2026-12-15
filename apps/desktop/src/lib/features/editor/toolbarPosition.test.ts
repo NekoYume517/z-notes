@@ -117,7 +117,7 @@ describe('clampToolbarWidth', () => {
   });
 
   it('never inverts the range when the available width is smaller than the minimum', () => {
-    expect(clampToolbarWidth(500, 120)).toBe(TOOLBAR_MIN_WIDTH);
+    expect(clampToolbarWidth(500, 20)).toBe(TOOLBAR_MIN_WIDTH);
   });
 });
 
@@ -169,7 +169,7 @@ describe('clampToolbarHeight and persistence', () => {
     expect(clampToolbarHeight(50, 600)).toBe(TOOLBAR_MIN_HEIGHT);
     expect(clampToolbarHeight(900, 600)).toBe(600);
     expect(clampToolbarHeight(Number.NaN, 600)).toBe(TOOLBAR_MIN_HEIGHT);
-    expect(clampToolbarHeight(500, 100)).toBe(TOOLBAR_MIN_HEIGHT);
+    expect(clampToolbarHeight(500, 20)).toBe(TOOLBAR_MIN_HEIGHT);
   });
 
   it('parses and round-trips vertical height with safe fallbacks', () => {
