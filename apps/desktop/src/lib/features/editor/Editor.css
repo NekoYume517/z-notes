@@ -362,6 +362,7 @@
       width var(--duration-base) var(--ease-standard),
       min-width var(--duration-base) var(--ease-standard),
       height var(--duration-base) var(--ease-standard),
+      border-width var(--duration-base) var(--ease-standard),
       opacity var(--duration-fast) var(--ease-standard),
       transform var(--duration-base) var(--ease-standard),
       background-color var(--duration-fast) var(--ease-standard),
@@ -377,6 +378,7 @@
   .znote-tool.collapsed {
     width: 0;
     min-width: 0;
+    border-width: 0;
     opacity: 0;
     transform: scale(0.6);
     pointer-events: none;
