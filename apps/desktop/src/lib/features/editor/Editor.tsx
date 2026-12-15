@@ -1775,7 +1775,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
         target.closest('.znote-tag-menu') !== null ||
         target.closest('.znote-slash-menu') !== null ||
         target.closest('.znote-floating') !== null ||
-        target.closest('.znote-menu') !== null ||
         target.closest('.znote-context-menu') !== null);
     if (inMenu) return;
     if (linkMenu.open) linkController?.close();

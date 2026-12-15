@@ -122,13 +122,13 @@
   .znote-toolbar-resize {
     position: absolute;
     top: -3px;
-    right: 0;
+    right: -6px;
     bottom: -3px;
     z-index: 2;
     display: flex;
     align-items: stretch;
-    justify-content: flex-end;
-    width: 16px;
+    justify-content: center;
+    width: 12px;
     background: transparent;
     cursor: col-resize;
     touch-action: none;
@@ -137,7 +137,6 @@
   .znote-toolbar-resize::before {
     content: '';
     width: 1px;
-    margin-right: 3px;
     border-radius: 1px;
     background: transparent;
     transition: background-color var(--duration-fast) var(--ease-standard);
@@ -249,110 +248,6 @@
     border-bottom: var(--border-width) solid var(--color-border);
     background: var(--color-surface);
     scrollbar-width: thin;
-  }
-
-  /* Compact format bar: menus replace the overflow, so it must not clip them.
-     flex-wrap is the safety net — it can never overflow the column silently. */
-  .znote-toolbar.compact {
-    overflow: visible;
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
-  }
-
-  .znote-menu {
-    position: relative;
-    flex: none;
-    display: flex;
-    align-items: center;
-  }
-
-  .znote-menu-trigger {
-    gap: 2px;
-    padding: 0 var(--space-2);
-  }
-
-  /* Compact menu triggers are tighter and use a smaller fixed type size, so
-     labels like "更多" stay compact regardless of the toolbar width. */
-  .znote-toolbar.compact .znote-menu-trigger {
-    gap: 1px;
-    padding: 0 5px;
-    font-size: 12px;
-  }
-
-  /* Text and caret share the same centered inline-flex line as the icon
-     glyphs; the label is an explicit flex item (not an anonymous text box) so
-     every browser centers it on the same vertical midline. */
-  .znote-menu-label {
-    display: inline-flex;
-    align-items: center;
-    line-height: 1;
-  }
-
-  .znote-menu-trigger.open {
-    background: var(--color-surface-muted);
-    color: var(--color-text);
-  }
-
-  .znote-menu-caret {
-    display: inline-flex;
-    align-items: center;
-    font-size: 0.7em;
-    line-height: 1;
-  }
-
-  .znote-menu-list {
-    position: absolute;
-    top: calc(100% + var(--space-1));
-    left: 0;
-    z-index: 40;
-    display: flex;
-    flex-direction: column;
-    min-width: 168px;
-    padding: var(--space-1) 0;
-    border: var(--border-width) solid var(--color-border);
-    border-radius: var(--radius-control);
-    background: var(--color-surface);
-    box-shadow: var(--shadow-popover);
-  }
-
-  .znote-menu-item {
-    display: flex;
-    flex: none;
-    align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-1) var(--space-2);
-    border: 0;
-    background: transparent;
-    color: var(--color-text);
-    font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    line-height: var(--line-normal);
-    text-align: left;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .znote-menu-item:hover,
-  .znote-menu-item.pressed {
-    background: var(--color-accent-soft);
-    color: var(--color-accent);
-  }
-
-  .znote-menu-item:focus-visible {
-    outline: var(--focus-ring-width) solid var(--color-focus-ring);
-    outline-offset: calc(-1 * var(--focus-ring-offset));
-  }
-
-  .znote-menu-item-icon {
-    display: inline-flex;
-    flex: none;
-    width: var(--text-lg);
-    height: var(--text-lg);
-  }
-
-  .znote-menu-item-icon svg {
-    width: var(--text-lg);
-    height: var(--text-lg);
   }
 
   .znote-tool-group {
