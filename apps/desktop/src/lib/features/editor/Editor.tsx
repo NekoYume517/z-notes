@@ -406,6 +406,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     moved: boolean;
   } | null = null;
   let toolbarWrapEl: HTMLDivElement | undefined;
+  let toolbarClampFrame: number | undefined;
 
   function toolbarHostBounds(): ToolbarBounds | null {
     const host = (rootEl?.closest('.editor-column') as HTMLElement | null) ?? rootEl;
@@ -433,6 +434,23 @@ function createEditorSession(props: Props, invalidate: () => void) {
     toolbarPosition = next;
     persistToolbarPosition(next);
     publish();
+  }
+  /**
+   * Clamp on the next frame, after the responsive compaction has rendered.
+   * A freshly mounted editor briefly lays the toolbar out at its full-row width
+   * before switching to the compact menus; clamping against that transient
+   * wider box would needlessly pull a remembered position leftwards.
+   */
+  function scheduleFloatingClamp(): void {
+    if (!toolbarPosition || toolbarClampFrame !== undefined) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      clampFloatingToolbar();
+      return;
+    }
+    toolbarClampFrame = requestAnimationFrame(() => {
+      toolbarClampFrame = undefined;
+      clampFloatingToolbar();
+    });
   }
   function startToolbarDrag(event: ReactPointerEvent<HTMLButtonElement>): void {
     if (event.button !== 0) return;
@@ -2144,11 +2162,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // N91: measure the editor column so the format bar can switch between the
     // full row and the compact menus, and keep the overflow fade honest.
     void updateToolbarMetrics();
-    clampFloatingToolbar();
+    scheduleFloatingClamp();
     if (typeof ResizeObserver !== 'undefined' && rootEl) {
       toolbarObserver = new ResizeObserver(() => {
-        clampFloatingToolbar();
         void updateToolbarMetrics();
+        scheduleFloatingClamp();
       });
       observeToolbarTargets();
     }
@@ -2248,6 +2266,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
       observedToolbarSlot = null;
       toolbarDrag = null;
       toolbarWrapEl = undefined;
+      if (toolbarClampFrame !== undefined) {
+        cancelAnimationFrame(toolbarClampFrame);
+        toolbarClampFrame = undefined;
+      }
       unlistenDragDrop?.();
       unlistenDragDrop = null;
       if (noticeTimer !== undefined) {
