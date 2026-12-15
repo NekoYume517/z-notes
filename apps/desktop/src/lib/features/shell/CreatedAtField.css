@@ -2,18 +2,31 @@
 .created-at-field {
   display: flex;
   flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
   width: min(100%, var(--reading-width));
-  align-items: center;
   margin-inline: auto;
   padding: 0;
+}
+
+.created-at-parts {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  /* Pull the first icon's ink back onto the title's left edge. */
+  margin-inline-start: calc(-1 * var(--space-1));
+}
+
+.created-at-control {
+  position: relative;
+  display: inline-flex;
 }
 
 .created-at-trigger {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  /* Pull the icon's ink back onto the title's left edge. */
-  margin-inline-start: calc(-1 * var(--space-1));
   padding: 2px var(--space-1);
   border: 0;
   border-radius: var(--radius-sm);
@@ -29,8 +42,7 @@
     color var(--duration-fast) var(--ease-standard);
 }
 
-.created-at-trigger:hover,
-.created-at-trigger[aria-expanded='true'] {
+.created-at-trigger:hover:not([aria-disabled='true']) {
   background: var(--color-surface-muted);
   color: var(--color-text);
 }
@@ -38,6 +50,11 @@
 .created-at-trigger:focus-visible {
   outline: var(--focus-ring-width) solid var(--color-focus-ring);
   outline-offset: var(--focus-ring-offset);
+}
+
+.created-at-trigger[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .created-at-trigger svg {
@@ -51,63 +68,17 @@
   white-space: nowrap;
 }
 
-.created-at-popover {
-  position: fixed;
-  z-index: var(--z-overlay);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  width: min(288px, calc(100vw - 16px));
-  padding: var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
-  color: var(--color-text);
-  box-shadow: var(--shadow-lg);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
-}
-
-.created-at-fields {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.created-at-label {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  color: var(--color-text-muted);
-  font-size: var(--text-xs);
-}
-
-.created-at-input {
+/* Hidden native input overlaid on its trigger so the picker anchors there. */
+.created-at-native {
+  position: absolute;
+  inset: 0;
   width: 100%;
-  height: var(--control-height-sm);
-  box-sizing: border-box;
-  padding: 0 var(--space-2);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius-control);
-  background: var(--color-surface);
-  color: var(--color-text);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
+  height: 100%;
+  opacity: 0;
+  pointer-events: none;
+  border: 0;
+  padding: 0;
   color-scheme: inherit;
-}
-
-.created-at-input::-webkit-calendar-picker-indicator {
-  cursor: pointer;
-}
-
-.created-at-input:focus-visible {
-  outline: var(--focus-ring-width) solid var(--color-focus-ring);
-  outline-offset: 0;
-  border-color: var(--color-border-strong);
-}
-
-.created-at-input:disabled {
-  opacity: 0.55;
 }
 
 .created-at-error {
@@ -115,47 +86,4 @@
   color: var(--color-danger);
   font-size: var(--text-xs);
   line-height: var(--line-normal);
-}
-
-.created-at-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2);
-}
-
-.created-at-button {
-  min-height: var(--control-height-sm);
-  padding: 0 var(--space-3);
-  border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius-control);
-  background: var(--color-surface);
-  color: var(--color-text);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
-  cursor: pointer;
-}
-
-.created-at-button:hover {
-  background: var(--color-surface-muted);
-}
-
-.created-at-button:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.created-at-button:focus-visible {
-  outline: var(--focus-ring-width) solid var(--color-focus-ring);
-  outline-offset: var(--focus-ring-offset);
-}
-
-.created-at-confirm {
-  border-color: var(--color-accent);
-  background: var(--color-accent);
-  color: var(--color-accent-contrast);
-}
-
-.created-at-confirm:hover {
-  border-color: var(--color-accent-hover);
-  background: var(--color-accent-hover);
 }

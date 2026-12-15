@@ -1,10 +1,4 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-} from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Glyph from '../../design/Glyph';
 import './CreatedAtField.css';
 
@@ -32,11 +26,16 @@ export function localTimeInput(date: Date): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-/** Human-readable local creation timestamp shown on the trigger row. */
-export function formatCreatedAt(value: string): string {
+/** Local date (`YYYY-MM-DD`) shown in the date part, or `—` when unavailable. */
+export function formatDatePart(value: string): string {
   const date = parseCreatedAt(value);
-  if (!date) return '创建于 —';
-  return `创建于 ${localDateInput(date)} ${localTimeInput(date)}`;
+  return date ? localDateInput(date) : '—';
+}
+
+/** Local time (`HH:mm`) shown in the time part, or `—` when unavailable. */
+export function formatTimePart(value: string): string {
+  const date = parseCreatedAt(value);
+  return date ? localTimeInput(date) : '—';
 }
 
 /**
@@ -80,134 +79,83 @@ export interface CreatedAtFieldProps {
   value: string;
   /**
    * Persist a new UTC ISO timestamp. Return `false` (or reject) when the save
-   * failed; the popover then stays open with an inline error.
+   * failed; the field then shows an inline error under the row.
    */
   onChange: (iso: string) => Promise<boolean | void> | boolean | void;
 }
 
-const VIEWPORT_MARGIN = 8;
-const POPOVER_GAP = 6;
-const POPOVER_FALLBACK_WIDTH = 288;
-const POPOVER_FALLBACK_HEIGHT = 184;
+type PartKind = 'date' | 'time';
 
 /**
  * Creation timestamp line under the note title.
  *
- * Shows the stored creation time in local time; clicking it opens a small
- * anchored popover with native date and time inputs pre-filled from the
- * current value. Confirm converts the local wall-clock choice to UTC and
- * hands it to `onChange`; cancel / Escape / outside pointer press close it
- * without saving.
+ * Renders two separate clickable parts — `[calendar] YYYY-MM-DD` and
+ * `[clock] HH:mm` in local time. Each button opens the native date or time
+ * picker for its own hidden input (via `showPicker()`), and a picker change
+ * saves immediately: the changed half is combined with the other half of the
+ * current value (defaulting a missing time to 00:00 and a missing date to
+ * today) and converted to UTC before being handed to `onChange`.
  */
 export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps) {
-  const [open, setOpen] = useState(false);
-  const [dateInput, setDateInput] = useState('');
-  const [timeInput, setTimeInput] = useState('');
   const [errorText, setErrorText] = useState('');
   const [saving, setSaving] = useState(false);
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+
   const root = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const popover = useRef<HTMLDivElement>(null);
-  const dateInputRef = useRef<HTMLInputElement>(null);
+  const dateRef = useRef<HTMLInputElement>(null);
+  const timeRef = useRef<HTMLInputElement>(null);
+  const valueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
   const savingRef = useRef(false);
+  valueRef.current = value;
+  onChangeRef.current = onChange;
 
-  const display = formatCreatedAt(value);
+  const parsed = parseCreatedAt(value);
+  const localDate = parsed ? localDateInput(parsed) : '';
+  const localTime = parsed ? localTimeInput(parsed) : '';
+  const dateText = formatDatePart(value);
+  const timeText = formatTimePart(value);
 
-  function close(refocus = false) {
-    if (savingRef.current) return;
-    setOpen(false);
-    setErrorText('');
-    if (refocus) trigger.current?.focus();
-  }
-
-  function toggle() {
-    if (open) {
-      close();
-      return;
-    }
-    const current = parseCreatedAt(value);
-    setDateInput(current ? localDateInput(current) : '');
-    setTimeInput(current ? localTimeInput(current) : '');
-    setErrorText('');
-    setPosition(null);
-    setOpen(true);
-  }
-
-  // Dismiss on Escape (capture so the editor's own Escape handlers stay out of
-  // it) and on a pointer press outside the trigger + popover.
-  useEffect(() => {
-    if (!open) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      close(true);
-    }
-    function onPointerDown(event: PointerEvent) {
-      if (event.target instanceof Node && root.current?.contains(event.target)) return;
-      close();
-    }
-    window.addEventListener('keydown', onKeyDown, true);
-    document.addEventListener('pointerdown', onPointerDown, true);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
-      document.removeEventListener('pointerdown', onPointerDown, true);
+  /** Current prop split into local date/time input values ('' if invalid). */
+  function currentLocalParts(): { date: string; time: string } {
+    const current = parseCreatedAt(valueRef.current);
+    return {
+      date: current ? localDateInput(current) : '',
+      time: current ? localTimeInput(current) : '',
     };
-  }, [open]);
+  }
 
-  // Focus the date input when the popover opens.
-  useEffect(() => {
-    if (open) dateInputRef.current?.focus();
-  }, [open]);
-
-  // Place the popover just below the trigger, clamped inside the viewport
-  // (flipping above when there is not enough room below).
+  // Keep the hidden native inputs in sync with the stored value. They are
+  // uncontrolled so the native picker is the single source while open.
   useLayoutEffect(() => {
-    if (!open) return;
-    function place() {
-      const triggerEl = trigger.current;
-      if (!triggerEl) return;
-      const rect = triggerEl.getBoundingClientRect();
-      const width = popover.current?.offsetWidth || POPOVER_FALLBACK_WIDTH;
-      const height = popover.current?.offsetHeight || POPOVER_FALLBACK_HEIGHT;
-      const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
-      const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
-      const maxLeft = Math.max(VIEWPORT_MARGIN, viewportWidth - width - VIEWPORT_MARGIN);
-      const left = Math.min(Math.max(VIEWPORT_MARGIN, rect.left), maxLeft);
-      let top = rect.bottom + POPOVER_GAP;
-      if (viewportHeight > 0 && top + height > viewportHeight - VIEWPORT_MARGIN) {
-        const above = rect.top - height - POPOVER_GAP;
-        top =
-          above >= VIEWPORT_MARGIN
-            ? above
-            : Math.max(VIEWPORT_MARGIN, viewportHeight - height - VIEWPORT_MARGIN);
-      }
-      setPosition((prev) => (prev && prev.left === left && prev.top === top ? prev : { left, top }));
-    }
-    place();
-    window.addEventListener('resize', place);
-    return () => window.removeEventListener('resize', place);
-  }, [open]);
+    if (dateRef.current) dateRef.current.value = localDate;
+    if (timeRef.current) timeRef.current.value = localTime;
+  }, [localDate, localTime]);
 
-  async function submit() {
+  async function commitParts(kind: PartKind, nextValue: string) {
     if (savingRef.current) return;
-    const iso = combineLocalDateTime(dateInput, timeInput);
+    const current = parseCreatedAt(valueRef.current);
+    const currentDate = current ? localDateInput(current) : '';
+    const currentTime = current ? localTimeInput(current) : '';
+    const dateValue = kind === 'date' ? nextValue : currentDate || localDateInput(new Date());
+    const timeValue = kind === 'time' ? nextValue : currentTime || '00:00';
+    const iso = combineLocalDateTime(dateValue, timeValue);
     if (!iso) {
       setErrorText('请选择有效的日期和时间');
       return;
     }
+    if (iso === valueRef.current) {
+      setErrorText('');
+      return;
+    }
+    if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     setErrorText('');
     try {
-      const result = await onChange(iso);
+      const result = await onChangeRef.current(iso);
       if (result === false) {
         setErrorText('修改失败，请重试');
-        return;
       }
-      setOpen(false);
-      trigger.current?.focus();
     } catch (error) {
       setErrorText(
         error instanceof Error && error.message ? error.message : '修改失败，请重试',
@@ -218,91 +166,110 @@ export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps)
     }
   }
 
-  function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
-      event.preventDefault();
-      void submit();
+  // The native pickers commit on `change`; listen natively so a picker that
+  // emits `input` repeatedly while the user spins fields only saves once.
+  useEffect(() => {
+    const dateEl = dateRef.current;
+    const timeEl = timeRef.current;
+    if (!dateEl || !timeEl) return;
+
+    function onDateChange() {
+      if (!dateEl) return;
+      const next = dateEl.value;
+      if (!next) {
+        dateEl.value = currentLocalParts().date;
+        return;
+      }
+      void commitParts('date', next);
     }
+
+    function onTimeChange() {
+      if (!timeEl) return;
+      const next = timeEl.value;
+      if (!next) {
+        timeEl.value = currentLocalParts().time;
+        return;
+      }
+      void commitParts('time', next);
+    }
+
+    dateEl.addEventListener('change', onDateChange);
+    timeEl.addEventListener('change', onTimeChange);
+    return () => {
+      dateEl.removeEventListener('change', onDateChange);
+      timeEl.removeEventListener('change', onTimeChange);
+    };
+    // Mount-only: handlers read the latest value/onChange through refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function openPicker(kind: PartKind) {
+    if (savingRef.current) return;
+    setErrorText('');
+    const input = kind === 'date' ? dateRef.current : timeRef.current;
+    if (!input) return;
+    const current = currentLocalParts();
+    input.value = kind === 'date' ? current.date : current.time;
+    if (typeof input.showPicker === 'function') {
+      try {
+        input.showPicker();
+        return;
+      } catch {
+        // Fall through to focusing the native input.
+      }
+    }
+    input.focus();
   }
 
   return (
     <div className="created-at-field" ref={root}>
-      <button
-        ref={trigger}
-        type="button"
-        className="created-at-trigger"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-label="修改创建时间"
-        title="修改创建时间"
-        onClick={toggle}
-      >
-        <Glyph name="calendar" size={14} />
-        <span className="created-at-text">{display}</span>
-      </button>
-      {open && (
-        <div
-          ref={popover}
-          className="created-at-popover"
-          role="dialog"
-          aria-label="修改创建时间面板"
-          style={{
-            left: position?.left ?? 0,
-            top: position?.top ?? 0,
-            visibility: position ? 'visible' : 'hidden',
-          }}
-          onKeyDown={handleKeyDown}
-        >
-          <div className="created-at-fields">
-            <label className="created-at-label">
-              <span>日期</span>
-              <input
-                ref={dateInputRef}
-                type="date"
-                className="created-at-input"
-                aria-label="创建日期"
-                value={dateInput}
-                disabled={saving}
-                onChange={(event) => setDateInput(event.target.value)}
-              />
-            </label>
-            <label className="created-at-label">
-              <span>时间</span>
-              <input
-                type="time"
-                step={60}
-                className="created-at-input"
-                aria-label="创建时间"
-                value={timeInput}
-                disabled={saving}
-                onChange={(event) => setTimeInput(event.target.value)}
-              />
-            </label>
-          </div>
-          {errorText && (
-            <p className="created-at-error" role="alert">
-              {errorText}
-            </p>
-          )}
-          <div className="created-at-actions">
-            <button
-              type="button"
-              className="created-at-button"
-              disabled={saving}
-              onClick={() => close(true)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="created-at-button created-at-confirm"
-              disabled={saving}
-              onClick={() => void submit()}
-            >
-              确定
-            </button>
-          </div>
+      <div className="created-at-parts">
+        <div className="created-at-control">
+          <button
+            type="button"
+            className="created-at-trigger created-at-date"
+            aria-label={`修改创建日期，当前 ${dateText}`}
+            title="点击修改日期"
+            aria-disabled={saving || undefined}
+            onClick={() => openPicker('date')}
+          >
+            <Glyph name="calendar" size={14} />
+            <span className="created-at-text">{dateText}</span>
+          </button>
+          <input
+            ref={dateRef}
+            className="created-at-native"
+            type="date"
+            tabIndex={-1}
+            aria-hidden="true"
+          />
         </div>
+        <div className="created-at-control">
+          <button
+            type="button"
+            className="created-at-trigger created-at-time"
+            aria-label={`修改创建时间，当前 ${timeText}`}
+            title="点击修改时间"
+            aria-disabled={saving || undefined}
+            onClick={() => openPicker('time')}
+          >
+            <Glyph name="clock" size={14} />
+            <span className="created-at-text">{timeText}</span>
+          </button>
+          <input
+            ref={timeRef}
+            className="created-at-native"
+            type="time"
+            step={60}
+            tabIndex={-1}
+            aria-hidden="true"
+          />
+        </div>
+      </div>
+      {errorText && (
+        <p className="created-at-error" role="alert">
+          {errorText}
+        </p>
       )}
     </div>
   );
