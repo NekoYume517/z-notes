@@ -27,3 +27,6 @@ apps/desktop/src-tauri/gen/
 .DS_Store
 Thumbs.db
 .graph/evidence/
+
+# local word/embedding model files (kept out of git and the app bundle)
+models/

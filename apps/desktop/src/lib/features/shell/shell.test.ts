@@ -791,7 +791,7 @@ describe('AppShell compact sidebar contract', () => {
     expect(NAV_SOURCE).toContain('<IconLabel');
     expect(APP_SHELL_SOURCE).toContain('compact={railCompact && !narrow}');
     expect(NAV_SOURCE).toContain('label="回收站"');
-    expect(NAV_SOURCE).toContain('label="关系图"');
+    expect(NAV_SOURCE).not.toContain('label="关系图"');
     expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
     expect(APP_SHELL_SOURCE).toContain('.icon-label:focus-visible .icon-label__text');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.sidebar-inner/)).toContain('overflow: visible');
@@ -828,7 +828,8 @@ describe('AppShell left navigation', () => {
     expect(NAV_SOURCE).toContain('label="全部笔记"');
     expect(NAV_SOURCE).toContain('label="首页"');
     expect(NAV_SOURCE).toContain('label="回收站"');
-    expect(NAV_SOURCE).toContain('label="关系图"');
+    // The graph view is temporarily not shipped in the app shell.
+    expect(NAV_SOURCE).not.toContain('label="关系图"');
     // The old secondary nav set must not creep back in.
     expect(APP_SHELL_SOURCE).not.toContain("label: '收件箱'");
     expect(APP_SHELL_SOURCE).not.toContain("label: '项目'");
@@ -877,19 +878,20 @@ describe('AppShell note list interactions (N43 wiring)', () => {
     expect(APP_SHELL_SOURCE).toContain("await import('../editor/host')");
     expect(APP_SHELL_SOURCE).toContain("await import('../editor/source/lazy')");
     expect(APP_SHELL_SOURCE).toContain("await import('../editor/outline/lazy')");
-    expect(APP_SHELL_SOURCE).toContain("await import('../graph/GraphView')");
+    expect(APP_SHELL_SOURCE).not.toContain("'../graph/");
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/editor\/source\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/editor\/outline\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/graph\//);
     expect(APP_SHELL_SOURCE).not.toContain("from '../editor/Editor.svelte'");
   });
 
-  it('opens the trash and the graph as editor-area panels', () => {
+  it('opens the trash as an editor-area panel and keeps the graph out of the bundle', () => {
     expect(APP_SHELL_SOURCE).toContain('<TrashPanel');
-    expect(APP_SHELL_SOURCE).toContain('<GraphViewComponent');
     expect(APP_SHELL_SOURCE).toContain("viewMode === 'trash'");
-    expect(APP_SHELL_SOURCE).toContain("viewMode === 'graph'");
-    expect(APP_SHELL_SOURCE).toContain('clearGraphCache(path)');
+    expect(APP_SHELL_SOURCE).not.toContain('GraphViewComponent');
+    expect(APP_SHELL_SOURCE).not.toContain("viewMode === 'graph'");
+    expect(APP_SHELL_SOURCE).not.toContain('clearGraphCache');
+    expect(APP_SHELL_SOURCE).not.toContain("graph.open");
   });
 });
 

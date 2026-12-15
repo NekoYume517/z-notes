@@ -93,11 +93,11 @@ import { AccountSync } from '../sync/accountSync';
 import { syncApi } from '../sync/syncApi';
 // N35 rework: install the whiteboard's IPC backend once at app init. The
 // component itself is a lazy chunk; only the light seam module is imported
-// statically (it pulls in no editor/graph code).
+// statically (it pulls in no editor code).
 import { createWhiteboardApi, setWhiteboardApi } from '../whiteboard/whiteboardApi';
 // N84: the note-type badge / switch menu and its IPC seam. The menu is a
 // small token-only component; the seam module only imports the generated
-// bindings, so neither pulls the editor or graph chunks into first paint.
+// bindings, so neither pulls the editor chunks into first paint.
 import NoteTypeMenu from '../notetypes/NoteTypeMenu';
 import { createNoteTypeApi } from '../notetypes/api';
 import { INITIAL_MARKDOWN, type NoteType } from '../notetypes/types';
@@ -123,7 +123,7 @@ import { classifyDoc, measureDoc, type DocSize, type LargeDocLevel } from '../ed
 import SettingsPage from '../settings/SettingsPage';
 import { SettingsStore } from '../../stores/settings';
 
-type ViewMode = 'home' | 'library' | 'note' | 'trash' | 'graph' | 'whiteboard' | 'settings';
+type ViewMode = 'home' | 'library' | 'note' | 'trash' | 'whiteboard' | 'settings';
 type EditorHostModule = typeof import('../editor/host');
 // Type-only derivations keep the shell free of static source/outline imports
 // (the lazy-entry tests treat even a type import as a coupling).
@@ -203,7 +203,6 @@ function createWorkspace(shellId: string, publish: () => void) {
   let SourceModeComponent: typeof import('../editor/source/SourceMode').default | null = null;
   let OutlinePanelComponent: typeof import('../editor/outline/OutlinePanel').default | null = null;
   let WordCountComponent: typeof import('../editor/outline/WordCount').default | null = null;
-  let GraphViewComponent: typeof import('../graph/GraphView').default | null = null;
   let WhiteboardComponent: typeof import('../whiteboard/Whiteboard').default | null = null;
   let SearchPanelComponent: typeof import('../search/SearchPanel').default | null = null;
   let BacklinksPanelComponent: typeof import('../links/BacklinksPanel').default | null = null;
@@ -379,17 +378,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       }
       publish();
     }
-  }
-
-  async function ensureGraphView(): Promise<void> {
-    if (GraphViewComponent) return;
-    try {
-      const module = await import('../graph/GraphView');
-      GraphViewComponent = module.default;
-    } catch (error) {
-      lazyError = `关系图加载失败：${errorMessage(error)}`;
-    }
-    publish();
   }
 
   /** N35 rework: the whiteboard canvas is its own lazy chunk. */
@@ -618,18 +606,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
   }
 
-  /** Drop the graph cache after a save or a tree mutation. */
-  async function invalidateGraphCache(): Promise<void> {
-    const path = notes.dbPath;
-    if (!path) return;
-    try {
-      const graph = await import('../graph/graphApi');
-      graph.clearGraphCache(path);
-    } catch {
-      // A static graph chunk is optional for the rest of the shell.
-    }
-  }
-
   /* ---------------------------------------------------------------------- */
   /* Autosave                                                               */
   /* ---------------------------------------------------------------------- */
@@ -644,7 +620,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (showedNoteId !== null && next.version) {
         notes.patchSavedNote(showedNoteId, next.version);
       }
-      void invalidateGraphCache();
       // N83 write path: a successful save is a local edit that must enter the
       // sync outbox. Fire-and-forget: a sync hiccup (no session configured, a
       // queue write error) must never turn a successful save into a failure.
@@ -1491,7 +1466,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     return true;
   }
 
-  async function enterPanel(mode: 'home' | 'trash' | 'graph'): Promise<void> {
+  async function enterPanel(mode: 'home' | 'trash'): Promise<void> {
     if (!notes.dbPath) {
       setNotice('尚未打开笔记库。');
       return;
@@ -1502,7 +1477,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     viewMode = mode;
     publish();
     closeMindMap();
-    if (mode === 'graph') void ensureGraphView();
   }
 
   /**
@@ -1667,14 +1641,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       icon: 'trash',
       keywords: ['trash', 'recycle', 'huishouzhan'],
       run: () => void enterPanel('trash'),
-    });
-    registry.register({
-      id: 'graph.open',
-      title: '打开关系图',
-      category: '视图',
-      icon: 'graph',
-      keywords: ['graph', 'links', 'guanxitu'],
-      run: () => void enterPanel('graph'),
     });
     // N83: connection entry from the command palette.
     registry.register({
@@ -2134,7 +2100,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     const revision = notes.revision;
     if (revision === seenRevision) return;
     seenRevision = revision;
-    void invalidateGraphCache();
   }
   function syncTiming() {
     const timing = {
@@ -2318,13 +2283,11 @@ function createWorkspace(shellId: string, publish: () => void) {
           ? '首页'
           : viewMode === 'trash'
             ? '回收站'
-            : viewMode === 'graph'
-              ? '关系图'
-              : viewMode === 'settings'
-                ? '设置'
-                : viewMode === 'whiteboard'
-                  ? '白板'
-                  : activeNote?.node.title || '笔记';
+            : viewMode === 'settings'
+              ? '设置'
+              : viewMode === 'whiteboard'
+                ? '白板'
+                : activeNote?.node.title || '笔记';
     const people = editorRef?.onlinePeople();
     const noteTypeControl = activeNote && (
       <NoteTypeMenu
@@ -2506,12 +2469,6 @@ function createWorkspace(shellId: string, publish: () => void) {
         );
       if (viewMode === 'trash')
         return dbPath && <TrashPanel dbPath={dbPath} api={trashApi} onrestore={restoreFromTrash} />;
-      if (viewMode === 'graph')
-        return dbPath && GraphViewComponent ? (
-          <GraphViewComponent dbPath={dbPath} noteId={activeNote?.node.id ?? null} onopen={openNoteById} />
-        ) : (
-          <p className="editor-empty">{lazyError || '正在加载关系图…'}</p>
-        );
       if (viewMode === 'whiteboard')
         return dbPath && activeNote && WhiteboardComponent ? (
           <div className="whiteboard-page">

@@ -386,6 +386,8 @@ OCR 是**可选特性**，与默认发行版无关：默认构建不编译任何
 
 ### 7.2 关系图（M3，可选）
 
+> 当前阶段关系图入口暂时关闭，不随独立 exe 打包（`apps/desktop/src/lib/features/graph` 模块保留在代码库中，后续再启用）。语义关联与本地向量模型的设计存档在分支 `wip/semantic-graph`。
+
 - 数据来自 `links` 表；10k 节点时按度数采样（默认保留 top 2000 + 当前笔记邻居），力导向用自研 Verlet（~150 行）或按需加载 `d3-force`（gzip ~12KB）。
 - Canvas 渲染，暂停不可见时停止 ticker。
 
