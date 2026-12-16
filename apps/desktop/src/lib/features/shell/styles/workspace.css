@@ -1,0 +1,217 @@
+/* --------------------------------------------------------------------------
+ * Three-pane workspace: functional rail | persistent middle tab | editor.
+ * Every tab panel stays mounted; inactive ones are hidden so directory,
+ * search, trash and editor state survive tab switches.
+ * ------------------------------------------------------------------------ */
+.app-shell .shell-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.app-shell .toolbar-left { flex: 1 1 auto; min-width: 0; }
+.app-shell .shell-toolbar .brand-mark { padding: 0; border: 0; cursor: pointer; }
+.workspace-main {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+.workspace-main[hidden],
+.workspace-main [hidden] { display: none !important; }
+.workspace-rail {
+  display: flex;
+  flex: none;
+  width: 88px;
+  min-height: 0;
+  flex-direction: column;
+  padding: 12px 8px;
+  border-right: var(--border-width) solid var(--color-border);
+  background: var(--color-bg-sidebar);
+}
+.rail-tabs { display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; gap: 4px; }
+.rail-tab {
+  display: flex;
+  flex: none;
+  height: 58px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+.rail-tab svg { flex: none; }
+.rail-tab:hover { background: var(--color-surface-muted); color: var(--color-text); }
+.rail-tab.active, .rail-tab.active:hover { background: var(--color-accent-soft); color: var(--color-accent); font-weight: 600; }
+.rail-tab:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus-ring); outline-offset: 2px; }
+.rail-tab[data-tab='settings'] { margin-top: auto; }
+
+.workspace-tab-panel {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.editor-placeholder-mark {
+  display: grid;
+  width: 46px;
+  height: 46px;
+  margin-bottom: var(--space-1);
+  place-items: center;
+  border-radius: 13px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+}
+.editor-placeholder .editor-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 900px) {
+  .workspace-rail { width: 72px; padding: 10px 6px; }
+  .rail-tab { height: 52px; font-size: 10.5px; }
+}
+
+@media (max-width: 640px) {
+  .workspace-rail { width: 56px; padding: 8px 4px; }
+  .rail-tab { height: 46px; }
+  .rail-tab span { display: none; }
+}
+
+/* Full-page tab stage + collapsible right editor pane (side-by-side split,
+   default collapsed; the content pane expands to full width when closed). */
+.workspace-stage {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+.workspace-split {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.workspace-content {
+  display: flex;
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  transition:
+    width var(--duration-slow) var(--ease-standard),
+    opacity var(--duration-slow) var(--ease-standard);
+}
+.workspace-content > .workspace-tab-panel { flex: 1 1 auto; min-width: 0; height: 100%; }
+.workspace-split.dragging .workspace-content { transition: none; }
+/* Hide-middle-column toggle: the content pane slides to width 0 (set inline)
+   while fading out; the editor grows into the freed space with its whole
+   header/toolbar/title area intact. */
+.workspace-split.middle-hidden .workspace-content { opacity: 0; pointer-events: none; }
+.workspace-split .splitter {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 6px;
+  display: grid;
+  justify-content: center;
+  background: var(--color-bg-sidebar);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+/* Generous invisible grab zone: the 6px strip plus 9px on either side
+   (≈24px total) so the divider between middle column and editor is easy to
+   catch without changing its visual width. */
+.workspace-split .splitter::after {
+  content: '';
+  position: absolute;
+  inset: 0 -9px;
+  cursor: col-resize;
+}
+.workspace-split .splitter::before { content: ''; width: 1px; background: var(--color-border); }
+.workspace-split .splitter:is(:hover, :focus-visible, :active)::before {
+  width: 3px;
+  background: var(--color-accent);
+}
+.editor-sheet {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border-left: var(--border-width) solid transparent;
+  background: var(--color-surface);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity var(--duration-slow) var(--ease-standard),
+    border-color var(--duration-slow) var(--ease-standard),
+    visibility 0s linear var(--duration-slow);
+}
+.editor-sheet.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  border-left-color: var(--color-border);
+  transition:
+    opacity var(--duration-slow) var(--ease-standard),
+    border-color var(--duration-slow) var(--ease-standard),
+    visibility 0s;
+}
+.editor-sheet > .editor-split,
+.editor-sheet > .editor-placeholder { flex: 1 1 auto; min-width: 0; min-height: 0; }
+.editor-close { flex: none; margin-left: 2px; }
+.browse-page {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: clamp(16px, 3vh, 32px) clamp(16px, 3vw, 32px);
+  overflow: hidden;
+}
+.browse-page .explorer {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 16px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+}
+.search-page {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  justify-content: center;
+  padding: clamp(16px, 3vh, 32px) clamp(16px, 3vw, 32px);
+  overflow: hidden;
+}
+.workspace-split.editor-open .browse-page,
+.workspace-split.editor-open .search-page { padding: 12px; }
+.workspace-split.editor-open .home-content { width: calc(100% - 24px); }

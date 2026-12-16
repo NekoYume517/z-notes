@@ -1,7 +1,6 @@
-import { Fragment, useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import Glyph from '../../design/Glyph';
-import type { IconName } from '../../design/icon/icons';
 import Dialog from '../../components/Dialog';
 import './Editor.css';
 import { filesOf, type AttachmentFile } from './attachment';
@@ -67,7 +66,7 @@ export function clipboardFiles(carrier: ClipboardCarrier | null | undefined): At
 }
 import { EditorState, TextSelection, type Command } from 'prosemirror-state';
 import { EditorView } from 'prosemirror-view';
-import { history, undo, redo } from 'prosemirror-history';
+import { history } from 'prosemirror-history';
 import { keymap } from 'prosemirror-keymap';
 import { baseKeymap } from 'prosemirror-commands';
 import type { Node as PMNode } from 'prosemirror-model';
@@ -88,31 +87,11 @@ import {
   createExternalLinkHrefTransaction,
   externalLinkAt,
   externalLinkRunAtRange,
-  externalLinkRuns,
   type ExternalLinkHit,
 } from './externalLink';
-import UrlHoverCard from './UrlHoverCard';
 import { buildKeymap } from './commands/keymap';
-import {
-  toggleBold,
-  toggleItalic,
-  toggleStrike,
-  toggleInlineCode,
-  removeLink,
-  isSelectionInLink,
-} from './commands/marks';
-import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
-import {
-  insertRowAbove,
-  insertRowBelow,
-  insertColumnLeft,
-  insertColumnRight,
-  deleteRow,
-  deleteColumn,
-  deleteTable,
-  findTableContext,
-} from './commands/table';
-import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
+import { removeLink, isSelectionInLink } from './commands/marks';
+import { findTableContext } from './commands/table';
 import { createNodeViews } from './nodeviews';
 // N95: Markdown-as-you-type input rules, the `/` slash menu and the selection
 // floating toolbar. Input rules run through a `handleTextInput` prop; the
@@ -128,7 +107,6 @@ import {
   type EditorContextMenuCommand,
   type EditorContextMenuGroup,
 } from './contextMenu';
-import { type TableCommandId } from './tableCommands';
 import { floatingToolbarAnchor, floatingToolbarVisible, type FloatingCommandId } from './floatingToolbar';
 import {
   TOOLBAR_EDGE_MARGIN,
@@ -150,15 +128,38 @@ import {
   type ToolbarOrientation,
   type ToolbarPosition,
 } from './toolbarPosition';
-import { TOOLBAR_TOOL_SIZE, planToolbarOverflow } from './toolbarOverflow';
+import { TOOLBAR_TOOL_SIZE } from './toolbarOverflow';
 import ToolbarOverflowMenu from './ToolbarOverflowMenu';
+import EditorToolbar from './EditorToolbar';
+import {
+  EditorNotice,
+  LargeDocBanner,
+  LinkCompletionMenu,
+  NoteHoverCard,
+  TagCompletionMenu,
+  UrlHoverOverlay,
+} from './EditorOverlays';
+import { computeActiveState } from './editorActive';
+import { floatingBarForSelection, runContextMenuCommand, runFloatingCommand } from './editorCommands';
+import {
+  insertLinkIntoView,
+  insertPlainText as insertPlainTextIntoView,
+  placeUrlHoverCard,
+  pointAtPosition,
+  remoteCursorPosition,
+  remotePointFor,
+  resolveRemoteHoverTarget,
+  scrollToPosition as scrollToPositionInView,
+  selectRange as selectRangeInView,
+  typeText as typeTextIntoView,
+} from './editorViewOps';
+import { createToolbarGroups, planEditorToolbar, toolbarAvailableLengthFor } from './toolbarConfig';
+import { placeCaretAt, runAttachmentFiles, runAttachmentPaths } from './editorAttachments';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
 import { CollabSession, type CollabRoomConfig } from '../collab/collabSession';
 import { tauriCollabBridge, type CollabHostBridge } from '../collab/collabBridge';
 import {
-  clampSelection,
-  decodeCursor,
   decodePosition,
   docRemapper,
   encodeCursor,
@@ -176,8 +177,6 @@ import {
 import {
   createAssetResolver,
   dropIntent,
-  importFilesWithNotice,
-  importPathsWithNotice,
   isPointInsideRect,
   pasteIntent,
   type AttachmentTarget,
@@ -188,7 +187,6 @@ import {
   classifyDoc,
   dismissLargeDocNotice,
   isLargeDocNoticeDismissed,
-  largeDocMessage,
   type DocSize,
 } from './large-doc';
 
@@ -236,32 +234,6 @@ interface Props {
 }
 
 export type EditorHandle = ReturnType<typeof createEditorSession>['commands'];
-
-/**
- * Internal importance weights for the format toolbar. Visual order is fixed by
- * `toolbarGroups`; when the bar shrinks, the lowest-weight tools move into the
- * "更多" menu first. Ties (and unknown keys) fall back to hiding later tools.
- */
-const TOOLBAR_TOOL_WEIGHTS: Partial<Record<IconName, number>> = {
-  undo: 100,
-  redo: 96,
-  bold: 92,
-  italic: 88,
-  bullet: 84,
-  ordered: 82,
-  h1: 80,
-  h2: 78,
-  link: 74,
-  inlinecode: 68,
-  h3: 64,
-  task: 60,
-  strike: 56,
-  quote: 52,
-  codeblock: 48,
-  table: 44,
-  attachment: 30,
-  hr: 20,
-};
 
 function createEditorSession(props: Props, invalidate: () => void) {
   const {
@@ -325,9 +297,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let linkController: LinkCompletionController | null = null;
   let linkReady = false;
   let linkMenu: LinkSuggestionState = { open: false, items: [], active: 0, anchor: null };
-  /** Tallest the URL card gets (with its inline error row) when flipping. */
-  const URL_HOVER_CARD_HEIGHT = 96;
-  const URL_HOVER_CARD_WIDTH = 340;
   type HoverState =
     | { kind: 'note'; noteId: number; left: number; top: number }
     | {
@@ -919,31 +888,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
     observedToolbarSlot = toolbarSlotEl;
   }
 
-  /**
-   * Space available to tool groups along the main axis (content box, excluding
-   * the toolbar's own padding and move handle). 0 means "not measured yet":
-   * every tool stays visible (jsdom / first paint).
-   */
   function toolbarAvailableLength(): number {
-    if (toolbarOrientation === 'vertical') {
-      const host = toolbarHostBounds();
-      if (!host) return toolbarHeight !== null ? Math.max(0, toolbarHeight - 20) : 0;
-      const top = toolbarPosition?.top ?? host.top;
-      const hostMax = host.bottom - TOOLBAR_EDGE_MARGIN - top - 20;
-      const chosen = toolbarHeight !== null ? toolbarHeight - 20 : hostMax;
-      const available = hostMax > 0 ? Math.min(chosen, hostMax) : chosen;
-      return available > 0 ? available : 0;
-    }
-    // Docked: the toolbar can never exceed the single-line header slot, even
-    // if a larger floating width is remembered. Floating: no upper limit.
-    if (!toolbarPosition) {
-      const slotWidth = dockedToolbarWidth();
-      const wrapWidth = toolbarWidth !== null ? Math.min(toolbarWidth, slotWidth) : slotWidth;
-      if (wrapWidth <= 0) return 0;
-      return Math.max(0, wrapWidth - 28);
-    }
-    if (toolbarWidth === null) return Number.POSITIVE_INFINITY;
-    return Math.max(0, toolbarWidth - 28);
+    return toolbarAvailableLengthFor({
+      orientation: toolbarOrientation,
+      height: toolbarHeight,
+      position: toolbarPosition,
+      width: toolbarWidth,
+      hostBounds: toolbarHostBounds,
+      dockedWidth: dockedToolbarWidth,
+    });
   }
   let linkRequest: { config: ResolvedPromptConfig; resolve: (values: string[] | null) => void } | null = null;
   function askPrompt(config: PromptDialogConfig): Promise<string[] | null> {
@@ -990,49 +943,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   async function runFiles(files: ArrayLike<AttachmentFile>): Promise<void> {
-    const v = view;
-    if (!v || files.length === 0) return;
-    const target = attachmentTarget();
-    if (target === null) {
-      showNotice({ severity: 'error', message: '尚未打开笔记，无法添加附件' });
-      return;
-    }
-    try {
-      const batch = await importFilesWithNotice(v, editorSchema, target, files);
-      showNotice(batch.notice);
-    } catch (cause) {
-      showNotice({
-        severity: 'error',
-        message: `附件导入失败：${cause instanceof Error ? cause.message : String(cause)}`,
-      });
-    }
+    await runAttachmentFiles(view, files, attachmentTarget, showNotice);
   }
 
   async function runPaths(paths: readonly string[]): Promise<void> {
-    const v = view;
-    if (!v || paths.length === 0) return;
-    const target = attachmentTarget();
-    if (target === null) {
-      showNotice({ severity: 'error', message: '尚未打开笔记，无法添加附件' });
-      return;
-    }
-    try {
-      const batch = await importPathsWithNotice(v, editorSchema, target, paths);
-      showNotice(batch.notice);
-    } catch (cause) {
-      showNotice({
-        severity: 'error',
-        message: `附件导入失败：${cause instanceof Error ? cause.message : String(cause)}`,
-      });
-    }
-  }
-
-  /** Put the caret where the user dropped, so attachments land at the pointer. */
-  function placeCaretAt(editorView: EditorView, clientX: number, clientY: number): void {
-    const coords = editorView.posAtCoords({ left: clientX, top: clientY });
-    if (!coords) return;
-    const selection = TextSelection.near(editorView.state.doc.resolve(coords.pos));
-    editorView.dispatch(editorView.state.tr.setSelection(selection));
+    await runAttachmentPaths(view, paths, attachmentTarget, showNotice);
   }
 
   function handlePaste(_editorView: EditorView, event: ClipboardEvent): boolean {
@@ -1060,13 +975,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
     fileInput?.click();
   }
 
-  interface ToolbarItem {
-    key: IconName;
-    label: string;
-    run: () => void;
-    active?: () => boolean;
-  }
-
   function exec(command: Command): void {
     const v = view;
     if (!v) return;
@@ -1074,73 +982,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
     v.focus();
   }
 
-  function markActive(state: EditorState, name: 'strong' | 'em' | 'strike' | 'code'): boolean {
-    const selection = state.selection;
-    const type = editorSchema.marks[name];
-    if (selection.empty) {
-      return type.isInSet(state.storedMarks ?? selection.$from.marks()) != null;
-    }
-    return state.doc.rangeHasMark(selection.from, selection.to, type);
-  }
-
-  function inNode(state: EditorState, name: string): boolean {
-    const from = state.selection.$from;
-    for (let depth = from.depth; depth > 0; depth -= 1) {
-      if (from.node(depth).type === editorSchema.nodes[name]) return true;
-    }
-    return false;
-  }
-
-  function headingActive(state: EditorState, level: number): boolean {
-    const from = state.selection.$from;
-    return from.parent.type === editorSchema.nodes.heading && Number(from.parent.attrs.level) === level;
-  }
-
   function refresh(state: EditorState): void {
-    active = {
-      bold: markActive(state, 'strong'),
-      italic: markActive(state, 'em'),
-      strike: markActive(state, 'strike'),
-      code: markActive(state, 'code'),
-      link: isSelectionInLink(state, editorSchema),
-      h1: headingActive(state, 1),
-      h2: headingActive(state, 2),
-      h3: headingActive(state, 3),
-      blockquote: inNode(state, 'blockquote'),
-      bullet: inNode(state, 'bullet_list'),
-      ordered: inNode(state, 'ordered_list'),
-      task: inNode(state, 'task_list'),
-      codeblock: inNode(state, 'code_block'),
-    };
+    active = computeActiveState(state);
     refreshFloating();
     publish();
-  }
-
-  /** Run one table-structure command from the context menu. */
-  function tableCommand(id: TableCommandId): void {
-    switch (id) {
-      case 'insert-row-above':
-        exec(insertRowAbove(editorSchema));
-        break;
-      case 'insert-row-below':
-        exec(insertRowBelow(editorSchema));
-        break;
-      case 'insert-col-left':
-        exec(insertColumnLeft(editorSchema));
-        break;
-      case 'insert-col-right':
-        exec(insertColumnRight(editorSchema));
-        break;
-      case 'delete-row':
-        exec(deleteRow(editorSchema));
-        break;
-      case 'delete-col':
-        exec(deleteColumn(editorSchema));
-        break;
-      case 'delete-table':
-        exec(deleteTable(editorSchema));
-        break;
-    }
   }
 
   /* ------------------------------------------------------------------------ */
@@ -1179,43 +1024,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
       state.selection.from,
       state.selection.to,
     ) ?? { left: 8, top: 0 };
-    const singleBlock = state.selection.$from.sameParent(state.selection.$to);
-    floatBar = {
-      visible: true,
-      left: anchor.left,
-      top: anchor.top,
-      active: {
-        bold: markActive(state, 'strong'),
-        italic: markActive(state, 'em'),
-        strike: markActive(state, 'strike'),
-        code: markActive(state, 'code'),
-        link: isSelectionInLink(state, editorSchema),
-      },
-      disabled: singleBlock
-        ? {}
-        : { link: '跨段落选区暂不支持添加链接' },
-    };
+    floatBar = floatingBarForSelection(state, anchor);
   }
 
   /** Run one floating-toolbar command against the current selection. */
   function floatCommand(id: FloatingCommandId): void {
-    switch (id) {
-      case 'bold':
-        exec(toggleBold(editorSchema));
-        break;
-      case 'italic':
-        exec(toggleItalic(editorSchema));
-        break;
-      case 'strike':
-        exec(toggleStrike(editorSchema));
-        break;
-      case 'code':
-        exec(toggleInlineCode(editorSchema));
-        break;
-      case 'link':
-        void runLink();
-        break;
-    }
+    runFloatingCommand(id, { exec, runLink: () => void runLink() });
     refreshFloating();
   }
 
@@ -1332,71 +1146,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // previous-focus target so cancelling returns the caret there.
     closeContextMenu({ focusEditor: true });
     if (!v) return;
-    switch (id) {
-      case 'undo':
-        exec(undo);
-        break;
-      case 'redo':
-        exec(redo);
-        break;
-      case 'h1':
-        exec(setHeading(editorSchema, 1));
-        break;
-      case 'h2':
-        exec(setHeading(editorSchema, 2));
-        break;
-      case 'h3':
-        exec(setHeading(editorSchema, 3));
-        break;
-      case 'bold':
-        exec(toggleBold(editorSchema));
-        break;
-      case 'italic':
-        exec(toggleItalic(editorSchema));
-        break;
-      case 'strike':
-        exec(toggleStrike(editorSchema));
-        break;
-      case 'code':
-        exec(toggleInlineCode(editorSchema));
-        break;
-      case 'codeblock':
-        exec(toggleCodeBlock(editorSchema));
-        break;
-      case 'quote':
-        exec(toggleBlockquote(editorSchema));
-        break;
-      case 'ordered':
-        exec(toggleOrderedList(editorSchema));
-        break;
-      case 'bullet':
-        exec(toggleBulletList(editorSchema));
-        break;
-      case 'task':
-        exec(toggleTaskList(editorSchema));
-        break;
-      case 'table':
-        exec(insertTable(editorSchema));
-        break;
-      case 'hr':
-        exec(insertHr(editorSchema));
-        break;
-      case 'link':
-        void runLink();
-        break;
-      case 'attachment':
-        pickAttachment();
-        break;
-      case 'insert-row-above':
-      case 'insert-row-below':
-      case 'insert-col-left':
-      case 'insert-col-right':
-      case 'delete-row':
-      case 'delete-col':
-      case 'delete-table':
-        tableCommand(id);
-        break;
-    }
+    runContextMenuCommand(id, {
+      exec,
+      runLink: () => void runLink(),
+      pickAttachment,
+    });
   }
 
   async function runLink(): Promise<void> {
@@ -1432,23 +1186,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const href = (values[0] ?? '').trim();
     if (href.length === 0) return;
     const text = (values[1] ?? '').trim() || href;
-    insertLink(href, text);
-  }
-
-  /** Replace the selection (or the caret) with `text` linked to `href`. */
-  function insertLink(href: string, text: string): void {
-    const v = view;
-    if (!v) return;
-    const { from, to } = v.state.selection;
-    // Keep the selected text (and its inline marks) when the user accepted the
-    // prefilled display text; otherwise the edit replaces the selection.
-    const replace = from === to || text !== v.state.doc.textBetween(from, to, ' ');
-    const tr = replace ? v.state.tr.insertText(text, from, to) : v.state.tr;
-    const end = replace ? from + text.length : to;
-    tr.addMark(from, end, editorSchema.marks.link.create({ href }));
-    tr.setSelection(TextSelection.create(tr.doc, from, end));
-    v.dispatch(tr);
-    v.focus();
+    insertLinkIntoView(view, href, text);
   }
 
   /* ------------------------------------------------------------------------ */
@@ -1569,56 +1307,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
     });
   }
 
-  /**
-   * Find where an open URL card's link went in a remotely folded document.
-   * Matches the link by href + text first, then by text alone (so an href-only
-   * change resyncs), and only falls back to the same href when not editing;
-   * returns null to close when the link cannot be identified.
-   */
-  function resolveRemoteHoverTarget(
-    before: EditorState,
-    afterDoc: PMNode,
-    map: (pos: number) => number,
-  ): ExternalLinkHit | null | undefined {
-    if (hover === null || hover.kind !== 'url') return undefined;
-    const hoverUrl = hover.url;
-    const runs = externalLinkRuns(afterDoc, before.schema.marks.link);
-    if (runs.length === 0) return null;
-    const mappedFrom = map(hover.from);
-    const mappedTo = map(hover.to);
-    const textOf = (run: ExternalLinkHit): string => {
-      try {
-        return afterDoc.textBetween(run.from, run.to, '\n', '\n');
-      } catch {
-        return '';
-      }
-    };
-    let oldText = '';
-    try {
-      oldText = before.doc.textBetween(hover.from, hover.to, '\n', '\n');
-    } catch {
-      oldText = '';
-    }
-    const distance = (run: ExternalLinkHit): number =>
-      Math.abs(run.from - mappedFrom) + Math.abs(run.to - mappedTo);
-    const closest = (list: ExternalLinkHit[]): ExternalLinkHit =>
-      list.reduce((best, run) => (distance(run) < distance(best) ? run : best));
-
-    const sameUrlAndText = runs.filter(
-      (run) => run.url === hoverUrl && (oldText.length === 0 || textOf(run) === oldText),
-    );
-    if (sameUrlAndText.length > 0) return closest(sameUrlAndText);
-    if (oldText.length > 0) {
-      const sameText = runs.filter((run) => textOf(run) === oldText);
-      if (sameText.length > 0) return closest(sameText);
-    }
-    if (!hoverEditing) {
-      const sameUrl = runs.filter((run) => run.url === hoverUrl);
-      if (sameUrl.length > 0) return closest(sameUrl);
-    }
-    return null;
-  }
-
   /** Arm the 300 ms dwell timer for a link under the pointer. */
   function armHover(target: HoverHit): void {
     const key = target.key;
@@ -1733,34 +1421,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const v = view;
     if (!v || token !== hoverToken) return;
     if (!pointerStillOnUrl(hit)) return;
-    let left = lastPointer.x;
-    let top = lastPointer.y + 16;
-    let anchorTop: number | null = null;
-    let above = false;
-    try {
-      const start = v.coordsAtPos(hit.from);
-      const end = v.coordsAtPos(hit.to);
-      left = Math.min(start.left, end.left);
-      top = Math.max(start.bottom, end.bottom) + 6;
-      anchorTop = Math.min(start.top, end.top);
-    } catch {
-      // No layout (jsdom): fall back to the pointer position.
-    }
-    if (typeof window !== 'undefined') {
-      if (window.innerWidth > 0) {
-        left = Math.max(8, Math.min(left, window.innerWidth - URL_HOVER_CARD_WIDTH - 8));
-      }
-      if (window.innerHeight > 0 && top + URL_HOVER_CARD_HEIGHT > window.innerHeight) {
-        // Flip above by the card's bottom edge so a growing error row never
-        // clips off the bottom of the viewport.
-        if (anchorTop !== null && anchorTop - 6 - URL_HOVER_CARD_HEIGHT >= 8) {
-          above = true;
-          top = anchorTop - 6;
-        } else {
-          top = Math.max(8, window.innerHeight - URL_HOVER_CARD_HEIGHT - 8);
-        }
-      }
-    }
+    const { left, top, above } = placeUrlHoverCard(v, hit, lastPointer);
     hover = {
       kind: 'url',
       id: ++hoverCardSeq,
@@ -1960,104 +1621,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (ctxMenu !== null) closeContextMenu();
   }
 
-  const toolbarGroups: { label: string; items: ToolbarItem[] }[] = [
-    {
-      label: '文本样式',
-      items: [
-        { key: 'undo', label: '撤销 (Ctrl+Z)', run: () => exec(undo) },
-        { key: 'redo', label: '重做 (Ctrl+Shift+Z)', run: () => exec(redo) },
-
-        {
-          key: 'h1',
-          label: '标题 1',
-          run: () => exec(setHeading(editorSchema, 1)),
-          active: () => active.h1 === true,
-        },
-        {
-          key: 'h2',
-          label: '标题 2',
-          run: () => exec(setHeading(editorSchema, 2)),
-          active: () => active.h2 === true,
-        },
-        {
-          key: 'h3',
-          label: '标题 3',
-          run: () => exec(setHeading(editorSchema, 3)),
-          active: () => active.h3 === true,
-        },
-
-        {
-          key: 'bold',
-          label: '粗体 (Ctrl+B)',
-          run: () => exec(toggleBold(editorSchema)),
-          active: () => active.bold === true,
-        },
-        {
-          key: 'italic',
-          label: '斜体 (Ctrl+I)',
-          run: () => exec(toggleItalic(editorSchema)),
-          active: () => active.italic === true,
-        },
-        {
-          key: 'strike',
-          label: '删除线 (Ctrl+U)',
-          run: () => exec(toggleStrike(editorSchema)),
-          active: () => active.strike === true,
-        },
-        {
-          key: 'inlinecode',
-          label: '行内代码',
-          run: () => exec(toggleInlineCode(editorSchema)),
-          active: () => active.code === true,
-        },
-
-        {
-          key: 'codeblock',
-          label: '代码块',
-          run: () => exec(toggleCodeBlock(editorSchema)),
-          active: () => active.codeblock === true,
-        },
-        {
-          key: 'quote',
-          label: '引用',
-          run: () => exec(toggleBlockquote(editorSchema)),
-          active: () => active.blockquote === true,
-        },
-      ],
-    },
-    {
-      label: '列表',
-      items: [
-        {
-          key: 'ordered',
-          label: '有序列表',
-          run: () => exec(toggleOrderedList(editorSchema)),
-          active: () => active.ordered === true,
-        },
-        {
-          key: 'bullet',
-          label: '无序列表',
-          run: () => exec(toggleBulletList(editorSchema)),
-          active: () => active.bullet === true,
-        },
-        {
-          key: 'task',
-          label: '任务列表',
-          run: () => exec(toggleTaskList(editorSchema)),
-          active: () => active.task === true,
-        },
-      ],
-    },
-    {
-      label: '插入',
-      items: [
-        { key: 'table', label: '表格', run: () => exec(insertTable(editorSchema)) },
-        { key: 'hr', label: '分割线', run: () => exec(insertHr(editorSchema)) },
-        { key: 'link', label: '链接 (Ctrl+K)', run: runLink, active: () => active.link === true },
-        { key: 'attachment', label: '附件', run: pickAttachment },
-      ],
-    },
-  ];
+  const toolbarGroups = createToolbarGroups({
+    exec,
+    getActive: () => active,
+    runLink: () => void runLink(),
+    pickAttachment,
+  });
 
   function onlinePeople(): string {
     return collabPresence.length ? presenceSummary(collabPresence) : '';
@@ -2094,7 +1663,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!v || thread.root.resolved || thread.root.deleted) return null;
     const pos = decodePosition(thread.root.anchor);
     if (pos === null) return null;
-    return domPointAt(Math.max(0, Math.min(v.state.doc.content.size, pos)));
+    return pointAtPosition(
+      v,
+      rootEl,
+      Math.max(0, Math.min(v.state.doc.content.size, pos)),
+    );
   }
 
   function toggleCommentPanel(): void {
@@ -2236,7 +1809,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
     } catch {
       moved = false;
     }
-    remoteHoverTarget = resolveRemoteHoverTarget(v.state, doc, map);
+    remoteHoverTarget =
+      hover && hover.kind === 'url'
+        ? resolveRemoteHoverTarget(hover, hoverEditing, v.state, doc, map)
+        : undefined;
     remoteApplyInFlight = true;
     try {
       v.dispatch(tr);
@@ -2256,99 +1832,31 @@ function createEditorSession(props: Props, invalidate: () => void) {
     }
   }
 
-  /** Viewport point for a document position, relative to the editor root. */
-  function domPointAt(pos: number): { left: number; top: number } | null {
-    const v = view;
-    if (!v) return null;
-    try {
-      const clamped = Math.max(0, Math.min(v.state.doc.content.size, Math.trunc(pos)));
-      const coords = v.coordsAtPos(clamped);
-      const rect = rootEl?.getBoundingClientRect();
-      return { left: coords.left - (rect?.left ?? 0), top: coords.top - (rect?.top ?? 0) };
-    } catch {
-      return null;
-    }
-  }
-
   /** Where a collaborator's caret currently sits, or `null` if unresolvable. */
   function remotePoint(presence: Presence): { left: number; top: number } | null {
     void collabTick;
-    const v = view;
-    if (!v || !presence.cursor) return null;
-    const decoded = decodeCursor(presence.cursor);
-    if (!decoded) return null;
-    return domPointAt(clampSelection(decoded, v.state.doc.content.size).head);
+    return remotePointFor(view, rootEl, presence);
   }
 
-  /**
-   * The document position a peer's cached caret currently resolves to.
-   *
-   * Exposed so a host (and the DOM tests) can verify that a remote caret stayed
-   * anchored to the same text across a remote edit, which the on-screen pixel
-   * position cannot express.
-   */
   function remoteCursorPos(clientId: number): number | null {
     void collabTick;
-    const presence = collabPresence.find((item) => item.clientId === clientId);
-    const v = view;
-    if (!presence?.cursor || !v) return null;
-    const decoded = decodeCursor(presence.cursor);
-    return decoded ? clampSelection(decoded, v.state.doc.content.size).head : null;
+    return remoteCursorPosition(view, collabPresence, clientId);
   }
 
   function scrollToPosition(pos: number): void {
-    const v = view;
-    if (!v) return;
-    const clamped = Math.max(0, Math.min(v.state.doc.content.size, pos));
-    const selection = TextSelection.near(v.state.doc.resolve(clamped));
-    v.dispatch(v.state.tr.setSelection(selection).scrollIntoView());
-    v.focus();
+    scrollToPositionInView(view, pos);
   }
 
-  /**
-   * Select a document range (used by the floating-toolbar tests and by any host
-   * that needs to drive a selection programmatically). Dispatches a real
-   * transaction so the toolbar and collaboration broadcast react normally.
-   */
   function selectRange(from: number, to: number): void {
-    const v = view;
-    if (!v) return;
-    const limit = v.state.doc.content.size;
-    const anchor = Math.max(0, Math.min(limit, from));
-    const head = Math.max(0, Math.min(limit, to));
-    v.dispatch(v.state.tr.setSelection(TextSelection.create(v.state.doc, anchor, head)));
-    v.focus();
+    selectRangeInView(view, from, to);
   }
 
-  /**
-   * Insert plain text at the caret in one transaction.
-   *
-   * Exported for hosts and for the DOM tests that exercise typing-driven
-   * behaviour (`[[` autocomplete) without a real keyboard.
-   */
   function insertPlainText(text: string): void {
-    const v = view;
-    if (!v || text.length === 0) return;
-    const { from, to } = v.state.selection;
-    v.dispatch(v.state.tr.insertText(text, from, to));
-    v.focus();
+    insertPlainTextIntoView(view, text);
   }
 
-  /**
-   * Type `text` one character at a time through the same path the browser uses:
-   * each character is offered to the Markdown input-rule handler first, then
-   * inserted normally if no rule took it. Exposed for hosts and the DOM tests
-   * that exercise "convert as you type" without a real keyboard.
-   */
   function typeText(text: string): void {
-    const v = view;
-    if (!v || text.length === 0) return;
-    for (const ch of text) {
-      const { from, to } = v.state.selection;
-      if (markdownTextInput(v, from, to, ch)) continue;
-      v.dispatch(v.state.tr.insertText(ch, from, to));
-    }
-    v.focus();
+    typeTextIntoView(view, text);
   }
 
   function mount() {
@@ -2678,29 +2186,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
       collabStateValue === 'offline' || collabStateValue === 'connecting'
         ? '重连中…'
         : collabStateLabel(collabStateValue);
-    function tool(item: ToolbarItem | undefined, collapsed = false) {
-      if (!item) return null;
-      const pressed = item.active?.() === true;
-      return (
-        <button
-          type="button"
-          key={item.key}
-          className={
-            'znote-tool' + (pressed ? ' pressed' : '') + (collapsed ? ' collapsed' : '')
-          }
-          data-role={item.key}
-          aria-label={item.label}
-          title={item.label}
-          aria-pressed={item.active ? pressed : undefined}
-          aria-hidden={collapsed || undefined}
-          tabIndex={collapsed ? -1 : undefined}
-          disabled={readonly}
-          onClick={() => item.run()}
-        >
-          <Glyph name={item.key} />
-        </button>
-      );
-    }
     function comments() {
       if (!collabSession) return null;
       return (
@@ -2732,37 +2217,25 @@ function createEditorSession(props: Props, invalidate: () => void) {
         </>
       );
     }
-    const toolbarCommentCount = collabSession ? (collabCanComment ? 2 : 1) : 0;
-    const toolbarCommentReserve =
-      toolbarCommentCount > 0
-        ? toolbarCommentCount * TOOLBAR_TOOL_SIZE + (toolbarOrientation === 'vertical' ? 8 : 9)
-        : 0;
-    const toolbarAvailable = toolbarAvailableLength();
-    const toolbarPlan = planToolbarOverflow(
-      toolbarGroups,
-      toolbarOrientation,
-      toolbarAvailable > 0 ? Math.max(1, toolbarAvailable - toolbarCommentReserve) : 0,
-      (item: ToolbarItem) => TOOLBAR_TOOL_WEIGHTS[item.key] ?? 0,
-    );
-    const hiddenToolbarItems = toolbarPlan.hiddenGroups.flatMap((group) => group.items);
-    const hiddenToolKeys = new Set(hiddenToolbarItems.map((item) => item.key));
-    const hasHiddenTools = hiddenToolbarItems.length > 0;
-    const groupHasVisible = toolbarGroups.map((group) =>
-      group.items.some((item) => !hiddenToolKeys.has(item.key)),
-    );
-    const anyVisibleGroup = groupHasVisible.some(Boolean);
-    if (!hasHiddenTools && toolbarOverflowOpen) {
+    const toolbarRender = planEditorToolbar({
+      groups: toolbarGroups,
+      orientation: toolbarOrientation,
+      available: toolbarAvailableLength(),
+      hasCollab: !!collabSession,
+      canComment: collabCanComment,
+      overflowOpen: toolbarOverflowOpen,
+    });
+    const {
+      hiddenToolKeys,
+      hasHiddenTools,
+      groupHasVisible,
+      anyVisibleGroup,
+      overflowMenuGroups,
+    } = toolbarRender;
+    if (toolbarRender.resetOverflow) {
       toolbarOverflowOpen = false;
       toolbarOverflowAnchor = null;
     }
-    const overflowMenuGroups = toolbarPlan.hiddenGroups.map((group) => ({
-      label: group.label,
-      items: group.items.map((item) => ({
-        key: item.key,
-        label: item.label,
-        active: item.active ? item.active() === true : undefined,
-      })),
-    }));
     // Docked width is capped to the slot even when a wider floating width is
     // remembered; the stored preference is kept for the next floating session.
     const renderedToolbarWidth =
@@ -2775,147 +2248,46 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // header slot (above the title) or, without a slot, kept inline above the
     // surface as before.
     const toolbar = (
-      <div
-        className={
-          'znote-toolbar-wrap' +
-          (toolbarOrientation === 'vertical' ? ' vertical' : '') +
-          (toolbarPosition ? ' floating' : '')
-        }
-        style={
-          toolbarPosition ||
-          renderedToolbarWidth !== null ||
-          (toolbarHeight !== null && toolbarOrientation === 'vertical')
-            ? {
-                ...(toolbarPosition ? { left: toolbarPosition.left, top: toolbarPosition.top } : {}),
-                ...(renderedToolbarWidth !== null
-                  ? { width: renderedToolbarWidth }
-                  : {}),
-                ...(toolbarHeight !== null && toolbarOrientation === 'vertical'
-                  ? { height: toolbarHeight }
-                  : {}),
-              }
-            : undefined
-        }
-        ref={(node) => {
+      <EditorToolbar
+        groups={toolbarGroups}
+        groupHasVisible={groupHasVisible}
+        hiddenToolKeys={hiddenToolKeys}
+        hasHiddenTools={hasHiddenTools}
+        anyVisibleGroup={anyVisibleGroup}
+        orientation={toolbarOrientation}
+        position={toolbarPosition}
+        renderedWidth={renderedToolbarWidth}
+        height={toolbarHeight}
+        overflowOpen={toolbarOverflowOpen}
+        readonly={readonly}
+        showComments={!!collabSession}
+        comments={comments}
+        wrapRef={(node) => {
           toolbarWrapEl = node ?? undefined;
         }}
-      >
-        <button
-          type="button"
-          className="znote-toolbar-handle"
-          aria-label="移动格式工具栏"
-          title="拖动移动工具栏，双击回到顶部"
-          onPointerDown={startToolbarDrag}
-          onPointerMove={moveToolbarDrag}
-          onPointerUp={(event) => endToolbarDrag(event)}
-          onPointerCancel={endToolbarDrag}
-          onDoubleClick={resetToolbarPosition}
-          onKeyDown={handleToolbarHandleKeydown}
-        >
-          <Glyph name="grip" />
-        </button>
-        <div
-          className={'znote-toolbar' + (toolbarOrientation === 'vertical' ? ' vertical' : '')}
-          role="toolbar"
-          aria-label="格式工具栏"
-          aria-orientation={toolbarOrientation}
-        >
-          {toolbarGroups.map((group, groupIndex) => {
-            const hasVisible = groupHasVisible[groupIndex];
-            const showSeparator =
-              hasVisible && groupHasVisible.slice(0, groupIndex).some(Boolean);
-            return (
-              <Fragment key={group.label}>
-                {groupIndex > 0 && (
-                  <span
-                    className={'znote-toolbar-sep' + (showSeparator ? '' : ' collapsed')}
-                    aria-hidden="true"
-                  />
-                )}
-                <div className="znote-tool-group" role="group" aria-label={group.label}>
-                  {group.items.map((item) => tool(item, hiddenToolKeys.has(item.key)))}
-                </div>
-              </Fragment>
-            );
-          })}
-          <span
-            className={
-              'znote-toolbar-sep' +
-              (hasHiddenTools && anyVisibleGroup ? '' : ' collapsed')
-            }
-            aria-hidden="true"
-          />
-          <div
-            className="znote-tool-group znote-toolbar-overflow-group"
-            role={hasHiddenTools ? 'group' : undefined}
-            aria-label={hasHiddenTools ? '更多' : undefined}
-            aria-hidden={hasHiddenTools ? undefined : true}
-          >
-            <button
-              type="button"
-              className={
-                'znote-tool znote-toolbar-overflow' +
-                (toolbarOverflowOpen ? ' open' : '') +
-                (hasHiddenTools ? '' : ' collapsed')
-              }
-              data-role="overflow"
-              aria-haspopup="menu"
-              aria-expanded={toolbarOverflowOpen}
-              aria-label="更多工具"
-              title="更多工具"
-              aria-hidden={!hasHiddenTools || undefined}
-              tabIndex={hasHiddenTools ? undefined : -1}
-              disabled={readonly}
-              onClick={(event) => {
-                if (!hasHiddenTools) return;
-                if (toolbarOverflowOpen) {
-                  closeToolbarOverflow();
-                  return;
-                }
-                toolbarOverflowAnchor = event.currentTarget.getBoundingClientRect();
-                toolbarOverflowOpen = true;
-                publish();
-              }}
-            >
-              <Glyph name="more" />
-            </button>
-          </div>
-          {collabSession && (
-            <>
-              <span
-                className={
-                  'znote-toolbar-sep' +
-                  (anyVisibleGroup || hasHiddenTools ? '' : ' collapsed')
-                }
-                aria-hidden="true"
-              />
-              <div className="znote-tool-group" role="group" aria-label="评论">
-                {comments()}
-              </div>
-            </>
-          )}
-        </div>
-        <div
-          className="znote-toolbar-resize"
-          role="separator"
-          aria-orientation={toolbarOrientation === 'vertical' ? 'horizontal' : 'vertical'}
-          aria-label={
-            toolbarOrientation === 'vertical' ? '调整格式工具栏高度' : '调整格式工具栏宽度'
+        onHandlePointerDown={startToolbarDrag}
+        onHandlePointerMove={moveToolbarDrag}
+        onHandlePointerUp={(event) => endToolbarDrag(event)}
+        onHandlePointerCancel={endToolbarDrag}
+        onHandleDoubleClick={resetToolbarPosition}
+        onHandleKeyDown={handleToolbarHandleKeydown}
+        onOverflowClick={(event) => {
+          if (!hasHiddenTools) return;
+          if (toolbarOverflowOpen) {
+            closeToolbarOverflow();
+            return;
           }
-          title={
-            toolbarOrientation === 'vertical'
-              ? '上下拖动调整高度，向右上角拖动恢复横排，双击恢复自适应高度'
-              : '左右拖动调整宽度，向下拖动切换竖排，双击恢复自适应'
-          }
-          tabIndex={0}
-          onPointerDown={startToolbarResize}
-          onPointerMove={moveToolbarResize}
-          onPointerUp={endToolbarResize}
-          onPointerCancel={endToolbarResize}
-          onDoubleClick={handleToolbarReset}
-          onKeyDown={handleToolbarResizeKeydown}
-        />
-      </div>
+          toolbarOverflowAnchor = event.currentTarget.getBoundingClientRect();
+          toolbarOverflowOpen = true;
+          publish();
+        }}
+        onResizePointerDown={startToolbarResize}
+        onResizePointerMove={moveToolbarResize}
+        onResizePointerUp={endToolbarResize}
+        onResizePointerCancel={endToolbarResize}
+        onResizeDoubleClick={handleToolbarReset}
+        onResizeKeyDown={handleToolbarResizeKeydown}
+      />
     );
     return (
       <div
@@ -2945,22 +2317,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
           />
         )}
         {largeLevel !== 'none' && !largeNoticeDismissed && !isLargeDocNoticeDismissed(noteId ?? -1) && (
-          <div
-            className={'znote-large-doc' + (largeLevel === 'huge' ? ' znote-large-doc-huge' : '')}
-            data-level={largeLevel}
-            role="status"
-            aria-live="polite"
-          >
-            <span className="znote-large-doc-text">{largeDocMessage(largeLevel, docSize)}</span>
-            {largeLevel === 'large' && onswitchsource && (
-              <button className="znote-large-doc-action" onClick={onswitchsource}>
-                切到源码模式
-              </button>
-            )}
-            <button className="znote-large-doc-dismiss" onClick={ignoreLargeNotice}>
-              忽略
-            </button>
-          </div>
+          <LargeDocBanner
+            level={largeLevel}
+            size={docSize}
+            onSwitchSource={onswitchsource}
+            onDismiss={ignoreLargeNotice}
+          />
         )}
         <input
           ref={(node) => {
@@ -2973,19 +2335,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
           aria-hidden="true"
           onChange={(e) => handleFileInput(e.currentTarget, (files) => void runFiles(files))}
         />
-        {notice && (
-          <div
-            className={'znote-notice' + (notice.severity === 'error' ? ' znote-notice-error' : '')}
-            data-severity={notice.severity}
-            role="status"
-            aria-live="polite"
-          >
-            <span className="znote-notice-text">{notice.message}</span>
-            <button className="znote-notice-dismiss" aria-label="关闭提示" onClick={() => showNotice(null)}>
-              ×
-            </button>
-          </div>
-        )}
+        {notice && <EditorNotice notice={notice} onDismiss={() => showNotice(null)} />}
         {['offline', 'connecting', 'error'].includes(collabStateValue) && (
           <div className="collab-reconnect" role="status" data-collab-state={collabStateValue}>
             {collabStatusLabel}
@@ -3037,64 +2387,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
           </aside>
         )}
         {linkMenu.open && !!linkMenu.items.length && (
-          <div
-            className="znote-link-menu"
-            role="listbox"
-            aria-label="链接补全"
-            style={{ left: linkMenu.anchor?.left ?? 0, top: linkMenu.anchor?.bottom ?? 0 }}
-          >
-            {linkMenu.items.map((item, index) => (
-              <button
-                key={item.note_id}
-                className={'znote-link-option' + (index === linkMenu.active ? ' active' : '')}
-                role="option"
-                aria-selected={index === linkMenu.active}
-                data-note-id={item.note_id}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  pickLink(index);
-                }}
-                onClick={() => pickLink(index)}
-              >
-                {item.title}
-              </button>
-            ))}
-            <span className="znote-link-hint" aria-hidden="true">
-              ↑↓ 选择 · Enter 插入 · Esc 关闭
-            </span>
-          </div>
+          <LinkCompletionMenu menu={linkMenu} onPick={pickLink} />
         )}
         {tagMenu.open && !!tagMenu.items.length && (
-          <div
-            className="znote-tag-menu"
-            role="listbox"
-            aria-label="标签补全"
-            style={{ left: tagMenu.anchor?.left ?? 0, top: tagMenu.anchor?.bottom ?? 0 }}
-          >
-            {tagMenu.items.map((item, index) => (
-              <button
-                key={item.path}
-                className={'znote-tag-option' + (index === tagMenu.active ? ' active' : '')}
-                role="option"
-                aria-selected={index === tagMenu.active}
-                data-tag-path={item.path}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  pickTag(index);
-                }}
-                onClick={() => pickTag(index)}
-              >
-                <span
-                  className="znote-tag-dot"
-                  style={{ background: item.color ?? 'var(--color-text-subtle)' }}
-                />
-                <span className="znote-tag-name">{item.path}</span>
-              </button>
-            ))}
-            <span className="znote-tag-hint" aria-hidden="true">
-              ↑↓ 选择 · Enter 插入 · Esc 关闭
-            </span>
-          </div>
+          <TagCompletionMenu menu={tagMenu} onPick={pickTag} />
         )}
         {slashMenu.open && !!slashMenu.items.length ? (
           <SlashCommandMenu
@@ -3126,35 +2422,24 @@ function createEditorSession(props: Props, invalidate: () => void) {
           />
         )}
         {hover && hover.kind === 'note' && HoverPreview && dbPath && (
-          <div
-            className="znote-link-hover"
-            style={{ left: hover.left, top: hover.top }}
-            role="button"
-            tabIndex={0}
-            aria-label="打开笔记预览"
+          <NoteHoverCard
+            left={hover.left}
+            top={hover.top}
             onMouseEnter={keepHoverOpen}
             onMouseLeave={() => scheduleHoverClose()}
-            onClick={openHoverNote}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                openHoverNote();
-              }
-            }}
+            onOpen={openHoverNote}
           >
             <HoverPreview key={hover.noteId} dbPath={dbPath} noteId={hover.noteId} api={linkApi} />
-          </div>
+          </NoteHoverCard>
         )}
         {hover && hover.kind === 'url' && (
-          <div
-            className="znote-link-hover znote-url-hover"
-            style={
-              hover.above
-                ? { left: hover.left, top: hover.top, transform: 'translateY(-100%)' }
-                : { left: hover.left, top: hover.top }
-            }
-            role="group"
-            aria-label="外部链接"
+          <UrlHoverOverlay
+            hover={hover}
+            readonly={readonly}
+            onOpen={openHoverUrl}
+            onSave={saveHoverUrl}
+            onEditingChange={setHoverEditing}
+            onFocusEditor={() => view?.focus()}
             onMouseEnter={() => {
               hoverCardHovered = true;
               keepHoverOpen();
@@ -3163,19 +2448,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
               hoverCardHovered = false;
               scheduleHoverClose();
             }}
-          >
-            <div className="hover-card znote-url-card">
-              <UrlHoverCard
-                key={hover.id}
-                url={hover.url}
-                readonly={readonly}
-                onOpen={openHoverUrl}
-                onSave={saveHoverUrl}
-                onEditingChange={setHoverEditing}
-                onFocusEditor={() => view?.focus()}
-              />
-            </div>
-          </div>
+          />
         )}
         {linkRequest && (
           <Dialog

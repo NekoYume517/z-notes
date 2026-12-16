@@ -1,0 +1,130 @@
+  .editor-empty {
+    padding: var(--space-4) var(--shell-inset);
+    color: var(--color-text-muted);
+    font-size: var(--text-md);
+    line-height: var(--control-height-lg);
+  }
+
+  .editor-placeholder {
+    display: flex;
+    height: 100%;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    padding: var(--space-6) var(--shell-inset);
+    color: var(--color-text-muted);
+    font-size: var(--text-md);
+    text-align: center;
+  }
+
+  .editor-placeholder h2 {
+    margin: var(--space-1) 0 0;
+    color: var(--color-text);
+    font-size: var(--text-xl);
+    font-weight: var(--weight-semibold);
+    letter-spacing: -0.01em;
+  }
+
+  .editor-placeholder p {
+    max-width: 340px;
+    margin: 0;
+    line-height: var(--line-normal);
+  }
+
+  .editor-retry {
+    align-self: center;
+    min-height: 34px;
+    margin-top: var(--space-1);
+    padding: 0 var(--space-3);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard);
+  }
+
+  .editor-retry:hover {
+    background: var(--color-surface-muted);
+  }
+
+  .editor-retry:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .vault-error {
+    max-width: 560px;
+    margin: var(--space-6) auto;
+    padding: var(--space-4);
+    border: var(--border-width) solid var(--color-border);
+    border-left: 3px solid var(--color-danger);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+
+  .vault-error h2 {
+    margin: 0 0 var(--space-2);
+    font-size: var(--text-lg);
+  }
+
+  .vault-error p {
+    margin: 0 0 var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .vault-path-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    margin-bottom: var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+  .vault-path-field input {
+    min-height: var(--control-height-md);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-bg);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+  }
+
+  .vault-path-field input:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .vault-actions {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .vault-actions button {
+    min-height: var(--control-height-md);
+    padding: 0 var(--space-3);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface-raised);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+  }
+
+  .vault-actions button:hover {
+    background: var(--color-surface-muted);
+  }
+
+  .vault-actions button:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+

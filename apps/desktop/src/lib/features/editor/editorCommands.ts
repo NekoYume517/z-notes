@@ -1,0 +1,182 @@
+/**
+ * Command dispatch for the editor's own menus (context menu, floating
+ * selection toolbar). The caller owns the ProseMirror view and focus/close
+ * side effects; these helpers only translate ids into editor commands.
+ */
+import { undo, redo } from 'prosemirror-history';
+import type { Command, EditorState } from 'prosemirror-state';
+import { editorSchema } from './schema';
+import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode } from './commands/marks';
+import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
+import {
+  insertRowAbove,
+  insertRowBelow,
+  insertColumnLeft,
+  insertColumnRight,
+  deleteRow,
+  deleteColumn,
+  deleteTable,
+} from './commands/table';
+import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
+import type { EditorContextMenuCommand } from './contextMenu';
+import type { TableCommandId } from './tableCommands';
+import type { FloatingCommandId } from './floatingToolbar';
+import { markActive } from './editorActive';
+import { isSelectionInLink } from './commands/marks';
+
+function runTableCommand(id: TableCommandId, exec: (command: Command) => void): void {
+  switch (id) {
+    case 'insert-row-above':
+      exec(insertRowAbove(editorSchema));
+      break;
+    case 'insert-row-below':
+      exec(insertRowBelow(editorSchema));
+      break;
+    case 'insert-col-left':
+      exec(insertColumnLeft(editorSchema));
+      break;
+    case 'insert-col-right':
+      exec(insertColumnRight(editorSchema));
+      break;
+    case 'delete-row':
+      exec(deleteRow(editorSchema));
+      break;
+    case 'delete-col':
+      exec(deleteColumn(editorSchema));
+      break;
+    case 'delete-table':
+      exec(deleteTable(editorSchema));
+      break;
+  }
+}
+
+export interface ContextCommandDeps {
+  exec: (command: Command) => void;
+  runLink: () => void;
+  pickAttachment: () => void;
+}
+
+export function runContextMenuCommand(
+  id: EditorContextMenuCommand,
+  deps: ContextCommandDeps,
+): void {
+  switch (id) {
+    case 'undo':
+      deps.exec(undo);
+      break;
+    case 'redo':
+      deps.exec(redo);
+      break;
+    case 'h1':
+      deps.exec(setHeading(editorSchema, 1));
+      break;
+    case 'h2':
+      deps.exec(setHeading(editorSchema, 2));
+      break;
+    case 'h3':
+      deps.exec(setHeading(editorSchema, 3));
+      break;
+    case 'bold':
+      deps.exec(toggleBold(editorSchema));
+      break;
+    case 'italic':
+      deps.exec(toggleItalic(editorSchema));
+      break;
+    case 'strike':
+      deps.exec(toggleStrike(editorSchema));
+      break;
+    case 'code':
+      deps.exec(toggleInlineCode(editorSchema));
+      break;
+    case 'codeblock':
+      deps.exec(toggleCodeBlock(editorSchema));
+      break;
+    case 'quote':
+      deps.exec(toggleBlockquote(editorSchema));
+      break;
+    case 'ordered':
+      deps.exec(toggleOrderedList(editorSchema));
+      break;
+    case 'bullet':
+      deps.exec(toggleBulletList(editorSchema));
+      break;
+    case 'task':
+      deps.exec(toggleTaskList(editorSchema));
+      break;
+    case 'table':
+      deps.exec(insertTable(editorSchema));
+      break;
+    case 'hr':
+      deps.exec(insertHr(editorSchema));
+      break;
+    case 'link':
+      deps.runLink();
+      break;
+    case 'attachment':
+      deps.pickAttachment();
+      break;
+    case 'insert-row-above':
+    case 'insert-row-below':
+    case 'insert-col-left':
+    case 'insert-col-right':
+    case 'delete-row':
+    case 'delete-col':
+    case 'delete-table':
+      runTableCommand(id, deps.exec);
+      break;
+  }
+}
+
+export function runFloatingCommand(
+  id: FloatingCommandId,
+  deps: { exec: (command: Command) => void; runLink: () => void },
+): void {
+  switch (id) {
+    case 'bold':
+      deps.exec(toggleBold(editorSchema));
+      break;
+    case 'italic':
+      deps.exec(toggleItalic(editorSchema));
+      break;
+    case 'strike':
+      deps.exec(toggleStrike(editorSchema));
+      break;
+    case 'code':
+      deps.exec(toggleInlineCode(editorSchema));
+      break;
+    case 'link':
+      deps.runLink();
+      break;
+  }
+}
+
+export interface FloatingBarState {
+  visible: boolean;
+  left: number;
+  top: number;
+  active: Record<string, boolean>;
+  disabled: Partial<Record<FloatingCommandId, string>>;
+}
+
+/** State payload for the floating selection toolbar from a live selection. */
+export function floatingBarForSelection(
+  state: EditorState,
+  anchor: { left: number; top: number },
+): FloatingBarState {
+  const singleBlock = state.selection.$from.sameParent(state.selection.$to);
+  return {
+    visible: true,
+    left: anchor.left,
+    top: anchor.top,
+    active: {
+      bold: markActive(state, 'strong'),
+      italic: markActive(state, 'em'),
+      strike: markActive(state, 'strike'),
+      code: markActive(state, 'code'),
+      link: isSelectionInLink(state, editorSchema),
+    },
+    disabled: singleBlock
+      ? {}
+      : { link: '跨段落选区暂不支持添加链接' },
+  };
+}

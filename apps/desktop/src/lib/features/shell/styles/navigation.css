@@ -1,0 +1,31 @@
+  .sidebar-hint {
+    margin: 0;
+    padding: var(--space-3) var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .navigation {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-2);
+  }
+
+.navigation .icon-label {
+    min-height: var(--control-height-lg);
+    width: 100%;
+    box-sizing: border-box;
+    justify-content: flex-start;
+    padding-inline: var(--space-2);
+    gap: var(--space-2);
+    border: 0;
+  }
+
+  /* Center each 20px SVG in the same 32px column as the menu control, with no
+     trailing margin: the 8px flex gap then puts the label at the same 54px
+     text rail as the explorer tree titles below. */
+.navigation .icon-label__icon {
+    margin-inline: calc((var(--control-height-md) - 20px) / 2) 0;
+  }

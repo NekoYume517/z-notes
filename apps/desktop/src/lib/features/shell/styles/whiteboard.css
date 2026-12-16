@@ -1,0 +1,26 @@
+  /* N84: the whiteboard-type note keeps a slim header so the type menu (and a
+   way back to another type) stays reachable while the canvas fills the pane. */
+
+  .whiteboard-header {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-1);
+    min-height: var(--control-height-lg);
+    padding: 0 var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface);
+  }
+
+  .whiteboard-stage {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+.whiteboard-stage > * {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }

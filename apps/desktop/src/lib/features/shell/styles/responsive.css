@@ -1,0 +1,57 @@
+  .shell-toolbar.narrow .shell-brand { display: none; }
+
+  .pane-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: var(--z-overlay);
+    background: var(--scrim);
+  }
+  .detail-scrim { display: none; }
+  @media (width < 1500px) {
+    .detail-scrim { display: block; }
+    .editor-aside {
+      position: absolute;
+      inset: 0 0 0 auto;
+      z-index: calc(var(--z-overlay) + 1);
+      max-width: 88%;
+      box-shadow: var(--shadow-md);
+    }
+  }
+
+  .brand-mark { cursor: pointer; padding: 0; border: 0; }
+  .tool {
+    display: grid;
+    place-items: center;
+    padding: 0 7px;
+    height: 34px;
+    color: var(--color-text-muted);
+    background: transparent;
+    border: none;
+    border-radius: 9px;
+    cursor: pointer;
+  }
+  .tool:hover { background: var(--color-surface-muted); }
+  .tool[aria-pressed='true'] { background: var(--color-accent-soft); color: var(--color-accent); }
+
+  .editor-split { padding-inline: clamp(12px, 2.5vw, 40px); }
+  .editor-column { --writing-gutter: max(0px, (100% - var(--reading-width)) / 2); }
+  .editor-header { padding-block: 12px; border-bottom: 1px solid var(--color-border); }
+  .editor-title-row { padding-top: clamp(16px, 4vh, 42px); }
+  .shell-toolbar.narrow { grid-template-columns: auto minmax(0, 1fr) auto; }
+
+  @media (width < 650px) {
+    .breadcrumbs, .new-note-label { display: none; }
+    .shell-toolbar { gap: 6px; padding-inline: 8px; }
+    .toolbar-actions { gap: 4px; }
+    .editor-header { gap: 2px; padding-block: 6px; }
+    .editor-action { padding-inline: 6px; }
+  }
+
+.detail-layer {display:contents}
+.detail-layer .editor-aside {animation:detail-slide 220ms var(--ease-arrive)}
+.detail-layer.leaving .editor-aside {animation:detail-out 220ms ease-in forwards}
+.pane-scrim {animation:shade-in 180ms ease-out}
+.detail-layer.leaving .pane-scrim {animation:shade-in 220ms ease-in reverse forwards}
+@keyframes shade-in {from{opacity:0}to{opacity:1}}
+@keyframes detail-slide {from{translate:100% 0}to{translate:0 0}}
+@keyframes detail-out {from{translate:0 0}to{translate:100% 0}}

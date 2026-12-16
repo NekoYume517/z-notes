@@ -14,7 +14,7 @@
  * against the real components in `../share/SharePanel.dom.test.ts`.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { posix, resolve } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -78,8 +78,8 @@ vi.mock('simple-mind-map/src/plugins/KeyboardNavigation.js', () => ({
 }));
 vi.mock('simple-mind-map/src/plugins/Select.js', () => ({ default: class SelectPlugin {} }));
 
-function readShellSource(): string {
-  const relativePath = 'src/lib/features/shell/AppShell.tsx';
+function readShellSource(file = 'AppShell.tsx'): string {
+  const relativePath = `src/lib/features/shell/${file}`;
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
     existsSync(resolve(candidate, relativePath)),
   );
@@ -89,7 +89,23 @@ function readShellSource(): string {
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
 
-const APP_SHELL_SOURCE = readShellSource() + readFileSync(resolve(process.cwd(),'src/lib/features/shell/AppShell.css'),'utf8');
+function readShellCss(file = 'AppShell.css'): string {
+  const source = readShellSource(file);
+  return source.replace(/@import\s+['"]([^'"]+)['"]\s*;?/g, (_match, target: string) =>
+    readShellCss(posix.join(posix.dirname(file), target)),
+  );
+}
+
+const SHELL_SOURCE_FILES = [
+  'AppShell.tsx',
+  'workspaceModel.ts',
+  'WorkspaceEditorPane.tsx',
+  'ShellTopBar.tsx',
+  'ShellOverlays.tsx',
+] as const;
+
+const APP_SHELL_SOURCE =
+  SHELL_SOURCE_FILES.map((file) => readShellSource(file)).join('\n') + readShellCss();
 
 function readNoteListSource(): string {
   const relativePath = 'src/lib/features/notelist/NoteList.tsx';

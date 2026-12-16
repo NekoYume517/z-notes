@@ -1,0 +1,290 @@
+import type { MouseEvent } from 'react';
+import type { TreeEntryDto } from '../../ipc/bindings';
+import type { NotesStore } from '../../stores/notes';
+import { tagsApi } from '../tags/tagsApi';
+import { buildCopyLink, menuNodeFromEntry, type ContextActionId } from './contextMenu';
+import { parseMoveTarget } from '../../components/promptDialog';
+import { dropNestedIds, noteIdsFrom, selectedEntries } from './batch';
+import { applyClick, clearSelection, selectOnly, selectedInOrder, type SelectionState } from './selection';
+import { nextFolderTitle } from './treeLogic';
+
+export interface ExplorerActionsHost {
+  store: NotesStore;
+  onfolder: (id: number) => void;
+  oncreate: (parent: number | null) => void;
+  onselectnote?: (noteId: number) => void;
+  onmutate?: () => void;
+  refresh: () => void;
+  askConfirm: (message: string, confirmLabel: string) => Promise<boolean>;
+  askMove: (moving: number[]) => Promise<string | null>;
+  askTag: (noteIds: number[]) => Promise<string | null>;
+  getSelection: () => SelectionState;
+  setSelection: (selection: SelectionState) => void;
+  getEditingId: () => number | null;
+  setEditingId: (editingId: number | null) => void;
+  getCollapsed: () => Set<number>;
+  toggle: (id: number) => void;
+  getVisibleIds: () => number[];
+  getBrowseMode: () => 'tree' | 'directory';
+  getMenu: () => { x: number; y: number; ids: number[] } | null;
+  setMenu: (menu: { x: number; y: number; ids: number[] } | null) => void;
+  getParentId: () => number | null;
+  startRename: (entry: TreeEntryDto) => void;
+  enterDirectory: (id: number) => void;
+}
+
+export interface ExplorerActions {
+  selectEntry: (entry: TreeEntryDto, event: MouseEvent) => void;
+  newFolderIn: (parent: number | null) => Promise<void>;
+  newFolder: () => Promise<void>;
+  moveIds: (ids: number[]) => Promise<void>;
+  deleteIds: (ids: number[]) => Promise<void>;
+  tagIds: (ids: number[]) => Promise<void>;
+  openMenu: (entry: TreeEntryDto, event: MouseEvent) => void;
+  handleMenuAction: (action: ContextActionId) => Promise<void>;
+}
+
+/** Row selection, creation, batch operations and the context menu. */
+export function createExplorerActions(host: ExplorerActionsHost): ExplorerActions {
+  const {
+    store,
+    onfolder,
+    oncreate,
+    onselectnote,
+    onmutate,
+    refresh,
+    askConfirm,
+    askMove,
+    askTag,
+  } = host;
+
+  function titleOf(id: number): string {
+    return store.tree.find((entry) => entry.node.id === id)?.node.title ?? '未命名';
+  }
+
+  function selectEntry(entry: TreeEntryDto, event: MouseEvent): void {
+    const mods = { ctrl: event.ctrlKey, meta: event.metaKey, shift: event.shiftKey };
+    const plain = !mods.ctrl && !mods.meta && !mods.shift;
+    let selection = host.getSelection();
+    const visibleIds = host.getVisibleIds();
+    selection = applyClick(selection, visibleIds, entry.node.id, mods);
+    host.setSelection(selection);
+    store.selectNode(entry.node.id);
+    const browseMode = host.getBrowseMode();
+    const collapsed = host.getCollapsed();
+    if (plain && entry.node.node_type === 'folder') {
+      if (browseMode === 'directory') {
+        host.enterDirectory(entry.node.id);
+        return;
+      }
+      if (collapsed.has(entry.node.id)) host.toggle(entry.node.id);
+      onfolder(entry.node.id);
+    }
+    if (plain && entry.node.node_type === 'note' && onselectnote) {
+      onselectnote(entry.node.id);
+    }
+  }
+
+  function openEntry(entry: TreeEntryDto): void {
+    if (entry.node.node_type === 'folder' && host.getBrowseMode() === 'directory') {
+      host.enterDirectory(entry.node.id);
+      return;
+    }
+    host.setSelection(selectOnly(entry.node.id));
+    store.selectNode(entry.node.id);
+    if (entry.node.node_type === 'folder') {
+      onfolder(entry.node.id);
+      if (host.getCollapsed().has(entry.node.id)) {
+        host.toggle(entry.node.id);
+      }
+    } else {
+      onselectnote?.(entry.node.id);
+    }
+  }
+
+  async function newFolderIn(parent: number | null): Promise<void> {
+    // File-manager flow: create the folder immediately with a default name
+    // and turn its row into the in-place rename input — no dialog.
+    const collapsed = host.getCollapsed();
+    if (parent != null && collapsed.has(parent)) host.toggle(parent);
+    const title = nextFolderTitle(store.tree, parent);
+    const folder = await store.createNode(parent, 'folder', title);
+    if (!folder) {
+      return;
+    }
+    let selection = host.getSelection();
+    selection = selectOnly(folder.id);
+    host.setSelection(selection);
+    let editingId = host.getEditingId();
+    editingId = folder.id;
+    host.setEditingId(editingId);
+    onmutate?.();
+    refresh();
+  }
+
+  function newFolder(): Promise<void> {
+    return newFolderIn(host.getParentId());
+  }
+
+  /** Move a batch of rows under `parentId` (`null` = root). */
+  async function performMove(ids: number[], parentId: number | null): Promise<void> {
+    // Drag ids include visible descendants for the preview; moving a root
+    // already carries its subtree, so only the top-most rows are moved.
+    for (const id of dropNestedIds(store.tree, ids)) {
+      const moved = await store.moveNode(id, parentId);
+      if (!moved) {
+        break;
+      }
+    }
+    onmutate?.();
+  }
+
+  /** Move the given rows, asking for a destination folder when more than one. */
+  async function moveIds(ids: number[]): Promise<void> {
+    const moving = dropNestedIds(store.tree, ids);
+    if (moving.length === 0) {
+      return;
+    }
+    const raw = await askMove(moving);
+    if (raw === null) {
+      return;
+    }
+    const target = parseMoveTarget(raw);
+    if (target === undefined) {
+      return;
+    }
+    await performMove(moving, target);
+    host.setSelection(clearSelection());
+  }
+
+  /** Soft-delete the given rows (into the vault trash), after confirming. */
+  async function deleteIds(ids: number[]): Promise<void> {
+    const roots = dropNestedIds(store.tree, ids);
+    if (roots.length === 0) {
+      return;
+    }
+    const message =
+      roots.length === 1
+        ? `删除「${titleOf(roots[0])}」及其所有子节点？它们会移入回收站。`
+        : `删除选中的 ${roots.length} 项？它们会移入回收站。`;
+    const ok = await askConfirm(message, '删除');
+    if (!ok) {
+      return;
+    }
+    for (const id of roots) {
+      await store.deleteNode(id);
+    }
+    host.setSelection(clearSelection());
+    onmutate?.();
+  }
+
+  /** Batch-add a tag to every selected note (folders are skipped). */
+  async function tagIds(ids: number[]): Promise<void> {
+    const noteIds = noteIdsFrom(selectedEntries(store.tree, new Set(ids)));
+    if (noteIds.length === 0) {
+      return;
+    }
+    const raw = await askTag(noteIds);
+    if (raw === null || raw.trim() === '') {
+      return;
+    }
+    const dbPath = store.dbPath;
+    if (!dbPath) {
+      return;
+    }
+    const tag = raw.trim();
+    for (const id of noteIds) {
+      await tagsApi.assignTag(dbPath, id, tag);
+    }
+    await store.reloadNotes();
+    store.revision += 1;
+    host.setSelection(clearSelection());
+    onmutate?.();
+  }
+
+  async function copyLink(entry: TreeEntryDto): Promise<void> {
+    const link = buildCopyLink(menuNodeFromEntry(entry));
+    if (!link) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(link);
+    } catch {
+      // Clipboard access can be denied; the menu action simply does nothing.
+    }
+  }
+
+  function openMenu(entry: TreeEntryDto, event: MouseEvent): void {
+    event.preventDefault();
+    let selection = host.getSelection();
+    if (!selection.selected.has(entry.node.id)) {
+      selection = selectOnly(entry.node.id);
+      host.setSelection(selection);
+      store.selectNode(entry.node.id);
+    }
+    const ids = selectedInOrder(host.getVisibleIds(), selection);
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    host.setMenu({
+      x: event.clientX || box.left,
+      y: event.clientY || box.bottom,
+      ids: ids.length > 0 ? ids : [entry.node.id],
+    });
+  }
+
+  async function handleMenuAction(action: ContextActionId): Promise<void> {
+    const menu = host.getMenu();
+    const ids = menu?.ids ?? [];
+    host.setMenu(null);
+    if (ids.length === 0) {
+      return;
+    }
+    const entry = store.tree.find((row) => row.node.id === ids[0]);
+    if (!entry) {
+      return;
+    }
+    switch (action) {
+      case 'open':
+        openEntry(entry);
+        break;
+      case 'rename':
+        host.startRename(entry);
+        break;
+      case 'new-note':
+        if (entry.node.node_type === 'folder') {
+          const collapsed = host.getCollapsed();
+          if (collapsed.has(entry.node.id)) host.toggle(entry.node.id);
+          oncreate(entry.node.id);
+          refresh();
+        }
+        break;
+      case 'new-folder':
+        if (entry.node.node_type === 'folder') {
+          await newFolderIn(entry.node.id);
+        }
+        break;
+      case 'move':
+        await moveIds(ids);
+        break;
+      case 'delete':
+        await deleteIds(ids);
+        break;
+      case 'copy-link':
+        await copyLink(entry);
+        break;
+      case 'tag':
+        await tagIds(ids);
+        break;
+    }
+  }
+
+  return {
+    selectEntry,
+    newFolderIn,
+    newFolder,
+    moveIds,
+    deleteIds,
+    tagIds,
+    openMenu,
+    handleMenuAction,
+  };
+}

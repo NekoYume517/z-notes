@@ -1,0 +1,95 @@
+  /* N77: close/switch guard dialog. Mirrors the N62 dialog surface (tokens
+     only, no native window.confirm) so it reads as the same system. */
+  .close-dialog-layer {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    display: grid;
+    place-items: center;
+    padding: var(--space-4);
+  }
+
+  .close-dialog-scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    backdrop-filter: blur(var(--glass-blur));
+  }
+
+  .close-dialog {
+    position: relative;
+    width: min(420px, 100%);
+    padding: var(--space-4);
+    border: var(--border-width) solid var(--color-border-strong);
+    border-radius: var(--radius-card);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-md);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+  }
+
+  .close-dialog-title {
+    margin: 0 0 var(--space-2);
+    font-size: var(--text-lg);
+    font-weight: var(--weight-semibold);
+    line-height: var(--line-tight);
+  }
+
+  .close-dialog-prompt {
+    margin: 0 0 var(--space-3);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+  .close-dialog-actions {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .close-dialog-button {
+    min-height: var(--control-height-md);
+    padding: 0 var(--space-3);
+    border: var(--border-width) solid var(--color-border-strong);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-family: inherit;
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .close-dialog-button:hover {
+    background: var(--color-surface-muted);
+  }
+
+  .close-dialog-button[data-choice='keep-local'] {
+    border-color: var(--color-accent);
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
+    font-weight: var(--weight-medium);
+  }
+
+  .close-dialog-button[data-choice='keep-local']:hover {
+    border-color: var(--color-accent-hover);
+    background: var(--color-accent-hover);
+  }
+
+  /* N64: the destructive confirmation reads as destructive. */
+  .close-dialog-button[data-choice='abandon'] {
+    border-color: var(--color-danger);
+    color: var(--color-danger);
+  }
+
+  .close-dialog-button[data-choice='abandon']:is(:hover, :active) {
+    border-color: var(--color-danger);
+    background: var(--color-danger-soft);
+    color: var(--color-danger);
+  }
+
+  .close-dialog-button:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }

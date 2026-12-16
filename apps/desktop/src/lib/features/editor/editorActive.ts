@@ -1,0 +1,50 @@
+/**
+ * Active-mark snapshot helpers for the format toolbar, floating toolbar and
+ * context menu. Pure reads over the current ProseMirror editor state.
+ */
+import type { EditorState } from 'prosemirror-state';
+import { editorSchema } from './schema';
+import { isSelectionInLink } from './commands/marks';
+
+export function markActive(
+  state: EditorState,
+  name: 'strong' | 'em' | 'strike' | 'code',
+): boolean {
+  const selection = state.selection;
+  const type = editorSchema.marks[name];
+  if (selection.empty) {
+    return type.isInSet(state.storedMarks ?? selection.$from.marks()) != null;
+  }
+  return state.doc.rangeHasMark(selection.from, selection.to, type);
+}
+
+function inNode(state: EditorState, name: string): boolean {
+  const from = state.selection.$from;
+  for (let depth = from.depth; depth > 0; depth -= 1) {
+    if (from.node(depth).type === editorSchema.nodes[name]) return true;
+  }
+  return false;
+}
+
+function headingActive(state: EditorState, level: number): boolean {
+  const from = state.selection.$from;
+  return from.parent.type === editorSchema.nodes.heading && Number(from.parent.attrs.level) === level;
+}
+
+export function computeActiveState(state: EditorState): Record<string, boolean> {
+  return {
+    bold: markActive(state, 'strong'),
+    italic: markActive(state, 'em'),
+    strike: markActive(state, 'strike'),
+    code: markActive(state, 'code'),
+    link: isSelectionInLink(state, editorSchema),
+    h1: headingActive(state, 1),
+    h2: headingActive(state, 2),
+    h3: headingActive(state, 3),
+    blockquote: inNode(state, 'blockquote'),
+    bullet: inNode(state, 'bullet_list'),
+    ordered: inNode(state, 'ordered_list'),
+    task: inNode(state, 'task_list'),
+    codeblock: inNode(state, 'code_block'),
+  };
+}

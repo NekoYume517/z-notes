@@ -271,4 +271,5 @@
 ## 验收记录
 
 - 自动化检查：以最近一次提交后的全量测试为准（当前 140 个测试文件 / 2218 个用例与类型检查通过），网页端类型检查 / 测试 / 构建体积门禁均通过。
+- 代码结构整理（2026-12-16，纯重构，界面与行为不变）：`AppShell.tsx`（2626→2212 行）拆出 `workspaceModel.ts`、`WorkspaceEditorPane.tsx`、`ShellTopBar.tsx`、`ShellOverlays.tsx`；`AppShell.css` 拆为 9 个主题分区（`features/shell/styles/`）并删除 74 条已无 DOM 对应的旧样式规则；`Editor.tsx`（3213→2486 行）拆出 `EditorToolbar.tsx`、`EditorOverlays.tsx`、`toolbarConfig.ts`、`editorCommands.ts`、`editorActive.ts`、`editorViewOps.ts`、`editorAttachments.ts`；`ExplorerTree.tsx`（1338→530 行）拆出 `explorerDrag.ts`、`explorerActions.ts`、`treeKeyboard.ts`、`ExplorerRow.tsx`、`ExplorerHeader.tsx`、`ExplorerEmpty.tsx`、`ExplorerRootDrop.tsx`、`browseMode.ts`。真实应用对首页、浏览（目录树/文件管理）、搜索、回收站、设置、编辑器浅/深色、隐藏中间栏 9 个状态做重构前后对比：页面结构快照除构建时间外逐字一致，截图逐像素一致（仅编辑器浅色标题一处 20×20px 文字抗锯齿差异）；另验证输入、自定义右键菜单与格式工具栏正常。
 - 视觉截图（1920 / 1200 / 390、空态、长文、设置、深色、分享页）与选择器面板动效在真实运行版本中验证后补录。

@@ -1,0 +1,280 @@
+  .editor-split {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+  }
+
+  .editor-column {
+    position: relative; /* anchor for the reading-width grips */
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    flex-direction: column;
+  }
+
+  .editor-header {
+    position: relative; /* keeps its buttons above the width grips */
+    z-index: 2;
+    display: flex;
+    flex: none;
+    /* Docked toolbar + "…" menu always share one line; when the pane narrows
+       the toolbar shrinks and moves tools into "更多" instead of wrapping. */
+    flex-wrap: nowrap;
+    width: min(100%, var(--reading-width));
+    min-height: var(--control-height-md);
+    align-items: center;
+    gap: var(--space-1);
+    margin-inline: auto;
+    padding: var(--space-3) 0 0;
+    border-bottom: 0;
+    background: transparent;
+  }
+
+  .editor-title-row {
+    display: flex;
+    flex: none;
+    width: min(100%, var(--reading-width));
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    margin-inline: auto;
+    padding: var(--space-3) 0 var(--space-2);
+  }
+
+  .online-chip {
+    flex: 0 0 auto;
+    max-width: 45%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-pill);
+    color: var(--color-text-muted);
+    background: var(--color-surface-muted);
+    font-size: var(--text-sm);
+  }
+
+  .editor-title {
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+    padding: 2px 0;
+    overflow: hidden;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-2xl);
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-fast) var(--ease-standard);
+  }
+
+  .editor-title:hover {
+    background: var(--color-bg-sidebar);
+  }
+
+  .editor-title:focus {
+    background: var(--color-surface);
+    box-shadow: inset 0 -1px 0 var(--color-border-strong);
+    outline: none;
+  }
+
+  .editor-title::selection {
+    background: var(--color-accent-soft);
+    color: var(--color-text);
+  }
+
+  /* N85: the share popover is anchored to the last action; on a narrow pane it
+     must stay inside the viewport (width is capped in ShareButton). */
+.editor-header .share-entry,.whiteboard-header .share-entry {
+    flex: none;
+  }
+
+  /* Host for the rich editor's format toolbar, now rendered above the title
+     row. It fills the header left of the "…" menu and stays in place (empty)
+     in source / mind map views so the menu remains right-aligned. */
+  .editor-header-toolbar-slot {
+    display: flex;
+    flex: 1 1 0%;
+    min-width: 0;
+    align-items: center;
+    min-height: var(--control-height-md);
+  }
+
+  /* Docked default: a compact floating card aligned with the reading column,
+     with the grip handle on the left. It no longer stretches across the header
+     or draws its own bottom divider; the header keeps the single divider. */
+  .editor-header-toolbar-slot .znote-toolbar-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    padding: 3px 4px 3px 2px;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: 12px;
+    background: var(--color-surface);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .editor-header-toolbar-slot .znote-toolbar-wrap.floating {
+    max-width: none;
+    box-shadow: var(--shadow-popover);
+  }
+
+  .editor-header-toolbar-slot .znote-toolbar-wrap.vertical {
+    padding: 1px 3px;
+    max-width: none;
+  }
+
+  .editor-header-toolbar-slot .znote-toolbar {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0;
+    border-bottom: 0;
+    background: transparent;
+  }
+
+  .editor-action {
+    display: inline-flex;
+    flex: none;
+    height: 30px;
+    align-items: center;
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
+  }
+
+  .editor-action:hover {
+    background: var(--color-surface-muted);
+    color: var(--color-text);
+  }
+
+  .editor-action[aria-pressed='true'] {
+    border-color: transparent;
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .editor-action:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .editor-action:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .save-banner {
+    flex: none;
+    padding: var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface-muted);
+    font-size: var(--text-sm);
+  }
+
+  .save-banner p {
+    margin: 0 0 var(--space-1);
+  }
+
+  .save-banner.conflict {
+    border-left: 3px solid var(--color-warning);
+  }
+
+  .save-banner.error {
+    border-left: 3px solid var(--color-danger);
+    color: var(--color-danger);
+  }
+
+  /* N64: a permanent failure needs an explanation, not just the error text. */
+  .save-outlet-hint {
+    color: var(--color-text);
+  }
+
+  .save-actions {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .save-actions button {
+    min-height: var(--control-height-sm);
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+  }
+
+  .save-actions .save-abandon {
+    border-color: var(--color-danger);
+    color: var(--color-danger);
+  }
+
+  .save-actions .save-abandon:is(:hover, :active) {
+    background: var(--color-danger-soft);
+    color: var(--color-danger);
+  }
+
+  .save-actions button:hover {
+    background: var(--color-surface-muted);
+  }
+
+  .save-actions button:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .editor-warning {
+    flex: none;
+    margin: 0;
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-surface-muted);
+    color: var(--color-danger);
+    font-size: var(--text-xs);
+  }
+
+  /* Single scroll container for the editor: title row, created-at row, save
+     banners and the body scroll together, so the title scrolls away with the
+     note instead of staying pinned. The header (toolbar + "…") stays fixed. */
+  .editor-scroll {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    flex-direction: column;
+    overflow-y: auto;
+    padding-inline: var(--writing-gutter);
+    scrollbar-gutter: stable;
+  }
+
+  .editor-body {
+    display: flex;
+    flex: 1 0 auto;
+    min-height: 0;
+    overflow: visible;
+  }
+
+.editor-body > * {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }
+

@@ -25,7 +25,11 @@ function read(path: string): string {
   return readFileSync(path, 'utf8');
 }
 
-const editorSource = read(resolve(here, '../Editor.tsx'));
+const editorSource = [
+  read(resolve(here, '../Editor.tsx')),
+  read(resolve(here, '../EditorOverlays.tsx')),
+  read(resolve(here, '../editorAttachments.ts')),
+].join('\n');
 
 describe('editor event wiring', () => {
   it('binds paste and drop to the import pipeline', () => {

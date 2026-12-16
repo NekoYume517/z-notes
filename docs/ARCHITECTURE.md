@@ -494,19 +494,20 @@ z-notes/
 │  │  ├─ src/
 │  │  │  ├─ main.ts
 │  │  │  ├─ lib/
-│  │  │  │  ├─ ipc/              # bindings.ts（生成）+ client.ts
-│  │  │  │  ├─ stores/           # runes 状态
-│  │  │  │  ├─ design/           # tokens.css、primitives
+│  │  │  │  ├─ ipc/              # bindings.ts（后端生成）+ 类型封装
+│  │  │  │  ├─ stores/           # ExternalStore：notes / layout / settings 等
+│  │  │  │  ├─ design/           # tokens.css、Glyph 图标、皮肤
 │  │  │  │  └─ features/
-│  │  │  │     ├─ shell/         # 三栏、splitter、快捷键
-│  │  │  │     ├─ explorer/      # 文件夹树 / 标签树
-│  │  │  │     ├─ notelist/      # 虚拟列表
-│  │  │  │     ├─ editor/        # PM schema、NodeView、serializer
-│  │  │  │     ├─ search/
+│  │  │  │     ├─ shell/         # 三栏外壳：AppShell 状态编排 + workspaceModel / WorkspaceEditorPane / ShellTopBar / ShellOverlays；styles/ 下 9 个 CSS 分区由 AppShell.css 统一 @import
+│  │  │  │     ├─ explorer/      # 浏览页：ExplorerTree 状态协调 + explorerDrag / explorerActions / treeKeyboard + Row/Header/Empty/RootDrop 组件 + browseMode
+│  │  │  │     ├─ editor/        # ProseMirror 编辑：Editor 会话核心 + EditorToolbar / EditorOverlays / toolbarConfig / editorCommands / editorViewOps / editorActive / editorAttachments（source/ 与 optional/ 走懒加载）
+│  │  │  │     ├─ search/        # 搜索页与搜索逻辑
 │  │  │  │     ├─ palette/       # 命令面板 / 快速切换
-│  │  │  │     ├─ mindmap/
-│  │  │  │     └─ settings/
-│  │  │  └─ styles/
+│  │  │  │     ├─ settings/      # 设置各分区
+│  │  │  │     ├─ trash/         # 回收站
+│  │  │  │     ├─ share/ sync/ collab/  # 分享、同步、协作
+│  │  │  │     └─ …              # 其余按功能分目录（tags / links / export / attachments / capture 等）
+│  │  │  └─ styles/              # global.css（导入 tokens.css 与 motion.css）、motion.css
 │  │  └─ src-tauri/
 │  │     ├─ Cargo.toml
 │  │     ├─ tauri.conf.json

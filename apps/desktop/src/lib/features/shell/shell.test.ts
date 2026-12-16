@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { posix, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -684,7 +684,23 @@ function readShellSource(file = 'AppShell.tsx'): string {
   return readFileSync(resolve(base, relativePath), 'utf8');
 }
 
-const APP_SHELL_SOURCE = readShellSource() + readShellSource('AppShell.css');
+function readShellCss(file = 'AppShell.css'): string {
+  const source = readShellSource(file);
+  return source.replace(/@import\s+['"]([^'"]+)['"]\s*;?/g, (_match, target: string) =>
+    readShellCss(posix.join(posix.dirname(file), target)),
+  );
+}
+
+const SHELL_SOURCE_FILES = [
+  'AppShell.tsx',
+  'workspaceModel.ts',
+  'WorkspaceEditorPane.tsx',
+  'ShellTopBar.tsx',
+  'ShellOverlays.tsx',
+] as const;
+
+const APP_SHELL_SOURCE =
+  SHELL_SOURCE_FILES.map((file) => readShellSource(file)).join('\n') + readShellCss();
 const NAV_SOURCE = readShellSource('WorkspaceNav.tsx');
 
 /** Return the declaration block body of the first rule whose selector matches. */

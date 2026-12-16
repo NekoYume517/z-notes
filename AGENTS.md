@@ -47,6 +47,14 @@
 7. 首页页签的编辑器状态独立：在浏览打开编辑器后切到首页，仍是全宽欢迎页；切回浏览编辑器仍是展开的。
 8. 回收站筛选词在切到浏览删除一条再切回时保留且列表刷新；设置页签切到「编辑」再切走切回仍停在「编辑」。
 
+## 1.6 代码结构整理（2026-12-16，纯结构重构，界面与行为不变）
+
+三个超大文件按职责拆分，所有对外行为、DOM 结构、className、文案与样式规则保持一致：
+
+- **外壳（`features/shell/`）**：`AppShell.tsx`（2626→2212 行）只保留状态编排与业务逻辑；`workspaceModel.ts`（常量/类型/详情偏好存储）、`WorkspaceEditorPane.tsx`（编辑器面板 + 详情面板 + 分享弹层 + 错误页，显式 props）、`ShellTopBar.tsx`（顶栏与面包屑）、`ShellOverlays.tsx`（提示条/新建/导入导出/关闭确认弹窗）。`AppShell.css` 只剩 `@import`，样式按主题拆到 `styles/` 下 9 个分区（`topbar / navigation / whiteboard / editor-pane / detail-panel / editor-states / dialogs / responsive / workspace`），保留原规则顺序，删除了 74 条已不匹配任何 DOM 的旧布局规则；`shell.test.ts` / `shell.dom.test.ts` 的源码读取辅助会按稳定顺序拼接这些 shell 文件并递归内联 CSS `@import`。
+- **编辑器（`features/editor/`）**：`Editor.tsx`（3213→2486 行）保留 `createEditorSession` 核心状态机与编辑/协作/工具栏拖拽逻辑；拆出 `EditorToolbar.tsx`（格式工具栏 JSX）、`toolbarConfig.ts`（分组/权重/溢出规划）、`EditorOverlays.tsx`（大文档与导入提示、链接/标签补全菜单、悬停卡片）、`editorCommands.ts`（右键/浮动条命令分发与状态）、`editorActive.ts`（激活态快照）、`editorViewOps.ts`（滚动/选区/文本插入/远程光标与悬停定位）、`editorAttachments.ts`（附件导入与落点）。`nodeviews/wiring.test.ts` 的源码读取拼接 `Editor.tsx` + `EditorOverlays.tsx` + `editorAttachments.ts`。
+- **资源浏览器（`features/explorer/`）**：`ExplorerTree.tsx`（1338→530 行）只保留状态编排与渲染协调；`explorerDrag.ts`（拖拽状态机/自动滚动/投放规划）、`explorerActions.ts`（选择/新建/移动/删除/标签/复制链接/菜单动作）、`treeKeyboard.ts`（键盘导航）、`ExplorerRow.tsx`、`ExplorerHeader.tsx`、`ExplorerEmpty.tsx`、`ExplorerRootDrop.tsx`、`browseMode.ts`（浏览模式持久化）。`ExplorerTree.test.ts` 的源码拼接列表已包含全部新模块。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

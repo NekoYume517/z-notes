@@ -1,23 +1,14 @@
 import {
-  Fragment,
   useId,
   useState,
   useLayoutEffect,
   useReducer,
   useMemo,
   useRef,
-  type CSSProperties,
   type KeyboardEvent as ReactKey,
 } from 'react';
 import { useStore } from '../../stores/externalStore';
-import Glyph from '../../design/Glyph';
 import './AppShell.css';
-// Editor header overflow menu + the reading-column width grips (N97). Both
-// are small standalone components so their interaction can be unit-tested
-// without booting the whole Tauri shell.
-import EditorActionsMenu from './EditorActionsMenu';
-import CreatedAtField from './CreatedAtField';
-import ReadingWidthHandles from './ReadingWidthHandles';
 import {
   readReadingPreferences,
   readingStorage,
@@ -28,7 +19,6 @@ import {
   COLLAB_IDENTITY_CHECK_MS,
   collabRoomFor,
   shareEntryAvailability,
-  CLOSE_PAUSED_PROMPT,
   type CloseChoice,
   CLOSE_PAUSED_ACTIONS,
   type CloseChoiceHandlers,
@@ -36,10 +26,6 @@ import {
   type SaveFailureKind,
   saveFailureKind,
   saveFailureMessage,
-  PERMANENT_SAVE_PROMPT,
-  PERMANENT_CLOSE_PROMPT,
-  ABANDON_SAVE_ACTIONS,
-  ABANDON_SAVE_CONFIRM_PROMPT,
   confirmAbandonSave,
 } from './sessionGuards';
 export * from './sessionGuards';
@@ -47,7 +33,6 @@ import type { EditorHandle } from '../editor/host';
 import type { Node as PMNode } from 'prosemirror-model';
 
 import WorkspaceNav, { type WorkspaceTab } from './WorkspaceNav';
-import AvatarStack from '../../components/AvatarStack';
 import { Splitter } from './PaneControls';
 function motionDuration() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 220;
@@ -60,14 +45,11 @@ import ExplorerTree from '../explorer/ExplorerTree';
 import TrashPanel from '../trash/TrashPanel';
 import { createTrashApi } from '../trash/trashApi';
 import { installCommandPalette, type PaletteController } from '../palette';
-import TransferDialog from '../export/TransferDialog';
 import type { TransferKind } from '../export/transfer';
 import { openExternal } from './openExternal';
 import { CommandRegistry, createDefaultCommands } from '../../commands/registry';
 import {
   AutosaveConflictError,
-  CONFLICT_ACTIONS,
-  CONFLICT_PROMPT,
   createAutosave,
   createTauriAutosaveBackend,
   initialSaveState,
@@ -83,10 +65,8 @@ import type { NodeDto, NoteDto, SearchHitDto, SyncStatusDto } from '../../ipc/bi
 // Account and background sync stay active independently of settings.
 import { AccountSync } from '../sync/accountSync';
 import { syncApi } from '../sync/syncApi';
-import CreateNote from '../notetypes/CreateNote';
-// N85: the share entry and the doc-id rule it needs. The panel itself keeps
-// all server I/O; the shell only decides whether the entry is usable.
-import { ShareButton } from '../share/SharePanel';
+// N85: the doc-id rule the share entry uses. The panel itself keeps all
+// server I/O; the shell only decides whether the entry is usable.
 import { docIdForNote } from '../share/shareModel';
 import type { PublishNoteResult } from '../share/shareModel';
 // N86: the editor joins a collaboration room for the open note. The shell
@@ -103,66 +83,21 @@ import { classifyDoc, measureDoc, type DocSize, type LargeDocLevel } from '../ed
 // persisted editor timings it controls.
 import SettingsPage from '../settings/SettingsPage';
 import { SettingsStore } from '../../stores/settings';
-
-const TAB_LABELS: Record<WorkspaceTab, string> = {
-  home: '首页',
-  browse: '浏览',
-  search: '搜索',
-  trash: '回收站',
-  settings: '设置',
-};
-function isContentTab(tab: WorkspaceTab): boolean {
-  return tab === 'home' || tab === 'browse' || tab === 'search';
-}
-type EditorHostModule = typeof import('../editor/host');
-// Type-only derivations keep the shell free of static source/outline imports
-// (the lazy-entry tests treat even a type import as a coupling).
-type OutlineItem = ReturnType<EditorHostModule['outlineOf']>[number];
-type WordCount = ReturnType<EditorHostModule['countDocument']>;
-type DetailTab = 'outline' | 'backlinks' | 'tags';
-const DETAIL_STORAGE_KEY = 'znotes.layout.detail';
-/** Below this viewport width the detail drawer starts collapsed. */
-const DETAIL_TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
-  { id: 'outline', label: '大纲' },
-  { id: 'backlinks', label: '反链' },
-  { id: 'tags', label: '标签' },
-];
-
-interface DetailPreference {
-  collapsed: boolean;
-}
-
-function readDetailPreference(): DetailPreference | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(DETAIL_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const collapsed = (parsed as Record<string, unknown>).collapsed;
-    return typeof collapsed === 'boolean' ? { collapsed } : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeDetailPreference(collapsed: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(DETAIL_STORAGE_KEY, JSON.stringify({ collapsed }));
-  } catch {
-    // Storage may be unavailable; the in-memory state still applies.
-  }
-}
-
-const EMPTY_COUNT: WordCount = {
-  characters: 0,
-  words: 0,
-  cjkCharacters: 0,
-  latinWords: 0,
-  codeCharacters: 0,
-  codeWords: 0,
-};
+import WorkspaceEditorPane, { VaultErrorPage } from './WorkspaceEditorPane';
+import ShellTopBar from './ShellTopBar';
+import ShellOverlays from './ShellOverlays';
+import {
+  DETAIL_TABS,
+  EMPTY_COUNT,
+  TAB_LABELS,
+  isContentTab,
+  readDetailPreference,
+  writeDetailPreference,
+  type DetailTab,
+  type EditorHostModule,
+  type OutlineItem,
+  type SyncDocUpdatePayload,
+} from './workspaceModel';
 
 function createWorkspace(shellId: string, publish: () => void) {
   const layout = new LayoutStore();
@@ -244,6 +179,15 @@ function createWorkspace(shellId: string, publish: () => void) {
   let closeDialog: { reason: 'conflict' | 'error'; resolve: (choice: CloseChoice) => void } | null = null;
   let lastSaveFailureKind: SaveFailureKind | null = null;
   let abandonDialog = false;
+  const abandonDialogControl = {
+    get abandonDialog() {
+      return abandonDialog;
+    },
+    set abandonDialog(open: boolean) {
+      abandonDialog = open;
+      publish();
+    },
+  };
   const closeDialogTitleId = `${shellId}-close-title`;
   const abandonDialogTitleId = `${shellId}-abandon-title`;
   function tick() {
@@ -1530,10 +1474,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (previous !== null) releaseDocumentInSyncHost(previous);
     if (docId !== null) watchDocumentInSyncHost(docId);
   }
-  interface SyncDocUpdatePayload {
-    doc_id: string;
-    note_id: number | null;
-  }
 
   /**
    * Read the current sync state once, so the share entry knows whether a
@@ -1697,6 +1637,18 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
   let titleDraft = '',
     titleEditing = false;
+  function setShareOpenNote(noteId: number | null): void {
+    shareOpenNoteId = noteId;
+    publish();
+  }
+  function handleTitleFocus(value: string): void {
+    titleEditing = true;
+    titleDraft = value;
+  }
+  function handleTitleChange(value: string): void {
+    titleDraft = value;
+    publish();
+  }
   async function commitTitle(): Promise<void> {
     titleEditing = false;
     publish();
@@ -1912,9 +1864,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     };
   }
 
-  function focusGuard(node: HTMLDivElement | null) {
-    node?.focus();
-  }
   function useWorkspaceView() {
     useStore(notes);
     useStore(settings);
@@ -1984,27 +1933,27 @@ function createWorkspace(shellId: string, publish: () => void) {
       currentDoc !== null && openedDoc !== null && currentDoc === openedDoc ? openedMarkdown : undefined;
     const heading = TAB_LABELS[activeTab];
     const people = editorRef?.onlinePeople();
-    // N97: in the editor the "…" menu owns the trigger, so ShareButton only    // N97: the "…" menu owns the trigger, so ShareButton only renders its
-    // dialog here.
-    const sharePopover = activeNote && (
-      <ShareButton
-        key={activeNote.node.id}
-        docId={docIdForNote(activeNote.node.id)}
-        noteTitle={activeNote.node.title || ''}
-        serverUrl={shareAvailability.serverUrl}
-        accessToken={collabIdentity?.token ?? ''}
-        ensurePublished={publishNoteBeforeShare}
-        retrySync={retryShareSync}
-        disabled={!shareAvailability.available}
-        disabledReason={shareAvailability.reason}
-        showTrigger={false}
-        open={shareOpenNoteId === activeNote.node.id}
-        onOpenChange={(next) => {
-          shareOpenNoteId = next ? activeNote.node.id : null;
-          publish();
-        }}
-      />
-    );
+    const sourceMode =
+      activeNote && currentDoc ? (
+        SourceModeComponent ? (
+          <SourceModeComponent
+            ref={bindSource}
+            doc={currentDoc}
+            ariaLabel={activeNote.node.title || '笔记'}
+            initialSource={huge}
+            initialMarkdown={huge ? largeDocMarkdown : undefined}
+            originalMarkdown={huge ? undefined : sourceOriginalMarkdown}
+            largeDoc={huge ? { noteId: activeNote.node.id, size: docSize } : null}
+            onDocChange={handleSourceDocChange}
+            onDraftChange={handleSourceDraftChange}
+            onModeChange={handleSourceModeChange}
+            onBeforeExit={saveSourceDraftBeforeExit}
+            rich={false}
+          />
+        ) : (
+          sourceView && <p className="editor-empty">{lazyError || '正在打开源码…'}</p>
+        )
+      ) : null;
     function cancelDialog() {
       if (closeDialog) settleCloseChoice('cancel');
       else {
@@ -2013,491 +1962,61 @@ function createWorkspace(shellId: string, publish: () => void) {
       }
     }
     const dialogId = closeDialog ? closeDialogTitleId : abandonDialogTitleId;
-    const detail = (
-      <>
-        <button className="detail-scrim pane-scrim" aria-label="关闭详情" onClick={toggleDetail} />
-        <aside className="editor-aside" id={detailId} aria-label="详情栏">
-          <div className="detail-tabs" role="tablist" aria-label="详情面板">
-            {DETAIL_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                role="tab"
-                className="detail-tab"
-                id={`${detailId}-tab-${tab.id}`}
-                aria-selected={detailTab === tab.id}
-                aria-controls={`${detailId}-panel`}
-                tabIndex={detailTab === tab.id ? 0 : -1}
-                onClick={() => selectDetailTab(tab.id)}
-                onKeyDown={(e) => handleDetailTabKeydown(e.nativeEvent)}
-              >
-                <span>{tab.label}</span>
-                {tab.id === 'tags' && tagFilterIds !== null && (
-                  <span className="tab-badge" aria-label={tagFilterIds.length + ' 条匹配'}>
-                    {tagFilterIds.length}
-                  </span>
-                )}
-              </button>
-            ))}
-            <button className="detail-tab" aria-label="关闭详情" onClick={toggleDetail}>
-              ×
-            </button>
-          </div>
-          <div
-            className="detail-body"
-            id={`${detailId}-panel`}
-            role="tabpanel"
-            aria-labelledby={`${detailId}-tab-${detailTab}`}
-            tabIndex={0}
-          >
-            {detailTab === 'outline'
-              ? OutlinePanelComponent && (
-                  <OutlinePanelComponent items={outlineItems} onselect={jumpToHeading} />
-                )
-              : dbPath &&
-                activeNote &&
-                (detailTab === 'backlinks'
-                  ? BacklinksPanelComponent && (
-                      <BacklinksPanelComponent
-                        dbPath={dbPath}
-                        noteId={activeNote.node.id}
-                        onopen={openNoteById}
-                      />
-                    )
-                  : TagsPanelComponent && (
-                      <TagsPanelComponent
-                        dbPath={dbPath}
-                        noteId={activeNote.node.id}
-                        onfilter={handleTagFilter}
-                      />
-                    ))}
-          </div>
-          {WordCountComponent && (
-            <div className="editor-count">
-              <WordCountComponent count={wordCount} />
-            </div>
-          )}
-        </aside>
-      </>
-    );
-    function vaultErrorPage() {
-      return (
-        <div className="vault-error" role="alert">
-          <h2>无法打开笔记库</h2>
-          <p>{initError}</p>
-          <label className="vault-path-field">
-            笔记库路径
-            <input
-              value={vaultPathInput}
-              onChange={(e) => {
-                vaultPathInput = e.target.value;
-                publish();
-              }}
-              placeholder="例如 D:\Notes"
-            />
-          </label>
-          <div className="vault-actions">
-            <button onClick={() => void bootstrapVault(vaultPathInput.trim() || null)}>打开笔记库</button>
-            <button onClick={() => void bootstrapVault(null)}>重试</button>
-          </div>
-        </div>
-      );
-    }
-
-    function editorPane() {
-      if (!activeNote || !currentDoc) {
-        if (lazyError) {
-          return (
-            <p className="editor-empty" role="alert">
-              {lazyError}
-              {activeNote && (
-                <button className="editor-retry" onClick={retryOpenNote}>
-                  重试打开
-                </button>
-              )}
-            </p>
-          );
-        }
-        if (initState === 'loading' || activeNote) {
-          return <p className="editor-empty">正在加载…</p>;
-        }
-        const homeEmpty = activeTab === 'home';
-        return (
-          <div className="editor-placeholder">
-            <span className="editor-placeholder-mark" aria-hidden="true">
-              <Glyph name={homeEmpty ? 'file' : activeTab === 'search' ? 'search' : 'folder'} size={22} />
-            </span>
-            <h2>
-              {homeEmpty
-                ? '选择一篇最近编辑的笔记'
-                : activeTab === 'search'
-                  ? '从搜索结果打开笔记'
-                  : '选择一篇笔记开始编辑'}
-            </h2>
-            <p>
-              {homeEmpty
-                ? '左侧按最近修改时间列出了所有笔记，点击任意一篇就会在这里打开；也可以直接新建。'
-                : activeTab === 'search'
-                  ? '在左侧搜索并点击结果，笔记会显示在这里。'
-                  : '在左侧完整目录树或文件管理视图中点击一篇笔记，就会显示在这里。'}
-            </p>
-            <button type="button" className="editor-retry" onClick={() => newNote(null)}>
-              <Glyph name="plus" size={15} />
-              新建笔记
-            </button>
-          </div>
-        );
-      }
-      return (
-                <div className="editor-split">
-          <div
-            className="editor-column"
-            ref={editorColumnRef}
-            style={
-              {
-                // Full width lets the existing min(100%, …) rules resolve to
-                // the pane width and the gutter calc to 0px.
-                '--reading-width': readingFullWidth ? '100%' : `${readingWidth}px`,
-              } as CSSProperties
-            }
-          >
-            {/* N97: source / detail / share / full width live in the "…"
-                menu. The left-hand note-type chip and save-status chip were
-                removed at the product owner's request; the conflict banner
-                below still surfaces anything that needs attention. */}
-            <div className="editor-header" role="toolbar" aria-label="编辑器工具栏">
-              <div
-                className="editor-header-toolbar-slot"
-                // The setter is stable; an inline arrow ref would detach and
-                // reattach on every render and churn the portal target.
-                ref={setToolbarSlot}
-              />
-              <EditorActionsMenu
-                sourceView={sourceView}
-                sourceTitle={sourceView ? '返回富文本编辑' : '查看 Markdown 源码'}
-                detailOpen={!detailCollapsed}
-                shareDisabled={!shareAvailability.available}
-                shareDisabledReason={shareAvailability.reason}
-                fullWidth={readingFullWidth}
-                onToggleSource={() => void toggleSourceView()}
-                onToggleDetail={toggleDetail}
-                onOpenShare={() => {
-                  shareOpenNoteId = activeNote.node.id;
-                  publish();
-                }}
-                onToggleFullWidth={toggleReadingFullWidth}
-              />
-              <button
-                type="button"
-                className="editor-action editor-close"
-                aria-label="关闭编辑器"
-                title="关闭编辑器"
-                onClick={() => void closeEditor()}
-              >
-                <Glyph name="close" size={16} />
-              </button>
-            </div>
-            {/* Only the normal rich-text view gets width grips: source mode is
-                a separate layout and grips are hidden below 900px / in
-                full-width mode. */}
-            {!sourceView && !readingFullWidth && !narrow && (
-              <ReadingWidthHandles
-                width={readingWidth}
-                column={editorColumnRef}
-                onCommit={commitReadingWidth}
-              />
-            )}
-            {/* Title, created-at row and body share one scroll container so the
-                title scrolls away with the note instead of staying pinned.
-                Keyed by the editor session so switching notes starts at the top. */}
-            <div className="editor-scroll" key={editorSessionKey}>
-            <div className="editor-title-row">
-              <input
-                key={activeNote.node.id}
-                className="editor-title"
-                aria-label="笔记标题"
-                spellCheck={false}
-                title={activeNote.node.title || '未命名'}
-                value={titleEditing ? titleDraft : activeNote.node.title}
-                onFocus={(e) => {
-                  titleEditing = true;
-                  titleDraft = e.target.value;
-                }}
-                onChange={(e) => {
-                  titleDraft = e.target.value;
-                  publish();
-                }}
-                onBlur={() => void commitTitle()}
-                onKeyDown={handleTitleKeydown}
-              />
-              {!sourceView && people && (
-                <span className="online-chip" role="status" title={people}>
-                  {people}
-                </span>
-              )}
-            </div>
-            <CreatedAtField
-              key={activeNote.node.id}
-              value={activeNote.node.created_at}
-              onChange={(iso) => notes.setCreatedAt(activeNote.node.id, iso)}
-            />
-            {saveState.status === 'conflict' && (
-              <div className="save-banner conflict" role="alert">
-                <p>{CONFLICT_PROMPT}</p>
-                <div className="save-actions">
-                  <button onClick={() => void autosave?.keepLocal()}>{CONFLICT_ACTIONS.keepLocal}</button>
-                  <button onClick={() => void autosave?.discardLocal()}>
-                    {CONFLICT_ACTIONS.discardLocal}
-                  </button>
-                </div>
-              </div>
-            )}
-            {saveState.status === 'error' && (
-              <div className="save-banner error" role="alert">
-                <p>保存失败：{saveState.error ?? '未知错误'}</p>
-                {permanentSaveFailure && <p className="save-outlet-hint">{PERMANENT_SAVE_PROMPT}</p>}
-                <div className="save-actions">
-                  <button onClick={() => void autosave?.retry()}>重试</button>
-                  {permanentSaveFailure && (
-                    <button
-                      className="save-abandon"
-                      data-action="abandon-save"
-                      onClick={() => {
-                        abandonDialog = true;
-                        publish();
-                      }}
-                    >
-                      {ABANDON_SAVE_ACTIONS.abandon}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-            {lazyError && (
-              <p className="editor-warning" role="status">
-                {lazyError}
-              </p>
-            )}
-            <div className="editor-body">
-                <>
-                  {SourceModeComponent ? (
-                    <SourceModeComponent
-                      ref={bindSource}
-                      doc={currentDoc}
-                      ariaLabel={activeNote.node.title || '笔记'}
-                      initialSource={huge}
-                      initialMarkdown={huge ? largeDocMarkdown : undefined}
-                      originalMarkdown={huge ? undefined : sourceOriginalMarkdown}
-                      largeDoc={huge ? { noteId: activeNote.node.id, size: docSize } : null}
-                      onDocChange={handleSourceDocChange}
-                      onDraftChange={handleSourceDraftChange}
-                      onModeChange={handleSourceModeChange}
-                      onBeforeExit={saveSourceDraftBeforeExit}
-                      rich={false}
-                    />
-                  ) : (
-                    sourceView && <p className="editor-empty">{lazyError || '正在打开源码…'}</p>
-                  )}
-                  {!sourceView &&
-                    (EditorComponent && noteDirReady ? (
-                      <EditorComponent
-                        key={editorKey}
-                        ref={bindEditor}
-                        initialDoc={currentDoc}
-                        ariaLabel={(activeNote.node.title || '笔记') + ' 正文'}
-                        dbPath={dbPath ?? undefined}
-                        noteId={activeNote.node.id}
-                        noteDir={noteDir ?? undefined}
-                        bodyBytes={docSize.bytes}
-                        bodyLines={docSize.lines}
-                        onswitchsource={() => void toggleSourceView()}
-                        openUrl={handleOpenUrl}
-                        onopenlink={openNoteById}
-                        onchange={handleEditorChange}
-                        collab={collabConfig}
-                        onpresence={onPresence}
-                        toolbarSlot={toolbarSlot}
-                      />
-                    ) : (
-                      <p className="editor-empty">正在加载编辑器…</p>
-                    ))}
-                </>
-            </div>
-            </div>
-          </div>
-          {sharePopover}
-          {detailVisible && (
-            <div
-              className={detailCollapsed ? 'detail-layer leaving' : 'detail-layer'}
-              inert={detailCollapsed}
-            >
-              {detail}
-            </div>
-          )}
-        </div>
-      );
-    }
-
     return (
       <div className="app-shell" data-tab={activeTab}>
-        <header className={'shell-toolbar' + (narrow ? ' narrow' : '')}>
-          <div className="toolbar-left">
-            <div className="shell-brand">
-              <button
-                className="brand-mark"
-                aria-label="返回首页"
-                title="首页"
-                onClick={() => switchTab('home')}
-              >
-                Z
-              </button>
-              {!narrow && (
-                <span className="brand-name" title={vaultPath || 'Z-Notes'}>
-                  Z-Notes
-                </span>
-              )}
-            </div>
-            <nav className="breadcrumbs" aria-label="位置">
-              <span className="crumb crumb-current">{heading}</span>
-              {editorVisible && activeNote && (
-                <>
-                  {breadcrumbs().map((folder) => (
-                    <Fragment key={folder.id}>
-                      <span className="crumb-sep" aria-hidden="true">/</span>
-                      <span className="crumb">{folder.title}</span>
-                    </Fragment>
-                  ))}
-                  <span className="crumb-sep" aria-hidden="true">/</span>
-                  <span className="crumb crumb-current" title={activeNote.node.title}>
-                    {activeNote.node.title || '未命名'}
-                  </span>
-                </>
-              )}
-            </nav>
-          </div>
-          <div className="toolbar-actions">
-            {!narrow && (
-              <button
-                className="tool"
-                title="命令面板 (Ctrl+Shift+P)"
-                aria-label="命令面板"
-                onClick={() => palette?.open('commands')}
-              >
-                <Glyph name="command" />
-              </button>
-            )}
-            {editorVisible && activeNote && currentDoc && (
-              <button
-                className="tool"
-                title={navigation.focused ? '显示中间栏 (Esc)' : '隐藏中间栏'}
-                aria-label="隐藏中间栏"
-                aria-pressed={navigation.focused}
-                onClick={() => {
-                  navigation.focused = !navigation.focused;
-                  publish();
-                }}
-              >
-                <Glyph name="focus" />
-              </button>
-            )}
-            <button
-              className="new-note-button"
-              aria-label="新建笔记"
-              disabled={creating}
-              onClick={() => newNote()}
-              title="新建笔记"
-            >
-              <Glyph name="plus" size={16} />
-              <span className="new-note-label">新建</span>
-            </button>
-            {!!collaborators.length && editorVisible && <AvatarStack people={collaborators} />}
-          </div>
-        </header>
-        {notice && (
-          <div className="shell-notice" role="status" aria-live="polite">
-            <span className="shell-notice-text">{notice}</span>
-            <button className="shell-notice-dismiss" aria-label="关闭提示" onClick={() => setNotice(null)}>
-              ×
-            </button>
-          </div>
-        )}
-        {pendingCreate && (
-          <CreateNote
-            folder={pendingCreate.folder}
-            oncreate={createSelectedNote}
-            onclose={() => {
-              pendingCreate = null;
-              publish();
-            }}
-          />
-        )}
-        {transferDialog && (
-          <TransferDialog
-            {...transferDialog}
-            dbPath={dbPath ?? ''}
-            onimported={handleImported}
-            onclose={closeTransferDialog}
-          />
-        )}
-        {(closeDialog || abandonDialog) && (
-          <div className="close-dialog-layer" role="presentation">
-            <div className="close-dialog-scrim" aria-hidden="true" />
-            <div
-              className="close-dialog"
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby={dialogId}
-              tabIndex={-1}
-              ref={focusGuard}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  cancelDialog();
-                }
-              }}
-            >
-              <h2 className="close-dialog-title" id={dialogId}>
-                {closeDialog
-                  ? closeDialog.reason === 'conflict'
-                    ? '笔记内容冲突'
-                    : '笔记保存失败'
-                  : '放弃未保存的更改'}
-              </h2>
-              <p className="close-dialog-prompt">
-                {closeDialog
-                  ? closeDialog.reason === 'error' && permanentSaveFailure
-                    ? PERMANENT_CLOSE_PROMPT
-                    : CLOSE_PAUSED_PROMPT
-                  : ABANDON_SAVE_CONFIRM_PROMPT}
-              </p>
-              <div className="close-dialog-actions">
-                {closeDialog ? (
-                  CLOSE_PAUSED_ACTIONS.map((action) => (
-                    <button
-                      key={action.choice}
-                      className="close-dialog-button"
-                      data-choice={action.choice}
-                      onClick={() => settleCloseChoice(action.choice)}
-                    >
-                      {closeActionLabel(action.choice)}
-                    </button>
-                  ))
-                ) : (
-                  <>
-                    <button className="close-dialog-button" data-choice="abandon" onClick={handleAbandonSave}>
-                      {ABANDON_SAVE_ACTIONS.abandon}
-                    </button>
-                    <button className="close-dialog-button" data-choice="cancel" onClick={cancelDialog}>
-                      {ABANDON_SAVE_ACTIONS.cancel}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
+        <ShellTopBar
+          narrow={narrow}
+          heading={heading}
+          vaultPath={vaultPath}
+          editorVisible={editorVisible}
+          activeNote={activeNote}
+          currentDoc={currentDoc}
+          navigation={navigation}
+          breadcrumbs={breadcrumbs}
+          creating={creating}
+          collaborators={collaborators}
+          switchTab={switchTab}
+          openCommands={() => palette?.open('commands')}
+          toggleFocus={() => {
+            navigation.focused = !navigation.focused;
+            publish();
+          }}
+          newNote={newNote}
+        />
+        <ShellOverlays
+          notice={notice}
+          onDismissNotice={() => setNotice(null)}
+          pendingCreate={pendingCreate}
+          createSelectedNote={createSelectedNote}
+          onCloseCreate={() => {
+            pendingCreate = null;
+            publish();
+          }}
+          transferDialog={transferDialog}
+          dbPath={dbPath}
+          handleImported={handleImported}
+          closeTransferDialog={closeTransferDialog}
+          closeDialog={closeDialog}
+          abandonDialog={abandonDialog}
+          permanentSaveFailure={permanentSaveFailure}
+          dialogId={dialogId}
+          closeActionLabel={closeActionLabel}
+          settleCloseChoice={settleCloseChoice}
+          cancelDialog={cancelDialog}
+          handleAbandonSave={handleAbandonSave}
+        />
         {initState === 'error' ? (
           <div className="workspace-main" data-tab="error">
-            {vaultErrorPage()}
+            <VaultErrorPage
+              initError={initError}
+              vaultPathInput={vaultPathInput}
+              onVaultPathInput={(value) => {
+                vaultPathInput = value;
+                publish();
+              }}
+              onOpenVault={() => void bootstrapVault(vaultPathInput.trim() || null)}
+              onRetry={() => void bootstrapVault(null)}
+            />
           </div>
         ) : (
           <div className="workspace-main" data-tab={activeTab}>
@@ -2606,7 +2125,74 @@ function createWorkspace(shellId: string, publish: () => void) {
                   aria-hidden={!editorVisible}
                   inert={!editorVisible}
                 >
-                  {editorPane()}
+                  <WorkspaceEditorPane
+                    activeTab={activeTab}
+                    activeNote={activeNote}
+                    currentDoc={currentDoc}
+                    dbPath={dbPath}
+                    initState={initState}
+                    lazyError={lazyError}
+                    noteDir={noteDir}
+                    noteDirReady={noteDirReady}
+                    editorSessionKey={editorSessionKey}
+                    editorKey={editorKey}
+                    sourceView={sourceView}
+                    readingWidth={readingWidth}
+                    readingFullWidth={readingFullWidth}
+                    narrow={narrow}
+                    editorColumnRef={editorColumnRef}
+                    toolbarSlot={toolbarSlot}
+                    setToolbarSlot={setToolbarSlot}
+                    detailCollapsed={detailCollapsed}
+                    detailVisible={detailVisible}
+                    detailId={detailId}
+                    detailTab={detailTab}
+                    tagFilterIds={tagFilterIds}
+                    outlineItems={outlineItems}
+                    wordCount={wordCount}
+                    OutlinePanelComponent={OutlinePanelComponent}
+                    BacklinksPanelComponent={BacklinksPanelComponent}
+                    TagsPanelComponent={TagsPanelComponent}
+                    WordCountComponent={WordCountComponent}
+                    EditorComponent={EditorComponent}
+                    sourceMode={sourceMode}
+                    notes={notes}
+                    saveState={saveState}
+                    permanentSaveFailure={permanentSaveFailure}
+                    autosave={autosave}
+                    abandonControl={abandonDialogControl}
+                    titleDraft={titleDraft}
+                    titleEditing={titleEditing}
+                    commitTitle={commitTitle}
+                    handleTitleKeydown={handleTitleKeydown}
+                    handleTitleFocus={handleTitleFocus}
+                    handleTitleChange={handleTitleChange}
+                    people={people}
+                    collabConfig={collabConfig}
+                    onPresence={onPresence}
+                    bindEditor={bindEditor}
+                    handleEditorChange={handleEditorChange}
+                    handleOpenUrl={handleOpenUrl}
+                    openNoteById={openNoteById}
+                    toggleSourceView={toggleSourceView}
+                    closeEditor={closeEditor}
+                    commitReadingWidth={commitReadingWidth}
+                    toggleReadingFullWidth={toggleReadingFullWidth}
+                    toggleDetail={toggleDetail}
+                    selectDetailTab={selectDetailTab}
+                    handleDetailTabKeydown={handleDetailTabKeydown}
+                    jumpToHeading={jumpToHeading}
+                    handleTagFilter={handleTagFilter}
+                    retryOpenNote={retryOpenNote}
+                    newNote={newNote}
+                    docSize={docSize}
+                    shareAvailability={shareAvailability}
+                    shareOpenNoteId={shareOpenNoteId}
+                    setShareOpenNote={setShareOpenNote}
+                    accessToken={collabIdentity?.token ?? ''}
+                    publishNoteBeforeShare={publishNoteBeforeShare}
+                    retryShareSync={retryShareSync}
+                  />
                 </aside>
               </div>
             </div>

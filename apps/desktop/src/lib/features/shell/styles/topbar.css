@@ -1,0 +1,176 @@
+.app-shell {
+    --shell-inset: var(--space-4);
+    display: flex;
+    height: 100%;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    background: var(--color-bg);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+  }
+
+  /* 56px workspace top bar: breadcrumb, new + account. */
+  .shell-toolbar {
+    display: grid;
+    flex: none;
+    grid-template-columns: minmax(0, 1fr) minmax(180px, 340px) minmax(0, 1fr);
+    align-items: center;
+    gap: var(--space-3);
+    height: var(--topbar-height);
+    min-width: 0;
+    padding-inline: var(--shell-inset);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+
+  .toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+
+  .shell-brand {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    box-sizing: border-box;
+    background: transparent;
+  }
+
+  .brand-mark {
+    display: grid;
+    flex: none;
+    width: 26px;
+    height: 26px;
+    place-items: center;
+    border-radius: var(--radius-sm);
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
+    font-size: var(--text-sm);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+
+  .brand-name {
+    overflow: hidden;
+    color: var(--color-text);
+    font-size: var(--text-md);
+    font-weight: var(--weight-semibold);
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .breadcrumbs {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  /* Spacing between crumbs comes only from `.breadcrumbs`'s gap, so every
+     crumb/separator pair is spaced identically. No horizontal padding: it
+     would add an extra asymmetric-looking inset around the hover surface. */
+  .crumb {
+    min-width: 0;
+    overflow: hidden;
+    padding: 3px 0;
+    border-radius: var(--radius-sm);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .crumb-current {
+    color: var(--color-text);
+    font-weight: var(--weight-medium);
+  }
+
+  .crumb-sep {
+    flex: none;
+    color: var(--color-text-subtle);
+    font-size: var(--text-xs);
+  }
+
+  .toolbar-actions {
+    display: flex;
+    align-items: center;
+    justify-self: end;
+    gap: var(--space-2);
+  }
+
+  .new-note-button {
+    display: inline-flex;
+    height: 36px;
+    align-items: center;
+    gap: 6px;
+    padding: 0 var(--space-3);
+    border: var(--border-width) solid transparent;
+    border-radius: var(--radius-sm);
+    background: var(--color-accent);
+    color: var(--color-accent-contrast);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+    box-shadow: var(--shadow-sm);
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      transform var(--duration-fast) var(--ease-standard);
+  }
+
+  .new-note-button:hover {
+    background: var(--color-accent-hover);
+  }
+
+  .new-note-button:active {
+    transform: translateY(1px);
+  }
+
+  .new-note-button:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .shell-notice {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--shell-inset);
+    border-bottom: var(--border-width) solid var(--color-border);
+    background: var(--color-accent-soft);
+    color: var(--color-text);
+    font-size: var(--text-sm);
+  }
+
+  .shell-notice-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .shell-notice-dismiss {
+    flex: none;
+    min-width: var(--control-height-sm);
+    height: var(--control-height-sm);
+    border-radius: var(--radius-control);
+    color: var(--color-text-muted);
+    font-size: var(--text-md);
+    line-height: 1;
+  }
+
+  .shell-notice-dismiss:hover {
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+
+  .shell-notice-dismiss:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+  }

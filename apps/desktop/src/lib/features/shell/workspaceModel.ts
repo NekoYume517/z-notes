@@ -1,0 +1,67 @@
+import type { WorkspaceTab } from './WorkspaceNav';
+
+export const TAB_LABELS: Record<WorkspaceTab, string> = {
+  home: '首页',
+  browse: '浏览',
+  search: '搜索',
+  trash: '回收站',
+  settings: '设置',
+};
+
+export function isContentTab(tab: WorkspaceTab): boolean {
+  return tab === 'home' || tab === 'browse' || tab === 'search';
+}
+
+export type EditorHostModule = typeof import('../editor/host');
+// Type-only derivations keep the shell free of static source/outline imports
+// (the lazy-entry tests treat even a type import as a coupling).
+export type OutlineItem = ReturnType<EditorHostModule['outlineOf']>[number];
+export type WordCount = ReturnType<EditorHostModule['countDocument']>;
+export type DetailTab = 'outline' | 'backlinks' | 'tags';
+export const DETAIL_STORAGE_KEY = 'znotes.layout.detail';
+export const DETAIL_TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
+  { id: 'outline', label: '大纲' },
+  { id: 'backlinks', label: '反链' },
+  { id: 'tags', label: '标签' },
+];
+
+export interface DetailPreference {
+  collapsed: boolean;
+}
+
+export function readDetailPreference(): DetailPreference | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(DETAIL_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const collapsed = (parsed as Record<string, unknown>).collapsed;
+    return typeof collapsed === 'boolean' ? { collapsed } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeDetailPreference(collapsed: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(DETAIL_STORAGE_KEY, JSON.stringify({ collapsed }));
+  } catch {
+    // Storage may be unavailable; the in-memory state still applies.
+  }
+}
+
+export const EMPTY_COUNT: WordCount = {
+  characters: 0,
+  words: 0,
+  cjkCharacters: 0,
+  latinWords: 0,
+  codeCharacters: 0,
+  codeWords: 0,
+};
+
+export interface SyncDocUpdatePayload {
+  doc_id: string;
+  note_id: number | null;
+}
