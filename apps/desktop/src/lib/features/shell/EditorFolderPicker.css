@@ -1,4 +1,6 @@
-/* Folder pill under the note title + its folder-tree popover. */
+/* Folder pill under the note title + its folder-tree popover. Inside the
+   editor's `.editor-meta-row` (editor-pane.css) the pill shares one line with
+   the date/time triggers and shrinks first; its label ellipsizes in place. */
 .editor-folder-bar {
   display: flex;
   flex: none;
@@ -12,6 +14,7 @@
   align-items: center;
   gap: var(--space-1);
   max-width: 100%;
+  min-width: 0;
   height: 24px;
   padding: 0 var(--space-2);
   border: var(--border-width) solid transparent;
@@ -58,6 +61,7 @@
 
 .editor-folder-trigger-chevron {
   display: inline-flex;
+  flex: none;
   align-items: center;
   transition: transform var(--duration-fast) var(--ease-standard);
 }

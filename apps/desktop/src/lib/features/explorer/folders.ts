@@ -81,9 +81,9 @@ export function visibleFolderOptions(
   });
 }
 
-/** Human-readable root-to-folder path (`根目录 / 默认 / 子目录`). */
-export function folderPath(entries: readonly TreeEntryDto[], folderId: number | null): string {
-  if (folderId == null) return '根目录';
+/** Folder titles from the top-level folder down to `folderId`. */
+function folderTitles(entries: readonly TreeEntryDto[], folderId: number | null): string[] {
+  if (folderId == null) return [];
   const byId = new Map(entries.map(({ node }) => [node.id, node]));
   const titles: string[] = [];
   const seen = new Set<number>();
@@ -95,5 +95,22 @@ export function folderPath(entries: readonly TreeEntryDto[], folderId: number | 
     titles.unshift(node.title.trim() || '未命名');
     current = node.parent_id ?? null;
   }
-  return ['根目录', ...titles].join(' / ');
+  return titles;
+}
+
+/** Human-readable root-to-folder path (`根目录 / 默认 / 子目录`). */
+export function folderPath(entries: readonly TreeEntryDto[], folderId: number | null): string {
+  return ['根目录', ...folderTitles(entries, folderId)].join(' / ');
+}
+
+/**
+ * Top-level folder down to `folderId`, joined with `/` and without the root
+ * prefix (`日记/2026年/12月`, or `默认` for a top-level folder).
+ * Returns `''` when the folder is missing or sits at the root.
+ */
+export function folderChainPath(
+  entries: readonly TreeEntryDto[],
+  folderId: number | null,
+): string {
+  return folderTitles(entries, folderId).join('/');
 }

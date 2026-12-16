@@ -642,6 +642,35 @@ describe('AppShell format toolbar slot and created-at row', () => {
     expect(APP_SHELL_SOURCE).not.toContain('.panes.writing .created-at-field');
   });
 
+  it('puts the folder pill, date and time on one meta line in that order', () => {
+    const metaOpen = APP_SHELL_SOURCE.indexOf('<div className="editor-meta-row">');
+    expect(metaOpen).toBeGreaterThan(APP_SHELL_SOURCE.indexOf('className="editor-title-row"'));
+    const metaClose = APP_SHELL_SOURCE.indexOf('</div>', metaOpen);
+    expect(metaClose).toBeGreaterThan(metaOpen);
+    const metaBlock = APP_SHELL_SOURCE.slice(metaOpen, metaClose);
+    const folderIndex = metaBlock.indexOf('<EditorFolderPicker');
+    const createdIndex = metaBlock.indexOf('<CreatedAtField');
+    expect(folderIndex).toBeGreaterThan(-1);
+    expect(createdIndex).toBeGreaterThan(folderIndex);
+    expect(metaBlock).not.toContain('save-banner');
+    expect(metaClose).toBeLessThan(APP_SHELL_SOURCE.indexOf('className="editor-body"'));
+    // CSS: one nowrap flex line aligned to the reading column; the folder pill
+    // is the only flexible item (ellipsizes first), date/time stay fixed.
+    const rowRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-meta-row\s/);
+    expect(rowRule).toContain('flex-wrap: nowrap');
+    expect(rowRule).toContain('align-items: center');
+    expect(rowRule).toContain('width: min(100%, var(--reading-width))');
+    expect(rowRule).toContain('margin-inline: auto');
+    const folderRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-meta-row \.editor-folder-bar\s/);
+    expect(folderRule).toMatch(/flex:\s*0 1 auto/);
+    expect(folderRule).toContain('min-width: 0');
+    const fieldRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-meta-row \.created-at-field\s/);
+    expect(fieldRule).toMatch(/flex:\s*0 0 auto/);
+    const partsRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-meta-row \.created-at-parts\s/);
+    expect(partsRule).toContain('flex-wrap: nowrap');
+    expect(partsRule).toContain('white-space: nowrap');
+  });
+
   it('scrolls the title and created-at rows together with the body inside one scroll container', () => {
     const headerIndex = APP_SHELL_SOURCE.indexOf('className="editor-header"');
     const scrollIndex = APP_SHELL_SOURCE.indexOf('className="editor-scroll"');

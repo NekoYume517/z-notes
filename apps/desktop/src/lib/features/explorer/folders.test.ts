@@ -4,6 +4,7 @@ import type { TreeEntryDto } from '../../ipc/bindings';
 import {
   DEFAULT_FOLDER_TITLE,
   findDefaultFolder,
+  folderChainPath,
   folderOutline,
   folderPath,
   visibleFolderOptions,
@@ -83,5 +84,33 @@ describe('folderPath', () => {
     expect(folderPath(tree, 6)).toBe('根目录 / 默认 / 默认');
     expect(folderPath(tree, 4)).toBe('根目录 / 工作 / 论文');
     expect(folderPath(tree, null)).toBe('根目录');
+  });
+});
+
+describe('folderChainPath', () => {
+  const chainTree: TreeEntryDto[] = [
+    ...tree,
+    entry(10, null, 'folder', '日记'),
+    entry(11, 10, 'folder', '2026年'),
+    entry(12, 11, 'folder', '12月'),
+    entry(13, 12, 'note', '12.14', 3),
+    entry(14, 10, 'folder', '   '),
+  ];
+
+  it('joins top-level folder to leaf with slashes and no root prefix', () => {
+    expect(folderChainPath(chainTree, 12)).toBe('日记/2026年/12月');
+    expect(folderChainPath(chainTree, 4)).toBe('工作/论文');
+    expect(folderChainPath(chainTree, 1)).toBe('默认');
+  });
+
+  it('uses 未命名 for blank folder titles', () => {
+    expect(folderChainPath(chainTree, 14)).toBe('日记/未命名');
+  });
+
+  it('returns an empty string for the root, missing ids and cycles', () => {
+    expect(folderChainPath(chainTree, null)).toBe('');
+    expect(folderChainPath(chainTree, 999)).toBe('');
+    const cyclic = [entry(1, 2, 'folder', 'A'), entry(2, 1, 'folder', 'B')];
+    expect(folderChainPath(cyclic, 1)).toBe('B/A');
   });
 });

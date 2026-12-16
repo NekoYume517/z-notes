@@ -138,6 +138,12 @@ describe('CreatedAtField', () => {
     const local = localParts(new Date(STORED));
 
     expect(target.querySelectorAll('.created-at-trigger')).toHaveLength(2);
+    // Date then time, side by side inside the same `.created-at-parts` row
+    // (the editor puts this row after the folder pill in `.editor-meta-row`).
+    const controls = Array.from(target.querySelectorAll('.created-at-parts > .created-at-control'));
+    expect(controls).toHaveLength(2);
+    expect(controls[0].querySelector('.created-at-date')).not.toBeNull();
+    expect(controls[1].querySelector('.created-at-time')).not.toBeNull();
     expect(target.textContent).not.toContain('创建于');
     expect(target.querySelector('input')).toBeNull();
     expect(target.querySelector('input[type="date"]')).toBeNull();

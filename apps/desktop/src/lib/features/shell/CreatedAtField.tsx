@@ -95,10 +95,12 @@ type PartKind = 'date' | 'time';
  * Creation timestamp line under the note title.
  *
  * Renders two clickable parts — `[calendar] YYYY-MM-DD` and `[clock] HH:mm`
- * in local time. Each opens a hand-written picker panel anchored beneath its
- * trigger; confirming combines the changed half with the other half of the
- * current value (defaulting a missing time to 00:00 and a missing date to
- * today) and converts to UTC before being handed to `onChange`.
+ * in local time, side by side on one 24px line. Each opens a hand-written
+ * picker panel anchored beneath its trigger; confirming combines the changed
+ * half with the other half of the current value (defaulting a missing time
+ * to 00:00 and a missing date to today) and converts to UTC before being
+ * handed to `onChange`. In the editor it shares `.editor-meta-row` with the
+ * folder pill, which sits to its left and gives up width first.
  */
 export default function CreatedAtField({ value, onChange }: CreatedAtFieldProps) {
   const [openPanel, setOpenPanel] = useState<PartKind | null>(null);

@@ -366,9 +366,10 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
             onCommit={commitReadingWidth}
           />
         )}
-        {/* Title, created-at row and body share one scroll container so the
-            title scrolls away with the note instead of staying pinned.
-            Keyed by the editor session so switching notes starts at the top. */}
+        {/* Title, meta row (folder · date · time) and body share one scroll
+            container so the title scrolls away with the note instead of
+            staying pinned. Keyed by the editor session so switching notes
+            starts at the top. */}
         <div className="editor-scroll" key={editorSessionKey}>
           <div className="editor-title-row">
             <input
@@ -389,17 +390,20 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
               </span>
             )}
           </div>
-          <EditorFolderPicker
-            key={activeNote.node.id}
-            tree={notes.tree}
-            currentFolderId={activeNote.node.parent_id ?? null}
-            onMove={onMoveToFolder}
-          />
-          <CreatedAtField
-            key={activeNote.node.id}
-            value={activeNote.node.created_at}
-            onChange={(iso) => notes.setCreatedAt(activeNote.node.id, iso)}
-          />
+          {/* One meta line under the title: folder pill → date → time. */}
+          <div className="editor-meta-row">
+            <EditorFolderPicker
+              key={activeNote.node.id}
+              tree={notes.tree}
+              currentFolderId={activeNote.node.parent_id ?? null}
+              onMove={onMoveToFolder}
+            />
+            <CreatedAtField
+              key={activeNote.node.id}
+              value={activeNote.node.created_at}
+              onChange={(iso) => notes.setCreatedAt(activeNote.node.id, iso)}
+            />
+          </div>
           {saveState.status === 'conflict' && (
             <div className="save-banner conflict" role="alert">
               <p>{CONFLICT_PROMPT}</p>

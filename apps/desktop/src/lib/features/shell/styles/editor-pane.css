@@ -44,6 +44,53 @@
     padding: var(--space-3) 0 var(--space-2);
   }
 
+  /* Meta line under the title: folder pill → date → time on one 24px line.
+     The row owns the reading-column alignment (same width as the title) and
+     takes no vertical padding of its own: the title row's bottom padding sits
+     above it, the editor surface's top padding below it. Only the folder pill
+     is flexible — a long folder chain ellipsizes inside the pill (full path in
+     its tooltip) while the date/time parts keep their width and never wrap or
+     disappear. */
+  .editor-meta-row {
+    display: flex;
+    flex: none;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--space-3);
+    width: min(100%, var(--reading-width));
+    min-width: 0;
+    margin-inline: auto;
+    padding: 0;
+  }
+
+  .editor-meta-row .editor-folder-bar {
+    flex: 0 1 auto;
+    min-width: 0;
+    width: auto;
+    margin-inline: 0;
+    padding: 0;
+  }
+
+  .editor-meta-row .created-at-field {
+    flex: 0 0 auto;
+    flex-direction: row;
+    align-items: center;
+    width: auto;
+    margin-inline: 0;
+  }
+
+  .editor-meta-row .created-at-parts {
+    flex: none;
+    flex-wrap: nowrap;
+    margin-inline-start: 0;
+    white-space: nowrap;
+  }
+
+  .editor-meta-row .created-at-control,
+  .editor-meta-row .created-at-trigger {
+    flex: none;
+  }
+
   .online-chip {
     flex: 0 0 auto;
     max-width: 45%;

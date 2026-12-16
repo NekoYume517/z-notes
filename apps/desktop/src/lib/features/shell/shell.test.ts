@@ -993,6 +993,8 @@ describe('Quick new tab, default folder and editor folder picker', () => {
     expect(APP_SHELL_SOURCE).toContain('onMove={onMoveToFolder}');
     expect(APP_SHELL_SOURCE).toContain('onMoveToFolder={moveActiveNoteToFolder}');
     expect(APP_SHELL_SOURCE).toContain('const ok = await notes.moveNode(note.node.id, folderId)');
+    // Folder pill and date/time triggers share the single `.editor-meta-row` line.
+    expect(APP_SHELL_SOURCE).toContain('className="editor-meta-row"');
   });
 });
 

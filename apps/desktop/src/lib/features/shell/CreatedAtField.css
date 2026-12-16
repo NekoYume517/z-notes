@@ -1,4 +1,6 @@
-/* Creation-date row under the note title, aligned with the reading column. */
+/* Creation-date line, aligned with the reading column.
+   In the editor's `.editor-meta-row` (editor-pane.css) the root shares one
+   line with the folder pill; standalone it keeps the reading-column width. */
 .created-at-field {
   display: flex;
   flex: none;

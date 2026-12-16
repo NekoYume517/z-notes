@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Glyph from '../../design/Glyph';
 import type { TreeEntryDto } from '../../ipc/bindings';
-import { folderOutline, folderPath, visibleFolderOptions } from '../explorer/folders';
+import { folderChainPath, folderOutline, folderPath, visibleFolderOptions } from '../explorer/folders';
 import './EditorFolderPicker.css';
 
 export interface EditorFolderPickerProps {
@@ -17,9 +17,11 @@ const PANEL_GAP = 6;
 const PANEL_MAX_HEIGHT = 340;
 
 /**
- * Folder pill under the note title. Opens a tree of every folder so the note
- * can be moved straight from the editor; the root level is never a target
- * because notes always live inside a folder.
+ * Folder pill under the note title. Shows the folder chain
+ * (`日记/2026年/12月`, top-level folder first, no root prefix) and opens a
+ * tree of every folder so the note can be moved straight from the editor;
+ * the root level is never a target because notes always live inside a folder.
+ * In the editor it sits in `.editor-meta-row` beside the date and time.
  */
 export default function EditorFolderPicker({
   tree,
@@ -36,8 +38,10 @@ export default function EditorFolderPicker({
 
   const options = useMemo(() => folderOutline(tree), [tree]);
   const visible = useMemo(() => visibleFolderOptions(options, collapsed), [options, collapsed]);
-  const current = tree.find(({ node }) => node.id === currentFolderId)?.node;
-  const label = current?.title?.trim() || '选择文件夹';
+  // Show the folder chain (`日记/2026年/12月`) without the root prefix so the
+  // pill says where the note lives, not just the leaf folder's name.
+  const chain = folderChainPath(tree, currentFolderId);
+  const label = chain || '选择文件夹';
   const path = folderPath(tree, currentFolderId);
 
   function closePanel(refocus = false): void {
