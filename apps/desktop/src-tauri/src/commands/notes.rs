@@ -209,7 +209,10 @@ impl ListNotesInputDto {
 /* Commands                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/// Create a note under `parent_id` (`None` for a root) and return it.
+/// Create a note under `parent_id` and return it.
+///
+/// Notes cannot live at the root: a `None` parent is routed to the vault's
+/// root `默认` folder (created when missing).
 #[tauri::command]
 pub fn create_note(
     db_path: String,
@@ -221,15 +224,17 @@ pub fn create_note(
     let conn = open_db(&db_path).map_err(map_open_error)?;
     let kind = znotes_core::db::node_type::NoteType::parse(note_type.as_deref().unwrap_or("text"))
         .map_err(super::notetype::map_note_type_error)?;
-    core_note::create_typed_note(
-        &conn,
-        parent_id.map(i64::from),
-        &title,
-        content.as_deref(),
-        kind,
-    )
-    .map(NoteDto::from)
-    .map_err(map_tree_error)
+    let parent_id = match parent_id {
+        Some(id) => Some(i64::from(id)),
+        None => Some(
+            znotes_core::default_folder::ensure_default_folder(&conn)
+                .map_err(map_tree_error)?
+                .id,
+        ),
+    };
+    core_note::create_typed_note(&conn, parent_id, &title, content.as_deref(), kind)
+        .map(NoteDto::from)
+        .map_err(map_tree_error)
 }
 
 /// Read a note together with its blocks.

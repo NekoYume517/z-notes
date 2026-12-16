@@ -479,7 +479,13 @@ function createTree(refresh: () => void) {
           </ul>
           <ExplorerRootDrop
             active={dragOver?.zone === 'root'}
-            hidden={!isDragging || browseMode === 'directory'}
+            hidden={
+              !isDragging ||
+              browseMode === 'directory' ||
+              dragRoots.some(
+                (id) => store.tree.find((row) => row.node.id === id)?.node.node_type === 'note',
+              )
+            }
             dropRef={(el) => {
               rootDropEl = el;
             }}

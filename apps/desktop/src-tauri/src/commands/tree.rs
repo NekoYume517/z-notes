@@ -82,6 +82,9 @@ pub fn list_tree(db_path: String) -> Result<Vec<TreeEntryDto>, AppError> {
 }
 
 /// Create a node under `parent_id` (`None` for a root) and return it.
+///
+/// Notes cannot live at the root, so a note created without a parent is routed
+/// to the vault's root `默认` folder.
 #[tauri::command]
 pub fn create_node(
     db_path: String,
@@ -90,7 +93,17 @@ pub fn create_node(
     title: String,
 ) -> Result<NodeDto, AppError> {
     let conn = open_db(&db_path).map_err(map_open_error)?;
-    core_tree::create_node(&conn, parent_id.map(i64::from), &node_type, &title)
+    let parent_id = parent_id.map(i64::from);
+    let parent_id = if node_type.trim() == "note" && parent_id.is_none() {
+        Some(
+            znotes_core::default_folder::ensure_default_folder(&conn)
+                .map_err(map_tree_error)?
+                .id,
+        )
+    } else {
+        parent_id
+    };
+    core_tree::create_node(&conn, parent_id, &node_type, &title)
         .map(NodeDto::from)
         .map_err(map_tree_error)
 }
@@ -118,6 +131,8 @@ pub fn set_node_created_at(
 }
 
 /// Move a node under a new parent (`None` for the root) and return it.
+///
+/// Notes cannot be moved to the root level; folder moves to the root are fine.
 #[tauri::command]
 pub fn move_node(
     db_path: String,
@@ -125,7 +140,17 @@ pub fn move_node(
     new_parent_id: Option<i32>,
 ) -> Result<NodeDto, AppError> {
     let conn = open_db(&db_path).map_err(map_open_error)?;
-    core_tree::move_node(&conn, i64::from(id), new_parent_id.map(i64::from))
+    let id = i64::from(id);
+    if new_parent_id.is_none() {
+        let node = core_tree::get_node(&conn, id).map_err(map_tree_error)?;
+        if node.node_type == "note" {
+            return Err(AppError::new(
+                ErrorCode::InvalidQuery,
+                "根目录不能放置笔记，请选择文件夹",
+            ));
+        }
+    }
+    core_tree::move_node(&conn, id, new_parent_id.map(i64::from))
         .map(NodeDto::from)
         .map_err(map_tree_error)
 }

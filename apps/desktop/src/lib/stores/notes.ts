@@ -351,17 +351,27 @@ export class NotesStore extends ExternalStore {
     }
   }
 
-  /** Move a node, rejecting self/descendant moves before hitting the backend. */
+  /** Move a node, rejecting self/descendant/root-note moves before hitting the backend. */
   async moveNode(id: number, newParentId: number | null): Promise<boolean> {
     const check = canMove(this.tree, id, newParentId);
     if (!check.ok) {
-      this.error = check.reason === 'not-folder' ? '只能移动到文件夹中' : check.reason === 'self' ? '不能把节点移动到自身' : '不能把节点移动到它的子节点';
+      this.error =
+        check.reason === 'not-folder'
+          ? '只能移动到文件夹中'
+          : check.reason === 'self'
+            ? '不能把节点移动到自身'
+            : check.reason === 'root-note'
+              ? '根目录不能放置笔记，请选择文件夹'
+              : '不能把节点移动到它的子节点';
       return false;
     }
     const dbPath = this.#requirePath();
     try {
-      await this.#api.moveNode(dbPath, id, newParentId);
+      const moved = await this.#api.moveNode(dbPath, id, newParentId);
       await this.refreshTree();
+      if (this.activeNote && this.activeNote.node.id === id) {
+        this.activeNote = { ...this.activeNote, node: moved };
+      }
       this.revision += 1;
       return true;
     } catch (error) {

@@ -72,7 +72,7 @@ export function isDescendant(
 
 export type MoveCheck =
   | { ok: true }
-  | { ok: false; reason: 'self' | 'descendant' | 'not-folder' };
+  | { ok: false; reason: 'self' | 'descendant' | 'not-folder' | 'root-note' };
 
 /** Validate moving `id` under `newParentId` (mirrors the backend rules). */
 export function canMove(
@@ -81,6 +81,11 @@ export function canMove(
   newParentId: number | null,
 ): MoveCheck {
   if (newParentId === null) {
+    // Notes must live inside a folder; the root only holds folders.
+    const node = entries.find((entry) => entry.node.id === id)?.node;
+    if (node?.node_type === 'note') {
+      return { ok: false, reason: 'root-note' };
+    }
     return { ok: true };
   }
   if (newParentId === id) {

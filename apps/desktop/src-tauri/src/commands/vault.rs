@@ -147,6 +147,11 @@ pub fn open_vault(
     if let Err(error) = seed::seed_if_empty(&conn) {
         eprintln!("vault seeding failed for `{}`: {error}", db_path.display());
     }
+    // Notes always live inside a folder: ensure the root `默认` folder exists
+    // and move legacy root-level notes (including seeded ones) into it.
+    if let Err(error) = znotes_core::default_folder::adopt_root_notes(&conn) {
+        eprintln!("default folder migration failed for `{}`: {error}", db_path.display());
+    }
     drop(conn);
 
     let config = vault.load_config().map_err(map_vault_error)?;
@@ -262,6 +267,15 @@ pub(crate) fn is_inside_vault(target: &Path, root: &Path) -> bool {
 fn resolve_vault_root(app: &AppHandle, path: Option<String>) -> Result<PathBuf, AppError> {
     if let Some(path) = path {
         let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    // Test/dev override: point the app at an isolated vault for a whole run
+    // without touching the real vault under the app-data directory. Normal
+    // launches never set this variable.
+    if let Ok(vault_dir) = std::env::var("ZNOTES_VAULT_DIR") {
+        let trimmed = vault_dir.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
         }

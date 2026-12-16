@@ -11,6 +11,7 @@ pub mod attachments;
 pub mod auth;
 pub mod daily;
 pub mod db;
+pub mod default_folder;
 pub mod docmost;
 pub mod export;
 pub mod heic;

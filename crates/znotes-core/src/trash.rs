@@ -410,13 +410,18 @@ pub fn restore_node(conn: &Connection, db_path: impl AsRef<Path>, uid: &str) -> 
         })?,
     };
 
-    let parent = match record.original_parent_id {
+    let mut parent = match record.original_parent_id {
         Some(parent_id) if parent_id != node.id => match db::get_node(conn, parent_id)? {
             Some(parent) if !parent.deleted && parent.node_type == "folder" => Some(parent_id),
             _ => None,
         },
         _ => None,
     };
+    // Notes cannot live at the root: a restored note whose original parent is
+    // gone (or was the legacy root) lands in the default folder instead.
+    if parent.is_none() && node.node_type == "note" {
+        parent = Some(crate::default_folder::ensure_default_folder(conn)?.id);
+    }
     let title = unique_title(conn, parent, &record.title, node.id)?;
 
     let tx = conn.unchecked_transaction()?;

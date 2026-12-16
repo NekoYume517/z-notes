@@ -255,6 +255,9 @@ pub async fn import_tree(
             import_tree_with_cancel(&mut conn, source, progress)
         }
         .map_err(map_import_error)?;
+        // Imported root-level notes follow the vault rule: notes live in folders.
+        znotes_core::default_folder::adopt_root_notes(&conn)
+            .map_err(super::tree::map_tree_error)?;
         Ok::<ImportStatsDto, AppError>(stats.into())
     })
     .await

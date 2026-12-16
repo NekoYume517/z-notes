@@ -77,4 +77,10 @@ describe('buildBatchMoveOptions', () => {
     const b = options.find((o) => o.value === '2');
     expect(b?.label).toBe('A / B');
   });
+
+  it('omits the root option when moving a note', () => {
+    const options = buildBatchMoveOptions(entries, [4]);
+    expect(options.some((o) => o.value === '')).toBe(false);
+    expect(options.map((o) => o.value)).toEqual(['1', '2', '5']);
+  });
 });

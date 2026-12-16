@@ -55,6 +55,15 @@
 - **编辑器（`features/editor/`）**：`Editor.tsx`（3213→2486 行）保留 `createEditorSession` 核心状态机与编辑/协作/工具栏拖拽逻辑；拆出 `EditorToolbar.tsx`（格式工具栏 JSX）、`toolbarConfig.ts`（分组/权重/溢出规划）、`EditorOverlays.tsx`（大文档与导入提示、链接/标签补全菜单、悬停卡片）、`editorCommands.ts`（右键/浮动条命令分发与状态）、`editorActive.ts`（激活态快照）、`editorViewOps.ts`（滚动/选区/文本插入/远程光标与悬停定位）、`editorAttachments.ts`（附件导入与落点）。`nodeviews/wiring.test.ts` 的源码读取拼接 `Editor.tsx` + `EditorOverlays.tsx` + `editorAttachments.ts`。
 - **资源浏览器（`features/explorer/`）**：`ExplorerTree.tsx`（1338→530 行）只保留状态编排与渲染协调；`explorerDrag.ts`（拖拽状态机/自动滚动/投放规划）、`explorerActions.ts`（选择/新建/移动/删除/标签/复制链接/菜单动作）、`treeKeyboard.ts`（键盘导航）、`ExplorerRow.tsx`、`ExplorerHeader.tsx`、`ExplorerEmpty.tsx`、`ExplorerRootDrop.tsx`、`browseMode.ts`（浏览模式持久化）。`ExplorerTree.test.ts` 的源码拼接列表已包含全部新模块。
 
+## 1.7 默认文件夹、快速新建与编辑器文件夹选择（2026-12-16）
+
+规则：**根目录只放文件夹，笔记必须放在文件夹内**。每个笔记库根目录有一个名为「默认」的文件夹作为默认落点。
+
+- **后端（Rust）**：新增 `crates/znotes-core/src/default_folder.rs`（`DEFAULT_FOLDER_TITLE = "默认"`、`find_default_folder`、`ensure_default_folder`、`adopt_root_notes`：创建/复用「默认」并把所有根目录笔记（含软删除的）按原相对顺序迁入，不改 `updated_at`，幂等）。`commands::vault::open_vault` 在 `seed_if_empty` 之后调用 `adopt_root_notes`（新库的欢迎/教程笔记也会被归入「默认」）；`commands::notes::create_note` 与 `commands::tree::create_node` 对 `parent_id = None` 的笔记自动落到「默认」；`commands::tree::move_node` 拒绝把笔记移到根目录（返回 `根目录不能放置笔记，请选择文件夹`）；`commands::export::import_tree` 导入完成后调用 `adopt_root_notes` 收拢导入的根目录笔记；`trash::restore_node` 对父级缺失/为空的笔记改放到「默认」。测试：`crates/znotes-core/tests/default_folder.rs`。
+- **前端纯逻辑**：`features/explorer/folders.ts`（`findDefaultFolder`、`folderOutline`、`visibleFolderOptions`、`folderPath`）；`treeLogic.canMove` 新增 `root-note` 拒绝（笔记不能移到 `null`）；`NotesStore.moveNode` 维护错误文案并在移动当前打开笔记时同步 `activeNote.node`；`buildBatchMoveOptions` 仅在被移动项全是文件夹时才提供「根节点（顶层）」；`ExplorerTree` 拖拽笔记时不显示根投放区。
+- **快速新建**：`WorkspaceNav.tsx` 顶部新增 `data-action="quick-new"` 的「快速新建」按钮（`onquicknew` prop，图标 `file-add`，不进入激活态）；`AppShell.quickNew()` 不弹标题框，默认在建好的「默认」文件夹新建 `未命名笔记`（`notes.createNote(folderId, '未命名笔记', { activate: false })`），非内容页签先切回浏览，`openNoteById` 后聚焦 `.editor-sheet .editor-body .ProseMirror`。`newNote()` / `defaultNewNoteParent()` 对根目录上下文改为解析到「默认」文件夹，不再显示「根目录」位置。
+- **编辑器文件夹胶囊**：新增 `features/shell/EditorFolderPicker.tsx/.css`，在 `WorkspaceEditorPane.tsx` 标题行下方渲染 `<EditorFolderPicker key={activeNote.node.id} tree={notes.tree} currentFolderId={activeNote.node.parent_id ?? null} onMove={onMoveToFolder} />`；`AppShell.moveActiveNoteToFolder(folderId)` 调 `notes.moveNode` 并 `publish()`。面板为 fixed 定位的文件夹树（`editor-folder-panel`，`role="menu"`，不含根目录选项），支持展开/折叠、当前项勾选、`ArrowUp/Down` 焦点移动、Esc/外部点击/滚动关闭。测试：`folders.test.ts`、`EditorFolderPicker.dom.test.ts` 及 `shell.test.ts` 中的静态契约。真实应用验证时在 launch.bat 里设置 `ZNOTES_VAULT_DIR=<临时 vault 路径>`（`resolve_vault_root` 的测试用覆盖）即可让应用从首次启动就读写隔离库，避免启动瞬间触碰用户真实笔记库；无需再依赖首屏 fetch 注入。快速新建后的正文聚焦用 `focusEditorBodyWhenReady(noteId)` 以 rAF 重试等待懒加载的 ProseMirror 挂载（首开笔记可能超过一帧）。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

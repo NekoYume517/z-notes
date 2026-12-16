@@ -42,6 +42,7 @@ import WorkspaceHome from './WorkspaceHome';
 import { LayoutStore, LIST_MIN_WIDTH } from '../../stores/layout';
 import { NotesStore } from '../../stores/notes';
 import ExplorerTree from '../explorer/ExplorerTree';
+import { DEFAULT_FOLDER_TITLE, findDefaultFolder } from '../explorer/folders';
 import TrashPanel from '../trash/TrashPanel';
 import { createTrashApi } from '../trash/trashApi';
 import { installCommandPalette, type PaletteController } from '../palette';
@@ -1157,20 +1158,41 @@ function createWorkspace(shellId: string, publish: () => void) {
     }
   }
 
+  /** Focus the editor body once the lazily loaded ProseMirror surface mounts. */
+  function focusEditorBodyWhenReady(noteId: number): void {
+    let attempts = 0;
+    const attempt = (): void => {
+      if (showedNoteId !== noteId) return;
+      const target = document.querySelector<HTMLElement>('.editor-sheet .editor-body .ProseMirror');
+      if (target) {
+        target.focus();
+        return;
+      }
+      attempts += 1;
+      if (attempts > 30) return;
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(attempt);
+      else setTimeout(attempt, 16);
+    };
+    attempt();
+  }
+
   let pendingCreate: { parent: number | null; folder: string } | null = null;
   function defaultNewNoteParent(): number | null {
     const selected = notes.tree.find(({ node }) => node.id === notes.selectedNodeId)?.node;
-    if (!selected) return null;
-    return selected.node_type === 'folder' ? selected.id : (selected.parent_id ?? null);
+    if (selected?.node_type === 'folder') return selected.id;
+    if (selected?.parent_id != null) return selected.parent_id;
+    // The root level holds folders only: new notes default to the 默认 folder.
+    return findDefaultFolder(notes.tree)?.id ?? null;
   }
   function newNote(parent: number | null = defaultNewNoteParent()): void {
     if (!notes.dbPath || creating || pendingCreate) return;
-    const folder = notes.tree.find(({ node }) => node.id === parent)?.node;
-    if (parent !== null && folder?.node_type !== 'folder') {
+    const target = parent ?? findDefaultFolder(notes.tree)?.id ?? null;
+    const folder = target !== null ? notes.tree.find(({ node }) => node.id === target)?.node : undefined;
+    if (target !== null && folder?.node_type !== 'folder') {
       setNotice('请选择一个文件夹。');
       return;
     }
-    pendingCreate = { parent, folder: folder?.title || '根目录' };
+    pendingCreate = { parent: target, folder: folder?.title || DEFAULT_FOLDER_TITLE };
     publish();
   }
 
@@ -1188,14 +1210,45 @@ function createWorkspace(shellId: string, publish: () => void) {
         return;
       }
       await openNoteById(note.node.id);
-      await tick();
-      if (showedNoteId === note.node.id) {
-        document.querySelector<HTMLElement>('.editor-sheet .editor-body .ProseMirror')?.focus();
-      }
+      focusEditorBodyWhenReady(note.node.id);
     } finally {
       creating = false;
       publish();
     }
+  }
+
+  /**
+   * Rail "快速新建": create a blank note in the 默认 folder without asking for
+   * a title and focus the body so the user can start typing immediately.
+   */
+  async function quickNew(): Promise<void> {
+    if (!notes.dbPath || creating || pendingCreate) return;
+    if (!isContentTab(activeTab)) switchTab('browse');
+    creating = true;
+    publish();
+    try {
+      if (!(await settleEditor())) return;
+      const folderId = findDefaultFolder(notes.tree)?.id ?? null;
+      const note = await notes.createNote(folderId, '未命名笔记', { activate: false });
+      if (!note) {
+        setNotice(notes.error ?? '快速新建失败');
+        return;
+      }
+      await openNoteById(note.node.id);
+      focusEditorBodyWhenReady(note.node.id);
+    } finally {
+      creating = false;
+      publish();
+    }
+  }
+
+  async function moveActiveNoteToFolder(folderId: number): Promise<boolean> {
+    const note = notes.activeNote;
+    if (!note) return false;
+    const ok = await notes.moveNode(note.node.id, folderId);
+    if (!ok) setNotice(notes.error ?? '移动失败');
+    publish();
+    return ok;
   }
 
   /* ---------------------------------------------------------------------- */
@@ -2020,7 +2073,7 @@ function createWorkspace(shellId: string, publish: () => void) {
           </div>
         ) : (
           <div className="workspace-main" data-tab={activeTab}>
-            <WorkspaceNav tab={activeTab} onselect={switchTab} />
+            <WorkspaceNav tab={activeTab} onselect={switchTab} onquicknew={() => void quickNew()} />
             <div className="workspace-stage">
               <div
                 className={
@@ -2185,6 +2238,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                     handleTagFilter={handleTagFilter}
                     retryOpenNote={retryOpenNote}
                     newNote={newNote}
+                    onMoveToFolder={moveActiveNoteToFolder}
                     docSize={docSize}
                     shareAvailability={shareAvailability}
                     shareOpenNoteId={shareOpenNoteId}

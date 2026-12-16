@@ -720,7 +720,9 @@ describe('AppShell functional rail and three-pane workspace', () => {
     expect(NAV_SOURCE).toContain("id: 'trash', label: '回收站'");
     expect(NAV_SOURCE).toContain("id: 'settings', label: '设置'");
     expect(NAV_SOURCE).not.toContain('全部笔记');
-    expect(APP_SHELL_SOURCE).toContain('<WorkspaceNav tab={activeTab} onselect={switchTab} />');
+    expect(APP_SHELL_SOURCE).toContain(
+      '<WorkspaceNav tab={activeTab} onselect={switchTab} onquicknew={() => void quickNew()} />',
+    );
     expect(APP_SHELL_SOURCE).toContain('data-tab={activeTab}');
     // Old sidebar toggle/menu button and narrow drawer controls are gone.
     expect(APP_SHELL_SOURCE).not.toContain('<MenuButton');
@@ -878,6 +880,51 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     const switchFn = APP_SHELL_SOURCE.split('function switchTab(next: WorkspaceTab)')[1].split('let settingsSection')[0];
     expect(switchFn).not.toContain('markEditorClosed');
     expect(switchFn).not.toContain('editorOpenTabs[next] = false');
+  });
+});
+
+describe('Quick new tab, default folder and editor folder picker', () => {
+  it('adds a quick-new rail tab that creates a blank note in 默认 and focuses the editor', () => {
+    expect(NAV_SOURCE).toContain('data-action="quick-new"');
+    expect(NAV_SOURCE).toContain('<span>快速新建</span>');
+    expect(NAV_SOURCE).toContain('onClick={onquicknew}');
+    expect(APP_SHELL_SOURCE).toContain('onquicknew={() => void quickNew()}');
+    const quick = APP_SHELL_SOURCE.split('async function quickNew()')[1].split(
+      'async function moveActiveNoteToFolder',
+    )[0];
+    expect(quick).toContain('findDefaultFolder(notes.tree)');
+    expect(quick).toContain("notes.createNote(folderId, '未命名笔记'");
+    expect(quick).toContain('openNoteById(note.node.id)');
+    expect(quick).toContain('focusEditorBodyWhenReady(note.node.id)');
+    expect(APP_SHELL_SOURCE).toContain(
+      "const target = document.querySelector<HTMLElement>('.editor-sheet .editor-body .ProseMirror');",
+    );
+    expect(APP_SHELL_SOURCE).toContain('target.focus();');
+  });
+
+  it('routes root-level new-note requests to the default folder', () => {
+    expect(APP_SHELL_SOURCE).toContain(
+      "import { DEFAULT_FOLDER_TITLE, findDefaultFolder } from '../explorer/folders'",
+    );
+    const newNoteFn = APP_SHELL_SOURCE.split('function newNote(')[1].split(
+      'async function createSelectedNote',
+    )[0];
+    expect(newNoteFn).toContain('findDefaultFolder(notes.tree)?.id ?? null');
+    expect(newNoteFn).toContain('folder: folder?.title || DEFAULT_FOLDER_TITLE');
+    expect(APP_SHELL_SOURCE).not.toContain("folder?.title || '根目录'");
+    const defaultParent = APP_SHELL_SOURCE.split('function defaultNewNoteParent()')[1].split(
+      'function newNote(',
+    )[0];
+    expect(defaultParent).toContain('findDefaultFolder(notes.tree)?.id ?? null');
+  });
+
+  it('renders a folder picker under the editor title that moves the note directly', () => {
+    expect(APP_SHELL_SOURCE).toContain('<EditorFolderPicker');
+    expect(APP_SHELL_SOURCE).toContain('tree={notes.tree}');
+    expect(APP_SHELL_SOURCE).toContain('currentFolderId={activeNote.node.parent_id ?? null}');
+    expect(APP_SHELL_SOURCE).toContain('onMove={onMoveToFolder}');
+    expect(APP_SHELL_SOURCE).toContain('onMoveToFolder={moveActiveNoteToFolder}');
+    expect(APP_SHELL_SOURCE).toContain('const ok = await notes.moveNode(note.node.id, folderId)');
   });
 });
 

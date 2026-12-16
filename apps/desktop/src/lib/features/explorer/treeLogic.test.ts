@@ -86,8 +86,13 @@ describe('canMove', () => {
     const rows = [...entries, entry(5, null, 0, 'Leaf', 'note')];
     expect(canMove(rows, 2, 5)).toEqual({ ok: false, reason: 'not-folder' });
   });
-  it('allows moving to root', () => {
+  it('allows moving a folder to root', () => {
     expect(canMove(entries, 4, null)).toEqual({ ok: true });
+  });
+
+  it('rejects moving a note to root', () => {
+    const rows = [...entries, entry(5, 2, 0, 'Leaf', 'note')];
+    expect(canMove(rows, 5, null)).toEqual({ ok: false, reason: 'root-note' });
   });
 
   it('rejects moving into itself', () => {

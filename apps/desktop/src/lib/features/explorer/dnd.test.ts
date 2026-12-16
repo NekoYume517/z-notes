@@ -190,13 +190,8 @@ describe('planRootDrop — trailing root zone', () => {
     }
   });
 
-  it('moves a nested item to the top level at the very end', () => {
-    const plan = planRootDrop(roots, [4]);
-    expect(plan).toMatchObject({ ok: true, parentId: null, movesParent: true });
-    if (plan.ok) {
-      expect(plan.order).toEqual([1, 2, 3, 4]);
-      expect(plan.sorts).toContainEqual({ id: 4, sort: 3 });
-    }
+  it('rejects moving a note to the root level (notes live in folders)', () => {
+    expect(planRootDrop(roots, [4])).toEqual({ ok: false, reason: 'root-note' });
   });
 
   it('keeps the relative order of a multi-row block and rejects unknown ids', () => {

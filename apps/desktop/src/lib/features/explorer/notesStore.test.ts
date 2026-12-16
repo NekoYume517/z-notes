@@ -279,11 +279,37 @@ describe('NotesStore mutations', () => {
     await store.setDbPath('db');
     calls.length = 0;
 
-    const moved = await store.moveNode(3, null);
+    const moved = await store.moveNode(1, null);
 
     expect(moved).toBe(true);
     expect(calls).toContain('moveNode');
     expect(calls).toContain('listTree');
+  });
+
+  it('rejects moving a note to the root level without calling the backend', async () => {
+    const { api, calls } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    calls.length = 0;
+
+    const moved = await store.moveNode(2, null);
+
+    expect(moved).toBe(false);
+    expect(store.error).toBe('根目录不能放置笔记，请选择文件夹');
+    expect(calls).not.toContain('moveNode');
+  });
+
+  it('updates the open note parent when it is moved', async () => {
+    const { api } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    store.tree = [...store.tree, entry(4, null, 'folder', '目标文件夹')];
+    await store.openNote(2);
+
+    const moved = await store.moveNode(2, 4);
+
+    expect(moved).toBe(true);
+    expect(store.activeNote?.node.parent_id).toBe(4);
   });
 
   it('patches a saved note summary and re-applies the updated ordering', async () => {

@@ -93,5 +93,10 @@ export function buildBatchMoveOptions(
     )
     .map((entry) => ({ value: String(entry.node.id), label: pathOf(entry) }));
 
-  return [{ value: '', label: ROOT_OPTION_LABEL }, ...folders];
+  // Notes cannot move to the root, so the root option is only offered when
+  // every moving node is a folder.
+  const movingHasNote = movingIds.some(
+    (id) => byId.get(id)?.node.node_type !== 'folder',
+  );
+  return movingHasNote ? folders : [{ value: '', label: ROOT_OPTION_LABEL }, ...folders];
 }

@@ -10,6 +10,7 @@ import type { NoteDto } from '../../ipc/bindings';
 import type { NotesStore } from '../../stores/notes';
 import EditorActionsMenu from './EditorActionsMenu';
 import CreatedAtField from './CreatedAtField';
+import EditorFolderPicker from './EditorFolderPicker';
 import ReadingWidthHandles from './ReadingWidthHandles';
 import { ShareButton } from '../share/SharePanel';
 import { docIdForNote, type PublishNoteResult } from '../share/shareModel';
@@ -96,6 +97,7 @@ export interface WorkspaceEditorPaneProps {
   handleTagFilter: (ids: number[], active?: boolean) => void;
   retryOpenNote: () => void;
   newNote: (parent: number | null) => void;
+  onMoveToFolder: (folderId: number) => Promise<boolean>;
   docSize: DocSize;
   shareAvailability: ShareEntryAvailability;
   shareOpenNoteId: number | null;
@@ -166,6 +168,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     handleTagFilter,
     retryOpenNote,
     newNote,
+    onMoveToFolder,
     docSize,
     shareAvailability,
     shareOpenNoteId,
@@ -384,6 +387,12 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
               </span>
             )}
           </div>
+          <EditorFolderPicker
+            key={activeNote.node.id}
+            tree={notes.tree}
+            currentFolderId={activeNote.node.parent_id ?? null}
+            onMove={onMoveToFolder}
+          />
           <CreatedAtField
             key={activeNote.node.id}
             value={activeNote.node.created_at}
