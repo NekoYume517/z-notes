@@ -817,6 +817,14 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(APP_SHELL_SOURCE).toContain('.workspace-split.dragging .workspace-content { transition: none; }');
     expect(APP_SHELL_SOURCE).toContain('.workspace-split .splitter {');
     expect(APP_SHELL_SOURCE).toContain('cursor: col-resize;');
+    // The 6px divider keeps an invisible ~24px grab zone (9px each side).
+    const splitterRule = cssRuleBody(APP_SHELL_SOURCE, /\.workspace-split \.splitter\s/);
+    expect(splitterRule).toContain('position: relative');
+    expect(splitterRule).toContain('flex: 0 0 6px');
+    const hitZone = APP_SHELL_SOURCE.match(/\.workspace-split \.splitter::after\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(hitZone).toContain('position: absolute');
+    expect(hitZone).toContain('inset: 0 -9px');
+    expect(hitZone).toContain('cursor: col-resize');
     // The content pane keeps at least ~360px for the editor.
     expect(APP_SHELL_SOURCE).toContain('workspaceStageWidth - 6 - 360');
   });

@@ -1424,6 +1424,8 @@
    header/toolbar/title area intact. */
 .workspace-split.middle-hidden .workspace-content { opacity: 0; pointer-events: none; }
 .workspace-split .splitter {
+  position: relative;
+  z-index: 2;
   flex: 0 0 6px;
   display: grid;
   justify-content: center;
@@ -1431,6 +1433,15 @@
   cursor: col-resize;
   touch-action: none;
   user-select: none;
+}
+/* Generous invisible grab zone: the 6px strip plus 9px on either side
+   (≈24px total) so the divider between middle column and editor is easy to
+   catch without changing its visual width. */
+.workspace-split .splitter::after {
+  content: '';
+  position: absolute;
+  inset: 0 -9px;
+  cursor: col-resize;
 }
 .workspace-split .splitter::before { content: ''; width: 1px; background: var(--color-border); }
 .workspace-split .splitter:is(:hover, :focus-visible, :active)::before {

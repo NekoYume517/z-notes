@@ -146,6 +146,14 @@ describe('ExplorerTree layout edges', () => {
     expect(source).toContain('文件管理');
     expect(source).toContain('function enterDirectory(');
     expect(source).toContain('function goBackDirectory(');
+    // The chosen mode is remembered across launches in localStorage.
+    expect(source).toContain("BROWSE_MODE_STORAGE_KEY = 'znotes.browseMode'");
+    expect(source).toContain('function readBrowseMode()');
+    expect(source).toContain('function writeBrowseMode(');
+    expect(source).toMatch(/let browseMode: 'tree' \| 'directory' = readBrowseMode\(\);/);
+    expect(source).toContain('writeBrowseMode(next);');
+    // File-manager mode no longer puts an arrow/triangle beside folders.
+    expect(source).not.toContain('dir-arrow');
     // The old folders-only / complete-tree toggle is gone.
     expect(source).not.toContain('显示完整目录树');
     expect(source).not.toContain('仅显示文件夹');

@@ -35,6 +35,27 @@ interface Props {
   onmutate?: () => void;
 }
 
+export const BROWSE_MODE_STORAGE_KEY = 'znotes.browseMode';
+
+/** Restore the Browse tab's chosen mode across launches (defaults to tree). */
+function readBrowseMode(): 'tree' | 'directory' {
+  if (typeof window === 'undefined') return 'tree';
+  try {
+    return window.localStorage.getItem(BROWSE_MODE_STORAGE_KEY) === 'directory' ? 'directory' : 'tree';
+  } catch {
+    return 'tree';
+  }
+}
+
+function writeBrowseMode(mode: 'tree' | 'directory'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(BROWSE_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Storage may be unavailable; the in-memory choice still applies.
+  }
+}
+
 function createTree(refresh: () => void) {
   let treeEl: HTMLUListElement | null = null;
   let rootDropEl: HTMLDivElement | null = null;
@@ -59,8 +80,8 @@ function createTree(refresh: () => void) {
   let menu: { x: number; y: number; ids: number[] } | null = null;
   /** Row currently being renamed in place (null when not editing). */
   let editingId: number | null = null;
-  /** Browse tab middle pane has two persistent modes. */
-  let browseMode: 'tree' | 'directory' = 'tree';
+  /** Browse tab middle pane has two persistent modes, remembered across launches. */
+  let browseMode: 'tree' | 'directory' = readBrowseMode();
   let currentDir: number | null = null;
   let dirHistory: Array<number | null> = [];
   let visible: TreeEntryDto[] = [];
@@ -462,6 +483,7 @@ function createTree(refresh: () => void) {
     function setBrowseMode(next: 'tree' | 'directory'): void {
       if (browseMode === next) return;
       browseMode = next;
+      writeBrowseMode(next);
       selection = clearSelection();
       editingId = null;
       menu = null;
@@ -1175,12 +1197,7 @@ function createTree(refresh: () => void) {
                     </span>
                   )}
                   {browseMode === 'directory' ? (
-                    <span
-                      className={'toggle-spacer' + (folder ? ' dir-arrow' : '')}
-                      aria-hidden="true"
-                    >
-                      {folder && <Glyph name="chevron-right" size={12} />}
-                    </span>
+                    <span className="toggle-spacer" aria-hidden="true" />
                   ) : folder && hasChildren(node.id) ? (
                     <button
                       className="toggle"

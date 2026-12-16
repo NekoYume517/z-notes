@@ -11,7 +11,7 @@ import type {
   TreeEntryDto,
 } from '../../ipc/bindings';
 import { NotesStore } from '../../stores/notes';
-import ExplorerTree from './ExplorerTree';
+import ExplorerTree, { BROWSE_MODE_STORAGE_KEY } from './ExplorerTree';
 import type { ExplorerApi } from './treeApi';
 
 function node(
@@ -89,6 +89,7 @@ afterEach(() => {
   cleanup?.();
   cleanup = null;
   document.body.innerHTML = '';
+  window.localStorage.removeItem(BROWSE_MODE_STORAGE_KEY);
 });
 
 function mount(options: { selectedNodeId?: number | null; tree?: TreeEntryDto[] } = {}): Harness {
@@ -352,6 +353,77 @@ describe('ExplorerTree browse modes', () => {
     click(h.target.querySelector('.dir-back')!);
     expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['工作', '根目录笔记']);
     expect(h.target.querySelector<HTMLButtonElement>('.dir-back')?.disabled).toBe(true);
+  });
+
+  it('remembers the chosen browse mode across relaunches', () => {
+    const tree = [
+      entry(1, null, 'folder', '工作'),
+      entry(4, 1, 'note', '子笔记', 1),
+      entry(6, null, 'note', '根目录笔记'),
+    ];
+    const h = mount({ tree });
+    const modeButton = (label: string) =>
+      Array.from(h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button')).find(
+        (button) => button.textContent?.trim() === label,
+      )!;
+    const activeMode = () =>
+      h.target.querySelector('.browse-mode-switch button.active')?.textContent?.trim();
+    expect(activeMode()).toBe('目录树');
+
+    click(modeButton('文件管理'));
+    expect(activeMode()).toBe('文件管理');
+    expect(window.localStorage.getItem(BROWSE_MODE_STORAGE_KEY)).toBe('directory');
+    expect(h.target.querySelector('.dir-path')?.textContent).toBe('根目录');
+    h.destroy();
+
+    // A fresh mount (app relaunch) opens directly in file-manager mode at root.
+    const relaunched = mount({ tree });
+    expect(relaunched.target.querySelector('.browse-mode-switch button.active')?.textContent?.trim()).toBe('文件管理');
+    expect(relaunched.target.querySelector('.dir-back')).not.toBeNull();
+    expect(relaunched.target.querySelector('.dir-path')?.textContent).toBe('根目录');
+    expect(
+      Array.from(relaunched.target.querySelectorAll('.row')).map((row) => row.textContent?.trim()),
+    ).toEqual(['工作', '根目录笔记']);
+
+    // Switching back to the full tree is remembered as well.
+    click(
+      Array.from(relaunched.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button')).find(
+        (button) => button.textContent?.trim() === '目录树',
+      )!,
+    );
+    expect(window.localStorage.getItem(BROWSE_MODE_STORAGE_KEY)).toBe('tree');
+    relaunched.destroy();
+    const again = mount({ tree });
+    expect(again.target.querySelector('.browse-mode-switch button.active')?.textContent?.trim()).toBe('目录树');
+    expect(again.target.querySelector('.dir-back')).toBeNull();
+    expect(
+      Array.from(again.target.querySelectorAll('.row')).map((row) => row.textContent?.trim()),
+    ).toEqual(['工作', '子笔记', '根目录笔记']);
+  });
+
+  it('shows no chevron or expand triangle beside folders in file-manager mode', () => {
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'note', '子笔记', 1), entry(2, null, 'note', '根目录笔记')],
+    });
+    // Tree mode keeps the real expand toggle on folders with children.
+    const treeFolder = h.target.querySelector('[data-node="1"]')!;
+    expect(treeFolder.querySelector('button.toggle')).not.toBeNull();
+    const modeButton = Array.from(
+      h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button'),
+    ).find((button) => button.textContent?.trim() === '文件管理')!;
+    click(modeButton);
+
+    const folderRow = h.target.querySelector('[data-node="1"]')!;
+    const noteRow = h.target.querySelector('[data-node="2"]')!;
+    for (const row of [folderRow, noteRow]) {
+      expect(row.querySelector('.toggle')).toBeNull();
+      expect(row.querySelector('.toggle-spacer svg')).toBeNull();
+      expect(row.querySelector('.toggle-spacer')?.childElementCount).toBe(0);
+    }
+    // The blank spacer stays so folder and note labels share the same left edge.
+    expect(folderRow.querySelector('.toggle-spacer')).not.toBeNull();
+    expect(noteRow.querySelector('.toggle-spacer')).not.toBeNull();
+    expect(folderRow.querySelector('.toggle-spacer')?.className).toBe('toggle-spacer');
   });
 
   it('opens notes from either browse mode through onselectnote', () => {
