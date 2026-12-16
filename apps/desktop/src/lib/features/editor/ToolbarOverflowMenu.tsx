@@ -13,6 +13,7 @@ export interface ToolbarMenuEntry {
   active?: boolean;
   disabled?: boolean;
   disabledReason?: string;
+  badge?: number;
 }
 
 export interface ToolbarMenuGroup {
@@ -201,6 +202,9 @@ export default function ToolbarOverflowMenu({
                     <Glyph name={item.key} size={16} />
                   </span>
                   <span className="znote-context-menu-label">{item.label}</span>
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <span className="comment-count">{item.badge}</span>
+                  )}
                   {checkable && checked && (
                     <span className="znote-context-menu-check" aria-hidden="true">
                       <Glyph name="check" size={14} />

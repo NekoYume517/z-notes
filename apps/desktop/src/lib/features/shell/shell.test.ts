@@ -881,6 +881,19 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(switchFn).not.toContain('markEditorClosed');
     expect(switchFn).not.toContain('editorOpenTabs[next] = false');
   });
+
+  it('collapses the editor on every tab once the open note disappears (deleted or in trash)', () => {
+    const syncFn = APP_SHELL_SOURCE.split('function syncNote()')[1].split('let seenRevision')[0];
+    expect(syncFn).toContain('if (activeNote === null && showedNoteId !== null)');
+    expect(syncFn).toContain('navigation.focused = false;');
+    expect(syncFn).toContain('editorOpenTabs.home = false;');
+    expect(syncFn).toContain('editorOpenTabs.browse = false;');
+    expect(syncFn).toContain('editorOpenTabs.search = false;');
+    expect(syncFn).toContain('currentDoc = null;');
+    expect(syncFn).toContain('showedNoteId = null;');
+    expect(syncFn).toContain('layout.selectNote(null);');
+    expect(syncFn).toContain('publish();');
+  });
 });
 
 describe('Quick new tab, default folder and editor folder picker', () => {

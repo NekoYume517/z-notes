@@ -74,7 +74,13 @@
 - **工具栏 / 右键菜单**：`toolbarConfig.ts` 的 `outdent` / `indent` 权重改为 58 / 57（排在任务列表之后、删除线之前），`ToolbarItem.disabledReason` 支持函数并用 `toolbarDisabledReason` 解析，`EditorToolbar.tsx` / `planEditorToolbar` 渲染动态原因；`contextMenu.ts` 的 `contextMenuDisabledForSelection(state)` 使用 `indentUnavailableReason` / `outdentUnavailableReason`。`editorActive.ts` 增加 `inList`、`canIndent`、`canOutdent`。
 - **源码模式**：新增 `source/lineIndent.ts`（纯函数 `computeLineIndentEdits`，只处理列表行，按相邻列表项内容列计算缩进/退格，多行选区整体移动，兼容 CRLF）；`source/codemirror.ts` 绑定 `Mod-]` / `Mod-[` 调用该函数。
 - **段落首行缩进（仅显示）**：`stores/settings.ts` 增加 `firstLineIndent` 布尔项（默认 `false`，保存在 `znotes.settings`）；`SettingsPage.tsx` 编辑分区增加 `role="switch"` 开关与说明；`AppShell.tsx` → `WorkspaceEditorPane.tsx` → `Editor.tsx` 传递 `firstLineIndent`；类挂在外层 `.znote-editor.first-line-indent`，CSS 规则 `.znote-editor.first-line-indent .znote-surface > p { text-indent: 2em }`（只影响顶层段落，避免运行时改正文元素 class 盖掉 ProseMirror 的 `ProseMirror` 类）。
-- **测试**：`commands/indent.test.ts`（9）、`md/indent.test.ts`（标准缩进语义/内容列/任务列表/源码往返，8）、`source/lineIndent.test.ts`（7）、`editorIndent.dom.test.ts`（7，含运行时开关不丢 `ProseMirror` 类）、设置相关测试与右键/工具栏契约更新；全量 `147` 个测试文件 / `2274` 个用例通过，`tsc --noEmit` 通过。
+- **测试**：`commands/indent.test.ts`（9）、`md/indent.test.ts`（标准缩进语义/内容列/任务列表/源码往返，8）、`source/lineIndent.test.ts`（7）、`editorIndent.dom.test.ts`（7，含运行时开关不丢 `ProseMirror` 类）、设置相关测试与右键/工具栏契约更新；全量 `148` 个测试文件 / `2279` 个用例通过，`tsc --noEmit` 通过。
+
+## 1.10 删除当前笔记自动收起与评论工具栏（2026-12-16）
+
+- **删除当前笔记自动收起**：`AppShell.syncNote()` 在 `notes.activeNote` 变为 `null` 且之前有打开笔记（`showedNoteId !== null`）时，除释放 autosave / 清空 `currentDoc` / 重置 `sourceView` / `editorSessionKey += 1` / `layout.selectNote(null)` 外，还要把 `editorOpenTabs.home / browse / search` 全部置 `false` 并 `navigation.focused = false`。此前只清文档不收起页签展开标记，导致删除当前笔记（或它所在的文件夹）后右侧残留 `editor-placeholder` 空面板；`syncNote` 的测试固定在 `shell.test.ts`。
+- **评论工具加入工具栏**：`toolbarConfig.ts` 的 `createToolbarGroups` 接收可选 `comments: { canAdd, panelOpen, count, add, toggle }`，在最后追加「评论」分组（`comment-add` → `comment`，均带图标；`comment` 带 `collab-toggle` 类、`badge` 数量角标、`active` 读取面板开合、`allowReadonly: true`），无协作会话时不追加；权重表加入 `comment: 76`、`comment-add: 75`，参与与普通工具相同的溢出隐藏。`Editor.tsx` 用 `currentToolbarGroups()` 每次渲染按实时协作状态重建分组（toolbar 自然高度计算也调用它），`planEditorToolbar` 删除了旧的 `hasCollab/canComment/commentReserve` 预留逻辑；`EditorToolbar.tsx` 移除独立的 `showComments/comments` 区块，按 `ToolbarItem.extraClass/badge/allowReadonly` 渲染按钮（只读会话评论开关保持可点）；`ToolbarOverflowMenu` 接收 `badge` 并在菜单项显示数量。真实可复现顺序为工具分组（末位评论组）→ 分隔线 → 「更多」按钮，即评论位于更多左边。
+- **测试**：新增 `toolbarComments.test.ts`（4：分组顺序/只读无添加/回调与角标/权重隐藏），`collabEditor.dom.test.ts` 增加评论在 `overflow` 之前、点击 `aria-pressed=true`，`shell.test.ts` 增加 `syncNote` 收起全部页签契约；全量 `148` 个测试文件 / `2279` 个用例通过，`tsc --noEmit` 通过。真实应用（隔离笔记库）验证：浏览页打开笔记右键删除并确认后，`.workspace-split` 移除 `editor-open`、`.editor-sheet` 移除 `open` 且 `visibility: hidden; opacity: 0`，内容区恢复 1112px 全宽，无可见占位面板。
 
 ## 1.9 列表与块间距（2026-12-16）
 

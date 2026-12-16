@@ -14,7 +14,7 @@ import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode } from './comm
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
 import { indentBlock, outdentBlock } from './commands/indent';
 import { TOOLBAR_EDGE_MARGIN, type ToolbarBounds, type ToolbarOrientation, type ToolbarPosition } from './toolbarPosition';
-import { TOOLBAR_TOOL_SIZE, planToolbarOverflow } from './toolbarOverflow';
+import { planToolbarOverflow } from './toolbarOverflow';
 
 export interface ToolbarItem {
   key: IconName;
@@ -23,6 +23,12 @@ export interface ToolbarItem {
   active?: () => boolean;
   disabled?: () => boolean;
   disabledReason?: string | (() => string | undefined);
+  /** Extra class for specialized buttons (e.g. the comment toggle). */
+  extraClass?: string;
+  /** Small numeric badge displayed beside the icon (e.g. thread count). */
+  badge?: number;
+  /** Keep clickable in a read-only collaboration session (e.g. comment panel). */
+  allowReadonly?: boolean;
 }
 
 /** Resolve a static or state-dependent disabled reason for tooltips. */
@@ -63,7 +69,18 @@ export const TOOLBAR_TOOL_WEIGHTS: Partial<Record<IconName, number>> = {
   table: 44,
   attachment: 30,
   hr: 20,
+  comment: 76,
+  'comment-add': 75,
 };
+
+export interface ToolbarCommentsDeps {
+  /** Connected writer: only then is "添加评论" offered. */
+  canAdd: boolean;
+  panelOpen: boolean;
+  count: number;
+  add: () => void;
+  toggle: () => void;
+}
 
 export interface ToolbarGroupsDeps {
   exec: (command: Command) => void;
@@ -71,6 +88,8 @@ export interface ToolbarGroupsDeps {
   getActive: () => Record<string, boolean>;
   runLink: () => void;
   pickAttachment: () => void;
+  /** Collaboration comments, appended as the last group before "更多". */
+  comments?: ToolbarCommentsDeps | null;
 }
 
 export function createToolbarGroups({
@@ -78,8 +97,9 @@ export function createToolbarGroups({
   getActive,
   runLink,
   pickAttachment,
+  comments,
 }: ToolbarGroupsDeps): ToolbarGroup[] {
-  return [
+  const groups: ToolbarGroup[] = [
     {
       label: '文本样式',
       items: [
@@ -193,6 +213,23 @@ export function createToolbarGroups({
       ],
     },
   ];
+  if (comments) {
+    const items: ToolbarItem[] = [];
+    if (comments.canAdd) {
+      items.push({ key: 'comment-add', label: '添加评论', run: comments.add });
+    }
+    items.push({
+      key: 'comment',
+      label: '评论',
+      run: comments.toggle,
+      active: () => comments.panelOpen,
+      extraClass: 'collab-toggle',
+      badge: comments.count > 0 ? comments.count : undefined,
+      allowReadonly: true,
+    });
+    if (items.length > 0) groups.push({ label: '评论', items });
+  }
+  return groups;
 }
 
 export interface ToolbarOverflowMenuGroup {
@@ -203,6 +240,7 @@ export interface ToolbarOverflowMenuGroup {
     active: boolean | undefined;
     disabled?: boolean;
     disabledReason?: string;
+    badge?: number;
   }>;
 }
 
@@ -220,20 +258,13 @@ export function planEditorToolbar(input: {
   groups: ToolbarGroup[];
   orientation: ToolbarOrientation;
   available: number;
-  hasCollab: boolean;
-  canComment: boolean;
   overflowOpen: boolean;
 }): ToolbarRenderPlan {
-  const { groups, orientation, available, hasCollab, canComment, overflowOpen } = input;
-  const commentCount = hasCollab ? (canComment ? 2 : 1) : 0;
-  const commentReserve =
-    commentCount > 0
-      ? commentCount * TOOLBAR_TOOL_SIZE + (orientation === 'vertical' ? 8 : 9)
-      : 0;
+  const { groups, orientation, available, overflowOpen } = input;
   const toolbarPlan = planToolbarOverflow(
     groups,
     orientation,
-    available > 0 ? Math.max(1, available - commentReserve) : 0,
+    available,
     (item: ToolbarItem) => TOOLBAR_TOOL_WEIGHTS[item.key] ?? 0,
   );
   const hiddenToolbarItems = toolbarPlan.hiddenGroups.flatMap((group) => group.items);
@@ -251,6 +282,7 @@ export function planEditorToolbar(input: {
       active: item.active ? item.active() === true : undefined,
       disabled: item.disabled?.() === true,
       disabledReason: toolbarDisabledReason(item),
+      badge: item.badge,
     })),
   }));
   return {

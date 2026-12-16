@@ -1,6 +1,5 @@
 import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import Glyph from '../../design/Glyph';
 import Dialog from '../../components/Dialog';
 import './Editor.css';
 import { filesOf, type AttachmentFile } from './attachment';
@@ -153,7 +152,7 @@ import {
   selectRange as selectRangeInView,
   typeText as typeTextIntoView,
 } from './editorViewOps';
-import { createToolbarGroups, planEditorToolbar, toolbarAvailableLengthFor } from './toolbarConfig';
+import { createToolbarGroups, planEditorToolbar, toolbarAvailableLengthFor, type ToolbarGroup } from './toolbarConfig';
 import { placeCaretAt, runAttachmentFiles, runAttachmentPaths } from './editorAttachments';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
@@ -587,10 +586,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
   /** Natural full height of the vertical bar with every tool visible. */
   function toolbarNaturalHeight(): number {
-    const items = toolbarGroups.reduce((sum, group) => sum + group.items.length, 0);
-    const groupCount = toolbarGroups.filter((group) => group.items.length > 0).length;
-    const comments = collabSession ? (canComment() ? 2 : 1) * TOOLBAR_TOOL_SIZE + 8 : 0;
-    return 20 + items * TOOLBAR_TOOL_SIZE + Math.max(0, groupCount - 1) * 8 + comments;
+    const groups = currentToolbarGroups();
+    const items = groups.reduce((sum, group) => sum + group.items.length, 0);
+    const groupCount = groups.filter((group) => group.items.length > 0).length;
+    return 20 + items * TOOLBAR_TOOL_SIZE + Math.max(0, groupCount - 1) * 8;
   }
   function toolbarMaxHeightForResize(top: number): number {
     const bounds = toolbarHostBounds();
@@ -1623,12 +1622,29 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (ctxMenu !== null) closeContextMenu();
   }
 
-  const toolbarGroups = createToolbarGroups({
-    exec,
-    getActive: () => active,
-    runLink: () => void runLink(),
-    pickAttachment,
-  });
+  /**
+   * The toolbar groups for the current collaboration state. Rebuilt per render
+   * so the comment tools appear/disappear with the session and their badge /
+   * pressed state stay current while still participating in normal overflow
+   * weight planning.
+   */
+  function currentToolbarGroups(): ToolbarGroup[] {
+    return createToolbarGroups({
+      exec,
+      getActive: () => active,
+      runLink: () => void runLink(),
+      pickAttachment,
+      comments: collabSession
+        ? {
+            canAdd: canComment(),
+            panelOpen: collabPanelOpen,
+            count: collabThreads.length,
+            add: () => void addCommentAtSelection(),
+            toggle: toggleCommentPanel,
+          }
+        : null,
+    });
+  }
 
   function onlinePeople(): string {
     return collabPresence.length ? presenceSummary(collabPresence) : '';
@@ -2183,48 +2199,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const collabRole = collabSession?.role ?? 'read';
     const collabSelfAuthor = collabSession?.displayName ?? '';
     const readonly = !!collabSession && collabRole === 'read';
-    const collabCanComment = canComment();
     const collabStatusLabel =
       collabStateValue === 'offline' || collabStateValue === 'connecting'
         ? '重连中…'
         : collabStateLabel(collabStateValue);
-    function comments() {
-      if (!collabSession) return null;
-      return (
-        <>
-          {collabCanComment && (
-            <button
-              type="button"
-              className="znote-tool"
-              data-role="comment-add"
-              aria-label="添加评论"
-              title="添加评论"
-              onClick={() => void addCommentAtSelection()}
-            >
-              <Glyph name="comment-add" />
-            </button>
-          )}
-          <button
-            type="button"
-            className={'znote-tool collab-toggle' + (collabPanelOpen ? ' pressed' : '')}
-            data-role="comment"
-            aria-label="评论"
-            title="评论"
-            aria-pressed={collabPanelOpen}
-            onClick={toggleCommentPanel}
-          >
-            <Glyph name="comment" />
-            {!!collabThreads.length && <span className="comment-count">{collabThreads.length}</span>}
-          </button>
-        </>
-      );
-    }
+    const toolbarGroups = currentToolbarGroups();
     const toolbarRender = planEditorToolbar({
       groups: toolbarGroups,
       orientation: toolbarOrientation,
       available: toolbarAvailableLength(),
-      hasCollab: !!collabSession,
-      canComment: collabCanComment,
       overflowOpen: toolbarOverflowOpen,
     });
     const {
@@ -2262,8 +2245,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
         height={toolbarHeight}
         overflowOpen={toolbarOverflowOpen}
         readonly={readonly}
-        showComments={!!collabSession}
-        comments={comments}
         wrapRef={(node) => {
           toolbarWrapEl = node ?? undefined;
         }}

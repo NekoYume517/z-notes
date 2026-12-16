@@ -133,6 +133,19 @@ function readEditorSource(): string {
 
 const EDITOR_SOURCE = readEditorSource();
 
+function readEditorModule(name: string): string {
+  const relativePath = `src/lib/features/editor/${name}`;
+  const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
+    existsSync(resolve(candidate, relativePath)),
+  );
+  if (!base) {
+    throw new Error(`Could not locate editor module ${name}`);
+  }
+  return readFileSync(resolve(base, relativePath), 'utf8');
+}
+
+const TOOLBAR_CONFIG_SOURCE = readEditorModule('toolbarConfig.ts');
+
 function readCommentThreadsSource(): string {
   const relativePath = 'src/lib/features/collab/CommentThreads.tsx';
   const base = [process.cwd(), resolve(process.cwd(), 'apps/desktop')].find((candidate) =>
@@ -361,8 +374,10 @@ describe('Editor collaboration wiring (N86 / N87)', () => {
     expect(EDITOR_SOURCE).toContain('data-comment-id');
     expect(EDITOR_SOURCE).toContain('comment-marker');
     expect(EDITOR_SOURCE).toContain('collab-panel');
-    expect(EDITOR_SOURCE).toContain('data-role="comment-add"');
-    // No debug caption in the online list.
+    expect(EDITOR_SOURCE).toContain('currentToolbarGroups');
+    expect(TOOLBAR_CONFIG_SOURCE).toContain("key: 'comment-add'");
+    expect(TOOLBAR_CONFIG_SOURCE).toContain("key: 'comment'");
+    expect(EDITOR_SOURCE).not.toContain('data-role="comment-add"');
     expect(REMOTE_CURSORS_SOURCE).not.toContain('你的光标 id');
   });
 
@@ -377,7 +392,8 @@ describe('Editor collaboration wiring (N86 / N87)', () => {
     // The creation entry only exists for a connected writer; the panel is a
     // viewer and its composer/resolve controls are disabled by the role.
     expect(EDITOR_SOURCE).toContain("collabSession?.role === 'write'");
-    expect(EDITOR_SOURCE).toContain('{collabCanComment &&');
+    expect(EDITOR_SOURCE).toContain('canAdd: canComment()');
+    expect(TOOLBAR_CONFIG_SOURCE).toContain('if (comments.canAdd)');
     expect(EDITOR_SOURCE).toContain("session.role === 'read'");
     expect(EDITOR_SOURCE).toContain('editable: () => false');
     expect(EDITOR_SOURCE).toContain("collabRole === 'read'");

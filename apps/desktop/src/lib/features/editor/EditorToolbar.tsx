@@ -2,15 +2,14 @@
  * Format toolbar presentation.
  *
  * Renders the docked/floating toolbar wrapper (move grip, tool groups, overflow
- * trigger, optional comment group and resize strip). All state lives in the
- * editor session; this component only keeps the DOM contract in one place.
+ * trigger and resize strip). All state lives in the editor session; this
+ * component only keeps the DOM contract in one place.
  */
 import {
   Fragment,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from 'react';
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
@@ -29,8 +28,6 @@ interface Props {
   height: number | null;
   overflowOpen: boolean;
   readonly: boolean;
-  showComments: boolean;
-  comments: () => ReactNode;
   wrapRef: (node: HTMLDivElement | null) => void;
   onHandlePointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => void;
   onHandlePointerMove: (event: ReactPointerEvent<HTMLButtonElement>) => void;
@@ -59,8 +56,6 @@ export default function EditorToolbar({
   height,
   overflowOpen,
   readonly,
-  showComments,
-  comments,
   wrapRef,
   onHandlePointerDown,
   onHandlePointerMove,
@@ -87,7 +82,10 @@ export default function EditorToolbar({
         type="button"
         key={item.key}
         className={
-          'znote-tool' + (pressed ? ' pressed' : '') + (collapsed ? ' collapsed' : '')
+          'znote-tool' +
+          (pressed ? ' pressed' : '') +
+          (collapsed ? ' collapsed' : '') +
+          (item.extraClass ? ' ' + item.extraClass : '')
         }
         data-role={item.key}
         aria-label={item.label}
@@ -95,10 +93,13 @@ export default function EditorToolbar({
         aria-pressed={item.active ? pressed : undefined}
         aria-hidden={collapsed || undefined}
         tabIndex={collapsed ? -1 : undefined}
-        disabled={readonly || unavailable}
+        disabled={(readonly && item.allowReadonly !== true) || unavailable}
         onClick={() => item.run()}
       >
         <Glyph name={item.key} />
+        {item.badge !== undefined && item.badge > 0 && (
+          <span className="comment-count">{item.badge}</span>
+        )}
       </button>
     );
   }
@@ -198,20 +199,6 @@ export default function EditorToolbar({
             <Glyph name="more" />
           </button>
         </div>
-        {showComments && (
-          <>
-            <span
-              className={
-                'znote-toolbar-sep' +
-                (anyVisibleGroup || hasHiddenTools ? '' : ' collapsed')
-              }
-              aria-hidden="true"
-            />
-            <div className="znote-tool-group" role="group" aria-label="评论">
-              {comments()}
-            </div>
-          </>
-        )}
       </div>
       <div
         className="znote-toolbar-resize"

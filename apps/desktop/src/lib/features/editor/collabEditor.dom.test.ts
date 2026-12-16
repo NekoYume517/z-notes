@@ -206,6 +206,16 @@ describe('editor collaboration wiring', () => {
       expect(button.getAttribute('title')).toBeTruthy();
       expect(button.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
     }
+    // Comment tools are ordinary toolbar items: they live before the "更多"
+    // button so they collapse into the same overflow menu when space runs out.
+    const roles = [...toolbar.querySelectorAll<HTMLElement>('button[data-role]')].map(
+      (button) => button.dataset.role!,
+    );
+    const overflow = roles.indexOf('overflow');
+    expect(overflow).toBeGreaterThan(0);
+    expect(roles.indexOf('comment-add')).toBeLessThan(overflow);
+    expect(roles.indexOf('comment')).toBeLessThan(overflow);
+    expect(roles.indexOf('comment')).toBe(roles.indexOf('comment-add') + 1);
   });
 
   it('broadcasts a document caret when the local selection changes', () => {
@@ -253,6 +263,9 @@ describe('editor collaboration wiring', () => {
     expect(commentButton?.textContent?.trim()).toBe('1');
     flushSync(() => commentButton?.click());
     await tick();
+    const toggledComment = harness.target.querySelector<HTMLButtonElement>('button[aria-label="评论"]');
+    expect(toggledComment?.getAttribute('aria-pressed')).toBe('true');
+    expect(toggledComment?.classList.contains('pressed')).toBe(true);
     const panel = harness.target.querySelector('.collab-panel');
     expect(panel?.textContent).toContain('这里需要补充');
     // The anchor context (the paragraph the thread was placed in) is quoted.

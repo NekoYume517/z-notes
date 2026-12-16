@@ -1804,6 +1804,11 @@ function createWorkspace(shellId: string, publish: () => void) {
     const activeNote = notes.activeNote;
     if (activeNote === null && showedNoteId !== null) {
       navigation.focused = false;
+      // Deleting the open note (or a folder containing it) clears notes.activeNote;
+      // no tab may keep an empty editor sheet open after that.
+      editorOpenTabs.home = false;
+      editorOpenTabs.browse = false;
+      editorOpenTabs.search = false;
       const controller = autosave;
       autosave = null;
       controller?.dispose();
