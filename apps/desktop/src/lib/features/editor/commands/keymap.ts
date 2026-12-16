@@ -12,6 +12,7 @@
  *   Mod-Shift-1 … Mod-Shift-6    heading level 1 … 6
  *   Mod-Shift-7 / 8 / 9          ordered / bullet / task list
  *   Tab / Shift-Tab              sink / lift list item
+ *   Mod-[ / Mod-]                outdent / indent (list nesting or block indent)
  *   Mod-Enter                    toggle the enclosing task item's checkbox
  *   Shift-Enter                  insert a soft line break (hard_break)
  *   Mod-z / Mod-Shift-z          undo / redo
@@ -31,6 +32,7 @@ import type { Command } from 'prosemirror-state';
 
 import { setHeading, toggleBlockquote, toggleCodeBlock } from './block';
 import { toggleBulletList, toggleOrderedList, toggleTaskList, sinkList, liftList } from './lists';
+import { indentBlock, outdentBlock } from './indent';
 import { toggleBold, toggleItalic, toggleStrike, toggleLink } from './marks';
 import { insertHardBreak } from './hardBreak';
 import { toggleTaskChecked } from './task';
@@ -65,6 +67,8 @@ export const REQUIRED_KEYMAP_KEYS = [
   'Mod-Shift-9',
   'Tab',
   'Shift-Tab',
+  'Mod-[',
+  'Mod-]',
   'Mod-Enter',
 ] as const;
 
@@ -98,6 +102,10 @@ export function buildKeymap(
     'Mod-Shift-c': toggleCodeBlock(schema),
     Tab: sinkList(schema),
     'Shift-Tab': liftList(schema),
+    // Ctrl+[ is the left/outdent shortcut, Ctrl+] the right/indent shortcut.
+    // Neither is bound elsewhere in the app or the editor keymap.
+    'Mod-[': outdentBlock(schema),
+    'Mod-]': indentBlock(schema),
     'Mod-Enter': toggleTaskChecked(schema),
     'Shift-Enter': insertHardBreak(schema),
     'Mod-z': undo,

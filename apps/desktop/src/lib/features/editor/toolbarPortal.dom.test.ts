@@ -141,8 +141,9 @@ describe('editor format toolbar portal', () => {
     expect(moreButton().classList.contains('collapsed')).toBe(false);
     expect(moreButton().getAttribute('aria-hidden')).toBeNull();
     expect(toolbar.querySelector('[data-role="undo"]')?.classList.contains('collapsed')).toBe(false);
-    // hr / attachment / table / codeblock / quote / strike / task / h3 / inlinecode are hidden.
-    for (const key of ['hr', 'attachment', 'table', 'codeblock', 'quote', 'strike', 'task', 'h3', 'inlinecode', 'link']) {
+    // hr / attachment / table / codeblock / quote / strike / task / indent /
+    // outdent / h3 / inlinecode / link are hidden at this width.
+    for (const key of ['hr', 'attachment', 'table', 'codeblock', 'quote', 'strike', 'task', 'indent', 'outdent', 'h3', 'inlinecode', 'link']) {
       const button = toolbar.querySelector<HTMLElement>(`[data-role="${key}"]`)!;
       expect(button.classList.contains('collapsed'), key).toBe(true);
       expect(button.getAttribute('aria-hidden'), key).toBe('true');
@@ -159,7 +160,7 @@ describe('editor format toolbar portal', () => {
     expect(menu).not.toBeNull();
     expect(menu?.classList.contains('znote-context-menu')).toBe(true);
     expect(menu?.textContent).toContain('附件');
-    expect(menu?.querySelectorAll('.znote-context-menu-item-vertical').length).toBe(10);
+    expect(menu?.querySelectorAll('.znote-context-menu-item-vertical').length).toBe(12);
     flushSync(() => menu?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(document.querySelector('.znote-toolbar-overflow-menu')).toBeNull();
 

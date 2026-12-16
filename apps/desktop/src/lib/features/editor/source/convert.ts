@@ -178,6 +178,11 @@ function toMdInline(node: PMNode): PMNode[] {
   }
 }
 
+function blockIndentOf(node: PMNode): number {
+  const value = Number(node.attrs.indent ?? 0);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
 function toMdBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
   const out: PMNode[] = [];
   node.forEach((child) => out.push(...toMdBlock(child, issues)));
@@ -187,11 +192,16 @@ function toMdBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
 function toMdBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
   switch (node.type.name) {
     case 'paragraph':
-      return [mdSchema.nodes.paragraph.create(null, inlineOf(node))];
+      return [
+        mdSchema.nodes.paragraph.create(
+          { indent: blockIndentOf(node) },
+          inlineOf(node),
+        ),
+      ];
     case 'heading':
       return [
         mdSchema.nodes.heading.create(
-          { level: clampHeadingLevel(Number(node.attrs.level)) },
+          { level: clampHeadingLevel(Number(node.attrs.level)), indent: blockIndentOf(node) },
           inlineOf(node),
         ),
       ];
@@ -632,12 +642,17 @@ function toEditorBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
       // body row to emit a table token), so recognise it here as well.
       const table = parseGfmTable(paragraphLines(node), issues);
       if (table) return [table];
-      return [editorSchema.nodes.paragraph.create(null, editorInlineOf(node, issues))];
+      return [
+        editorSchema.nodes.paragraph.create(
+          { indent: blockIndentOf(node) },
+          editorInlineOf(node, issues),
+        ),
+      ];
     }
     case 'heading':
       return [
         editorSchema.nodes.heading.create(
-          { level: clampHeadingLevel(Number(node.attrs.level)) },
+          { level: clampHeadingLevel(Number(node.attrs.level)), indent: blockIndentOf(node) },
           editorInlineOf(node, issues),
         ),
       ];

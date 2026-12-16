@@ -11,6 +11,8 @@ export interface ToolbarMenuEntry {
   label: string;
   /** Present only for toggle tools; true shows the checked state. */
   active?: boolean;
+  disabled?: boolean;
+  disabledReason?: string;
 }
 
 export interface ToolbarMenuGroup {
@@ -54,7 +56,10 @@ export default function ToolbarOverflowMenu({
 }: Props) {
   const menu = useRef<HTMLDivElement>(null);
   const items = groups.flatMap((group) => group.items);
-  const [active, setActive] = useState(0);
+  const [active, setActive] = useState(() => {
+    const firstEnabled = items.findIndex((item) => item.disabled !== true);
+    return firstEnabled >= 0 ? firstEnabled : 0;
+  });
   const [position, setPosition] = useState(() => ({ left: 0, top: 0 }));
   const closeRef = useRef(onclose);
   closeRef.current = onclose;
@@ -104,7 +109,14 @@ export default function ToolbarOverflowMenu({
 
   function move(delta: number): void {
     if (items.length === 0) return;
-    setActive((current) => (current + delta + items.length) % items.length);
+    let index = active;
+    for (let step = 0; step < items.length; step += 1) {
+      index = (index + delta + items.length) % items.length;
+      if (items[index]?.disabled !== true) {
+        setActive(index);
+        return;
+      }
+    }
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
@@ -115,7 +127,7 @@ export default function ToolbarOverflowMenu({
       move(-1);
     } else if (action === 'activate') {
       const item = items[active];
-      if (item) {
+      if (item && item.disabled !== true) {
         closeRef.current();
         onselect(item.key);
       }
@@ -161,6 +173,13 @@ export default function ToolbarOverflowMenu({
                   type="button"
                   role={checkable ? 'menuitemcheckbox' : 'menuitem'}
                   aria-checked={checkable ? checked : undefined}
+                  aria-disabled={item.disabled === true ? true : undefined}
+                  title={
+                    item.disabled === true && item.disabledReason
+                      ? `${item.label}（${item.disabledReason}）`
+                      : undefined
+                  }
+                  disabled={item.disabled === true}
                   tabIndex={-1}
                   data-tool-key={item.key}
                   className={
@@ -169,8 +188,11 @@ export default function ToolbarOverflowMenu({
                     (checked ? ' checked' : '')
                   }
                   onMouseDown={(event) => event.preventDefault()}
-                  onMouseEnter={() => setActive(index)}
+                  onMouseEnter={() => {
+                    if (item.disabled !== true) setActive(index);
+                  }}
                   onClick={() => {
+                    if (item.disabled === true) return;
                     closeRef.current();
                     onselect(item.key);
                   }}

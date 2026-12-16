@@ -12,6 +12,7 @@ import { editorSchema } from './schema';
 import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
 import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode } from './commands/marks';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
+import { indentBlock, outdentBlock } from './commands/indent';
 import { TOOLBAR_EDGE_MARGIN, type ToolbarBounds, type ToolbarOrientation, type ToolbarPosition } from './toolbarPosition';
 import { TOOLBAR_TOOL_SIZE, planToolbarOverflow } from './toolbarOverflow';
 
@@ -20,6 +21,8 @@ export interface ToolbarItem {
   label: string;
   run: () => void;
   active?: () => boolean;
+  disabled?: () => boolean;
+  disabledReason?: string;
 }
 
 export interface ToolbarGroup {
@@ -44,6 +47,8 @@ export const TOOLBAR_TOOL_WEIGHTS: Partial<Record<IconName, number>> = {
   link: 74,
   inlinecode: 68,
   h3: 64,
+  outdent: 62,
+  indent: 61,
   task: 60,
   strike: 56,
   quote: 52,
@@ -153,6 +158,20 @@ export function createToolbarGroups({
           run: () => exec(toggleTaskList(editorSchema)),
           active: () => getActive().task === true,
         },
+        {
+          key: 'outdent',
+          label: '减少缩进 (Ctrl+[)',
+          run: () => exec(outdentBlock(editorSchema)),
+          disabled: () => getActive().canOutdent !== true,
+          disabledReason: '当前无法减少缩进',
+        },
+        {
+          key: 'indent',
+          label: '增加缩进 (Ctrl+])',
+          run: () => exec(indentBlock(editorSchema)),
+          disabled: () => getActive().canIndent !== true,
+          disabledReason: '当前无法增加缩进',
+        },
       ],
     },
     {
@@ -169,7 +188,13 @@ export function createToolbarGroups({
 
 export interface ToolbarOverflowMenuGroup {
   label: string;
-  items: Array<{ key: IconName; label: string; active: boolean | undefined }>;
+  items: Array<{
+    key: IconName;
+    label: string;
+    active: boolean | undefined;
+    disabled?: boolean;
+    disabledReason?: string;
+  }>;
 }
 
 export interface ToolbarRenderPlan {
@@ -215,6 +240,8 @@ export function planEditorToolbar(input: {
       key: item.key,
       label: item.label,
       active: item.active ? item.active() === true : undefined,
+      disabled: item.disabled?.() === true,
+      disabledReason: item.disabledReason,
     })),
   }));
   return {

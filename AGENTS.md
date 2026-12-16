@@ -64,6 +64,18 @@
 - **快速新建**：`WorkspaceNav.tsx` 顶部新增 `data-action="quick-new"` 的「快速新建」按钮（`onquicknew` prop，图标 `file-add`，不进入激活态）；`AppShell.quickNew()` 不弹标题框，默认在建好的「默认」文件夹新建 `未命名笔记`（`notes.createNote(folderId, '未命名笔记', { activate: false })`），非内容页签先切回浏览，`openNoteById` 后聚焦 `.editor-sheet .editor-body .ProseMirror`。`newNote()` / `defaultNewNoteParent()` 对根目录上下文改为解析到「默认」文件夹，不再显示「根目录」位置。
 - **编辑器文件夹胶囊**：新增 `features/shell/EditorFolderPicker.tsx/.css`，在 `WorkspaceEditorPane.tsx` 标题行下方渲染 `<EditorFolderPicker key={activeNote.node.id} tree={notes.tree} currentFolderId={activeNote.node.parent_id ?? null} onMove={onMoveToFolder} />`；`AppShell.moveActiveNoteToFolder(folderId)` 调 `notes.moveNode` 并 `publish()`。面板为 fixed 定位的文件夹树（`editor-folder-panel`，`role="menu"`，不含根目录选项），支持展开/折叠、当前项勾选、`ArrowUp/Down` 焦点移动、Esc/外部点击/滚动编辑器关闭；窗口级捕获的 scroll 监听会先忽略来自面板内部（`panelRef.current.contains(target)`）的滚动，避免滚动文件夹列表时误关面板。测试：`folders.test.ts`、`EditorFolderPicker.dom.test.ts` 及 `shell.test.ts` 中的静态契约。真实应用验证时在 launch.bat 里设置 `ZNOTES_VAULT_DIR=<临时 vault 路径>`（`resolve_vault_root` 的测试用覆盖）即可让应用从首次启动就读写隔离库，避免启动瞬间触碰用户真实笔记库；无需再依赖首屏 fetch 注入。快速新建后的正文聚焦用 `focusEditorBodyWhenReady(noteId)` 以 rAF 重试等待懒加载的 ProseMirror 挂载（首开笔记可能超过一帧）。
 
+## 1.8 缩进（2026-12-16）
+
+需求：工具栏与右键菜单增加「减少缩进 / 增加缩进」，`Ctrl+[` 减少缩进（左缩进）、`Ctrl+]` 增加缩进；普通段落和标题也能缩进，源码用每级两个空格前缀保存；列表项缩进仍按列表层级调整。
+
+- **命令**：`commands/indent.ts` 提供 `indentBlock` / `outdentBlock`（`MAX_BLOCK_INDENT = 6`）：选区在 `list_item` / `task_item` 内时调用现有 `sinkList` / `liftList`；否则给选中的顶层 `paragraph` / `heading` 的 `indent` 属性 +1 / -1（支持多选、干跑时返回是否可用）。
+- **Schema 与 DOM**：`schema.ts` 的 `paragraph` / `heading` 增加 `indent: { default: 0 }`；indent > 0 时 `toDOM` 输出 `data-indent` 与 `padding-inline-start: ${indent * 2}em`，`parseDOM` 从 `data-indent` 读回（复制粘贴保留）。同时移除 `list_item` / `task_item` 上的 `group: 'block'`（与 `prosemirror-schema-list` 标准 schema 一致；此前会导致列表缩进/提升结构异常）。
+- **Markdown 往返**：`md/parse.ts` 的 `paragraph` / `heading` 增加 `indent` 属性；顶层段落/标题按源码行首偶数空格数解析 `indent = spaces / 2`（段落缩进时用去前缀后的源码行重新解析 inline，避免续行空格累加）；顶层 `code_block` token 若原行缩进 ≥4 且为偶数则按缩进段落/标题解释（缩进块优先于 CommonMark 缩进代码块；列表/引用内的缩进代码块行为不变）。`md/serialize.ts` 的 `serializeBlock` 对 paragraph/heading 按级别在每行前加 `'  '.repeat(indent)`（先做块标记转义再加前缀）。`source/convert.ts` 的 `toMdBlock` / `toEditorBlock` 也透传 `indent`。测试：`md/indent.test.ts`（1–3 级、多行、行内格式、标题、源码视图往返）。
+- **工具栏 / 右键菜单**：`toolbarConfig.ts` 在「列表」组追加 `outdent`（权重 62，标签 `减少缩进 (Ctrl+[)`）、`indent`（权重 61，标签 `增加缩进 (Ctrl+])`），`ToolbarItem` 支持 `disabled` / `disabledReason`；`EditorToolbar.tsx` 与 `ToolbarOverflowMenu.tsx` 渲染置灰并跳过禁用项键盘选择。`contextMenu.ts` 的列表行追加 `outdent` / `indent`（快捷键 `Ctrl+[` / `Ctrl+]`），`contextMenuDisabledForSelection(state)` 改为接收 `EditorState` 并按命令干跑结果给出 `当前无法增加缩进` / `当前无法减少缩进`。`editorActive.ts` 增加 `canIndent` / `canOutdent`；`editorCommands.ts` 增加两个命令分发。
+- **快捷键**：`commands/keymap.ts` 增加 `Mod-[` → `outdentBlock`、`Mod-]` → `indentBlock` 并加入 `REQUIRED_KEYMAP_KEYS`；已核查应用内与编辑器 keymap 均未占用 `[` / `]` 组合键，无冲突。
+- **图标**：`design/icon/icons.ts` 新增 `outdent` / `indent` 描边图标。
+- 测试：`commands/indent.test.ts`、`editorIndent.dom.test.ts`（Ctrl+] / Ctrl+[、工具栏按钮禁用与点击、列表嵌套、右键菜单）。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

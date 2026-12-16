@@ -153,6 +153,27 @@ function optionalInteger(raw: string | null): number | null {
 /* Node specs                                                                  */
 /* -------------------------------------------------------------------------- */
 
+/** Read the persisted block-indent level from a DOM node (copy/paste round-trip). */
+function parseBlockIndent(dom: HTMLElement): number {
+  const value = Number.parseInt(dom.getAttribute('data-indent') ?? '', 10);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** Paragraph/heading DOM output: shift text right by two spaces (2em) per level. */
+function blockDomAttrs(tag: string, indent: number): DOMOutputSpec {
+  if (indent <= 0) return [tag, 0];
+  // `data-indent` survives clipboard copy/paste through parseDOM; the inline
+  // style gives the visual indentation in the reading column.
+  return [
+    tag,
+    {
+      'data-indent': String(indent),
+      style: `padding-inline-start:${indent * 2}em`,
+    },
+    0,
+  ];
+}
+
 const nodes: Record<string, NodeSpec> = {
   doc: {
     content: 'block+',
@@ -160,41 +181,47 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   paragraph: {
+    attrs: { indent: { default: 0 } },
     content: 'inline*',
     group: 'block',
-    toDOM: (): DOMOutputSpec => ['p', 0],
+    toDOM: (node): DOMOutputSpec => blockDomAttrs('p', Number(node.attrs.indent) || 0),
     parseDOM: [
-      { tag: 'p' },
+      { tag: 'p', getAttrs: (dom: HTMLElement) => ({ indent: parseBlockIndent(dom) }) },
       // Word wraps every paragraph in `<div>`, but a div that holds real
       // blocks (e.g. Word's `<div class=WordSection1><p>…`) is a transparent
       // container: rejecting the rule lets the parser unwrap its children.
       {
         tag: 'div',
         getAttrs: (dom: HTMLElement) =>
-          dom.querySelector(BLOCK_CHILD_SELECTOR) !== null ? false : null,
+          dom.querySelector(BLOCK_CHILD_SELECTOR) !== null
+            ? false
+            : { indent: parseBlockIndent(dom) },
       },
     ],
   },
 
   heading: {
-    attrs: { level: { default: 1 } },
+    attrs: { level: { default: 1 }, indent: { default: 0 } },
     content: 'inline*',
     group: 'block',
     defining: true,
-    toDOM: (node): DOMOutputSpec => [`h${Number(node.attrs.level) || 1}`, 0],
+    toDOM: (node): DOMOutputSpec => {
+      const level = Number(node.attrs.level) || 1;
+      return blockDomAttrs(`h${level}`, Number(node.attrs.indent) || 0);
+    },
     parseDOM: [
-      { tag: 'h1', getAttrs: () => ({ level: 1 }) },
-      { tag: 'h2', getAttrs: () => ({ level: 2 }) },
-      { tag: 'h3', getAttrs: () => ({ level: 3 }) },
-      { tag: 'h4', getAttrs: () => ({ level: 4 }) },
-      { tag: 'h5', getAttrs: () => ({ level: 5 }) },
-      { tag: 'h6', getAttrs: () => ({ level: 6 }) },
+      { tag: 'h1', getAttrs: (dom: HTMLElement) => ({ level: 1, indent: parseBlockIndent(dom) }) },
+      { tag: 'h2', getAttrs: (dom: HTMLElement) => ({ level: 2, indent: parseBlockIndent(dom) }) },
+      { tag: 'h3', getAttrs: (dom: HTMLElement) => ({ level: 3, indent: parseBlockIndent(dom) }) },
+      { tag: 'h4', getAttrs: (dom: HTMLElement) => ({ level: 4, indent: parseBlockIndent(dom) }) },
+      { tag: 'h5', getAttrs: (dom: HTMLElement) => ({ level: 5, indent: parseBlockIndent(dom) }) },
+      { tag: 'h6', getAttrs: (dom: HTMLElement) => ({ level: 6, indent: parseBlockIndent(dom) }) },
       {
         tag: 'p',
         priority: 60,
         getAttrs: (dom: HTMLElement) => {
           const level = headingLevelFromWord(dom);
-          return level === null ? false : { level };
+          return level === null ? false : { level, indent: parseBlockIndent(dom) };
         },
       },
     ],
@@ -249,7 +276,6 @@ const nodes: Record<string, NodeSpec> = {
 
   list_item: {
     content: 'paragraph block*',
-    group: 'block',
     defining: true,
     toDOM: (): DOMOutputSpec => ['li', 0],
     parseDOM: [{ tag: 'li' }],
@@ -271,7 +297,6 @@ const nodes: Record<string, NodeSpec> = {
   task_item: {
     attrs: { checked: { default: false } },
     content: 'paragraph block*',
-    group: 'block',
     defining: true,
     toDOM: (node): DOMOutputSpec => [
       'li',

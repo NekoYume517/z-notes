@@ -59,7 +59,7 @@ describe('buildEditorContextMenu', () => {
       ['h1', 'h2', 'h3'],
       ['bold', 'italic', 'strike', 'code'],
       ['codeblock', 'quote'],
-      ['ordered', 'bullet', 'task'],
+      ['ordered', 'bullet', 'task', 'outdent', 'indent'],
       ['table', 'hr', 'link', 'attachment'],
     ]);
     // Mixed layout: headings, marks and lists are icon rows; edit, block and
@@ -76,7 +76,7 @@ describe('buildEditorContextMenu', () => {
 
   it('gives every row a label and an icon from the shared icon set', () => {
     const items = flat();
-    expect(items).toHaveLength(18);
+    expect(items).toHaveLength(20);
     for (const item of items) {
       expect(item.label.length).toBeGreaterThan(0);
       expect(item.icon.length).toBeGreaterThan(0);
@@ -86,6 +86,8 @@ describe('buildEditorContextMenu', () => {
     expect(byId.get('quote')?.icon).toBe('quote');
     expect(byId.get('codeblock')?.icon).toBe('codeblock');
     expect(byId.get('attachment')?.icon).toBe('attachment');
+    expect(byId.get('outdent')?.icon).toBe('outdent');
+    expect(byId.get('indent')?.icon).toBe('indent');
     expect(byId.get('link')?.label).toBe('链接…');
   });
 
@@ -101,6 +103,8 @@ describe('buildEditorContextMenu', () => {
       bold: 'Ctrl+B',
       italic: 'Ctrl+I',
       strike: 'Ctrl+U',
+      outdent: 'Ctrl+[',
+      indent: 'Ctrl+]',
       link: 'Ctrl+K',
     });
   });
@@ -138,7 +142,7 @@ describe('buildEditorContextMenu', () => {
     ] as const) {
       expect(byId.get(id)?.checkable).toBe(true);
     }
-    for (const id of ['undo', 'redo', 'table', 'hr', 'attachment'] as const) {
+    for (const id of ['undo', 'redo', 'table', 'hr', 'attachment', 'outdent', 'indent'] as const) {
       expect(byId.get(id)?.checkable).toBeUndefined();
       expect(byId.get(id)?.checked).toBeUndefined();
     }
@@ -253,17 +257,27 @@ describe('contextMenuDisabledForSelection', () => {
     const doc = docWithTexts('first line', 'second line');
     const base = EditorState.create({ schema: editorSchema, doc });
     const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 1, 18)));
-    expect(contextMenuDisabledForSelection(state.selection)).toEqual({
+    expect(contextMenuDisabledForSelection(state)).toEqual({
       link: '跨段落选区暂不支持添加链接',
+      outdent: '当前无法减少缩进',
     });
   });
 
-  it('keeps link enabled for a selection inside one block and for a caret', () => {
+  it('keeps link and indent enabled for a selection inside one block and for a caret', () => {
     const doc = docWithTexts('hello');
     const base = EditorState.create({ schema: editorSchema, doc });
     const range = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 1, 6)));
-    expect(contextMenuDisabledForSelection(range.selection)).toEqual({});
-    expect(contextMenuDisabledForSelection(base.selection)).toEqual({});
+    const expected = { outdent: '当前无法减少缩进' };
+    expect(contextMenuDisabledForSelection(range)).toEqual(expected);
+    expect(contextMenuDisabledForSelection(base)).toEqual(expected);
+  });
+
+  it('enables outdent once the paragraph or list item can move left', () => {
+    const doc = editorSchema.node('doc', null, [
+      editorSchema.node('paragraph', { indent: 1 }, [editorSchema.text('indented')]),
+    ]);
+    const state = EditorState.create({ schema: editorSchema, doc });
+    expect(contextMenuDisabledForSelection(state)).toEqual({});
   });
 });
 

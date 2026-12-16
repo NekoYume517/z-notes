@@ -79,6 +79,11 @@ export default function EditorToolbar({
   function tool(item: ToolbarItem | undefined, collapsed = false) {
     if (!item) return null;
     const pressed = item.active?.() === true;
+    const unavailable = item.disabled?.() === true;
+    const label =
+      unavailable && item.disabledReason
+        ? `${item.label}（${item.disabledReason}）`
+        : item.label;
     return (
       <button
         type="button"
@@ -88,11 +93,11 @@ export default function EditorToolbar({
         }
         data-role={item.key}
         aria-label={item.label}
-        title={item.label}
+        title={label}
         aria-pressed={item.active ? pressed : undefined}
         aria-hidden={collapsed || undefined}
         tabIndex={collapsed ? -1 : undefined}
-        disabled={readonly}
+        disabled={readonly || unavailable}
         onClick={() => item.run()}
       >
         <Glyph name={item.key} />

@@ -58,10 +58,10 @@ const nodes: Record<string, NodeSpec> = {
   // exactly as the note was opened (see the round-trip contract).
   doc: { attrs: { eol: { default: '\n' } }, content: 'block+' },
 
-  paragraph: { attrs: { blankBefore }, content: 'inline*', group: 'block' },
+  paragraph: { attrs: { blankBefore, indent: { default: 0 } }, content: 'inline*', group: 'block' },
 
   heading: {
-    attrs: { level: { default: 1 }, blankBefore },
+    attrs: { level: { default: 1 }, blankBefore, indent: { default: 0 } },
     content: 'inline*',
     group: 'block',
     defining: true,
@@ -310,6 +310,15 @@ function leadingSpaces(line: string): number {
   let n = 0;
   while (n < line.length && line[n] === ' ') n += 1;
   return n;
+}
+
+/**
+ * Block-indent level encoded by `line` as two leading spaces per level. Odd
+ * counts are ordinary CommonMark indentation and leave the level at 0.
+ */
+function blockIndentFromLine(line: string): number {
+  const spaces = leadingSpaces(line);
+  return spaces >= 2 && spaces % 2 === 0 ? spaces / 2 : 0;
 }
 
 /** Remove up to `count` leading spaces from `line` (a blank line becomes empty). */
@@ -764,10 +773,14 @@ function buildBlocks(ctx: BuildContext, start: number, end: number): PMNode[] {
     switch (token.type) {
       case 'heading_open': {
         const level = Number(token.tag.replace('h', '')) || 1;
+        const indent =
+          token.level === 0 && mapStart !== undefined
+            ? blockIndentFromLine(ctx.sourceLines[mapStart] ?? '')
+            : 0;
         const inline = inlineTokenAt(ctx.tokens, i + 1);
         out.push(
           mdSchema.nodes.heading.create(
-            { level, blankBefore: blank },
+            { level, blankBefore: blank, indent },
             inline ? convertInline(inline.children) : [],
           ),
         );
@@ -775,11 +788,24 @@ function buildBlocks(ctx: BuildContext, start: number, end: number): PMNode[] {
         break;
       }
       case 'paragraph_open': {
-        const inline = inlineTokenAt(ctx.tokens, i + 1);
+        const indent =
+          token.level === 0 && mapStart !== undefined
+            ? blockIndentFromLine(ctx.sourceLines[mapStart] ?? '')
+            : 0;
+        let children: PMNode[];
+        if (indent > 0 && token.map) {
+          const lines = ctx.sourceLines
+            .slice(token.map[0], token.map[1])
+            .map((line) => stripIndent(line, indent * 2));
+          children = parseInlineMarkdown(lines.join('\n'));
+        } else {
+          const inline = inlineTokenAt(ctx.tokens, i + 1);
+          children = inline ? convertInline(inline.children) : [];
+        }
         out.push(
           mdSchema.nodes.paragraph.create(
-            { blankBefore: blank },
-            inline ? convertInline(inline.children) : [],
+            { blankBefore: blank, indent },
+            children,
           ),
         );
         i += 3;
@@ -820,6 +846,40 @@ function buildBlocks(ctx: BuildContext, start: number, end: number): PMNode[] {
         break;
       }
       case 'code_block': {
+        // Two-space block indentation takes precedence over CommonMark's
+        // indented code block at the top level: an even leading indent of 4+
+        // spaces is one of our indented paragraphs/headings. Code blocks
+        // inside lists/quotes (level > 0) keep their normal handling.
+        if (token.level === 0 && token.map) {
+          const rawLines = ctx.sourceLines.slice(token.map[0], token.map[1]);
+          const nonBlank = rawLines.filter((line) => line.trim().length > 0);
+          const base = nonBlank.length
+            ? Math.min(...nonBlank.map((line) => leadingSpaces(line)))
+            : 0;
+          if (base >= 4 && base % 2 === 0) {
+            const indent = base / 2;
+            const lines = rawLines.map((line) => stripIndent(line, base));
+            const headingMatch =
+              lines.length === 1 ? /^(#{1,6})[ \t]+(.*)$/.exec(lines[0]) : null;
+            if (headingMatch) {
+              out.push(
+                mdSchema.nodes.heading.create(
+                  { level: headingMatch[1].length, blankBefore: blank, indent },
+                  parseInlineMarkdown(headingMatch[2]),
+                ),
+              );
+            } else {
+              out.push(
+                mdSchema.nodes.paragraph.create(
+                  { blankBefore: blank, indent },
+                  parseInlineMarkdown(lines.join('\n')),
+                ),
+              );
+            }
+            i += 1;
+            break;
+          }
+        }
         out.push(
           mdSchema.nodes.code_block.create(
             { params: '', fence: '```', blankBefore: blank },

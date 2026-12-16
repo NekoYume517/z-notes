@@ -559,21 +559,17 @@ describe('list-nested footnote definitions (N74)', () => {
     expect(rawBlocks(doc)).toEqual(['[^1]: def']);
   });
 
-  it('skips a top-level definition-shaped line inside an indented code block', () => {
-    // With the cap lifted, a 4+ space line still looks like a definition to the
-    // pattern; `protectedTokenLines` must classify it as indented code instead.
+  it('keeps a top-level indented definition-shaped line as an indented paragraph', () => {
+    // Top-level even indentation is the block-indent convention (two spaces per
+    // level), so the line is an indented paragraph, never a definition record.
     for (const pad of [4, 6]) {
       const input = `Intro.\n\n${' '.repeat(pad)}[^1]: not a definition\n`;
       const doc = parseMarkdown(input);
       expect(rawBlocks(doc), `pad ${pad}`).toEqual([]);
-      let code = '';
-      doc.descendants((node) => {
-        if (node.type.name === 'code_block') code = node.textContent;
-        return true;
-      });
-      expect(code, `pad ${pad}`).toBe(
-        `${' '.repeat(pad - 4)}[^1]: not a definition\n`,
-      );
+      expect(doc.child(1).type.name, `pad ${pad}`).toBe('paragraph');
+      expect(doc.child(1).attrs.indent, `pad ${pad}`).toBe(pad / 2);
+      expect(doc.child(1).textContent, `pad ${pad}`).toBe('[^1]: not a definition');
+      expect(serializeMarkdown(doc), `pad ${pad}`).toBe(input);
     }
   });
 
@@ -610,21 +606,22 @@ describe('list-nested footnote definitions (N74)', () => {
 });
 
 describe('normalisation contracts (N74)', () => {
-  it('normalises an indented code block to a fenced block', () => {
-    // Option (b): indented code is written back as a fence. This is intentional
-    // — CommonMark's four-space form cannot represent leading blank lines and
-    // the schema stores no "was indented" flag — so pin it here to stop it being
-    // re-reported as a bug. The content survives; only the spelling changes.
+  it('treats top-level even indentation as block indentation with two spaces per level', () => {
+    // Our editor writes paragraphs/headings indented by two spaces per level, so
+    // a top-level 4-space block is an indentation level-2 paragraph; the bytes
+    // survive unchanged. (Indented code inside lists/quotes keeps normal handling.)
     const input = '    const a = 1;\n    let b = 2;\n';
-    const output = serializeMarkdown(parseMarkdown(input));
-    expect(output).toBe('```\nconst a = 1;\nlet b = 2;\n```\n');
-
+    const doc = parseMarkdown(input);
+    expect(serializeMarkdown(doc)).toBe(input);
+    expect(doc.firstChild?.type.name).toBe('paragraph');
+    expect(doc.firstChild?.attrs.indent).toBe(2);
+    expect(doc.firstChild?.textContent).toBe('const a = 1;\nlet b = 2;');
     const code: string[] = [];
-    parseMarkdown(input).descendants((node) => {
+    doc.descendants((node) => {
       if (node.type.name === 'code_block') code.push(node.textContent);
       return true;
     });
-    expect(code).toEqual(['const a = 1;\nlet b = 2;\n']);
+    expect(code).toEqual([]);
   });
 
   it('normalises an empty document to a single newline', () => {

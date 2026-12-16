@@ -8,8 +8,10 @@
  * clamping. The rendered component (`EditorContextMenu.tsx`) and `Editor.tsx`
  * own only DOM wiring and command execution.
  */
-import type { Selection } from 'prosemirror-state';
+import type { EditorState, Selection } from 'prosemirror-state';
 import type { IconName } from '../../design/icon/icons';
+import { editorSchema } from './schema';
+import { indentBlock, outdentBlock } from './commands/indent';
 import { TABLE_COMMANDS, type TableCommandId } from './tableCommands';
 
 /** Commands the editor's own groups can dispatch. */
@@ -28,6 +30,8 @@ export type EditorContextCommand =
   | 'ordered'
   | 'bullet'
   | 'task'
+  | 'outdent'
+  | 'indent'
   | 'table'
   | 'hr'
   | 'link'
@@ -165,6 +169,8 @@ const MENU_GROUPS: readonly {
       { id: 'ordered', label: '有序列表', icon: 'ordered', activeKey: 'ordered' },
       { id: 'bullet', label: '无序列表', icon: 'bullet', activeKey: 'bullet' },
       { id: 'task', label: '任务列表', icon: 'task', activeKey: 'task' },
+      { id: 'outdent', label: '减少缩进', icon: 'outdent', shortcut: 'Ctrl+[' },
+      { id: 'indent', label: '增加缩进', icon: 'indent', shortcut: 'Ctrl+]' },
     ],
   },
   {
@@ -246,12 +252,16 @@ export function contextMenuItemTooltip(item: EditorContextMenuItem): string {
  * run (the same guard `runLink` enforces for the Ctrl+K shortcut).
  */
 export function contextMenuDisabledForSelection(
-  selection: Selection,
+  state: EditorState,
 ): Partial<Record<EditorContextMenuCommand, string>> {
+  const selection: Selection = state.selection;
+  const disabled: Partial<Record<EditorContextMenuCommand, string>> = {};
   if (!selection.empty && !selection.$from.sameParent(selection.$to)) {
-    return { link: '跨段落选区暂不支持添加链接' };
+    disabled.link = '跨段落选区暂不支持添加链接';
   }
-  return {};
+  if (!indentBlock(editorSchema)(state)) disabled.indent = '当前无法增加缩进';
+  if (!outdentBlock(editorSchema)(state)) disabled.outdent = '当前无法减少缩进';
+  return disabled;
 }
 
 /** Flatten grouped rows into keyboard-navigation order. */

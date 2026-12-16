@@ -1130,7 +1130,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       token: ctxMenuToken,
       groups: buildEditorContextMenu(
         active,
-        contextMenuDisabledForSelection(state.selection),
+        contextMenuDisabledForSelection(state),
         { inTable: findTableContext(state) !== null },
       ),
     };

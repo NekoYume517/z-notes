@@ -197,7 +197,7 @@ describe('editor context menu', () => {
     expect(menu?.getAttribute('aria-label')).toBe('编辑菜单');
     expect(menu?.style.left).toBe('40px');
     expect(menu?.style.top).toBe('60px');
-    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(18);
+    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(20);
     expect(document.activeElement).toBe(menu);
     expect(menu?.querySelectorAll('[role="group"]')[0]?.getAttribute('aria-label')).toBe('编辑');
   });
@@ -293,7 +293,7 @@ describe('editor context menu', () => {
       'list',
     ]);
     expect(groups.map((group) => group.querySelectorAll('[data-context-command]').length)).toEqual([
-      2, 3, 4, 2, 3, 4,
+      2, 3, 4, 2, 5, 4,
     ]);
 
     const rowGroups = groups.filter((group) => group.getAttribute('data-layout') === 'row');

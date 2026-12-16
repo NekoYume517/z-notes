@@ -415,14 +415,23 @@ function serializeList(node: PMNode, ordered: boolean, ctx: SerializeContext): s
   return items.join('\n');
 }
 
+function indentBlockText(text: string, node: PMNode): string {
+  const level = Number(node.attrs.indent ?? 0);
+  if (!Number.isFinite(level) || level <= 0) return text;
+  return indentLines(text, '  '.repeat(Math.floor(level)));
+}
+
 function serializeBlock(node: PMNode, ctx: SerializeContext): string {
   switch (node.type.name) {
     case 'paragraph': {
       const text = serializeInline(node);
-      return ctx.escapeBlocks ? escapeBlockStarts(text) : text;
+      return indentBlockText(ctx.escapeBlocks ? escapeBlockStarts(text) : text, node);
     }
     case 'heading':
-      return `${'#'.repeat(Number(node.attrs.level ?? 1))} ${serializeInline(node)}`;
+      return indentBlockText(
+        `${'#'.repeat(Number(node.attrs.level ?? 1))} ${serializeInline(node)}`,
+        node,
+      );
     case 'blockquote':
       return prefixQuoteLines(joinChildBlocks(node, ctx));
     case 'bullet_list':

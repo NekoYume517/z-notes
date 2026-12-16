@@ -124,6 +124,8 @@ export const ICONS = {
   'ordered': { paths: ['M10 6h11m-11 6h11m-11 6h11M4 4l1-1v5m-2 5a2 2 0 0 1 4 0c0 2-4 4-4 6h4'] },
   'bullet': { paths: ['M10 6h11m-11 6h11m-11 6h11M4 6h.01M4 12h.01M4 18h.01'] },
   'task': { paths: ['M3 4h18v16H3zM7 12l4 4 6-8'] },
+  'outdent': { paths: ['M4 6h16', 'M4 18h16', 'M12 12h8', 'M5 12h5', 'M8 9L5 12l3 3'] },
+  'indent': { paths: ['M4 6h16', 'M4 18h16', 'M13 12h7', 'M4 12h5', 'M10 9l3 3-3 3'] },
   'hr': { paths: ['M4 12h16'] },
   'attachment': { paths: ['M8 14l7-7a2 2 0 0 1 3 3l-9 9a4 4 0 0 1-6-6l9-9'] },
   'comment': { paths: ['M4 4h16v13H9l-5 4z'] },

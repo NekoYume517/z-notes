@@ -18,6 +18,7 @@ import {
   deleteTable,
 } from './commands/table';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
+import { indentBlock, outdentBlock } from './commands/indent';
 import type { EditorContextMenuCommand } from './contextMenu';
 import type { TableCommandId } from './tableCommands';
 import type { FloatingCommandId } from './floatingToolbar';
@@ -102,6 +103,12 @@ export function runContextMenuCommand(
       break;
     case 'task':
       deps.exec(toggleTaskList(editorSchema));
+      break;
+    case 'outdent':
+      deps.exec(outdentBlock(editorSchema));
+      break;
+    case 'indent':
+      deps.exec(indentBlock(editorSchema));
       break;
     case 'table':
       deps.exec(insertTable(editorSchema));
