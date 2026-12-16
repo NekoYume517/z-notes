@@ -20,6 +20,7 @@ import {
   saveFailureKind,
   saveFailureMessage,
 } from './AppShell';
+import { tabSwitchDirection } from './workspaceModel';
 
 import {
   DEFAULT_LAYOUT,
@@ -750,7 +751,7 @@ describe('AppShell functional rail and three-pane workspace', () => {
       'let settingsSection',
     )[0];
     expect(fn).toContain('if (next === activeTab) return;');
-    expect(fn).toContain('activeTab = next;');
+    expect(fn).toContain('setActiveTab(next);');
     expect(fn).toContain('publish();');
     expect(fn).not.toContain('settleEditor');
     expect(fn).not.toContain('prepareToLeaveNote');
@@ -880,6 +881,30 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     const switchFn = APP_SHELL_SOURCE.split('function switchTab(next: WorkspaceTab)')[1].split('let settingsSection')[0];
     expect(switchFn).not.toContain('markEditorClosed');
     expect(switchFn).not.toContain('editorOpenTabs[next] = false');
+  });
+
+  it('animates the right-hand content in the direction of the left rail tabs', () => {
+    expect(tabSwitchDirection('home', 'browse')).toBe('forward');
+    expect(tabSwitchDirection('browse', 'search')).toBe('forward');
+    expect(tabSwitchDirection('browse', 'home')).toBe('backward');
+    expect(tabSwitchDirection('settings', 'home')).toBe('backward');
+    expect(tabSwitchDirection('home', 'home')).toBeNull();
+
+    expect(APP_SHELL_SOURCE).toContain('let tabMotion:');
+    expect(APP_SHELL_SOURCE).toContain('function setActiveTab(next: WorkspaceTab): void');
+    expect(APP_SHELL_SOURCE).toContain('data-tab-motion={tabMotion ?? undefined}');
+    expect(APP_SHELL_SOURCE).toContain('setActiveTab(next);');
+    expect(APP_SHELL_SOURCE).toContain(
+      '.workspace-content[data-tab-motion=\'forward\'] > .workspace-tab-panel:not([hidden])',
+    );
+    expect(APP_SHELL_SOURCE).toContain(
+      '.workspace-content[data-tab-motion=\'backward\'] > .workspace-tab-panel:not([hidden])',
+    );
+    expect(APP_SHELL_SOURCE).toContain('@keyframes workspace-tab-in-forward');
+    expect(APP_SHELL_SOURCE).toContain('@keyframes workspace-tab-in-backward');
+    expect(APP_SHELL_SOURCE).toContain('translate: 12px 0;');
+    expect(APP_SHELL_SOURCE).toContain('translate: -12px 0;');
+    expect(APP_SHELL_SOURCE).toContain('@media (prefers-reduced-motion: reduce)');
   });
 
   it('collapses the editor on every tab once the open note disappears (deleted or in trash)', () => {

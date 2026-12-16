@@ -12,6 +12,22 @@ export function isContentTab(tab: WorkspaceTab): boolean {
   return tab === 'home' || tab === 'browse' || tab === 'search';
 }
 
+/** Left-rail tab order used to pick the direction of the content transition. */
+const TAB_ORDER: readonly WorkspaceTab[] = ['home', 'browse', 'search', 'trash', 'settings'];
+
+/**
+ * Direction for the right-hand content animation when moving between rail
+ * tabs: moving to a later tab enters from the right, moving back enters from
+ * the left. Returns null for the active tab itself.
+ */
+export function tabSwitchDirection(
+  from: WorkspaceTab,
+  to: WorkspaceTab,
+): 'forward' | 'backward' | null {
+  if (from === to) return null;
+  return TAB_ORDER.indexOf(to) > TAB_ORDER.indexOf(from) ? 'forward' : 'backward';
+}
+
 export type EditorHostModule = typeof import('../editor/host');
 // Type-only derivations keep the shell free of static source/outline imports
 // (the lazy-entry tests treat even a type import as a coupling).

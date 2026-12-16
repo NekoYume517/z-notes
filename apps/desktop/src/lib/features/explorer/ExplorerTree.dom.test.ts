@@ -355,6 +355,51 @@ describe('ExplorerTree browse modes', () => {
     expect(h.target.querySelector<HTMLButtonElement>('.dir-back')?.disabled).toBe(true);
   });
 
+  it('animates the listing in from the right when entering a folder and from the left when going back', () => {
+    type AnimateCall = { target: Element; keyframes: Keyframe[] | PropertyIndexedKeyframes; options: KeyframeAnimationOptions };
+    const calls: AnimateCall[] = [];
+    const originalAnimate = HTMLElement.prototype.animate;
+    HTMLElement.prototype.animate = function (
+      this: HTMLElement,
+      keyframes: Keyframe[] | PropertyIndexedKeyframes,
+      options?: number | KeyframeAnimationOptions,
+    ) {
+      calls.push({
+        target: this,
+        keyframes,
+        options: typeof options === 'number' ? { duration: options } : options ?? {},
+      });
+      return { cancel() {}, finish() {}, pause() {}, play() {} } as unknown as Animation;
+    } as typeof HTMLElement.prototype.animate;
+
+    try {
+      const h = mount({
+        tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'folder', '子目录', 1), entry(5, 4, 'note', '深层笔记', 2)],
+      });
+      const modeButton = (label: string) =>
+        Array.from(h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button')).find(
+          (button) => button.textContent?.trim() === label,
+        )!;
+      click(modeButton('文件管理'));
+      const tree = h.target.querySelector<HTMLElement>('.tree')!;
+      calls.length = 0;
+
+      click(h.target.querySelector('[data-node="1"] .label')!);
+      const enterCall = calls.find((call) => call.target === tree);
+      expect(enterCall).toBeDefined();
+      expect((enterCall!.keyframes as Keyframe[])[0]).toMatchObject({ opacity: 0, translate: '16px 0' });
+      expect(enterCall!.options.duration).toBe(220);
+
+      calls.length = 0;
+      click(h.target.querySelector('.dir-back')!);
+      const backCall = calls.find((call) => call.target === tree);
+      expect(backCall).toBeDefined();
+      expect((backCall!.keyframes as Keyframe[])[0]).toMatchObject({ opacity: 0, translate: '-16px 0' });
+    } finally {
+      HTMLElement.prototype.animate = originalAnimate;
+    }
+  });
+
   it('remembers the chosen browse mode across relaunches', () => {
     const tree = [
       entry(1, null, 'folder', '工作'),

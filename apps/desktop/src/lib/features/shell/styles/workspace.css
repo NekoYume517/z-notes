@@ -69,6 +69,29 @@
   overflow: hidden;
 }
 
+/* Switching left-rail tabs: the incoming panel enters from the side matching
+   the rail order (later tab = from right, earlier tab = from left). Inactive
+   panels stay mounted/hidden, so this only runs when a panel becomes visible. */
+.workspace-content[data-tab-motion='forward'] > .workspace-tab-panel:not([hidden]) {
+  animation: workspace-tab-in-forward var(--duration-slow) var(--ease-standard);
+}
+.workspace-content[data-tab-motion='backward'] > .workspace-tab-panel:not([hidden]) {
+  animation: workspace-tab-in-backward var(--duration-slow) var(--ease-standard);
+}
+@keyframes workspace-tab-in-forward {
+  from { opacity: 0; translate: 12px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes workspace-tab-in-backward {
+  from { opacity: 0; translate: -12px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-content[data-tab-motion] > .workspace-tab-panel:not([hidden]) {
+    animation: none;
+  }
+}
+
 .editor-placeholder-mark {
   display: grid;
   width: 46px;

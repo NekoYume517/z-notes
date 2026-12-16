@@ -48,6 +48,8 @@ function createTree(refresh: () => void) {
   let browseMode: 'tree' | 'directory' = readBrowseMode();
   let currentDir: number | null = null;
   let dirHistory: Array<number | null> = [];
+  /** Direction of a pending directory enter/back transition (played after render). */
+  let pendingDirMotion: 'forward' | 'backward' | null = null;
   let visible: TreeEntryDto[] = [];
   let visibleIds: number[] = [];
   let parentIds = new Set<number>();
@@ -120,6 +122,32 @@ function createTree(refresh: () => void) {
       next.set(key, top);
     }
     positions = next;
+    const direction = pendingDirMotion;
+    if (direction && treeEl) {
+      pendingDirMotion = null;
+      const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      if (!reduce && typeof treeEl.animate === 'function') {
+        const treeOffset = direction === 'forward' ? '16px 0' : '-16px 0';
+        treeEl.animate(
+          [
+            { opacity: 0, translate: treeOffset },
+            { opacity: 1, translate: '0 0' },
+          ],
+          { duration: 220, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+        );
+        const path = treeEl.closest('.explorer')?.querySelector<HTMLElement>('.dir-path');
+        if (path && typeof path.animate === 'function') {
+          const pathOffset = direction === 'forward' ? '8px 0' : '-8px 0';
+          path.animate(
+            [
+              { opacity: 0, translate: pathOffset },
+              { opacity: 1, translate: '0 0' },
+            ],
+            { duration: 180, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+          );
+        }
+      }
+    }
   }
 
   function render(
@@ -242,6 +270,8 @@ function createTree(refresh: () => void) {
       selection = clearSelection();
       editingId = null;
       menu = null;
+      pendingDirMotion = 'forward';
+      positions = new Map();
       store.selectNode(id);
       onfolder(id);
       if (treeEl) treeEl.scrollTop = 0;
@@ -256,6 +286,8 @@ function createTree(refresh: () => void) {
       selection = clearSelection();
       editingId = null;
       menu = null;
+      pendingDirMotion = 'backward';
+      positions = new Map();
       store.selectNode(previous);
       if (treeEl) treeEl.scrollTop = 0;
       refresh();
@@ -365,6 +397,7 @@ function createTree(refresh: () => void) {
               refresh();
             }}
             onModeChange={(next) => {
+              pendingDirMotion = null;
               setBrowseMode(next);
               refresh();
             }}

@@ -92,6 +92,7 @@ import {
   EMPTY_COUNT,
   TAB_LABELS,
   isContentTab,
+  tabSwitchDirection,
   readDetailPreference,
   writeDetailPreference,
   type DetailTab,
@@ -117,6 +118,14 @@ function createWorkspace(shellId: string, publish: () => void) {
     vaultPathInput = '',
     initGeneration = 0;
   let activeTab: WorkspaceTab = 'home';
+  /** Direction of the last rail-tab switch, consumed by the panel CSS animation. */
+  let tabMotion: 'forward' | 'backward' | null = null;
+  /** Switch the active tab and remember which way the content should animate. */
+  function setActiveTab(next: WorkspaceTab): void {
+    const direction = tabSwitchDirection(activeTab, next);
+    if (direction !== null) tabMotion = direction;
+    activeTab = next;
+  }
   /** Per-tab editor sheet visibility: each full-page tab remembers whether
       its right-side editor is open, so switching tabs and back resumes it. */
   const editorOpenTabs: Record<'home' | 'browse' | 'search', boolean> = {
@@ -1002,7 +1011,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   function markEditorOpen(): void {
-    if (activeTab === 'trash' || activeTab === 'settings') activeTab = 'browse';
+    if (activeTab === 'trash' || activeTab === 'settings') setActiveTab('browse');
     if (activeTab === 'home') editorOpenTabs.home = true;
     else if (activeTab === 'browse') editorOpenTabs.browse = true;
     else if (activeTab === 'search') editorOpenTabs.search = true;
@@ -1280,7 +1289,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     const fromContent = isContentTab(activeTab);
     const toContent = isContentTab(next);
     if (fromContent && !toContent) lastEditorTab = activeTab;
-    activeTab = next;
+    setActiveTab(next);
     if (next === 'search' || next === 'trash' || next === 'settings') {
       visitedTabs[next] = true;
     }
@@ -1333,7 +1342,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
     if (node.node_type === 'note') {
-      if (activeTab !== 'search' && activeTab !== 'home' && activeTab !== 'browse') activeTab = 'browse';
+      if (activeTab !== 'search' && activeTab !== 'home' && activeTab !== 'browse') setActiveTab('browse');
       await openNoteById(node.id);
       publish();
     }
@@ -2091,6 +2100,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                 <div
                   className="workspace-content"
                   style={editorVisible ? { width: middleHidden ? 0 : contentWidth } : undefined}
+                  data-tab-motion={tabMotion ?? undefined}
                   inert={middleHidden}
                   aria-hidden={middleHidden}
                 >
