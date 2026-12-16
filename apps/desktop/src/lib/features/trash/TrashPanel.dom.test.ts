@@ -251,6 +251,10 @@ describe('TrashPanel permanent delete', () => {
 });
 
 describe('TrashPanel page', () => {
+  const popover = () => document.querySelector<HTMLElement>('.confirm-popover[role="alertdialog"]');
+  const buttons = () =>
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.confirm-popover-actions button'));
+
   it('renders the summary, location paths and per-row expiry details', async () => {
     const rows = [
       entry({ uid: 'folder', node_id: 10, title: '新建文件夹', node_type: 'folder', original_path: 'inbox / 新建文件夹', block_count: 0 }),
@@ -316,31 +320,189 @@ describe('TrashPanel page', () => {
     expect(h.onrestore).toHaveBeenCalledWith(expect.objectContaining({ id: 7, title: '路线图' }));
   });
 
-  it('confirms before purging expired entries and reloads the list', async () => {
-    const rows = [entry({ uid: 'a' })];
+  it('shows 全部恢复 and 全部永久删除 in the toolbar and keeps the silent expiry sweep on open', async () => {
+    const rows = [entry({ uid: 'a', title: '路线图' }), entry({ uid: 'b', title: '会议记录' })];
     const h = mount(rows);
     await vi.waitFor(() => {
-      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(1);
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
     });
-    click(h.target.querySelector('.trash-toolbar button.danger')!);
-
-    await vi.waitFor(() => {
-      expect(h.target.querySelector('[role="dialog"]')).not.toBeNull();
-    });
-    expect(text(h.target, '[role="dialog"]')).toContain('永久清理');
-    click(h.target.querySelector('.dialog-actions button[type="submit"]')!);
-
-    await vi.waitFor(() => {
-      expect(h.purge).toHaveBeenCalledWith('db', 30);
-      expect(h.list).toHaveBeenCalledTimes(2);
-    });
+    const buttons = Array.from(h.target.querySelectorAll<HTMLButtonElement>('.trash-toolbar button'));
+    expect(buttons.map(b => b.textContent?.trim())).toEqual(['全部恢复', '全部永久删除']);
+    expect(buttons[0].classList.contains('trash-restore-all')).toBe(true);
+    expect(buttons[1].classList.contains('danger')).toBe(true);
+    // The old manual "清理过期内容" action is gone; expiry stays an automatic sweep.
+    expect(h.target.textContent).not.toContain('清理过期内容');
+    expect(h.purge).toHaveBeenCalledWith('db', 30);
+    expect(h.purge).toHaveBeenCalledTimes(1);
+    expect(h.list).toHaveBeenCalledTimes(1);
   });
 
-  it('shows the empty state when the trash has no entries and disables purging', async () => {
+  it('全部恢复 confirms, restores every entry including filtered-out rows, removes them and reports each node', async () => {
+    const rows = [
+      entry({ uid: 'a', node_id: 7, title: '路线图', original_path: '项目 / 路线图' }),
+      entry({ uid: 'b', node_id: 8, title: '会议记录', original_path: '工作 / 会议记录' }),
+    ];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
+    });
+    // Filter the list down to one row: 全部恢复 still restores the whole trash.
+    type(h.target.querySelector<HTMLInputElement>('.trash-search input')!, '会议');
+    expect(h.target.querySelectorAll('.trash-row')).toHaveLength(1);
+
+    flushSync(() =>
+      h.target.querySelector('.trash-restore-all')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, clientX: 240, clientY: 180 }),
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    const panel = popover()!;
+    expect(document.querySelector('.dialog-layer')).toBeNull();
+    expect(panel.style.left).toBe('240px');
+    expect(panel.style.top).toBe('180px');
+    expect(panel.querySelector('.confirm-popover-heading')?.textContent).toBe('恢复回收站中的全部 2 项？');
+    expect(panel.querySelector('.confirm-popover-detail')?.textContent).toBe('恢复后条目会回到原来的位置。');
+    expect(buttons().map(b => b.textContent)).toEqual(['取消', '全部恢复']);
+    expect(buttons()[1].classList.contains('danger')).toBe(false);
+
+    // Cancelling restores nothing.
+    click(buttons()[0]);
+    expect(popover()).toBeNull();
+    expect(h.restore).not.toHaveBeenCalled();
+
+    // Confirming restores both entries one after another.
+    click(h.target.querySelector('.trash-restore-all')!);
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    click(buttons()[1]);
+    await vi.waitFor(() => {
+      expect(h.restore).toHaveBeenCalledTimes(2);
+      expect(h.restore).toHaveBeenCalledWith('db', 'a');
+      expect(h.restore).toHaveBeenCalledWith('db', 'b');
+    });
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(0);
+      expect(text(h.target, '.trash-state')).toContain('回收站为空');
+    });
+    expect(h.onrestore).toHaveBeenCalledTimes(2);
+    expect(h.onrestore).toHaveBeenCalledWith(expect.objectContaining({ id: 7, title: '路线图' }));
+    expect(h.onrestore).toHaveBeenCalledWith(expect.objectContaining({ id: 8, title: '会议记录' }));
+    expect(h.target.querySelector<HTMLButtonElement>('.trash-restore-all')?.disabled).toBe(true);
+    expect(h.target.querySelector<HTMLButtonElement>('.trash-toolbar button.danger')?.disabled).toBe(true);
+  });
+
+  it('全部恢复 keeps going after a failure, reports the failed entries and hides the restored rows', async () => {
+    const rows = [
+      entry({ uid: 'a', node_id: 7, title: '路线图' }),
+      entry({ uid: 'b', node_id: 8, title: '会议记录' }),
+    ];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
+    });
+    h.restore.mockRejectedValueOnce(new Error('节点缺失'));
+    click(h.target.querySelector('.trash-restore-all')!);
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    click(buttons()[1]);
+    await vi.waitFor(() => {
+      expect(text(h.target, '.trash-error')).toContain('有 1 项未能恢复');
+    });
+    expect(text(h.target, '.trash-error')).toContain('路线图');
+    expect(text(h.target, '.trash-error')).toContain('节点缺失');
+    // 会议记录 succeeded and disappeared; 路线图 stays in the list.
+    expect(Array.from(h.target.querySelectorAll('.trash-row strong')).map(e => e.textContent)).toEqual(['路线图']);
+    expect(h.onrestore).toHaveBeenCalledTimes(1);
+    expect(h.onrestore).toHaveBeenCalledWith(expect.objectContaining({ id: 8 }));
+    expect(h.target.querySelector<HTMLButtonElement>('.trash-restore-all')?.disabled).toBe(false);
+  });
+
+  it('全部永久删除 asks with a danger confirm and purges every entry, including filtered-out rows', async () => {
+    const rows = [
+      entry({ uid: 'a', node_id: 7, title: '路线图' }),
+      entry({ uid: 'b', node_id: 8, title: '会议记录', original_path: '工作 / 会议记录' }),
+    ];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
+    });
+    // Local filter only narrows the visible rows; the action applies to all.
+    type(h.target.querySelector<HTMLInputElement>('.trash-search input')!, '路线');
+    expect(h.target.querySelectorAll('.trash-row')).toHaveLength(1);
+
+    flushSync(() =>
+      h.target.querySelector('.trash-toolbar button.danger')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, clientX: 260, clientY: 200 }),
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    const panel = popover()!;
+    expect(panel.style.left).toBe('260px');
+    expect(panel.style.top).toBe('200px');
+    expect(panel.querySelector('.confirm-popover-heading')?.textContent).toBe('永久删除回收站中的全部 2 项？');
+    expect(panel.querySelector('.confirm-popover-detail')?.textContent).toBe('此操作不可撤销，将被永久删除。');
+    expect(buttons().map(b => b.textContent)).toEqual(['取消', '全部永久删除']);
+    expect(buttons()[1].classList.contains('danger')).toBe(true);
+
+    // Cancel keeps every entry.
+    click(buttons()[0]);
+    expect(popover()).toBeNull();
+    expect(h.purgeEntry).not.toHaveBeenCalled();
+
+    click(h.target.querySelector('.trash-toolbar button.danger')!);
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    click(buttons()[1]);
+    await vi.waitFor(() => {
+      expect(h.purgeEntry).toHaveBeenCalledTimes(2);
+      expect(h.purgeEntry).toHaveBeenCalledWith('db', 'a');
+      expect(h.purgeEntry).toHaveBeenCalledWith('db', 'b');
+    });
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(0);
+      expect(text(h.target, '.trash-state')).toContain('回收站为空');
+    });
+    expect(h.purge).toHaveBeenCalledTimes(1);
+    expect(h.target.querySelector<HTMLButtonElement>('.trash-toolbar button.danger')?.disabled).toBe(true);
+    expect(h.target.querySelector<HTMLButtonElement>('.trash-restore-all')?.disabled).toBe(true);
+  });
+
+  it('全部永久删除 reports partial failures and still removes the entries that were deleted', async () => {
+    const rows = [
+      entry({ uid: 'a', node_id: 7, title: '路线图' }),
+      entry({ uid: 'b', node_id: 8, title: '会议记录' }),
+    ];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
+    });
+    h.purgeEntry.mockRejectedValueOnce(new Error('文件被占用'));
+    click(h.target.querySelector('.trash-toolbar button.danger')!);
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    click(buttons()[1]);
+    await vi.waitFor(() => {
+      expect(text(h.target, '.trash-error')).toContain('有 1 项未能永久删除');
+    });
+    expect(text(h.target, '.trash-error')).toContain('路线图');
+    expect(text(h.target, '.trash-error')).toContain('文件被占用');
+    expect(Array.from(h.target.querySelectorAll('.trash-row strong')).map(e => e.textContent)).toEqual(['路线图']);
+  });
+
+  it('shows the empty state when the trash has no entries and disables both toolbar actions', async () => {
     const h = mount([]);
     await vi.waitFor(() => {
       expect(text(h.target, '.trash-state')).toContain('回收站为空');
     });
+    expect(h.target.querySelector<HTMLButtonElement>('.trash-restore-all')?.disabled).toBe(true);
     expect(h.target.querySelector<HTMLButtonElement>('.trash-toolbar button.danger')?.disabled).toBe(true);
   });
 });

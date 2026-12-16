@@ -11,6 +11,8 @@ export interface ConfirmAtOptions {
   detail?: string;
   confirmLabel?: string;
   cancelLabel?: string;
+  /** Defaults to true (delete / purge confirmations); pass false for ordinary confirmations. */
+  danger?: boolean;
 }
 
 interface AnchorConfirmRequest {
@@ -21,6 +23,7 @@ interface AnchorConfirmRequest {
   y: number;
   confirmLabel: string;
   cancelLabel: string;
+  danger: boolean;
   resolve: (confirmed: boolean) => void;
 }
 
@@ -63,6 +66,7 @@ export function usePrompt() {
         y: options.y,
         confirmLabel: options.confirmLabel ?? '确认',
         cancelLabel: options.cancelLabel ?? '取消',
+        danger: options.danger ?? true,
         resolve,
       };
       anchorPending.current = next;
@@ -101,6 +105,7 @@ export function usePrompt() {
           detail={anchorRequest.detail}
           confirmLabel={anchorRequest.confirmLabel}
           cancelLabel={anchorRequest.cancelLabel}
+          danger={anchorRequest.danger}
           onconfirm={() => settleAnchor(true)}
           oncancel={() => settleAnchor(false)}
         />

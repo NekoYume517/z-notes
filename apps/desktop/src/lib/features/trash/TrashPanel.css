@@ -165,6 +165,8 @@
   color: var(--color-text);
 }
 
+/* Toolbar actions: 全部恢复 (neutral) sits next to 全部永久删除 (danger red). */
+.trash-toolbar button.trash-restore-all,
 .trash-toolbar button.danger {
   display: inline-flex;
   flex: none;
@@ -173,18 +175,37 @@
   gap: 6px;
   height: 36px;
   padding: 0 14px;
-  border: var(--border-width) solid transparent;
+  border: var(--border-width) solid var(--color-border);
   border-radius: 10px;
-  background: var(--color-danger-soft);
-  color: var(--color-danger);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
   line-height: 1;
   white-space: nowrap;
+  cursor: pointer;
   transition:
     background-color var(--duration-fast) var(--ease-standard),
     border-color var(--duration-fast) var(--ease-standard);
+}
+
+.trash-toolbar button.trash-restore-all {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.trash-toolbar button.trash-restore-all:enabled:hover {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface-muted);
+}
+
+.trash-toolbar button.trash-restore-all:enabled:active {
+  background: var(--color-accent-soft);
+}
+
+.trash-toolbar button.danger {
+  border-color: transparent;
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
 }
 
 .trash-page button.danger,
@@ -202,6 +223,7 @@
 }
 
 .trash-page button.danger:focus-visible,
+.trash-toolbar button.trash-restore-all:focus-visible,
 .trash-search-clear:focus-visible,
 .trash-restore:focus-visible,
 .trash-purge:focus-visible,
@@ -529,6 +551,7 @@
     align-items: stretch;
   }
 
+  .trash-toolbar button.trash-restore-all,
   .trash-toolbar button.danger {
     width: 100%;
   }
@@ -566,6 +589,7 @@
   .trash-row,
   .trash-search,
   .trash-search-clear,
+  .trash-toolbar button.trash-restore-all,
   .trash-toolbar button.danger,
   .trash-restore,
   .trash-state-action {

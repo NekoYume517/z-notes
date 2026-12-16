@@ -10,6 +10,9 @@ interface Props {
   detail?: string;
   confirmLabel?: string;
   cancelLabel?: string;
+  /** Destructive confirmations (delete / purge) style the confirm button as
+      danger red; ordinary confirmations use the neutral primary accent. */
+  danger?: boolean;
   onconfirm: () => void;
   oncancel: () => void;
 }
@@ -37,6 +40,7 @@ export default function ConfirmPopover({
   detail,
   confirmLabel = '确认',
   cancelLabel = '取消',
+  danger = true,
   onconfirm,
   oncancel,
 }: Props) {
@@ -158,7 +162,7 @@ export default function ConfirmPopover({
         <button
           ref={confirmButton}
           type="button"
-          className="danger"
+          className={danger ? 'danger' : 'primary'}
           onClick={() => settle(true)}
         >
           {confirmLabel}

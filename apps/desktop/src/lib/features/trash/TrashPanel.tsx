@@ -29,7 +29,7 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('loading');
   const [revision, reload] = useState(0);
-  const { askConfirm, askConfirmAt, dialog } = usePrompt();
+  const { askConfirmAt, dialog } = usePrompt();
   const summary = trashSummary(entries);
   const visible = filterEntries(entries, query);
   useEffect(() => {
@@ -56,16 +56,76 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
     return () => { mounted = false; };
   }, [dbPath, api, revision, active, retentionDays]);
 
-  async function purge() {
-    if (!await askConfirm('清理 ' + retentionDays + ' 天前的回收站内容？此操作不可撤销。', '永久清理')) return;
-    setBusy('purging');
-    try {
-      await api.purge(dbPath, retentionDays);
-      reload(n => n + 1);
-    } catch (reason) {
-      setError(String(reason));
-      setBusy('');
+  /**
+   * Restore every entry in the trash (not just the rows matching the local
+   * filter). Confirms first through the cursor-anchored popover, then works
+   * through the snapshot one entry at a time so one failure does not stop the
+   * rest; each restored row disappears as soon as its call succeeds.
+   */
+  async function restoreAll(point: { x: number; y: number }) {
+    const targets = entries;
+    if (!targets.length) return;
+    const confirmed = await askConfirmAt('恢复回收站中的全部 ' + targets.length + ' 项？', {
+      x: point.x,
+      y: point.y,
+      detail: '恢复后条目会回到原来的位置。',
+      confirmLabel: '全部恢复',
+      danger: false,
+    });
+    if (!confirmed) return;
+    setBusy('restoring-all');
+    setError('');
+    const failed: string[] = [];
+    let lastReason = '';
+    for (const entry of targets) {
+      try {
+        const node = await api.restore(dbPath, entry.uid);
+        setEntries(rows => rows.filter(row => row.uid !== entry.uid));
+        onrestore?.(node);
+      } catch (reason) {
+        failed.push(entry.title || '未命名');
+        lastReason = String(reason);
+      }
     }
+    if (failed.length) {
+      setError('有 ' + failed.length + ' 项未能恢复：' + failed.join('、') + (lastReason ? '（' + lastReason + '）' : ''));
+    }
+    setBusy('');
+  }
+
+  /**
+   * Permanently delete every entry in the trash (not just the filtered rows).
+   * Always asks first with a danger confirm; works through the snapshot entry
+   * by entry and reports any partial failure while still removing the rows
+   * that were deleted.
+   */
+  async function purgeAll(point: { x: number; y: number }) {
+    const targets = entries;
+    if (!targets.length) return;
+    const confirmed = await askConfirmAt('永久删除回收站中的全部 ' + targets.length + ' 项？', {
+      x: point.x,
+      y: point.y,
+      detail: '此操作不可撤销，将被永久删除。',
+      confirmLabel: '全部永久删除',
+    });
+    if (!confirmed) return;
+    setBusy('purging-all');
+    setError('');
+    const failed: string[] = [];
+    let lastReason = '';
+    for (const entry of targets) {
+      try {
+        await api.purgeEntry(dbPath, entry.uid);
+        setEntries(rows => rows.filter(row => row.uid !== entry.uid));
+      } catch (reason) {
+        failed.push(entry.title || '未命名');
+        lastReason = String(reason);
+      }
+    }
+    if (failed.length) {
+      setError('有 ' + failed.length + ' 项未能永久删除：' + failed.join('、') + (lastReason ? '（' + lastReason + '）' : ''));
+    }
+    setBusy('');
   }
 
   /**
@@ -148,7 +208,34 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
             </button>
           )}
         </div>
-        <button className="danger" disabled={!!busy || !entries.length} onClick={purge}>{busy === 'purging' ? '正在清理…' : '清理过期内容'}</button>
+        <button
+          type="button"
+          className="trash-restore-all"
+          disabled={!!busy || !entries.length}
+          onClick={(event) => {
+            const box = event.currentTarget.getBoundingClientRect();
+            void restoreAll({
+              x: event.clientX || box.left + box.width / 2,
+              y: event.clientY || box.bottom,
+            });
+          }}
+        >
+          {busy === 'restoring-all' ? '正在恢复…' : '全部恢复'}
+        </button>
+        <button
+          type="button"
+          className="danger"
+          disabled={!!busy || !entries.length}
+          onClick={(event) => {
+            const box = event.currentTarget.getBoundingClientRect();
+            void purgeAll({
+              x: event.clientX || box.left + box.width / 2,
+              y: event.clientY || box.bottom,
+            });
+          }}
+        >
+          {busy === 'purging-all' ? '正在删除…' : '全部永久删除'}
+        </button>
       </div>
       {error && (
         <div className="trash-error" role="alert">

@@ -462,11 +462,15 @@ function createTree(refresh: () => void) {
 
     /**
      * Start a marquee selection on blank space inside the listing (directory
-     * mode + multi-select only). Intersecting rows join the selection that
-     * existed when the drag began; a press without movement clears it.
+     * mode, whether or not multi-select mode is on). Dragging across rows
+     * selects them; as soon as at least one row is selected the listing
+     * switches into multi-select mode (checkboxes + bottom batch bar). In
+     * multi-select mode intersecting rows join the selection that existed
+     * when the drag began; outside it the drag starts from an empty baseline.
+     * A press without movement exits multi-select mode in directory mode.
      */
     function startMarquee(event: ReactPointerEvent<HTMLUListElement>): void {
-      if (browseMode !== 'directory' || !multiSelect || event.button !== 0) return;
+      if (browseMode !== 'directory' || event.button !== 0) return;
       const target = event.target as HTMLElement;
       if (target.closest('.row, button, input, .actions')) return;
       if (!treeEl) return;
@@ -476,7 +480,10 @@ function createTree(refresh: () => void) {
       const tree = treeEl;
       const startX = event.clientX;
       const startY = event.clientY;
-      const baseline = selection;
+      // In multi-select mode a new marquee builds on the existing selection;
+      // outside it the drag starts from an empty baseline (never carries the
+      // previously opened row over).
+      const baseline = multiSelect ? selection : clearSelection();
       let moved = false;
       let cancelled = false;
       let frame: number | null = null;
@@ -511,7 +518,17 @@ function createTree(refresh: () => void) {
           width: rect.right - rect.left,
           height: rect.bottom - rect.top,
         };
-        selection = marqueeSelection(baseline, hitIds(rect));
+        const hits = hitIds(rect);
+        const next = marqueeSelection(baseline, hits);
+        if (!multiSelect && next.selected.size > 0) {
+          // The marquee caught something: enter multi-select mode right away
+          // so the checkboxes slide in and the bottom batch bar appears while
+          // the drag is still going.
+          multiSelect = true;
+          editingId = null;
+          menu = null;
+        }
+        selection = next;
         refresh();
       }
 
@@ -543,11 +560,21 @@ function createTree(refresh: () => void) {
           // Flush the final pointer position so the last hit set wins.
           if (latest) {
             const rect = rectBetween(startX, startY, latest.x, latest.y);
-            selection = marqueeSelection(baseline, hitIds(rect));
+            const next = marqueeSelection(baseline, hitIds(rect));
+            if (!multiSelect && next.selected.size > 0) {
+              multiSelect = true;
+              editingId = null;
+              menu = null;
+            }
+            selection = next;
           }
-        } else {
-          // A plain click on blank space clears the multi-selection.
+        } else if (multiSelect) {
+          // A plain click on blank space leaves multi-select mode entirely.
+          multiSelect = false;
           selection = clearSelection();
+          editingId = null;
+          menu = null;
+          store.selectNode(null);
         }
         cleanup();
         refresh();
@@ -757,34 +784,6 @@ function createTree(refresh: () => void) {
               refresh();
             }}
           />
-          {(selectionCount(selection) >= 2 ||
-            (browseMode === 'directory' && multiSelect && selectionCount(selection) >= 1)) && (
-            <div className="batch-bar" role="toolbar" aria-label="批量操作">
-              <span className="batch-count">已选 {selectionCount(selection)} 项</span>
-              {browseMode === 'directory' && multiSelect && (
-                <>
-                  <button onClick={() => { selection = selectAllSelection(visibleIds); refresh(); }}>全选</button>
-                  <button onClick={exitMultiSelect}>退出多选</button>
-                </>
-              )}
-              <button onClick={() => run(moveIds(selectedVisible))}>移动</button>
-              <button onClick={() => run(tagIds(selectedVisible))}>加标签</button>
-              <button
-                className="danger"
-                onClick={(event) => {
-                  const box = event.currentTarget.getBoundingClientRect();
-                  run(
-                    deleteIds(selectedVisible, {
-                      x: event.clientX || box.left + box.width / 2,
-                      y: event.clientY || box.bottom,
-                    }),
-                  );
-                }}
-              >
-                删除
-              </button>
-            </div>
-          )}
           {store.error && (
             <p className="error" role="alert">
               {store.error}
@@ -933,6 +932,45 @@ function createTree(refresh: () => void) {
                 height: marquee.height,
               }}
             />
+          )}
+          {(selectionCount(selection) >= 2 ||
+            (browseMode === 'directory' && multiSelect && selectionCount(selection) >= 0)) && (
+            <div className="batch-bar" role="toolbar" aria-label="批量操作">
+              <span className="batch-count">已选 {selectionCount(selection)} 项</span>
+              {browseMode === 'directory' && multiSelect && (
+                <>
+                  <button onClick={() => { selection = selectAllSelection(visibleIds); refresh(); }}>全选</button>
+                  <button onClick={exitMultiSelect}>退出多选</button>
+                </>
+              )}
+              <button
+                disabled={selectionCount(selection) === 0}
+                onClick={() => run(moveIds(selectedVisible))}
+              >
+                移动
+              </button>
+              <button
+                disabled={selectionCount(selection) === 0}
+                onClick={() => run(tagIds(selectedVisible))}
+              >
+                加标签
+              </button>
+              <button
+                className="danger"
+                disabled={selectionCount(selection) === 0}
+                onClick={(event) => {
+                  const box = event.currentTarget.getBoundingClientRect();
+                  run(
+                    deleteIds(selectedVisible, {
+                      x: event.clientX || box.left + box.width / 2,
+                      y: event.clientY || box.bottom,
+                    }),
+                  );
+                }}
+              >
+                删除
+              </button>
+            </div>
           )}
         </div>
         {dialog}

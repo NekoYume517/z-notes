@@ -196,16 +196,135 @@ describe('directory mode multi-select', () => {
     }
   });
 
-  it('a blank-space press without movement clears the multi-selection', () => {
+  it('a blank-space click without movement exits multi-select mode and clears the selection', () => {
     const h = mount(tree);
     click(h.target.querySelector('.browse-mode-toggle')!);
     click(h.target.querySelector('.multi-select-toggle')!);
     const labels = Array.from(h.target.querySelectorAll<HTMLElement>('.row .label'));
     click(labels[0]);
     expect(selectedTitles(h.target)).toEqual(['工作']);
+    expect(h.target.querySelector('.tree.multi-select')).not.toBeNull();
+    expect(h.target.querySelector('.batch-bar')).not.toBeNull();
+    const treeEl = h.target.querySelector<HTMLElement>('ul.tree')!;
+    // Press and release on blank space without moving: the listing leaves
+    // multi-select entirely (same as clicking 退出多选).
+    pointer(treeEl, 'pointerdown', 50, 300);
+    pointer(window, 'pointerup', 50, 300);
+    expect(h.target.querySelector('.tree.multi-select')).toBeNull();
+    expect(h.target.querySelector('.multi-select-toggle')?.getAttribute('aria-pressed')).toBe('false');
+    expect(selectedTitles(h.target)).toEqual([]);
+    expect(h.target.querySelector('.batch-bar')).toBeNull();
+    // The list itself stays rendered and usable.
+    expect(h.target.querySelectorAll('.row').length).toBeGreaterThan(0);
+  });
+
+  it('in multi-select mode a blank-space drag still marquee-selects instead of exiting', () => {
+    const h = mount(tree);
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    click(h.target.querySelector('.multi-select-toggle')!);
+    const treeEl = h.target.querySelector<HTMLElement>('ul.tree')!;
+    const rows = Array.from(h.target.querySelectorAll<HTMLElement>('.row'));
+    rows.forEach((row, index) => {
+      row.getBoundingClientRect = () =>
+        ({ left: 100, top: 100 + index * 40, right: 400, bottom: 140 + index * 40, width: 300, height: 40, x: 100, y: 100 + index * 40, toJSON() {} }) as DOMRect;
+    });
+    const originalRaf = window.requestAnimationFrame;
+    (window as unknown as { requestAnimationFrame: (cb: FrameRequestCallback) => number }).requestAnimationFrame = (cb) => {
+      cb(0);
+      return 1;
+    };
+    try {
+      pointer(treeEl, 'pointerdown', 50, 150);
+      pointer(window, 'pointermove', 420, 179);
+      expect(h.target.querySelector('.tree.multi-select')).not.toBeNull();
+      expect(selectedTitles(h.target)).toEqual(['根目录笔记']);
+      pointer(window, 'pointerup', 420, 179);
+      // Releasing after a drag keeps both the selection and the mode.
+      expect(h.target.querySelector('.tree.multi-select')).not.toBeNull();
+      expect(h.target.querySelector('.batch-bar')).not.toBeNull();
+      expect(selectedTitles(h.target)).toEqual(['根目录笔记']);
+    } finally {
+      window.requestAnimationFrame = originalRaf;
+    }
+  });
+
+  it('outside multi-select a blank-space drag onto rows enters multi-select automatically', () => {
+    const h = mount(tree);
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    // Single-select mode: open a note first so it is highlighted; the drag
+    // must NOT carry that selection into the marquee baseline.
+    click(h.target.querySelector('[data-node="2"] .label')!);
+    expect(h.onselectnote).toHaveBeenCalledTimes(1);
+    expect(h.store.selectedNodeId).toBe(2);
+    expect(h.target.querySelector('.tree.multi-select')).toBeNull();
+    const treeEl = h.target.querySelector<HTMLElement>('ul.tree')!;
+    const rows = Array.from(h.target.querySelectorAll<HTMLElement>('.row'));
+    rows.forEach((row, index) => {
+      row.getBoundingClientRect = () =>
+        ({ left: 100, top: 100 + index * 40, right: 400, bottom: 140 + index * 40, width: 300, height: 40, x: 100, y: 100 + index * 40, toJSON() {} }) as DOMRect;
+    });
+    const originalRaf = window.requestAnimationFrame;
+    (window as unknown as { requestAnimationFrame: (cb: FrameRequestCallback) => number }).requestAnimationFrame = (cb) => {
+      cb(0);
+      return 1;
+    };
+    try {
+      // Start on blank space, drag across row index 0 only (y 100..140).
+      pointer(treeEl, 'pointerdown', 50, 135);
+      pointer(window, 'pointermove', 420, 110);
+      // Entering multi-select happens live while the drag is still going.
+      expect(h.target.querySelector('.tree.multi-select')).not.toBeNull();
+      expect(h.target.querySelector('.multi-select-toggle')?.getAttribute('aria-pressed')).toBe('true');
+      expect(selectedTitles(h.target)).toEqual(['工作']);
+      pointer(window, 'pointerup', 420, 110);
+      expect(h.target.querySelector('.marquee-box')).toBeNull();
+      expect(h.target.querySelector('.tree.multi-select')).not.toBeNull();
+      expect(selectedTitles(h.target)).toEqual(['工作']);
+      const bar = h.target.querySelector<HTMLElement>('.batch-bar')!;
+      expect(bar).not.toBeNull();
+      expect(bar.querySelector('.batch-count')?.textContent).toBe('已选 1 项');
+      expect(h.onselectnote).toHaveBeenCalledTimes(1);
+    } finally {
+      window.requestAnimationFrame = originalRaf;
+    }
+  });
+
+  it('outside multi-select a blank-space drag that misses every row does not enter multi-select', () => {
+    const h = mount(tree);
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    const treeEl = h.target.querySelector<HTMLElement>('ul.tree')!;
+    const rows = Array.from(h.target.querySelectorAll<HTMLElement>('.row'));
+    rows.forEach((row, index) => {
+      row.getBoundingClientRect = () =>
+        ({ left: 100, top: 100 + index * 40, right: 400, bottom: 140 + index * 40, width: 300, height: 40, x: 100, y: 100 + index * 40, toJSON() {} }) as DOMRect;
+    });
+    const originalRaf = window.requestAnimationFrame;
+    (window as unknown as { requestAnimationFrame: (cb: FrameRequestCallback) => number }).requestAnimationFrame = (cb) => {
+      cb(0);
+      return 1;
+    };
+    try {
+      // Drag entirely below the last row.
+      pointer(treeEl, 'pointerdown', 50, 420);
+      pointer(window, 'pointermove', 420, 470);
+      expect(h.target.querySelector('.tree.multi-select')).toBeNull();
+      pointer(window, 'pointerup', 420, 470);
+      expect(h.target.querySelector('.tree.multi-select')).toBeNull();
+      expect(h.target.querySelector('.batch-bar')).toBeNull();
+      expect(selectedTitles(h.target)).toEqual([]);
+    } finally {
+      window.requestAnimationFrame = originalRaf;
+    }
+  });
+
+  it('outside multi-select a plain blank-space click stays a no-op', () => {
+    const h = mount(tree);
+    click(h.target.querySelector('.browse-mode-toggle')!);
     const treeEl = h.target.querySelector<HTMLElement>('ul.tree')!;
     pointer(treeEl, 'pointerdown', 50, 300);
     pointer(window, 'pointerup', 50, 300);
+    expect(h.target.querySelector('.tree.multi-select')).toBeNull();
+    expect(h.target.querySelector('.batch-bar')).toBeNull();
     expect(selectedTitles(h.target)).toEqual([]);
   });
 
@@ -278,6 +397,77 @@ describe('directory mode multi-select', () => {
     expect(h.target.querySelector('.tree.multi-select')).toBeNull();
     // Back in single-select: only the store's selected row remains highlighted.
     expect(selectedTitles(h.target)).toEqual(['工作']);
+  });
+});
+
+describe('bottom batch toolbar', () => {
+  const tree = [
+    entry(1, null, 'folder', '工作'),
+    entry(2, null, 'note', '根目录笔记'),
+    entry(3, null, 'folder', '归档'),
+  ];
+
+  it('renders inside the explorer card after the list, not above it', () => {
+    const h = mount(tree);
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    click(h.target.querySelector('.multi-select-toggle')!);
+    const explorer = h.target.querySelector<HTMLElement>('.explorer')!;
+    const list = h.target.querySelector<HTMLElement>('ul.tree')!;
+    const bar = h.target.querySelector<HTMLElement>('.batch-bar')!;
+    expect(bar).not.toBeNull();
+    // Bar follows the list in document order (bottom of the card) and is the
+    // last child inside .explorer.
+    expect(list.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(explorer.lastElementChild).toBe(bar);
+    expect(bar.getAttribute('role')).toBe('toolbar');
+  });
+
+  it('shows in multi-select mode even with 0 selected and disables actions until something is selected', () => {
+    const h = mount(tree);
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    click(h.target.querySelector('.multi-select-toggle')!);
+    const bar = () => h.target.querySelector<HTMLElement>('.batch-bar')!;
+    expect(bar()).not.toBeNull();
+    expect(bar().querySelector('.batch-count')?.textContent).toBe('已选 0 项');
+    const button = (label: string) =>
+      Array.from(bar().querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent?.trim() === label)!;
+    expect(button('移动').disabled).toBe(true);
+    expect(button('加标签').disabled).toBe(true);
+    expect(button('删除').disabled).toBe(true);
+    expect(button('删除').className).toContain('danger');
+    expect(button('全选').disabled).toBe(false);
+    expect(button('退出多选').disabled).toBe(false);
+
+    // 全选 selects every visible row and enables the actions.
+    click(button('全选'));
+    expect(selectedTitles(h.target)).toEqual(['工作', '根目录笔记', '归档']);
+    expect(bar().querySelector('.batch-count')?.textContent).toBe('已选 3 项');
+    expect(button('移动').disabled).toBe(false);
+    expect(button('加标签').disabled).toBe(false);
+    expect(button('删除').disabled).toBe(false);
+
+    // 退出多选 hides the bar entirely.
+    click(button('退出多选'));
+    expect(h.target.querySelector('.batch-bar')).toBeNull();
+  });
+
+  it('outside multi-select mode the bar appears only once two rows are selected, without multi buttons', () => {
+    const h = mount(tree);
+    // Tree mode keeps its plain multi-row selection without multi-select mode.
+    const labels = Array.from(h.target.querySelectorAll<HTMLElement>('.row .label'));
+    click(labels[1], { ctrlKey: true });
+    expect(h.target.querySelector('.batch-bar')).toBeNull();
+    click(labels[2], { ctrlKey: true });
+    const bar = h.target.querySelector<HTMLElement>('.batch-bar')!;
+    expect(bar).not.toBeNull();
+    const texts = Array.from(bar.querySelectorAll('button')).map((b) => b.textContent?.trim());
+    expect(texts).toEqual(['移动', '加标签', '删除']);
+    expect(bar.querySelector('.batch-count')?.textContent).toBe('已选 2 项');
+
+    // Back to directory single-select: one row selected shows no bar.
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    click(h.target.querySelector('[data-node="2"] .label')!);
+    expect(h.target.querySelector('.batch-bar')).toBeNull();
   });
 });
 

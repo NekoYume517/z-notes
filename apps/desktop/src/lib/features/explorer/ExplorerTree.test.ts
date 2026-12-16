@@ -455,7 +455,14 @@ describe('ExplorerTree multi-select mode and crumb drop', () => {
     expect(source).toContain('function exitMultiSelect()');
     expect(source).toContain('function startMarquee(event: ReactPointerEvent<HTMLUListElement>): void');
     expect(source).toContain('onPointerDown={startMarquee}');
-    expect(source).toContain('selection = marqueeSelection(baseline, hitIds(rect));');
+    expect(source).toContain('const next = marqueeSelection(baseline, hits);');
+    expect(source).toContain('const next = marqueeSelection(baseline, hitIds(rect));');
+    // Marquee works in directory mode with or without multi-select; a plain
+    // blank click exits multi-select and a drag onto rows enters it.
+    expect(source).toContain("if (browseMode !== 'directory' || event.button !== 0) return;");
+    expect(source).toContain('const baseline = multiSelect ? selection : clearSelection();');
+    expect(source).toContain('if (!multiSelect && next.selected.size > 0) {');
+    expect(source).toContain('} else if (multiSelect) {');
     expect(source).toContain('selection = multiClickSelection(selection, visibleIds, entry.node.id, mods);');
     expect(source).toContain('host.setMultiSelect(true);');
     expect(source).toContain('selection = enterMultiSelection(');
@@ -466,6 +473,19 @@ describe('ExplorerTree multi-select mode and crumb drop', () => {
     expect(source).toContain('getMultiSelect: () => browseMode === \'directory\' && multiSelect,');
     expect(source).toContain("if (multiSelect && event.key === 'Escape') {");
     expect(source).toContain("if (multiSelect && event.key === 'F2') {");
+  });
+
+  it('places the batch toolbar as a footer at the bottom of the card', () => {
+    expect(source).toMatch(/\.batch-bar\s*\{[^}]*flex:\s*none;[^}]*margin:\s*0 14px 12px;[^}]*border-radius:\s*12px;/);
+    expect(source).toContain('flex-wrap: nowrap;');
+    expect(source).toMatch(/@container \(max-width: 360px\)\s*\{\s*\.explorer \.batch-bar/);
+    expect(source).toMatch(/@container \(max-width: 240px\)\s*\{[\s\S]*?\.explorer \.batch-bar \{[^}]*flex-wrap: wrap;/);
+    expect(source).toMatch(/@container \(max-width: 240px\)[\s\S]*?\.explorer \.batch-bar button\.danger \{[^}]*flex-basis: 100%;/);
+    // The bar is rendered after the list (footer), inside the explorer card.
+    const listIndex = source.indexOf('role="tree"');
+    const barIndex = source.indexOf('className="batch-bar"');
+    expect(listIndex).toBeGreaterThan(-1);
+    expect(barIndex).toBeGreaterThan(listIndex);
   });
 
   it('drags the multi-selection as a batch and drops rows onto ancestor crumbs', () => {

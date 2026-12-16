@@ -65,8 +65,11 @@ describe('danger red styles', () => {
 
   it('keeps the delete buttons in TagsPanel, TrashPanel and comments marked for danger', () => {
     expect(read('src/lib/features/tags/TagsPanel.tsx')).toContain('className="danger" onClick={() => action(\'delete\', path)}');
-    expect(read('src/lib/features/trash/TrashPanel.tsx')).toContain('<button className="danger" disabled={!!busy || !entries.length} onClick={purge}>');
-    expect(read('src/lib/features/trash/TrashPanel.tsx')).toContain('清理过期内容');
+    const trashPanel = read('src/lib/features/trash/TrashPanel.tsx');
+    expect(trashPanel).toMatch(/<button\s+type="button"\s+className="danger"\s+disabled=\{!!busy \|\| !entries\.length\}/);
+    expect(trashPanel).toContain('全部永久删除');
+    expect(trashPanel).not.toContain('清理过期内容');
+    expect(trashPanel).toContain('全部恢复');
     expect(read('src/lib/features/collab/CommentThreads.tsx')).toContain('className="action danger"');
   });
 });

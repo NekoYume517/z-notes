@@ -66,6 +66,15 @@
   color: var(--color-danger);
   font-weight: 600;
 }
+.confirm-popover-actions .primary {
+  background: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-weight: 600;
+}
+.confirm-popover-actions .primary:is(:hover, :focus-visible, :active) {
+  background: var(--color-accent-hover, var(--color-accent));
+  color: var(--color-accent-contrast);
+}
 .confirm-popover-actions .danger:is(:hover, :focus-visible, :active) {
   background: color-mix(in srgb, var(--color-danger) 16%, var(--color-danger-soft));
   color: var(--color-danger);
