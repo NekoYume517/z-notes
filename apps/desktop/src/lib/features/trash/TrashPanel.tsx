@@ -29,20 +29,32 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('loading');
   const [revision, reload] = useState(0);
-  const { askConfirm, dialog } = usePrompt();
+  const { askConfirm, askConfirmAt, dialog } = usePrompt();
   const summary = trashSummary(entries);
   const visible = filterEntries(entries, query);
   useEffect(() => {
     let mounted = true;
     setBusy('loading');
     setError('');
-    void api.list(dbPath).then(rows => {
-      if (mounted) setEntries(rows);
-    }).catch(reason => {
-      if (mounted) setError(String(reason));
-    }).finally(() => { if (mounted) setBusy(''); });
+    // The 30-day retention sweep also runs at startup; sweeping again when the
+    // trash tab is opened keeps the list current for long-running sessions.
+    // Failures here are silent: the explicit list call below reports errors.
+    void (async () => {
+      if (active) {
+        try { await api.purge(dbPath, retentionDays); } catch { /* keep listing */ }
+      }
+      if (!mounted) return;
+      try {
+        const rows = await api.list(dbPath);
+        if (mounted) setEntries(rows);
+      } catch (reason) {
+        if (mounted) setError(String(reason));
+      } finally {
+        if (mounted) setBusy('');
+      }
+    })();
     return () => { mounted = false; };
-  }, [dbPath, api, revision, active]);
+  }, [dbPath, api, revision, active, retentionDays]);
 
   async function purge() {
     if (!await askConfirm('清理 ' + retentionDays + ' 天前的回收站内容？此操作不可撤销。', '永久清理')) return;
@@ -52,6 +64,33 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
       reload(n => n + 1);
     } catch (reason) {
       setError(String(reason));
+      setBusy('');
+    }
+  }
+
+  /**
+   * Permanently delete one entry (inside the retention window too). Opens the
+   * same cursor-anchored confirm popover as explorer deletes; cancel keeps
+   * the entry, confirm removes it and updates the summary.
+   */
+  async function purgeEntry(entry: TrashEntryDto, point: { x: number; y: number }) {
+    const title = entry.title || '未命名';
+    const label = entry.node_type === 'folder' ? '文件夹' : '笔记';
+    const confirmed = await askConfirmAt(`永久删除${label}“${title}”？`, {
+      x: point.x,
+      y: point.y,
+      detail: '此操作不可撤销，将被永久删除。',
+      confirmLabel: '永久删除',
+    });
+    if (!confirmed) return;
+    setBusy(entry.uid);
+    setError('');
+    try {
+      await api.purgeEntry(dbPath, entry.uid);
+      setEntries(rows => rows.filter(row => row.uid !== entry.uid));
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
       setBusy('');
     }
   }
@@ -177,6 +216,22 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
                 >
                   <Glyph name="undo" size={15} />
                   <span>{busy === entry.uid ? '恢复中…' : '恢复'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="trash-purge"
+                  disabled={!!busy}
+                  aria-label={'永久删除 ' + title}
+                  onClick={(event) => {
+                    const box = event.currentTarget.getBoundingClientRect();
+                    void purgeEntry(entry, {
+                      x: event.clientX || box.left + box.width / 2,
+                      y: event.clientY || box.bottom,
+                    });
+                  }}
+                >
+                  <Glyph name="trash" size={15} />
+                  <span>{busy === entry.uid ? '删除中…' : '永久删除'}</span>
                 </button>
               </div>
             </li>;

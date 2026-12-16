@@ -674,3 +674,80 @@ fn legacy_uid_named_snapshot_still_restores() {
     assert_eq!(restored.id, note.node.id);
     assert!(trash_files(&db_path).is_empty());
 }
+
+
+/* -------------------------------------------------------------------------- */
+/* Manual permanent delete (purge_entry)                                       */
+/* -------------------------------------------------------------------------- */
+
+/// Purging one entry removes its rows and snapshot without touching other
+/// trashed items, regardless of the retention window.
+#[test]
+fn purge_entry_physically_removes_one_item_and_leaves_siblings() {
+    let (_dir, db_path, conn) = temp_db();
+    let folder = tree::create_node(&conn, None, "folder", "资料").unwrap();
+    let child = note::create_note(&conn, Some(folder.id), "子笔记", Some("正文")).unwrap();
+    let other = note::create_note(&conn, None, "保留项", Some("还在")).unwrap();
+
+    tree::delete_node(&conn, &db_path, folder.id).unwrap();
+    tree::delete_node(&conn, &db_path, other.node.id).unwrap();
+    assert_eq!(trash::list_trash(&db_path).unwrap().len(), 2);
+
+    let report = trash::purge_entry(&conn, &db_path, &folder.uid).unwrap();
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.purged, 1);
+
+    // The folder, its child note and their blocks are physically gone.
+    assert!(db::get_node(&conn, folder.id).unwrap().is_none());
+    assert!(db::get_node(&conn, child.node.id).unwrap().is_none());
+    assert!(db::block::blocks_for_node(&conn, child.node.id)
+        .unwrap()
+        .is_empty());
+    // The other trashed item is still restorable and still listed.
+    let remaining = trash::list_trash(&db_path).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].uid, other.node.uid);
+    assert_eq!(trash_files(&db_path).len(), 1);
+    trash::restore_node(&conn, &db_path, &other.node.uid).unwrap();
+    assert!(db::get_node(&conn, other.node.id).unwrap().unwrap().deleted == false);
+}
+
+/// A fresh entry (inside the 30-day window) can be purged manually, and a
+/// second purge of the same uid reports NotFound.
+#[test]
+fn purge_entry_ignores_retention_and_is_not_found_afterwards() {
+    let (_dir, db_path, conn) = temp_db();
+    let note = note::create_note(&conn, None, "刚删的", Some("内容")).unwrap();
+    tree::delete_node(&conn, &db_path, note.node.id).unwrap();
+
+    // Retention sweep would keep it: it is brand new.
+    let sweep = trash::cleanup_expired(&conn, &db_path).unwrap();
+    assert_eq!(sweep.purged, 0);
+
+    trash::purge_entry(&conn, &db_path, &note.node.uid).unwrap();
+    assert!(db::get_node(&conn, note.node.id).unwrap().is_none());
+    assert!(trash::list_trash(&db_path).unwrap().is_empty());
+    assert!(trash_files(&db_path).is_empty());
+
+    let again = trash::purge_entry(&conn, &db_path, &note.node.uid);
+    assert!(matches!(again, Err(trash::TrashError::NotFound(_))));
+    let empty = trash::purge_entry(&conn, &db_path, "   ");
+    assert!(matches!(empty, Err(trash::TrashError::Invalid(_))));
+    let unknown = trash::purge_entry(&conn, &db_path, "no-such-uid");
+    assert!(matches!(unknown, Err(trash::TrashError::NotFound(_))));
+}
+
+/// A legacy `<uid>.toml` snapshot is purged through the legacy path as well.
+#[test]
+fn purge_entry_handles_legacy_snapshot_names() {
+    let (_dir, db_path, conn) = temp_db();
+    let note = note::create_note(&conn, None, "旧格式", Some("旧正文")).unwrap();
+    let entry = trash::trash_node(&conn, &db_path, note.node.id).unwrap();
+    let hashed = only_snapshot(&db_path);
+    let legacy = trash::trash_dir(&db_path).join(format!("{}.toml", entry.uid));
+    fs::rename(&hashed, &legacy).unwrap();
+
+    trash::purge_entry(&conn, &db_path, &entry.uid).unwrap();
+    assert!(db::get_node(&conn, note.node.id).unwrap().is_none());
+    assert!(trash_files(&db_path).is_empty());
+}

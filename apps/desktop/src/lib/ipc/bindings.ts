@@ -15,13 +15,22 @@ export const commands = {
 	ping: (name: string | null, options?: InvokeOptions) => typedError<PingResponse, AppError_Serialize>(__TAURI_INVOKE("ping", { name }, options)),
 	/** List the whole non-deleted tree in depth-first order with each node's depth. */
 	listTree: (dbPath: string, options?: InvokeOptions) => typedError<TreeEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_tree", { dbPath }, options)),
-	/** Create a node under `parent_id` (`None` for a root) and return it. */
+	/**
+	 * Create a node under `parent_id` (`None` for a root) and return it.
+	 * 
+	 * Notes cannot live at the root, so a note created without a parent is routed
+	 * to the vault's root `默认` folder.
+	 */
 	createNode: (dbPath: string, parentId: number | null, nodeType: string, title: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_node", { dbPath, parentId, nodeType, title }, options)),
 	/** Rename a node and return the updated row. */
 	renameNode: (dbPath: string, id: number, title: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("rename_node", { dbPath, id, title }, options)),
 	/** Set a node's creation timestamp (UTC ISO-8601) and return the updated row. */
 	setNodeCreatedAt: (dbPath: string, id: number, createdAt: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("set_node_created_at", { dbPath, id, createdAt }, options)),
-	/** Move a node under a new parent (`None` for the root) and return it. */
+	/**
+	 * Move a node under a new parent (`None` for the root) and return it.
+	 * 
+	 * Notes cannot be moved to the root level; folder moves to the root are fine.
+	 */
 	moveNode: (dbPath: string, id: number, newParentId: number | null, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("move_node", { dbPath, id, newParentId }, options)),
 	/** Set a node's sort position among its siblings and return it. */
 	reorderNode: (dbPath: string, id: number, newSort: number, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("reorder_node", { dbPath, id, newSort }, options)),
@@ -45,9 +54,23 @@ export const commands = {
 	 * note is left untouched in that case.
 	 */
 	setNoteType: (dbPath: string, id: number, noteType: string, options?: InvokeOptions) => typedError<SetNoteTypeResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("set_note_type", { dbPath, id, noteType }, options)),
-	/** Create a note under `parent_id` (`None` for a root) and return it. */
+	/**
+	 * Create a note under `parent_id` and return it.
+	 * 
+	 * Notes cannot live at the root: a `None` parent is routed to the vault's
+	 * root `默认` folder (created when missing).
+	 */
 	createNote: (dbPath: string, parentId: number | null, title: string, content: string | null, noteType: string | null, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_note", { dbPath, parentId, title, content, noteType }, options)),
-	/** Read a note together with its blocks. */
+	/**
+	 * Read a note together with its blocks.
+	 * 
+	 * Before reading, the note's attachment rows are linked to their blobs
+	 * (backfilling legacy rows from disk), missing cache files are rebuilt, stale
+	 * hrefs are rewritten and legacy HEIC/HEIF files are converted to JPEG
+	 * ([`znotes_core::attachments::materialize_note_attachments`]). The pass is
+	 * best-effort: a failure is logged and the note is still returned, because an
+	 * attachment repair must never make the note unopenable.
+	 */
 	getNote: (dbPath: string, id: number, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("get_note", { dbPath, id }, options)),
 	/**
 	 * Replace a note's whole block set and return the stored note.
@@ -63,18 +86,17 @@ export const commands = {
 	/** List one page of notes, ordered by `sort` and continued from `cursor`. */
 	listNotes: (dbPath: string, page: ListNotesInputDto_Deserialize, options?: InvokeOptions) => typedError<NotePageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes", { dbPath, page }, options)),
 	/**
-	 * The vault-relative directory of a note (`notes/projects`, `notes`, …).
+	 * The vault-relative base directory of a note's attachment hrefs.
 	 * 
-	 * This is the base directory an attachment `href` in the note body is
-	 * relative to, so the editor can resolve `assets/x.png` to the real file at
-	 * `<vault>/<note_directory>/assets/x.png`. It is computed by the same core
-	 * function the attachment importer uses, so nested notes always agree with
-	 * where their bytes were stored.
+	 * Since attachments are stored in the database and materialized into a cache,
+	 * this is `.znotes/cache/attachments/<id>` — independent of the note's
+	 * position or title. The editor resolves `assets/x.png` against it, and
+	 * [`znotes_core::attachments::materialize_note_attachments`] (run by
+	 * [`get_note`]) guarantees the file exists there before the note is shown.
+	 * The cache can be deleted at any time; opening the note rebuilds it.
 	 * 
-	 * The returned path is also where [`znotes_core::export`] mirrors the note:
-	 * export writes `<sort>-<slug>` directories under the same ancestor nesting,
-	 * so a note's attachments and its exported file always describe the same
-	 * subtree (see `znotes_core::export`'s module docs).
+	 * Export no longer depends on this directory: it writes each attachment next
+	 * to the exported note from the `blobs` table.
 	 */
 	noteDirectory: (dbPath: string, id: number, options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("note_directory", { dbPath, id }, options)),
 	/**
@@ -404,6 +426,14 @@ export const commands = {
 	trashNode: (dbPath: string, id: number, options?: InvokeOptions) => typedError<TrashEntryDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("trash_node", { dbPath, id }, options)),
 	/** Restore a trashed item by its `uid`; a title conflict gets a ` (n)` suffix. */
 	restoreTrash: (dbPath: string, uid: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("restore_trash", { dbPath, uid }, options)),
+	/**
+	 * Permanently delete one trashed item by its `uid`, regardless of its age.
+	 * 
+	 * This is the manual "永久删除" action in the trash panel: the snapshot and
+	 * the soft-deleted rows are physically removed without waiting for the
+	 * 30-day retention sweep.
+	 */
+	purgeTrashEntry: (dbPath: string, uid: string, options?: InvokeOptions) => typedError<PurgeReportDto, AppError_Serialize>(__TAURI_INVOKE("purge_trash_entry", { dbPath, uid }, options)),
 	/** Run the retention sweep now. `retention_days` defaults to 30. */
 	purgeTrash: (dbPath: string, retentionDays: number | null, options?: InvokeOptions) => typedError<PurgeReportDto, AppError_Serialize>(__TAURI_INVOKE("purge_trash", { dbPath, retentionDays }, options)),
 };
@@ -544,16 +574,20 @@ export type AppInfoDto_Serialize = {
 /**
  *  One imported attachment as exposed to the UI.
  * 
- *  `path` is vault-relative (what the database stores); `href` is relative to
- *  the importing note's directory, so it can be written into Markdown as-is.
+ *  `path` is the vault-relative cache path (`.znotes/cache/attachments/<id>/
+ *  assets/…`); `href` is `assets/<name>`, relative to the note's cache
+ *  directory, so it can be written into Markdown as-is and never changes when
+ *  the note moves.
  */
 export type AttachmentDto = AttachmentDto_Serialize | AttachmentDto_Deserialize;
 
 /**
  *  One imported attachment as exposed to the UI.
  * 
- *  `path` is vault-relative (what the database stores); `href` is relative to
- *  the importing note's directory, so it can be written into Markdown as-is.
+ *  `path` is the vault-relative cache path (`.znotes/cache/attachments/<id>/
+ *  assets/…`); `href` is `assets/<name>`, relative to the note's cache
+ *  directory, so it can be written into Markdown as-is and never changes when
+ *  the note moves.
  */
 export type AttachmentDto_Deserialize = {
 	id: number,
@@ -564,9 +598,12 @@ export type AttachmentDto_Deserialize = {
 	mime?: string | null,
 	/**  Size in bytes (attachments are capped far below `i32::MAX`). */
 	size: number,
-	/**  Vault-relative stored path. */
+	/**  Vault-relative cache path. */
 	path: string,
-	/**  Reference relative to the note's directory, e.g. `assets/x-1a2b3c4d.png`. */
+	/**
+	 *  Reference relative to the note's cache directory, e.g.
+	 *  `assets/x-1a2b3c4d.png`.
+	 */
 	href: string,
 	/**  Stored file name (basename of `path`). */
 	filename: string,
@@ -582,8 +619,10 @@ export type AttachmentDto_Deserialize = {
 /**
  *  One imported attachment as exposed to the UI.
  * 
- *  `path` is vault-relative (what the database stores); `href` is relative to
- *  the importing note's directory, so it can be written into Markdown as-is.
+ *  `path` is the vault-relative cache path (`.znotes/cache/attachments/<id>/
+ *  assets/…`); `href` is `assets/<name>`, relative to the note's cache
+ *  directory, so it can be written into Markdown as-is and never changes when
+ *  the note moves.
  */
 export type AttachmentDto_Serialize = {
 	id: number,
@@ -594,9 +633,12 @@ export type AttachmentDto_Serialize = {
 	mime: string | null,
 	/**  Size in bytes (attachments are capped far below `i32::MAX`). */
 	size: number,
-	/**  Vault-relative stored path. */
+	/**  Vault-relative cache path. */
 	path: string,
-	/**  Reference relative to the note's directory, e.g. `assets/x-1a2b3c4d.png`. */
+	/**
+	 *  Reference relative to the note's cache directory, e.g.
+	 *  `assets/x-1a2b3c4d.png`.
+	 */
 	href: string,
 	/**  Stored file name (basename of `path`). */
 	filename: string,
@@ -622,7 +664,7 @@ export type AttachmentEntryDto_Deserialize = {
 	mime?: string | null,
 	/**  Size in bytes. */
 	size: number,
-	/**  Vault-relative stored path. */
+	/**  Vault-relative cache path (or a legacy on-disk path before backfill). */
 	path: string,
 	/**  Final path component of `path`. */
 	filename: string,
@@ -639,7 +681,7 @@ export type AttachmentEntryDto_Serialize = {
 	mime: string | null,
 	/**  Size in bytes. */
 	size: number,
-	/**  Vault-relative stored path. */
+	/**  Vault-relative cache path (or a legacy on-disk path before backfill). */
 	path: string,
 	/**  Final path component of `path`. */
 	filename: string,

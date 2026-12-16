@@ -141,6 +141,19 @@ pub fn restore_trash(db_path: String, uid: String) -> Result<NodeDto, AppError> 
         .map_err(map_trash_error)
 }
 
+/// Permanently delete one trashed item by its `uid`, regardless of its age.
+///
+/// This is the manual "永久删除" action in the trash panel: the snapshot and
+/// the soft-deleted rows are physically removed without waiting for the
+/// 30-day retention sweep.
+#[tauri::command]
+pub fn purge_trash_entry(db_path: String, uid: String) -> Result<PurgeReportDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_trash::purge_entry(&conn, &db_path, &uid)
+        .map(PurgeReportDto::from)
+        .map_err(map_trash_error)
+}
+
 /// Run the retention sweep now. `retention_days` defaults to 30.
 #[tauri::command]
 pub fn purge_trash(

@@ -48,6 +48,7 @@ export interface TrashCommandSurface {
   trashNode(dbPath: string, id: number): Promise<Envelope<TrashEntryDto>>;
   restoreTrash(dbPath: string, uid: string): Promise<Envelope<NodeDto>>;
   purgeTrash(dbPath: string, retentionDays: number | null): Promise<Envelope<PurgeReportDto>>;
+  purgeTrashEntry(dbPath: string, uid: string): Promise<Envelope<PurgeReportDto>>;
 }
 
 /** Every trash-related backend call the UI needs, fully typed. */
@@ -56,6 +57,8 @@ export interface TrashApi {
   trash(dbPath: string, id: number): Promise<TrashEntryDto>;
   restore(dbPath: string, uid: string): Promise<NodeDto>;
   purge(dbPath: string, retentionDays?: number | null): Promise<PurgeReportDto>;
+  /** Permanently delete one entry regardless of its remaining retention. */
+  purgeEntry(dbPath: string, uid: string): Promise<PurgeReportDto>;
 }
 
 /** Build a `TrashApi` over the generated Tauri commands. */
@@ -72,6 +75,9 @@ export function createTrashApi(surface: TrashCommandSurface): TrashApi {
     },
     async purge(dbPath, retentionDays = null) {
       return unwrap(await surface.purgeTrash(dbPath, retentionDays));
+    },
+    async purgeEntry(dbPath, uid) {
+      return unwrap(await surface.purgeTrashEntry(dbPath, uid));
     },
   };
 }

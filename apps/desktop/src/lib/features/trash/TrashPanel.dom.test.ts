@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
@@ -43,6 +46,7 @@ interface Harness {
   list: ReturnType<typeof vi.fn>;
   restore: ReturnType<typeof vi.fn>;
   purge: ReturnType<typeof vi.fn>;
+  purgeEntry: ReturnType<typeof vi.fn>;
   onrestore: ReturnType<typeof vi.fn>;
   destroy: () => void;
 }
@@ -62,10 +66,16 @@ function mount(rows: TrashEntryDto[]): Harness {
     return node(row.node_id, row.title);
   });
   const purge = vi.fn(async () => ({ scanned: rows.length, purged: 0 }));
+  const purgeEntry = vi.fn(async (_db: string, uid: string) => {
+    const index = rows.findIndex(item => item.uid === uid);
+    if (index >= 0) rows.splice(index, 1);
+    return { scanned: 1, purged: 1 };
+  });
   const api: TrashApi = {
     list,
     restore,
     purge,
+    purgeEntry,
     trash: async (_db, id) => entry({ uid: `uid-${id}`, node_id: id }),
   };
   const onrestore = vi.fn();
@@ -80,7 +90,7 @@ function mount(rows: TrashEntryDto[]): Harness {
     target.remove();
   };
   cleanup = destroy;
-  return { target, list, restore, purge, onrestore, destroy };
+  return { target, list, restore, purge, purgeEntry, onrestore, destroy };
 }
 
 const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
@@ -99,6 +109,146 @@ function click(element: Element): void {
 function text(root: ParentNode, selector: string): string {
   return root.querySelector(selector)?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
 }
+
+describe('TrashPanel permanent delete', () => {
+  const popover = () => document.querySelector<HTMLElement>('.confirm-popover[role="alertdialog"]');
+  const buttons = () =>
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.confirm-popover-actions button'));
+
+  it('offers both 恢复 and 永久删除 on every row, with permanent delete styled as danger', async () => {
+    const rows = [
+      entry({ uid: 'a', title: '路线图' }),
+      entry({ uid: 'b', title: '资料', node_type: 'folder', original_path: '项目 / 资料', block_count: 0 }),
+    ];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
+    });
+    const first = h.target.querySelectorAll('.trash-row')[0];
+    const restore = first.querySelector('.trash-restore')!;
+    const purge = first.querySelector('.trash-purge')!;
+    expect(restore.textContent).toContain('恢复');
+    expect(purge.textContent).toContain('永久删除');
+    expect(purge.getAttribute('aria-label')).toBe('永久删除 路线图');
+    expect(purge.classList.contains('danger') || purge.classList.contains('trash-purge')).toBe(true);
+    // DOM order: 恢复 then 永久删除 inside the row side group.
+    expect(restore.compareDocumentPosition(purge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, 'TrashPanel.css'), 'utf8');
+    expect(css).toMatch(/\.trash-purge\s*\{[^}]*color:\s*var\(--color-danger\)/);
+    expect(css).toMatch(/\.trash-purge\s*\{[^}]*background:\s*var\(--color-danger-soft\)/);
+  });
+
+  it('opens a cursor-anchored confirm popover and cancels without purging', async () => {
+    const rows = [entry({ uid: 'a', title: '路线图' }), entry({ uid: 'b', title: '会议记录' })];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
+    });
+    const purgeButton = h.target.querySelectorAll('.trash-purge')[0] as HTMLButtonElement;
+    flushSync(() =>
+      purgeButton.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 320, clientY: 260 })),
+    );
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    const panel = popover()!;
+    // Same anchored popover as explorer deletes: no centred modal layer.
+    expect(document.querySelector('.dialog-layer')).toBeNull();
+    expect(panel.style.left).toBe('320px');
+    expect(panel.style.top).toBe('260px');
+    expect(panel.querySelector('.confirm-popover-heading')?.textContent).toBe('永久删除笔记“路线图”？');
+    expect(panel.querySelector('.confirm-popover-detail')?.textContent).toBe('此操作不可撤销，将被永久删除。');
+    expect(buttons().map(b => b.textContent)).toEqual(['取消', '永久删除']);
+    expect(buttons()[1].classList.contains('danger')).toBe(true);
+    expect(document.activeElement).toBe(buttons()[0]);
+
+    // Cancel keeps everything.
+    click(buttons()[0]);
+    expect(popover()).toBeNull();
+    expect(h.purgeEntry).not.toHaveBeenCalled();
+    expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
+  });
+
+  it('cancels on Escape and outside presses', async () => {
+    const rows = [entry({ uid: 'a', title: '路线图' })];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(1);
+    });
+    click(h.target.querySelector('.trash-purge')!);
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    flushSync(() =>
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      ),
+    );
+    expect(popover()).toBeNull();
+    expect(h.purgeEntry).not.toHaveBeenCalled();
+
+    click(h.target.querySelector('.trash-purge')!);
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    flushSync(() =>
+      document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })),
+    );
+    expect(popover()).toBeNull();
+    expect(h.purgeEntry).not.toHaveBeenCalled();
+  });
+
+  it('purges the entry on confirm, removes the row and updates the summary', async () => {
+    const rows = [
+      entry({ uid: 'a', node_id: 7, title: '路线图', block_count: 2 }),
+      entry({ uid: 'b', node_id: 8, title: '会议记录', original_path: '工作 / 会议记录', node_count: 2, block_count: 3 }),
+    ];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(2);
+    });
+    flushSync(() =>
+      h.target.querySelectorAll('.trash-purge')[0].dispatchEvent(
+        new MouseEvent('click', { bubbles: true, clientX: 100, clientY: 200 }),
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    click(buttons()[1]);
+
+    await vi.waitFor(() => {
+      expect(h.purgeEntry).toHaveBeenCalledWith('db', 'a');
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(1);
+    });
+    expect(popover()).toBeNull();
+    expect(text(h.target, '.trash-summary')).toBe('1 项 · 2 个节点 · 3 个块');
+    expect(text(h.target, '.trash-row strong')).toBe('会议记录');
+  });
+
+  it('uses the folder wording for a trashed folder and shows an error when purging fails', async () => {
+    const rows = [entry({ uid: 'f', node_id: 9, title: '资料', node_type: 'folder', block_count: 0 })];
+    const h = mount(rows);
+    await vi.waitFor(() => {
+      expect(h.target.querySelectorAll('.trash-row')).toHaveLength(1);
+    });
+    h.purgeEntry.mockRejectedValueOnce(new Error('磁盘错误'));
+    click(h.target.querySelector('.trash-purge')!);
+    await vi.waitFor(() => {
+      expect(popover()).not.toBeNull();
+    });
+    expect(popover()!.querySelector('.confirm-popover-heading')?.textContent).toBe(
+      '永久删除文件夹“资料”？',
+    );
+    click(buttons()[1]);
+    await vi.waitFor(() => {
+      expect(text(h.target, '.trash-error')).toContain('磁盘错误');
+    });
+    expect(h.target.querySelectorAll('.trash-row')).toHaveLength(1);
+    h.destroy();
+  });
+});
 
 describe('TrashPanel page', () => {
   it('renders the summary, location paths and per-row expiry details', async () => {

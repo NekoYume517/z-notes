@@ -204,6 +204,7 @@
 .trash-page button.danger:focus-visible,
 .trash-search-clear:focus-visible,
 .trash-restore:focus-visible,
+.trash-purge:focus-visible,
 .trash-state-action:focus-visible,
 .trash-error button:focus-visible {
   outline: var(--focus-ring-width) solid var(--color-focus-ring);
@@ -415,6 +416,43 @@
   background: var(--color-accent-soft);
 }
 
+/* Second row action: permanent delete (danger red), same size/rhythm as 恢复. */
+.trash-purge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 11px;
+  border: var(--border-width) solid color-mix(in srgb, var(--color-danger) 22%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.trash-purge:enabled:hover {
+  border-color: color-mix(in srgb, var(--color-danger) 40%, transparent);
+  background: color-mix(in srgb, var(--color-danger) 16%, var(--color-surface));
+}
+
+.trash-purge:enabled:active {
+  background: color-mix(in srgb, var(--color-danger) 22%, var(--color-surface));
+}
+
+.trash-page button.trash-purge {
+  color: var(--color-danger);
+}
+
 .trash-state {
   display: flex;
   align-items: center;
@@ -510,8 +548,13 @@
 
   .trash-row-side {
     grid-column: 2;
-    justify-content: space-between;
+    flex-wrap: wrap;
+    justify-content: flex-start;
     gap: var(--space-2);
+  }
+
+  .trash-row-side .trash-expiry {
+    margin-right: auto;
   }
 
   .trash-row-title {

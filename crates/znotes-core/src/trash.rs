@@ -480,6 +480,44 @@ pub fn purge_expired(
     purge_expired_at(conn, db_path, retention_days, &now)
 }
 
+/// Permanently delete one trashed item by its `uid`, regardless of how long
+/// it has been in the trash (manual "永久删除" in the trash UI).
+///
+/// The snapshot is located through the same hashed / legacy path lookup the
+/// restore uses. When the matching node row still exists and is soft-deleted,
+/// the row (and its subtree via the foreign-key cascade) is physically removed
+/// with [`crate::tree::hard_delete_node`]; the snapshot file is then deleted.
+/// A missing snapshot is a [`TrashError::NotFound`] so a stale row cannot look
+/// like a successful purge; an empty uid is [`TrashError::Invalid`].
+pub fn purge_entry(conn: &Connection, db_path: impl AsRef<Path>, uid: &str) -> TrashResult<PurgeReport> {
+    let db_path = db_path.as_ref();
+    if uid.trim().is_empty() {
+        return Err(TrashError::Invalid("trash uid must not be empty".into()));
+    }
+    let (record, snapshot_path) = load_record(db_path, uid)?;
+
+    let node = match db::get_node(conn, record.node_id)? {
+        Some(node) if node.uid == record.uid => Some(node),
+        _ => get_node_by_uid(conn, &record.uid)?,
+    };
+    if let Some(node) = node {
+        if node.deleted {
+            // Purging is the one place that physically removes rows (and
+            // cascades the subtree's blocks) before the retention window.
+            crate::tree::hard_delete_node(conn, node.id)?;
+        }
+    }
+    match std::fs::remove_file(&snapshot_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(PurgeReport {
+        scanned: 1,
+        purged: 1,
+    })
+}
+
 /// Purge snapshots older than `retention_days` relative to an explicit UTC
 /// timestamp (ISO-8601, the same format the records store).
 ///
