@@ -18,6 +18,7 @@ import {
   clearSelection,
   createSelection,
   pruneSelection,
+  selectOnly,
   selectedInOrder,
   selectionCount,
   type SelectionState,
@@ -51,6 +52,10 @@ function createTree(refresh: () => void) {
   let dirForward: Array<number | null> = [];
   /** Direction of a pending directory enter/back transition (played after render). */
   let pendingDirMotion: 'forward' | 'backward' | null = null;
+  /** Last creation the tree revealed (highlights, expands and scrolls to it). */
+  let handledRevealToken = -1;
+  /** Newly created row waiting to be scrolled into view after render. */
+  let pendingScrollId: number | null = null;
   let visible: TreeEntryDto[] = [];
   let visibleIds: number[] = [];
   let parentIds = new Set<number>();
@@ -102,6 +107,24 @@ function createTree(refresh: () => void) {
     onRootDrop,
   } = drag;
 
+  /** Expand every collapsed ancestor of `start` so its row becomes visible. */
+  function expandAncestors(start: number | null): void {
+    if (start === null) return;
+    const byId = new Map((currentStore?.tree ?? []).map(({ node }) => [node.id, node]));
+    let next: Set<number> | null = null;
+    const seen = new Set<number>();
+    let current: number | null = start;
+    while (current !== null && !seen.has(current)) {
+      seen.add(current);
+      if (collapsed.has(current)) {
+        next = next ?? new Set(collapsed);
+        next.delete(current);
+      }
+      current = byId.get(current)?.parent_id ?? null;
+    }
+    if (next) collapsed = next;
+  }
+
   function animateRows() {
     const next = new Map<string, number>();
     for (const row of treeEl?.querySelectorAll<HTMLElement>('[data-node]') ?? []) {
@@ -138,6 +161,23 @@ function createTree(refresh: () => void) {
         );
       }
     }
+    // Smoothly bring a freshly created row into view (after a directory switch
+    // or ancestor expansion has rendered it). While the browse tab is hidden,
+    // keep the request pending so it scrolls once the tab is shown again.
+    if (pendingScrollId !== null && treeEl && !treeEl.closest('[hidden]')) {
+      const id = pendingScrollId;
+      pendingScrollId = null;
+      const row = treeEl.querySelector<HTMLElement>(`[data-node="${id}"]`);
+      if (row) {
+        const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        if (typeof row.scrollIntoView === 'function') {
+          row.scrollIntoView({ block: 'nearest', behavior: reduce ? 'auto' : 'smooth' });
+        } else if (typeof treeEl.scrollTo === 'function') {
+          const top = row.offsetTop - treeEl.clientHeight / 2 + row.offsetHeight / 2;
+          treeEl.scrollTo({ top: Math.max(0, top), behavior: reduce ? 'auto' : 'smooth' });
+        }
+      }
+    }
   }
 
   function render(
@@ -146,6 +186,34 @@ function createTree(refresh: () => void) {
   ) {
     currentStore = store;
     currentOnMutate = onmutate;
+    // A node was just created (note or folder): highlight it with the normal
+    // selected-row pill, expand its ancestors in tree mode, or switch the
+    // file-manager listing to the folder that owns it; then scroll to it.
+    if (store.revealToken !== handledRevealToken && store.revealNodeId !== null) {
+      handledRevealToken = store.revealToken;
+      const revealEntry = store.tree.find(({ node }) => node.id === store.revealNodeId);
+      if (revealEntry) {
+        pendingScrollId = revealEntry.node.id;
+        if (browseMode === 'tree') {
+          expandAncestors(revealEntry.node.parent_id ?? null);
+          selection = selectOnly(revealEntry.node.id);
+        } else {
+          const owner = revealEntry.node.parent_id ?? null;
+          if (owner !== currentDir) {
+            dirHistory = [...dirHistory, currentDir];
+            dirForward = [];
+            currentDir = owner;
+            selection = selectOnly(revealEntry.node.id);
+            editingId = null;
+            menu = null;
+            positions = new Map();
+            pendingDirMotion = 'forward';
+          } else {
+            selection = selectOnly(revealEntry.node.id);
+          }
+        }
+      }
+    }
     if (browseMode === 'directory') {
       if (currentDir !== null) {
         const current = store.tree.find(({ node }) => node.id === currentDir)?.node;
@@ -419,6 +487,7 @@ function createTree(refresh: () => void) {
         menu = next;
       },
       getParentId: () => parentId,
+      getCurrentDir: () => currentDir,
       startRename,
       enterDirectory,
     });

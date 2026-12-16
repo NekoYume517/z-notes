@@ -173,6 +173,44 @@ describe('ExplorerTree layout edges', () => {
     expect(source).toContain('grid-template-columns: minmax(0, 1fr) 148px 148px 92px;');
   });
 
+  it('keeps an 8px pill-to-card gutter as a hard baseline at every narrow step', () => {
+    // Every narrow container step keeps the tree side gutters at 8px (never
+    // narrower) and the header / directory rows at the same 8px outer inset,
+    // so the selected-pill highlight always leaves 8px to the card edge.
+    const narrow = source.slice(source.indexOf('@container (max-width: 360px)'));
+    expect(narrow).not.toMatch(/\.tree \{[^}]*padding: [^;]* [2-7]px/);
+    const treePads = Array.from(narrow.matchAll(/\.explorer \.tree \{[^}]*padding: ([^;]+);/g)).map(
+      (m) => m[1].trim(),
+    );
+    expect(treePads.length).toBeGreaterThanOrEqual(2);
+    for (const pad of treePads) {
+      const parts = pad.split(/\s+/);
+      const horizontal = parts.length === 1 ? parts[0] : parts[1];
+      expect(horizontal).toBe('8px');
+    }
+    const columnPads = Array.from(
+      narrow.matchAll(/\.explorer \.file-columns \{[^}]*margin: 0 ([^;]+);/g),
+    ).map((m) => m[1].trim());
+    expect(columnPads.length).toBeGreaterThanOrEqual(1);
+    for (const margin of columnPads) {
+      expect(margin.startsWith('8px')).toBe(true);
+    }
+    // Directory rows keep at least a 6px inner padding on top of the 8px tree
+    // gutter, and the 360px step shares the same 8px outer gutter.
+    for (const rowPad of Array.from(
+      narrow.matchAll(/\.explorer \.row\.directory-row \{[^}]*padding: 0 (\d+)px;/g),
+    ).map((m) => Number(m[1]))) {
+      expect(rowPad).toBeGreaterThanOrEqual(6);
+    }
+    expect(narrow).toContain('.explorer .file-columns {\n    margin: 0 8px 2px;');
+    expect(narrow).toMatch(/\.explorer \.row\.directory-row \{[^}]*padding: 0 6px;/);
+    // Tree-mode toolbar also compacts so its title + three buttons stay inside the card.
+    expect(narrow).toContain('.explorer .toolbar:not(.directory) {');
+    expect(narrow).toMatch(
+      /\.explorer \.toolbar:not\(\.directory\) \.toolbar-actions button \{[^}]*flex: 1 1 0;[^}]*min-width: 0;[^}]*max-width: 40px;[^}]*height: 28px;/,
+    );
+  });
+
   it('drops the breadcrumb onto its own row smoothly in a narrow pane', () => {
     expect(source).toContain("@container (max-width: 680px)");
     expect(source).toMatch(
@@ -273,6 +311,28 @@ describe('ExplorerTree context menu and drag', () => {
     expect(source).toContain('entry.node.parent_id ?? host.getParentId()');
     // Both row kinds and blank space route through the shared menu model.
     expect(source).toContain('buildCopyLink, menuNodeFromEntry');
+    // Blank-space targets: tree mode notes -> 默认, folders -> root; directory
+    // mode notes stay in the current folder (root -> 默认), folders stay there.
+    expect(source).toContain('function blankNoteTarget()');
+    expect(source).toContain('function blankFolderTarget()');
+    expect(source).toContain("return findDefaultFolder(store.tree)?.id ?? null;");
+    expect(source).toContain("return host.getBrowseMode() === 'directory' ? host.getCurrentDir() : null;");
+    expect(source).toContain('oncreate(blankNoteTarget());');
+    expect(source).toContain('await newFolderIn(blankFolderTarget());');
+    expect(source).toContain('getCurrentDir: () => currentDir,');
+  });
+
+  it('reveals freshly created rows with selection, ancestor expansion and smooth scroll', () => {
+    expect(source).toContain('let handledRevealToken = -1;');
+    expect(source).toContain('let pendingScrollId: number | null = null;');
+    expect(source).toContain('store.revealToken !== handledRevealToken');
+    expect(source).toContain('expandAncestors(revealEntry.node.parent_id ?? null)');
+    expect(source).toContain("row.scrollIntoView({ block: 'nearest', behavior: reduce ? 'auto' : 'smooth' })");
+    expect(source).toContain('treeEl.scrollTo({ top: Math.max(0, top), behavior: reduce ? \'auto\' : \'smooth\' })');
+    expect(source).toContain('selection = selectOnly(revealEntry.node.id);');
+    // File-manager mode switches to the folder that owns the new row.
+    expect(source).toContain("pendingDirMotion = 'forward';");
+    expect(source).toContain('dirHistory = [...dirHistory, currentDir];');
   });
 
   it('animates breadcrumb items in/out without animating the address bar itself', () => {

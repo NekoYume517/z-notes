@@ -779,6 +779,223 @@ describe('ExplorerTree breadcrumb item animations', () => {
   });
 });
 
+describe('ExplorerTree blank-space targets and create reveal', () => {
+  const titles = (target: HTMLElement) =>
+    Array.from(target.querySelectorAll('.row .title')).map((el) => el.textContent?.trim() ?? '');
+  const selectedTitle = (target: HTMLElement) =>
+    target.querySelector('.row.selected .title')?.textContent?.trim() ?? null;
+  const activeCrumbs = (target: HTMLElement) =>
+    Array.from(target.querySelectorAll('.explorer-breadcrumb .crumb:not(.ghost)')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+
+  it('tree-mode blank right click targets the 默认 folder for a note and the root for a folder', () => {
+    const h = mount({
+      tree: [
+        entry(1, null, 'folder', '工作'),
+        entry(9, null, 'folder', '默认'),
+        entry(4, 1, 'folder', '子目录', 1),
+      ],
+      selectedNodeId: 1,
+    });
+    // Blank space in tree mode ignores the selected row.
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 300);
+    expect(menuItems(h.target).map((el) => el.textContent?.trim())).toEqual(['新建笔记', '新建文件夹']);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('新建笔记'))!);
+    expect(h.spies.oncreate).toHaveBeenCalledWith(9);
+
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 300);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('新建文件夹'))!);
+    return vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', null, 'folder', '新建文件夹');
+    });
+  });
+
+  it('file-manager blank right click: note at the root goes to 默认, in a subfolder stays there; folder stays in the current directory', async () => {
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(9, null, 'folder', '默认'), entry(4, 1, 'folder', '子目录', 1)],
+      selectedNodeId: 1,
+    });
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    // Root: note -> 默认, folder -> current dir (root = null).
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 200);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('新建笔记'))!);
+    expect(h.spies.oncreate).toHaveBeenLastCalledWith(9);
+
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 200);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('新建文件夹'))!);
+    await vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', null, 'folder', '新建文件夹');
+    });
+
+    // Inside 工作: note -> 工作 (1), folder -> 工作 (1).
+    click(h.target.querySelector('[data-node="1"] .label')!);
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 200);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('新建笔记'))!);
+    expect(h.spies.oncreate).toHaveBeenLastCalledWith(1);
+
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 200);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('新建文件夹'))!);
+    await vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', 1, 'folder', '新建文件夹');
+    });
+  });
+
+  it('do not depend on a selected row for blank-space targets', () => {
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(9, null, 'folder', '默认'), entry(4, 1, 'note', '子笔记', 1)],
+      selectedNodeId: 4,
+    });
+    // Tree mode: blank space still targets 默认 for notes even with a note row selected.
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 300);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('新建笔记'))!);
+    expect(h.spies.oncreate).toHaveBeenLastCalledWith(9);
+  });
+
+  it('tree mode: creating a note expands collapsed ancestors, highlights it and scrolls it into view smoothly', async () => {
+    type ScrollCall = { target: Element; arg: unknown };
+    const calls: ScrollCall[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement, arg?: unknown) {
+      calls.push({ target: this, arg });
+    } as typeof HTMLElement.prototype.scrollIntoView;
+    try {
+      const h = mount({
+        tree: [
+          entry(1, null, 'folder', '工作'),
+          entry(4, 1, 'folder', '子目录', 1),
+          entry(9, null, 'folder', '默认'),
+        ],
+      });
+      // Collapse 工作 so its children (and any new note inside) are hidden.
+      click(h.target.querySelector('[data-node="1"] .toggle')!);
+      expect(h.target.querySelector('[data-node="4"]')).toBeNull();
+
+      // Simulate the backend having created note 20 inside the collapsed 子目录.
+      h.store.tree = [
+        ...h.store.tree,
+        entry(20, 4, 'note', '未命名笔记', 2),
+      ];
+      flushSync(() => {
+        h.store.selectedNodeId = 20;
+        h.store.revealNodeId = 20;
+        h.store.revealToken += 1;
+        h.store.revision += 1;
+      });
+      // Ancestors expanded, the new note is visible and carries the normal selected pill.
+      expect(h.target.querySelector('[data-node="4"]')).not.toBeNull();
+      expect(titles(h.target)).toContain('未命名笔记');
+      expect(selectedTitle(h.target)).toBe('未命名笔记');
+      await vi.waitFor(() => {
+        expect(calls.length).toBe(1);
+      });
+      expect(calls[0].target).toBe(h.target.querySelector('[data-node="20"]'));
+      expect(calls[0].arg).toMatchObject({ block: 'nearest', behavior: 'smooth' });
+
+      // Reduced motion: scroll without animation.
+      const originalMatch = window.matchMedia;
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes('prefers-reduced-motion'),
+        media: query,
+        onchange: null,
+        addListener() {},
+        removeListener() {},
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() {
+          return false;
+        },
+      })) as typeof window.matchMedia;
+      try {
+        calls.length = 0;
+        flushSync(() => {
+          h.store.selectedNodeId = 20;
+          h.store.revealNodeId = 20;
+          h.store.revealToken += 1;
+          h.store.revision += 1;
+        });
+        expect(calls[0]?.arg).toMatchObject({ behavior: 'auto' });
+      } finally {
+        window.matchMedia = originalMatch;
+      }
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScroll;
+    }
+  });
+
+  it('file-manager: creating a note in another folder switches into that folder, highlights and scrolls to it', async () => {
+    const calls: Element[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      calls.push(this);
+    } as typeof HTMLElement.prototype.scrollIntoView;
+    try {
+      const h = mount({
+        tree: [entry(1, null, 'folder', '工作'), entry(9, null, 'folder', '默认')],
+      });
+      click(h.target.querySelector('.browse-mode-toggle')!);
+      // At the root, 主目录.
+      expect(activeCrumbs(h.target)).toEqual(['主目录']);
+
+      // New note 20 landed in 默认 (the backend routed the root-level create there).
+      h.store.tree = [...h.store.tree, entry(20, 9, 'note', '未命名笔记', 1)];
+      flushSync(() => {
+        h.store.selectedNodeId = 20;
+        h.store.revealNodeId = 20;
+        h.store.revealToken += 1;
+        h.store.revision += 1;
+      });
+
+      expect(activeCrumbs(h.target)).toEqual(['主目录', '默认']);
+      expect(titles(h.target)).toEqual(['未命名笔记']);
+      expect(selectedTitle(h.target)).toBe('未命名笔记');
+      await vi.waitFor(() => {
+        expect(calls.length).toBe(1);
+      });
+      expect(calls[0]).toBe(h.target.querySelector('[data-node="20"]'));
+      // Back returns to the directory we came from.
+      click(h.target.querySelector('.dir-back')!);
+      expect(activeCrumbs(h.target)).toEqual(['主目录']);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScroll;
+    }
+  });
+
+  it('file-manager: creating a note in the current folder does not switch directory and scrolls to it', async () => {
+    const calls: Element[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      calls.push(this);
+    } as typeof HTMLElement.prototype.scrollIntoView;
+    try {
+      const h = mount({
+        tree: [entry(1, null, 'folder', '工作'), entry(9, null, 'folder', '默认')],
+      });
+      click(h.target.querySelector('.browse-mode-toggle')!);
+      click(h.target.querySelector('[data-node="1"] .label')!);
+      expect(activeCrumbs(h.target)).toEqual(['主目录', '工作']);
+
+      h.store.tree = [...h.store.tree, entry(21, 1, 'note', '未命名笔记', 1)];
+      flushSync(() => {
+        h.store.selectedNodeId = 21;
+        h.store.revealNodeId = 21;
+        h.store.revealToken += 1;
+        h.store.revision += 1;
+      });
+
+      expect(activeCrumbs(h.target)).toEqual(['主目录', '工作']);
+      expect(titles(h.target)).toEqual(['未命名笔记']);
+      expect(selectedTitle(h.target)).toBe('未命名笔记');
+      await vi.waitFor(() => {
+        expect(calls.length).toBe(1);
+      });
+      expect(calls[0]).toBe(h.target.querySelector('[data-node="21"]'));
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScroll;
+    }
+  });
+});
+
 describe('ExplorerTree visual alignment', () => {
   it('marks the whole row as selected so the pill covers chevron, label and actions', () => {
     const h = mount({ selectedNodeId: 1 });

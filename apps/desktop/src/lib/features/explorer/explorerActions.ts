@@ -7,6 +7,7 @@ import { parseMoveTarget } from '../../components/promptDialog';
 import { dropNestedIds, noteIdsFrom, selectedEntries } from './batch';
 import { applyClick, clearSelection, selectOnly, selectedInOrder, type SelectionState } from './selection';
 import { nextFolderTitle } from './treeLogic';
+import { findDefaultFolder } from './folders';
 
 export interface ExplorerActionsHost {
   store: NotesStore;
@@ -29,6 +30,8 @@ export interface ExplorerActionsHost {
   getMenu: () => { x: number; y: number; ids: number[]; blank?: boolean } | null;
   setMenu: (menu: { x: number; y: number; ids: number[]; blank?: boolean } | null) => void;
   getParentId: () => number | null;
+  /** Folder currently shown in file-manager mode (`null` at the root). */
+  getCurrentDir: () => number | null;
   startRename: (entry: TreeEntryDto) => void;
   enterDirectory: (id: number) => void;
 }
@@ -242,18 +245,36 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     });
   }
 
+  /**
+   * Destination for "new note" from blank space. Tree-mode blank space is the
+   * root level, so notes go to the vault's 默认 folder (the backend recreates
+   * it when missing); file-manager mode keeps notes in the current folder and
+   * at the root likewise falls back to 默认. Never derived from the selected row.
+   */
+  function blankNoteTarget(): number | null {
+    if (host.getBrowseMode() === 'directory') {
+      const dir = host.getCurrentDir();
+      if (dir !== null) return dir;
+    }
+    return findDefaultFolder(store.tree)?.id ?? null;
+  }
+
+  /** Blank-space "new folder": current folder in file-manager mode, root in tree mode. */
+  function blankFolderTarget(): number | null {
+    return host.getBrowseMode() === 'directory' ? host.getCurrentDir() : null;
+  }
+
   async function handleMenuAction(action: ContextActionId): Promise<void> {
     const menu = host.getMenu();
     const ids = menu?.ids ?? [];
     const blank = menu?.blank === true;
     host.setMenu(null);
     if (blank) {
-      const target = host.getParentId();
       if (action === 'new-note') {
-        oncreate(target);
+        oncreate(blankNoteTarget());
         refresh();
       } else if (action === 'new-folder') {
-        await newFolderIn(target);
+        await newFolderIn(blankFolderTarget());
       }
       return;
     }

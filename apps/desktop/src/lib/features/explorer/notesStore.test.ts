@@ -257,7 +257,22 @@ describe('NotesStore mutations', () => {
     expect(created?.node.id).toBe(20);
     expect(store.selectedNoteId).toBe(20);
     expect(store.activeNote?.node.id).toBe(20);
+    expect(store.revealNodeId).toBe(20);
+    expect(store.revealToken).toBe(1);
     expect(calls).toEqual(expect.arrayContaining(['createNote', 'listTree', 'listNotes']));
+  });
+
+  it('marks the created folder for reveal and bumps the token each time', async () => {
+    const { api } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    const first = await store.createNode(null, 'folder', '新建文件夹');
+    expect(first?.id).toBe(9);
+    expect(store.selectedNodeId).toBe(9);
+    expect(store.revealNodeId).toBe(9);
+    expect(store.revealToken).toBe(1);
+    await store.createNode(null, 'folder', '新建文件夹');
+    expect(store.revealToken).toBe(2);
   });
 
   it('rejects a move into a descendant without calling the backend', async () => {

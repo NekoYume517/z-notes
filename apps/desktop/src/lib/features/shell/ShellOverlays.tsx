@@ -1,4 +1,3 @@
-import CreateNote from '../notetypes/CreateNote';
 import TransferDialog from '../export/TransferDialog';
 import type { TransferKind } from '../export/transfer';
 import type { CloseChoice } from './sessionGuards';
@@ -13,9 +12,6 @@ import {
 export interface ShellOverlaysProps {
   notice: string | null;
   onDismissNotice: () => void;
-  pendingCreate: { parent: number | null; folder: string } | null;
-  createSelectedNote: (title: string) => Promise<void>;
-  onCloseCreate: () => void;
   transferDialog: { kind: TransferKind; defaultPath: string } | null;
   dbPath: string | null;
   handleImported: () => Promise<void>;
@@ -33,9 +29,6 @@ export interface ShellOverlaysProps {
 export default function ShellOverlays({
   notice,
   onDismissNotice,
-  pendingCreate,
-  createSelectedNote,
-  onCloseCreate,
   transferDialog,
   dbPath,
   handleImported,
@@ -62,13 +55,6 @@ export default function ShellOverlays({
             ×
           </button>
         </div>
-      )}
-      {pendingCreate && (
-        <CreateNote
-          folder={pendingCreate.folder}
-          oncreate={createSelectedNote}
-          onclose={() => onCloseCreate()}
-        />
       )}
       {transferDialog && (
         <TransferDialog

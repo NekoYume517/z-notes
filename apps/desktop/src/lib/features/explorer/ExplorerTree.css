@@ -539,11 +539,6 @@
     pointer-events: none;
     user-select: none;
   }
-  .explorer-breadcrumb .crumb.ghost {
-    flex: 0 1 auto;
-    pointer-events: none;
-    user-select: none;
-  }
   .explorer-breadcrumb .crumb-sep {
     flex: none;
     color: var(--color-text-subtle);
@@ -684,7 +679,12 @@
 /* Compact narrow pane (editor split open, or the pane dragged to its
    minimum width): trim redundant horizontal gutters so all toolbar buttons
    stay visible and row titles keep a readable width. Wide layouts above are
-   untouched; these rules come last so they win the cascade at small sizes. */
+   untouched; these rules come last so they win the cascade at small sizes.
+
+   Hard baseline: the selected / hover row pill (and the table columns next
+   to it) always keeps at least 8px to the card edge — `.tree` and the table
+   header / directory rows share the same 8px side gutter and never drop
+   below it at any width. Everything else shrinks instead. */
 @container (max-width: 360px) {
   .explorer .toolbar.directory {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -715,21 +715,51 @@
   .explorer .toolbar.directory .explorer-breadcrumb {
     padding: 0 4px;
   }
+  /* Tree-mode toolbar (title + three icon actions) uses the same compact
+     spacing so its buttons also stay inside the card at the narrowest width. */
+  .explorer .toolbar:not(.directory) {
+    padding: 10px 8px 8px;
+    gap: 6px;
+    min-width: 0;
+  }
+  .explorer .toolbar:not(.directory) .explorer-title {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .explorer .toolbar:not(.directory) .toolbar-actions {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+    min-width: 0;
+    gap: 2px;
+  }
+  .explorer .toolbar:not(.directory) .toolbar-actions button {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    max-width: 40px;
+    height: 28px;
+    padding: 0;
+  }
   .explorer .tree {
     padding: 4px 8px 10px;
   }
   .explorer .label {
     gap: 8px;
-    padding: 0 32px 0 2px;
+    padding: 0 30px 0 2px;
   }
   .explorer .file-columns {
     margin: 0 8px 2px;
-    padding: 4px 4px 6px;
+    padding: 4px 6px 6px;
     column-gap: 6px;
   }
   .explorer .row.directory-row {
     column-gap: 6px;
-    padding: 0 4px;
+    padding: 0 6px;
+  }
+  .explorer .row.directory-row .label {
+    padding: 0;
   }
 }
 
@@ -738,14 +768,22 @@
     font-size: 12px;
   }
   /* Too narrow for a date column: the listing becomes a single name column
-     and the row actions float over the row (visible on hover / focus). */
+     (the header keeps only 名称, on the same 8px gutter and 6px inner padding
+     as the rows so both text edges line up) and the row actions float inside
+     the row, visible on hover / focus. */
+  .explorer .file-columns,
+  .explorer .row.directory-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .explorer .file-columns {
+    padding: 4px 6px 6px;
+  }
+  .explorer .file-columns .col-actions {
     display: none;
   }
   .explorer .row.directory-row {
-    grid-template-columns: minmax(0, 1fr);
     min-height: 40px;
-    padding: 0 4px;
+    padding: 0 6px;
   }
   .explorer .row.directory-row .actions {
     position: absolute;
@@ -760,25 +798,31 @@
     transform: translateY(-50%);
   }
   .explorer .row.directory-row .label {
-    padding-inline-end: 32px;
+    padding: 0 30px 0 0;
   }
 }
 
 @container (max-width: 220px) {
-  .explorer .toolbar.directory {
-    padding: 8px 6px 6px;
+  .explorer .toolbar.directory,
+  .explorer .toolbar:not(.directory) {
+    padding: 8px 8px 6px;
     row-gap: 6px;
   }
   .explorer .tree {
-    padding: 2px 6px 8px;
-  }
-  .explorer .row.directory-row {
-    padding: 0 2px;
-    min-height: 38px;
+    padding: 2px 8px 8px;
   }
   .explorer .label {
     gap: 6px;
-    padding: 0 30px 0 2px;
+    padding: 0 28px 0 2px;
+  }
+  .explorer .file-columns {
+    padding: 4px 6px 6px;
+  }
+  .explorer .row.directory-row {
+    padding: 0 6px;
+    min-height: 38px;
+  }
+  .explorer .row.directory-row .label {
+    padding: 0 28px 0 0;
   }
 }
-

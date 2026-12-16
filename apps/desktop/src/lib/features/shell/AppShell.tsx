@@ -42,7 +42,7 @@ import WorkspaceHome from './WorkspaceHome';
 import { LayoutStore, LIST_MIN_WIDTH } from '../../stores/layout';
 import { NotesStore } from '../../stores/notes';
 import ExplorerTree from '../explorer/ExplorerTree';
-import { DEFAULT_FOLDER_TITLE, findDefaultFolder } from '../explorer/folders';
+import { findDefaultFolder } from '../explorer/folders';
 import TrashPanel from '../trash/TrashPanel';
 import { createTrashApi } from '../trash/trashApi';
 import { installCommandPalette, type PaletteController } from '../palette';
@@ -1185,7 +1185,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     attempt();
   }
 
-  let pendingCreate: { parent: number | null; folder: string } | null = null;
   function defaultNewNoteParent(): number | null {
     const selected = notes.tree.find(({ node }) => node.id === notes.selectedNodeId)?.node;
     if (selected?.node_type === 'folder') return selected.id;
@@ -1193,54 +1192,31 @@ function createWorkspace(shellId: string, publish: () => void) {
     // The root level holds folders only: new notes default to the 默认 folder.
     return findDefaultFolder(notes.tree)?.id ?? null;
   }
-  function newNote(parent: number | null = defaultNewNoteParent()): void {
-    if (!notes.dbPath || creating || pendingCreate) return;
-    const target = parent ?? findDefaultFolder(notes.tree)?.id ?? null;
-    const folder = target !== null ? notes.tree.find(({ node }) => node.id === target)?.node : undefined;
-    if (target !== null && folder?.node_type !== 'folder') {
-      setNotice('请选择一个文件夹。');
-      return;
-    }
-    pendingCreate = { parent: target, folder: folder?.title || DEFAULT_FOLDER_TITLE };
-    publish();
-  }
-
-  async function createSelectedNote(title: string): Promise<void> {
-    if (!pendingCreate || creating) return;
-    const { parent } = pendingCreate;
-    pendingCreate = null;
-    creating = true;
-    publish();
-    try {
-      if (!(await settleEditor())) return;
-      const note = await notes.createNote(parent, title, { activate: false });
-      if (!note) {
-        setNotice(notes.error ?? '新建笔记失败');
-        return;
-      }
-      await openNoteById(note.node.id);
-      focusEditorBodyWhenReady(note.node.id);
-    } finally {
-      creating = false;
-      publish();
-    }
-  }
 
   /**
-   * Rail "快速新建": create a blank note in the 默认 folder without asking for
-   * a title and focus the body so the user can start typing immediately.
+   * Create a blank note in `target` without asking for a title, open it in the
+   * editor and focus the body. Every "new note" entry point and the rail's
+   * 快速新建 share this path; a null target falls back to the 默认 folder and
+   * the backend recreates that folder when it is missing.
    */
-  async function quickNew(): Promise<void> {
-    if (!notes.dbPath || creating || pendingCreate) return;
+  async function createNoteQuickly(target: number | null, failureNotice: string): Promise<void> {
+    if (!notes.dbPath || creating) return;
     if (!isContentTab(activeTab)) switchTab('browse');
+    const folderId = target ?? findDefaultFolder(notes.tree)?.id ?? null;
+    if (folderId !== null) {
+      const folder = notes.tree.find(({ node }) => node.id === folderId)?.node;
+      if (folder?.node_type !== 'folder') {
+        setNotice('请选择一个文件夹。');
+        return;
+      }
+    }
     creating = true;
     publish();
     try {
       if (!(await settleEditor())) return;
-      const folderId = findDefaultFolder(notes.tree)?.id ?? null;
       const note = await notes.createNote(folderId, '未命名笔记', { activate: false });
       if (!note) {
-        setNotice(notes.error ?? '快速新建失败');
+        setNotice(notes.error ?? failureNotice);
         return;
       }
       await openNoteById(note.node.id);
@@ -1249,6 +1225,15 @@ function createWorkspace(shellId: string, publish: () => void) {
       creating = false;
       publish();
     }
+  }
+
+  function newNote(parent: number | null = defaultNewNoteParent()): void {
+    void createNoteQuickly(parent, '新建笔记失败');
+  }
+
+  /** Rail "快速新建": always creates in the 默认 folder and focuses the body. */
+  async function quickNew(): Promise<void> {
+    await createNoteQuickly(null, '快速新建失败');
   }
 
   async function moveActiveNoteToFolder(folderId: number): Promise<boolean> {
@@ -1753,7 +1738,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   function handleKeydown(event: KeyboardEvent): void {
-    if (event.defaultPrevented || event.isComposing || pendingCreate) return;
+    if (event.defaultPrevented || event.isComposing) return;
     if (
       event.key === 'Escape' &&
       navigation.focused &&
@@ -2053,12 +2038,6 @@ function createWorkspace(shellId: string, publish: () => void) {
         <ShellOverlays
           notice={notice}
           onDismissNotice={() => setNotice(null)}
-          pendingCreate={pendingCreate}
-          createSelectedNote={createSelectedNote}
-          onCloseCreate={() => {
-            pendingCreate = null;
-            publish();
-          }}
           transferDialog={transferDialog}
           dbPath={dbPath}
           handleImported={handleImported}

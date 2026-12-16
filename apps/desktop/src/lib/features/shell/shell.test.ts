@@ -930,30 +930,47 @@ describe('Quick new tab, default folder and editor folder picker', () => {
     const quick = APP_SHELL_SOURCE.split('async function quickNew()')[1].split(
       'async function moveActiveNoteToFolder',
     )[0];
-    expect(quick).toContain('findDefaultFolder(notes.tree)');
-    expect(quick).toContain("notes.createNote(folderId, '未命名笔记'");
-    expect(quick).toContain('openNoteById(note.node.id)');
-    expect(quick).toContain('focusEditorBodyWhenReady(note.node.id)');
+    expect(quick).toContain("createNoteQuickly(null, '快速新建失败')");
+    const creator = APP_SHELL_SOURCE.split('async function createNoteQuickly(')[1].split(
+      'function newNote(',
+    )[0];
+    expect(creator).toContain('findDefaultFolder(notes.tree)?.id ?? null');
+    expect(creator).toContain("notes.createNote(folderId, '未命名笔记'");
+    expect(creator).toContain('openNoteById(note.node.id)');
+    expect(creator).toContain('focusEditorBodyWhenReady(note.node.id)');
+    expect(creator).toContain('if (!(await settleEditor())) return;');
+    expect(creator).toContain('if (!notes.dbPath || creating) return;');
     expect(APP_SHELL_SOURCE).toContain(
       "const target = document.querySelector<HTMLElement>('.editor-sheet .editor-body .ProseMirror');",
     );
     expect(APP_SHELL_SOURCE).toContain('target.focus();');
   });
 
-  it('routes root-level new-note requests to the default folder', () => {
+  it('routes root-level new-note requests to the default folder without any dialog', () => {
     expect(APP_SHELL_SOURCE).toContain(
-      "import { DEFAULT_FOLDER_TITLE, findDefaultFolder } from '../explorer/folders'",
+      "import { findDefaultFolder } from '../explorer/folders'",
     );
+    // Every "new note" entry point creates immediately (未命名笔记) and opens
+    // the editor — no title dialog, no pendingCreate state.
     const newNoteFn = APP_SHELL_SOURCE.split('function newNote(')[1].split(
-      'async function createSelectedNote',
+      'async function quickNew()',
     )[0];
-    expect(newNoteFn).toContain('findDefaultFolder(notes.tree)?.id ?? null');
-    expect(newNoteFn).toContain('folder: folder?.title || DEFAULT_FOLDER_TITLE');
+    expect(newNoteFn).toContain("createNoteQuickly(parent, '新建笔记失败')");
+    expect(APP_SHELL_SOURCE).not.toContain('pendingCreate');
+    expect(APP_SHELL_SOURCE).not.toContain('createSelectedNote');
+    expect(APP_SHELL_SOURCE).not.toContain('CreateNote');
+    expect(APP_SHELL_SOURCE).not.toContain('create-note');
     expect(APP_SHELL_SOURCE).not.toContain("folder?.title || '根目录'");
     const defaultParent = APP_SHELL_SOURCE.split('function defaultNewNoteParent()')[1].split(
-      'function newNote(',
+      'function createNoteQuickly(',
     )[0];
     expect(defaultParent).toContain('findDefaultFolder(notes.tree)?.id ?? null');
+    // A null target (e.g. tree-mode blank space) falls back to 默认, never to
+    // the previously selected row.
+    const creator = APP_SHELL_SOURCE.split('async function createNoteQuickly(')[1].split(
+      'function newNote(',
+    )[0];
+    expect(creator).toContain('target ?? findDefaultFolder(notes.tree)?.id ?? null');
   });
 
   it('renders a folder picker under the editor title that moves the note directly', () => {
@@ -1034,12 +1051,11 @@ describe('AppShell note interactions (N43 wiring)', () => {
   });
 
   it('creates every note with the default editor only', () => {
-    expect(APP_SHELL_SOURCE).toContain("import CreateNote from '../notetypes/CreateNote'");
     expect(APP_SHELL_SOURCE).not.toContain('NoteTypeMenu');
     expect(APP_SHELL_SOURCE).not.toContain('getNoteType');
     expect(APP_SHELL_SOURCE).not.toContain('setNoteType');
     expect(APP_SHELL_SOURCE).not.toContain('handleNoteTypeChange');
-    expect(APP_SHELL_SOURCE).toContain('notes.createNote(parent, title, { activate: false })');
+    expect(APP_SHELL_SOURCE).toContain("notes.createNote(folderId, '未命名笔记', { activate: false })");
     // Legacy note types never open a different editor; the whiteboard stays an
     // opt-in canvas view from the actions menu.
     expect(APP_SHELL_SOURCE).not.toContain("if (noteType === 'whiteboard')");
@@ -1333,14 +1349,14 @@ describe('AppShell full-text search entry (N23)', () => {
     // Regression: `/\[([^\]]+)\]/` grabbed `link` from `see [link](url)` or `0`
     // from `array[0]`. The needle now comes from the escaping-aware helper, so
     // only genuine highlights are considered.
-    const fn = APP_SHELL_SOURCE.split('function locateSearchHit')[1].split('async function newNote')[0];
+    const fn = APP_SHELL_SOURCE.split('function locateSearchHit')[1].split('function defaultNewNoteParent')[0];
     expect(fn).toContain("import('../search/searchLogic')");
     expect(fn).toContain('snippetNeedle');
     expect(fn).not.toContain('/\\[([^\\]]+)\\]/');
   });
 
   it('finds the needle across split text nodes and scrolls with a Range', () => {
-    const fn = APP_SHELL_SOURCE.split('function locateSearchHit')[1].split('async function newNote')[0];
+    const fn = APP_SHELL_SOURCE.split('function locateSearchHit')[1].split('function defaultNewNoteParent')[0];
     expect(fn).toContain('createTreeWalker');
     expect(fn).toContain('indexOf');
     expect(fn).toContain('createRange');

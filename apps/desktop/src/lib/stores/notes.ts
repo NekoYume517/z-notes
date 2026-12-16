@@ -79,6 +79,10 @@ export class NotesStore extends ExternalStore {
   activeNote: NoteDto | null = null;
   /** Tree row selected in the explorer. */
   selectedNodeId: number | null = null;
+  /** Node just created (note or folder); the explorer reveals + scrolls to it. */
+  revealNodeId: number | null = null;
+  /** Bumped on every creation so re-revealing the same id still fires. */
+  revealToken = 0;
   /** Note selected in the list. */
   selectedNoteId: number | null = null;
   /**
@@ -138,6 +142,7 @@ export class NotesStore extends ExternalStore {
     super();
     this.observe([
       'dbPath', 'tree', 'notes', 'activeNote', 'selectedNodeId', 'selectedNoteId',
+      'revealNodeId', 'revealToken',
       'filterNoteIds', 'folderId', 'sort', 'desc', 'limit', 'cursor', 'hasMore',
       'loadingTree', 'loadingNotes', 'error', 'revision',
     ]);
@@ -304,6 +309,8 @@ export class NotesStore extends ExternalStore {
       const node = await this.#api.createNode(dbPath, parentId, nodeType, title);
       await this.refreshTree();
       this.selectedNodeId = node.id;
+      this.revealNodeId = node.id;
+      this.revealToken += 1;
       this.revision += 1;
       return node;
     } catch (error) {
@@ -322,6 +329,8 @@ export class NotesStore extends ExternalStore {
     try {
       const note = await this.#api.createNote(dbPath, parentId, title);
       await Promise.all([this.refreshTree(), this.reloadNotes()]);
+      this.revealNodeId = note.node.id;
+      this.revealToken += 1;
       // A shell with an open editor must flush that session before switching.
       if (activate) {
         this.selectedNoteId = note.node.id;
