@@ -209,6 +209,17 @@ describe('NoteList multi-select / menu / drag wiring', () => {
     expect(source).toContain('setSelection(current => pruneSelection(current, listIds))');
     // Batch actions and the menu both act on the visible selection only.
     expect(source).toContain('moveIds(selectedVisible)');
-    expect(source).toContain('deleteIds(selectedVisible)');
+    expect(source).toContain('deleteIds(selectedVisible, point)');
+  });
+
+  it('asks for delete confirmation in a cursor-anchored popover with the trash wording', () => {
+    expect(source).not.toContain('window.confirm');
+    expect(source).not.toContain('移入回收站？');
+    expect(source).toContain('askConfirmAt(');
+    expect(source).toContain('buildDeleteConfirm');
+    expect(source).toContain("kind: 'note'");
+    expect(source).toContain("{ kind: 'notes' as const, count: ids.length }");
+    expect(source).toContain('const anchor = menu ? { x: menu.x, y: menu.y } : undefined;');
+    expect(source).toContain('return deleteIds(ids, anchor);');
   });
 });

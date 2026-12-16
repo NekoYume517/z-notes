@@ -8,6 +8,12 @@ import { dropNestedIds, noteIdsFrom, selectedEntries } from './batch';
 import { applyClick, clearSelection, selectOnly, selectedInOrder, type SelectionState } from './selection';
 import { nextFolderTitle } from './treeLogic';
 import { findDefaultFolder } from './folders';
+import type { DeleteConfirmInput } from './deleteConfirm';
+
+export interface ConfirmPoint {
+  x: number;
+  y: number;
+}
 
 export interface ExplorerActionsHost {
   store: NotesStore;
@@ -16,7 +22,8 @@ export interface ExplorerActionsHost {
   onselectnote?: (noteId: number) => void;
   onmutate?: () => void;
   refresh: () => void;
-  askConfirm: (message: string, confirmLabel: string) => Promise<boolean>;
+  /** Ask for confirmation in a cursor-anchored popover (delete actions). */
+  askDeleteConfirm: (input: DeleteConfirmInput, point: ConfirmPoint) => Promise<boolean>;
   askMove: (moving: number[]) => Promise<string | null>;
   askTag: (noteIds: number[]) => Promise<string | null>;
   getSelection: () => SelectionState;
@@ -41,7 +48,7 @@ export interface ExplorerActions {
   newFolderIn: (parent: number | null) => Promise<void>;
   newFolder: () => Promise<void>;
   moveIds: (ids: number[]) => Promise<void>;
-  deleteIds: (ids: number[]) => Promise<void>;
+  deleteIds: (ids: number[], point?: ConfirmPoint) => Promise<void>;
   tagIds: (ids: number[]) => Promise<void>;
   openMenu: (entry: TreeEntryDto, event: MouseEvent) => void;
   openBlankMenu: (event: MouseEvent) => void;
@@ -57,14 +64,10 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     onselectnote,
     onmutate,
     refresh,
-    askConfirm,
+    askDeleteConfirm,
     askMove,
     askTag,
   } = host;
-
-  function titleOf(id: number): string {
-    return store.tree.find((entry) => entry.node.id === id)?.node.title ?? '未命名';
-  }
 
   function selectEntry(entry: TreeEntryDto, event: MouseEvent): void {
     const mods = { ctrl: event.ctrlKey, meta: event.metaKey, shift: event.shiftKey };
@@ -161,17 +164,29 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     host.setSelection(clearSelection());
   }
 
-  /** Soft-delete the given rows (into the vault trash), after confirming. */
-  async function deleteIds(ids: number[]): Promise<void> {
+  /**
+   * Soft-delete the given rows (into the vault trash), after confirming in a
+   * small popover anchored at `point` (the cursor / button position). The
+   * wording depends on what is being deleted: one folder, one note, or a
+   * batch of top-level items.
+   */
+  async function deleteIds(ids: number[], point?: ConfirmPoint): Promise<void> {
     const roots = dropNestedIds(store.tree, ids);
     if (roots.length === 0) {
       return;
     }
-    const message =
-      roots.length === 1
-        ? `删除「${titleOf(roots[0])}」及其所有子节点？它们会移入回收站。`
-        : `删除选中的 ${roots.length} 项？它们会移入回收站。`;
-    const ok = await askConfirm(message, '删除');
+    let input: DeleteConfirmInput;
+    if (roots.length === 1) {
+      const node = store.tree.find((entry) => entry.node.id === roots[0])?.node;
+      input =
+        node?.node_type === 'folder'
+          ? { kind: 'folder', title: node.title }
+          : { kind: 'note', title: node?.title };
+    } else {
+      input = { kind: 'items', count: roots.length };
+    }
+    const anchor = point ?? { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    const ok = await askDeleteConfirm(input, anchor);
     if (!ok) {
       return;
     }
@@ -268,6 +283,9 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     const menu = host.getMenu();
     const ids = menu?.ids ?? [];
     const blank = menu?.blank === true;
+    // Remember where the menu opened before closing it: the delete popover
+    // appears next to the cursor instead of in the middle of the screen.
+    const anchor = menu ? { x: menu.x, y: menu.y } : undefined;
     host.setMenu(null);
     if (blank) {
       if (action === 'new-note') {
@@ -311,7 +329,7 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
         await moveIds(ids);
         break;
       case 'delete':
-        await deleteIds(ids);
+        await deleteIds(ids, anchor);
         break;
       case 'copy-link':
         await copyLink(entry);

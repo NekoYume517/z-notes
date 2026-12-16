@@ -156,6 +156,21 @@ describe('prompt call sites', () => {
     }
   });
 
+  it('renders the cursor-anchored confirm popover from the shared prompt hook', () => {
+    const prompt = readFileSync(resolve(here, 'usePrompt.tsx'), 'utf8');
+    expect(prompt).toContain('<ConfirmPopover');
+    expect(prompt).toContain('function askConfirmAt(');
+    expect(prompt).toContain('resolve(confirmed)');
+    const css = readFileSync(resolve(here, 'ConfirmPopover.css'), 'utf8');
+    expect(css).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    expect(css).not.toMatch(/\brgba?\(/i);
+    expect(css).toContain('var(--color-danger-soft)');
+    expect(css).toContain('var(--color-danger)');
+    expect(css).toContain('var(--shadow-lg)');
+    expect(css).toContain('border-radius: 13px');
+    expect(css).toContain('zn-reveal 130ms var(--ease-arrive)');
+  });
+
   it('renders the in-app dialog and awaits its value', () => {
     for (const file of files) {
       const text = readFileSync(file, 'utf8');
@@ -185,10 +200,12 @@ describe('prompt call sites', () => {
     // folders are now in place, so neither opens a prompt dialog.
     expect(explorer.match(/confirmLabel:/g)?.length).toBe(2);
     expect(explorer).not.toContain('重命名${kind}');
-    // NoteList: move / tag; rename is inline now as well.
+    // NoteList: move / tag; rename is inline now and delete uses the anchored popover.
     expect(notelist.match(/confirmLabel:/g)?.length).toBe(2);
     expect(notelist).not.toContain("title: '重命名笔记'");
-    expect(notelist).toContain("移入回收站？', '删除'");
+    expect(notelist).not.toContain('移入回收站？');
+    expect(notelist).toContain('askConfirmAt(');
+    expect(notelist).toContain('buildDeleteConfirm');
     // Editor: link insert prompt, plus the comment publish prompt added by N87.
     expect(editor.match(/confirmLabel:/g)?.length).toBe(2);
     expect(tags.match(/confirmLabel:/g)?.length).toBe(3);

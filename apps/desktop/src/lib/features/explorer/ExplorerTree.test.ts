@@ -24,6 +24,7 @@ const source = [
   'explorerDrag.ts',
   'explorerActions.ts',
   'treeKeyboard.ts',
+  'deleteConfirm.ts',
   'ExplorerTree.css',
 ]
   .map((name) => readFileSync(resolve(here, name), 'utf8'))
@@ -67,10 +68,24 @@ describe('ExplorerTree batch operations', () => {
     expect(source).toContain('dropNestedIds(');
   });
 
-  it('confirms destructive deletes through the dialog, never window.confirm', () => {
+  it('confirms destructive deletes through the cursor-anchored popover, never window.confirm', () => {
     expect(source).not.toContain('window.confirm');
+    expect(source).not.toContain('askConfirm(');
+    expect(source).not.toContain('移入回收站？');
+    expect(source).not.toContain('删除「');
     expect(source).toContain('usePrompt()');
-    expect(source).toContain('askConfirm(');
+    expect(source).toContain('askConfirmAt(');
+    expect(source).toContain('askDeleteConfirm');
+    expect(source).toContain('buildDeleteConfirm');
+    expect(source).toContain('30天内可恢复或在回收站中永久删除');
+    expect(source).toContain('function deleteIds(ids: number[], point?: ConfirmPoint)');
+    expect(source).toContain("input = { kind: 'items', count: roots.length };");
+    // The menu closes before the confirmation asks; the popover uses the menu anchor.
+    expect(source).toContain('const anchor = menu ? { x: menu.x, y: menu.y } : undefined;');
+    expect(source).toContain('await deleteIds(ids, anchor);');
+    expect(source).toContain('const anchor = point ?? { x: window.innerWidth / 2, y: window.innerHeight / 2 };');
+    // Batch bar passes the click position.
+    expect(source).toContain('deleteIds(selectedVisible, {');
   });
 });
 
@@ -413,6 +428,6 @@ describe('ExplorerTree selection pruning', () => {
     expect(source).toContain('selection = pruneSelection(selection, visibleIds)');
     // Batch actions and the menu share the visible-only action set.
     expect(source).toContain('moveIds(selectedVisible)');
-    expect(source).toContain('deleteIds(selectedVisible)');
+    expect(source).toContain('deleteIds(selectedVisible,');
   });
 });

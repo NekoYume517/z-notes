@@ -40,6 +40,7 @@ interface Harness {
   store: NotesStore;
   spies: {
     renameNode: ReturnType<typeof vi.fn>;
+    deleteNode: ReturnType<typeof vi.fn>;
     onselect: ReturnType<typeof vi.fn>;
   };
 }
@@ -52,16 +53,17 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-function mount(options: { selectedNoteId?: number | null } = {}): Harness {
+function mount(options: { selectedNoteId?: number | null; notes?: NoteSummaryDto[] } = {}): Harness {
   const tree: TreeEntryDto[] = [];
   const renameNode = vi.fn(async (_db: string, id: number, title: string) => node(id, title));
+  const deleteNode = vi.fn(async () => true);
   const api: ExplorerApi = {
     listTree: async () => tree,
     createNode: async () => node(0, 'x'),
     renameNode,
     moveNode: async () => node(0, 'x'),
     reorderNode: async () => node(0, 'x'),
-    deleteNode: async () => true,
+    deleteNode,
     createNote: async () => ({ node: node(0, 'x'), blocks: [] }),
     getNote: async () => ({ node: node(0, 'x'), blocks: [] }),
     updateNoteTitle: async (_db, id, title) => ({ node: node(id, title), blocks: [] }),
@@ -74,7 +76,7 @@ function mount(options: { selectedNoteId?: number | null } = {}): Harness {
   const store = new NotesStore(api);
   store.dbPath = 'db';
   store.tree = tree;
-  store.notes = [summary(1, '笔记一'), summary(2, '笔记二')];
+  store.notes = options.notes ?? [summary(1, '笔记一'), summary(2, '笔记二')];
   store.selectedNoteId = options.selectedNoteId ?? null;
   const onselect = vi.fn();
   const target = document.createElement('div');
@@ -85,7 +87,7 @@ function mount(options: { selectedNoteId?: number | null } = {}): Harness {
     root.unmount();
     target.remove();
   };
-  return { target, store, spies: { renameNode, onselect } };
+  return { target, store, spies: { renameNode, deleteNode, onselect } };
 }
 
 const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
@@ -194,6 +196,95 @@ describe('NoteList inline rename', () => {
     expect(input).not.toBeNull();
     expect(input!.value).toBe('笔记一');
     expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+  });
+});
+
+describe('NoteList delete confirmation popover', () => {
+  const popover = () => document.querySelector<HTMLElement>('.confirm-popover[role="alertdialog"]');
+  const popoverButtons = () =>
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.confirm-popover-actions button'));
+
+  function openDelete(row: Element, x = 40, y = 60): void {
+    contextmenu(row, x, y);
+    const del = menuItems(document.body as unknown as HTMLElement).find((item) =>
+      item.textContent?.includes('删除'),
+    );
+    expect(del).not.toBeUndefined();
+    click(del!);
+  }
+
+  it('closes the menu and opens a cursor-anchored popover with note wording', () => {
+    const h = mount();
+    openDelete(h.target.querySelectorAll('.row')[0], 150, 170);
+
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(document.querySelector('.dialog-layer')).toBeNull();
+    const panel = popover()!;
+    expect(panel).not.toBeNull();
+    expect(panel.style.left).toBe('150px');
+    expect(panel.style.top).toBe('170px');
+    expect(panel.querySelector('.confirm-popover-heading')?.textContent).toBe(
+      '笔记“笔记一”将会被放入回收站',
+    );
+    expect(panel.querySelector('.confirm-popover-detail')?.textContent).toBe(
+      '30天内可恢复或在回收站中永久删除',
+    );
+    const buttons = popoverButtons();
+    expect(buttons.map((b) => b.textContent)).toEqual(['取消', '确认']);
+    expect(buttons[1].classList.contains('danger')).toBe(true);
+    expect(document.activeElement).toBe(buttons[0]);
+    expect(h.spies.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it('cancels without deleting and deletes the note on 确认', async () => {
+    const h = mount();
+    openDelete(h.target.querySelectorAll('.row')[0]);
+    click(popoverButtons()[0]);
+    expect(popover()).toBeNull();
+    expect(h.spies.deleteNode).not.toHaveBeenCalled();
+
+    openDelete(h.target.querySelectorAll('.row')[0]);
+    click(popoverButtons()[1]);
+    expect(popover()).toBeNull();
+    await vi.waitFor(() => {
+      expect(h.spies.deleteNode).toHaveBeenCalledWith('db', 1);
+    });
+  });
+
+  it('uses the batch wording for several selected notes and the batch bar', async () => {
+    const h = mount();
+    const rows = h.target.querySelectorAll('.row');
+    flushSync(() =>
+      rows[0].querySelector<HTMLButtonElement>('.item')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, ctrlKey: true }),
+      ),
+    );
+    flushSync(() =>
+      rows[1].querySelector<HTMLButtonElement>('.item')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, ctrlKey: true }),
+      ),
+    );
+    expect(h.target.querySelector('[role="toolbar"]')?.textContent).toContain('已选 2 条');
+
+    // Right-click a selected row: the row menu deletes the batch.
+    openDelete(rows[1], 210, 220);
+    expect(popover()?.querySelector('.confirm-popover-heading')?.textContent).toBe(
+      '选中的 2 条笔记将会被放入回收站',
+    );
+    expect(popover()?.style.left).toBe('210px');
+    click(popoverButtons()[0]);
+    expect(h.spies.deleteNode).not.toHaveBeenCalled();
+
+    // Batch bar delete uses the same wording and confirms both deletes.
+    click(h.target.querySelector('[role="toolbar"] button.danger')!);
+    expect(popover()?.querySelector('.confirm-popover-heading')?.textContent).toBe(
+      '选中的 2 条笔记将会被放入回收站',
+    );
+    click(popoverButtons()[1]);
+    await vi.waitFor(() => {
+      expect(h.spies.deleteNode).toHaveBeenCalledWith('db', 1);
+      expect(h.spies.deleteNode).toHaveBeenCalledWith('db', 2);
+    });
   });
 });
 

@@ -75,6 +75,7 @@ interface Harness {
     listTree: ReturnType<typeof vi.fn>;
     createNode: ReturnType<typeof vi.fn>;
     renameNode: ReturnType<typeof vi.fn>;
+    deleteNode: ReturnType<typeof vi.fn>;
     onfolder: ReturnType<typeof vi.fn>;
     oncreate: ReturnType<typeof vi.fn>;
     onselectnote: ReturnType<typeof vi.fn>;
@@ -120,13 +121,17 @@ function mount(options: { selectedNodeId?: number | null; tree?: TreeEntryDto[] 
     ];
     return created;
   });
+  const deleteNode = vi.fn(async (_db: string, id: number) => {
+    tree = tree.filter((row) => row.node.id !== id);
+    return true;
+  });
   const api: ExplorerApi = {
     listTree,
     createNode,
     renameNode,
     moveNode: async (_db, id, newParentId) => node(id, newParentId, 'folder', 'x'),
     reorderNode: async (_db, id, newSort) => node(id, null, 'folder', `sort-${newSort}`),
-    deleteNode: async () => true,
+    deleteNode,
     createNote: async (_db, _parentId, title) => noteDto(20, title),
     getNote: async (_db, id) => noteDto(id, 'Loaded'),
     updateNoteTitle: async (_db, id, title) => noteDto(id, title),
@@ -166,7 +171,7 @@ function mount(options: { selectedNodeId?: number | null; tree?: TreeEntryDto[] 
   return {
     target,
     store,
-    spies: { listTree, createNode, renameNode, onfolder, oncreate, onselectnote, onmutate },
+    spies: { listTree, createNode, renameNode, deleteNode, onfolder, oncreate, onselectnote, onmutate },
     destroy,
   };
 }
@@ -993,6 +998,181 @@ describe('ExplorerTree blank-space targets and create reveal', () => {
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScroll;
     }
+  });
+});
+
+describe('ExplorerTree delete confirmation popover', () => {
+  const popover = (target: HTMLElement) =>
+    target.querySelector<HTMLElement>('.confirm-popover[role="alertdialog"]');
+  const popoverButtons = (target: HTMLElement) =>
+    Array.from(target.querySelectorAll<HTMLButtonElement>('.confirm-popover-actions button'));
+
+  function deleteFromRow(row: Element, x = 40, y = 60): void {
+    contextmenu(row, x, y);
+    const del = menuItems(document.body as unknown as HTMLElement).find((item) =>
+      item.textContent?.includes('删除'),
+    );
+    expect(del).not.toBeUndefined();
+    click(del!);
+  }
+
+  it('closes the context menu and opens a cursor-anchored popover for a folder, with no modal layer', () => {
+    const h = mount();
+    contextmenu(h.target.querySelector('[data-node="1"]')!, 120, 140);
+    expect(h.target.querySelector('[role="menu"]')).not.toBeNull();
+    click(menuItems(h.target).find((item) => item.textContent?.includes('删除'))!);
+
+    // The menu already closed; the confirmation is a small anchored popover.
+    expect(h.target.querySelector('[role="menu"]')).toBeNull();
+    expect(document.querySelector('.dialog-layer')).toBeNull();
+    expect(document.querySelector('.dialog-scrim')).toBeNull();
+    expect(document.querySelector('select')).toBeNull();
+    const panel = popover(h.target)!;
+    expect(panel).not.toBeNull();
+    expect(panel.style.left).toBe('120px');
+    expect(panel.style.top).toBe('140px');
+    expect(panel.querySelector('.confirm-popover-heading')?.textContent).toBe(
+      '文件夹“工作”将会被放入回收站',
+    );
+    expect(panel.querySelector('.confirm-popover-detail')?.textContent).toBe(
+      '30天内可恢复或在回收站中永久删除',
+    );
+    // Left cancel, right danger confirm; focus starts on cancel.
+    const buttons = popoverButtons(h.target);
+    expect(buttons.map((b) => b.textContent)).toEqual(['取消', '确认']);
+    expect(buttons[1].classList.contains('danger')).toBe(true);
+    expect(document.activeElement).toBe(buttons[0]);
+    // Nothing is deleted until confirmed.
+    expect(h.spies.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it('cancels without deleting on 取消, Escape and outside pointer presses', () => {
+    const h = mount();
+    deleteFromRow(h.target.querySelector('[data-node="1"]')!);
+    click(popoverButtons(h.target)[0]);
+    expect(popover(h.target)).toBeNull();
+    expect(h.spies.deleteNode).not.toHaveBeenCalled();
+    expect(h.spies.onmutate).not.toHaveBeenCalled();
+
+    // Escape cancels and does not leak the key to global listeners.
+    deleteFromRow(h.target.querySelector('[data-node="1"]')!);
+    let leaked = 0;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') leaked += 1;
+    };
+    window.addEventListener('keydown', onKey);
+    try {
+      keydown(popover(h.target)!, 'Escape');
+    } finally {
+      window.removeEventListener('keydown', onKey);
+    }
+    expect(popover(h.target)).toBeNull();
+    expect(h.spies.deleteNode).not.toHaveBeenCalled();
+    expect(leaked).toBe(0);
+
+    // Outside pointer press cancels; an inside one does not.
+    deleteFromRow(h.target.querySelector('[data-node="1"]')!);
+    flushSync(() =>
+      popover(h.target)!.querySelector('.confirm-popover-actions')!.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true }),
+      ),
+    );
+    expect(popover(h.target)).not.toBeNull();
+    flushSync(() =>
+      document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })),
+    );
+    expect(popover(h.target)).toBeNull();
+    expect(h.spies.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it('deletes the folder and clears selection / closes the popover on 确认', async () => {
+    const h = mount({ selectedNodeId: 1 });
+    deleteFromRow(h.target.querySelector('[data-node="1"]')!, 80, 90);
+    click(popoverButtons(h.target)[1]);
+
+    expect(popover(h.target)).toBeNull();
+    await vi.waitFor(() => {
+      expect(h.spies.deleteNode).toHaveBeenCalledWith('db', 1);
+    });
+    await vi.waitFor(() => {
+      expect(h.target.querySelector('[data-node="1"]')).toBeNull();
+    });
+    expect(h.store.selectedNodeId).toBeNull();
+    expect(h.spies.onmutate).toHaveBeenCalled();
+  });
+
+  it('uses the note wording when deleting a note row', async () => {
+    const h = mount();
+    deleteFromRow(h.target.querySelector('[data-node="2"]')!, 30, 50);
+    const panel = popover(h.target)!;
+    expect(panel.querySelector('.confirm-popover-heading')?.textContent).toBe(
+      '笔记“子笔记”将会被放入回收站',
+    );
+    expect(panel.querySelector('.confirm-popover-detail')?.textContent).toBe(
+      '30天内可恢复或在回收站中永久删除',
+    );
+    click(popoverButtons(h.target)[1]);
+    await vi.waitFor(() => {
+      expect(h.spies.deleteNode).toHaveBeenCalledWith('db', 2);
+    });
+    expect(h.target.querySelector('[data-node="2"]')).toBeNull();
+  });
+
+  it('uses the batch wording for a multi-row delete from the menu and the batch bar', async () => {
+    const h = mount({
+      tree: [
+        entry(1, null, 'folder', '工作'),
+        entry(2, null, 'note', '子笔记'),
+        entry(3, null, 'folder', '归档'),
+      ],
+    });
+    // Ctrl-click another row to build a two-row selection, then open the menu
+    // on one of the selected rows: the menu deletes the batch.
+    flushSync(() =>
+      h.target.querySelector('[data-node="1"] .label')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, ctrlKey: true }),
+      ),
+    );
+    flushSync(() =>
+      h.target.querySelector('[data-node="3"] .label')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, ctrlKey: true }),
+      ),
+    );
+    expect(h.target.querySelector('.batch-bar')?.textContent).toContain('已选 2 项');
+    contextmenu(h.target.querySelector('[data-node="3"]')!, 200, 210);
+    click(menuItems(h.target).find((item) => item.textContent?.includes('删除'))!);
+
+    expect(popover(h.target)?.querySelector('.confirm-popover-heading')?.textContent).toBe(
+      '选中的 2 项将会被放入回收站',
+    );
+    expect(popover(h.target)?.style.left).toBe('200px');
+    click(popoverButtons(h.target)[0]);
+    expect(h.spies.deleteNode).not.toHaveBeenCalled();
+
+    // The batch bar button opens the same popover anchored at the click point.
+    click(h.target.querySelector('.batch-bar button.danger')!);
+    expect(popover(h.target)?.querySelector('.confirm-popover-heading')?.textContent).toBe(
+      '选中的 2 项将会被放入回收站',
+    );
+    click(popoverButtons(h.target)[1]);
+    await vi.waitFor(() => {
+      expect(h.spies.deleteNode).toHaveBeenCalledWith('db', 1);
+      expect(h.spies.deleteNode).toHaveBeenCalledWith('db', 3);
+    });
+  });
+
+  it('anchors the popover at the menu position even when the menu is near the viewport edge', () => {
+    const h = mount();
+    const x = window.innerWidth - 10;
+    const y = window.innerHeight - 10;
+    deleteFromRow(h.target.querySelector('[data-node="1"]')!, x, y);
+    const panel = popover(h.target)!;
+    const left = parseFloat(panel.style.left);
+    const top = parseFloat(panel.style.top);
+    expect(left).toBeLessThanOrEqual(window.innerWidth - 4);
+    expect(top).toBeLessThanOrEqual(window.innerHeight - 4);
+    expect(left).toBeGreaterThanOrEqual(4);
+    expect(top).toBeGreaterThanOrEqual(4);
   });
 });
 

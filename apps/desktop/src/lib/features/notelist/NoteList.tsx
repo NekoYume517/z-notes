@@ -10,6 +10,7 @@ import { useStore } from '../../stores/externalStore';
 import { tagsApi } from '../tags/tagsApi';
 import { buildBatchMoveOptions } from '../explorer/batch';
 import { buildCopyLink, buildMenuItems, menuNodeFromNote, type ContextActionId } from '../explorer/contextMenu';
+import { buildDeleteConfirm } from '../explorer/deleteConfirm';
 import { planReorder } from '../explorer/dnd';
 import { explorerApi } from '../explorer/treeApi';
 import { navigationKey, nextSelectedIndex } from './listSelection';
@@ -24,7 +25,7 @@ interface Props {
 
 export default function NoteList({ store, onselect }: Props) {
   useStore(store);
-  const { askPrompt, askConfirm, dialog } = usePrompt();
+  const { askPrompt, askConfirmAt, dialog } = usePrompt();
   const viewport = useRef<HTMLDivElement>(null);
   const [scrollTop, setTop] = useState(0);
   const [viewportHeight, setHeight] = useState(0);
@@ -142,8 +143,19 @@ export default function NoteList({ store, onselect }: Props) {
     setSelection(clearSelection());
   }
 
-  async function deleteIds(ids: number[]) {
-    if (!await askConfirm('将' + subject(ids) + '移入回收站？', '删除')) return;
+  async function deleteIds(ids: number[], point?: { x: number; y: number }) {
+    const input =
+      ids.length === 1
+        ? { kind: 'note' as const, title: listNotes.find((note) => note.id === ids[0])?.title }
+        : { kind: 'notes' as const, count: ids.length };
+    const copy = buildDeleteConfirm(input);
+    const anchor = point ?? { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    const confirmed = await askConfirmAt(copy.heading, {
+      x: anchor.x,
+      y: anchor.y,
+      detail: copy.detail,
+    });
+    if (!confirmed) return;
     for (const id of ids) await store.deleteNode(id);
     setSelection(clearSelection());
   }
@@ -193,6 +205,9 @@ export default function NoteList({ store, onselect }: Props) {
   async function act(action: ContextActionId) {
     const note = menuNotes[0];
     const ids = menuNotes.map(item => item.id);
+    // Capture the menu anchor before closing it so the delete confirmation
+    // popover opens at the cursor position.
+    const anchor = menu ? { x: menu.x, y: menu.y } : undefined;
     setMenu(undefined);
     if (!note) return;
     switch (action) {
@@ -201,7 +216,7 @@ export default function NoteList({ store, onselect }: Props) {
         startRename(note);
         break;
       case 'move': return moveIds(ids);
-      case 'delete': return deleteIds(ids);
+      case 'delete': return deleteIds(ids, anchor);
       case 'copy-link': {
         const link = buildCopyLink(menuNodeFromNote(note));
         if (link) await navigator.clipboard.writeText(link);
@@ -245,7 +260,11 @@ export default function NoteList({ store, onselect }: Props) {
       已选 {selectedVisible.length} 条
       <button onClick={() => void run(() => moveIds(selectedVisible))}>移动</button>
       <button onClick={() => void run(() => tagIds(selectedVisible))}>加标签</button>
-      <button className="danger" onClick={() => void run(() => deleteIds(selectedVisible))}>删除</button>
+      <button className="danger" onClick={(event) => {
+        const box = event.currentTarget.getBoundingClientRect();
+        const point = { x: event.clientX || box.left + box.width / 2, y: event.clientY || box.bottom };
+        void run(() => deleteIds(selectedVisible, point));
+      }}>删除</button>
       <button aria-label="取消选择" onClick={() => setSelection(clearSelection())}><Glyph name="close" size={14} /></button>
     </div>}
     {(error || store.error) && <p role="alert">{error || store.error}</p>}

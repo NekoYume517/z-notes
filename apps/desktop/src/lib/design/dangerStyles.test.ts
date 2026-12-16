@@ -43,6 +43,11 @@ describe('danger red styles', () => {
       /\.dialog-actions button\[type=submit\]\.danger[\s\S]*?\{[^}]*color:\s*var\(--color-danger\)/,
     );
 
+    const confirmPopover = read('src/lib/components/ConfirmPopover.css');
+    expect(confirmPopover).toMatch(
+      /\.confirm-popover-actions \.danger\s*\{[^}]*background:\s*var\(--color-danger-soft\);[^}]*color:\s*var\(--color-danger\)/,
+    );
+
     const tags = read('src/lib/features/tags/TagsPanel.css');
     expect(tags).toMatch(/\.tags-panel li button\.danger[\s\S]*?\{[^}]*color:\s*var\(--color-danger\)/);
 

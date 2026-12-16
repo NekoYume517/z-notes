@@ -8,6 +8,7 @@ import type { NotesStore } from '../../stores/notes';
 import { buildBatchMoveOptions } from './batch';
 import { readBrowseMode, writeBrowseMode } from './browseMode';
 import { buildMenuItems, buildBlankMenuItems, menuNodeFromEntry } from './contextMenu';
+import { buildDeleteConfirm } from './deleteConfirm';
 import ExplorerEmpty from './ExplorerEmpty';
 import ExplorerHeader from './ExplorerHeader';
 import ExplorerRootDrop from './ExplorerRootDrop';
@@ -182,7 +183,7 @@ function createTree(refresh: () => void) {
 
   function render(
     { store, onfolder, oncreate, onselectnote, onmutate }: Props,
-    { askPrompt, askConfirm, dialog }: ReturnType<typeof usePrompt>,
+    { askPrompt, askConfirmAt, dialog }: ReturnType<typeof usePrompt>,
   ) {
     currentStore = store;
     currentOnMutate = onmutate;
@@ -455,7 +456,10 @@ function createTree(refresh: () => void) {
       onselectnote,
       onmutate,
       refresh,
-      askConfirm,
+      askDeleteConfirm: (input, point) => {
+        const copy = buildDeleteConfirm(input);
+        return askConfirmAt(copy.heading, { x: point.x, y: point.y, detail: copy.detail });
+      },
       askMove: (moving) =>
         askPrompt({
           title: moving.length === 1 ? `移动「${titleOf(moving[0])}」` : `移动选中的 ${moving.length} 项`,
@@ -549,7 +553,18 @@ function createTree(refresh: () => void) {
               <span className="batch-count">已选 {selectionCount(selection)} 项</span>
               <button onClick={() => run(moveIds(selectedVisible))}>移动</button>
               <button onClick={() => run(tagIds(selectedVisible))}>加标签</button>
-              <button className="danger" onClick={() => run(deleteIds(selectedVisible))}>
+              <button
+                className="danger"
+                onClick={(event) => {
+                  const box = event.currentTarget.getBoundingClientRect();
+                  run(
+                    deleteIds(selectedVisible, {
+                      x: event.clientX || box.left + box.width / 2,
+                      y: event.clientY || box.bottom,
+                    }),
+                  );
+                }}
+              >
                 删除
               </button>
             </div>
