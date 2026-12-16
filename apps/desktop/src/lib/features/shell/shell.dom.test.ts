@@ -604,4 +604,28 @@ describe('AppShell format toolbar slot and created-at row', () => {
     expect(createdIndex).toBeLessThan(bodyIndex);
     expect(APP_SHELL_SOURCE).toContain('.panes.writing .created-at-field { display: none; }');
   });
+
+  it('scrolls the title and created-at rows together with the body inside one scroll container', () => {
+    const headerIndex = APP_SHELL_SOURCE.indexOf('className="editor-header"');
+    const scrollIndex = APP_SHELL_SOURCE.indexOf('className="editor-scroll"');
+    const titleIndex = APP_SHELL_SOURCE.indexOf('className="editor-title-row"');
+    const createdIndex = APP_SHELL_SOURCE.indexOf('<CreatedAtField');
+    const bodyIndex = APP_SHELL_SOURCE.indexOf('className="editor-body"');
+    expect(scrollIndex).toBeGreaterThan(headerIndex);
+    expect(scrollIndex).toBeLessThan(titleIndex);
+    expect(createdIndex).toBeLessThan(bodyIndex);
+    // Keyed by the editor session so switching notes starts at the top again.
+    expect(APP_SHELL_SOURCE.slice(scrollIndex - 60, scrollIndex + 60)).toContain('key={editorSessionKey}');
+    expect(APP_SHELL_SOURCE.slice(bodyIndex - 60, bodyIndex + 20)).not.toContain('key={editorSessionKey}');
+    const scrollRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-scroll\s/);
+    expect(scrollRule).toContain('overflow-y: auto');
+    expect(scrollRule).toContain('flex: 1 1 auto');
+    expect(scrollRule).toContain('min-height: 0');
+    expect(scrollRule).toContain('padding-inline: var(--writing-gutter)');
+    expect(scrollRule).toContain('scrollbar-gutter: stable');
+    const bodyRule = APP_SHELL_SOURCE.match(/\.editor-body\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(bodyRule).toContain('flex: 1 0 auto');
+    expect(bodyRule).toContain('overflow: visible');
+    expect(bodyRule).not.toContain('overflow: hidden');
+  });
 });

@@ -734,11 +734,25 @@
     font-size: var(--text-xs);
   }
 
-  .editor-body {
+  /* Single scroll container for the editor: title row, created-at row, save
+     banners and the body scroll together, so the title scrolls away with the
+     note instead of staying pinned. The header (toolbar + "…") stays fixed. */
+  .editor-scroll {
     display: flex;
     flex: 1 1 auto;
+    min-width: 0;
     min-height: 0;
-    overflow: hidden;
+    flex-direction: column;
+    overflow-y: auto;
+    padding-inline: var(--writing-gutter);
+    scrollbar-gutter: stable;
+  }
+
+  .editor-body {
+    display: flex;
+    flex: 1 0 auto;
+    min-height: 0;
+    overflow: visible;
   }
 
 .editor-body > * {

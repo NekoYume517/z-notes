@@ -606,6 +606,36 @@ describe('editor context menu dismissal', () => {
     expect(menuOf(h)).toBeNull();
   });
 
+  it('closes when the shared .editor-scroll container scrolls', () => {
+    const target = document.createElement('div');
+    const scroll = document.createElement('div');
+    scroll.className = 'editor-scroll';
+    target.appendChild(scroll);
+    document.body.appendChild(target);
+    const instance = mount(Editor as never, {
+      target: scroll,
+      props: { initialDoc: makeDoc(paragraph('hello')) } as never,
+    });
+    flushSync();
+    const surface = target.querySelector<HTMLElement>('.ProseMirror');
+    if (!surface) throw new Error('editor surface not mounted');
+    const h: Harness = {
+      target,
+      surface,
+      instance: instance as never,
+      destroy: () => {
+        unmount(instance);
+        target.remove();
+      },
+    };
+    mounted.push(h);
+    pointAt(2);
+    openMenuAt(h, 40, 60);
+    expect(menuOf(h)).not.toBeNull();
+    flushSync(() => scroll.dispatchEvent(new Event('scroll')));
+    expect(menuOf(h)).toBeNull();
+  });
+
   it('reopens at the new pointer position on a second right-click', () => {
     const h = mountEditor(makeDoc(paragraph('hello')));
     pointAt(2);

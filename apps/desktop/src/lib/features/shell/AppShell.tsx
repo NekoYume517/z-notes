@@ -2202,6 +2202,10 @@ function createWorkspace(shellId: string, publish: () => void) {
                 onCommit={commitReadingWidth}
               />
             )}
+            {/* Title, created-at row and body share one scroll container so the
+                title scrolls away with the note instead of staying pinned.
+                Keyed by the editor session so switching notes starts at the top. */}
+            <div className="editor-scroll" key={editorSessionKey}>
             <div className="editor-title-row">
               <input
                 key={activeNote.node.id}
@@ -2269,7 +2273,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                 {lazyError}
               </p>
             )}
-            <div className="editor-body" key={editorSessionKey}>
+            <div className="editor-body">
                 <>
                   {SourceModeComponent ? (
                     <SourceModeComponent
@@ -2313,6 +2317,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                       <p className="editor-empty">正在加载编辑器…</p>
                     ))}
                 </>
+            </div>
             </div>
           </div>
           {sharePopover}

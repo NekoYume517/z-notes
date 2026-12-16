@@ -287,6 +287,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   let mountEl: HTMLElement | undefined;
+  /** Scroll container: the shell's shared .editor-scroll, or the surface when mounted standalone. */
+  let scrollTargetEl: HTMLElement | undefined;
   let fileInput: HTMLInputElement | undefined;
   let view: EditorView | null = null;
   /** Outer element; the collaboration overlay positions against it. */
@@ -2355,6 +2357,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
     window.addEventListener('keydown', onWindowKeydown);
     if (!mountEl) return;
 
+    // The shell scrolls one shared container around the title, created-at row
+    // and body; standalone mounts keep listening on the surface itself.
+    scrollTargetEl = rootEl?.closest<HTMLElement>('.editor-scroll') ?? mountEl;
+    scrollTargetEl.addEventListener('scroll', onSurfaceScroll, { passive: true });
+
     // N95: the slash-menu plugin owns its own key handling (↑/↓/Enter/Esc while
     // open), so it is the first plugin — ahead of the format keymap and the base
     // keymap — to take the keys before anything else sees them.
@@ -2591,6 +2598,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       mounted = false;
       window.removeEventListener('pointerdown', onWindowPointerDown);
       window.removeEventListener('keydown', onWindowKeydown);
+      scrollTargetEl?.removeEventListener('scroll', onSurfaceScroll);
+      scrollTargetEl = undefined;
       settlePrompt(null);
       disposed = true;
       toolbarObserver?.disconnect();
@@ -2988,7 +2997,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
             mountEl = node ?? undefined;
           }}
           aria-label={ariaLabel}
-          onScroll={onSurfaceScroll}
         />
         {collabSession && (
           <div className="znote-collab" aria-live="polite">
