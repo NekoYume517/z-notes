@@ -70,11 +70,21 @@ export function buildSingleMenuItems(node: MenuNode): ContextMenuItem[] {
     ];
   }
   return [
+    { id: 'new-note', label: '新建笔记' },
+    { id: 'new-folder', label: '新建文件夹' },
     { id: 'open', label: '打开' },
     { id: 'rename', label: '重命名', shortcut: 'F2' },
     { id: 'move', label: '移动到…' },
     { id: 'copy-link', label: '复制链接', disabled: false },
     { id: 'delete', label: '删除', shortcut: 'Del', danger: true },
+  ];
+}
+
+/** Menu shown when right-clicking blank space in the file browser. */
+export function buildBlankMenuItems(): ContextMenuItem[] {
+  return [
+    { id: 'new-note', label: '新建笔记' },
+    { id: 'new-folder', label: '新建文件夹' },
   ];
 }
 

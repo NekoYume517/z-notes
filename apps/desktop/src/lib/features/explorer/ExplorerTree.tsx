@@ -7,7 +7,7 @@ import type { TreeEntryDto } from '../../ipc/bindings';
 import type { NotesStore } from '../../stores/notes';
 import { buildBatchMoveOptions } from './batch';
 import { readBrowseMode, writeBrowseMode } from './browseMode';
-import { buildMenuItems, menuNodeFromEntry } from './contextMenu';
+import { buildMenuItems, buildBlankMenuItems, menuNodeFromEntry } from './contextMenu';
 import ExplorerEmpty from './ExplorerEmpty';
 import ExplorerHeader from './ExplorerHeader';
 import ExplorerRootDrop from './ExplorerRootDrop';
@@ -41,7 +41,7 @@ function createTree(refresh: () => void) {
   let rootDropEl: HTMLDivElement | null = null;
   let collapsed = new Set<number>();
   let selection: SelectionState = createSelection();
-  let menu: { x: number; y: number; ids: number[] } | null = null;
+  let menu: { x: number; y: number; ids: number[]; blank?: boolean } | null = null;
   /** Row currently being renamed in place (null when not editing). */
   let editingId: number | null = null;
   /** Browse tab middle pane has two persistent modes, remembered across launches. */
@@ -136,17 +136,6 @@ function createTree(refresh: () => void) {
           ],
           { duration: 220, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
         );
-        const path = treeEl.closest('.explorer')?.querySelector<HTMLElement>('.dir-path');
-        if (path && typeof path.animate === 'function') {
-          const pathOffset = direction === 'forward' ? '8px 0' : '-8px 0';
-          path.animate(
-            [
-              { opacity: 0, translate: pathOffset },
-              { opacity: 1, translate: '0 0' },
-            ],
-            { duration: 180, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
-          );
-        }
       }
     }
   }
@@ -187,10 +176,10 @@ function createTree(refresh: () => void) {
       : selected?.node_type === 'folder'
         ? selected.id
         : (selected?.parent_id ?? null);
-    const menuNodes = menu
+    const menuNodes = menu && !menu.blank
       ? store.tree.filter((e) => menu!.ids.includes(e.node.id)).map(menuNodeFromEntry)
       : [];
-    const menuItems = buildMenuItems(menuNodes);
+    const menuItems = menu?.blank ? buildBlankMenuItems() : buildMenuItems(menuNodes);
     const dragIds = drag.getDraggingIds();
     const dragRoots = drag.getDragRoots();
     const dragOver = drag.getDragOver();
@@ -389,6 +378,7 @@ function createTree(refresh: () => void) {
       deleteIds,
       tagIds,
       openMenu,
+      openBlankMenu,
       handleMenuAction,
     } = createExplorerActions({
       store,
@@ -439,7 +429,17 @@ function createTree(refresh: () => void) {
     }
     return (
       <>
-        <div className="explorer">
+        <div
+          className="explorer"
+          onContextMenu={(event) => {
+            const target = event.target as HTMLElement;
+            if (target.closest('.row, input, button')) {
+              return;
+            }
+            openBlankMenu(event);
+            refresh();
+          }}
+        >
           <ExplorerHeader
             browseMode={browseMode}
             canGoBack={dirHistory.length > 0}

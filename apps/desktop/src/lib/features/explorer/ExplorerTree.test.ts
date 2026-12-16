@@ -152,6 +152,27 @@ describe('ExplorerTree layout edges', () => {
     expect(source).toMatch(/\.row:hover \.actions, \.row:focus-within \.actions \{[^}]*pointer-events: auto;/);
   });
 
+  it('compacts toolbar, gutters and table columns in a very narrow pane', () => {
+    expect(source).toContain('@container (max-width: 360px)');
+    expect(source).toContain('@container (max-width: 300px)');
+    expect(source).toContain('@container (max-width: 220px)');
+    expect(source).toMatch(
+      /\.explorer \.toolbar\.directory \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);[\s\S]*?'nav actions'[\s\S]*?'crumb crumb'/,
+    );
+    expect(source).toMatch(
+      /\.explorer \.toolbar\.directory \.dir-nav-btn,[\s\S]*?\.explorer \.toolbar\.directory \.toolbar-actions button \{[^}]*flex: 1 1 0;[^}]*width: auto;[^}]*min-width: 0;/,
+    );
+    expect(source).toMatch(
+      /\.explorer \.row\.directory-row \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\);/,
+    );
+    expect(source).toMatch(
+      /\.explorer \.row\.directory-row \.actions \{[\s\S]*?position: absolute;[\s\S]*?inset-inline-end: 4px;[\s\S]*?transform: translateY\(-50%\);/,
+    );
+    // Wide baseline spacing rules stay intact above the compact overrides.
+    expect(source).toContain('.explorer .file-columns {');
+    expect(source).toContain('grid-template-columns: minmax(0, 1fr) 148px 148px 92px;');
+  });
+
   it('drops the breadcrumb onto its own row smoothly in a narrow pane', () => {
     expect(source).toContain("@container (max-width: 680px)");
     expect(source).toMatch(
@@ -233,10 +254,39 @@ describe('ExplorerTree context menu and drag', () => {
   it('opens the context menu from the whole row, not only the label', () => {
     expect(source).toMatch(/<li[\s\S]*?onContextMenu=/);
     expect(source).toContain("closest('input')");
-    expect(source).toContain('oncreate(entry.node.id)');
-    expect(source).toContain('newFolderIn(entry.node.id)');
+    expect(source).toContain('onCreateNoteInFolder={(id) => {');
+    expect(source).toContain('oncreate(id);');
+    expect(source).toContain('newFolderIn(node.id)');
+    expect(source).toContain('oncreate(newTarget);');
+    expect(source).toContain('await newFolderIn(newTarget);');
     expect(source).toContain("case 'new-note':");
     expect(source).toContain("case 'new-folder':");
+  });
+
+  it('offers new note / new folder on row menus and on right-clicking blank space', () => {
+    expect(source).toContain('openBlankMenu');
+    expect(source).toContain('buildBlankMenuItems');
+    expect(source).toContain('menu?.blank ? buildBlankMenuItems() : buildMenuItems(menuNodes)');
+    expect(source).toMatch(/className="explorer"[\s\S]*?onContextMenu=\{/);
+    expect(source).toContain("target.closest('.row, input, button')");
+    expect(source).toContain("entry.node.node_type === 'folder'");
+    expect(source).toContain('entry.node.parent_id ?? host.getParentId()');
+    // Both row kinds and blank space route through the shared menu model.
+    expect(source).toContain('buildCopyLink, menuNodeFromEntry');
+  });
+
+  it('animates breadcrumb items in/out without animating the address bar itself', () => {
+    expect(source).toContain('data-crumb-motion="exit"');
+    expect(source).toContain("data-crumb-id={`crumb-${id}`}");
+    expect(source).toContain("data-crumb-id={`sep-${key}`}");
+    expect(source).toMatch(/data-crumb-motion="exit"[\s\S]*?className="crumb ghost"/);
+    expect(source).toContain("opacity: 0, translate: '8px 0'");
+    expect(source).toContain("opacity: 1, translate: '0 0'");
+    expect(source).toContain("opacity: 0, translate: '6px 0'");
+    expect(source).toContain('setLeaving(removed)');
+    // ExplorerTree no longer animates the whole path: only the tree slides.
+    expect(source).not.toContain(".querySelectorAll<HTMLElement>('.explorer-breadcrumb [data-crumb-id]')");
+    expect(source).toContain('treeEl.animate(');
   });
 
   it('renames in place on double-click, F2 and the context menu without a prompt', () => {

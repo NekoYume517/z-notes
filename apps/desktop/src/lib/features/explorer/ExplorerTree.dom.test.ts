@@ -314,7 +314,7 @@ describe('ExplorerTree browse modes', () => {
   const rowTitles = (target: HTMLElement) =>
     Array.from(target.querySelectorAll('.row .title')).map((el) => el.textContent?.trim() ?? '');
   const crumbTitles = (target: HTMLElement) =>
-    Array.from(target.querySelectorAll('.explorer-breadcrumb .crumb')).map(
+    Array.from(target.querySelectorAll('.explorer-breadcrumb .crumb:not(.ghost)')).map(
       (el) => el.textContent?.trim() ?? '',
     );
   const navButton = (target: HTMLElement, cls: string) =>
@@ -536,6 +536,246 @@ describe('ExplorerTree browse modes', () => {
     toggleMode(h.target);
     click(h.target.querySelector('[data-node="2"] .label')!);
     expect(h.spies.onselectnote).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('ExplorerTree blank and note-row context menus', () => {
+  it('shows only new note / new folder when right-clicking blank space in the file list', () => {
+    const h = mount();
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 80);
+
+    const labels = menuItems(h.target).map((item) => item.textContent?.trim() ?? '');
+    expect(labels).toEqual(['新建笔记', '新建文件夹']);
+    expect(h.target.querySelector('[role="menu"]')).not.toBeNull();
+  });
+
+  it('creates a new folder in the current directory from the blank-space menu', async () => {
+    const h = mount();
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    click(h.target.querySelector('[data-node="1"] .label')!);
+    // The folder is now open; its row is gone and the breadcrumb shows it.
+    expect(h.target.querySelector('[data-node="1"]')).toBeNull();
+    expect(h.target.querySelectorAll('.explorer-breadcrumb .crumb:not(.ghost)')[1]?.textContent).toBe('工作');
+
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 80);
+    const newFolder = menuItems(h.target).find((item) => item.textContent?.includes('新建文件夹'))!;
+    click(newFolder);
+
+    await vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', 1, 'folder', '新建文件夹');
+    });
+    await vi.waitFor(() => {
+      expect(inputFor(h.target, 100)).not.toBeNull();
+    });
+  });
+
+  it('creates a new note in the current directory from the blank-space menu', () => {
+    const h = mount();
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    contextmenu(h.target.querySelector('.file-columns')!, 50, 20);
+    const newNote = menuItems(h.target).find((item) => item.textContent?.includes('新建笔记'))!;
+    click(newNote);
+    expect(h.spies.oncreate).toHaveBeenCalledWith(null);
+
+    click(h.target.querySelector('[data-node="1"] .label')!);
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 80);
+    click(menuItems(h.target).find((item) => item.textContent?.includes('新建笔记'))!);
+    expect(h.spies.oncreate).toHaveBeenLastCalledWith(1);
+  });
+
+  it('offers new note / new folder at the top when right-clicking a note row in the directory view', () => {
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'note', '子笔记', 1)],
+    });
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    click(h.target.querySelector('[data-node="1"] .label')!);
+
+    const noteRow = h.target.querySelector('[data-node="4"]')!;
+    contextmenu(noteRow);
+
+    const labels = menuItems(h.target).map((item) => item.textContent?.trim() ?? '');
+    expect(labels[0]).toContain('新建笔记');
+    expect(labels[1]).toContain('新建文件夹');
+    expect(labels).toHaveLength(7);
+    // The row menu wins over the blank-space handler on its ancestor.
+    expect(h.target.querySelectorAll('[role="menu"]')).toHaveLength(1);
+
+    click(menuItems(h.target).find((item) => item.textContent?.includes('新建笔记'))!);
+    // A note creates its siblings in the note's own folder (工作), not the root.
+    expect(h.spies.oncreate).toHaveBeenCalledWith(1);
+  });
+
+  it('creates a folder next to a note from its row menu', async () => {
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'note', '子笔记', 1)],
+    });
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    click(h.target.querySelector('[data-node="1"] .label')!);
+    contextmenu(h.target.querySelector('[data-node="4"]')!);
+    click(menuItems(h.target).find((item) => item.textContent?.includes('新建文件夹'))!);
+
+    await vi.waitFor(() => {
+      expect(h.spies.createNode).toHaveBeenCalledWith('db', 1, 'folder', '新建文件夹');
+    });
+  });
+});
+
+describe('ExplorerTree breadcrumb item animations', () => {
+  type AnimateCall = {
+    target: Element;
+    keyframes: Keyframe[] | PropertyIndexedKeyframes;
+    options: KeyframeAnimationOptions;
+  };
+
+  function recordAnimations() {
+    const calls: AnimateCall[] = [];
+    const originalAnimate = HTMLElement.prototype.animate;
+    HTMLElement.prototype.animate = function (
+      this: HTMLElement,
+      keyframes: Keyframe[] | PropertyIndexedKeyframes,
+      options?: number | KeyframeAnimationOptions,
+    ) {
+      calls.push({
+        target: this,
+        keyframes,
+        options: typeof options === 'number' ? { duration: options } : options ?? {},
+      });
+      return { cancel() {}, finish() {}, pause() {}, play() {} } as unknown as Animation;
+    } as typeof HTMLElement.prototype.animate;
+    return {
+      calls,
+      restore: () => {
+        HTMLElement.prototype.animate = originalAnimate;
+      },
+    };
+  }
+
+  it('animates only the entering crumbs and separator, never the address bar itself', () => {
+    const recorder = recordAnimations();
+    try {
+      const h = mount({
+        tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'folder', '子目录', 1)],
+      });
+      click(h.target.querySelector('.browse-mode-toggle')!);
+      const bar = h.target.querySelector<HTMLElement>('.explorer-breadcrumb')!;
+      recorder.calls.length = 0;
+
+      click(h.target.querySelector('[data-node="1"] .label')!);
+      // The bar itself is not animated as a whole.
+      expect(recorder.calls.some((call) => call.target === bar)).toBe(false);
+      const barMisc = recorder.calls.filter((call) => call.target.closest('.explorer-breadcrumb'));
+      expect(barMisc.length).toBeGreaterThanOrEqual(2);
+      const crumbs = h.target.querySelectorAll('.explorer-breadcrumb .crumb');
+      const crumbTargets = barMisc.filter((call) => call.target.matches('.crumb'));
+      const sepTargets = barMisc.filter((call) => call.target.matches('.crumb-sep'));
+      expect(crumbTargets.some((call) => call.target === crumbs[1])).toBe(true);
+      expect(sepTargets.some((call) => call.target === crumbs[1]?.previousElementSibling)).toBe(true);
+      for (const call of barMisc) {
+        expect((call.keyframes as Keyframe[])[0]).toMatchObject({ opacity: 0, translate: '8px 0' });
+        expect((call.keyframes as Keyframe[])[1]).toMatchObject({ opacity: 1, translate: '0 0' });
+        expect(call.options.duration).toBe(200);
+      }
+      // The listing still slides in from the right.
+      const tree = h.target.querySelector<HTMLElement>('.tree')!;
+      const enterCall = recorder.calls.find((call) => call.target === tree);
+      expect(enterCall).toBeDefined();
+      expect((enterCall!.keyframes as Keyframe[])[0]).toMatchObject({ opacity: 0, translate: '16px 0' });
+      expect(enterCall!.options.duration).toBe(220);
+    } finally {
+      recorder.restore();
+    }
+  });
+
+  it('fades out the removed crumb and its separator, then drops them from the DOM', async () => {
+    const recorder = recordAnimations();
+    try {
+      const h = mount({
+        tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'folder', '子目录', 1)],
+      });
+      click(h.target.querySelector('.browse-mode-toggle')!);
+      click(h.target.querySelector('[data-node="1"] .label')!);
+      click(h.target.querySelector('[data-node="4"] .label')!);
+      const bar = h.target.querySelector<HTMLElement>('.explorer-breadcrumb')!;
+      await vi.waitFor(() => {
+        expect(bar.querySelectorAll('[data-crumb-motion="exit"]')).toHaveLength(0);
+      });
+      recorder.calls.length = 0;
+
+      // Click the root crumb: 「> 工作 > 子目录」 leave, the root stays put.
+      click(bar.querySelector('.explorer-breadcrumb .crumb, .explorer-breadcrumb .crumb') ?? bar.querySelector('.crumb')!);
+      const barCall = recorder.calls.find((call) => call.target === bar);
+      expect(barCall).toBeUndefined();
+
+      const leaving = Array.from(bar.querySelectorAll('[data-crumb-motion="exit"]'));
+      expect(leaving.map((el) => el.textContent?.trim())).toEqual(['>', '工作', '>', '子目录']);
+      for (const el of leaving) {
+        expect(el.getAttribute('aria-hidden')).toBe('true');
+        const call = recorder.calls.find((item) => item.target === el);
+        expect(call).toBeDefined();
+        expect((call!.keyframes as Keyframe[])[0]).toMatchObject({ opacity: 1, translate: '0 0' });
+        expect((call!.keyframes as Keyframe[])[1]).toMatchObject({ opacity: 0, translate: '6px 0' });
+        expect(call!.options.duration).toBe(160);
+      }
+      // Only the root crumb stays; the ghosts cover the rest until they fade.
+      const visibleCrumbs = Array.from(bar.querySelectorAll('.crumb:not(.ghost)')).map(
+        (el) => el.textContent?.trim(),
+      );
+      expect(visibleCrumbs).toEqual(['主目录']);
+      expect(bar.querySelector('.crumb.static')?.textContent).toBe('主目录');
+      // The tree still slides in from the left on the way back.
+      const tree = h.target.querySelector<HTMLElement>('.tree')!;
+      const backCall = recorder.calls.find((call) => call.target === tree);
+      expect((backCall!.keyframes as Keyframe[])[0]).toMatchObject({ opacity: 0, translate: '-16px 0' });
+
+      await vi.waitFor(() => {
+        expect(bar.querySelectorAll('[data-crumb-motion="exit"]')).toHaveLength(0);
+      });
+      expect(
+        Array.from(bar.querySelectorAll('.crumb')).map((el) => el.textContent?.trim()),
+      ).toEqual(['主目录']);
+      expect(bar.querySelectorAll('.crumb-sep')).toHaveLength(0);
+    } finally {
+      recorder.restore();
+    }
+  });
+
+  it('keeps the address bar static and restores plain crumbs when reduced motion is requested', () => {
+    const originalMatch = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {
+        return false;
+      },
+    })) as typeof window.matchMedia;
+    const recorder = recordAnimations();
+    try {
+      const h = mount({
+        tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'folder', '子目录', 1)],
+      });
+      click(h.target.querySelector('.browse-mode-toggle')!);
+      click(h.target.querySelector('[data-node="1"] .label')!);
+      click(h.target.querySelector('[data-node="4"] .label')!);
+      recorder.calls.length = 0;
+      const bar = h.target.querySelector<HTMLElement>('.explorer-breadcrumb')!;
+      expect(bar.querySelector('.crumb.current')?.textContent).toBe('子目录');
+
+      click(bar.querySelector('.crumb')!);
+      expect(bar.querySelectorAll('[data-crumb-motion="exit"]')).toHaveLength(0);
+      expect(bar.querySelector('.crumb.static')?.textContent).toBe('主目录');
+      expect(
+        Array.from(bar.querySelectorAll('.crumb')).map((el) => el.textContent?.trim()),
+      ).toEqual(['主目录']);
+      expect(recorder.calls.some((call) => call.target.closest('.explorer-breadcrumb'))).toBe(false);
+    } finally {
+      recorder.restore();
+      window.matchMedia = originalMatch;
+    }
   });
 });
 

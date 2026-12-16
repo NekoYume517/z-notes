@@ -534,6 +534,16 @@
     font-weight: 500;
   }
   .explorer-breadcrumb .crumb.static { cursor: default; }
+  .explorer-breadcrumb .crumb.ghost {
+    flex: 0 1 auto;
+    pointer-events: none;
+    user-select: none;
+  }
+  .explorer-breadcrumb .crumb.ghost {
+    flex: 0 1 auto;
+    pointer-events: none;
+    user-select: none;
+  }
   .explorer-breadcrumb .crumb-sep {
     flex: none;
     color: var(--color-text-subtle);
@@ -670,3 +680,105 @@
     animation: none;
   }
 }
+
+/* Compact narrow pane (editor split open, or the pane dragged to its
+   minimum width): trim redundant horizontal gutters so all toolbar buttons
+   stay visible and row titles keep a readable width. Wide layouts above are
+   untouched; these rules come last so they win the cascade at small sizes. */
+@container (max-width: 360px) {
+  .explorer .toolbar.directory {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      'nav actions'
+      'crumb crumb';
+    padding: 10px 8px 8px;
+    gap: 6px;
+  }
+  .explorer .toolbar.directory .dir-nav,
+  .explorer .toolbar.directory .toolbar-actions {
+    justify-self: stretch;
+    width: 100%;
+    min-width: 0;
+    gap: 2px;
+  }
+  .explorer .toolbar.directory .toolbar-actions {
+    margin-left: 0;
+  }
+  .explorer .toolbar.directory .dir-nav-btn,
+  .explorer .toolbar.directory .toolbar-actions button {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    height: 28px;
+    padding: 0;
+  }
+  .explorer .toolbar.directory .explorer-breadcrumb {
+    padding: 0 4px;
+  }
+  .explorer .tree {
+    padding: 4px 8px 10px;
+  }
+  .explorer .label {
+    gap: 8px;
+    padding: 0 32px 0 2px;
+  }
+  .explorer .file-columns {
+    margin: 0 8px 2px;
+    padding: 4px 4px 6px;
+    column-gap: 6px;
+  }
+  .explorer .row.directory-row {
+    column-gap: 6px;
+    padding: 0 4px;
+  }
+}
+
+@container (max-width: 300px) {
+  .explorer .toolbar.directory .explorer-breadcrumb {
+    font-size: 12px;
+  }
+  /* Too narrow for a date column: the listing becomes a single name column
+     and the row actions float over the row (visible on hover / focus). */
+  .explorer .file-columns {
+    display: none;
+  }
+  .explorer .row.directory-row {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 40px;
+    padding: 0 4px;
+  }
+  .explorer .row.directory-row .actions {
+    position: absolute;
+    inset-inline-end: 4px;
+    top: 50%;
+    z-index: 2;
+    justify-content: flex-end;
+    gap: var(--space-1);
+    padding-left: 10px;
+    border-radius: 0 9px 9px 0;
+    background: linear-gradient(90deg, transparent, var(--row-bg) 10px);
+    transform: translateY(-50%);
+  }
+  .explorer .row.directory-row .label {
+    padding-inline-end: 32px;
+  }
+}
+
+@container (max-width: 220px) {
+  .explorer .toolbar.directory {
+    padding: 8px 6px 6px;
+    row-gap: 6px;
+  }
+  .explorer .tree {
+    padding: 2px 6px 8px;
+  }
+  .explorer .row.directory-row {
+    padding: 0 2px;
+    min-height: 38px;
+  }
+  .explorer .label {
+    gap: 6px;
+    padding: 0 30px 0 2px;
+  }
+}
+

@@ -26,8 +26,8 @@ export interface ExplorerActionsHost {
   toggle: (id: number) => void;
   getVisibleIds: () => number[];
   getBrowseMode: () => 'tree' | 'directory';
-  getMenu: () => { x: number; y: number; ids: number[] } | null;
-  setMenu: (menu: { x: number; y: number; ids: number[] } | null) => void;
+  getMenu: () => { x: number; y: number; ids: number[]; blank?: boolean } | null;
+  setMenu: (menu: { x: number; y: number; ids: number[]; blank?: boolean } | null) => void;
   getParentId: () => number | null;
   startRename: (entry: TreeEntryDto) => void;
   enterDirectory: (id: number) => void;
@@ -41,6 +41,7 @@ export interface ExplorerActions {
   deleteIds: (ids: number[]) => Promise<void>;
   tagIds: (ids: number[]) => Promise<void>;
   openMenu: (entry: TreeEntryDto, event: MouseEvent) => void;
+  openBlankMenu: (event: MouseEvent) => void;
   handleMenuAction: (action: ContextActionId) => Promise<void>;
 }
 
@@ -231,10 +232,31 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     });
   }
 
+  function openBlankMenu(event: MouseEvent): void {
+    event.preventDefault();
+    host.setMenu({
+      x: event.clientX || 0,
+      y: event.clientY || 0,
+      ids: [],
+      blank: true,
+    });
+  }
+
   async function handleMenuAction(action: ContextActionId): Promise<void> {
     const menu = host.getMenu();
     const ids = menu?.ids ?? [];
+    const blank = menu?.blank === true;
     host.setMenu(null);
+    if (blank) {
+      const target = host.getParentId();
+      if (action === 'new-note') {
+        oncreate(target);
+        refresh();
+      } else if (action === 'new-folder') {
+        await newFolderIn(target);
+      }
+      return;
+    }
     if (ids.length === 0) {
       return;
     }
@@ -242,6 +264,10 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     if (!entry) {
       return;
     }
+    const newTarget =
+      entry.node.node_type === 'folder'
+        ? entry.node.id
+        : (entry.node.parent_id ?? host.getParentId());
     switch (action) {
       case 'open':
         openEntry(entry);
@@ -253,14 +279,12 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
         if (entry.node.node_type === 'folder') {
           const collapsed = host.getCollapsed();
           if (collapsed.has(entry.node.id)) host.toggle(entry.node.id);
-          oncreate(entry.node.id);
-          refresh();
         }
+        oncreate(newTarget);
+        refresh();
         break;
       case 'new-folder':
-        if (entry.node.node_type === 'folder') {
-          await newFolderIn(entry.node.id);
-        }
+        await newFolderIn(newTarget);
         break;
       case 'move':
         await moveIds(ids);
@@ -285,6 +309,7 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     deleteIds,
     tagIds,
     openMenu,
+    openBlankMenu,
     handleMenuAction,
   };
 }

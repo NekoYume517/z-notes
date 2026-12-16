@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  buildBlankMenuItems,
   buildCopyLink,
   buildMenuItems,
   buildSingleMenuItems,
@@ -17,15 +18,19 @@ const note: MenuNode = { id: 1, title: '项目计划', nodeType: 'note' };
 const folder: MenuNode = { id: 2, title: '工作', nodeType: 'folder' };
 
 describe('single-row menu items', () => {
-  it('offers open / rename / move / copy-link / delete for a note', () => {
+  it('offers new note / new folder / open / rename / move / copy-link / delete for a note', () => {
     const items = buildSingleMenuItems(note);
     expect(items.map((item) => item.id)).toEqual([
+      'new-note',
+      'new-folder',
       'open',
       'rename',
       'move',
       'copy-link',
       'delete',
     ]);
+    expect(items[0].label).toBe('新建笔记');
+    expect(items[1].label).toBe('新建文件夹');
     const copy = items.find((item) => item.id === 'copy-link');
     expect(copy?.disabled).toBe(false);
     const del = items.find((item) => item.id === 'delete');
@@ -52,6 +57,14 @@ describe('single-row menu items', () => {
     const del = items.find((item) => item.id === 'delete');
     expect(del?.danger).toBe(true);
     expect(del).toBe(items[items.length - 1]);
+  });
+});
+
+describe('buildBlankMenuItems', () => {
+  it('offers only new note and new folder for blank space', () => {
+    const items = buildBlankMenuItems();
+    expect(items.map((item) => item.id)).toEqual(['new-note', 'new-folder']);
+    expect(items.map((item) => item.label)).toEqual(['新建笔记', '新建文件夹']);
   });
 });
 
