@@ -74,7 +74,13 @@
 - **工具栏 / 右键菜单**：`toolbarConfig.ts` 的 `outdent` / `indent` 权重改为 58 / 57（排在任务列表之后、删除线之前），`ToolbarItem.disabledReason` 支持函数并用 `toolbarDisabledReason` 解析，`EditorToolbar.tsx` / `planEditorToolbar` 渲染动态原因；`contextMenu.ts` 的 `contextMenuDisabledForSelection(state)` 使用 `indentUnavailableReason` / `outdentUnavailableReason`。`editorActive.ts` 增加 `inList`、`canIndent`、`canOutdent`。
 - **源码模式**：新增 `source/lineIndent.ts`（纯函数 `computeLineIndentEdits`，只处理列表行，按相邻列表项内容列计算缩进/退格，多行选区整体移动，兼容 CRLF）；`source/codemirror.ts` 绑定 `Mod-]` / `Mod-[` 调用该函数。
 - **段落首行缩进（仅显示）**：`stores/settings.ts` 增加 `firstLineIndent` 布尔项（默认 `false`，保存在 `znotes.settings`）；`SettingsPage.tsx` 编辑分区增加 `role="switch"` 开关与说明；`AppShell.tsx` → `WorkspaceEditorPane.tsx` → `Editor.tsx` 传递 `firstLineIndent`；类挂在外层 `.znote-editor.first-line-indent`，CSS 规则 `.znote-editor.first-line-indent .znote-surface > p { text-indent: 2em }`（只影响顶层段落，避免运行时改正文元素 class 盖掉 ProseMirror 的 `ProseMirror` 类）。
-- **测试**：`commands/indent.test.ts`（9）、`md/indent.test.ts`（标准缩进语义/内容列/任务列表/源码往返，8）、`source/lineIndent.test.ts`（7）、`editorIndent.dom.test.ts`（7，含运行时开关不丢 `ProseMirror` 类）、设置相关测试与右键/工具栏契约更新；全量 `146` 个测试文件 / `2271` 个用例通过，`tsc --noEmit` 通过。
+- **测试**：`commands/indent.test.ts`（9）、`md/indent.test.ts`（标准缩进语义/内容列/任务列表/源码往返，8）、`source/lineIndent.test.ts`（7）、`editorIndent.dom.test.ts`（7，含运行时开关不丢 `ProseMirror` 类）、设置相关测试与右键/工具栏契约更新；全量 `147` 个测试文件 / `2274` 个用例通过，`tsc --noEmit` 通过。
+
+## 1.9 列表与块间距（2026-12-16）
+
+- **统一块间距**：`Editor.css` 的 `.znote-surface > *` 给顶层块 `margin-block: 0 var(--space-3)`（12px），但 `.znote-surface ul, .znote-surface ol { margin: 0 }`（特异性更高）曾把顶层列表的下边距覆盖为 0，导致列表与段落/相邻列表贴在一起。新增 `.znote-surface > ul, .znote-surface > ol { margin-block: 0 var(--space-3); }` 放在列表重置之后，顶层无序/有序/任务列表统一保留 12px 下边距；嵌套列表仍保持 0 间距紧贴父项。引用块外层也改为 `margin: 0 0 var(--space-3)`，内部段落 `margin-block: 0 var(--space-3)` 且 `:last-child { margin-bottom: 0 }`（此前内部段落沿用浏览器默认 16px 上下边距），使引用块与段落/列表/代码块共享同一 12px 节奏。
+- **任务列表对齐**：`.znote-task-list` 的 `padding-left` 从 `var(--space-1)` 改为 `0`；`.znote-task-checkbox` 的 `margin` 改为 `calc(var(--space-1) + 2px) 0 0`，清掉浏览器默认左右/下边距；配合 `.znote-task-item` 的 `gap: var(--space-2)`，16px 勾选框 + 8px 间距 = 24px（`--space-5`），与无序/有序列表的 `padding-left: var(--space-5)` 正文左缘完全一致，嵌套混合列表每层内容统一右移 24px；勾选框顶部 6px 使其在 16px 字号 / 1.75 行高的 27.19px 单行内视觉居中。
+- **验证**：新增 `src/lib/features/editor/editorSpacing.test.ts`（读取 `Editor.css` 与 `tokens.css` 固定块间距/对齐/引用节奏三条契约）；真实应用隔离笔记库用 WebView2 CDP 测量顶层混合块间隙均为 12px、任务勾选框与正文左缘对齐（偏移 24px）、单行高度均 27.19px，并验证工具栏新建任务列表的真实 nodeview 样式（`ul` padding-left 0 / margin-bottom 12px、checkbox `6px 0 0`、gap 8px、正文偏移 24px）。
 
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 

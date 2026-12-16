@@ -520,7 +520,7 @@
   }
 
 .znote-surface blockquote {
-    margin: 0;
+    margin: 0 0 var(--space-3);
     padding-left: var(--space-3);
     border-left: var(--border-width) solid var(--color-border-strong);
     color: var(--color-text-muted);
@@ -529,6 +529,20 @@
 .znote-surface ul, .znote-surface ol {
     margin: 0;
     padding-left: var(--space-5);
+  }
+
+/* Top-level lists share the same bottom rhythm as paragraphs and other
+   blocks (nested lists stay tight inside their parent item). */
+.znote-surface > ul, .znote-surface > ol {
+    margin-block: 0 var(--space-3);
+  }
+
+/* Blockquote content uses the same paragraph rhythm as body paragraphs. */
+.znote-surface blockquote p {
+    margin-block: 0 var(--space-3);
+  }
+.znote-surface blockquote > :last-child {
+    margin-bottom: 0;
   }
 
 .znote-surface ul {list-style:disc}
@@ -668,7 +682,7 @@
   }
 
 .znote-surface .znote-task-list {
-    padding-left: var(--space-1);
+    padding-left: 0;
     list-style: none;
   }
 
@@ -683,7 +697,10 @@
     flex: 0 0 auto;
     width: var(--space-4);
     height: var(--space-4);
-    margin-top: calc(var(--space-1) + 2px);
+    /* 16px box + 8px gap = the 24px content inset of bullet/ordered lists, so
+       task text lines up with every other list. Zero side/bottom margins drop
+       the browser's default checkbox margins. */
+    margin: calc(var(--space-1) + 2px) 0 0;
     accent-color: var(--color-accent);
     cursor: pointer;
   }
