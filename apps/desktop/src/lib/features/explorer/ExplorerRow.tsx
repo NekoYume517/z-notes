@@ -33,6 +33,8 @@ interface Props {
   enterDirectory: (id: number) => void;
   onDragStart: (entry: TreeEntryDto, event: DragEvent) => void;
   onDragEnd: () => void;
+  /** True in file-manager multi-select mode: rows show checkboxes. */
+  multiSelect?: boolean;
 }
 
 /** One row of the explorer tree or the file-manager listing. */
@@ -62,6 +64,7 @@ export default function ExplorerRow({
   enterDirectory,
   onDragStart,
   onDragEnd,
+  multiSelect = false,
 }: Props) {
   const { node, depth } = entry;
   const folder = node.node_type === 'folder';
@@ -99,8 +102,29 @@ export default function ExplorerRow({
         }
         context(e);
       }}
+      onClick={(e) => {
+        // Directory (file-manager) mode: the whole row is the click target —
+        // name, dates, trailing blank space — so clicking anywhere non-
+        // interactive behaves like clicking the label (open the note / enter
+        // the folder / toggle the multi-selection). Buttons (row actions,
+        // quick-create), the checkbox and the rename input keep their own
+        // behaviour and stop the bubbling themselves.
+        if (!directory || editing) return;
+        const target = e.target as HTMLElement;
+        if (target.closest('.actions, input')) return;
+        // Other buttons (row actions, quick-create, toggle) act on their own;
+        // the label button deliberately bubbles here so the row handles it once.
+        if (target.closest('button') && !target.closest('button.label')) return;
+        onSelect(entry, e);
+      }}
       onDoubleClick={(e) => {
         if (editing) {
+          return;
+        }
+        // In multi-select mode a double click only toggles like a single
+        // click: rows never open or enter folders.
+        if (multiSelect) {
+          e.preventDefault();
           return;
         }
         if ((e.target as HTMLElement).closest('.actions, .toggle, input')) {
@@ -170,10 +194,24 @@ export default function ExplorerRow({
       ) : (
         <button
           className={'label' + (chosen ? ' selected' : '')}
+          aria-checked={directory && multiSelect ? chosen : undefined}
           onClick={(e) => {
+            // In directory mode the row <li> handles the click so clicking the
+            // label and clicking the rest of the row run the exact same
+            // path (and once); the label stays a real button for keyboard
+            // Enter/Space focus.
+            if (directory) return;
             onSelect(entry, e);
           }}
         >
+          {directory && (
+            <span
+              className={'row-check' + (chosen ? ' checked' : '')}
+              aria-hidden="true"
+            >
+              <Glyph name="check" size={11} />
+            </span>
+          )}
           <span className="icon" aria-hidden="true">
             <Glyph name={folder ? 'folder' : 'file'} size={16} />
           </span>

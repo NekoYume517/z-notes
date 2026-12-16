@@ -277,6 +277,23 @@ export class NotesStore extends ExternalStore {
     this.selectedNodeId = id;
   }
 
+  /** Ask the explorer to highlight and scroll to `id` (reveal token bump). */
+  reveal(id: number): void {
+    this.revealNodeId = id;
+    this.revealToken += 1;
+    this.selectedNodeId = id;
+  }
+
+  /** Read one note (its node + blocks) without changing the open session. */
+  async readNote(id: number): Promise<NoteDto | null> {
+    if (!this.dbPath) return null;
+    try {
+      return await this.#api.getNote(this.dbPath, id);
+    } catch {
+      return null;
+    }
+  }
+
   /** Mark a note row as selected (the host then loads it with `openNote`). */
   selectNote(id: number | null): void {
     this.selectedNoteId = id;

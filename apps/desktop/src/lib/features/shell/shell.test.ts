@@ -930,12 +930,25 @@ describe('Quick new tab, default folder and editor folder picker', () => {
     const quick = APP_SHELL_SOURCE.split('async function quickNew()')[1].split(
       'async function moveActiveNoteToFolder',
     )[0];
-    expect(quick).toContain("createNoteQuickly(null, '快速新建失败')");
+    // Repeated clicks reopen the newest blank quick note instead of piling up empties…
+    expect(quick).toContain('findReusableQuickNote(notes.tree, (id) => notes.readNote(id))');
+    expect(quick).toContain('notes.reveal(reusable.node.id);');
+    expect(quick).toContain('await openNoteById(reusable.node.id);');
+    expect(quick).toContain('focusEditorBodyWhenReady(reusable.node.id);');
+    // …and only create when every quick note already has content.
+    expect(quick).toContain('findDefaultFolder(notes.tree)?.id ?? null');
+    expect(quick).toContain('notes.createNote(folderId, QUICK_NOTE_TITLE');
+    expect(quick).toContain('openNoteById(note.node.id)');
+    expect(quick).toContain('focusEditorBodyWhenReady(note.node.id)');
+    expect(quick).toContain('if (!(await settleEditor())) return;');
+    expect(quick).toContain('if (!notes.dbPath || creating) return;');
+    // Ordinary new-note entry points keep creating fresh notes (no reuse).
     const creator = APP_SHELL_SOURCE.split('async function createNoteQuickly(')[1].split(
       'function newNote(',
     )[0];
     expect(creator).toContain('findDefaultFolder(notes.tree)?.id ?? null');
     expect(creator).toContain("notes.createNote(folderId, '未命名笔记'");
+    expect(creator).not.toContain('findReusableQuickNote');
     expect(creator).toContain('openNoteById(note.node.id)');
     expect(creator).toContain('focusEditorBodyWhenReady(note.node.id)');
     expect(creator).toContain('if (!(await settleEditor())) return;');
@@ -1056,6 +1069,7 @@ describe('AppShell note interactions (N43 wiring)', () => {
     expect(APP_SHELL_SOURCE).not.toContain('setNoteType');
     expect(APP_SHELL_SOURCE).not.toContain('handleNoteTypeChange');
     expect(APP_SHELL_SOURCE).toContain("notes.createNote(folderId, '未命名笔记', { activate: false })");
+    expect(APP_SHELL_SOURCE).toContain("import { findReusableQuickNote, QUICK_NOTE_TITLE } from '../explorer/quickNew'");
     // Legacy note types never open a different editor; the whiteboard stays an
     // opt-in canvas view from the actions menu.
     expect(APP_SHELL_SOURCE).not.toContain("if (noteType === 'whiteboard')");

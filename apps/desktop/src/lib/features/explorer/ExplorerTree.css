@@ -534,6 +534,18 @@
     font-weight: 500;
   }
   .explorer-breadcrumb .crumb.static { cursor: default; }
+  /* Ancestor crumb under a dragged row: clear drop-target highlight. */
+  .explorer-breadcrumb button.crumb {
+    transition:
+      background-color var(--duration-fast, 120ms) var(--ease-standard),
+      color var(--duration-fast, 120ms) var(--ease-standard),
+      box-shadow var(--duration-fast, 120ms) var(--ease-standard);
+  }
+  .explorer-breadcrumb button.crumb.drop-target {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-accent) 45%, transparent);
+  }
   .explorer-breadcrumb .crumb.ghost {
     flex: 0 1 auto;
     pointer-events: none;
@@ -595,6 +607,9 @@
     pointer-events: none;
     transform: none;
   }
+  .row.directory-row { cursor: pointer; }
+  .row.directory-row .label { cursor: pointer; }
+  .row.directory-row .actions button { cursor: pointer; }
   .row.directory-row:hover .actions,
   .row.directory-row:focus-within .actions { opacity: 1; pointer-events: auto; }
   .root-drop[hidden] { display: none; }
@@ -610,6 +625,60 @@
   .label.selected, .label.selected .icon { color: var(--color-accent); }
   .row[aria-expanded] .icon { color: var(--color-accent); }
   .row[aria-expanded] .title { font-weight: 600; }
+  /* File-manager multi-select: a checkbox fades/scales in beside every row
+     (the label's left padding animates in at the same time so the icon and
+     title slide right smoothly; single-select layout stays unchanged), and
+     the listing stops selecting text while dragging a marquee. */
+  .tree.multi-select { user-select: none; }
+  .row.directory-row .label {
+    position: relative;
+    transition: padding-left var(--duration-base, 160ms) var(--ease-standard);
+  }
+  /* In multi-select mode the checkbox is the row's selection affordance. */
+  .tree.multi-select .row .actions { display: none; }
+  .row-check {
+    position: absolute;
+    left: 4px;
+    top: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border: var(--border-width, 1px) solid var(--color-border-strong);
+    border-radius: 4px;
+    background: var(--color-surface);
+    color: transparent;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-50%) scale(0.6);
+    transition:
+      opacity var(--duration-base, 160ms) var(--ease-standard),
+      transform var(--duration-base, 160ms) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard);
+  }
+  .tree.multi-select .row-check {
+    opacity: 1;
+    transform: translateY(-50%) scale(1);
+  }
+  .row-check.checked {
+    background: var(--color-accent);
+    border-color: var(--color-accent);
+    color: var(--color-accent-contrast, #fff);
+  }
+  .marquee-box {
+    position: fixed;
+    z-index: 4;
+    border: 1px solid var(--color-accent);
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--color-accent) 14%, transparent);
+    pointer-events: none;
+  }
+  .toolbar .multi-select-toggle.active {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
   .toggle { display: grid; place-items: center; border-radius: 5px; }
   .toggle svg { transition: transform var(--duration-fast) var(--ease-standard); }
   .toggle[aria-expanded='true'] svg { transform: rotate(90deg); }
@@ -824,5 +893,19 @@
   }
   .explorer .row.directory-row .label {
     padding: 0 28px 0 0;
+  }
+}
+
+/* Multi-select mode (file-manager view): the animated checkbox sits inside
+   the label's left padding, so the icon/title slide right smoothly at every
+   width without changing the 8px card gutter or the title column logic. */
+.explorer .tree.multi-select .row.directory-row .label {
+  padding-left: 26px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .explorer .row.directory-row .label,
+  .explorer .row-check,
+  .explorer-breadcrumb button.crumb {
+    transition: none;
   }
 }

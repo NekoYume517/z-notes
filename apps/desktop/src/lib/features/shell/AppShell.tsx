@@ -43,6 +43,7 @@ import { LayoutStore, LIST_MIN_WIDTH } from '../../stores/layout';
 import { NotesStore } from '../../stores/notes';
 import ExplorerTree from '../explorer/ExplorerTree';
 import { findDefaultFolder } from '../explorer/folders';
+import { findReusableQuickNote, QUICK_NOTE_TITLE } from '../explorer/quickNew';
 import TrashPanel from '../trash/TrashPanel';
 import { createTrashApi } from '../trash/trashApi';
 import { installCommandPalette, type PaletteController } from '../palette';
@@ -1231,9 +1232,37 @@ function createWorkspace(shellId: string, publish: () => void) {
     void createNoteQuickly(parent, '新建笔记失败');
   }
 
-  /** Rail "快速新建": always creates in the 默认 folder and focuses the body. */
+  /**
+   * Rail "快速新建": open the newest blank quick note in the 默认 folder when
+   * one exists (so repeated clicks never pile up empty notes), otherwise
+   * create one there. Ordinary new-note entry points always create.
+   */
   async function quickNew(): Promise<void> {
-    await createNoteQuickly(null, '快速新建失败');
+    if (!notes.dbPath || creating) return;
+    if (!isContentTab(activeTab)) switchTab('browse');
+    creating = true;
+    publish();
+    try {
+      if (!(await settleEditor())) return;
+      const reusable = await findReusableQuickNote(notes.tree, (id) => notes.readNote(id));
+      if (reusable) {
+        notes.reveal(reusable.node.id);
+        await openNoteById(reusable.node.id);
+        focusEditorBodyWhenReady(reusable.node.id);
+        return;
+      }
+      const folderId = findDefaultFolder(notes.tree)?.id ?? null;
+      const note = await notes.createNote(folderId, QUICK_NOTE_TITLE, { activate: false });
+      if (!note) {
+        setNotice(notes.error ?? '快速新建失败');
+        return;
+      }
+      await openNoteById(note.node.id);
+      focusEditorBodyWhenReady(note.node.id);
+    } finally {
+      creating = false;
+      publish();
+    }
   }
 
   async function moveActiveNoteToFolder(folderId: number): Promise<boolean> {

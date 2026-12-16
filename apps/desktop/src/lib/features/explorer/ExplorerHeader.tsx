@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
 import Glyph from '../../design/Glyph';
 import InlineRename from '../../components/InlineRename';
 import type { BrowseMode } from './browseMode';
@@ -22,6 +22,14 @@ interface Props {
   onNewFolder: () => void;
   onNewNote: () => void;
   onModeChange: (mode: BrowseMode) => void;
+  /** File-manager mode only: whether the checkbox multi-select mode is on. */
+  multiSelect?: boolean;
+  onToggleMultiSelect?: () => void;
+  /**
+   * Drag-and-drop onto an ancestor crumb: move the dragged rows into that
+   * folder (`null` = root). The current crumb is not a drop target.
+   */
+  onDropCrumb?: (target: number | null) => void;
 }
 
 /** A crumb kept on screen briefly while it fades out after navigating away. */
@@ -86,12 +94,50 @@ export default function ExplorerHeader({
   onNewFolder,
   onNewNote,
   onModeChange,
+  multiSelect = false,
+  onToggleMultiSelect,
+  onDropCrumb,
 }: Props) {
   const current = crumbs[crumbs.length - 1] ?? { id: null, title: '主目录' };
   const currentId = current.id;
   const [editing, setEditing] = useState(false);
 
   const navRef = useRef<HTMLElement>(null);
+  /** Crumb (by key) currently highlighted as the active drop target. */
+  const [dropKey, setDropKey] = useState<string | null>(null);
+  const dropRef = useRef<string | null>(null);
+  function setDropCrumb(key: string | null): void {
+    if (dropRef.current === key) return;
+    dropRef.current = key;
+    setDropKey(key);
+  }
+  /** Highlight an ancestor crumb while rows are dragged over it. */
+  function crumbDragProps(crumb: ExplorerCrumb, last: boolean) {
+    if (!onDropCrumb || last) return {};
+    const key = crumbKey(crumb);
+    return {
+      onDragOver: (event: ReactDragEvent<HTMLElement>) => {
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        setDropCrumb(key);
+      },
+      onDragEnter: (event: ReactDragEvent<HTMLElement>) => {
+        event.preventDefault();
+        setDropCrumb(key);
+      },
+      onDragLeave: (event: ReactDragEvent<HTMLElement>) => {
+        const related = event.relatedTarget;
+        if (related instanceof Node && event.currentTarget.contains(related)) return;
+        if (dropRef.current === key) setDropCrumb(null);
+      },
+      onDrop: (event: ReactDragEvent<HTMLElement>) => {
+        event.preventDefault();
+        event.stopPropagation();
+        setDropCrumb(null);
+        onDropCrumb(crumb.id);
+      },
+    };
+  }
   /** The path that was on screen at the previous render (layout effect). */
   const shownRef = useRef<ExplorerCrumb[] | null>(null);
   /** Crumb keys currently waiting to play their enter animation. */
@@ -235,10 +281,14 @@ export default function ExplorerHeader({
     return (
       <button
         type="button"
-        className={last ? 'crumb current' : 'crumb'}
+        className={
+          (last ? 'crumb current' : 'crumb') +
+          (!last && dropKey === crumbKey(crumb) ? ' drop-target' : '')
+        }
         aria-current={last ? 'location' : undefined}
         data-crumb-id={`crumb-${id}`}
         {...motion}
+        {...crumbDragProps(crumb, last)}
         title={last ? '点击编辑当前文件夹名称' : `返回「${crumb.title}」`}
         onClick={() => {
           if (last) {
@@ -331,6 +381,18 @@ export default function ExplorerHeader({
         <strong className="explorer-title">全部目录</strong>
       )}
       <div className="toolbar-actions">
+        {browseMode === 'directory' && onToggleMultiSelect && (
+          <button
+            type="button"
+            className={'multi-select-toggle' + (multiSelect ? ' active' : '')}
+            aria-pressed={multiSelect}
+            aria-label={multiSelect ? '退出多选模式' : '进入多选模式'}
+            title={multiSelect ? '退出多选模式' : '进入多选模式'}
+            onClick={onToggleMultiSelect}
+          >
+            <Glyph name="select" size={16} />
+          </button>
+        )}
         <button
           type="button"
           className="browse-mode-toggle"

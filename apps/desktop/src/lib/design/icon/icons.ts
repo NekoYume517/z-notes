@@ -139,6 +139,7 @@ export const ICONS = {
   'arrow-up': { paths: ['M12 19V5', 'M6 11l6-6 6 6'] },
   tree: { paths: ['M5 3v18', 'M5 8h5', 'M5 16h5', 'M10 6h5v4h-5Z', 'M10 14h5v4h-5Z'] },
   check: { paths: ['M20 6L9 17l-5-5'] },
+  select: { paths: ['M4 4h16v16H4z', 'M8 12l3 3 6-8'] },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
 } as const satisfies Record<string, IconDefinition>;
 

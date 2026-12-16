@@ -18,6 +18,8 @@ export interface ExplorerDragHost {
   getVisibleIds: () => number[];
   getBrowseMode: () => 'tree' | 'directory';
   getSelection: () => SelectionState;
+  /** Whether the file-manager checkbox multi-select mode is on. */
+  getMultiSelect?: () => boolean;
   clearSelection: () => void;
   getStore: () => NotesStore;
   getOnMutate: () => (() => void) | undefined;
@@ -39,6 +41,8 @@ export interface ExplorerDragController {
   onRootDragLeave: (event: DragEvent) => void;
   onRootDrop: (event: DragEvent) => void;
   clearDropTarget: () => void;
+  /** Drop completed elsewhere (e.g. on a breadcrumb): forget the drag state. */
+  resetDrag: () => void;
   dispose: () => void;
 }
 
@@ -55,6 +59,7 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
     getVisibleIds,
     getBrowseMode,
     getSelection,
+    getMultiSelect,
     clearSelection,
     getStore,
     getOnMutate,
@@ -323,9 +328,17 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
     const store = getStore();
     const selection = getSelection();
     const visibleIds = getVisibleIds();
+    const multiSelect = getMultiSelect?.() === true;
+    // In multi-select mode the selection is always the drag source (starting
+    // on an unselected row drags what is already selected); otherwise a
+    // dragged selected row carries the whole selection, like before.
     dragRoots = dropNestedIds(
       store.tree,
-      selection.selected.has(entry.node.id) ? selectedInOrder(visibleIds, selection) : [entry.node.id],
+      multiSelect
+        ? selectedInOrder(visibleIds, selection)
+        : selection.selected.has(entry.node.id)
+          ? selectedInOrder(visibleIds, selection)
+          : [entry.node.id],
     );
     // Expand the preview to every visible descendant so the whole subtree
     // follows the pointer; the move itself still applies to the roots only.
@@ -555,6 +568,17 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
     onRootDrop,
     clearDropTarget: () => {
       dragOver = null;
+    },
+    resetDrag: () => {
+      cancelExpand();
+      stopAutoScroll();
+      cancelDragMotion();
+      dragIds = [];
+      dragRoots = [];
+      dragOver = null;
+      dragBadge = 0;
+      dragGeometry = new Map();
+      dragRelease = new Map();
     },
     dispose: () => {
       cancelExpand();

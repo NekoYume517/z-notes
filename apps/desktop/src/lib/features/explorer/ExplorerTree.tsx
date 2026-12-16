@@ -1,14 +1,15 @@
-import { useState, useLayoutEffect, useReducer } from 'react';
+import { useState, useLayoutEffect, useReducer, type PointerEvent as ReactPointerEvent } from 'react';
 import ContextMenu from '../../components/ContextMenu';
 import { usePrompt } from '../../components/usePrompt';
 import { useStore } from '../../stores/externalStore';
 import './ExplorerTree.css';
 import type { TreeEntryDto } from '../../ipc/bindings';
 import type { NotesStore } from '../../stores/notes';
-import { buildBatchMoveOptions } from './batch';
+import { buildBatchMoveOptions, dropNestedIds } from './batch';
 import { readBrowseMode, writeBrowseMode } from './browseMode';
 import { buildMenuItems, buildBlankMenuItems, menuNodeFromEntry } from './contextMenu';
 import { buildDeleteConfirm } from './deleteConfirm';
+import { MARQUEE_THRESHOLD, marqueeSelection, rectBetween, rectsIntersect } from './multiSelect';
 import ExplorerEmpty from './ExplorerEmpty';
 import ExplorerHeader from './ExplorerHeader';
 import ExplorerRootDrop from './ExplorerRootDrop';
@@ -19,6 +20,7 @@ import {
   clearSelection,
   createSelection,
   pruneSelection,
+  selectAll as selectAllSelection,
   selectOnly,
   selectedInOrder,
   selectionCount,
@@ -57,6 +59,12 @@ function createTree(refresh: () => void) {
   let handledRevealToken = -1;
   /** Newly created row waiting to be scrolled into view after render. */
   let pendingScrollId: number | null = null;
+  /** File-manager-only checkbox multi-select mode. */
+  let multiSelect = false;
+  /** Live marquee rectangle (client coordinates) while dragging blank space. */
+  let marquee: { left: number; top: number; width: number; height: number } | null = null;
+  /** Tear-down for the active marquee pointer session. */
+  let stopMarquee: (() => void) | null = null;
   let visible: TreeEntryDto[] = [];
   let visibleIds: number[] = [];
   let parentIds = new Set<number>();
@@ -90,6 +98,7 @@ function createTree(refresh: () => void) {
     getVisibleIds: () => visibleIds,
     getBrowseMode: () => browseMode,
     getSelection: () => selection,
+    getMultiSelect: () => browseMode === 'directory' && multiSelect,
     clearSelection: () => {
       selection = clearSelection();
     },
@@ -195,6 +204,7 @@ function createTree(refresh: () => void) {
       const revealEntry = store.tree.find(({ node }) => node.id === store.revealNodeId);
       if (revealEntry) {
         pendingScrollId = revealEntry.node.id;
+        multiSelect = false;
         if (browseMode === 'tree') {
           expandAncestors(revealEntry.node.parent_id ?? null);
           selection = selectOnly(revealEntry.node.id);
@@ -255,6 +265,9 @@ function createTree(refresh: () => void) {
     const dragBadge = drag.getDragBadge();
     const isDragging = dragIds.length > 0;
     function rowSelected(id: number): boolean {
+      if (browseMode === 'directory' && multiSelect) {
+        return selection.selected.has(id);
+      }
       return selection.selected.size > 1 ? selection.selected.has(id) : store.selectedNodeId === id;
     }
 
@@ -339,6 +352,10 @@ function createTree(refresh: () => void) {
     }
 
     function resetDirectorySelection(): void {
+      stopMarquee?.();
+      stopMarquee = null;
+      marquee = null;
+      multiSelect = false;
       selection = clearSelection();
       editingId = null;
       menu = null;
@@ -414,11 +431,151 @@ function createTree(refresh: () => void) {
       if (browseMode === next) return;
       browseMode = next;
       writeBrowseMode(next);
+      stopMarquee?.();
+      stopMarquee = null;
+      marquee = null;
+      multiSelect = false;
       selection = clearSelection();
       editingId = null;
       menu = null;
       drag.clearDropTarget();
       refresh();
+    }
+
+    function toggleMultiSelect(): void {
+      if (browseMode !== 'directory') return;
+      multiSelect = !multiSelect;
+      selection = clearSelection();
+      editingId = null;
+      menu = null;
+      refresh();
+    }
+
+    function exitMultiSelect(): void {
+      multiSelect = false;
+      selection = clearSelection();
+      editingId = null;
+      menu = null;
+      store.selectNode(null);
+      refresh();
+    }
+
+    /**
+     * Start a marquee selection on blank space inside the listing (directory
+     * mode + multi-select only). Intersecting rows join the selection that
+     * existed when the drag began; a press without movement clears it.
+     */
+    function startMarquee(event: ReactPointerEvent<HTMLUListElement>): void {
+      if (browseMode !== 'directory' || !multiSelect || event.button !== 0) return;
+      const target = event.target as HTMLElement;
+      if (target.closest('.row, button, input, .actions')) return;
+      if (!treeEl) return;
+      event.preventDefault();
+      stopMarquee?.();
+      refresh();
+      const tree = treeEl;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const baseline = selection;
+      let moved = false;
+      let cancelled = false;
+      let frame: number | null = null;
+      let latest: { x: number; y: number } | null = null;
+
+      function hitIds(rect: { left: number; top: number; right: number; bottom: number }): number[] {
+        const ids: number[] = [];
+        for (const row of tree.querySelectorAll<HTMLElement>('[data-node]')) {
+          const box = row.getBoundingClientRect();
+          if (
+            rectsIntersect(rect, {
+              left: box.left,
+              top: box.top,
+              right: box.right,
+              bottom: box.bottom,
+            })
+          ) {
+            const id = Number(row.dataset.node);
+            if (Number.isFinite(id)) ids.push(id);
+          }
+        }
+        return ids;
+      }
+
+      function apply(): void {
+        frame = null;
+        if (!latest || cancelled) return;
+        const rect = rectBetween(startX, startY, latest.x, latest.y);
+        marquee = {
+          left: rect.left,
+          top: rect.top,
+          width: rect.right - rect.left,
+          height: rect.bottom - rect.top,
+        };
+        selection = marqueeSelection(baseline, hitIds(rect));
+        refresh();
+      }
+
+      function onMove(e: PointerEvent): void {
+        if (cancelled) return;
+        latest = { x: e.clientX, y: e.clientY };
+        if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) < MARQUEE_THRESHOLD) {
+          return;
+        }
+        moved = true;
+        if (frame === null) frame = requestAnimationFrame(apply);
+      }
+
+      function cleanup(): void {
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onCancel, true);
+        window.removeEventListener('keydown', onKey, true);
+        if (frame !== null) cancelAnimationFrame(frame);
+        frame = null;
+        stopMarquee = null;
+        marquee = null;
+      }
+
+      function onUp(): void {
+        if (cancelled) return;
+        cancelled = true;
+        if (moved) {
+          // Flush the final pointer position so the last hit set wins.
+          if (latest) {
+            const rect = rectBetween(startX, startY, latest.x, latest.y);
+            selection = marqueeSelection(baseline, hitIds(rect));
+          }
+        } else {
+          // A plain click on blank space clears the multi-selection.
+          selection = clearSelection();
+        }
+        cleanup();
+        refresh();
+      }
+
+      function onCancel(): void {
+        cancelled = true;
+        cleanup();
+        refresh();
+      }
+
+      function onKey(e: KeyboardEvent): void {
+        if (e.key !== 'Escape') return;
+        e.preventDefault();
+        e.stopPropagation();
+        cancelled = true;
+        cleanup();
+        refresh();
+      }
+
+      stopMarquee = () => {
+        cancelled = true;
+        cleanup();
+      };
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointercancel', onCancel, true);
+      window.addEventListener('keydown', onKey, true);
     }
 
     const keyboardHost: TreeKeyboardHost = {
@@ -438,6 +595,8 @@ function createTree(refresh: () => void) {
       goBackDirectory,
       enterDirectory,
       startRename,
+      getMultiSelect: () => browseMode === 'directory' && multiSelect,
+      exitMultiSelect,
     };
     const {
       selectEntry,
@@ -492,9 +651,41 @@ function createTree(refresh: () => void) {
       },
       getParentId: () => parentId,
       getCurrentDir: () => currentDir,
+      isMultiSelect: () => browseMode === 'directory' && multiSelect,
+      setMultiSelect: (on) => {
+        multiSelect = on;
+      },
       startRename,
       enterDirectory,
     });
+
+    /**
+     * Move the dragged rows into `target` (an ancestor crumb; `null` = root).
+     * Notes cannot live at the root: such a move is rejected by the store and
+     * its error message is shown, while folders may move to the root.
+     */
+    async function applyCrumbDrop(target: number | null, draggedIds: number[]): Promise<void> {
+      const roots = dropNestedIds(store.tree, draggedIds);
+      if (roots.length === 0) return;
+      let moved = false;
+      for (const id of roots) {
+        const ok = await store.moveNode(id, target);
+        if (!ok) {
+          // One rejected row (e.g. a note dropped on 主目录) stops the rest;
+          // the store already explains why in `store.error`.
+          break;
+        }
+        moved = true;
+      }
+      if (moved) {
+        selection = clearSelection();
+        multiSelect = false;
+        onmutate?.();
+        await store.refreshTree();
+      }
+      // On failure keep `store.error` visible: refreshTree() clears it.
+      refresh();
+    }
 
     function run(task: Promise<void>) {
       refresh();
@@ -547,10 +738,35 @@ function createTree(refresh: () => void) {
               setBrowseMode(next);
               refresh();
             }}
+            multiSelect={browseMode === 'directory' && multiSelect}
+            onToggleMultiSelect={toggleMultiSelect}
+            onDropCrumb={(target) => {
+              if (browseMode !== 'directory' || target === currentDir) {
+                refresh();
+                return;
+              }
+              const dragged = drag.getDraggingIds();
+              if (dragged.length > 0) {
+                // Drop onto a breadcrumb: move the dragged rows (the whole
+                // multi-selection when the drag started on a selected row).
+                // Clear the drag state here too, since the drop happened
+                // outside the tree list.
+                drag.resetDrag();
+                void applyCrumbDrop(target, dragged).finally(refresh);
+              }
+              refresh();
+            }}
           />
-          {selectionCount(selection) >= 2 && (
+          {(selectionCount(selection) >= 2 ||
+            (browseMode === 'directory' && multiSelect && selectionCount(selection) >= 1)) && (
             <div className="batch-bar" role="toolbar" aria-label="批量操作">
               <span className="batch-count">已选 {selectionCount(selection)} 项</span>
+              {browseMode === 'directory' && multiSelect && (
+                <>
+                  <button onClick={() => { selection = selectAllSelection(visibleIds); refresh(); }}>全选</button>
+                  <button onClick={exitMultiSelect}>退出多选</button>
+                </>
+              )}
               <button onClick={() => run(moveIds(selectedVisible))}>移动</button>
               <button onClick={() => run(tagIds(selectedVisible))}>加标签</button>
               <button
@@ -593,7 +809,11 @@ function createTree(refresh: () => void) {
             />
           )}
           <ul
-            className="tree"
+            className={
+              'tree' +
+              (browseMode === 'directory' && multiSelect ? ' multi-select' : '') +
+              (marquee ? ' marqueeing' : '')
+            }
             ref={(el) => {
               treeEl = el;
             }}
@@ -601,6 +821,7 @@ function createTree(refresh: () => void) {
             aria-label={browseMode === 'directory' ? '当前目录内容' : '全部目录树'}
             aria-multiselectable="true"
             tabIndex={0}
+            onPointerDown={startMarquee}
             onKeyDown={(e) => {
               handleTreeKeydown(e.nativeEvent, keyboardHost);
               refresh();
@@ -629,6 +850,7 @@ function createTree(refresh: () => void) {
                   key={node.id}
                   entry={entry}
                   browseMode={browseMode}
+                  multiSelect={browseMode === 'directory' && multiSelect}
                   chosen={chosen}
                   editing={editing}
                   dragging={dragging}
@@ -700,6 +922,18 @@ function createTree(refresh: () => void) {
               refresh();
             }}
           />
+          {marquee && (
+            <div
+              className="marquee-box"
+              aria-hidden="true"
+              style={{
+                left: marquee.left,
+                top: marquee.top,
+                width: marquee.width,
+                height: marquee.height,
+              }}
+            />
+          )}
         </div>
         {dialog}
         {menu && (
@@ -720,7 +954,11 @@ function createTree(refresh: () => void) {
   return {
     render,
     animateRows,
-    dispose: () => drag.dispose(),
+    dispose: () => {
+      stopMarquee?.();
+      stopMarquee = null;
+      drag.dispose();
+    },
   };
 }
 export default function ExplorerTree(props: Props) {

@@ -6,6 +6,7 @@ import { buildCopyLink, menuNodeFromEntry, type ContextActionId } from './contex
 import { parseMoveTarget } from '../../components/promptDialog';
 import { dropNestedIds, noteIdsFrom, selectedEntries } from './batch';
 import { applyClick, clearSelection, selectOnly, selectedInOrder, type SelectionState } from './selection';
+import { enterMultiSelection, multiClickSelection } from './multiSelect';
 import { nextFolderTitle } from './treeLogic';
 import { findDefaultFolder } from './folders';
 import type { DeleteConfirmInput } from './deleteConfirm';
@@ -39,6 +40,9 @@ export interface ExplorerActionsHost {
   getParentId: () => number | null;
   /** Folder currently shown in file-manager mode (`null` at the root). */
   getCurrentDir: () => number | null;
+  /** Whether the file-manager checkbox multi-select mode is on. */
+  isMultiSelect: () => boolean;
+  setMultiSelect: (on: boolean) => void;
   startRename: (entry: TreeEntryDto) => void;
   enterDirectory: (id: number) => void;
 }
@@ -74,10 +78,35 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     const plain = !mods.ctrl && !mods.meta && !mods.shift;
     let selection = host.getSelection();
     const visibleIds = host.getVisibleIds();
+    const browseMode = host.getBrowseMode();
+    if (browseMode === 'directory') {
+      if (host.isMultiSelect()) {
+        // Multi-select mode: clicks toggle rows (Shift extends from the
+        // anchor) and never open notes or enter folders.
+        selection = multiClickSelection(selection, visibleIds, entry.node.id, mods);
+        host.setSelection(selection);
+        store.selectNode(entry.node.id);
+        return;
+      }
+      if (!plain) {
+        // Ctrl/Cmd/Shift click outside multi-select mode switches straight
+        // into it, keeping the current row selected next to the clicked one.
+        host.setMultiSelect(true);
+        selection = enterMultiSelection(
+          selection,
+          visibleIds,
+          entry.node.id,
+          mods,
+          store.selectedNodeId,
+        );
+        host.setSelection(selection);
+        store.selectNode(entry.node.id);
+        return;
+      }
+    }
     selection = applyClick(selection, visibleIds, entry.node.id, mods);
     host.setSelection(selection);
     store.selectNode(entry.node.id);
-    const browseMode = host.getBrowseMode();
     const collapsed = host.getCollapsed();
     if (plain && entry.node.node_type === 'folder') {
       if (browseMode === 'directory') {
@@ -236,7 +265,17 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
   function openMenu(entry: TreeEntryDto, event: MouseEvent): void {
     event.preventDefault();
     let selection = host.getSelection();
-    if (!selection.selected.has(entry.node.id)) {
+    const multi = host.isMultiSelect();
+    if (multi) {
+      // Multi-select mode: right-click keeps the current selection (even on
+      // an unselected row) so the batch menu acts on everything selected;
+      // with nothing selected the clicked row is picked first.
+      if (selection.selected.size === 0) {
+        selection = selectOnly(entry.node.id);
+        host.setSelection(selection);
+        store.selectNode(entry.node.id);
+      }
+    } else if (!selection.selected.has(entry.node.id)) {
       selection = selectOnly(entry.node.id);
       host.setSelection(selection);
       store.selectNode(entry.node.id);
@@ -252,9 +291,19 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
 
   function openBlankMenu(event: MouseEvent): void {
     event.preventDefault();
+    const point = { x: event.clientX || 0, y: event.clientY || 0 };
+    if (host.isMultiSelect() && host.getBrowseMode() === 'directory') {
+      const selected = selectedInOrder(host.getVisibleIds(), host.getSelection());
+      if (selected.length > 0) {
+        // Right-click on blank space in multi-select mode: batch menu for the
+        // selected rows (move / tag / delete) instead of the create menu.
+        host.setMenu({ x: point.x, y: point.y, ids: selected });
+        return;
+      }
+    }
     host.setMenu({
-      x: event.clientX || 0,
-      y: event.clientY || 0,
+      x: point.x,
+      y: point.y,
       ids: [],
       blank: true,
     });

@@ -25,6 +25,8 @@ const source = [
   'explorerActions.ts',
   'treeKeyboard.ts',
   'deleteConfirm.ts',
+  'multiSelect.ts',
+  'quickNew.ts',
   'ExplorerTree.css',
 ]
   .map((name) => readFileSync(resolve(here, name), 'utf8'))
@@ -429,5 +431,60 @@ describe('ExplorerTree selection pruning', () => {
     // Batch actions and the menu share the visible-only action set.
     expect(source).toContain('moveIds(selectedVisible)');
     expect(source).toContain('deleteIds(selectedVisible,');
+  });
+});
+
+describe('ExplorerTree multi-select mode and crumb drop', () => {
+  it('adds a multi-select toggle in directory mode and checkboxes on every row', () => {
+    expect(source).toContain('className={\'multi-select-toggle\'');
+    expect(source).toContain("aria-label={multiSelect ? '退出多选模式' : '进入多选模式'}");
+    expect(source).toContain('aria-pressed={multiSelect}');
+    expect(source).toContain('{browseMode === \'directory\' && onToggleMultiSelect && (');
+    expect(source).toContain('className={\'row-check\' + (chosen ? \' checked\' : \'\')}');
+    expect(source).toContain('data-crumb-id={`crumb-${id}`}');
+    // Smooth checkbox reveal and the marquee overlay.
+    expect(source).toContain('.tree.multi-select .row-check');
+    expect(source).toContain('opacity var(--duration-base, 160ms) var(--ease-standard)');
+    expect(source).toContain('@media (prefers-reduced-motion: reduce)');
+    expect(source).toContain('className="marquee-box"');
+  });
+
+  it('wires click, Shift/Ctrl entry, marquee selection and batch menus', () => {
+    expect(source).toMatch(/import \{ MARQUEE_THRESHOLD, marqueeSelection, rectBetween, rectsIntersect \} from '\.\/multiSelect';/);
+    expect(source).toContain('function toggleMultiSelect()');
+    expect(source).toContain('function exitMultiSelect()');
+    expect(source).toContain('function startMarquee(event: ReactPointerEvent<HTMLUListElement>): void');
+    expect(source).toContain('onPointerDown={startMarquee}');
+    expect(source).toContain('selection = marqueeSelection(baseline, hitIds(rect));');
+    expect(source).toContain('selection = multiClickSelection(selection, visibleIds, entry.node.id, mods);');
+    expect(source).toContain('host.setMultiSelect(true);');
+    expect(source).toContain('selection = enterMultiSelection(');
+    expect(source).toContain("if (host.isMultiSelect() && host.getBrowseMode() === 'directory') {");
+    expect(source).toContain("if (browseMode === 'directory' && multiSelect) {");
+    expect(source).toContain('>全选</button>');
+    expect(source).toContain('退出多选</button>');
+    expect(source).toContain('getMultiSelect: () => browseMode === \'directory\' && multiSelect,');
+    expect(source).toContain("if (multiSelect && event.key === 'Escape') {");
+    expect(source).toContain("if (multiSelect && event.key === 'F2') {");
+  });
+
+  it('drags the multi-selection as a batch and drops rows onto ancestor crumbs', () => {
+    expect(source).toContain('const multiSelect = getMultiSelect?.() === true;');
+    expect(source).toContain("multiSelect={browseMode === 'directory' && multiSelect}");
+    expect(source).toContain('onDropCrumb?: (target: number | null) => void;');
+    expect(source).toContain('onDropCrumb(crumb.id);');
+    expect(source).toContain("drop-target");
+    expect(source).toContain('async function applyCrumbDrop(target: number | null, draggedIds: number[]): Promise<void>');
+    expect(source).toContain("const ok = await store.moveNode(id, target);");
+    expect(source).toContain('void applyCrumbDrop(target, dragged).finally(refresh);');
+    expect(source).toContain('.explorer-breadcrumb button.crumb.drop-target');
+  });
+
+  it('reuses the newest blank quick note only in 快速新建', () => {
+    expect(source).toContain('export function isBlankNoteBody');
+    expect(source).toContain('export async function findReusableQuickNote');
+    expect(source).toContain("export const QUICK_NOTE_TITLE = '未命名笔记';");
+    expect(source).toContain('findReusableQuickNote');
+    expect(source).toContain('export function quickNoteCandidates');
   });
 });

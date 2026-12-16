@@ -17,6 +17,10 @@ export interface TreeKeyboardHost {
   goBackDirectory: () => void;
   enterDirectory: (id: number) => void;
   startRename: (entry: TreeEntryDto) => void;
+  /** File-manager multi-select mode (exists only in directory mode). */
+  getMultiSelect?: () => boolean;
+  /** Leave multi-select mode (Esc) and clear the selection. */
+  exitMultiSelect?: () => void;
 }
 
 /** Keyboard navigation, selection and rename shortcuts for the tree `<ul>`. */
@@ -30,7 +34,21 @@ export function handleTreeKeydown(event: KeyboardEvent, host: TreeKeyboardHost):
   const treeEl = host.getTreeEl();
   const { store, hasChildren, toggle, goBackDirectory, enterDirectory, startRename } = host;
   let selection = host.getSelection();
+  const multiSelect = host.getMultiSelect?.() === true;
+  if (multiSelect && event.key === 'Escape') {
+    event.preventDefault();
+    host.exitMultiSelect?.();
+    return;
+  }
+  if (multiSelect && event.key === 'F2') {
+    return;
+  }
   const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+  if (multiSelect && keys.includes(event.key)) {
+    // Arrow keys do not replace a multi-selection with a single row.
+    event.preventDefault();
+    return;
+  }
   if (keys.includes(event.key) && visible.length) {
     event.preventDefault();
     const current = (event.target as HTMLElement).closest<HTMLElement>('[data-node]');
