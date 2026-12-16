@@ -140,6 +140,17 @@ describe('EditorFolderPicker', () => {
     expect(panel(target)).toBeNull();
   });
 
+  it('keeps the panel open while scrolling inside the folder list, closes on editor scroll', () => {
+    const { target } = mount();
+    flushSync(() => trigger(target).click());
+    const list = panel(target)!;
+    flushSync(() => list.dispatchEvent(new Event('scroll')));
+    expect(panel(target)).not.toBeNull();
+
+    flushSync(() => document.body.dispatchEvent(new Event('scroll')));
+    expect(panel(target)).toBeNull();
+  });
+
   it('closes on an outside pointer press and does nothing for the current folder', async () => {
     const onMove = vi.fn(async () => true);
     const { target } = mount(onMove);

@@ -101,7 +101,11 @@ export default function EditorFolderPicker({
       event.stopPropagation();
       closePanel(true);
     }
-    function onScroll(): void {
+    function onScroll(event: Event): void {
+      // Scrolling inside the folder list itself must keep the panel open;
+      // only scrolling the editor underneath dismisses it.
+      const target = event.target;
+      if (target instanceof Node && panelRef.current?.contains(target)) return;
       closePanel();
     }
     document.addEventListener('pointerdown', onPointerDown, true);
