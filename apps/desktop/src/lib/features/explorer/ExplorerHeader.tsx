@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useState, type CSSProperties } from 'react';
 import Glyph from '../../design/Glyph';
 import InlineRename from '../../components/InlineRename';
 import type { BrowseMode } from './browseMode';
@@ -91,6 +91,11 @@ export default function ExplorerHeader({
             {crumbs.map((crumb, index) => {
               const last = index === crumbs.length - 1;
               const key = crumb.id ?? `root-${index}`;
+              const strength =
+                crumbs.length <= 1
+                  ? 100
+                  : Math.round(40 + (index / (crumbs.length - 1)) * 60);
+              const crumbStyle = { '--crumb-strength': `${strength}%` } as CSSProperties;
               const separator =
                 index > 0 ? (
                   <span className="crumb-sep" aria-hidden="true">
@@ -101,7 +106,11 @@ export default function ExplorerHeader({
                 return (
                   <Fragment key={key}>
                     {separator}
-                    <span className="crumb current static" aria-current="location">
+                    <span
+                      className="crumb current static"
+                      style={crumbStyle}
+                      aria-current="location"
+                    >
                       {crumb.title}
                     </span>
                   </Fragment>
@@ -130,6 +139,7 @@ export default function ExplorerHeader({
                   <button
                     type="button"
                     className={last ? 'crumb current' : 'crumb'}
+                    style={crumbStyle}
                     aria-current={last ? 'location' : undefined}
                     title={
                       last

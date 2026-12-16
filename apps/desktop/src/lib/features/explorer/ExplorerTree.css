@@ -491,6 +491,10 @@
     color: var(--color-accent);
   }
   .explorer-breadcrumb {
+    /* Breadcrumb hierarchy accent (user-marked green): ancestors fade in
+       progressively toward the current folder, which uses the full color and
+       a soft green pill; --crumb-strength is set per level in the DOM. */
+    --crumb-accent: #22b14c;
     display: flex;
     flex: 1 1 auto;
     align-items: center;
@@ -510,7 +514,11 @@
     border: 0;
     border-radius: 8px;
     background: transparent;
-    color: var(--color-text-muted);
+    color: color-mix(
+      in srgb,
+      var(--crumb-accent) var(--crumb-strength, 60%),
+      var(--color-text-muted)
+    );
     font: inherit;
     line-height: 1.2;
     overflow: hidden;
@@ -519,12 +527,20 @@
     cursor: pointer;
   }
   .explorer-breadcrumb button.crumb:not(.static):hover {
-    background: var(--color-surface-muted);
-    color: var(--color-text);
+    background: color-mix(in srgb, var(--crumb-accent) 14%, transparent);
+    color: var(--crumb-accent);
   }
-  .explorer-breadcrumb .crumb.current { color: var(--color-text); font-weight: 500; }
+  .explorer-breadcrumb .crumb.current {
+    color: var(--crumb-accent);
+    font-weight: 600;
+    background: color-mix(in srgb, var(--crumb-accent) 14%, transparent);
+  }
   .explorer-breadcrumb .crumb.static { cursor: default; }
-  .explorer-breadcrumb .crumb-sep { flex: none; color: var(--color-text-subtle); font-size: 12px; }
+  .explorer-breadcrumb .crumb-sep {
+    flex: none;
+    color: color-mix(in srgb, var(--crumb-accent) 55%, var(--color-text-subtle));
+    font-size: 12px;
+  }
   .explorer-breadcrumb .breadcrumb-rename {
     width: clamp(96px, 22vw, 220px);
     height: 26px;

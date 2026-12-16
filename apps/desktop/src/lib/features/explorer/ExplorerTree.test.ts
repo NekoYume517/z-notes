@@ -164,6 +164,21 @@ describe('ExplorerTree layout edges', () => {
     );
   });
 
+  it('shows breadcrumb hierarchy in the user-marked green with progressive strength', () => {
+    expect(source).toContain('--crumb-accent: #22b14c;');
+    expect(source).toContain('--crumb-strength');
+    expect(source).toMatch(/color-mix\([\s\S]*?var\(--crumb-accent\) var\(--crumb-strength/);
+    expect(source).toContain('.explorer-breadcrumb .crumb.current {');
+    expect(source).toMatch(
+      /\.explorer-breadcrumb \.crumb\.current \{[\s\S]*?color: var\(--crumb-accent\);/,
+    );
+    expect(source).toMatch(
+      /\.explorer-breadcrumb \.crumb-sep \{[\s\S]*?color: color-mix\(in srgb, var\(--crumb-accent\) 55%/,
+    );
+    expect(source).toContain("'--crumb-strength': `${strength}%`");
+    expect(source).toMatch(/Math\.round\(40 \+ \(index \/ \(crumbs\.length - 1\)\) \* 60\)/);
+  });
+
   it('offers two persistent browse modes with icon navigation, breadcrumb and a table view', () => {
     expect(source).toContain('browseMode');
     expect(source).toContain("browseMode: 'tree' | 'directory'");
