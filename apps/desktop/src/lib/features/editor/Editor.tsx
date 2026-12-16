@@ -193,6 +193,8 @@ import {
 interface Props {
   /** Optional starting document; the editor defaults to one empty paragraph. */
   initialDoc?: PMNode;
+  /** Display-only first-line indent for body paragraphs (never saved to Markdown). */
+  firstLineIndent?: boolean;
   /** Accessible label for the editing surface. */
   ariaLabel?: string;
   /** Path of the vault's index database; enables attachment import. */
@@ -2175,7 +2177,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (config) startCollaboration(config);
   }
 
-  function render({ bodyBytes, bodyLines, onswitchsource, ariaLabel = '笔记正文', toolbarSlot }: Props) {
+  function render({ bodyBytes, bodyLines, onswitchsource, ariaLabel = '笔记正文', toolbarSlot, firstLineIndent }: Props) {
     const docSize: DocSize = { bytes: bodyBytes ?? 0, lines: bodyLines ?? 0 };
     const largeLevel = classifyDoc(docSize);
     const collabRole = collabSession?.role ?? 'read';
@@ -2291,7 +2293,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     );
     return (
       <div
-        className="znote-editor"
+        className={'znote-editor' + (firstLineIndent ? ' first-line-indent' : '')}
         ref={(node) => {
           rootEl = node ?? undefined;
         }}

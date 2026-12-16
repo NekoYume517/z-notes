@@ -253,31 +253,68 @@ describe('contextMenuDisabledForSelection', () => {
     );
   }
 
-  it('disables the link row for a cross-paragraph selection', () => {
+  it('disables the link and list-indent rows for a cross-paragraph selection', () => {
     const doc = docWithTexts('first line', 'second line');
     const base = EditorState.create({ schema: editorSchema, doc });
     const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 1, 18)));
     expect(contextMenuDisabledForSelection(state)).toEqual({
       link: '跨段落选区暂不支持添加链接',
-      outdent: '当前无法减少缩进',
+      outdent: '仅在列表中可用',
+      indent: '仅在列表中可用',
     });
   });
 
-  it('keeps link and indent enabled for a selection inside one block and for a caret', () => {
+  it('keeps link enabled but disables list indentation for paragraphs', () => {
     const doc = docWithTexts('hello');
     const base = EditorState.create({ schema: editorSchema, doc });
     const range = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 1, 6)));
-    const expected = { outdent: '当前无法减少缩进' };
+    const expected = { outdent: '仅在列表中可用', indent: '仅在列表中可用' };
     expect(contextMenuDisabledForSelection(range)).toEqual(expected);
     expect(contextMenuDisabledForSelection(base)).toEqual(expected);
   });
 
-  it('enables outdent once the paragraph or list item can move left', () => {
+  it('enables indent and outdent inside a list item with a previous sibling', () => {
     const doc = editorSchema.node('doc', null, [
-      editorSchema.node('paragraph', { indent: 1 }, [editorSchema.text('indented')]),
+      editorSchema.node('bullet_list', null, [
+        editorSchema.node('list_item', null, [
+          editorSchema.node('paragraph', null, [editorSchema.text('one')]),
+        ]),
+        editorSchema.node('list_item', null, [
+          editorSchema.node('paragraph', null, [editorSchema.text('two')]),
+        ]),
+      ]),
     ]);
-    const state = EditorState.create({ schema: editorSchema, doc });
+    const base = EditorState.create({ schema: editorSchema, doc });
+    let twoPos = 1;
+    base.doc.descendants((node, pos) => {
+      if (node.isText && node.text === 'two') twoPos = pos;
+      return true;
+    });
+    const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, twoPos)));
     expect(contextMenuDisabledForSelection(state)).toEqual({});
+  });
+
+  it('disables indent on the first list item but keeps outdent available', () => {
+    const doc = editorSchema.node('doc', null, [
+      editorSchema.node('bullet_list', null, [
+        editorSchema.node('list_item', null, [
+          editorSchema.node('paragraph', null, [editorSchema.text('one')]),
+        ]),
+        editorSchema.node('list_item', null, [
+          editorSchema.node('paragraph', null, [editorSchema.text('two')]),
+        ]),
+      ]),
+    ]);
+    const base = EditorState.create({ schema: editorSchema, doc });
+    let onePos = 1;
+    base.doc.descendants((node, pos) => {
+      if (node.isText && node.text === 'one') onePos = pos;
+      return true;
+    });
+    const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, onePos)));
+    expect(contextMenuDisabledForSelection(state)).toEqual({
+      indent: '第一项无法缩进',
+    });
   });
 });
 

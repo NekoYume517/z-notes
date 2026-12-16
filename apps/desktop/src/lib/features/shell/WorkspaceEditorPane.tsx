@@ -51,6 +51,7 @@ export interface WorkspaceEditorPaneProps {
   sourceView: boolean;
   readingWidth: number;
   readingFullWidth: boolean;
+  firstLineIndent: boolean;
   narrow: boolean;
   editorColumnRef: RefObject<HTMLDivElement | null>;
   toolbarSlot: HTMLDivElement | null;
@@ -122,6 +123,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     sourceView,
     readingWidth,
     readingFullWidth,
+    firstLineIndent,
     narrow,
     editorColumnRef,
     toolbarSlot,
@@ -443,6 +445,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                     key={editorKey}
                     ref={bindEditor}
                     initialDoc={currentDoc}
+                    firstLineIndent={firstLineIndent}
                     ariaLabel={(activeNote.node.title || '笔记') + ' 正文'}
                     dbPath={dbPath ?? undefined}
                     noteId={activeNote.node.id}

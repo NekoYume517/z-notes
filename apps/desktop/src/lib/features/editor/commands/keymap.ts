@@ -12,7 +12,7 @@
  *   Mod-Shift-1 … Mod-Shift-6    heading level 1 … 6
  *   Mod-Shift-7 / 8 / 9          ordered / bullet / task list
  *   Tab / Shift-Tab              sink / lift list item
- *   Mod-[ / Mod-]                outdent / indent (list nesting or block indent)
+ *   Mod-[ / Mod-]                outdent / indent list item
  *   Mod-Enter                    toggle the enclosing task item's checkbox
  *   Shift-Enter                  insert a soft line break (hard_break)
  *   Mod-z / Mod-Shift-z          undo / redo
@@ -31,7 +31,7 @@ import type { Schema } from 'prosemirror-model';
 import type { Command } from 'prosemirror-state';
 
 import { setHeading, toggleBlockquote, toggleCodeBlock } from './block';
-import { toggleBulletList, toggleOrderedList, toggleTaskList, sinkList, liftList } from './lists';
+import { toggleBulletList, toggleOrderedList, toggleTaskList } from './lists';
 import { indentBlock, outdentBlock } from './indent';
 import { toggleBold, toggleItalic, toggleStrike, toggleLink } from './marks';
 import { insertHardBreak } from './hardBreak';
@@ -100,10 +100,11 @@ export function buildKeymap(
     'Mod-Shift-9': toggleTaskList(schema),
     'Mod-Shift-b': toggleBlockquote(schema),
     'Mod-Shift-c': toggleCodeBlock(schema),
-    Tab: sinkList(schema),
-    'Shift-Tab': liftList(schema),
+    Tab: indentBlock(schema),
+    'Shift-Tab': outdentBlock(schema),
     // Ctrl+[ is the left/outdent shortcut, Ctrl+] the right/indent shortcut.
-    // Neither is bound elsewhere in the app or the editor keymap.
+    // Both act on list items only; outside a list they decline so the browser
+    // keeps its usual focus / Tab behaviour.
     'Mod-[': outdentBlock(schema),
     'Mod-]': indentBlock(schema),
     'Mod-Enter': toggleTaskChecked(schema),

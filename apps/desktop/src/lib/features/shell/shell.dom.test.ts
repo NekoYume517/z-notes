@@ -313,7 +313,9 @@ describe('AppShell collaboration wiring (N86)', () => {
   it('hands the room to the rich editor', () => {
     const snippet = APP_SHELL_SOURCE.split('<EditorComponent')[1].split('/>')[0];
     expect(snippet).toContain('ref={bindEditor}');
+    expect(snippet).toContain('firstLineIndent={firstLineIndent}');
     expect(APP_SHELL_SOURCE).toContain('collab={collabConfig}');
+    expect(APP_SHELL_SOURCE).toContain('firstLineIndent={settings.firstLineIndent}');
   });
 });
 

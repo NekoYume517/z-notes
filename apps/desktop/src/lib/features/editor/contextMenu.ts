@@ -11,7 +11,7 @@
 import type { EditorState, Selection } from 'prosemirror-state';
 import type { IconName } from '../../design/icon/icons';
 import { editorSchema } from './schema';
-import { indentBlock, outdentBlock } from './commands/indent';
+import { indentUnavailableReason, outdentUnavailableReason } from './commands/indent';
 import { TABLE_COMMANDS, type TableCommandId } from './tableCommands';
 
 /** Commands the editor's own groups can dispatch. */
@@ -259,8 +259,10 @@ export function contextMenuDisabledForSelection(
   if (!selection.empty && !selection.$from.sameParent(selection.$to)) {
     disabled.link = '跨段落选区暂不支持添加链接';
   }
-  if (!indentBlock(editorSchema)(state)) disabled.indent = '当前无法增加缩进';
-  if (!outdentBlock(editorSchema)(state)) disabled.outdent = '当前无法减少缩进';
+  const indentReason = indentUnavailableReason(state, editorSchema);
+  if (indentReason) disabled.indent = indentReason;
+  const outdentReason = outdentUnavailableReason(state, editorSchema);
+  if (outdentReason) disabled.outdent = outdentReason;
   return disabled;
 }
 

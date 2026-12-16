@@ -236,6 +236,24 @@ describe('SettingsPage', () => {
     expect(store.autosaveDelayMs).toBe(1200);
   });
 
+  it('toggles the display-only paragraph first-line indent preference', async () => {
+    const api = fakeApi();
+    const store = new SettingsStore(null);
+    const target = mountPage(api, store);
+    const toggle = target.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="段落首行缩进"]',
+    )!;
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(toggle.textContent).toBe('已关闭');
+    flushSync(() => toggle.click());
+    expect(store.firstLineIndent).toBe(true);
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(toggle.textContent).toBe('已开启');
+    expect(target.textContent).toContain('不会写入 Markdown 文件');
+    flushSync(() => toggle.click());
+    expect(store.firstLineIndent).toBe(false);
+  });
+
   it('shows attachment usage and the vault path', async () => {
     const api = fakeApi();
     const target = mountPage(api);

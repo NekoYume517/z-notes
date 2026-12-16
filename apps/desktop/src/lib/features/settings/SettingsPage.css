@@ -24,6 +24,9 @@
 }
 .settings-page button:hover { background: var(--bg-card-hover); color: var(--text); }
 .settings-page button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
+.settings-page button[aria-checked=true] { background: var(--accent-soft); color: var(--accent); }
+.settings-page .settings-setting { display: grid; gap: 7px; min-width: 0; }
+.settings-page .settings-toggle-row button { min-height: 32px; padding: 5px 13px; }
 .settings-page button.settings-primary { color: var(--on-accent); background: var(--accent); padding-inline: 24px; }
 .settings-page button.settings-primary:hover { filter: brightness(1.1); }
 .settings-page button.settings-danger,

@@ -15,7 +15,7 @@ import {
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
 import type { ToolbarOrientation, ToolbarPosition } from './toolbarPosition';
-import type { ToolbarGroup, ToolbarItem } from './toolbarConfig';
+import { toolbarDisabledReason, type ToolbarGroup, type ToolbarItem } from './toolbarConfig';
 
 interface Props {
   groups: ToolbarGroup[];
@@ -80,10 +80,8 @@ export default function EditorToolbar({
     if (!item) return null;
     const pressed = item.active?.() === true;
     const unavailable = item.disabled?.() === true;
-    const label =
-      unavailable && item.disabledReason
-        ? `${item.label}（${item.disabledReason}）`
-        : item.label;
+    const reason = unavailable ? toolbarDisabledReason(item) : undefined;
+    const label = reason ? `${item.label}（${reason}）` : item.label;
     return (
       <button
         type="button"

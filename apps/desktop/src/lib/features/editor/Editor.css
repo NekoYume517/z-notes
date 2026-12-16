@@ -461,6 +461,15 @@
     margin-block: 0 var(--space-3);
   }
 
+/* Display-only paragraph first-line indent (Settings → 编辑 → 段落首行缩进).
+   The class lives on the outer wrapper so React never overwrites the
+   ProseMirror-managed class on the editable surface when the setting changes.
+   Only top-level body paragraphs are affected; lists, quotes, tables and code
+   keep their own alignment, and nothing is written into the Markdown. */
+.znote-editor.first-line-indent .znote-surface > p {
+    text-indent: 2em;
+  }
+
 .znote-surface h1 {
     font-size: var(--text-2xl);
     font-weight: var(--weight-semibold);

@@ -2192,6 +2192,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                     sourceView={sourceView}
                     readingWidth={readingWidth}
                     readingFullWidth={readingFullWidth}
+                    firstLineIndent={settings.firstLineIndent}
                     narrow={narrow}
                     editorColumnRef={editorColumnRef}
                     toolbarSlot={toolbarSlot}

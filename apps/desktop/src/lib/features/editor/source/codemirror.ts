@@ -29,6 +29,7 @@ import {
   syntaxHighlighting,
 } from '@codemirror/language';
 import { commonmarkLanguage, markdownKeymap } from '@codemirror/lang-markdown';
+import { computeLineIndentEdits } from './lineIndent';
 
 export interface SourceEditorOptions {
   /** Initial Markdown draft. */
@@ -103,6 +104,16 @@ export function readCspNonce(doc?: Document): string {
   return holder?.nonce ?? '';
 }
 
+/** Ctrl+[ / Ctrl+] edit the selected source lines by one list level. */
+function indentSourceLines(view: EditorView, direction: 1 | -1): boolean {
+  const { state } = view;
+  const { from, to } = state.selection.main;
+  const changes = computeLineIndentEdits(state.doc.toString(), from, to, direction);
+  if (changes.length === 0) return false;
+  view.dispatch({ changes });
+  return true;
+}
+
 /**
  * Mount a CodeMirror source editor into `parent`.
  *
@@ -127,7 +138,11 @@ export function createSourceEditor(
       // CommonMark only: the source view shows raw Markdown and needs no
       // embedded HTML/CSS/JS sub-languages, which would triple the chunk.
       new LanguageSupport(commonmarkLanguage),
-      keymap.of(markdownKeymap),
+      keymap.of([
+        { key: 'Mod-]', run: (view) => indentSourceLines(view, 1) },
+        { key: 'Mod-[', run: (view) => indentSourceLines(view, -1) },
+        ...markdownKeymap,
+      ]),
       EditorView.lineWrapping,
       EditorView.contentAttributes.of({
         'aria-label': options.ariaLabel ?? 'Markdown 源码',

@@ -51,6 +51,12 @@ describe('settings clamping', () => {
     expect(normalizeSettings({ autosaveDelayMs: 900 })).toEqual({
       autosaveDelayMs: 900,
       snapshotIntervalMs: DEFAULT_SNAPSHOT_INTERVAL_MS,
+      firstLineIndent: false,
+    });
+    expect(normalizeSettings({ firstLineIndent: 'yes' })).toEqual(DEFAULT_SETTINGS);
+    expect(normalizeSettings({ firstLineIndent: true })).toEqual({
+      ...DEFAULT_SETTINGS,
+      firstLineIndent: true,
     });
     expect(parseSettings('{not json')).toEqual(DEFAULT_SETTINGS);
   });
@@ -67,16 +73,19 @@ describe('SettingsStore persistence', () => {
     const store = new SettingsStore(disk);
     store.setAutosaveDelay(1500);
     store.setSnapshotInterval(12000);
+    store.setFirstLineIndent(true);
 
     expect(JSON.parse(disk.data.get(SETTINGS_STORAGE_KEY) ?? '{}')).toEqual({
       autosaveDelayMs: 1500,
       snapshotIntervalMs: 12000,
+      firstLineIndent: true,
     });
 
     const restarted = new SettingsStore(disk);
     expect(restarted.snapshot()).toEqual({
       autosaveDelayMs: 1500,
       snapshotIntervalMs: 12000,
+      firstLineIndent: true,
     });
   });
 

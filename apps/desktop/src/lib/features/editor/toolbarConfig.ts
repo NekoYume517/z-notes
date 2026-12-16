@@ -22,7 +22,14 @@ export interface ToolbarItem {
   run: () => void;
   active?: () => boolean;
   disabled?: () => boolean;
-  disabledReason?: string;
+  disabledReason?: string | (() => string | undefined);
+}
+
+/** Resolve a static or state-dependent disabled reason for tooltips. */
+export function toolbarDisabledReason(item: ToolbarItem): string | undefined {
+  return typeof item.disabledReason === 'function'
+    ? item.disabledReason()
+    : item.disabledReason;
 }
 
 export interface ToolbarGroup {
@@ -47,9 +54,9 @@ export const TOOLBAR_TOOL_WEIGHTS: Partial<Record<IconName, number>> = {
   link: 74,
   inlinecode: 68,
   h3: 64,
-  outdent: 62,
-  indent: 61,
   task: 60,
+  outdent: 58,
+  indent: 57,
   strike: 56,
   quote: 52,
   codeblock: 48,
@@ -163,14 +170,16 @@ export function createToolbarGroups({
           label: '减少缩进 (Ctrl+[)',
           run: () => exec(outdentBlock(editorSchema)),
           disabled: () => getActive().canOutdent !== true,
-          disabledReason: '当前无法减少缩进',
+          disabledReason: () =>
+            getActive().inList === true ? '当前无法减少缩进' : '仅在列表中可用',
         },
         {
           key: 'indent',
           label: '增加缩进 (Ctrl+])',
           run: () => exec(indentBlock(editorSchema)),
           disabled: () => getActive().canIndent !== true,
-          disabledReason: '当前无法增加缩进',
+          disabledReason: () =>
+            getActive().inList === true ? '第一项无法缩进' : '仅在列表中可用',
         },
       ],
     },
@@ -241,7 +250,7 @@ export function planEditorToolbar(input: {
       label: item.label,
       active: item.active ? item.active() === true : undefined,
       disabled: item.disabled?.() === true,
-      disabledReason: item.disabledReason,
+      disabledReason: toolbarDisabledReason(item),
     })),
   }));
   return {

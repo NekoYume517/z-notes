@@ -68,6 +68,21 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
     </section>
     <section hidden={section !== 'editing'}>
       <h2>编辑</h2>
+      <div className="settings-setting">
+        <div className="settings-row settings-toggle-row">
+          <span>段落首行缩进</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.firstLineIndent}
+            aria-label="段落首行缩进"
+            onClick={() => settings.setFirstLineIndent(!settings.firstLineIndent)}
+          >
+            {settings.firstLineIndent ? '已开启' : '已关闭'}
+          </button>
+        </div>
+        <small>只影响编辑器中的显示：每段首行缩进两个汉字，不会写入 Markdown 文件。</small>
+      </div>
       {sliders.map(([label, value, min, max, step, update, hint]) =>
         <label key={label}>
           <span className="settings-row">{label}<output>{formatDurationMs(value)}</output></span>

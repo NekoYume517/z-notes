@@ -39,6 +39,8 @@ export interface SettingsState {
   autosaveDelayMs: number;
   /** Interval between crash snapshots, in milliseconds. */
   snapshotIntervalMs: number;
+  /** Display-only first-line indent for body paragraphs (never written to Markdown). */
+  firstLineIndent: boolean;
 }
 
 export interface SettingsStorage {
@@ -49,6 +51,7 @@ export interface SettingsStorage {
 export const DEFAULT_SETTINGS: SettingsState = {
   autosaveDelayMs: DEFAULT_AUTOSAVE_DELAY_MS,
   snapshotIntervalMs: DEFAULT_SNAPSHOT_INTERVAL_MS,
+  firstLineIndent: false,
 };
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -78,6 +81,7 @@ export function normalizeSettings(input: unknown): SettingsState {
   return {
     autosaveDelayMs: clampAutosaveDelay(source.autosaveDelayMs),
     snapshotIntervalMs: clampSnapshotInterval(source.snapshotIntervalMs),
+    firstLineIndent: source.firstLineIndent === true,
   };
 }
 
@@ -129,16 +133,18 @@ function defaultSettingsStorage(): SettingsStorage | null {
 export class SettingsStore extends ExternalStore {
   autosaveDelayMs = DEFAULT_SETTINGS.autosaveDelayMs;
   snapshotIntervalMs = DEFAULT_SETTINGS.snapshotIntervalMs;
+  firstLineIndent = DEFAULT_SETTINGS.firstLineIndent;
 
   #storage: SettingsStorage | null;
 
   constructor(storage: SettingsStorage | null = defaultSettingsStorage()) {
     super();
-    this.observe(['autosaveDelayMs', 'snapshotIntervalMs']);
+    this.observe(['autosaveDelayMs', 'snapshotIntervalMs', 'firstLineIndent']);
     this.#storage = storage;
     const restored = readSettings(storage);
     this.autosaveDelayMs = restored.autosaveDelayMs;
     this.snapshotIntervalMs = restored.snapshotIntervalMs;
+    this.firstLineIndent = restored.firstLineIndent;
   }
 
   /** Plain, non-reactive snapshot of the current values. */
@@ -146,6 +152,7 @@ export class SettingsStore extends ExternalStore {
     return {
       autosaveDelayMs: this.autosaveDelayMs,
       snapshotIntervalMs: this.snapshotIntervalMs,
+      firstLineIndent: this.firstLineIndent,
     };
   }
 
@@ -163,9 +170,15 @@ export class SettingsStore extends ExternalStore {
     this.persist();
   }
 
+  setFirstLineIndent(value: boolean): void {
+    this.firstLineIndent = value === true;
+    this.persist();
+  }
+
   reset(): void {
     this.autosaveDelayMs = DEFAULT_SETTINGS.autosaveDelayMs;
     this.snapshotIntervalMs = DEFAULT_SETTINGS.snapshotIntervalMs;
+    this.firstLineIndent = DEFAULT_SETTINGS.firstLineIndent;
     this.persist();
   }
 }

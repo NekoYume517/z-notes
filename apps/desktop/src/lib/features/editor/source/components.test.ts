@@ -175,6 +175,13 @@ describe('CodeMirror runtime module', () => {
     expect(source).not.toMatch(/rgb\(|hsl\(/);
   });
 
+  it('binds Ctrl+] / Ctrl+[ to list line indentation via the pure helper', () => {
+    expect(source).toContain("from './lineIndent'");
+    expect(source).toContain("key: 'Mod-]'");
+    expect(source).toContain("key: 'Mod-['");
+    expect(source).toContain('computeLineIndentEdits');
+  });
+
   it('reuses the Tauri CSP nonce for its runtime-injected stylesheet', () => {
     // Without this the production CSP blocks style-mod's <style> tag and the
     // source view falls back to unstyled block layout (gutter above text).

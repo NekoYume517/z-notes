@@ -5,7 +5,7 @@
 import type { EditorState } from 'prosemirror-state';
 import { editorSchema } from './schema';
 import { isSelectionInLink } from './commands/marks';
-import { indentBlock, outdentBlock } from './commands/indent';
+import { indentBlock, outdentBlock, selectionInsideList } from './commands/indent';
 
 export function markActive(
   state: EditorState,
@@ -48,6 +48,7 @@ export function computeActiveState(state: EditorState): Record<string, boolean> 
     task: inNode(state, 'task_list'),
     codeblock: inNode(state, 'code_block'),
     // Availability for the indent / outdent tools (dry-run the commands).
+    inList: selectionInsideList(state, editorSchema),
     canIndent: indentBlock(editorSchema)(state),
     canOutdent: outdentBlock(editorSchema)(state),
   };
