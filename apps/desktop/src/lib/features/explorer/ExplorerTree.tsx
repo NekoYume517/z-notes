@@ -48,6 +48,7 @@ function createTree(refresh: () => void) {
   let browseMode: 'tree' | 'directory' = readBrowseMode();
   let currentDir: number | null = null;
   let dirHistory: Array<number | null> = [];
+  let dirForward: Array<number | null> = [];
   /** Direction of a pending directory enter/back transition (played after render). */
   let pendingDirMotion: 'forward' | 'backward' | null = null;
   let visible: TreeEntryDto[] = [];
@@ -162,6 +163,8 @@ function createTree(refresh: () => void) {
         if (!current || current.node_type !== 'folder' || current.deleted) {
           currentDir = null;
           dirHistory = [];
+          dirForward = [];
+          pendingDirMotion = null;
         }
       }
       visible = store.tree
@@ -248,30 +251,49 @@ function createTree(refresh: () => void) {
       })();
     }
 
-    function directoryPathLabel(id: number | null): string {
-      if (id === null) return '根目录';
+    function directoryCrumbs(id: number | null): Array<{ id: number | null; title: string }> {
+      const crumbs: Array<{ id: number | null; title: string }> = [
+        { id: null, title: '主目录' },
+      ];
+      if (id === null) return crumbs;
       const byId = new Map(store.tree.map(({ node }) => [node.id, node]));
-      const titles: string[] = [];
+      const chain: Array<{ id: number; title: string }> = [];
       let current: number | null = id;
       const seen = new Set<number>();
       while (current !== null && !seen.has(current)) {
         seen.add(current);
         const node = byId.get(current);
         if (!node) break;
-        titles.unshift(node.title || '未命名');
+        chain.unshift({ id: node.id, title: node.title || '未命名' });
         current = node.parent_id ?? null;
       }
-      return ['根目录', ...titles].join(' / ');
+      return [...crumbs, ...chain];
+    }
+
+    function renameCurrentFolder(title: string): void {
+      if (currentDir === null) return;
+      const id = currentDir;
+      void (async () => {
+        await store.renameNode(id, title);
+        onmutate?.();
+        refresh();
+      })();
+    }
+
+    function resetDirectorySelection(): void {
+      selection = clearSelection();
+      editingId = null;
+      menu = null;
+      positions = new Map();
+      pendingDirMotion = null;
     }
 
     function enterDirectory(id: number): void {
       dirHistory = [...dirHistory, currentDir];
+      dirForward = [];
       currentDir = id;
-      selection = clearSelection();
-      editingId = null;
-      menu = null;
+      resetDirectorySelection();
       pendingDirMotion = 'forward';
-      positions = new Map();
       store.selectNode(id);
       onfolder(id);
       if (treeEl) treeEl.scrollTop = 0;
@@ -282,13 +304,50 @@ function createTree(refresh: () => void) {
       if (dirHistory.length === 0) return;
       const previous = dirHistory[dirHistory.length - 1];
       dirHistory = dirHistory.slice(0, -1);
+      dirForward = [...dirForward, currentDir];
       currentDir = previous;
-      selection = clearSelection();
-      editingId = null;
-      menu = null;
+      resetDirectorySelection();
       pendingDirMotion = 'backward';
-      positions = new Map();
       store.selectNode(previous);
+      if (treeEl) treeEl.scrollTop = 0;
+      refresh();
+    }
+
+    function goForwardDirectory(): void {
+      if (dirForward.length === 0) return;
+      const next = dirForward[dirForward.length - 1];
+      dirForward = dirForward.slice(0, -1);
+      dirHistory = [...dirHistory, currentDir];
+      currentDir = next;
+      resetDirectorySelection();
+      pendingDirMotion = 'forward';
+      store.selectNode(next);
+      if (treeEl) treeEl.scrollTop = 0;
+      refresh();
+    }
+
+    function goUpDirectory(): void {
+      if (currentDir === null) return;
+      const current = store.tree.find(({ node }) => node.id === currentDir)?.node;
+      const parent = current?.parent_id ?? null;
+      dirHistory = [...dirHistory, currentDir];
+      dirForward = [];
+      currentDir = parent;
+      resetDirectorySelection();
+      pendingDirMotion = 'backward';
+      store.selectNode(parent);
+      if (treeEl) treeEl.scrollTop = 0;
+      refresh();
+    }
+
+    function navigateToDirectory(target: number | null): void {
+      if (target === currentDir) return;
+      dirHistory = [...dirHistory, currentDir];
+      dirForward = [];
+      currentDir = target;
+      resetDirectorySelection();
+      pendingDirMotion = 'backward';
+      store.selectNode(target);
       if (treeEl) treeEl.scrollTop = 0;
       refresh();
     }
@@ -384,11 +443,25 @@ function createTree(refresh: () => void) {
           <ExplorerHeader
             browseMode={browseMode}
             canGoBack={dirHistory.length > 0}
-            dirPath={browseMode === 'directory' ? directoryPathLabel(currentDir) : ''}
+            canGoForward={dirForward.length > 0}
+            canGoUp={currentDir !== null}
+            crumbs={browseMode === 'directory' ? directoryCrumbs(currentDir) : []}
             onBack={() => {
               goBackDirectory();
               refresh();
             }}
+            onForward={() => {
+              goForwardDirectory();
+              refresh();
+            }}
+            onUp={() => {
+              goUpDirectory();
+              refresh();
+            }}
+            onNavigate={(id) => {
+              navigateToDirectory(id);
+            }}
+            onRenameCurrent={renameCurrentFolder}
             onNewFolder={() => run(newFolder())}
             onNewNote={() => {
               const target = browseMode === 'directory' ? currentDir : parentId;
@@ -416,6 +489,14 @@ function createTree(refresh: () => void) {
             <p className="error" role="alert">
               {store.error}
             </p>
+          )}
+          {browseMode === 'directory' && (
+            <div className="file-columns" aria-hidden="true">
+              <span className="col-name">名称</span>
+              <span className="cell-created">创建时间</span>
+              <span className="cell-updated">修改时间</span>
+              <span className="col-actions" />
+            </div>
           )}
           {!visible.length && !store.loadingTree && (
             <ExplorerEmpty

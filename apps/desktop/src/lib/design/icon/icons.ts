@@ -134,6 +134,10 @@ export const ICONS = {
   grip: { paths: ['M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01'] },
   'chevron-left': { paths: ['M15 18l-6-6 6-6'] },
   'chevron-right': { paths: ['M9 18l6-6-6-6'] },
+  'arrow-left': { paths: ['M19 12H5', 'M11 18l-6-6 6-6'] },
+  'arrow-right': { paths: ['M5 12h14', 'M13 6l6 6-6 6'] },
+  'arrow-up': { paths: ['M12 19V5', 'M6 11l6-6 6 6'] },
+  tree: { paths: ['M5 3v18', 'M5 8h5', 'M5 16h5', 'M10 6h5v4h-5Z', 'M10 14h5v4h-5Z'] },
   check: { paths: ['M20 6L9 17l-5-5'] },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
 } as const satisfies Record<string, IconDefinition>;

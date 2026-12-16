@@ -5,6 +5,7 @@ import type { TreeEntryDto } from '../../ipc/bindings';
 import type { BrowseMode } from './browseMode';
 import type { DropZone } from './dnd';
 import type { TreeGuide } from './treeLogic';
+import { formatNodeTime } from './nodeTime';
 
 interface Props {
   entry: TreeEntryDto;
@@ -64,7 +65,10 @@ export default function ExplorerRow({
 }: Props) {
   const { node, depth } = entry;
   const folder = node.node_type === 'folder';
+  const directory = browseMode === 'directory';
   const context = (event: MouseEvent) => onMenu(entry, event);
+  const created = directory ? formatNodeTime(node.created_at) : '';
+  const updated = directory ? formatNodeTime(node.updated_at) : '';
 
   return (
     <li
@@ -76,6 +80,7 @@ export default function ExplorerRow({
       draggable={!editing}
       className={[
         'row',
+        directory && 'directory-row',
         chosen && 'selected',
         editing && 'editing',
         dragging && 'dragging',
@@ -84,7 +89,7 @@ export default function ExplorerRow({
         .filter(Boolean)
         .join(' ')}
       style={{
-        paddingLeft: depth * 18,
+        paddingLeft: directory ? undefined : depth * 18,
         '--indent': `${depth * 18}px`,
         transform: dragTransform(entry.node.id),
       } as CSSProperties}
@@ -101,7 +106,7 @@ export default function ExplorerRow({
         if ((e.target as HTMLElement).closest('.actions, .toggle, input')) {
           return;
         }
-        if (browseMode === 'directory') {
+        if (directory) {
           e.preventDefault();
           if (folder) enterDirectory(node.id);
           else onselectnote?.(node.id);
@@ -126,7 +131,7 @@ export default function ExplorerRow({
           {dragBadge}
         </span>
       )}
-      {depth > 0 && (
+      {!directory && depth > 0 && (
         <span className="guides" aria-hidden="true">
           {guides?.map((g) => (
             <span key={g.x} className="guide" style={{ left: g.x }} />
@@ -134,22 +139,21 @@ export default function ExplorerRow({
           <span className="elbow" style={{ left: (depth - 1) * 18 + 9 }} />
         </span>
       )}
-      {browseMode === 'directory' ? (
-        <span className="toggle-spacer" aria-hidden="true" />
-      ) : folder && hasChildren(node.id) ? (
-        <button
-          className="toggle"
-          aria-expanded={expanded}
-          aria-label={expanded ? '折叠' : '展开'}
-          onClick={() => {
-            onToggle(node.id);
-          }}
-        >
-          <Glyph name="chevron-right" size={12} />
-        </button>
-      ) : (
-        <span className="toggle-spacer" />
-      )}
+      {!directory &&
+        (folder && hasChildren(node.id) ? (
+          <button
+            className="toggle"
+            aria-expanded={expanded}
+            aria-label={expanded ? '折叠' : '展开'}
+            onClick={() => {
+              onToggle(node.id);
+            }}
+          >
+            <Glyph name="chevron-right" size={12} />
+          </button>
+        ) : (
+          <span className="toggle-spacer" />
+        ))}
       {editing ? (
         <div className={'label editing' + (chosen ? ' selected' : '')}>
           <span className="icon" aria-hidden="true">
@@ -175,6 +179,16 @@ export default function ExplorerRow({
           </span>
           <span className="title">{node.title || '未命名'}</span>
         </button>
+      )}
+      {directory && (
+        <>
+          <span className="cell-date cell-created" title={created}>
+            {created}
+          </span>
+          <span className="cell-date cell-updated" title={updated}>
+            {updated}
+          </span>
+        </>
       )}
       <span className="actions">
         {folder && (

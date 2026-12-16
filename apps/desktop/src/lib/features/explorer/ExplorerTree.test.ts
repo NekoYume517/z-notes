@@ -135,15 +135,16 @@ describe('ExplorerTree layout edges', () => {
     );
   });
 
-  it('keeps the explorer on the same 10px gutter and text rail as the sidebar nav', () => {
-    expect(source).toMatch(/\.tree \{[^}]*padding: 4px 10px 8px;/);
-    expect(source).toMatch(/\.toolbar \{[^}]*padding: 14px 10px 8px;/);
+  it('keeps the explorer on one gutter and text rail with roomier spacing', () => {
+    expect(source).toMatch(/\.tree \{[^}]*padding: 6px 14px 14px;/);
+    expect(source).toMatch(/\.toolbar \{[^}]*padding: 16px 14px 10px;/);
     expect(source).toMatch(
-      /\.label \{[^}]*gap: 8px;[^}]*min-height: 38px;[^}]*padding: 0 36px 0 2px;/,
+      /\.label \{[^}]*gap: 10px;[^}]*min-height: 40px;[^}]*padding: 0 36px 0 4px;/,
     );
     expect(source).toMatch(
-      /\.row \{[^}]*min-height: var\(--control-height-lg\);[^}]*border-radius: 9px;/,
+      /\.row \{[^}]*min-height: 42px;[^}]*border-radius: 10px;/,
     );
+    expect(source).toMatch(/\.tree > \.row \+ \.row \{ margin-top: 2px; \}/);
     expect(source).toMatch(/\.row\.selected,[\s\S]*?background: var\(--row-bg\);/);
     expect(source).toMatch(/\.row:hover:not\(\.selected\),[\s\S]*?background: var\(--row-bg\);/);
     // Hidden hover actions must not steal clicks from the row label.
@@ -151,26 +152,50 @@ describe('ExplorerTree layout edges', () => {
     expect(source).toMatch(/\.row:hover \.actions, \.row:focus-within \.actions \{[^}]*pointer-events: auto;/);
   });
 
-  it('offers two persistent browse modes: full tree and file manager', () => {
+  it('drops the breadcrumb onto its own row smoothly in a narrow pane', () => {
+    expect(source).toContain("@container (max-width: 680px)");
+    expect(source).toMatch(
+      /\.explorer \.toolbar\.directory \{[\s\S]*?grid-template-areas:[\s\S]*?'nav \. actions'[\s\S]*?'crumb crumb crumb'/,
+    );
+    expect(source).toContain('animation: breadcrumb-drop var(--duration-slow) var(--ease-standard);');
+    expect(source).toMatch(/@keyframes breadcrumb-drop \{[\s\S]*?opacity: 0;[\s\S]*?translate: 0 -8px;/);
+    expect(source).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.explorer \.toolbar\.directory \.explorer-breadcrumb \{[\s\S]*?animation: none;/,
+    );
+  });
+
+  it('offers two persistent browse modes with icon navigation, breadcrumb and a table view', () => {
     expect(source).toContain('browseMode');
     expect(source).toContain("browseMode: 'tree' | 'directory'");
-    expect(source).toContain('返回上一个目录');
-    expect(source).toContain('目录树');
-    expect(source).toContain('文件管理');
+    expect(source).toContain('aria-label="后退"');
+    expect(source).toContain('aria-label="前进"');
+    expect(source).toContain('aria-label="上一级文件夹"');
+    expect(source).toContain('主目录');
+    expect(source).toContain('explorer-breadcrumb');
+    expect(source).toContain('重命名当前文件夹');
+    expect(source).toContain('切换到文件夹形式');
+    expect(source).toContain('切换到树状结构');
+    expect(source).toContain('browse-mode-toggle');
+    expect(source).toContain('名称');
+    expect(source).toContain('创建时间');
+    expect(source).toContain('修改时间');
     expect(source).toContain('function enterDirectory(');
     expect(source).toContain('function goBackDirectory(');
+    expect(source).toContain('function goForwardDirectory(');
+    expect(source).toContain('function goUpDirectory(');
+    expect(source).toContain('function navigateToDirectory(');
+    expect(source).toContain('function renameCurrentFolder(');
     // The chosen mode is remembered across launches in localStorage.
     expect(source).toContain("BROWSE_MODE_STORAGE_KEY = 'znotes.browseMode'");
     expect(source).toContain('function readBrowseMode()');
     expect(source).toContain('function writeBrowseMode(');
     expect(source).toMatch(/let browseMode: 'tree' \| 'directory' = readBrowseMode\(\);/);
     expect(source).toContain('writeBrowseMode(next);');
-    // File-manager mode no longer puts an arrow/triangle beside folders.
+    // Old text controls / segmented switch are replaced by icon controls.
+    expect(source).not.toContain('返回上一个目录');
+    expect(source).not.toContain('browse-mode-switch');
+    expect(source).not.toContain('browse-subhead');
     expect(source).not.toContain('dir-arrow');
-    // The old folders-only / complete-tree toggle is gone.
-    expect(source).not.toContain('显示完整目录树');
-    expect(source).not.toContain('仅显示文件夹');
-    expect(source).not.toContain('完整目录');
   });
 });
 

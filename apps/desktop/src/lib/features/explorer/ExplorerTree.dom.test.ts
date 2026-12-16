@@ -309,7 +309,18 @@ describe('ExplorerTree inline rename', () => {
 });
 
 describe('ExplorerTree browse modes', () => {
-  it('switches between the full tree and a file-manager view of the current directory', () => {
+  const toggleMode = (target: HTMLElement) =>
+    click(target.querySelector('.browse-mode-toggle')!);
+  const rowTitles = (target: HTMLElement) =>
+    Array.from(target.querySelectorAll('.row .title')).map((el) => el.textContent?.trim() ?? '');
+  const crumbTitles = (target: HTMLElement) =>
+    Array.from(target.querySelectorAll('.explorer-breadcrumb .crumb')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+  const navButton = (target: HTMLElement, cls: string) =>
+    target.querySelector<HTMLButtonElement>(`.dir-nav .${cls}`)!;
+
+  it('switches between the full tree and a file-manager table with icon controls and breadcrumb', () => {
     const h = mount({
       tree: [
         entry(1, null, 'folder', '工作'),
@@ -318,41 +329,110 @@ describe('ExplorerTree browse modes', () => {
         entry(6, null, 'note', '根目录笔记'),
       ],
     });
-    // Full tree mode shows folders and notes at every depth, including root notes.
-    const treeTexts = () =>
-      Array.from(h.target.querySelectorAll('.row')).map((row) => row.textContent?.trim() ?? '');
-    expect(treeTexts().some((text) => text.includes('根目录笔记'))).toBe(true);
-    expect(treeTexts().some((text) => text.includes('深层笔记'))).toBe(true);
+    // Full tree mode shows folders and notes at every depth, without table columns.
+    expect(rowTitles(h.target)).toEqual(['工作', '子目录', '深层笔记', '根目录笔记']);
+    expect(h.target.querySelector('.file-columns')).toBeNull();
+    const toggle = h.target.querySelector<HTMLButtonElement>('.browse-mode-toggle')!;
+    expect(toggle.getAttribute('data-mode')).toBe('tree');
+    expect(toggle.getAttribute('aria-label')).toBe('切换到文件夹形式');
+    expect(toggle.querySelector('svg')).not.toBeNull();
 
-    const modeButton = (label: string) =>
-      Array.from(h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button')).find(
-        (button) => button.textContent?.trim() === label,
-      )!;
-    click(modeButton('文件管理'));
+    toggleMode(h.target);
+    expect(toggle.getAttribute('data-mode')).toBe('directory');
+    expect(toggle.getAttribute('aria-label')).toBe('切换到树状结构');
 
     // Root of the file-manager view: only direct children, folders and root notes.
-    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['工作', '根目录笔记']);
-    const back = h.target.querySelector<HTMLButtonElement>('.dir-back')!;
-    expect(back.textContent).toContain('返回上一个目录');
-    expect(back.disabled).toBe(true);
-    expect(h.target.querySelector('.dir-path')?.textContent).toBe('根目录');
+    expect(rowTitles(h.target)).toEqual(['工作', '根目录笔记']);
+    const headers = Array.from(h.target.querySelectorAll('.file-columns span')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+    expect(headers).toEqual(['名称', '创建时间', '修改时间', '']);
+    const folderRow = h.target.querySelector('[data-node="1"]')!;
+    expect(folderRow.classList.contains('directory-row')).toBe(true);
+    expect(folderRow.querySelector('.cell-created')?.textContent).toMatch(
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/,
+    );
+    expect(folderRow.querySelector('.cell-updated')?.textContent).toMatch(
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/,
+    );
 
-    // Entering a folder shows only its direct children and enables back.
+    // Icon navigation controls: all disabled at the root.
+    const back = navButton(h.target, 'dir-back');
+    const forward = navButton(h.target, 'dir-forward');
+    const up = navButton(h.target, 'dir-up');
+    expect(back.getAttribute('aria-label')).toBe('后退');
+    expect(forward.getAttribute('aria-label')).toBe('前进');
+    expect(up.getAttribute('aria-label')).toBe('上一级文件夹');
+    expect(back.querySelector('svg')).not.toBeNull();
+    expect(forward.querySelector('svg')).not.toBeNull();
+    expect(up.querySelector('svg')).not.toBeNull();
+    expect(back.disabled).toBe(true);
+    expect(forward.disabled).toBe(true);
+    expect(up.disabled).toBe(true);
+    expect(crumbTitles(h.target)).toEqual(['主目录']);
+    expect(h.target.querySelector('.explorer-breadcrumb .crumb.current.static')?.textContent).toBe('主目录');
+
+    // Entering folders updates the breadcrumb and history controls.
     click(h.target.querySelector('[data-node="1"] .label')!);
-    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['子目录']);
+    expect(rowTitles(h.target)).toEqual(['子目录']);
+    expect(crumbTitles(h.target)).toEqual(['主目录', '工作']);
     expect(back.disabled).toBe(false);
-    expect(h.target.querySelector('.dir-path')?.textContent).toBe('根目录 / 工作');
+    expect(forward.disabled).toBe(true);
+    expect(up.disabled).toBe(false);
+    expect(h.target.querySelector('.explorer-breadcrumb .crumb.current')?.textContent).toBe('工作');
 
     click(h.target.querySelector('[data-node="4"] .label')!);
-    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['深层笔记']);
-    expect(h.target.querySelector('.dir-path')?.textContent).toBe('根目录 / 工作 / 子目录');
+    expect(rowTitles(h.target)).toEqual(['深层笔记']);
+    expect(crumbTitles(h.target)).toEqual(['主目录', '工作', '子目录']);
 
-    // Back returns to the previous directory, then disables at root.
+    // Back / forward navigate the history stack.
     click(h.target.querySelector('.dir-back')!);
-    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['子目录']);
-    click(h.target.querySelector('.dir-back')!);
-    expect(treeTexts().map((text) => text.replace(/\s+/g, ' '))).toEqual(['工作', '根目录笔记']);
-    expect(h.target.querySelector<HTMLButtonElement>('.dir-back')?.disabled).toBe(true);
+    expect(rowTitles(h.target)).toEqual(['子目录']);
+    expect(crumbTitles(h.target)).toEqual(['主目录', '工作']);
+    expect(forward.disabled).toBe(false);
+    click(h.target.querySelector('.dir-forward')!);
+    expect(rowTitles(h.target)).toEqual(['深层笔记']);
+    expect(crumbTitles(h.target)).toEqual(['主目录', '工作', '子目录']);
+    expect(forward.disabled).toBe(true);
+
+    // Up goes to the parent folder and clears the forward stack.
+    click(h.target.querySelector('.dir-up')!);
+    expect(rowTitles(h.target)).toEqual(['子目录']);
+    expect(crumbTitles(h.target)).toEqual(['主目录', '工作']);
+    expect(forward.disabled).toBe(true);
+
+    // Clicking an ancestor breadcrumb returns to the root.
+    click(h.target.querySelector('.explorer-breadcrumb .crumb')!);
+    expect(rowTitles(h.target)).toEqual(['工作', '根目录笔记']);
+    expect(crumbTitles(h.target)).toEqual(['主目录']);
+    expect(up.disabled).toBe(true);
+  });
+
+  it('edits the current folder name in place from the breadcrumb', async () => {
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'note', '子笔记', 1)],
+    });
+    toggleMode(h.target);
+    click(h.target.querySelector('[data-node="1"] .label')!);
+    expect(crumbTitles(h.target)).toEqual(['主目录', '工作']);
+
+    click(h.target.querySelector('.explorer-breadcrumb button.crumb.current')!);
+    const input = h.target.querySelector<HTMLInputElement>(
+      '.explorer-breadcrumb input.inline-rename-input',
+    );
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe('工作');
+    expect(document.activeElement).toBe(input);
+
+    type(input!, '项目');
+    keydown(input!, 'Enter');
+    await vi.waitFor(() => {
+      expect(h.spies.renameNode).toHaveBeenCalledWith('db', 1, '项目');
+    });
+    await vi.waitFor(() => {
+      expect(crumbTitles(h.target)).toEqual(['主目录', '项目']);
+    });
+    expect(h.target.querySelector('.explorer-breadcrumb input')).toBeNull();
   });
 
   it('animates the listing in from the right when entering a folder and from the left when going back', () => {
@@ -376,11 +456,7 @@ describe('ExplorerTree browse modes', () => {
       const h = mount({
         tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'folder', '子目录', 1), entry(5, 4, 'note', '深层笔记', 2)],
       });
-      const modeButton = (label: string) =>
-        Array.from(h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button')).find(
-          (button) => button.textContent?.trim() === label,
-        )!;
-      click(modeButton('文件管理'));
+      toggleMode(h.target);
       const tree = h.target.querySelector<HTMLElement>('.tree')!;
       calls.length = 0;
 
@@ -407,43 +483,31 @@ describe('ExplorerTree browse modes', () => {
       entry(6, null, 'note', '根目录笔记'),
     ];
     const h = mount({ tree });
-    const modeButton = (label: string) =>
-      Array.from(h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button')).find(
-        (button) => button.textContent?.trim() === label,
-      )!;
-    const activeMode = () =>
-      h.target.querySelector('.browse-mode-switch button.active')?.textContent?.trim();
-    expect(activeMode()).toBe('目录树');
+    const activeMode = (target: HTMLElement) =>
+      target.querySelector('.browse-mode-toggle')?.getAttribute('data-mode');
+    expect(activeMode(h.target)).toBe('tree');
 
-    click(modeButton('文件管理'));
-    expect(activeMode()).toBe('文件管理');
+    toggleMode(h.target);
+    expect(activeMode(h.target)).toBe('directory');
     expect(window.localStorage.getItem(BROWSE_MODE_STORAGE_KEY)).toBe('directory');
-    expect(h.target.querySelector('.dir-path')?.textContent).toBe('根目录');
+    expect(crumbTitles(h.target)).toEqual(['主目录']);
     h.destroy();
 
     // A fresh mount (app relaunch) opens directly in file-manager mode at root.
     const relaunched = mount({ tree });
-    expect(relaunched.target.querySelector('.browse-mode-switch button.active')?.textContent?.trim()).toBe('文件管理');
+    expect(activeMode(relaunched.target)).toBe('directory');
     expect(relaunched.target.querySelector('.dir-back')).not.toBeNull();
-    expect(relaunched.target.querySelector('.dir-path')?.textContent).toBe('根目录');
-    expect(
-      Array.from(relaunched.target.querySelectorAll('.row')).map((row) => row.textContent?.trim()),
-    ).toEqual(['工作', '根目录笔记']);
+    expect(crumbTitles(relaunched.target)).toEqual(['主目录']);
+    expect(rowTitles(relaunched.target)).toEqual(['工作', '根目录笔记']);
 
     // Switching back to the full tree is remembered as well.
-    click(
-      Array.from(relaunched.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button')).find(
-        (button) => button.textContent?.trim() === '目录树',
-      )!,
-    );
+    toggleMode(relaunched.target);
     expect(window.localStorage.getItem(BROWSE_MODE_STORAGE_KEY)).toBe('tree');
     relaunched.destroy();
     const again = mount({ tree });
-    expect(again.target.querySelector('.browse-mode-switch button.active')?.textContent?.trim()).toBe('目录树');
+    expect(activeMode(again.target)).toBe('tree');
     expect(again.target.querySelector('.dir-back')).toBeNull();
-    expect(
-      Array.from(again.target.querySelectorAll('.row')).map((row) => row.textContent?.trim()),
-    ).toEqual(['工作', '子笔记', '根目录笔记']);
+    expect(rowTitles(again.target)).toEqual(['工作', '子笔记', '根目录笔记']);
   });
 
   it('shows no chevron or expand triangle beside folders in file-manager mode', () => {
@@ -453,22 +517,15 @@ describe('ExplorerTree browse modes', () => {
     // Tree mode keeps the real expand toggle on folders with children.
     const treeFolder = h.target.querySelector('[data-node="1"]')!;
     expect(treeFolder.querySelector('button.toggle')).not.toBeNull();
-    const modeButton = Array.from(
-      h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button'),
-    ).find((button) => button.textContent?.trim() === '文件管理')!;
-    click(modeButton);
+    toggleMode(h.target);
 
     const folderRow = h.target.querySelector('[data-node="1"]')!;
     const noteRow = h.target.querySelector('[data-node="2"]')!;
     for (const row of [folderRow, noteRow]) {
+      expect(row.classList.contains('directory-row')).toBe(true);
       expect(row.querySelector('.toggle')).toBeNull();
-      expect(row.querySelector('.toggle-spacer svg')).toBeNull();
-      expect(row.querySelector('.toggle-spacer')?.childElementCount).toBe(0);
+      expect(row.querySelector('.toggle-spacer')).toBeNull();
     }
-    // The blank spacer stays so folder and note labels share the same left edge.
-    expect(folderRow.querySelector('.toggle-spacer')).not.toBeNull();
-    expect(noteRow.querySelector('.toggle-spacer')).not.toBeNull();
-    expect(folderRow.querySelector('.toggle-spacer')?.className).toBe('toggle-spacer');
   });
 
   it('opens notes from either browse mode through onselectnote', () => {
@@ -476,10 +533,7 @@ describe('ExplorerTree browse modes', () => {
     click(h.target.querySelector('[data-node="2"] .label')!);
     expect(h.spies.onselectnote).toHaveBeenCalledWith(2);
 
-    const dirMode = Array.from(
-      h.target.querySelectorAll<HTMLButtonElement>('.browse-mode-switch button'),
-    ).find((button) => button.textContent?.trim() === '文件管理')!;
-    click(dirMode);
+    toggleMode(h.target);
     click(h.target.querySelector('[data-node="2"] .label')!);
     expect(h.spies.onselectnote).toHaveBeenCalledTimes(2);
   });
