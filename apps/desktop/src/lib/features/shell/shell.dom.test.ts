@@ -579,7 +579,9 @@ describe('AppShell format toolbar slot and created-at row', () => {
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-header-toolbar-slot \.znote-toolbar\s/)).toContain(
       'border-bottom: 0',
     );
-    expect(APP_SHELL_SOURCE).toContain('.panes.writing .editor-header,.panes.writing .znote-toolbar-wrap {display:none}');
+    // Hiding the middle column must not hide the editor header/toolbar.
+    expect(APP_SHELL_SOURCE).not.toContain('.panes.writing');
+    expect(APP_SHELL_SOURCE).not.toContain('.app-shell.writing');
     // Docked header stays one line: no wrap, slot shrinks with flex-basis 0.
     const headerRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-header\s/);
     expect(headerRule).toContain('flex-wrap: nowrap');
@@ -602,7 +604,8 @@ describe('AppShell format toolbar slot and created-at row', () => {
     const bodyIndex = APP_SHELL_SOURCE.indexOf('className="editor-body"');
     expect(createdIndex).toBeGreaterThan(titleIndex);
     expect(createdIndex).toBeLessThan(bodyIndex);
-    expect(APP_SHELL_SOURCE).toContain('.panes.writing .created-at-field { display: none; }');
+    // The created-at row stays visible when the middle column is hidden.
+    expect(APP_SHELL_SOURCE).not.toContain('.panes.writing .created-at-field');
   });
 
   it('scrolls the title and created-at rows together with the body inside one scroll container', () => {

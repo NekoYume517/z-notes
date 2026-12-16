@@ -1220,26 +1220,17 @@
   }
   .tool:hover { background: var(--color-surface-muted); }
   .tool[aria-pressed='true'] { background: var(--color-accent-soft); color: var(--color-accent); }
-  .panes.writing:not(.narrow) .sidebar, .panes.writing:not(.narrow) .list {
-    width: 0 !important;
-    min-width: 0;
-    overflow: hidden;
-    opacity: 0;
-  }
   .panes:not(.narrow) .list:not(.library) .pane-inner {
     min-width: var(--list-content-width);
   }
   .panes:not(.narrow):not(.dragging) :is(.sidebar-inner, .list:not(.library) .pane-inner) {
     transition: translate 220ms var(--ease-arrive);
   }
-  .panes.writing:not(.narrow) .sidebar-inner, .panes:not(.narrow) .list.collapsed .pane-inner {
+  .panes:not(.narrow) .list.collapsed .pane-inner {
     translate: -100% 0;
   }
   .editor-split { padding-inline: clamp(12px, 2.5vw, 40px); }
   .editor-column { --writing-gutter: max(0px, (100% - var(--reading-width)) / 2); }
-.panes.writing .editor-header,.panes.writing .znote-toolbar-wrap {display:none}
-  .panes.writing .created-at-field { display: none; }
-  .panes.writing .editor-title-row { padding-top: 7vh; }
   .editor-header { padding-block: 12px; border-bottom: 1px solid var(--color-border); }
   .editor-title-row { padding-top: clamp(16px, 4vh, 42px); }
   .shell-toolbar.narrow { grid-template-columns: auto minmax(0, 1fr) auto; }
@@ -1386,12 +1377,6 @@
   align-items: center;
   gap: 6px;
 }
-.app-shell.writing .workspace-rail,
-.app-shell.writing .workspace-middle { display: none !important; }
-.app-shell.writing .editor-header,
-.app-shell.writing .znote-toolbar-wrap,
-.app-shell.writing .created-at-field { display: none !important; }
-.app-shell.writing .editor-title-row { padding-top: 7vh; }
 @media (max-width: 900px) {
   .workspace-rail { width: 72px; padding: 10px 6px; }
   .rail-tab { height: 52px; font-size: 10.5px; }
@@ -1428,10 +1413,16 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  transition: width var(--duration-slow) var(--ease-standard);
+  transition:
+    width var(--duration-slow) var(--ease-standard),
+    opacity var(--duration-slow) var(--ease-standard);
 }
 .workspace-content > .workspace-tab-panel { flex: 1 1 auto; min-width: 0; height: 100%; }
 .workspace-split.dragging .workspace-content { transition: none; }
+/* Hide-middle-column toggle: the content pane slides to width 0 (set inline)
+   while fading out; the editor grows into the freed space with its whole
+   header/toolbar/title area intact. */
+.workspace-split.middle-hidden .workspace-content { opacity: 0; pointer-events: none; }
 .workspace-split .splitter {
   flex: 0 0 6px;
   display: grid;
@@ -1507,5 +1498,3 @@
 .workspace-split.editor-open .browse-page,
 .workspace-split.editor-open .search-page { padding: 12px; }
 .workspace-split.editor-open .home-content { width: calc(100% - 24px); }
-.app-shell.writing .workspace-content { display: none !important; }
-.app-shell.writing .editor-sheet { border-left-color: transparent; }

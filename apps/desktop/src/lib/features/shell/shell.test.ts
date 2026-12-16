@@ -796,8 +796,9 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(APP_SHELL_SOURCE).toContain('className="search-page" aria-label="全文搜索"');
     expect(APP_SHELL_SOURCE).toContain('.browse-page .explorer');
     expect(APP_SHELL_SOURCE).toContain('.workspace-content {');
-    expect(APP_SHELL_SOURCE).toContain('transition: width var(--duration-slow) var(--ease-standard);');
-    expect(APP_SHELL_SOURCE).toContain('style={editorVisible ? { width: contentWidth } : undefined}');
+    expect(APP_SHELL_SOURCE).toContain('width var(--duration-slow) var(--ease-standard),');
+    expect(APP_SHELL_SOURCE).toContain('opacity var(--duration-slow) var(--ease-standard);');
+    expect(APP_SHELL_SOURCE).toContain('style={editorVisible ? { width: middleHidden ? 0 : contentWidth } : undefined}');
     expect(APP_SHELL_SOURCE).toContain('.editor-sheet {');
     expect(APP_SHELL_SOURCE).not.toContain('editor-scrim');
     expect(APP_SHELL_SOURCE).not.toContain('translateX(calc(100% + 24px))');
@@ -805,7 +806,7 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
 
   it('adds the same draggable width splitter between content and editor when open', () => {
     expect(APP_SHELL_SOURCE).toContain('className="workspace-content"');
-    expect(APP_SHELL_SOURCE).toContain('{editorVisible && (');
+    expect(APP_SHELL_SOURCE).toContain('{editorVisible && !middleHidden && (');
     expect(APP_SHELL_SOURCE).toContain('<Splitter');
     expect(APP_SHELL_SOURCE).toContain('label="调整内容栏宽度"');
     expect(APP_SHELL_SOURCE).toContain('min={LIST_MIN_WIDTH}');
@@ -818,6 +819,30 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(APP_SHELL_SOURCE).toContain('cursor: col-resize;');
     // The content pane keeps at least ~360px for the editor.
     expect(APP_SHELL_SOURCE).toContain('workspaceStageWidth - 6 - 360');
+  });
+
+  it('hides the middle column smoothly with the top-bar toggle while keeping the editor toolbar', () => {
+    expect(APP_SHELL_SOURCE).toContain(
+      'const middleHidden = navigation.focused && editorVisible && !!currentDoc;',
+    );
+    expect(APP_SHELL_SOURCE).toContain("title={navigation.focused ? '显示中间栏 (Esc)' : '隐藏中间栏'}");
+    expect(APP_SHELL_SOURCE).toContain('aria-label="隐藏中间栏"');
+    expect(APP_SHELL_SOURCE).toContain("(middleHidden ? ' middle-hidden' : '')");
+    expect(APP_SHELL_SOURCE).toContain('inert={middleHidden}');
+    expect(APP_SHELL_SOURCE).toContain('aria-hidden={middleHidden}');
+    expect(APP_SHELL_SOURCE).toContain(
+      '.workspace-split.middle-hidden .workspace-content { opacity: 0; pointer-events: none; }',
+    );
+    // The old focus-writing mode and its toolbar-hiding rules are gone.
+    expect(APP_SHELL_SOURCE).not.toContain('.app-shell.writing');
+    expect(APP_SHELL_SOURCE).not.toContain('.panes.writing');
+    expect(APP_SHELL_SOURCE).not.toContain('专注写作');
+    // Esc brings the middle column back; closing the editor leaves the mode.
+    expect(APP_SHELL_SOURCE.split("event.key === 'Escape' &&")[1].split('return;')[0]).toContain(
+      'navigation.focused = false;',
+    );
+    const closeFn = APP_SHELL_SOURCE.split('async function closeEditor')[1].split('async function openNoteById')[0];
+    expect(closeFn).toContain('navigation.focused = false;');
   });
 
   it('keeps per-tab editor-open state when switching tabs and back', () => {

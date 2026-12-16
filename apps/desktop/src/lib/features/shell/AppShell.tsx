@@ -1075,6 +1075,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     // sheet open so no edit is silently lost.
     if (!(await settleEditor())) return;
     markEditorClosed();
+    navigation.focused = false;
     publish();
   }
 
@@ -1943,7 +1944,10 @@ function createWorkspace(shellId: string, publish: () => void) {
     const [toolbarSlot, setToolbarSlot] = useState<HTMLDivElement | null>(null);
     const editorTab = isContentTab(activeTab);
     const editorVisible = editorTab && editorOpenFor(activeTab);
-    const writing = navigation.focused && editorVisible && !!currentDoc;
+    // "Hide middle column": while a note is open, the content pane slides shut
+    // and the editor takes the full stage. The editor header (toolbar, menu and
+    // close button) plus the title/created-at rows stay exactly as they are.
+    const middleHidden = navigation.focused && editorVisible && !!currentDoc;
     const viewportWidth = Number.isFinite(layout.viewportWidth)
       ? layout.viewportWidth
       : typeof window !== 'undefined'
@@ -2334,7 +2338,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     }
 
     return (
-      <div className={'app-shell' + (writing ? ' writing' : '')} data-tab={activeTab}>
+      <div className="app-shell" data-tab={activeTab}>
         <header className={'shell-toolbar' + (narrow ? ' narrow' : '')}>
           <div className="toolbar-left">
             <div className="shell-brand">
@@ -2384,8 +2388,8 @@ function createWorkspace(shellId: string, publish: () => void) {
             {editorVisible && activeNote && currentDoc && (
               <button
                 className="tool"
-                title={navigation.focused ? '退出专注 (Esc)' : '专注写作'}
-                aria-label="专注写作"
+                title={navigation.focused ? '显示中间栏 (Esc)' : '隐藏中间栏'}
+                aria-label="隐藏中间栏"
                 aria-pressed={navigation.focused}
                 onClick={() => {
                   navigation.focused = !navigation.focused;
@@ -2496,19 +2500,22 @@ function createWorkspace(shellId: string, publish: () => void) {
             {vaultErrorPage()}
           </div>
         ) : (
-          <div className={'workspace-main' + (writing ? ' focused' : '')} data-tab={activeTab}>
+          <div className="workspace-main" data-tab={activeTab}>
             <WorkspaceNav tab={activeTab} onselect={switchTab} />
             <div className="workspace-stage">
               <div
                 className={
                   'workspace-split' +
                   (editorVisible ? ' editor-open' : '') +
+                  (middleHidden ? ' middle-hidden' : '') +
                   (dragging ? ' dragging' : '')
                 }
               >
                 <div
                   className="workspace-content"
-                  style={editorVisible ? { width: contentWidth } : undefined}
+                  style={editorVisible ? { width: middleHidden ? 0 : contentWidth } : undefined}
+                  inert={middleHidden}
+                  aria-hidden={middleHidden}
                 >
                   <div className="workspace-tab-panel" hidden={activeTab !== 'home'}>
                     <WorkspaceHome
@@ -2583,7 +2590,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                     </div>
                   )}
                 </div>
-                {editorVisible && (
+                {editorVisible && !middleHidden && (
                   <Splitter
                     value={contentWidth}
                     min={LIST_MIN_WIDTH}

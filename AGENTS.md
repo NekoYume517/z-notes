@@ -31,7 +31,8 @@
   - **标题随正文滚动**：`.editor-header`（格式工具栏 / 「…」 / 关闭按钮）固定；其下新增 `.editor-scroll`（`flex:1 1 auto; min-height:0; overflow-y:auto; padding-inline: var(--writing-gutter); scrollbar-gutter:stable`，`key={editorSessionKey}` 使切换笔记回到顶部）包住 `.editor-title-row`、`CreatedAtField`、保存提示和 `.editor-body`。`.editor-body` 改为 `flex: 1 0 auto; overflow: visible`；`Editor.css` 中 `.znote-editor` 改 `height: auto`、`.znote-surface` 改 `flex: 1 0 auto` 并去掉自身 `overflow-y:auto` / 水平 padding（留白交给 `.editor-scroll`）。`Editor.tsx` 的滚动监听不再用 JSX `onScroll`，改在 `mount()` 里挂到 `rootEl.closest('.editor-scroll') ?? mountEl` 并随清理移除（单独挂载 Editor 的测试仍 dispatch 到 `.znote-surface`，走 `mountEl` 兜底）。
   - 编辑器头部 `EditorActionsMenu` 右侧新增关闭按钮 `.editor-close`（`aria-label="关闭编辑器"`）；
   - `bootstrapVault` 不再调用 `restoreLastNote`（已删除）：启动始终显示全宽欢迎页、编辑器默认收起；`layout.selectNote` 仍记录上次笔记；
-  - 其余：顶栏去掉旧搜索胶囊和移动端抽屉，保留品牌/面包屑/命令面板/专注写作/新建；`handleSearchOpen` 打开结果后留在搜索页签；`restoreFromTrash` 恢复笔记切回浏览并打开编辑器。
+  - 其余：顶栏去掉旧搜索胶囊和移动端抽屉，保留品牌/面包屑/命令面板/隐藏中间栏/新建；`handleSearchOpen` 打开结果后留在搜索页签；`restoreFromTrash` 恢复笔记切回浏览并打开编辑器。
+  - **顶栏「隐藏中间栏」按钮（原专注写作，已重做）**：`navigation.focused` 作为开关；`const middleHidden = navigation.focused && editorVisible && !!currentDoc`，`.workspace-split` 加 `middle-hidden`；`.workspace-content` 行内宽度 `middleHidden ? 0 : contentWidth` 并加 `inert` / `aria-hidden`，配合 `transition: width … , opacity …` + `.workspace-split.middle-hidden .workspace-content { opacity: 0; pointer-events: none; }` 平滑收起；隐藏时不渲染 `Splitter`；左侧功能栏保留、编辑器头部（工具栏/「…」/关闭）与标题/创建时间行原样可用。Esc、`switchTab`、`closeEditor` 都会把 `navigation.focused` 置回 false；旧的 `.app-shell.writing` / `.panes.writing` 隐藏头部规则已删除。
 - `stores/notes.ts`：`patchSavedNote` 保存后同步 `tree` 节点的 `updated_at`，让首页欢迎页最近更新排序即时更新。
 - 测试：`ExplorerTree.dom.test.ts` 覆盖双模式/进入返回/根目录笔记；`WorkspaceHome.dom.test.ts` 覆盖欢迎页最近更新与空态；`shell.test.ts`、`shell.dom.test.ts`、`settingsShell.test.ts` 改为全宽页签 + 分栏折叠编辑器契约；`SearchPanel` 保持原结构断言。
 
