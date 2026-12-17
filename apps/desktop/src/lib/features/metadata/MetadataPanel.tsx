@@ -28,6 +28,18 @@ import {
 } from './metadataModel';
 import './MetadataPanel.css';
 
+/**
+ * System-owned attributes the tag subsystem keeps in sync (they duplicate the
+ * dedicated 标签 section and would emit a second, conflicting `tags:` key in
+ * the frontmatter preview). They are never shown or edited as custom
+ * properties.
+ */
+const SYSTEM_ATTRIBUTES = new Set(['tags', 'inline_tags']);
+
+function isUserAttribute(entry: NoteAttributeValueDto): boolean {
+  return !SYSTEM_ATTRIBUTES.has(entry.attribute.name);
+}
+
 export interface MetadataPanelProps {
   dbPath: string;
   noteId: number;
@@ -96,14 +108,15 @@ export default function MetadataPanel({
     void Promise.all([api.listAttributes(dbPath), api.noteAttributes(dbPath, noteId)])
       .then(([, noteAttributes]) => {
         if (!active) return;
-        setEntries(noteAttributes);
+        const userAttributes = noteAttributes.filter(isUserAttribute);
+        setEntries(userAttributes);
         setActiveIds(
-          noteAttributes
+          userAttributes
             .filter((entry) => entry.value != null)
             .map((entry) => entry.attribute.id),
         );
         const nextDrafts: Record<number, string> = {};
-        for (const entry of noteAttributes) {
+        for (const entry of userAttributes) {
           nextDrafts[entry.attribute.id] = draftForValue(
             entry.attribute.attr_type,
             entry.value,

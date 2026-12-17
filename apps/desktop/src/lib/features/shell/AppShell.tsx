@@ -1573,21 +1573,35 @@ function createWorkspace(shellId: string, publish: () => void) {
   function scrollToWikiHeading(noteId: number, heading: string): void {
     const needle = heading.replace(/\s+/g, ' ').trim().toLowerCase();
     if (!needle) return;
+    // Wait until React has committed the target note's session (the title
+    // input shows the new note) and the matching heading element is rendered;
+    // scrolling the scroll container directly avoids racing the keyed editor
+    // remount, which resets scrollTop to 0.
+    const targetTitle = notes.tree.find((entry) => entry.node.id === noteId)?.node.title ?? '';
     let attempts = 0;
     const attempt = (): void => {
-      if (showedNoteId !== noteId) return;
-      const surface = document.querySelector('.editor-sheet .editor-body .ProseMirror');
-      if (surface && editorRef && editorHost && currentDoc) {
-        const rows = editorHost.flattenOutline(editorHost.outlineOf(currentDoc));
-        const match = rows.find(
-          (row) =>
-            row.item.text.replace(/\s+/g, ' ').trim().toLowerCase() === needle,
-        );
-        if (match) editorRef.scrollToPosition?.(match.item.pos);
-        return;
+      const titleInput = document.querySelector<HTMLInputElement>('.editor-title');
+      const titleReady = targetTitle.length === 0 || titleInput?.value === targetTitle;
+      if (showedNoteId === noteId && titleReady) {
+        const surface = document.querySelector('.editor-sheet .znote-surface');
+        const scroller = document.querySelector<HTMLElement>('.editor-sheet .editor-scroll');
+        if (surface && scroller) {
+          const headingEl = Array.from(
+            surface.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6'),
+          ).find(
+            (el) =>
+              (el.textContent ?? '').replace(/\s+/g, ' ').trim().toLowerCase() === needle,
+          );
+          if (headingEl) {
+            const delta =
+              headingEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+            scroller.scrollTop = Math.max(0, scroller.scrollTop + delta - 8);
+            return;
+          }
+        }
       }
       attempts += 1;
-      if (attempts > 60) return;
+      if (attempts > 120) return;
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(attempt);
       else setTimeout(attempt, 16);
     };

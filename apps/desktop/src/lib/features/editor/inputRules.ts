@@ -150,6 +150,18 @@ function taskConversionInParagraph(
   if (!match) return null;
   const checked = match[1].toLowerCase() === 'x';
   const schema = state.schema;
+  // Inside an existing task item, the marker belongs to that item: clear it
+  // and update the checkbox instead of nesting a second task list.
+  if ($from.depth >= 2 && $from.node($from.depth - 1).type.name === 'task_item') {
+    const item = $from.node($from.depth - 1);
+    const itemPos = $from.before($from.depth - 1);
+    const start = $from.start();
+    const tr = state.tr;
+    tr.delete(start, start + parent.content.size);
+    tr.setNodeMarkup(itemPos, undefined, { ...item.attrs, checked });
+    tr.setSelection(TextSelection.near(tr.doc.resolve(start)));
+    return tr;
+  }
   const paraPos = $from.before($from.depth);
   const taskList = schema.nodes.task_list.create(
     null,
@@ -221,4 +233,26 @@ export function markdownTextInput(
   if (!tr) return false;
   view.dispatch(tr);
   return true;
+}
+
+/**
+ * `beforeinput`-driven counterpart of {@link markdownTextInput}.
+ *
+ * Current ProseMirror versions do not always route plain text insertion
+ * through `handleTextInput` (the observer can report the mutation as a text
+ * change it applies directly), so the real editor also checks the rule
+ * against the pending `insertText` data before the DOM mutates. Returns the
+ * conversion transaction (to be dispatched after `preventDefault`) or `null`
+ * when the input must proceed normally. Composition input is never touched.
+ */
+export function markdownBeforeInput(
+  view: TextInputHost,
+  from: number,
+  to: number,
+  data: string,
+  composing = false,
+): Transaction | null {
+  if (composing || view.composing) return null;
+  if (data.length === 0) return null;
+  return matchMarkdownInput(view.state, from, to, data);
 }

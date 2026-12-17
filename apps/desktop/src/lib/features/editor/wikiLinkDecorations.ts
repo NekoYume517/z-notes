@@ -22,7 +22,7 @@ import {
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
 
 import { findWikiLinks } from '../links/linkLogic';
-import { wikiLinkAt } from './linkPlugin';
+import { wikiLinkAt, type WikiLinkHit } from './linkPlugin';
 
 export const WIKI_LINK_KEY = new PluginKey<WikiLinkState>('znotes-wiki-link-decorations');
 
@@ -130,6 +130,8 @@ export function buildWikiLinkDecorations(
       class: className,
       'data-wiki-target': link.title,
     };
+    if (link.heading) attrs['data-wiki-heading'] = link.heading;
+    if (link.block) attrs['data-wiki-block'] = link.block;
     if (unresolved) attrs.title = `未找到笔记《${link.title}》`;
     decorations.push(Decoration.inline(link.from, link.to, attrs));
   }
@@ -163,6 +165,53 @@ export function createWikiLinkPlugin(options: WikiLinkDecorationOptions): Plugin
   let cache: { doc: PMNode; resolved: Map<string, number | null>; set: DecorationSet } | null =
     null;
   let focusTarget: Window | null = null;
+  /** Deduplicates a PM `handleClick` + DOM `click` pair for the same target. */
+  let lastOpen: { key: string; at: number } = { key: '', at: 0 };
+
+  function openResolved(
+    view: EditorView,
+    hit: Pick<WikiLinkHit, 'title' | 'heading' | 'block'>,
+  ): boolean {
+    const ps = WIKI_LINK_KEY.getState(view.state);
+    const status = ps?.resolved.get(hit.title.toLowerCase());
+    if (typeof status !== 'number') {
+      if (status === undefined) schedule(false);
+      return false;
+    }
+    const key = `${status}:${hit.heading ?? ''}:${hit.block ?? ''}`;
+    const now = Date.now();
+    if (lastOpen.key === key && now - lastOpen.at < 400) return true;
+    lastOpen = { key, at: now };
+    onOpen?.({
+      noteId: status,
+      title: hit.title,
+      heading: hit.heading,
+      block: hit.block,
+    });
+    return true;
+  }
+
+  /** Resolve a click on the decorated `[[…]]` span from its data attributes. */
+  function clickFromEvent(view: EditorView, event: MouseEvent): boolean {
+    if (event.altKey) return false;
+    const target = event.target;
+    if (!(target instanceof Element)) return false;
+    const span = target.closest('.znote-wikilink');
+    if (!span) return false;
+    const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+    if (selection && !selection.isCollapsed) return false;
+    const title = span.getAttribute('data-wiki-target') ?? '';
+    if (title.length === 0) return false;
+    const heading = span.getAttribute('data-wiki-heading');
+    const block = span.getAttribute('data-wiki-block');
+    const handled = openResolved(view, {
+      title,
+      heading: heading && heading.length > 0 ? heading : null,
+      block: block && block.length > 0 ? block : null,
+    });
+    if (handled) event.preventDefault();
+    return handled;
+  }
 
   async function lookupMissing(force: boolean): Promise<void> {
     const view = currentView;
@@ -258,25 +307,18 @@ export function createWikiLinkPlugin(options: WikiLinkDecorationOptions): Plugin
         if (mouse && mouse.altKey) return false;
         const hit = wikiLinkAt(view.state, pos);
         if (!hit) return false;
-        const ps = WIKI_LINK_KEY.getState(view.state);
-        const status = ps?.resolved.get(hit.title.toLowerCase());
-        if (typeof status === 'number') {
-          onOpen?.({
-            noteId: status,
-            title: hit.title,
-            heading: hit.heading,
-            block: hit.block,
-          });
-          return true;
-        }
-        if (status === undefined) {
-          // Status unknown yet: resolve in the background, keep normal caret
-          // placement for this click.
-          schedule(false);
-        }
-        // Unresolved (or not yet resolved): no navigation, caret is placed
-        // normally so the user can still edit the link text.
-        return false;
+        // Resolved navigates; unresolved / still-resolving keeps the caret.
+        return openResolved(view, hit);
+      },
+      handleDOMEvents: {
+        // ProseMirror's `handleClick` is not invoked for every plain click
+        // (current versions only run it when the pointer-down started inside
+        // an existing selection), so the decorated span itself is the reliable
+        // click target. Alt-click and drag selections fall through to the
+        // editor so the link text stays editable.
+        click(view, event) {
+          return clickFromEvent(view, event as MouseEvent);
+        },
       },
     },
     view(view) {

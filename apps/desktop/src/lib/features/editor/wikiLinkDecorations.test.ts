@@ -247,3 +247,33 @@ describe('Editor wiring', () => {
     flushSync();
   });
 });
+
+describe('wiki link DOM click navigation', () => {
+  it('opens a resolved link when the decorated span itself is clicked', async () => {
+    const opened: WikiLinkOpenTarget[] = [];
+    const view = viewFor(
+      '见 [[项目计划#里程碑]] 尾',
+      async () => 9,
+      (target) => opened.push(target),
+    );
+    await vi.waitFor(() => expect(view.dom.querySelector('.znote-wikilink-resolved')).not.toBeNull());
+    const span = view.dom.querySelector<HTMLElement>('.znote-wikilink-resolved')!;
+    expect(span.getAttribute('data-wiki-target')).toBe('项目计划');
+    expect(span.getAttribute('data-wiki-heading')).toBe('里程碑');
+    const event = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    span.dispatchEvent(event);
+    expect(opened).toEqual([
+      { noteId: 9, title: '项目计划', heading: '里程碑', block: null },
+    ]);
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it('leaves Alt-clicks and drag selections to the editor', async () => {
+    const opened: WikiLinkOpenTarget[] = [];
+    const view = viewFor('见 [[项目计划]] 尾', async () => 9, (target) => opened.push(target));
+    await vi.waitFor(() => expect(view.dom.querySelector('.znote-wikilink-resolved')).not.toBeNull());
+    const span = view.dom.querySelector<HTMLElement>('.znote-wikilink-resolved')!;
+    span.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, altKey: true }));
+    expect(opened).toHaveLength(0);
+  });
+});

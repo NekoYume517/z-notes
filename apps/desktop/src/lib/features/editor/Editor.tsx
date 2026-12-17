@@ -137,7 +137,7 @@ import type { WikiEmbedResolution } from './wikiEmbed';
 // N95: Markdown-as-you-type input rules, the `/` slash menu and the selection
 // floating toolbar. Input rules run through a `handleTextInput` prop; the
 // slash menu is a plugin; the floating toolbar is driven by selection state.
-import { markdownTextInput } from './inputRules';
+import { markdownBeforeInput, markdownTextInput } from './inputRules';
 import SlashCommandMenu from './SlashCommandMenu';
 import { createSlashMenu, type SlashMenuController, type SlashSuggestionState } from './slashMenu';
 import SelectionToolbar from './SelectionToolbar';
@@ -2567,6 +2567,24 @@ function createEditorSession(props: Props, invalidate: () => void) {
         // N95: convert Markdown triggers as they are typed (`# `, `- `, …).
         handleTextInput: markdownTextInput,
         handleDOMEvents: {
+          beforeinput(editorView, event) {
+            const input = event as InputEvent;
+            if (input.inputType !== 'insertText' || input.isComposing) return false;
+            const data = input.data ?? '';
+            if (data.length === 0) return false;
+            const { from, to } = editorView.state.selection;
+            const tr = markdownBeforeInput(
+              editorView,
+              from,
+              to,
+              data,
+              input.isComposing,
+            );
+            if (!tr) return false;
+            input.preventDefault();
+            editorView.dispatch(tr);
+            return true;
+          },
           dragover(_view, event) {
             // Make the DOM a valid drop target in the browser dev server; the
             // Tauri build normally reports native drops through drag-drop.
@@ -3068,6 +3086,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
             onReplace={replaceFindOne}
             onReplaceAll={replaceFindAll}
             onClose={() => closeFind()}
+            onModeChange={(mode) => openFind(mode)}
           />
         )}
         {collabSession && (

@@ -25,6 +25,8 @@ export interface FindReplaceBarProps {
   onReplace: () => void;
   onReplaceAll: () => void;
   onClose: () => void;
+  /** Switch between find and replace while the bar's inputs are focused. */
+  onModeChange?: (mode: 'find' | 'replace') => void;
 }
 
 export default function FindReplaceBar({
@@ -43,6 +45,7 @@ export default function FindReplaceBar({
   onReplace,
   onReplaceAll,
   onClose,
+  onModeChange,
 }: FindReplaceBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const replaceRef = useRef<HTMLInputElement>(null);
@@ -54,7 +57,18 @@ export default function FindReplaceBar({
     if (target === inputRef.current) target?.select();
   }, [focusSeq, mode]);
 
+  function switchModeShortcut(event: KeyboardEvent<HTMLInputElement>): boolean {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return false;
+    const key = event.key.toLowerCase();
+    if (key !== 'h' && key !== 'f') return false;
+    event.preventDefault();
+    event.stopPropagation();
+    onModeChange?.(key === 'h' ? 'replace' : 'find');
+    return true;
+  }
+
   function onInputKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
+    if (switchModeShortcut(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       if (event.shiftKey) onPrev();
@@ -67,6 +81,7 @@ export default function FindReplaceBar({
   }
 
   function onReplaceKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
+    if (switchModeShortcut(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       if (event.shiftKey) onPrev();
