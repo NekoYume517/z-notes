@@ -668,6 +668,39 @@ const nodes: Record<string, NodeSpec> = {
       },
     ],
   },
+
+  /**
+   * Inline embed atom for `![[…]]` transclusions (item 26).
+   *
+   * `raw` keeps the exact Markdown source (`![[Target#Heading|alias]]`) so the
+   * node round-trips byte-identically through editor↔Markdown conversions and
+   * clipboard plain text; the NodeView resolves what it displays.
+   */
+  wiki_embed: {
+    inline: true,
+    group: 'inline',
+    atom: true,
+    draggable: true,
+    selectable: true,
+    attrs: { raw: { default: '' } },
+    toDOM: (node): DOMOutputSpec => {
+      const raw = String(node.attrs.raw ?? '');
+      return [
+        'span',
+        { class: 'znote-wiki-embed', 'data-wiki-embed': raw },
+        raw,
+      ];
+    },
+    parseDOM: [
+      {
+        tag: 'span.znote-wiki-embed',
+        priority: 60,
+        getAttrs: (dom: HTMLElement) => ({
+          raw: dom.getAttribute('data-wiki-embed') ?? (dom.textContent ?? '').trim(),
+        }),
+      },
+    ],
+  },
 };
 
 /* -------------------------------------------------------------------------- */

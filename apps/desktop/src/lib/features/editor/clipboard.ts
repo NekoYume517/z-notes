@@ -220,6 +220,8 @@ export function clipboardText(slice: Slice): string {
         );
       case 'math_inline':
         return `$${String(leaf.attrs.source ?? '')}$`;
+      case 'wiki_embed':
+        return String(leaf.attrs.raw ?? '');
       case 'math_block':
         return `$$\n${String(leaf.attrs.source ?? '')}\n$$`;
       case 'html_block':

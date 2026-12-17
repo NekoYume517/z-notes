@@ -17,7 +17,9 @@ import { createImageNodeView } from './image';
 import { createMathBlockNodeView, createMathInlineNodeView } from './math';
 import { createTableNodeView, createTableRowNodeView } from './table';
 import { createTaskItemNodeView } from './taskItem';
+import { createWikiEmbedNodeView } from './wikiEmbed';
 import type { NodeViewAssetOptions } from './assets';
+import type { WikiEmbedResolution } from '../wikiEmbed';
 
 export type EditorNodeViewConstructor = (
   node: PMNode,
@@ -34,6 +36,13 @@ export interface NodeViewOptions extends NodeViewAssetOptions {
   exportAttachment?: (url: string, filename: string) => void | Promise<void>;
   /** Resolve a reopened attachment's byte size from the vault database. */
   resolveAttachmentSize?: (href: string, filename: string) => number | null;
+  /** Resolve an `![[…]]` embed target for the open note. */
+  resolveEmbed?: (raw: string) => Promise<WikiEmbedResolution>;
+  /** Open the note behind a clicked embed card (with heading/block metadata). */
+  onOpenWikiEmbedNote?: (
+    noteId: number,
+    target?: { heading?: string | null; block?: string | null },
+  ) => void;
 }
 
 /** Build a registry whose attachment/image views resolve `asset:` URLs. */
@@ -50,6 +59,13 @@ export function createNodeViews(options: NodeViewOptions = {}): Record<string, N
     math_block: createMathBlockNodeView,
     table: createTableNodeView,
     table_row: createTableRowNodeView,
+    wiki_embed: (node, view, getPos) =>
+      createWikiEmbedNodeView(node, view, getPos, {
+        resolveAsset: options.resolveAsset,
+        resolveEmbed: options.resolveEmbed,
+        onOpenNote: options.onOpenWikiEmbedNote,
+        openUrl: options.openUrl,
+      }),
   };
 }
 
@@ -67,4 +83,5 @@ export {
   createTableNodeView,
   createTableRowNodeView,
   createTaskItemNodeView,
+  createWikiEmbedNodeView,
 };

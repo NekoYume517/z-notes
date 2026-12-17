@@ -17,7 +17,9 @@ export type BlockMenuAction =
   | { kind: 'move'; direction: -1 | 1 }
   | { kind: 'duplicate' }
   | { kind: 'delete' }
-  | { kind: 'insert'; where: 'before' | 'after' };
+  | { kind: 'insert'; where: 'before' | 'after' }
+  | { kind: 'copy-link' }
+  | { kind: 'copy-embed' };
 
 interface MenuItem {
   id: string;
@@ -54,6 +56,8 @@ const ACTION_ITEMS: readonly MenuItem[] = [
   { id: 'move-up', label: '上移', icon: 'arrow-up', shortcut: 'Alt+↑', action: { kind: 'move', direction: -1 } },
   { id: 'move-down', label: '下移', icon: 'arrow-down', shortcut: 'Alt+↓', action: { kind: 'move', direction: 1 } },
   { id: 'duplicate', label: '创建副本', icon: 'copy', action: { kind: 'duplicate' } },
+  { id: 'copy-link', label: '复制块链接', icon: 'link', action: { kind: 'copy-link' } },
+  { id: 'copy-embed', label: '复制嵌入', icon: 'attachment', action: { kind: 'copy-embed' } },
   { id: 'insert-before', label: '在上方插入段落', icon: 'plus', action: { kind: 'insert', where: 'before' } },
   { id: 'insert-after', label: '在下方插入段落', icon: 'plus', action: { kind: 'insert', where: 'after' } },
   { id: 'delete', label: '删除', icon: 'trash', danger: true, action: { kind: 'delete' } },

@@ -12,6 +12,7 @@ use znotes_core::db::open_db;
 use znotes_core::index::backlinks::{
     self as core_links, Backlink, LinkCompletion, OutgoingLink, UnlinkedMention, UnresolvedLink,
 };
+use znotes_core::index::embed::{self as core_embed, EmbedResolution};
 
 use super::tree::{map_open_error, map_tree_error};
 use super::AppError;
@@ -125,6 +126,55 @@ impl From<LinkCompletion> for LinkCompletionDto {
     }
 }
 
+/// Attachment details for an `![[file]]` embed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WikiEmbedAttachmentDto {
+    /// Reference relative to the note's cache directory (`assets/<stored>`).
+    pub href: String,
+    pub filename: String,
+    pub mime: Option<String>,
+    pub size: i32,
+    /// Card kind: `image` | `pdf` | `audio` | `video` | `file`.
+    pub attachment_kind: String,
+}
+
+/// Resolution of an `![[…]]` embed target for one note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WikiEmbedDto {
+    /// `note` | `attachment` | `missing`.
+    pub kind: String,
+    pub target: String,
+    pub title: String,
+    pub note_id: Option<i32>,
+    pub heading: Option<String>,
+    pub block: Option<String>,
+    pub excerpt: String,
+    pub updated_at: Option<String>,
+    pub attachment: Option<WikiEmbedAttachmentDto>,
+}
+
+impl From<EmbedResolution> for WikiEmbedDto {
+    fn from(value: EmbedResolution) -> Self {
+        Self {
+            kind: value.kind.to_string(),
+            target: value.target,
+            title: value.title,
+            note_id: value.note_id.map(|id| id as i32),
+            heading: value.heading,
+            block: value.block,
+            excerpt: value.excerpt,
+            updated_at: value.updated_at,
+            attachment: value.attachment.map(|attachment| WikiEmbedAttachmentDto {
+                href: attachment.href,
+                filename: attachment.filename,
+                mime: attachment.mime,
+                size: i32::try_from(attachment.size).unwrap_or(i32::MAX),
+                attachment_kind: attachment.attachment_kind,
+            }),
+        }
+    }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Commands                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -220,6 +270,23 @@ pub fn retarget_links(
     Ok(u32::try_from(changed).unwrap_or(u32::MAX))
 }
 
+/// Resolve an `![[…]]` embed target for the note that contains it.
+///
+/// Accepts either the full raw `![[…]]` text or the bare target; resolves a
+/// live note (excerpt, `#Heading` section or `^block` paragraph) or one of the
+/// source note's attachments, else `missing`.
+#[tauri::command]
+pub fn resolve_wiki_embed(
+    db_path: String,
+    source_note_id: i32,
+    target: String,
+) -> Result<WikiEmbedDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_embed::resolve_embed(&conn, i64::from(source_note_id), &target)
+        .map(WikiEmbedDto::from)
+        .map_err(map_tree_error)
+}
+
 /// Collects the link commands for the shared tauri-specta builder.
 pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
     tauri_specta::collect_commands![
@@ -229,6 +296,64 @@ pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
         list_outlinks,
         list_unlinked_mentions,
         complete_links,
-        retarget_links
+        retarget_links,
+        resolve_wiki_embed
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use znotes_core::note::create_note;
+
+    fn temp_db_path() -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("znotes-embed-{}-{stamp}", std::process::id()))
+            .join(".znotes")
+            .join("index.db")
+    }
+
+    fn cleanup(db_path: &std::path::Path) {
+        if let Some(dir) = db_path.parent().and_then(|p| p.parent()) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn resolve_wiki_embed_returns_note_section_and_missing() {
+        let db_path = temp_db_path();
+        let db = db_path.to_string_lossy().to_string();
+        let conn = open_db(&db_path).unwrap();
+        let source = create_note(&conn, None, "来源", Some("正文")).unwrap().node.id as i32;
+        let target = create_note(
+            &conn,
+            None,
+            "目标笔记",
+            Some("# 总览\n开头\n\n## 小节\n小节内容"),
+        )
+        .unwrap()
+        .node
+        .id as i32;
+        drop(conn);
+
+        let note = resolve_wiki_embed(db.clone(), source, "![[目标笔记#小节]]".into()).unwrap();
+        assert_eq!(note.kind, "note");
+        assert_eq!(note.note_id, Some(target));
+        assert_eq!(note.title, "目标笔记");
+        assert_eq!(note.heading.as_deref(), Some("小节"));
+        assert_eq!(note.excerpt, "小节内容");
+
+        let missing = resolve_wiki_embed(db.clone(), source, "![[没有]]".into()).unwrap();
+        assert_eq!(missing.kind, "missing");
+        assert_eq!(missing.target, "没有");
+        assert!(missing.attachment.is_none());
+
+        cleanup(&db_path);
+    }
 }

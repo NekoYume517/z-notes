@@ -599,6 +599,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                     initialDoc={currentDoc}
                     firstLineIndent={firstLineIndent}
                     ariaLabel={(activeNote.node.title || '笔记') + ' 正文'}
+                    noteTitle={activeNote.node.title || ''}
                     dbPath={dbPath ?? undefined}
                     noteId={activeNote.node.id}
                     noteDir={noteDir ?? undefined}

@@ -152,6 +152,14 @@ export const commands = {
 	 * Returns the number of link rows rewritten.
 	 */
 	retargetLinks: (dbPath: string, noteId: number, oldTitle: string, options?: InvokeOptions) => typedError<number, AppError_Serialize>(__TAURI_INVOKE("retarget_links", { dbPath, noteId, oldTitle }, options)),
+	/**
+	 * Resolve an `![[…]]` embed target for the note that contains it.
+	 * 
+	 * Accepts either the full raw `![[…]]` text or the bare target; resolves a
+	 * live note (excerpt, `#Heading` section or `^block` paragraph) or one of the
+	 * source note's attachments, else `missing`.
+	 */
+	resolveWikiEmbed: (dbPath: string, sourceNoteId: number, target: string, options?: InvokeOptions) => typedError<WikiEmbedDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("resolve_wiki_embed", { dbPath, sourceNoteId, target }, options)),
 	/** List every saved view. */
 	listViews: (dbPath: string, options?: InvokeOptions) => typedError<ViewDto[], AppError_Serialize>(__TAURI_INVOKE("list_views", { dbPath }, options)),
 	/** Create a saved view and return the stored definition. */
@@ -2030,6 +2038,62 @@ export type WhiteboardViewportDto = {
 	zoom: number | null,
 	pan_x: number | null,
 	pan_y: number | null,
+};
+
+/**  Attachment details for an `![[file]]` embed. */
+export type WikiEmbedAttachmentDto = WikiEmbedAttachmentDto_Serialize | WikiEmbedAttachmentDto_Deserialize;
+
+/**  Attachment details for an `![[file]]` embed. */
+export type WikiEmbedAttachmentDto_Deserialize = {
+	/**  Reference relative to the note's cache directory (`assets/<stored>`). */
+	href: string,
+	filename: string,
+	mime?: string | null,
+	size: number,
+	/**  Card kind: `image` | `pdf` | `audio` | `video` | `file`. */
+	attachment_kind: string,
+};
+
+/**  Attachment details for an `![[file]]` embed. */
+export type WikiEmbedAttachmentDto_Serialize = {
+	/**  Reference relative to the note's cache directory (`assets/<stored>`). */
+	href: string,
+	filename: string,
+	mime: string | null,
+	size: number,
+	/**  Card kind: `image` | `pdf` | `audio` | `video` | `file`. */
+	attachment_kind: string,
+};
+
+/**  Resolution of an `![[…]]` embed target for one note. */
+export type WikiEmbedDto = WikiEmbedDto_Serialize | WikiEmbedDto_Deserialize;
+
+/**  Resolution of an `![[…]]` embed target for one note. */
+export type WikiEmbedDto_Deserialize = {
+	/**  `note` | `attachment` | `missing`. */
+	kind: string,
+	target: string,
+	title: string,
+	note_id?: number | null,
+	heading?: string | null,
+	block?: string | null,
+	excerpt: string,
+	updated_at?: string | null,
+	attachment?: WikiEmbedAttachmentDto_Deserialize | null,
+};
+
+/**  Resolution of an `![[…]]` embed target for one note. */
+export type WikiEmbedDto_Serialize = {
+	/**  `note` | `attachment` | `missing`. */
+	kind: string,
+	target: string,
+	title: string,
+	note_id: number | null,
+	heading: string | null,
+	block: string | null,
+	excerpt: string,
+	updated_at: string | null,
+	attachment: WikiEmbedAttachmentDto_Serialize | null,
 };
 
 /**  Result of a versioned note-body save. */

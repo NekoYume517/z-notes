@@ -10,5 +10,6 @@
 
 pub mod backlinks;
 pub mod body;
+pub mod embed;
 pub mod list;
 pub mod query;

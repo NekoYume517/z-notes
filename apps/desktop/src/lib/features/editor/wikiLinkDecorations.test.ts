@@ -84,6 +84,13 @@ describe('scanWikiLinks / buildWikiLinkDecorations', () => {
     expect(scanWikiLinks(doc).map((token) => token.title)).toEqual(['甲']);
   });
 
+  it('leaves ![[…]] embeds to the embed atom (no link decoration)', () => {
+    const doc = docWithText('链接 [[甲]] 嵌入 ![[乙]]');
+    expect(scanWikiLinks(doc).map((token) => token.title)).toEqual(['甲']);
+    const set = buildWikiLinkDecorations(doc, new Map([['甲', 7], ['乙', 8]]));
+    expect(set.find()).toHaveLength(1);
+  });
+
   it('marks unresolved targets with a warning class and tooltip', () => {
     const doc = docWithText('[[已存在]] 与 [[不存在]]');
     const resolved = new Map<string, number | null>([

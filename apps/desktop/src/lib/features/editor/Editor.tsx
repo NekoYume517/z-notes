@@ -128,9 +128,12 @@ import {
   duplicateBlockAt,
   insertParagraphAt,
   moveBlock,
+  topBlockAt,
 } from './blockOps';
 import BlockHandleMenu, { type BlockMenuAction } from './BlockHandleMenu';
+import { buildBlockEmbed, buildBlockLink, copyTextToClipboard } from './blockRef';
 import { insertMarkdownBlocks, markdownBlocksFromText } from './markdownPaste';
+import type { WikiEmbedResolution } from './wikiEmbed';
 // N95: Markdown-as-you-type input rules, the `/` slash menu and the selection
 // floating toolbar. Input rules run through a `handleTextInput` prop; the
 // slash menu is a plugin; the floating toolbar is driven by selection state.
@@ -228,7 +231,7 @@ import {
   type AttachmentTarget,
   type ImportNotice,
 } from './attachment';
-import { tauriEvents } from '../../ipc/bindings';
+import { tauriEvents, commands } from '../../ipc/bindings';
 import {
   classifyDoc,
   dismissLargeDocNotice,
@@ -272,6 +275,10 @@ interface Props {
     noteId: number,
     target?: { heading?: string | null; block?: string | null },
   ) => void;
+  /** Title of the open note (used when copying block links / embeds). */
+  noteTitle?: string;
+  /** Override the embed resolver (tests, previews). */
+  resolveWikiEmbed?: (raw: string) => Promise<WikiEmbedResolution>;
   /** Override the links backend (tests, previews). */
   linkApi?: LinksApi;
   /** Override the tags backend used by `#tag` completion (tests, previews). */
@@ -304,6 +311,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     collabBridge = tauriCollabBridge,
   } = props;
   let { onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = props;
+  let currentNoteTitle = props.noteTitle ?? '';
+  let resolveWikiEmbedOverride = props.resolveWikiEmbed;
   let currentAttachmentSizes: AttachmentSizeMap = props.attachmentSizes ?? {};
   let currentNoteId = noteId;
   let mounted = false;
@@ -1340,6 +1349,28 @@ function createEditorSession(props: Props, invalidate: () => void) {
       case 'insert':
         tr = insertParagraphAt(state, blockPos, action.where);
         break;
+      case 'copy-link':
+      case 'copy-embed': {
+        const block = topBlockAt(state.doc, blockPos);
+        const text =
+          action.kind === 'copy-link'
+            ? buildBlockLink(currentNoteTitle, block?.node)
+            : buildBlockEmbed(currentNoteTitle, block?.node);
+        void copyTextToClipboard(text).then((ok) => {
+          showNotice(
+            ok
+              ? {
+                  severity: 'success',
+                  message:
+                    action.kind === 'copy-link'
+                      ? `已复制块链接：${text}`
+                      : `已复制嵌入：${text}`,
+                }
+              : { severity: 'error', message: '复制失败，请检查剪贴板权限' },
+          );
+        });
+        break;
+      }
     }
     if (tr) v.dispatch(tr);
     if (selectedBlockPos(v.state) !== null) v.dispatch(clearSelectedBlock(v.state.tr));
@@ -2367,6 +2398,35 @@ function createEditorSession(props: Props, invalidate: () => void) {
     insertPlainTextIntoView(view, text);
   }
 
+  async function resolveEmbedTarget(raw: string): Promise<WikiEmbedResolution> {
+    const missing: WikiEmbedResolution = {
+      kind: 'missing',
+      target: raw,
+      title: raw,
+      note_id: null,
+      heading: null,
+      block: null,
+      excerpt: '',
+      updated_at: null,
+      attachment: null,
+    };
+    if (resolveWikiEmbedOverride) {
+      try {
+        return await resolveWikiEmbedOverride(raw);
+      } catch {
+        return missing;
+      }
+    }
+    if (!dbPath || typeof currentNoteId !== 'number') return missing;
+    try {
+      const envelope = await commands.resolveWikiEmbed(dbPath, currentNoteId, raw);
+      if (envelope.status === 'error') return missing;
+      return envelope.data as WikiEmbedResolution;
+    } catch {
+      return missing;
+    }
+  }
+
   function typeText(text: string): void {
     typeTextIntoView(view, text);
   }
@@ -2491,6 +2551,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
           exportAttachment,
           resolveAttachmentSize: (href, filename) =>
             lookupAttachmentSize(currentAttachmentSizes, href, filename),
+          resolveEmbed: resolveEmbedTarget,
+          onOpenWikiEmbedNote: (targetNoteId, target) => {
+            onopenlink?.(targetNoteId, target);
+          },
         }),
         // Rich-text paste: normalise external HTML fragments, then parse via
         // the schema's parseDOM rules. Pure text paste still takes the plain
@@ -2772,6 +2836,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
   function update(next: Props) {
     ({ onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = next);
+    currentNoteTitle = next.noteTitle ?? '';
+    resolveWikiEmbedOverride = next.resolveWikiEmbed;
     currentAttachmentSizes = next.attachmentSizes ?? {};
     if (next.noteId !== currentNoteId) {
       currentNoteId = next.noteId;

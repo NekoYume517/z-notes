@@ -115,6 +115,19 @@ export function completionTransaction(
   // Sanitised here as well as at the accept site so every caller (plugin,
   // host code, tests) can never write an unclosed or split `[[…]]` span.
   const label = `[[${sanitizeLinkTitle(title)}]]`;
+  // Accepting a completion after a leading `!` creates a live embed atom
+  // (the same atom the Markdown conversion produces from `![[…]]`).
+  if (
+    target.from > 0 &&
+    state.schema.nodes.wiki_embed &&
+    state.doc.textBetween(target.from - 1, target.from, '\n', '￼') === '!'
+  ) {
+    const raw = `!${label}`;
+    const node = state.schema.nodes.wiki_embed.create({ raw });
+    const tr = state.tr.replaceWith(target.from - 1, target.to, node);
+    tr.setSelection(TextSelection.create(tr.doc, target.from - 1 + node.nodeSize));
+    return tr;
+  }
   const tr = state.tr.insertText(label, target.from, target.to);
   tr.setSelection(TextSelection.create(tr.doc, target.from + label.length));
   return tr;

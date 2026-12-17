@@ -90,6 +90,8 @@ export function scanWikiLinks(doc: PMNode): WikiLinkDocToken[] {
     });
     for (const token of findWikiLinks(text)) {
       if (token.target.length === 0) continue;
+      // `![[…]]` embeds are owned by the `wiki_embed` atom / NodeView.
+      if (token.embed) continue;
       const overlapsCode = codeRanges.some(
         ([start, end]) => start < token.end && end > token.start,
       );

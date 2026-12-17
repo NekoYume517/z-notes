@@ -59,6 +59,7 @@ import {
 import { mdSchema, parseInlineMarkdown, parseMarkdown } from '../md/parse';
 import { serializeMarkdown } from '../md/serialize';
 import { stripTrailingPlaceholder } from '../trailingParagraph';
+import { editorNodesWithWikiEmbeds } from '../wikiEmbed';
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                       */
@@ -183,6 +184,8 @@ function toMdInline(node: PMNode): PMNode[] {
       return [mdSchema.nodes.attachment.create(filterAttrs(mdSchema.nodes.attachment.spec, node.attrs))];
     case 'math_inline':
       return [mdSchema.nodes.math_inline.create({ source: String(node.attrs.source ?? '') })];
+    case 'wiki_embed':
+      return [mdSchema.text(String(node.attrs.raw ?? ''), toMdMarks(node.marks))];
     default:
       return [];
   }
@@ -664,7 +667,9 @@ function toEditorMarks(marks: readonly Mark[], issues: SourceIssue[]): Mark[] {
 
 function toEditorInline(node: PMNode, issues: SourceIssue[]): PMNode[] {
   if (node.isText) {
-    return [editorSchema.text(node.text ?? '', toEditorMarks(node.marks, issues))];
+    const text = node.text ?? '';
+    const marks = toEditorMarks(node.marks, issues);
+    return editorNodesWithWikiEmbeds(editorSchema, text, marks);
   }
   switch (node.type.name) {
     case 'hard_break':
@@ -919,7 +924,9 @@ function stripInlinePrefix(
       remaining -= cut;
       const rest = text.slice(cut);
       if (rest.length > 0) {
-        inline.push(editorSchema.text(rest, toEditorMarks(child.marks, issues)));
+        inline.push(
+          ...editorNodesWithWikiEmbeds(editorSchema, rest, toEditorMarks(child.marks, issues)),
+        );
       }
       return;
     }

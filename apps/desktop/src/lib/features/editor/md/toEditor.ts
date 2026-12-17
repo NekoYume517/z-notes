@@ -56,6 +56,7 @@ import type { Attrs, Mark, Node as PMNode, Schema } from 'prosemirror-model';
 
 import { editorSchema } from '../schema';
 import { splitIsolatedParagraph } from '../attachmentLayout';
+import { editorNodesWithWikiEmbeds } from '../wikiEmbed';
 import { parseTableSidecar, type TableLayout } from '../tableLayout';
 import { bulletListToEditor, isTaskList, parseGfmTable, tableToGfm, taskListToMd, type SourceIssue } from '../source/convert';
 import {
@@ -212,6 +213,9 @@ function atomMarkdown(source: PMNode): string | null {
       title,
     });
   }
+  if (source.type.name === 'wiki_embed') {
+    return String(source.attrs.raw ?? '');
+  }
   return null;
 }
 
@@ -293,6 +297,12 @@ function convertNode(ctx: ConversionContext, source: PMNode): PMNode[] {
   }
 
   const name = source.type.name;
+  // `![[…]]` lives as plain text in the Markdown schema; editor → Markdown
+  // writes the atom's raw spelling back as text (keeping surrounding marks).
+  if (ctx.target === mdSchema && name === 'wiki_embed') {
+    const raw = String(source.attrs.raw ?? '');
+    return [mdSchema.text(raw, convertMarks(ctx, source.marks, raw))];
+  }
   if (ctx.target === editorSchema && name === 'bullet_list' && isTaskList(source)) {
     const issues: SourceIssue[] = [];
     const converted = bulletListToEditor(source, issues);
@@ -375,6 +385,13 @@ function convertChildren(ctx: ConversionContext, source: PMNode): PMNode[] {
       child.childCount === 0 &&
       child.attrs.placeholder === true
     ) {
+      continue;
+    }
+    if (ctx.target === editorSchema && child.isText && source.type.name !== 'code_block') {
+      const text = child.text ?? '';
+      const marks = convertMarks(ctx, child.marks, text);
+      // `![[…]]` becomes an inline embed atom; inline code stays literal.
+      out.push(...editorNodesWithWikiEmbeds(ctx.target, text, marks));
       continue;
     }
     if (ctx.target === editorSchema && child.type.name === 'raw_block') {

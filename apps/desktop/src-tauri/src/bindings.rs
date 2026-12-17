@@ -42,6 +42,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::links::list_unlinked_mentions,
             crate::commands::links::complete_links,
             crate::commands::links::retarget_links,
+            crate::commands::links::resolve_wiki_embed,
             crate::commands::views::list_views,
             crate::commands::views::create_view,
             crate::commands::views::update_view,

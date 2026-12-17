@@ -107,16 +107,25 @@ describe('BlockHandleMenu', () => {
   it('renders convert + action groups and fires the chosen action', () => {
     const onaction = vi.fn();
     const host = mountMenu(onaction);
-    expect(host.querySelectorAll('[data-block-action]').length).toBe(20);
+    expect(host.querySelectorAll('[data-block-action]').length).toBe(22);
     const labels = Array.from(host.querySelectorAll('.znote-block-menu-label')).map(
       (el) => el.textContent,
     );
     expect(labels.slice(0, 8)).toEqual(['正文', '标题 1', '标题 2', '标题 3', '标题 4', '标题 5', '标题 6', '无序列表']);
     expect(labels).toContain('创建副本');
+    expect(labels).toContain('复制块链接');
+    expect(labels).toContain('复制嵌入');
     expect(labels).toContain('删除');
     const h2 = host.querySelector<HTMLButtonElement>('[data-block-action="h2"]')!;
     flushSync(() => h2.click());
     expect(onaction).toHaveBeenCalledWith({ kind: 'convert', target: 'h2' }, 4);
+
+    const copyLink = host.querySelector<HTMLButtonElement>('[data-block-action="copy-link"]')!;
+    flushSync(() => copyLink.click());
+    expect(onaction).toHaveBeenCalledWith({ kind: 'copy-link' }, 4);
+    const copyEmbed = host.querySelector<HTMLButtonElement>('[data-block-action="copy-embed"]')!;
+    flushSync(() => copyEmbed.click());
+    expect(onaction).toHaveBeenCalledWith({ kind: 'copy-embed' }, 4);
   });
 
   it('moves with arrow keys + Enter and closes on Escape', () => {

@@ -195,6 +195,17 @@ describe('completionTransaction', () => {
     expect(next.doc.textContent).toBe('参见 [[项目 计划 续]]');
     expect(next.doc.textContent).not.toContain(']]计划');
   });
+
+  it('creates a wiki_embed atom when the trigger follows a leading !', () => {
+    const state = stateAt('![[项');
+    const target = completionTargetAt(state)!;
+    const next = state.apply(completionTransaction(state, target, '项目计划'));
+    const embed = next.doc.firstChild?.firstChild;
+    expect(embed?.type.name).toBe('wiki_embed');
+    expect(embed?.attrs.raw).toBe('![[项目计划]]');
+    expect(next.doc.firstChild?.childCount).toBe(1);
+    expect(next.selection.from).toBe(2);
+  });
 });
 
 describe('sanitizeLinkTitle', () => {

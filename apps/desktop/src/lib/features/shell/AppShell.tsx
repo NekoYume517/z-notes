@@ -484,6 +484,12 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (showedNoteId !== null && next.version) {
         notes.patchSavedNote(showedNoteId, next.version);
       }
+      // Let live embed cards refresh content whose source note just changed.
+      if (showedNoteId !== null && typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(
+          new CustomEvent('znotes:note-saved', { detail: { noteId: showedNoteId } }),
+        );
+      }
       // N83 write path: a successful save is a local edit that must enter the
       // sync outbox. Fire-and-forget: a sync hiccup (no session configured, a
       // queue write error) must never turn a successful save into a failure.

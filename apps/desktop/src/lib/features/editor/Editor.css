@@ -1944,3 +1944,187 @@ button.znote-url-text:focus-visible {
     transition: none;
   }
 }
+
+/* Wiki embeds (`![[…]]`): inline atom card rendered by nodeviews/wikiEmbed.
+   Note embeds read as a compact card with a clamped excerpt; attachments
+   render as an inline image or a one-line file card. All colours come from
+   the design tokens so light/dark stay in sync. */
+.znote-surface .znote-wiki-embed {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: middle;
+    color: var(--color-text);
+    font-size: var(--text-sm);
+    line-height: var(--line-normal);
+  }
+
+.znote-surface .znote-wiki-embed[data-embed-kind='note'] {
+    display: block;
+    width: 100%;
+    margin: var(--space-1) 0;
+  }
+
+.znote-surface .znote-wiki-embed-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: 12px;
+    background: var(--color-surface-muted);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard);
+  }
+
+.znote-surface .znote-wiki-embed-card:hover,
+.znote-surface .znote-wiki-embed-card:focus-visible {
+    border-color: var(--color-border-strong);
+    background: var(--color-surface);
+    outline: none;
+  }
+
+.znote-surface .znote-wiki-embed:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: var(--focus-ring-offset);
+    border-radius: 12px;
+  }
+
+.znote-surface .znote-wiki-embed-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+    font-weight: var(--weight-semibold);
+  }
+
+.znote-surface .znote-wiki-embed-head > svg {
+    flex: none;
+    color: var(--color-text-muted);
+  }
+
+.znote-surface .znote-wiki-embed-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+.znote-surface .znote-wiki-embed-anchor {
+    flex: none;
+    color: var(--color-text-subtle);
+    font-size: var(--text-xs);
+    font-weight: 400;
+    white-space: nowrap;
+  }
+
+.znote-surface .znote-wiki-embed-excerpt {
+    max-height: 200px;
+    overflow: hidden;
+    color: var(--color-text-muted);
+    line-height: var(--line-relaxed);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+.znote-surface .znote-wiki-embed-hint {
+    color: var(--color-text-subtle);
+    font-size: var(--text-xs);
+  }
+
+.znote-surface .znote-wiki-embed-image {
+    display: block;
+    max-width: 100%;
+    max-height: 360px;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-card);
+    background: var(--color-surface-muted);
+    cursor: pointer;
+  }
+
+.znote-surface .znote-wiki-embed-file {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    border-radius: 10px;
+    background: var(--color-surface-muted);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard);
+  }
+
+.znote-surface .znote-wiki-embed-file:hover,
+.znote-surface .znote-wiki-embed-file:focus-visible {
+    border-color: var(--color-border-strong);
+    background: var(--color-surface);
+  }
+
+.znote-surface .znote-wiki-embed-file-icon {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+    color: var(--color-text-muted);
+  }
+
+.znote-surface .znote-wiki-embed-file-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+.znote-surface .znote-wiki-embed-file-name {
+    overflow: hidden;
+    color: var(--color-text);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+.znote-surface .znote-wiki-embed-file-meta {
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+  }
+
+.znote-surface .znote-wiki-embed-missing,
+.znote-surface .znote-wiki-embed-loading {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    max-width: 100%;
+    padding: 2px var(--space-2);
+    border: var(--border-width) dashed var(--color-border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--color-surface-muted);
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
+  }
+
+.znote-surface .znote-wiki-embed-missing > svg {
+    flex: none;
+    color: var(--color-warning);
+  }
+
+.znote-surface .znote-wiki-embed-missing-text {
+    min-width: 0;
+  }
+
+.znote-surface .znote-wiki-embed {
+    -webkit-user-select: none;
+    user-select: none;
+  }
