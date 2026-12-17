@@ -37,6 +37,8 @@ export type EditorContextCommand =
   | 'quote'
   | 'callout'
   | 'details'
+  | 'math-inline'
+  | 'math-block'
   | CalloutTypeCommand
   | 'ordered'
   | 'bullet'
@@ -220,6 +222,8 @@ const MENU_GROUPS: readonly {
     layout: 'list',
     items: [
       { id: 'table', label: '表格', icon: 'table' },
+      { id: 'math-inline', label: '行内公式', icon: 'math-inline' },
+      { id: 'math-block', label: '公式块', icon: 'math-block' },
       { id: 'hr', label: '分割线', icon: 'hr' },
       { id: 'link', label: '链接…', icon: 'link', shortcut: 'Ctrl+K', activeKey: 'link' },
       { id: 'attachment', label: '附件', icon: 'attachment' },

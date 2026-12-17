@@ -16,6 +16,8 @@ import {
   toggleCallout,
   insertDetails,
   setCalloutType,
+  insertMathBlock,
+  insertMathInline,
 } from './commands/block';
 import {
   insertRowAbove,
@@ -109,6 +111,12 @@ export function runContextMenuCommand(
       break;
     case 'details':
       deps.exec(insertDetails(editorSchema));
+      break;
+    case 'math-inline':
+      deps.exec(insertMathInline(editorSchema));
+      break;
+    case 'math-block':
+      deps.exec(insertMathBlock(editorSchema));
       break;
     case 'ordered':
       deps.exec(toggleOrderedList(editorSchema));

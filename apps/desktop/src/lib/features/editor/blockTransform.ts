@@ -14,7 +14,13 @@
  * never dispatches, so it is directly unit-testable.
  */
 import type { Node as PMNode, Schema } from 'prosemirror-model';
-import { TextSelection, type EditorState, type Transaction } from 'prosemirror-state';
+import { NodeSelection, TextSelection, type EditorState, type Transaction } from 'prosemirror-state';
+import { hasNonTextInline } from './commands/block';
+import {
+  DEFAULT_MATH_BLOCK_SOURCE,
+  DEFAULT_MATH_INLINE_SOURCE,
+} from './latexCompletions';
+import { requestMathEditor } from './mathEditorOpen';
 
 /** The block targets an input rule or slash-menu entry can produce. */
 export type BlockTarget =
@@ -28,6 +34,8 @@ export type BlockTarget =
   | 'code'
   | 'callout'
   | 'details'
+  | 'math-block'
+  | 'math-inline'
   | 'table'
   | 'hr';
 
@@ -140,7 +148,13 @@ function shapeEmptyParagraph(
       );
       break;
     case 'code':
-      tr.setBlockType(paraPos, end, schema.nodes.code_block, {});
+      if (hasNonTextInline(para)) {
+        // Keep an attachment/image/math-bearing paragraph intact and put the
+        // new code block after it instead of dropping the inline atoms.
+        tr.insert(end, schema.nodes.code_block.create());
+      } else {
+        tr.setBlockType(paraPos, end, schema.nodes.code_block, {});
+      }
       break;
     case 'callout':
       tr.replaceWith(
@@ -158,6 +172,26 @@ function shapeEmptyParagraph(
           schema.nodes.details_content.create(null, freshParagraph()),
         ]),
       );
+      break;
+    case 'math-block':
+      tr.replaceWith(
+        paraPos,
+        end,
+        schema.nodes.math_block.create({ source: DEFAULT_MATH_BLOCK_SOURCE }),
+      );
+      tr.setSelection(NodeSelection.create(tr.doc, paraPos));
+      requestMathEditor(tr, paraPos);
+      break;
+    case 'math-inline':
+      tr.replaceWith(
+        paraPos,
+        end,
+        schema.nodes.paragraph.create(null, [
+          schema.nodes.math_inline.create({ source: DEFAULT_MATH_INLINE_SOURCE }),
+        ]),
+      );
+      tr.setSelection(NodeSelection.create(tr.doc, paraPos + 1));
+      requestMathEditor(tr, paraPos + 1);
       break;
     case 'table':
       tr.replaceWith(paraPos, end, [createTable(schema), freshParagraph()]);
@@ -201,6 +235,15 @@ export function buildBlockTransform(
   // reshape is empty (otherwise we would silently drop real text).
   if (deleteFrom !== $from.start() || deleteTo !== $from.start() + parent.content.size) {
     return null;
+  }
+  if (target === 'code' && hasNonTextInline(parent)) {
+    // Never reshape an attachment/image/math-bearing paragraph into a code
+    // block in place: keep the original block and insert the code block after
+    // it, with the caret inside.
+    const insertPos = $from.after($from.depth);
+    const tr = state.tr.insert(insertPos, schema.nodes.code_block.create());
+    tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos + 1), 1));
+    return tr;
   }
   const tr = state.tr.delete(deleteFrom, deleteTo);
   return shapeEmptyParagraph(tr, deleteFrom - 1, target, schema);

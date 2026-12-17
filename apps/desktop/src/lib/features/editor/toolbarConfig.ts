@@ -9,7 +9,7 @@ import type { Command } from 'prosemirror-state';
 import { undo, redo } from 'prosemirror-history';
 import type { IconName } from '../../design/icon/icons';
 import { editorSchema } from './schema';
-import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable, toggleCallout, insertDetails } from './commands/block';
+import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable, toggleCallout, insertDetails, insertMath } from './commands/block';
 import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode } from './commands/marks';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
 import { indentBlock, outdentBlock } from './commands/indent';
@@ -69,6 +69,7 @@ export const TOOLBAR_TOOL_WEIGHTS: Partial<Record<IconName, number>> = {
   table: 44,
   callout: 42,
   'details-toggle': 40,
+  math: 62,
   attachment: 30,
   hr: 20,
   comment: 76,
@@ -216,6 +217,12 @@ export function createToolbarGroups({
           active: () => getActive().callout === true,
         },
         { key: 'details-toggle', label: '折叠块', run: () => exec(insertDetails(editorSchema)) },
+        {
+          key: 'math',
+          label: '公式',
+          run: () => exec(insertMath(editorSchema)),
+          active: () => getActive().math === true,
+        },
         { key: 'hr', label: '分割线', run: () => exec(insertHr(editorSchema)) },
         { key: 'link', label: '链接 (Ctrl+K)', run: runLink, active: () => getActive().link === true },
         { key: 'attachment', label: '附件', run: pickAttachment },

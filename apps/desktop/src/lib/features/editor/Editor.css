@@ -488,7 +488,6 @@
     line-height: var(--line-tight);
   }
 
-.znote-surface li p {margin:0}
 .znote-surface a {
     color: var(--color-accent);
     text-decoration: underline;
@@ -532,9 +531,27 @@
   }
 
 /* Top-level lists share the same bottom rhythm as paragraphs and other
-   blocks (nested lists stay tight inside their parent item). */
+   blocks. */
 .znote-surface > ul, .znote-surface > ol {
     margin-block: 0 var(--space-3);
+  }
+
+/* Every block nested in a quote, list item, task item, callout or toggle
+   shares the same 12px vertical rhythm as top-level blocks; only the last
+   child drops its trailing margin so containers never gain a double tail. */
+.znote-surface blockquote > *,
+.znote-surface li > *,
+.znote-surface .znote-task-content > *,
+.znote-surface .znote-callout-content > *,
+.znote-surface .znote-details-content > * {
+    margin-block: 0 var(--space-3);
+  }
+.znote-surface blockquote > :last-child,
+.znote-surface li > :last-child,
+.znote-surface .znote-task-content > :last-child,
+.znote-surface .znote-callout-content > :last-child,
+.znote-surface .znote-details-content > :last-child {
+    margin-bottom: 0;
   }
 
 /* Blockquote content uses the same paragraph rhythm as body paragraphs. */
@@ -555,6 +572,7 @@
   }
 
 .znote-surface hr {
+    margin: 0 0 var(--space-3);
     border: 0;
     border-top: var(--border-width) solid var(--color-border);
   }
@@ -586,6 +604,10 @@
     border: var(--border-width) solid var(--color-border);
     text-align: left;
     overflow-wrap: anywhere;
+  }
+
+.znote-surface th p, .znote-surface td p {
+    margin: 0;
   }
 
 .znote-surface th {

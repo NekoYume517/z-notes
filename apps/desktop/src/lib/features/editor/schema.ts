@@ -224,6 +224,71 @@ const nodes: Record<string, NodeSpec> = {
     parseDOM: [{ tag: 'blockquote' }],
   },
 
+  /** Docmost inline LaTeX math (`$...$`); rendered by its node view. */
+  math_inline: {
+    inline: true,
+    group: 'inline',
+    atom: true,
+    selectable: true,
+    attrs: { source: { default: '' } },
+    toDOM: (node): DOMOutputSpec => [
+      'span',
+      {
+        class: 'znote-math-inline',
+        'data-source': String(node.attrs.source ?? ''),
+      },
+      String(node.attrs.source ?? ''),
+    ],
+    parseDOM: [
+      {
+        tag: 'span.znote-math-inline',
+        priority: 60,
+        getAttrs: (dom: HTMLElement) => ({
+          source: dom.getAttribute('data-source') ?? dom.textContent ?? '',
+        }),
+      },
+      {
+        tag: 'span[data-type="mathInline"]',
+        priority: 55,
+        getAttrs: (dom: HTMLElement) => ({
+          source: dom.getAttribute('data-source') ?? dom.textContent ?? '',
+        }),
+      },
+    ],
+  },
+
+  /** Docmost display LaTeX math (`$$...$$`); rendered by its node view. */
+  math_block: {
+    group: 'block',
+    atom: true,
+    selectable: true,
+    attrs: { source: { default: '' } },
+    toDOM: (node): DOMOutputSpec => [
+      'div',
+      {
+        class: 'znote-math-block',
+        'data-source': String(node.attrs.source ?? ''),
+      },
+      String(node.attrs.source ?? ''),
+    ],
+    parseDOM: [
+      {
+        tag: 'div.znote-math-block',
+        priority: 60,
+        getAttrs: (dom: HTMLElement) => ({
+          source: dom.getAttribute('data-source') ?? dom.textContent ?? '',
+        }),
+      },
+      {
+        tag: 'div[data-type="mathBlock"]',
+        priority: 55,
+        getAttrs: (dom: HTMLElement) => ({
+          source: dom.getAttribute('data-source') ?? dom.textContent ?? '',
+        }),
+      },
+    ],
+  },
+
   /** Docmost callout (`:::info … :::`): editable block container with a type. */
   callout: {
     attrs: { type: { default: 'info' } },

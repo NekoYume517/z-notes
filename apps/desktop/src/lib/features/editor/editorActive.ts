@@ -2,7 +2,7 @@
  * Active-mark snapshot helpers for the format toolbar, floating toolbar and
  * context menu. Pure reads over the current ProseMirror editor state.
  */
-import type { EditorState } from 'prosemirror-state';
+import { NodeSelection, type EditorState } from 'prosemirror-state';
 import { editorSchema } from './schema';
 import { isSelectionInLink } from './commands/marks';
 import { indentBlock, outdentBlock, selectionInsideList } from './commands/indent';
@@ -33,6 +33,8 @@ function headingActive(state: EditorState, level: number): boolean {
 }
 
 export function computeActiveState(state: EditorState): Record<string, boolean> {
+  const selected =
+    state.selection instanceof NodeSelection ? state.selection.node.type.name : '';
   return {
     bold: markActive(state, 'strong'),
     italic: markActive(state, 'em'),
@@ -45,6 +47,7 @@ export function computeActiveState(state: EditorState): Record<string, boolean> 
     blockquote: inNode(state, 'blockquote'),
     callout: inNode(state, 'callout'),
     details: inNode(state, 'details'),
+    math: selected === 'math_inline' || selected === 'math_block',
     bullet: inNode(state, 'bullet_list'),
     ordered: inNode(state, 'ordered_list'),
     task: inNode(state, 'task_list'),

@@ -60,6 +60,25 @@ describe('editor block rhythm', () => {
     ).toContain('margin-bottom: 0');
   });
 
+  it('uses one 12px block rhythm inside quotes, lists, callouts and toggles too', () => {
+    const nested = ruleBody(
+      String.raw`\.znote-surface\s+blockquote\s*>\s*\*,\s*\.znote-surface\s+li\s*>\s*\*,\s*\.znote-surface\s+\.znote-task-content\s*>\s*\*,\s*\.znote-surface\s+\.znote-callout-content\s*>\s*\*,\s*\.znote-surface\s+\.znote-details-content\s*>\s*\*`,
+    );
+    expect(nested).toContain('margin-block: 0 var(--space-3)');
+    const tail = ruleBody(
+      String.raw`\.znote-surface\s+\.znote-callout-content\s*>\s*:last-child,\s*\.znote-surface\s+\.znote-details-content\s*>\s*:last-child`,
+    );
+    expect(tail).toContain('margin-bottom: 0');
+    // Table cells keep their content tight; cell padding owns the spacing.
+    expect(ruleBody(String.raw`\.znote-surface\s+th\s+p,\s*\.znote-surface\s+td\s+p`)).toContain(
+      'margin: 0',
+    );
+    // Code blocks use the same relaxed line-height as the rest of the prose.
+    const codeCss = readFileSync(resolve(here, 'nodeviews/CodeBlock.css'), 'utf8');
+    expect(codeCss).not.toContain('line-height: 1.65');
+    expect(codeCss).toContain('line-height: var(--line-relaxed)');
+  });
+
   it('hides the in-editor presence rail so the meta-row chip owns online status', () => {
     expect(ruleBody(String.raw`\.znote-collab\s+\.remote-cursors\s+\.presence-rail`)).toContain(
       'display:none',

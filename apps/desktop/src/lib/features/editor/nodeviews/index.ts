@@ -14,6 +14,7 @@ import { createCalloutNodeView } from './callout';
 import { createCodeBlockNodeView } from './codeBlock';
 import { createDetailsNodeView } from './details';
 import { createImageNodeView } from './image';
+import { createMathBlockNodeView, createMathInlineNodeView } from './math';
 import { createTableNodeView, createTableRowNodeView } from './table';
 import { createTaskItemNodeView } from './taskItem';
 import type { NodeViewAssetOptions } from './assets';
@@ -45,6 +46,8 @@ export function createNodeViews(options: NodeViewOptions = {}): Record<string, N
     callout: createCalloutNodeView,
     details: createDetailsNodeView,
     image: (node, view, getPos) => createImageNodeView(node, view, getPos, options),
+    math_inline: createMathInlineNodeView,
+    math_block: createMathBlockNodeView,
     table: createTableNodeView,
     table_row: createTableRowNodeView,
   };
@@ -59,6 +62,8 @@ export {
   createCodeBlockNodeView,
   createDetailsNodeView,
   createImageNodeView,
+  createMathBlockNodeView,
+  createMathInlineNodeView,
   createTableNodeView,
   createTableRowNodeView,
   createTaskItemNodeView,

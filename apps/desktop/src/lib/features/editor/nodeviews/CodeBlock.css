@@ -15,7 +15,7 @@
   background: var(--color-surface);
   font-family: var(--font-mono);
   font-size: var(--text-sm);
-  line-height: 1.65;
+  line-height: var(--line-relaxed);
 }
 
 .znote-surface .znote-code-block.ProseMirror-selectednode {
@@ -131,7 +131,7 @@
   background: transparent;
   font-family: var(--font-mono);
   font-size: var(--text-sm);
-  line-height: 1.65;
+  line-height: var(--line-relaxed);
   tab-size: 2;
   white-space: pre;
 }

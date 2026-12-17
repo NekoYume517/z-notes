@@ -85,6 +85,7 @@ import { clipboardText, createClipboardParser } from './clipboard';
 import { codeHighlightPlugin } from './codeHighlight';
 import { codeEditingPlugin } from './codeEditingPlugin';
 import { detailsBehaviorPlugin } from './nodeviews/details';
+import { mathOpenPlugin } from './mathEditorOpen';
 import {
   createExternalLinkHrefTransaction,
   externalLinkAt,
@@ -1945,6 +1946,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         codeHighlightPlugin,
         codeEditingPlugin,
         detailsBehaviorPlugin,
+        mathOpenPlugin,
         history(),
         keymap(
           buildKeymap(editorSchema, {

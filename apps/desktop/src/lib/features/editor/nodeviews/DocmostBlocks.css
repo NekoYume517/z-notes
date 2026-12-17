@@ -161,7 +161,7 @@
 
 .znote-surface .znote-callout-content > * {
   max-inline-size: none;
-  margin-block: 0 var(--space-2);
+  margin-block: 0 var(--space-3);
 }
 
 .znote-surface .znote-callout-content > :last-child {
@@ -176,16 +176,16 @@
 }
 
 .znote-surface .znote-callout-content pre {
-  margin-block: 0;
+  margin-block: 0 var(--space-3);
 }
 
 .znote-surface .znote-callout-content blockquote {
-  margin: 0 0 var(--space-2);
+  margin: 0 0 var(--space-3);
 }
 
-.znote-surface .znote-callout-content ul,
-.znote-surface .znote-callout-content ol {
-  margin: 0;
+.znote-surface .znote-callout-content > ul,
+.znote-surface .znote-callout-content > ol {
+  margin-block: 0 var(--space-3);
 }
 
 /* -------------------------------------------------------------------------- */

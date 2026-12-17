@@ -194,6 +194,15 @@ export const ICONS = {
       'M9 10l3 3 3-3',
     ],
   },
+  math: {
+    paths: ['M18 5H6l6 7-6 7h12'],
+  },
+  'math-inline': {
+    paths: ['M17 6H7l5 6-5 6h10', 'M18 18h3'],
+  },
+  'math-block': {
+    paths: ['M4 5h16v14H4Z', 'M16 9H8l4 3-4 3h8'],
+  },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
 } as const satisfies Record<string, IconDefinition>;
 

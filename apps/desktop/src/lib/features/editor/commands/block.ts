@@ -7,7 +7,12 @@
  */
 import { setBlockType, wrapIn } from 'prosemirror-commands';
 import type { Node as PMNode, Schema } from 'prosemirror-model';
-import { TextSelection, type Command } from 'prosemirror-state';
+import { NodeSelection, TextSelection, type Command } from 'prosemirror-state';
+import {
+  DEFAULT_MATH_BLOCK_SOURCE,
+  DEFAULT_MATH_INLINE_SOURCE,
+} from '../latexCompletions';
+import { requestMathEditor } from '../mathEditorOpen';
 
 /** Turn the current block into a heading of the given level (1–6). */
 export function setHeading(schema: Schema, level: number): Command {
@@ -32,12 +37,52 @@ export function toggleBlockquote(schema: Schema): Command {
   return wrapIn(schema.nodes.blockquote);
 }
 
-/** Toggle the current block between a code block and a paragraph. */
+/**
+ * Whether a textblock contains inline atoms (attachment cards, images, math,
+ * hard breaks) that a `code_block` cannot hold (`content: text*`). Converting
+ * such a block in place would silently discard those nodes.
+ */
+export function hasNonTextInline(node: PMNode): boolean {
+  let atomic = false;
+  node.forEach((child) => {
+    if (!child.isText) atomic = true;
+  });
+  return atomic;
+}
+
+/**
+ * Toggle the current block between a code block and a paragraph.
+ *
+ * A paragraph/heading holding attachments, images or math cannot be reshaped
+ * into a `code_block` without losing those nodes, so when that happens the
+ * original block is left intact and a fresh code block is inserted right after
+ * it with the caret inside.
+ */
 export function toggleCodeBlock(schema: Schema): Command {
   return (state, dispatch) => {
-    const { $from } = state.selection;
+    const { $from, $to } = state.selection;
     if ($from.parent.type === schema.nodes.code_block) {
       return setBlockType(schema.nodes.paragraph)(state, dispatch);
+    }
+    const range = $from.blockRange($to);
+    let atomic = $from.parent.isTextblock && hasNonTextInline($from.parent);
+    if (!atomic && range) {
+      state.doc.nodesBetween(range.start, range.end, (node) => {
+        if (node.isTextblock && hasNonTextInline(node)) {
+          atomic = true;
+          return false;
+        }
+        return true;
+      });
+    }
+    if (atomic) {
+      if (dispatch) {
+        const insertPos = range ? range.end : $from.after($from.depth);
+        const tr = state.tr.insert(insertPos, schema.nodes.code_block.create());
+        tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos + 1), 1));
+        dispatch(tr.scrollIntoView());
+      }
+      return true;
     }
     return setBlockType(schema.nodes.code_block)(state, dispatch);
   };
@@ -149,6 +194,95 @@ export function insertDetails(schema: Schema): Command {
       dispatch(tr.scrollIntoView());
     }
     return true;
+  };
+}
+
+/**
+ * Insert a display LaTeX formula. On an empty paragraph the paragraph is
+ * replaced; elsewhere a fresh math block is inserted after the current block.
+ * The new node is selected (NodeSelection), which opens its live editor.
+ */
+export function insertMathBlock(
+  schema: Schema,
+  source = DEFAULT_MATH_BLOCK_SOURCE,
+): Command {
+  return (state, dispatch) => {
+    const { selection } = state;
+    const { $from } = selection;
+    if ($from.parent.type === schema.nodes.code_block) return false;
+    const node = schema.nodes.math_block.create({ source });
+    if (dispatch) {
+      const tr = state.tr;
+      if (
+        selection.empty &&
+        $from.parent.type === schema.nodes.paragraph &&
+        $from.parent.content.size === 0
+      ) {
+        const pos = $from.before($from.depth);
+        tr.replaceWith(pos, pos + $from.parent.nodeSize, node);
+        tr.setSelection(NodeSelection.create(tr.doc, pos));
+        requestMathEditor(tr, pos);
+      } else {
+        const pos = $from.after($from.depth);
+        tr.insert(pos, node);
+        tr.setSelection(NodeSelection.create(tr.doc, pos));
+        requestMathEditor(tr, pos);
+      }
+      dispatch(tr.scrollIntoView());
+    }
+    return true;
+  };
+}
+
+/**
+ * Insert an inline LaTeX formula. A non-empty single-block selection becomes
+ * its LaTeX source; otherwise the default template is inserted at the caret.
+ */
+export function insertMathInline(
+  schema: Schema,
+  source = DEFAULT_MATH_INLINE_SOURCE,
+): Command {
+  return (state, dispatch) => {
+    const { selection } = state;
+    const { $from, $to } = selection;
+    if ($from.parent.type === schema.nodes.code_block) return false;
+    if (!$from.sameParent($to)) return false;
+    const chosen =
+      !selection.empty
+        ? state.doc.textBetween(selection.from, selection.to, ' ').trim() ||
+          DEFAULT_MATH_INLINE_SOURCE
+        : source;
+    const node = schema.nodes.math_inline.create({ source: chosen });
+    if (dispatch) {
+      let pos: number;
+      const tr = state.tr;
+      if (!selection.empty) {
+        pos = selection.from;
+        tr.replaceWith(selection.from, selection.to, node);
+      } else {
+        pos = selection.from;
+        tr.insert(pos, node);
+      }
+      tr.setSelection(NodeSelection.create(tr.doc, pos));
+      requestMathEditor(tr, pos);
+      dispatch(tr.scrollIntoView());
+    }
+    return true;
+  };
+}
+
+/** Toolbar formula action: selected text → inline formula, otherwise block. */
+export function insertMath(schema: Schema): Command {
+  return (state, dispatch, view) => {
+    const { selection } = state;
+    if (
+      !selection.empty &&
+      selection.$from.sameParent(selection.$to) &&
+      selection.$from.parent.type !== schema.nodes.code_block
+    ) {
+      return insertMathInline(schema)(state, dispatch, view);
+    }
+    return insertMathBlock(schema)(state, dispatch, view);
   };
 }
 

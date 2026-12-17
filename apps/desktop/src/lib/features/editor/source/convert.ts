@@ -173,6 +173,8 @@ function toMdInline(node: PMNode): PMNode[] {
       return [mdSchema.nodes.image.create(filterAttrs(mdSchema.nodes.image.spec, node.attrs))];
     case 'attachment':
       return [mdSchema.nodes.attachment.create(filterAttrs(mdSchema.nodes.attachment.spec, node.attrs))];
+    case 'math_inline':
+      return [mdSchema.nodes.math_inline.create({ source: String(node.attrs.source ?? '') })];
     default:
       return [];
   }
@@ -242,6 +244,8 @@ function toMdBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
       return [taskListToMd(node, issues)];
     case 'code_block':
       return [codeBlockToMd(node)];
+    case 'math_block':
+      return [mdSchema.nodes.math_block.create({ source: String(node.attrs.source ?? '') })];
     case 'hr':
       return [mdSchema.nodes.hr.create()];
     case 'table':
@@ -613,6 +617,10 @@ function toEditorInline(node: PMNode, issues: SourceIssue[]): PMNode[] {
           filterAttrs(editorSchema.nodes.attachment.spec, node.attrs),
         ),
       ];
+    case 'math_inline':
+      return [
+        editorSchema.nodes.math_inline.create({ source: String(node.attrs.source ?? '') }),
+      ];
     default: {
       issues.push({ kind: 'unknown_node', name: node.type.name, text: node.textContent });
       return node.textContent.length > 0 ? [editorSchema.text(node.textContent)] : [];
@@ -725,6 +733,10 @@ function toEditorBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
           { params: String(node.attrs.params ?? '') },
           editorInlineCode(node),
         ),
+      ];
+    case 'math_block':
+      return [
+        editorSchema.nodes.math_block.create({ source: String(node.attrs.source ?? '') }),
       ];
     case 'hr':
       return [editorSchema.nodes.hr.create()];

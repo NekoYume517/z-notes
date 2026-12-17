@@ -61,7 +61,7 @@ describe('buildEditorContextMenu', () => {
       ['bold', 'italic', 'strike', 'code'],
       ['codeblock', 'quote', 'callout', 'details'],
       ['ordered', 'bullet', 'task', 'outdent', 'indent'],
-      ['table', 'hr', 'link', 'attachment'],
+      ['table', 'math-inline', 'math-block', 'hr', 'link', 'attachment'],
     ]);
     // Mixed layout: headings, marks and lists are icon rows; edit, block and
     // insert are regular vertical menu lists.
@@ -77,7 +77,7 @@ describe('buildEditorContextMenu', () => {
 
   it('gives every row a label and an icon from the shared icon set', () => {
     const items = flat();
-    expect(items).toHaveLength(22);
+    expect(items).toHaveLength(24);
     for (const item of items) {
       expect(item.label.length).toBeGreaterThan(0);
       expect(item.icon.length).toBeGreaterThan(0);
@@ -89,6 +89,8 @@ describe('buildEditorContextMenu', () => {
     expect(byId.get('callout')?.icon).toBe('callout');
     expect(byId.get('details')?.icon).toBe('details-toggle');
     expect(byId.get('attachment')?.icon).toBe('attachment');
+    expect(byId.get('math-inline')?.icon).toBe('math-inline');
+    expect(byId.get('math-block')?.icon).toBe('math-block');
     expect(byId.get('outdent')?.icon).toBe('outdent');
     expect(byId.get('indent')?.icon).toBe('indent');
     expect(byId.get('link')?.label).toBe('链接…');

@@ -36,7 +36,7 @@
  * becomes an `attachment` node (see `./attachment-markdown`). The instance is
  * configured to keep destinations verbatim so CJK / spaced hrefs round-trip.
  */
-import MarkdownIt, { type Token } from 'markdown-it';
+import MarkdownIt, { type StateInline, type Token } from 'markdown-it';
 import { Schema, type Mark, type Node as PMNode, type NodeSpec, type MarkSpec } from 'prosemirror-model';
 
 import { isAttachmentHref, mimeFromTitle, stripWidthRef, unescapeLinkText } from './attachment-markdown';
@@ -189,6 +189,23 @@ const nodes: Record<string, NodeSpec> = {
     },
   },
 
+  /** Docmost inline LaTeX math (`$...$`). Stored as an atom with its source. */
+  math_inline: {
+    inline: true,
+    group: 'inline',
+    atom: true,
+    attrs: { source: { default: '' } },
+  },
+
+  /** Docmost display LaTeX math (`$$
+...
+$$`). */
+  math_block: {
+    attrs: { source: { default: '' }, blankBefore },
+    group: 'block',
+    atom: true,
+  },
+
   /** Raw HTML block captured verbatim from markdown-it `html_block`. */
   html_block: { attrs: { value: { default: '' }, blankBefore }, group: 'block', atom: true },
 
@@ -225,6 +242,50 @@ const md = new MarkdownIt({
 // only has to escape what the parser cannot read back otherwise.
 md.normalizeLink = (url: string): string => url;
 md.normalizeLinkText = (text: string): string => text;
+
+/**
+ * Inline LaTeX math rule, matching Docmost's `$...$` export grammar:
+ * opening `$` may not be followed by whitespace, closing `$` may not be
+ * preceded by whitespace, and the closing `$` may not be followed by a digit.
+ * It never spans a newline, and code spans were already consumed by the
+ * backtick rule before reaching this position.
+ */
+function mathInlineRule(state: StateInline, silent: boolean): boolean {
+  const src = state.src;
+  const start = state.pos;
+  if (src.charCodeAt(start) !== 0x24) return false;
+  const next = src[start + 1];
+  if (next === undefined || next === '$' || /\s/.test(next)) return false;
+  let end = start + 1;
+  while ((end = src.indexOf('$', end)) !== -1) {
+    if (src[end - 1] === '\\') {
+      end += 1;
+      continue;
+    }
+    const content = src.slice(start + 1, end);
+    if (content.includes('\n')) return false;
+    if (end === start + 1 || /\s/.test(src[end - 1])) {
+      end += 1;
+      continue;
+    }
+    if (/[0-9]/.test(src[end + 1] ?? '')) {
+      end += 1;
+      continue;
+    }
+    if (!silent) {
+      const token = state.push('math_inline', 'math', 0);
+      token.content = content;
+      token.markup = '$';
+    }
+    state.pos = end + 1;
+    return true;
+  }
+  return false;
+}
+
+// `escape` runs first, so `\$` is consumed as an escaped literal dollar and
+// never opens math. Code spans are handled by the backtick rule.
+md.inline.ruler.after('escape', 'math_inline', mathInlineRule);
 
 /* -------------------------------------------------------------------------- */
 /* Token helpers                                                               */
@@ -541,7 +602,8 @@ function maskFootnoteDefinitions(lines: string[]): {
  */
 type MaskedSpecialBlock =
   | { kind: 'callout'; type: string; body: string }
-  | { kind: 'details'; open: boolean; summary: string; body: string };
+  | { kind: 'details'; open: boolean; summary: string; body: string }
+  | { kind: 'math_block'; source: string };
 
 interface SpecialBlockMask {
   lines: string[];
@@ -625,6 +687,44 @@ function maskSpecialBlocks(lines: string[]): SpecialBlockMask {
       fence = openedFence;
       i += 1;
       continue;
+    }
+
+    // Display math: canonical Docmost form is a `$$` opener line, body lines
+    // and a `$$` closing line; a single-line `$$...$$` is accepted as well.
+    const mathOpen = /^( {0,3})\$\$(?!\$)(.*)$/.exec(line);
+    if (mathOpen) {
+      const indent = mathOpen[1];
+      const rest = mathOpen[2];
+      const single = /^(.*?)\$\$[ \t]*$/.exec(rest);
+      if (single && single[1].trim() !== '') {
+        byLine.set(i, { kind: 'math_block', source: single[1].trim() });
+        endByLine.set(i, i + 1);
+        out[i] = `${indent}<!--ZNOTESSPECIAL${byLine.size - 1}Z-->`;
+        i += 1;
+        continue;
+      }
+      if (single === null) {
+        const inner: string[] = [];
+        if (rest.trim() !== '') inner.push(rest);
+        let end = -1;
+        for (let j = i + 1; j < lines.length; j += 1) {
+          const closing = /^(.*?)\$\$[ \t]*$/.exec(lines[j]);
+          if (closing) {
+            if (closing[1].trim() !== '') inner.push(closing[1]);
+            end = j;
+            break;
+          }
+          inner.push(lines[j]);
+        }
+        if (end !== -1) {
+          byLine.set(i, { kind: 'math_block', source: inner.join('\n').trim() });
+          endByLine.set(i, end + 1);
+          out[i] = `${indent}<!--ZNOTESSPECIAL${byLine.size - 1}Z-->`;
+          for (let k = i + 1; k <= end; k += 1) out[k] = '';
+          i = end + 1;
+          continue;
+        }
+      }
     }
 
     const callout = calloutOpenAt(line);
@@ -752,6 +852,9 @@ function parseMarkdownBody(source: string): PMNode[] {
 }
 
 function specialBlockNode(block: MaskedSpecialBlock, blankBefore: boolean): PMNode {
+  if (block.kind === 'math_block') {
+    return mdSchema.nodes.math_block.create({ source: block.source, blankBefore });
+  }
   if (block.kind === 'callout') {
     return mdSchema.nodes.callout.create(
       { type: block.type, blankBefore },
@@ -858,6 +961,9 @@ function convertInline(children: Token[] | null): PMNode[] {
         if (start) replacePlainLinkWithAttachment(out, start.index, start.mark);
         break;
       }
+      case 'math_inline':
+        out.push(mdSchema.nodes.math_inline.create({ source: token.content }));
+        break;
       case 'image':
         out.push(
           mdSchema.nodes.image.create({

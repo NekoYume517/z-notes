@@ -197,7 +197,7 @@ describe('editor context menu', () => {
     expect(menu?.getAttribute('aria-label')).toBe('编辑菜单');
     expect(menu?.style.left).toBe('40px');
     expect(menu?.style.top).toBe('60px');
-    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(22);
+    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(24);
     expect(document.activeElement).toBe(menu);
     expect(menu?.querySelectorAll('[role="group"]')[0]?.getAttribute('aria-label')).toBe('编辑');
   });
@@ -293,7 +293,7 @@ describe('editor context menu', () => {
       'list',
     ]);
     expect(groups.map((group) => group.querySelectorAll('[data-context-command]').length)).toEqual([
-      2, 3, 4, 4, 5, 4,
+      2, 3, 4, 4, 5, 6,
     ]);
 
     const rowGroups = groups.filter((group) => group.getAttribute('data-layout') === 'row');
@@ -340,7 +340,7 @@ describe('editor context menu', () => {
       );
     expect(labelsOf('编辑')).toEqual(['撤销', '重做']);
     expect(labelsOf('块')).toEqual(['代码块', '引用', '提示框', '折叠块']);
-    expect(labelsOf('插入')).toEqual(['表格', '分割线', '链接…', '附件']);
+    expect(labelsOf('插入')).toEqual(['表格', '行内公式', '公式块', '分割线', '链接…', '附件']);
     for (const group of listGroups) {
       expect(group.querySelector('.znote-context-menu-cell')).toBeNull();
       for (const button of Array.from(group.querySelectorAll<HTMLButtonElement>('button'))) {

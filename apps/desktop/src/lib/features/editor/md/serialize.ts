@@ -304,6 +304,11 @@ function serializeInline(node: PMNode): string {
     out += renderLinkMarkdown(attachmentOf(attachmentNode, 'href'));
   };
 
+  const serializeMathInline = (mathNode: PMNode): void => {
+    closeFrom(0);
+    out += `$${String(mathNode.attrs.source ?? '')}$`;
+  };
+
   node.forEach((child) => {
     if (child.isText) {
       serializeText(child);
@@ -316,6 +321,8 @@ function serializeInline(node: PMNode): string {
       serializeImage(child);
     } else if (child.type.name === 'attachment') {
       serializeAttachment(child);
+    } else if (child.type.name === 'math_inline') {
+      serializeMathInline(child);
     } else {
       closeFrom(0);
     }
@@ -466,6 +473,8 @@ ${body}
       const fence = adaptiveFence(String(node.attrs.fence ?? '```'), content);
       return `${fence}${params}\n${content}${fence}`;
     }
+    case 'math_block':
+      return `$$\n${String(node.attrs.source ?? '')}\n$$`;
     case 'hr':
       return '---';
     // Verbatim, byte-for-byte: no escaping, no trailing-whitespace trimming.

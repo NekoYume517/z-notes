@@ -1,0 +1,289 @@
+/* LaTeX math nodes + floating editor + completion popup. All colours come
+   from the design tokens so light/dark themes stay in sync. */
+
+.znote-surface .znote-math-inline {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  margin: 0 1px;
+  padding: 0 3px;
+  border-radius: var(--radius-sm);
+  vertical-align: middle;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.znote-surface .znote-math-inline:hover,
+.znote-surface .znote-math-block:hover {
+  background: var(--color-surface-muted);
+}
+
+.znote-surface .znote-math-inline:focus-visible,
+.znote-surface .znote-math-block:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.znote-surface .znote-math-inline .znote-math-render {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.znote-surface .znote-math-block {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-inline-size: var(--reading-width);
+  min-width: 0;
+  margin: 0 0 var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  overflow-x: auto;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.znote-surface .znote-math-block:hover {
+  border-color: var(--color-border-strong);
+}
+
+.znote-surface .znote-math-block .znote-math-render {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+  min-height: 38px;
+  align-items: center;
+  overflow-x: auto;
+}
+
+.znote-surface .znote-math-render .katex-display {
+  margin: 0;
+}
+
+.znote-surface .znote-math-placeholder {
+  color: var(--color-text-subtle);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+}
+
+.znote-surface .znote-math-render.znote-math-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-width: 100%;
+  color: var(--color-danger);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.znote-math-error-source {
+  color: var(--color-text);
+  font-family: var(--font-mono);
+}
+
+.znote-math-error-message {
+  color: var(--color-danger);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+}
+
+/* Floating math editor (mounted on document.body so the card never clips it). */
+.znote-math-editor {
+  position: fixed;
+  z-index: var(--z-modal);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  box-sizing: border-box;
+  width: min(420px, calc(100vw - 16px));
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-lg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  outline: none;
+  animation: math-editor-in var(--duration-fast) var(--ease-standard);
+}
+
+@keyframes math-editor-in {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+.znote-math-editor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.znote-math-editor-title {
+  font-weight: var(--weight-semibold);
+  color: var(--color-text);
+}
+
+.znote-math-editor-kind {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.znote-math-editor-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 32px;
+  padding: var(--space-2);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: var(--line-normal);
+  outline: none;
+  resize: vertical;
+}
+
+.znote-math-editor-input::placeholder {
+  color: var(--color-text-muted);
+}
+
+.znote-math-editor-input:focus {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 var(--focus-ring-width) var(--color-focus-ring);
+}
+
+.znote-math-editor-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  max-height: 180px;
+  padding: var(--space-2);
+  overflow: auto;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+  font-size: var(--text-lg);
+}
+
+.znote-math-editor-preview .katex-display {
+  margin: 0;
+}
+
+.znote-math-editor-preview.znote-math-error {
+  align-items: flex-start;
+  justify-content: flex-start;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--color-danger);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.znote-math-editor-footer {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--line-normal);
+}
+
+/* Completion popup. */
+.znote-math-completions {
+  position: fixed;
+  z-index: var(--z-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 16px));
+  max-height: min(240px, calc(100vh - 16px));
+  overflow-y: auto;
+  padding: 6px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  animation: math-editor-in var(--duration-fast) var(--ease-standard);
+}
+
+.znote-math-completion {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.znote-math-completion:hover,
+.znote-math-completion.active {
+  background: var(--color-surface-muted);
+}
+
+.znote-math-completion.active .znote-math-completion-label {
+  font-weight: var(--weight-semibold);
+}
+
+.znote-math-completion-label {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.znote-math-completion-detail {
+  flex: none;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .znote-math-editor,
+  .znote-math-completions {
+    animation: none;
+  }
+
+  .znote-math-inline,
+  .znote-math-block {
+    transition: none;
+  }
+}

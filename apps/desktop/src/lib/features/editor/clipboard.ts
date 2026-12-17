@@ -218,6 +218,10 @@ export function clipboardText(slice: Slice): string {
         return String(
           leaf.attrs.filename || leaf.attrs.caption || leaf.attrs.href || '',
         );
+      case 'math_inline':
+        return `$${String(leaf.attrs.source ?? '')}$`;
+      case 'math_block':
+        return `$$\n${String(leaf.attrs.source ?? '')}\n$$`;
       case 'html_block':
         return String(leaf.attrs.value ?? '');
       default:
