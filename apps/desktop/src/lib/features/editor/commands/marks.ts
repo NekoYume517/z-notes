@@ -41,7 +41,7 @@ function linkRunAround($pos: ResolvedPos, mark: Mark): { from: number; to: numbe
 
   const carries = (index: number): boolean => {
     const child = parent.child(index);
-    return child.isText && mark.isInSet(child.marks) != null;
+    return child.isText && child.marks.some((item) => item.eq(mark));
   };
 
   // At a child boundary `$pos.index` points after the cursor; prefer the text
@@ -92,6 +92,55 @@ export function isSelectionInLink(state: EditorState, schema: Schema): boolean {
   const { empty, $from } = state.selection;
   if (!empty) return false;
   return schema.marks.link.isInSet($from.marks()) != null;
+}
+
+export interface LinkAtSelection {
+  from: number;
+  to: number;
+  href: string;
+  title: string | null;
+  text: string;
+}
+
+/**
+ * The link under the caret or selection: a collapsed caret expands to the
+ * whole linked run; a non-empty selection is returned when it carries a link
+ * mark throughout. `null` outside links.
+ */
+export function linkAtSelection(state: EditorState, schema: Schema): LinkAtSelection | null {
+  const type = schema.marks.link;
+  const { from, to, empty, $from } = state.selection;
+  if (empty) {
+    const mark = type.isInSet($from.marks());
+    if (!mark) return null;
+    const run = linkRunAround($from, mark);
+    if (!run) return null;
+    return {
+      from: run.from,
+      to: run.to,
+      href: String(mark.attrs.href ?? ''),
+      title: mark.attrs.title == null ? null : String(mark.attrs.title),
+      text: state.doc.textBetween(run.from, run.to, ' '),
+    };
+  }
+  if (!state.doc.rangeHasMark(from, to, type)) return null;
+  let mark: Mark | null = null;
+  state.doc.nodesBetween(from, to, (node) => {
+    if (mark) return false;
+    if (node.isText) mark = type.isInSet(node.marks) ?? null;
+    return !mark;
+  });
+  if (!mark) {
+    mark = type.isInSet($from.marks()) ?? null;
+  }
+  if (!mark) return null;
+  return {
+    from,
+    to,
+    href: String(mark.attrs.href ?? ''),
+    title: mark.attrs.title == null ? null : String(mark.attrs.title),
+    text: state.doc.textBetween(from, to, ' '),
+  };
 }
 
 /**

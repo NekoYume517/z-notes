@@ -197,7 +197,7 @@ describe('editor context menu', () => {
     expect(menu?.getAttribute('aria-label')).toBe('编辑菜单');
     expect(menu?.style.left).toBe('40px');
     expect(menu?.style.top).toBe('60px');
-    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(27);
+    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(31);
     expect(document.activeElement).toBe(menu);
     expect(menu?.querySelectorAll('[role="group"]')[0]?.getAttribute('aria-label')).toBe('编辑');
   });
@@ -295,7 +295,7 @@ describe('editor context menu', () => {
       'list',
     ]);
     expect(groups.map((group) => group.querySelectorAll('[data-context-command]').length)).toEqual([
-      2, 3, 4, 3, 4, 5, 6,
+      2, 7, 4, 3, 4, 5, 6,
     ]);
 
     const rowGroups = groups.filter((group) => group.getAttribute('data-layout') === 'row');
@@ -417,9 +417,9 @@ describe('editor context menu', () => {
 
     // Keyboard navigation inside the horizontal rows moves the highlight and shows the new name too.
     pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('italic');
+    expect(activeCommand(menu)).toBe('strike');
     tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
-    expect(tip?.textContent).toBe('斜体');
+    expect(tip?.textContent).toBe('删除线');
 
     flushSync(() => {
       menu.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
@@ -465,10 +465,11 @@ describe('editor context menu', () => {
     pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('redo');
     pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('paragraph');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('正文');
+    pressMenuKey(menu, 'ArrowRight');
     expect(activeCommand(menu)).toBe('h1');
     expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('标题 1');
-    pressMenuKey(menu, 'ArrowRight');
-    expect(activeCommand(menu)).toBe('h2');
     // Dropping from the heading row keeps the column in the mark row.
     pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('italic');
@@ -505,7 +506,8 @@ describe('editor context menu', () => {
     openMenuAt(h, 40, 40);
     let menu = menuOf(h)!;
     pressMenuKey(menu, 'ArrowDown'); // redo
-    pressMenuKey(menu, 'ArrowDown'); // h1
+    pressMenuKey(menu, 'ArrowDown'); // paragraph
+    pressMenuKey(menu, 'ArrowRight'); // h1
     pressMenuKey(menu, 'Enter');
     expect(menuOf(h)).toBeNull();
     expect(h.surface.querySelector('h1')?.textContent).toBe('hello');
@@ -516,6 +518,7 @@ describe('editor context menu', () => {
     menu = menuOf(h2)!;
     pressMenuKey(menu, 'ArrowDown');
     pressMenuKey(menu, 'ArrowDown');
+    pressMenuKey(menu, 'ArrowRight');
     pressMenuKey(menu, ' ');
     expect(menuOf(h2)).toBeNull();
     expect(h2.surface.querySelector('h1')?.textContent).toBe('world');
@@ -705,7 +708,7 @@ describe('editor context menu table commands', () => {
         ?.classList.contains('danger'),
     ).toBe(true);
     const tableButtons = Array.from(groups[0].querySelectorAll<HTMLButtonElement>('button'));
-    expect(tableButtons).toHaveLength(7);
+    expect(tableButtons).toHaveLength(8);
     for (const button of tableButtons) {
       expect(button.textContent?.trim()).toBe('');
       expect(button.querySelector('svg')).not.toBeNull();

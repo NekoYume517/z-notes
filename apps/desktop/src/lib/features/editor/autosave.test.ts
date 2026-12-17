@@ -14,12 +14,16 @@ import {
   conflictRemoteVersion,
   createAutosave,
   createTauriAutosaveBackend,
+  draftDisplayTitle,
+  draftNoteAvailable,
   draftRecoveryPrompt,
+  draftSavedAtLabel,
   initialSaveState,
   isAutosaveConflict,
   isSavePending,
   pendingRecoveryDrafts,
   reduceSaveState,
+  saveIndicatorFor,
   saveStatusLabel,
   type AutosaveBackend,
   type AutosaveOptions,
@@ -728,6 +732,40 @@ describe('startup recovery', () => {
       newer_than_note: true,
     });
     expect(orphan).toContain('#4');
+  });
+
+  it('labels the persistent save-status chip for every state', () => {
+    const base = initialSaveState('v1');
+    expect(saveIndicatorFor(base)).toEqual({ label: '已保存', state: 'saved' });
+    expect(saveIndicatorFor({ ...base, revision: 1 })).toEqual({ label: '待保存', state: 'pending' });
+    expect(saveIndicatorFor({ ...base, status: 'saving' })).toEqual({
+      label: '保存中…',
+      state: 'saving',
+    });
+    expect(saveIndicatorFor({ ...base, status: 'saved' })).toEqual({ label: '已保存', state: 'saved' });
+    expect(saveIndicatorFor({ ...base, status: 'error', error: 'x' })).toEqual({
+      label: '保存失败',
+      state: 'error',
+    });
+    expect(
+      saveIndicatorFor({
+        ...base,
+        status: 'conflict',
+        conflict: { expectedVersion: 'v1', remoteVersion: null, localContent: 'a' },
+      }),
+    ).toEqual({ label: '内容冲突', state: 'conflict' });
+  });
+
+  it('formats draft rows and detects vanished notes', () => {
+    expect(draftDisplayTitle({ note_id: 7, title: '  周报  ' })).toBe('周报');
+    expect(draftDisplayTitle({ note_id: 7, title: '   ' })).toBe('笔记 #7');
+    expect(draftNoteAvailable({ note_mtime: '2026-12-10T10:00:00.000Z' })).toBe(true);
+    expect(draftNoteAvailable({ note_mtime: null })).toBe(false);
+    expect(draftNoteAvailable({})).toBe(false);
+
+    const local = new Date(2026, 11, 10, 9, 5, 0);
+    expect(draftSavedAtLabel(local.toISOString())).toBe('2026-12-10 09:05');
+    expect(draftSavedAtLabel('not-a-date')).toBe('not-a-date');
   });
 });
 

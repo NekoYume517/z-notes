@@ -30,13 +30,15 @@ import { splitListItem } from 'prosemirror-schema-list';
 import type { Schema } from 'prosemirror-model';
 import type { Command } from 'prosemirror-state';
 
-import { setHeading, toggleBlockquote, toggleCodeBlock } from './block';
+import { setHeading, setParagraph, toggleBlockquote, toggleCodeBlock } from './block';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './lists';
 import { indentBlock, outdentBlock } from './indent';
-import { toggleBold, toggleItalic, toggleStrike, toggleLink } from './marks';
+import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode, toggleLink } from './marks';
 import { insertHardBreak } from './hardBreak';
 import { toggleTaskChecked } from './task';
 import { setTableValignCommand, setTextAlignmentCommand } from './align';
+import { goToNextCell, goToPrevCell } from './table';
+import { moveBlockDown, moveBlockUp } from '../blockOps';
 
 /** Try each command in order; the first that returns true wins. */
 function first(cmds: Command[]): Command {
@@ -57,6 +59,9 @@ export const REQUIRED_KEYMAP_KEYS = [
   'Mod-i',
   'Mod-u',
   'Mod-k',
+  'Mod-e',
+  'Mod-f',
+  'Mod-h',
   'Mod-Shift-1',
   'Mod-Shift-2',
   'Mod-Shift-3',
@@ -66,8 +71,17 @@ export const REQUIRED_KEYMAP_KEYS = [
   'Mod-Shift-7',
   'Mod-Shift-8',
   'Mod-Shift-9',
+  'Mod-Alt-0',
+  'Mod-Alt-1',
+  'Mod-Alt-2',
+  'Mod-Alt-3',
+  'Mod-Alt-4',
+  'Mod-Alt-5',
+  'Mod-Alt-6',
   'Tab',
   'Shift-Tab',
+  'Alt-ArrowUp',
+  'Alt-ArrowDown',
   'Mod-[',
   'Mod-]',
   'Mod-Enter',
@@ -83,6 +97,19 @@ export const REQUIRED_KEYMAP_KEYS = [
 export interface KeymapHandlers {
   /** Ctrl/Cmd-K outside a link: open the editor's insert-link prompt. */
   onInsertLink?: () => void;
+  /** Ctrl/Cmd-F: open the in-editor find bar. */
+  onFind?: () => void;
+  /** Ctrl/Cmd-H: open the in-editor find/replace bar. */
+  onReplace?: () => void;
+}
+
+/** A key that delegates to a host callback and prevents the browser default. */
+function hostKey(open?: () => void): Command {
+  return (_state, dispatch) => {
+    if (!dispatch || !open) return false;
+    open();
+    return true;
+  };
 }
 
 export function buildKeymap(
@@ -95,20 +122,36 @@ export function buildKeymap(
     // Ctrl+U is offered as the strikethrough accelerator (the schema models
     // `strike`, not underline).
     'Mod-u': toggleStrike(schema),
+    // Ctrl/Cmd-E toggles inline code (standard editors' shortcut).
+    'Mod-e': toggleInlineCode(schema),
     'Mod-k': toggleLink(schema, handlers.onInsertLink),
+    // Document find / replace (prevent the browser's own find bar).
+    'Mod-f': hostKey(handlers.onFind),
+    'Mod-h': hostKey(handlers.onReplace),
     'Mod-Shift-1': setHeading(schema, 1),
     'Mod-Shift-2': setHeading(schema, 2),
     'Mod-Shift-3': setHeading(schema, 3),
     'Mod-Shift-4': setHeading(schema, 4),
     'Mod-Shift-5': setHeading(schema, 5),
     'Mod-Shift-6': setHeading(schema, 6),
+    // Ctrl/Cmd+Alt+0..6: paragraph / heading level (Word-style shortcut).
+    'Mod-Alt-0': setParagraph(schema),
+    'Mod-Alt-1': setHeading(schema, 1),
+    'Mod-Alt-2': setHeading(schema, 2),
+    'Mod-Alt-3': setHeading(schema, 3),
+    'Mod-Alt-4': setHeading(schema, 4),
+    'Mod-Alt-5': setHeading(schema, 5),
+    'Mod-Alt-6': setHeading(schema, 6),
     'Mod-Shift-7': toggleOrderedList(schema),
     'Mod-Shift-8': toggleBulletList(schema),
     'Mod-Shift-9': toggleTaskList(schema),
     'Mod-Shift-b': toggleBlockquote(schema),
     'Mod-Shift-c': toggleCodeBlock(schema),
-    Tab: indentBlock(schema),
-    'Shift-Tab': outdentBlock(schema),
+    // Tab indents list items first; inside a table it walks the cells instead.
+    Tab: first([indentBlock(schema), goToNextCell(schema)]),
+    'Shift-Tab': first([outdentBlock(schema), goToPrevCell(schema)]),
+    'Alt-ArrowUp': moveBlockUp(),
+    'Alt-ArrowDown': moveBlockDown(),
     // Ctrl+[ is the left/outdent shortcut, Ctrl+] the right/indent shortcut.
     // Both act on list items only; outside a list they decline so the browser
     // keeps its usual focus / Tab behaviour.

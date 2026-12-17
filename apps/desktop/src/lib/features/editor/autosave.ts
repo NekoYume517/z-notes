@@ -240,6 +240,33 @@ export function saveStatusLabel(state: SaveState): string {
   }
 }
 
+/** Tone used by the persistent save-status chip in the editor meta row. */
+export type SaveIndicatorTone = 'saved' | 'saving' | 'pending' | 'error' | 'conflict';
+
+/** Text + tone for the editor's persistent save-status chip. */
+export interface SaveIndicator {
+  label: string;
+  state: SaveIndicatorTone;
+}
+
+/**
+ * Status chip shown next to the note meta line.
+ *
+ * Unlike [`saveStatusLabel`] (whose clean idle state reads "就绪" for legacy
+ * callers), a freshly loaded note is already on disk, so the chip says
+ * "已保存" instead of showing an ambiguous idle label. A loaded note that has
+ * not been saved during this session still reads as saved; edits flip it to
+ * "待保存", an in-flight write to "保存中…", and failures/conflicts surface
+ * through the error tone while the existing banners keep the actions.
+ */
+export function saveIndicatorFor(state: SaveState): SaveIndicator {
+  if (state.status === 'conflict') return { label: '内容冲突', state: 'conflict' };
+  if (state.status === 'error') return { label: '保存失败', state: 'error' };
+  if (state.status === 'saving') return { label: '保存中…', state: 'saving' };
+  if (isSavePending(state)) return { label: '待保存', state: 'pending' };
+  return { label: '已保存', state: 'saved' };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Conflict errors                                                             */
 /* -------------------------------------------------------------------------- */
@@ -756,4 +783,37 @@ export function pendingRecoveryDrafts<T extends DraftLike>(drafts: readonly T[])
 export function draftRecoveryPrompt(draft: DraftLike): string {
   const title = draft.title.trim().length > 0 ? draft.title : `笔记 #${draft.note_id}`;
   return `发现《${title}》在 ${draft.saved_at} 的未保存快照，是否恢复？`;
+}
+
+/** Display title for a draft row: the note title, or `笔记 #id` when blank. */
+export function draftDisplayTitle(draft: Pick<DraftLike, 'note_id' | 'title'>): string {
+  const title = draft.title.trim();
+  return title.length > 0 ? title : `笔记 #${draft.note_id}`;
+}
+
+/**
+ * Whether the draft's note still exists (and is not in the trash).
+ *
+ * `list_drafts` reports `note_mtime: null` for a missing or soft-deleted note;
+ * such a snapshot can only be discarded, because restoring has no target.
+ */
+export function draftNoteAvailable(draft: Pick<DraftLike, 'note_mtime'>): boolean {
+  return typeof draft.note_mtime === 'string' && draft.note_mtime.length > 0;
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/**
+ * Local `YYYY-MM-DD HH:mm` label for a snapshot's UTC `saved_at` stamp.
+ * Unparseable input falls back to the raw string so nothing is hidden.
+ */
+export function draftSavedAtLabel(savedAt: string): string {
+  const parsed = new Date(savedAt);
+  if (Number.isNaN(parsed.getTime())) return savedAt;
+  return (
+    `${parsed.getFullYear()}-${pad2(parsed.getMonth() + 1)}-${pad2(parsed.getDate())} ` +
+    `${pad2(parsed.getHours())}:${pad2(parsed.getMinutes())}`
+  );
 }

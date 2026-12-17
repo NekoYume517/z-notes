@@ -105,7 +105,7 @@ describe('filterSlashItems', () => {
 
   it('filters by label', () => {
     const labels = filterSlashItems('标').map((i) => i.label);
-    expect(labels).toEqual(['标题 1', '标题 2', '标题 3']);
+    expect(labels).toEqual(['标题 1', '标题 2', '标题 3', '标题 4', '标题 5', '标题 6']);
   });
 
   it('filters by keyword and id', () => {

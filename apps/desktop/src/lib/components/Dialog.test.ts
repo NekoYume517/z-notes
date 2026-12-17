@@ -206,8 +206,9 @@ describe('prompt call sites', () => {
     expect(notelist).not.toContain('移入回收站？');
     expect(notelist).toContain('askConfirmAt(');
     expect(notelist).toContain('buildDeleteConfirm');
-    // Editor: link insert prompt, plus the comment publish prompt added by N87.
-    expect(editor.match(/confirmLabel:/g)?.length).toBe(2);
+    // Editor: link insert prompt, the comment publish prompt (N87), plus the
+    // edit-link prompt added with the block/link editing batch.
+    expect(editor.match(/confirmLabel:/g)?.length).toBe(3);
     expect(tags.match(/confirmLabel:/g)?.length).toBe(3);
   });
 });

@@ -14,6 +14,7 @@ import {
   clampHeadingLevel,
   extractHeadings,
   flattenOutline,
+  outlineContainsId,
   outlineOf,
 } from './headings';
 
@@ -126,5 +127,21 @@ describe('flattenOutline', () => {
 
   it('flattens an empty tree to nothing', () => {
     expect(flattenOutline([])).toEqual([]);
+  });
+
+  it('omits descendants of collapsed headings but keeps the heading itself', () => {
+    const tree = outlineOf(doc(heading(1, 'A'), heading(2, 'A.1'), heading(3, 'A.1.1'), heading(1, 'B')));
+    const rows = flattenOutline(tree, new Set([tree[0].children[0].id]));
+    expect(rows.map((row) => row.item.text)).toEqual(['A', 'A.1', 'B']);
+    // Unknown ids and leaves collapse nothing.
+    expect(flattenOutline(tree, new Set(['missing']))).toHaveLength(4);
+  });
+
+  it('reports whether a heading id sits below another heading', () => {
+    const tree = outlineOf(doc(heading(1, 'A'), heading(2, 'A.1'), heading(3, 'A.1.1'), heading(1, 'B')));
+    expect(outlineContainsId(tree[0], tree[0].children[0].children[0].id)).toBe(true);
+    expect(outlineContainsId(tree[0], tree[0].id)).toBe(false);
+    expect(outlineContainsId(tree[1], tree[0].children[0].id)).toBe(false);
+    expect(outlineContainsId(tree[0], null)).toBe(false);
   });
 });

@@ -56,10 +56,15 @@ describe('matchMarkdownInput — block triggers', () => {
     expect(Number(first(type(caretState(), '### ').doc)?.attrs.level)).toBe(3);
   });
 
-  it('does not convert "#### " (not a heading shortcut)', () => {
-    const next = type(caretState(), '#### ');
-    expect(first(next.doc)?.type).toBe(editorSchema.nodes.paragraph);
-    expect(first(next.doc)?.textContent).toBe('#### ');
+  it('converts "#### " through "###### " to levels 4-6 and stops at seven hashes', () => {
+    const four = type(caretState(), '#### ');
+    expect(first(four.doc)?.type).toBe(editorSchema.nodes.heading);
+    expect(Number(first(four.doc)?.attrs.level)).toBe(4);
+    expect(Number(first(type(caretState(), '##### ').doc)?.attrs.level)).toBe(5);
+    expect(Number(first(type(caretState(), '###### ').doc)?.attrs.level)).toBe(6);
+    const seven = type(caretState(), '####### ');
+    expect(first(seven.doc)?.type).toBe(editorSchema.nodes.paragraph);
+    expect(first(seven.doc)?.textContent).toBe('####### ');
   });
 
   it('converts "- " and "* " to a bullet list', () => {
@@ -157,5 +162,45 @@ describe('markdownTextInput — IME guard', () => {
     const h = host(caretState(), false);
     expect(markdownTextInput(h, 1, 1, '# ')).toBe(true);
     expect(h.dispatched).toBe(1);
+  });
+});
+
+describe('matchMarkdownInput — task lists and merged quotes', () => {
+  it('converts "- [ ] " and "- [x] " into task lists with the right checked state', () => {
+    const unchecked = type(caretState(), '- [ ] ');
+    expect(first(unchecked.doc)?.type).toBe(editorSchema.nodes.task_list);
+    const taskItem = first(unchecked.doc)?.firstChild;
+    expect(taskItem?.type.name).toBe('task_item');
+    expect(taskItem?.attrs.checked).toBe(false);
+    expect(first(unchecked.doc)?.textContent).toBe('');
+    expect(() => unchecked.doc.check()).not.toThrow();
+
+    const checked = type(caretState(), '- [x] ');
+    expect(first(checked.doc)?.type).toBe(editorSchema.nodes.task_list);
+    expect(first(checked.doc)?.firstChild?.attrs.checked).toBe(true);
+    expect(first(checked.doc)?.textContent).toBe('');
+  });
+
+  it('converts a bare "[ ] " / "[x] " paragraph into a task item too', () => {
+    const plain = type(caretState(), '[ ] ');
+    expect(first(plain.doc)?.type).toBe(editorSchema.nodes.task_list);
+    expect(first(plain.doc)?.firstChild?.attrs.checked).toBe(false);
+    const done = type(caretState(), '[x] ');
+    expect(first(done.doc)?.textContent).toBe('');
+    expect(first(done.doc)?.firstChild?.attrs.checked).toBe(true);
+  });
+
+  it('merges a new quote into an adjacent blockquote instead of creating a second one', () => {
+    const quote = editorSchema.node('blockquote', null, [
+      editorSchema.node('paragraph', null, [editorSchema.text('a')]),
+    ]);
+    const doc = editorSchema.node('doc', null, [quote, editorSchema.node('paragraph', null, [])]);
+    const base = EditorState.create({ schema: editorSchema, doc });
+    const start = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 6)));
+    const next = type(start, '> ');
+    expect(next.doc.childCount).toBe(1);
+    expect(next.doc.firstChild?.type.name).toBe('blockquote');
+    expect(next.doc.firstChild?.childCount).toBe(2);
+    expect(() => next.doc.check()).not.toThrow();
   });
 });

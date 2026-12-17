@@ -650,10 +650,12 @@ describe('AppShell format toolbar slot and created-at row', () => {
     const metaBlock = APP_SHELL_SOURCE.slice(metaOpen, metaClose);
     const folderIndex = metaBlock.indexOf('<EditorFolderPicker');
     const createdIndex = metaBlock.indexOf('<CreatedAtField');
+    const saveIndex = metaBlock.indexOf('className="save-status"');
     const onlineIndex = metaBlock.indexOf('className="online-chip"');
     expect(folderIndex).toBeGreaterThan(-1);
     expect(createdIndex).toBeGreaterThan(folderIndex);
-    expect(onlineIndex).toBeGreaterThan(createdIndex);
+    expect(saveIndex).toBeGreaterThan(createdIndex);
+    expect(onlineIndex).toBeGreaterThan(saveIndex);
     expect(metaBlock).toContain('{!sourceView && people && (');
     expect(metaBlock).not.toContain('save-banner');
     expect(metaClose).toBeLessThan(APP_SHELL_SOURCE.indexOf('className="editor-body"'));

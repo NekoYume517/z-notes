@@ -1,8 +1,12 @@
-import type {
-  CSSProperties,
-  KeyboardEvent as ReactKey,
-  ReactNode,
-  RefObject,
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKey,
+  type ReactNode,
+  type RefObject,
 } from 'react';
 import type { Node as PMNode } from 'prosemirror-model';
 import Glyph from '../../design/Glyph';
@@ -20,9 +24,15 @@ import type { AttachmentSizeMap } from '../editor/attachment';
 import {
   CONFLICT_ACTIONS,
   CONFLICT_PROMPT,
+  saveIndicatorFor,
   type Autosave,
   type SaveState,
 } from '../editor/autosave';
+import {
+  attachSaveFlushListeners,
+  flushPendingSave,
+  focusLeftContainer,
+} from './saveFlush';
 import type { DocSize } from '../editor/large-doc';
 import {
   ABANDON_SAVE_ACTIONS,
@@ -187,6 +197,104 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     retryShareSync,
   } = props;
 
+  const autosaveRef = useRef<Autosave | null>(autosave);
+  autosaveRef.current = autosave;
+
+  // Outline active-section tracking: the scroll container lives inside this
+  // pane, so the tracker is created here (the active id feeds OutlinePanel).
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const outlineItemsRef = useRef(outlineItems);
+  outlineItemsRef.current = outlineItems;
+  const outlineTrackerRef = useRef<{ refresh(): void; destroy(): void } | null>(null);
+  const [activeOutlineId, setActiveOutlineId] = useState<string | null>(null);
+
+  // Window blur / hidden page save the pending edits even when focus is not
+  // inside the editor surface (e.g. switching apps right after typing).
+  useEffect(() => attachSaveFlushListeners(() => autosaveRef.current), []);
+
+  const hasCurrentDoc = currentDoc !== null;
+  const hasOutline = outlineItems.length > 0;
+  useEffect(() => {
+    if (!detailVisible || detailTab !== 'outline' || sourceView || !hasCurrentDoc || !hasOutline) {
+      outlineTrackerRef.current = null;
+      setActiveOutlineId(null);
+      return;
+    }
+    const container = scrollRef.current;
+    if (!container) return;
+    let cancelled = false;
+    let tracker: { refresh(): void; destroy(): void } | null = null;
+    const onResize = (): void => {
+      tracker?.refresh();
+    };
+    window.addEventListener('resize', onResize);
+    void Promise.all([
+      import('../editor/outline/active'),
+      import('../editor/outline/headings'),
+    ])
+      .then(([active, headings]) => {
+        if (cancelled) return;
+        tracker = active.createOutlineTracker({
+          container,
+          headings: () => {
+            const rows = headings.flattenOutline(outlineItemsRef.current);
+            const elements = Array.from(
+              container.querySelectorAll<HTMLElement>(
+                '.znote-surface h1, .znote-surface h2, .znote-surface h3, .znote-surface h4, .znote-surface h5, .znote-surface h6',
+              ),
+            );
+            return rows.map((row, index) => {
+              const element = elements[index] ?? null;
+              const visible =
+                element !== null &&
+                (typeof element.getClientRects !== 'function' ||
+                  element.getClientRects().length > 0);
+              return { id: row.item.id, element: visible ? element : null };
+            });
+          },
+          onActive: (id) => {
+            if (!cancelled) setActiveOutlineId(id);
+          },
+        });
+        outlineTrackerRef.current = tracker;
+        tracker.refresh();
+      })
+      .catch(() => {
+        // Active-heading highlighting is an enhancement; never break the pane.
+      });
+    return () => {
+      cancelled = true;
+      window.removeEventListener('resize', onResize);
+      tracker?.destroy();
+      if (outlineTrackerRef.current === tracker) outlineTrackerRef.current = null;
+    };
+  }, [
+    detailVisible,
+    detailTab,
+    sourceView,
+    hasCurrentDoc,
+    hasOutline,
+    editorSessionKey,
+    editorKey,
+    EditorComponent,
+    noteDirReady,
+    activeNote?.node.id,
+  ]);
+
+  // The document changed: re-measure headings after the DOM update (the
+  // tracker itself is reused so scrolling stays smooth while typing).
+  useEffect(() => {
+    outlineTrackerRef.current?.refresh();
+  }, [outlineItems]);
+
+  const saveIndicator = saveIndicatorFor(saveState);
+
+  function handlePaneBlur(event: ReactFocusEvent<HTMLDivElement>): void {
+    if (focusLeftContainer(event.currentTarget, event.relatedTarget)) {
+      flushPendingSave(autosaveRef.current);
+    }
+  }
+
   if (!activeNote || !currentDoc) {
     if (lazyError) {
       return (
@@ -288,7 +396,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
         >
           {detailTab === 'outline'
             ? OutlinePanelComponent && (
-                <OutlinePanelComponent items={outlineItems} onselect={jumpToHeading} />
+                <OutlinePanelComponent items={outlineItems} activeId={activeOutlineId} key={activeNote.node.id} onselect={jumpToHeading} />
               )
             : dbPath &&
               activeNote &&
@@ -318,7 +426,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
   );
 
   return (
-    <div className="editor-split">
+    <div className="editor-split" onBlur={handlePaneBlur}>
       <div
         className="editor-column"
         ref={editorColumnRef}
@@ -377,7 +485,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
             container so the title scrolls away with the note instead of
             staying pinned. Keyed by the editor session so switching notes
             starts at the top. */}
-        <div className="editor-scroll" key={editorSessionKey}>
+        <div className="editor-scroll" key={editorSessionKey} ref={scrollRef}>
           <div className="editor-title-row">
             <input
               key={activeNote.node.id}
@@ -406,6 +514,15 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
               value={activeNote.node.created_at}
               onChange={(iso) => notes.setCreatedAt(activeNote.node.id, iso)}
             />
+            <span
+              className="save-status"
+              role="status"
+              aria-live="polite"
+              data-state={saveIndicator.state}
+              title={`保存状态：${saveIndicator.label}`}
+            >
+              {saveIndicator.label}
+            </span>
             {!sourceView && people && (
               <span className="online-chip" role="status" title={people}>
                 {people}

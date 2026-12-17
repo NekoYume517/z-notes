@@ -503,6 +503,11 @@ export function createTableNodeView(
 
   applyColumnWidthsOverride(null);
   syncHandleElements();
+  function syncHeaderRow(): void {
+    if (current.attrs.headerRow === false) table.dataset.headerRow = 'false';
+    else delete table.dataset.headerRow;
+  }
+  syncHeaderRow();
   scheduleSync();
 
   return {
@@ -511,6 +516,7 @@ export function createTableNodeView(
     update(nextNode: PMNode): boolean {
       if (nextNode.type !== current.type) return false;
       current = nextNode;
+      syncHeaderRow();
       if (!resizeController.isDragging()) {
         applyTableLayout();
       }

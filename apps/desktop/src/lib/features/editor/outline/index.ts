@@ -9,6 +9,7 @@ export {
   clampHeadingLevel,
   extractHeadings,
   flattenOutline,
+  outlineContainsId,
   outlineOf,
   type OutlineHeading,
   type OutlineItem,

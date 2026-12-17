@@ -56,4 +56,16 @@ describe('editor meta row icon / text optical centring', () => {
     const chip = ruleBody(paneCss, /\.editor-meta-row\s+\.online-chip\s*\{([^}]*)\}/);
     expect(chip).toContain('margin-inline-start: auto');
   });
+
+  it('styles the persistent save status chip as a quiet, non-shrinking item', () => {
+    const status = ruleBody(paneCss, /\.editor-meta-row\s+\.save-status\s*\{([^}]*)\}/);
+    expect(status).toContain('flex: none');
+    expect(status).toContain('white-space: nowrap');
+    expect(status).toContain('font-size: var(--text-xs)');
+    const failed = ruleBody(
+      paneCss,
+      /\.editor-meta-row\s+\.save-status\[data-state='error'\],\s*\.editor-meta-row\s+\.save-status\[data-state='conflict'\]\s*\{([^}]*)\}/,
+    );
+    expect(failed).toContain('color: var(--color-danger)');
+  });
 });

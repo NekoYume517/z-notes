@@ -233,3 +233,37 @@ describe('clipboard HTML carries table layout', () => {
     expect(tableOf(parsed).attrs.rowHeights).toBeNull();
   });
 });
+
+
+describe('table header row sidecar', () => {
+  it('writes header:false only when the first row is not a header and round-trips it', () => {
+    const cell = (text: string) =>
+      editorSchema.node('table_cell', null, [
+        editorSchema.node('paragraph', null, [editorSchema.text(text)]),
+      ]);
+    const table = editorSchema.node('table', { headerRow: false }, [
+      editorSchema.node('table_row', null, [cell('A'), cell('B')]),
+      editorSchema.node('table_row', null, [cell('1'), cell('2')]),
+    ]);
+    const gfm = serializerOf(table);
+    expect(gfm).toContain('"header":false');
+    const lines = gfm.split(/\r?\n/).filter((line) => line.trim().length > 0);
+    const sidecar = parseTableSidecar(lines[lines.length - 1]);
+    expect(sidecar?.headerRow).toBe(false);
+    const back = markdownToEditorDoc(gfm).doc;
+    const restored = back.firstChild!;
+    expect(restored.type.name).toBe('table');
+    expect(restored.attrs.headerRow).toBe(false);
+    expect(restored.child(0).child(0).type.name).toBe('table_cell');
+    expect(restored.child(0).child(1).type.name).toBe('table_cell');
+
+    // Default header tables keep writing no header key.
+    const plain = serializerOf(tableNode());
+    expect(plain).not.toContain('"header"');
+  });
+});
+
+function serializerOf(table: PMNode): string {
+  const doc = editorSchema.nodes.doc.create(null, [table]);
+  return editorDocToMarkdown(doc).markdown;
+}

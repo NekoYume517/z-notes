@@ -1,5 +1,11 @@
 import TransferDialog from '../export/TransferDialog';
 import type { TransferKind } from '../export/transfer';
+import type { DraftSummaryDto } from '../../ipc/bindings';
+import {
+  draftDisplayTitle,
+  draftNoteAvailable,
+  draftSavedAtLabel,
+} from '../editor/autosave';
 import type { CloseChoice } from './sessionGuards';
 import {
   ABANDON_SAVE_ACTIONS,
@@ -24,6 +30,14 @@ export interface ShellOverlaysProps {
   settleCloseChoice: (choice: CloseChoice) => void;
   cancelDialog: () => void;
   handleAbandonSave: () => void;
+  /** Crash snapshots newer than their notes, offered once at startup. */
+  recoveryDrafts: DraftSummaryDto[];
+  recoveryOpen: boolean;
+  recoveryBusyId: number | null;
+  recoveryDialogId: string;
+  onRestoreRecoveryDraft: (draft: DraftSummaryDto) => void;
+  onDiscardRecoveryDraft: (draft: DraftSummaryDto) => void;
+  onDismissRecovery: () => void;
 }
 
 export default function ShellOverlays({
@@ -41,6 +55,13 @@ export default function ShellOverlays({
   settleCloseChoice,
   cancelDialog,
   handleAbandonSave,
+  recoveryDrafts,
+  recoveryOpen,
+  recoveryBusyId,
+  recoveryDialogId,
+  onRestoreRecoveryDraft,
+  onDiscardRecoveryDraft,
+  onDismissRecovery,
 }: ShellOverlaysProps) {
   function focusGuard(node: HTMLDivElement | null) {
     node?.focus();
@@ -63,6 +84,84 @@ export default function ShellOverlays({
           onimported={handleImported}
           onclose={closeTransferDialog}
         />
+      )}
+      {recoveryOpen && recoveryDrafts.length > 0 && (
+        <div className="close-dialog-layer draft-recovery-layer" role="presentation">
+          <div className="close-dialog-scrim" aria-hidden="true" />
+          <div
+            className="close-dialog draft-recovery-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby={recoveryDialogId}
+            tabIndex={-1}
+            ref={focusGuard}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                onDismissRecovery();
+              }
+            }}
+          >
+            <h2 className="close-dialog-title" id={recoveryDialogId}>
+              发现未保存的草稿
+            </h2>
+            <p className="close-dialog-prompt">
+              上次退出前有笔记尚未保存。恢复会把草稿载入笔记并自动保存；丢弃会永久删除草稿。
+            </p>
+            <ul className="draft-recovery-list">
+              {recoveryDrafts.map((draft) => {
+                const title = draftDisplayTitle(draft);
+                const available = draftNoteAvailable(draft);
+                const busy = recoveryBusyId === draft.note_id;
+                return (
+                  <li key={draft.note_id} className="draft-recovery-item">
+                    <div className="draft-recovery-info">
+                      <strong className="draft-recovery-title" title={title}>
+                        {title}
+                      </strong>
+                      <span className="draft-recovery-time">
+                        {available
+                          ? `草稿时间：${draftSavedAtLabel(draft.saved_at)}`
+                          : '原笔记已不存在，只能丢弃草稿'}
+                      </span>
+                    </div>
+                    <div className="draft-recovery-actions">
+                      <button
+                        type="button"
+                        className="close-dialog-button"
+                        data-choice="restore"
+                        disabled={busy || !available || recoveryBusyId !== null}
+                        title={available ? undefined : '原笔记已不存在，无法恢复'}
+                        onClick={() => onRestoreRecoveryDraft(draft)}
+                      >
+                        {busy ? '正在恢复…' : '恢复草稿'}
+                      </button>
+                      <button
+                        type="button"
+                        className="close-dialog-button"
+                        data-choice="discard"
+                        disabled={busy || recoveryBusyId !== null}
+                        onClick={() => onDiscardRecoveryDraft(draft)}
+                      >
+                        {busy ? '正在处理…' : '丢弃草稿'}
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+            <div className="close-dialog-actions draft-recovery-footer">
+              <button
+                type="button"
+                className="close-dialog-button"
+                data-choice="later"
+                onClick={onDismissRecovery}
+              >
+                稍后处理
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {(closeDialog || abandonDialog) && (
         <div className="close-dialog-layer" role="presentation">

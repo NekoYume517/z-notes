@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { EditorState, TextSelection, type Transaction } from 'prosemirror-state';
+import { history, undo } from 'prosemirror-history';
 
 import type { AttachmentDto_Serialize, AppError } from '../../ipc/bindings';
 import { createEmptyDoc, editorSchema } from './schema';
@@ -23,6 +24,7 @@ import {
   importFilesAndInsert,
   importPathsAndInsert,
   insertAttachment,
+  insertAttachments,
   kindFor,
   lookupAttachmentSize,
   mimeForFileName,
@@ -612,5 +614,41 @@ describe('envelope handling', () => {
       invoke,
     );
     expect(result.ok).toBe(true);
+  });
+});
+
+describe('batch attachment insertion and undo', () => {
+  it('inserts a whole drop/paste batch in one transaction so one undo removes every file', () => {
+    let state = EditorState.create({
+      schema: editorSchema,
+      doc: createEmptyDoc(),
+      plugins: [history()],
+    });
+    let dispatches = 0;
+    const view: EditorLike = {
+      get state() {
+        return state;
+      },
+      dispatch(tr: Transaction) {
+        dispatches += 1;
+        state = state.apply(tr);
+      },
+      focus() {},
+    };
+    insertAttachments(view, editorSchema, [
+      dto({ id: 1, kind: 'pdf', mime: 'application/pdf', filename: 'a.pdf', href: 'assets/a.pdf' }),
+      dto({ id: 2, kind: 'file', mime: 'application/zip', filename: 'b.zip', href: 'assets/b.zip' }),
+    ]);
+    expect(dispatches).toBe(1);
+    expect(collectTextNodes(view, 'attachment')).toBe(2);
+    expect(view.state.doc.childCount).toBe(2);
+
+    let undone = false;
+    undo(state, (tr) => {
+      undone = true;
+      state = state.apply(tr);
+    });
+    expect(undone).toBe(true);
+    expect(collectTextNodes(view, 'attachment')).toBe(0);
   });
 });

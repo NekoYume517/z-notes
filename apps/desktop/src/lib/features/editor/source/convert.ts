@@ -467,6 +467,7 @@ export function tableToGfm(table: PMNode): string {
     table.attrs.rowHeights,
     alignOverrides ? cellAligns : null,
     hasValign ? cellValigns : null,
+    table.attrs.headerRow,
   );
   if (sidecar !== null) lines.push(sidecar);
   return lines.join('\n');
@@ -981,13 +982,16 @@ export function parseGfmTable(
   const rows: PMNode[] = [];
   const alignOverrides = layout?.cellAligns ?? null;
   const valignOverrides = layout?.cellValigns ?? null;
+  const headerRow = layout?.headerRow !== false;
   rowCells.forEach((cells, rowIndex) => {
     const normalized = header.map((_, column) => cells[column] ?? '');
     const alignRow = alignOverrides?.[rowIndex];
     const valignRow = valignOverrides?.[rowIndex];
     const cellNodes = normalized.map((cellText, column) => {
       const type =
-        rowIndex === 0 ? editorSchema.nodes.table_header : editorSchema.nodes.table_cell;
+        rowIndex === 0 && headerRow
+          ? editorSchema.nodes.table_header
+          : editorSchema.nodes.table_cell;
       const marker = delimiter[column];
       const left = marker.startsWith(':');
       const right = marker.endsWith(':');
@@ -1007,6 +1011,7 @@ export function parseGfmTable(
     {
       colWidths: layout?.colWidths ?? null,
       rowHeights: layout?.rowHeights ?? null,
+      headerRow,
     },
     rows,
   );

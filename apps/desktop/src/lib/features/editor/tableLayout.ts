@@ -146,6 +146,8 @@ export interface TableLayout {
    * default middle). GFM has no syntax for vertical alignment.
    */
   cellValigns?: CellValignGrid | null;
+  /** False when the first row has been switched off as a header row. */
+  headerRow?: boolean | null;
 }
 
 export type CellAlignValue = 'left' | 'center' | 'right';
@@ -228,22 +230,28 @@ export function tableSidecarFor(
   rowHeights: unknown,
   cellAligns?: unknown,
   cellValigns?: unknown,
+  headerRow?: unknown,
 ): string | null {
   const cols = normalizeColWidths(colWidths);
   const rows = normalizeRowHeights(rowHeights);
   const aligns = normalizeCellAligns(cellAligns);
   const valigns = normalizeCellValigns(cellValigns);
-  if (cols === null && rows === null && aligns === null && valigns === null) return null;
+  const headerOff = headerRow === false;
+  if (cols === null && rows === null && aligns === null && valigns === null && !headerOff) {
+    return null;
+  }
   const payload: {
     cols?: DimensionList;
     rows?: DimensionList;
     align?: CellAlignGrid;
     valign?: CellValignGrid;
+    header?: boolean;
   } = {};
   if (cols !== null) payload.cols = cols;
   if (rows !== null) payload.rows = rows;
   if (aligns !== null) payload.align = aligns;
   if (valigns !== null) payload.valign = valigns;
+  if (headerOff) payload.header = false;
   return `<!-- znotes-table ${JSON.stringify(payload)} -->`;
 }
 
@@ -280,11 +288,21 @@ export function parseTableSidecar(value: string | null | undefined): TableLayout
   ) {
     return null;
   }
+  if (record.header !== undefined && record.header !== null && typeof record.header !== 'boolean') {
+    return null;
+  }
   const colWidths = normalizeColWidths(record.cols);
   const rowHeights = normalizeRowHeights(record.rows);
   const cellAligns = normalizeCellAligns(record.align);
   const cellValigns = normalizeCellValigns(record.valign);
-  if (colWidths === null && rowHeights === null && cellAligns === null && cellValigns === null) {
+  const headerRow = record.header === false ? false : null;
+  if (
+    colWidths === null &&
+    rowHeights === null &&
+    cellAligns === null &&
+    cellValigns === null &&
+    headerRow === null
+  ) {
     return null;
   }
   return {
@@ -292,6 +310,7 @@ export function parseTableSidecar(value: string | null | undefined): TableLayout
     rowHeights,
     ...(cellAligns !== null ? { cellAligns } : {}),
     ...(cellValigns !== null ? { cellValigns } : {}),
+    ...(headerRow === false ? { headerRow: false } : {}),
   };
 }
 

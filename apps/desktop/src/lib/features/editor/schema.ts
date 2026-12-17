@@ -494,6 +494,8 @@ const nodes: Record<string, NodeSpec> = {
     attrs: {
       colWidths: { default: null },
       rowHeights: { default: null },
+      /** False when the first row renders as ordinary body cells (no header). */
+      headerRow: { default: true },
     },
     content: 'table_row+',
     group: 'block',
@@ -504,6 +506,7 @@ const nodes: Record<string, NodeSpec> = {
       const rows = dimensionAttr(node.attrs.rowHeights, 'rows');
       if (cols !== null) attrs['data-col-widths'] = cols;
       if (rows !== null) attrs['data-row-heights'] = rows;
+      if (node.attrs.headerRow === false) attrs['data-header-row'] = 'false';
       return ['table', attrs, ['tbody', 0]];
     },
     parseDOM: [
@@ -512,6 +515,7 @@ const nodes: Record<string, NodeSpec> = {
         getAttrs: (dom: HTMLElement) => ({
           colWidths: parseDimensionAttr(dom.getAttribute('data-col-widths'), 'cols'),
           rowHeights: parseDimensionAttr(dom.getAttribute('data-row-heights'), 'rows'),
+          headerRow: dom.getAttribute('data-header-row') !== 'false',
         }),
       },
     ],

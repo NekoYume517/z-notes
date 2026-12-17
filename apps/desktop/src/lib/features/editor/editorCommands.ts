@@ -6,9 +6,10 @@
 import { undo, redo } from 'prosemirror-history';
 import type { Command, EditorState } from 'prosemirror-state';
 import { editorSchema } from './schema';
-import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode } from './commands/marks';
+import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode, removeLink } from './commands/marks';
 import {
   setHeading,
+  setParagraph,
   toggleBlockquote,
   toggleCodeBlock,
   insertHr,
@@ -24,6 +25,7 @@ import {
   insertRowBelow,
   insertColumnLeft,
   insertColumnRight,
+  toggleTableHeader,
   deleteRow,
   deleteColumn,
   deleteTable,
@@ -55,6 +57,9 @@ function runTableCommand(id: TableCommandId, exec: (command: Command) => void): 
     case 'insert-col-right':
       exec(insertColumnRight(editorSchema));
       break;
+    case 'toggle-header':
+      exec(toggleTableHeader(editorSchema));
+      break;
     case 'delete-row':
       exec(deleteRow(editorSchema));
       break;
@@ -70,6 +75,7 @@ function runTableCommand(id: TableCommandId, exec: (command: Command) => void): 
 export interface ContextCommandDeps {
   exec: (command: Command) => void;
   runLink: () => void;
+  editLink?: () => void;
   pickAttachment: () => void;
 }
 
@@ -84,6 +90,9 @@ export function runContextMenuCommand(
     case 'redo':
       deps.exec(redo);
       break;
+    case 'paragraph':
+      deps.exec(setParagraph(editorSchema));
+      break;
     case 'h1':
       deps.exec(setHeading(editorSchema, 1));
       break;
@@ -92,6 +101,21 @@ export function runContextMenuCommand(
       break;
     case 'h3':
       deps.exec(setHeading(editorSchema, 3));
+      break;
+    case 'h4':
+      deps.exec(setHeading(editorSchema, 4));
+      break;
+    case 'h5':
+      deps.exec(setHeading(editorSchema, 5));
+      break;
+    case 'h6':
+      deps.exec(setHeading(editorSchema, 6));
+      break;
+    case 'edit-link':
+      deps.editLink?.();
+      break;
+    case 'remove-link':
+      deps.exec(removeLink(editorSchema));
       break;
     case 'bold':
       deps.exec(toggleBold(editorSchema));
@@ -159,6 +183,7 @@ export function runContextMenuCommand(
     case 'insert-row-below':
     case 'insert-col-left':
     case 'insert-col-right':
+    case 'toggle-header':
     case 'delete-row':
     case 'delete-col':
     case 'delete-table':

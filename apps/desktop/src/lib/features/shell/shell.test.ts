@@ -1762,3 +1762,77 @@ describe('N64 temporary failure keeps retrying without the exit', () => {
     h.controller.dispose();
   });
 });
+
+/* --------------------------------------------------------------------------
+ * Crash-draft recovery, persistent save status, blur save and outline tracking
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell draft recovery, save status and outline tracking', () => {
+  it('checks crash drafts once at startup and offers restore/discard actions', () => {
+    const body = APP_SHELL_SOURCE.split('async function checkRecoveryDrafts')[1].split(
+      '\n  async function restoreRecoveryDraft',
+    )[0];
+    expect(body).toContain('commands.listDrafts(dbPath)');
+    expect(body).toContain('pendingRecoveryDrafts(envelope.data ?? [])');
+    expect(body).toContain('generation !== initGeneration');
+    expect(body).toContain('catch');
+    expect(body).toContain('recoveryPromptOpen = true');
+    expect(APP_SHELL_SOURCE).toContain('void checkRecoveryDrafts(info.db_path, generation)');
+    expect(APP_SHELL_SOURCE).toContain('commands.readDraft(path, draft.note_id)');
+    expect(APP_SHELL_SOURCE).toContain('commands.discardDraft(path, draft.note_id)');
+    expect(APP_SHELL_SOURCE).toContain('overrideMarkdown: content');
+    expect(APP_SHELL_SOURCE).toContain('发现未保存的草稿');
+    expect(APP_SHELL_SOURCE).toContain('恢复草稿');
+    expect(APP_SHELL_SOURCE).toContain('丢弃草稿');
+    expect(APP_SHELL_SOURCE).toContain('稍后处理');
+    expect(APP_SHELL_SOURCE).toContain('role="alertdialog"');
+  });
+
+  it('restores a draft through a normal versioned save and deletes it on success', () => {
+    const body = APP_SHELL_SOURCE.split('async function restoreRecoveryDraft')[1].split(
+      'async function discardRecoveryDraft',
+    )[0];
+    expect(body).toContain('draftNoteAvailable(draft)');
+    expect(body).toContain('await openNoteById(draft.note_id)');
+    expect(body).toContain('await loadNoteDocument(active, { overrideMarkdown: content })');
+    expect(body).toContain('controller.change();');
+    expect(body).toContain('const result = await controller.flush();');
+    expect(body).toContain('removeRecoveryDraft(draft.note_id)');
+    const load = APP_SHELL_SOURCE.split('async function loadNoteDocument')[1].split(
+      'async function checkRecoveryDrafts',
+    )[0];
+    expect(load).toContain('overrideMarkdown');
+    expect(load).toContain('markdownFromBlocks(note.blocks)');
+  });
+
+  it('renders a persistent save status chip in the meta row', () => {
+    expect(APP_SHELL_SOURCE).toContain('saveIndicatorFor(saveState)');
+    expect(APP_SHELL_SOURCE).toContain('className="save-status"');
+    expect(APP_SHELL_SOURCE).toContain('data-state={saveIndicator.state}');
+    const metaBlock = APP_SHELL_SOURCE.split('<div className="editor-meta-row">')[1].split('</div>')[0];
+    expect(metaBlock.indexOf('<CreatedAtField')).toBeGreaterThan(-1);
+    expect(metaBlock.indexOf('className="save-status"')).toBeGreaterThan(
+      metaBlock.indexOf('<CreatedAtField'),
+    );
+    expect(metaBlock.indexOf('className="online-chip"')).toBeGreaterThan(
+      metaBlock.indexOf('className="save-status"'),
+    );
+    expect(APP_SHELL_SOURCE).toContain('.editor-meta-row .save-status');
+  });
+
+  it('flushes pending edits on pane blur, window blur and hidden page', () => {
+    expect(APP_SHELL_SOURCE).toContain('attachSaveFlushListeners');
+    expect(APP_SHELL_SOURCE).toContain('onBlur={handlePaneBlur}');
+    expect(APP_SHELL_SOURCE).toContain('focusLeftContainer(event.currentTarget, event.relatedTarget)');
+    expect(APP_SHELL_SOURCE).toContain('flushPendingSave(autosaveRef.current)');
+  });
+
+  it('tracks the active heading and passes it to the outline panel', () => {
+    expect(APP_SHELL_SOURCE).toContain("import('../editor/outline/active')");
+    expect(APP_SHELL_SOURCE).toContain('createOutlineTracker');
+    expect(APP_SHELL_SOURCE).toContain("querySelectorAll<HTMLElement>");
+    expect(APP_SHELL_SOURCE).toContain('activeId={activeOutlineId}');
+    expect(APP_SHELL_SOURCE).toContain('ref={scrollRef}');
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/editor\/outline\//);
+  });
+});

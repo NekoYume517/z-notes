@@ -34,11 +34,74 @@ export function setHeading(schema: Schema, level: number): Command {
 }
 
 export function setParagraph(schema: Schema): Command {
-  return setBlockType(schema.nodes.paragraph);
+  return (state, dispatch, view) => {
+    const { $from } = state.selection;
+    const align = $from.parent.attrs.align ?? null;
+    return setBlockType(schema.nodes.paragraph, { align })(state, dispatch, view);
+  };
 }
 
+/** Find the innermost blockquote ancestor of the selection. */
+function blockquoteAtSelection(
+  state: Parameters<Command>[0],
+  schema: Schema,
+): { pos: number; node: PMNode; depth: number } | null {
+  const { $from } = state.selection;
+  for (let depth = $from.depth; depth > 0; depth -= 1) {
+    const node = $from.node(depth);
+    if (node.type === schema.nodes.blockquote) {
+      return { pos: $from.before(depth), node, depth };
+    }
+  }
+  return null;
+}
+
+/**
+ * Toggle a blockquote around the selection.
+ *
+ * A paragraph directly below an existing blockquote merges into that quote
+ * (typing `> ` below a quote continues it instead of opening a second one).
+ * Running the command inside a quote lifts the selected blocks back out.
+ */
 export function toggleBlockquote(schema: Schema): Command {
-  return wrapIn(schema.nodes.blockquote);
+  return (state, dispatch, view) => {
+    const existing = blockquoteAtSelection(state, schema);
+    if (existing) {
+      if (dispatch) {
+        const { pos, node } = existing;
+        const innerFrom = state.selection.from - pos - 1;
+        const tr = state.tr.replaceWith(pos, pos + node.nodeSize, node.content);
+        const target = Math.max(0, Math.min(tr.doc.content.size, pos + Math.max(0, innerFrom)));
+        tr.setSelection(TextSelection.near(tr.doc.resolve(target), 1));
+        dispatch(tr.scrollIntoView());
+      }
+      return true;
+    }
+    const { $from, $to } = state.selection;
+    const range = $from.blockRange($to);
+    if (!range) return false;
+    if (range.startIndex > 0) {
+      const previous = range.parent.child(range.startIndex - 1);
+      if (previous.type === schema.nodes.blockquote) {
+        if (dispatch) {
+          const prevStart = range.start - previous.nodeSize;
+          const slice = state.doc.slice(range.start, range.end).content;
+          const merged = schema.nodes.blockquote.create(
+            previous.attrs,
+            previous.content.append(slice),
+          );
+          const tr = state.tr.replaceWith(prevStart, range.end, merged);
+          const caret = prevStart + 1 + previous.content.size + 1;
+          tr.setSelection(
+            TextSelection.near(tr.doc.resolve(Math.min(tr.doc.content.size, caret)), 1),
+          );
+          dispatch(tr.scrollIntoView());
+        }
+        return true;
+      }
+    }
+    return wrapIn(schema.nodes.blockquote)(state, dispatch, view);
+  };
 }
 
 /**

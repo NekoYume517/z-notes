@@ -1,6 +1,7 @@
 import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import Dialog from '../../components/Dialog';
+import Glyph from '../../design/Glyph';
 import './Editor.css';
 import { filesOf, type AttachmentFile } from './attachment';
 
@@ -63,7 +64,7 @@ export function clipboardFiles(carrier: ClipboardCarrier | null | undefined): At
   }
   return files;
 }
-import { EditorState, TextSelection, type Command } from 'prosemirror-state';
+import { EditorState, TextSelection, type Command, type Transaction } from 'prosemirror-state';
 import { EditorView } from 'prosemirror-view';
 import { history } from 'prosemirror-history';
 import { keymap } from 'prosemirror-keymap';
@@ -98,9 +99,38 @@ import {
   type ExternalLinkHit,
 } from './externalLink';
 import { buildKeymap } from './commands/keymap';
-import { removeLink, isSelectionInLink } from './commands/marks';
+import { linkAtSelection, removeLink, isSelectionInLink } from './commands/marks';
 import { findTableContext } from './commands/table';
 import { createNodeViews } from './nodeviews';
+import { blockquoteMergePlugin } from './blockquoteMerge';
+import FindReplaceBar from './FindReplaceBar';
+import {
+  clearFindState,
+  findReplacePlugin,
+  findStateOf,
+  replaceAllMatches,
+  replaceCurrentMatch,
+  scrollToActiveMatch,
+  stepFindMatch,
+  updateFindState,
+} from './findReplace';
+import {
+  blockSelectionPlugin,
+  clearSelectedBlock,
+  createBlockHandleController,
+  selectedBlockPos,
+  type BlockHandleController,
+  type BlockHandleSnapshot,
+} from './blockHandle';
+import {
+  convertBlockAt,
+  deleteBlockAt,
+  duplicateBlockAt,
+  insertParagraphAt,
+  moveBlock,
+} from './blockOps';
+import BlockHandleMenu, { type BlockMenuAction } from './BlockHandleMenu';
+import { insertMarkdownBlocks, markdownBlocksFromText } from './markdownPaste';
 // N95: Markdown-as-you-type input rules, the `/` slash menu and the selection
 // floating toolbar. Input rules run through a `handleTextInput` prop; the
 // slash menu is a plugin; the floating toolbar is driven by selection state.
@@ -272,6 +302,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
   } = props;
   let { onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = props;
   let currentAttachmentSizes: AttachmentSizeMap = props.attachmentSizes ?? {};
+  let currentNoteId = noteId;
   let mounted = false;
   const publish = () => {
     if (mounted) invalidate();
@@ -391,6 +422,43 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let active: Record<string, boolean> = {};
   let notice: ImportNotice | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /* Block gutter handle + its popover menu. */
+  let blockHandleController: BlockHandleController | null = null;
+  let blockHandleSnapshot: BlockHandleSnapshot = {
+    visible: false,
+    left: 0,
+    top: 0,
+    width: 0,
+    height: 0,
+    blockPos: 0,
+    dragging: false,
+    dropTop: null,
+    dropLeft: 0,
+    dropWidth: 0,
+  };
+  let blockMenu: { blockPos: number; anchor: DOMRect } | null = null;
+
+  /* In-editor find / replace bar. */
+  let find: {
+    open: boolean;
+    mode: 'find' | 'replace';
+    query: string;
+    replacement: string;
+    caseSensitive: boolean;
+    activeIndex: number;
+    total: number;
+    focusSeq: number;
+  } = {
+    open: false,
+    mode: 'find',
+    query: '',
+    replacement: '',
+    caseSensitive: false,
+    activeIndex: 0,
+    total: 0,
+    focusSeq: 0,
+  };
 
   let toolbarObserver: ResizeObserver | undefined;
   /** External host the toolbar is portaled into (`toolbarSlot` prop). */
@@ -997,15 +1065,69 @@ function createEditorSession(props: Props, invalidate: () => void) {
     await runAttachmentPaths(view, paths, attachmentTarget, showNotice);
   }
 
-  function handlePaste(_editorView: EditorView, event: ClipboardEvent): boolean {
+  /** True when the selection sits inside a code block or inline code mark. */
+  function selectionInCode(state: EditorState): boolean {
+    const { $from } = state.selection;
+    for (let depth = $from.depth; depth > 0; depth -= 1) {
+      if ($from.node(depth).type.name === 'code_block') return true;
+    }
+    return editorSchema.marks.code.isInSet($from.marks()) != null;
+  }
+
+  /** Single plain-text URL (http/https/mailto) -> link mark transaction. */
+  function autoLinkPaste(editorView: EditorView, raw: string): boolean {
+    const url = raw.trim();
+    if (!/^(?:https?:\/\/|mailto:)[^\s]+$/i.test(url)) return false;
+    const state = editorView.state;
+    if (selectionInCode(state)) return false;
+    const { from, to, empty } = state.selection;
+    const tr = state.tr;
+    let start = from;
+    let end = to;
+    if (empty) {
+      tr.insertText(url, from, to);
+      end = from + url.length;
+    }
+    tr.addMark(start, end, editorSchema.marks.link.create({ href: url }));
+    tr.setSelection(TextSelection.create(tr.doc, end));
+    editorView.dispatch(tr);
+    return true;
+  }
+
+  function handlePaste(editorView: EditorView, event: ClipboardEvent): boolean {
     const intent = pasteIntent(event.clipboardData);
     // Some clipboard sources fill only `items`, not `files`; fall back to the
     // file items so a screenshot paste is still imported.
     const files = intent.handled ? intent.files : clipboardFiles(event.clipboardData);
-    if (files.length === 0) return false;
-    event.preventDefault();
-    void runFiles(files);
-    return true;
+    if (files.length > 0) {
+      event.preventDefault();
+      void runFiles(files);
+      return true;
+    }
+    if (isReadonly()) return false;
+    const plain = event.clipboardData?.getData('text/plain') ?? '';
+    const html = event.clipboardData?.getData('text/html') ?? '';
+    if (plain.length === 0 || selectionInCode(editorView.state)) return false;
+    // A pasted bare URL becomes a real link (selected text gets the link mark,
+    // a collapsed caret inserts the URL as linked text).
+    if (html.trim().length === 0 && autoLinkPaste(editorView, plain)) {
+      event.preventDefault();
+      return true;
+    }
+    // Markdown source text converts into rich blocks; rich HTML keeps taking
+    // the normal clipboard parser path.
+    if (html.trim().length === 0) {
+      const blocks = markdownBlocksFromText(plain);
+      if (blocks) {
+        const tr = insertMarkdownBlocks(editorView.state, blocks);
+        if (tr) {
+          event.preventDefault();
+          editorView.dispatch(tr);
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   function handleDrop(editorView: EditorView, event: DragEvent): boolean {
@@ -1032,6 +1154,178 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function refresh(state: EditorState): void {
     active = computeActiveState(state);
     refreshFloating();
+    if (find.open) {
+      const found = findStateOf(state);
+      find.total = found.matches.length;
+      find.activeIndex = found.activeIndex;
+    }
+    publish();
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Find / replace                                                             */
+  /* ------------------------------------------------------------------------ */
+
+  function syncFindFromView(): void {
+    const v = view;
+    if (!v) return;
+    const state = findStateOf(v.state);
+    find.total = state.matches.length;
+    find.activeIndex = state.activeIndex;
+  }
+
+  function scrollToFindMatch(): void {
+    const v = view;
+    if (!v) return;
+    scrollToActiveMatch(v, scrollTargetEl ?? null);
+  }
+
+  function openFind(mode: 'find' | 'replace'): void {
+    const v = view;
+    if (!v || isReadonly()) return;
+    closeBlockMenu();
+    closeContextMenu();
+    find.open = true;
+    find.mode = mode;
+    find.focusSeq += 1;
+    if (find.query.length > 0) {
+      const state = updateFindState(v, {
+        query: find.query,
+        caseSensitive: find.caseSensitive,
+      });
+      find.total = state.matches.length;
+      find.activeIndex = state.activeIndex;
+      scrollToFindMatch();
+    } else if (find.total !== 0 || find.activeIndex !== 0) {
+      find.total = 0;
+      find.activeIndex = 0;
+      clearFindState(v);
+    }
+    publish();
+  }
+
+  function closeFind(refocusEditor = true): void {
+    if (!find.open) return;
+    const v = view;
+    find.open = false;
+    find.query = '';
+    find.replacement = '';
+    find.activeIndex = 0;
+    find.total = 0;
+    if (v) clearFindState(v);
+    publish();
+    if (refocusEditor) v?.focus();
+  }
+
+  function setFindQuery(query: string): void {
+    find.query = query;
+    const v = view;
+    if (v) {
+      const state = updateFindState(v, { query, caseSensitive: find.caseSensitive });
+      find.total = state.matches.length;
+      find.activeIndex = state.activeIndex;
+      if (state.matches.length > 0) scrollToFindMatch();
+    }
+    publish();
+  }
+
+  function setFindReplacement(replacement: string): void {
+    find.replacement = replacement;
+    publish();
+  }
+
+  function toggleFindCase(): void {
+    find.caseSensitive = !find.caseSensitive;
+    const v = view;
+    if (v) {
+      const state = updateFindState(v, { caseSensitive: find.caseSensitive });
+      find.total = state.matches.length;
+      find.activeIndex = state.activeIndex;
+      if (state.matches.length > 0) scrollToFindMatch();
+    }
+    publish();
+  }
+
+  function stepFind(delta: 1 | -1): void {
+    const v = view;
+    if (!v) return;
+    const state = stepFindMatch(v, delta);
+    find.total = state.matches.length;
+    find.activeIndex = state.activeIndex;
+    scrollToFindMatch();
+    publish();
+  }
+
+  function replaceFindOne(): void {
+    const v = view;
+    if (!v) return;
+    replaceCurrentMatch(v, find.replacement);
+    syncFindFromView();
+    scrollToFindMatch();
+    publish();
+  }
+
+  function replaceFindAll(): void {
+    const v = view;
+    if (!v) return;
+    replaceAllMatches(v, find.replacement);
+    syncFindFromView();
+    publish();
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Block gutter handle + menu                                                 */
+  /* ------------------------------------------------------------------------ */
+
+  function openBlockMenu(blockPos: number, anchor: DOMRect): void {
+    closeContextMenu();
+    closeToolbarOverflow();
+    blockMenu = { blockPos, anchor };
+    blockHandleController?.setMenuOpen(true);
+    publish();
+  }
+
+  function closeBlockMenu(): void {
+    if (blockMenu === null) return;
+    blockMenu = null;
+    blockHandleController?.setMenuOpen(false);
+    const v = view;
+    if (v && selectedBlockPos(v.state) !== null) {
+      v.dispatch(clearSelectedBlock(v.state.tr));
+    }
+    publish();
+  }
+
+  function runBlockMenuAction(action: BlockMenuAction, blockPos: number): void {
+    const v = view;
+    blockMenu = null;
+    blockHandleController?.setMenuOpen(false);
+    if (!v || isReadonly()) {
+      publish();
+      return;
+    }
+    const state = v.state;
+    let tr: Transaction | null = null;
+    switch (action.kind) {
+      case 'convert':
+        tr = convertBlockAt(state, blockPos, action.target);
+        break;
+      case 'move':
+        tr = moveBlock(state, blockPos, action.direction);
+        break;
+      case 'duplicate':
+        tr = duplicateBlockAt(state, blockPos);
+        break;
+      case 'delete':
+        tr = deleteBlockAt(state, blockPos);
+        break;
+      case 'insert':
+        tr = insertParagraphAt(state, blockPos, action.where);
+        break;
+    }
+    if (tr) v.dispatch(tr);
+    if (selectedBlockPos(v.state) !== null) v.dispatch(clearSelectedBlock(v.state.tr));
+    v.focus();
     publish();
   }
 
@@ -1080,10 +1374,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
     refreshFloating();
   }
 
-  /** Esc hides the floating toolbar without disturbing the selection. */
+  /** Esc closes transient popups without disturbing the document. */
   function onWindowKeydown(event: KeyboardEvent): void {
     // The context menu owns every key while it is open (Escape closes it).
     if (ctxMenu !== null) return;
+    if (find.open && event.key === 'Escape') {
+      event.preventDefault();
+      closeFind();
+      return;
+    }
     if (floatBar.visible && event.key === 'Escape') {
       hideFloatBar();
     }
@@ -1218,7 +1517,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
       groups: buildEditorContextMenu(
         active,
         contextMenuDisabledForSelection(state),
-        { inTable: findTableContext(state) !== null, calloutType },
+        {
+          inTable: findTableContext(state) !== null,
+          calloutType,
+          inLink: linkAtSelection(state, editorSchema) !== null,
+        },
       ),
     };
     publish();
@@ -1236,6 +1539,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     runContextMenuCommand(id, {
       exec,
       runLink: () => void runLink(),
+      editLink: () => void editLink(),
       pickAttachment,
     });
   }
@@ -1274,6 +1578,45 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (href.length === 0) return;
     const text = (values[1] ?? '').trim() || href;
     insertLinkIntoView(view, href, text);
+  }
+
+  /** Edit the link under the caret/selection: address and display text. */
+  async function editLink(): Promise<void> {
+    const v = view;
+    if (!v) return;
+    const current = linkAtSelection(v.state, editorSchema);
+    if (!current) return;
+    const values = await askPrompt({
+      title: '编辑链接',
+      label: '链接地址',
+      initialValue: current.href || 'https://',
+      placeholder: 'https://example.com',
+      confirmLabel: '保存',
+      fields: [
+        {
+          label: '显示文字',
+          initialValue: current.text,
+          placeholder: '留空则使用链接地址',
+          optional: true,
+        },
+      ],
+    });
+    if (values === null) return;
+    const href = (values[0] ?? '').trim();
+    if (href.length === 0) return;
+    const target = view;
+    if (!target) return;
+    const text = (values[1] ?? '').trim() || current.text || href;
+    const linkMark = editorSchema.marks.link.create({ href, title: current.title });
+    const tr = target.state.tr;
+    const textNode = editorSchema.text(text, [linkMark]);
+    const limit = target.state.doc.content.size;
+    const from = Math.max(0, Math.min(limit, current.from));
+    const to = Math.max(from, Math.min(limit, current.to));
+    tr.replaceWith(from, to, textNode);
+    tr.setSelection(TextSelection.create(tr.doc, from, Math.min(tr.doc.content.size, from + text.length)));
+    target.dispatch(tr);
+    target.focus();
   }
 
   /* ------------------------------------------------------------------------ */
@@ -1694,13 +2037,20 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** A click anywhere outside the popup dismisses it. */
   function onWindowPointerDown(event: PointerEvent): void {
     const target = event.target;
+    const onBlockMenu =
+      target instanceof Element &&
+      (target.closest('.znote-block-menu') !== null ||
+        target.closest('.znote-block-handle') !== null);
+    if (!onBlockMenu && blockMenu !== null) closeBlockMenu();
     const inMenu =
       target instanceof Element &&
       (target.closest('.znote-link-menu') !== null ||
         target.closest('.znote-tag-menu') !== null ||
         target.closest('.znote-slash-menu') !== null ||
         target.closest('.znote-floating') !== null ||
-        target.closest('.znote-context-menu') !== null);
+        target.closest('.znote-context-menu') !== null ||
+        onBlockMenu ||
+        target.closest('.znote-find-bar') !== null);
     if (inMenu) return;
     if (linkMenu.open) linkController?.close();
     if (tagMenu.open) tagController?.close();
@@ -1905,6 +2255,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const map = docRemapper(before, doc);
     const previous = v.state.selection;
     const tr = v.state.tr.replaceWith(0, before.content.size, doc.content);
+    // A peer's document fold-in is not a local user edit and must never be
+    // undone locally into an older local state.
+    tr.setMeta('addToHistory', false);
     // The selection must resolve against the transaction's own document.
     let moved = false;
     try {
@@ -2036,6 +2389,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       },
       hooks: {
         onLink: () => void runLink(),
+        onImage: () => pickAttachment(),
         onAttachment: () => pickAttachment(),
       },
     });
@@ -2052,6 +2406,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
         detailsBehaviorPlugin,
         mathOpenPlugin,
         attachmentIsolationPlugin,
+        blockquoteMergePlugin,
+        blockSelectionPlugin,
+        findReplacePlugin,
         trailingParagraphPlugin,
         history(),
         keymap(
@@ -2059,6 +2416,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
             // Ctrl+K outside a link opens the same prompt as the toolbar; the
             // link toggle inside a link is handled by the command itself.
             onInsertLink: () => void runLink(),
+            onFind: () => openFind('find'),
+            onReplace: () => openFind('replace'),
           }),
         ),
         // N95: base keymap fixes Enter for paragraphs / headings / quotes /
@@ -2158,6 +2517,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
     view = editorView;
     refresh(startState);
     viewReady = true;
+    blockHandleController = createBlockHandleController(editorView, {
+      onChange: (snapshot) => {
+        blockHandleSnapshot = snapshot;
+        publish();
+      },
+      onOpenMenu: (blockPos, anchor) => openBlockMenu(blockPos, anchor),
+      isDisabled: () => isReadonly(),
+    });
 
     if (toolbarOrientation === 'vertical' && !toolbarPosition) {
       const rect = toolbarWrapEl?.getBoundingClientRect();
@@ -2313,6 +2680,31 @@ function createEditorSession(props: Props, invalidate: () => void) {
       floatBar = { visible: false, left: 0, top: 0, active: {}, disabled: {} };
       ctxMenu = null;
       ctxMenuToken = 0;
+      blockHandleController?.destroy();
+      blockHandleController = null;
+      blockMenu = null;
+      blockHandleSnapshot = {
+        visible: false,
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        blockPos: 0,
+        dragging: false,
+        dropTop: null,
+        dropLeft: 0,
+        dropWidth: 0,
+      };
+      find = {
+        open: false,
+        mode: 'find',
+        query: '',
+        replacement: '',
+        caseSensitive: false,
+        activeIndex: 0,
+        total: 0,
+        focusSeq: 0,
+      };
       stopCollaboration();
       activeRoomKey = null;
       viewReady = false;
@@ -2323,6 +2715,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function update(next: Props) {
     ({ onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = next);
     currentAttachmentSizes = next.attachmentSizes ?? {};
+    if (next.noteId !== currentNoteId) {
+      currentNoteId = next.noteId;
+      if (find.open) closeFind(false);
+      if (blockMenu !== null) closeBlockMenu();
+    }
     const nextToolbarSlot = next.toolbarSlot ?? null;
     toolbarSlotEl = nextToolbarSlot;
     if (toolbarObserver && observedToolbarSlot !== nextToolbarSlot) {
@@ -2491,6 +2888,64 @@ function createEditorSession(props: Props, invalidate: () => void) {
           }}
           aria-label={ariaLabel}
         />
+        {!readonly && blockHandleSnapshot.visible && blockMenu === null && !blockHandleSnapshot.dragging && (
+          <button
+            type="button"
+            className="znote-block-handle"
+            data-block-pos={blockHandleSnapshot.blockPos}
+            aria-label="块操作与拖动"
+            title="点击打开块菜单，拖动移动块"
+            style={{
+              left: `${blockHandleSnapshot.left - 30}px`,
+              top: `${blockHandleSnapshot.top + 2}px`,
+            }}
+            onPointerDown={(event) =>
+              blockHandleController?.handlePointerDown(event.nativeEvent, event.currentTarget)
+            }
+            onPointerEnter={() => blockHandleController?.pointerEnterHandle()}
+            onPointerLeave={() => blockHandleController?.pointerLeaveHandle()}
+          >
+            <Glyph name="grip" size={16} />
+          </button>
+        )}
+        {blockHandleSnapshot.dragging && blockHandleSnapshot.dropTop !== null && (
+          <div
+            className="znote-block-drop-line"
+            aria-hidden="true"
+            style={{
+              top: `${blockHandleSnapshot.dropTop}px`,
+              left: `${blockHandleSnapshot.dropLeft}px`,
+              width: `${blockHandleSnapshot.dropWidth}px`,
+            }}
+          />
+        )}
+        {blockMenu !== null && !readonly && (
+          <BlockHandleMenu
+            anchor={blockMenu.anchor}
+            blockPos={blockMenu.blockPos}
+            onaction={runBlockMenuAction}
+            onclose={closeBlockMenu}
+          />
+        )}
+        {find.open && !readonly && (
+          <FindReplaceBar
+            mode={find.mode}
+            query={find.query}
+            replacement={find.replacement}
+            caseSensitive={find.caseSensitive}
+            activeIndex={find.activeIndex}
+            total={find.total}
+            focusSeq={find.focusSeq}
+            onQuery={setFindQuery}
+            onReplacement={setFindReplacement}
+            onToggleCase={toggleFindCase}
+            onNext={() => stepFind(1)}
+            onPrev={() => stepFind(-1)}
+            onReplace={replaceFindOne}
+            onReplaceAll={replaceFindAll}
+            onClose={() => closeFind()}
+          />
+        )}
         {collabSession && (
           <div className="znote-collab" aria-live="polite">
             <RemoteCursors presence={collabPresence} positions={remotePoint} />

@@ -57,7 +57,10 @@ import {
   AutosaveConflictError,
   createAutosave,
   createTauriAutosaveBackend,
+  draftDisplayTitle,
+  draftNoteAvailable,
   initialSaveState,
+  pendingRecoveryDrafts,
   type Autosave,
   type AutosaveBackend,
   type SaveState,
@@ -66,7 +69,7 @@ import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/wind
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { commands } from '../../ipc/bindings';
 import type { FlushResult } from '../editor/autosave';
-import type { NodeDto, NoteDto, SearchHitDto, SyncStatusDto } from '../../ipc/bindings';
+import type { DraftSummaryDto, NodeDto, NoteDto, SearchHitDto, SyncStatusDto } from '../../ipc/bindings';
 // Account and background sync stay active independently of settings.
 import { AccountSync } from '../sync/accountSync';
 import { syncApi } from '../sync/syncApi';
@@ -195,6 +198,11 @@ function createWorkspace(shellId: string, publish: () => void) {
   let closeDialog: { reason: 'conflict' | 'error'; resolve: (choice: CloseChoice) => void } | null = null;
   let lastSaveFailureKind: SaveFailureKind | null = null;
   let abandonDialog = false;
+  // Crash-draft recovery prompt (startup, list_drafts → pendingRecoveryDrafts).
+  let recoveryDrafts: DraftSummaryDto[] = [];
+  let recoveryPromptOpen = false;
+  let recoveryBusyId: number | null = null;
+  const recoveryDialogId = `${shellId}-recovery-title`;
   const abandonDialogControl = {
     get abandonDialog() {
       return abandonDialog;
@@ -251,6 +259,10 @@ function createWorkspace(shellId: string, publish: () => void) {
     // previous index, so the badge and the narrowed list must not survive.
     tagFilterIds = null;
     notes.setFilterNoteIds(null);
+    // Drafts belong to the vault being left; never show a stale recovery list.
+    recoveryDrafts = [];
+    recoveryPromptOpen = false;
+    recoveryBusyId = null;
     initState = 'loading';
     initError = '';
     publish();
@@ -270,6 +282,9 @@ function createWorkspace(shellId: string, publish: () => void) {
       initState = 'ready';
       publish();
       await accountSync.signedIn();
+      // Crash snapshots from the previous session are offered once startup
+      // has settled (never blocks the shell; errors are silently ignored).
+      void checkRecoveryDrafts(info.db_path, generation);
       // Startup always lands on the full-page welcome Home tab; notes open in
       // the slide-in editor sheet only after the user clicks one.
     } catch (error) {
@@ -930,9 +945,9 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   async function loadNoteDocument(
     note: NoteDto,
-    options: { recreateAutosave?: boolean } = {},
+    options: { recreateAutosave?: boolean; overrideMarkdown?: string } = {},
   ): Promise<void> {
-    const { recreateAutosave = true } = options;
+    const { recreateAutosave = true, overrideMarkdown } = options;
     const generation = (documentGeneration += 1);
     const noteId = note.node.id;
     showedNoteId = noteId;
@@ -950,7 +965,11 @@ function createWorkspace(shellId: string, publish: () => void) {
     const ready = await ensureEditorHost();
     if (!ready || generation !== documentGeneration) return;
 
-    const markdown = markdownFromBlocks(note.blocks);
+    // `overrideMarkdown` is the crashed-draft recovery path: the editor shows
+    // the draft body while autosave keeps the on-disk body as its baseline and
+    // the note's current version as `expected_mtime`, so restoring is a normal
+    // versioned save. Every ordinary open uses the stored blocks.
+    const markdown = overrideMarkdown ?? markdownFromBlocks(note.blocks);
     docSize = measureDoc(markdown);
     largeDocLevel = classifyDoc(docSize);
     // N59: a >5 MiB body never goes through the Markdown -> ProseMirror
@@ -1004,6 +1023,150 @@ function createWorkspace(shellId: string, publish: () => void) {
     // sign-out/sign-in that happened while the previous note was open.
     void refreshCollabIdentity();
     publish();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Crash-draft recovery (startup)                                         */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Ask the backend for crash snapshots newer than their notes and offer them.
+   *
+   * Runs after the vault is ready, never blocks startup, and ignores listing
+   * failures (the recovery prompt is an enhancement, not a prerequisite).
+   */
+  async function checkRecoveryDrafts(dbPath: string, generation: number): Promise<void> {
+    try {
+      const envelope = await commands.listDrafts(dbPath);
+      if (generation !== initGeneration) return;
+      if (envelope.status === 'error') return;
+      const pending = pendingRecoveryDrafts(envelope.data ?? []);
+      if (pending.length === 0) return;
+      recoveryDrafts = pending;
+      recoveryPromptOpen = true;
+      publish();
+    } catch {
+      // Listing drafts is advisory; a failed read must never block the app.
+    }
+  }
+
+  function removeRecoveryDraft(noteId: number): void {
+    recoveryDrafts = recoveryDrafts.filter((draft) => draft.note_id !== noteId);
+    if (recoveryDrafts.length === 0) recoveryPromptOpen = false;
+    publish();
+  }
+
+  /** "稍后处理": hide the prompt; the snapshots stay on disk for next launch. */
+  function dismissRecoveryPrompt(): void {
+    recoveryPromptOpen = false;
+    publish();
+  }
+
+  /**
+   * Load a crashed draft into its note and save it through the normal
+   * versioned autosave path.
+   *
+   * The note is opened first (flushing any current note through the existing
+   * leave gate), then re-loaded with the draft markdown in place of the stored
+   * body. Autosave's baseline remains the on-disk body/version, so the
+   * following `change()` + `flush()` writes the draft as an ordinary save and
+   * its success deletes the snapshot file. A save conflict/failure leaves the
+   * existing banner in charge; the recovered text stays in the editor.
+   */
+  async function restoreRecoveryDraft(draft: DraftSummaryDto): Promise<void> {
+    if (recoveryBusyId !== null) return;
+    const path = notes.dbPath;
+    if (!path) return;
+    const title = draftDisplayTitle(draft);
+    if (!draftNoteAvailable(draft)) {
+      setNotice(`《${title}》的原笔记已不存在，无法恢复草稿。`);
+      return;
+    }
+    recoveryBusyId = draft.note_id;
+    publish();
+    try {
+      const envelope = await commands.readDraft(path, draft.note_id);
+      if (envelope.status === 'error') {
+        setNotice(`无法读取草稿：${envelope.error.message}`);
+        return;
+      }
+      if (!envelope.data) {
+        removeRecoveryDraft(draft.note_id);
+        setNotice('该草稿已不存在。');
+        return;
+      }
+      const content = envelope.data.content;
+      const alreadyOpen = showedNoteId === draft.note_id && currentDoc !== null;
+      if (alreadyOpen) {
+        // The target note is the one on screen: flush its pending edits (or
+        // surface a conflict/error gate) before the draft replaces the view.
+        if (!(await settleEditor())) {
+          setNotice('当前笔记有未保存的更改，请先处理保存提示后再恢复草稿。');
+          return;
+        }
+      } else {
+        await openNoteById(draft.note_id);
+      }
+      let active = notes.activeNote;
+      if (!active || active.node.id !== draft.note_id || showedNoteId !== draft.note_id) {
+        setNotice(`无法打开《${title}》，草稿仍保留。`);
+        return;
+      }
+      // Re-read the stored note so the autosave baseline/version match disk
+      // (especially after settling the already-open note just above).
+      const fresh = await notes.readNote(draft.note_id);
+      if (fresh) active = fresh;
+      await loadNoteDocument(active, { overrideMarkdown: content });
+      if (showedNoteId !== draft.note_id || !currentDoc) {
+        setNotice(`无法载入《${title}》的草稿，草稿仍保留。`);
+        return;
+      }
+      const controller = autosave;
+      if (!controller) {
+        setNotice('编辑器尚未就绪，草稿未恢复。');
+        return;
+      }
+      if (sourceView) {
+        // A >5 MiB note opens straight in source mode: the source session
+        // carries the draft and reports the change itself, so do not flush the
+        // placeholder baseline here.
+        removeRecoveryDraft(draft.note_id);
+        setNotice(`已恢复《${title}》的草稿，正在载入源码视图。`);
+        return;
+      }
+      controller.change();
+      const result = await controller.flush();
+      removeRecoveryDraft(draft.note_id);
+      if (result.saved) setNotice(`已恢复《${title}》的草稿并保存。`);
+      else setNotice('草稿已载入，但尚未保存成功，请查看保存提示。');
+    } catch (error) {
+      setNotice(`恢复草稿失败：${errorMessage(error)}`);
+    } finally {
+      recoveryBusyId = null;
+      publish();
+    }
+  }
+
+  /** Delete one snapshot from disk and drop it from the recovery prompt. */
+  async function discardRecoveryDraft(draft: DraftSummaryDto): Promise<void> {
+    if (recoveryBusyId !== null) return;
+    const path = notes.dbPath;
+    if (!path) return;
+    recoveryBusyId = draft.note_id;
+    publish();
+    try {
+      const envelope = await commands.discardDraft(path, draft.note_id);
+      if (envelope.status === 'error') {
+        setNotice(`无法丢弃草稿：${envelope.error.message}`);
+        return;
+      }
+      removeRecoveryDraft(draft.note_id);
+    } catch (error) {
+      setNotice(`无法丢弃草稿：${errorMessage(error)}`);
+    } finally {
+      recoveryBusyId = null;
+      publish();
+    }
   }
 
   function retryOpenNote(): void {
@@ -2108,6 +2271,13 @@ function createWorkspace(shellId: string, publish: () => void) {
           settleCloseChoice={settleCloseChoice}
           cancelDialog={cancelDialog}
           handleAbandonSave={handleAbandonSave}
+          recoveryDrafts={recoveryDrafts}
+          recoveryOpen={recoveryPromptOpen}
+          recoveryBusyId={recoveryBusyId}
+          recoveryDialogId={recoveryDialogId}
+          onRestoreRecoveryDraft={(draft) => void restoreRecoveryDraft(draft)}
+          onDiscardRecoveryDraft={(draft) => void discardRecoveryDraft(draft)}
+          onDismissRecovery={dismissRecoveryPrompt}
         />
         {initState === 'error' ? (
           <div className="workspace-main" data-tab="error">

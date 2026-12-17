@@ -7,6 +7,7 @@ import { editorSchema } from './schema';
 import { isSelectionInLink } from './commands/marks';
 import { indentBlock, outdentBlock, selectionInsideList } from './commands/indent';
 import { alignmentStateAt } from './commands/align';
+import { findTableContext } from './commands/table';
 
 export function markActive(
   state: EditorState,
@@ -38,15 +39,21 @@ export function computeActiveState(state: EditorState): Record<string, boolean> 
     state.selection instanceof NodeSelection ? state.selection.node.type.name : '';
   const alignment = alignmentStateAt(state);
   const aligned = alignment.kind !== 'none';
+  const table = findTableContext(state);
   return {
     bold: markActive(state, 'strong'),
     italic: markActive(state, 'em'),
     strike: markActive(state, 'strike'),
     code: markActive(state, 'code'),
     link: isSelectionInLink(state, editorSchema),
+    paragraph: state.selection.$from.parent.type === editorSchema.nodes.paragraph,
     h1: headingActive(state, 1),
     h2: headingActive(state, 2),
     h3: headingActive(state, 3),
+    h4: headingActive(state, 4),
+    h5: headingActive(state, 5),
+    h6: headingActive(state, 6),
+    'table-header': table !== null && table.table.attrs.headerRow !== false,
     blockquote: inNode(state, 'blockquote'),
     callout: inNode(state, 'callout'),
     details: inNode(state, 'details'),
@@ -60,7 +67,7 @@ export function computeActiveState(state: EditorState): Record<string, boolean> 
     canIndent: indentBlock(editorSchema)(state),
     canOutdent: outdentBlock(editorSchema)(state),
     // Alignment: 3 body-text values + 2 independent axes for table cells.
-    'in-table': alignment.kind === 'table',
+    'in-table': table !== null,
     'can-align': aligned,
     'align-left': aligned && alignment.align === 'left',
     'align-center': aligned && alignment.align === 'center',

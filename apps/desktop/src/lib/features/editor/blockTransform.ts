@@ -13,7 +13,7 @@
  * Everything here is a pure function returning a `Transaction` (or `null`); it
  * never dispatches, so it is directly unit-testable.
  */
-import type { Node as PMNode, Schema } from 'prosemirror-model';
+import { Fragment, type Node as PMNode, type Schema } from 'prosemirror-model';
 import { NodeSelection, TextSelection, type EditorState, type Transaction } from 'prosemirror-state';
 import { hasNonTextInline } from './commands/block';
 import {
@@ -28,6 +28,9 @@ export type BlockTarget =
   | 'h1'
   | 'h2'
   | 'h3'
+  | 'h4'
+  | 'h5'
+  | 'h6'
   | 'quote'
   | 'bullet'
   | 'ordered'
@@ -40,8 +43,15 @@ export type BlockTarget =
   | 'table'
   | 'hr';
 
-/** Heading level for the three heading targets. */
-const HEADING_LEVEL: Record<'h1' | 'h2' | 'h3', number> = { h1: 1, h2: 2, h3: 3 };
+/** Heading level for the heading targets. */
+const HEADING_LEVEL: Record<'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6', number> = {
+  h1: 1,
+  h2: 2,
+  h3: 3,
+  h4: 4,
+  h5: 5,
+  h6: 6,
+};
 
 /** A rows×cols table whose first row is a header row (mirrors `insertTable`). */
 function createTable(schema: Schema, rows = 3, cols = 3): PMNode {
@@ -104,20 +114,43 @@ function shapeEmptyParagraph(
   }
   const end = paraPos + para.nodeSize;
   const freshParagraph = (): PMNode => schema.nodes.paragraph.create();
+  let caretFrom = paraPos;
 
   switch (target) {
     case 'h1':
     case 'h2':
     case 'h3':
+    case 'h4':
+    case 'h5':
+    case 'h6':
       tr.setBlockType(paraPos, end, schema.nodes.heading, { level: HEADING_LEVEL[target] });
       break;
-    case 'quote':
-      tr.replaceWith(
-        paraPos,
-        end,
-        schema.nodes.blockquote.create(null, freshParagraph()),
-      );
+    case 'quote': {
+      // Consecutive quotes merge: typing `> ` directly below an existing
+      // blockquote appends the new empty paragraph inside that quote instead
+      // of creating a second adjacent quote.
+      const $inside = tr.doc.resolve(Math.min(tr.doc.content.size, paraPos + 1));
+      const depth = $inside.depth;
+      const parent = depth >= 1 ? $inside.node(depth - 1) : null;
+      const index = depth >= 1 ? $inside.index(depth - 1) : 0;
+      const previous = parent && index > 0 ? parent.child(index - 1) : null;
+      if (previous && previous.type === schema.nodes.blockquote) {
+        const prevPos = paraPos - previous.nodeSize;
+        const merged = schema.nodes.blockquote.create(
+          previous.attrs,
+          previous.content.append(Fragment.from(freshParagraph())),
+        );
+        tr.replaceWith(prevPos, end, merged);
+        caretFrom = prevPos;
+      } else {
+        tr.replaceWith(
+          paraPos,
+          end,
+          schema.nodes.blockquote.create(null, freshParagraph()),
+        );
+      }
       break;
+    }
     case 'bullet':
       tr.replaceWith(
         paraPos,
@@ -204,7 +237,7 @@ function shapeEmptyParagraph(
       return null;
   }
 
-  caretIntoFirstEmptyTextblock(tr, paraPos);
+  caretIntoFirstEmptyTextblock(tr, caretFrom);
   return tr;
 }
 
@@ -257,7 +290,9 @@ export function buildBlockTransform(
 
 /** Structural motion for the slash-menu block targets that animate. */
 function motionKindForTarget(target: BlockTarget): StructuralMotionKind | null {
-  if (target === 'h1' || target === 'h2' || target === 'h3') return 'heading';
+  if (target === 'h1' || target === 'h2' || target === 'h3' || target === 'h4' || target === 'h5' || target === 'h6') {
+    return 'heading';
+  }
   if (target === 'bullet' || target === 'ordered' || target === 'task') return 'list';
   return null;
 }

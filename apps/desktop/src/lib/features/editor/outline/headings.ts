@@ -86,17 +86,35 @@ export function buildOutlineTree(headings: readonly OutlineHeading[]): OutlineIt
   return roots;
 }
 
-/** Flatten a tree into render rows, depth-first. */
-export function flattenOutline(items: readonly OutlineItem[]): OutlineRow[] {
+/**
+ * Flatten a tree into render rows, depth-first.
+ *
+ * `collapsed` lists heading ids whose children are hidden (the header/outline
+ * collapse feature). The collapsed heading itself stays visible so it can be
+ * expanded again; descendants are skipped.
+ */
+export function flattenOutline(
+  items: readonly OutlineItem[],
+  collapsed?: ReadonlySet<string>,
+): OutlineRow[] {
   const rows: OutlineRow[] = [];
   const visit = (list: readonly OutlineItem[], depth: number): void => {
     for (const item of list) {
       rows.push({ item, depth });
+      if (collapsed?.has(item.id)) continue;
       visit(item.children, depth + 1);
     }
   };
   visit(items, 0);
   return rows;
+}
+
+/** Whether `activeId` sits below `item` in the tree (not the item itself). */
+export function outlineContainsId(item: OutlineItem, activeId: string | null): boolean {
+  if (activeId === null) return false;
+  return item.children.some(
+    (child) => child.id === activeId || outlineContainsId(child, activeId),
+  );
 }
 
 /** Extract + build in one step. */

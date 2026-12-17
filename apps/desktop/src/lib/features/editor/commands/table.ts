@@ -99,12 +99,12 @@ function collectRows(table: PMNode): PMNode[] {
   return rows;
 }
 
-function cellTypeFor(schema: Schema, rowIndex: number) {
-  return rowIndex === 0 ? schema.nodes.table_header : schema.nodes.table_cell;
+function cellTypeFor(schema: Schema, rowIndex: number, headerRow = true) {
+  return headerRow && rowIndex === 0 ? schema.nodes.table_header : schema.nodes.table_cell;
 }
 
-function retypeCell(schema: Schema, cell: PMNode, rowIndex: number): PMNode {
-  const type = cellTypeFor(schema, rowIndex);
+function retypeCell(schema: Schema, cell: PMNode, rowIndex: number, headerRow = true): PMNode {
+  const type = cellTypeFor(schema, rowIndex, headerRow);
   if (cell.type === type) return cell;
   return type.create(
     { align: cell.attrs.align ?? null, valign: cell.attrs.valign ?? null },
@@ -114,14 +114,15 @@ function retypeCell(schema: Schema, cell: PMNode, rowIndex: number): PMNode {
 }
 
 /**
- * Rebuild a table's rows so the first row is headers and every other row is
- * body cells, preserving cell content and alignment.
+ * Rebuild a table's rows so the first row holds headers (when the table has a
+ * header row) and every other row holds body cells, preserving content and
+ * alignment.
  */
-function normalizeRows(schema: Schema, rows: readonly PMNode[]): PMNode[] {
+function normalizeRows(schema: Schema, rows: readonly PMNode[], headerRow = true): PMNode[] {
   return rows.map((row, rowIndex) => {
-    const type = cellTypeFor(schema, rowIndex);
+    const type = cellTypeFor(schema, rowIndex, headerRow);
     const cells: PMNode[] = [];
-    row.forEach((cell) => cells.push(retypeCell(schema, cell, rowIndex)));
+    row.forEach((cell) => cells.push(retypeCell(schema, cell, rowIndex, headerRow)));
     // Every row needs at least one cell; a valid input is already non-empty.
     if (cells.length === 0) {
       cells.push(type.create(null, [schema.nodes.paragraph.create()]));
@@ -135,15 +136,22 @@ function emptyCell(
   rowIndex: number,
   align: string | null = null,
   valign: string | null = null,
+  headerRow = true,
 ): PMNode {
-  return cellTypeFor(schema, rowIndex).create({ align, valign }, [
+  return cellTypeFor(schema, rowIndex, headerRow).create({ align, valign }, [
     schema.nodes.paragraph.create(),
   ]);
 }
 
-function makeRow(schema: Schema, rowIndex: number, cols: number, align: string | null = null): PMNode {
+function makeRow(
+  schema: Schema,
+  rowIndex: number,
+  cols: number,
+  align: string | null = null,
+  headerRow = true,
+): PMNode {
   const cells: PMNode[] = [];
-  for (let c = 0; c < cols; c += 1) cells.push(emptyCell(schema, rowIndex, align));
+  for (let c = 0; c < cols; c += 1) cells.push(emptyCell(schema, rowIndex, align, null, headerRow));
   return schema.nodes.table_row.create(null, cells);
 }
 
@@ -151,10 +159,18 @@ function tableWith(schema: Schema, rows: PMNode[], attrs: Record<string, unknown
   return schema.nodes.table.create(attrs, rows);
 }
 
-function layoutAttrs(table: PMNode, overrides: { colWidths?: DimensionList | null; rowHeights?: DimensionList | null }): Record<string, unknown> {
+function headerRowOf(table: PMNode): boolean {
+  return table.attrs.headerRow !== false;
+}
+
+function layoutAttrs(
+  table: PMNode,
+  overrides: { colWidths?: DimensionList | null; rowHeights?: DimensionList | null; headerRow?: boolean },
+): Record<string, unknown> {
   return {
     colWidths: overrides.colWidths !== undefined ? overrides.colWidths : (table.attrs.colWidths ?? null),
     rowHeights: overrides.rowHeights !== undefined ? overrides.rowHeights : (table.attrs.rowHeights ?? null),
+    headerRow: overrides.headerRow !== undefined ? overrides.headerRow : headerRowOf(table),
   };
 }
 
@@ -263,14 +279,15 @@ function insertRowAt(schema: Schema, where: 'above' | 'below'): Command {
   return (state, dispatch) => {
     const ctx = findTableContext(state);
     if (!ctx) return false;
+    const headerRow = headerRowOf(ctx.table);
     const insertIndex = where === 'above' ? ctx.rowIndex : ctx.rowIndex + 1;
     const rows = collectRows(ctx.table);
-    const fresh = makeRow(schema, insertIndex, ctx.colCount);
-    const nextRows = normalizeRows(schema, [
-      ...rows.slice(0, insertIndex),
-      fresh,
-      ...rows.slice(insertIndex),
-    ]);
+    const fresh = makeRow(schema, insertIndex, ctx.colCount, null, headerRow);
+    const nextRows = normalizeRows(
+      schema,
+      [...rows.slice(0, insertIndex), fresh, ...rows.slice(insertIndex)],
+      headerRow,
+    );
     const rowHeights = spliceDimension(
       ctx.table.attrs.rowHeights,
       normalizeRowHeights,
@@ -297,7 +314,7 @@ export function deleteRow(schema: Schema): Command {
     if (!ctx) return false;
     if (ctx.rowCount <= 1) return removeTable(schema, ctx)(state, dispatch);
     const rows = collectRows(ctx.table).filter((_, index) => index !== ctx.rowIndex);
-    const nextRows = normalizeRows(schema, rows);
+    const nextRows = normalizeRows(schema, rows, headerRowOf(ctx.table));
     const rowHeights = spliceDimension(
       ctx.table.attrs.rowHeights,
       normalizeRowHeights,
@@ -319,6 +336,7 @@ function insertColumnAt(schema: Schema, where: 'left' | 'right'): Command {
   return (state, dispatch) => {
     const ctx = findTableContext(state);
     if (!ctx) return false;
+    const headerRow = headerRowOf(ctx.table);
     const insertCol = where === 'left' ? ctx.colIndex : ctx.colIndex + 1;
     const rows = collectRows(ctx.table);
     const nextRawRows: PMNode[] = rows.map((row, rowIndex) => {
@@ -328,10 +346,10 @@ function insertColumnAt(schema: Schema, where: 'left' | 'right'): Command {
       const neighbor = cells[Math.min(at, cells.length - 1)];
       const align = neighbor && typeof neighbor.attrs.align === 'string' ? neighbor.attrs.align : null;
       const valign = neighbor && typeof neighbor.attrs.valign === 'string' ? neighbor.attrs.valign : null;
-      cells.splice(at, 0, emptyCell(schema, rowIndex, align, valign));
+      cells.splice(at, 0, emptyCell(schema, rowIndex, align, valign, headerRow));
       return schema.nodes.table_row.create(row.attrs, cells, row.marks);
     });
-    const nextRows = normalizeRows(schema, nextRawRows);
+    const nextRows = normalizeRows(schema, nextRawRows, headerRow);
     const colWidths = spliceDimension(
       ctx.table.attrs.colWidths,
       normalizeColWidths,
@@ -373,7 +391,7 @@ export function deleteColumn(schema: Schema): Command {
       if (cells.length > 0) nextRawRows.push(schema.nodes.table_row.create(row.attrs, cells, row.marks));
     });
     if (nextRawRows.length === 0) return removeTable(schema, ctx)(state, dispatch);
-    const nextRows = normalizeRows(schema, nextRawRows);
+    const nextRows = normalizeRows(schema, nextRawRows, headerRowOf(ctx.table));
     const colWidths = spliceDimension(
       ctx.table.attrs.colWidths,
       normalizeColWidths,
@@ -393,5 +411,86 @@ export function deleteTable(schema: Schema): Command {
     const ctx = findTableContext(state);
     if (!ctx) return false;
     return removeTable(schema, ctx)(state, dispatch);
+  };
+}
+
+/** Toggle the first row between a header row and ordinary body cells. */
+export function toggleTableHeader(schema: Schema): Command {
+  return (state, dispatch) => {
+    const ctx = findTableContext(state);
+    if (!ctx) return false;
+    const headerRow = !headerRowOf(ctx.table);
+    const rows = collectRows(ctx.table);
+    const nextRows = normalizeRows(schema, rows, headerRow);
+    const nextTable = tableWith(schema, nextRows, layoutAttrs(ctx.table, { headerRow }));
+    return replaceTable(ctx, nextTable, ctx.rowIndex, ctx.colIndex)(state, dispatch);
+  };
+}
+
+/**
+ * Tab inside a table: move to the next cell, wrap to the next row, or append
+ * a new row after the last cell and move into its first cell.
+ */
+export function goToNextCell(schema: Schema): Command {
+  return (state, dispatch) => {
+    const ctx = findTableContext(state);
+    if (!ctx) return false;
+    let rowIndex = ctx.rowIndex;
+    let colIndex = ctx.colIndex;
+    if (colIndex + 1 < ctx.row.childCount) {
+      colIndex += 1;
+    } else if (rowIndex + 1 < ctx.rowCount) {
+      rowIndex += 1;
+      colIndex = 0;
+    } else {
+      // Last cell: append a row and land in its first cell.
+      const headerRow = headerRowOf(ctx.table);
+      const rows = collectRows(ctx.table);
+      const fresh = makeRow(schema, ctx.rowCount, ctx.colCount, null, headerRow);
+      const nextRows = normalizeRows(schema, [...rows, fresh], headerRow);
+      const rowHeights = spliceDimension(
+        ctx.table.attrs.rowHeights,
+        normalizeRowHeights,
+        ctx.rowCount,
+        0,
+        [null],
+      );
+      const nextTable = tableWith(schema, nextRows, layoutAttrs(ctx.table, { rowHeights }));
+      return replaceTable(ctx, nextTable, ctx.rowCount, 0)(state, dispatch);
+    }
+    if (dispatch) {
+      const raw = cellTextPosition(ctx.tablePos, ctx.table, rowIndex, colIndex);
+      const pos = Math.max(0, Math.min(raw, state.doc.content.size));
+      const tr = state.tr.setSelection(TextSelection.near(state.doc.resolve(pos), 1));
+      dispatch(tr.scrollIntoView());
+    }
+    return true;
+  };
+}
+
+/** Shift-Tab inside a table: move to the previous cell; stay put at the first. */
+export function goToPrevCell(_schema: Schema): Command {
+  return (state, dispatch) => {
+    const ctx = findTableContext(state);
+    if (!ctx) return false;
+    let rowIndex = ctx.rowIndex;
+    let colIndex = ctx.colIndex;
+    if (colIndex > 0) {
+      colIndex -= 1;
+    } else if (rowIndex > 0) {
+      rowIndex -= 1;
+      const prevRow = ctx.table.child(rowIndex);
+      colIndex = Math.max(0, prevRow.childCount - 1);
+    } else {
+      rowIndex = 0;
+      colIndex = 0;
+    }
+    if (dispatch) {
+      const raw = cellTextPosition(ctx.tablePos, ctx.table, rowIndex, colIndex);
+      const pos = Math.max(0, Math.min(raw, state.doc.content.size));
+      const tr = state.tr.setSelection(TextSelection.near(state.doc.resolve(pos), 1));
+      dispatch(tr.scrollIntoView());
+    }
+    return true;
   };
 }

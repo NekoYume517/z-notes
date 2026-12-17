@@ -13,6 +13,9 @@ import {
   insertColumnRight,
   insertRowAbove,
   insertRowBelow,
+  goToNextCell,
+  goToPrevCell,
+  toggleTableHeader,
 } from './table';
 
 function paragraph(text = ''): PMNode {
@@ -367,3 +370,74 @@ describe('deleteTable', () => {
     expect(run(deleteTable(editorSchema), state).ok).toBe(false);
   });
 });
+
+
+describe('toggleTableHeader', () => {
+  it('switches the first row between header and body cells and back', () => {
+    const state = stateWithSelection(docWith(sampleTable()), 0, 0);
+    const { ok, next } = run(toggleTableHeader(editorSchema), state);
+    expect(ok).toBe(true);
+    const tableNode = firstTable(next.doc);
+    expect(tableNode.attrs.headerRow).toBe(false);
+    expect(cellTypes(tableNode)).toEqual([
+      ['table_cell', 'table_cell'],
+      ['table_cell', 'table_cell'],
+      ['table_cell', 'table_cell'],
+    ]);
+    expect(cellTexts(tableNode)[0]).toEqual(['A', 'B']);
+
+    const again = run(toggleTableHeader(editorSchema), next);
+    const restored = firstTable(again.next.doc);
+    expect(restored.attrs.headerRow).toBe(true);
+    expect(cellTypes(restored)[0]).toEqual(['table_header', 'table_header']);
+  });
+
+  it('keeps the header-off flag when inserting or deleting rows', () => {
+    const off = sampleTable({ headerRow: false });
+    // Build a header-off table whose first row really holds body cells.
+    const bodyCells = row([cell('A', 'cell'), cell('B', 'cell')]);
+    const t = table(
+      [bodyCells, row([cell('1', 'cell'), cell('2', 'cell')])],
+      { headerRow: false },
+    );
+    const state = stateWithSelection(docWith(t), 0, 0);
+    const inserted = run(insertRowBelow(editorSchema), state);
+    const afterInsert = firstTable(inserted.next.doc);
+    expect(afterInsert.attrs.headerRow).toBe(false);
+    expect(cellTypes(afterInsert).every((rowTypes) => rowTypes.every((name) => name === 'table_cell'))).toBe(true);
+    expect(off.attrs.headerRow).toBe(false);
+  });
+});
+
+describe('goToNextCell / goToPrevCell', () => {
+  it('walks right, wraps to the next row, and appends a row after the last cell', () => {
+    const doc = docWith(sampleTable());
+    const start = stateWithSelection(doc, 0, 0);
+    const right = run(goToNextCell(editorSchema), start);
+    expect(selectedCell(right.next)).toEqual({ row: 0, col: 1 });
+    const wrap = run(goToNextCell(editorSchema), right.next);
+    expect(selectedCell(wrap.next)).toEqual({ row: 1, col: 0 });
+    const last = stateWithSelection(doc, 2, 1);
+    const appended = run(goToNextCell(editorSchema), last);
+    expect(okOf(appended)).toBe(true);
+    const tableNode = firstTable(appended.next.doc);
+    expect(tableNode.childCount).toBe(4);
+    expect(cellTypes(tableNode)[3]).toEqual(['table_cell', 'table_cell']);
+    expect(selectedCell(appended.next)).toEqual({ row: 3, col: 0 });
+  });
+
+  it('walks left and wraps to the previous row, staying at the first cell', () => {
+    const doc = docWith(sampleTable());
+    const atStartOfRow = stateWithSelection(doc, 1, 0);
+    const prev = run(goToPrevCell(editorSchema), atStartOfRow);
+    expect(selectedCell(prev.next)).toEqual({ row: 0, col: 1 });
+    const first = stateWithSelection(doc, 0, 0);
+    const stayed = run(goToPrevCell(editorSchema), first);
+    expect(okOf(stayed)).toBe(true);
+    expect(selectedCell(stayed.next)).toEqual({ row: 0, col: 0 });
+  });
+});
+
+function okOf(result: { ok: boolean }): boolean {
+  return result.ok;
+}

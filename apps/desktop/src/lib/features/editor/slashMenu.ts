@@ -44,6 +44,9 @@ export type SlashItemId =
   | 'h1'
   | 'h2'
   | 'h3'
+  | 'h4'
+  | 'h5'
+  | 'h6'
   | 'bullet'
   | 'ordered'
   | 'task'
@@ -56,6 +59,7 @@ export type SlashItemId =
   | 'table'
   | 'hr'
   | 'link'
+  | 'image'
   | 'attachment'
   | AlignCommandId
   | TableAlignCommandId;
@@ -68,11 +72,11 @@ export interface SlashItem {
   keywords: readonly string[];
   icon: IconName;
   /**
-   * A block target reshapes the paragraph; `link` / `attachment` hand off to the
-   * host (its dialog / file picker); `align` removes the `/query` and aligns the
-   * current paragraph/heading or table cell.
+   * A block target reshapes the paragraph; `link` / `image` / `attachment` hand
+   * off to the host (its dialog / file picker); `align` removes the `/query`
+   * and aligns the current paragraph/heading or table cell.
    */
-  kind: 'block' | 'link' | 'attachment' | 'align';
+  kind: 'block' | 'link' | 'image' | 'attachment' | 'align';
   /** Present only for `kind === 'block'`. */
   target?: BlockTarget;
   /** Present only for `kind === 'align'` text alignment entries. */
@@ -86,6 +90,9 @@ const BASE_SLASH_ITEMS: readonly SlashItem[] = [
   { id: 'h1', label: '标题 1', keywords: ['h1', 'heading', 'title', 'biaoti'], icon: 'h1', kind: 'block', target: 'h1' },
   { id: 'h2', label: '标题 2', keywords: ['h2', 'heading', 'title', 'biaoti'], icon: 'h2', kind: 'block', target: 'h2' },
   { id: 'h3', label: '标题 3', keywords: ['h3', 'heading', 'title', 'biaoti'], icon: 'h3', kind: 'block', target: 'h3' },
+  { id: 'h4', label: '标题 4', keywords: ['h4', 'heading', 'title', 'biaoti'], icon: 'h4', kind: 'block', target: 'h4' },
+  { id: 'h5', label: '标题 5', keywords: ['h5', 'heading', 'title', 'biaoti'], icon: 'h5', kind: 'block', target: 'h5' },
+  { id: 'h6', label: '标题 6', keywords: ['h6', 'heading', 'title', 'biaoti'], icon: 'h6', kind: 'block', target: 'h6' },
   { id: 'bullet', label: '无序列表', keywords: ['bullet', 'list', 'ul', 'wuxu'], icon: 'bullet', kind: 'block', target: 'bullet' },
   { id: 'ordered', label: '有序列表', keywords: ['ordered', 'list', 'ol', 'number', 'youxu'], icon: 'ordered', kind: 'block', target: 'ordered' },
   { id: 'task', label: '任务列表', keywords: ['task', 'todo', 'check', 'renwu'], icon: 'task', kind: 'block', target: 'task' },
@@ -98,6 +105,7 @@ const BASE_SLASH_ITEMS: readonly SlashItem[] = [
   { id: 'table', label: '表格', keywords: ['table', 'biaoge'], icon: 'table', kind: 'block', target: 'table' },
   { id: 'hr', label: '分割线', keywords: ['hr', 'divider', 'rule', 'fengexian'], icon: 'hr', kind: 'block', target: 'hr' },
   { id: 'link', label: '链接', keywords: ['link', 'url', 'lianjie'], icon: 'link', kind: 'link' },
+  { id: 'image', label: '图片', keywords: ['image', 'picture', 'img', 'photo', 'tupian', '图片'], icon: 'image', kind: 'image' },
   { id: 'attachment', label: '附件', keywords: ['attachment', 'file', 'upload', 'fujian'], icon: 'attachment', kind: 'attachment' },
 ];
 
@@ -146,9 +154,9 @@ export const TABLE_ALIGN_SLASH_ITEMS: readonly SlashItem[] = TABLE_ALIGN_OPTIONS
 // Insert the alignment entries before the two host entries (link /
 // attachment). `SLASH_ITEMS` is the non-table menu; inside a table cell the
 // menu swaps the 3 text alignments for the 9 cell alignments.
-const HOST_TAIL = [{ id: 'link' as const }, { id: 'attachment' as const }];
+const HOST_TAIL = [{ id: 'link' as const }, { id: 'image' as const }, { id: 'attachment' as const }];
 const BASE_ITEMS: readonly SlashItem[] = BASE_SLASH_ITEMS.filter(
-  (item) => item.id !== 'link' && item.id !== 'attachment',
+  (item) => item.id !== 'link' && item.id !== 'image' && item.id !== 'attachment',
 );
 const HOST_ITEMS: readonly SlashItem[] = BASE_SLASH_ITEMS.filter((item) =>
   HOST_TAIL.some((tail) => tail.id === item.id),
@@ -245,6 +253,8 @@ export function filterSlashItems(
 export interface SlashHostHooks {
   /** Open the insert-link dialog (the `/query` has already been removed). */
   onLink?: () => void;
+  /** Open the image picker (the `/query` has already been removed). */
+  onImage?: () => void;
   /** Open the attachment picker (the `/query` has already been removed). */
   onAttachment?: () => void;
 }
@@ -326,9 +336,10 @@ export function applySlashItem(
     return false;
   }
 
-  // link / attachment: drop the `/query` then let the host act.
+  // link / image / attachment: drop the `/query` then let the host act.
   dispatch(state.tr.delete(target.from, target.to));
   if (item.kind === 'link') hooks.onLink?.();
+  else if (item.kind === 'image') hooks.onImage?.();
   else hooks.onAttachment?.();
   return true;
 }

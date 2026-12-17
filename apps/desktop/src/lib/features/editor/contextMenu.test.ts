@@ -59,7 +59,7 @@ describe('buildEditorContextMenu', () => {
     ]);
     expect(groups.map((group) => group.items.map((item) => item.id))).toEqual([
       ['undo', 'redo'],
-      ['h1', 'h2', 'h3'],
+      ['paragraph', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'],
       ['bold', 'italic', 'strike', 'code'],
       ['align-left', 'align-center', 'align-right'],
       ['codeblock', 'quote', 'callout', 'details'],
@@ -81,7 +81,7 @@ describe('buildEditorContextMenu', () => {
 
   it('gives every row a label and an icon from the shared icon set', () => {
     const items = flat();
-    expect(items).toHaveLength(27);
+    expect(items).toHaveLength(31);
     for (const item of items) {
       expect(item.label.length).toBeGreaterThan(0);
       expect(item.icon.length).toBeGreaterThan(0);
@@ -167,6 +167,10 @@ describe('buildEditorContextMenu', () => {
     expect(byId.get('h2')?.checked).toBe(true);
     expect(byId.get('h1')?.checked).toBe(false);
     expect(byId.get('h3')?.checked).toBe(false);
+    expect(byId.get('h4')?.checked).toBe(false);
+    expect(byId.get('h5')?.checked).toBe(false);
+    expect(byId.get('h6')?.checked).toBe(false);
+    expect(byId.get('paragraph')?.checked).toBe(false);
     expect(byId.get('bold')?.checked).toBe(true);
     expect(byId.get('quote')?.checked).toBe(true); // active map uses `blockquote`
     expect(byId.get('callout')?.checked).toBe(true);
@@ -243,6 +247,7 @@ describe('buildEditorContextMenu', () => {
       '下方插行',
       '左侧插列',
       '右侧插列',
+      '首行表头',
       '删除行',
       '删除列',
       '删除表格',
@@ -255,6 +260,7 @@ describe('buildEditorContextMenu', () => {
       'row-add-below',
       'col-add-left',
       'col-add-right',
+      'table',
       'row-delete',
       'col-delete',
       'table-delete',
@@ -263,8 +269,14 @@ describe('buildEditorContextMenu', () => {
     expect(new Set(icons).size).toBe(icons.length);
     for (const item of withTable[0].items) {
       expect(item.icon.length).toBeGreaterThan(0);
-      expect(item.checkable).toBeUndefined();
     }
+    const headerItem = withTable[0].items.find((item) => item.id === 'toggle-header');
+    expect(headerItem?.checkable).toBe(true);
+    expect(headerItem?.checked).toBe(false);
+    const headerChecked = buildEditorContextMenu({ 'table-header': true }, {}, { inTable: true })[0].items.find(
+      (item) => item.id === 'toggle-header',
+    );
+    expect(headerChecked?.checked).toBe(true);
   });
 
   it('prepends the callout type row at the very top with the current type checked', () => {
@@ -486,8 +498,9 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
   it('moves left/right inside horizontal icon rows, wrapping and skipping disabled cells', () => {
     const { groups, indexOf } = setup();
     expect(moveContextMenuFocus(groups, indexOf('h1'), 'right')).toBe(indexOf('h2'));
-    expect(moveContextMenuFocus(groups, indexOf('h3'), 'right')).toBe(indexOf('h1'));
-    expect(moveContextMenuFocus(groups, indexOf('h1'), 'left')).toBe(indexOf('h3'));
+    expect(moveContextMenuFocus(groups, indexOf('h3'), 'right')).toBe(indexOf('h4'));
+    expect(moveContextMenuFocus(groups, indexOf('h1'), 'left')).toBe(indexOf('paragraph'));
+    expect(moveContextMenuFocus(groups, indexOf('h6'), 'right')).toBe(indexOf('paragraph'));
     expect(moveContextMenuFocus(groups, indexOf('bold'), 'left')).toBe(indexOf('code'));
     expect(moveContextMenuFocus(groups, indexOf('code'), 'right')).toBe(indexOf('bold'));
     // Vertical menu rows have no horizontal neighbour.
@@ -513,10 +526,11 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
     const { groups, indexOf } = setup();
     // Edit is a list: each item is its own visual row.
     expect(moveContextMenuFocus(groups, indexOf('undo'), 'down')).toBe(indexOf('redo'));
-    expect(moveContextMenuFocus(groups, indexOf('redo'), 'down')).toBe(indexOf('h1'));
+    expect(moveContextMenuFocus(groups, indexOf('redo'), 'down')).toBe(indexOf('paragraph'));
     // Heading is one horizontal row; moving down preserves the column into the mark row.
-    expect(moveContextMenuFocus(groups, indexOf('h2'), 'down')).toBe(indexOf('italic'));
-    expect(moveContextMenuFocus(groups, indexOf('h3'), 'down')).toBe(indexOf('strike'));
+    expect(moveContextMenuFocus(groups, indexOf('h1'), 'down')).toBe(indexOf('italic'));
+    expect(moveContextMenuFocus(groups, indexOf('h2'), 'down')).toBe(indexOf('strike'));
+    expect(moveContextMenuFocus(groups, indexOf('h3'), 'down')).toBe(indexOf('code'));
     // The alignment row has 3 cells, so dropping from column 3 clamps to its last cell.
     expect(moveContextMenuFocus(groups, indexOf('code'), 'down')).toBe(indexOf('align-right'));
     expect(moveContextMenuFocus(groups, indexOf('align-right'), 'down')).toBe(indexOf('codeblock'));

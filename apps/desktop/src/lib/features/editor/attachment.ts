@@ -31,7 +31,7 @@
  */
 
 import { convertFileSrc, invoke as invokeCommand, isTauri } from '@tauri-apps/api/core';
-import type { Node as PMNode, NodeType, ResolvedPos, Schema } from 'prosemirror-model';
+import { Fragment, type Node as PMNode, type NodeType, type ResolvedPos, type Schema } from 'prosemirror-model';
 import { TextSelection, type EditorState, type Transaction } from 'prosemirror-state';
 
 import { commands } from '../../ipc/bindings';
@@ -706,22 +706,23 @@ function replaceEmptyParagraph(
 }
 
 /**
- * Insert an attachment as its own paragraph ("one file, one line").
+ * Insert a batch of attachments as plain paragraphs in one transaction.
  *
- * The attachment never replaces existing content: an empty paragraph is
- * reused, and otherwise the new paragraph is inserted after the block that
- * contains the selection (the preceding line keeps its text, formatting and
- * other attachments). Batch imports call this repeatedly; the caret sits at
- * the end of the new attachment paragraph so each following file lands on the
- * next line in order.
+ * Every attachment gets its own paragraph ("one file, one line"): an empty
+ * paragraph at the selection is reused for the first file, otherwise the new
+ * paragraphs are inserted after the block containing the selection; the
+ * remaining files are inserted right after the first in order. All successful
+ * imports of one paste/drop therefore undo together with a single Ctrl+Z.
+ * Returns the built inline nodes in import order.
  */
-export function insertAttachment(
+export function insertAttachments(
   view: EditorLike,
   schema: Schema,
-  attachment: AttachmentDto,
-): PMNode {
-  const node = buildAttachmentNode(attachment, schema);
-  const paragraph = schema.nodes.paragraph.create(null, [node]);
+  attachments: readonly AttachmentDto[],
+): PMNode[] {
+  if (attachments.length === 0) return [];
+  const nodes = attachments.map((attachment) => buildAttachmentNode(attachment, schema));
+  const paragraphs = nodes.map((node) => schema.nodes.paragraph.create(null, [node]));
   const tr = view.state.tr;
   const selection = view.state.selection;
   const $from = selection.$from;
@@ -736,19 +737,34 @@ export function insertAttachment(
     $from.parent.content.size === 0;
 
   if (emptyParagraph) {
-    blockStart = replaceEmptyParagraph(tr, $from, paragraph);
+    blockStart = replaceEmptyParagraph(tr, $from, paragraphs[0]);
+    if (paragraphs.length > 1) {
+      tr.insert(blockStart + paragraphs[0].nodeSize, Fragment.fromArray(paragraphs.slice(1)));
+    }
   } else {
     const after = insertAfterBlockFor(tr.doc, $from, schema.nodes.paragraph);
-    tr.insert(after, paragraph);
+    tr.insert(after, Fragment.fromArray(paragraphs));
     blockStart = after;
   }
 
-  // Caret goes inside the attachment paragraph, after the card.
-  const cursor = Math.min(blockStart + 1 + node.nodeSize, tr.doc.content.size);
+  // Caret goes inside the last attachment paragraph, after its card.
+  let lastStart = blockStart;
+  for (let i = 0; i < paragraphs.length - 1; i += 1) lastStart += paragraphs[i].nodeSize;
+  const lastNode = nodes[nodes.length - 1];
+  const cursor = Math.min(lastStart + 1 + lastNode.nodeSize, tr.doc.content.size);
   tr.setSelection(TextSelection.create(tr.doc, cursor));
   view.dispatch(tr);
   view.focus?.();
-  return node;
+  return nodes;
+}
+
+/** Insert one attachment as its own paragraph ("one file, one line"). */
+export function insertAttachment(
+  view: EditorLike,
+  schema: Schema,
+  attachment: AttachmentDto,
+): PMNode {
+  return insertAttachments(view, schema, [attachment])[0];
 }
 
 /** Import one file and insert its node. */
@@ -765,7 +781,7 @@ export async function importAndInsert(
   return result;
 }
 
-/** Import every file of a DOM paste/drop, inserting each on success. */
+/** Import every file of a DOM paste/drop; the successful ones insert as one undo step. */
 export async function importFilesAndInsert(
   view: EditorLike,
   schema: Schema,
@@ -776,12 +792,14 @@ export async function importFilesAndInsert(
 ): Promise<ImportResult[]> {
   const results: ImportResult[] = [];
   for (const file of Array.from(files)) {
-    results.push(await importAndInsert(view, schema, dbPath, noteId, file, invoke));
+    results.push(await importAttachmentFile(dbPath, noteId, file, invoke));
   }
+  const attachments = results.flatMap((result) => (result.ok ? [result.attachment] : []));
+  if (attachments.length > 0) insertAttachments(view, schema, attachments);
   return results;
 }
 
-/** Import every path of a native drag/drop, inserting each on success. */
+/** Import every path of a native drag/drop; the successful ones insert as one undo step. */
 export async function importPathsAndInsert(
   view: EditorLike,
   schema: Schema,
@@ -792,10 +810,10 @@ export async function importPathsAndInsert(
 ): Promise<ImportResult[]> {
   const results: ImportResult[] = [];
   for (const sourcePath of paths) {
-    const result = await importAttachmentPath(dbPath, noteId, sourcePath, invoke);
-    if (result.ok) insertAttachment(view, schema, result.attachment);
-    results.push(result);
+    results.push(await importAttachmentPath(dbPath, noteId, sourcePath, invoke));
   }
+  const attachments = results.flatMap((result) => (result.ok ? [result.attachment] : []));
+  if (attachments.length > 0) insertAttachments(view, schema, attachments);
   return results;
 }
 

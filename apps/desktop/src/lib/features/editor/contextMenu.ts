@@ -32,9 +32,15 @@ export type CalloutTypeCommand = `callout-${CalloutType}`;
 export type EditorContextCommand =
   | 'undo'
   | 'redo'
+  | 'paragraph'
   | 'h1'
   | 'h2'
   | 'h3'
+  | 'h4'
+  | 'h5'
+  | 'h6'
+  | 'edit-link'
+  | 'remove-link'
   | 'bold'
   | 'italic'
   | 'strike'
@@ -68,6 +74,7 @@ export type EditorContextMenuGroupId =
   | 'table'
   | 'table-align'
   | 'edit'
+  | 'link'
   | 'heading'
   | 'mark'
   | 'align'
@@ -123,12 +130,13 @@ const TABLE_ICONS: Readonly<Record<TableCommandId, IconName>> = {
   'insert-row-below': 'row-add-below',
   'insert-col-left': 'col-add-left',
   'insert-col-right': 'col-add-right',
+  'toggle-header': 'table',
   'delete-row': 'row-delete',
   'delete-col': 'col-delete',
   'delete-table': 'table-delete',
 };
 
-function buildTableGroup(): EditorContextMenuGroup {
+function buildTableGroup(active: Readonly<Record<string, boolean>>): EditorContextMenuGroup {
   return {
     id: 'table',
     label: '表格',
@@ -139,7 +147,23 @@ function buildTableGroup(): EditorContextMenuGroup {
       icon: TABLE_ICONS[cmd.id],
       title: cmd.title,
       danger: cmd.danger === true,
+      ...(cmd.id === 'toggle-header'
+        ? { checkable: true, checked: active['table-header'] === true }
+        : {}),
     })),
+  };
+}
+
+/** Link actions shown when the caret/selection is inside a link. */
+function buildLinkGroup(): EditorContextMenuGroup {
+  return {
+    id: 'link',
+    label: '链接',
+    layout: 'list',
+    items: [
+      { id: 'edit-link', label: '编辑链接…', icon: 'link' },
+      { id: 'remove-link', label: '移除链接', icon: 'close' },
+    ],
   };
 }
 
@@ -211,9 +235,13 @@ const MENU_GROUPS: readonly {
     label: '标题',
     layout: 'row',
     items: [
+      { id: 'paragraph', label: '正文', icon: 'paragraph', activeKey: 'paragraph' },
       { id: 'h1', label: '标题 1', icon: 'h1', activeKey: 'h1' },
       { id: 'h2', label: '标题 2', icon: 'h2', activeKey: 'h2' },
       { id: 'h3', label: '标题 3', icon: 'h3', activeKey: 'h3' },
+      { id: 'h4', label: '标题 4', icon: 'h4', activeKey: 'h4' },
+      { id: 'h5', label: '标题 5', icon: 'h5', activeKey: 'h5' },
+      { id: 'h6', label: '标题 6', icon: 'h6', activeKey: 'h6' },
     ],
   },
   {
@@ -280,6 +308,8 @@ export interface EditorContextMenuOptions {
   inTable?: boolean;
   /** Callout type at the click point; adds the type-switch row at the very top. */
   calloutType?: string | null;
+  /** True when the selection/caret is inside a link — adds the link actions. */
+  inLink?: boolean;
 }
 
 /**
@@ -300,7 +330,7 @@ export function buildEditorContextMenu(
     groups.push(buildCalloutGroup(options.calloutType));
   }
   if (options.inTable) {
-    groups.push(buildTableGroup());
+    groups.push(buildTableGroup(active));
     groups.push(buildTableAlignGroup(active));
   }
   for (const group of MENU_GROUPS) {
@@ -324,6 +354,7 @@ export function buildEditorContextMenu(
         };
       }),
     });
+    if (group.id === 'edit' && options.inLink) groups.push(buildLinkGroup());
   }
   return groups;
 }
@@ -580,12 +611,12 @@ export function clampContextMenuPosition(
 /**
  * Fallback menu width before layout (and in jsdom).
  *
- * One row of seven table icons: 7 × 32px cells + 6 × 2px gaps = 236px
- * content, plus 2 × 6px padding and 1px borders on each side = 250px. The
- * mixed menu's min-width is 200px (vertical rows fit inside that or stretch
- * to the 250px table row).
+ * The widest row is the table group: 8 × 32px cells + 7 × 2px gaps = 270px
+ * content, plus 2 × 6px padding and 1px borders on each side = 284px. The
+ * heading row (7 cells) measures 250px and the mixed menu's min-width is
+ * 200px (vertical rows stretch inside it or to the widest row).
  */
-export const EDITOR_CONTEXT_MENU_WIDTH = 250;
+export const EDITOR_CONTEXT_MENU_WIDTH = 284;
 /**
  * Fallback menu height before layout (and in jsdom).
  *

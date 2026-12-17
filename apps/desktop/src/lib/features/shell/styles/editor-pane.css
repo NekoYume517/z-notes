@@ -92,6 +92,28 @@
     flex: none;
   }
 
+  /* Subtle persistent save state beside the meta row: 已保存 / 保存中… /
+     待保存 / 保存失败. It sits after the date/time group and before the
+     right-pinned online chip, so it never shifts the row's layout. */
+  .editor-meta-row .save-status {
+    flex: none;
+    white-space: nowrap;
+    color: var(--color-text-muted);
+    font-size: var(--text-xs);
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .editor-meta-row .save-status[data-state='saving'],
+  .editor-meta-row .save-status[data-state='pending'] {
+    color: var(--color-text-subtle);
+  }
+
+  .editor-meta-row .save-status[data-state='error'],
+  .editor-meta-row .save-status[data-state='conflict'] {
+    color: var(--color-danger);
+  }
+
   .online-chip {
     flex: 0 0 auto;
     max-width: 45%;
