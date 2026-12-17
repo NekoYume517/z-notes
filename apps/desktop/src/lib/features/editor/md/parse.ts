@@ -84,6 +84,42 @@ const nodes: Record<string, NodeSpec> = {
 
   blockquote: { attrs: { blankBefore }, content: 'block+', group: 'block', defining: true },
 
+  /**
+   * Docmost callout container (`:::info … :::`): a block container with a
+   * callout type. The type is kept verbatim (including unknown/custom tokens)
+   * so a save writes the same Docmost markdown back; the editor maps it onto
+   * a visual style and icon.
+   */
+  callout: {
+    attrs: { type: { default: 'info' }, blankBefore },
+    content: 'block+',
+    group: 'block',
+    defining: true,
+  },
+
+  /**
+   * Docmost toggle/details block:
+   * `<details markdown="1"><summary>…</summary>body</details>`.
+   * `details_summary` holds inline markdown and `details_content` holds the
+   * block body; the optional `open` attribute is preserved in Markdown.
+   */
+  details: {
+    attrs: { open: { default: false }, blankBefore },
+    content: 'details_summary details_content',
+    group: 'block',
+    defining: true,
+  },
+
+  details_summary: {
+    content: 'inline*',
+    defining: true,
+  },
+
+  details_content: {
+    content: 'block+',
+    defining: true,
+  },
+
   bullet_list: {
     attrs: { marker: { default: '-' }, blankBefore },
     content: 'list_item+',
@@ -494,6 +530,243 @@ function maskFootnoteDefinitions(lines: string[]): {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Docmost special blocks (callouts + toggle/details)                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A Docmost block captured before markdown-it runs. Both formats are block
+ * containers whose bodies contain ordinary Markdown and may nest each other,
+ * so the mask records the raw type/summary/body text and lets `buildBlocks`
+ * parse the body recursively with a fresh `parseMarkdown` call.
+ */
+type MaskedSpecialBlock =
+  | { kind: 'callout'; type: string; body: string }
+  | { kind: 'details'; open: boolean; summary: string; body: string };
+
+interface SpecialBlockMask {
+  lines: string[];
+  byLine: Map<number, MaskedSpecialBlock>;
+  /** Exclusive source-line end of each masked special block. */
+  endByLine: Map<number, number>;
+}
+
+interface FenceState {
+  char: '`' | '~';
+  length: number;
+}
+
+function fenceOpenAt(line: string): FenceState | null {
+  const match = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+  if (!match) return null;
+  return { char: match[1][0] as '`' | '~', length: match[1].length };
+}
+
+function closesFence(line: string, fence: FenceState): boolean {
+  const marker = fence.char === '`' ? '`' : '~';
+  return new RegExp(`^ {0,3}${marker}{${fence.length},}[ \\t]*$`).test(line);
+}
+
+function trimOuterBlankLines(lines: string[]): string[] {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start].trim() === '') start += 1;
+  while (end > start && lines[end - 1].trim() === '') end -= 1;
+  return lines.slice(start, end);
+}
+
+interface CalloutOpen {
+  indent: string;
+  type: string;
+  rest: string;
+}
+
+function calloutOpenAt(line: string): CalloutOpen | null {
+  const match = /^( {0,3}):::([A-Za-z0-9][A-Za-z0-9_-]*)(?:[ \t]+(.*))?$/.exec(line);
+  if (!match) return null;
+  return { indent: match[1], type: match[2], rest: (match[3] ?? '').trimEnd() };
+}
+
+function isCalloutClose(line: string): boolean {
+  return /^ {0,3}:::[ \t]*$/.test(line);
+}
+
+function detailsOpenAt(line: string): { indent: string; open: boolean } | null {
+  const match = /^( {0,3})<details(?:\s[^>]*)?>[ \t]*$/i.exec(line);
+  if (!match) return null;
+  return {
+    indent: match[1],
+    open: /(?:^|\s)open(?=[\s=>]|$)/i.test(match[0]),
+  };
+}
+
+/**
+ * Mask Docmost callout/toggle blocks as inert HTML comments so markdown-it
+ * does not split their raw syntax across paragraphs/html blocks. Line count is
+ * preserved exactly, so every token map and the existing footnote mask keep
+ * pointing at the right source lines. Fenced code is tracked so `:::info` or
+ * `<details>` inside a code block is never mistaken for a container.
+ */
+function maskSpecialBlocks(lines: string[]): SpecialBlockMask {
+  const out = lines.slice();
+  const byLine = new Map<number, MaskedSpecialBlock>();
+  const endByLine = new Map<number, number>();
+  let fence: FenceState | null = null;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (fence) {
+      if (closesFence(line, fence)) fence = null;
+      i += 1;
+      continue;
+    }
+    const openedFence = fenceOpenAt(line);
+    if (openedFence) {
+      fence = openedFence;
+      i += 1;
+      continue;
+    }
+
+    const callout = calloutOpenAt(line);
+    if (callout) {
+      const inlineClose = /^(.*?)[ \t]*:::[ \t]*$/.exec(callout.rest);
+      if (inlineClose) {
+        const body = inlineClose[1].trim();
+        byLine.set(i, { kind: 'callout', type: callout.type, body });
+        endByLine.set(i, i + 1);
+        out[i] = `${callout.indent}<!--ZNOTESSPECIAL${byLine.size - 1}Z-->`;
+        i += 1;
+        continue;
+      }
+
+      let localFence: FenceState | null = null;
+      let depth = 1;
+      let end = -1;
+      const bodyLines: string[] = [];
+      if (callout.rest.length > 0) bodyLines.push(callout.rest);
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const inner = lines[j];
+        if (localFence) {
+          bodyLines.push(inner);
+          if (closesFence(inner, localFence)) localFence = null;
+          continue;
+        }
+        const innerFence = fenceOpenAt(inner);
+        if (innerFence) {
+          localFence = innerFence;
+          bodyLines.push(inner);
+          continue;
+        }
+        if (isCalloutClose(inner)) {
+          depth -= 1;
+          if (depth === 0) {
+            end = j;
+            break;
+          }
+          bodyLines.push(inner);
+          continue;
+        }
+        const nested = calloutOpenAt(inner);
+        if (nested) {
+          if (!/^(.*?)[ \t]*:::[ \t]*$/.test(nested.rest)) depth += 1;
+          bodyLines.push(inner);
+          continue;
+        }
+        bodyLines.push(inner);
+      }
+      if (end !== -1) {
+        byLine.set(i, {
+          kind: 'callout',
+          type: callout.type,
+          body: trimOuterBlankLines(bodyLines).join('\n'),
+        });
+        endByLine.set(i, end + 1);
+        out[i] = `${callout.indent}<!--ZNOTESSPECIAL${byLine.size - 1}Z-->`;
+        for (let k = i + 1; k <= end; k += 1) out[k] = '';
+        i = end + 1;
+        continue;
+      }
+      // Unclosed `:::info` line: leave it to markdown-it like ordinary text.
+      i += 1;
+      continue;
+    }
+
+    const details = detailsOpenAt(line);
+    if (details) {
+      let localFence: FenceState | null = null;
+      let depth = 1;
+      let end = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const inner = lines[j];
+        if (localFence) {
+          if (closesFence(inner, localFence)) localFence = null;
+          continue;
+        }
+        const innerFence = fenceOpenAt(inner);
+        if (innerFence) {
+          localFence = innerFence;
+          continue;
+        }
+        const opens = (inner.match(/<details(?:\s[^>]*)?>/gi) ?? []).length;
+        const closes = (inner.match(/<\/details\s*>/gi) ?? []).length;
+        depth += opens - closes;
+        if (depth <= 0) {
+          end = j;
+          break;
+        }
+      }
+      if (end !== -1) {
+        const innerText = lines.slice(i + 1, end).join('\n');
+        const summaryMatch = /<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary\s*>/i.exec(innerText);
+        const summary = summaryMatch ? summaryMatch[1].trim() : '';
+        const bodyText = summaryMatch
+          ? innerText.slice(0, summaryMatch.index) +
+            innerText.slice(summaryMatch.index + summaryMatch[0].length)
+          : innerText;
+        byLine.set(i, {
+          kind: 'details',
+          open: details.open,
+          summary,
+          body: trimOuterBlankLines(bodyText.split('\n')).join('\n'),
+        });
+        endByLine.set(i, end + 1);
+        out[i] = `${details.indent}<!--ZNOTESSPECIAL${byLine.size - 1}Z-->`;
+        for (let k = i + 1; k <= end; k += 1) out[k] = '';
+        i = end + 1;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  return { lines: out, byLine, endByLine };
+}
+
+/** Parse a special block body with the full Markdown pipeline. */
+function parseMarkdownBody(source: string): PMNode[] {
+  if (source.trim() === '') return [mdSchema.nodes.paragraph.create()];
+  const doc = parseMarkdown(source);
+  const out: PMNode[] = [];
+  doc.forEach((child) => out.push(child));
+  return out.length > 0 ? out : [mdSchema.nodes.paragraph.create()];
+}
+
+function specialBlockNode(block: MaskedSpecialBlock, blankBefore: boolean): PMNode {
+  if (block.kind === 'callout') {
+    return mdSchema.nodes.callout.create(
+      { type: block.type, blankBefore },
+      parseMarkdownBody(block.body),
+    );
+  }
+  const summaryContent =
+    block.summary.length > 0 ? parseInlineMarkdown(block.summary) : [];
+  return mdSchema.nodes.details.create({ open: block.open, blankBefore }, [
+    mdSchema.nodes.details_summary.create(null, summaryContent),
+    mdSchema.nodes.details_content.create(null, parseMarkdownBody(block.body)),
+  ]);
+}
+
+/* -------------------------------------------------------------------------- */
 /* Inline conversion                                                           */
 /* -------------------------------------------------------------------------- */
 
@@ -709,6 +982,8 @@ interface BuildContext {
   sourceLines: string[];
   /** Masked footnote definitions, keyed by the source line they started on. */
   footnoteByLine: Map<number, string>;
+  /** Masked Docmost callout/details blocks, keyed by their source start line. */
+  specialByLine: Map<number, MaskedSpecialBlock>;
 }
 
 function buildList(ctx: BuildContext, openIndex: number, closeIndex: number, ordered: boolean, blank: boolean): PMNode {
@@ -835,6 +1110,15 @@ function buildBlocks(ctx: BuildContext, start: number, end: number): PMNode[] {
         break;
       }
       case 'html_block': {
+        // A masked special block is restored only at the line its mask
+        // replaced; a body line spelling the placeholder is ordinary HTML.
+        const special =
+          mapStart !== undefined ? ctx.specialByLine.get(mapStart) : undefined;
+        if (special !== undefined) {
+          out.push(specialBlockNode(special, blank));
+          i += 1;
+          break;
+        }
         // A masked definition is restored only at the line the mask replaced.
         // Matching the placeholder's text instead would overwrite a body line
         // that happens to contain the same comment.
@@ -925,6 +1209,7 @@ function topLevelBlockRanges(
   tokens: Token[],
   sourceLines: string[],
   footnoteEndByLine: Map<number, number>,
+  specialEndByLine: Map<number, number>,
 ): ScopeRange[] {
   const ranges: ScopeRange[] = [];
   let depth = 0;
@@ -934,6 +1219,8 @@ function topLevelBlockRanges(
       let end = token.map[1];
       const footnoteEnd = footnoteEndByLine.get(start);
       if (footnoteEnd !== undefined) end = Math.max(end, footnoteEnd);
+      const specialEnd = specialEndByLine.get(start);
+      if (specialEnd !== undefined) end = Math.max(end, specialEnd);
       while (end > start && (sourceLines[end - 1] ?? '').trim() === '') end -= 1;
       ranges.push({ start, end });
     }
@@ -972,7 +1259,10 @@ export function parseMarkdown(source: string): PMNode {
   // the real blank-line spacing around a masked footnote definition; the token
   // maps are still aligned because masking preserves the line count.
   const sourceLines = normalized.split('\n');
-  const masked = maskFootnoteDefinitions(sourceLines);
+  // Docmost callouts/details are masked first so a footnote definition inside
+  // one is handled by the recursive parse of its body, not the outer pass.
+  const special = maskSpecialBlocks(sourceLines);
+  const masked = maskFootnoteDefinitions(special.lines);
   const maskedSource = masked.lines.join('\n');
 
   const env = {};
@@ -981,6 +1271,7 @@ export function parseMarkdown(source: string): PMNode {
     tokens,
     sourceLines,
     footnoteByLine: masked.rawByLine,
+    specialByLine: special.byLine,
   };
 
   const blocks = buildBlocks(ctx, 0, tokens.length);
@@ -988,6 +1279,7 @@ export function parseMarkdown(source: string): PMNode {
     tokens,
     sourceLines,
     masked.endByLine,
+    special.endByLine,
   );
 
   let content: PMNode[];

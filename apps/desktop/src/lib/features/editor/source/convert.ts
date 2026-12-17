@@ -197,6 +197,34 @@ function toMdBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
       ];
     case 'blockquote':
       return [mdSchema.nodes.blockquote.create(null, nonEmptyMdBlocks(node, issues))];
+    case 'callout':
+      return [
+        mdSchema.nodes.callout.create(
+          { type: String(node.attrs.type ?? 'info') || 'info' },
+          nonEmptyMdBlocks(node, issues),
+        ),
+      ];
+    case 'details': {
+      const children = collectChildren(node);
+      const summaryNode = children.find((child) => child.type.name === 'details_summary');
+      const contentNode = children.find((child) => child.type.name === 'details_content');
+      return [
+        mdSchema.nodes.details.create({ open: node.attrs.open === true }, [
+          mdSchema.nodes.details_summary.create(
+            null,
+            summaryNode ? inlineOf(summaryNode) : [],
+          ),
+          mdSchema.nodes.details_content.create(
+            null,
+            contentNode ? nonEmptyMdBlocks(contentNode, issues) : [mdSchema.nodes.paragraph.create()],
+          ),
+        ]),
+      ];
+    }
+    case 'details_summary':
+      return [mdSchema.nodes.paragraph.create(null, inlineOf(node))];
+    case 'details_content':
+      return nonEmptyMdBlocks(node, issues);
     case 'bullet_list':
       return [
         mdSchema.nodes.bullet_list.create({ marker: '-' }, toMdListItems(node, issues)),
@@ -643,6 +671,36 @@ function toEditorBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
       ];
     case 'blockquote':
       return [editorSchema.nodes.blockquote.create(null, nonEmptyEditorBlocks(node, issues))];
+    case 'callout':
+      return [
+        editorSchema.nodes.callout.create(
+          { type: String(node.attrs.type ?? 'info') || 'info' },
+          nonEmptyEditorBlocks(node, issues),
+        ),
+      ];
+    case 'details': {
+      const children = collectChildren(node);
+      const summaryNode = children.find((child) => child.type.name === 'details_summary');
+      const contentNode = children.find((child) => child.type.name === 'details_content');
+      return [
+        editorSchema.nodes.details.create({ open: node.attrs.open === true }, [
+          editorSchema.nodes.details_summary.create(
+            null,
+            summaryNode ? editorInlineOf(summaryNode, issues) : [],
+          ),
+          editorSchema.nodes.details_content.create(
+            null,
+            contentNode
+              ? nonEmptyEditorBlocks(contentNode, issues)
+              : [editorSchema.nodes.paragraph.create()],
+          ),
+        ]),
+      ];
+    }
+    case 'details_summary':
+      return [editorSchema.nodes.paragraph.create(null, editorInlineOf(node, issues))];
+    case 'details_content':
+      return nonEmptyEditorBlocks(node, issues);
     case 'bullet_list':
       return [bulletListToEditor(node, issues)];
     case 'ordered_list': {

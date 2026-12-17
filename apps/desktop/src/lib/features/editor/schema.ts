@@ -224,6 +224,80 @@ const nodes: Record<string, NodeSpec> = {
     parseDOM: [{ tag: 'blockquote' }],
   },
 
+  /** Docmost callout (`:::info … :::`): editable block container with a type. */
+  callout: {
+    attrs: { type: { default: 'info' } },
+    content: 'block+',
+    group: 'block',
+    defining: true,
+    isolating: true,
+    toDOM: (node): DOMOutputSpec => [
+      'div',
+      {
+        class: 'znote-callout',
+        'data-callout-type': String(node.attrs.type ?? 'info') || 'info',
+      },
+      0,
+    ],
+    parseDOM: [
+      {
+        tag: 'div.znote-callout',
+        getAttrs: (dom: HTMLElement) => ({
+          type: dom.getAttribute('data-callout-type') ?? 'info',
+        }),
+      },
+    ],
+  },
+
+  /** Docmost toggle (`<details markdown="1">…</details>`). */
+  details: {
+    attrs: { open: { default: false } },
+    content: 'details_summary details_content',
+    group: 'block',
+    defining: true,
+    isolating: true,
+    toDOM: (node): DOMOutputSpec => [
+      'div',
+      {
+        class: 'znote-details',
+        'data-open': String(node.attrs.open === true),
+      },
+      0,
+    ],
+    parseDOM: [
+      {
+        tag: 'div.znote-details',
+        getAttrs: (dom: HTMLElement) => ({
+          open: dom.getAttribute('data-open') === 'true' || dom.hasAttribute('open'),
+        }),
+      },
+    ],
+  },
+
+  details_summary: {
+    content: 'inline*',
+    defining: true,
+    toDOM: (): DOMOutputSpec => ['div', { class: 'znote-details-summary' }, 0],
+    parseDOM: [
+      {
+        tag: 'div.znote-details-summary',
+        priority: 60,
+      },
+    ],
+  },
+
+  details_content: {
+    content: 'block+',
+    defining: true,
+    toDOM: (): DOMOutputSpec => ['div', { class: 'znote-details-content' }, 0],
+    parseDOM: [
+      {
+        tag: 'div.znote-details-content',
+        priority: 60,
+      },
+    ],
+  },
+
   bullet_list: {
     content: 'list_item+',
     group: 'block',

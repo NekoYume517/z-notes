@@ -238,6 +238,70 @@ fn imports_a_docmost_zip_with_double_slashed_attachment_paths() {
     assert!(body.contains("assets/"), "zip attachment rewritten: {body}");
 }
 
+#[test]
+fn preserves_docmost_callouts_and_toggle_details_and_rewrites_their_attachments() {
+    let (_vault, mut conn) = file_vault();
+    let export = tempdir().unwrap();
+    let manifest = json!({
+        "pages": {
+            "特殊格式.md": page("a", None, "2026-02-03T04:05:06.000Z")
+        }
+    });
+    write_file(
+        export.path(),
+        "docmost-metadata.json",
+        manifest.to_string().as_bytes(),
+    );
+    let body = "# 特殊格式
+
+<details markdown=\"1\">
+<summary>还有一个事。</summary>
+
+事情内容
+
+![图](files/u1/pic.png)
+
+</details>
+
+:::info
+信息
+
+![](files/u2/pic2.png)
+:::
+
+:::warning
+小心
+:::
+";
+    write_file(export.path(), "特殊格式.md", body.as_bytes());
+    write_file(export.path(), "files/u1/pic.png", b"png-1");
+    write_file(export.path(), "files/u2/pic2.png", b"png-2");
+
+    let vault_root = vault_root_for_connection(&conn).expect("file-backed vault");
+    let stats = import_docmost(&mut conn, Some(&vault_root), export.path()).unwrap();
+    assert_eq!(stats.nodes, 1);
+    assert_eq!(stats.assets, 2);
+
+    let stored: String = conn
+        .query_row(
+            "SELECT b.content FROM nodes n JOIN blocks b ON b.node_id=n.id              WHERE n.title='特殊格式'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(stored.contains("<details markdown=\"1\">"), "{stored}");
+    assert!(stored.contains("<summary>还有一个事。</summary>"), "{stored}");
+    assert!(stored.contains("事情内容"), "{stored}");
+    assert!(stored.contains("</details>"), "{stored}");
+    assert!(stored.contains(":::info"), "{stored}");
+    assert!(stored.contains("信息"), "{stored}");
+    assert!(stored.contains(":::"), "{stored}");
+    assert!(stored.contains(":::warning"), "{stored}");
+    assert!(!stored.contains("files/u1/pic.png"), "{stored}");
+    assert!(!stored.contains("files/u2/pic2.png"), "{stored}");
+    assert_eq!(stored.matches("assets/").count(), 2, "{stored}");
+}
+
 /// Optional end-to-end check against a real export:
 /// `ZNOTES_DOCMOST_SAMPLE=... cargo test -p znotes-core --test docmost -- --ignored`.
 #[test]

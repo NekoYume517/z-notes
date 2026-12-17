@@ -425,6 +425,36 @@ function serializeBlock(node: PMNode, ctx: SerializeContext): string {
       return `${'#'.repeat(Number(node.attrs.level ?? 1))} ${serializeInline(node)}`;
     case 'blockquote':
       return prefixQuoteLines(joinChildBlocks(node, ctx));
+    case 'callout': {
+      const type = String(node.attrs.type ?? '').trim() || 'info';
+      const body = joinChildBlocks(node, ctx);
+      return `:::${type}
+${body}
+:::`;
+    }
+    case 'details': {
+      const summaryNode = node.childCount > 0 ? node.child(0) : null;
+      const contentNode = node.childCount > 1 ? node.child(1) : null;
+      const summary =
+        summaryNode && summaryNode.type.name === 'details_summary'
+          ? serializeInline(summaryNode)
+          : '';
+      const body =
+        contentNode && contentNode.type.name === 'details_content'
+          ? joinChildBlocks(contentNode, ctx)
+          : '';
+      const openAttr = node.attrs.open === true ? ' open' : '';
+      return `<details markdown="1"${openAttr}>
+<summary>${summary}</summary>
+
+${body}
+
+</details>`;
+    }
+    case 'details_summary':
+      return serializeInline(node);
+    case 'details_content':
+      return joinChildBlocks(node, ctx);
     case 'bullet_list':
       return serializeList(node, false, ctx);
     case 'ordered_list':

@@ -257,6 +257,26 @@ html[data-theme='light'] {
   --code-syntax-regexp: #116329;
   --code-syntax-deleted: #cf222e;
   --code-syntax-added: #116329;
+  /* Docmost callout card tones (light): soft tinted surfaces, matching border
+     and a stronger icon colour, all kept readable on the light canvas. */
+  --callout-info-bg: #eef5ff;
+  --callout-info-border: #c9dcf7;
+  --callout-info-icon: #2563eb;
+  --callout-note-bg: #f5f0ff;
+  --callout-note-border: #ddcffb;
+  --callout-note-icon: #7c3aed;
+  --callout-success-bg: #eefaf2;
+  --callout-success-border: #c5e9d3;
+  --callout-success-icon: #15803d;
+  --callout-warning-bg: #fff7e8;
+  --callout-warning-border: #f3ddb2;
+  --callout-warning-icon: #b45309;
+  --callout-danger-bg: #fdeeee;
+  --callout-danger-border: #f2c7c7;
+  --callout-danger-icon: #c62828;
+  --callout-default-bg: #ededed;
+  --callout-default-border: #e2e2e2;
+  --callout-default-icon: #535353;
 }
 
 html[data-theme='dark'] {
@@ -320,6 +340,26 @@ html[data-theme='dark'] {
   --code-syntax-regexp: #a5d6ff;
   --code-syntax-deleted: #ff7b72;
   --code-syntax-added: #7ee787;
+  /* Docmost callout card tones (dark): deep tinted surfaces with brighter
+     icons, readable against #1e1e1e / #171717 surfaces. */
+  --callout-info-bg: #16263d;
+  --callout-info-border: #244266;
+  --callout-info-icon: #7ab8ff;
+  --callout-note-bg: #261f3b;
+  --callout-note-border: #40356a;
+  --callout-note-icon: #c9a8ff;
+  --callout-success-bg: #173225;
+  --callout-success-border: #27553b;
+  --callout-success-icon: #6ee7a8;
+  --callout-warning-bg: #382c17;
+  --callout-warning-border: #5a4521;
+  --callout-warning-icon: #fbbf5a;
+  --callout-danger-bg: #3a1f1f;
+  --callout-danger-border: #5e2f2f;
+  --callout-danger-icon: #f87171;
+  --callout-default-bg: #2b2b2b;
+  --callout-default-border: #343434;
+  --callout-default-icon: #bbbbbb;
 }
 
 @media (prefers-reduced-motion: reduce) {

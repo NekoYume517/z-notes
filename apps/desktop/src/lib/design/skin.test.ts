@@ -122,7 +122,9 @@ describe('dark palette', () => {
       const neutral = palette.replace(
         /--(?:selection-bg|danger|danger-soft)\s*:[^;]+;/g,
         '',
-      ).replace(/--code-syntax-[a-z-]+\s*:[^;]+;/g, '');
+      )
+        .replace(/--code-syntax-[a-z-]+\s*:[^;]+;/g, '')
+        .replace(/--callout-[a-z-]+\s*:[^;]+;/g, '');
       for (const hex of neutral.match(/#[0-9a-f]{6}/gi) ?? []) {
         expect(new Set(hex.slice(1).match(/../g)).size, hex).toBe(1);
       }

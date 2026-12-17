@@ -163,6 +163,24 @@ export const ICONS = {
   export: {
     paths: ['M12 15V4', 'M8 8l4-4 4 4', 'M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3'],
   },
+  'callout-info': {
+    paths: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M12 11v5', 'M12 8h.01'],
+  },
+  'callout-note': {
+    paths: ['M6 3h9l3 3v15H6Z', 'M9 10h6', 'M9 14h6', 'M9 18h4'],
+  },
+  'callout-success': {
+    paths: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M8.5 12.5l2.5 2.5 4.5-5'],
+  },
+  'callout-warning': {
+    paths: ['M12 4l9 16H3Z', 'M12 10v4', 'M12 17h.01'],
+  },
+  'callout-danger': {
+    paths: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M9 9l6 6M15 9l-6 6'],
+  },
+  'callout-default': {
+    paths: ['M5 4h14v16H5Z', 'M8 9h8', 'M8 13h8', 'M8 17h5'],
+  },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
 } as const satisfies Record<string, IconDefinition>;
 

@@ -1,0 +1,244 @@
+/* Docmost callout + toggle blocks. Colours come from the semantic tokens in
+   tokens.css so both themes follow the rest of the app. */
+
+/* -------------------------------------------------------------------------- */
+/* Callout                                                                     */
+/* -------------------------------------------------------------------------- */
+
+.znote-surface .znote-callout {
+  --callout-bg: var(--callout-default-bg);
+  --callout-border: var(--callout-default-border);
+  --callout-icon: var(--callout-default-icon);
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  box-sizing: border-box;
+  width: 100%;
+  max-inline-size: var(--reading-width);
+  min-width: 0;
+  margin: 0 0 var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) solid var(--callout-border);
+  border-radius: var(--radius-card);
+  background: var(--callout-bg);
+  color: var(--color-text);
+}
+
+.znote-surface .znote-callout[data-callout-kind='info'] {
+  --callout-bg: var(--callout-info-bg);
+  --callout-border: var(--callout-info-border);
+  --callout-icon: var(--callout-info-icon);
+}
+
+.znote-surface .znote-callout[data-callout-kind='note'] {
+  --callout-bg: var(--callout-note-bg);
+  --callout-border: var(--callout-note-border);
+  --callout-icon: var(--callout-note-icon);
+}
+
+.znote-surface .znote-callout[data-callout-kind='success'] {
+  --callout-bg: var(--callout-success-bg);
+  --callout-border: var(--callout-success-border);
+  --callout-icon: var(--callout-success-icon);
+}
+
+.znote-surface .znote-callout[data-callout-kind='warning'] {
+  --callout-bg: var(--callout-warning-bg);
+  --callout-border: var(--callout-warning-border);
+  --callout-icon: var(--callout-warning-icon);
+}
+
+.znote-surface .znote-callout[data-callout-kind='danger'] {
+  --callout-bg: var(--callout-danger-bg);
+  --callout-border: var(--callout-danger-border);
+  --callout-icon: var(--callout-danger-icon);
+}
+
+.znote-surface .znote-callout-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-top: 2px;
+  color: var(--callout-icon);
+  user-select: none;
+}
+
+.znote-surface .znote-callout-content {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.znote-surface .znote-callout-content > * {
+  max-inline-size: none;
+  margin-block: 0 var(--space-2);
+}
+
+.znote-surface .znote-callout-content > :last-child {
+  margin-bottom: 0;
+}
+
+.znote-surface .znote-callout-content > p:only-child:has(> br.ProseMirror-trailingBreak:only-child)::before {
+  content: '写点内容…';
+  position: absolute;
+  color: var(--color-text-subtle);
+  pointer-events: none;
+}
+
+.znote-surface .znote-callout-content pre {
+  margin-block: 0;
+}
+
+.znote-surface .znote-callout-content blockquote {
+  margin: 0 0 var(--space-2);
+}
+
+.znote-surface .znote-callout-content ul,
+.znote-surface .znote-callout-content ol {
+  margin: 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Toggle / details                                                            */
+/* -------------------------------------------------------------------------- */
+
+.znote-surface .znote-details {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  max-inline-size: var(--reading-width);
+  min-width: 0;
+  margin: 0 0 var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.znote-surface .znote-details-toggle {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.znote-surface .znote-details-toggle:hover {
+  border-color: var(--color-border-strong);
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+.znote-surface .znote-details-toggle:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: calc(-1 * var(--focus-ring-offset));
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.znote-surface .znote-details-toggle svg {
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+
+.znote-surface .znote-details[data-open='true'] .znote-details-toggle svg {
+  transform: rotate(90deg);
+}
+
+.znote-surface .znote-details-body {
+  min-width: 0;
+}
+
+.znote-surface .znote-details-summary {
+  position: relative;
+  min-height: 40px;
+  padding: 9px 12px 8px 44px;
+  border-radius: var(--radius-card);
+  color: var(--color-text);
+  font-weight: var(--weight-medium);
+  line-height: var(--line-normal);
+  outline: none;
+  white-space: pre-wrap;
+}
+
+.znote-surface .znote-details-summary:has(> br.ProseMirror-trailingBreak:only-child)::before {
+  content: '折叠标题';
+  position: absolute;
+  color: var(--color-text-subtle);
+  pointer-events: none;
+}
+
+.znote-surface .znote-details-content {
+  padding: 0 12px 12px 44px;
+  min-width: 0;
+}
+
+.znote-surface .znote-details:not([data-open='true']) .znote-details-content {
+  display: none;
+}
+
+.znote-surface .znote-details[data-open='true'] .znote-details-content {
+  animation: znote-details-in 180ms var(--ease-standard);
+}
+
+@keyframes znote-details-in {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+.znote-surface .znote-details-content > * {
+  max-inline-size: none;
+  margin-block: 0 var(--space-3);
+}
+
+.znote-surface .znote-details-content > :last-child {
+  margin-bottom: 0;
+}
+
+.znote-surface .znote-details-content p {
+  margin-block: 0 var(--space-3);
+}
+
+.znote-surface .znote-details-content pre {
+  margin-block: 0 var(--space-3);
+}
+
+/* Nested callouts/details stay inside their host card instead of growing
+   wider than it. */
+.znote-surface .znote-callout-content .znote-callout,
+.znote-surface .znote-callout-content .znote-details,
+.znote-surface .znote-details-content .znote-callout,
+.znote-surface .znote-details-content .znote-details {
+  max-inline-size: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .znote-surface .znote-details-toggle,
+  .znote-surface .znote-details-toggle svg {
+    transition: none;
+  }
+
+  .znote-surface .znote-details[data-open='true'] .znote-details-content {
+    animation: none;
+  }
+}

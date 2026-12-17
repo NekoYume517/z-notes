@@ -10,7 +10,9 @@ import type { Node as PMNode } from 'prosemirror-model';
 import type { EditorView, NodeView, NodeViewConstructor } from 'prosemirror-view';
 
 import { createAttachmentNodeView } from './attachment';
+import { createCalloutNodeView } from './callout';
 import { createCodeBlockNodeView } from './codeBlock';
+import { createDetailsNodeView } from './details';
 import { createImageNodeView } from './image';
 import { createTableNodeView, createTableRowNodeView } from './table';
 import { createTaskItemNodeView } from './taskItem';
@@ -38,6 +40,8 @@ export function createNodeViews(options: NodeViewOptions = {}): Record<string, N
     attachment: (node, view, getPos) =>
       createAttachmentNodeView(node, view, getPos, options),
     code_block: createCodeBlockNodeView,
+    callout: (node) => createCalloutNodeView(node),
+    details: createDetailsNodeView,
     image: (node, view, getPos) => createImageNodeView(node, view, getPos, options),
     table: createTableNodeView,
     table_row: createTableRowNodeView,
@@ -49,7 +53,9 @@ export const nodeViews: Record<string, NodeViewConstructor> = createNodeViews();
 
 export {
   createAttachmentNodeView,
+  createCalloutNodeView,
   createCodeBlockNodeView,
+  createDetailsNodeView,
   createImageNodeView,
   createTableNodeView,
   createTableRowNodeView,
