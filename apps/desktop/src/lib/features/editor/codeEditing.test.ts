@@ -105,6 +105,52 @@ describe('Enter auto-indent', () => {
     }
   });
 
+  it('dedents one level after Python control-flow statements', () => {
+    for (const [line, expected] of [
+      ['def f():\n    if x:\n        return 1', 'def f():\n    if x:\n        return 1\n    '],
+      ['    break', '    break\n'],
+      ['        return', '        return\n    '],
+      ['        continue', '        continue\n    '],
+      ['        raise Error()', '        raise Error()\n    '],
+      ['        pass', '        pass\n    '],
+      ['\t\treturn', '\t\treturn\n\t'],
+      ['  return', '  return\n'],
+    ] as const) {
+      const state = makeState(line, 'python');
+      let tr: Transaction | undefined;
+      expect(enterInCodeBlock(state, (next) => (tr = next))).toBe(true);
+      const next = applied(state, tr ?? null);
+      expect(textOf(next), line).toBe(expected);
+      expect(caretOffset(next)).toBe(expected.length);
+    }
+
+    // Only whole control-flow keywords trigger the dedent.
+    const identifier = makeState('    returnValue = 1', 'python');
+    let identifierTr: Transaction | undefined;
+    expect(enterInCodeBlock(identifier, (next) => (identifierTr = next))).toBe(true);
+    expect(textOf(applied(identifier, identifierTr ?? null))).toBe(
+      '    returnValue = 1\n    ',
+    );
+
+    // Python aliases resolve to the same preset.
+    const alias = makeState('    return 1', 'py');
+    let aliasTr: Transaction | undefined;
+    expect(enterInCodeBlock(alias, (next) => (aliasTr = next))).toBe(true);
+    expect(textOf(applied(alias, aliasTr ?? null))).toBe('    return 1\n');
+
+    // Other languages keep their indentation after return/break.
+    const js = makeState('  return x', 'js');
+    let jsTr: Transaction | undefined;
+    expect(enterInCodeBlock(js, (next) => (jsTr = next))).toBe(true);
+    expect(textOf(applied(js, jsTr ?? null))).toBe('  return x\n  ');
+
+    // Python's colon-opened blocks still indent as before.
+    const colon = makeState('def f():', 'python');
+    let colonTr: Transaction | undefined;
+    expect(enterInCodeBlock(colon, (next) => (colonTr = next))).toBe(true);
+    expect(textOf(applied(colon, colonTr ?? null))).toBe('def f():\n    ');
+  });
+
   it('splits an empty bracket pair into three lines with the closer aligned', () => {
     const state = makeState('if (x) {}', 'js', 8);
     let tr: Transaction | undefined;
@@ -200,15 +246,59 @@ describe('bracket and quote pairing', () => {
     }
   });
 
+  it('pairs only before end-of-line, semicolons and opening brackets', () => {
+    // End of block, end of line, trailing whitespace, semicolon, opening brackets.
+    for (const [text, offset, typed, expected, caret] of [
+      ['', 0, '(', '()', 1],
+      ['abc', 3, '(', 'abc()', 4],
+      ['abc   ', 3, '(', 'abc()   ', 4],
+      ['x\n', 1, '(', 'x()\n', 2],
+      [';', 0, '(', '();', 1],
+      ['(', 0, '(', '()(', 1],
+      ['[', 0, '{', '{}[', 1],
+      ['{', 0, '(', '(){', 1],
+      [';', 0, '"', '"";', 1],
+      ['', 0, "'", "''", 1],
+      ['', 0, '`', '``', 1],
+    ] as const) {
+      const state = makeState(text, 'js', offset);
+      const next = applied(state, codeTextInput(state, 1 + offset, 1 + offset, typed));
+      expect(textOf(next), `${typed} before ${JSON.stringify(text.slice(offset))}`).toBe(expected);
+      expect(caretOffset(next), typed).toBe(caret);
+    }
+
+    // Closers, commas, words, quotes and operators insert only the typed char.
+    for (const [right, typed] of [
+      [')', '('],
+      [']', '['],
+      ['}', '{'],
+      [',', '('],
+      ['x', '('],
+      [')', '"'],
+      [',', "'"],
+      ['+', '('],
+    ] as const) {
+      const state = makeState(right, 'js', 0);
+      expect(
+        codeTextInput(state, 1, 1, typed),
+        `${typed} before ${right}`,
+      ).toBeNull();
+    }
+
+    // Inserting the single character gives the expected text when the right
+    // side is already a closer (no duplicate pair).
+    const beforeCloser = makeState(')', 'js', 0);
+    expect(codeTextInput(beforeCloser, 1, 1, '(')).toBeNull();
+  });
+
   it('does not pair quotes inside or before word characters (don\'t)', () => {
     const word = makeState('don', 'js', 3);
     expect(codeTextInput(word, 4, 4, "'")).toBeNull();
     const beforeWord = makeState('foo', 'js', 0);
     expect(codeTextInput(beforeWord, 1, 1, '"')).toBeNull();
-    // Brackets still pair before words.
+    // A bracket before a word also inserts only itself now.
     const bracket = makeState('foo', 'js', 0);
-    const next = applied(bracket, codeTextInput(bracket, 1, 1, '('));
-    expect(textOf(next)).toBe('()foo');
+    expect(codeTextInput(bracket, 1, 1, '(')).toBeNull();
   });
 
   it('wraps a selection with the typed pair and keeps the inner text selected', () => {

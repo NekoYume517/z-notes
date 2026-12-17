@@ -154,6 +154,43 @@ describe('bracket pairing in code blocks', () => {
     expect(codeText(h)).toBe("don't");
   });
 
+  it('pairs only when the right side is end-of-line, semicolon or an opener', () => {
+    const atSemicolon = mountEditor(docOf(codeBlock(';', 'js')));
+    selectCode(atSemicolon, 0);
+    atSemicolon.instance.typeText!('(');
+    expect(codeText(atSemicolon)).toBe('();');
+
+    const atOpener = mountEditor(docOf(codeBlock('(', 'js')));
+    selectCode(atOpener, 0);
+    atOpener.instance.typeText!('(');
+    expect(codeText(atOpener)).toBe('()(');
+
+    const beforeCloser = mountEditor(docOf(codeBlock(')', 'js')));
+    selectCode(beforeCloser, 0);
+    beforeCloser.instance.typeText!('(');
+    expect(codeText(beforeCloser)).toBe('()');
+
+    const beforeComma = mountEditor(docOf(codeBlock(',', 'js')));
+    selectCode(beforeComma, 0);
+    beforeComma.instance.typeText!('(');
+    expect(codeText(beforeComma)).toBe('(,');
+
+    const beforeWord = mountEditor(docOf(codeBlock('foo', 'js')));
+    selectCode(beforeWord, 0);
+    beforeWord.instance.typeText!('(');
+    expect(codeText(beforeWord)).toBe('(foo');
+
+    const quoteBeforeSemicolon = mountEditor(docOf(codeBlock(';', 'js')));
+    selectCode(quoteBeforeSemicolon, 0);
+    quoteBeforeSemicolon.instance.typeText!('"');
+    expect(codeText(quoteBeforeSemicolon)).toBe('"";');
+
+    const quoteBeforeCloser = mountEditor(docOf(codeBlock(')', 'js')));
+    selectCode(quoteBeforeCloser, 0);
+    quoteBeforeCloser.instance.typeText!('"');
+    expect(codeText(quoteBeforeCloser)).toBe('")');
+  });
+
   it('leaves ordinary paragraphs untouched', () => {
     const h = mountEditor(docOf(paragraph('')));
     selectCode(h, 0);
@@ -189,6 +226,29 @@ describe('auto-indent and Tab in code blocks', () => {
     expect(codeText(python)).toBe('def f():\n    ');
     python.instance.typeText!('pass');
     expect(codeText(python)).toBe('def f():\n    pass');
+  });
+
+  it('dedents one level after Python return/break while other languages keep indent', () => {
+    const returned = 'def f():\n    if x:\n        return 1';
+    const python = mountEditor(docOf(codeBlock(returned, 'python')));
+    selectCode(python, returned.length);
+    press(python, 'Enter');
+    expect(codeText(python)).toBe(`${returned}\n    `);
+
+    const broken = '    break';
+    const loop = mountEditor(docOf(codeBlock(broken, 'python')));
+    selectCode(loop, broken.length);
+    press(loop, 'Enter');
+    expect(codeText(loop)).toBe(`${broken}\n`);
+
+    const jsLine = '  return x';
+    const js = mountEditor(docOf(codeBlock(jsLine, 'js')));
+    selectCode(js, jsLine.length);
+    press(js, 'Enter');
+    expect(codeText(js)).toBe(`${jsLine}\n  `);
+
+    const last = python.docs[python.docs.length - 1];
+    expect(editorDocToMarkdown(last).markdown).toContain(`${returned}\n    \n`);
   });
 
   it('indents and outdents selected lines with Tab / Shift-Tab and Mod-] / Mod-[', () => {

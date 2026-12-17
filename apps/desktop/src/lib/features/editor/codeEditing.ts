@@ -102,9 +102,22 @@ function matchingCloser(opener: string): string | undefined {
 }
 
 /**
+ * Python control-flow statements that finish their block, so Enter after them
+ * steps out one indentation level instead of staying inside the block.
+ */
+export function pythonDedentsAfter(
+  language: string | null | undefined,
+  beforeLine: string,
+): boolean {
+  if (findLanguagePreset(language)?.id !== 'python') return false;
+  return /^(?:return|break|continue|raise|pass)\b/.test(beforeLine.trim());
+}
+
+/**
  * Enter inside a code block: keep the current line's indentation, add one
- * unit after an opening line, and split `{|}` into a three-line block with
- * the caret on the indented middle line and the closer aligned to the base.
+ * unit after an opening line, outdent one level after Python control-flow
+ * statements, and split `{|}` into a three-line block with the caret on the
+ * indented middle line and the closer aligned to the base.
  */
 export function enterInCodeBlock(
   state: EditorState,
@@ -117,6 +130,7 @@ export function enterInCodeBlock(
   const lineBefore = text.slice(lineStart, fromOffset);
   const baseIndent = leadingWhitespace(lineBefore);
   const opens = lineOpensBlock(language, lineBefore);
+  const dedentsAfter = pythonDedentsAfter(language, lineBefore);
   const unit = indentUnitForLanguage(language);
   const collapsed = fromOffset === toOffset;
 
@@ -138,7 +152,10 @@ export function enterInCodeBlock(
       cursorWithin = insertText.length;
     }
   } else {
-    const nextIndent = baseIndent + (opens ? unit : '');
+    const nextIndent =
+      dedentsAfter && !opens
+        ? dedentWhitespace(baseIndent, unit.length)
+        : baseIndent + (opens ? unit : '');
     insertText = `\n${nextIndent}`;
     cursorWithin = insertText.length;
   }
@@ -296,6 +313,20 @@ export function backspaceInCodeBlock(state: EditorState): Transaction | null {
 }
 
 /**
+ * Whether an opening bracket/quote typed at `offset` may auto-insert its
+ * closing partner. Only safe right-hand contexts qualify: end of the line or
+ * block (including trailing horizontal whitespace), a semicolon, or another
+ * opening bracket. Before a closer, comma, word or other operand the typed
+ * character is inserted alone instead of producing a second closing symbol.
+ */
+export function pairingAllowedAt(text: string, offset: number): boolean {
+  const after = text.slice(offset);
+  if (/^[ \t]*(?:\r?\n|$)/.test(after)) return true;
+  const next = after[0];
+  return next === ';' || next === '(' || next === '[' || next === '{';
+}
+
+/**
  * Handle one typed character inside a code block: auto-pair brackets/quotes,
  * wrap a selection, skip over an existing closer, and dedent a whitespace-only
  * line when a closing bracket is typed on it.
@@ -337,6 +368,7 @@ export function codeTextInput(
     }
     const quote = text === '"' || text === "'" || text === '`';
     if (quote && (isWordChar(prevChar) || isWordChar(nextChar))) return null;
+    if (!pairingAllowedAt(codeText, fromOffset)) return null;
     const insert = text + open;
     const tr = state.tr.replaceWith(from, to, state.schema.text(insert));
     tr.setSelection(TextSelection.create(tr.doc, from + 1));
