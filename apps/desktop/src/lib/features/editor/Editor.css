@@ -790,14 +790,20 @@
     outline-offset: var(--focus-ring-offset);
   }
 
+/* Attachment cards fill the reading column: icon on the left, filename and
+   metadata in the middle, "打开" pinned to the right edge. The card is UI
+   chrome, so none of its text can be selected with the mouse. */
 .znote-surface .znote-attachment {
-    display: inline-flex;
+    display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-1) var(--space-2);
+    gap: var(--space-2) var(--space-3);
+    box-sizing: border-box;
+    width: 100%;
     max-width: 100%;
-    min-height: var(--control-height-sm);
-    padding: var(--space-1) var(--space-2);
+    min-width: 0;
+    min-height: 44px;
+    padding: var(--space-2) var(--space-3);
     border: var(--border-width) solid var(--color-border);
     border-radius: var(--radius-card);
     background: var(--color-surface-muted);
@@ -807,9 +813,20 @@
     vertical-align: middle;
   }
 
+.znote-surface .znote-attachment,
+.znote-surface .znote-attachment * {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
 .znote-surface .znote-attachment:is([data-kind=audio],[data-kind=pdf]) {
     display: flex;
     width: 100%;
+  }
+
+  /* Ordinary file rows keep icon + body + open action on one line. */
+  .znote-surface .znote-attachment[data-kind=file] {
+    flex-wrap: nowrap;
   }
 
   /* A video card wraps its player, so it can shrink to the player's chosen
@@ -823,28 +840,47 @@
   }
 
 .znote-surface .znote-attachment-icon {
+    display: inline-flex;
     flex: 0 0 auto;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border: var(--border-width) solid var(--color-border);
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
     font-size: var(--text-md);
+    line-height: 1;
   }
 
 .znote-surface .znote-attachment-body {
-    display: inline-flex;
+    display: flex;
     flex: 1 1 auto;
     flex-direction: column;
     min-width: 0;
   }
 
 .znote-surface .znote-attachment-name {
+    display: block;
     overflow: hidden;
-    max-width: 36ch;
+    max-width: 100%;
     color: var(--color-text);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  /* Video cards can shrink to the player's width; cap their filename so a
+     long name does not stretch the card away from the chosen video width. */
+  .znote-surface .znote-attachment[data-kind=video] .znote-attachment-name {
+    max-width: 36ch;
+  }
+
 .znote-surface .znote-attachment-meta {
+    overflow: hidden;
     color: var(--color-text-muted);
     font-size: var(--text-xs);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
 .znote-surface .znote-attachment-caption {
@@ -854,15 +890,36 @@
   }
 
 .znote-surface .znote-attachment-open {
+    display: inline-flex;
     flex: 0 0 auto;
-    padding: 0;
-    border: 0;
+    align-items: center;
+    justify-content: center;
+    margin-inline-start: auto;
+    height: 28px;
+    padding: 0 var(--space-2);
+    border: var(--border-width) solid transparent;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--color-accent);
     font-family: var(--font-sans);
     font-size: var(--text-sm);
-    text-decoration: underline;
+    text-decoration: none;
+    white-space: nowrap;
     cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard);
+  }
+
+.znote-surface .znote-attachment-open:hover {
+    border-color: var(--color-border);
+    background: var(--color-surface);
+  }
+
+.znote-surface .znote-attachment-open:focus-visible {
+    border-color: var(--color-border-strong);
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
   }
 
 .znote-surface .znote-attachment-preview {
