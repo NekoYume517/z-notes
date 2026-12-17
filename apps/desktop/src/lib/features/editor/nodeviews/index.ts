@@ -31,6 +31,8 @@ export interface NodeViewOptions extends NodeViewAssetOptions {
   revealUrl?: (url: string, filename: string) => void;
   /** Export an attachment to a user-chosen path. */
   exportAttachment?: (url: string, filename: string) => void | Promise<void>;
+  /** Resolve a reopened attachment's byte size from the vault database. */
+  resolveAttachmentSize?: (href: string, filename: string) => number | null;
 }
 
 /** Build a registry whose attachment/image views resolve `asset:` URLs. */

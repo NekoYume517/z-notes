@@ -13,7 +13,7 @@ import { DecorationSet, type EditorView } from 'prosemirror-view';
 
 import { editorSchema } from '../schema';
 import { createAssetResolver } from '../attachment';
-import { createAttachmentNodeView } from './attachment';
+import { createAttachmentNodeView, type AttachmentNodeViewOptions } from './attachment';
 import { createImageNodeView } from './image';
 import { createNodeViews, nodeViews } from './index';
 
@@ -32,7 +32,7 @@ function attachment(attrs: Record<string, unknown>): PMNode {
   });
 }
 
-function view(node: PMNode, options = {} as { resolveAsset?: typeof resolveAsset }) {
+function view(node: PMNode, options: AttachmentNodeViewOptions = {}) {
   return createAttachmentNodeView(node, null, null, options);
 }
 
@@ -177,6 +177,63 @@ describe('attachment card kinds', () => {
       size: 10,
     });
     expect(view(node, { resolveAsset }).dom.getAttribute('data-kind')).toBe('audio');
+  });
+
+  it('restores a reopened attachment size from the database resolver', () => {
+    const resolveAttachmentSize = vi.fn((href: string, filename: string) =>
+      href.startsWith('assets/') && filename === 'vulkan-1-3144b302.dll' ? 944_128 : null,
+    );
+    const node = attachment({
+      href: 'assets/vulkan-1-3144b302.dll',
+      filename: 'vulkan-1-3144b302.dll',
+      mime: '',
+      size: null,
+    });
+    const { dom } = view(node, { resolveAsset, resolveAttachmentSize });
+    expect(resolveAttachmentSize).toHaveBeenCalledWith(
+      'assets/vulkan-1-3144b302.dll',
+      'vulkan-1-3144b302.dll',
+    );
+    expect(dom.querySelector('.znote-attachment-meta')?.textContent).toBe('922.0 KB');
+    expect(dom.textContent).not.toContain('0 B');
+
+    const pdf = attachment({
+      href: 'assets/paper.pdf',
+      filename: 'paper.pdf',
+      mime: 'application/pdf',
+      size: null,
+    });
+    const pdfView = view(pdf, {
+      resolveAsset,
+      resolveAttachmentSize: () => 2048,
+    });
+    expect(pdfView.dom.querySelector('.znote-attachment-meta')?.textContent).toBe(
+      'PDF · 2.0 KB',
+    );
+  });
+
+  it('shows no 0 B when a reopened attachment has no resolvable size', () => {
+    const node = attachment({
+      href: 'assets/legacy.bin',
+      filename: 'legacy.bin',
+      mime: '',
+      size: null,
+    });
+    const { dom } = view(node, { resolveAsset, resolveAttachmentSize: () => null });
+    expect(dom.querySelector('.znote-attachment-meta')?.textContent).toBe('文件');
+    expect(dom.textContent).not.toContain('0 B');
+  });
+
+  it('prefers the node size over the database resolver', () => {
+    const resolveAttachmentSize = vi.fn(() => 999);
+    const node = attachment({
+      href: 'assets/fresh.bin',
+      filename: 'fresh.bin',
+      size: 48,
+    });
+    const { dom } = view(node, { resolveAsset, resolveAttachmentSize });
+    expect(dom.querySelector('.znote-attachment-meta')?.textContent).toBe('48 B');
+    expect(resolveAttachmentSize).not.toHaveBeenCalled();
   });
 
   it('omits the open action when the href cannot be resolved', () => {

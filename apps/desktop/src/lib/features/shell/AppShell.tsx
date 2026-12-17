@@ -50,6 +50,8 @@ import { installCommandPalette, type PaletteController } from '../palette';
 import type { TransferKind } from '../export/transfer';
 import { openExternal, revealExternal } from './openExternal';
 import { exportAttachmentFile } from './attachmentExport';
+import { loadNoteAttachmentSizes } from './attachmentSizes';
+import type { AttachmentSizeMap } from '../editor/attachment';
 import { CommandRegistry, createDefaultCommands } from '../../commands/registry';
 import {
   AutosaveConflictError,
@@ -175,6 +177,8 @@ function createWorkspace(shellId: string, publish: () => void) {
     showedNoteId: number | null = null,
     noteDir: string | null = null;
   let noteDirReady = false;
+  /** Basename → byte size for the open note's attachments (Markdown omits size). */
+  let attachmentSizes: AttachmentSizeMap = {};
   let editorSessionKey = 0,
     editorKey = 0,
     sourceView = false;
@@ -739,6 +743,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     hugePlaceholderDoc = false;
     noteDir = null;
     noteDirReady = false;
+    attachmentSizes = {};
     showedNoteId = null;
     lastSaveFailureKind = null;
     saveState = initialSaveState();
@@ -972,18 +977,20 @@ function createWorkspace(shellId: string, publish: () => void) {
 
     // Attachments are resolved relative to the note's directory. Mount only
     // after it arrives so a card never resolves against the wrong directory.
+    // Attachment sizes are not stored in Markdown, so recover them from the
+    // vault database alongside the directory (failure degrades to an empty map).
     noteDir = null;
     noteDirReady = false;
+    attachmentSizes = {};
     const path = notes.dbPath;
     if (path) {
-      try {
-        const envelope = await commands.noteDirectory(path, noteId);
-        if (generation !== documentGeneration) return;
-        noteDir = envelope.status === 'ok' ? envelope.data : null;
-      } catch {
-        if (generation !== documentGeneration) return;
-        noteDir = null;
-      }
+      const [directoryResult, sizes] = await Promise.all([
+        commands.noteDirectory(path, noteId).catch(() => null),
+        loadNoteAttachmentSizes(path, noteId),
+      ]);
+      if (generation !== documentGeneration) return;
+      noteDir = directoryResult && directoryResult.status === 'ok' ? directoryResult.data : null;
+      attachmentSizes = sizes;
     }
     if (generation !== documentGeneration) return;
     noteDirReady = true;
@@ -1058,6 +1065,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     showedNoteId = null;
     noteDir = null;
     noteDirReady = false;
+    attachmentSizes = {};
     saveState = initialSaveState();
     documentGeneration += 1;
     markEditorOpen();
@@ -1858,6 +1866,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       currentDoc = null;
       noteDir = null;
       noteDirReady = false;
+      attachmentSizes = {};
       showedNoteId = null;
       sourceView = false;
       saveState = initialSaveState();
@@ -2229,6 +2238,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                     initState={initState}
                     lazyError={lazyError}
                     noteDir={noteDir}
+                    attachmentSizes={attachmentSizes}
                     noteDirReady={noteDirReady}
                     editorSessionKey={editorSessionKey}
                     editorKey={editorKey}

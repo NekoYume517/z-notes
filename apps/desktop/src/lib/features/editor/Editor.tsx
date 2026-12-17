@@ -181,7 +181,9 @@ import {
   createAssetResolver,
   dropIntent,
   isPointInsideRect,
+  lookupAttachmentSize,
   pasteIntent,
+  type AttachmentSizeMap,
   type AttachmentTarget,
   type ImportNotice,
 } from './attachment';
@@ -222,6 +224,8 @@ interface Props {
   revealUrl?: (url: string, filename: string) => void;
   /** Export an attachment to a user-chosen path. */
   exportAttachment?: (url: string, filename: string) => void | Promise<void>;
+  /** Basename → byte size recovered from the vault database on note open. */
+  attachmentSizes?: AttachmentSizeMap;
   /** Open the note behind a `[[wiki link]]` (hover card click); wired by the shell. */
   onopenlink?: (noteId: number) => void;
   /** Override the links backend (tests, previews). */
@@ -256,6 +260,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     collabBridge = tauriCollabBridge,
   } = props;
   let { onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = props;
+  let currentAttachmentSizes: AttachmentSizeMap = props.attachmentSizes ?? {};
   let mounted = false;
   const publish = () => {
     if (mounted) invalidate();
@@ -1966,6 +1971,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
           openUrl,
           revealUrl,
           exportAttachment,
+          resolveAttachmentSize: (href, filename) =>
+            lookupAttachmentSize(currentAttachmentSizes, href, filename),
         }),
         // Rich-text paste: normalise external HTML fragments, then parse via
         // the schema's parseDOM rules. Pure text paste still takes the plain
@@ -2197,6 +2204,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
   function update(next: Props) {
     ({ onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = next);
+    currentAttachmentSizes = next.attachmentSizes ?? {};
     const nextToolbarSlot = next.toolbarSlot ?? null;
     toolbarSlotEl = nextToolbarSlot;
     if (toolbarObserver && observedToolbarSlot !== nextToolbarSlot) {

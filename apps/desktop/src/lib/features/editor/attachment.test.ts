@@ -14,6 +14,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   basename,
   buildAttachmentNode,
+  buildAttachmentSizeMap,
   cardMeta,
   formatBytes,
   importAndInsert,
@@ -22,6 +23,7 @@ import {
   importFilesAndInsert,
   importPathsAndInsert,
   kindFor,
+  lookupAttachmentSize,
   mimeForFileName,
   normalizeKind,
   suggestFileName,
@@ -438,6 +440,48 @@ describe('editor node building', () => {
     expect(cardMeta(dto({ kind: 'video', size: 0 })).subtitle).toBe('视频 · 0 B');
     expect(cardMeta(dto({ kind: 'file', size: 5 })).subtitle).toBe('5 B');
     expect(cardMeta(dto({ kind: 'mystery' })).kind).toBe('file');
+  });
+
+  it('never shows 0 B when an attachment size is unknown', () => {
+    const unknown = [null, undefined, Number.NaN, -1];
+    for (const size of unknown) {
+      expect(
+        cardMeta({ kind: 'file', filename: 'archive.zip', mime: 'application/zip', size }).subtitle,
+      ).toBe('文件');
+      expect(
+        cardMeta({ kind: 'pdf', filename: 'paper.pdf', mime: 'application/pdf', size }).subtitle,
+      ).toBe('PDF');
+      expect(
+        cardMeta({ kind: 'audio', filename: 'voice.m4a', mime: 'audio/mp4', size }).subtitle,
+      ).toBe('音频');
+      expect(
+        cardMeta({ kind: 'video', filename: 'clip.mp4', mime: 'video/mp4', size }).subtitle,
+      ).toBe('视频');
+    }
+    // A known zero-byte size is still real and keeps its display.
+    expect(cardMeta({ kind: 'file', filename: 'empty.txt', size: 0 }).subtitle).toBe('0 B');
+  });
+
+  it('builds a basename size map and looks up sizes by href or filename', () => {
+    const map = buildAttachmentSizeMap([
+      {
+        filename: 'vulkan-1-3144b302.dll',
+        path: '.znotes/cache/attachments/4/assets/vulkan-1-3144b302.dll',
+        size: 944_128,
+      },
+      { filename: 'paper.pdf', path: 'notes/old/assets/paper.pdf', size: 2048 },
+      { filename: 'bad.bin', path: 'assets/bad.bin', size: -1 },
+    ]);
+    expect(lookupAttachmentSize(map, 'assets/vulkan-1-3144b302.dll')).toBe(944_128);
+    expect(lookupAttachmentSize(map, '../a/assets/vulkan-1-3144b302.dll#znotes-w=600')).toBe(
+      944_128,
+    );
+    expect(lookupAttachmentSize(map, 'assets/missing.pdf', 'paper.pdf')).toBe(2048);
+    expect(lookupAttachmentSize(map, 'VULKAN-1-3144B302.DLL')).toBe(944_128);
+    expect(lookupAttachmentSize(map, 'assets/bad.bin')).toBeNull();
+    expect(lookupAttachmentSize(map, 'assets/nope.bin')).toBeNull();
+    expect(lookupAttachmentSize({}, 'assets/nope.bin')).toBeNull();
+    expect(lookupAttachmentSize(null, 'assets/nope.bin')).toBeNull();
   });
 });
 

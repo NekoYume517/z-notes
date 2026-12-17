@@ -1136,6 +1136,13 @@ describe('AppShell N43 rework contracts', () => {
     expect(APP_SHELL_SOURCE).toContain('handleExportAttachment={handleExportAttachment}');
   });
 
+  it('recovers attachment sizes from the database before mounting the editor', () => {
+    expect(APP_SHELL_SOURCE).toContain("from './attachmentSizes'");
+    expect(APP_SHELL_SOURCE).toContain('loadNoteAttachmentSizes(path, noteId)');
+    expect(APP_SHELL_SOURCE).toContain('attachmentSizes = sizes');
+    expect(APP_SHELL_SOURCE).toContain('attachmentSizes={attachmentSizes}');
+  });
+
   it('remembers the last open note without auto-opening the editor on launch', () => {
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(noteId)');
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(null)');

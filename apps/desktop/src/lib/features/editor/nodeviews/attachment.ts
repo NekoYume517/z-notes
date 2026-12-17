@@ -50,6 +50,8 @@ export interface AttachmentNodeViewOptions extends NodeViewAssetOptions {
   revealUrl?: (url: string, filename: string) => void;
   /** Export the attachment to a user-chosen path. */
   exportAttachment?: (url: string, filename: string) => void | Promise<void>;
+  /** Resolve a reopened attachment's byte size from the vault database. */
+  resolveAttachmentSize?: (href: string, filename: string) => number | null;
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -299,10 +301,22 @@ export function createAttachmentNodeView(
     const href = String(next.attrs.href ?? '');
     const caption = String(next.attrs.caption ?? '');
     const rawSize = next.attrs.size;
-    const size = typeof rawSize === 'number' ? rawSize : null;
     // A missing filename falls back to the path's last segment (with the
     // width fragment removed) so the card never displays `clip.mp4#znotes-w=…`.
     const filename = rawFilename || basename(stripWidthRef(href)) || '附件';
+    // Size is not stored in Markdown: prefer the node's own value (fresh
+    // import / HTML paste), then the shell's database-backed lookup for a
+    // reopened note, and finally leave it unknown (never a fake `0 B`).
+    let size: number | null =
+      typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize >= 0
+        ? rawSize
+        : null;
+    if (size === null) {
+      const resolved = options.resolveAttachmentSize?.(href, filename);
+      if (typeof resolved === 'number' && Number.isFinite(resolved) && resolved >= 0) {
+        size = resolved;
+      }
+    }
     const meta = cardMeta({ filename, mime, size, href: stripWidthRef(href) });
     const url = resolveAssetSrc(options.resolveAsset, href);
 

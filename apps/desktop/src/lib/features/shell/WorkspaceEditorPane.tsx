@@ -16,6 +16,7 @@ import { ShareButton } from '../share/SharePanel';
 import { docIdForNote, type PublishNoteResult } from '../share/shareModel';
 import type { CollabRoomConfig } from '../collab/collabSession';
 import type { EditorHandle } from '../editor/host';
+import type { AttachmentSizeMap } from '../editor/attachment';
 import {
   CONFLICT_ACTIONS,
   CONFLICT_PROMPT,
@@ -46,6 +47,7 @@ export interface WorkspaceEditorPaneProps {
   lazyError: string | null;
   noteDir: string | null;
   noteDirReady: boolean;
+  attachmentSizes: AttachmentSizeMap;
   editorSessionKey: number;
   editorKey: number;
   sourceView: boolean;
@@ -120,6 +122,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     lazyError,
     noteDir,
     noteDirReady,
+    attachmentSizes,
     editorSessionKey,
     editorKey,
     sourceView,
@@ -459,6 +462,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                     dbPath={dbPath ?? undefined}
                     noteId={activeNote.node.id}
                     noteDir={noteDir ?? undefined}
+                    attachmentSizes={attachmentSizes}
                     bodyBytes={docSize.bytes}
                     bodyLines={docSize.lines}
                     onswitchsource={() => void toggleSourceView()}

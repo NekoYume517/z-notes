@@ -812,16 +812,95 @@ export interface AttachmentCardInput {
   href?: string;
 }
 
+/** Whether a byte count is known (0 is a known size; null/NaN/negative are not). */
+function knownAttachmentSize(size: number | null | undefined): number | null {
+  return typeof size === 'number' && Number.isFinite(size) && size >= 0 ? size : null;
+}
+
 /** Card text for an imported attachment (images still render inline). */
 export function cardMeta(attachment: AttachmentCardInput): AttachmentCardMeta {
   const kind =
     attachment.kind == null || attachment.kind === ''
       ? kindFor(attachment.mime, attachment.filename)
       : normalizeKind(attachment.kind);
-  const size = formatBytes(attachment.size);
+  const size = knownAttachmentSize(attachment.size);
+  // Markdown does not store attachment sizes, so a reopened note has no size
+  // on its node until the shell resolves it from the vault database. An
+  // unknown size is shown as the kind label only — never as `0 B`, which would
+  // make a perfectly good file look empty.
+  const subtitle =
+    size === null
+      ? KIND_LABEL[kind]
+      : kind === 'file'
+        ? formatBytes(size)
+        : `${KIND_LABEL[kind]} · ${formatBytes(size)}`;
   return {
     kind,
     title: attachment.filename,
-    subtitle: kind === 'file' ? size : `${KIND_LABEL[kind]} · ${size}`,
+    subtitle,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Attachment sizes resolved from the vault database                          */
+/* -------------------------------------------------------------------------- */
+
+/** The fields of an `attachments` row needed to recover card sizes. */
+export interface AttachmentSizeEntry {
+  path?: string | null;
+  filename?: string | null;
+  size?: number | null;
+}
+
+/** Basename → byte size lookup (includes lowercase keys for Windows spelling). */
+export type AttachmentSizeMap = Readonly<Record<string, number>>;
+
+function attachmentSizeKey(value: string | null | undefined): string {
+  const raw = stripWidthRef(String(value ?? ''));
+  return basename(raw);
+}
+
+/**
+ * Build a basename → size map from attachment rows. Markdown does not carry
+ * sizes, so on note open the shell resolves them from the vault database and
+ * hands this map to the editor; the node view reads it when its own `size`
+ * attribute is absent.
+ */
+export function buildAttachmentSizeMap(
+  entries: readonly AttachmentSizeEntry[],
+): AttachmentSizeMap {
+  const map: Record<string, number> = {};
+  for (const entry of entries) {
+    const size = knownAttachmentSize(entry.size);
+    if (size === null) continue;
+    for (const raw of [entry.filename, entry.path]) {
+      const key = attachmentSizeKey(raw);
+      if (!key) continue;
+      map[key] = size;
+      map[key.toLowerCase()] = size;
+    }
+  }
+  return map;
+}
+
+/**
+ * Look up an attachment's size by href basename first, then by its display
+ * filename. Width fragments (`#znotes-w=…`) and relative directory prefixes are
+ * ignored; missing entries return `null` (so unknown sizes never become 0 B).
+ */
+export function lookupAttachmentSize(
+  map: AttachmentSizeMap | null | undefined,
+  href: string | null | undefined,
+  filename?: string | null,
+): number | null {
+  if (!map) return null;
+  for (const raw of [href, filename]) {
+    const key = attachmentSizeKey(raw);
+    if (!key) continue;
+    const exact = map[key];
+    if (typeof exact === 'number') return exact;
+    const lower = map[key.toLowerCase()];
+    if (typeof lower === 'number') return lower;
+  }
+  return null;
 }
