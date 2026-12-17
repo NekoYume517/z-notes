@@ -35,6 +35,8 @@ export type SlashItemId =
   | 'task'
   | 'code'
   | 'quote'
+  | 'callout'
+  | 'details'
   | 'table'
   | 'hr'
   | 'link'
@@ -66,6 +68,8 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
   { id: 'task', label: '任务列表', keywords: ['task', 'todo', 'check', 'renwu'], icon: 'task', kind: 'block', target: 'task' },
   { id: 'code', label: '代码块', keywords: ['code', 'codeblock', 'daima'], icon: 'codeblock', kind: 'block', target: 'code' },
   { id: 'quote', label: '引用', keywords: ['quote', 'blockquote', 'yinyong'], icon: 'quote', kind: 'block', target: 'quote' },
+  { id: 'callout', label: '提示框', keywords: ['callout', 'info', 'tishi', 'tishikuang', '提示框', '信息框'], icon: 'callout', kind: 'block', target: 'callout' },
+  { id: 'details', label: '折叠块', keywords: ['details', 'toggle', 'zhedie', '折叠', '折叠块', '收起'], icon: 'details-toggle', kind: 'block', target: 'details' },
   { id: 'table', label: '表格', keywords: ['table', 'biaoge'], icon: 'table', kind: 'block', target: 'table' },
   { id: 'hr', label: '分割线', keywords: ['hr', 'divider', 'rule', 'fengexian'], icon: 'hr', kind: 'block', target: 'hr' },
   { id: 'link', label: '链接', keywords: ['link', 'url', 'lianjie'], icon: 'link', kind: 'link' },

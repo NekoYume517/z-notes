@@ -197,7 +197,7 @@ describe('editor context menu', () => {
     expect(menu?.getAttribute('aria-label')).toBe('编辑菜单');
     expect(menu?.style.left).toBe('40px');
     expect(menu?.style.top).toBe('60px');
-    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(20);
+    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(22);
     expect(document.activeElement).toBe(menu);
     expect(menu?.querySelectorAll('[role="group"]')[0]?.getAttribute('aria-label')).toBe('编辑');
   });
@@ -293,7 +293,7 @@ describe('editor context menu', () => {
       'list',
     ]);
     expect(groups.map((group) => group.querySelectorAll('[data-context-command]').length)).toEqual([
-      2, 3, 4, 2, 5, 4,
+      2, 3, 4, 4, 5, 4,
     ]);
 
     const rowGroups = groups.filter((group) => group.getAttribute('data-layout') === 'row');
@@ -339,7 +339,7 @@ describe('editor context menu', () => {
         (element) => element.textContent ?? '',
       );
     expect(labelsOf('编辑')).toEqual(['撤销', '重做']);
-    expect(labelsOf('块')).toEqual(['代码块', '引用']);
+    expect(labelsOf('块')).toEqual(['代码块', '引用', '提示框', '折叠块']);
     expect(labelsOf('插入')).toEqual(['表格', '分割线', '链接…', '附件']);
     for (const group of listGroups) {
       expect(group.querySelector('.znote-context-menu-cell')).toBeNull();
@@ -479,8 +479,16 @@ describe('editor context menu', () => {
     pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('quote');
     pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('callout');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('details');
+    pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('ordered');
     expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('有序列表');
+    pressMenuKey(menu, 'ArrowUp');
+    expect(activeCommand(menu)).toBe('details');
+    pressMenuKey(menu, 'ArrowUp');
+    expect(activeCommand(menu)).toBe('callout');
     pressMenuKey(menu, 'ArrowUp');
     expect(activeCommand(menu)).toBe('quote');
   });

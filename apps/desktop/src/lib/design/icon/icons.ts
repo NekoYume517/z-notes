@@ -181,6 +181,19 @@ export const ICONS = {
   'callout-default': {
     paths: ['M5 4h14v16H5Z', 'M8 9h8', 'M8 13h8', 'M8 17h5'],
   },
+  callout: {
+    paths: [
+      'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-6l-4 4v-4H6a2 2 0 0 1-2-2Z',
+      'M12 8v4',
+      'M12 14h.01',
+    ],
+  },
+  'details-toggle': {
+    paths: [
+      'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z',
+      'M9 10l3 3 3-3',
+    ],
+  },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
 } as const satisfies Record<string, IconDefinition>;
 

@@ -142,6 +142,7 @@ import {
   UrlHoverOverlay,
 } from './EditorOverlays';
 import { computeActiveState } from './editorActive';
+import { calloutTypeAtPosition, calloutTypeAtSelection } from './calloutModel';
 import { floatingBarForSelection, runContextMenuCommand, runFloatingCommand } from './editorCommands';
 import {
   insertLinkIntoView,
@@ -1131,6 +1132,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     hideFloatBar();
 
     const state = editorView.state;
+    const calloutType =
+      calloutTypeAtSelection(state) ??
+      (coords ? calloutTypeAtPosition(state, coords.pos) : null);
     ctxMenuToken += 1;
     ctxMenu = {
       x,
@@ -1139,7 +1143,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       groups: buildEditorContextMenu(
         active,
         contextMenuDisabledForSelection(state),
-        { inTable: findTableContext(state) !== null },
+        { inTable: findTableContext(state) !== null, calloutType },
       ),
     };
     publish();

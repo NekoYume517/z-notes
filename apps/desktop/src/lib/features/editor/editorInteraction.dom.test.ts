@@ -211,7 +211,7 @@ describe('slash menu', () => {
     flushSync();
     expect(h.target.querySelector('.znote-slash-menu')).not.toBeNull();
     // Every entry is offered for the empty query.
-    expect(h.target.querySelectorAll('[data-slash-id]').length).toBe(12);
+    expect(h.target.querySelectorAll('[data-slash-id]').length).toBe(14);
 
     h.instance.typeText!('h2');
     flushSync();

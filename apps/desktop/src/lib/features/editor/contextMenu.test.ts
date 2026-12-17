@@ -15,6 +15,7 @@ import {
   EDITOR_CONTEXT_MENU_TOOLTIP_EDGE,
   EDITOR_CONTEXT_MENU_WIDTH,
   buildEditorContextMenu,
+  calloutTypeFromCommand,
   clampContextMenuPosition,
   contextMenuItemName,
   contextMenuItemTooltip,
@@ -58,7 +59,7 @@ describe('buildEditorContextMenu', () => {
       ['undo', 'redo'],
       ['h1', 'h2', 'h3'],
       ['bold', 'italic', 'strike', 'code'],
-      ['codeblock', 'quote'],
+      ['codeblock', 'quote', 'callout', 'details'],
       ['ordered', 'bullet', 'task', 'outdent', 'indent'],
       ['table', 'hr', 'link', 'attachment'],
     ]);
@@ -76,7 +77,7 @@ describe('buildEditorContextMenu', () => {
 
   it('gives every row a label and an icon from the shared icon set', () => {
     const items = flat();
-    expect(items).toHaveLength(20);
+    expect(items).toHaveLength(22);
     for (const item of items) {
       expect(item.label.length).toBeGreaterThan(0);
       expect(item.icon.length).toBeGreaterThan(0);
@@ -85,6 +86,8 @@ describe('buildEditorContextMenu', () => {
     expect(byId.get('code')?.icon).toBe('inlinecode');
     expect(byId.get('quote')?.icon).toBe('quote');
     expect(byId.get('codeblock')?.icon).toBe('codeblock');
+    expect(byId.get('callout')?.icon).toBe('callout');
+    expect(byId.get('details')?.icon).toBe('details-toggle');
     expect(byId.get('attachment')?.icon).toBe('attachment');
     expect(byId.get('outdent')?.icon).toBe('outdent');
     expect(byId.get('indent')?.icon).toBe('indent');
@@ -115,6 +118,7 @@ describe('buildEditorContextMenu', () => {
       bold: true,
       task: true,
       blockquote: true,
+      callout: true,
       link: true,
       code: true,
       codeblock: true,
@@ -135,6 +139,7 @@ describe('buildEditorContextMenu', () => {
       'code',
       'codeblock',
       'quote',
+      'callout',
       'ordered',
       'bullet',
       'task',
@@ -142,7 +147,7 @@ describe('buildEditorContextMenu', () => {
     ] as const) {
       expect(byId.get(id)?.checkable).toBe(true);
     }
-    for (const id of ['undo', 'redo', 'table', 'hr', 'attachment', 'outdent', 'indent'] as const) {
+    for (const id of ['undo', 'redo', 'details', 'table', 'hr', 'attachment', 'outdent', 'indent'] as const) {
       expect(byId.get(id)?.checkable).toBeUndefined();
       expect(byId.get(id)?.checked).toBeUndefined();
     }
@@ -152,6 +157,7 @@ describe('buildEditorContextMenu', () => {
     expect(byId.get('h3')?.checked).toBe(false);
     expect(byId.get('bold')?.checked).toBe(true);
     expect(byId.get('quote')?.checked).toBe(true); // active map uses `blockquote`
+    expect(byId.get('callout')?.checked).toBe(true);
     expect(byId.get('task')?.checked).toBe(true);
     expect(byId.get('link')?.checked).toBe(true);
   });
@@ -221,6 +227,71 @@ describe('buildEditorContextMenu', () => {
       expect(item.icon.length).toBeGreaterThan(0);
       expect(item.checkable).toBeUndefined();
     }
+  });
+
+  it('prepends the callout type row at the very top with the current type checked', () => {
+    const groups = buildEditorContextMenu({}, {}, { calloutType: 'warning', inTable: true });
+    expect(groups[0].id).toBe('callout');
+    expect(groups[0].label).toBe('提示框类型');
+    expect(groups[0].layout).toBe('row');
+    expect(groups[1].id).toBe('table');
+    expect(groups[0].items.map((item) => item.id)).toEqual([
+      'callout-info',
+      'callout-note',
+      'callout-success',
+      'callout-warning',
+      'callout-danger',
+      'callout-default',
+    ]);
+    expect(groups[0].items.map((item) => item.label)).toEqual([
+      '信息',
+      '笔记',
+      '成功',
+      '警告',
+      '危险',
+      '默认',
+    ]);
+    expect(groups[0].items.map((item) => item.icon)).toEqual([
+      'callout-info',
+      'callout-note',
+      'callout-success',
+      'callout-warning',
+      'callout-danger',
+      'callout-default',
+    ]);
+    for (const item of groups[0].items) expect(item.checkable).toBe(true);
+    expect(groups[0].items.filter((item) => item.checked).map((item) => item.id)).toEqual([
+      'callout-warning',
+    ]);
+
+    // Unknown/custom stored types fall back to the default visual kind.
+    const unknown = buildEditorContextMenu({}, {}, { calloutType: 'custom' });
+    expect(unknown[0].id).toBe('callout');
+    expect(unknown[0].items.filter((item) => item.checked).map((item) => item.id)).toEqual([
+      'callout-default',
+    ]);
+    // Outside a callout there is no type row.
+    expect(buildEditorContextMenu().some((group) => group.id === 'callout')).toBe(false);
+  });
+
+  it('maps callout type command ids and keeps the type row keyboard reachable', () => {
+    expect(calloutTypeFromCommand('callout-info')).toBe('info');
+    expect(calloutTypeFromCommand('callout-default')).toBe('default');
+    expect(calloutTypeFromCommand('callout')).toBeNull();
+    expect(calloutTypeFromCommand('undo')).toBeNull();
+
+    const groups = buildEditorContextMenu({}, {}, { calloutType: 'info' });
+    const items = flattenEditorContextMenu(groups);
+    const indexOf = (id: string): number => items.findIndex((item) => item.id === id);
+    expect(moveContextMenuFocus(groups, indexOf('callout-info'), 'right')).toBe(
+      indexOf('callout-note'),
+    );
+    expect(moveContextMenuFocus(groups, indexOf('callout-info'), 'left')).toBe(
+      indexOf('callout-default'),
+    );
+    expect(moveContextMenuFocus(groups, indexOf('callout-info'), 'down')).toBe(
+      indexOf('undo'),
+    );
   });
 });
 
@@ -403,7 +474,9 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
     expect(moveContextMenuFocus(groups, indexOf('h3'), 'down')).toBe(indexOf('strike'));
     expect(moveContextMenuFocus(groups, indexOf('code'), 'down')).toBe(indexOf('codeblock'));
     expect(moveContextMenuFocus(groups, indexOf('codeblock'), 'down')).toBe(indexOf('quote'));
-    expect(moveContextMenuFocus(groups, indexOf('quote'), 'down')).toBe(indexOf('ordered'));
+    expect(moveContextMenuFocus(groups, indexOf('quote'), 'down')).toBe(indexOf('callout'));
+    expect(moveContextMenuFocus(groups, indexOf('callout'), 'down')).toBe(indexOf('details'));
+    expect(moveContextMenuFocus(groups, indexOf('details'), 'down')).toBe(indexOf('ordered'));
     // Wrap around top/bottom through the insert list rows.
     expect(moveContextMenuFocus(groups, indexOf('attachment'), 'down')).toBe(indexOf('undo'));
     expect(moveContextMenuFocus(groups, indexOf('undo'), 'up')).toBe(indexOf('attachment'));

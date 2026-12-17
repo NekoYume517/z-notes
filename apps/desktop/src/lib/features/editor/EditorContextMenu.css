@@ -102,6 +102,27 @@
   color: var(--color-accent);
 }
 
+/* Callout type row: each icon keeps its semantic colour, while the hover /
+   checked background stays the shared gray pill. */
+.znote-context-menu-item.callout-option[data-callout-type='info'] .znote-context-menu-icon {
+  color: var(--callout-info-icon);
+}
+.znote-context-menu-item.callout-option[data-callout-type='note'] .znote-context-menu-icon {
+  color: var(--callout-note-icon);
+}
+.znote-context-menu-item.callout-option[data-callout-type='success'] .znote-context-menu-icon {
+  color: var(--callout-success-icon);
+}
+.znote-context-menu-item.callout-option[data-callout-type='warning'] .znote-context-menu-icon {
+  color: var(--callout-warning-icon);
+}
+.znote-context-menu-item.callout-option[data-callout-type='danger'] .znote-context-menu-icon {
+  color: var(--callout-danger-icon);
+}
+.znote-context-menu-item.callout-option[data-callout-type='default'] .znote-context-menu-icon {
+  color: var(--callout-default-icon);
+}
+
 /* Checked icon-row tools use the same gray fill as vertical menu rows —
    no inset outline ring or extra dot around the icon. */
 .znote-context-menu-group-row .znote-context-menu-item.checked {

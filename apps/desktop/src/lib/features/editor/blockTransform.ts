@@ -26,6 +26,8 @@ export type BlockTarget =
   | 'ordered'
   | 'task'
   | 'code'
+  | 'callout'
+  | 'details'
   | 'table'
   | 'hr';
 
@@ -139,6 +141,23 @@ function shapeEmptyParagraph(
       break;
     case 'code':
       tr.setBlockType(paraPos, end, schema.nodes.code_block, {});
+      break;
+    case 'callout':
+      tr.replaceWith(
+        paraPos,
+        end,
+        schema.nodes.callout.create({ type: 'info' }, freshParagraph()),
+      );
+      break;
+    case 'details':
+      tr.replaceWith(
+        paraPos,
+        end,
+        schema.nodes.details.create({ open: true }, [
+          schema.nodes.details_summary.create(),
+          schema.nodes.details_content.create(null, freshParagraph()),
+        ]),
+      );
       break;
     case 'table':
       tr.replaceWith(paraPos, end, [createTable(schema), freshParagraph()]);

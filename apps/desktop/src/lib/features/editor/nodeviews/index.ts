@@ -40,7 +40,7 @@ export function createNodeViews(options: NodeViewOptions = {}): Record<string, N
     attachment: (node, view, getPos) =>
       createAttachmentNodeView(node, view, getPos, options),
     code_block: createCodeBlockNodeView,
-    callout: (node) => createCalloutNodeView(node),
+    callout: createCalloutNodeView,
     details: createDetailsNodeView,
     image: (node, view, getPos) => createImageNodeView(node, view, getPos, options),
     table: createTableNodeView,

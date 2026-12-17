@@ -13,6 +13,14 @@ import type { IconName } from '../../design/icon/icons';
 import { editorSchema } from './schema';
 import { indentUnavailableReason, outdentUnavailableReason } from './commands/indent';
 import { TABLE_COMMANDS, type TableCommandId } from './tableCommands';
+import {
+  CALLOUT_TYPE_OPTIONS,
+  normalizeCalloutType,
+  type CalloutType,
+} from './calloutModel';
+
+/** One of the six callout-type buttons in the context menu's top row. */
+export type CalloutTypeCommand = `callout-${CalloutType}`;
 
 /** Commands the editor's own groups can dispatch. */
 export type EditorContextCommand =
@@ -27,6 +35,9 @@ export type EditorContextCommand =
   | 'code'
   | 'codeblock'
   | 'quote'
+  | 'callout'
+  | 'details'
+  | CalloutTypeCommand
   | 'ordered'
   | 'bullet'
   | 'task'
@@ -41,6 +52,7 @@ export type EditorContextCommand =
 export type EditorContextMenuCommand = EditorContextCommand | TableCommandId;
 
 export type EditorContextMenuGroupId =
+  | 'callout'
   | 'table'
   | 'edit'
   | 'heading'
@@ -116,6 +128,33 @@ function buildTableGroup(): EditorContextMenuGroup {
   };
 }
 
+/** Top row shown when right-clicking inside a callout: quick type switch. */
+function buildCalloutGroup(type: string): EditorContextMenuGroup {
+  const current = normalizeCalloutType(type);
+  return {
+    id: 'callout',
+    label: '提示框类型',
+    layout: 'row',
+    items: CALLOUT_TYPE_OPTIONS.map((option) => ({
+      id: `callout-${option.type}` as CalloutTypeCommand,
+      label: option.label,
+      icon: option.icon,
+      checkable: true,
+      checked: current === option.type,
+    })),
+  };
+}
+
+/** The callout type a `callout-<type>` context command switches to. */
+export function calloutTypeFromCommand(id: string): CalloutType | null {
+  if (!id.startsWith('callout-')) return null;
+  const value = id.slice('callout-'.length);
+  for (const option of CALLOUT_TYPE_OPTIONS) {
+    if (option.type === value) return option.type;
+  }
+  return null;
+}
+
 const MENU_GROUPS: readonly {
   id: Exclude<EditorContextMenuGroupId, 'table'>;
   label: string;
@@ -159,6 +198,8 @@ const MENU_GROUPS: readonly {
     items: [
       { id: 'codeblock', label: '代码块', icon: 'codeblock', activeKey: 'codeblock' },
       { id: 'quote', label: '引用', icon: 'quote', activeKey: 'blockquote' },
+      { id: 'callout', label: '提示框', icon: 'callout', activeKey: 'callout' },
+      { id: 'details', label: '折叠块', icon: 'details-toggle' },
     ],
   },
   {
@@ -189,6 +230,8 @@ const MENU_GROUPS: readonly {
 export interface EditorContextMenuOptions {
   /** True when the selection/caret is inside a table — prepends the table group. */
   inTable?: boolean;
+  /** Callout type at the click point; adds the type-switch row at the very top. */
+  calloutType?: string | null;
 }
 
 /**
@@ -205,6 +248,9 @@ export function buildEditorContextMenu(
   options: EditorContextMenuOptions = {},
 ): EditorContextMenuGroup[] {
   const groups: EditorContextMenuGroup[] = [];
+  if (options.calloutType !== undefined && options.calloutType !== null) {
+    groups.push(buildCalloutGroup(options.calloutType));
+  }
   if (options.inTable) {
     groups.push(buildTableGroup());
   }

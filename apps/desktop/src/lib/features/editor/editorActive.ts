@@ -43,6 +43,8 @@ export function computeActiveState(state: EditorState): Record<string, boolean> 
     h2: headingActive(state, 2),
     h3: headingActive(state, 3),
     blockquote: inNode(state, 'blockquote'),
+    callout: inNode(state, 'callout'),
+    details: inNode(state, 'details'),
     bullet: inNode(state, 'bullet_list'),
     ordered: inNode(state, 'ordered_list'),
     task: inNode(state, 'task_list'),

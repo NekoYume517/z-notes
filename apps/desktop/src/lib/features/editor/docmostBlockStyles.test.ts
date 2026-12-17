@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 const here = dirname(fileURLToPath(import.meta.url));
 const tokens = readFileSync(resolve(here, '../../design/tokens.css'), 'utf8');
 const css = readFileSync(resolve(here, 'nodeviews/DocmostBlocks.css'), 'utf8');
+const contextCss = readFileSync(resolve(here, 'EditorContextMenu.css'), 'utf8');
 
 const CALLOUT_KINDS = ['info', 'note', 'success', 'warning', 'danger', 'default'] as const;
 const CALLOUT_PARTS = ['bg', 'border', 'icon'] as const;
@@ -72,9 +73,57 @@ describe('Docmost callout styles', () => {
     const icon = ruleBody('.znote-surface .znote-callout-icon');
     expect(icon).toContain('flex: none');
     expect(icon).toContain('color: var(--callout-icon)');
+    expect(icon).toContain('cursor: pointer');
+    expect(icon).toContain('padding: 0');
+    expect(icon).toContain('border: var(--border-width) solid transparent');
+    expect(ruleBody('.znote-surface .znote-callout-icon:hover')).toContain(
+      'background: var(--color-surface)',
+    );
+    expect(ruleBody('.znote-surface .znote-callout-icon:focus-visible')).toContain(
+      'outline: var(--focus-ring-width) solid var(--color-focus-ring)',
+    );
     const content = ruleBody('.znote-surface .znote-callout-content');
     expect(content).toContain('flex: 1 1 auto');
     expect(content).toContain('min-width: 0');
+  });
+
+  it('styles the floating type picker with the shared card language and type colours', () => {
+    const picker = ruleBody('.znote-callout-picker');
+    expect(picker).toContain('position: fixed');
+    expect(picker).toContain('z-index: var(--z-overlay)');
+    expect(picker).toContain('display: inline-flex');
+    expect(picker).toContain('border: var(--border-width) solid var(--color-border)');
+    expect(picker).toContain('border-radius: 13px');
+    expect(picker).toContain('background: var(--color-surface)');
+    expect(picker).toContain('box-shadow: var(--shadow-popover)');
+    expect(picker).toContain('padding: 6px');
+    expect(picker).toContain('animation: callout-picker-in');
+    expect(css).toContain('@keyframes callout-picker-in');
+
+    const option = ruleBody('.znote-callout-picker-option');
+    expect(option).toContain('width: 32px');
+    expect(option).toContain('height: 32px');
+    expect(option).toContain('border-radius: 8px');
+    const active = ruleBody(
+      ".znote-callout-picker-option.active,\n.znote-callout-picker-option[aria-checked='true']",
+    );
+    expect(active).toContain('background: var(--color-accent-soft)');
+    expect(ruleBody('.znote-callout-picker-option:focus-visible')).toContain(
+      'outline: var(--focus-ring-width) solid var(--color-focus-ring)',
+    );
+    for (const kind of CALLOUT_KINDS) {
+      expect(
+        ruleBody(`.znote-callout-picker-option[data-callout-type='${kind}']`),
+      ).toContain(`var(--callout-${kind}-icon)`);
+    }
+    expect(css).toMatch(/prefers-reduced-motion[\s\S]*\.znote-callout-picker\s*\{\s*animation:\s*none/);
+
+    for (const kind of CALLOUT_KINDS) {
+      const pattern = new RegExp(
+        `\\.znote-context-menu-item\\.callout-option\\[data-callout-type='${kind}'\\]\\s+\\.znote-context-menu-icon\\s*\\{[^}]*var\\(--callout-${kind}-icon\\)`,
+      );
+      expect(contextCss).toMatch(pattern);
+    }
   });
 });
 

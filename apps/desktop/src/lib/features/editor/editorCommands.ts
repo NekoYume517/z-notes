@@ -7,7 +7,16 @@ import { undo, redo } from 'prosemirror-history';
 import type { Command, EditorState } from 'prosemirror-state';
 import { editorSchema } from './schema';
 import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode } from './commands/marks';
-import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable } from './commands/block';
+import {
+  setHeading,
+  toggleBlockquote,
+  toggleCodeBlock,
+  insertHr,
+  insertTable,
+  toggleCallout,
+  insertDetails,
+  setCalloutType,
+} from './commands/block';
 import {
   insertRowAbove,
   insertRowBelow,
@@ -19,7 +28,7 @@ import {
 } from './commands/table';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
 import { indentBlock, outdentBlock } from './commands/indent';
-import type { EditorContextMenuCommand } from './contextMenu';
+import { calloutTypeFromCommand, type EditorContextMenuCommand } from './contextMenu';
 import type { TableCommandId } from './tableCommands';
 import type { FloatingCommandId } from './floatingToolbar';
 import { markActive } from './editorActive';
@@ -95,6 +104,12 @@ export function runContextMenuCommand(
     case 'quote':
       deps.exec(toggleBlockquote(editorSchema));
       break;
+    case 'callout':
+      deps.exec(toggleCallout(editorSchema));
+      break;
+    case 'details':
+      deps.exec(insertDetails(editorSchema));
+      break;
     case 'ordered':
       deps.exec(toggleOrderedList(editorSchema));
       break;
@@ -131,6 +146,11 @@ export function runContextMenuCommand(
     case 'delete-table':
       runTableCommand(id, deps.exec);
       break;
+    default: {
+      const calloutType = calloutTypeFromCommand(id);
+      if (calloutType) deps.exec(setCalloutType(editorSchema, calloutType));
+      break;
+    }
   }
 }
 

@@ -12,6 +12,10 @@ import { Plugin, PluginKey, TextSelection } from 'prosemirror-state';
 import type { EditorView, NodeView } from 'prosemirror-view';
 
 import { ICONS, type IconName } from '../../../design/icon/icons';
+import {
+  backspaceInDocmostBlock,
+  exitCalloutOnEnter,
+} from '../docmostBlockOps';
 import './DocmostBlocks.css';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -144,6 +148,10 @@ function closedDetailsWithSelectionInBody(
 /**
  * - Enter inside a toggle's summary moves into its body (opening it if
  *   needed), matching Docmost.
+ * - Enter on a callout's trailing empty paragraph exits to a new paragraph
+ *   below the callout.
+ * - Backspace at the start of a summary (or inside an empty callout) unwraps
+ *   or removes the Docmost block instead of getting stuck.
  * - Any selection that lands in a collapsed body auto-expands the toggle, so
  *   the caret can never be hidden behind `display:none` content.
  */
@@ -151,31 +159,46 @@ export const detailsBehaviorPlugin = new Plugin({
   key: detailsBehaviorKey,
   props: {
     handleKeyDown(view: EditorView, event: KeyboardEvent): boolean {
-      if (event.key !== 'Enter') return false;
       if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
+      if (event.isComposing) return false;
       const { state } = view;
+      if (event.key === 'Backspace') {
+        if (!state.selection.empty) return false;
+        const tr = backspaceInDocmostBlock(state);
+        if (!tr) return false;
+        event.preventDefault();
+        view.dispatch(tr.scrollIntoView());
+        return true;
+      }
+      if (event.key !== 'Enter') return false;
       if (!state.selection.empty) return false;
       const $from = state.selection.$from;
-      if ($from.parent.type.name !== 'details_summary') return false;
-      const detailsDepth = $from.depth - 1;
-      if (detailsDepth < 1) return false;
-      const detailsNode = $from.node(detailsDepth);
-      if (detailsNode.type.name !== 'details') return false;
-      const pos = $from.before(detailsDepth);
-      const summary = detailsNode.firstChild;
-      const content = detailsNode.childCount > 1 ? detailsNode.child(1) : null;
-      const contentNodePos = pos + 1 + (summary ? summary.nodeSize : 0);
-      const tr = state.tr;
-      if (detailsNode.attrs.open !== true) {
-        tr.setNodeMarkup(pos, undefined, { ...detailsNode.attrs, open: true });
+      if ($from.parent.type.name === 'details_summary') {
+        const detailsDepth = $from.depth - 1;
+        if (detailsDepth < 1) return false;
+        const detailsNode = $from.node(detailsDepth);
+        if (detailsNode.type.name !== 'details') return false;
+        const pos = $from.before(detailsDepth);
+        const summary = detailsNode.firstChild;
+        const content = detailsNode.childCount > 1 ? detailsNode.child(1) : null;
+        const contentNodePos = pos + 1 + (summary ? summary.nodeSize : 0);
+        const tr = state.tr;
+        if (detailsNode.attrs.open !== true) {
+          tr.setNodeMarkup(pos, undefined, { ...detailsNode.attrs, open: true });
+        }
+        const first = content?.firstChild;
+        const target = first?.isTextblock
+          ? contentNodePos + 2
+          : contentNodePos + 1;
+        tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(target, tr.doc.content.size)), 1));
+        event.preventDefault();
+        view.dispatch(tr.scrollIntoView());
+        return true;
       }
-      const first = content?.firstChild;
-      const target = first?.isTextblock
-        ? contentNodePos + 2
-        : contentNodePos + 1;
-      tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(target, tr.doc.content.size)), 1));
+      const exit = exitCalloutOnEnter(state);
+      if (!exit) return false;
       event.preventDefault();
-      view.dispatch(tr.scrollIntoView());
+      view.dispatch(exit.scrollIntoView());
       return true;
     },
   },

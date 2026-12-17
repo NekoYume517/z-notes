@@ -10,6 +10,7 @@ import {
   contextMenuItemName,
   contextMenuItemTooltip,
   contextMenuKeyAction,
+  calloutTypeFromCommand,
   firstEnabledItemIndex,
   flattenEditorContextMenu,
   moveContextMenuFocus,
@@ -198,6 +199,7 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
                 const checked = item.checked === true;
                 const tooltipText = contextMenuItemTooltip(item);
                 if (group.layout === 'row') {
+                  const calloutType = calloutTypeFromCommand(item.id);
                   return (
                     <span
                       key={item.id}
@@ -216,10 +218,12 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
                         disabled={item.disabled === true}
                         tabIndex={-1}
                         data-context-command={item.id}
+                        data-callout-type={calloutType ?? undefined}
                         data-index={index}
                         data-tooltip={tooltipText}
                         className={
                           'znote-context-menu-item znote-context-menu-item-row' +
+                          (calloutType ? ' callout-option' : '') +
                           (index === active ? ' active' : '') +
                           (item.danger ? ' danger' : '') +
                           (checked ? ' checked' : '')

@@ -111,6 +111,8 @@ describe('filterSlashItems', () => {
   it('filters by keyword and id', () => {
     expect(filterSlashItems('code').map((i) => i.id)).toEqual(['code']);
     expect(filterSlashItems('bul').map((i) => i.id)).toEqual(['bullet']);
+    expect(filterSlashItems('提示').map((i) => i.id)).toEqual(['callout']);
+    expect(filterSlashItems('toggle').map((i) => i.id)).toEqual(['details']);
   });
 
   it('returns nothing for an unknown query', () => {
@@ -128,6 +130,8 @@ describe('applySlashItem — block entries', () => {
     task: 'task_list',
     code: 'code_block',
     quote: 'blockquote',
+    callout: 'callout',
+    details: 'details',
     table: 'table',
     hr: 'hr',
   };

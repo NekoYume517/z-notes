@@ -141,9 +141,9 @@ describe('editor format toolbar portal', () => {
     expect(moreButton().classList.contains('collapsed')).toBe(false);
     expect(moreButton().getAttribute('aria-hidden')).toBeNull();
     expect(toolbar.querySelector('[data-role="undo"]')?.classList.contains('collapsed')).toBe(false);
-    // hr / attachment / table / codeblock / quote / strike / task / indent /
+    // hr / attachment / details-toggle / callout / table / codeblock / quote / strike / task / indent /
     // outdent / h3 / inlinecode / link are hidden at this width.
-    for (const key of ['hr', 'attachment', 'table', 'codeblock', 'quote', 'strike', 'task', 'indent', 'outdent', 'h3', 'inlinecode', 'link']) {
+    for (const key of ['hr', 'attachment', 'details-toggle', 'callout', 'table', 'codeblock', 'quote', 'strike', 'task', 'indent', 'outdent', 'h3', 'inlinecode', 'link']) {
       const button = toolbar.querySelector<HTMLElement>(`[data-role="${key}"]`)!;
       expect(button.classList.contains('collapsed'), key).toBe(true);
       expect(button.getAttribute('aria-hidden'), key).toBe('true');
@@ -160,12 +160,12 @@ describe('editor format toolbar portal', () => {
     expect(menu).not.toBeNull();
     expect(menu?.classList.contains('znote-context-menu')).toBe(true);
     expect(menu?.textContent).toContain('附件');
-    expect(menu?.querySelectorAll('.znote-context-menu-item-vertical').length).toBe(12);
+    expect(menu?.querySelectorAll('.znote-context-menu-item-vertical').length).toBe(14);
     flushSync(() => menu?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(document.querySelector('.znote-toolbar-overflow-menu')).toBeNull();
 
     // Wide again: every tool is back and the overflow trigger collapses.
-    setWidths(slot, 700, 700);
+    setWidths(slot, 900, 900);
     flushSync(() => observer.trigger());
     expect(moreButton().classList.contains('collapsed')).toBe(true);
     expect(toolbar.querySelector('[data-role="attachment"]')?.classList.contains('collapsed')).toBe(
@@ -176,7 +176,7 @@ describe('editor format toolbar portal', () => {
   it('caps a remembered width to the docked slot but does not cap it while floating', () => {
     globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
     const mountSlot = (position: string | null) => {
-      window.localStorage.setItem('znotes.formatToolbar.width', '700');
+      window.localStorage.setItem('znotes.formatToolbar.width', '900');
       if (position) {
         window.localStorage.setItem('znotes.formatToolbar.position', position);
       }
@@ -208,12 +208,12 @@ describe('editor format toolbar portal', () => {
       docked.toolbar.querySelector('[data-role="attachment"]')?.classList.contains('collapsed'),
     ).toBe(true);
 
-    // Floating: the same 700px width is kept untouched (not capped to 360px)
+    // Floating: the same 900px width is kept untouched (not capped to 360px)
     // and every tool stays visible because the bar itself is unbounded.
     window.localStorage.clear();
     const floating = mountSlot(JSON.stringify({ left: 40, top: 40 }));
     expect(floating.wrap.classList.contains('floating')).toBe(true);
-    expect(floating.wrap.style.width).toBe('700px');
+    expect(floating.wrap.style.width).toBe('900px');
     expect(
       floating.toolbar.querySelector('[data-role="attachment"]')?.classList.contains('collapsed'),
     ).toBe(false);
