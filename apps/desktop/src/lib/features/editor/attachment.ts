@@ -31,8 +31,8 @@
  */
 
 import { convertFileSrc, invoke as invokeCommand, isTauri } from '@tauri-apps/api/core';
-import type { Node as PMNode, Schema } from 'prosemirror-model';
-import type { EditorState, Transaction } from 'prosemirror-state';
+import type { Node as PMNode, NodeType, ResolvedPos, Schema } from 'prosemirror-model';
+import { TextSelection, type EditorState, type Transaction } from 'prosemirror-state';
 
 import { commands } from '../../ipc/bindings';
 import type { AppError, AttachmentDto } from '../../ipc/bindings';
@@ -674,14 +674,79 @@ export function buildAttachmentNode(attachment: AttachmentDto, schema: Schema): 
   });
 }
 
-/** Insert the attachment node at the current selection. */
+/**
+ * Find the position right after the block containing the selection where a
+ * paragraph of `paragraphType` can be inserted. Walking up covers selections
+ * inside special containers (a details summary, for example) whose immediate
+ * parent cannot take another paragraph.
+ */
+function insertAfterBlockFor(
+  doc: PMNode,
+  $from: ResolvedPos,
+  paragraphType: NodeType,
+): number {
+  for (let depth = $from.depth; depth >= 1; depth -= 1) {
+    const after = $from.after(depth);
+    const $after = doc.resolve(after);
+    const parent = $after.parent;
+    if (parent.canReplaceWith($after.index(), $after.index(), paragraphType)) return after;
+  }
+  return doc.content.size;
+}
+
+/** Replace an empty paragraph with `replacement`; returns its start position. */
+function replaceEmptyParagraph(
+  tr: Transaction,
+  $from: ResolvedPos,
+  replacement: PMNode,
+): number {
+  const start = $from.before($from.depth);
+  tr.replaceWith(start, $from.after($from.depth), replacement);
+  return start;
+}
+
+/**
+ * Insert an attachment as its own paragraph ("one file, one line").
+ *
+ * The attachment never replaces existing content: an empty paragraph is
+ * reused, and otherwise the new paragraph is inserted after the block that
+ * contains the selection (the preceding line keeps its text, formatting and
+ * other attachments). Batch imports call this repeatedly; the caret sits at
+ * the end of the new attachment paragraph so each following file lands on the
+ * next line in order.
+ */
 export function insertAttachment(
   view: EditorLike,
   schema: Schema,
   attachment: AttachmentDto,
 ): PMNode {
   const node = buildAttachmentNode(attachment, schema);
-  view.dispatch(view.state.tr.replaceSelectionWith(node));
+  const paragraph = schema.nodes.paragraph.create(null, [node]);
+  const tr = view.state.tr;
+  const selection = view.state.selection;
+  const $from = selection.$from;
+  let blockStart: number;
+
+  // An empty paragraph (or a freshly created one) is reused so a new note does
+  // not keep a stray blank line above the first card.
+  const emptyParagraph =
+    selection.empty &&
+    $from.depth >= 1 &&
+    $from.parent.type === schema.nodes.paragraph &&
+    $from.parent.content.size === 0;
+
+  if (emptyParagraph) {
+    blockStart = replaceEmptyParagraph(tr, $from, paragraph);
+  } else {
+    const after = insertAfterBlockFor(tr.doc, $from, schema.nodes.paragraph);
+    tr.insert(after, paragraph);
+    blockStart = after;
+  }
+
+  // Caret goes inside the attachment paragraph, after the card.
+  const cursor = Math.min(blockStart + 1 + node.nodeSize, tr.doc.content.size);
+  tr.setSelection(TextSelection.create(tr.doc, cursor));
+  view.dispatch(tr);
   view.focus?.();
   return node;
 }

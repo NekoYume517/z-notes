@@ -20,8 +20,7 @@ import { MATH_OPEN_META } from './mathEditorOpen';
 import {
   DEFAULT_MATH_BLOCK_SOURCE,
   DEFAULT_MATH_INLINE_SOURCE,
-  filterLatexCompletions,
-} from './latexCompletions';
+} from './mathCompletion';
 
 function capture(command: Command, state: EditorState): { ok: boolean; tr?: Transaction } {
   let tr: Transaction | undefined;
@@ -197,14 +196,5 @@ describe('toggleCodeBlock keeps inline atoms', () => {
     expect(next.doc.childCount).toBe(2);
     expect(next.doc.child(0).firstChild!.type.name).toBe('attachment');
     expect(next.doc.child(1).type.name).toBe('code_block');
-  });
-});
-
-describe('math completion catalog sanity', () => {
-  it('finds matrix and cases environments by prefix', () => {
-    expect(filterLatexCompletions('begin{mat').some((e) => e.label === '\\begin{matrix}')).toBe(
-      true,
-    );
-    expect(filterLatexCompletions('cases')[0]?.label).toBe('\\begin{cases}');
   });
 });

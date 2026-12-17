@@ -30,6 +30,9 @@ import {
 } from '@codemirror/language';
 import { commonmarkLanguage, markdownKeymap } from '@codemirror/lang-markdown';
 import { computeLineIndentEdits } from './lineIndent';
+import { readCspNonce } from '../cspNonce';
+
+export { readCspNonce };
 
 export interface SourceEditorOptions {
   /** Initial Markdown draft. */
@@ -86,23 +89,6 @@ const sourceEditorTheme = EditorView.theme({
   },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--color-accent)' },
 });
-
-/**
- * The CSP nonce Tauri stamps on its own inline `<style>` in `index.html`.
- *
- * The production CSP carries a nonce, and a browser ignores `'unsafe-inline'`
- * as soon as a nonce is present. CodeMirror injects its base theme through a
- * runtime `<style>` tag (style-mod), so without the same nonce that stylesheet
- * is blocked and the editor renders unstyled — the line-number gutter becomes a
- * full-width block stacked above the text. Plain browsers/previews have no
- * nonced element and keep the empty nonce, where `'unsafe-inline'` still
- * applies.
- */
-export function readCspNonce(doc?: Document): string {
-  if (typeof document === 'undefined') return '';
-  const holder = (doc ?? document).querySelector<HTMLElement>('style[nonce], script[nonce]');
-  return holder?.nonce ?? '';
-}
 
 /** Ctrl+[ / Ctrl+] edit the selected source lines by one list level. */
 function indentSourceLines(view: EditorView, direction: 1 | -1): boolean {

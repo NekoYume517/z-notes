@@ -220,6 +220,89 @@ function filenameOf(href: string): string {
 }
 
 /**
+ * Remove line breaks and surrounding whitespace from a run of inline nodes
+ * that sat next to an attachment before it was split onto its own line. The
+ * original text keeps its marks and wording; only the boundary whitespace
+ * (for example the soft-break newline between two attachment links) goes.
+ */
+function trimAttachmentRun(run: PMNode[], schema: Schema): void {
+  const trimStart = (): void => {
+    while (run.length > 0) {
+      const first = run[0];
+      if (first.type.name === 'hard_break') {
+        run.shift();
+        continue;
+      }
+      if (first.isText) {
+        const text = first.text ?? '';
+        const trimmed = text.replace(/^\s+/, '');
+        if (trimmed.length === 0) {
+          run.shift();
+          continue;
+        }
+        if (trimmed !== text) run[0] = schema.text(trimmed, first.marks);
+      }
+      return;
+    }
+  };
+  const trimEnd = (): void => {
+    while (run.length > 0) {
+      const last = run[run.length - 1];
+      if (last.type.name === 'hard_break') {
+        run.pop();
+        continue;
+      }
+      if (last.isText) {
+        const text = last.text ?? '';
+        const trimmed = text.replace(/\s+$/, '');
+        if (trimmed.length === 0) {
+          run.pop();
+          continue;
+        }
+        if (trimmed !== text) run[run.length - 1] = schema.text(trimmed, last.marks);
+      }
+      return;
+    }
+  };
+  trimStart();
+  trimEnd();
+}
+
+/**
+ * Split an editor paragraph so every attachment card occupies its own
+ * paragraph ("one file, one line"). Text or other inline content before,
+ * between and after attachments becomes ordinary paragraphs with the same
+ * content and marks; boundary line breaks/whitespace are removed so the
+ * preceding line's formatting is untouched.
+ */
+export function splitAttachmentParagraph(schema: Schema, paragraph: PMNode): PMNode[] {
+  if (paragraph.type.name !== 'paragraph') return [paragraph];
+  let hasAttachment = false;
+  paragraph.forEach((child) => {
+    if (child.type.name === 'attachment') hasAttachment = true;
+  });
+  if (!hasAttachment) return [paragraph];
+
+  const blocks: PMNode[] = [];
+  let run: PMNode[] = [];
+  const flushRun = (): void => {
+    trimAttachmentRun(run, schema);
+    if (run.length > 0) blocks.push(schema.nodes.paragraph.create(null, run));
+    run = [];
+  };
+  paragraph.forEach((child) => {
+    if (child.type.name === 'attachment') {
+      flushRun();
+      blocks.push(schema.nodes.paragraph.create(null, [child]));
+    } else {
+      run.push(child);
+    }
+  });
+  flushRun();
+  return blocks.length > 0 ? blocks : [schema.nodes.paragraph.create()];
+}
+
+/**
  * Best text a degraded node can contribute, including nested atoms.
  *
  * `raw_block` / `html_block` are atoms whose content lives in the `value`
@@ -314,7 +397,11 @@ function convertNode(ctx: ConversionContext, source: PMNode): PMNode[] {
   if (ctx.direction === 'editor-to-md' && source.type.name === 'list_item') {
     return [type.create({ ...attrs, parsed: true }, mdListItemChildren(children))];
   }
-  return [type.create(attrs, children)];
+  const built = type.create(attrs, children);
+  if (ctx.target === editorSchema && name === 'paragraph') {
+    return splitAttachmentParagraph(editorSchema, built);
+  }
+  return [built];
 }
 
 /**

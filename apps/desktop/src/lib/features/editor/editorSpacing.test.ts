@@ -79,6 +79,28 @@ describe('editor block rhythm', () => {
     expect(codeCss).toContain('line-height: var(--line-relaxed)');
   });
 
+  it('gives attachment-only paragraphs the same 12px rhythm and no extra strut or indent', () => {
+    const attachmentPara = ruleBody(
+      String.raw`\.znote-surface\s*>\s*p:has\(>\s*\.znote-attachment\)`,
+    );
+    expect(attachmentPara).toContain('line-height: 0');
+    // The card itself still owns its line-height, so collapsing the paragraph
+    // strut removes only ProseMirror's trailing break line, not the card text.
+    const card = ruleBody(String.raw`\.znote-surface\s+\.znote-attachment`);
+    expect(card).toContain('display: flex');
+    expect(card).toContain('width: 100%');
+    expect(card).toMatch(/line-height:\s*var\(--line-normal\)/);
+    const indented = ruleBody(
+      String.raw`\.znote-editor\.first-line-indent\s+\.znote-surface\s*>\s*p:has\(>\s*\.znote-attachment\)`,
+    );
+    expect(indented).toContain('text-indent: 0');
+    // The top-level block rhythm is the shared 12px bottom margin.
+    expect(ruleBody(String.raw`\.znote-surface\s*>\s*\*`)).toContain(
+      'margin-block: 0 var(--space-3)',
+    );
+    expect(tokenPx('--space-3')).toBe(12);
+  });
+
   it('hides the in-editor presence rail so the meta-row chip owns online status', () => {
     expect(ruleBody(String.raw`\.znote-collab\s+\.remote-cursors\s+\.presence-rail`)).toContain(
       'display:none',

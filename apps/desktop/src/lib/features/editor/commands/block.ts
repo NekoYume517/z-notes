@@ -11,7 +11,7 @@ import { NodeSelection, TextSelection, type Command } from 'prosemirror-state';
 import {
   DEFAULT_MATH_BLOCK_SOURCE,
   DEFAULT_MATH_INLINE_SOURCE,
-} from '../latexCompletions';
+} from '../mathCompletion';
 import { requestMathEditor } from '../mathEditorOpen';
 
 /** Turn the current block into a heading of the given level (1–6). */

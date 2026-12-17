@@ -36,7 +36,8 @@
  * becomes an `attachment` node (see `./attachment-markdown`). The instance is
  * configured to keep destinations verbatim so CJK / spaced hrefs round-trip.
  */
-import MarkdownIt, { type StateInline, type Token } from 'markdown-it';
+import MarkdownIt, { type Token } from 'markdown-it';
+import texmath from 'markdown-it-texmath';
 import { Schema, type Mark, type Node as PMNode, type NodeSpec, type MarkSpec } from 'prosemirror-model';
 
 import { isAttachmentHref, mimeFromTitle, stripWidthRef, unescapeLinkText } from './attachment-markdown';
@@ -234,6 +235,13 @@ const md = new MarkdownIt({
   typographer: false,
 });
 
+// A line typed after a paragraph must never re-format that previous line. The
+// setext-heading rule would turn `text` into an H1/H2 as soon as the following
+// line is `===` or `---`; disabling it keeps `text` a paragraph and turns a
+// following `---` into a standalone horizontal rule (ATX `#` headings are
+// unaffected, and the editor only ever writes ATX headings).
+md.block.ruler.disable('lheading');
+
 // Keep destinations exactly as written. markdown-it's default normalizer
 // percent-encodes them, which would rewrite every CJK / spaced attachment
 // href (`assets/图 1.pdf` -> `assets/%E5%9B%BE%201.pdf`) and break the
@@ -244,48 +252,24 @@ md.normalizeLink = (url: string): string => url;
 md.normalizeLinkText = (text: string): string => text;
 
 /**
- * Inline LaTeX math rule, matching Docmost's `$...$` export grammar:
- * opening `$` may not be followed by whitespace, closing `$` may not be
- * preceded by whitespace, and the closing `$` may not be followed by a digit.
- * It never spans a newline, and code spans were already consumed by the
- * backtick rule before reaching this position.
+ * LaTeX math syntax is tokenized by the open-source `markdown-it-texmath`
+ * package (MIT, goessner/markdown-it-texmath) in its `dollars` mode, whose
+ * pandoc-style grammar matches Docmost's `$...$` inline and `$$...$$` block
+ * spelling. We register its own tokenizer rules on this markdown-it instance
+ * instead of calling `md.use(...)`: that lets the block rule also terminate a
+ * running paragraph, so a `$$` block placed directly after a paragraph line
+ * starts its own block without altering the previous line. No math grammar is
+ * implemented here; only the token -> mdSchema conversion below is ours.
  */
-function mathInlineRule(state: StateInline, silent: boolean): boolean {
-  const src = state.src;
-  const start = state.pos;
-  if (src.charCodeAt(start) !== 0x24) return false;
-  const next = src[start + 1];
-  if (next === undefined || next === '$' || /\s/.test(next)) return false;
-  let end = start + 1;
-  while ((end = src.indexOf('$', end)) !== -1) {
-    if (src[end - 1] === '\\') {
-      end += 1;
-      continue;
-    }
-    const content = src.slice(start + 1, end);
-    if (content.includes('\n')) return false;
-    if (end === start + 1 || /\s/.test(src[end - 1])) {
-      end += 1;
-      continue;
-    }
-    if (/[0-9]/.test(src[end + 1] ?? '')) {
-      end += 1;
-      continue;
-    }
-    if (!silent) {
-      const token = state.push('math_inline', 'math', 0);
-      token.content = content;
-      token.markup = '$';
-    }
-    state.pos = end + 1;
-    return true;
-  }
-  return false;
+const texmathDollars = texmath.rules.dollars;
+for (const rule of texmathDollars.inline) {
+  md.inline.ruler.before('escape', rule.name, texmath.inline(rule));
 }
-
-// `escape` runs first, so `\$` is consumed as an escaped literal dollar and
-// never opens math. Code spans are handled by the backtick rule.
-md.inline.ruler.after('escape', 'math_inline', mathInlineRule);
+for (const rule of texmathDollars.block) {
+  md.block.ruler.before('fence', rule.name, texmath.block(rule), {
+    alt: ['paragraph', 'reference', 'blockquote', 'list'],
+  });
+}
 
 /* -------------------------------------------------------------------------- */
 /* Token helpers                                                               */
@@ -599,11 +583,36 @@ function maskFootnoteDefinitions(lines: string[]): {
  * containers whose bodies contain ordinary Markdown and may nest each other,
  * so the mask records the raw type/summary/body text and lets `buildBlocks`
  * parse the body recursively with a fresh `parseMarkdown` call.
+ *
+ * Display math (`$$...$$`) is *not* masked here: `markdown-it-texmath` owns
+ * that syntax. The scanner below only needs to recognise a math block's extent
+ * (a fence-like skip) so a `:::` or `<details>` line *inside* a formula is
+ * never mistaken for a Docmost container.
  */
 type MaskedSpecialBlock =
   | { kind: 'callout'; type: string; body: string }
-  | { kind: 'details'; open: boolean; summary: string; body: string }
-  | { kind: 'math_block'; source: string };
+  | { kind: 'details'; open: boolean; summary: string; body: string };
+
+/**
+ * Last line of a display-math block starting at `start`, or -1 when the line
+ * does not open one (or it is never closed). Used only to skip over math
+ * while scanning for Docmost containers; the formula grammar itself is
+ * `markdown-it-texmath`'s.
+ */
+function mathBlockEndAt(lines: string[], start: number): number {
+  const open = /^( {0,3})\$\$(?!\$)(.*)$/.exec(lines[start] ?? '');
+  if (!open) return -1;
+  const rest = open[2];
+  const single = /^(.*?)\$\$[ \t]*$/.exec(rest);
+  if (single && single[1].trim() !== '') return start;
+  if (single !== null) {
+    // A bare `$$` line opens a block; wait for a closing one below.
+  }
+  for (let j = start + 1; j < lines.length; j += 1) {
+    if (/^(.*?)\$\$[ \t]*$/.test(lines[j])) return j;
+  }
+  return -1;
+}
 
 interface SpecialBlockMask {
   lines: string[];
@@ -689,42 +698,12 @@ function maskSpecialBlocks(lines: string[]): SpecialBlockMask {
       continue;
     }
 
-    // Display math: canonical Docmost form is a `$$` opener line, body lines
-    // and a `$$` closing line; a single-line `$$...$$` is accepted as well.
-    const mathOpen = /^( {0,3})\$\$(?!\$)(.*)$/.exec(line);
-    if (mathOpen) {
-      const indent = mathOpen[1];
-      const rest = mathOpen[2];
-      const single = /^(.*?)\$\$[ \t]*$/.exec(rest);
-      if (single && single[1].trim() !== '') {
-        byLine.set(i, { kind: 'math_block', source: single[1].trim() });
-        endByLine.set(i, i + 1);
-        out[i] = `${indent}<!--ZNOTESSPECIAL${byLine.size - 1}Z-->`;
-        i += 1;
-        continue;
-      }
-      if (single === null) {
-        const inner: string[] = [];
-        if (rest.trim() !== '') inner.push(rest);
-        let end = -1;
-        for (let j = i + 1; j < lines.length; j += 1) {
-          const closing = /^(.*?)\$\$[ \t]*$/.exec(lines[j]);
-          if (closing) {
-            if (closing[1].trim() !== '') inner.push(closing[1]);
-            end = j;
-            break;
-          }
-          inner.push(lines[j]);
-        }
-        if (end !== -1) {
-          byLine.set(i, { kind: 'math_block', source: inner.join('\n').trim() });
-          endByLine.set(i, end + 1);
-          out[i] = `${indent}<!--ZNOTESSPECIAL${byLine.size - 1}Z-->`;
-          for (let k = i + 1; k <= end; k += 1) out[k] = '';
-          i = end + 1;
-          continue;
-        }
-      }
+    // Skip display math while scanning (markdown-it-texmath tokenizes it): a
+    // `:::`/`<details>` line inside a formula is not a Docmost container.
+    const mathEnd = mathBlockEndAt(lines, i);
+    if (mathEnd !== -1) {
+      i = mathEnd + 1;
+      continue;
     }
 
     const callout = calloutOpenAt(line);
@@ -755,6 +734,12 @@ function maskSpecialBlocks(lines: string[]): SpecialBlockMask {
         if (innerFence) {
           localFence = innerFence;
           bodyLines.push(inner);
+          continue;
+        }
+        const innerMathEnd = mathBlockEndAt(lines, j);
+        if (innerMathEnd !== -1) {
+          for (let k = j; k <= innerMathEnd; k += 1) bodyLines.push(lines[k]);
+          j = innerMathEnd;
           continue;
         }
         if (isCalloutClose(inner)) {
@@ -807,6 +792,11 @@ function maskSpecialBlocks(lines: string[]): SpecialBlockMask {
           localFence = innerFence;
           continue;
         }
+        const innerMathEnd = mathBlockEndAt(lines, j);
+        if (innerMathEnd !== -1) {
+          j = innerMathEnd;
+          continue;
+        }
         const opens = (inner.match(/<details(?:\s[^>]*)?>/gi) ?? []).length;
         const closes = (inner.match(/<\/details\s*>/gi) ?? []).length;
         depth += opens - closes;
@@ -852,9 +842,6 @@ function parseMarkdownBody(source: string): PMNode[] {
 }
 
 function specialBlockNode(block: MaskedSpecialBlock, blankBefore: boolean): PMNode {
-  if (block.kind === 'math_block') {
-    return mdSchema.nodes.math_block.create({ source: block.source, blankBefore });
-  }
   if (block.kind === 'callout') {
     return mdSchema.nodes.callout.create(
       { type: block.type, blankBefore },
@@ -963,6 +950,12 @@ function convertInline(children: Token[] | null): PMNode[] {
       }
       case 'math_inline':
         out.push(mdSchema.nodes.math_inline.create({ source: token.content }));
+        break;
+      case 'math_inline_double':
+        // `markdown-it-texmath` also tokenizes `$$...$$` inside a paragraph
+        // (display-style inline math). Docmost only defines block `$$` blocks
+        // and inline `$...$`, so keep the author's bytes as ordinary text.
+        appendText(out, `$$${token.content}$$`, active);
         break;
       case 'image':
         out.push(
@@ -1188,6 +1181,17 @@ function buildBlocks(ctx: BuildContext, start: number, end: number): PMNode[] {
         const close = findClosing(ctx.tokens, i);
         out.push(buildList(ctx, i, close, true, blank));
         i = close + 1;
+        break;
+      }
+      case 'math_block':
+      case 'math_block_eqno': {
+        out.push(
+          mdSchema.nodes.math_block.create({
+            source: token.content.trim(),
+            blankBefore: blank,
+          }),
+        );
+        i += 1;
         break;
       }
       case 'fence': {

@@ -19,7 +19,7 @@ import { hasNonTextInline } from './commands/block';
 import {
   DEFAULT_MATH_BLOCK_SOURCE,
   DEFAULT_MATH_INLINE_SOURCE,
-} from './latexCompletions';
+} from './mathCompletion';
 import { requestMathEditor } from './mathEditorOpen';
 
 /** The block targets an input rule or slash-menu entry can produce. */

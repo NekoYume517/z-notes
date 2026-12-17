@@ -86,6 +86,7 @@ import { codeHighlightPlugin } from './codeHighlight';
 import { codeEditingPlugin } from './codeEditingPlugin';
 import { detailsBehaviorPlugin } from './nodeviews/details';
 import { mathOpenPlugin } from './mathEditorOpen';
+import { attachmentIsolationPlugin, normalizeAttachmentDoc } from './attachmentLayout';
 import {
   createExternalLinkHrefTransaction,
   externalLinkAt,
@@ -1940,13 +1941,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
 
     const startState = EditorState.create({
       schema: editorSchema,
-      doc: initialDoc ?? createEmptyDoc(),
+      doc: initialDoc ? normalizeAttachmentDoc(initialDoc) : createEmptyDoc(),
       plugins: [
         slashController.plugin,
         codeHighlightPlugin,
         codeEditingPlugin,
         detailsBehaviorPlugin,
         mathOpenPlugin,
+        attachmentIsolationPlugin,
         history(),
         keymap(
           buildKeymap(editorSchema, {

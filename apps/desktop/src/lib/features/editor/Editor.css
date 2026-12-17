@@ -470,6 +470,18 @@
     text-indent: 2em;
   }
 
+/* Attachment-only paragraphs: the card owns its own line box and the shared
+   12px top-level rhythm, so collapse the paragraph strut (ProseMirror's
+   trailing break would otherwise add an empty line below the card) and never
+   inherit the display-only first-line indent. */
+.znote-surface > p:has(> .znote-attachment) {
+    line-height: 0;
+  }
+
+.znote-editor.first-line-indent .znote-surface > p:has(> .znote-attachment) {
+    text-indent: 0;
+  }
+
 .znote-surface h1 {
     font-size: var(--text-2xl);
     font-weight: var(--weight-semibold);

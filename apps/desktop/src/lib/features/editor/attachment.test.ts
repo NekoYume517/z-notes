@@ -6,7 +6,7 @@
  * real ProseMirror state) without a Tauri host.
  */
 import { describe, expect, it } from 'vitest';
-import { EditorState, type Transaction } from 'prosemirror-state';
+import { EditorState, TextSelection, type Transaction } from 'prosemirror-state';
 
 import type { AttachmentDto_Serialize, AppError } from '../../ipc/bindings';
 import { createEmptyDoc, editorSchema } from './schema';
@@ -22,6 +22,7 @@ import {
   importAttachmentPath,
   importFilesAndInsert,
   importPathsAndInsert,
+  insertAttachment,
   kindFor,
   lookupAttachmentSize,
   mimeForFileName,
@@ -67,8 +68,18 @@ function fileOf(name: string, type: string, bytes: number[]): AttachmentFile {
 }
 
 /** A view over real editor state, so transactions actually apply. */
-function fakeView(): EditorLike {
-  let state = EditorState.create({ schema: editorSchema, doc: createEmptyDoc() });
+function fakeView(
+  initial?: ReturnType<typeof createEmptyDoc>,
+  selection?: { from: number; to?: number },
+): EditorLike {
+  let state = EditorState.create({ schema: editorSchema, doc: initial ?? createEmptyDoc() });
+  if (selection) {
+    state = state.apply(
+      state.tr.setSelection(
+        TextSelection.create(state.doc, selection.from, selection.to ?? selection.from),
+      ),
+    );
+  }
   return {
     get state() {
       return state;
@@ -428,6 +439,107 @@ describe('editor node building', () => {
     );
     expect(pathResults).toHaveLength(1);
     expect(collectTextNodes(pathView, 'attachment')).toBe(1);
+  });
+
+  it('inserts an attachment as its own paragraph and keeps surrounding text intact', () => {
+    const emptyView = fakeView();
+    insertAttachment(
+      emptyView,
+      editorSchema,
+      dto({ kind: 'pdf', mime: 'application/pdf', filename: 'a.pdf' }),
+    );
+    expect(emptyView.state.doc.childCount).toBe(1);
+    expect(emptyView.state.doc.firstChild?.firstChild?.type.name).toBe('attachment');
+    expect(emptyView.state.selection.head).toBe(2);
+
+    const textDoc = editorSchema.node('doc', null, [
+      editorSchema.node('paragraph', null, [editorSchema.text('hello world')]),
+    ]);
+    const textView = fakeView(textDoc, { from: 3 });
+    insertAttachment(
+      textView,
+      editorSchema,
+      dto({ kind: 'pdf', mime: 'application/pdf', filename: 'b.pdf' }),
+    );
+    expect(textView.state.doc.childCount).toBe(2);
+    expect(textView.state.doc.child(0).textContent).toBe('hello world');
+    expect(textView.state.doc.child(1).firstChild?.type.name).toBe('attachment');
+    expect(textView.state.selection.head).toBeGreaterThan(textView.state.doc.child(0).nodeSize);
+    expect(() => textView.state.doc.check()).not.toThrow();
+
+    const selectedView = fakeView(textDoc, { from: 1, to: 6 });
+    insertAttachment(
+      selectedView,
+      editorSchema,
+      dto({ kind: 'pdf', mime: 'application/pdf', filename: 'c.pdf' }),
+    );
+    expect(selectedView.state.doc.child(0).textContent).toBe('hello world');
+    expect(selectedView.state.doc.childCount).toBe(2);
+  });
+
+  it('never replaces an existing attachment when inserting next to one', () => {
+    const attachmentDoc = editorSchema.node('doc', null, [
+      editorSchema.node('paragraph', null, [
+        editorSchema.node('attachment', {
+          href: 'assets/a.pdf',
+          filename: 'a.pdf',
+          mime: 'application/pdf',
+        }),
+      ]),
+    ]);
+    const view = fakeView(attachmentDoc, { from: 2 });
+    insertAttachment(
+      view,
+      editorSchema,
+      dto({ kind: 'pdf', mime: 'application/pdf', filename: 'b.pdf' }),
+    );
+    expect(view.state.doc.childCount).toBe(2);
+    expect(view.state.doc.child(0).firstChild?.attrs.filename).toBe('a.pdf');
+    expect(view.state.doc.child(1).firstChild?.attrs.filename).toBe('b.pdf');
+  });
+
+  it('inserts image files as their own paragraph too', () => {
+    const textDoc = editorSchema.node('doc', null, [
+      editorSchema.node('paragraph', null, [editorSchema.text('caption')]),
+    ]);
+    const view = fakeView(textDoc, { from: 8 });
+    insertAttachment(view, editorSchema, dto({ kind: 'image', filename: 'photo.png' }));
+    expect(view.state.doc.child(0).textContent).toBe('caption');
+    expect(view.state.doc.child(1).firstChild?.type.name).toBe('image');
+  });
+
+  it('puts every file of a batch into its own paragraph in order', async () => {
+    const view = fakeView();
+    let call = 0;
+    const invoke: ImportBytesInvoker = async () => {
+      call += 1;
+      return {
+        status: 'ok',
+        data: dto({
+          id: call,
+          kind: 'pdf',
+          mime: 'application/pdf',
+          filename: call === 1 ? 'first.pdf' : 'second.pdf',
+          href: call === 1 ? 'assets/first.pdf' : 'assets/second.pdf',
+        }),
+      };
+    };
+    const results = await importFilesAndInsert(
+      view,
+      editorSchema,
+      'db.sqlite',
+      7,
+      [fileOf('first.pdf', 'application/pdf', [1]), fileOf('second.pdf', 'application/pdf', [2])],
+      invoke,
+    );
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect(view.state.doc.childCount).toBe(2);
+    expect(view.state.doc.child(0).firstChild?.type.name).toBe('attachment');
+    expect(view.state.doc.child(1).firstChild?.type.name).toBe('attachment');
+    expect(view.state.doc.child(0).firstChild?.attrs.filename).toBe('first.pdf');
+    expect(view.state.doc.child(1).firstChild?.attrs.filename).toBe('second.pdf');
+    expect(view.state.doc.child(0).childCount).toBe(1);
+    expect(view.state.doc.child(1).childCount).toBe(1);
   });
 
   it('describes cards for PDF, audio, video and files', () => {
