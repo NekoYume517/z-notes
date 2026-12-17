@@ -9,7 +9,7 @@
  * parses or lays out TeX itself; only the empty-source placeholder and the
  * async staleness guard live in this module.
  */
-import { katexLoader } from './optional/katex';
+import { katexLoader, restoreKatexInlineStyles } from './optional/katex';
 
 /** The placeholder shown for an empty formula source. */
 export const EMPTY_MATH_PLACEHOLDER = '输入 LaTeX 公式';
@@ -48,6 +48,11 @@ export async function paintMath(
     });
     container.classList.toggle('znote-math-error', html.includes('katex-error'));
     container.innerHTML = html;
+    // Tauri's production CSP carries a style nonce, which makes the browser
+    // ignore inline `style="..."` attributes parsed from HTML. KaTeX positions
+    // fractions/matrices/limits through exactly those attributes, so apply
+    // them through CSSOM to keep KaTeX's own layout intact.
+    restoreKatexInlineStyles(container);
   } catch (error) {
     if (!current()) return;
     // Even a loader-level failure falls back to the plain source without

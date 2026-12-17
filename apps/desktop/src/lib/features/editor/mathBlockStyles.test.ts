@@ -29,7 +29,11 @@ describe('math block and editor styles', () => {
     expect(block).toContain('border: var(--border-width) solid var(--color-border)');
     expect(block).toContain('border-radius: var(--radius-card)');
     expect(block).toContain('overflow-x: auto');
+    expect(block).toContain('overflow-y: hidden');
     expect(block).toContain('cursor: pointer');
+    const render = ruleBody('.znote-surface .znote-math-block .znote-math-render');
+    expect(render).toContain('overflow: visible');
+    expect(render).not.toContain('overflow-x: auto');
     const inline = ruleBody('.znote-surface .znote-math-inline');
     expect(inline).toContain('display: inline-flex');
     expect(inline).toContain('vertical-align: middle');
@@ -87,6 +91,23 @@ describe('math block and editor styles', () => {
     expect(optionalSource).not.toMatch(staticImport);
     expect(renderSource).toContain('katexLoader');
     expect(renderSource).toContain('renderToString');
+  });
+
+  it('re-applies KaTeX inline style attributes through CSSOM so CSP keeps its layout', () => {
+    // Production CSP carries a style nonce, so `style="..."` attributes parsed
+    // from KaTeX's HTML are ignored; `restoreKatexInlineStyles` copies them
+    // back through `element.style.cssText` (inline style attribute values).
+    expect(optionalSource).toContain('export function restoreKatexInlineStyles');
+    expect(optionalSource).toContain("querySelectorAll('[style]')");
+    expect(optionalSource).toContain('declared.cssText = raw');
+    expect(renderSource).toContain('restoreKatexInlineStyles(container)');
+    expect(renderSource.indexOf('container.innerHTML = html')).toBeLessThan(
+      renderSource.indexOf('restoreKatexInlineStyles(container)'),
+    );
+    // `renderMath` (optional renderer) uses the same helper after innerHTML.
+    expect(optionalSource.indexOf('container.innerHTML = html')).toBeLessThan(
+      optionalSource.indexOf('restoreKatexInlineStyles(container)'),
+    );
   });
 
   it('uses open-source LaTeX projects instead of hand-written grammar, completions and pairing', () => {

@@ -587,8 +587,51 @@
   }
   .explorer-breadcrumb .crumb-sep {
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     color: var(--color-text-subtle);
     font-size: 12px;
+  }
+  /* Middle arrows are buttons: clicking rotates the chevron down and opens the
+     sibling-folder menu (Windows Explorer style). Ghost arrows stay inert. */
+  .explorer-breadcrumb button.crumb-sep {
+    width: 20px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--color-text-subtle);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast, 120ms) var(--ease-standard),
+      color var(--duration-fast, 120ms) var(--ease-standard);
+  }
+  .explorer-breadcrumb button.crumb-sep:hover,
+  .explorer-breadcrumb button.crumb-sep[aria-expanded='true'] {
+    background: color-mix(in srgb, var(--color-text) 10%, transparent);
+    color: var(--color-text);
+  }
+  .explorer-breadcrumb button.crumb-sep:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .explorer-breadcrumb button.crumb-sep svg {
+    transition: transform var(--duration-base, 160ms) var(--ease-standard);
+  }
+  .explorer-breadcrumb button.crumb-sep.open svg {
+    transform: rotate(90deg);
+  }
+  .explorer-breadcrumb button.crumb-sep:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus-ring);
+    outline-offset: -1px;
+  }
+  .explorer-breadcrumb .crumb-sep.ghost-sep {
+    width: 20px;
+    height: 24px;
+    pointer-events: none;
+    user-select: none;
   }
   .explorer-breadcrumb .breadcrumb-rename {
     width: clamp(96px, 22vw, 220px);
@@ -939,7 +982,9 @@
 @media (prefers-reduced-motion: reduce) {
   .explorer .row.directory-row .label,
   .explorer .row-check,
-  .explorer-breadcrumb button.crumb {
+  .explorer-breadcrumb button.crumb,
+  .explorer-breadcrumb button.crumb-sep,
+  .explorer-breadcrumb button.crumb-sep svg {
     transition: none;
   }
 }
@@ -985,5 +1030,95 @@
 @container (min-width: 361px) {
   .explorer .batch-bar {
     flex-wrap: nowrap;
+  }
+}
+
+/* Breadcrumb arrow dropdown: sibling folders at the arrow's level (Windows
+   Explorer style). Portaled to <body> so the address bar's overflow clip and
+   the explorer container never crop it. */
+.crumb-sibling-menu {
+  position: fixed;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+  min-width: 180px;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 6px;
+  overflow-y: auto;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  outline: none;
+  animation: crumb-sibling-menu-in var(--duration-fast) var(--ease-standard);
+}
+
+@keyframes crumb-sibling-menu-in {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+.crumb-sibling-option {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.crumb-sibling-option > svg {
+  flex: none;
+  color: var(--color-text-muted);
+}
+
+.crumb-sibling-option:hover,
+.crumb-sibling-option:focus-visible {
+  background: var(--color-surface-muted);
+  outline: none;
+}
+
+.crumb-sibling-option.selected {
+  background: var(--color-accent-soft);
+}
+
+.crumb-sibling-option.selected > svg {
+  color: var(--color-accent);
+}
+
+.crumb-sibling-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.crumb-sibling-check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--color-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crumb-sibling-menu {
+    animation: none;
   }
 }

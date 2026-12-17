@@ -1,4 +1,13 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type DragEvent as ReactDragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import Glyph from '../../design/Glyph';
 import InlineRename from '../../components/InlineRename';
 import type { BrowseMode } from './browseMode';
@@ -30,6 +39,11 @@ interface Props {
    * folder (`null` = root). The current crumb is not a drop target.
    */
   onDropCrumb?: (target: number | null) => void;
+  /**
+   * Child folders of a crumb (`null` = root's top-level folders), used by the
+   * clickable breadcrumb arrows to list the sibling folders at that level.
+   */
+  childFolders?: (parentId: number | null) => ReadonlyArray<{ id: number; title: string }>;
 }
 
 /** A crumb kept on screen briefly while it fades out after navigating away. */
@@ -97,10 +111,22 @@ export default function ExplorerHeader({
   multiSelect = false,
   onToggleMultiSelect,
   onDropCrumb,
+  childFolders,
 }: Props) {
   const current = crumbs[crumbs.length - 1] ?? { id: null, title: '主目录' };
   const currentId = current.id;
   const [editing, setEditing] = useState(false);
+
+  /* Clickable crumb arrows: which separator's sibling-folder menu is open,
+     where the floating panel sits, and the arrow that opened it (focus
+     return). Only one menu is open at a time. */
+  const [openSep, setOpenSep] = useState<string | null>(null);
+  const [sepPos, setSepPos] = useState<{ left: number; top: number; maxHeight: number } | null>(
+    null,
+  );
+  const sepButtonRef = useRef<HTMLButtonElement | null>(null);
+  const menuPanelRef = useRef<HTMLDivElement>(null);
+  const pathKey = crumbs.map(crumbKey).join('/');
 
   const navRef = useRef<HTMLElement>(null);
   /** Crumb (by key) currently highlighted as the active drop target. */
@@ -154,6 +180,167 @@ export default function ExplorerHeader({
   useEffect(() => {
     setEditing(false);
   }, [currentId]);
+
+  // Any path change (navigation, breadcrumb click, up/back/forward, renames
+  // that alter the chain) dismisses the sibling menu.
+  useEffect(() => {
+    sepButtonRef.current = null;
+    setOpenSep(null);
+    setSepPos(null);
+  }, [pathKey]);
+
+  /** Child folders offered by the arrow before `crumbs[index]`. */
+  function siblingOptions(index: number): Array<{ id: number; title: string }> {
+    if (index <= 0 || index >= crumbs.length) return [];
+    const parent = crumbs[index - 1];
+    const next = crumbs[index];
+    const listed = childFolders ? childFolders(parent.id) : [];
+    const options = listed.map((item) => ({ id: item.id, title: item.title }));
+    if (next.id !== null && !options.some((item) => item.id === next.id)) {
+      options.unshift({ id: next.id, title: next.title });
+    }
+    return options;
+  }
+
+  function closeSepMenu(refocus = false): void {
+    const button = sepButtonRef.current;
+    sepButtonRef.current = null;
+    setOpenSep(null);
+    setSepPos(null);
+    if (refocus && button && button.isConnected) button.focus();
+  }
+
+  function toggleSepMenu(sepId: string, button: HTMLButtonElement): void {
+    if (openSep === sepId) {
+      closeSepMenu(true);
+      return;
+    }
+    sepButtonRef.current = button;
+    setOpenSep(sepId);
+    setSepPos(null);
+  }
+
+  function chooseSibling(index: number, id: number): void {
+    const next = crumbs[index];
+    closeSepMenu(false);
+    setEditing(false);
+    if (next && next.id === id) return;
+    onNavigate(id);
+  }
+
+  // Position the floating menu under its arrow, clamp it into the viewport
+  // (flipping above when there is no room below) and focus the current
+  // folder's option once it is on screen.
+  useLayoutEffect(() => {
+    if (!openSep) return;
+    function place(): void {
+      const panel = menuPanelRef.current;
+      const button = sepButtonRef.current;
+      if (!panel || !button) return;
+      const rect = button.getBoundingClientRect();
+      const viewportWidth = window.innerWidth || 1024;
+      const viewportHeight = window.innerHeight || 768;
+      const edge = 8;
+      const gap = 4;
+      const heightLimit = 320;
+      const width = panel.offsetWidth || 200;
+      const height = Math.min(panel.offsetHeight || 240, heightLimit);
+      const left = Math.max(edge, Math.min(rect.left, viewportWidth - width - edge));
+      let top = rect.bottom + gap;
+      if (top + height > viewportHeight - edge) {
+        const above = rect.top - gap - height;
+        top = above >= edge ? above : Math.max(edge, viewportHeight - height - edge);
+      }
+      const maxHeight = Math.max(120, Math.min(heightLimit, viewportHeight - top - edge));
+      setSepPos((prev) =>
+        prev && prev.left === left && prev.top === top && prev.maxHeight === maxHeight
+          ? prev
+          : { left, top, maxHeight },
+      );
+    }
+    place();
+    window.addEventListener('resize', place);
+    let raf: number | null = null;
+    if (typeof requestAnimationFrame === 'function') {
+      raf = requestAnimationFrame(() => {
+        const panel = menuPanelRef.current;
+        if (!panel) return;
+        const target =
+          panel.querySelector<HTMLButtonElement>('.crumb-sibling-option[aria-checked="true"]') ??
+          panel.querySelector<HTMLButtonElement>('.crumb-sibling-option');
+        (target ?? panel).focus();
+      });
+    }
+    return () => {
+      window.removeEventListener('resize', place);
+      if (raf !== null) cancelAnimationFrame(raf);
+    };
+  }, [openSep]);
+
+  useEffect(() => {
+    if (!openSep) return;
+    function onPointerDown(event: PointerEvent): void {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (menuPanelRef.current?.contains(target)) return;
+      // Clicking the arrow that opened the menu toggles it in its click
+      // handler; everything else dismisses the menu first.
+      if (sepButtonRef.current?.contains(target)) return;
+      closeSepMenu(false);
+    }
+    function onKeyDown(event: KeyboardEvent): void {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeSepMenu(true);
+    }
+    function onScroll(event: Event): void {
+      const target = event.target;
+      if (target instanceof Node && menuPanelRef.current?.contains(target)) return;
+      closeSepMenu(false);
+    }
+    function onResize(): void {
+      closeSepMenu(false);
+    }
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [openSep]);
+
+  function handleMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
+    const panel = menuPanelRef.current;
+    if (!panel) return;
+    const items = Array.from(panel.querySelectorAll<HTMLButtonElement>('.crumb-sibling-option'));
+    if (items.length === 0) return;
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      items[(index + 1 + items.length) % items.length].focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      items[(index - 1 + items.length) % items.length].focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0].focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1].focus();
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      const focused = document.activeElement as HTMLButtonElement | null;
+      const target = focused && items.includes(focused) ? focused : items[0];
+      target.click();
+    } else if (event.key === 'Tab') {
+      closeSepMenu(false);
+    }
+  }
 
   useEffect(() => {
     const timers = timersRef.current;
@@ -307,17 +494,31 @@ export default function ExplorerHeader({
   function renderCrumb(crumb: ExplorerCrumb, index: number, entering: boolean) {
     const last = index === crumbs.length - 1;
     const key = crumbKey(crumb);
+    const sepId = `sep-${key}`;
+    const isOpen = openSep === sepId;
+    const parent = index > 0 ? crumbs[index - 1] : null;
+    const options = index > 0 ? siblingOptions(index) : [];
     return (
       <Fragment key={key}>
-        {index > 0 && (
-          <span
-            className="crumb-sep"
-            aria-hidden="true"
-            data-crumb-id={`sep-${key}`}
+        {index > 0 && parent && (
+          <button
+            type="button"
+            className={'crumb-sep crumb-sep-toggle' + (isOpen ? ' open' : '')}
+            aria-label={`选择「${parent.title}」下的文件夹`}
+            title="选择同级文件夹"
+            aria-haspopup="menu"
+            aria-expanded={isOpen}
+            disabled={options.length === 0}
+            data-crumb-id={sepId}
+            data-crumb-sep={sepId}
             {...(entering ? { 'data-crumb-motion': 'enter' } : {})}
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleSepMenu(sepId, event.currentTarget);
+            }}
           >
-            &gt;
-          </span>
+            <Glyph name="chevron-right" size={12} />
+          </button>
         )}
         {renderCrumbBody(crumb, last, entering)}
       </Fragment>
@@ -325,9 +526,15 @@ export default function ExplorerHeader({
   }
 
   const settled = sharedCount > crumbs.length ? crumbs.length : sharedCount;
+  const openIndex = openSep
+    ? crumbs.findIndex((crumb, index) => index > 0 && `sep-${crumbKey(crumb)}` === openSep)
+    : -1;
+  const openNext = openIndex > 0 ? crumbs[openIndex] : null;
+  const openOptions = openIndex > 0 ? siblingOptions(openIndex) : [];
 
   return (
-    <div className={'toolbar' + (browseMode === 'directory' ? ' directory' : '')}>
+    <>
+      <div className={'toolbar' + (browseMode === 'directory' ? ' directory' : '')}>
       {browseMode === 'directory' ? (
         <>
           <div className="dir-nav" role="group" aria-label="目录导航">
@@ -366,8 +573,8 @@ export default function ExplorerHeader({
             {crumbs.slice(0, settled).map((crumb, index) => renderCrumb(crumb, index, false))}
             {leavingRef.current.map((item) => (
               <Fragment key={`exit-${item.key}`}>
-                <span className="crumb-sep" aria-hidden="true" data-crumb-motion="exit">
-                  &gt;
+                <span className="crumb-sep ghost-sep" aria-hidden="true" data-crumb-motion="exit">
+                  <Glyph name="chevron-right" size={12} />
                 </span>
                 <span className="crumb ghost" aria-hidden="true" data-crumb-motion="exit">
                   {item.crumb.title}
@@ -410,6 +617,52 @@ export default function ExplorerHeader({
           <Glyph name="plus" />
         </button>
       </div>
-    </div>
+      </div>
+      {openSep &&
+        openIndex > 0 &&
+        openNext &&
+        openOptions.length > 0 &&
+        createPortal(
+          <div
+            ref={menuPanelRef}
+            className="crumb-sibling-menu"
+            role="menu"
+            aria-label="选择同级文件夹"
+            tabIndex={-1}
+            style={{
+              left: `${sepPos?.left ?? 0}px`,
+              top: `${sepPos?.top ?? 0}px`,
+              maxHeight: sepPos?.maxHeight,
+              visibility: sepPos ? 'visible' : 'hidden',
+            }}
+            onKeyDown={handleMenuKeyDown}
+          >
+            {openOptions.map((option) => {
+              const selected = option.id === openNext.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  className={'crumb-sibling-option' + (selected ? ' selected' : '')}
+                  data-folder-id={option.id}
+                  title={option.title}
+                  onClick={() => chooseSibling(openIndex, option.id)}
+                >
+                  <Glyph name="folder" size={16} />
+                  <span className="crumb-sibling-label">{option.title}</span>
+                  {selected && (
+                    <span className="crumb-sibling-check" aria-hidden="true">
+                      <Glyph name="check" size={14} />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }

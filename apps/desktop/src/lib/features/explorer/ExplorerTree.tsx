@@ -27,6 +27,7 @@ import {
   type SelectionState,
 } from './selection';
 import { handleTreeKeydown, type TreeKeyboardHost } from './treeKeyboard';
+import { childFolderCrumbs } from './folders';
 import { guideColumns, visibleEntries } from './treeLogic';
 
 export { BROWSE_MODE_STORAGE_KEY } from './browseMode';
@@ -752,6 +753,7 @@ function createTree(refresh: () => void) {
             onNavigate={(id) => {
               navigateToDirectory(id);
             }}
+            childFolders={(parent) => childFolderCrumbs(store.tree, parent)}
             onRenameCurrent={renameCurrentFolder}
             onNewFolder={() => run(newFolder())}
             onNewNote={() => {

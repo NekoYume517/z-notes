@@ -355,7 +355,9 @@ describe('ExplorerTree context menu and drag', () => {
   it('animates breadcrumb items in/out without animating the address bar itself', () => {
     expect(source).toContain('data-crumb-motion="exit"');
     expect(source).toContain("data-crumb-id={`crumb-${id}`}");
-    expect(source).toContain("data-crumb-id={`sep-${key}`}");
+    expect(source).toContain('const sepId = `sep-${key}`;');
+    expect(source).toContain('data-crumb-id={sepId}');
+    expect(source).toContain('data-crumb-sep={sepId}');
     expect(source).toMatch(/data-crumb-motion="exit"[\s\S]*?className="crumb ghost"/);
     expect(source).toContain("opacity: 0, translate: '8px 0'");
     expect(source).toContain("opacity: 1, translate: '0 0'");
@@ -506,5 +508,43 @@ describe('ExplorerTree multi-select mode and crumb drop', () => {
     expect(source).toContain("export const QUICK_NOTE_TITLE = '未命名笔记';");
     expect(source).toContain('findReusableQuickNote');
     expect(source).toContain('export function quickNoteCandidates');
+  });
+});
+
+describe('ExplorerTree breadcrumb sibling-folder menu contract', () => {
+  it('turns middle arrows into rotating buttons that open the sibling-folder menu', () => {
+    expect(source).toContain("import { createPortal } from 'react-dom'");
+    expect(source).toContain('childFolderCrumbs(store.tree, parent)');
+    expect(source).toContain(
+      'childFolders?: (parentId: number | null) => ReadonlyArray<{ id: number; title: string }>;',
+    );
+    expect(source).toContain("className={'crumb-sep crumb-sep-toggle' + (isOpen ? ' open' : '')}");
+    expect(source).toContain('aria-haspopup="menu"');
+    expect(source).toContain('aria-expanded={isOpen}');
+    expect(source).toContain('aria-label={`选择「${parent.title}」下的文件夹`}');
+    expect(source).toContain('className="crumb-sibling-menu"');
+    expect(source).toContain('role="menuitemradio"');
+    expect(source).toContain('aria-checked={selected}');
+    expect(source).toContain('crumb-sep ghost-sep');
+    expect(source).toContain('data-crumb-sep={sepId}');
+    // Clicking the arrow rotates the chevron down smoothly; reduced motion off.
+    expect(source).toMatch(
+      /\.explorer-breadcrumb button\.crumb-sep svg \{[\s\S]*?transition: transform var\(--duration-base, 160ms\) var\(--ease-standard\);/,
+    );
+    expect(source).toMatch(
+      /\.explorer-breadcrumb button\.crumb-sep\.open svg \{[\s\S]*?transform: rotate\(90deg\);/,
+    );
+    const reduced = source.slice(source.lastIndexOf('@media (prefers-reduced-motion: reduce)'));
+    expect(reduced).toContain('.crumb-sibling-menu');
+    expect(source).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.explorer-breadcrumb button\.crumb-sep,[\s\S]*?\.explorer-breadcrumb button\.crumb-sep svg \{[\s\S]*?transition: none;/,
+    );
+    // Floating menu uses the shared card tokens.
+    expect(source).toMatch(
+      /\.crumb-sibling-menu \{[\s\S]*?position: fixed;[\s\S]*?background: var\(--color-surface\);[\s\S]*?box-shadow: var\(--shadow-popover\);/,
+    );
+    expect(source).toMatch(
+      /\.crumb-sibling-option\.selected \{[\s\S]*?background: var\(--color-accent-soft\);/,
+    );
   });
 });

@@ -712,7 +712,13 @@ describe('ExplorerTree breadcrumb item animations', () => {
       expect(barCall).toBeUndefined();
 
       const leaving = Array.from(bar.querySelectorAll('[data-crumb-motion="exit"]'));
-      expect(leaving.map((el) => el.textContent?.trim())).toEqual(['>', '工作', '>', '子目录']);
+      expect(
+        leaving.map((el) =>
+          el.classList.contains('crumb-sep') ? (el.tagName === 'BUTTON' ? 'button' : 'chevron') : el.textContent?.trim(),
+        ),
+      ).toEqual(['chevron', '工作', 'chevron', '子目录']);
+      const ghostSeps = leaving.filter((el) => el.classList.contains('crumb-sep'));
+      expect(ghostSeps.every((el) => el.tagName === 'SPAN' && el.getAttribute('aria-hidden') === 'true')).toBe(true);
       for (const el of leaving) {
         expect(el.getAttribute('aria-hidden')).toBe('true');
         const call = recorder.calls.find((item) => item.target === el);
@@ -1356,5 +1362,174 @@ describe('ExplorerTree new folder', () => {
     expect(inputFor(h.target, 100)).toBeNull();
     expect(h.target.querySelector('[data-node="100"] .title')?.textContent).toBe('新建文件夹');
     expect(h.spies.renameNode).not.toHaveBeenCalled();
+  });
+});
+
+describe('ExplorerTree breadcrumb sibling-folder menu', () => {
+  function siblingTree(): TreeEntryDto[] {
+    return [
+      entry(1, null, 'folder', '工作'),
+      entry(3, null, 'folder', '归档'),
+      entry(4, 1, 'folder', '论文', 1),
+      entry(5, 1, 'folder', '项目', 1),
+      entry(6, 1, 'folder', '子目录', 1),
+      entry(7, 1, 'note', '子笔记', 1),
+      entry(8, 3, 'folder', '旧档', 1),
+    ];
+  }
+
+  function enterDirectory(h: Harness, ids: number[]): void {
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    for (const id of ids) {
+      click(h.target.querySelector(`[data-node="${id}"] .label`)!);
+    }
+  }
+
+  function crumbTitles(h: Harness): string[] {
+    return Array.from(h.target.querySelectorAll('.explorer-breadcrumb .crumb:not(.ghost)')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+  }
+
+  function menuOptionTitles(): string[] {
+    return Array.from(document.querySelectorAll('.crumb-sibling-menu .crumb-sibling-option')).map(
+      (el) => el.querySelector('.crumb-sibling-label')?.textContent?.trim() ?? '',
+    );
+  }
+
+  it('opens a sibling-folder menu from an arrow, marks the current folder and navigates on pick', () => {
+    const h = mount({ tree: siblingTree() });
+    enterDirectory(h, [1, 4]);
+    expect(crumbTitles(h)).toEqual(['主目录', '工作', '论文']);
+    const arrows = Array.from(
+      h.target.querySelectorAll<HTMLButtonElement>('.explorer-breadcrumb .crumb-sep-toggle'),
+    );
+    expect(arrows).toHaveLength(2);
+    expect(arrows.every((arrow) => arrow.getAttribute('aria-expanded') === 'false')).toBe(true);
+
+    // The arrow before 论文 lists 工作's child folders (notes excluded), with
+    // the current folder checked; the arrow rotates to point down while open.
+    click(arrows[1]);
+    expect(arrows[1].getAttribute('aria-expanded')).toBe('true');
+    expect(arrows[1].classList.contains('open')).toBe(true);
+    const menu = document.querySelector<HTMLElement>('.crumb-sibling-menu');
+    expect(menu).not.toBeNull();
+    expect(menu!.getAttribute('role')).toBe('menu');
+    expect(menuOptionTitles()).toEqual(['论文', '项目', '子目录']);
+    const options = Array.from(
+      menu!.querySelectorAll<HTMLButtonElement>('.crumb-sibling-option'),
+    );
+    expect(options.every((option) => option.getAttribute('role') === 'menuitemradio')).toBe(true);
+    expect(options.map((option) => option.getAttribute('aria-checked'))).toEqual([
+      'true',
+      'false',
+      'false',
+    ]);
+    expect(options[0].classList.contains('selected')).toBe(true);
+    expect(options[0].querySelector('.crumb-sibling-check')).not.toBeNull();
+    expect(options[1].querySelector('.crumb-sibling-check')).toBeNull();
+
+    // Picking a sibling closes the menu and navigates like any directory change.
+    click(options[1]);
+    expect(document.querySelector('.crumb-sibling-menu')).toBeNull();
+    expect(crumbTitles(h)).toEqual(['主目录', '工作', '项目']);
+    const nextArrows = Array.from(
+      h.target.querySelectorAll<HTMLButtonElement>('.explorer-breadcrumb .crumb-sep-toggle'),
+    );
+    expect(nextArrows.every((arrow) => arrow.getAttribute('aria-expanded') === 'false')).toBe(true);
+    expect(nextArrows.some((arrow) => arrow.classList.contains('open'))).toBe(false);
+  });
+
+  it('lists root-level sibling folders from the first arrow and keeps the clicked arrow menu exclusive', () => {
+    const h = mount({ tree: siblingTree() });
+    enterDirectory(h, [1]);
+    const arrows = Array.from(
+      h.target.querySelectorAll<HTMLButtonElement>('.explorer-breadcrumb .crumb-sep-toggle'),
+    );
+    expect(arrows).toHaveLength(1);
+
+    click(arrows[0]);
+    expect(menuOptionTitles()).toEqual(['工作', '归档']);
+    const first = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.crumb-sibling-menu .crumb-sibling-option'),
+    );
+    expect(first.map((option) => option.getAttribute('aria-checked'))).toEqual(['true', 'false']);
+
+    click(first[1]);
+    expect(document.querySelector('.crumb-sibling-menu')).toBeNull();
+    expect(crumbTitles(h)).toEqual(['主目录', '归档']);
+  });
+
+  it('dismisses on Escape (returning focus to the arrow) and on outside pointer down', () => {
+    const h = mount({ tree: siblingTree() });
+    enterDirectory(h, [1, 4]);
+    const arrow = h.target.querySelectorAll<HTMLButtonElement>(
+      '.explorer-breadcrumb .crumb-sep-toggle',
+    )[1];
+
+    click(arrow);
+    expect(document.querySelector('.crumb-sibling-menu')).not.toBeNull();
+    flushSync(() =>
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    );
+    expect(document.querySelector('.crumb-sibling-menu')).toBeNull();
+    expect(arrow.getAttribute('aria-expanded')).toBe('false');
+    expect(arrow.classList.contains('open')).toBe(false);
+    expect(document.activeElement).toBe(arrow);
+
+    click(arrow);
+    expect(document.querySelector('.crumb-sibling-menu')).not.toBeNull();
+    flushSync(() => {
+      h.target
+        .querySelector('.explorer-breadcrumb .crumb')!
+        .dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(document.querySelector('.crumb-sibling-menu')).toBeNull();
+    expect(arrow.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('closes when the path changes and supports arrow-key navigation inside the menu', () => {
+    const h = mount({ tree: siblingTree() });
+    enterDirectory(h, [1, 4]);
+    const arrow = h.target.querySelectorAll<HTMLButtonElement>(
+      '.explorer-breadcrumb .crumb-sep-toggle',
+    )[1];
+    click(arrow);
+    const menu = document.querySelector<HTMLElement>('.crumb-sibling-menu')!;
+    const options = Array.from(
+      menu.querySelectorAll<HTMLButtonElement>('.crumb-sibling-option'),
+    );
+    options[0].focus();
+    keydown(menu, 'ArrowDown');
+    expect(document.activeElement).toBe(options[1]);
+    keydown(menu, 'ArrowDown');
+    expect(document.activeElement).toBe(options[2]);
+    keydown(menu, 'ArrowDown');
+    expect(document.activeElement).toBe(options[0]);
+    keydown(menu, 'ArrowUp');
+    expect(document.activeElement).toBe(options[2]);
+    keydown(menu, 'Home');
+    expect(document.activeElement).toBe(options[0]);
+    keydown(menu, 'End');
+    expect(document.activeElement).toBe(options[2]);
+    keydown(menu, 'Enter');
+    expect(document.querySelector('.crumb-sibling-menu')).toBeNull();
+    expect(crumbTitles(h)).toEqual(['主目录', '工作', '子目录']);
+    const afterEnter = Array.from(
+      h.target.querySelectorAll<HTMLButtonElement>('.explorer-breadcrumb .crumb-sep-toggle'),
+    );
+    expect(afterEnter.every((item) => item.getAttribute('aria-expanded') === 'false')).toBe(true);
+
+    // Clicking an ancestor crumb navigates away and dismisses an open menu.
+    click(afterEnter[1]);
+    expect(document.querySelector('.crumb-sibling-menu')).not.toBeNull();
+    click(h.target.querySelector<HTMLButtonElement>('.explorer-breadcrumb button.crumb')!);
+    expect(document.querySelector('.crumb-sibling-menu')).toBeNull();
+    const currentArrows = Array.from(
+      h.target.querySelectorAll<HTMLButtonElement>('.explorer-breadcrumb .crumb-sep-toggle'),
+    );
+    expect(currentArrows.every((item) => item.getAttribute('aria-expanded') === 'false')).toBe(true);
+    expect(currentArrows.some((item) => item.classList.contains('open'))).toBe(false);
+    expect(crumbTitles(h)).toEqual(['主目录']);
   });
 });

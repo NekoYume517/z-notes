@@ -44,6 +44,30 @@ export const katexLoader = createLazyLoader<KatexLike>({
 });
 
 /**
+ * Re-apply inline `style="..."` attributes that the browser dropped under the
+ * production CSP.
+ *
+ * Tauri stamps a nonce into the style policy, and a nonce makes the browser
+ * ignore `'unsafe-inline'` for style attributes parsed from HTML (such as
+ * `container.innerHTML = katexHtml`). The attributes stay readable with
+ * `getAttribute('style')`, and writing the same declarations through CSSOM
+ * (`element.style.cssText`) is allowed — so KaTeX's own positioning styles
+ * (vlist heights, fraction offsets, strut sizes) come back verbatim without
+ * touching its output or weakening the CSP.
+ */
+export function restoreKatexInlineStyles(container: ParentNode): void {
+  if (typeof (container as Element).querySelectorAll !== 'function') return;
+  const styled = container.querySelectorAll('[style]');
+  styled.forEach((element) => {
+    const raw = element.getAttribute('style');
+    if (!raw) return;
+    const declared = (element as HTMLElement).style;
+    if (!declared || typeof declared.cssText !== 'string') return;
+    declared.cssText = raw;
+  });
+}
+
+/**
  * Render `source` as math into `container`. Resolves `rendered` on success or
  * `fallback` (original source shown) if the module/render fails — never throws.
  */
@@ -63,6 +87,7 @@ export async function renderMath(
     container.replaceChildren();
     container.classList.add('znote-optional-math');
     container.innerHTML = html;
+    restoreKatexInlineStyles(container);
     return 'rendered';
   } catch {
     container.classList.remove('znote-optional-math');

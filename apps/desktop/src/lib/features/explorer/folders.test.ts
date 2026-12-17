@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { TreeEntryDto } from '../../ipc/bindings';
 import {
   DEFAULT_FOLDER_TITLE,
+  childFolderCrumbs,
   findDefaultFolder,
   folderChainPath,
   folderOutline,
@@ -112,5 +113,30 @@ describe('folderChainPath', () => {
     expect(folderChainPath(chainTree, 999)).toBe('');
     const cyclic = [entry(1, 2, 'folder', 'A'), entry(2, 1, 'folder', 'B')];
     expect(folderChainPath(cyclic, 1)).toBe('B / A');
+  });
+});
+
+describe('childFolderCrumbs', () => {
+  it('lists live top-level folders with blank titles falling back to 未命名', () => {
+    const withBlank = [...tree, entry(30, null, 'folder', '   ')];
+    expect(childFolderCrumbs(withBlank, null)).toEqual([
+      { id: 1, title: '默认' },
+      { id: 3, title: '工作' },
+      { id: 30, title: '未命名' },
+    ]);
+  });
+
+  it('lists direct child folders only, sorted by (sort, id) and never notes', () => {
+    expect(childFolderCrumbs(tree, 1)).toEqual([{ id: 6, title: '默认' }]);
+    const withOrder: TreeEntryDto[] = [
+      { ...entry(50, 3, 'folder', '后'), node: { ...entry(50, 3, 'folder', '后').node, sort: 5 } },
+      { ...entry(51, 3, 'folder', '先'), node: { ...entry(51, 3, 'folder', '先').node, sort: 1 } },
+      entry(52, 3, 'note', '笔记', 1),
+      entry(53, 9, 'folder', '别处', 1),
+    ];
+    expect(childFolderCrumbs(withOrder, 3)).toEqual([
+      { id: 51, title: '先' },
+      { id: 50, title: '后' },
+    ]);
   });
 });

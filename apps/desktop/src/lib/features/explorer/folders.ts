@@ -114,3 +114,29 @@ export function folderChainPath(
 ): string {
   return folderTitles(entries, folderId).join(' / ');
 }
+
+export interface FolderCrumbOption {
+  id: number;
+  title: string;
+}
+
+/**
+ * Live child folders of `parentId` (`null` = top-level folders), in the same
+ * `(sort, id)` order the directory listing uses. The breadcrumb arrow
+ * dropdown lists these as the sibling folders at that path level.
+ */
+export function childFolderCrumbs(
+  entries: readonly TreeEntryDto[],
+  parentId: number | null,
+): FolderCrumbOption[] {
+  return entries
+    .filter(
+      ({ node }) =>
+        node.node_type === 'folder' &&
+        !node.deleted &&
+        (node.parent_id ?? null) === parentId,
+    )
+    .slice()
+    .sort((a, b) => a.node.sort - b.node.sort || a.node.id - b.node.id)
+    .map(({ node }) => ({ id: node.id, title: node.title.trim() || '未命名' }));
+}
