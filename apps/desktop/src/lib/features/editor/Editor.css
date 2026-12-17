@@ -586,6 +586,17 @@
     margin-bottom: 0;
   }
 
+/* A nested list continues the same list rather than starting a new block:
+   the item's own paragraph sits flush on top of its sub-list, so indenting
+   only changes the horizontal position and every list line (parent → child
+   and siblings at any level) keeps the same vertical line pitch. Distinct
+   blocks inside a list item (e.g. two paragraphs) still keep the 12px rhythm
+   from the rule above. */
+.znote-surface li > p:has(+ ul, + ol),
+.znote-surface .znote-task-content > p:has(+ ul, + ol) {
+    margin-bottom: 0;
+  }
+
 /* Blockquote content uses the same paragraph rhythm as body paragraphs. */
 .znote-surface blockquote p {
     margin-block: 0 var(--space-3);
