@@ -6,6 +6,7 @@ import { NodeSelection, type EditorState } from 'prosemirror-state';
 import { editorSchema } from './schema';
 import { isSelectionInLink } from './commands/marks';
 import { indentBlock, outdentBlock, selectionInsideList } from './commands/indent';
+import { alignmentStateAt } from './commands/align';
 
 export function markActive(
   state: EditorState,
@@ -35,6 +36,8 @@ function headingActive(state: EditorState, level: number): boolean {
 export function computeActiveState(state: EditorState): Record<string, boolean> {
   const selected =
     state.selection instanceof NodeSelection ? state.selection.node.type.name : '';
+  const alignment = alignmentStateAt(state);
+  const aligned = alignment.kind !== 'none';
   return {
     bold: markActive(state, 'strong'),
     italic: markActive(state, 'em'),
@@ -56,5 +59,14 @@ export function computeActiveState(state: EditorState): Record<string, boolean> 
     inList: selectionInsideList(state, editorSchema),
     canIndent: indentBlock(editorSchema)(state),
     canOutdent: outdentBlock(editorSchema)(state),
+    // Alignment: 3 body-text values + 2 independent axes for table cells.
+    'in-table': alignment.kind === 'table',
+    'can-align': aligned,
+    'align-left': aligned && alignment.align === 'left',
+    'align-center': aligned && alignment.align === 'center',
+    'align-right': aligned && alignment.align === 'right',
+    'valign-top': alignment.kind === 'table' && alignment.valign === 'top',
+    'valign-middle': alignment.kind === 'table' && alignment.valign === 'middle',
+    'valign-bottom': alignment.kind === 'table' && alignment.valign === 'bottom',
   };
 }

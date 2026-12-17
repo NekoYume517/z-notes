@@ -135,6 +135,74 @@ export function sameDimensionList(a: DimensionList | null, b: DimensionList | nu
 export interface TableLayout {
   colWidths: DimensionList | null;
   rowHeights: DimensionList | null;
+  /**
+   * Per-cell horizontal alignment overrides (row-major), present only when a
+   * cell differs from its column's GFM delimiter alignment (for example a
+   * single centered body cell in a default-left column).
+   */
+  cellAligns?: CellAlignGrid | null;
+  /**
+   * Per-cell vertical alignment (row-major, `top` / `bottom`; `null` is the
+   * default middle). GFM has no syntax for vertical alignment.
+   */
+  cellValigns?: CellValignGrid | null;
+}
+
+export type CellAlignValue = 'left' | 'center' | 'right';
+export type CellValignValue = 'top' | 'bottom';
+export type CellAlignGrid = Array<Array<CellAlignValue | null>>;
+export type CellValignGrid = Array<Array<CellValignValue | null>>;
+
+function isValidCellGrid(value: unknown, allowed: readonly string[]): value is Array<Array<unknown>> {
+  if (!Array.isArray(value)) return false;
+  return value.every(
+    (row) =>
+      Array.isArray(row) &&
+      row.every(
+        (entry) =>
+          entry === null ||
+          entry === undefined ||
+          (typeof entry === 'string' && allowed.includes(entry)),
+      ),
+  );
+}
+
+function normalizeCellGrid(
+  raw: unknown,
+  kind: 'align',
+): CellAlignGrid | null;
+function normalizeCellGrid(
+  raw: unknown,
+  kind: 'valign',
+): CellValignGrid | null;
+function normalizeCellGrid(
+  raw: unknown,
+  kind: 'align' | 'valign',
+): CellAlignGrid | CellValignGrid | null {
+  if (kind === 'align') {
+    if (!isValidCellGrid(raw, ['left', 'center', 'right'])) return null;
+    const grid: CellAlignGrid = raw.map((row) =>
+      row.map((entry) =>
+        entry === 'left' || entry === 'center' || entry === 'right' ? entry : null,
+      ),
+    );
+    return grid.some((row) => row.some((entry) => entry !== null)) ? grid : null;
+  }
+  if (!isValidCellGrid(raw, ['top', 'middle', 'bottom'])) return null;
+  const grid: CellValignGrid = raw.map((row) =>
+    row.map((entry) => (entry === 'top' || entry === 'bottom' ? entry : null)),
+  );
+  return grid.some((row) => row.some((entry) => entry !== null)) ? grid : null;
+}
+
+/** Normalise a per-cell horizontal alignment grid (null when empty/invalid). */
+export function normalizeCellAligns(raw: unknown): CellAlignGrid | null {
+  return normalizeCellGrid(raw, 'align');
+}
+
+/** Normalise a per-cell vertical alignment grid (null when empty/invalid). */
+export function normalizeCellValigns(raw: unknown): CellValignGrid | null {
+  return normalizeCellGrid(raw, 'valign');
 }
 
 const SIDECAR_PATTERN = /^<!-- znotes-table (\{[\s\S]*\}) -->$/;
@@ -150,15 +218,32 @@ function isValidSidecarArray(value: unknown): value is Array<number | null> {
 
 /**
  * Render the layout sidecar comment for a table, or `null` when the table has
- * no stored dimensions (so an untouched table writes no extra bytes).
+ * no stored dimensions or alignment overrides (so an untouched table writes no
+ * extra bytes).
+ *
+ * JSON keys appear in a fixed order: `cols`, `rows`, `align`, `valign`.
  */
-export function tableSidecarFor(colWidths: unknown, rowHeights: unknown): string | null {
+export function tableSidecarFor(
+  colWidths: unknown,
+  rowHeights: unknown,
+  cellAligns?: unknown,
+  cellValigns?: unknown,
+): string | null {
   const cols = normalizeColWidths(colWidths);
   const rows = normalizeRowHeights(rowHeights);
-  if (cols === null && rows === null) return null;
-  const payload: { cols?: DimensionList; rows?: DimensionList } = {};
+  const aligns = normalizeCellAligns(cellAligns);
+  const valigns = normalizeCellValigns(cellValigns);
+  if (cols === null && rows === null && aligns === null && valigns === null) return null;
+  const payload: {
+    cols?: DimensionList;
+    rows?: DimensionList;
+    align?: CellAlignGrid;
+    valign?: CellValignGrid;
+  } = {};
   if (cols !== null) payload.cols = cols;
   if (rows !== null) payload.rows = rows;
+  if (aligns !== null) payload.align = aligns;
+  if (valigns !== null) payload.valign = valigns;
   return `<!-- znotes-table ${JSON.stringify(payload)} -->`;
 }
 
@@ -181,10 +266,33 @@ export function parseTableSidecar(value: string | null | undefined): TableLayout
   if (record.rows !== undefined && record.rows !== null && !isValidSidecarArray(record.rows)) {
     return null;
   }
+  if (
+    record.align !== undefined &&
+    record.align !== null &&
+    !isValidCellGrid(record.align, ['left', 'center', 'right'])
+  ) {
+    return null;
+  }
+  if (
+    record.valign !== undefined &&
+    record.valign !== null &&
+    !isValidCellGrid(record.valign, ['top', 'middle', 'bottom'])
+  ) {
+    return null;
+  }
   const colWidths = normalizeColWidths(record.cols);
   const rowHeights = normalizeRowHeights(record.rows);
-  if (colWidths === null && rowHeights === null) return null;
-  return { colWidths, rowHeights };
+  const cellAligns = normalizeCellAligns(record.align);
+  const cellValigns = normalizeCellValigns(record.valign);
+  if (colWidths === null && rowHeights === null && cellAligns === null && cellValigns === null) {
+    return null;
+  }
+  return {
+    colWidths,
+    rowHeights,
+    ...(cellAligns !== null ? { cellAligns } : {}),
+    ...(cellValigns !== null ? { cellValigns } : {}),
+  };
 }
 
 /* -------------------------------------------------------------------------- */

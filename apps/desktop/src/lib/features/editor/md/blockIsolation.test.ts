@@ -159,12 +159,23 @@ describe('one attachment per line', () => {
     });
   });
 
-  it('leaves inline images with surrounding text when only an attachment is split out', () => {
-    const doc = markdownToEditorDoc(`见图 ![图](assets/p.png) 与 ${ATTACH_A} 说明\n`).doc;
-    expect(blockNames(doc)).toEqual(['paragraph', 'paragraph', 'paragraph']);
-    expect(doc.child(0).textContent).toContain('见图');
-    expect(doc.child(0).child(1).type.name).toBe('image');
-    expect(doc.child(1).firstChild?.type.name).toBe('attachment');
-    expect(doc.child(2).textContent).toBe('说明');
+  it('splits images and attachments each into their own paragraph with surrounding text', () => {
+    const doc = markdownToEditorDoc(`见图 ![图](assets/p.png) 与 ${ATTACH_A} 说明
+`).doc;
+    // One image / attachment per line: text runs stay in their own paragraphs
+    // in order, boundary whitespace is trimmed and inline atoms get a paragraph each.
+    expect(blockNames(doc)).toEqual([
+      'paragraph',
+      'paragraph',
+      'paragraph',
+      'paragraph',
+      'paragraph',
+    ]);
+    expect(doc.child(0).textContent).toBe('见图');
+    expect(doc.child(1).childCount).toBe(1);
+    expect(doc.child(1).firstChild?.type.name).toBe('image');
+    expect(doc.child(2).textContent).toBe('与');
+    expect(doc.child(3).firstChild?.type.name).toBe('attachment');
+    expect(doc.child(4).textContent).toBe('说明');
   });
 });

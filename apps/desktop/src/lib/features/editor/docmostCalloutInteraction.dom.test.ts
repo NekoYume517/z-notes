@@ -410,7 +410,7 @@ describe('deleting Docmost blocks from the keyboard', () => {
     press(h, 'Backspace');
     expect(h.surface.querySelector('.znote-details')).toBeNull();
     const paragraphs = Array.from(h.surface.querySelectorAll('p')).map((p) => p.textContent);
-    expect(paragraphs).toEqual(['标题', '正文']);
+    expect(paragraphs).toEqual(['标题', '正文', '']);
   });
 
   it('drops an empty summary and deletes a completely empty toggle', () => {
@@ -456,6 +456,7 @@ describe('deleting Docmost blocks from the keyboard', () => {
     press(h, 'Enter');
     expect(h.surface.querySelector('.znote-callout')).not.toBeNull();
     expect(h.surface.querySelectorAll('.znote-callout-content p').length).toBe(1);
-    expect(h.surface.querySelectorAll(':scope > p').length).toBe(1);
+    // Fresh exit paragraph plus the auto trailing blank paragraph.
+    expect(h.surface.querySelectorAll(':scope > p').length).toBe(2);
   });
 });

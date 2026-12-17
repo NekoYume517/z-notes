@@ -27,7 +27,7 @@ function groupsWithComments(options: { canAdd?: boolean; panelOpen?: boolean; co
 describe('toolbar comment tools', () => {
   it('appends a comment group last so its tools sit left of the overflow button', () => {
     const { groups } = groupsWithComments();
-    expect(groups.map((group) => group.label)).toEqual(['文本样式', '列表', '插入', '评论']);
+    expect(groups.map((group) => group.label)).toEqual(['文本样式', '列表', '对齐', '插入', '评论']);
     const comments = groups.at(-1)!;
     expect(comments.items.map((item) => item.key)).toEqual(['comment-add', 'comment']);
     expect(comments.items[0].label).toBe('添加评论');

@@ -101,6 +101,36 @@ describe('editor block rhythm', () => {
     expect(tokenPx('--space-3')).toBe(12);
   });
 
+  it('gives image-only paragraphs the same 12px rhythm, no strut and no first-line indent', () => {
+    const imagePara = ruleBody(
+      String.raw`\.znote-surface\s*>\s*p:has\(>\s*\.znote-image\),\s*\.znote-surface\s*>\s*p:has\(>\s*img\)`,
+    );
+    expect(imagePara).toContain('line-height: 0');
+    const indented = ruleBody(
+      String.raw`\.znote-editor\.first-line-indent\s+\.znote-surface\s*>\s*p:has\(>\s*\.znote-image\),\s*\.znote-editor\.first-line-indent\s+\.znote-surface\s*>\s*p:has\(>\s*img\)`,
+    );
+    expect(indented).toContain('text-indent: 0');
+    // The image wrapper keeps normal text metrics for its failed-image label;
+    // the paragraph collapses only the strut line box.
+    expect(ruleBody(String.raw`\.znote-surface\s+\.znote-image`)).toContain(
+      'line-height: var(--line-normal)',
+    );
+    expect(tokenPx('--space-3')).toBe(12);
+  });
+
+  it('drops the display first-line indent for centered / right aligned paragraphs', () => {
+    const aligned = ruleBody(
+      String.raw`\.znote-editor\.first-line-indent\s+\.znote-surface\s*>\s*p\[data-align='center'\],\s*\.znote-editor\.first-line-indent\s+\.znote-surface\s*>\s*p\[data-align='right'\]`,
+    );
+    expect(aligned).toContain('text-indent: 0');
+  });
+
+  it('defaults table cells to vertical-align middle so top/bottom overrides are explicit', () => {
+    const cells = ruleBody(String.raw`\.znote-surface\s+th,\s*\.znote-surface\s+td`);
+    expect(cells).toContain('vertical-align: middle');
+    expect(cells).toContain('text-align: left');
+  });
+
   it('hides the in-editor presence rail so the meta-row chip owns online status', () => {
     expect(ruleBody(String.raw`\.znote-collab\s+\.remote-cursors\s+\.presence-rail`)).toContain(
       'display:none',

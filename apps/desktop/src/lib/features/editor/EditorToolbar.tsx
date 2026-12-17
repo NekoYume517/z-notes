@@ -94,7 +94,7 @@ export default function EditorToolbar({
         aria-hidden={collapsed || undefined}
         tabIndex={collapsed ? -1 : undefined}
         disabled={(readonly && item.allowReadonly !== true) || unavailable}
-        onClick={() => item.run()}
+        onClick={(event) => item.run(event.currentTarget)}
       >
         <Glyph name={item.key} />
         {item.badge !== undefined && item.badge > 0 && (

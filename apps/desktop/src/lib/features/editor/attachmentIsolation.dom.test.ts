@@ -127,7 +127,7 @@ describe('attachment block isolation in the editor', () => {
     const cards = Array.from(h.surface.querySelectorAll<HTMLElement>('.znote-attachment'));
     expect(cards).toHaveLength(2);
     expect(cards[0].closest('p')).not.toBe(cards[1].closest('p'));
-    expect(h.surface.querySelectorAll('p')).toHaveLength(3);
+    expect(h.surface.querySelectorAll('p')).toHaveLength(4);
   });
 
   it('typing right after an attachment splits the text into its own paragraph', () => {
@@ -136,10 +136,13 @@ describe('attachment block isolation in the editor', () => {
     flushSync(() => h.instance.typeText!('x'));
     flushSync();
     const doc = lastDoc(h);
-    expect(doc.childCount).toBe(2);
+    // attachment paragraph, typed text paragraph, auto trailing blank paragraph
+    expect(doc.childCount).toBe(3);
     expect(doc.child(0).firstChild?.type.name).toBe('attachment');
     expect(doc.child(0).childCount).toBe(1);
     expect(doc.child(1).textContent).toBe('x');
+    expect(doc.child(2).type.name).toBe('paragraph');
+    expect(doc.child(2).textContent).toBe('');
     // The card stays in the first paragraph; the typed text is elsewhere.
     const card = h.surface.querySelector<HTMLElement>('.znote-attachment')!;
     expect(card.closest('p')?.textContent).not.toContain('x');
@@ -152,9 +155,10 @@ describe('attachment block isolation in the editor', () => {
     flushSync(() => h.instance.typeText!('c'));
     flushSync();
     const doc = lastDoc(h);
-    expect(doc.childCount).toBe(2);
+    expect(doc.childCount).toBe(3);
     expect(doc.child(0).textContent).toBe('abc');
     expect(doc.child(1).firstChild?.type.name).toBe('attachment');
+    expect(doc.child(2).textContent).toBe('');
   });
 
   it('pressing Enter after an attachment creates a paragraph after it', () => {
@@ -162,10 +166,12 @@ describe('attachment block isolation in the editor', () => {
     h.instance.selectRange!(2, 2);
     press(h, 'Enter');
     const doc = lastDoc(h);
-    expect(doc.childCount).toBe(2);
+    expect(doc.childCount).toBe(3);
     expect(doc.child(0).firstChild?.type.name).toBe('attachment');
     expect(doc.child(1).type.name).toBe('paragraph');
     expect(doc.child(1).textContent).toBe('');
+    expect(doc.child(2).type.name).toBe('paragraph');
+    expect(doc.child(2).textContent).toBe('');
     expect(h.surface.querySelectorAll('.znote-attachment')).toHaveLength(1);
   });
 });

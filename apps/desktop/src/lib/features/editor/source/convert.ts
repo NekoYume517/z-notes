@@ -48,9 +48,17 @@
 import type { Mark, Node as PMNode } from 'prosemirror-model';
 
 import { editorSchema } from '../schema';
-import { parseTableSidecar, tableSidecarFor, type TableLayout } from '../tableLayout';
+import { splitIsolatedParagraph } from '../attachmentLayout';
+import {
+  parseTableSidecar,
+  tableSidecarFor,
+  type CellAlignValue,
+  type CellValignValue,
+  type TableLayout,
+} from '../tableLayout';
 import { mdSchema, parseInlineMarkdown, parseMarkdown } from '../md/parse';
 import { serializeMarkdown } from '../md/serialize';
+import { stripTrailingPlaceholder } from '../trailingParagraph';
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                       */
@@ -182,18 +190,40 @@ function toMdInline(node: PMNode): PMNode[] {
 
 function toMdBlocks(node: PMNode, issues: SourceIssue[]): PMNode[] {
   const out: PMNode[] = [];
-  node.forEach((child) => out.push(...toMdBlock(child, issues)));
+  const children = collectChildren(node);
+  children.forEach((child, index) => {
+    // The auto-added trailing blank line (editor-only placeholder) is skipped
+    // so the source view / saved Markdown never gains an extra blank line.
+    if (
+      node.type.name === 'doc' &&
+      index === children.length - 1 &&
+      child.type.name === 'paragraph' &&
+      child.childCount === 0 &&
+      child.attrs.placeholder === true
+    ) {
+      return;
+    }
+    out.push(...toMdBlock(child, issues));
+  });
   return out;
 }
 
 function toMdBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
   switch (node.type.name) {
     case 'paragraph':
-      return [mdSchema.nodes.paragraph.create(null, inlineOf(node))];
+      return [
+        mdSchema.nodes.paragraph.create(
+          { align: normalizeBlockAlign(node.attrs.align) },
+          inlineOf(node),
+        ),
+      ];
     case 'heading':
       return [
         mdSchema.nodes.heading.create(
-          { level: clampHeadingLevel(Number(node.attrs.level)) },
+          {
+            level: clampHeadingLevel(Number(node.attrs.level)),
+            align: normalizeBlockAlign(node.attrs.align),
+          },
           inlineOf(node),
         ),
       ];
@@ -364,6 +394,11 @@ function clampHeadingLevel(level: number): number {
   return Math.min(6, Math.max(1, Math.trunc(level)));
 }
 
+/** Paragraph/heading alignment carried between the two schemas. */
+function normalizeBlockAlign(value: unknown): 'center' | 'right' | null {
+  return value === 'center' || value === 'right' ? value : null;
+}
+
 function textLines(text: string): PMNode[] {
   if (text.length === 0) return [];
   return [mdSchema.text(text)];
@@ -376,10 +411,21 @@ function textLines(text: string): PMNode[] {
 /** Render an editor table as a GFM pipe table (header row first). */
 export function tableToGfm(table: PMNode): string {
   const rows: string[][] = [];
+  const rowAttrs: Array<Array<{ align: CellAlignValue | null; valign: CellValignValue | null }>> =
+    [];
   table.forEach((row) => {
     const cells: string[] = [];
-    row.forEach((cell) => cells.push(cellToMarkdown(cell)));
+    const attrs: Array<{ align: CellAlignValue | null; valign: CellValignValue | null }> = [];
+    row.forEach((cell) => {
+      cells.push(cellToMarkdown(cell));
+      const rawAlign = cell.attrs.align;
+      attrs.push({
+        align: rawAlign === 'left' || rawAlign === 'center' || rawAlign === 'right' ? rawAlign : null,
+        valign: cell.attrs.valign === 'top' || cell.attrs.valign === 'bottom' ? cell.attrs.valign : null,
+      });
+    });
     rows.push(cells);
+    rowAttrs.push(attrs);
   });
   if (rows.length === 0) return '';
   const width = Math.max(1, ...rows.map((row) => row.length));
@@ -396,12 +442,32 @@ export function tableToGfm(table: PMNode): string {
     if (align === 'center') return ':---:';
     return '---';
   });
+  // GFM's delimiter row can only spell one horizontal alignment per column
+  // (taken from the header row). Anything a cell stores differently — and any
+  // vertical alignment — is carried in the sidecar so the 9 cell alignments
+  // round-trip exactly.
+  const cellAligns: Array<Array<CellAlignValue | null>> = rowAttrs.map((row) =>
+    Array.from({ length: width }, (_, column) => row[column]?.align ?? null),
+  );
+  const headerAligns = cellAligns[0] ?? [];
+  const alignOverrides = cellAligns.some((row) =>
+    row.some((align, column) => align !== (headerAligns[column] ?? null)),
+  );
+  const cellValigns: Array<Array<CellValignValue | null>> = rowAttrs.map((row) =>
+    Array.from({ length: width }, (_, column) => row[column]?.valign ?? null),
+  );
+  const hasValign = cellValigns.some((row) => row.some((value) => value !== null));
   const lines = [
     gfmRow(padded[0]),
     gfmRow(separators),
     ...padded.slice(1).map((row) => gfmRow(row)),
   ];
-  const sidecar = tableSidecarFor(table.attrs.colWidths, table.attrs.rowHeights);
+  const sidecar = tableSidecarFor(
+    table.attrs.colWidths,
+    table.attrs.rowHeights,
+    alignOverrides ? cellAligns : null,
+    hasValign ? cellValigns : null,
+  );
   if (sidecar !== null) lines.push(sidecar);
   return lines.join('\n');
 }
@@ -668,12 +734,20 @@ function toEditorBlock(node: PMNode, issues: SourceIssue[]): PMNode[] {
       // body row to emit a table token), so recognise it here as well.
       const table = parseGfmTable(paragraphLines(node), issues);
       if (table) return [table];
-      return [editorSchema.nodes.paragraph.create(null, editorInlineOf(node, issues))];
+      const paragraph = editorSchema.nodes.paragraph.create(
+        { align: normalizeBlockAlign(node.attrs.align) },
+        editorInlineOf(node, issues),
+      );
+      // One attachment / image per paragraph ("one file, one line").
+      return splitIsolatedParagraph(editorSchema, paragraph);
     }
     case 'heading':
       return [
         editorSchema.nodes.heading.create(
-          { level: clampHeadingLevel(Number(node.attrs.level)) },
+          {
+            level: clampHeadingLevel(Number(node.attrs.level)),
+            align: normalizeBlockAlign(node.attrs.align),
+          },
           editorInlineOf(node, issues),
         ),
       ];
@@ -905,16 +979,27 @@ export function parseGfmTable(
 
   const rowCells = [header, ...lines.slice(2).map((line) => splitGfmRow(line))];
   const rows: PMNode[] = [];
+  const alignOverrides = layout?.cellAligns ?? null;
+  const valignOverrides = layout?.cellValigns ?? null;
   rowCells.forEach((cells, rowIndex) => {
     const normalized = header.map((_, column) => cells[column] ?? '');
+    const alignRow = alignOverrides?.[rowIndex];
+    const valignRow = valignOverrides?.[rowIndex];
     const cellNodes = normalized.map((cellText, column) => {
       const type =
         rowIndex === 0 ? editorSchema.nodes.table_header : editorSchema.nodes.table_cell;
       const marker = delimiter[column];
       const left = marker.startsWith(':');
       const right = marker.endsWith(':');
-      const align = left && right ? 'center' : left ? 'left' : right ? 'right' : null;
-      return type.create({ align }, [editorSchema.nodes.paragraph.create(null, cellInline(cellText, issues))]);
+      const delimiterAlign = left && right ? 'center' : left ? 'left' : right ? 'right' : null;
+      const overrideAlign = alignRow && column < alignRow.length ? alignRow[column] : undefined;
+      const align = overrideAlign !== undefined ? overrideAlign : delimiterAlign;
+      const overrideValign =
+        valignRow && column < valignRow.length ? valignRow[column] : undefined;
+      const valign = overrideValign === 'top' || overrideValign === 'bottom' ? overrideValign : null;
+      return type.create({ align, valign }, [
+        editorSchema.nodes.paragraph.create(null, cellInline(cellText, issues)),
+      ]);
     });
     rows.push(editorSchema.nodes.table_row.create(null, cellNodes));
   });
@@ -1045,11 +1130,14 @@ export function editorDocToSourceMarkdown(
   // non-semantic normalisations (list markers or blank lines) and the original bytes are still returned so they stay untouched.
   const original = originalMarkdown ?? sourceByDoc.get(doc);
   if (original !== undefined) {
-    const canonicalFaithful = sameDocument(doc, markdown);
+    // The editor-only trailing placeholder paragraph is not part of the
+    // Markdown document, so faithfulness compares the comparable document.
+    const comparable = stripTrailingPlaceholder(doc);
+    const canonicalFaithful = sameDocument(comparable, markdown);
     const originalFaithful =
       original === markdown
         ? canonicalFaithful
-        : sourceMarkdownToEditorDoc(original).doc.eq(doc);
+        : sourceMarkdownToEditorDoc(original).doc.eq(comparable);
     if (!originalFaithful || !canonicalFaithful) {
       issues.push({ kind: 'lossy_roundtrip', name: '部分结构', text: markdown });
     }

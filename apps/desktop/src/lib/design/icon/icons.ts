@@ -203,6 +203,24 @@ export const ICONS = {
   'math-block': {
     paths: ['M4 5h16v14H4Z', 'M16 9H8l4 3-4 3h8'],
   },
+  'align-left': { paths: ['M4 6h16M4 10h10M4 14h16M4 18h10'] },
+  'align-center': { paths: ['M4 6h16M7 10h10M4 14h16M7 18h10'] },
+  'align-right': { paths: ['M4 6h16M10 10h10M4 14h16M10 18h10'] },
+  'table-align': {
+    paths: [
+      'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z',
+      'M8 8h.01M12 8h.01M16 8h.01M8 12h.01M12 12h.01M16 12h.01M8 16h.01M12 16h.01M16 16h.01',
+    ],
+  },
+  'table-left-top': { paths: ['M4 4h16v16H4Z', 'M7 8h6M7 11.5h5'] },
+  'table-center-top': { paths: ['M4 4h16v16H4Z', 'M9 8h6M10 11.5h4'] },
+  'table-right-top': { paths: ['M4 4h16v16H4Z', 'M11 8h6M12 11.5h5'] },
+  'table-left-middle': { paths: ['M4 4h16v16H4Z', 'M7 10.5h6M7 14h5'] },
+  'table-center-middle': { paths: ['M4 4h16v16H4Z', 'M9 10.5h6M10 14h4'] },
+  'table-right-middle': { paths: ['M4 4h16v16H4Z', 'M11 10.5h6M12 14h5'] },
+  'table-left-bottom': { paths: ['M4 4h16v16H4Z', 'M7 13h6M7 16.5h5'] },
+  'table-center-bottom': { paths: ['M4 4h16v16H4Z', 'M9 13h6M10 16.5h4'] },
+  'table-right-bottom': { paths: ['M4 4h16v16H4Z', 'M11 13h6M12 16.5h5'] },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
 } as const satisfies Record<string, IconDefinition>;
 

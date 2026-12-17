@@ -36,6 +36,7 @@ import { indentBlock, outdentBlock } from './indent';
 import { toggleBold, toggleItalic, toggleStrike, toggleLink } from './marks';
 import { insertHardBreak } from './hardBreak';
 import { toggleTaskChecked } from './task';
+import { setTableValignCommand, setTextAlignmentCommand } from './align';
 
 /** Try each command in order; the first that returns true wins. */
 function first(cmds: Command[]): Command {
@@ -70,6 +71,12 @@ export const REQUIRED_KEYMAP_KEYS = [
   'Mod-[',
   'Mod-]',
   'Mod-Enter',
+  'Mod-Shift-L',
+  'Mod-Shift-E',
+  'Mod-Shift-R',
+  'Mod-Alt-Shift-T',
+  'Mod-Alt-Shift-M',
+  'Mod-Alt-Shift-B',
 ] as const;
 
 /** Host hooks the keymap needs; omitted in pure command tests. */
@@ -109,6 +116,19 @@ export function buildKeymap(
     'Mod-]': indentBlock(schema),
     'Mod-Enter': toggleTaskChecked(schema),
     'Shift-Enter': insertHardBreak(schema),
+    // Alignment: left / center / right for body text (inside a table cell the
+    // same keys set the cell's horizontal alignment and keep its vertical one).
+    // Letter names are uppercase because Shift is held: prosemirror-keymap
+    // matches the shifted character (event.key) when the Shift prefix is used.
+    'Mod-Shift-L': setTextAlignmentCommand('left'),
+    'Mod-Shift-E': setTextAlignmentCommand('center'),
+    'Mod-Shift-R': setTextAlignmentCommand('right'),
+    // Table cell vertical alignment: Top / Middle / Bottom (table cells only).
+    // Mod-Alt-Shift-t would never match in a browser: the event key is the
+    // uppercase 'T' and the Windows Ctrl+Alt AltGr guard disables fallback.
+    'Mod-Alt-Shift-T': setTableValignCommand('top'),
+    'Mod-Alt-Shift-M': setTableValignCommand('middle'),
+    'Mod-Alt-Shift-B': setTableValignCommand('bottom'),
     'Mod-z': undo,
     'Mod-Shift-z': redo,
     'Mod-y': redo,

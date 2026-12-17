@@ -52,6 +52,14 @@
   opacity: 0.75;
 }
 
+/* Optical vertical centring inside the 24px pill: the line box centres the
+   14px icon geometrically, but the UI font's glyph ink sits slightly lower
+   than the line-box centre, so the folder icon ink is nudged down to match
+   the label's optical centre (measured in the real app — see DESIGN.md). */
+.editor-folder-trigger > svg {
+  transform: translateY(1px);
+}
+
 .editor-folder-trigger-label {
   min-width: 0;
   overflow: hidden;
@@ -63,6 +71,8 @@
   display: inline-flex;
   flex: none;
   align-items: center;
+  /* The small chevron ink sits ~1px above the label glyphs without nudging. */
+  transform: translateY(1px);
   transition: transform var(--duration-fast) var(--ease-standard);
 }
 
@@ -71,7 +81,7 @@
 }
 
 .editor-folder-trigger-chevron.open {
-  transform: rotate(180deg);
+  transform: translateY(1px) rotate(180deg);
 }
 
 .editor-folder-panel {
@@ -182,6 +192,7 @@
 .editor-folder-option svg {
   flex: none;
   color: var(--color-text-muted);
+  transform: translateY(1px);
 }
 
 .editor-folder-option-label {

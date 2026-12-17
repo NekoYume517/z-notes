@@ -12,7 +12,13 @@ import type { EditorState, Selection } from 'prosemirror-state';
 import type { IconName } from '../../design/icon/icons';
 import { editorSchema } from './schema';
 import { indentUnavailableReason, outdentUnavailableReason } from './commands/indent';
+import { alignUnavailableReason } from './commands/align';
 import { TABLE_COMMANDS, type TableCommandId } from './tableCommands';
+import {
+  TABLE_ALIGN_OPTIONS,
+  type AlignCommandId,
+  type TableAlignCommandId,
+} from './alignment';
 import {
   CALLOUT_TYPE_OPTIONS,
   normalizeCalloutType,
@@ -40,6 +46,7 @@ export type EditorContextCommand =
   | 'math-inline'
   | 'math-block'
   | CalloutTypeCommand
+  | AlignCommandId
   | 'ordered'
   | 'bullet'
   | 'task'
@@ -51,14 +58,19 @@ export type EditorContextCommand =
   | 'attachment';
 
 /** Any action the menu can dispatch (editor commands + table structure). */
-export type EditorContextMenuCommand = EditorContextCommand | TableCommandId;
+export type EditorContextMenuCommand =
+  | EditorContextCommand
+  | TableCommandId
+  | TableAlignCommandId;
 
 export type EditorContextMenuGroupId =
   | 'callout'
   | 'table'
+  | 'table-align'
   | 'edit'
   | 'heading'
   | 'mark'
+  | 'align'
   | 'block'
   | 'list'
   | 'insert';
@@ -66,9 +78,10 @@ export type EditorContextMenuGroupId =
 /**
  * How a group is laid out: `row` is a horizontal strip of icon-only buttons
  * (with hover tooltips), `list` is a vertical stack of full menu rows showing
- * icon + label + shortcut.
+ * icon + label + shortcut, and `grid` is a 3-column grid of icon buttons (the
+ * nine table-cell alignments).
  */
-export type EditorContextMenuLayout = 'row' | 'list';
+export type EditorContextMenuLayout = 'row' | 'list' | 'grid';
 
 /** One rendered menu row. */
 export interface EditorContextMenuItem {
@@ -130,6 +143,27 @@ function buildTableGroup(): EditorContextMenuGroup {
   };
 }
 
+/** 3×3 grid shown when right-clicking inside a table: nine cell alignments. */
+function buildTableAlignGroup(
+  active: Readonly<Record<string, boolean>>,
+): EditorContextMenuGroup {
+  return {
+    id: 'table-align',
+    label: '表格对齐',
+    layout: 'grid',
+    items: TABLE_ALIGN_OPTIONS.map((option) => ({
+      id: option.id,
+      label: option.label,
+      title: option.title,
+      icon: option.icon,
+      checkable: true,
+      checked:
+        active[`align-${option.align}`] === true &&
+        active[`valign-${option.valign}`] === true,
+    })),
+  };
+}
+
 /** Top row shown when right-clicking inside a callout: quick type switch. */
 function buildCalloutGroup(type: string): EditorContextMenuGroup {
   const current = normalizeCalloutType(type);
@@ -158,7 +192,7 @@ export function calloutTypeFromCommand(id: string): CalloutType | null {
 }
 
 const MENU_GROUPS: readonly {
-  id: Exclude<EditorContextMenuGroupId, 'table'>;
+  id: Exclude<EditorContextMenuGroupId, 'table' | 'table-align'>;
   label: string;
   layout: EditorContextMenuLayout;
   items: readonly MenuItemDefinition[];
@@ -191,6 +225,16 @@ const MENU_GROUPS: readonly {
       { id: 'italic', label: '斜体', icon: 'italic', shortcut: 'Ctrl+I', activeKey: 'italic' },
       { id: 'strike', label: '删除线', icon: 'strike', shortcut: 'Ctrl+U', activeKey: 'strike' },
       { id: 'code', label: '行内代码', icon: 'inlinecode', activeKey: 'code' },
+    ],
+  },
+  {
+    id: 'align',
+    label: '对齐',
+    layout: 'row',
+    items: [
+      { id: 'align-left', label: '左对齐', icon: 'align-left', shortcut: 'Ctrl+Shift+L', activeKey: 'align-left' },
+      { id: 'align-center', label: '居中', icon: 'align-center', shortcut: 'Ctrl+Shift+E', activeKey: 'align-center' },
+      { id: 'align-right', label: '右对齐', icon: 'align-right', shortcut: 'Ctrl+Shift+R', activeKey: 'align-right' },
     ],
   },
   {
@@ -257,8 +301,11 @@ export function buildEditorContextMenu(
   }
   if (options.inTable) {
     groups.push(buildTableGroup());
+    groups.push(buildTableAlignGroup(active));
   }
   for (const group of MENU_GROUPS) {
+    // Inside a table the 3×3 cell-alignment grid replaces the 3-row text alignment.
+    if (options.inTable && group.id === 'align') continue;
     groups.push({
       id: group.id,
       label: group.label,
@@ -313,6 +360,12 @@ export function contextMenuDisabledForSelection(
   if (indentReason) disabled.indent = indentReason;
   const outdentReason = outdentUnavailableReason(state, editorSchema);
   if (outdentReason) disabled.outdent = outdentReason;
+  const alignReason = alignUnavailableReason(state);
+  if (alignReason) {
+    disabled['align-left'] = alignReason;
+    disabled['align-center'] = alignReason;
+    disabled['align-right'] = alignReason;
+  }
   return disabled;
 }
 
@@ -381,6 +434,15 @@ function buildVisualRows(
     if (group.layout === 'row') {
       const cells = group.items.map((item) => ({ flatIndex: flatIndex++, item }));
       if (cells.length > 0) rows.push({ cells });
+    } else if (group.layout === 'grid') {
+      // The 3-column grid is navigated like stacked rows of three cells, so
+      // Up/Down keep the column and Left/Right walk inside each grid row.
+      for (let start = 0; start < group.items.length; start += 3) {
+        const cells = group.items
+          .slice(start, start + 3)
+          .map((item) => ({ flatIndex: flatIndex++, item }));
+        if (cells.length > 0) rows.push({ cells });
+      }
     } else {
       for (const item of group.items) {
         rows.push({ cells: [{ flatIndex: flatIndex++, item }] });
@@ -527,12 +589,13 @@ export const EDITOR_CONTEXT_MENU_WIDTH = 250;
 /**
  * Fallback menu height before layout (and in jsdom).
  *
- * Tallest case (inside a table): table row 32 + edit list 2 × 30 + 1px gap +
- * heading row 32 + mark row 32 + block list 2 × 30 + 1px + list row 32 +
- * insert list 4 × 30 + 3 × 1 = 373px content, plus six 7px dividers (42),
- * 12px padding and 2px borders = 429px, rounded up to 430px.
+ * Tallest case (inside a table): callout row 32 + table row 32 + 3×3 alignment
+ * grid (3 × 32 + 2 × 2 = 100) + edit list 2 × 30 + 1 = 61 + heading row 32 +
+ * mark row 32 + block list 4 × 30 + 3 = 123 + list row 32 + insert list
+ * 6 × 30 + 5 = 185 = 629px content, plus eight 7px dividers (56), 12px padding
+ * and 2px borders = 699px, rounded up to 700px.
  */
-export const EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT = 430;
+export const EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT = 700;
 
 /** Fallback tooltip size before layout (and in jsdom). */
 export const EDITOR_CONTEXT_MENU_TOOLTIP_WIDTH = 80;

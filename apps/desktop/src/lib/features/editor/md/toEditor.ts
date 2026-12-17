@@ -55,6 +55,7 @@
 import type { Attrs, Mark, Node as PMNode, Schema } from 'prosemirror-model';
 
 import { editorSchema } from '../schema';
+import { splitIsolatedParagraph } from '../attachmentLayout';
 import { parseTableSidecar, type TableLayout } from '../tableLayout';
 import { bulletListToEditor, isTaskList, parseGfmTable, tableToGfm, taskListToMd, type SourceIssue } from '../source/convert';
 import {
@@ -220,86 +221,12 @@ function filenameOf(href: string): string {
 }
 
 /**
- * Remove line breaks and surrounding whitespace from a run of inline nodes
- * that sat next to an attachment before it was split onto its own line. The
- * original text keeps its marks and wording; only the boundary whitespace
- * (for example the soft-break newline between two attachment links) goes.
- */
-function trimAttachmentRun(run: PMNode[], schema: Schema): void {
-  const trimStart = (): void => {
-    while (run.length > 0) {
-      const first = run[0];
-      if (first.type.name === 'hard_break') {
-        run.shift();
-        continue;
-      }
-      if (first.isText) {
-        const text = first.text ?? '';
-        const trimmed = text.replace(/^\s+/, '');
-        if (trimmed.length === 0) {
-          run.shift();
-          continue;
-        }
-        if (trimmed !== text) run[0] = schema.text(trimmed, first.marks);
-      }
-      return;
-    }
-  };
-  const trimEnd = (): void => {
-    while (run.length > 0) {
-      const last = run[run.length - 1];
-      if (last.type.name === 'hard_break') {
-        run.pop();
-        continue;
-      }
-      if (last.isText) {
-        const text = last.text ?? '';
-        const trimmed = text.replace(/\s+$/, '');
-        if (trimmed.length === 0) {
-          run.pop();
-          continue;
-        }
-        if (trimmed !== text) run[run.length - 1] = schema.text(trimmed, last.marks);
-      }
-      return;
-    }
-  };
-  trimStart();
-  trimEnd();
-}
-
-/**
- * Split an editor paragraph so every attachment card occupies its own
- * paragraph ("one file, one line"). Text or other inline content before,
- * between and after attachments becomes ordinary paragraphs with the same
- * content and marks; boundary line breaks/whitespace are removed so the
- * preceding line's formatting is untouched.
+ * Split an editor paragraph so every attachment card and image occupies its
+ * own paragraph ("one file / image, one line"). Kept exported for existing
+ * callers/tests; the shared implementation lives in `../attachmentLayout`.
  */
 export function splitAttachmentParagraph(schema: Schema, paragraph: PMNode): PMNode[] {
-  if (paragraph.type.name !== 'paragraph') return [paragraph];
-  let hasAttachment = false;
-  paragraph.forEach((child) => {
-    if (child.type.name === 'attachment') hasAttachment = true;
-  });
-  if (!hasAttachment) return [paragraph];
-
-  const blocks: PMNode[] = [];
-  let run: PMNode[] = [];
-  const flushRun = (): void => {
-    trimAttachmentRun(run, schema);
-    if (run.length > 0) blocks.push(schema.nodes.paragraph.create(null, run));
-    run = [];
-  };
-  paragraph.forEach((child) => {
-    if (child.type.name === 'attachment') {
-      flushRun();
-      blocks.push(schema.nodes.paragraph.create(null, [child]));
-    } else {
-      run.push(child);
-    }
-  });
-  flushRun();
-  return blocks.length > 0 ? blocks : [schema.nodes.paragraph.create()];
+  return splitIsolatedParagraph(schema, paragraph);
 }
 
 /**
@@ -438,6 +365,18 @@ function convertChildren(ctx: ConversionContext, source: PMNode): PMNode[] {
   source.forEach((child) => children.push(child));
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i];
+    // The auto-added trailing blank line (editor-only placeholder marker) is
+    // never written to Markdown, so notes keep their exact saved bytes.
+    if (
+      ctx.target === mdSchema &&
+      source.type.name === 'doc' &&
+      i === children.length - 1 &&
+      child.type.name === 'paragraph' &&
+      child.childCount === 0 &&
+      child.attrs.placeholder === true
+    ) {
+      continue;
+    }
     if (ctx.target === editorSchema && child.type.name === 'raw_block') {
       // A GFM table followed by our layout sidecar comment (an md html_block)
       // becomes one table node carrying the widths/heights.

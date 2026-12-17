@@ -30,11 +30,34 @@ import { dimensionAttr, parseDimensionAttr } from './tableLayout';
 /* Helpers                                                                     */
 /* -------------------------------------------------------------------------- */
 
-function tableAlignment(align: unknown): Record<string, string> {
+function tableAlignment(align: unknown, valign: unknown): Record<string, string> {
+  const decls: string[] = [];
   if (align === 'left' || align === 'center' || align === 'right') {
-    return { style: `text-align: ${align}` };
+    decls.push(`text-align: ${align}`);
+  }
+  if (valign === 'top' || valign === 'bottom' || valign === 'middle') {
+    decls.push(`vertical-align: ${valign}`);
+  }
+  return decls.length > 0 ? { style: decls.join('; ') } : {};
+}
+
+/**
+ * Paragraph / heading alignment attributes: only non-default alignment adds
+ * an inline style + `data-align` marker (keeps unaligned DOM unchanged and
+ * lets CSS (first-line indent) opt out for centered/right blocks).
+ */
+function textAlignment(align: unknown): Record<string, string> {
+  if (align === 'center' || align === 'right') {
+    return { style: `text-align: ${align}`, 'data-align': align };
   }
   return {};
+}
+
+function textAlignAttrs(dom: HTMLElement): Attrs {
+  const raw = (inlineStyle(dom, 'text-align') || dom.getAttribute('align') || '')
+    .trim()
+    .toLowerCase();
+  return { align: raw === 'center' || raw === 'right' ? raw : null };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -131,7 +154,11 @@ function cellAlignAttrs(dom: HTMLElement): Attrs {
     .trim()
     .toLowerCase();
   const align = raw === 'left' || raw === 'center' || raw === 'right' ? raw : null;
-  return { align };
+  const rawV = (inlineStyle(dom, 'vertical-align') || dom.getAttribute('valign') || '')
+    .trim()
+    .toLowerCase();
+  const valign = rawV === 'top' || rawV === 'bottom' ? rawV : null;
+  return { align, valign };
 }
 
 function taskItemAttrs(dom: HTMLElement): Attrs {
@@ -160,41 +187,48 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   paragraph: {
+    // `placeholder` marks the auto-added trailing empty paragraph that keeps a
+    // blank line at the bottom of the editor; it is never written to Markdown.
+    attrs: { align: { default: null }, placeholder: { default: false } },
     content: 'inline*',
     group: 'block',
-    toDOM: (): DOMOutputSpec => ['p', 0],
+    toDOM: (node): DOMOutputSpec => ['p', textAlignment(node.attrs.align), 0],
     parseDOM: [
-      { tag: 'p' },
+      { tag: 'p', getAttrs: textAlignAttrs },
       // Word wraps every paragraph in `<div>`, but a div that holds real
       // blocks (e.g. Word's `<div class=WordSection1><p>…`) is a transparent
       // container: rejecting the rule lets the parser unwrap its children.
       {
         tag: 'div',
         getAttrs: (dom: HTMLElement) =>
-          dom.querySelector(BLOCK_CHILD_SELECTOR) !== null ? false : null,
+          dom.querySelector(BLOCK_CHILD_SELECTOR) !== null ? false : textAlignAttrs(dom),
       },
     ],
   },
 
   heading: {
-    attrs: { level: { default: 1 } },
+    attrs: { level: { default: 1 }, align: { default: null } },
     content: 'inline*',
     group: 'block',
     defining: true,
-    toDOM: (node): DOMOutputSpec => [`h${Number(node.attrs.level) || 1}`, 0],
+    toDOM: (node): DOMOutputSpec => [
+      `h${Number(node.attrs.level) || 1}`,
+      textAlignment(node.attrs.align),
+      0,
+    ],
     parseDOM: [
-      { tag: 'h1', getAttrs: () => ({ level: 1 }) },
-      { tag: 'h2', getAttrs: () => ({ level: 2 }) },
-      { tag: 'h3', getAttrs: () => ({ level: 3 }) },
-      { tag: 'h4', getAttrs: () => ({ level: 4 }) },
-      { tag: 'h5', getAttrs: () => ({ level: 5 }) },
-      { tag: 'h6', getAttrs: () => ({ level: 6 }) },
+      { tag: 'h1', getAttrs: (dom: HTMLElement) => ({ level: 1, ...textAlignAttrs(dom) }) },
+      { tag: 'h2', getAttrs: (dom: HTMLElement) => ({ level: 2, ...textAlignAttrs(dom) }) },
+      { tag: 'h3', getAttrs: (dom: HTMLElement) => ({ level: 3, ...textAlignAttrs(dom) }) },
+      { tag: 'h4', getAttrs: (dom: HTMLElement) => ({ level: 4, ...textAlignAttrs(dom) }) },
+      { tag: 'h5', getAttrs: (dom: HTMLElement) => ({ level: 5, ...textAlignAttrs(dom) }) },
+      { tag: 'h6', getAttrs: (dom: HTMLElement) => ({ level: 6, ...textAlignAttrs(dom) }) },
       {
         tag: 'p',
         priority: 60,
         getAttrs: (dom: HTMLElement) => {
           const level = headingLevelFromWord(dom);
-          return level === null ? false : { level };
+          return level === null ? false : { level, ...textAlignAttrs(dom) };
         },
       },
     ],
@@ -490,18 +524,26 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   table_header: {
-    attrs: { align: { default: null } },
+    attrs: { align: { default: null }, valign: { default: null } },
     content: 'block+',
     defining: true,
-    toDOM: (node): DOMOutputSpec => ['th', tableAlignment(node.attrs.align), 0],
+    toDOM: (node): DOMOutputSpec => [
+      'th',
+      tableAlignment(node.attrs.align, node.attrs.valign),
+      0,
+    ],
     parseDOM: [{ tag: 'th', getAttrs: cellAlignAttrs }],
   },
 
   table_cell: {
-    attrs: { align: { default: null } },
+    attrs: { align: { default: null }, valign: { default: null } },
     content: 'block+',
     defining: true,
-    toDOM: (node): DOMOutputSpec => ['td', tableAlignment(node.attrs.align), 0],
+    toDOM: (node): DOMOutputSpec => [
+      'td',
+      tableAlignment(node.attrs.align, node.attrs.valign),
+      0,
+    ],
     parseDOM: [{ tag: 'td', getAttrs: cellAlignAttrs }],
   },
 

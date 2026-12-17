@@ -16,6 +16,7 @@ import type { NodeType, Schema } from 'prosemirror-model';
 import type { Command, EditorState, Transaction } from 'prosemirror-state';
 import { TextSelection } from 'prosemirror-state';
 import { liftListItem, sinkListItem } from 'prosemirror-schema-list';
+import { withMotionKind } from '../motionMeta';
 
 function itemTypes(schema: Schema): NodeType[] {
   return [schema.nodes.list_item, schema.nodes.task_item];
@@ -86,19 +87,21 @@ function sinkItem(itemType: NodeType): Command {
 /** Increase list nesting by one level (only available inside lists). */
 export function indentBlock(schema: Schema): Command {
   const [listItem, taskItem] = itemTypes(schema);
-  return (state, dispatch, view) => {
+  const command: Command = (state, dispatch, view) => {
     if (sinkItem(listItem)(state, dispatch, view)) return true;
     return sinkItem(taskItem)(state, dispatch, view);
   };
+  return withMotionKind(command, 'indent');
 }
 
 /** Decrease list nesting by one level (only available inside lists). */
 export function outdentBlock(schema: Schema): Command {
   const [listItem, taskItem] = itemTypes(schema);
-  return (state, dispatch, view) => {
+  const command: Command = (state, dispatch, view) => {
     if (liftListItem(listItem)(state, dispatch, view)) return true;
     return liftListItem(taskItem)(state, dispatch, view);
   };
+  return withMotionKind(command, 'indent');
 }
 
 /** Why indent is unavailable right now, or null when it can run. */

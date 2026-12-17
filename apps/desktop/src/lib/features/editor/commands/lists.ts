@@ -11,6 +11,7 @@
 import { liftListItem, sinkListItem, wrapInList } from 'prosemirror-schema-list';
 import type { NodeType, Schema } from 'prosemirror-model';
 import type { Command, EditorState } from 'prosemirror-state';
+import { withMotionKind } from '../motionMeta';
 
 /** Whether the selection starts or ends inside a node of `type`. */
 function selectionInside(state: EditorState, type: NodeType): boolean {
@@ -25,12 +26,13 @@ function selectionInside(state: EditorState, type: NodeType): boolean {
 
 /** Toggle a list kind: lift out of the same list, otherwise wrap. */
 function toggleList(listType: NodeType, itemType: NodeType): Command {
-  return (state, dispatch, view) => {
+  const command: Command = (state, dispatch, view) => {
     if (selectionInside(state, listType)) {
       return liftListItem(itemType)(state, dispatch, view);
     }
     return wrapInList(listType)(state, dispatch, view);
   };
+  return withMotionKind(command, 'list');
 }
 
 export function toggleBulletList(schema: Schema): Command {

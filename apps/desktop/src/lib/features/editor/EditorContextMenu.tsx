@@ -107,7 +107,10 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
   }, [active]);
 
   useLayoutEffect(() => {
-    if (tooltipIndex === null || layouts[tooltipIndex] !== 'row') {
+    if (
+      tooltipIndex === null ||
+      (layouts[tooltipIndex] !== 'row' && layouts[tooltipIndex] !== 'grid')
+    ) {
       setTooltipPosition(null);
       return;
     }
@@ -151,7 +154,9 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
         setActive(next);
         // Icon rows explain themselves with a bubble; list rows already show
         // their label next to the icon.
-        setTooltipIndex(layouts[next] === 'row' ? next : null);
+        setTooltipIndex(
+          layouts[next] === 'row' || layouts[next] === 'grid' ? next : null,
+        );
       }
       return;
     }
@@ -169,7 +174,9 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
   }
 
   const tooltipItem =
-    tooltipIndex !== null && layouts[tooltipIndex] === 'row' ? items[tooltipIndex] : undefined;
+    tooltipIndex !== null && (layouts[tooltipIndex] === 'row' || layouts[tooltipIndex] === 'grid')
+      ? items[tooltipIndex]
+      : undefined;
   let flatIndex = -1;
   return (
     <>
@@ -198,7 +205,7 @@ export default function EditorContextMenu({ x, y, groups, oncommand, onclose }: 
                 const index = flatIndex;
                 const checked = item.checked === true;
                 const tooltipText = contextMenuItemTooltip(item);
-                if (group.layout === 'row') {
+                if (group.layout === 'row' || group.layout === 'grid') {
                   const calloutType = calloutTypeFromCommand(item.id);
                   return (
                     <span

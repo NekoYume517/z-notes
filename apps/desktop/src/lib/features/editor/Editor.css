@@ -470,6 +470,13 @@
     text-indent: 2em;
   }
 
+/* Centered / right-aligned paragraphs must not keep a first-line indent: the
+   display-only indent is a left-aligned-paragraph feature. */
+.znote-editor.first-line-indent .znote-surface > p[data-align='center'],
+.znote-editor.first-line-indent .znote-surface > p[data-align='right'] {
+    text-indent: 0;
+  }
+
 /* Attachment-only paragraphs: the card owns its own line box and the shared
    12px top-level rhythm, so collapse the paragraph strut (ProseMirror's
    trailing break would otherwise add an empty line below the card) and never
@@ -479,6 +486,19 @@
   }
 
 .znote-editor.first-line-indent .znote-surface > p:has(> .znote-attachment) {
+    text-indent: 0;
+  }
+
+/* Image-only paragraphs follow the same rule: the image owns its own line box
+   and the shared 12px block rhythm, so collapse the paragraph strut and never
+   inherit the display-only first-line indent. */
+.znote-surface > p:has(> .znote-image),
+.znote-surface > p:has(> img) {
+    line-height: 0;
+  }
+
+.znote-editor.first-line-indent .znote-surface > p:has(> .znote-image),
+.znote-editor.first-line-indent .znote-surface > p:has(> img) {
     text-indent: 0;
   }
 
@@ -615,6 +635,7 @@
     padding: var(--space-1) var(--space-2);
     border: var(--border-width) solid var(--color-border);
     text-align: left;
+    vertical-align: middle;
     overflow-wrap: anywhere;
   }
 
@@ -754,6 +775,10 @@
     display: inline-flex;
     max-width: 100%;
     vertical-align: middle;
+    /* The paragraph collapses its own strut (line-height: 0) so the image
+       owns the line box; the image wrapper keeps normal text metrics for the
+       missing/failed-image fallback labels. */
+    line-height: var(--line-normal);
   }
 
   /* Without a stored width a large photo gets a comfortable cap instead of

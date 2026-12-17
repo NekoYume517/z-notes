@@ -15,6 +15,7 @@
  * and commands.
  */
 import type { IconName } from '../../design/icon/icons';
+import type { Node as PMNode, ResolvedPos } from 'prosemirror-model';
 import {
   Plugin,
   PluginKey,
@@ -24,6 +25,19 @@ import {
 import type { EditorView } from 'prosemirror-view';
 
 import { buildBlockTransform, type BlockTarget } from './blockTransform';
+import { findTableContext } from './commands/table';
+import { markStructuralMotion } from './motionMeta';
+import {
+  TABLE_ALIGN_OPTIONS,
+  TEXT_ALIGN_OPTIONS,
+  normalizeCellAlign,
+  normalizeTextAlign,
+  normalizeValign,
+  type AlignCommandId,
+  type TableAlignCommandId,
+  type TableValign,
+  type TextAlign,
+} from './alignment';
 
 /** Identity of a slash-menu command. */
 export type SlashItemId =
@@ -42,7 +56,9 @@ export type SlashItemId =
   | 'table'
   | 'hr'
   | 'link'
-  | 'attachment';
+  | 'attachment'
+  | AlignCommandId
+  | TableAlignCommandId;
 
 /** One menu entry. */
 export interface SlashItem {
@@ -53,15 +69,20 @@ export interface SlashItem {
   icon: IconName;
   /**
    * A block target reshapes the paragraph; `link` / `attachment` hand off to the
-   * host (its dialog / file picker) instead.
+   * host (its dialog / file picker); `align` removes the `/query` and aligns the
+   * current paragraph/heading or table cell.
    */
-  kind: 'block' | 'link' | 'attachment';
+  kind: 'block' | 'link' | 'attachment' | 'align';
   /** Present only for `kind === 'block'`. */
   target?: BlockTarget;
+  /** Present only for `kind === 'align'` text alignment entries. */
+  textAlign?: TextAlign;
+  /** Present only for `kind === 'align'` table-cell alignment entries. */
+  tableAlign?: { align: TextAlign; valign: TableValign };
 }
 
-/** The menu, in display order. */
-export const SLASH_ITEMS: readonly SlashItem[] = [
+/** Base block/host entries, in display order (before alignment entries). */
+const BASE_SLASH_ITEMS: readonly SlashItem[] = [
   { id: 'h1', label: '标题 1', keywords: ['h1', 'heading', 'title', 'biaoti'], icon: 'h1', kind: 'block', target: 'h1' },
   { id: 'h2', label: '标题 2', keywords: ['h2', 'heading', 'title', 'biaoti'], icon: 'h2', kind: 'block', target: 'h2' },
   { id: 'h3', label: '标题 3', keywords: ['h3', 'heading', 'title', 'biaoti'], icon: 'h3', kind: 'block', target: 'h3' },
@@ -79,6 +100,76 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
   { id: 'link', label: '链接', keywords: ['link', 'url', 'lianjie'], icon: 'link', kind: 'link' },
   { id: 'attachment', label: '附件', keywords: ['attachment', 'file', 'upload', 'fujian'], icon: 'attachment', kind: 'attachment' },
 ];
+
+/** Slash entries for body-text alignment (3 options, used outside tables). */
+export const TEXT_ALIGN_SLASH_ITEMS: readonly SlashItem[] = TEXT_ALIGN_OPTIONS.map((option) => ({
+  id: option.id,
+  label: option.align === 'left' ? '左对齐' : option.align === 'center' ? '居中' : '右对齐',
+  keywords: [
+    'align',
+    'alignment',
+    'duiqi',
+    option.align,
+    option.align === 'left' ? 'zuoduiqi' : option.align === 'center' ? 'juzhong' : 'youduiqi',
+    option.label,
+    '对齐',
+    '段落对齐',
+  ],
+  icon: option.icon,
+  kind: 'align',
+  textAlign: option.align,
+}));
+
+/** Slash entries for table-cell alignment (9 options, used inside a table). */
+export const TABLE_ALIGN_SLASH_ITEMS: readonly SlashItem[] = TABLE_ALIGN_OPTIONS.map((option) => ({
+  id: option.id,
+  label: option.label,
+  keywords: [
+    'align',
+    'alignment',
+    'table',
+    'cell',
+    'biaoge',
+    'duiqi',
+    '对齐',
+    '表格对齐',
+    option.align,
+    option.valign,
+    option.label,
+    option.title,
+  ],
+  icon: option.icon,
+  kind: 'align',
+  tableAlign: { align: option.align, valign: option.valign },
+}));
+
+// Insert the alignment entries before the two host entries (link /
+// attachment). `SLASH_ITEMS` is the non-table menu; inside a table cell the
+// menu swaps the 3 text alignments for the 9 cell alignments.
+const HOST_TAIL = [{ id: 'link' as const }, { id: 'attachment' as const }];
+const BASE_ITEMS: readonly SlashItem[] = BASE_SLASH_ITEMS.filter(
+  (item) => item.id !== 'link' && item.id !== 'attachment',
+);
+const HOST_ITEMS: readonly SlashItem[] = BASE_SLASH_ITEMS.filter((item) =>
+  HOST_TAIL.some((tail) => tail.id === item.id),
+);
+
+/** The non-table menu, in display order (base + 3 text alignments). */
+export const SLASH_ITEMS: readonly SlashItem[] = [
+  ...BASE_ITEMS,
+  ...TEXT_ALIGN_SLASH_ITEMS,
+  ...HOST_ITEMS,
+];
+
+/** All slash entries for the table-cell menu (base + 9 cell alignments). */
+export const TABLE_SLASH_ITEMS: readonly SlashItem[] = [
+  ...BASE_ITEMS,
+  ...TABLE_ALIGN_SLASH_ITEMS,
+  ...HOST_ITEMS,
+];
+
+/** Every slash entry regardless of context (for id lookups). */
+const EVERY_SLASH_ITEM: readonly SlashItem[] = [...SLASH_ITEMS, ...TABLE_ALIGN_SLASH_ITEMS];
 
 /** The open `/query` fragment around the caret, in absolute doc positions. */
 export interface SlashTarget {
@@ -123,11 +214,26 @@ export function slashTargetAt(state: EditorState): SlashTarget | null {
   return { from: $from.start(), to: $from.pos, query };
 }
 
+/** Context that decides which alignment entries the slash menu offers. */
+export interface SlashFilterContext {
+  /** True when the caret is inside a table cell (offers the 9 cell alignments). */
+  inTable?: boolean;
+}
+
+/** All entries available in the given editing context. */
+export function slashItemsFor(context: SlashFilterContext = {}): readonly SlashItem[] {
+  return context.inTable === true ? TABLE_SLASH_ITEMS : SLASH_ITEMS;
+}
+
 /** Filter menu entries by a query (case-insensitive substring of label or keywords). */
-export function filterSlashItems(query: string): readonly SlashItem[] {
+export function filterSlashItems(
+  query: string,
+  context: SlashFilterContext = {},
+): readonly SlashItem[] {
+  const source = slashItemsFor(context);
   const needle = query.trim().toLowerCase();
-  if (needle.length === 0) return SLASH_ITEMS;
-  return SLASH_ITEMS.filter(
+  if (needle.length === 0) return source;
+  return source.filter(
     (item) =>
       item.label.toLowerCase().includes(needle) ||
       item.id.includes(needle) ||
@@ -143,11 +249,24 @@ export interface SlashHostHooks {
   onAttachment?: () => void;
 }
 
+/** The table cell / header containing the selection start, if any. */
+function enclosingCell($from: ResolvedPos): { pos: number; node: PMNode } | null {
+  for (let depth = $from.depth; depth >= 1; depth -= 1) {
+    const node = $from.node(depth);
+    if (node.type.name === 'table_cell' || node.type.name === 'table_header') {
+      return { pos: $from.before(depth), node };
+    }
+  }
+  return null;
+}
+
 /**
  * Remove the `/query` fragment and run one menu entry.
  *
- * Block entries reshape the paragraph in a single transaction; link / attachment
- * remove the fragment, then hand off to the host. Returns whether it ran.
+ * Block entries reshape the paragraph in a single transaction; alignment
+ * entries drop the fragment and set the block's or cell's alignment attrs;
+ * link / attachment remove the fragment, then hand off to the host. Returns
+ * whether it ran.
  */
 export function applySlashItem(
   id: SlashItemId,
@@ -157,7 +276,7 @@ export function applySlashItem(
 ): boolean {
   const target = slashTargetAt(state);
   if (!target) return false;
-  const item = SLASH_ITEMS.find((entry) => entry.id === id);
+  const item = EVERY_SLASH_ITEM.find((entry) => entry.id === id);
   if (!item) return false;
 
   if (item.kind === 'block' && item.target) {
@@ -165,6 +284,46 @@ export function applySlashItem(
     if (!tr) return false;
     dispatch(tr);
     return true;
+  }
+
+  if (item.kind === 'align') {
+    const $from = state.selection.$from;
+    const tr = state.tr.delete(target.from, target.to);
+    if (item.tableAlign) {
+      const cell = enclosingCell($from);
+      if (!cell) return false;
+      tr.setNodeMarkup(cell.pos, undefined, {
+        ...cell.node.attrs,
+        align: normalizeCellAlign(item.tableAlign.align),
+        valign: normalizeValign(item.tableAlign.valign),
+      });
+      dispatch(tr);
+      return true;
+    }
+    if (item.textAlign) {
+      const cell = enclosingCell($from);
+      if (cell) {
+        // A text-align entry used from a table cell aligns the cell
+        // horizontally and keeps its vertical alignment.
+        tr.setNodeMarkup(cell.pos, undefined, {
+          ...cell.node.attrs,
+          align: normalizeCellAlign(item.textAlign),
+        });
+        markStructuralMotion(tr, 'align');
+        dispatch(tr);
+        return true;
+      }
+      const parent = $from.parent;
+      if (parent.type.name !== 'paragraph' && parent.type.name !== 'heading') return false;
+      tr.setNodeMarkup($from.before($from.depth), undefined, {
+        ...parent.attrs,
+        align: normalizeTextAlign(item.textAlign),
+      });
+      markStructuralMotion(tr, 'align');
+      dispatch(tr);
+      return true;
+    }
+    return false;
   }
 
   // link / attachment: drop the `/query` then let the host act.
@@ -301,7 +460,9 @@ export function createSlashMenu(options: SlashMenuOptions = {}): SlashMenuContro
         if (prev.suppressed === nextKey) {
           return { target, query: target.query, items: EMPTY_ITEMS, active: 0, suppressed: nextKey };
         }
-        const items = filterSlashItems(target.query);
+        const items = filterSlashItems(target.query, {
+          inTable: findTableContext(next) !== null,
+        });
         return {
           target,
           query: target.query,

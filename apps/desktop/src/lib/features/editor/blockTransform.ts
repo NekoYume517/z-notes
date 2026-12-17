@@ -21,6 +21,7 @@ import {
   DEFAULT_MATH_INLINE_SOURCE,
 } from './mathCompletion';
 import { requestMathEditor } from './mathEditorOpen';
+import { markStructuralMotion, type StructuralMotionKind } from './motionMeta';
 
 /** The block targets an input rule or slash-menu entry can produce. */
 export type BlockTarget =
@@ -246,5 +247,17 @@ export function buildBlockTransform(
     return tr;
   }
   const tr = state.tr.delete(deleteFrom, deleteTo);
-  return shapeEmptyParagraph(tr, deleteFrom - 1, target, schema);
+  const reshaped = shapeEmptyParagraph(tr, deleteFrom - 1, target, schema);
+  if (reshaped) {
+    const motion = motionKindForTarget(target);
+    if (motion) markStructuralMotion(reshaped, motion);
+  }
+  return reshaped;
+}
+
+/** Structural motion for the slash-menu block targets that animate. */
+function motionKindForTarget(target: BlockTarget): StructuralMotionKind | null {
+  if (target === 'h1' || target === 'h2' || target === 'h3') return 'heading';
+  if (target === 'bullet' || target === 'ordered' || target === 'task') return 'list';
+  return null;
 }

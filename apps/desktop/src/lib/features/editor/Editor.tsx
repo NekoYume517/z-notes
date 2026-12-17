@@ -88,6 +88,10 @@ import { detailsBehaviorPlugin } from './nodeviews/details';
 import { mathOpenPlugin } from './mathEditorOpen';
 import { attachmentIsolationPlugin, normalizeAttachmentDoc } from './attachmentLayout';
 import {
+  ensureTrailingEmptyParagraph,
+  trailingParagraphPlugin,
+} from './trailingParagraph';
+import {
   createExternalLinkHrefTransaction,
   externalLinkAt,
   externalLinkRunAtRange,
@@ -105,6 +109,9 @@ import SlashCommandMenu from './SlashCommandMenu';
 import { createSlashMenu, type SlashMenuController, type SlashSuggestionState } from './slashMenu';
 import SelectionToolbar from './SelectionToolbar';
 import EditorContextMenu from './EditorContextMenu';
+import AlignGridPopover, { type AlignAnchor } from './AlignGridPopover';
+import { setTableAlignmentCommand } from './commands/align';
+import type { TableValign, TextAlign } from './alignment';
 import {
   buildEditorContextMenu,
   contextMenuDisabledForSelection,
@@ -144,6 +151,8 @@ import {
   UrlHoverOverlay,
 } from './EditorOverlays';
 import { computeActiveState } from './editorActive';
+import { readStructuralMotion } from './motionMeta';
+import { playStructuralMotion, prepareStructuralMotion } from './structuralMotion';
 import { calloutTypeAtPosition, calloutTypeAtSelection } from './calloutModel';
 import { floatingBarForSelection, runContextMenuCommand, runFloatingCommand } from './editorCommands';
 import {
@@ -436,6 +445,28 @@ function createEditorSession(props: Props, invalidate: () => void) {
   } | null = null;
   let toolbarOverflowOpen = false;
   let toolbarOverflowAnchor: DOMRect | null = null;
+  /** Toolbar 3×3 table-alignment popover anchor (null when closed). */
+  let alignPopoverAnchor: AlignAnchor | null = null;
+  let alignPopoverTrigger: HTMLElement | null = null;
+
+  function openTableAlignPopover(anchor: HTMLElement): void {
+    if (alignPopoverAnchor !== null && alignPopoverTrigger === anchor) {
+      alignPopoverAnchor = null;
+      alignPopoverTrigger = null;
+      publish();
+      return;
+    }
+    const rect = anchor.getBoundingClientRect();
+    alignPopoverAnchor = {
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+    };
+    alignPopoverTrigger = anchor;
+    closeToolbarOverflow();
+    publish();
+  }
 
   function toolbarHostBounds(): ToolbarBounds | null {
     const host = (rootEl?.closest('.editor-column') as HTMLElement | null) ?? rootEl;
@@ -1094,6 +1125,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
       toolbarOverflowOpen = false;
       toolbarOverflowAnchor = null;
     }
+    if (alignPopoverAnchor) {
+      alignPopoverAnchor = null;
+      alignPopoverTrigger = null;
+      publish();
+    }
     if (linkMenu.open) linkController?.close();
     if (tagMenu.open) tagController?.close();
     if (slashMenu.open) slashController?.close();
@@ -1131,6 +1167,38 @@ function createEditorSession(props: Props, invalidate: () => void) {
         editorView.dispatch(editorView.state.tr.setSelection(next));
       } catch {
         // Out-of-range coordinates: keep the selection and still open the menu.
+      }
+    }
+
+    // A right-click in the empty padding of a tall cell can make posAtCoords
+    // snap to a neighbouring cell's text line (or outside the table). When the
+    // pointer is over a cell element, make sure the selection lands in THAT
+    // cell so the table groups and commands target what the user pointed at.
+    if (!insideSelection && event.target instanceof Element) {
+      const cellEl = event.target.closest('td,th');
+      if (cellEl && editorView.dom.contains(cellEl)) {
+        try {
+          const domPos = editorView.posAtDOM(cellEl, 0);
+          const cellStartAt = (pos: number): number | null => {
+            const limit = editorView.state.doc.content.size;
+            const $p = editorView.state.doc.resolve(Math.max(0, Math.min(limit, pos)));
+            for (let depth = $p.depth; depth >= 1; depth -= 1) {
+              const name = $p.node(depth).type.name;
+              if (name === 'table_cell' || name === 'table_header') return $p.before(depth);
+            }
+            return null;
+          };
+          const targetStart = cellStartAt(domPos);
+          const currentStart = cellStartAt(editorView.state.selection.from);
+          if (targetStart !== null && targetStart !== currentStart) {
+            const next = TextSelection.near(editorView.state.doc.resolve(domPos));
+            if (cellStartAt(next.from) === targetStart) {
+              editorView.dispatch(editorView.state.tr.setSelection(next));
+            }
+          }
+        } catch {
+          // Keep the resolved selection when the DOM mapping is unavailable.
+        }
       }
     }
 
@@ -1652,6 +1720,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       getActive: () => active,
       runLink: () => void runLink(),
       pickAttachment,
+      openTableAlign: (anchor) => openTableAlignPopover(anchor),
       comments: collabSession
         ? {
             canAdd: canComment(),
@@ -1909,6 +1978,38 @@ function createEditorSession(props: Props, invalidate: () => void) {
     scrollTargetEl = rootEl?.closest<HTMLElement>('.editor-scroll') ?? mountEl;
     scrollTargetEl.addEventListener('scroll', onSurfaceScroll, { passive: true });
 
+    // Clicking the empty area below the last block puts the caret in the
+    // trailing empty paragraph (ProseMirror's own coordinate mapping can miss
+    // padding-only clicks).
+    const blankHost = scrollTargetEl;
+    const onBlankAreaMouseDown = (event: MouseEvent): void => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const isContainer =
+        target === blankHost ||
+        target === mountEl ||
+        target.classList.contains('editor-body') ||
+        target.classList.contains('editor-scroll') ||
+        target.classList.contains('znote-editor');
+      if (!isContainer) return;
+      const activeView = view;
+      if (!activeView) return;
+      event.preventDefault();
+      const last = activeView.state.doc.lastChild;
+      const end = activeView.state.doc.content.size;
+      let selection = TextSelection.near(activeView.state.doc.resolve(end), -1);
+      if (last && last.type.name === 'paragraph') {
+        const pos = end - last.nodeSize + 1 + last.content.size;
+        selection = TextSelection.create(
+          activeView.state.doc,
+          Math.max(1, Math.min(pos, end)),
+        );
+      }
+      activeView.dispatch(activeView.state.tr.setSelection(selection));
+      activeView.focus();
+    };
+    blankHost.addEventListener('mousedown', onBlankAreaMouseDown, true);
+
     // N95: the slash-menu plugin owns its own key handling (↑/↓/Enter/Esc while
     // open), so it is the first plugin — ahead of the format keymap and the base
     // keymap — to take the keys before anything else sees them.
@@ -1941,7 +2042,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
 
     const startState = EditorState.create({
       schema: editorSchema,
-      doc: initialDoc ? normalizeAttachmentDoc(initialDoc) : createEmptyDoc(),
+      doc: ensureTrailingEmptyParagraph(
+        initialDoc ? normalizeAttachmentDoc(initialDoc) : createEmptyDoc(),
+      ),
       plugins: [
         slashController.plugin,
         codeHighlightPlugin,
@@ -1949,6 +2052,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         detailsBehaviorPlugin,
         mathOpenPlugin,
         attachmentIsolationPlugin,
+        trailingParagraphPlugin,
         history(),
         keymap(
           buildKeymap(editorSchema, {
@@ -2012,9 +2116,18 @@ function createEditorSession(props: Props, invalidate: () => void) {
         dispatchTransaction(tr) {
           const v = editorView;
           if (!v) return;
+          // User-triggered structural edits (alignment, heading, list, indent)
+          // are tagged by their commands; measure the old layout before the
+          // DOM update and play a short WAAPI transition right after it.
+          const motionKind = readStructuralMotion(tr);
+          const motionPrepared =
+            motionKind && !remoteApplyInFlight
+              ? prepareStructuralMotion(v.state, v, motionKind)
+              : null;
           const prevSelection = v.state.selection;
           const next = v.state.apply(tr);
           v.updateState(next);
+          if (motionPrepared) playStructuralMotion(v, motionPrepared, next);
           if (tr.docChanged && !hoverSaveInFlight && hover !== null && hover.kind === 'url') {
             if (remoteApplyInFlight) {
               if (remoteHoverTarget !== undefined) applyUrlHoverRange(next, remoteHoverTarget);
@@ -2155,6 +2268,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       window.removeEventListener('pointerdown', onWindowPointerDown);
       window.removeEventListener('keydown', onWindowKeydown);
       scrollTargetEl?.removeEventListener('scroll', onSurfaceScroll);
+      blankHost?.removeEventListener('mousedown', onBlankAreaMouseDown, true);
       scrollTargetEl = undefined;
       settlePrompt(null);
       disposed = true;
@@ -2319,13 +2433,28 @@ function createEditorSession(props: Props, invalidate: () => void) {
             orientation={toolbarOrientation}
             groups={overflowMenuGroups}
             onselect={(key) => {
+              const anchorRect = toolbarOverflowAnchor;
               toolbarOverflowOpen = false;
               toolbarOverflowAnchor = null;
               publish();
-              toolbarGroups
+              const item = toolbarGroups
                 .flatMap((group) => group.items)
-                .find((item) => item.key === key)
-                ?.run();
+                .find((entry) => entry.key === key);
+              if (!item) return;
+              if (key === 'table-align') {
+                if (anchorRect) {
+                  alignPopoverAnchor = {
+                    left: anchorRect.left,
+                    top: anchorRect.top,
+                    right: anchorRect.right,
+                    bottom: anchorRect.bottom,
+                  };
+                  alignPopoverTrigger = null;
+                  publish();
+                }
+                return;
+              }
+              item.run();
             }}
             onclose={closeToolbarOverflow}
           />
@@ -2433,6 +2562,33 @@ function createEditorSession(props: Props, invalidate: () => void) {
             groups={ctxMenu.groups}
             oncommand={runContextCommand}
             onclose={(reason) => closeContextMenu({ focusEditor: reason === 'dismiss' })}
+          />
+        )}
+        {alignPopoverAnchor && active['in-table'] === true && (
+          <AlignGridPopover
+            anchor={alignPopoverAnchor}
+            trigger={alignPopoverTrigger}
+            align={(active['align-center']
+              ? 'center'
+              : active['align-right']
+                ? 'right'
+                : 'left') as TextAlign}
+            valign={(active['valign-top']
+              ? 'top'
+              : active['valign-bottom']
+                ? 'bottom'
+                : 'middle') as TableValign}
+            onpick={(align, valign) => {
+              alignPopoverAnchor = null;
+              alignPopoverTrigger = null;
+              publish();
+              exec(setTableAlignmentCommand(align, valign));
+            }}
+            onclose={() => {
+              alignPopoverAnchor = null;
+              alignPopoverTrigger = null;
+              publish();
+            }}
           />
         )}
         {hover && hover.kind === 'note' && HoverPreview && dbPath && (

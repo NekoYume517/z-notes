@@ -43,6 +43,7 @@ describe('buildEditorContextMenu', () => {
       'edit',
       'heading',
       'mark',
+      'align',
       'block',
       'list',
       'insert',
@@ -51,6 +52,7 @@ describe('buildEditorContextMenu', () => {
       '编辑',
       '标题',
       '文字样式',
+      '对齐',
       '块',
       '列表',
       '插入',
@@ -59,14 +61,16 @@ describe('buildEditorContextMenu', () => {
       ['undo', 'redo'],
       ['h1', 'h2', 'h3'],
       ['bold', 'italic', 'strike', 'code'],
+      ['align-left', 'align-center', 'align-right'],
       ['codeblock', 'quote', 'callout', 'details'],
       ['ordered', 'bullet', 'task', 'outdent', 'indent'],
       ['table', 'math-inline', 'math-block', 'hr', 'link', 'attachment'],
     ]);
-    // Mixed layout: headings, marks and lists are icon rows; edit, block and
-    // insert are regular vertical menu lists.
+    // Mixed layout: headings, marks, alignment and lists are icon rows; edit,
+    // block and insert are regular vertical menu lists.
     expect(groups.map((group) => group.layout)).toEqual([
       'list',
+      'row',
       'row',
       'row',
       'list',
@@ -77,7 +81,7 @@ describe('buildEditorContextMenu', () => {
 
   it('gives every row a label and an icon from the shared icon set', () => {
     const items = flat();
-    expect(items).toHaveLength(24);
+    expect(items).toHaveLength(27);
     for (const item of items) {
       expect(item.label.length).toBeGreaterThan(0);
       expect(item.icon.length).toBeGreaterThan(0);
@@ -110,6 +114,9 @@ describe('buildEditorContextMenu', () => {
       strike: 'Ctrl+U',
       outdent: 'Ctrl+[',
       indent: 'Ctrl+]',
+      'align-left': 'Ctrl+Shift+L',
+      'align-center': 'Ctrl+Shift+E',
+      'align-right': 'Ctrl+Shift+R',
       link: 'Ctrl+K',
     });
   });
@@ -139,6 +146,9 @@ describe('buildEditorContextMenu', () => {
       'italic',
       'strike',
       'code',
+      'align-left',
+      'align-center',
+      'align-right',
       'codeblock',
       'quote',
       'callout',
@@ -183,6 +193,7 @@ describe('buildEditorContextMenu', () => {
     expect(withTable[0].layout).toBe('row');
     expect(withTable.map((group) => group.layout)).toEqual([
       'row',
+      'grid',
       'list',
       'row',
       'row',
@@ -192,6 +203,7 @@ describe('buildEditorContextMenu', () => {
     ]);
     expect(withTable.map((group) => group.id)).toEqual([
       'table',
+      'table-align',
       'edit',
       'heading',
       'mark',
@@ -199,6 +211,30 @@ describe('buildEditorContextMenu', () => {
       'list',
       'insert',
     ]);
+    const grid = withTable[1];
+    expect(grid.label).toBe('表格对齐');
+    expect(grid.items.map((item) => item.id)).toEqual([
+      'table-align-left-top',
+      'table-align-center-top',
+      'table-align-right-top',
+      'table-align-left-middle',
+      'table-align-center-middle',
+      'table-align-right-middle',
+      'table-align-left-bottom',
+      'table-align-center-bottom',
+      'table-align-right-bottom',
+    ]);
+    expect(grid.items.every((item) => item.checkable === true)).toBe(true);
+    expect(grid.items.filter((item) => item.checked)).toEqual([]);
+    const checkedGrid = buildEditorContextMenu(
+      { 'align-center': true, 'valign-top': true },
+      {},
+      { inTable: true },
+    )[1];
+    expect(checkedGrid.items.filter((item) => item.checked).map((item) => item.id)).toEqual([
+      'table-align-center-top',
+    ]);
+    expect(withTable.some((group) => group.id === 'align')).toBe(false);
     expect(withTable[0].items.map((item) => item.id)).toEqual(
       TABLE_COMMANDS.map((cmd) => cmd.id),
     );
@@ -364,7 +400,11 @@ describe('contextMenuDisabledForSelection', () => {
       return true;
     });
     const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, twoPos)));
-    expect(contextMenuDisabledForSelection(state)).toEqual({});
+    expect(contextMenuDisabledForSelection(state)).toEqual({
+      'align-left': '列表中不支持段落对齐',
+      'align-center': '列表中不支持段落对齐',
+      'align-right': '列表中不支持段落对齐',
+    });
   });
 
   it('disables indent on the first list item but keeps outdent available', () => {
@@ -387,6 +427,9 @@ describe('contextMenuDisabledForSelection', () => {
     const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, onePos)));
     expect(contextMenuDisabledForSelection(state)).toEqual({
       indent: '第一项无法缩进',
+      'align-left': '列表中不支持段落对齐',
+      'align-center': '列表中不支持段落对齐',
+      'align-right': '列表中不支持段落对齐',
     });
   });
 });
@@ -474,7 +517,9 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
     // Heading is one horizontal row; moving down preserves the column into the mark row.
     expect(moveContextMenuFocus(groups, indexOf('h2'), 'down')).toBe(indexOf('italic'));
     expect(moveContextMenuFocus(groups, indexOf('h3'), 'down')).toBe(indexOf('strike'));
-    expect(moveContextMenuFocus(groups, indexOf('code'), 'down')).toBe(indexOf('codeblock'));
+    // The alignment row has 3 cells, so dropping from column 3 clamps to its last cell.
+    expect(moveContextMenuFocus(groups, indexOf('code'), 'down')).toBe(indexOf('align-right'));
+    expect(moveContextMenuFocus(groups, indexOf('align-right'), 'down')).toBe(indexOf('codeblock'));
     expect(moveContextMenuFocus(groups, indexOf('codeblock'), 'down')).toBe(indexOf('quote'));
     expect(moveContextMenuFocus(groups, indexOf('quote'), 'down')).toBe(indexOf('callout'));
     expect(moveContextMenuFocus(groups, indexOf('callout'), 'down')).toBe(indexOf('details'));
@@ -483,6 +528,28 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
     expect(moveContextMenuFocus(groups, indexOf('attachment'), 'down')).toBe(indexOf('undo'));
     expect(moveContextMenuFocus(groups, indexOf('undo'), 'up')).toBe(indexOf('attachment'));
     expect(moveContextMenuFocus(groups, indexOf('attachment'), 'up')).toBe(indexOf('link'));
+  });
+
+  it('navigates the 3×3 table alignment grid in two dimensions', () => {
+    const groups = buildEditorContextMenu({}, {}, { inTable: true });
+    const items = flattenEditorContextMenu(groups);
+    const indexOf = (id: string): number => items.findIndex((item) => item.id === id);
+    expect(moveContextMenuFocus(groups, indexOf('table-align-left-top'), 'right')).toBe(
+      indexOf('table-align-center-top'),
+    );
+    expect(moveContextMenuFocus(groups, indexOf('table-align-center-top'), 'down')).toBe(
+      indexOf('table-align-center-middle'),
+    );
+    expect(moveContextMenuFocus(groups, indexOf('table-align-left-middle'), 'up')).toBe(
+      indexOf('table-align-left-top'),
+    );
+    expect(moveContextMenuFocus(groups, indexOf('table-align-right-bottom'), 'right')).toBe(
+      indexOf('table-align-left-bottom'),
+    );
+    // Down from the last grid row enters the next group (edit → undo).
+    expect(moveContextMenuFocus(groups, indexOf('table-align-right-bottom'), 'down')).toBe(
+      indexOf('undo'),
+    );
   });
 
   it('skips a disabled vertical item when moving up/down', () => {

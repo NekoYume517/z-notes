@@ -1,17 +1,17 @@
 /**
- * Attachment block isolation ("one file, one line").
+ * Isolated block layout ("one file / image per line").
  *
- * `attachment` stays an inline atom in the schema (so Markdown serialization
- * and clipboard HTML are unchanged), but a document may never contain an
- * attachment paragraph mixed with anything else: no second attachment, no
- * text, no image, no formula, no hard break. The Markdown -> editor adapter
- * already splits imported content; this ProseMirror plugin keeps the
- * invariant for everything the user does afterwards — typing next to a card,
- * pasting mixed HTML, pressing Enter, dropping files — by splitting any
- * mixed paragraph into separate paragraphs as soon as a transaction creates
- * one.
+ * `attachment` and `image` stay inline atoms in the schema (so Markdown
+ * serialization and clipboard HTML are unchanged), but a document may never
+ * contain an attachment/image paragraph mixed with anything else: no second
+ * card or image, no text, no formula, no hard break. The Markdown -> editor
+ * adapter already splits imported content; this ProseMirror plugin keeps the
+ * invariant for everything the user does afterwards — typing next to a card
+ * or image, pasting mixed HTML, pressing Enter, dropping files — by splitting
+ * any mixed paragraph into separate paragraphs as soon as a transaction
+ * creates one.
  */
-import type { Node as PMNode } from 'prosemirror-model';
+import type { Node as PMNode, Schema } from 'prosemirror-model';
 import {
   EditorState,
   Plugin,
@@ -27,18 +27,23 @@ interface MixedParagraph {
   pos: number;
 }
 
+/** Inline atoms that must always occupy a paragraph of their own. */
+export function isIsolatedInline(node: PMNode | null | undefined): boolean {
+  return node != null && (node.type.name === 'attachment' || node.type.name === 'image');
+}
+
 function findMixedParagraph(doc: PMNode): MixedParagraph | null {
   let found: MixedParagraph | null = null;
   doc.descendants((node, pos) => {
     if (found) return false;
     if (node.type.name !== 'paragraph') return true;
     let children = 0;
-    let attachments = 0;
+    let isolated = 0;
     node.forEach((child) => {
       children += 1;
-      if (child.type.name === 'attachment') attachments += 1;
+      if (isIsolatedInline(child)) isolated += 1;
     });
-    if (attachments > 0 && children > 1) {
+    if (isolated > 0 && children > 1) {
       found = { node, pos };
       return false;
     }
@@ -52,7 +57,7 @@ function isAttachmentParagraph(node: PMNode | null): boolean {
     node !== null &&
     node.type.name === 'paragraph' &&
     node.childCount === 1 &&
-    node.firstChild?.type.name === 'attachment'
+    isIsolatedInline(node.firstChild)
   );
 }
 
@@ -139,8 +144,78 @@ function trimBesideAttachmentParagraphs(tr: Transaction): void {
 }
 
 /**
- * Split every paragraph that mixes an attachment with other inline content
- * into one paragraph per part. Exposed for tests; mutates `tr` in place.
+ * Split a paragraph so every attachment card and image occupies its own
+ * paragraph ("one file, one line"). Text or other inline content before,
+ * between and after them becomes ordinary paragraphs with the same content
+ * and marks; boundary line breaks/whitespace are removed so the preceding
+ * line's formatting is untouched.
+ */
+export function splitIsolatedParagraph(schema: Schema, paragraph: PMNode): PMNode[] {
+  if (paragraph.type.name !== 'paragraph') return [paragraph];
+  let hasIsolated = false;
+  paragraph.forEach((child) => {
+    if (isIsolatedInline(child)) hasIsolated = true;
+  });
+  if (!hasIsolated) return [paragraph];
+
+  const blocks: PMNode[] = [];
+  let run: PMNode[] = [];
+  const trimRun = (): void => {
+    while (run.length > 0) {
+      const first = run[0];
+      if (first.type.name === 'hard_break') {
+        run.shift();
+        continue;
+      }
+      if (first.isText) {
+        const text = first.text ?? '';
+        const trimmed = text.replace(/^\s+/, '');
+        if (trimmed.length === 0) {
+          run.shift();
+          continue;
+        }
+        if (trimmed !== text) run[0] = schema.text(trimmed, first.marks);
+      }
+      break;
+    }
+    while (run.length > 0) {
+      const last = run[run.length - 1];
+      if (last.type.name === 'hard_break') {
+        run.pop();
+        continue;
+      }
+      if (last.isText) {
+        const text = last.text ?? '';
+        const trimmed = text.replace(/\s+$/, '');
+        if (trimmed.length === 0) {
+          run.pop();
+          continue;
+        }
+        if (trimmed !== text) run[run.length - 1] = schema.text(trimmed, last.marks);
+      }
+      break;
+    }
+  };
+  const flushRun = (): void => {
+    trimRun();
+    if (run.length > 0) blocks.push(schema.nodes.paragraph.create(null, run));
+    run = [];
+  };
+  paragraph.forEach((child) => {
+    if (isIsolatedInline(child)) {
+      flushRun();
+      blocks.push(schema.nodes.paragraph.create(null, [child]));
+    } else {
+      run.push(child);
+    }
+  });
+  flushRun();
+  return blocks.length > 0 ? blocks : [schema.nodes.paragraph.create()];
+}
+
+/**
+ * Split every paragraph that mixes an attachment or image with other inline
+ * content into one paragraph per part. Exposed for tests; mutates `tr` in place.
  */
 export function normalizeAttachmentBlocks(tr: Transaction): void {
   for (let guard = 0; guard < 200; guard += 1) {
@@ -151,7 +226,7 @@ export function normalizeAttachmentBlocks(tr: Transaction): void {
     const total = found.node.childCount;
     for (let i = 0; i < total; i += 1) {
       const child = found.node.child(i);
-      if (child.type.name === 'attachment') {
+      if (isIsolatedInline(child)) {
         if (i > 0) {
           splitPos = found.pos + 1 + offset;
           break;

@@ -13,13 +13,16 @@ import {
   DEFAULT_MATH_INLINE_SOURCE,
 } from '../mathCompletion';
 import { requestMathEditor } from '../mathEditorOpen';
+import { withMotionKind } from '../motionMeta';
 
 /** Turn the current block into a heading of the given level (1–6). */
 export function setHeading(schema: Schema, level: number): Command {
-  const asHeading = setBlockType(schema.nodes.heading, { level });
-  const asParagraph = setBlockType(schema.nodes.paragraph);
-  return (state, dispatch, view) => {
+  const command: Command = (state, dispatch, view) => {
     const { $from } = state.selection;
+    // Paragraph/heading alignment is kept when switching the block type.
+    const align = $from.parent.attrs.align ?? null;
+    const asHeading = setBlockType(schema.nodes.heading, { level, align });
+    const asParagraph = setBlockType(schema.nodes.paragraph, { align });
     // Clicking the heading level the caret already sits in toggles it back to
     // a normal paragraph (same behaviour as bold/italic and the H1–H3 buttons).
     if ($from.parent.type === schema.nodes.heading && $from.parent.attrs.level === level) {
@@ -27,6 +30,7 @@ export function setHeading(schema: Schema, level: number): Command {
     }
     return asHeading(state, dispatch, view);
   };
+  return withMotionKind(command, 'heading');
 }
 
 export function setParagraph(schema: Schema): Command {

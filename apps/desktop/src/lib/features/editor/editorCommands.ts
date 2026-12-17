@@ -30,6 +30,11 @@ import {
 } from './commands/table';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
 import { indentBlock, outdentBlock } from './commands/indent';
+import {
+  setTableAlignmentCommand,
+  setTextAlignmentCommand,
+} from './commands/align';
+import { tableAlignOptionFromCommand, type TextAlign } from './alignment';
 import { calloutTypeFromCommand, type EditorContextMenuCommand } from './contextMenu';
 import type { TableCommandId } from './tableCommands';
 import type { FloatingCommandId } from './floatingToolbar';
@@ -145,6 +150,11 @@ export function runContextMenuCommand(
     case 'attachment':
       deps.pickAttachment();
       break;
+    case 'align-left':
+    case 'align-center':
+    case 'align-right':
+      deps.exec(setTextAlignmentCommand(id.slice('align-'.length) as TextAlign));
+      break;
     case 'insert-row-above':
     case 'insert-row-below':
     case 'insert-col-left':
@@ -155,6 +165,11 @@ export function runContextMenuCommand(
       runTableCommand(id, deps.exec);
       break;
     default: {
+      const tableAlign = tableAlignOptionFromCommand(id);
+      if (tableAlign) {
+        deps.exec(setTableAlignmentCommand(tableAlign.align, tableAlign.valign));
+        break;
+      }
       const calloutType = calloutTypeFromCommand(id);
       if (calloutType) deps.exec(setCalloutType(editorSchema, calloutType));
       break;

@@ -200,7 +200,7 @@ describe('editor collaboration wiring', () => {
     const h = mountCollaborativeEditor('hello');
     const toolbar = h.target.querySelector('[aria-label="格式工具栏"]')!;
     const groups = [...toolbar.querySelectorAll('[role="group"]')];
-    expect(groups.map((group) => group.getAttribute('aria-label'))).toEqual(['文本样式', '列表', '插入', '评论']);
+    expect(groups.map((group) => group.getAttribute('aria-label'))).toEqual(['文本样式', '列表', '对齐', '插入', '评论']);
     for (const button of toolbar.querySelectorAll('button')) {
       expect(button.getAttribute('aria-label')).toBeTruthy();
       expect(button.getAttribute('title')).toBeTruthy();

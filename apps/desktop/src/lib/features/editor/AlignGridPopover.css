@@ -1,0 +1,80 @@
+/* Table-cell alignment popover opened from the format toolbar: a compact 3×3
+   grid (left/center/right × top/middle/bottom). Design tokens only. */
+.znote-align-popover {
+  position: fixed;
+  z-index: var(--z-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  padding: 6px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  outline: none;
+  animation: align-popover-in var(--duration-fast) var(--ease-standard);
+}
+
+@keyframes align-popover-in {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+.znote-align-popover-title {
+  padding: 0 4px;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.znote-align-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 32px);
+  gap: 2px;
+}
+
+.znote-align-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.znote-align-option:hover,
+.znote-align-option:focus-visible {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.znote-align-option:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: -1px;
+}
+
+.znote-align-option.selected {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .znote-align-popover {
+    animation: none;
+  }
+}

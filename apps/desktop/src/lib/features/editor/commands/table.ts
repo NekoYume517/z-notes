@@ -106,7 +106,11 @@ function cellTypeFor(schema: Schema, rowIndex: number) {
 function retypeCell(schema: Schema, cell: PMNode, rowIndex: number): PMNode {
   const type = cellTypeFor(schema, rowIndex);
   if (cell.type === type) return cell;
-  return type.create({ align: cell.attrs.align ?? null }, cell.content, cell.marks);
+  return type.create(
+    { align: cell.attrs.align ?? null, valign: cell.attrs.valign ?? null },
+    cell.content,
+    cell.marks,
+  );
 }
 
 /**
@@ -126,8 +130,15 @@ function normalizeRows(schema: Schema, rows: readonly PMNode[]): PMNode[] {
   });
 }
 
-function emptyCell(schema: Schema, rowIndex: number, align: string | null = null): PMNode {
-  return cellTypeFor(schema, rowIndex).create({ align }, [schema.nodes.paragraph.create()]);
+function emptyCell(
+  schema: Schema,
+  rowIndex: number,
+  align: string | null = null,
+  valign: string | null = null,
+): PMNode {
+  return cellTypeFor(schema, rowIndex).create({ align, valign }, [
+    schema.nodes.paragraph.create(),
+  ]);
 }
 
 function makeRow(schema: Schema, rowIndex: number, cols: number, align: string | null = null): PMNode {
@@ -316,7 +327,8 @@ function insertColumnAt(schema: Schema, where: 'left' | 'right'): Command {
       const at = Math.min(insertCol, cells.length);
       const neighbor = cells[Math.min(at, cells.length - 1)];
       const align = neighbor && typeof neighbor.attrs.align === 'string' ? neighbor.attrs.align : null;
-      cells.splice(at, 0, emptyCell(schema, rowIndex, align));
+      const valign = neighbor && typeof neighbor.attrs.valign === 'string' ? neighbor.attrs.valign : null;
+      cells.splice(at, 0, emptyCell(schema, rowIndex, align, valign));
       return schema.nodes.table_row.create(row.attrs, cells, row.marks);
     });
     const nextRows = normalizeRows(schema, nextRawRows);

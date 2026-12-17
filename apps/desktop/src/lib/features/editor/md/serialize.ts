@@ -32,6 +32,7 @@ import {
   stripWidthRef,
   type AttachmentMarkdown,
 } from './attachment-markdown';
+import { blockAlignSidecar } from '../blockAlign';
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
@@ -422,14 +423,26 @@ function serializeList(node: PMNode, ordered: boolean, ctx: SerializeContext): s
   return items.join('\n');
 }
 
+/** Append the alignment sidecar comment line for a centered/right block. */
+function withAlignSidecar(block: string, align: unknown, ctx: SerializeContext): string {
+  // Inline contexts (table cells) embed a paragraph inside one line; a block
+  // sidecar cannot live there.
+  if (!ctx.escapeBlocks) return block;
+  const sidecar = blockAlignSidecar(align);
+  return sidecar === null ? block : `${block}\n${sidecar}`;
+}
+
 function serializeBlock(node: PMNode, ctx: SerializeContext): string {
   switch (node.type.name) {
     case 'paragraph': {
       const text = serializeInline(node);
-      return ctx.escapeBlocks ? escapeBlockStarts(text) : text;
+      const body = ctx.escapeBlocks ? escapeBlockStarts(text) : text;
+      return withAlignSidecar(body, node.attrs.align, ctx);
     }
-    case 'heading':
-      return `${'#'.repeat(Number(node.attrs.level ?? 1))} ${serializeInline(node)}`;
+    case 'heading': {
+      const heading = `${'#'.repeat(Number(node.attrs.level ?? 1))} ${serializeInline(node)}`;
+      return withAlignSidecar(heading, node.attrs.align, ctx);
+    }
     case 'blockquote':
       return prefixQuoteLines(joinChildBlocks(node, ctx));
     case 'callout': {

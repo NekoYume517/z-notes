@@ -13,13 +13,16 @@ import { setHeading, toggleBlockquote, toggleCodeBlock, insertHr, insertTable, t
 import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode } from './commands/marks';
 import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/lists';
 import { indentBlock, outdentBlock } from './commands/indent';
+import { setTextAlignmentCommand } from './commands/align';
+import { TEXT_ALIGN_OPTIONS } from './alignment';
 import { TOOLBAR_EDGE_MARGIN, type ToolbarBounds, type ToolbarOrientation, type ToolbarPosition } from './toolbarPosition';
 import { planToolbarOverflow } from './toolbarOverflow';
 
 export interface ToolbarItem {
   key: IconName;
   label: string;
-  run: () => void;
+  /** Run the tool; `anchor` is the clicked button (popover tools use it). */
+  run: (anchor?: HTMLElement) => void;
   active?: () => boolean;
   disabled?: () => boolean;
   disabledReason?: string | (() => string | undefined);
@@ -64,6 +67,10 @@ export const TOOLBAR_TOOL_WEIGHTS: Partial<Record<IconName, number>> = {
   outdent: 58,
   indent: 57,
   strike: 56,
+  'align-left': 67,
+  'align-center': 66,
+  'align-right': 65,
+  'table-align': 63,
   quote: 52,
   codeblock: 48,
   table: 44,
@@ -91,6 +98,8 @@ export interface ToolbarGroupsDeps {
   getActive: () => Record<string, boolean>;
   runLink: () => void;
   pickAttachment: () => void;
+  /** Open the 3×3 table-cell alignment popover anchored to the clicked button. */
+  openTableAlign?: (anchor: HTMLElement) => void;
   /** Collaboration comments, appended as the last group before "更多". */
   comments?: ToolbarCommentsDeps | null;
 }
@@ -100,6 +109,7 @@ export function createToolbarGroups({
   getActive,
   runLink,
   pickAttachment,
+  openTableAlign,
   comments,
 }: ToolbarGroupsDeps): ToolbarGroup[] {
   const groups: ToolbarGroup[] = [
@@ -204,6 +214,30 @@ export function createToolbarGroups({
           disabledReason: () =>
             getActive().inList === true ? '第一项无法缩进' : '仅在列表中可用',
         },
+      ],
+    },
+    {
+      label: '对齐',
+      items: [
+        ...TEXT_ALIGN_OPTIONS.map((option) => ({
+          key: option.icon,
+          label: option.shortcut ? `${option.label} (${option.shortcut})` : option.label,
+          run: () => exec(setTextAlignmentCommand(option.align)),
+          active: () => getActive()[`align-${option.align}`] === true,
+          disabled: () => getActive()['can-align'] !== true,
+          disabledReason: () => '当前内容不支持对齐',
+        })),
+        ...(getActive()['in-table'] === true
+          ? [
+              {
+                key: 'table-align' as const,
+                label: '表格对齐（9 种）',
+                run: (anchor?: HTMLElement) => {
+                  if (anchor) openTableAlign?.(anchor);
+                },
+              },
+            ]
+          : []),
       ],
     },
     {

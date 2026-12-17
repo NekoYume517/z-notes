@@ -162,7 +162,7 @@ describe('Editor clipboard paste', () => {
 
     expect(event.defaultPrevented).toBe(true);
     const paragraphs = Array.from(h.surface.querySelectorAll('p'));
-    expect(paragraphs.map((p) => p.textContent)).toEqual(['第一行', '第二行']);
+    expect(paragraphs.map((p) => p.textContent)).toEqual(['第一行', '第二行', '']);
   });
 });
 

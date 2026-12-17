@@ -103,7 +103,8 @@ describe('Enter (baseKeymap)', () => {
     const h = mountEditor(doc(paragraph('ab')));
     h.instance.scrollToPosition!(2);
     press(h, 'Enter');
-    expect(h.surface.querySelectorAll('p').length).toBe(2);
+    // Two content paragraphs plus the auto trailing blank paragraph.
+    expect(h.surface.querySelectorAll('p').length).toBe(3);
   });
 
   it('splits a list item into a new item', () => {
@@ -211,7 +212,7 @@ describe('slash menu', () => {
     flushSync();
     expect(h.target.querySelector('.znote-slash-menu')).not.toBeNull();
     // Every entry is offered for the empty query.
-    expect(h.target.querySelectorAll('[data-slash-id]').length).toBe(16);
+    expect(h.target.querySelectorAll('[data-slash-id]').length).toBe(19);
 
     h.instance.typeText!('h2');
     flushSync();
@@ -312,6 +313,6 @@ describe('floating selection toolbar', () => {
     flushSync(() => bold!.click());
     // Each paragraph's selected words gain their own mark; structure survives.
     expect(h.surface.querySelectorAll('strong').length).toBe(2);
-    expect(h.surface.querySelectorAll('p').length).toBe(2);
+    expect(h.surface.querySelectorAll('p').length).toBe(3);
   });
 });

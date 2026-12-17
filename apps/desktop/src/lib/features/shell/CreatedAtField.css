@@ -66,6 +66,14 @@
   opacity: 0.75;
 }
 
+/* Match the icon ink's optical centre to the date/time text glyphs inside the
+   24px trigger (line box centre sits slightly above the font's ink centre). */
+.created-at-trigger > svg {
+  /* Digits sit slightly lower than CJK glyphs; 1.5px puts the calendar/clock
+     ink centres on the date/time text centre (measured in the real app). */
+  transform: translateY(1.5px);
+}
+
 .created-at-text {
   display: inline-flex;
   align-items: center;

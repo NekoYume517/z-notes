@@ -41,6 +41,7 @@ import texmath from 'markdown-it-texmath';
 import { Schema, type Mark, type Node as PMNode, type NodeSpec, type MarkSpec } from 'prosemirror-model';
 
 import { isAttachmentHref, mimeFromTitle, stripWidthRef, unescapeLinkText } from './attachment-markdown';
+import { parseBlockAlignSidecar } from '../blockAlign';
 
 /* -------------------------------------------------------------------------- */
 /* Minimal, reusable ProseMirror schema                                        */
@@ -59,10 +60,14 @@ const nodes: Record<string, NodeSpec> = {
   // exactly as the note was opened (see the round-trip contract).
   doc: { attrs: { eol: { default: '\n' } }, content: 'block+' },
 
-  paragraph: { attrs: { blankBefore }, content: 'inline*', group: 'block' },
+  paragraph: {
+    attrs: { blankBefore, align: { default: null } },
+    content: 'inline*',
+    group: 'block',
+  },
 
   heading: {
-    attrs: { level: { default: 1 }, blankBefore },
+    attrs: { level: { default: 1 }, blankBefore, align: { default: null } },
     content: 'inline*',
     group: 'block',
     defining: true,
@@ -1233,14 +1238,33 @@ function buildBlocks(ctx: BuildContext, start: number, end: number): PMNode[] {
         // Matching the placeholder's text instead would overwrite a body line
         // that happens to contain the same comment.
         const raw = mapStart !== undefined ? ctx.footnoteByLine.get(mapStart) : undefined;
-        out.push(
-          raw !== undefined
-            ? mdSchema.nodes.raw_block.create({ value: raw, blankBefore: blank })
-            : mdSchema.nodes.html_block.create({
-                value: token.content.replace(/\n$/, ''),
-                blankBefore: blank,
-              }),
-        );
+        if (raw === undefined) {
+          const content = token.content.replace(/\n$/, '');
+          const align = parseBlockAlignSidecar(content);
+          if (align !== null && out.length > 0) {
+            const previous = out[out.length - 1];
+            if (previous.type.name === 'paragraph' || previous.type.name === 'heading') {
+              // An alignment sidecar belongs to the block right before it:
+              // consume the comment and apply its alignment to that block.
+              out[out.length - 1] = previous.type.create(
+                { ...previous.attrs, align },
+                previous.content,
+                previous.marks,
+              );
+              i += 1;
+              break;
+            }
+          }
+          out.push(
+            mdSchema.nodes.html_block.create({
+              value: content,
+              blankBefore: blank,
+            }),
+          );
+          i += 1;
+          break;
+        }
+        out.push(mdSchema.nodes.raw_block.create({ value: raw, blankBefore: blank }));
         i += 1;
         break;
       }
@@ -1323,6 +1347,7 @@ function topLevelBlockRanges(
 ): ScopeRange[] {
   const ranges: ScopeRange[] = [];
   let depth = 0;
+  let lastOpener: string | null = null;
   for (const token of tokens) {
     if (depth === 0 && token.map && token.nesting !== -1 && token.type !== 'inline') {
       const start = token.map[0];
@@ -1332,7 +1357,20 @@ function topLevelBlockRanges(
       const specialEnd = specialEndByLine.get(start);
       if (specialEnd !== undefined) end = Math.max(end, specialEnd);
       while (end > start && (sourceLines[end - 1] ?? '').trim() === '') end -= 1;
-      ranges.push({ start, end });
+      // An alignment sidecar comment is consumed into the preceding paragraph
+      // or heading by `buildBlocks`, so it must extend that block's range
+      // instead of adding a range of its own (keeps ranges ↔ blocks aligned).
+      if (
+        token.type === 'html_block' &&
+        (lastOpener === 'paragraph_open' || lastOpener === 'heading_open') &&
+        parseBlockAlignSidecar(token.content.replace(/\n$/, '')) !== null &&
+        ranges.length > 0
+      ) {
+        ranges[ranges.length - 1].end = Math.max(ranges[ranges.length - 1].end, end);
+      } else {
+        ranges.push({ start, end });
+        lastOpener = token.type;
+      }
     }
     depth += token.nesting;
   }

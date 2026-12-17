@@ -197,7 +197,7 @@ describe('editor context menu', () => {
     expect(menu?.getAttribute('aria-label')).toBe('编辑菜单');
     expect(menu?.style.left).toBe('40px');
     expect(menu?.style.top).toBe('60px');
-    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(24);
+    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(27);
     expect(document.activeElement).toBe(menu);
     expect(menu?.querySelectorAll('[role="group"]')[0]?.getAttribute('aria-label')).toBe('编辑');
   });
@@ -280,6 +280,7 @@ describe('editor context menu', () => {
       '编辑',
       '标题',
       '文字样式',
+      '对齐',
       '块',
       '列表',
       '插入',
@@ -288,18 +289,20 @@ describe('editor context menu', () => {
       'list',
       'row',
       'row',
+      'row',
       'list',
       'row',
       'list',
     ]);
     expect(groups.map((group) => group.querySelectorAll('[data-context-command]').length)).toEqual([
-      2, 3, 4, 4, 5, 6,
+      2, 3, 4, 3, 4, 5, 6,
     ]);
 
     const rowGroups = groups.filter((group) => group.getAttribute('data-layout') === 'row');
     expect(rowGroups.map((group) => group.getAttribute('aria-label'))).toEqual([
       '标题',
       '文字样式',
+      '对齐',
       '列表',
     ]);
     for (const group of rowGroups) {
@@ -472,6 +475,9 @@ describe('editor context menu', () => {
     expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('斜体');
     pressMenuKey(menu, 'ArrowLeft');
     expect(activeCommand(menu)).toBe('bold');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('align-left');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('左对齐');
     // Leaving the horizontal row for a block-list item hides the tooltip bubble.
     pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('codeblock');
@@ -655,7 +661,8 @@ describe('editor context menu dismissal', () => {
     const menus = h.target.querySelectorAll<HTMLElement>('.znote-context-menu');
     expect(menus).toHaveLength(1);
     expect(menus[0].style.left).toBe('120px');
-    expect(menus[0].style.top).toBe('140px');
+    // Clamped by the taller fallback height (700px) inside the 768px jsdom viewport.
+    expect(menus[0].style.top).toBe('64px');
     expect(menus[0]).not.toBe(first);
   });
 });
@@ -753,6 +760,48 @@ describe('editor context menu table commands', () => {
     expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
   });
 
+  it('shows the 3×3 alignment grid inside a table and applies an option', async () => {
+    const before = paragraph('before');
+    const table = tableNode();
+    const doc = makeDoc(before, table);
+    const h = mountEditor(doc);
+    const tablePos = before.nodeSize;
+    const cellPos = cellTextPosition(tablePos, table, 1, 0);
+    h.instance.selectRange!(cellPos, cellPos);
+    flushSync();
+    pointAt(cellPos);
+    openMenuAt(h, 80, 90);
+    const menu = menuOf(h)!;
+    const grid = menu.querySelector<HTMLElement>('[data-layout="grid"]')!;
+    expect(grid).not.toBeNull();
+    expect(grid.getAttribute('aria-label')).toBe('表格对齐');
+    const buttons = Array.from(grid.querySelectorAll<HTMLButtonElement>('[data-context-command]'));
+    expect(buttons.map((button) => button.getAttribute('data-context-command'))).toEqual([
+      'table-align-left-top',
+      'table-align-center-top',
+      'table-align-right-top',
+      'table-align-left-middle',
+      'table-align-center-middle',
+      'table-align-right-middle',
+      'table-align-left-bottom',
+      'table-align-center-bottom',
+      'table-align-right-bottom',
+    ]);
+    expect(buttons.every((button) => button.getAttribute('role') === 'menuitemcheckbox')).toBe(true);
+    expect(
+      buttons
+        .filter((button) => button.getAttribute('aria-checked') === 'true')
+        .map((button) => button.getAttribute('data-context-command')),
+    ).toEqual(['table-align-left-middle']);
+    await hoverCommand(h, 'table-align-center-top');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('表格中上对齐');
+    clickCommand(h, 'table-align-center-top');
+    expect(menuOf(h)).toBeNull();
+    const td = h.surface.querySelector('td')!;
+    expect(td.getAttribute('style') ?? '').toContain('text-align: center');
+    expect(td.getAttribute('style') ?? '').toContain('vertical-align: top');
+  });
+
   it('omits the table group outside a table', () => {
     const h = mountEditor(makeDoc(paragraph('plain')));
     pointAt(2);
@@ -761,7 +810,7 @@ describe('editor context menu table commands', () => {
     const labels = Array.from(menu.querySelectorAll('[role="group"]')).map((group) =>
       group.getAttribute('aria-label'),
     );
-    expect(labels).toEqual(['编辑', '标题', '文字样式', '块', '列表', '插入']);
+    expect(labels).toEqual(['编辑', '标题', '文字样式', '对齐', '块', '列表', '插入']);
     expect(menu.querySelector('[data-context-command="insert-row-below"]')).toBeNull();
   });
 });
