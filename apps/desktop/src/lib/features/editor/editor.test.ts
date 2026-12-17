@@ -304,6 +304,10 @@ describe('node views', () => {
     expect(nodeViews.task_item).toBeTypeOf('function');
     expect(nodeViews.attachment).toBeTypeOf('function');
   });
+
+  it('registers the syntax-highlighted code block view', () => {
+    expect(nodeViews.code_block).toBeTypeOf('function');
+  });
 });
 
 describe('lazy-load boundary', () => {

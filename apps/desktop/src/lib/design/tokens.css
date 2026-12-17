@@ -239,6 +239,24 @@ html[data-theme='light'] {
   --heat-3: #979797;
   --heat-4: #626262;
   --heat-5: #202020;
+  /* Code block syntax highlighting (light theme). Distinct but restrained
+     colours tuned for the white/grey editor surface. */
+  --code-syntax-keyword: #cf222e;
+  --code-syntax-string: #116329;
+  --code-syntax-number: #0550ae;
+  --code-syntax-comment: #6e7781;
+  --code-syntax-function: #8250df;
+  --code-syntax-type: #953800;
+  --code-syntax-attr: #0f766e;
+  --code-syntax-tag: #bf3989;
+  --code-syntax-builtin: #9a6700;
+  --code-syntax-meta: #6f42c1;
+  --code-syntax-operator: #57606a;
+  --code-syntax-punctuation: #57606a;
+  --code-syntax-variable: #953800;
+  --code-syntax-regexp: #116329;
+  --code-syntax-deleted: #cf222e;
+  --code-syntax-added: #116329;
 }
 
 html[data-theme='dark'] {
@@ -284,6 +302,24 @@ html[data-theme='dark'] {
   --shadow-md: 0 2px 4px rgb(0 0 0 / 30%), 0 12px 32px rgb(0 0 0 / 38%);
   --shadow-lg: 0 4px 10px rgb(0 0 0 / 32%), 0 28px 64px rgb(0 0 0 / 46%);
   --shadow-drawer: -16px 0 48px rgb(0 0 0 / 42%);
+  /* Code block syntax highlighting (dark theme): lighter, desaturated variants
+     with readable contrast on the #1e1e1e code surface. */
+  --code-syntax-keyword: #ff7b72;
+  --code-syntax-string: #a5d6ff;
+  --code-syntax-number: #79c0ff;
+  --code-syntax-comment: #8b949e;
+  --code-syntax-function: #d2a8ff;
+  --code-syntax-type: #ffa657;
+  --code-syntax-attr: #56d4dd;
+  --code-syntax-tag: #f778ba;
+  --code-syntax-builtin: #ffa657;
+  --code-syntax-meta: #d2a8ff;
+  --code-syntax-operator: #c9d1d9;
+  --code-syntax-punctuation: #8b949e;
+  --code-syntax-variable: #ffa657;
+  --code-syntax-regexp: #a5d6ff;
+  --code-syntax-deleted: #ff7b72;
+  --code-syntax-added: #7ee787;
 }
 
 @media (prefers-reduced-motion: reduce) {

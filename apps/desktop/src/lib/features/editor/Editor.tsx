@@ -82,6 +82,7 @@ import {
 } from '../../components/promptDialog';
 import { createEmptyDoc, editorSchema } from './schema';
 import { clipboardText, createClipboardParser } from './clipboard';
+import { codeHighlightPlugin } from './codeHighlight';
 import {
   createExternalLinkHrefTransaction,
   externalLinkAt,
@@ -1926,6 +1927,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       doc: initialDoc ?? createEmptyDoc(),
       plugins: [
         slashController.plugin,
+        codeHighlightPlugin,
         history(),
         keymap(
           buildKeymap(editorSchema, {

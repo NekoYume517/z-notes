@@ -116,11 +116,13 @@ describe('dark palette', () => {
       // neutral palette: selection is a soft slate blue the product owner
       // asked for so selections stay visible without glaring; danger (and its
       // soft wash) is red by product requirement so every delete action reads
-      // as destructive in both themes. Everything else stays strictly neutral.
+      // as destructive in both themes. Code block syntax tokens are likewise
+      // deliberate semantic hues (verified separately in codeBlockStyles.test).
+      // Everything else stays strictly neutral.
       const neutral = palette.replace(
         /--(?:selection-bg|danger|danger-soft)\s*:[^;]+;/g,
         '',
-      );
+      ).replace(/--code-syntax-[a-z-]+\s*:[^;]+;/g, '');
       for (const hex of neutral.match(/#[0-9a-f]{6}/gi) ?? []) {
         expect(new Set(hex.slice(1).match(/../g)).size, hex).toBe(1);
       }

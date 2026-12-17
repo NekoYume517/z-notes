@@ -1,0 +1,382 @@
+/* Code block card: header (language selector + copy) above the scrollable
+   code surface. All colours come from the design tokens in tokens.css so the
+   card follows the light/dark theme like the rest of the editor. */
+
+.znote-surface .znote-code-block {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: var(--reading-width);
+  margin: 0 0 var(--space-3);
+  overflow: hidden;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+}
+
+.znote-surface .znote-code-block.ProseMirror-selectednode {
+  border-color: var(--color-border-strong);
+}
+
+.znote-code-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 34px;
+  padding: 4px 8px 4px 10px;
+  border-bottom: var(--border-width) solid var(--color-border);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: 1;
+  user-select: none;
+}
+
+.znote-code-lang,
+.znote-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: var(--border-width) solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.znote-code-lang {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.znote-code-lang:hover,
+.znote-code-lang[aria-expanded='true'],
+.znote-code-copy:hover {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.znote-code-lang:focus-visible,
+.znote-code-copy:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: calc(-1 * var(--focus-ring-offset));
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.znote-code-lang-label {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.znote-code-lang-chevron {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  opacity: 0.7;
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+
+.znote-code-lang[aria-expanded='true'] .znote-code-lang-chevron {
+  transform: rotate(180deg);
+}
+
+.znote-code-copy {
+  flex: none;
+}
+
+.znote-code-copy.copied {
+  color: var(--color-text);
+}
+
+.znote-code-copy-label {
+  white-space: nowrap;
+}
+
+.znote-code-copy-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Reset the legacy `.znote-surface pre` card chrome inside the NodeView: the
+   wrapper owns border/radius/background; the pre only scrolls long lines. */
+.znote-surface .znote-code-block pre.znote-code-pre {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  overflow-x: auto;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  tab-size: 2;
+  white-space: pre;
+}
+
+.znote-surface .znote-code-block .znote-code-content {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  overflow-wrap: normal;
+  white-space: pre;
+  word-break: normal;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Syntax token colours (highlight.js classes emitted as inline decorations)  */
+/* -------------------------------------------------------------------------- */
+
+.znote-code-content .hljs-keyword,
+.znote-code-content .hljs-doctag,
+.znote-code-content .hljs-literal,
+.znote-code-content .hljs-template-tag {
+  color: var(--code-syntax-keyword);
+}
+
+.znote-code-content .hljs-string,
+.znote-code-content .hljs-template-string,
+.znote-code-content .hljs-char {
+  color: var(--code-syntax-string);
+}
+
+.znote-code-content .hljs-number,
+.znote-code-content .hljs-symbol,
+.znote-code-content .hljs-bullet {
+  color: var(--code-syntax-number);
+}
+
+.znote-code-content .hljs-comment,
+.znote-code-content .hljs-quote {
+  color: var(--code-syntax-comment);
+  font-style: italic;
+}
+
+.znote-code-content .hljs-title,
+.znote-code-content .hljs-function {
+  color: var(--code-syntax-function);
+}
+
+.znote-code-content .hljs-title.class_,
+.znote-code-content .hljs-title.class,
+.znote-code-content .hljs-type,
+.znote-code-content .hljs-class {
+  color: var(--code-syntax-type);
+}
+
+.znote-code-content .hljs-attr,
+.znote-code-content .hljs-attribute,
+.znote-code-content .hljs-property,
+.znote-code-content .hljs-params {
+  color: var(--code-syntax-attr);
+}
+
+.znote-code-content .hljs-variable,
+.znote-code-content .hljs-template-variable,
+.znote-code-content .hljs-subst {
+  color: var(--code-syntax-variable);
+}
+
+.znote-code-content .hljs-tag {
+  color: var(--code-syntax-punctuation);
+}
+
+.znote-code-content .hljs-name,
+.znote-code-content .hljs-selector-tag,
+.znote-code-content .hljs-selector-class,
+.znote-code-content .hljs-selector-id {
+  color: var(--code-syntax-tag);
+}
+
+.znote-code-content .hljs-built_in,
+.znote-code-content .hljs-builtin-name {
+  color: var(--code-syntax-builtin);
+}
+
+.znote-code-content .hljs-meta,
+.znote-code-content .hljs-meta .hljs-keyword {
+  color: var(--code-syntax-meta);
+}
+
+.znote-code-content .hljs-operator {
+  color: var(--code-syntax-operator);
+}
+
+.znote-code-content .hljs-punctuation {
+  color: var(--code-syntax-punctuation);
+}
+
+.znote-code-content .hljs-regexp {
+  color: var(--code-syntax-regexp);
+}
+
+.znote-code-content .hljs-deletion {
+  color: var(--code-syntax-deleted);
+}
+
+.znote-code-content .hljs-addition {
+  color: var(--code-syntax-added);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Language menu (mounted on document.body so the card never clips it)        */
+/* -------------------------------------------------------------------------- */
+
+.znote-code-lang-menu {
+  position: fixed;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(260px, calc(100vw - 16px));
+  max-height: min(340px, calc(100vh - 16px));
+  padding: 6px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  outline: none;
+  animation: code-lang-menu-in var(--duration-fast) var(--ease-standard);
+}
+
+@keyframes code-lang-menu-in {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+.znote-code-lang-search {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: inherit;
+  outline: none;
+}
+
+.znote-code-lang-search::placeholder {
+  color: var(--color-text-muted);
+}
+
+.znote-code-lang-search:focus {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface);
+}
+
+.znote-code-lang-options {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  margin-top: 6px;
+  overflow-y: auto;
+}
+
+.znote-code-lang-option {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.znote-code-lang-option:hover,
+.znote-code-lang-option.active {
+  background: var(--color-surface-muted);
+}
+
+.znote-code-lang-option[aria-checked='true'] {
+  font-weight: var(--weight-semibold);
+}
+
+.znote-code-lang-option.custom {
+  color: var(--color-text-muted);
+}
+
+.znote-code-lang-option.custom .znote-code-lang-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.znote-code-lang-option-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.znote-code-lang-check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--color-text);
+}
+
+.znote-code-lang-empty {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text-muted);
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .znote-code-lang-menu {
+    animation: none;
+  }
+
+  .znote-code-lang,
+  .znote-code-copy,
+  .znote-code-lang-chevron {
+    transition: none;
+  }
+}
