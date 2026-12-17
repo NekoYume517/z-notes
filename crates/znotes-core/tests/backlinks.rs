@@ -262,3 +262,105 @@ fn list_all_links_is_empty_for_an_empty_vault() {
     note::create_note(&conn, None, "无链接", Some("正文")).unwrap();
     assert!(backlinks::list_all_links(&conn).unwrap().is_empty());
 }
+
+
+#[test]
+fn outlinks_lists_resolved_and_unresolved_targets() {
+    let (_dir, conn) = temp_db();
+    let alpha = note_with_body(&conn, "阿尔法", "正文");
+    let beta = note_with_body(&conn, "贝塔", "正文");
+    let source = note_with_body(
+        &conn,
+        "出链来源",
+        "看 [[贝塔]]、[[阿尔法]] 和 [[不存在]]，重复 [[贝塔]] 与 [[阿尔法#小节]]。",
+    );
+
+    let out = backlinks::outlinks(&conn, source).unwrap();
+    assert_eq!(out.len(), 3, "duplicates collapse, one row per target");
+    let alpha_row = out.iter().find(|row| row.target == "阿尔法").unwrap();
+    assert_eq!(alpha_row.note_id, Some(alpha));
+    assert_eq!(alpha_row.note_title.as_deref(), Some("阿尔法"));
+    assert!(!alpha_row.block_uid.is_empty());
+    let beta_row = out.iter().find(|row| row.target == "贝塔").unwrap();
+    assert_eq!(beta_row.note_id, Some(beta));
+    let missing = out.iter().find(|row| row.target == "不存在").unwrap();
+    assert_eq!(missing.note_id, None);
+    assert_eq!(missing.note_title, None);
+
+    // A destination without any outgoing links yields an empty list.
+    assert!(backlinks::outlinks(&conn, alpha).unwrap().is_empty());
+    assert!(backlinks::outlinks(&conn, 9999).unwrap().is_empty());
+}
+
+#[test]
+fn outlinks_skips_self_links_and_treats_deleted_targets_as_unresolved() {
+    let (_dir, conn) = temp_db();
+    let target = note_with_body(&conn, "目标", "正文");
+    let source = note_with_body(&conn, "来源", "[[来源]] [[目标]]");
+
+    let out = backlinks::outlinks(&conn, source).unwrap();
+    assert_eq!(out.len(), 1, "self-link omitted");
+    assert_eq!(out[0].target, "目标");
+    assert_eq!(out[0].note_id, Some(target));
+
+    conn.execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [target])
+        .unwrap();
+    let out = backlinks::outlinks(&conn, source).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].note_id, None);
+    assert_eq!(out[0].note_title, None);
+}
+
+#[test]
+fn unlinked_mentions_lists_plain_mentions_outside_wiki_links() {
+    let (_dir, conn) = temp_db();
+    let target = note_with_body(&conn, "项目计划", "正文");
+
+    let plain = note_with_body(&conn, "周记", "今天讨论了 项目计划 的进度，还没建链接。");
+    let linked = note_with_body(&conn, "链接笔记", "参见 [[项目计划]]。");
+    let mixed = note_with_body(&conn, "混合", "先看 [[别的]]，再谈 项目计划 的细节");
+    note_with_body(&conn, "无关", "别的内容");
+    let gone = note_with_body(&conn, "已删", "提到 项目计划");
+    conn.execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [gone])
+        .unwrap();
+
+    let mentions = backlinks::unlinked_mentions(&conn, target).unwrap();
+    let ids: Vec<i64> = mentions.iter().map(|row| row.note_id).collect();
+    assert!(ids.contains(&plain));
+    assert!(ids.contains(&mixed));
+    assert!(!ids.contains(&linked), "already a backlink");
+    assert!(!ids.contains(&gone), "deleted note excluded");
+    assert!(!ids.contains(&target), "self excluded");
+    assert_eq!(mentions.len(), 2);
+
+    let row = mentions.iter().find(|row| row.note_id == plain).unwrap();
+    assert_eq!(row.note_title, "周记");
+    assert!(row.snippet.contains("项目计划"));
+    assert!(row.snippet.contains("进度"));
+}
+
+#[test]
+fn unlinked_mentions_ignore_case_and_only_match_outside_links() {
+    let (_dir, conn) = temp_db();
+    let target = note_with_body(&conn, "Roadmap", "正文");
+    let lower = note_with_body(&conn, "小写提及", "the roadmap is here");
+    let only_link = note_with_body(&conn, "链接", "see [[roadmap]]");
+    let link_alias = note_with_body(&conn, "别名链接", "see [[Roadmap|路线图]]");
+
+    let mentions = backlinks::unlinked_mentions(&conn, target).unwrap();
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(mentions[0].note_id, lower);
+    assert!(!mentions.iter().any(|row| row.note_id == only_link));
+    assert!(!mentions.iter().any(|row| row.note_id == link_alias));
+}
+
+#[test]
+fn unlinked_mentions_is_empty_for_missing_or_untitled_notes() {
+    let (_dir, conn) = temp_db();
+    assert!(backlinks::unlinked_mentions(&conn, 9999).unwrap().is_empty());
+    let blank = note_with_body(&conn, "临时标题", "正文");
+    conn.execute("UPDATE nodes SET title = '   ' WHERE id = ?1", [blank])
+        .unwrap();
+    note_with_body(&conn, "其他", "随便");
+    assert!(backlinks::unlinked_mentions(&conn, blank).unwrap().is_empty());
+}

@@ -519,3 +519,38 @@ fn sync_only_touches_the_saved_note() {
     assert!(tags::note_tags(&conn, two).unwrap().is_empty());
 }
 
+
+
+#[test]
+fn cross_filter_any_matches_the_union_of_selected_tags() {
+    let (_dir, conn) = temp_db();
+    let a = insert_node(&conn, None, "note", "a");
+    let b = insert_node(&conn, None, "note", "b");
+    let c = insert_node(&conn, None, "note", "c");
+    let d = insert_node(&conn, None, "note", "d");
+    tags::assign_tag(&conn, a, "work").unwrap();
+    tags::assign_tag(&conn, b, "life").unwrap();
+    tags::assign_tag(&conn, c, "work").unwrap();
+    tags::assign_tag(&conn, c, "life").unwrap();
+    let _ = d;
+
+    let any = tags::cross_filter_with_mode(
+        &conn,
+        &["work".into(), "life".into()],
+        None,
+        tags::TagMatchMode::Any,
+    )
+    .unwrap();
+    assert_eq!(any, vec![a, b, c]);
+
+    // AND stays the default for the existing wrapper.
+    let all = tags::cross_filter(&conn, &["work".into(), "life".into()], None).unwrap();
+    assert_eq!(all, vec![c]);
+
+    // Empty selection matches every note in scope under either mode.
+    let any_empty =
+        tags::cross_filter_with_mode(&conn, &[], None, tags::TagMatchMode::Any).unwrap();
+    assert_eq!(any_empty, vec![a, b, c, d]);
+    let all_empty = tags::cross_filter(&conn, &[], None).unwrap();
+    assert_eq!(all_empty, vec![a, b, c, d]);
+}

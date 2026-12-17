@@ -44,6 +44,31 @@ pub struct UnresolvedLink {
     pub block_uid: String,
 }
 
+/// One outgoing link of a note, resolved or not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingLink {
+    /// Raw target text as written inside `[[…]]`.
+    pub target: String,
+    /// Resolved destination note id, or `None` while the target does not exist.
+    pub note_id: Option<i64>,
+    /// Resolved destination note title, or `None` while unresolved.
+    pub note_title: Option<String>,
+    /// Stable uid of the source block containing the link.
+    pub block_uid: String,
+}
+
+/// Another note that mentions the queried note's title as plain text without
+/// linking to it through `[[…]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkedMention {
+    /// Id of the note that mentions the title.
+    pub note_id: i64,
+    /// Title of that note.
+    pub note_title: String,
+    /// Short plain-text excerpt around the first mention.
+    pub snippet: String,
+}
+
 /// The combined panel payload for one note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacklinkReport {
@@ -131,6 +156,227 @@ pub fn unresolved_links(conn: &Connection, note_id: i64) -> TreeResult<Vec<Unres
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// List every outgoing wiki link of `note_id`: resolved targets carry the
+/// destination note id + title, unresolved ones keep `None`.
+///
+/// Duplicate targets (the same `[[target]]` in several blocks) collapse into
+/// one row; a resolved row wins over an unresolved duplicate. Self-links (a
+/// note linking to its own title) are omitted because they are not a reference
+/// to another note. Rows are ordered by `target` for deterministic output.
+pub fn outlinks(conn: &Connection, note_id: i64) -> TreeResult<Vec<OutgoingLink>> {
+    let mut stmt = conn.prepare(
+        "SELECT l.target, l.dst_node_id, n.title, n.deleted, b.uid \
+         FROM links l \
+         JOIN blocks b ON b.id = l.src_block_id \
+         LEFT JOIN nodes n ON n.id = l.dst_node_id \
+         WHERE b.node_id = ?1 \
+         ORDER BY l.target, l.dst_node_id, b.id",
+    )?;
+    let rows = stmt
+        .query_map([note_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // Index by target; a later resolved row replaces an earlier unresolved one
+    // at the same position so the sort stays stable.
+    let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<OutgoingLink> = Vec::new();
+    for (target, dst_id, dst_title, dst_deleted, block_uid) in rows {
+        if dst_id == Some(note_id) && dst_title.is_some() {
+            // A self-link resolving to the queried note: omit.
+            continue;
+        }
+        let resolved = match (dst_id, dst_title, dst_deleted) {
+            (Some(id), Some(title), Some(0)) if id != note_id => Some((id, title)),
+            _ => None,
+        };
+        if let Some(&index) = positions.get(&target) {
+            if out[index].note_id.is_none() && resolved.is_some() {
+                let (id, title) = resolved.unwrap();
+                out[index].note_id = Some(id);
+                out[index].note_title = Some(title);
+                out[index].block_uid = block_uid;
+            }
+            continue;
+        }
+        positions.insert(target.clone(), out.len());
+        let (note_id_resolved, note_title) = match resolved {
+            Some((id, title)) => (Some(id), Some(title)),
+            None => (None, None),
+        };
+        out.push(OutgoingLink {
+            target,
+            note_id: note_id_resolved,
+            note_title,
+            block_uid,
+        });
+    }
+    Ok(out)
+}
+
+/// Escape `%`, `_` and `\` for a SQLite `LIKE … ESCAPE '\'` pattern.
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Find the first plain-text mention of `title` in `content`, ignoring text
+/// inside `[[…]]` wiki links. Returns a compact excerpt around the match.
+fn plain_mention_snippet(content: &str, title: &str) -> Option<String> {
+    let needle = title.to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let links = extract_links(content);
+    let mut gaps: Vec<(usize, &str)> = Vec::new();
+    let mut cursor = 0usize;
+    for link in &links {
+        let start = link.start.min(content.len());
+        let end = link.end.min(content.len());
+        if start > cursor && content.is_char_boundary(cursor) && content.is_char_boundary(start) {
+            gaps.push((cursor, &content[cursor..start]));
+        }
+        if end > cursor {
+            cursor = end;
+        }
+    }
+    if cursor < content.len() && content.is_char_boundary(cursor) {
+        gaps.push((cursor, &content[cursor..]));
+    }
+
+    for (gap_start, gap) in gaps {
+        let lower = gap.to_lowercase();
+        let Some(rel) = lower.find(&needle) else {
+            continue;
+        };
+        if !gap.is_char_boundary(rel) {
+            continue;
+        }
+        // Take at most 30 chars before and 48 after the mention, then collapse
+        // whitespace so multi-line paragraphs read as a single snippet line.
+        let before_skip = gap[..rel].chars().count().saturating_sub(30);
+        let before_byte = gap[..rel]
+            .char_indices()
+            .nth(before_skip)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let title_chars = title.chars().count().max(1);
+        let after_start = gap[rel..]
+            .char_indices()
+            .nth(title_chars)
+            .map(|(index, _)| rel + index)
+            .unwrap_or(gap.len());
+        let after_byte = gap[after_start..]
+            .char_indices()
+            .nth(48)
+            .map(|(index, _)| after_start + index)
+            .unwrap_or(gap.len());
+        let collapsed = gap[before_byte..after_byte]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let prefix = if gap_start + before_byte > 0 { "…" } else { "" };
+        let suffix = if gap_start + after_byte < content.len() {
+            "…"
+        } else {
+            ""
+        };
+        return Some(format!("{prefix}{collapsed}{suffix}"));
+    }
+    None
+}
+
+/// List other live notes that mention `note_id`'s title as plain text without
+/// an existing `[[…]]` link to the note.
+///
+/// A candidate note is skipped when it already links to `note_id` (it appears
+/// as a backlink instead) and occurrences inside any `[[…]]` span are ignored.
+/// Each note contributes at most one row, with an excerpt around its first
+/// plain-text mention. Notes are ordered by most recently updated first.
+pub fn unlinked_mentions(conn: &Connection, note_id: i64) -> TreeResult<Vec<UnlinkedMention>> {
+    let title: Option<String> = conn
+        .query_row(
+            "SELECT title FROM nodes WHERE id = ?1 AND deleted = 0 AND type = 'note'",
+            [note_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(title) = title else {
+        return Ok(Vec::new());
+    };
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Notes that already link here are backlinks, not unlinked mentions.
+    let mut linked_sources: HashSet<i64> = HashSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT b.node_id \
+             FROM links l JOIN blocks b ON b.id = l.src_block_id \
+             WHERE l.dst_node_id = ?1",
+        )?;
+        let rows = stmt.query_map([note_id], |row| row.get::<_, i64>(0))?;
+        for row in rows {
+            linked_sources.insert(row?);
+        }
+    }
+
+    let pattern = format!("%{}%", escape_like(trimmed));
+    let mut stmt = conn.prepare(
+        "SELECT b.node_id, n.title, b.content \
+         FROM blocks b JOIN nodes n ON n.id = b.node_id \
+         WHERE n.deleted = 0 AND n.type = 'note' AND b.node_id <> ?1 \
+           AND b.content LIKE ?2 ESCAPE '\\' \
+         ORDER BY n.updated_at DESC, n.id, b.id",
+    )?;
+    let rows = stmt
+        .query_map(params![note_id, pattern], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut out: Vec<UnlinkedMention> = Vec::new();
+    for (source_id, source_title, content) in rows {
+        if linked_sources.contains(&source_id) || !seen.insert(source_id) {
+            continue;
+        }
+        if let Some(snippet) = plain_mention_snippet(&content, trimmed) {
+            out.push(UnlinkedMention {
+                note_id: source_id,
+                note_title: source_title,
+                snippet,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Build the combined backlink + unresolved report for one note.

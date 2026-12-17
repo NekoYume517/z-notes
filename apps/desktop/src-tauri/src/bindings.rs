@@ -38,6 +38,8 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::links::list_links,
             crate::commands::links::list_backlinks,
             crate::commands::links::list_unresolved_links,
+            crate::commands::links::list_outlinks,
+            crate::commands::links::list_unlinked_mentions,
             crate::commands::links::complete_links,
             crate::commands::links::retarget_links,
             crate::commands::views::list_views,

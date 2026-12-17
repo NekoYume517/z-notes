@@ -10,6 +10,8 @@ import type {
   BacklinkDto,
   LinkCompletionDto,
   NoteDto,
+  OutlinkDto,
+  UnlinkedMentionDto,
   UnresolvedLinkDto,
 } from '../../ipc/bindings';
 import { excerpt } from './linkLogic';
@@ -34,6 +36,10 @@ export interface NotePreview {
 export interface LinksApi {
   listBacklinks(dbPath: string, noteId: number): Promise<BacklinkDto[]>;
   listUnresolvedLinks(dbPath: string, noteId: number): Promise<UnresolvedLinkDto[]>;
+  /** Outgoing links of the note (resolved + unresolved). Optional for test doubles. */
+  listOutlinks?(dbPath: string, noteId: number): Promise<OutlinkDto[]>;
+  /** Other notes mentioning this note's title as plain text. Optional for test doubles. */
+  listUnlinkedMentions?(dbPath: string, noteId: number): Promise<UnlinkedMentionDto[]>;
   completeLinks(dbPath: string, query: string, limit: number): Promise<LinkCompletionDto[]>;
   retargetLinks(dbPath: string, noteId: number, oldTitle: string): Promise<number>;
   /** Lazily fetch a note's title and first-block excerpt for the hover card. */
@@ -68,6 +74,12 @@ export function createLinksApi(): LinksApi {
     },
     async listUnresolvedLinks(dbPath, noteId) {
       return unwrap(await commands.listUnresolvedLinks(dbPath, noteId));
+    },
+    async listOutlinks(dbPath, noteId) {
+      return unwrap(await commands.listOutlinks(dbPath, noteId));
+    },
+    async listUnlinkedMentions(dbPath, noteId) {
+      return unwrap(await commands.listUnlinkedMentions(dbPath, noteId));
     },
     async completeLinks(dbPath, query, limit) {
       return unwrap(await commands.completeLinks(dbPath, query, limit));

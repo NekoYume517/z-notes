@@ -17,6 +17,9 @@ function unwrap<T>(envelope: Envelope<T>): T {
   return envelope.data;
 }
 
+/** How multiple selected tags combine when filtering notes. */
+export type TagFilterMode = 'all' | 'any';
+
 /** Every tag-related backend call the UI needs, fully typed. */
 export interface TagsApi {
   listTags(dbPath: string): Promise<TagEntryDto[]>;
@@ -30,6 +33,7 @@ export interface TagsApi {
     dbPath: string,
     tags: string[],
     nodeId: number | null,
+    mode?: TagFilterMode,
   ): Promise<number[]>;
 }
 
@@ -57,8 +61,8 @@ export function createTagsApi(): TagsApi {
     async listNoteTags(dbPath, noteId) {
       return unwrap(await commands.listNoteTags(dbPath, noteId));
     },
-    async crossFilterTags(dbPath, tags, nodeId) {
-      return unwrap(await commands.crossFilterTags(dbPath, tags, nodeId));
+    async crossFilterTags(dbPath, tags, nodeId, mode = 'all') {
+      return unwrap(await commands.crossFilterTags(dbPath, tags, nodeId, mode));
     },
   };
 }

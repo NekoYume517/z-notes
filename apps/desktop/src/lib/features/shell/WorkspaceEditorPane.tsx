@@ -101,6 +101,11 @@ export interface WorkspaceEditorPaneProps {
   handleRevealUrl: (url: string, filename: string) => Promise<void>;
   handleExportAttachment: (url: string, filename: string) => Promise<void>;
   openNoteById: (noteId: number) => Promise<void>;
+  /** Open a `[[wiki link]]` target, honouring an optional `#heading` jump. */
+  openWikiLink?: (
+    noteId: number,
+    target?: { heading?: string | null; block?: string | null },
+  ) => void;
   toggleSourceView: () => Promise<void>;
   closeEditor: () => Promise<void>;
   commitReadingWidth: (width: number) => void;
@@ -176,6 +181,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     handleRevealUrl,
     handleExportAttachment,
     openNoteById,
+    openWikiLink,
     toggleSourceView,
     closeEditor,
     commitReadingWidth,
@@ -586,7 +592,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                     openUrl={handleOpenUrl}
                     revealUrl={handleRevealUrl}
                     exportAttachment={handleExportAttachment}
-                    onopenlink={openNoteById}
+                    onopenlink={openWikiLink ?? openNoteById}
                     onchange={handleEditorChange}
                     collab={collabConfig}
                     onpresence={onPresence}

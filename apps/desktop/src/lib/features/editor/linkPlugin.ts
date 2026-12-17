@@ -28,7 +28,7 @@ import {
 import type { EditorView } from 'prosemirror-view';
 
 import type { LinkCompletionDto } from '../../ipc/bindings';
-import { findLinkTrigger, rankCompletions } from '../links/linkLogic';
+import { findLinkTrigger, parseWikiLinkInner, rankCompletions } from '../links/linkLogic';
 import { linksApi, type LinksApi } from '../links/linksApi';
 
 /** Placeholder emitted for inline leaf nodes so offsets stay 1:1 with positions. */
@@ -159,8 +159,7 @@ export function wikiLinkSpan(text: string, offset: number): WikiLinkSpan | null 
 
 /** The note title a bracket payload points at (`alias` and `#heading` dropped). */
 export function linkTarget(inner: string): string {
-  const withoutAlias = inner.split('|')[0] ?? '';
-  return withoutAlias.split('#')[0].trim();
+  return parseWikiLinkInner(inner).target;
 }
 
 /** A wiki link under a document position. */
@@ -169,6 +168,14 @@ export interface WikiLinkHit {
   inner: string;
   /** Note title to resolve (`Title` from `[[Title|alias#h]]`). */
   title: string;
+  /** Display alias after `|`, or `null`. */
+  alias: string | null;
+  /** Heading anchor after `#`, or `null`. */
+  heading: string | null;
+  /** Block id after `#^`, or `null`. */
+  block: string | null;
+  /** True when written as `![[embed]]`. */
+  embed: boolean;
   /** Absolute doc position of the opening `[[`. */
   from: number;
   /** Absolute doc position just past the closing `]]`. */
@@ -179,25 +186,38 @@ export interface WikiLinkHit {
  * Find the wiki link containing a document position, or `null`.
  *
  * The position usually comes from `view.posAtCoords`, so a hit means "the
- * pointer is over a `[[…]]` span".
+ * pointer is over a `[[…]]` span". Links inside code blocks or inline code
+ * marks are literal text and never match.
  */
 export function wikiLinkAt(state: EditorState, pos: number): WikiLinkHit | null {
   const clamped = Math.max(0, Math.min(pos, state.doc.content.size));
   const $pos = state.doc.resolve(clamped);
   const parent = $pos.parent;
-  if (!parent.isTextblock) {
+  if (!parent.isTextblock || parent.type.name === 'code_block') {
+    return null;
+  }
+  if ($pos.marks().some((mark) => mark.type.name === 'code')) {
     return null;
   }
   const span = wikiLinkSpan(textblockOf(parent), $pos.parentOffset);
   if (!span) {
     return null;
   }
-  const title = linkTarget(span.inner);
-  if (title.length === 0) {
+  const parts = parseWikiLinkInner(span.inner);
+  if (parts.target.length === 0) {
     return null;
   }
   const start = $pos.start();
-  return { inner: span.inner, title, from: start + span.start, to: start + span.end };
+  return {
+    inner: span.inner,
+    title: parts.target,
+    alias: parts.alias,
+    heading: parts.heading,
+    block: parts.block,
+    embed: span.start > 0 && textblockOf(parent)[span.start - 1] === '!',
+    from: start + span.start,
+    to: start + span.end,
+  };
 }
 
 /** What a suggestion-list key press should do, or `null` when it is not ours. */

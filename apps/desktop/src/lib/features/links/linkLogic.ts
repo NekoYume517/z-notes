@@ -8,8 +8,159 @@
 import type {
   BacklinkDto,
   LinkCompletionDto,
+  OutlinkDto,
   UnresolvedLinkDto,
 } from '../../ipc/bindings';
+
+/* -------------------------------------------------------------------------- */
+/* Wiki-link inner syntax (mirrors core `md::links::build_link`)               */
+/* -------------------------------------------------------------------------- */
+
+/** Parsed pieces of a `[[…]]` bracket payload. */
+export interface WikiLinkParts {
+  /** Note title before any `#anchor`, trimmed. Empty for `[[#Heading]]`. */
+  target: string;
+  /** Display alias after the first `|`, or `null`. */
+  alias: string | null;
+  /** Heading anchor after `#`, or `null`. */
+  heading: string | null;
+  /** Block id after `#^`, or `null`. */
+  block: string | null;
+}
+
+/**
+ * Split the text between `[[` and `]]` into target / alias / heading / block.
+ *
+ * Mirrors the Rust parser so hover preview, click navigation and autocomplete
+ * agree on `[[Title#Heading|display]]` and `[[Title#^block]]` spellings.
+ */
+export function parseWikiLinkInner(inner: string): WikiLinkParts {
+  const pipe = inner.indexOf('|');
+  const left = pipe === -1 ? inner : inner.slice(0, pipe);
+  const alias = pipe === -1 ? null : inner.slice(pipe + 1);
+  const hash = left.indexOf('#');
+  const target = (hash === -1 ? left : left.slice(0, hash)).trim();
+  const anchor = hash === -1 ? null : left.slice(hash + 1);
+  let heading: string | null = null;
+  let block: string | null = null;
+  if (anchor !== null) {
+    if (anchor.startsWith('^')) block = anchor.slice(1);
+    else heading = anchor;
+  }
+  return { target, alias, heading, block };
+}
+
+/** One `[[…]]` token in a textblock string, with string offsets. */
+export interface WikiLinkToken extends WikiLinkParts {
+  /** Raw bracket payload between `[[` and `]]`. */
+  inner: string;
+  /** Offset of the first `[`. */
+  start: number;
+  /** Offset just past the closing `]]`. */
+  end: number;
+  /** True when prefixed by `!` (`![[embed]]`). */
+  embed: boolean;
+}
+
+/**
+ * Find every single-line `[[…]]` token in `text` left to right.
+ *
+ * Mirrors the bracket rules of `wikiLinkSpan` / core `extract_links`: nested
+ * `[[`/`]]` inside a candidate and spans crossing a newline are rejected (the
+ * scan resumes after the opening brackets so a later valid link can still
+ * match). The leading `!` of an embed stays outside `start`.
+ */
+export function findWikiLinks(text: string): WikiLinkToken[] {
+  const tokens: WikiLinkToken[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const open = text.indexOf('[[', cursor);
+    if (open === -1) break;
+    const close = text.indexOf(']]', open + 2);
+    if (close === -1) break;
+    const inner = text.slice(open + 2, close);
+    if (inner.includes('\n') || inner.includes('[[') || inner.includes(']]')) {
+      cursor = open + 2;
+      continue;
+    }
+    const embed = open > 0 && text[open - 1] === '!';
+    tokens.push({
+      inner,
+      ...parseWikiLinkInner(inner),
+      start: open,
+      end: close + 2,
+      embed,
+    });
+    cursor = close + 2;
+  }
+  return tokens;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Outlink / unresolved grouping for the links panel                           */
+/* -------------------------------------------------------------------------- */
+
+/** One resolved destination with all distinct targets pointing at it. */
+export interface OutlinkGroup {
+  noteId: number;
+  noteTitle: string;
+  /** Distinct `[[target]]` spellings that resolved to this note. */
+  targets: string[];
+}
+
+/** Outgoing links split into resolved destination groups and unresolved targets. */
+export interface GroupedOutlinks {
+  resolved: OutlinkGroup[];
+  unresolved: string[];
+}
+
+/** Collapse raw outgoing-link rows into resolved groups + distinct unresolved targets. */
+export function groupOutlinks(rows: readonly OutlinkDto[]): GroupedOutlinks {
+  const byNote = new Map<number, OutlinkGroup>();
+  const resolved: OutlinkGroup[] = [];
+  const unresolved: string[] = [];
+  const unresolvedSeen = new Set<string>();
+  for (const row of rows) {
+    const noteId = row.note_id ?? null;
+    const title = (row.note_title ?? '').trim();
+    if (noteId !== null && title.length > 0) {
+      let group = byNote.get(noteId);
+      if (!group) {
+        group = { noteId, noteTitle: title, targets: [] };
+        byNote.set(noteId, group);
+        resolved.push(group);
+      }
+      if (!group.targets.includes(row.target)) {
+        group.targets.push(row.target);
+      }
+      continue;
+    }
+    if (!unresolvedSeen.has(row.target)) {
+      unresolvedSeen.add(row.target);
+      unresolved.push(row.target);
+    }
+  }
+  return { resolved, unresolved };
+}
+
+/** Distinct unresolved target spellings from the unresolved-link rows. */
+export function unresolvedTargets(rows: readonly UnresolvedLinkDto[]): string[] {
+  const out: string[] = [];
+  for (const row of rows) {
+    if (!out.includes(row.target)) out.push(row.target);
+  }
+  return out;
+}
+
+/** Count distinct outgoing link targets (resolved + unresolved). */
+export function outgoingLinkCount(grouped: GroupedOutlinks): number {
+  const targets = new Set<string>();
+  for (const group of grouped.resolved) {
+    for (const target of group.targets) targets.add(target);
+  }
+  for (const target of grouped.unresolved) targets.add(target);
+  return targets.size;
+}
 
 /** One source note with all the distinct targets it links to. */
 export interface BacklinkGroup {

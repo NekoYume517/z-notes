@@ -11,7 +11,7 @@ use specta::Type;
 
 use znotes_core::db::open_db;
 use znotes_core::tags::{
-    self as core_tags, TagEntry, TagError, TagRegistry,
+    self as core_tags, TagEntry, TagError, TagMatchMode, TagRegistry,
 };
 
 use super::tree::{map_db_error, map_open_error};
@@ -193,15 +193,27 @@ pub fn list_note_tags(db_path: String, note_id: i32) -> Result<Vec<String>, AppE
 /// Intersect a tag selection with a folder subtree and return matching note ids.
 ///
 /// `node_id` limits the search to that node's subtree; omit it to search the
-/// whole vault. A selected tag also matches its descendants.
+/// whole vault. A selected tag also matches its descendants. `mode` combines
+/// multiple selected tags: `"all"` (default) requires every tag (AND), `"any"`
+/// matches notes carrying at least one of them (OR).
 #[tauri::command]
 pub fn cross_filter_tags(
     db_path: String,
     tags: Vec<String>,
     node_id: Option<i32>,
+    mode: Option<String>,
 ) -> Result<Vec<i32>, AppError> {
+    let match_mode = match mode.as_deref().map(str::trim).unwrap_or("all") {
+        "" | "all" | "and" => TagMatchMode::All,
+        "any" | "or" => TagMatchMode::Any,
+        other => {
+            return Err(map_tag_error(TagError::Invalid(format!(
+                "unknown tag match mode `{other}` (expected `all` or `any`)"
+            ))))
+        }
+    };
     let conn = open_db(&db_path).map_err(map_open_error)?;
-    let ids = core_tags::cross_filter(&conn, &tags, node_id.map(i64::from))
+    let ids = core_tags::cross_filter_with_mode(&conn, &tags, node_id.map(i64::from), match_mode)
         .map_err(map_tag_error)?;
     Ok(ids.into_iter().map(|id| id as i32).collect())
 }

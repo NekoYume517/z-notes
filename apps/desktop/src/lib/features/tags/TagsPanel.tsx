@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { usePrompt } from '../../components/usePrompt';
 import type { TagEntryDto } from '../../ipc/bindings';
 import { pathsWithChildren, selectionLabel, toggleCollapsed, toggleSelection, visibleTagEntries } from './tagTree';
-import { tagsApi } from './tagsApi';
+import { tagsApi, type TagFilterMode } from './tagsApi';
 import './TagsPanel.css';
 
 interface Props {
@@ -16,6 +16,7 @@ export default function TagsPanel({ dbPath, noteId, onfilter }: Props) {
   const [entries, setEntries] = useState<TagEntryDto[]>([]);
   const [collapsed, fold] = useState(new Set<string>());
   const [selected, select] = useState<string[]>([]);
+  const [mode, setMode] = useState<TagFilterMode>('all');
   const [count, setCount] = useState<number>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -30,16 +31,22 @@ export default function TagsPanel({ dbPath, noteId, onfilter }: Props) {
     return () => { active = false; request.current++; };
   }, [dbPath]);
 
-  async function filter(paths: string[]) {
+  async function filter(paths: string[], filterMode: TagFilterMode = mode) {
     const id = ++request.current;
     select(paths);
     setCount(undefined);
     try {
-      const ids = paths.length ? await tagsApi.crossFilterTags(dbPath, paths, null) : [];
+      const ids = paths.length ? await tagsApi.crossFilterTags(dbPath, paths, null, filterMode) : [];
       if (id !== request.current) return;
       if (paths.length) setCount(ids.length);
       onfilter(ids, paths.length > 0);
     } catch (reason) { if (id === request.current) setError(String(reason)); }
+  }
+
+  function changeMode(next: TagFilterMode) {
+    if (next === mode) return;
+    setMode(next);
+    if (selected.length) void filter(selected, next);
   }
 
   async function action(kind: 'new' | 'rename' | 'delete' | 'assign', path = '') {
@@ -73,6 +80,10 @@ export default function TagsPanel({ dbPath, noteId, onfilter }: Props) {
     <header><button onClick={() => action('new')}>新建标签</button>
       {!!selected.length && <button onClick={() => filter([])}>清除筛选</button>}</header>
     <p>{selectionLabel(selected)} {count != null && count + ' 条笔记'}</p>
+    {selected.length >= 2 && <div className="tags-match-mode" role="group" aria-label="多标签匹配方式">
+      <button type="button" className={mode === 'all' ? 'active' : ''} aria-pressed={mode === 'all'} onClick={() => changeMode('all')}>同时满足</button>
+      <button type="button" className={mode === 'any' ? 'active' : ''} aria-pressed={mode === 'any'} onClick={() => changeMode('any')}>任一满足</button>
+    </div>}
     {error && <p role="alert">{error}</p>}
     {loading ? <p>正在加载标签…</p> : !entries.length ? <p>暂无标签</p> :
       <ul>{visibleTagEntries(entries, collapsed).map(({ path, name, color, count, depth }) =>

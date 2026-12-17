@@ -267,8 +267,11 @@ interface Props {
   exportAttachment?: (url: string, filename: string) => void | Promise<void>;
   /** Basename → byte size recovered from the vault database on note open. */
   attachmentSizes?: AttachmentSizeMap;
-  /** Open the note behind a `[[wiki link]]` (hover card click); wired by the shell. */
-  onopenlink?: (noteId: number) => void;
+  /** Open the note behind a `[[wiki link]]` (click or hover card); wired by the shell. */
+  onopenlink?: (
+    noteId: number,
+    target?: { heading?: string | null; block?: string | null },
+  ) => void;
   /** Override the links backend (tests, previews). */
   linkApi?: LinksApi;
   /** Override the tags backend used by `#tag` completion (tests, previews). */
@@ -354,7 +357,22 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let linkReady = false;
   let linkMenu: LinkSuggestionState = { open: false, items: [], active: 0, anchor: null };
   type HoverState =
-    | { kind: 'note'; noteId: number; left: number; top: number }
+    | {
+        kind: 'note';
+        noteId: number;
+        heading?: string | null;
+        block?: string | null;
+        left: number;
+        top: number;
+      }
+    | {
+        kind: 'note-missing';
+        title: string;
+        heading?: string | null;
+        block?: string | null;
+        left: number;
+        top: number;
+      }
     | {
         kind: 'url';
         /** Stable per-card id so range/url resyncs do not remount the input. */
@@ -1767,7 +1785,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   function armWikiHover(hit: WikiLinkHit): void {
-    armHover({ kind: 'note', hit, key: `note:${hit.from}:${hit.title}` });
+    armHover({
+      kind: 'note',
+      hit,
+      key: `note:${hit.from}:${hit.title}:${hit.heading ?? ''}:${hit.block ?? ''}`,
+    });
   }
 
   function armUrlHover(hit: ExternalLinkHit): void {
@@ -1789,7 +1811,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
       const coords = v.posAtCoords({ left: lastPointer.x, top: lastPointer.y });
       if (!coords || coords.inside < 0) return false;
       const current = kit.wikiLinkAt(v.state, coords.pos);
-      return current !== null && current.from === hit.from && current.title === hit.title;
+      return (
+        current !== null &&
+        current.from === hit.from &&
+        current.title === hit.title &&
+        (current.heading ?? null) === (hit.heading ?? null) &&
+        (current.block ?? null) === (hit.block ?? null)
+      );
     } catch {
       // No layout (jsdom) — trust the armed hit.
       return true;
@@ -1816,20 +1844,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const controller = linkController;
     if (!v || !controller || !dbPath) return;
     const noteId = await controller.resolveTitle(hit.title);
-    if (noteId === null || token !== hoverToken) return;
+    if (token !== hoverToken) return;
     // Re-check the pointer after the async lookup: a throttled trailing miss
     // may only be processed later, and a card for a left link is wrong.
     if (!pointerStillOnLink(hit)) return;
-    let card = HoverPreview;
-    if (!card) {
-      try {
-        card = (await import('../links/NoteHoverPreview')).default;
-      } catch {
-        return;
-      }
-    }
-    if (token !== hoverToken) return;
-    HoverPreview = card;
     let left = lastPointer.x;
     let top = lastPointer.y + 16;
     try {
@@ -1840,7 +1858,38 @@ function createEditorSession(props: Props, invalidate: () => void) {
     } catch {
       // No layout (jsdom): fall back to the pointer position.
     }
-    hover = { kind: 'note', noteId, left, top };
+    if (noteId === null) {
+      hover = {
+        kind: 'note-missing',
+        title: hit.title,
+        heading: hit.heading,
+        block: hit.block,
+        left,
+        top,
+      };
+      hoverEditing = false;
+      hoverCardHovered = false;
+      publish();
+      return;
+    }
+    let card = HoverPreview;
+    if (!card) {
+      try {
+        card = (await import('../links/NoteHoverPreview')).default;
+      } catch {
+        return;
+      }
+    }
+    if (token !== hoverToken) return;
+    HoverPreview = card;
+    hover = {
+      kind: 'note',
+      noteId,
+      heading: hit.heading,
+      block: hit.block,
+      left,
+      top,
+    };
     hoverEditing = false;
     hoverCardHovered = false;
     publish();
@@ -1985,7 +2034,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     publish();
     hoverKey = null;
     cancelHoverClose();
-    if (target && target.kind === 'note') onopenlink?.(target.noteId);
+    if (target && target.kind === 'note') {
+      onopenlink?.(target.noteId, { heading: target.heading, block: target.block });
+    }
   }
 
   /** Arrow button on the external-link card: open in the system browser. */
@@ -2552,8 +2603,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // API stay out of the synchronous mount path (and the main chunk), then
     // reconfigured into the live state — the editor is usable before it lands.
     if (dbPath) {
-      void import('./linkPlugin')
-        .then((kit) => {
+      void Promise.all([import('./linkPlugin'), import('./wikiLinkDecorations')])
+        .then(([kit, wikiKit]) => {
           if (disposed || !editorView) return;
           linkKit = kit;
           linkController = kit.createLinkPlugin({
@@ -2564,9 +2615,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
               publish();
             },
           });
+          const wikiPlugin = wikiKit.createWikiLinkPlugin({
+            resolveTitle: (title) =>
+              linkController ? linkController.resolveTitle(title) : Promise.resolve(null),
+            onOpen: (target) => {
+              onopenlink?.(target.noteId, { heading: target.heading, block: target.block });
+            },
+          });
           editorView.updateState(
             editorView.state.reconfigure({
-              plugins: [linkController.plugin, ...editorView.state.plugins],
+              plugins: [linkController.plugin, wikiPlugin, ...editorView.state.plugins],
             }),
           );
           linkReady = true;
@@ -3056,6 +3114,19 @@ function createEditorSession(props: Props, invalidate: () => void) {
           >
             <HoverPreview key={hover.noteId} dbPath={dbPath} noteId={hover.noteId} api={linkApi} />
           </NoteHoverCard>
+        )}
+        {hover && hover.kind === 'note-missing' && (
+          <div
+            className="znote-link-hover znote-link-hover-missing"
+            style={{ left: hover.left, top: hover.top }}
+            onMouseEnter={keepHoverOpen}
+            onMouseLeave={() => scheduleHoverClose()}
+          >
+            <div className="hover-card" role="tooltip">
+              <strong className="title">未找到笔记</strong>
+              <small>《{hover.title}》尚未创建</small>
+            </div>
+          </div>
         )}
         {hover && hover.kind === 'url' && (
           <UrlHoverOverlay

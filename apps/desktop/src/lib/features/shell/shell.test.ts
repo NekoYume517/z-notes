@@ -1305,10 +1305,12 @@ describe('AppShell detail sidebar (N75)', () => {
  * ---------------------------------------------------------------------- */
 
 describe('AppShell link preview hand-off (N76)', () => {
-  it('passes the same open-note handler the backlinks panel uses', () => {
+  it('opens wiki links (with optional heading jump) and backlinks through the shared open-note path', () => {
     expect(APP_SHELL_SOURCE).toContain(
-      'onopenlink={openNoteById}',
+      'openWikiLink={(noteId, target) => void openWikiLinkTarget(noteId, target)}',
     );
+    expect(APP_SHELL_SOURCE).toContain('onopenlink={openWikiLink ?? openNoteById}');
+    expect(APP_SHELL_SOURCE).toContain('onopen={openNoteById}');
   });
 });
 

@@ -1511,6 +1511,31 @@
 .znote-link-hover .hover-card {display:grid;gap:6px;padding:12px;max-width:320px;background:var(--color-surface);border:1px solid var(--color-border);border-radius:10px;box-shadow:var(--shadow-popover)}
 .znote-link-hover small {color:var(--color-text-muted);overflow-wrap:anywhere}
 
+/* Wiki-link tokens (`[[Title]]`) stay plain editable text; the decoration
+   plugin wraps them in spans that read as links. Unresolved targets get a
+   warning-colored wavy underline and a tooltip instead of link affordance. */
+.znote-surface .znote-wikilink {
+  border-radius: 2px;
+  color: var(--color-accent);
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.znote-surface .znote-wikilink:hover {
+  background: var(--color-accent-soft);
+}
+.znote-surface .znote-wikilink-unresolved {
+  color: var(--color-warning);
+  text-decoration-style: wavy;
+  cursor: text;
+}
+.znote-surface .znote-wikilink-unresolved:hover {
+  background: color-mix(in srgb, var(--color-warning) 12%, transparent);
+}
+.znote-link-hover.znote-link-hover-missing {
+  cursor: default;
+}
+
 /* External-link hover card: the URL plus a button that opens it in the OS
    browser. Keeps the note-preview card's placement and hide/show lifecycle. */
 .znote-link-hover.znote-url-hover {

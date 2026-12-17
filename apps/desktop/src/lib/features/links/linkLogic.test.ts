@@ -2,16 +2,21 @@
 // completion insertion, backlink grouping, alias display and excerpts.
 
 import { describe, expect, it } from 'vitest';
-import type { BacklinkDto, LinkCompletionDto } from '../../ipc/bindings';
+import type { BacklinkDto, LinkCompletionDto, OutlinkDto } from '../../ipc/bindings';
 import {
   applyCompletion,
   countLabel,
   displayLinkText,
   excerpt,
   findLinkTrigger,
+  findWikiLinks,
   groupBacklinks,
+  groupOutlinks,
+  outgoingLinkCount,
+  parseWikiLinkInner,
   rankCompletions,
   unresolvedSummary,
+  unresolvedTargets,
 } from './linkLogic';
 
 function backlink(noteId: number, title: string, target: string): BacklinkDto {
@@ -129,5 +134,92 @@ describe('rankCompletions', () => {
       '年度项目总结',
       '其他',
     ]);
+  });
+});
+
+describe('parseWikiLinkInner / findWikiLinks', () => {
+  it('splits target, alias, heading and block anchors like the Rust parser', () => {
+    expect(parseWikiLinkInner('项目计划')).toEqual({
+      target: '项目计划',
+      alias: null,
+      heading: null,
+      block: null,
+    });
+    expect(parseWikiLinkInner(' 项目计划 # 小节 | 别名 ')).toEqual({
+      target: '项目计划',
+      alias: ' 别名 ',
+      heading: ' 小节 ',
+      block: null,
+    });
+    expect(parseWikiLinkInner('项目计划#里程碑|显示名')).toEqual({
+      target: '项目计划',
+      alias: '显示名',
+      heading: '里程碑',
+      block: null,
+    });
+    expect(parseWikiLinkInner('项目计划#^block-7')).toEqual({
+      target: '项目计划',
+      alias: null,
+      heading: null,
+      block: 'block-7',
+    });
+    expect(parseWikiLinkInner('#只有标题')).toEqual({
+      target: '',
+      alias: null,
+      heading: '只有标题',
+      block: null,
+    });
+  });
+
+  it('finds every single-line link token with offsets and embed flags', () => {
+    const text = '前 [[A]] 中 ![[B|别名]] 与 [[C#小节]] 尾';
+    const tokens = findWikiLinks(text);
+    expect(tokens.map((token) => [token.target, token.embed, token.heading])).toEqual([
+      ['A', false, null],
+      ['B', true, null],
+      ['C', false, '小节'],
+    ]);
+    expect(text.slice(tokens[0].start, tokens[0].end)).toBe('[[A]]');
+    expect(tokens[1].alias).toBe('别名');
+    expect(text.slice(tokens[1].start - 1, tokens[1].end)).toBe('![[B|别名]]');
+  });
+
+  it('rejects spans crossing a newline or containing nested brackets', () => {
+    expect(findWikiLinks('前 [[未闭合')).toEqual([]);
+    expect(findWikiLinks('[[跨\n行]]')).toEqual([]);
+    expect(findWikiLinks('[[a [[b]]')).toEqual([
+      expect.objectContaining({ inner: 'b', start: 4, end: 9 }),
+    ]);
+  });
+});
+
+describe('outlink grouping helpers', () => {
+  function outlink(target: string, noteId: number | null, title: string | null): OutlinkDto {
+    return { target, note_id: noteId, note_title: title, block_uid: 'b1' };
+  }
+
+  it('groups resolved targets by note and dedupes unresolved spellings', () => {
+    const grouped = groupOutlinks([
+      outlink('计划', 7, '项目计划'),
+      outlink('不存在', null, null),
+      outlink('项目计划', 7, '项目计划'),
+      outlink('不存在', null, null),
+      outlink('另一个未解析', null, null),
+    ]);
+    expect(grouped.resolved).toEqual([
+      { noteId: 7, noteTitle: '项目计划', targets: ['计划', '项目计划'] },
+    ]);
+    expect(grouped.unresolved).toEqual(['不存在', '另一个未解析']);
+    expect(outgoingLinkCount(grouped)).toBe(4);
+  });
+
+  it('dedupes unresolved-link rows by target', () => {
+    expect(
+      unresolvedTargets([
+        { target: '甲', block_uid: 'a' },
+        { target: '甲', block_uid: 'b' },
+        { target: '乙', block_uid: 'c' },
+      ]),
+    ).toEqual(['甲', '乙']);
   });
 });

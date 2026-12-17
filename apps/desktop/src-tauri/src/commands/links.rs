@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use znotes_core::db::open_db;
-use znotes_core::index::backlinks::{self as core_links, Backlink, LinkCompletion, UnresolvedLink};
+use znotes_core::index::backlinks::{
+    self as core_links, Backlink, LinkCompletion, OutgoingLink, UnlinkedMention, UnresolvedLink,
+};
 
 use super::tree::{map_open_error, map_tree_error};
 use super::AppError;
@@ -49,6 +51,51 @@ impl From<UnresolvedLink> for UnresolvedLinkDto {
         Self {
             target: link.target,
             block_uid: link.block_uid,
+        }
+    }
+}
+
+/// One outgoing link of a note (resolved or not).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct OutlinkDto {
+    /// Raw `[[target]]` text written in the note.
+    pub target: String,
+    /// Destination note id when the target resolves to a live note.
+    pub note_id: Option<i32>,
+    /// Destination note title when resolved.
+    pub note_title: Option<String>,
+    /// Stable uid of the source block containing the link.
+    pub block_uid: String,
+}
+
+impl From<OutgoingLink> for OutlinkDto {
+    fn from(link: OutgoingLink) -> Self {
+        Self {
+            target: link.target,
+            note_id: link.note_id.map(|id| id as i32),
+            note_title: link.note_title,
+            block_uid: link.block_uid,
+        }
+    }
+}
+
+/// Another note that mentions this note's title without linking to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct UnlinkedMentionDto {
+    /// Id of the note containing the plain-text mention.
+    pub note_id: i32,
+    /// Title of that note.
+    pub note_title: String,
+    /// Short excerpt around the first mention.
+    pub snippet: String,
+}
+
+impl From<UnlinkedMention> for UnlinkedMentionDto {
+    fn from(mention: UnlinkedMention) -> Self {
+        Self {
+            note_id: mention.note_id as i32,
+            note_title: mention.note_title,
+            snippet: mention.snippet,
         }
     }
 }
@@ -123,6 +170,28 @@ pub fn list_unresolved_links(
         .map_err(map_tree_error)
 }
 
+/// List every outgoing wiki link of `note_id` (resolved and unresolved).
+#[tauri::command]
+pub fn list_outlinks(db_path: String, note_id: i32) -> Result<Vec<OutlinkDto>, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_links::outlinks(&conn, i64::from(note_id))
+        .map(|rows| rows.into_iter().map(OutlinkDto::from).collect())
+        .map_err(map_tree_error)
+}
+
+/// List other live notes that mention `note_id`'s title as plain text without
+/// linking to it through `[[…]]`.
+#[tauri::command]
+pub fn list_unlinked_mentions(
+    db_path: String,
+    note_id: i32,
+) -> Result<Vec<UnlinkedMentionDto>, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_links::unlinked_mentions(&conn, i64::from(note_id))
+        .map(|rows| rows.into_iter().map(UnlinkedMentionDto::from).collect())
+        .map_err(map_tree_error)
+}
+
 /// Fuzzy-match note titles for the `[[` autocomplete popup.
 #[tauri::command]
 pub fn complete_links(
@@ -157,6 +226,8 @@ pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
         list_links,
         list_backlinks,
         list_unresolved_links,
+        list_outlinks,
+        list_unlinked_mentions,
         complete_links,
         retarget_links
     ]

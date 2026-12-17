@@ -1543,6 +1543,49 @@ function createWorkspace(shellId: string, publish: () => void) {
     editorRef?.scrollToPosition?.(item.pos);
   }
 
+  /**
+   * Scroll to a heading in the note that just opened from a `[[Title#Heading]]`
+   * wiki link. The editor mounts asynchronously after `openNoteById`, so the
+   * lookup retries per animation frame until the surface is ready; a missing
+   * heading simply leaves the note at the top.
+   */
+  function scrollToWikiHeading(noteId: number, heading: string): void {
+    const needle = heading.replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!needle) return;
+    let attempts = 0;
+    const attempt = (): void => {
+      if (showedNoteId !== noteId) return;
+      const surface = document.querySelector('.editor-sheet .editor-body .ProseMirror');
+      if (surface && editorRef && editorHost && currentDoc) {
+        const rows = editorHost.flattenOutline(editorHost.outlineOf(currentDoc));
+        const match = rows.find(
+          (row) =>
+            row.item.text.replace(/\s+/g, ' ').trim().toLowerCase() === needle,
+        );
+        if (match) editorRef.scrollToPosition?.(match.item.pos);
+        return;
+      }
+      attempts += 1;
+      if (attempts > 60) return;
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(attempt);
+      else setTimeout(attempt, 16);
+    };
+    attempt();
+  }
+
+  /**
+   * Open a note behind a clicked `[[wiki link]]`; when the link carried a
+   * `#Heading` anchor, jump to that heading once the target note is loaded.
+   */
+  async function openWikiLinkTarget(
+    noteId: number,
+    target?: { heading?: string | null; block?: string | null },
+  ): Promise<void> {
+    await openNoteById(noteId);
+    const heading = target?.heading?.trim();
+    if (heading) scrollToWikiHeading(noteId, heading);
+  }
+
   async function restoreFromTrash(node: NodeDto): Promise<void> {
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
@@ -2453,6 +2496,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                     handleRevealUrl={handleRevealUrl}
                     handleExportAttachment={handleExportAttachment}
                     openNoteById={openNoteById}
+                    openWikiLink={(noteId, target) => void openWikiLinkTarget(noteId, target)}
                     toggleSourceView={toggleSourceView}
                     closeEditor={closeEditor}
                     commitReadingWidth={commitReadingWidth}

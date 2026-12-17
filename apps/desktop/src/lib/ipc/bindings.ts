@@ -137,6 +137,13 @@ export const commands = {
 	listBacklinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<BacklinkDto[], AppError_Serialize>(__TAURI_INVOKE("list_backlinks", { dbPath, noteId }, options)),
 	/** List outgoing links of `note_id` that do not resolve to a note yet. */
 	listUnresolvedLinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<UnresolvedLinkDto[], AppError_Serialize>(__TAURI_INVOKE("list_unresolved_links", { dbPath, noteId }, options)),
+	/** List every outgoing wiki link of `note_id` (resolved and unresolved). */
+	listOutlinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<OutlinkDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_outlinks", { dbPath, noteId }, options)),
+	/**
+	 * List other live notes that mention `note_id`'s title as plain text without
+	 * linking to it through `[[…]]`.
+	 */
+	listUnlinkedMentions: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<UnlinkedMentionDto[], AppError_Serialize>(__TAURI_INVOKE("list_unlinked_mentions", { dbPath, noteId }, options)),
 	/** Fuzzy-match note titles for the `[[` autocomplete popup. */
 	completeLinks: (dbPath: string, query: string, limit: number, options?: InvokeOptions) => typedError<LinkCompletionDto[], AppError_Serialize>(__TAURI_INVOKE("complete_links", { dbPath, query, limit }, options)),
 	/**
@@ -193,9 +200,11 @@ export const commands = {
 	 * Intersect a tag selection with a folder subtree and return matching note ids.
 	 * 
 	 * `node_id` limits the search to that node's subtree; omit it to search the
-	 * whole vault. A selected tag also matches its descendants.
+	 * whole vault. A selected tag also matches its descendants. `mode` combines
+	 * multiple selected tags: `"all"` (default) requires every tag (AND), `"any"`
+	 * matches notes carrying at least one of them (OR).
 	 */
-	crossFilterTags: (dbPath: string, tags: string[], nodeId: number | null, options?: InvokeOptions) => typedError<number[], AppError_Serialize>(__TAURI_INVOKE("cross_filter_tags", { dbPath, tags, nodeId }, options)),
+	crossFilterTags: (dbPath: string, tags: string[], nodeId: number | null, mode: string | null, options?: InvokeOptions) => typedError<number[], AppError_Serialize>(__TAURI_INVOKE("cross_filter_tags", { dbPath, tags, nodeId, mode }, options)),
 	/**
 	 * Export the whole tree to `dest` as Markdown + `assets/`.
 	 * 
@@ -1381,6 +1390,33 @@ export type OrphanReportDto_Serialize = {
 	untracked: UntrackedFileDto[],
 };
 
+/**  One outgoing link of a note (resolved or not). */
+export type OutlinkDto = OutlinkDto_Serialize | OutlinkDto_Deserialize;
+
+/**  One outgoing link of a note (resolved or not). */
+export type OutlinkDto_Deserialize = {
+	/**  Raw `[[target]]` text written in the note. */
+	target: string,
+	/**  Destination note id when the target resolves to a live note. */
+	note_id?: number | null,
+	/**  Destination note title when resolved. */
+	note_title?: string | null,
+	/**  Stable uid of the source block containing the link. */
+	block_uid: string,
+};
+
+/**  One outgoing link of a note (resolved or not). */
+export type OutlinkDto_Serialize = {
+	/**  Raw `[[target]]` text written in the note. */
+	target: string,
+	/**  Destination note id when the target resolves to a live note. */
+	note_id: number | null,
+	/**  Destination note title when resolved. */
+	note_title: string | null,
+	/**  Stable uid of the source block containing the link. */
+	block_uid: string,
+};
+
 /**  Structured result returned by [`ping`]. */
 export type PingResponse = {
 	/**  Echoes back a human-readable `pong: <name>` message. */
@@ -1745,6 +1781,16 @@ export type TreeEntryDto_Serialize = {
 	node: NodeDto_Serialize,
 	/**  Nesting level (`0` for a root), for indentation in the frontend. */
 	depth: number,
+};
+
+/**  Another note that mentions this note's title without linking to it. */
+export type UnlinkedMentionDto = {
+	/**  Id of the note containing the plain-text mention. */
+	note_id: number,
+	/**  Title of that note. */
+	note_title: string,
+	/**  Short excerpt around the first mention. */
+	snippet: string,
 };
 
 /**  An outgoing link whose target does not resolve to any note. */

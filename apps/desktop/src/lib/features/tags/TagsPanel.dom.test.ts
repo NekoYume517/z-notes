@@ -152,3 +152,82 @@ describe('TagsPanel rename flow', () => {
     });
   });
 });
+
+describe('TagsPanel multi-tag match mode', () => {
+  async function mountWithFilter(onfilter = vi.fn()) {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = createRoot(target);
+    flushSync(() =>
+      instance.render(createElement(TagsPanel, { dbPath: '/vault.db', onfilter })),
+    );
+    const harness = {
+      target,
+      onfilter,
+      destroy: () => {
+        instance.unmount();
+        target.remove();
+      },
+    };
+    mounted.push(harness);
+    await vi.waitFor(() => {
+      expect(target.querySelectorAll('li.row').length).toBe(ENTRIES.length);
+    });
+    return harness;
+  }
+
+  function checkbox(target: HTMLElement, label: string): HTMLInputElement {
+    const input = target.querySelector<HTMLInputElement>(`input[aria-label="按 ${label} 筛选"]`);
+    if (!input) throw new Error(`no checkbox for ${label}`);
+    return input;
+  }
+
+  function toggle(input: HTMLInputElement): void {
+    flushSync(() => input.click());
+  }
+
+  it('shows the AND/OR toggle only with two or more tags selected and passes the mode', async () => {
+    api.crossFilterTags.mockResolvedValue([1, 2]);
+    const h = await mountWithFilter();
+
+    expect(h.target.querySelector('.tags-match-mode')).toBeNull();
+
+    toggle(checkbox(h.target, 'work'));
+    await vi.waitFor(() => {
+      expect(api.crossFilterTags).toHaveBeenLastCalledWith('/vault.db', ['work'], null, 'all');
+    });
+    expect(h.target.querySelector('.tags-match-mode')).toBeNull();
+
+    toggle(checkbox(h.target, 'work/projects'));
+    await vi.waitFor(() => {
+      expect(api.crossFilterTags).toHaveBeenLastCalledWith(
+        '/vault.db',
+        ['work', 'work/projects'],
+        null,
+        'all',
+      );
+    });
+    const group = h.target.querySelector('.tags-match-mode')!;
+    const allButton = buttonByText(group as HTMLElement, '同时满足');
+    const anyButton = buttonByText(group as HTMLElement, '任一满足');
+    expect(allButton.getAttribute('aria-pressed')).toBe('true');
+    expect(anyButton.getAttribute('aria-pressed')).toBe('false');
+
+    api.crossFilterTags.mockClear();
+    api.crossFilterTags.mockResolvedValue([1, 2, 3]);
+    flushSync(() => anyButton.click());
+    await vi.waitFor(() => {
+      expect(api.crossFilterTags).toHaveBeenLastCalledWith(
+        '/vault.db',
+        ['work', 'work/projects'],
+        null,
+        'any',
+      );
+    });
+    await vi.waitFor(() => {
+      expect(h.target.textContent).toContain('3 条笔记');
+    });
+    expect(h.onfilter).toHaveBeenLastCalledWith([1, 2, 3], true);
+    expect(buttonByText(group as HTMLElement, '任一满足').getAttribute('aria-pressed')).toBe('true');
+  });
+});

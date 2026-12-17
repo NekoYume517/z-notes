@@ -1151,6 +1151,15 @@ fn write_raw_assignment(
 /* Cross-filter                                                                */
 /* -------------------------------------------------------------------------- */
 
+/// How several selected tags combine in [`cross_filter_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagMatchMode {
+    /// Every selected tag must match (AND, the historical default).
+    All,
+    /// Any selected tag may match (OR).
+    Any,
+}
+
 /// Intersect a tag selection with a folder subtree and return matching note ids.
 ///
 /// * `tags` — selected tag paths. A selected tag also matches notes tagged with
@@ -1164,6 +1173,18 @@ pub fn cross_filter(
     conn: &Connection,
     tags: &[String],
     scope: Option<i64>,
+) -> TagResult<Vec<i64>> {
+    cross_filter_with_mode(conn, tags, scope, TagMatchMode::All)
+}
+
+/// Like [`cross_filter`], with a selectable AND (`All`) or OR (`Any`) match
+/// mode for multiple selected tags. An empty selection matches every note in
+/// scope under either mode (just as the AND default always did).
+pub fn cross_filter_with_mode(
+    conn: &Connection,
+    tags: &[String],
+    scope: Option<i64>,
+    mode: TagMatchMode,
 ) -> TagResult<Vec<i64>> {
     let mut selected = Vec::new();
     for tag in tags {
@@ -1179,10 +1200,19 @@ pub fn cross_filter(
     let mut matches: Vec<i64> = Vec::new();
     for note_id in scope_ids {
         let note_tags = assignments.get(&note_id);
-        let is_match = selected.iter().all(|wanted| match note_tags {
-            Some(tags) => tags.iter().any(|candidate| tag_matches(wanted, candidate)),
-            None => false,
-        });
+        let is_match = match mode {
+            TagMatchMode::All => selected.iter().all(|wanted| match note_tags {
+                Some(tags) => tags.iter().any(|candidate| tag_matches(wanted, candidate)),
+                None => false,
+            }),
+            TagMatchMode::Any => {
+                selected.is_empty()
+                    || selected.iter().any(|wanted| match note_tags {
+                        Some(tags) => tags.iter().any(|candidate| tag_matches(wanted, candidate)),
+                        None => false,
+                    })
+            }
+        };
         if is_match {
             matches.push(note_id);
         }

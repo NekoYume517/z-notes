@@ -247,7 +247,47 @@ describe('wikiLinkAt', () => {
   it('maps a document position to the surrounding link', () => {
     const state = stateAt('见 [[项目计划]] 尾');
     const hit = wikiLinkAt(state, 1 + 6);
-    expect(hit).toEqual({ inner: '项目计划', title: '项目计划', from: 3, to: 11 });
+    expect(hit).toEqual({
+      inner: '项目计划',
+      title: '项目计划',
+      alias: null,
+      heading: null,
+      block: null,
+      embed: false,
+      from: 3,
+      to: 11,
+    });
+  });
+
+  it('parses alias, heading and block anchors from a link payload', () => {
+    const text = '见 [[项目计划#里程碑|显示名]] 尾';
+    const state = stateAt(text);
+    const hit = wikiLinkAt(state, 1 + 8)!;
+    expect(hit.title).toBe('项目计划');
+    expect(hit.heading).toBe('里程碑');
+    expect(hit.alias).toBe('显示名');
+    expect(hit.block).toBeNull();
+
+    const blockState = stateAt('见 [[项目计划#^abc123]] 尾');
+    const blockHit = wikiLinkAt(blockState, 1 + 8)!;
+    expect(blockHit.title).toBe('项目计划');
+    expect(blockHit.heading).toBeNull();
+    expect(blockHit.block).toBe('abc123');
+  });
+
+  it('marks embeds and ignores wiki-like text inside code marks', () => {
+    const embedState = stateAt('![[图片]]');
+    const embedHit = wikiLinkAt(embedState, 1 + 4)!;
+    expect(embedHit.embed).toBe(true);
+    expect(embedHit.title).toBe('图片');
+
+    const doc = editorSchema.node('doc', null, [
+      editorSchema.node('paragraph', null, [
+        editorSchema.text('[[项目]]', [editorSchema.marks.code.create()]),
+      ]),
+    ]);
+    const codeState = EditorState.create({ schema: editorSchema, doc });
+    expect(wikiLinkAt(codeState, 1 + 3)).toBeNull();
   });
 
   it('returns null outside a link', () => {
@@ -760,6 +800,48 @@ describe('Editor hover preview', () => {
 
     expect(opened).toEqual([9]);
     expect(hoverCard(target)).toBeNull();
+  });
+
+  it('resolves hover previews for links with a heading anchor and alias', async () => {
+    const completeLinks = vi.fn(async (_dbPath: string, query: string) =>
+      query === '项目计划' ? [{ note_id: 9, title: '项目计划' }] : [],
+    );
+    const api = linksApiStub({
+      completeLinks,
+      notePreview: async () => ({ id: 9, title: '项目计划', excerpt: '预览正文' }),
+    });
+    const { target, surface } = await mountHoverEditor({
+      text: '看 [[项目计划#里程碑|显示名]] 尾',
+      api,
+    });
+
+    // The token starts at text offset 2; a pointer inside resolves `项目计划`.
+    move(surface, 1 + 8);
+    await vi.waitFor(() => expect(hoverCard(target)).not.toBeNull(), { timeout: 3000 });
+    expect(hoverTitle(target)).toBe('项目计划');
+    expect(completeLinks).toHaveBeenCalledWith('/vault.db', '项目计划', 16);
+  });
+
+  it('shows a missing-note card for unresolved links and never navigates on click', async () => {
+    const completeLinks = vi.fn(async () => []);
+    const api = linksApiStub({ completeLinks });
+    const { target, surface, opened } = await mountHoverEditor({
+      text: '看 [[未创建]] 尾',
+      api,
+      withOpenLink: true,
+    });
+
+    move(surface, 1 + 5);
+    await vi.waitFor(() => expect(target.querySelector('.znote-link-hover-missing')).not.toBeNull(), {
+      timeout: 3000,
+    });
+    const card = target.querySelector('.znote-link-hover-missing')!;
+    expect(card.textContent).toContain('未找到笔记');
+    expect(card.textContent).toContain('未创建');
+
+    card.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    flushSync();
+    expect(opened).toEqual([]);
   });
 
   /* ---------------------------------------------------------------------- */
