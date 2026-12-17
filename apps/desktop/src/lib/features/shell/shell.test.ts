@@ -1224,7 +1224,7 @@ describe('AppShell N43 rework contracts', () => {
  * ---------------------------------------------------------------------- */
 
 describe('AppShell detail sidebar (N75)', () => {
-  it('renders a collapsible token-sized aside with three tabs', () => {
+  it('renders a collapsible token-sized aside with four tabs', () => {
     expect(APP_SHELL_SOURCE).toContain('className="editor-aside"');
     expect(APP_SHELL_SOURCE).toContain('aria-label="详情栏"');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-aside\s/)).toContain('flex: 0 0 var(--detail-width)');
@@ -1236,6 +1236,7 @@ describe('AppShell detail sidebar (N75)', () => {
       "{ id: 'outline', label: '大纲' }",
       "{ id: 'backlinks', label: '反链' }",
       "{ id: 'tags', label: '标签' }",
+      "{ id: 'metadata', label: '属性' }",
     ]) {
       expect(APP_SHELL_SOURCE).toContain(tab);
     }
@@ -1250,6 +1251,10 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain('onopen={openNoteById}');
     expect(APP_SHELL_SOURCE).toContain('<TagsPanelComponent');
     expect(APP_SHELL_SOURCE).toContain('onfilter={handleTagFilter}');
+    expect(APP_SHELL_SOURCE).toContain('<MetadataPanelComponent');
+    expect(APP_SHELL_SOURCE).toContain('title={activeNote.node.title}');
+    expect(APP_SHELL_SOURCE).toContain('onRenameTitle={onRenameTitle}');
+    expect(APP_SHELL_SOURCE).toContain('notes.setCreatedAt(activeNote.node.id, iso)');
     // The cross-filter result is surfaced even while another tab is active.
     expect(APP_SHELL_SOURCE).toContain('function handleTagFilter(ids: number[], active = false)');
     expect(APP_SHELL_SOURCE).toContain("aria-label={tagFilterIds.length + ' 条匹配'}");
@@ -1292,8 +1297,10 @@ describe('AppShell detail sidebar (N75)', () => {
   it('loads every new panel on demand, never from the first-paint chunk', () => {
     expect(APP_SHELL_SOURCE).toContain("await import('../links/BacklinksPanel')");
     expect(APP_SHELL_SOURCE).toContain("await import('../tags/TagsPanel')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../metadata/MetadataPanel')");
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/links\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/tags\//);
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/metadata\//);
     // The retired mind-map and whiteboard views are not imported at all.
     expect(APP_SHELL_SOURCE).not.toContain("'../mindmap/");
     expect(APP_SHELL_SOURCE).not.toContain("'../whiteboard/");

@@ -160,6 +160,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   let SearchPanelComponent: typeof import('../search/SearchPanel').default | null = null;
   let BacklinksPanelComponent: typeof import('../links/BacklinksPanel').default | null = null;
   let TagsPanelComponent: typeof import('../tags/TagsPanel').default | null = null;
+  let MetadataPanelComponent: typeof import('../metadata/MetadataPanel').default | null = null;
   let editorRef: EditorHandle | null = null;
   const bindEditor = (ref: EditorHandle | null) => {
     editorRef = ref;
@@ -371,6 +372,17 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
   }
 
+  async function ensureMetadataPanel(): Promise<void> {
+    if (MetadataPanelComponent) return;
+    try {
+      const module = await import('../metadata/MetadataPanel');
+      MetadataPanelComponent = module.default;
+    } catch (error) {
+      lazyError = `属性面板加载失败：${errorMessage(error)}`;
+    }
+    publish();
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Detail drawer (N75)                                                     */
   /* ---------------------------------------------------------------------- */  /* ---------------------------------------------------------------------- */
@@ -383,6 +395,8 @@ function createWorkspace(shellId: string, publish: () => void) {
       void ensureEditorPanels();
     } else if (detailTab === 'backlinks') {
       void ensureBacklinksPanel();
+    } else if (detailTab === 'metadata') {
+      void ensureMetadataPanel();
     } else {
       void ensureTagsPanel();
     }
@@ -418,6 +432,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
     if (detailTab === 'backlinks') void ensureBacklinksPanel();
     else if (detailTab === 'tags') void ensureTagsPanel();
+    else if (detailTab === 'metadata') void ensureMetadataPanel();
     else void ensureEditorPanels();
   }
 
@@ -1970,6 +1985,23 @@ function createWorkspace(shellId: string, publish: () => void) {
     await notes.renameNode(note.node.id, next);
   }
 
+  /** Rename the open note from the metadata panel; `false` keeps its inline error. */
+  async function renameActiveNoteTitle(nextTitle: string): Promise<boolean> {
+    const note = notes.activeNote;
+    if (!note) return false;
+    const id = note.node.id;
+    const next = nextTitle.trim() || '未命名';
+    if (next === note.node.title) return true;
+    await notes.updateNoteTitle(id, next);
+    const updated = notes.activeNote;
+    const ok = !!updated && updated.node.id === id && updated.node.title === next;
+    if (ok) {
+      titleDraft = next;
+      publish();
+    }
+    return ok;
+  }
+
   function handleTitleKeydown(event: ReactKey<HTMLInputElement>) {
     if (event.nativeEvent.isComposing) return;
     if (event.key === 'Enter') {
@@ -2473,6 +2505,8 @@ function createWorkspace(shellId: string, publish: () => void) {
                     OutlinePanelComponent={OutlinePanelComponent}
                     BacklinksPanelComponent={BacklinksPanelComponent}
                     TagsPanelComponent={TagsPanelComponent}
+                    MetadataPanelComponent={MetadataPanelComponent}
+                    onRenameTitle={renameActiveNoteTitle}
                     WordCountComponent={WordCountComponent}
                     EditorComponent={EditorComponent}
                     sourceMode={sourceMode}

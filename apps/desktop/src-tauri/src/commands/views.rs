@@ -11,9 +11,12 @@
 //! they need `specta::Type` for binding generation, which the Tauri-free core
 //! crate must not depend on.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use znotes_core::db::attr;
 use znotes_core::db::view::{self as core_view, ViewAttrValue, ViewQueryResult, ViewRow, ViewError};
 use znotes_core::db::{open_db, Attribute, DbError, Node, View};
 
@@ -149,6 +152,17 @@ pub struct ViewAttrValueDto {
     pub value: Option<String>,
 }
 
+/// One attribute definition together with its value on a node.
+///
+/// `note_attributes` returns every global definition (ordered by name) so the
+/// metadata panel can offer unassigned definitions as "add property" choices;
+/// `value` is `None` when the definition is not set on the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NoteAttributeValueDto {
+    pub attribute: AttributeDto,
+    pub value: Option<String>,
+}
+
 impl From<ViewAttrValue> for ViewAttrValueDto {
     fn from(value: ViewAttrValue) -> Self {
         Self {
@@ -222,6 +236,15 @@ fn map_open_error(error: DbError) -> AppError {
     )
 }
 
+fn map_db_error(error: DbError) -> AppError {
+    match error {
+        DbError::Io(io) => {
+            AppError::with_detail(ErrorCode::Io, "database I/O error", io.to_string())
+        }
+        other => AppError::with_detail(ErrorCode::Internal, "database error", other.to_string()),
+    }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Commands                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -270,6 +293,81 @@ pub fn query_view(db_path: String, view_id: i32) -> Result<ViewQueryDto, AppErro
         .map_err(map_view_error)
 }
 
+/// List every attribute (property) definition, ordered by name.
+#[tauri::command]
+pub fn list_attributes(db_path: String) -> Result<Vec<AttributeDto>, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let attributes = attr::list_attributes(&conn).map_err(map_db_error)?;
+    Ok(attributes.into_iter().map(AttributeDto::from).collect())
+}
+
+/// Create an attribute definition. `options` feeds enumerated types
+/// (`select` / `multiselect`) and is ignored for the others.
+#[tauri::command]
+pub fn create_attribute(
+    db_path: String,
+    name: String,
+    attr_type: String,
+    options: Vec<String>,
+) -> Result<AttributeDto, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    core_view::create_attribute(&conn, &name, &attr_type, &options)
+        .map(AttributeDto::from)
+        .map_err(map_view_error)
+}
+
+/// Assign (or clear) a value on a note's node.
+///
+/// `None` or a blank string clears the value; the core validates the value
+/// against the definition's type and options and returns `INVALID_QUERY` with
+/// the reason when it does not fit.
+#[tauri::command]
+pub fn set_attribute_value(
+    db_path: String,
+    node_id: i32,
+    attribute_id: i32,
+    value: Option<String>,
+) -> Result<(), AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let normalized = value.filter(|raw| !raw.trim().is_empty());
+    core_view::set_attribute_value(
+        &conn,
+        i64::from(node_id),
+        i64::from(attribute_id),
+        normalized.as_deref(),
+    )
+    .map_err(map_view_error)
+}
+
+/// Every attribute definition with the value it holds on `note_id`.
+///
+/// Definitions not set on the note come back with `value: None`, so the
+/// metadata panel can list them as "add property" candidates and show the
+/// assigned ones in one call.
+#[tauri::command]
+pub fn note_attributes(
+    db_path: String,
+    note_id: i32,
+) -> Result<Vec<NoteAttributeValueDto>, AppError> {
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let definitions = attr::list_attributes(&conn).map_err(map_db_error)?;
+    let values = attr::attribute_values(&conn, i64::from(note_id)).map_err(map_db_error)?;
+    let mut by_id: HashMap<i64, Option<String>> = values
+        .into_iter()
+        .map(|row| (row.attribute_id, row.value))
+        .collect();
+    Ok(definitions
+        .into_iter()
+        .map(|definition| {
+            let value = by_id.remove(&definition.id).flatten();
+            NoteAttributeValueDto {
+                attribute: AttributeDto::from(definition),
+                value,
+            }
+        })
+        .collect())
+}
+
 /// Collects the views commands for the shared tauri-specta builder.
 pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
     tauri_specta::collect_commands![
@@ -277,6 +375,144 @@ pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
         create_view,
         update_view,
         delete_view,
-        query_view
+        query_view,
+        list_attributes,
+        create_attribute,
+        set_attribute_value,
+        note_attributes
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use znotes_core::note::create_note;
+
+    /// A throwaway database directory with a file-backed index inside it.
+    fn temp_db_path() -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("znotes-metadata-{}-{stamp}", std::process::id()))
+            .join(".znotes")
+            .join("index.db")
+    }
+
+    fn cleanup(db_path: &std::path::Path) {
+        if let Some(dir) = db_path.parent().and_then(|p| p.parent()) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn temp_note(db_path: &std::path::Path) -> i32 {
+        let conn = open_db(db_path).unwrap();
+        let note = create_note(&conn, None, "元数据测试", Some("正文")).unwrap();
+        note.node.id as i32
+    }
+
+    #[test]
+    fn create_list_set_clear_and_note_attributes_round_trip() {
+        let db_path = temp_db_path();
+        let db = db_path.to_string_lossy().to_string();
+        let note_id = temp_note(&db_path);
+
+        assert!(list_attributes(db.clone()).unwrap().is_empty());
+        assert!(note_attributes(db.clone(), note_id).unwrap().is_empty());
+
+        let status = create_attribute(
+            db.clone(),
+            "状态".into(),
+            "select".into(),
+            vec!["todo".into(), "done".into()],
+        )
+        .unwrap();
+        assert_eq!(status.name, "状态");
+        assert_eq!(status.attr_type, "select");
+        assert!(status.options.contains("todo"));
+
+        let score = create_attribute(db.clone(), "评分".into(), "number".into(), vec![]).unwrap();
+        let listed = list_attributes(db.clone()).unwrap();
+        assert_eq!(listed.len(), 2);
+
+        // Every definition is returned for a note, unset ones with value None.
+        let all = note_attributes(db.clone(), note_id).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|entry| entry.value.is_none()));
+
+        set_attribute_value(db.clone(), note_id, status.id, Some("done".into())).unwrap();
+        set_attribute_value(db.clone(), note_id, score.id, Some("8".into())).unwrap();
+        let filled = note_attributes(db.clone(), note_id).unwrap();
+        let status_entry = filled
+            .iter()
+            .find(|entry| entry.attribute.id == status.id)
+            .unwrap();
+        assert_eq!(status_entry.value.as_deref(), Some("done"));
+        let score_entry = filled
+            .iter()
+            .find(|entry| entry.attribute.id == score.id)
+            .unwrap();
+        assert_eq!(score_entry.value.as_deref(), Some("8"));
+
+        // Invalid values are rejected with INVALID_QUERY and leave the old value.
+        let error =
+            set_attribute_value(db.clone(), note_id, status.id, Some("nope".into())).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidQuery);
+        let after_bad = note_attributes(db.clone(), note_id).unwrap();
+        assert_eq!(
+            after_bad
+                .iter()
+                .find(|entry| entry.attribute.id == status.id)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("done")
+        );
+
+        // None and blank strings clear the value.
+        set_attribute_value(db.clone(), note_id, status.id, None).unwrap();
+        set_attribute_value(db.clone(), note_id, score.id, Some("   ".into())).unwrap();
+        let cleared = note_attributes(db.clone(), note_id).unwrap();
+        assert!(cleared.iter().all(|entry| entry.value.is_none()));
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn create_attribute_rejects_invalid_type_and_duplicate_name() {
+        let db_path = temp_db_path();
+        let db = db_path.to_string_lossy().to_string();
+
+        let invalid = create_attribute(db.clone(), "坏类型".into(), "blob".into(), vec![]).unwrap_err();
+        assert_eq!(invalid.code, ErrorCode::InvalidQuery);
+
+        let empty = create_attribute(db.clone(), "  ".into(), "text".into(), vec![]).unwrap_err();
+        assert_eq!(empty.code, ErrorCode::InvalidQuery);
+
+        create_attribute(db.clone(), "标签2".into(), "text".into(), vec![]).unwrap();
+        let duplicate = create_attribute(db.clone(), "标签2".into(), "text".into(), vec![]).unwrap_err();
+        assert_eq!(duplicate.code, ErrorCode::InvalidQuery);
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn note_attribute_value_dto_maps_definition_and_value() {
+        let dto = NoteAttributeValueDto {
+            attribute: AttributeDto {
+                id: 3,
+                uid: "a-uid".into(),
+                name: "日期".into(),
+                attr_type: "date".into(),
+                options: "[]".into(),
+                created_at: "2026-12-18T00:00:00.000Z".into(),
+            },
+            value: Some("2026-12-18".into()),
+        };
+        assert_eq!(dto.attribute.name, "日期");
+        assert_eq!(dto.value.as_deref(), Some("2026-12-18"));
+    }
 }

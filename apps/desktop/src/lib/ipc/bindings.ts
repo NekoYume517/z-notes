@@ -162,6 +162,29 @@ export const commands = {
 	deleteView: (dbPath: string, id: number, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("delete_view", { dbPath, id }, options)),
 	/** Execute a saved view: apply its filter/sort/group and return the rows. */
 	queryView: (dbPath: string, viewId: number, options?: InvokeOptions) => typedError<ViewQueryDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("query_view", { dbPath, viewId }, options)),
+	/** List every attribute (property) definition, ordered by name. */
+	listAttributes: (dbPath: string, options?: InvokeOptions) => typedError<AttributeDto[], AppError_Serialize>(__TAURI_INVOKE("list_attributes", { dbPath }, options)),
+	/**
+	 * Create an attribute definition. `options` feeds enumerated types
+	 * (`select` / `multiselect`) and is ignored for the others.
+	 */
+	createAttribute: (dbPath: string, name: string, attrType: string, options: string[], _options?: InvokeOptions) => typedError<AttributeDto, AppError_Serialize>(__TAURI_INVOKE("create_attribute", { dbPath, name, attrType, options }, _options)),
+	/**
+	 * Assign (or clear) a value on a note's node.
+	 * 
+	 * `None` or a blank string clears the value; the core validates the value
+	 * against the definition's type and options and returns `INVALID_QUERY` with
+	 * the reason when it does not fit.
+	 */
+	setAttributeValue: (dbPath: string, nodeId: number, attributeId: number, value: string | null, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("set_attribute_value", { dbPath, nodeId, attributeId, value }, options)),
+	/**
+	 * Every attribute definition with the value it holds on `note_id`.
+	 * 
+	 * Definitions not set on the note come back with `value: None`, so the
+	 * metadata panel can list them as "add property" candidates and show the
+	 * assigned ones in one call.
+	 */
+	noteAttributes: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<NoteAttributeValueDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("note_attributes", { dbPath, noteId }, options)),
 	/** Read a note's stored whiteboard layout (viewport, cards, edges, orphans). */
 	whiteboardLayout: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<WhiteboardLayoutDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("whiteboard_layout", { dbPath, noteId }, options)),
 	/** Batch-save card placements (one call per settled drag gesture). */
@@ -1192,6 +1215,39 @@ export type NoteAttachmentUsageDto = {
 	bytes: number | null,
 	/**  Number of attachment rows the note references. */
 	count: number,
+};
+
+/**
+ *  One attribute definition together with its value on a node.
+ * 
+ *  `note_attributes` returns every global definition (ordered by name) so the
+ *  metadata panel can offer unassigned definitions as "add property" choices;
+ *  `value` is `None` when the definition is not set on the node.
+ */
+export type NoteAttributeValueDto = NoteAttributeValueDto_Serialize | NoteAttributeValueDto_Deserialize;
+
+/**
+ *  One attribute definition together with its value on a node.
+ * 
+ *  `note_attributes` returns every global definition (ordered by name) so the
+ *  metadata panel can offer unassigned definitions as "add property" choices;
+ *  `value` is `None` when the definition is not set on the node.
+ */
+export type NoteAttributeValueDto_Deserialize = {
+	attribute: AttributeDto,
+	value?: string | null,
+};
+
+/**
+ *  One attribute definition together with its value on a node.
+ * 
+ *  `note_attributes` returns every global definition (ordered by name) so the
+ *  metadata panel can offer unassigned definitions as "add property" choices;
+ *  `value` is `None` when the definition is not set on the node.
+ */
+export type NoteAttributeValueDto_Serialize = {
+	attribute: AttributeDto,
+	value: string | null,
 };
 
 /**

@@ -78,6 +78,8 @@ export interface WorkspaceEditorPaneProps {
   OutlinePanelComponent: typeof import('../editor/outline/OutlinePanel').default | null;
   BacklinksPanelComponent: typeof import('../links/BacklinksPanel').default | null;
   TagsPanelComponent: typeof import('../tags/TagsPanel').default | null;
+  MetadataPanelComponent: typeof import('../metadata/MetadataPanel').default | null;
+  onRenameTitle?: (title: string) => Promise<boolean | void> | boolean | void;
   WordCountComponent: typeof import('../editor/outline/WordCount').default | null;
   EditorComponent: EditorHostModule['Editor'] | null;
   sourceMode: ReactNode;
@@ -158,6 +160,8 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     OutlinePanelComponent,
     BacklinksPanelComponent,
     TagsPanelComponent,
+    MetadataPanelComponent,
+    onRenameTitle,
     WordCountComponent,
     EditorComponent,
     sourceMode,
@@ -414,13 +418,26 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                       onopen={openNoteById}
                     />
                   )
-                : TagsPanelComponent && (
-                    <TagsPanelComponent
-                      dbPath={dbPath}
-                      noteId={activeNote.node.id}
-                      onfilter={handleTagFilter}
-                    />
-                  ))}
+                : detailTab === 'metadata'
+                  ? MetadataPanelComponent && (
+                      <MetadataPanelComponent
+                        key={activeNote.node.id}
+                        dbPath={dbPath}
+                        noteId={activeNote.node.id}
+                        title={activeNote.node.title}
+                        createdAt={activeNote.node.created_at}
+                        updatedAt={activeNote.node.updated_at}
+                        onRenameTitle={onRenameTitle}
+                        onSetCreatedAt={(iso) => notes.setCreatedAt(activeNote.node.id, iso)}
+                      />
+                    )
+                  : TagsPanelComponent && (
+                      <TagsPanelComponent
+                        dbPath={dbPath}
+                        noteId={activeNote.node.id}
+                        onfilter={handleTagFilter}
+                      />
+                    ))}
         </div>
         {WordCountComponent && (
           <div className="editor-count">
