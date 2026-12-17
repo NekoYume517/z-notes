@@ -83,6 +83,7 @@ import {
 import { createEmptyDoc, editorSchema } from './schema';
 import { clipboardText, createClipboardParser } from './clipboard';
 import { codeHighlightPlugin } from './codeHighlight';
+import { codeEditingPlugin } from './codeEditingPlugin';
 import {
   createExternalLinkHrefTransaction,
   externalLinkAt,
@@ -1928,6 +1929,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       plugins: [
         slashController.plugin,
         codeHighlightPlugin,
+        codeEditingPlugin,
         history(),
         keymap(
           buildKeymap(editorSchema, {

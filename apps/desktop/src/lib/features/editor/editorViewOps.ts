@@ -5,7 +5,6 @@
 import { TextSelection, type EditorState } from 'prosemirror-state';
 import type { EditorView } from 'prosemirror-view';
 import type { Node as PMNode } from 'prosemirror-model';
-import { markdownTextInput } from './inputRules';
 import { editorSchema } from './schema';
 import { externalLinkRuns, type ExternalLinkHit } from './externalLink';
 import { clampSelection, decodeCursor } from '../collab/cursorAnchor';
@@ -118,7 +117,13 @@ export function typeText(v: EditorView | null, text: string): void {
   if (!v || text.length === 0) return;
   for (const ch of text) {
     const { from, to } = v.state.selection;
-    if (markdownTextInput(v, from, to, ch)) continue;
+    // Route through the same `handleTextInput` chain the browser uses so
+    // Markdown input rules, code-block pairing and other handlers see the
+    // character before ProseMirror inserts it.
+    const handled = v.someProp('handleTextInput', (handler) =>
+      handler(v, from, to, ch, () => v.state.tr.insertText(ch, from, to)),
+    );
+    if (handled) continue;
     v.dispatch(v.state.tr.insertText(ch, from, to));
   }
   v.focus();

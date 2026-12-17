@@ -1,0 +1,96 @@
+/* Language-aware completion popup for code blocks. Fixed to the viewport so
+   the code card's overflow never clips it; colours follow the design tokens. */
+
+.znote-code-complete {
+  position: fixed;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(260px, calc(100vw - 16px));
+  max-height: min(280px, calc(100vh - 16px));
+  padding: 6px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  outline: none;
+  animation: code-complete-in var(--duration-fast) var(--ease-standard);
+}
+
+@keyframes code-complete-in {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+.znote-code-complete-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.znote-code-complete-option {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.znote-code-complete-option:hover,
+.znote-code-complete-option.active {
+  background: var(--color-surface-muted);
+}
+
+.znote-code-complete-option.active .znote-code-complete-label {
+  font-weight: var(--weight-semibold);
+}
+
+.znote-code-complete-label {
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.znote-code-complete-kind {
+  flex: none;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.znote-code-complete-hint {
+  flex: none;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: var(--border-width) solid var(--color-border);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .znote-code-complete {
+    animation: none;
+  }
+}
