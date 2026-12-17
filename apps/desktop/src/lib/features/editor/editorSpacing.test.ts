@@ -59,4 +59,10 @@ describe('editor block rhythm', () => {
       ruleBody(String.raw`\.znote-surface\s+blockquote\s*>\s*:last-child`),
     ).toContain('margin-bottom: 0');
   });
+
+  it('hides the in-editor presence rail so the meta-row chip owns online status', () => {
+    expect(ruleBody(String.raw`\.znote-collab\s+\.remote-cursors\s+\.presence-rail`)).toContain(
+      'display:none',
+    );
+  });
 });

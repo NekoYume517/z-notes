@@ -44,7 +44,8 @@
     padding: var(--space-3) 0 var(--space-2);
   }
 
-  /* Meta line under the title: folder pill → date → time on one 24px line.
+  /* Meta line under the title: folder pill → date → time on one 24px line,
+     with the online presence chip pinned to the right edge of the same line.
      The row owns the reading-column alignment (same width as the title) and
      takes no vertical padding of its own: the title row's bottom padding sits
      above it, the editor surface's top padding below it. Only the folder pill
@@ -102,6 +103,12 @@
     color: var(--color-text-muted);
     background: var(--color-surface-muted);
     font-size: var(--text-sm);
+  }
+
+  .editor-meta-row .online-chip {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-inline-start: auto;
   }
 
   .editor-title {

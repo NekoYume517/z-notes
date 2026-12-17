@@ -104,13 +104,13 @@ export function folderPath(entries: readonly TreeEntryDto[], folderId: number | 
 }
 
 /**
- * Top-level folder down to `folderId`, joined with `/` and without the root
- * prefix (`日记/2026年/12月`, or `默认` for a top-level folder).
+ * Top-level folder down to `folderId`, joined with ` / ` and without the root
+ * prefix (`日记 / 2026年 / 12月`, or `默认` for a top-level folder).
  * Returns `''` when the folder is missing or sits at the root.
  */
 export function folderChainPath(
   entries: readonly TreeEntryDto[],
   folderId: number | null,
 ): string {
-  return folderTitles(entries, folderId).join('/');
+  return folderTitles(entries, folderId).join(' / ');
 }

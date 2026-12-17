@@ -1647,7 +1647,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   function onlinePeople(): string {
-    return collabPresence.length ? presenceSummary(collabPresence) : '';
+    // The editor meta row owns the online status: while a collaboration room
+    // is open, show the summary even when nobody else is here ("仅你在线");
+    // without a room the chip stays hidden.
+    return collabSession ? presenceSummary(collabPresence) : '';
   }
 
   function applyCollabSnapshot(session: CollabSession): void {

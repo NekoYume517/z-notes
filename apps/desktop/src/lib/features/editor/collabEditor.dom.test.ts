@@ -231,9 +231,10 @@ describe('editor collaboration wiring', () => {
     expect(last.presence.cursor).not.toBeNull();
   });
 
-  it('exposes peer presence for the title and keeps the solo state quiet', async () => {
+  it('exposes solo and peer presence for the editor meta row', async () => {
     const harness = mountCollaborativeEditor('hello');
-    expect(harness.instance.onlinePeople?.()).toBe('');
+    // With a room open but no peers, the meta-row chip says "仅你在线".
+    expect(harness.instance.onlinePeople?.()).toBe('仅你在线');
     harness.deliver({
       kind: 'presence',
       presence: peer(2, {

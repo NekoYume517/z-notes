@@ -642,7 +642,7 @@ describe('AppShell format toolbar slot and created-at row', () => {
     expect(APP_SHELL_SOURCE).not.toContain('.panes.writing .created-at-field');
   });
 
-  it('puts the folder pill, date and time on one meta line in that order', () => {
+  it('puts the folder pill, date, time and online status on one meta line in that order', () => {
     const metaOpen = APP_SHELL_SOURCE.indexOf('<div className="editor-meta-row">');
     expect(metaOpen).toBeGreaterThan(APP_SHELL_SOURCE.indexOf('className="editor-title-row"'));
     const metaClose = APP_SHELL_SOURCE.indexOf('</div>', metaOpen);
@@ -650,12 +650,22 @@ describe('AppShell format toolbar slot and created-at row', () => {
     const metaBlock = APP_SHELL_SOURCE.slice(metaOpen, metaClose);
     const folderIndex = metaBlock.indexOf('<EditorFolderPicker');
     const createdIndex = metaBlock.indexOf('<CreatedAtField');
+    const onlineIndex = metaBlock.indexOf('className="online-chip"');
     expect(folderIndex).toBeGreaterThan(-1);
     expect(createdIndex).toBeGreaterThan(folderIndex);
+    expect(onlineIndex).toBeGreaterThan(createdIndex);
+    expect(metaBlock).toContain('{!sourceView && people && (');
     expect(metaBlock).not.toContain('save-banner');
     expect(metaClose).toBeLessThan(APP_SHELL_SOURCE.indexOf('className="editor-body"'));
+    // The online status no longer sits in the title row.
+    const titleBlock = APP_SHELL_SOURCE.slice(
+      APP_SHELL_SOURCE.indexOf('className="editor-title-row"'),
+      metaOpen,
+    );
+    expect(titleBlock).not.toContain('online-chip');
     // CSS: one nowrap flex line aligned to the reading column; the folder pill
-    // is the only flexible item (ellipsizes first), date/time stay fixed.
+    // is the only flexible item (ellipsizes first), date/time stay fixed, and
+    // the online chip pins to the right edge of the same line.
     const rowRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-meta-row\s/);
     expect(rowRule).toContain('flex-wrap: nowrap');
     expect(rowRule).toContain('align-items: center');
@@ -669,6 +679,10 @@ describe('AppShell format toolbar slot and created-at row', () => {
     const partsRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-meta-row \.created-at-parts\s/);
     expect(partsRule).toContain('flex-wrap: nowrap');
     expect(partsRule).toContain('white-space: nowrap');
+    const onlineRule = cssRuleBody(APP_SHELL_SOURCE, /\.editor-meta-row \.online-chip\s/);
+    expect(onlineRule).toMatch(/flex:\s*0 1 auto/);
+    expect(onlineRule).toContain('min-width: 0');
+    expect(onlineRule).toContain('margin-inline-start: auto');
   });
 
   it('scrolls the title and created-at rows together with the body inside one scroll container', () => {

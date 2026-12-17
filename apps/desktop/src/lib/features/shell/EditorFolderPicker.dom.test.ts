@@ -169,11 +169,11 @@ describe('EditorFolderPicker', () => {
   it('shows the nested folder chain without the root prefix and keeps the full path in titles', () => {
     const { target } = mount(vi.fn(async () => true), 12, nestedTree);
     const pill = trigger(target);
-    // Label is top-level folder down to the leaf, `/`-joined, no 根目录 prefix.
-    expect(pill.querySelector('.editor-folder-trigger-label')?.textContent).toBe('日记/2026年/12月');
+    // Label is top-level folder down to the leaf, ` / `-joined, no 根目录 prefix.
+    expect(pill.querySelector('.editor-folder-trigger-label')?.textContent).toBe('日记 / 2026年 / 12月');
     expect(pill.textContent).not.toContain('根目录');
     expect(pill.textContent).not.toContain('主目录');
-    expect(pill.getAttribute('aria-label')).toBe('所在文件夹：日记/2026年/12月');
+    expect(pill.getAttribute('aria-label')).toBe('所在文件夹：日记 / 2026年 / 12月');
     expect(pill.getAttribute('title')).toBe('根目录 / 日记 / 2026年 / 12月（点击更换文件夹）');
 
     // The dropdown options still show their own folder names, full path on hover.
@@ -196,7 +196,7 @@ describe('EditorFolderPicker', () => {
     expect(trigger(root.target).textContent?.trim()).toBe('选择文件夹');
 
     const blank = mount(vi.fn(async () => true), 20, nestedTree);
-    expect(trigger(blank.target).textContent?.trim()).toBe('日记/未命名');
+    expect(trigger(blank.target).textContent?.trim()).toBe('日记 / 未命名');
   });
 
   it('closes on an outside pointer press and does nothing for the current folder', async () => {

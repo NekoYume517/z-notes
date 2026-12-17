@@ -97,20 +97,20 @@ describe('folderChainPath', () => {
     entry(14, 10, 'folder', '   '),
   ];
 
-  it('joins top-level folder to leaf with slashes and no root prefix', () => {
-    expect(folderChainPath(chainTree, 12)).toBe('日记/2026年/12月');
-    expect(folderChainPath(chainTree, 4)).toBe('工作/论文');
+  it('joins top-level folder to leaf with spaced slashes and no root prefix', () => {
+    expect(folderChainPath(chainTree, 12)).toBe('日记 / 2026年 / 12月');
+    expect(folderChainPath(chainTree, 4)).toBe('工作 / 论文');
     expect(folderChainPath(chainTree, 1)).toBe('默认');
   });
 
   it('uses 未命名 for blank folder titles', () => {
-    expect(folderChainPath(chainTree, 14)).toBe('日记/未命名');
+    expect(folderChainPath(chainTree, 14)).toBe('日记 / 未命名');
   });
 
   it('returns an empty string for the root, missing ids and cycles', () => {
     expect(folderChainPath(chainTree, null)).toBe('');
     expect(folderChainPath(chainTree, 999)).toBe('');
     const cyclic = [entry(1, 2, 'folder', 'A'), entry(2, 1, 'folder', 'B')];
-    expect(folderChainPath(cyclic, 1)).toBe('B/A');
+    expect(folderChainPath(cyclic, 1)).toBe('B / A');
   });
 });

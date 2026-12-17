@@ -384,13 +384,9 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
               onBlur={() => void commitTitle()}
               onKeyDown={handleTitleKeydown}
             />
-            {!sourceView && people && (
-              <span className="online-chip" role="status" title={people}>
-                {people}
-              </span>
-            )}
           </div>
-          {/* One meta line under the title: folder pill → date → time. */}
+          {/* One meta line under the title: folder pill → date → time, with the
+              online presence chip pinned to the right edge of the same line. */}
           <div className="editor-meta-row">
             <EditorFolderPicker
               key={activeNote.node.id}
@@ -403,6 +399,11 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
               value={activeNote.node.created_at}
               onChange={(iso) => notes.setCreatedAt(activeNote.node.id, iso)}
             />
+            {!sourceView && people && (
+              <span className="online-chip" role="status" title={people}>
+                {people}
+              </span>
+            )}
           </div>
           {saveState.status === 'conflict' && (
             <div className="save-banner conflict" role="alert">
