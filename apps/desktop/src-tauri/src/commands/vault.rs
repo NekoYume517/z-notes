@@ -24,6 +24,9 @@ use specta::Type;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+use znotes_core::attachments::{
+    basename as attachment_basename, read_attachment_bytes_for_path, AttachmentBytes,
+};
 use znotes_core::db::open_db;
 use znotes_core::seed;
 use znotes_core::vault::{Vault, VaultError};
@@ -188,6 +191,43 @@ pub fn open_vault(
     Ok(info)
 }
 
+/// Resolve a caller-supplied attachment path against the open vault.
+///
+/// The canonical target must exist and lie inside the canonical vault root;
+/// callers pass their own message for the outside-vault rejection so each
+/// command can explain what it refused to do.
+fn resolve_vault_file(
+    state: &AppState,
+    path: &str,
+    outside_message: &str,
+) -> Result<PathBuf, AppError> {
+    let vault = state.vault().ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidQuery,
+            "no vault is open, so no file can be opened",
+        )
+    })?;
+
+    let target = std::fs::canonicalize(path).map_err(|error| {
+        AppError::with_detail(
+            ErrorCode::NotFound,
+            format!("attachment does not exist: {path}"),
+            error.to_string(),
+        )
+    })?;
+    let root = std::fs::canonicalize(&vault.vault_path).map_err(|error| {
+        AppError::with_detail(
+            ErrorCode::Io,
+            "failed to resolve the vault root",
+            error.to_string(),
+        )
+    })?;
+    if !is_inside_vault(&target, &root) {
+        return Err(AppError::new(ErrorCode::InvalidQuery, outside_message));
+    }
+    Ok(target)
+}
+
 /// Open a file with the OS default program, but only inside the open vault.
 ///
 /// Attachment cards resolve their `asset:` URL back to a filesystem path and
@@ -203,33 +243,11 @@ pub fn open_external(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<(), AppError> {
-    let vault = state.vault().ok_or_else(|| {
-        AppError::new(
-            ErrorCode::InvalidQuery,
-            "no vault is open, so no file can be opened",
-        )
-    })?;
-
-    let target = std::fs::canonicalize(&path).map_err(|error| {
-        AppError::with_detail(
-            ErrorCode::NotFound,
-            format!("attachment does not exist: {path}"),
-            error.to_string(),
-        )
-    })?;
-    let root = std::fs::canonicalize(&vault.vault_path).map_err(|error| {
-        AppError::with_detail(
-            ErrorCode::Io,
-            "failed to resolve the vault root",
-            error.to_string(),
-        )
-    })?;
-    if !is_inside_vault(&target, &root) {
-        return Err(AppError::new(
-            ErrorCode::InvalidQuery,
-            "can only open files inside the open vault",
-        ));
-    }
+    resolve_vault_file(
+        state.inner(),
+        &path,
+        "can only open files inside the open vault",
+    )?;
 
     // Open the caller's spelling, not the `\\?\` canonical form Windows
     // returns: shell-association lookup expects a normal path.
@@ -242,6 +260,256 @@ pub fn open_external(
                 error.to_string(),
             )
         })
+}
+
+/* -------------------------------------------------------------------------- */
+/* Attachment bytes sourced from the database                                  */
+/* -------------------------------------------------------------------------- */
+
+/// Split a path into non-empty components, keeping the original spelling.
+fn path_components(value: &str) -> Vec<String> {
+    let mut normalized = value.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = if let Some(unc) = rest.strip_prefix("UNC/") {
+            format!("//{unc}")
+        } else {
+            rest.to_string()
+        };
+    }
+    normalized
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_string)
+        .collect()
+}
+
+/// Express a caller path inside `vault_root` as a `/`-separated relative path.
+///
+/// Works even when the file itself has been deleted (the cache is disposable),
+/// so it cannot rely on canonicalizing the full target; components are
+/// compared case-insensitively on Windows to mirror the filesystem.
+fn vault_relative_path(vault_root: &Path, target: &Path) -> Option<String> {
+    let root_parts = path_components(&vault_root.to_string_lossy());
+    let target_parts = path_components(&target.to_string_lossy());
+    if root_parts.is_empty() || target_parts.len() <= root_parts.len() {
+        return None;
+    }
+    let prefix_matches = root_parts.iter().zip(target_parts.iter()).all(|(a, b)| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    });
+    if !prefix_matches {
+        return None;
+    }
+    let tail = &target_parts[root_parts.len()..];
+    if tail.iter().any(|part| part == "..") {
+        return None;
+    }
+    Some(tail.join("/"))
+}
+
+fn map_attachment_read_error(error: impl std::fmt::Display) -> AppError {
+    AppError::with_detail(
+        ErrorCode::Internal,
+        "failed to read attachment bytes from the vault database",
+        error.to_string(),
+    )
+}
+
+/// Resolve an attachment's authoritative bytes from the database.
+fn read_attachment_source(
+    state: &AppState,
+    path: &str,
+) -> Result<(AttachmentBytes, VaultPaths), AppError> {
+    let vault = state.vault().ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidQuery,
+            "no vault is open, so no attachment can be read",
+        )
+    })?;
+    let relative = vault_relative_path(&vault.vault_path, Path::new(path)).ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidQuery,
+            "can only access attachments inside the open vault",
+        )
+    })?;
+    let conn = open_db(&vault.db_path).map_err(map_open_error)?;
+    let bytes = read_attachment_bytes_for_path(&conn, &vault.vault_path, &relative)
+        .map_err(map_attachment_read_error)?
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                format!("attachment bytes not found in the database: {relative}"),
+            )
+        })?;
+    Ok((bytes, vault))
+}
+
+/// Turn a display filename into a safe single temp-file component.
+fn sanitize_attachment_filename(requested: Option<&str>, fallback_path: &str) -> String {
+    fn clean(raw: &str) -> String {
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+        let mut cleaned: String = base
+            .chars()
+            .map(|ch| {
+                if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                {
+                    '_'
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+        if cleaned.chars().count() > 160 {
+            cleaned = cleaned.chars().take(160).collect();
+        }
+        if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+            String::new()
+        } else {
+            cleaned
+        }
+    }
+
+    if let Some(name) = requested {
+        let candidate = clean(name);
+        if !candidate.is_empty() {
+            return candidate;
+        }
+    }
+    let fallback = clean(attachment_basename(fallback_path));
+    if !fallback.is_empty() {
+        fallback
+    } else {
+        "attachment".to_string()
+    }
+}
+
+fn temp_key(hash: &str) -> &str {
+    if hash.len() >= 16 && hash.is_ascii() {
+        &hash[..16]
+    } else if hash.is_empty() {
+        "misc"
+    } else {
+        hash
+    }
+}
+
+/// Read an attachment from the database and materialize it as a temp file.
+fn extract_attachment_to_temp(
+    state: &AppState,
+    path: &str,
+    filename: Option<&str>,
+) -> Result<PathBuf, AppError> {
+    let (resolved, _vault) = read_attachment_source(state, path)?;
+    let temp_name = sanitize_attachment_filename(filename, &resolved.attachment.path);
+    let dir = std::env::temp_dir()
+        .join("znotes-attachments")
+        .join(temp_key(&resolved.hash));
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        AppError::with_detail(
+            ErrorCode::Io,
+            "failed to create the temporary attachment folder",
+            error.to_string(),
+        )
+    })?;
+    let temp_path = dir.join(&temp_name);
+    std::fs::write(&temp_path, &resolved.bytes).map_err(|error| {
+        AppError::with_detail(
+            ErrorCode::Io,
+            "failed to write the temporary attachment file",
+            error.to_string(),
+        )
+    })?;
+    Ok(temp_path)
+}
+
+/// Read an attachment from the database, materialize it in the OS temp folder
+/// and reveal that extracted file in the system file manager.
+///
+/// Returns the extracted temp path so callers/tests can verify the database
+/// source even after the disposable vault cache was deleted.
+#[tauri::command]
+pub fn reveal_external(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    filename: Option<String>,
+) -> Result<String, AppError> {
+    let temp_path = extract_attachment_to_temp(state.inner(), &path, filename.as_deref())?;
+    app.opener()
+        .reveal_item_in_dir(&temp_path)
+        .map_err(|error| {
+            AppError::with_detail(
+                ErrorCode::Io,
+                "failed to reveal the file in the system file manager",
+                error.to_string(),
+            )
+        })?;
+    Ok(temp_path.to_string_lossy().into_owned())
+}
+
+fn paths_refer_to_same_file(source: &Path, dest: &Path) -> bool {
+    if source == dest {
+        return true;
+    }
+    match (std::fs::canonicalize(source), std::fs::canonicalize(dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn export_attachment_to(state: &AppState, path: &str, dest: &str) -> Result<(), AppError> {
+    let (resolved, _vault) = read_attachment_source(state, path)?;
+    let dest = dest.trim();
+    if dest.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "export destination is empty",
+        ));
+    }
+    let dest_path = Path::new(dest);
+    if paths_refer_to_same_file(Path::new(path), dest_path) {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "cannot export over the original attachment",
+        ));
+    }
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                AppError::with_detail(
+                    ErrorCode::Io,
+                    "failed to create the export destination folder",
+                    error.to_string(),
+                )
+            })?;
+        }
+    }
+    std::fs::write(dest_path, &resolved.bytes).map_err(|error| {
+        AppError::with_detail(
+            ErrorCode::Io,
+            "failed to export the attachment",
+            error.to_string(),
+        )
+    })
+}
+
+/// Export one attachment's database bytes to a user-chosen destination path.
+///
+/// The source lookup reads `blobs` (or the legacy cache fallback), never just
+/// the disposable cache file. The destination comes from the native save
+/// dialog and may be anywhere the user has permission to write.
+#[tauri::command]
+pub fn export_attachment(
+    state: State<'_, AppState>,
+    path: String,
+    dest: String,
+) -> Result<(), AppError> {
+    export_attachment_to(state.inner(), &path, &dest)
 }
 
 /// Whether `target` resolves to a path inside `root`.
@@ -370,6 +638,10 @@ mod tests {
         assert!(!flat.contains(&"opener:default".to_string()), "{flat:?}");
         assert!(flat.contains(&"opener:allow-open-url".to_string()), "{flat:?}");
         assert!(flat.contains(&"opener:allow-default-urls".to_string()), "{flat:?}");
+        assert!(
+            flat.contains(&"dialog:allow-save".to_string()),
+            "export uses the native save dialog: {flat:?}"
+        );
         assert!(
             !flat.contains(&"opener:allow-reveal-item-in-dir".to_string()),
             "{flat:?}"
@@ -622,6 +894,108 @@ mod tests {
         let upper_root = PathBuf::from(root.to_string_lossy().to_uppercase());
         let upper_file = upper_root.join("NOTES").join("PAPER.PDF");
         assert!(is_inside_vault(&upper_file, &upper_root));
+    }
+
+    #[test]
+    fn vault_relative_path_accepts_cache_paths_even_when_file_is_missing() {
+        let tree = TempTree::new("rel");
+        let root = tree.dir("vault");
+        let cache_file = root
+            .join(".znotes")
+            .join("cache")
+            .join("attachments")
+            .join("7")
+            .join("assets")
+            .join("a.dll");
+        // The disposable cache file does not exist; containment is lexical.
+        assert_eq!(
+            vault_relative_path(&root, &cache_file).as_deref(),
+            Some(".znotes/cache/attachments/7/assets/a.dll")
+        );
+        let outside = tree.0.join("outside").join("secret.txt");
+        assert!(vault_relative_path(&root, &outside).is_none());
+        let escaped = root.join("notes").join("..").join("..").join("outside").join("x");
+        assert!(vault_relative_path(&root, &escaped).is_none());
+    }
+
+    #[test]
+    fn sanitize_attachment_filename_cleans_paths_and_illegal_characters() {
+        assert_eq!(
+            sanitize_attachment_filename(Some("report.pdf"), "assets/a.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(Some("../../evil.dll"), "assets/a.dll"),
+            "evil.dll"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(Some("a<b>:c\".txt"), "assets/a.txt"),
+            "a_b__c_.txt"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(Some(".."), "assets/fallback.bin"),
+            "fallback.bin"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(None, ".znotes/cache/attachments/1/assets/out.zip"),
+            "out.zip"
+        );
+        assert_eq!(sanitize_attachment_filename(Some("   "), "assets/.."), "attachment");
+    }
+
+    #[test]
+    fn reads_cache_deleted_attachment_from_database_for_temp_extract_and_export() {
+        let tree = TempTree::new("db-attachment");
+        let root = tree.dir("vault");
+        let vault = Vault::open_or_create(&root).expect("create vault");
+        let db_path = vault.db_path();
+        let conn = open_db(&db_path).expect("open db");
+        let folder =
+            znotes_core::tree::create_node(&conn, None, "folder", "默认").expect("folder");
+        let note = znotes_core::note::create_note(&conn, Some(folder.id), "Note", None)
+            .expect("note");
+        let bytes = b"authoritative database attachment bytes".to_vec();
+        let imported = znotes_core::attachments::import_attachment(
+            &conn,
+            &root,
+            note.node.id,
+            "notes",
+            "report.dll",
+            &bytes,
+        )
+        .expect("import");
+        let cache_abs = root.join(&imported.attachment.path);
+        std::fs::remove_file(&cache_abs).expect("delete disposable cache");
+        assert!(!cache_abs.exists());
+
+        let state = AppState::default();
+        state.set_vault(VaultPaths {
+            vault_path: root.clone(),
+            db_path: db_path.clone(),
+            notes_dir: "notes".to_string(),
+            capture_dir: "inbox".to_string(),
+        });
+        let cache_str = cache_abs.to_string_lossy().into_owned();
+
+        // Reveal path: bytes come from blobs and land in a temp file.
+        let temp_path =
+            extract_attachment_to_temp(&state, &cache_str, Some("report.dll")).expect("extract");
+        assert_eq!(std::fs::read(&temp_path).expect("read temp"), bytes);
+        assert!(temp_path.starts_with(std::env::temp_dir().join("znotes-attachments")));
+        let _ = std::fs::remove_file(&temp_path);
+        if let Some(parent) = temp_path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+
+        // Export path: bytes come from blobs and are written to the chosen dest.
+        let dest = tree.0.join("exported").join("copy.dll");
+        export_attachment_to(&state, &cache_str, &dest.to_string_lossy()).expect("export");
+        assert_eq!(std::fs::read(&dest).expect("read export"), bytes);
+
+        // Same-path export still rejects.
+        let error = export_attachment_to(&state, &cache_str, &cache_str)
+            .expect_err("same path rejected");
+        assert_eq!(error.code, ErrorCode::InvalidQuery);
     }
 
     #[cfg(unix)]

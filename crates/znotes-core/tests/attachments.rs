@@ -26,8 +26,8 @@ use tempfile::tempdir;
 use znotes_core::attachments::{
     attachment_cache_dir, attachment_usage, content_hash, import_attachment,
     materialize_note_attachments, mime_for_file_name, normalize_note_attachments, note_directory,
-    note_directory_from_titles, relative_href, slugify_component, AttachmentError, AttachmentKind,
-    NormalizedAttachments, MAX_ATTACHMENT_BYTES,
+    note_directory_from_titles, read_attachment_bytes_for_path, relative_href, slugify_component,
+    AttachmentError, AttachmentKind, NormalizedAttachments, MAX_ATTACHMENT_BYTES,
 };
 use znotes_core::db::{self, open_db};
 use znotes_core::heic::{convert_heic_to_jpeg, is_heic_file_name, jpeg_file_name};
@@ -189,6 +189,82 @@ fn stores_bytes_in_blobs_and_materializes_a_cache_copy() {
     // Nothing is written into the note's logical directory any more.
     assert!(!fx.vault.join("notes/projects/assets").exists());
     assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
+}
+
+#[test]
+fn reads_authoritative_blob_bytes_after_cache_file_deletion() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Cache gone", None).unwrap();
+    let bytes = b"binary attachment payload".to_vec();
+    let imported = import_attachment(
+        &fx.conn,
+        &fx.vault,
+        note.node.id,
+        "notes",
+        "report.dll",
+        &bytes,
+    )
+    .unwrap();
+    let cache = fx.vault.join(&imported.attachment.path);
+    fs::remove_file(&cache).unwrap();
+    assert!(!cache.exists());
+
+    let resolved = read_attachment_bytes_for_path(&fx.conn, &fx.vault, &imported.attachment.path)
+        .unwrap()
+        .expect("blob-backed attachment resolves without its cache file");
+    assert_eq!(resolved.bytes, bytes);
+    assert_eq!(resolved.attachment.id, imported.attachment.id);
+    assert_eq!(resolved.attachment.blob_hash.as_deref(), Some(resolved.hash.as_str()));
+    assert_eq!(resolved.hash, content_hash(&bytes));
+}
+
+#[test]
+fn falls_back_to_legacy_file_when_blob_hash_is_null() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Legacy", None).unwrap();
+    let legacy_rel = "notes/assets/legacy.txt";
+    let legacy_abs = fx.vault.join(legacy_rel);
+    fs::create_dir_all(legacy_abs.parent().unwrap()).unwrap();
+    fs::write(&legacy_abs, b"legacy bytes").unwrap();
+    fx.conn
+        .execute(
+            "INSERT INTO attachments (uid, node_id, hash, blob_hash, mime, size, path) \
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)",
+            rusqlite::params![
+                "legacy-attachment",
+                note.node.id,
+                "legacy-old-hash",
+                "text/plain",
+                12,
+                legacy_rel
+            ],
+        )
+        .unwrap();
+
+    let resolved = read_attachment_bytes_for_path(&fx.conn, &fx.vault, legacy_rel)
+        .unwrap()
+        .expect("legacy file fallback");
+    assert_eq!(resolved.bytes, b"legacy bytes");
+    assert_eq!(resolved.attachment.blob_hash, None);
+    assert_eq!(resolved.hash, content_hash(b"legacy bytes"));
+}
+
+#[test]
+fn returns_none_when_no_attachment_row_or_bytes_exist() {
+    let fx = fixture();
+    assert!(read_attachment_bytes_for_path(
+        &fx.conn,
+        &fx.vault,
+        ".znotes/cache/attachments/99/assets/missing.txt"
+    )
+    .unwrap()
+    .is_none());
+    assert!(read_attachment_bytes_for_path(
+        &fx.conn,
+        &fx.vault,
+        "../outside.txt"
+    )
+    .is_err());
 }
 
 #[test]

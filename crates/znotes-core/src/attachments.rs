@@ -1126,6 +1126,90 @@ pub fn normalize_note_attachments(
     materialize_note_attachments(conn, vault_root, note_id, notes_dir)
 }
 
+/// Authoritative bytes for one attachment, resolved from its vault path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentBytes {
+    pub bytes: Vec<u8>,
+    pub attachment: Attachment,
+    /// Content hash used to key temporary extraction directories.
+    pub hash: String,
+}
+
+/// Read an attachment's bytes for a vault-relative path (for example
+/// `.znotes/cache/attachments/<note_id>/assets/<name>`).
+///
+/// The `blobs` table is the source of truth: when `blob_hash` (or a legacy
+/// row's `hash`) points at a stored blob, those bytes win even if the
+/// disposable cache file is gone. A legacy row without a blob falls back to
+/// its recorded file or cache file under the vault root. Returns `Ok(None)`
+/// when no attachment row matches or no bytes can be found.
+pub fn read_attachment_bytes_for_path(
+    conn: &Connection,
+    vault_root: impl AsRef<Path>,
+    relative_path: &str,
+) -> Result<Option<AttachmentBytes>, AttachmentError> {
+    let relative = normalize_dir(relative_path);
+    if relative.is_empty() || relative.split('/').any(|part| part == "..") {
+        return Err(AttachmentError::PathEscape(PathBuf::from(relative_path)));
+    }
+    let Some(row) = db::find_attachment_by_vault_path(conn, &relative)? else {
+        return Ok(None);
+    };
+
+    let mut blob_hash = row.blob_hash.clone().filter(|hash| !hash.is_empty());
+    if blob_hash.is_none() && !row.hash.is_empty() && db::blob_exists(conn, &row.hash)? {
+        blob_hash = Some(row.hash.clone());
+    }
+    if let Some(hash) = blob_hash {
+        if let Some(bytes) = db::blob_bytes(conn, &hash)? {
+            return Ok(Some(AttachmentBytes {
+                bytes,
+                attachment: row,
+                hash,
+            }));
+        }
+    }
+
+    // Legacy rows (or a missing blob): fall back to the recorded/cache file.
+    let root = vault_root.as_ref();
+    let vault = Vault::open(root)?;
+    let name = basename(&row.path).to_string();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !name.is_empty() {
+        let cache_rel = attachment_cache_path(row.node_id, &name);
+        if let Ok(path) = vault.resolve(&cache_rel) {
+            candidates.push(path);
+        }
+    }
+    let recorded = Path::new(&row.path);
+    if recorded.is_absolute() {
+        if let (Ok(canonical), Ok(canonical_root)) =
+            (fs::canonicalize(recorded), fs::canonicalize(root))
+        {
+            if canonical.starts_with(&canonical_root) && canonical.is_file() {
+                candidates.push(canonical);
+            }
+        }
+    } else if let Ok(path) = vault.resolve(&row.path) {
+        candidates.push(path);
+    }
+    if let Ok(path) = vault.resolve(&relative) {
+        candidates.push(path);
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            let bytes = fs::read(&candidate)?;
+            let hash = content_hash(&bytes);
+            return Ok(Some(AttachmentBytes {
+                bytes,
+                attachment: row,
+                hash,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Replace every occurrence of each stale href in `blocks` with `new_href`.
 fn rewrite_hrefs(blocks: &mut [Block], old_hrefs: &[String], new_href: &str) {
     for block in blocks {

@@ -791,8 +791,8 @@
   }
 
 /* Attachment cards fill the reading column: icon on the left, filename and
-   metadata in the middle, "打开" pinned to the right edge. The card is UI
-   chrome, so none of its text can be selected with the mouse. */
+   metadata in the middle, action icon buttons pinned to the right edge. The
+   card is UI chrome, so none of its text can be selected with the mouse. */
 .znote-surface .znote-attachment {
     display: flex;
     flex-wrap: wrap;
@@ -889,37 +889,53 @@
     overflow-wrap: anywhere;
   }
 
-.znote-surface .znote-attachment-open {
+.znote-surface .znote-attachment-actions {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 2px;
+    margin-inline-start: auto;
+  }
+
+.znote-surface .znote-attachment-action {
     display: inline-flex;
     flex: 0 0 auto;
     align-items: center;
     justify-content: center;
-    margin-inline-start: auto;
+    width: 28px;
     height: 28px;
-    padding: 0 var(--space-2);
+    padding: 0;
     border: var(--border-width) solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
-    color: var(--color-accent);
+    color: var(--color-text-muted);
     font-family: var(--font-sans);
     font-size: var(--text-sm);
+    line-height: 1;
     text-decoration: none;
     white-space: nowrap;
     cursor: pointer;
     transition:
       background-color var(--duration-fast) var(--ease-standard),
-      border-color var(--duration-fast) var(--ease-standard);
+      border-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
   }
 
-.znote-surface .znote-attachment-open:hover {
+.znote-surface .znote-attachment-action svg {
+    display: block;
+  }
+
+.znote-surface .znote-attachment-action:hover {
     border-color: var(--color-border);
     background: var(--color-surface);
+    color: var(--color-text);
   }
 
-.znote-surface .znote-attachment-open:focus-visible {
+.znote-surface .znote-attachment-action:focus-visible {
     border-color: var(--color-border-strong);
     outline: var(--focus-ring-width) solid var(--color-focus-ring);
     outline-offset: calc(-1 * var(--focus-ring-offset));
+    color: var(--color-text);
   }
 
 .znote-surface .znote-attachment-preview {

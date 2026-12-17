@@ -70,3 +70,17 @@ export async function openExternal(url: string): Promise<void> {
   }
   await openUrl(url);
 }
+
+/**
+ * Reveal an attachment in the system file manager. Asset URLs resolve to their
+ * vault file path and go through the vault-checked `reveal_external` command,
+ * which reads the attachment from the database, extracts it to a temp folder
+ * and reveals that extracted file. Returns the extracted temp path.
+ */
+export async function revealExternal(url: string, filename?: string): Promise<string> {
+  const filePath = assetUrlToFilePath(url);
+  if (filePath === null) throw new Error('无法定位要显示的附件文件');
+  const envelope = await commands.revealExternal(filePath, filename ?? null);
+  if (envelope.status === 'error') throw new Error(envelope.error.message);
+  return envelope.data;
+}

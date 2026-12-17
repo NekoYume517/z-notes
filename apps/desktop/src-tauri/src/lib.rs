@@ -234,6 +234,8 @@ pub fn run() {
         // the path against the vault opened at runtime (the plugin's static
         // scope could not follow a custom vault).
         .plugin(tauri_plugin_opener::init())
+        // Native save-file picker for exporting a single attachment.
+        .plugin(tauri_plugin_dialog::init())
         // N26: the global capture shortcut. The handler toggles the mini
         // window; the shortcut is registered in `setup` once the app handle
         // exists. A registration failure (the chord already taken by another

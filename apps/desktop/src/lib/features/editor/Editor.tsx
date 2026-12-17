@@ -216,6 +216,10 @@ interface Props {
   onchange?: (doc: PMNode) => void;
   /** Custom "open" handler for attachment cards and external-link hover cards. */
   openUrl?: (url: string) => void;
+  /** Reveal an attachment file in the system file manager. */
+  revealUrl?: (url: string, filename: string) => void;
+  /** Export an attachment to a user-chosen path. */
+  exportAttachment?: (url: string, filename: string) => void | Promise<void>;
   /** Open the note behind a `[[wiki link]]` (hover card click); wired by the shell. */
   onopenlink?: (noteId: number) => void;
   /** Override the links backend (tests, previews). */
@@ -249,7 +253,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     tagApi,
     collabBridge = tauriCollabBridge,
   } = props;
-  let { onchange, onopenlink, openUrl, onpresence, collab } = props;
+  let { onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = props;
   let mounted = false;
   const publish = () => {
     if (mounted) invalidate();
@@ -1954,6 +1958,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
         nodeViews: createNodeViews({
           resolveAsset: (href) => assetResolver(href),
           openUrl,
+          revealUrl,
+          exportAttachment,
         }),
         // Rich-text paste: normalise external HTML fragments, then parse via
         // the schema's parseDOM rules. Pure text paste still takes the plain
@@ -2184,7 +2190,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     };
   }
   function update(next: Props) {
-    ({ onchange, onopenlink, openUrl, onpresence, collab } = next);
+    ({ onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = next);
     const nextToolbarSlot = next.toolbarSlot ?? null;
     toolbarSlotEl = nextToolbarSlot;
     if (toolbarObserver && observedToolbarSlot !== nextToolbarSlot) {

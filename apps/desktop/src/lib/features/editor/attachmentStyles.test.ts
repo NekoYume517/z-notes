@@ -46,7 +46,7 @@ describe('attachment card layout', () => {
     ).toContain('max-width: 36ch');
   });
 
-  it('lays out icon, name/meta body and a right-aligned open action on tokens', () => {
+  it('lays out icon, name/meta body and a right-aligned icon action group on tokens', () => {
     const icon = ruleBody('.znote-surface .znote-attachment-icon');
     expect(icon).toContain('width: 32px');
     expect(icon).toContain('height: 32px');
@@ -63,12 +63,27 @@ describe('attachment card layout', () => {
     expect(name).toContain('text-overflow: ellipsis');
     expect(name).toContain('white-space: nowrap');
 
-    const open = ruleBody('.znote-surface .znote-attachment-open');
-    expect(open).toContain('margin-inline-start: auto');
-    expect(open).toContain('flex: 0 0 auto');
-    expect(open).toContain('color: var(--color-accent)');
-    expect(open).toContain('text-decoration: none');
-    expect(open).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    const actions = ruleBody('.znote-surface .znote-attachment-actions');
+    expect(actions).toContain('display: inline-flex');
+    expect(actions).toContain('flex: 0 0 auto');
+    expect(actions).toContain('align-items: center');
+    expect(actions).toContain('gap: 2px');
+    expect(actions).toContain('margin-inline-start: auto');
+
+    const action = ruleBody('.znote-surface .znote-attachment-action');
+    expect(action).toContain('width: 28px');
+    expect(action).toContain('height: 28px');
+    expect(action).toContain('padding: 0');
+    expect(action).toContain('border-radius: var(--radius-sm)');
+    expect(action).toContain('color: var(--color-text-muted)');
+    expect(action).toContain('text-decoration: none');
+    expect(action).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+
+    const hover = ruleBody('.znote-surface .znote-attachment-action:hover');
+    expect(hover).toContain('background: var(--color-surface)');
+    expect(hover).toContain('color: var(--color-text)');
+    const focus = ruleBody('.znote-surface .znote-attachment-action:focus-visible');
+    expect(focus).toContain('outline: var(--focus-ring-width) solid var(--color-focus-ring)');
   });
 
   it('prevents selecting any text inside the attachment card', () => {

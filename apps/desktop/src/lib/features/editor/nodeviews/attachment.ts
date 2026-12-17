@@ -32,6 +32,7 @@
 import type { Node as PMNode } from 'prosemirror-model';
 import type { EditorView, NodeView } from 'prosemirror-view';
 
+import { ICONS, type IconName } from '../../../design/icon/icons';
 import { basename, cardMeta, type AttachmentKind } from '../attachment';
 import { parseWidthRef, stripWidthRef, withWidthRef } from '../md/attachment-markdown';
 import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
@@ -45,6 +46,32 @@ import {
 export interface AttachmentNodeViewOptions extends NodeViewAssetOptions {
   /** Custom "open" handler; the default is a plain anchor. */
   openUrl?: (url: string) => void;
+  /** Reveal the attachment file in the system file manager. */
+  revealUrl?: (url: string, filename: string) => void;
+  /** Export the attachment to a user-chosen path. */
+  exportAttachment?: (url: string, filename: string) => void | Promise<void>;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function iconSvg(name: IconName, size = 16): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.75');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.style.flex = 'none';
+  for (const d of ICONS[name].paths) {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+  }
+  return svg;
 }
 
 const KIND_ICON: Record<AttachmentKind, string> = {
@@ -89,31 +116,86 @@ function mediaElement(kind: AttachmentKind, url: string | null): HTMLElement | n
   return null;
 }
 
-function openAction(
+type AttachmentActionHandler = () => void | Promise<void>;
+
+function actionButton(
+  className: string,
+  icon: IconName,
+  ariaLabel: string,
+  hint: string,
+  handler: AttachmentActionHandler,
+): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `znote-attachment-action ${className}`;
+  button.setAttribute('aria-label', ariaLabel);
+  button.title = hint;
+  button.appendChild(iconSvg(icon));
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    try {
+      const result = handler();
+      if (result && typeof (result as Promise<void>).catch === 'function') {
+        void (result as Promise<void>).catch(() => {});
+      }
+    } catch {
+      // The host callback owns user-facing error reporting.
+    }
+  });
+  return button;
+}
+
+function attachmentActions(
   url: string,
   title: string,
   options: AttachmentNodeViewOptions,
 ): HTMLElement {
+  const actions = document.createElement('span');
+  actions.className = 'znote-attachment-actions';
+
+  actions.appendChild(
+    actionButton(
+      'znote-attachment-reveal',
+      'open-in-folder',
+      `在文件夹中打开 ${title}`,
+      '在文件夹中打开',
+      () => options.revealUrl?.(url, title),
+    ),
+  );
+
   if (options.openUrl) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'znote-attachment-open';
-    button.textContent = '打开';
-    button.setAttribute('aria-label', `打开 ${title}`);
-    button.addEventListener('click', (event) => {
-      event.preventDefault();
-      options.openUrl?.(url);
-    });
-    return button;
+    actions.appendChild(
+      actionButton(
+        'znote-attachment-open',
+        'open-external',
+        `打开 ${title}`,
+        '打开',
+        () => options.openUrl?.(url),
+      ),
+    );
+  } else {
+    const link = document.createElement('a');
+    link.className = 'znote-attachment-action znote-attachment-open';
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.setAttribute('aria-label', `打开 ${title}`);
+    link.title = '打开';
+    link.appendChild(iconSvg('open-external'));
+    actions.appendChild(link);
   }
-  const link = document.createElement('a');
-  link.className = 'znote-attachment-open';
-  link.href = url;
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  link.textContent = '打开';
-  link.setAttribute('aria-label', `打开 ${title}`);
-  return link;
+
+  actions.appendChild(
+    actionButton(
+      'znote-attachment-export',
+      'export',
+      `导出 ${title}`,
+      '导出',
+      () => options.exportAttachment?.(url, title),
+    ),
+  );
+
+  return actions;
 }
 
 export function createAttachmentNodeView(
@@ -256,9 +338,11 @@ export function createAttachmentNodeView(
     }
 
     const children: Node[] = [icon, body];
+    if (url !== null) {
+      children.push(attachmentActions(url, meta.title, options));
+    }
     const media = mediaElement(meta.kind, url);
     if (media !== null) children.push(media);
-    if (url !== null) children.push(openAction(url, meta.title, options));
 
     explicitWidth = meta.kind === 'video' ? parseWidthRef(href) : null;
     videoEl = meta.kind === 'video' ? (media as HTMLVideoElement | null) : null;
@@ -293,7 +377,7 @@ export function createAttachmentNodeView(
       // clicks instead of ProseMirror turning them into a node selection.
       const target = event.target;
       if (!(target instanceof Element)) return false;
-      return target.closest('a, audio, video, embed, .znote-resize-handle') !== null;
+      return target.closest('a, button, audio, video, embed, .znote-resize-handle') !== null;
     },
     destroy(): void {
       disposeResizer();

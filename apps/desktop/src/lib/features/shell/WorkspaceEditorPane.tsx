@@ -86,6 +86,8 @@ export interface WorkspaceEditorPaneProps {
   bindEditor: (ref: EditorHandle | null) => void;
   handleEditorChange: (doc: PMNode) => void;
   handleOpenUrl: (url: string) => Promise<void>;
+  handleRevealUrl: (url: string, filename: string) => Promise<void>;
+  handleExportAttachment: (url: string, filename: string) => Promise<void>;
   openNoteById: (noteId: number) => Promise<void>;
   toggleSourceView: () => Promise<void>;
   closeEditor: () => Promise<void>;
@@ -158,6 +160,8 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     bindEditor,
     handleEditorChange,
     handleOpenUrl,
+    handleRevealUrl,
+    handleExportAttachment,
     openNoteById,
     toggleSourceView,
     closeEditor,
@@ -459,6 +463,8 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                     bodyLines={docSize.lines}
                     onswitchsource={() => void toggleSourceView()}
                     openUrl={handleOpenUrl}
+                    revealUrl={handleRevealUrl}
+                    exportAttachment={handleExportAttachment}
                     onopenlink={openNoteById}
                     onchange={handleEditorChange}
                     collab={collabConfig}

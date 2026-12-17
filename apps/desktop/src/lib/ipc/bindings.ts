@@ -420,6 +420,22 @@ export const commands = {
 	 * canonical vault root.
 	 */
 	openExternal: (path: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("open_external", { path }, options)),
+	/**
+	 * Read an attachment from the database, materialize it in the OS temp folder
+	 * and reveal that extracted file in the system file manager.
+	 * 
+	 * Returns the extracted temp path so callers/tests can verify the database
+	 * source even after the disposable vault cache was deleted.
+	 */
+	revealExternal: (path: string, filename: string | null, options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("reveal_external", { path, filename }, options)),
+	/**
+	 * Export one attachment's database bytes to a user-chosen destination path.
+	 * 
+	 * The source lookup reads `blobs` (or the legacy cache fallback), never just
+	 * the disposable cache file. The destination comes from the native save
+	 * dialog and may be anywhere the user has permission to write.
+	 */
+	exportAttachment: (path: string, dest: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("export_attachment", { path, dest }, options)),
 	/** List every recoverable item, newest deletion first. */
 	listTrash: (dbPath: string, options?: InvokeOptions) => typedError<TrashEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_trash", { dbPath }, options)),
 	/** Soft-delete a node and its subtree into `.znotes/trash`. */

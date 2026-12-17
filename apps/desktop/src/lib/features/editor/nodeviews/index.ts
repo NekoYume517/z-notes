@@ -25,6 +25,10 @@ export type EditorNodeViewConstructor = (
 export interface NodeViewOptions extends NodeViewAssetOptions {
   /** Custom "open" handler for attachment cards; defaults to a plain anchor. */
   openUrl?: (url: string) => void;
+  /** Reveal an attachment in the system file manager. */
+  revealUrl?: (url: string, filename: string) => void;
+  /** Export an attachment to a user-chosen path. */
+  exportAttachment?: (url: string, filename: string) => void | Promise<void>;
 }
 
 /** Build a registry whose attachment/image views resolve `asset:` URLs. */

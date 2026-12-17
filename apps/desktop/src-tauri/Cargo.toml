@@ -35,6 +35,7 @@ tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 # bring its main window to the foreground. Registered first in `run()`.
 tauri-plugin-single-instance = "2"
 tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
 specta = { version = "=2.0.0-rc.29", features = ["derive"] }

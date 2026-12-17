@@ -1123,6 +1123,19 @@ describe('AppShell N43 rework contracts', () => {
     expect(handler).not.toMatch(/window\.open\s*\(/);
   });
 
+  it('wires attachment reveal-in-folder and export actions through the shell', () => {
+    expect(APP_SHELL_SOURCE).toContain('revealExternal');
+    expect(APP_SHELL_SOURCE).toContain("from './attachmentExport'");
+    expect(APP_SHELL_SOURCE).toContain('await exportAttachmentFile(url, filename)');
+    expect(APP_SHELL_SOURCE).toContain('无法在文件夹中显示文件：');
+    expect(APP_SHELL_SOURCE).toContain('已导出附件：');
+    expect(APP_SHELL_SOURCE).toContain('无法导出附件：');
+    expect(APP_SHELL_SOURCE).toContain('revealUrl={handleRevealUrl}');
+    expect(APP_SHELL_SOURCE).toContain('exportAttachment={handleExportAttachment}');
+    expect(APP_SHELL_SOURCE).toContain('handleRevealUrl={handleRevealUrl}');
+    expect(APP_SHELL_SOURCE).toContain('handleExportAttachment={handleExportAttachment}');
+  });
+
   it('remembers the last open note without auto-opening the editor on launch', () => {
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(noteId)');
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(null)');

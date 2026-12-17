@@ -48,7 +48,8 @@ import TrashPanel from '../trash/TrashPanel';
 import { createTrashApi } from '../trash/trashApi';
 import { installCommandPalette, type PaletteController } from '../palette';
 import type { TransferKind } from '../export/transfer';
-import { openExternal } from './openExternal';
+import { openExternal, revealExternal } from './openExternal';
+import { exportAttachmentFile } from './attachmentExport';
 import { CommandRegistry, createDefaultCommands } from '../../commands/registry';
 import {
   AutosaveConflictError,
@@ -1348,6 +1349,25 @@ function createWorkspace(shellId: string, publish: () => void) {
     }
   }
 
+  async function handleRevealUrl(url: string, filename: string): Promise<void> {
+    if (!url) return;
+    try {
+      await revealExternal(url, filename);
+    } catch (error) {
+      setNotice(`无法在文件夹中显示文件：${errorMessage(error)}`);
+    }
+  }
+
+  async function handleExportAttachment(url: string, filename: string): Promise<void> {
+    if (!url) return;
+    try {
+      const exported = await exportAttachmentFile(url, filename);
+      if (exported) setNotice(`已导出附件：${filename}`);
+    } catch (error) {
+      setNotice(`无法导出附件：${errorMessage(error)}`);
+    }
+  }
+
   function jumpToHeading(item: OutlineItem): void {
     editorRef?.scrollToPosition?.(item.pos);
   }
@@ -2250,6 +2270,8 @@ function createWorkspace(shellId: string, publish: () => void) {
                     bindEditor={bindEditor}
                     handleEditorChange={handleEditorChange}
                     handleOpenUrl={handleOpenUrl}
+                    handleRevealUrl={handleRevealUrl}
+                    handleExportAttachment={handleExportAttachment}
                     openNoteById={openNoteById}
                     toggleSourceView={toggleSourceView}
                     closeEditor={closeEditor}

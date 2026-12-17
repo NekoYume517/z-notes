@@ -208,6 +208,28 @@ pub fn attachments_for_node(conn: &Connection, node_id: i64) -> Result<Vec<Attac
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Find the attachment row recorded at a vault-relative cache path.
+///
+/// Both sides are compared with `/` separators so Windows-style rows still
+/// match the normalized paths used by the attachment commands.
+pub fn find_attachment_by_vault_path(
+    conn: &Connection,
+    relative_path: &str,
+) -> Result<Option<Attachment>, DbError> {
+    let normalized = relative_path.replace('\\', "/");
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {} FROM attachments \
+                 WHERE REPLACE(path, '\\', '/') = ?1 ORDER BY id LIMIT 1",
+                Attachment::COLUMNS
+            ),
+            [normalized],
+            Attachment::from_row,
+        )
+        .optional()?)
+}
+
 /// Insert a payload into `blobs` unless its hash is already stored.
 ///
 /// The first bytes seen for a hash win: every later reference reuses the same

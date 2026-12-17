@@ -147,6 +147,22 @@ export const ICONS = {
     ],
   },
   select: { paths: ['M4 4h16v16H4z', 'M8 12l3 3 6-8'] },
+  'open-external': {
+    paths: [
+      'M14 4h6v6',
+      'M20 4l-9 9',
+      'M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4',
+    ],
+  },
+  'open-in-folder': {
+    paths: [
+      'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z',
+      'M10 14l4-4m0 0h-3m3 0v3',
+    ],
+  },
+  export: {
+    paths: ['M12 15V4', 'M8 8l4-4 4 4', 'M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3'],
+  },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
 } as const satisfies Record<string, IconDefinition>;
 

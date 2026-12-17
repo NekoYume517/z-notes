@@ -6,7 +6,7 @@
  * audio/video controls, file chip) plus image resolution and the missing-image
  * fallback. The asset resolver is injected, so no Tauri host is involved.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Node as PMNode } from 'prosemirror-model';
 import { EditorState, type Transaction } from 'prosemirror-state';
 import { DecorationSet, type EditorView } from 'prosemirror-view';
@@ -208,6 +208,82 @@ describe('attachment card kinds', () => {
     const link = nodeView.dom.querySelector('a.znote-attachment-open')!;
     expect(nodeView.stopEvent?.({ target: audio } as unknown as Event)).toBe(true);
     expect(nodeView.stopEvent?.({ target: link } as unknown as Event)).toBe(true);
+  });
+
+  it('renders icon-only reveal, open and export actions in that order and wires callbacks', () => {
+    const node = attachment({
+      href: 'assets/vulkan-1.dll',
+      filename: 'vulkan-1.dll',
+      size: 944_128,
+    });
+    const revealUrl = vi.fn();
+    const openUrl = vi.fn();
+    const exportAttachment = vi.fn();
+    const nodeView = createAttachmentNodeView(node, null, null, {
+      resolveAsset,
+      revealUrl,
+      openUrl,
+      exportAttachment,
+    });
+    const dom = nodeView.dom;
+    const actions = dom.querySelector<HTMLElement>('.znote-attachment-actions');
+    expect(actions).not.toBeNull();
+    const buttons = Array.from(actions!.querySelectorAll<HTMLButtonElement>('button'));
+    expect(buttons).toHaveLength(3);
+    expect(buttons.map((button) => button.classList.contains('znote-attachment-reveal'))).toEqual([
+      true,
+      false,
+      false,
+    ]);
+    expect(buttons.map((button) => button.classList.contains('znote-attachment-open'))).toEqual([
+      false,
+      true,
+      false,
+    ]);
+    expect(buttons.map((button) => button.classList.contains('znote-attachment-export'))).toEqual([
+      false,
+      false,
+      true,
+    ]);
+    const resolved = 'asset://localhost/C:/vault/assets/vulkan-1.dll';
+    expect(buttons.map((button) => button.getAttribute('aria-label'))).toEqual([
+      '在文件夹中打开 vulkan-1.dll',
+      '打开 vulkan-1.dll',
+      '导出 vulkan-1.dll',
+    ]);
+    expect(buttons.map((button) => button.title)).toEqual([
+      '在文件夹中打开',
+      '打开',
+      '导出',
+    ]);
+    for (const button of buttons) {
+      expect(button.type).toBe('button');
+      expect(button.textContent).toBe('');
+      expect(button.querySelector('svg')).not.toBeNull();
+    }
+
+    buttons[0].click();
+    expect(revealUrl).toHaveBeenCalledWith(resolved, 'vulkan-1.dll');
+    buttons[1].click();
+    expect(openUrl).toHaveBeenCalledWith(resolved);
+    buttons[2].click();
+    expect(exportAttachment).toHaveBeenCalledWith(resolved, 'vulkan-1.dll');
+    for (const button of buttons) {
+      expect(nodeView.stopEvent?.({ target: button } as unknown as Event)).toBe(true);
+    }
+    // The visible card text is only the filename/metadata, no action labels.
+    expect(dom.querySelector('.znote-attachment-actions')?.textContent).toBe('');
+  });
+
+  it('omits the whole action group when the attachment URL cannot be resolved', () => {
+    const node = attachment({
+      href: '../../escape.zip',
+      filename: 'escape.zip',
+      size: 10,
+    });
+    const { dom } = view(node, { resolveAsset });
+    expect(dom.querySelector('.znote-attachment-actions')).toBeNull();
+    expect(dom.querySelector('.znote-attachment-action')).toBeNull();
   });
 });
 
