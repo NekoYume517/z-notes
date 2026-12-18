@@ -33,7 +33,10 @@
   .tool:hover { background: var(--color-surface-muted); }
   .tool[aria-pressed='true'] { background: var(--color-accent-soft); color: var(--color-accent); }
 
-  .editor-split { padding-inline: clamp(12px, 2.5vw, 40px); }
+  /* The left inset reserves a gutter for the block handle (22px wide, sitting
+     8px left of the reading column), so the handle always stays inside the
+     editor pane with breathing room on both sides even in a narrow split. */
+  .editor-split { padding-inline: clamp(12px, 2.5vw, 40px); padding-left: 40px; }
   .editor-column { --writing-gutter: max(0px, (100% - var(--reading-width)) / 2); }
   .editor-header { padding-block: 12px; border-bottom: 1px solid var(--color-border); }
   .editor-title-row { padding-top: clamp(16px, 4vh, 42px); }

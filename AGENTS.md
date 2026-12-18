@@ -305,6 +305,17 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 - **验证与交付**：真实应用（隔离笔记库、最终 exe、1200×800、CDP 真实鼠标/键盘）15 组全部通过（详见 `docs/DESIGN.md` 验收记录）；全量前端 **207 个测试文件 / 2923 个用例**通过、`npx tsc --noEmit` 通过、`cargo test -p znotes-core` 全通过、`cargo test -p znotes-desktop --lib` 63 通过（2 ignored）；exe `D:\code\z-notes\target\release\znotes-desktop.exe` 7,910,912 字节（2026-12-18 05:31:01），应用 PID 82420。
 - **已知限制**：`[[Note#^block]]` 点击只打开笔记顶部；段落级块引用锚点仅 `![[Note#^id]]` 能匹配行尾 ` ^id` 段落预览，块菜单「复制块链接/嵌入」对非标题块生成笔记级链接（不写入正文锚点）；附件嵌入只解析来源笔记自己的附件（跨笔记附件按 missing 处理）；逐字手打 `![[…]]` 不会即时转成嵌入卡片（经 `[[` 补全接受、粘贴 Markdown、打开笔记/源码切回时转换）；「标题折叠」为大纲面板标题树折叠，不是正文内标题块折叠；块手柄/拖拽针对顶层块，多块框选未实现；元数据面板隐藏系统 `tags`/`inline_tags`，但既有导出仍会把节点属性原样写入导出 frontmatter（本轮未改后端导出）。
 
+## 1.35 末尾空行光标、块手柄位置与交互（2026-12-18）
+
+- **末尾空行光标与输入落点一致**：根因两处：① 全局 `img, svg { display: block }`（`styles/global.css`）把 ProseMirror 在不可编辑行内节点后插入的零宽分隔图 `img.ProseMirror-separator` 变成块级，行内公式位于段末时光标被画到下一行；`features/editor/Editor.css` 新增 `.znote-surface img.ProseMirror-separator { display:inline !important; width:0 !important; height:0 !important; margin:0 !important; border:0 !important; border-radius:0; max-width:none }`。② `trailingParagraph.ts` 的 `appendPlaceholder` 在末尾插入占位空段后，若当前选区为 `TextSelection` 且 `$from.depth === 0`（映射到文档边界），用 `tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos), -1))` 拉回前一个文本块末尾。`editorSpacing.test.ts` 锁定分隔图样式；`trailingParagraph.test.ts` 增加边界选区回收用例；`trailingParagraph.dom.test.ts` 增加行内公式段末 Backspace 后 DOM 选区仍在公式段落内、输入追加在公式右侧且尾部空行保留的回归用例。
+- **手柄在栏内留白**：`features/shell/styles/responsive.css` 的 `.editor-split` 在 `padding-inline: clamp(12px, 2.5vw, 40px)` 后追加 `padding-left: 40px`，预留手柄槽（手柄定位仍 `left = blockRect.left - 30`：右缘距正文 8px、左缘距面板边框约 10px，窄栏不越界）；`features/shell/styles/editor-pane.css` 的 `.editor-scroll` 增加 `overflow-x: hidden`，拖动块跟随指针时不产生横向滚动条。
+- **手柄交互**：
+  - `blockHandle.ts` 新增 `blockSelectionTransaction(state, pos)`：文本块用 `TextSelection.create(doc, pos+1, pos+node.nodeSize-1)` 选中全部内容，原子/容器块用 `NodeSelection.create(doc, pos)`，同时 `setSelectedBlock` 加 `.znote-block-selected` 高亮；`blockSelectionPlugin` 现在只在选区仍完整覆盖块（`selectionCoversBlock`：文本块整段选区或块的 `NodeSelection`）时保留高亮，否则清除。
+  - 左键单击手柄（controller `finishDrag` 的单击分支）改为执行 `blockSelectionTransaction` 并 `view.focus?.()`，不再打开菜单；`Editor.tsx` 手柄按钮 `Enter`/空格同效。
+  - 右键手柄 / `ContextMenu` 键 / `Shift+F10`：`Editor.tsx` 的 `openBlockMenuFromHandle` 先 `setSelectedBlock` 再打开 `BlockHandleMenu`（「转换为」14 项 + 「块操作」8 项）；`BlockHandleOptions` 移除 `onOpenMenu`。手柄 `title` 改为「点击全选块，拖动移动，右键打开菜单」。
+  - 拖动：超过 4px 后开始；新增 `blockDragPlugin`（`BLOCK_DRAG_KEY`，状态 `{ pos, dx, dy }`，导出 `setBlockDrag`/`clearBlockDrag`/`blockDragState`），通过节点装饰 `.znote-block-dragging` + `style: transform: translate(dx, dy)` 让被拖动的块实时跟随指针（不再直接改 DOM class/style：会被 ProseMirror DOMObserver 当作外部改动还原），CSS 的 `pointer-events: none` 让落点命中下方目标块；`Editor.tsx` 在 `blockSelectionPlugin` 后注册 `blockDragPlugin`。松手把 `clearBlockDrag` 合并进 `moveBlockTo` 事务一次换位；Esc（拖动期间捕获 `keydown`）/pointercancel 清除装饰并恢复原位；`destroy` 清理；落点线逻辑不变。`blockHandle.ts` 控制器每次 pointermove 调 `moveLift(pos, dx, dy)` 派发 meta 事务。
+- **测试**：`blockHandleController.test.ts`（3：点击全选、拖动装饰实时跟随与松手换位、Esc 取消）、`blockHandle.dom.test.ts`（9：选区事务/高亮保持/拖拽装饰/菜单）、`trailingParagraph.test.ts`（17）、`trailingParagraph.dom.test.ts`（9）、`editorSpacing.test.ts`（11）覆盖；`linkPlugin.test.ts`/`tagPlugin.test.ts` 的 Editor 集成 `vi.waitFor` 超时放宽到 5s 避免全量并发下偶发超时。全量 `207` 个测试文件 / `2930` 个用例通过，`tsc --noEmit` 通过。真实应用验证见 `docs/DESIGN.md` 验收记录「末尾空行光标与块手柄交互修复」。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

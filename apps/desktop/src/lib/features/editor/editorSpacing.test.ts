@@ -60,6 +60,16 @@ describe('editor block rhythm', () => {
     ).toContain('margin-bottom: 0');
   });
 
+  it('keeps ProseMirror separator images inline so the caret stays beside inline atoms', () => {
+    // The global `img { display: block }` reset would turn the separator after
+    // an inline formula into a line break and draw the caret on the next line.
+    const separator = ruleBody(String.raw`\.znote-surface\s+img\.ProseMirror-separator`);
+    expect(separator).toContain('display: inline !important');
+    expect(separator).toContain('width: 0 !important');
+    expect(separator).toContain('height: 0 !important');
+    expect(separator).toContain('margin: 0 !important');
+  });
+
   it('uses one 12px block rhythm inside quotes, lists, callouts and toggles too', () => {
     const nested = ruleBody(
       String.raw`\.znote-surface\s+blockquote\s*>\s*\*,\s*\.znote-surface\s+li\s*>\s*\*,\s*\.znote-surface\s+\.znote-task-content\s*>\s*\*,\s*\.znote-surface\s+\.znote-callout-content\s*>\s*\*,\s*\.znote-surface\s+\.znote-details-content\s*>\s*\*`,

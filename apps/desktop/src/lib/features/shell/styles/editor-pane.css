@@ -336,6 +336,9 @@
     min-width: 0;
     min-height: 0;
     flex-direction: column;
+    /* A dragged block is translated under the pointer; keep it clipped inside
+       the pane instead of spawning a horizontal scrollbar mid-drag. */
+    overflow-x: hidden;
     overflow-y: auto;
     padding-inline: var(--writing-gutter);
     scrollbar-gutter: stable;

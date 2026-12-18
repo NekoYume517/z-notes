@@ -13,7 +13,7 @@
  * flag and stays byte-stable as before.
  */
 import { Fragment, type Node as PMNode } from 'prosemirror-model';
-import { Plugin, PluginKey, type Transaction } from 'prosemirror-state';
+import { Plugin, PluginKey, TextSelection, type Transaction } from 'prosemirror-state';
 
 export const TRAILING_PARAGRAPH_KEY = new PluginKey('znotes-trailing-paragraph');
 
@@ -53,7 +53,17 @@ export function stripTrailingPlaceholder(doc: PMNode): PMNode {
 function appendPlaceholder(tr: Transaction): void {
   const doc = tr.doc;
   const paragraph = doc.type.schema.nodes.paragraph.create({ placeholder: true });
-  tr.insert(doc.content.size, paragraph);
+  const insertPos = doc.content.size;
+  tr.insert(insertPos, paragraph);
+  // A selection that sat at the end of the previous block maps past the newly
+  // appended paragraph to the document boundary (depth 0). The browser then
+  // draws the caret on the new blank line while typing still resolves to the
+  // previous textblock (for example right after an inline formula). Pull such
+  // a selection back into the nearest textblock before the new placeholder so
+  // the visible caret and the insertion point always agree.
+  if (tr.selection instanceof TextSelection && tr.selection.$from.depth === 0) {
+    tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos), -1));
+  }
   tr.setMeta('addToHistory', false);
 }
 

@@ -179,9 +179,30 @@ describe('trailing empty paragraph in the mounted editor', () => {
     const paragraphs = topParagraphs(h);
     expect(paragraphs.map((p) => p.textContent)).toEqual(['A', '']);
     expect(endsWithEmptyParagraph(lastDoc(h))).toBe(true);
-    // The caret stays in a valid document position (still inside the surface).
+    // The caret stays in a valid document position inside the previous
+    // paragraph — not on the surface boundary past the new blank line.
     const selection = window.getSelection();
     expect(selection?.anchorNode).not.toBeNull();
+    expect(selection?.anchorNode).not.toBe(h.surface);
+  });
+
+  it('keeps caret and typing together after Backspace on the blank line below an inline formula', () => {
+    const h = mountEditor(markdownToEditorDoc('$x^2 - 3 = 1$').doc);
+    flushSync(() => {
+      h.surface.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    });
+    press(h, 'Backspace');
+    const selection = window.getSelection();
+    expect(selection?.anchorNode).not.toBeNull();
+    expect(selection?.anchorNode).not.toBe(h.surface);
+    expect(h.surface.contains(selection?.anchorNode ?? null)).toBe(true);
+    flushSync(() => h.instance.typeText!('11234'));
+    const paragraphs = topParagraphs(h);
+    expect(paragraphs).toHaveLength(2);
+    expect(paragraphs[0].querySelector('.znote-math-inline')).not.toBeNull();
+    expect(paragraphs[0].textContent).toContain('11234');
+    expect(paragraphs[1].textContent).toBe('');
+    expect(endsWithEmptyParagraph(lastDoc(h))).toBe(true);
   });
 
   it('Backspace on the blank line after a table keeps a trailing empty paragraph (and stays valid)', () => {

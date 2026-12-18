@@ -582,8 +582,9 @@ describe('Editor [[ completion', () => {
       target.remove();
     });
 
-    await vi.waitFor(() =>
-      expect(target.querySelector('[data-linkready="true"]')).not.toBeNull(),
+    await vi.waitFor(
+      () => expect(target.querySelector('[data-linkready="true"]')).not.toBeNull(),
+      { timeout: 5000 },
     );
 
     // Deterministic completion. The plugin debounces the candidate request by
@@ -604,7 +605,9 @@ describe('Editor [[ completion', () => {
     }
     flushSync();
 
-    await vi.waitFor(() => expect(target.querySelector('[role="option"]')).not.toBeNull());
+    await vi.waitFor(() => expect(target.querySelector('[role="option"]')).not.toBeNull(), {
+      timeout: 5000,
+    });
     const options = Array.from(target.querySelectorAll('[role="option"]'));
     expect(options).toHaveLength(1);
     expect(options[0]?.textContent).toBe('项目计划');
@@ -701,8 +704,9 @@ describe('Editor hover preview', () => {
       target.remove();
     });
 
-    await vi.waitFor(() =>
-      expect(target.querySelector('[data-linkready="true"]')).not.toBeNull(),
+    await vi.waitFor(
+      () => expect(target.querySelector('[data-linkready="true"]')).not.toBeNull(),
+      { timeout: 5000 },
     );
     const surface = target.querySelector<HTMLElement>('.ProseMirror');
     expect(surface).not.toBeNull();

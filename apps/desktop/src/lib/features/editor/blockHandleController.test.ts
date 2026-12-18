@@ -3,7 +3,14 @@ import { EditorState, TextSelection } from 'prosemirror-state';
 import type { EditorView } from 'prosemirror-view';
 
 import { editorSchema } from './schema';
-import { createBlockHandleController, type BlockHandleSnapshot } from './blockHandle';
+import {
+  blockDragPlugin,
+  blockDragState,
+  blockSelectionPlugin,
+  createBlockHandleController,
+  selectedBlockPos,
+  type BlockHandleSnapshot,
+} from './blockHandle';
 
 function p(text: string) {
   return editorSchema.node('paragraph', null, [editorSchema.text(text)]);
@@ -40,13 +47,18 @@ interface Fake {
 
 function fakeView(): Fake {
   const doc = editorSchema.node('doc', null, [p('one'), p('two')]);
-  const base = EditorState.create({ schema: editorSchema, doc });
+  const base = EditorState.create({
+    schema: editorSchema,
+    doc,
+    plugins: [blockSelectionPlugin, blockDragPlugin],
+  });
   let state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 7)));
   const dom = document.createElement('div');
   document.body.appendChild(dom);
   const blocks = new Map<number, HTMLElement>();
   const make = (r: DOMRect) => {
     const el = document.createElement('p');
+    el.textContent = 'block';
     el.getBoundingClientRect = () => r;
     return el;
   };
@@ -85,13 +97,11 @@ afterEach(() => {
 });
 
 describe('createBlockHandleController', () => {
-  it('shows the handle over the hovered top-level block and opens the menu on click', () => {
+  it('shows the handle over the hovered top-level block and selects the whole block on click', () => {
     const fake = fakeView();
     const onChange = vi.fn();
-    const onOpenMenu = vi.fn();
     const controller = createBlockHandleController(fake.view, {
       onChange,
-      onOpenMenu,
     });
     cleanup = () => {
       controller.destroy();
@@ -114,12 +124,14 @@ describe('createBlockHandleController', () => {
     const down = pointerEvent('pointerdown', 10, 50);
     controller.handlePointerDown(down, button);
     window.dispatchEvent(pointerEvent('pointerup', 10, 50));
-    expect(onOpenMenu).toHaveBeenCalledTimes(1);
-    expect(onOpenMenu.mock.calls[0][0]).toBe(5);
-    expect(onOpenMenu.mock.calls[0][1]).toMatchObject({ left: 5, top: 42 });
+    // The click selects every character of the block ("two" spans 6..9).
+    expect(selectedBlockPos(fake.view.state)).toBe(5);
+    expect(fake.view.state.selection.from).toBe(6);
+    expect(fake.view.state.selection.to).toBe(9);
+    expect(fake.view.state.selection.empty).toBe(false);
   });
 
-  it('drags a block above its neighbour and commits one move transaction', () => {
+  it('lifts the dragged block with the pointer in real time and commits one move on drop', () => {
     const fake = fakeView();
     let current: BlockHandleSnapshot = {
       visible: false,
@@ -133,12 +145,10 @@ describe('createBlockHandleController', () => {
       dropLeft: 0,
       dropWidth: 0,
     };
-    const onOpenMenu = vi.fn();
     const controller = createBlockHandleController(fake.view, {
       onChange: (snap) => {
         current = snap;
       },
-      onOpenMenu,
     });
     cleanup = () => {
       controller.destroy();
@@ -154,10 +164,37 @@ describe('createBlockHandleController', () => {
     window.dispatchEvent(pointerEvent('pointermove', 50, 5));
     expect(current.dragging).toBe(true);
     expect(current.dropTop).toBe(0);
+    // The dragged block follows the pointer (dx=40, dy=-45) through the drag
+    // decoration; the drop line tracks the target.
+    expect(blockDragState(fake.view.state)).toEqual({ pos: 5, dx: 40, dy: -45 });
     window.dispatchEvent(pointerEvent('pointerup', 50, 5));
-    expect(onOpenMenu).not.toHaveBeenCalled();
+    expect(blockDragState(fake.view.state)).toBeNull();
     expect(fake.view.state.doc.child(0).textContent).toBe('two');
     expect(fake.view.state.doc.child(1).textContent).toBe('one');
     expect(current.dragging).toBe(false);
+  });
+
+  it('Escape cancels a drag, drops the lift and leaves the document unchanged', () => {
+    const fake = fakeView();
+    const controller = createBlockHandleController(fake.view, {
+      onChange: () => {},
+    });
+    cleanup = () => {
+      controller.destroy();
+      fake.dom.remove();
+    };
+    fake.setPointerPos(7);
+    fake.dom.dispatchEvent(pointerEvent('pointermove', 50, 50));
+    const button = document.createElement('button');
+    (button as unknown as { setPointerCapture: () => void }).setPointerCapture = () => {};
+    controller.handlePointerDown(pointerEvent('pointerdown', 10, 50), button);
+    window.dispatchEvent(pointerEvent('pointermove', 50, 5));
+    expect(blockDragState(fake.view.state)).toEqual({ pos: 5, dx: 40, dy: -45 });
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    );
+    expect(blockDragState(fake.view.state)).toBeNull();
+    expect(fake.view.state.doc.child(0).textContent).toBe('one');
+    expect(fake.view.state.doc.child(1).textContent).toBe('two');
   });
 });

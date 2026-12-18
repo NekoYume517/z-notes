@@ -2,15 +2,19 @@ import { createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EditorState, TextSelection } from 'prosemirror-state';
+import { EditorState, NodeSelection, TextSelection } from 'prosemirror-state';
 import type { Node as PMNode } from 'prosemirror-model';
 
 import { editorSchema } from './schema';
 import { mergeAdjacentBlockquotes, blockquoteMergePlugin } from './blockquoteMerge';
 import {
+  blockDragPlugin,
   blockSelectionPlugin,
+  blockSelectionTransaction,
+  clearBlockDrag,
   clearSelectedBlock,
   selectedBlockPos,
+  setBlockDrag,
   setSelectedBlock,
 } from './blockHandle';
 import BlockHandleMenu, { type BlockMenuAction } from './BlockHandleMenu';
@@ -70,6 +74,68 @@ describe('blockSelectionPlugin', () => {
       state.tr.setSelection(TextSelection.create(state.doc, 6)),
     );
     expect(selectedBlockPos(moved)).toBeNull();
+  });
+
+  it('selects every character of a text block and a node selection for atom blocks', () => {
+    const doc = editorSchema.node('doc', null, [
+      p('hello'),
+      editorSchema.node('hr'),
+      editorSchema.node('math_block', { source: 'x^2' }),
+    ]);
+    const state = EditorState.create({ schema: editorSchema, doc, plugins: [blockSelectionPlugin] });
+    const textTr = blockSelectionTransaction(state, 0)!;
+    const textState = state.apply(textTr);
+    expect(selectedBlockPos(textState)).toBe(0);
+    expect(textState.selection.from).toBe(1);
+    expect(textState.selection.to).toBe(6);
+    expect(textState.selection.empty).toBe(false);
+
+    const hrPos = doc.child(0).nodeSize;
+    const hrState = state.apply(blockSelectionTransaction(state, hrPos)!);
+    expect(hrState.selection).toBeInstanceOf(NodeSelection);
+    expect(hrState.selection.from).toBe(hrPos);
+    expect(selectedBlockPos(hrState)).toBe(hrPos);
+  });
+
+  it('keeps the block highlight only while the selection still covers the block', () => {
+    const doc = editorSchema.node('doc', null, [p('hello')]);
+    let state = EditorState.create({ schema: editorSchema, doc, plugins: [blockSelectionPlugin] });
+    state = state.apply(blockSelectionTransaction(state, 0)!);
+    expect(selectedBlockPos(state)).toBe(0);
+    // Typing to replace the selection collapses it inside the block and drops
+    // the whole-block highlight.
+    const typed = state.apply(state.tr.insertText('x', 1, 6));
+    expect(selectedBlockPos(typed)).toBeNull();
+  });
+});
+
+describe('blockDragPlugin', () => {
+  it('lifts the dragged block with a class + live transform decoration', () => {
+    const doc = editorSchema.node('doc', null, [p('one'), p('two')]);
+    let state = EditorState.create({
+      schema: editorSchema,
+      doc,
+      plugins: [blockDragPlugin],
+    });
+    type DecoSet = {
+      find: () => Array<{ from: number; to: number; type: { attrs: Record<string, string> } }>;
+    };
+    const decorationsFor = (next: EditorState): DecoSet | null => {
+      const render = blockDragPlugin.props.decorations as unknown as (
+        this: unknown,
+        s: EditorState,
+      ) => DecoSet | null;
+      return render.call(blockDragPlugin, next);
+    };
+    state = state.apply(setBlockDrag(state.tr, 5, 40, -45));
+    const found = decorationsFor(state)?.find() ?? [];
+    expect(found).toHaveLength(1);
+    expect(found[0].from).toBe(5);
+    expect(found[0].type.attrs.class).toBe('znote-block-dragging');
+    expect(found[0].type.attrs.style).toBe('transform: translate(40px, -45px)');
+
+    const cleared = state.apply(clearBlockDrag(state.tr));
+    expect(decorationsFor(cleared)).toBeNull();
   });
 });
 

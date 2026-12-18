@@ -1,4 +1,4 @@
-import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useState, useLayoutEffect, useReducer, useImperativeHandle, type Ref, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import Dialog from '../../components/Dialog';
 import Glyph from '../../design/Glyph';
@@ -115,10 +115,13 @@ import {
   updateFindState,
 } from './findReplace';
 import {
+  blockDragPlugin,
   blockSelectionPlugin,
+  blockSelectionTransaction,
   clearSelectedBlock,
   createBlockHandleController,
   selectedBlockPos,
+  setSelectedBlock,
   type BlockHandleController,
   type BlockHandleSnapshot,
 } from './blockHandle';
@@ -1310,6 +1313,44 @@ function createEditorSession(props: Props, invalidate: () => void) {
     blockMenu = { blockPos, anchor };
     blockHandleController?.setMenuOpen(true);
     publish();
+  }
+
+  /** Left-click / Enter on the handle: select the whole block's content. */
+  function selectBlockFromHandle(blockPos: number): void {
+    const v = view;
+    if (!v || isReadonly()) return;
+    const tr = blockSelectionTransaction(v.state, blockPos);
+    if (!tr) return;
+    v.dispatch(tr);
+    v.focus();
+  }
+
+  /** Right-click / context-menu key on the handle: highlight + open the block menu. */
+  function openBlockMenuFromHandle(blockPos: number, anchor: DOMRect): void {
+    const v = view;
+    if (!v || isReadonly() || blockMenu !== null) return;
+    v.dispatch(setSelectedBlock(v.state.tr, blockPos));
+    openBlockMenu(blockPos, anchor);
+  }
+
+  function handleBlockHandleContextMenu(event: ReactMouseEvent<HTMLButtonElement>): void {
+    event.preventDefault();
+    event.stopPropagation();
+    openBlockMenuFromHandle(
+      blockHandleSnapshot.blockPos,
+      event.currentTarget.getBoundingClientRect(),
+    );
+  }
+
+  function handleBlockHandleKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>): void {
+    const blockPos = blockHandleSnapshot.blockPos;
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      selectBlockFromHandle(blockPos);
+    } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+      event.preventDefault();
+      openBlockMenuFromHandle(blockPos, event.currentTarget.getBoundingClientRect());
+    }
   }
 
   function closeBlockMenu(): void {
@@ -2519,6 +2560,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         attachmentIsolationPlugin,
         blockquoteMergePlugin,
         blockSelectionPlugin,
+        blockDragPlugin,
         findReplacePlugin,
         trailingParagraphPlugin,
         history(),
@@ -2655,7 +2697,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
         blockHandleSnapshot = snapshot;
         publish();
       },
-      onOpenMenu: (blockPos, anchor) => openBlockMenu(blockPos, anchor),
       isDisabled: () => isReadonly(),
     });
 
@@ -3036,7 +3077,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
             className="znote-block-handle"
             data-block-pos={blockHandleSnapshot.blockPos}
             aria-label="块操作与拖动"
-            title="点击打开块菜单，拖动移动块"
+            title="点击全选块，拖动移动，右键打开菜单"
             style={{
               left: `${blockHandleSnapshot.left - 30}px`,
               top: `${blockHandleSnapshot.top + 2}px`,
@@ -3046,6 +3087,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
             }
             onPointerEnter={() => blockHandleController?.pointerEnterHandle()}
             onPointerLeave={() => blockHandleController?.pointerLeaveHandle()}
+            onContextMenu={handleBlockHandleContextMenu}
+            onKeyDown={handleBlockHandleKeyDown}
           >
             <Glyph name="grip" size={16} />
           </button>

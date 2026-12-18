@@ -625,6 +625,20 @@
     border-radius: var(--radius-card);
   }
 
+/* ProseMirror inserts a zero-size separator image after non-editable inline
+   atoms (inline formulas, embeds) so the caret can sit beside them. The global
+   `img { display: block }` reset turns that separator into a line break and
+   paints the caret on the next line after an inline formula; keep it inline. */
+.znote-surface img.ProseMirror-separator {
+    display: inline !important;
+    width: 0 !important;
+    height: 0 !important;
+    margin: 0 !important;
+    border: 0 !important;
+    border-radius: 0;
+    max-width: none;
+  }
+
 .znote-surface table {
     width: 100%;
     border-collapse: collapse;
@@ -1712,6 +1726,21 @@ button.znote-url-text:focus-visible {
   border-radius: var(--radius-sm);
   box-shadow: inset 3px 0 0 var(--color-accent);
   background: color-mix(in srgb, var(--color-accent) 6%, transparent);
+}
+
+/* The dragged block itself is lifted and follows the pointer (transform is
+   written imperatively by the handle controller every pointermove); it must
+   not intercept hit-testing so the block underneath becomes the drop target. */
+.znote-surface > .znote-block-dragging,
+.znote-block-dragging {
+  position: relative;
+  z-index: 30;
+  pointer-events: none;
+  cursor: grabbing;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-lg);
+  opacity: 0.95;
 }
 
 .znote-block-menu {

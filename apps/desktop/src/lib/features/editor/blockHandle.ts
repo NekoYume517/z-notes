@@ -8,9 +8,12 @@
  * transaction helper, so undo works like any other edit.
  */
 import {
+  NodeSelection,
   Plugin,
   PluginKey,
+  TextSelection,
   type EditorState,
+  type Selection,
   type Transaction,
 } from 'prosemirror-state';
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
@@ -38,6 +41,32 @@ export function selectedBlockPos(state: EditorState): number | null {
   return BLOCK_SELECTION_KEY.getState(state)?.selectedPos ?? null;
 }
 
+/** True when `selection` covers the whole top-level block at `pos`. */
+function selectionCoversBlock(selection: Selection, doc: EditorState['doc'], pos: number): boolean {
+  const node = doc.nodeAt(pos);
+  if (!node) return false;
+  if (selection instanceof NodeSelection) return selection.from === pos;
+  if (!node.isTextblock) return false;
+  return selection.from === pos + 1 && selection.to === pos + node.nodeSize - 1;
+}
+
+/**
+ * Select the whole content of a top-level block: a text selection over every
+ * inline node for text blocks, or a node selection for atom/container blocks.
+ * Also arms the visual block highlight so the selected block is obvious.
+ */
+export function blockSelectionTransaction(state: EditorState, pos: number): Transaction | null {
+  const block = topBlockAt(state.doc, pos);
+  if (!block) return null;
+  const tr = state.tr;
+  setSelectedBlock(tr, pos);
+  const selection: Selection = block.node.isTextblock
+    ? TextSelection.create(state.doc, pos + 1, pos + block.node.nodeSize - 1)
+    : NodeSelection.create(state.doc, pos);
+  tr.setSelection(selection);
+  return tr;
+}
+
 export const blockSelectionPlugin = new Plugin<{ selectedPos: number | null }>({
   key: BLOCK_SELECTION_KEY,
   state: {
@@ -53,18 +82,17 @@ export const blockSelectionPlugin = new Plugin<{ selectedPos: number | null }>({
         if (mapped.deleted) return { selectedPos: null };
         const node = newState.doc.nodeAt(mapped.pos);
         if (!node) return { selectedPos: null };
+        if (
+          tr.selectionSet &&
+          !selectionCoversBlock(newState.selection, newState.doc, mapped.pos)
+        ) {
+          return { selectedPos: null };
+        }
         return { selectedPos: mapped.pos };
       }
       if (tr.selectionSet) {
-        const node = newState.doc.nodeAt(prev.selectedPos);
-        if (!node) return { selectedPos: null };
-        const from = newState.selection.from;
-        const to = newState.selection.to;
-        if (from < prev.selectedPos || to > prev.selectedPos + node.nodeSize) {
-          // The user clicked / moved the caret outside the selected block.
-          if (!newState.selection.empty || from < prev.selectedPos + 1 || from > prev.selectedPos + node.nodeSize - 1) {
-            return { selectedPos: null };
-          }
+        if (!selectionCoversBlock(newState.selection, newState.doc, prev.selectedPos)) {
+          return { selectedPos: null };
         }
       }
       return prev;
@@ -79,6 +107,81 @@ export const blockSelectionPlugin = new Plugin<{ selectedPos: number | null }>({
       return DecorationSet.create(state.doc, [
         Decoration.node(selectedPos, selectedPos + node.nodeSize, {
           class: 'znote-block-selected',
+        }),
+      ]);
+    },
+  },
+});
+
+export interface BlockDragState {
+  pos: number | null;
+  dx: number;
+  dy: number;
+}
+
+const EMPTY_BLOCK_DRAG: BlockDragState = { pos: null, dx: 0, dy: 0 };
+
+export const BLOCK_DRAG_KEY = new PluginKey<BlockDragState>('znotes-block-drag');
+
+type BlockDragMeta =
+  | { kind: 'set'; pos: number; dx: number; dy: number }
+  | { kind: 'clear' };
+
+/** Move the lifted drag decoration to a new block offset (meta only). */
+export function setBlockDrag(
+  tr: Transaction,
+  pos: number,
+  dx: number,
+  dy: number,
+): Transaction {
+  return tr.setMeta(BLOCK_DRAG_KEY, { kind: 'set', pos, dx, dy } satisfies BlockDragMeta);
+}
+
+/** Drop the lifted drag decoration (meta only). */
+export function clearBlockDrag(tr: Transaction): Transaction {
+  return tr.setMeta(BLOCK_DRAG_KEY, { kind: 'clear' } satisfies BlockDragMeta);
+}
+
+/** Live drag state, if a block is lifted. */
+export function blockDragState(state: EditorState): BlockDragState | null {
+  const value = BLOCK_DRAG_KEY.getState(state);
+  return value && value.pos !== null ? value : null;
+}
+
+/**
+ * Dragged blocks are lifted with a node decoration (class + transform) instead
+ * of imperative DOM writes: ProseMirror's DOM observer would otherwise treat
+ * the class/style mutation as a foreign DOM change and redraw the node away.
+ */
+export const blockDragPlugin = new Plugin<BlockDragState>({
+  key: BLOCK_DRAG_KEY,
+  state: {
+    init: () => EMPTY_BLOCK_DRAG,
+    apply(tr, prev, _oldState, newState) {
+      const meta = tr.getMeta(BLOCK_DRAG_KEY) as BlockDragMeta | undefined;
+      if (meta) {
+        if (meta.kind === 'clear') return EMPTY_BLOCK_DRAG;
+        return { pos: meta.pos, dx: meta.dx, dy: meta.dy };
+      }
+      if (prev.pos === null) return prev;
+      if (tr.docChanged) {
+        const mapped = tr.mapping.mapResult(prev.pos, 1);
+        if (mapped.deleted || !newState.doc.nodeAt(mapped.pos)) return EMPTY_BLOCK_DRAG;
+        return { ...prev, pos: mapped.pos };
+      }
+      return prev;
+    },
+  },
+  props: {
+    decorations(state) {
+      const drag = BLOCK_DRAG_KEY.getState(state);
+      if (!drag || drag.pos === null) return null;
+      const node = state.doc.nodeAt(drag.pos);
+      if (!node) return null;
+      return DecorationSet.create(state.doc, [
+        Decoration.node(drag.pos, drag.pos + node.nodeSize, {
+          class: 'znote-block-dragging',
+          style: `transform: translate(${drag.dx}px, ${drag.dy}px)`,
         }),
       ]);
     },
@@ -116,7 +219,6 @@ const EMPTY_SNAPSHOT: BlockHandleSnapshot = {
 
 export interface BlockHandleOptions {
   onChange: (snapshot: BlockHandleSnapshot) => void;
-  onOpenMenu: (blockPos: number, anchor: DOMRect) => void;
   /** Readonly share: handle is disabled and hidden. */
   isDisabled?: () => boolean;
 }
@@ -166,6 +268,11 @@ export function createBlockHandleController(
     anchor: DOMRect;
   } | null = null;
   let dropTarget: { block: TopBlock; before: boolean } | null = null;
+
+  /** Lift/update the dragged block through a decoration so it follows the pointer. */
+  function moveLift(pos: number, dx: number, dy: number): void {
+    view.dispatch(setBlockDrag(view.state.tr, pos, dx, dy));
+  }
 
   function emit(next: BlockHandleSnapshot): void {
     if (
@@ -333,6 +440,7 @@ export function createBlockHandleController(
     window.removeEventListener('pointermove', onWindowPointerMove, true);
     window.removeEventListener('pointerup', onWindowPointerUp, true);
     window.removeEventListener('pointercancel', onWindowPointerCancel, true);
+    window.removeEventListener('keydown', onDragKeyDown, true);
     try {
       const button = document.querySelector<HTMLElement>('.znote-block-handle');
       if (button?.hasPointerCapture?.(active.pointerId)) {
@@ -341,21 +449,40 @@ export function createBlockHandleController(
     } catch {
       // Capture may already be released.
     }
+    overHandle = false;
     if (!active.dragging) {
-      // Simple click on the handle: select the block and open the menu.
-      const tr = view.state.tr;
-      setSelectedBlock(tr, active.block.pos);
-      view.dispatch(tr);
-      options.onOpenMenu(active.block.pos, active.anchor);
+      // Simple click on the handle: select the whole block.
+      const tr = blockSelectionTransaction(view.state, active.block.pos);
+      if (tr) {
+        view.dispatch(tr);
+        view.focus?.();
+      }
       return;
     }
+    // Restore the lifted block before moving the node so it never carries the
+    // drag transform into its new position.
     const target = dropTarget;
     dropTarget = null;
+    hovering = null;
     if (commit && target) {
       const tr = moveBlockTo(view.state, active.block.pos, target.block.pos, target.before);
-      if (tr) view.dispatch(tr.scrollIntoView());
+      if (tr) {
+        clearBlockDrag(tr);
+        view.dispatch(tr.scrollIntoView());
+      } else {
+        view.dispatch(clearBlockDrag(view.state.tr));
+      }
+    } else {
+      view.dispatch(clearBlockDrag(view.state.tr));
     }
     emit(EMPTY_SNAPSHOT);
+  }
+
+  function onDragKeyDown(event: KeyboardEvent): void {
+    if (event.key !== 'Escape' || !drag?.dragging) return;
+    event.preventDefault();
+    event.stopPropagation();
+    finishDrag(false);
   }
 
   function onWindowPointerMove(event: PointerEvent): void {
@@ -366,8 +493,11 @@ export function createBlockHandleController(
     if (!drag.dragging && Math.hypot(dx, dy) < 4) return;
     if (!drag.dragging) {
       drag.dragging = true;
+      overHandle = false;
       clearHideTimer();
+      window.addEventListener('keydown', onDragKeyDown, true);
     }
+    moveLift(drag.block.pos, dx, dy);
     updateDropTarget(event.clientX, event.clientY);
   }
 
@@ -470,6 +600,13 @@ export function createBlockHandleController(
     destroy() {
       destroyFlag = true;
       clearHideTimer();
+      if (drag?.dragging) {
+        try {
+          view.dispatch(clearBlockDrag(view.state.tr));
+        } catch {
+          // The view may already be torn down.
+        }
+      }
       drag = null;
       dropTarget = null;
       view.dom.removeEventListener('pointermove', onSurfacePointerMove);
@@ -479,6 +616,7 @@ export function createBlockHandleController(
       window.removeEventListener('pointermove', onWindowPointerMove, true);
       window.removeEventListener('pointerup', onWindowPointerUp, true);
       window.removeEventListener('pointercancel', onWindowPointerCancel, true);
+      window.removeEventListener('keydown', onDragKeyDown, true);
     },
   };
 }

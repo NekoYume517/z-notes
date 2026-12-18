@@ -128,6 +128,21 @@ describe('trailingParagraphPlugin', () => {
     expect(merged.doc.eq(ensureTrailingEmptyParagraph(merged.doc))).toBe(true);
   });
 
+  it('pulls a caret that landed on the document boundary back into the previous paragraph', () => {
+    const start = stateOf(doc(paragraph('A'), paragraph('', true)));
+    // Caret inside the trailing placeholder; delete that paragraph (the doc now
+    // ends with p('A') and the plugin re-adds a fresh placeholder).
+    const withCaret = start.apply(start.tr.setSelection(TextSelection.create(start.doc, 4)));
+    const next = withCaret.apply(withCaret.tr.delete(3, 5));
+    expect(next.doc.childCount).toBe(2);
+    expect(isTrailingPlaceholder(next.doc.lastChild)).toBe(true);
+    // Selection stays inside p('A') at its end instead of mapping to the
+    // document boundary past the new placeholder.
+    expect(next.selection.$from.depth).toBe(1);
+    expect(next.selection.$from.parent.type.name).toBe('paragraph');
+    expect(next.selection.from).toBe(2);
+  });
+
   it('keeps a trailing blank line after deleting the last content paragraph', () => {
     const base = stateOf(doc(paragraph('A'), paragraph('', true)));
     // Delete the whole first paragraph (keeping the schema valid).
