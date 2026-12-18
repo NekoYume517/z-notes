@@ -45,13 +45,6 @@ describe('WorkspaceNav dual-form rail styles', () => {
     expect(label).toContain('white-space: nowrap');
     expect(label).toContain('transition: max-width var(--duration-slow) var(--ease-standard)');
 
-    const expandedRows = ruleBody(
-      String.raw`\.workspace-rail\.expanded\s+\.rail-header`,
-    );
-    expect(expandedRows).toContain('height: 46px');
-    expect(expandedRows).toContain('margin-bottom: 4px');
-    expect(expandedRows).toContain('padding: 0');
-
     const expandedRow = ruleBody(
       String.raw`\.workspace-rail\.expanded\s+\.rail-tab,\s*\.workspace-rail\.expanded\s+\.rail-toggle`,
     );
@@ -59,15 +52,6 @@ describe('WorkspaceNav dual-form rail styles', () => {
     expect(expandedRow).toContain('justify-content: flex-start');
     expect(expandedRow).toContain('padding: 0 12px 0 26px');
     expect(expandedRow).toContain('font-size: 13px');
-
-    // The standalone toggle rule starts a selector line (the shared row rule
-    // above ends with the same selector text before its comma).
-    const expandedToggle =
-      /\}\n\.workspace-rail\.expanded \.rail-toggle \{([^}]*)\}/.exec(css)?.[1]
-        ?.replace(/\s+/g, ' ')
-        .trim() ?? '';
-    expect(expandedToggle).toContain('width: 100%');
-    expect(expandedToggle).toContain('border-radius: 10px');
 
     const expandedLabel = ruleBody(
       String.raw`\.workspace-rail\.expanded\s+\.rail-tab\s*>\s*span,\s*\.workspace-rail\.expanded\s+\.rail-toggle\s*>\s*span`,
@@ -96,18 +80,52 @@ describe('WorkspaceNav dual-form rail styles', () => {
     expect(44).toBe(88 / 2);
   });
 
-  it('places the hamburger toggle in a top-left header and styles the tooltip with tokens', () => {
+  it('styles the hamburger toggle exactly like a normal nav button in compact form', () => {
+    // The header owns no fixed height or padding: the toggle itself is the row,
+    // sitting one 4px gap above 快速新建 in both forms.
     const header = ruleBody(String.raw`\.rail-header`);
     expect(header).toContain('display: flex');
+    expect(header).toContain('flex: none');
+    expect(header).toContain('margin-bottom: 4px');
+    expect(header).toContain('padding: 0');
     expect(header).toContain('align-items: center');
+    expect(header).not.toContain('height:');
+    expect(ruleBody(String.raw`\.rail-tabs`)).toContain('gap: 4px');
 
+    const tab = ruleBody(String.raw`\.rail-tab`);
     const toggle = ruleBody(String.raw`\.rail-toggle`);
-    expect(toggle).toContain('display: flex');
-    expect(toggle).toContain('width: 30px');
-    expect(toggle).toContain('height: 30px');
-    expect(toggle).toContain('border-radius: 8px');
-    expect(toggle).toContain('width var(--duration-slow) var(--ease-standard)');
+    expect(toggle).toContain('width: 100%');
+    // Same geometry, typography and surfaces as every normal nav button.
+    for (const rule of [tab, toggle]) {
+      expect(rule).toContain('height: 58px');
+      expect(rule).toContain('padding: 0 4px');
+      expect(rule).toContain('border-radius: 10px');
+      expect(rule).toContain('align-items: center');
+      expect(rule).toContain('justify-content: center');
+      expect(rule).toContain('gap: 0');
+      expect(rule).toContain('overflow: hidden');
+      expect(rule).toContain('border: 0');
+      expect(rule).toContain('background: transparent');
+      expect(rule).toContain('color: var(--color-text-muted)');
+      expect(rule).toContain('font-family: var(--font-sans)');
+      expect(rule).toContain('font-size: 11.5px');
+      expect(rule).toContain('font-weight: 500');
+      expect(rule).toContain('line-height: 1');
+      expect(rule).toContain('cursor: pointer');
+      expect(rule).toContain('height var(--duration-slow) var(--ease-standard)');
+    }
+    // The toggle is always full-width, so it never transitions its width.
+    expect(toggle).not.toContain('width var(--duration-slow)');
+    // Identical hover surface and focus ring to normal nav buttons.
+    expect(ruleBody(String.raw`\.rail-toggle:hover`)).toBe(
+      ruleBody(String.raw`\.rail-tab:hover`),
+    );
+    expect(ruleBody(String.raw`\.rail-toggle:focus-visible`)).toBe(
+      ruleBody(String.raw`\.rail-tab:focus-visible`),
+    );
+  });
 
+  it('styles the tooltip with design tokens and no hard-coded colors', () => {
     const tooltip = ruleBody(String.raw`\.rail-tooltip`);
     expect(tooltip).toContain('position: fixed');
     expect(tooltip).toContain('z-index: var(--z-overlay)');
@@ -166,23 +184,22 @@ describe('WorkspaceNav dual-form rail styles', () => {
 
     const media900 = css.slice(media900Start, media640Start);
     expect(media900).toContain('.workspace-rail { width: 72px; padding: 10px 6px; }');
+    // Compact tabs and the toggle share the same height and font-size.
+    expect(media900).toMatch(/\.rail-tab,\s*\.rail-toggle \{ height: 52px; font-size: 10\.5px; \}/);
     expect(media900).toMatch(
-      /\.workspace-rail\.expanded \.rail-header,\s*\.workspace-rail\.expanded \.rail-tab,\s*\.workspace-rail\.expanded \.rail-toggle \{ height: 44px; \}/,
+      /\.workspace-rail\.expanded \.rail-tab,\s*\.workspace-rail\.expanded \.rail-toggle \{ height: 44px; padding-left: 20px; \}/,
     );
-    expect(media900).toMatch(
-      /\.workspace-rail\.expanded \.rail-tab,\s*\.workspace-rail\.expanded \.rail-toggle \{ padding-left: 20px; \}/,
-    );
+    expect(media900).not.toContain('.rail-header');
     // 6px rail padding + 20px row padding + 10px half icon = 36 = 72 / 2.
     expect(6 + 20 + 10).toBe(72 / 2);
 
     const media640 = css.slice(media640Start, stageStart);
     expect(media640).toContain('.workspace-rail { width: 56px; padding: 8px 4px; }');
+    expect(media640).toMatch(/\.rail-tab,\s*\.rail-toggle \{ height: 46px; \}/);
     expect(media640).toMatch(
-      /\.workspace-rail\.expanded \.rail-header,\s*\.workspace-rail\.expanded \.rail-tab,\s*\.workspace-rail\.expanded \.rail-toggle \{ height: 42px; \}/,
+      /\.workspace-rail\.expanded \.rail-tab,\s*\.workspace-rail\.expanded \.rail-toggle \{ height: 42px; padding-left: 14px; \}/,
     );
-    expect(media640).toMatch(
-      /\.workspace-rail\.expanded \.rail-tab,\s*\.workspace-rail\.expanded \.rail-toggle \{ padding-left: 14px; \}/,
-    );
+    expect(media640).not.toContain('.rail-header');
     // 4px rail padding + 14px row padding + 10px half icon = 28 = 56 / 2.
     expect(4 + 14 + 10).toBe(56 / 2);
     expect(media640).not.toContain('display: none');
@@ -190,7 +207,7 @@ describe('WorkspaceNav dual-form rail styles', () => {
 
   it('disables rail transitions and the tooltip animation for reduced motion', () => {
     expect(css).toMatch(
-      /@media \(prefers-reduced-motion: reduce\) \{\s*\.workspace-rail,\s*\.rail-header,\s*\.rail-tab,\s*\.rail-tab > span,\s*\.rail-toggle,\s*\.rail-toggle > span \{ transition: none; \}\s*\.rail-tooltip \{ animation: none; \}\s*\}/,
+      /@media \(prefers-reduced-motion: reduce\) \{\s*\.workspace-rail,\s*\.rail-tab,\s*\.rail-tab > span,\s*\.rail-toggle,\s*\.rail-toggle > span \{ transition: none; \}\s*\.rail-tooltip \{ animation: none; \}\s*\}/,
     );
   });
 

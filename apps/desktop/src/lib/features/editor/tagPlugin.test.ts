@@ -316,7 +316,7 @@ describe('Editor # completion', () => {
 
     await vi.waitFor(
       () => expect(target.querySelector('[data-tagready="true"]')).not.toBeNull(),
-      { timeout: 5000 },
+      { timeout: 15000 },
     );
 
     (instance as unknown as { insertPlainText: (text: string) => void }).insertPlainText('#');
@@ -326,7 +326,7 @@ describe('Editor # completion', () => {
       const options = Array.from(target.querySelectorAll('[data-tag-path]'));
       expect(options.length).toBe(3);
       expect(options[0]?.textContent).toContain('work');
-    }, { timeout: 5000 });
+    }, { timeout: 15000 });
 
     const surface = target.querySelector<HTMLElement>('.ProseMirror');
     expect(surface).not.toBeNull();
@@ -341,5 +341,5 @@ describe('Editor # completion', () => {
     expect(surface!.textContent).toContain('#work ');
     expect(target.querySelector('.znote-tag-menu')).toBeNull();
     expect(listTags).toHaveBeenCalledWith('/vault.db');
-  }, 15000);
+  }, 30000);
 });

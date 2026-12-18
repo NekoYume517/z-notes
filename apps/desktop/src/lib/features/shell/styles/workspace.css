@@ -38,27 +38,22 @@
 .rail-header {
   display: flex;
   flex: none;
-  height: 32px;
-  margin-bottom: 6px;
-  padding: 0 2px;
+  margin-bottom: 4px;
+  padding: 0;
   align-items: center;
-  transition:
-    height var(--duration-slow) var(--ease-standard),
-    margin-bottom var(--duration-slow) var(--ease-standard),
-    padding var(--duration-slow) var(--ease-standard);
 }
 .rail-toggle {
   display: flex;
   flex: none;
-  width: 30px;
-  height: 30px;
-  padding: 0;
+  width: 100%;
+  height: 58px;
+  padding: 0 4px;
   align-items: center;
   justify-content: center;
   gap: 0;
   overflow: hidden;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   color: var(--color-text-muted);
   font-family: var(--font-sans);
@@ -69,7 +64,6 @@
   transition:
     background-color var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard),
-    width var(--duration-slow) var(--ease-standard),
     height var(--duration-slow) var(--ease-standard),
     padding var(--duration-slow) var(--ease-standard);
 }
@@ -125,21 +119,12 @@
 .rail-tab.active, .rail-tab.active:hover { background: var(--color-accent-soft); color: var(--color-accent); font-weight: 600; }
 .rail-tab:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus-ring); outline-offset: 2px; }
 .rail-tab[data-tab='settings'] { margin-top: auto; }
-.workspace-rail.expanded .rail-header {
-  height: 46px;
-  margin-bottom: 4px;
-  padding: 0;
-}
 .workspace-rail.expanded .rail-tab,
 .workspace-rail.expanded .rail-toggle {
   height: 46px;
   justify-content: flex-start;
   padding: 0 12px 0 26px;
   font-size: 13px;
-}
-.workspace-rail.expanded .rail-toggle {
-  width: 100%;
-  border-radius: 10px;
 }
 .workspace-rail.expanded .rail-tab > span,
 .workspace-rail.expanded .rail-toggle > span {
@@ -173,7 +158,6 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .workspace-rail,
-  .rail-header,
   .rail-tab,
   .rail-tab > span,
   .rail-toggle,
@@ -230,22 +214,18 @@
 }
 @media (max-width: 900px) {
   .workspace-rail { width: 72px; padding: 10px 6px; }
-  .rail-tab { height: 52px; font-size: 10.5px; }
-  .workspace-rail.expanded .rail-header,
+  .rail-tab,
+  .rail-toggle { height: 52px; font-size: 10.5px; }
   .workspace-rail.expanded .rail-tab,
-  .workspace-rail.expanded .rail-toggle { height: 44px; }
-  .workspace-rail.expanded .rail-tab,
-  .workspace-rail.expanded .rail-toggle { padding-left: 20px; }
+  .workspace-rail.expanded .rail-toggle { height: 44px; padding-left: 20px; }
 }
 
 @media (max-width: 640px) {
   .workspace-rail { width: 56px; padding: 8px 4px; }
-  .rail-tab { height: 46px; }
-  .workspace-rail.expanded .rail-header,
+  .rail-tab,
+  .rail-toggle { height: 46px; }
   .workspace-rail.expanded .rail-tab,
-  .workspace-rail.expanded .rail-toggle { height: 42px; }
-  .workspace-rail.expanded .rail-tab,
-  .workspace-rail.expanded .rail-toggle { padding-left: 14px; }
+  .workspace-rail.expanded .rail-toggle { height: 42px; padding-left: 14px; }
 }
 
 /* Full-page tab stage + collapsible right editor pane (side-by-side split,
