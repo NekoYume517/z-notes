@@ -5,6 +5,15 @@ import Glyph from '../../design/Glyph';
 import './Editor.css';
 import { filesOf, type AttachmentFile } from './attachment';
 
+/**
+ * Distance from a block's left edge to the block handle's left edge.
+ * 22px handle + 4px gap + 16px left reading-width grip strip = 42px, so the
+ * handle sits in its own lane to the left of the width grip without overlap.
+ * Keep in sync with ReadingWidthHandles.css and the `.editor-split` left
+ * padding in styles/responsive.css (which reserves 54px: 42px + 12px margin).
+ */
+export const BLOCK_HANDLE_LEFT_OFFSET = 42;
+
 /** The parts of an `<input type="file">` this module reads. */
 export interface FilePicker {
   files: ArrayLike<AttachmentFile> | null;
@@ -3079,7 +3088,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
             aria-label="块操作与拖动"
             title="点击全选块，拖动移动，右键打开菜单"
             style={{
-              left: `${blockHandleSnapshot.left - 30}px`,
+              left: `${blockHandleSnapshot.left - BLOCK_HANDLE_LEFT_OFFSET}px`,
               top: `${blockHandleSnapshot.top + 2}px`,
             }}
             onPointerDown={(event) =>

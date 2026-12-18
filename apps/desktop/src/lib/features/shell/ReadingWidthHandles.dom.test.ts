@@ -1,9 +1,14 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import ReadingWidthHandles from './ReadingWidthHandles';
 import { READING_WIDTH_MIN } from './readingWidth';
+
+const here = dirname(fileURLToPath(import.meta.url));
 
 const mounted: Array<() => void> = [];
 
@@ -134,5 +139,26 @@ describe('ReadingWidthHandles', () => {
     expect(right.getAttribute('aria-valuemin')).toBe(String(READING_WIDTH_MIN));
     expect(right.getAttribute('aria-valuenow')).toBe('720');
     expect(right.tabIndex).toBe(0);
+  });
+
+  it('keeps the left grip lane, the block handle lane and the splitter hit zone separate', () => {
+    const readingCss = readFileSync(resolve(here, 'ReadingWidthHandles.css'), 'utf8');
+    // 16px strip outside the reading column; the visual line keeps a 4px
+    // inset from its outer edge (≈12px from the text).
+    expect(readingCss).toMatch(/\.reading-width-handle\s*\{[^}]*width:\s*16px/);
+    expect(readingCss).toContain('max(-16px, calc(50% - var(--reading-width) / 2 - 16px))');
+    expect(readingCss).not.toContain('24px');
+    expect(readingCss).toMatch(/\.reading-width-handle--left::before\s*\{[^}]*margin-left:\s*4px/);
+    expect(readingCss).toMatch(/\.reading-width-handle--right::before\s*\{[^}]*margin-right:\s*4px/);
+
+    const shellCss = readFileSync(resolve(here, 'styles/responsive.css'), 'utf8');
+    // Left inset: 22px handle + 4px gap + 16px grip strip = 42px to the
+    // reading column, plus 12px margin from the pane border (splitter hit
+    // zone reaches 9px into the pane).
+    expect(shellCss).toMatch(/\.editor-split\s*\{[^}]*padding-left:\s*54px/);
+
+    const editorSource = readFileSync(resolve(here, '../editor/Editor.tsx'), 'utf8');
+    expect(editorSource).toContain('export const BLOCK_HANDLE_LEFT_OFFSET = 42;');
+    expect(editorSource).toContain('blockHandleSnapshot.left - BLOCK_HANDLE_LEFT_OFFSET');
   });
 });

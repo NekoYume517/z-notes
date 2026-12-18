@@ -8,8 +8,10 @@ import {
   blockDragState,
   blockSelectionPlugin,
   createBlockHandleController,
+  resolveDropTarget,
   selectedBlockPos,
   type BlockHandleSnapshot,
+  type DropCandidate,
 } from './blockHandle';
 
 function p(text: string) {
@@ -37,6 +39,12 @@ function pointerEvent(type: string, x: number, y: number, pointerId = 1): Pointe
   return event as unknown as PointerEvent;
 }
 
+interface BlockSpec {
+  text: string;
+  r: DOMRect;
+  placeholder?: boolean;
+}
+
 interface Fake {
   view: EditorView;
   dom: HTMLDivElement;
@@ -45,25 +53,37 @@ interface Fake {
   setState: (state: EditorState) => void;
 }
 
-function fakeView(): Fake {
-  const doc = editorSchema.node('doc', null, [p('one'), p('two')]);
+function fakeView(
+  spec: BlockSpec[] = [
+    { text: 'one', r: rect(10, 0, 200, 20) },
+    { text: 'two', r: rect(10, 40, 200, 20) },
+  ],
+): Fake {
+  const nodes = spec.map((item) =>
+    editorSchema.node(
+      'paragraph',
+      item.placeholder ? { placeholder: true } : null,
+      item.text ? [editorSchema.text(item.text)] : [],
+    ),
+  );
+  const doc = editorSchema.node('doc', null, nodes);
   const base = EditorState.create({
     schema: editorSchema,
     doc,
     plugins: [blockSelectionPlugin, blockDragPlugin],
   });
-  let state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 7)));
+  let state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 2)));
   const dom = document.createElement('div');
   document.body.appendChild(dom);
   const blocks = new Map<number, HTMLElement>();
-  const make = (r: DOMRect) => {
+  let offset = 0;
+  spec.forEach((item, index) => {
     const el = document.createElement('p');
-    el.textContent = 'block';
-    el.getBoundingClientRect = () => r;
-    return el;
-  };
-  blocks.set(0, make(rect(10, 0, 200, 20)));
-  blocks.set(5, make(rect(10, 40, 200, 20)));
+    el.textContent = item.text;
+    el.getBoundingClientRect = () => item.r;
+    blocks.set(offset, el);
+    offset += nodes[index]?.nodeSize ?? 0;
+  });
   let pointerPos: number | null = null;
   let currentSnapshot: BlockHandleSnapshot | null = null;
   const view = {
@@ -196,5 +216,186 @@ describe('createBlockHandleController', () => {
     expect(blockDragState(fake.view.state)).toBeNull();
     expect(fake.view.state.doc.child(0).textContent).toBe('one');
     expect(fake.view.state.doc.child(1).textContent).toBe('two');
+  });
+
+  it('reorders downward while the pointer stays in the left gutter and posAtCoords returns null', () => {
+    const fake = fakeView();
+    let current: BlockHandleSnapshot = {
+      visible: false,
+      left: 0,
+      top: 0,
+      width: 0,
+      height: 0,
+      blockPos: 0,
+      dragging: false,
+      dropTop: null,
+      dropLeft: 0,
+      dropWidth: 0,
+    };
+    const controller = createBlockHandleController(fake.view, {
+      onChange: (snap) => {
+        current = snap;
+      },
+    });
+    cleanup = () => {
+      controller.destroy();
+      fake.dom.remove();
+    };
+    fake.setPointerPos(2); // hover "one" (block at pos 0)
+    fake.dom.dispatchEvent(pointerEvent('pointermove', 12, 10));
+    const button = document.createElement('button');
+    (button as unknown as { setPointerCapture: () => void }).setPointerCapture = () => {};
+    // Grab the handle at x=12 (the gutter lane, left of the blocks at x=10)…
+    controller.handlePointerDown(pointerEvent('pointerdown', 12, 10), button);
+    // …and drag straight down below the second block's midpoint. Even if the
+    // pointer never enters the editable surface (posAtCoords returns null),
+    // the block rects still resolve the drop target.
+    fake.setPointerPos(null);
+    window.dispatchEvent(pointerEvent('pointermove', 12, 70));
+    expect(current.dragging).toBe(true);
+    expect(current.dropTop).toBe(60);
+    expect(current.dropLeft).toBe(10);
+    expect(current.dropWidth).toBe(200);
+    expect(blockDragState(fake.view.state)).toEqual({ pos: 0, dx: 0, dy: 60 });
+    window.dispatchEvent(pointerEvent('pointerup', 12, 70));
+    expect(fake.view.state.doc.child(0).textContent).toBe('two');
+    expect(fake.view.state.doc.child(1).textContent).toBe('one');
+    expect(blockDragState(fake.view.state)).toBeNull();
+  });
+
+  it('drops at the bottom before the trailing placeholder blank line', () => {
+    const fake = fakeView([
+      { text: 'one', r: rect(10, 0, 200, 20) },
+      { text: 'two', r: rect(10, 40, 200, 20) },
+      { text: '', r: rect(10, 80, 200, 20), placeholder: true },
+    ]);
+    let current: BlockHandleSnapshot = {
+      visible: false,
+      left: 0,
+      top: 0,
+      width: 0,
+      height: 0,
+      blockPos: 0,
+      dragging: false,
+      dropTop: null,
+      dropLeft: 0,
+      dropWidth: 0,
+    };
+    const controller = createBlockHandleController(fake.view, {
+      onChange: (snap) => {
+        current = snap;
+      },
+    });
+    cleanup = () => {
+      controller.destroy();
+      fake.dom.remove();
+    };
+    fake.setPointerPos(2);
+    fake.dom.dispatchEvent(pointerEvent('pointermove', 12, 10));
+    const button = document.createElement('button');
+    (button as unknown as { setPointerCapture: () => void }).setPointerCapture = () => {};
+    controller.handlePointerDown(pointerEvent('pointerdown', 12, 10), button);
+    fake.setPointerPos(null);
+    // Far below the trailing placeholder blank line.
+    window.dispatchEvent(pointerEvent('pointermove', 12, 140));
+    // Target is the last real block, not the placeholder.
+    expect(current.dragging).toBe(true);
+    expect(current.dropTop).toBe(60);
+    window.dispatchEvent(pointerEvent('pointerup', 12, 140));
+    expect(fake.view.state.doc.childCount).toBe(3);
+    expect(fake.view.state.doc.child(0).textContent).toBe('two');
+    expect(fake.view.state.doc.child(1).textContent).toBe('one');
+    expect(fake.view.state.doc.child(2).textContent).toBe('');
+    expect(fake.view.state.doc.child(2).attrs.placeholder).toBe(true);
+  });
+
+  it('hides the drop line when the boundary would be a no-op', () => {
+    const fake = fakeView();
+    let current: BlockHandleSnapshot = {
+      visible: false,
+      left: 0,
+      top: 0,
+      width: 0,
+      height: 0,
+      blockPos: 0,
+      dragging: false,
+      dropTop: null,
+      dropLeft: 0,
+      dropWidth: 0,
+    };
+    const controller = createBlockHandleController(fake.view, {
+      onChange: (snap) => {
+        current = snap;
+      },
+    });
+    cleanup = () => {
+      controller.destroy();
+      fake.dom.remove();
+    };
+    fake.setPointerPos(2);
+    fake.dom.dispatchEvent(pointerEvent('pointermove', 12, 10));
+    const button = document.createElement('button');
+    (button as unknown as { setPointerCapture: () => void }).setPointerCapture = () => {};
+    controller.handlePointerDown(pointerEvent('pointerdown', 12, 10), button);
+    // Dragging the first block into the top half of its next sibling would
+    // drop it back where it started; no indicator line is shown.
+    window.dispatchEvent(pointerEvent('pointermove', 12, 45));
+    expect(current.dragging).toBe(true);
+    expect(current.dropTop).toBeNull();
+    window.dispatchEvent(pointerEvent('pointerup', 12, 45));
+    expect(fake.view.state.doc.child(0).textContent).toBe('one');
+    expect(fake.view.state.doc.child(1).textContent).toBe('two');
+  });
+});
+
+describe('resolveDropTarget', () => {
+  const doc = editorSchema.node('doc', null, [p('a'), p('b'), p('c')]);
+  const candidates: DropCandidate[] = [];
+  let offset = 0;
+  [0, 40, 80].forEach((top, index) => {
+    const node = doc.child(index);
+    candidates.push({
+      block: { pos: offset, end: offset + node.nodeSize, index, node },
+      top,
+      bottom: top + 20,
+      left: 10,
+      width: 200,
+    });
+    offset += node.nodeSize;
+  });
+
+  it('resolves above-first, top/bottom halves, gaps and below-last by vertical position', () => {
+    const above = resolveDropTarget(candidates, -5)!;
+    expect(above.block.index).toBe(0);
+    expect(above.before).toBe(true);
+    expect(above.lineTop).toBe(0);
+
+    const topOfMiddle = resolveDropTarget(candidates, 45)!;
+    expect(topOfMiddle.block.index).toBe(1);
+    expect(topOfMiddle.before).toBe(true);
+    expect(topOfMiddle.lineTop).toBe(40);
+
+    // Bottom half of the first block is the boundary before the second block
+    // (in the gap between them the indicator sits at the next block's top).
+    const bottomOfFirst = resolveDropTarget(candidates, 15)!;
+    expect(bottomOfFirst.block.index).toBe(1);
+    expect(bottomOfFirst.before).toBe(true);
+    expect(bottomOfFirst.lineTop).toBe(40);
+
+    const gap = resolveDropTarget(candidates, 70)!;
+    expect(gap.block.index).toBe(2);
+    expect(gap.before).toBe(true);
+    expect(gap.lineTop).toBe(80);
+
+    const below = resolveDropTarget(candidates, 105)!;
+    expect(below.block.index).toBe(2);
+    expect(below.before).toBe(false);
+    expect(below.lineTop).toBe(100);
+    expect(below.lineLeft).toBe(10);
+    expect(below.lineWidth).toBe(200);
+  });
+
+  it('returns null when there are no other real blocks', () => {
+    expect(resolveDropTarget([], 10)).toBeNull();
   });
 });

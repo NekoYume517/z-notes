@@ -1,10 +1,13 @@
 /* Two grips sitting in the gutter just outside the centred reading column.
-   The strip is wide (24px) for an easy grab and parked entirely OUTSIDE the
-   column edge, so the hover line sits 12px away from the text instead of
-   running through the first character. When the column fills the pane the
-   strip clamps to the left/right of the column (inside the editor-split
-   padding) rather than sliding over the content. The column is position:
-   relative (AppShell.css); the offset mirrors `min(100%, width)`. */
+   Each strip is 16px wide and parked entirely OUTSIDE the column edge (the
+   hover line stays 12px away from the text). Keeping the strip narrow leaves
+   a separate 26px lane on the left for the block handle (handle: 22px + 4px
+   gap; offset mirrored by BLOCK_HANDLE_LEFT_OFFSET in Editor.tsx and the
+   .editor-split left padding in responsive.css) so the two controls never
+   overlap. When the column fills the pane the strip clamps to the left/right
+   of the column (inside the editor-split padding) rather than sliding over
+   the content. The column is position: relative (AppShell.css); the offset
+   mirrors `min(100%, width)`. */
 .reading-width-handle {
   position: absolute;
   top: 0;
@@ -12,21 +15,24 @@
   /* Above the title/body (both static) but below the header, whose buttons sit
      exactly on the content edge and must stay clickable. */
   z-index: 1;
-  width: 24px;
+  width: 16px;
   display: flex;
-  justify-content: center;
   background: transparent;
   cursor: col-resize;
   touch-action: none;
   user-select: none;
 }
 
+/* The visual line hugs the outer edge of the strip so it still sits ~12px
+   away from the reading column: 4px inset from the strip's outer edge. */
 .reading-width-handle--left {
-  left: max(-24px, calc(50% - var(--reading-width) / 2 - 24px));
+  left: max(-16px, calc(50% - var(--reading-width) / 2 - 16px));
+  justify-content: flex-start;
 }
 
 .reading-width-handle--right {
-  right: max(-24px, calc(50% - var(--reading-width) / 2 - 24px));
+  right: max(-16px, calc(50% - var(--reading-width) / 2 - 16px));
+  justify-content: flex-end;
 }
 
 .reading-width-handle::before {
@@ -35,6 +41,14 @@
   border-radius: 1px;
   background: transparent;
   transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.reading-width-handle--left::before {
+  margin-left: 4px;
+}
+
+.reading-width-handle--right::before {
+  margin-right: 4px;
 }
 
 .reading-width-handle:is(:hover, :focus-visible, [data-dragging])::before {

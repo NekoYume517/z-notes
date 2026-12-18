@@ -19,6 +19,7 @@ import {
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
 
 import { moveBlockTo, topBlockAt, type TopBlock } from './blockOps';
+import { isTrailingPlaceholder } from './trailingParagraph';
 
 export const BLOCK_SELECTION_KEY = new PluginKey<{ selectedPos: number | null }>(
   'znotes-block-selection',
@@ -247,6 +248,65 @@ function blockRect(view: EditorView, pos: number): DOMRect | null {
   return null;
 }
 
+/** One drop candidate: a top-level block plus its current viewport rectangle. */
+export interface DropCandidate {
+  block: TopBlock;
+  top: number;
+  bottom: number;
+  left: number;
+  width: number;
+}
+
+/** The chosen drop boundary, including the coordinates of its indicator line. */
+export interface DropResolution {
+  block: TopBlock;
+  before: boolean;
+  lineTop: number;
+  lineLeft: number;
+  lineWidth: number;
+}
+
+/**
+ * Resolve where a dragged block should land from the pointer's vertical
+ * position against the remaining blocks' rectangles.
+ *
+ * It deliberately ignores the pointer's x coordinate (and never calls
+ * `posAtCoords`): users grab the handle in the left gutter, outside the
+ * editable surface, where ProseMirror cannot map coordinates back to a block.
+ * The first candidate whose vertical midpoint is below the pointer receives a
+ * "before" drop; past every midpoint the last block receives an "after" drop.
+ */
+export function resolveDropTarget(
+  candidates: readonly DropCandidate[],
+  pointerY: number,
+): DropResolution | null {
+  if (candidates.length === 0) return null;
+  let chosen = candidates[candidates.length - 1];
+  let before = false;
+  for (const candidate of candidates) {
+    const mid = candidate.top + (candidate.bottom - candidate.top) / 2;
+    if (pointerY < mid) {
+      chosen = candidate;
+      before = true;
+      break;
+    }
+  }
+  return {
+    block: chosen.block,
+    before,
+    lineTop: before ? chosen.top : chosen.bottom,
+    lineLeft: chosen.left,
+    lineWidth: chosen.width,
+  };
+}
+
+/** True when dropping at this boundary would leave the block where it is. */
+function isNoopDrop(source: TopBlock, resolved: DropResolution): boolean {
+  return resolved.before
+    ? resolved.block.index === source.index + 1
+    : resolved.block.index === source.index - 1;
+}
+
 export function createBlockHandleController(
   view: EditorView,
   options: BlockHandleOptions,
@@ -367,7 +427,7 @@ export function createBlockHandleController(
     if (drag?.dragging) {
       // Drop target geometry also changes with scrolling; recompute via the
       // last pointer position.
-      if (lastPointer) updateDropTarget(lastPointer.x, lastPointer.y);
+      if (lastPointer) updateDropTarget(lastPointer.y);
       return;
     }
     if (hovering && !menuOpen) {
@@ -391,15 +451,41 @@ export function createBlockHandleController(
     }
   }
 
-  function updateDropTarget(x: number, y: number): void {
-    if (!drag) return;
-    let coords: { pos: number } | null = null;
-    try {
-      coords = view.posAtCoords({ left: x, top: y });
-    } catch {
-      coords = null;
+  /** Collect every top-level block except the dragged one and the trailing
+   *  placeholder blank line (dropping at the bottom must land before that
+   *  invariant blank, after the last real content block). */
+  function dropCandidates(excludePos: number): DropCandidate[] {
+    const doc = view.state.doc;
+    const candidates: DropCandidate[] = [];
+    let offset = 0;
+    for (let index = 0; index < doc.childCount; index += 1) {
+      const node = doc.child(index);
+      const block: TopBlock = {
+        pos: offset,
+        end: offset + node.nodeSize,
+        index,
+        node,
+      };
+      offset += node.nodeSize;
+      if (block.pos === excludePos) continue;
+      if (isTrailingPlaceholder(node)) continue;
+      const rect = blockRect(view, block.pos);
+      if (!rect) continue;
+      candidates.push({
+        block,
+        top: rect.top,
+        bottom: rect.bottom,
+        left: rect.left,
+        width: rect.width,
+      });
     }
-    if (!coords) {
+    return candidates;
+  }
+
+  function updateDropTarget(y: number): void {
+    if (!drag) return;
+    const resolved = resolveDropTarget(dropCandidates(drag.block.pos), y);
+    if (!resolved || isNoopDrop(drag.block, resolved)) {
       dropTarget = null;
       emit({
         ...snapshot,
@@ -408,28 +494,15 @@ export function createBlockHandleController(
       });
       return;
     }
-    const target = topBlockAt(view.state.doc, coords.pos);
-    if (!target || target.pos === drag.block.pos) {
-      dropTarget = null;
-      emit({ ...snapshot, dragging: true, dropTop: null });
-      return;
-    }
-    const rect = blockRect(view, target.pos);
-    if (!rect) {
-      dropTarget = null;
-      emit({ ...snapshot, dragging: true, dropTop: null });
-      return;
-    }
-    const before = y < rect.top + rect.height / 2;
-    dropTarget = { block: target, before };
+    dropTarget = { block: resolved.block, before: resolved.before };
     emit({
       ...EMPTY_SNAPSHOT,
       visible: false,
       dragging: true,
       blockPos: drag.block.pos,
-      dropTop: before ? rect.top : rect.bottom,
-      dropLeft: rect.left,
-      dropWidth: rect.width,
+      dropTop: resolved.lineTop,
+      dropLeft: resolved.lineLeft,
+      dropWidth: resolved.lineWidth,
     });
   }
 
@@ -498,7 +571,7 @@ export function createBlockHandleController(
       window.addEventListener('keydown', onDragKeyDown, true);
     }
     moveLift(drag.block.pos, dx, dy);
-    updateDropTarget(event.clientX, event.clientY);
+    updateDropTarget(event.clientY);
   }
 
   function onWindowPointerUp(event: PointerEvent): void {
@@ -560,7 +633,7 @@ export function createBlockHandleController(
 
   function onScroll(): void {
     if (drag) {
-      if (lastPointer) updateDropTarget(lastPointer.x, lastPointer.y);
+      if (lastPointer) updateDropTarget(lastPointer.y);
       return;
     }
     if (menuOpen) return;
