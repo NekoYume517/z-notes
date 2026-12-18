@@ -41,6 +41,7 @@ interface Harness {
   spies: {
     renameNode: ReturnType<typeof vi.fn>;
     deleteNode: ReturnType<typeof vi.fn>;
+    moveNode: ReturnType<typeof vi.fn>;
     onselect: ReturnType<typeof vi.fn>;
   };
 }
@@ -53,15 +54,24 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-function mount(options: { selectedNoteId?: number | null; notes?: NoteSummaryDto[] } = {}): Harness {
-  const tree: TreeEntryDto[] = [];
+function mount(options: {
+  selectedNoteId?: number | null;
+  notes?: NoteSummaryDto[];
+  tree?: TreeEntryDto[];
+  onimport?: (parentId: number | null) => void | Promise<void>;
+  onexport?: (scope: unknown) => void | Promise<void>;
+} = {}): Harness {
+  const tree: TreeEntryDto[] = options.tree ?? [];
   const renameNode = vi.fn(async (_db: string, id: number, title: string) => node(id, title));
   const deleteNode = vi.fn(async () => true);
+  const moveNode = vi.fn(async (_db: string, id: number, _newParentId: number | null) =>
+    node(id, 'moved'),
+  );
   const api: ExplorerApi = {
     listTree: async () => tree,
     createNode: async () => node(0, 'x'),
     renameNode,
-    moveNode: async () => node(0, 'x'),
+    moveNode,
     reorderNode: async () => node(0, 'x'),
     deleteNode,
     createNote: async () => ({ node: node(0, 'x'), blocks: [] }),
@@ -82,12 +92,17 @@ function mount(options: { selectedNoteId?: number | null; notes?: NoteSummaryDto
   const target = document.createElement('div');
   document.body.appendChild(target);
   const root = createRoot(target);
-  flushSync(() => root.render(createElement(NoteList, { store, onselect })));
+  flushSync(() => root.render(createElement(NoteList, {
+    store,
+    onselect,
+    onimport: options.onimport,
+    onexport: options.onexport,
+  })));
   cleanup = () => {
     root.unmount();
     target.remove();
   };
-  return { target, store, spies: { renameNode, deleteNode, onselect } };
+  return { target, store, spies: { renameNode, deleteNode, moveNode, onselect } };
 }
 
 const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
@@ -304,5 +319,71 @@ describe('NoteList row context menu', () => {
     const del = menuItems(h.target).find((item) => item.textContent?.includes('删除'))!;
     expect(del).not.toBeUndefined();
     expect(del.classList.contains('danger')).toBe(true);
+  });
+
+  it('moves the picked note through the folder-tree dialog and reloads the list', async () => {
+    const treeEntry = (
+      id: number,
+      parentId: number | null,
+      nodeType: string,
+      title: string,
+    ): TreeEntryDto => ({
+      depth: 0,
+      node: { ...node(id, title), parent_id: parentId, node_type: nodeType },
+    });
+    const h = mount({
+      tree: [
+        treeEntry(10, null, 'folder', '工作'),
+        treeEntry(11, 10, 'folder', '子目录'),
+        treeEntry(12, null, 'folder', '归档'),
+      ],
+    });
+    contextmenu(h.target.querySelectorAll('.row')[0]);
+    click(menuItems(h.target).find((item) => item.textContent?.includes('移动到…'))!);
+
+    const dialog = h.target.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    // No native <select>: a folder tree renders in its place, no root row for
+    // a note move (notes always live inside a folder).
+    expect(dialog.querySelector('select')).toBeNull();
+    const tree = dialog.querySelector<HTMLElement>('.dialog-tree')!;
+    const labels = Array.from(tree.querySelectorAll('.dialog-tree-label')).map(
+      (el) => el.textContent,
+    );
+    expect(labels).toEqual(['工作', '子目录', '归档']);
+    expect(tree.querySelectorAll('.dialog-tree-toggle')).toHaveLength(1);
+
+    const archive = Array.from(tree.querySelectorAll<HTMLButtonElement>('.dialog-tree-option')).find(
+      (button) => button.textContent?.includes('归档'),
+    )!;
+    click(archive);
+    click(dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!);
+
+    await vi.waitFor(() => {
+      expect(h.spies.moveNode).toHaveBeenCalledWith('db', 1, 12);
+    });
+  });
+});
+
+describe('NoteList import / export menu actions', () => {
+  it('note row menu offers import next to the note and export via the save-file scope', async () => {
+    const onimport = vi.fn();
+    const onexport = vi.fn();
+    const h = mount({ onimport, onexport });
+    contextmenu(h.target.querySelectorAll('.row')[0]);
+    const labels = menuItems(h.target).map((item) => item.textContent ?? '');
+    expect(labels.some((label) => label.includes('导入到此处…'))).toBe(true);
+    expect(labels.some((label) => label.includes('导出此笔记…'))).toBe(true);
+
+    click(menuItems(h.target).find((item) => item.textContent?.includes('导入到此处…'))!);
+    await vi.waitFor(() => {
+      expect(onimport).toHaveBeenCalledWith(null);
+    });
+
+    contextmenu(h.target.querySelectorAll('.row')[0]);
+    click(menuItems(h.target).find((item) => item.textContent?.includes('导出此笔记…'))!);
+    await vi.waitFor(() => {
+      expect(onexport).toHaveBeenCalledWith({ kind: 'note-file', nodeId: 1, title: '笔记一' });
+    });
   });
 });

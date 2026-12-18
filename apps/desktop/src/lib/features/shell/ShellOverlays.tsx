@@ -1,4 +1,5 @@
 import TransferDialog from '../export/TransferDialog';
+import ImportPickerDialog, { type ImportPickKind } from '../export/ImportPickerDialog';
 import type { TransferKind } from '../export/transfer';
 import type { DraftSummaryDto } from '../../ipc/bindings';
 import {
@@ -18,6 +19,11 @@ import {
 export interface ShellOverlaysProps {
   notice: string | null;
   onDismissNotice: () => void;
+  /** Short busy label while a menu/palette import or export runs. */
+  transferBusy?: string;
+  /** Pending in-app folder/files chooser for import. */
+  importPicker?: { parentId: number | null; destination: string; resolve: (kind: ImportPickKind | null) => void } | null;
+  onImportPick?: (kind: ImportPickKind) => void;
   transferDialog: { kind: TransferKind; defaultPath: string } | null;
   dbPath: string | null;
   handleImported: () => Promise<void>;
@@ -43,6 +49,9 @@ export interface ShellOverlaysProps {
 export default function ShellOverlays({
   notice,
   onDismissNotice,
+  transferBusy = '',
+  importPicker = null,
+  onImportPick,
   transferDialog,
   dbPath,
   handleImported,
@@ -76,6 +85,18 @@ export default function ShellOverlays({
             ×
           </button>
         </div>
+      )}
+      {transferBusy && (
+        <div className="shell-notice shell-notice-busy" role="status" aria-live="polite">
+          <span className="shell-notice-text">{transferBusy}</span>
+        </div>
+      )}
+      {importPicker && (
+        <ImportPickerDialog
+          destination={importPicker.destination}
+          onpick={(kind) => (onImportPick ?? importPicker.resolve)(kind)}
+          oncancel={() => importPicker.resolve(null)}
+        />
       )}
       {transferDialog && (
         <TransferDialog

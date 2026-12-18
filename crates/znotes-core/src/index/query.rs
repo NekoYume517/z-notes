@@ -12,7 +12,7 @@
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::search::{self, MatchKind, SearchHit, SearchMode};
+use crate::search::{self, MatchKind, SearchHit, SearchMode, SearchOptions};
 use crate::tree::TreeResult;
 
 /// One page of ranked search results.
@@ -38,7 +38,18 @@ pub fn search_notes(
     limit: u32,
     cursor: Option<&str>,
 ) -> TreeResult<QueryPage> {
-    let page = search::search(conn, query, limit, cursor)?;
+    search_notes_with_options(conn, query, limit, cursor, &SearchOptions::default())
+}
+
+/// [`search_notes`] with explicit ordering and matched-field options.
+pub fn search_notes_with_options(
+    conn: &Connection,
+    query: &str,
+    limit: u32,
+    cursor: Option<&str>,
+    options: &SearchOptions,
+) -> TreeResult<QueryPage> {
+    let page = search::search_with_options(conn, query, limit, cursor, options)?;
     Ok(QueryPage {
         items: page.hits,
         has_more: page.has_more,

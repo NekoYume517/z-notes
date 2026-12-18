@@ -17,7 +17,11 @@ export type ContextActionId =
   | 'copy-link'
   | 'tag'
   | 'new-note'
-  | 'new-folder';
+  | 'new-folder'
+  | 'import'
+  | 'export'
+  | 'export-library'
+  | 'export-folder';
 
 /** One rendered menu row. */
 export interface ContextMenuItem {
@@ -65,6 +69,8 @@ export function buildSingleMenuItems(node: MenuNode): ContextMenuItem[] {
       { id: 'new-folder', label: '新建文件夹' },
       { id: 'rename', label: '重命名', shortcut: 'F2' },
       { id: 'move', label: '移动到…' },
+      { id: 'import', label: '导入到此处…' },
+      { id: 'export', label: '导出此文件夹…' },
       { id: 'copy-link', label: '复制链接', disabled: true },
       { id: 'delete', label: '删除', shortcut: 'Del', danger: true },
     ];
@@ -75,17 +81,25 @@ export function buildSingleMenuItems(node: MenuNode): ContextMenuItem[] {
     { id: 'open', label: '打开' },
     { id: 'rename', label: '重命名', shortcut: 'F2' },
     { id: 'move', label: '移动到…' },
+    { id: 'import', label: '导入到此处…' },
+    { id: 'export', label: '导出此笔记…' },
     { id: 'copy-link', label: '复制链接', disabled: false },
     { id: 'delete', label: '删除', shortcut: 'Del', danger: true },
   ];
 }
 
 /** Menu shown when right-clicking blank space in the file browser. */
-export function buildBlankMenuItems(): ContextMenuItem[] {
-  return [
+export function buildBlankMenuItems(options: { currentFolder?: boolean } = {}): ContextMenuItem[] {
+  const items: ContextMenuItem[] = [
     { id: 'new-note', label: '新建笔记' },
     { id: 'new-folder', label: '新建文件夹' },
+    { id: 'import', label: '导入…' },
   ];
+  if (options.currentFolder) {
+    items.push({ id: 'export-folder', label: '导出当前文件夹…' });
+  }
+  items.push({ id: 'export-library', label: '导出笔记库…' });
+  return items;
 }
 
 /** The batch menu shown when several rows are selected. */
@@ -93,6 +107,7 @@ export function buildBatchMenuItems(count: number): ContextMenuItem[] {
   return [
     { id: 'move', label: `移动 ${count} 项` },
     { id: 'tag', label: `给 ${count} 项加标签…` },
+    { id: 'export', label: `导出选中的 ${count} 项…` },
     { id: 'delete', label: `删除 ${count} 项`, danger: true },
   ];
 }

@@ -14,6 +14,8 @@ import { describe, expect, it } from 'vitest';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const style = readFileSync(resolve(here,'Dialog.css'),'utf8');
+const treeStyle = readFileSync(resolve(here,'DialogTree.css'),'utf8');
+const treeSource = readFileSync(resolve(here,'DialogTree.tsx'),'utf8');
 const source = readFileSync(resolve(here,'Dialog.tsx'),'utf8') + style;
 
 describe('Dialog accessibility contract', () => {
@@ -126,6 +128,44 @@ describe('Dialog field rendering', () => {
     expect(source).toContain("config.control === 'swatch'");
     expect(source).toContain('className="dialog-swatches"');
     expect(source).toContain('aria-pressed={values[0] === swatch}');
+  });
+
+  it('renders the folder-tree picker for tree prompts and confirms on Enter over a row', () => {
+    expect(source).toContain("config.control === 'tree'");
+    expect(source).toContain('<DialogTree');
+    expect(source).toContain("import DialogTree from './DialogTree'");
+    expect(source).toContain("import './DialogTree.css'");
+    expect(source).toContain("closest<HTMLElement>('.dialog-tree-option')");
+    expect(source).toContain('onconfirm(next, values.slice(1))');
+  });
+});
+
+describe('DialogTree contract', () => {
+  it('exposes a listbox of option buttons with chevron toggles for parents', () => {
+    expect(treeSource).toContain('role="listbox"');
+    expect(treeSource).toContain('role="option"');
+    expect(treeSource).toContain('aria-selected={selected}');
+    expect(treeSource).toContain('aria-expanded={!isCollapsed}');
+    expect(treeSource).toContain('dialog-tree-toggle');
+    expect(treeSource).toContain('dialog-tree-toggle-spacer');
+    expect(treeSource).toContain('<Glyph name={isRoot ? \'tree\' : \'folder\'} size={15} />');
+    // Chevrons are never tab stops; options are.
+    expect(treeSource).toContain('tabIndex={-1}');
+    expect(treeSource).toContain('onClick={() => onPick(rowValue)}');
+    expect(treeSource).toContain('INDENT_STEP');
+  });
+
+  it('styles the tree with tokens, a scrollable panel, states and reduced motion', () => {
+    expect(treeStyle).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    expect(treeStyle).not.toMatch(/\brgba?\(/i);
+    expect(treeStyle).toContain('overflow-y: auto');
+    expect(treeStyle).toContain('max-height: min(280px, 40dvh)');
+    expect(treeStyle).toContain('var(--color-accent-soft)');
+    expect(treeStyle).toContain('var(--color-surface-muted)');
+    expect(treeStyle).toContain('var(--color-focus-ring)');
+    expect(treeStyle).toContain('var(--duration-fast)');
+    expect(treeStyle).toContain('@media (prefers-reduced-motion: reduce)');
+    expect(treeStyle).toContain('transition: none');
   });
 });
 

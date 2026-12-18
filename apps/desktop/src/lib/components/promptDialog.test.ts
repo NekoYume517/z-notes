@@ -20,6 +20,8 @@ import {
   promptKeyAction,
   resolvePromptConfig,
   ROOT_OPTION_LABEL,
+  treeNodeValue,
+  type FolderTreeNode,
 } from './promptDialog';
 
 function entry(
@@ -131,6 +133,35 @@ describe('resolvePromptConfig', () => {
     // must not silently drop the colour the user already chose.
     expect(config.initialValue).toBe('#ffffff');
   });
+
+  it('uses a tree when folder rows are supplied and defaults to the first row', () => {
+    const tree: FolderTreeNode[] = [
+      { id: null, title: ROOT_OPTION_LABEL, depth: 0, parentId: null, hasChildren: false },
+      { id: 1, title: '工作', depth: 0, parentId: null, hasChildren: true },
+      { id: 2, title: '项目', depth: 1, parentId: 1, hasChildren: false },
+    ];
+    const config = resolvePromptConfig({ title: '移动', tree });
+    expect(config.control).toBe('tree');
+    // Root row is `''`; it is the first row, so it is preselected.
+    expect(config.initialValue).toBe('');
+    expect(config.tree).toEqual(tree);
+
+    const withoutRoot = resolvePromptConfig({
+      title: '移动',
+      tree: tree.slice(1),
+    });
+    expect(withoutRoot.initialValue).toBe('1');
+
+    const badPrefill = resolvePromptConfig({ title: '移动', initialValue: '999', tree });
+    expect(badPrefill.initialValue).toBe('');
+    const keptPrefill = resolvePromptConfig({ title: '移动', initialValue: '2', tree });
+    expect(keptPrefill.initialValue).toBe('2');
+  });
+
+  it('resolves a tree node value as the empty string for the root row', () => {
+    expect(treeNodeValue({ id: null })).toBe('');
+    expect(treeNodeValue({ id: 7 })).toBe('7');
+  });
 });
 
 describe('isPromptSubmittable', () => {
@@ -172,6 +203,32 @@ describe('isPromptSubmittable', () => {
     expect(isPromptSubmittable(swatch, '#abc')).toBe(true);
     expect(isPromptSubmittable(swatch, '#12345')).toBe(false);
     expect(isPromptSubmittable(swatch, 'red')).toBe(false);
+  });
+
+  it('only accepts tree rows for a tree prompt, including the root sentinel only when present', () => {
+    const withRoot = resolvePromptConfig({
+      title: '移动',
+      tree: [
+        { id: null, title: ROOT_OPTION_LABEL, depth: 0, parentId: null, hasChildren: false },
+        { id: 2, title: '项目', depth: 0, parentId: null, hasChildren: false },
+      ],
+    });
+    expect(isPromptSubmittable(withRoot, '')).toBe(true);
+    expect(isPromptSubmittable(withRoot, '2')).toBe(true);
+    expect(isPromptSubmittable(withRoot, '3')).toBe(false);
+    // A non-numeric value cannot sneak through either.
+    expect(isPromptSubmittable(withRoot, '项目')).toBe(false);
+
+    const withoutRoot = resolvePromptConfig({
+      title: '移动',
+      tree: [{ id: 2, title: '项目', depth: 0, parentId: null, hasChildren: false }],
+    });
+    expect(isPromptSubmittable(withoutRoot, '')).toBe(false);
+    expect(isPromptSubmittable(withoutRoot, '2')).toBe(true);
+
+    const empty = resolvePromptConfig({ title: '移动', tree: [] });
+    expect(isPromptSubmittable(empty, '')).toBe(false);
+    expect(isPromptSubmittable(empty, '1')).toBe(false);
   });
 });
 

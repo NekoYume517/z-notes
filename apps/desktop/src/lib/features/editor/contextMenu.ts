@@ -15,9 +15,11 @@ import { indentUnavailableReason, outdentUnavailableReason } from './commands/in
 import { alignUnavailableReason } from './commands/align';
 import { TABLE_COMMANDS, type TableCommandId } from './tableCommands';
 import {
-  TABLE_ALIGN_OPTIONS,
+  TEXT_ALIGN_OPTIONS,
+  VERTICAL_ALIGN_OPTIONS,
   type AlignCommandId,
   type TableAlignCommandId,
+  type ValignCommandId,
 } from './alignment';
 import {
   CALLOUT_TYPE_OPTIONS,
@@ -57,6 +59,7 @@ export type EditorContextCommand =
   | 'math-block'
   | CalloutTypeCommand
   | AlignCommandId
+  | ValignCommandId
   | 'ordered'
   | 'bullet'
   | 'task'
@@ -88,11 +91,10 @@ export type EditorContextMenuGroupId =
 
 /**
  * How a group is laid out: `row` is a horizontal strip of icon-only buttons
- * (with hover tooltips), `list` is a vertical stack of full menu rows showing
- * icon + label + shortcut, and `grid` is a 3-column grid of icon buttons (the
- * nine table-cell alignments).
+ * (with hover tooltips) and `list` is a vertical stack of full menu rows
+ * showing icon + label + shortcut.
  */
-export type EditorContextMenuLayout = 'row' | 'list' | 'grid';
+export type EditorContextMenuLayout = 'row' | 'list';
 
 /** One rendered menu row. */
 export interface EditorContextMenuItem {
@@ -171,24 +173,38 @@ function buildLinkGroup(): EditorContextMenuGroup {
   };
 }
 
-/** 3×3 grid shown when right-clicking inside a table: nine cell alignments. */
+/** Six-button alignment row shown when right-clicking inside a table. */
 function buildTableAlignGroup(
   active: Readonly<Record<string, boolean>>,
 ): EditorContextMenuGroup {
+  // The two axes are independent: three horizontal alignments (left / centre /
+  // right) plus three vertical row alignments (top / middle / bottom), laid out
+  // as one horizontal strip of icon buttons. Every button carries the shortcut
+  // its tooltip shows.
   return {
     id: 'table-align',
     label: '表格对齐',
-    layout: 'grid',
-    items: TABLE_ALIGN_OPTIONS.map((option) => ({
-      id: option.id,
-      label: option.label,
-      title: option.title,
-      icon: option.icon,
-      checkable: true,
-      checked:
-        active[`align-${option.align}`] === true &&
-        active[`valign-${option.valign}`] === true,
-    })),
+    layout: 'row',
+    items: [
+      ...TEXT_ALIGN_OPTIONS.map((option) => ({
+        id: option.id,
+        label: `表格${option.label}`,
+        title: `表格${option.label}`,
+        icon: option.icon,
+        ...(option.shortcut !== undefined ? { shortcut: option.shortcut } : {}),
+        checkable: true,
+        checked: active[`align-${option.align}`] === true,
+      })),
+      ...VERTICAL_ALIGN_OPTIONS.map((option) => ({
+        id: option.id,
+        label: option.title,
+        title: option.title,
+        icon: option.icon,
+        shortcut: option.shortcut,
+        checkable: true,
+        checked: active[`valign-${option.valign}`] === true,
+      })),
+    ],
   };
 }
 
@@ -228,7 +244,7 @@ const MENU_GROUPS: readonly {
   {
     id: 'edit',
     label: '编辑',
-    layout: 'list',
+    layout: 'row',
     items: [
       { id: 'copy', label: '复制', icon: 'copy', shortcut: 'Ctrl+C' },
       { id: 'cut', label: '剪切', icon: 'cut', shortcut: 'Ctrl+X' },
@@ -342,7 +358,7 @@ export function buildEditorContextMenu(
     groups.push(buildTableAlignGroup(active));
   }
   for (const group of MENU_GROUPS) {
-    // Inside a table the 3×3 cell-alignment grid replaces the 3-row text alignment.
+    // Inside a table the six-button cell-alignment row replaces the body-text alignment.
     if (options.inTable && group.id === 'align') continue;
     groups.push({
       id: group.id,
@@ -372,12 +388,33 @@ export function contextMenuItemName(item: EditorContextMenuItem): string {
   return item.title ?? item.label;
 }
 
-/** Hover / keyboard tooltip text: the name plus the disabled reason. */
+/**
+ * Hover / keyboard tooltip text for one menu item.
+ *
+ * Icon rows show their name with the keyboard shortcut in parentheses, e.g.
+ * 「粗体（Ctrl+B）」. A disabled row appends its reason inside the same
+ * parentheses: 「复制（Ctrl+C，请先选择内容）」; rows without a shortcut keep
+ * the plain 「名称（原因）」 shape.
+ */
 export function contextMenuItemTooltip(item: EditorContextMenuItem): string {
   const name = contextMenuItemName(item);
-  return item.disabled && item.disabledReason
-    ? `${name}（${item.disabledReason}）`
-    : name;
+  const shortcut = item.shortcut;
+  const reason = item.disabled ? item.disabledReason : undefined;
+  if (reason) {
+    return `${name}（${shortcut ? `${shortcut}，${reason}` : reason}）`;
+  }
+  return shortcut ? `${name}（${shortcut}）` : name;
+}
+
+/**
+ * Turn a display shortcut (`Ctrl+Shift+Z`) into an `aria-keyshortcuts` value
+ * (`Control+Shift+Z`).
+ */
+export function ariaKeyShortcuts(shortcut: string): string {
+  return shortcut
+    .split('+')
+    .map((part) => (part === 'Ctrl' ? 'Control' : part))
+    .join('+');
 }
 
 /**
@@ -477,15 +514,6 @@ function buildVisualRows(
     if (group.layout === 'row') {
       const cells = group.items.map((item) => ({ flatIndex: flatIndex++, item }));
       if (cells.length > 0) rows.push({ cells });
-    } else if (group.layout === 'grid') {
-      // The 3-column grid is navigated like stacked rows of three cells, so
-      // Up/Down keep the column and Left/Right walk inside each grid row.
-      for (let start = 0; start < group.items.length; start += 3) {
-        const cells = group.items
-          .slice(start, start + 3)
-          .map((item) => ({ flatIndex: flatIndex++, item }));
-        if (cells.length > 0) rows.push({ cells });
-      }
     } else {
       for (const item of group.items) {
         rows.push({ cells: [{ flatIndex: flatIndex++, item }] });
@@ -632,16 +660,15 @@ export const EDITOR_CONTEXT_MENU_WIDTH = 284;
 /**
  * Fallback menu height before layout (and in jsdom).
  *
- * Tallest case (inside a table): callout row 32 + table row 32 + 3×3 alignment
- * grid (3 × 32 + 2 × 2 = 100) + edit list 2 × 30 + 1 = 61 + heading row 32 +
- * mark row 32 + block list 4 × 30 + 3 = 123 + list row 32 + insert list
- * 6 × 30 + 5 = 185 = 629px content, plus eight 7px dividers (56), 12px padding
- * and 2px borders = 699px, rounded up to 700px.
+ * Tallest case (inside a table): callout row 32 + table row 32 + alignment row
+ * 32 + edit row 32 + heading row 32 + mark row 32 + block list 4 × 30 + 3 = 123
+ * + list row 32 + insert list 6 × 30 + 5 = 185 = 532px content, plus eight 7px
+ * dividers (56), 12px padding and 2px borders = 602px, rounded up to 602px.
  */
-export const EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT = 700;
+export const EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT = 602;
 
 /** Fallback tooltip size before layout (and in jsdom). */
-export const EDITOR_CONTEXT_MENU_TOOLTIP_WIDTH = 80;
+export const EDITOR_CONTEXT_MENU_TOOLTIP_WIDTH = 160;
 export const EDITOR_CONTEXT_MENU_TOOLTIP_HEIGHT = 24;
 /** Gap between the hovered cell and its tooltip. */
 export const EDITOR_CONTEXT_MENU_TOOLTIP_GAP = 6;

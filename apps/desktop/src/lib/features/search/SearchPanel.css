@@ -1,23 +1,332 @@
-.search-panel .search-syntax {
+/* Visual option bar between the header and the result list: result ordering
+   (select), match-mode chips (multi-select) and the still-supported hand-written
+   syntax hint (also on the input's title). Wraps instead of overflowing when
+   the panel is narrow (e.g. 300px split content column). */
+.search-panel .search-controls {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
   margin: 0;
   padding: 10px 18px;
+  border-bottom: 1px solid var(--color-border);
   color: var(--color-text-muted);
-  text-align: left;
   font-size: 12px;
+  text-align: left;
+  min-width: 0;
+}
+.palette.search-panel .search-sort {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.palette.search-panel .search-control-label {
+  flex: none;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.palette.search-panel .search-sort-select {
+  flex: none;
+  height: 26px;
+  max-width: 100%;
+  padding: 0 8px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  outline: none;
+}
+.palette.search-panel .search-sort-select:hover {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface-muted);
+}
+.palette.search-panel .search-sort-select:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+.palette.search-panel .search-fields {
+  display: inline-flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.palette.search-panel .search-field-chip {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+.palette.search-panel .search-field-chip:hover {
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+.palette.search-panel .search-field-chip.active,
+.palette.search-panel .search-field-chip.active:hover {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+}
+.palette.search-panel .search-field-chip:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+.palette.search-panel .search-controls .search-syntax {
+  flex: 1 1 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  color: var(--color-text-subtle);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: reduce) {
+  .palette.search-panel .search-field-chip {
+    transition: none;
+  }
 }
 .search-panel ul { max-height: 44dvh; }
-.search-panel li div { width: 100%; }
-.search-panel li div div { margin-top: 5px; font-size: 13px; }
-.search-panel .hover-card {
-  padding: 12px 20px;
-  border-top: 1px solid var(--color-border);
+
+/* Result rows. Each note is a listbox group: the note header is an option and
+   a multi-target note nests its matched targets as an indented tree under a
+   vertical guide line. */
+.palette.search-panel ul[role='listbox'] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.palette.search-panel li.search-result {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: default;
+}
+.palette.search-panel .search-note-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+}
+.palette.search-panel .search-note-row:hover {
+  background: var(--color-surface-muted);
+}
+.palette.search-panel .search-note-row.active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+}
+.palette.search-panel .search-target-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+.palette.search-panel .search-target-toggle:hover {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+.palette.search-panel .search-target-toggle svg {
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+.palette.search-panel .search-target-toggle.collapsed svg {
+  transform: rotate(-90deg);
+}
+.palette.search-panel .search-note-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  overflow: visible;
+  white-space: normal;
+}
+.palette.search-panel .search-note-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.palette.search-panel .search-note-title strong {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.palette.search-panel .search-target-count {
+  flex: none;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+.palette.search-panel .search-note-main small {
+  display: block;
+  margin-top: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+/* Indented target tree under a multi-target note. */
+.palette.search-panel ul.search-targets {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: none;
+  margin: 0 0 6px 26px;
+  padding: 2px 0 2px 12px;
+  border-left: 1px solid var(--color-border);
+  overflow: visible;
+  list-style: none;
+}
+.palette.search-panel li.search-target-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+}
+.palette.search-panel li.search-target-row:hover {
+  background: var(--color-surface-muted);
+}
+.palette.search-panel li.search-target-row.active,
+.palette.search-panel li.search-target-row[aria-selected='true'] {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+}
+.palette.search-panel .search-target-bullet {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-top: 9px;
+  border-radius: 50%;
+  background: var(--color-text-subtle);
+}
+.palette.search-panel li.search-target-row .search-snippet {
+  margin-top: 0;
+}
+
+/* Target context: at most three lines; only the top line's leading edge and
+   the last line's trailing edge fade out with an alpha mask (the text reads as
+   a clipped piece of a longer passage). Middle lines keep crisp, fully opaque
+   edges: a bottom layer keeps the whole box opaque, and two one-line-tall
+   cutout layers "subtract" an alpha ramp from the top-left corner (first line
+   start) and the bottom-right corner (last line end). The bands are anchored
+   to the box's top and bottom (the box shrinks to its content when it is 1–2
+   lines, and stops at 3 line-heights when clipped), so the fades always sit
+   on the real first / last line. Clipping is height-only (no line-clamp / no
+   text-overflow ellipsis): the fade signals the cut, so no "…" is drawn. The
+   mask stops are alpha-only (black = fully visible), not a paint colour. */
+.palette.search-panel .search-snippet {
+  --search-snippet-lines: 3;
+  --search-snippet-line-height: 1.55;
+  --search-snippet-line: calc(var(--search-snippet-line-height) * 1em);
+  --search-snippet-fade: 14px;
+  width: 100%;
+  min-width: 0;
+  max-height: calc(var(--search-snippet-lines) * var(--search-snippet-line-height) * 1em);
+  margin-top: 5px;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: var(--search-snippet-line-height);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  /* Layer order (top → bottom): the opaque base first, then the two one-line
+     cutouts. `subtract` is "source minus destination" (prefixed
+     `source-out`), so the base keeps everything except the top-left ramp
+     (first line start) and the bottom-right ramp (last line end); the middle
+     of the box — the inner lines — stays fully opaque. */
+  -webkit-mask-image:
+    linear-gradient(black, black),
+    linear-gradient(to right, black 0, transparent var(--search-snippet-fade)),
+    linear-gradient(to left, black 0, transparent var(--search-snippet-fade));
+  -webkit-mask-size:
+    100% 100%,
+    100% var(--search-snippet-line),
+    100% var(--search-snippet-line);
+  -webkit-mask-position:
+    0 0,
+    0 0,
+    0 100%;
+  -webkit-mask-repeat: no-repeat, no-repeat, no-repeat;
+  -webkit-mask-composite: source-out, source-over, source-over;
+  mask-image:
+    linear-gradient(black, black),
+    linear-gradient(to right, black 0, transparent var(--search-snippet-fade)),
+    linear-gradient(to left, black 0, transparent var(--search-snippet-fade));
+  mask-size:
+    100% 100%,
+    100% var(--search-snippet-line),
+    100% var(--search-snippet-line);
+  mask-position:
+    0 0,
+    0 0,
+    0 100%;
+  mask-repeat: no-repeat, no-repeat, no-repeat;
+  mask-composite: subtract, add, add;
+}
+
+/* Highlighted hit text: no bold, the text-selection colour as the background
+   (same token as ::selection in both themes), text colour unchanged. */
+.palette.search-panel mark,
+.palette.search-panel .search-match {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: var(--color-selection);
+  color: inherit;
+  font-weight: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .palette.search-panel .search-target-toggle svg {
+    transition: none;
+  }
+}
 
 /* Full-page Search tab: a wide centered search panel with a scrolling result
-   list; header, grammar hint and footer stay fixed. */
+   list; header, option bar and footer stay fixed. */
 .palette.workspace-search-panel {
   display: flex;
   height: 100%;
@@ -34,7 +343,7 @@
 .palette.workspace-search-panel:focus-within { border-color: var(--color-border); }
 .palette.workspace-search-panel > header { flex: none; padding: 16px 18px; border-bottom: 1px solid var(--color-border); }
 .palette.workspace-search-panel > header input { font-size: 16px; }
-.palette.workspace-search-panel > .search-syntax { flex: none; padding: 10px 18px 12px; }
+.palette.workspace-search-panel > .search-controls { flex: none; padding: 8px 18px 10px; }
 .palette.workspace-search-panel > ul {
   flex: 1 1 auto;
   min-height: 0;
@@ -54,4 +363,3 @@
   font-size: 12px;
   color: var(--color-text-muted);
 }
-.palette.workspace-search-panel > .hover-card { flex: none; }

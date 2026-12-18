@@ -53,7 +53,7 @@ use crate::attachments::{
     MAX_ATTACHMENT_BYTES,
 };
 use crate::db;
-use crate::import::{ImportError, ImportStats};
+use crate::import::{ImportError, ImportOutcome, ImportStats};
 use crate::vault::Vault;
 
 /// Manifest file that distinguishes a Docmost export from an ordinary folder.
@@ -93,6 +93,20 @@ pub fn import_docmost_with_cancel<F>(
 where
     F: FnMut(usize, usize) -> bool,
 {
+    import_docmost_into_with_cancel(conn, vault_root, src, None, &mut progress)
+        .map(|outcome| outcome.stats)
+}
+
+/// Like [`import_docmost_with_cancel`], but lands the top-level imported
+/// pages inside `parent` (`None` = root level) instead of the root, returning
+/// the ids of those top-level nodes alongside the stats.
+pub fn import_docmost_into_with_cancel(
+    conn: &mut Connection,
+    vault_root: Option<&Path>,
+    src: &Path,
+    parent: Option<i64>,
+    mut progress: impl FnMut(usize, usize) -> bool,
+) -> Result<ImportOutcome, ImportError> {
     let source = Source::open(src)?;
     let pages = load_pages(&source)?;
     let children = build_children(&pages);
@@ -112,10 +126,16 @@ where
         total,
     };
 
+    let mut node_ids = Vec::with_capacity(roots.len());
     for (index, root) in roots.iter().enumerate() {
-        importer.import_page(root, None, index as i64, &mut progress)?;
+        if let Some(id) = importer.import_page(root, parent, index as i64, &mut progress)? {
+            node_ids.push(id);
+        }
     }
-    Ok(importer.stats)
+    Ok(ImportOutcome {
+        stats: importer.stats,
+        node_ids,
+    })
 }
 
 /* -------------------------------------------------------------------------- */
@@ -343,15 +363,17 @@ struct Importer<'a> {
 }
 
 impl Importer<'_> {
+    /// Import one page (and its children) under `parent`. Returns the id of
+    /// the node created for the page, if any.
     fn import_page(
         &mut self,
         path: &str,
         parent: Option<i64>,
         sort: i64,
         progress: &mut dyn FnMut(usize, usize) -> bool,
-    ) -> Result<(), ImportError> {
+    ) -> Result<Option<i64>, ImportError> {
         if !self.visited.insert(path.to_string()) {
-            return Ok(());
+            return Ok(None);
         }
         self.processed += 1;
         if !progress(self.processed, self.total) {
@@ -359,7 +381,7 @@ impl Importer<'_> {
         }
 
         let Some(page) = self.pages.get(path).cloned() else {
-            return Ok(());
+            return Ok(None);
         };
         self.stats.files += 1;
         let children = self
@@ -369,8 +391,9 @@ impl Importer<'_> {
             .unwrap_or_default();
 
         if children.is_empty() {
-            self.create_note(parent, &page.title, sort, &page, &page.path)?;
-            return Ok(());
+            return self
+                .create_note(parent, &page.title, sort, &page, &page.path)
+                .map(Some);
         }
 
         // A page with child pages becomes a folder. Its own text (if any) is
@@ -390,7 +413,7 @@ impl Importer<'_> {
         for (index, child) in children.iter().enumerate() {
             self.import_page(child, Some(folder), index as i64, progress)?;
         }
-        Ok(())
+        Ok(Some(folder))
     }
 
     fn create_note(

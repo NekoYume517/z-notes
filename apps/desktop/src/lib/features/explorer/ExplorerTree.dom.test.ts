@@ -11,7 +11,9 @@ import type {
   TreeEntryDto,
 } from '../../ipc/bindings';
 import { NotesStore } from '../../stores/notes';
+import { ROOT_OPTION_LABEL } from '../../components/promptDialog';
 import ExplorerTree, { BROWSE_MODE_STORAGE_KEY } from './ExplorerTree';
+import type { ExportScope } from '../export/transferFlow';
 import type { ExplorerApi } from './treeApi';
 
 function node(
@@ -76,6 +78,7 @@ interface Harness {
     createNode: ReturnType<typeof vi.fn>;
     renameNode: ReturnType<typeof vi.fn>;
     deleteNode: ReturnType<typeof vi.fn>;
+    moveNode: ReturnType<typeof vi.fn>;
     onfolder: ReturnType<typeof vi.fn>;
     oncreate: ReturnType<typeof vi.fn>;
     onselectnote: ReturnType<typeof vi.fn>;
@@ -93,7 +96,12 @@ afterEach(() => {
   window.localStorage.removeItem(BROWSE_MODE_STORAGE_KEY);
 });
 
-function mount(options: { selectedNodeId?: number | null; tree?: TreeEntryDto[] } = {}): Harness {
+function mount(options: {
+  selectedNodeId?: number | null;
+  tree?: TreeEntryDto[];
+  onimport?: (parentId: number | null) => void | Promise<void>;
+  onexport?: (scope: ExportScope) => void | Promise<void>;
+} = {}): Harness {
   let tree = options.tree ?? initialTree();
   const listTree = vi.fn(async () => tree.map((row) => ({ ...row, node: { ...row.node } })));
   const renameNode = vi.fn(async (_db: string, id: number, title: string) => {
@@ -125,11 +133,14 @@ function mount(options: { selectedNodeId?: number | null; tree?: TreeEntryDto[] 
     tree = tree.filter((row) => row.node.id !== id);
     return true;
   });
+  const moveNode = vi.fn(async (_db: string, id: number, newParentId: number | null) =>
+    node(id, newParentId, 'folder', 'x'),
+  );
   const api: ExplorerApi = {
     listTree,
     createNode,
     renameNode,
-    moveNode: async (_db, id, newParentId) => node(id, newParentId, 'folder', 'x'),
+    moveNode,
     reorderNode: async (_db, id, newSort) => node(id, null, 'folder', `sort-${newSort}`),
     deleteNode,
     createNote: async (_db, _parentId, title) => noteDto(20, title),
@@ -160,6 +171,8 @@ function mount(options: { selectedNodeId?: number | null; tree?: TreeEntryDto[] 
         oncreate,
         onselectnote,
         onmutate,
+        onimport: options.onimport,
+        onexport: options.onexport,
       }),
     ),
   );
@@ -171,7 +184,7 @@ function mount(options: { selectedNodeId?: number | null; tree?: TreeEntryDto[] 
   return {
     target,
     store,
-    spies: { listTree, createNode, renameNode, deleteNode, onfolder, oncreate, onselectnote, onmutate },
+    spies: { listTree, createNode, renameNode, deleteNode, moveNode, onfolder, oncreate, onselectnote, onmutate },
     destroy,
   };
 }
@@ -550,7 +563,7 @@ describe('ExplorerTree blank and note-row context menus', () => {
     contextmenu(h.target.querySelector('ul.tree')!, 50, 80);
 
     const labels = menuItems(h.target).map((item) => item.textContent?.trim() ?? '');
-    expect(labels).toEqual(['新建笔记', '新建文件夹']);
+    expect(labels).toEqual(['新建笔记', '新建文件夹', '导入…', '导出笔记库…']);
     expect(h.target.querySelector('[role="menu"]')).not.toBeNull();
   });
 
@@ -601,7 +614,10 @@ describe('ExplorerTree blank and note-row context menus', () => {
     const labels = menuItems(h.target).map((item) => item.textContent?.trim() ?? '');
     expect(labels[0]).toContain('新建笔记');
     expect(labels[1]).toContain('新建文件夹');
-    expect(labels).toHaveLength(7);
+    // new note / new folder / open / rename / move / import / export / copy-link / delete
+    expect(labels).toHaveLength(9);
+    expect(labels.some((label) => label.includes('导入到此处…'))).toBe(true);
+    expect(labels.some((label) => label.includes('导出此笔记…'))).toBe(true);
     // The row menu wins over the blank-space handler on its ancestor.
     expect(h.target.querySelectorAll('[role="menu"]')).toHaveLength(1);
 
@@ -811,7 +827,12 @@ describe('ExplorerTree blank-space targets and create reveal', () => {
     });
     // Blank space in tree mode ignores the selected row.
     contextmenu(h.target.querySelector('ul.tree')!, 50, 300);
-    expect(menuItems(h.target).map((el) => el.textContent?.trim())).toEqual(['新建笔记', '新建文件夹']);
+    expect(menuItems(h.target).map((el) => el.textContent?.trim())).toEqual([
+      '新建笔记',
+      '新建文件夹',
+      '导入…',
+      '导出笔记库…',
+    ]);
     click(menuItems(h.target).find((el) => el.textContent?.includes('新建笔记'))!);
     expect(h.spies.oncreate).toHaveBeenCalledWith(9);
 
@@ -1202,6 +1223,99 @@ describe('ExplorerTree visual alignment', () => {
   });
 });
 
+describe('ExplorerTree move-to dialog folder tree', () => {
+  function openMoveDialog(target: HTMLElement): void {
+    contextmenu(target.querySelector('[data-node="1"]')!);
+    const move = menuItems(target).find((item) => item.textContent?.includes('移动到…'))!;
+    click(move);
+  }
+
+  it('opens a folder-tree picker instead of a flat select and moves to the picked folder', async () => {
+    const h = mount({
+      tree: [
+        entry(1, null, 'folder', '工作'),
+        entry(2, 1, 'folder', '子目录', 1),
+        entry(5, null, 'folder', '归档'),
+      ],
+    });
+    openMoveDialog(h.target);
+
+    const dialog = h.target.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    // Tree rows replace the old native <select>.
+    expect(dialog.querySelector('select')).toBeNull();
+    const tree = dialog.querySelector<HTMLElement>('.dialog-tree[role="listbox"]')!;
+    expect(tree).not.toBeNull();
+    const labels = Array.from(tree.querySelectorAll('.dialog-tree-label')).map(
+      (el) => el.textContent,
+    );
+    // Moving the folder 工作: a folder-only move offers the root row first,
+    // and 工作 plus its subtree are excluded.
+    expect(labels).toEqual([ROOT_OPTION_LABEL, '归档']);
+    expect(tree.querySelectorAll('.dialog-tree-toggle')).toHaveLength(0);
+
+    // Pick 归档 and confirm.
+    const archive = Array.from(tree.querySelectorAll<HTMLButtonElement>('.dialog-tree-option')).find(
+      (button) => button.textContent?.includes('归档'),
+    )!;
+    click(archive);
+    const confirm = dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    click(confirm);
+
+    await vi.waitFor(() => {
+      expect(h.spies.moveNode).toHaveBeenCalledWith('db', 1, 5);
+    });
+    await vi.waitFor(() => {
+      expect(h.target.querySelector('[role="dialog"]')).toBeNull();
+    });
+  });
+
+  it('moves to the root top level when the root row is picked for a folder', async () => {
+    const h = mount({
+      tree: [
+        entry(1, null, 'folder', '工作'),
+        entry(2, 1, 'folder', '子目录', 1),
+        entry(5, null, 'folder', '归档'),
+      ],
+    });
+    openMoveDialog(h.target);
+
+    const dialog = h.target.querySelector<HTMLElement>('[role="dialog"]')!;
+    const rootOption = dialog.querySelector<HTMLButtonElement>('.dialog-tree-option')!;
+    expect(rootOption.textContent).toContain(ROOT_OPTION_LABEL);
+    click(rootOption);
+    click(dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!);
+
+    await vi.waitFor(() => {
+      expect(h.spies.moveNode).toHaveBeenCalledWith('db', 1, null);
+    });
+  });
+
+  it('omits the root row and keeps ancestor hierarchy when moving a note', () => {
+    const h = mount({
+      tree: [
+        entry(1, null, 'folder', '工作'),
+        entry(2, 1, 'folder', '子目录', 1),
+        entry(4, 1, 'note', '子笔记', 1),
+      ],
+    });
+    contextmenu(h.target.querySelector('[data-node="4"]')!);
+    const move = menuItems(h.target).find((item) => item.textContent?.includes('移动到…'))!;
+    click(move);
+
+    const dialog = h.target.querySelector<HTMLElement>('[role="dialog"]')!;
+    const labels = Array.from(dialog.querySelectorAll('.dialog-tree-label')).map(
+      (el) => el.textContent,
+    );
+    expect(labels).toEqual(['工作', '子目录']);
+    expect(labels).not.toContain(ROOT_OPTION_LABEL);
+    // 工作 is expanded with its chevron; 子目录 hangs underneath, indented.
+    const rows = Array.from(dialog.querySelectorAll<HTMLElement>('.dialog-tree-row'));
+    expect(rows.map((row) => row.style.paddingLeft)).toEqual(['6px', '22px']);
+    expect(dialog.querySelectorAll('.dialog-tree-toggle')).toHaveLength(1);
+  });
+});
+
 describe('ExplorerTree row context menu', () => {
   it('opens from anywhere on the row and selects an unselected row', () => {
     const h = mount();
@@ -1531,5 +1645,134 @@ describe('ExplorerTree breadcrumb sibling-folder menu', () => {
     expect(currentArrows.every((item) => item.getAttribute('aria-expanded') === 'false')).toBe(true);
     expect(currentArrows.some((item) => item.classList.contains('open'))).toBe(false);
     expect(crumbTitles(h)).toEqual(['主目录']);
+  });
+});
+
+
+describe('ExplorerTree import / export menu actions', () => {
+  it('blank-space "导入…" in tree mode asks the host to import into the 默认 folder', async () => {
+    const onimport = vi.fn();
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(9, null, 'folder', '默认')],
+      onimport,
+    });
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 300);
+    const item = menuItems(h.target).find((el) => el.textContent?.trim() === '导入…')!;
+    expect(item).not.toBeUndefined();
+    click(item);
+    await vi.waitFor(() => {
+      expect(onimport).toHaveBeenCalledWith(9);
+    });
+  });
+
+  it('blank-space "导出笔记库…" asks the host to export the whole library', async () => {
+    const onexport = vi.fn();
+    const h = mount({ onexport });
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 300);
+    click(menuItems(h.target).find((el) => el.textContent?.trim() === '导出笔记库…')!);
+    await vi.waitFor(() => {
+      expect(onexport).toHaveBeenCalledWith({ kind: 'library' });
+    });
+  });
+
+  it('file-manager blank space in a folder offers "导出当前文件夹…" and imports into that folder', async () => {
+    const onimport = vi.fn();
+    const onexport = vi.fn();
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'folder', '子目录', 1), entry(9, null, 'folder', '默认')],
+      onimport,
+      onexport,
+    });
+    click(h.target.querySelector('.browse-mode-toggle')!);
+    // At the root: no current folder to export, so the item is absent.
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 200);
+    const rootLabels = menuItems(h.target).map((el) => el.textContent?.trim());
+    expect(rootLabels).not.toContain('导出当前文件夹…');
+    click(menuItems(h.target).find((el) => el.textContent?.trim() === '导入…')!);
+    await vi.waitFor(() => {
+      expect(onimport).toHaveBeenLastCalledWith(9);
+    });
+
+    // Inside 工作: the blank menu exports / imports that folder.
+    click(h.target.querySelector('[data-node="1"] .label')!);
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 200);
+    const labels = menuItems(h.target).map((el) => el.textContent?.trim());
+    expect(labels).toContain('导出当前文件夹…');
+    click(menuItems(h.target).find((el) => el.textContent?.trim() === '导出当前文件夹…')!);
+    await vi.waitFor(() => {
+      expect(onexport).toHaveBeenLastCalledWith({ kind: 'folder', nodeId: 1 });
+    });
+    contextmenu(h.target.querySelector('ul.tree')!, 50, 200);
+    click(menuItems(h.target).find((el) => el.textContent?.trim() === '导入…')!);
+    await vi.waitFor(() => {
+      expect(onimport).toHaveBeenLastCalledWith(1);
+    });
+  });
+
+  it('folder row menu imports into itself and exports its subtree', async () => {
+    const onimport = vi.fn();
+    const onexport = vi.fn();
+    const h = mount({ onimport, onexport });
+    contextmenu(h.target.querySelector('[data-node="1"]')!);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('导入到此处…'))!);
+    await vi.waitFor(() => {
+      expect(onimport).toHaveBeenCalledWith(1);
+    });
+
+    contextmenu(h.target.querySelector('[data-node="1"]')!);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('导出此文件夹…'))!);
+    await vi.waitFor(() => {
+      expect(onexport).toHaveBeenCalledWith({ kind: 'folder', nodeId: 1 });
+    });
+  });
+
+  it('note row menu imports next to the note and exports the note through the save file scope', async () => {
+    const onimport = vi.fn();
+    const onexport = vi.fn();
+    const h = mount({
+      tree: [entry(1, null, 'folder', '工作'), entry(4, 1, 'note', '子笔记', 1)],
+      onimport,
+      onexport,
+    });
+    contextmenu(h.target.querySelector('[data-node="4"]')!);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('导入到此处…'))!);
+    await vi.waitFor(() => {
+      expect(onimport).toHaveBeenCalledWith(1);
+    });
+
+    contextmenu(h.target.querySelector('[data-node="4"]')!);
+    click(menuItems(h.target).find((el) => el.textContent?.includes('导出此笔记…'))!);
+    await vi.waitFor(() => {
+      expect(onexport).toHaveBeenCalledWith({ kind: 'note-file', nodeId: 4, title: '子笔记' });
+    });
+  });
+
+  it('multi-selection "导出选中的 N 项…" exports the top-most selected rows as nodes', async () => {
+    const onexport = vi.fn();
+    const h = mount({
+      tree: [
+        entry(1, null, 'folder', '工作'),
+        entry(2, 1, 'folder', '子目录', 1),
+        entry(5, null, 'folder', '归档'),
+      ],
+      selectedNodeId: 1,
+      onexport,
+    });
+    // Ctrl-click to add a second row in tree mode.
+    click(h.target.querySelector('[data-node="1"] .label')!);
+    flushSync(() =>
+      h.target.querySelector('[data-node="5"] .label')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }),
+      ),
+    );
+    contextmenu(h.target.querySelector('[data-node="1"]')!);
+    const labels = menuItems(h.target).map((el) => el.textContent?.trim());
+    expect(labels).toEqual(['移动 2 项', '给 2 项加标签…', '导出选中的 2 项…', '删除 2 项']);
+    const item = menuItems(h.target).find((el) => el.textContent?.includes('导出选中的'))!;
+    expect(item).not.toBeUndefined();
+    click(item);
+    await vi.waitFor(() => {
+      expect(onexport).toHaveBeenCalledWith({ kind: 'nodes', nodeIds: [1, 5] });
+    });
   });
 });

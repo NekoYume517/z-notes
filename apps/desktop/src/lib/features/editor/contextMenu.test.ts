@@ -14,6 +14,7 @@ import {
   EDITOR_CONTEXT_MENU_FALLBACK_HEIGHT,
   EDITOR_CONTEXT_MENU_TOOLTIP_EDGE,
   EDITOR_CONTEXT_MENU_WIDTH,
+  ariaKeyShortcuts,
   buildEditorContextMenu,
   calloutTypeFromCommand,
   clampContextMenuPosition,
@@ -66,10 +67,10 @@ describe('buildEditorContextMenu', () => {
       ['ordered', 'bullet', 'task', 'outdent', 'indent'],
       ['table', 'math-inline', 'math-block', 'hr', 'link', 'attachment'],
     ]);
-    // Mixed layout: headings, marks, alignment and lists are icon rows; edit,
+    // Mixed layout: edit, headings, marks, alignment and lists are icon rows;
     // block and insert are regular vertical menu lists.
     expect(groups.map((group) => group.layout)).toEqual([
-      'list',
+      'row',
       'row',
       'row',
       'row',
@@ -122,6 +123,21 @@ describe('buildEditorContextMenu', () => {
       'align-center': 'Ctrl+Shift+E',
       'align-right': 'Ctrl+Shift+R',
       link: 'Ctrl+K',
+    });
+    // Inside a table the six-button alignment row carries both axis shortcuts.
+    const tableShortcuts = Object.fromEntries(
+      flat({}, {}, true)
+        .filter((item) => item.id.startsWith('valign-') || item.id.startsWith('align-'))
+        .filter((item) => item.shortcut !== undefined)
+        .map((item) => [item.id, item.shortcut]),
+    );
+    expect(tableShortcuts).toEqual({
+      'align-left': 'Ctrl+Shift+L',
+      'align-center': 'Ctrl+Shift+E',
+      'align-right': 'Ctrl+Shift+R',
+      'valign-top': 'Ctrl+Alt+Shift+T',
+      'valign-middle': 'Ctrl+Alt+Shift+M',
+      'valign-bottom': 'Ctrl+Alt+Shift+B',
     });
   });
 
@@ -214,8 +230,8 @@ describe('buildEditorContextMenu', () => {
     expect(withTable[0].layout).toBe('row');
     expect(withTable.map((group) => group.layout)).toEqual([
       'row',
-      'grid',
-      'list',
+      'row',
+      'row',
       'row',
       'row',
       'list',
@@ -232,29 +248,49 @@ describe('buildEditorContextMenu', () => {
       'list',
       'insert',
     ]);
-    const grid = withTable[1];
-    expect(grid.label).toBe('表格对齐');
-    expect(grid.items.map((item) => item.id)).toEqual([
-      'table-align-left-top',
-      'table-align-center-top',
-      'table-align-right-top',
-      'table-align-left-middle',
-      'table-align-center-middle',
-      'table-align-right-middle',
-      'table-align-left-bottom',
-      'table-align-center-bottom',
-      'table-align-right-bottom',
+    const alignment = withTable[1];
+    expect(alignment.label).toBe('表格对齐');
+    expect(alignment.layout).toBe('row');
+    // One horizontal strip: three horizontal alignments then three vertical.
+    expect(alignment.items.map((item) => item.id)).toEqual([
+      'align-left',
+      'align-center',
+      'align-right',
+      'valign-top',
+      'valign-middle',
+      'valign-bottom',
     ]);
-    expect(grid.items.every((item) => item.checkable === true)).toBe(true);
-    expect(grid.items.filter((item) => item.checked)).toEqual([]);
-    const checkedGrid = buildEditorContextMenu(
+    expect(alignment.items.map((item) => item.label)).toEqual([
+      '表格左对齐',
+      '表格居中',
+      '表格右对齐',
+      '表格顶部对齐',
+      '表格中部对齐',
+      '表格底部对齐',
+    ]);
+    expect(alignment.items.map((item) => item.icon)).toEqual([
+      'align-left',
+      'align-center',
+      'align-right',
+      'valign-top',
+      'valign-middle',
+      'valign-bottom',
+    ]);
+    expect(alignment.items.every((item) => item.checkable === true)).toBe(true);
+    expect(alignment.items.filter((item) => item.checked)).toEqual([]);
+    // The two axes are checked independently: one horizontal + one vertical.
+    const checkedAlignment = buildEditorContextMenu(
       { 'align-center': true, 'valign-top': true },
       {},
       { inTable: true },
     )[1];
-    expect(checkedGrid.items.filter((item) => item.checked).map((item) => item.id)).toEqual([
-      'table-align-center-top',
+    expect(checkedAlignment.items.filter((item) => item.checked).map((item) => item.id)).toEqual([
+      'align-center',
+      'valign-top',
     ]);
+    // The nine combined `table-align-*` commands stay out of the right-click menu
+    // (the toolbar grid popover and the table slash menu still use them).
+    expect(flat({}, {}, true).some((item) => item.id.startsWith('table-align-'))).toBe(false);
     expect(withTable.some((group) => group.id === 'align')).toBe(false);
     expect(withTable[0].items.map((item) => item.id)).toEqual(
       TABLE_COMMANDS.map((cmd) => cmd.id),
@@ -373,12 +409,46 @@ describe('menu item names and tooltips', () => {
     expect(contextMenuItemTooltip(byId.get('insert-row-below')!)).toBe('在下方插入行');
   });
 
-  it('includes the disabled reason in the tooltip but keeps the accessible name', () => {
-    const link = flat({}, { link: '跨段落选区暂不支持添加链接' }).find(
-      (item) => item.id === 'link',
-    )!;
+  it('puts the shortcut inside the tooltip parentheses, e.g. 粗体（Ctrl+B）', () => {
+    const items = flat({}, {}, true);
+    const byId = new Map(items.map((item) => [item.id, item]));
+    expect(contextMenuItemTooltip(byId.get('bold')!)).toBe('粗体（Ctrl+B）');
+    expect(contextMenuItemTooltip(byId.get('copy')!)).toBe('复制（Ctrl+C）');
+    expect(contextMenuItemTooltip(byId.get('redo')!)).toBe('重做（Ctrl+Shift+Z）');
+    expect(contextMenuItemTooltip(byId.get('align-left')!)).toBe('表格左对齐（Ctrl+Shift+L）');
+    expect(contextMenuItemTooltip(byId.get('valign-top')!)).toBe('表格顶部对齐（Ctrl+Alt+Shift+T）');
+    expect(contextMenuItemTooltip(byId.get('valign-bottom')!)).toBe('表格底部对齐（Ctrl+Alt+Shift+B）');
+    // Rows without a shortcut keep the plain name.
+    expect(contextMenuItemTooltip(byId.get('h1')!)).toBe('标题 1');
+    expect(contextMenuItemTooltip(byId.get('delete-table')!)).toBe('删除整个表格');
+    // Outside a table the body alignment row carries its own shortcuts.
+    const body = new Map(flat().map((item) => [item.id, item]));
+    expect(contextMenuItemTooltip(body.get('align-center')!)).toBe('居中（Ctrl+Shift+E）');
+    expect(contextMenuItemTooltip(body.get('outdent')!)).toBe('减少缩进（Ctrl+[）');
+  });
+
+  it('keeps both the shortcut and the disabled reason inside the parentheses', () => {
+    const items = flat({}, { link: '跨段落选区暂不支持添加链接', copy: '请先选择内容' }, true);
+    const byId = new Map(items.map((item) => [item.id, item]));
+    const link = byId.get('link')!;
     expect(contextMenuItemName(link)).toBe('链接…');
-    expect(contextMenuItemTooltip(link)).toBe('链接…（跨段落选区暂不支持添加链接）');
+    expect(contextMenuItemTooltip(link)).toBe('链接…（Ctrl+K，跨段落选区暂不支持添加链接）');
+    const copy = byId.get('copy')!;
+    expect(contextMenuItemName(copy)).toBe('复制');
+    expect(contextMenuItemTooltip(copy)).toBe('复制（Ctrl+C，请先选择内容）');
+    // A disabled row without a shortcut keeps the simple reason shape.
+    const noShortcut = flat({}, { quote: '不可用' }).find((item) => item.id === 'quote')!;
+    expect(contextMenuItemTooltip(noShortcut)).toBe('引用（不可用）');
+    // An enabled row with a shortcut shows just name + shortcut.
+    const cut = flat({}, { cut: '请先选择内容' }).find((item) => item.id === 'cut')!;
+    expect(contextMenuItemTooltip(cut)).toBe('剪切（Ctrl+X，请先选择内容）');
+  });
+
+  it('converts display shortcuts into aria-keyshortcuts tokens', () => {
+    expect(ariaKeyShortcuts('Ctrl+B')).toBe('Control+B');
+    expect(ariaKeyShortcuts('Ctrl+Shift+Z')).toBe('Control+Shift+Z');
+    expect(ariaKeyShortcuts('Ctrl+Alt+Shift+T')).toBe('Control+Alt+Shift+T');
+    expect(ariaKeyShortcuts('Ctrl+[')).toBe('Control+[');
   });
 });
 
@@ -529,9 +599,13 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
     expect(moveContextMenuFocus(groups, indexOf('h6'), 'right')).toBe(indexOf('paragraph'));
     expect(moveContextMenuFocus(groups, indexOf('bold'), 'left')).toBe(indexOf('code'));
     expect(moveContextMenuFocus(groups, indexOf('code'), 'right')).toBe(indexOf('bold'));
+    // The edit group is one horizontal row too: left/right walks and wraps.
+    expect(moveContextMenuFocus(groups, indexOf('copy'), 'right')).toBe(indexOf('cut'));
+    expect(moveContextMenuFocus(groups, indexOf('redo'), 'right')).toBe(indexOf('copy'));
+    expect(moveContextMenuFocus(groups, indexOf('copy'), 'left')).toBe(indexOf('redo'));
     // Vertical menu rows have no horizontal neighbour.
-    expect(moveContextMenuFocus(groups, indexOf('undo'), 'right')).toBe(indexOf('undo'));
     expect(moveContextMenuFocus(groups, indexOf('hr'), 'left')).toBe(indexOf('hr'));
+    expect(moveContextMenuFocus(groups, indexOf('codeblock'), 'right')).toBe(indexOf('codeblock'));
 
     // A disabled cell in a horizontal row is skipped.
     const patched = groups.map((group) =>
@@ -550,9 +624,11 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
 
   it('moves up/down between visual rows: vertical items and horizontal icon strips', () => {
     const { groups, indexOf } = setup();
-    // Edit is a list: each item is its own visual row.
-    expect(moveContextMenuFocus(groups, indexOf('undo'), 'down')).toBe(indexOf('redo'));
-    expect(moveContextMenuFocus(groups, indexOf('redo'), 'down')).toBe(indexOf('paragraph'));
+    // Edit is one horizontal row: down preserves the column into the heading row
+    // (column 4 → h4, column 5 → h5).
+    expect(moveContextMenuFocus(groups, indexOf('copy'), 'down')).toBe(indexOf('paragraph'));
+    expect(moveContextMenuFocus(groups, indexOf('undo'), 'down')).toBe(indexOf('h4'));
+    expect(moveContextMenuFocus(groups, indexOf('redo'), 'down')).toBe(indexOf('h5'));
     // Heading is one horizontal row; moving down preserves the column into the mark row.
     expect(moveContextMenuFocus(groups, indexOf('h1'), 'down')).toBe(indexOf('italic'));
     expect(moveContextMenuFocus(groups, indexOf('h2'), 'down')).toBe(indexOf('strike'));
@@ -564,32 +640,43 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
     expect(moveContextMenuFocus(groups, indexOf('quote'), 'down')).toBe(indexOf('callout'));
     expect(moveContextMenuFocus(groups, indexOf('callout'), 'down')).toBe(indexOf('details'));
     expect(moveContextMenuFocus(groups, indexOf('details'), 'down')).toBe(indexOf('ordered'));
-    // Wrap around top/bottom through the insert list rows.
+    // Wrap around top/bottom through the edit row and the insert list rows.
     expect(moveContextMenuFocus(groups, indexOf('attachment'), 'down')).toBe(indexOf('copy'));
-    expect(moveContextMenuFocus(groups, indexOf('undo'), 'up')).toBe(indexOf('select-all'));
+    expect(moveContextMenuFocus(groups, indexOf('copy'), 'up')).toBe(indexOf('attachment'));
+    expect(moveContextMenuFocus(groups, indexOf('redo'), 'up')).toBe(indexOf('attachment'));
     expect(moveContextMenuFocus(groups, indexOf('attachment'), 'up')).toBe(indexOf('link'));
   });
 
-  it('navigates the 3×3 table alignment grid in two dimensions', () => {
+  it('navigates the six-button table alignment row left/right and up/down', () => {
     const groups = buildEditorContextMenu({}, {}, { inTable: true });
     const items = flattenEditorContextMenu(groups);
     const indexOf = (id: string): number => items.findIndex((item) => item.id === id);
-    expect(moveContextMenuFocus(groups, indexOf('table-align-left-top'), 'right')).toBe(
-      indexOf('table-align-center-top'),
+    // Left/Right walk the single horizontal strip and wrap around it.
+    expect(moveContextMenuFocus(groups, indexOf('align-left'), 'right')).toBe(
+      indexOf('align-center'),
     );
-    expect(moveContextMenuFocus(groups, indexOf('table-align-center-top'), 'down')).toBe(
-      indexOf('table-align-center-middle'),
+    expect(moveContextMenuFocus(groups, indexOf('align-center'), 'right')).toBe(
+      indexOf('align-right'),
     );
-    expect(moveContextMenuFocus(groups, indexOf('table-align-left-middle'), 'up')).toBe(
-      indexOf('table-align-left-top'),
+    expect(moveContextMenuFocus(groups, indexOf('align-right'), 'right')).toBe(
+      indexOf('valign-top'),
     );
-    expect(moveContextMenuFocus(groups, indexOf('table-align-right-bottom'), 'right')).toBe(
-      indexOf('table-align-left-bottom'),
+    expect(moveContextMenuFocus(groups, indexOf('valign-bottom'), 'right')).toBe(
+      indexOf('align-left'),
     );
-    // Down from the last grid row enters the next group (edit → copy).
-    expect(moveContextMenuFocus(groups, indexOf('table-align-right-bottom'), 'down')).toBe(
-      indexOf('copy'),
+    expect(moveContextMenuFocus(groups, indexOf('align-left'), 'left')).toBe(
+      indexOf('valign-bottom'),
     );
+    // Up from the alignment row keeps the column in the table row (8 cells).
+    expect(moveContextMenuFocus(groups, indexOf('align-left'), 'up')).toBe(
+      indexOf('insert-row-above'),
+    );
+    expect(moveContextMenuFocus(groups, indexOf('valign-top'), 'up')).toBe(
+      indexOf('insert-col-right'),
+    );
+    // Down from the alignment row enters the edit row at the same column index.
+    expect(moveContextMenuFocus(groups, indexOf('align-left'), 'down')).toBe(indexOf('copy'));
+    expect(moveContextMenuFocus(groups, indexOf('valign-bottom'), 'down')).toBe(indexOf('redo'));
   });
 
   it('skips a disabled vertical item when moving up/down', () => {

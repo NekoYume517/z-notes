@@ -1461,30 +1461,56 @@ describe('AppShell full-text search entry (N23)', () => {
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/search\//);
   });
 
-  it('opens a hit in the editor and tries to locate the matched block', () => {
+  it('opens a hit in the editor and tries to locate the matched target', () => {
     expect(APP_SHELL_SOURCE).toContain('function handleSearchOpen');
     expect(APP_SHELL_SOURCE).toContain('await openNoteById(hit.node_id)');
     expect(APP_SHELL_SOURCE).toContain("hit.matched === 'body'");
     expect(APP_SHELL_SOURCE).toContain('function locateSearchHit');
-    expect(APP_SHELL_SOURCE).toContain('onopen={(hit) => void handleSearchOpen(hit)}');
+    // A clicked target (one of several matched blocks) picks its own snippet
+    // and index; single-target hits fall back to `hit.snippet`.
+    expect(APP_SHELL_SOURCE).toContain(
+      'async function handleSearchOpen(',
+    );
+    expect(APP_SHELL_SOURCE).toContain('hit: SearchHitDto,');
+    expect(APP_SHELL_SOURCE).toContain('target?: SearchTargetDto,');
+    expect(APP_SHELL_SOURCE).toContain('targetIndex?: number,');
+    expect(APP_SHELL_SOURCE).toContain('target?.snippet ?? hit.snippet');
+    // The target's `anchor` (which highlighted span inside the snippet it
+    // stands for) is forwarded so a multi-highlight window lands on the right
+    // paragraph.
+    expect(APP_SHELL_SOURCE).toContain('target?.anchor ?? 0');
+    expect(APP_SHELL_SOURCE).toContain(
+      'await locateSearchHit(target?.snippet ?? hit.snippet, index, target?.anchor ?? 0)',
+    );
+    expect(APP_SHELL_SOURCE).toContain(
+      'onopen={(hit, target, targetIndex) => void handleSearchOpen(hit, target, targetIndex)}',
+    );
     expect(APP_SHELL_SOURCE).toContain('onclose={closeSearch}');
   });
 
   it('locates the real highlighted term, not the first bracket pair', () => {
     // Regression: `/\[([^\]]+)\]/` grabbed `link` from `see [link](url)` or `0`
     // from `array[0]`. The needle now comes from the escaping-aware helper, so
-    // only genuine highlights are considered.
+    // only genuine highlights are considered; the target's `anchor` picks the
+    // highlighted span it actually points at (falling back to the last span).
     const fn = APP_SHELL_SOURCE.split('function locateSearchHit')[1].split('function defaultNewNoteParent')[0];
     expect(fn).toContain("import('../search/searchLogic')");
     expect(fn).toContain('snippetNeedle');
+    expect(fn).toContain('snippetNeedleAt');
+    expect(fn).toContain('snippetNeedleAt(markedSnippet, anchorIndex) ?? snippetNeedle(markedSnippet)');
+    expect(fn).toContain('locateSnippetMatch(full, markedSnippet, targetIndex, anchorIndex)');
+    expect(fn).toContain('anchorIndex = 0');
     expect(fn).not.toContain('/\\[([^\\]]+)\\]/');
   });
 
-  it('finds the needle across split text nodes and scrolls with a Range', () => {
+  it('finds the needle across split text nodes and smooth-scrolls the editor to the target', () => {
     const fn = APP_SHELL_SOURCE.split('function locateSearchHit')[1].split('function defaultNewNoteParent')[0];
     expect(fn).toContain('createTreeWalker');
-    expect(fn).toContain('indexOf');
+    expect(fn).toContain('locateSnippetMatch');
     expect(fn).toContain('createRange');
+    expect(fn).toContain('scrollTo');
+    expect(fn).toContain('smooth');
+    expect(fn).toContain('prefers-reduced-motion: reduce');
     expect(fn).toContain('scrollIntoView');
   });
 });
@@ -1923,5 +1949,52 @@ describe('AppShell draft recovery, save status and outline tracking', () => {
     expect(APP_SHELL_SOURCE).toContain('activeId={activeOutlineId}');
     expect(APP_SHELL_SOURCE).toContain('ref={scrollRef}');
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/editor\/outline\//);
+  });
+});
+
+/* --------------------------------------------------------------------------
+ * Import / export flows (native pickers, folder scopes)
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell import / export flows (native pickers)', () => {
+  it('renders the in-app folder/files chooser and a busy notice through ShellOverlays', () => {
+    expect(APP_SHELL_SOURCE).toContain('importPicker={importPicker}');
+    expect(APP_SHELL_SOURCE).toContain('onImportPick={(kind) => importPicker?.resolve(kind)}');
+    expect(APP_SHELL_SOURCE).toContain('transferBusy={transferBusy}');
+    expect(APP_SHELL_SOURCE).toContain("let transferBusy = '';");
+  });
+
+  it('wires the explorer context menu to the native-picker import and export handlers', () => {
+    expect(APP_SHELL_SOURCE).toContain('onimport={(parentId) => handleImportInto(parentId)}');
+    expect(APP_SHELL_SOURCE).toContain('onexport={(scope) => handleExportScope(scope)}');
+    expect(APP_SHELL_SOURCE).toContain("from '../export/transferFlow'");
+    expect(APP_SHELL_SOURCE).toContain('function handleImportInto(parentId: number | null)');
+    expect(APP_SHELL_SOURCE).toContain('function handleExportScope(scope: ExportScope)');
+    expect(APP_SHELL_SOURCE).toContain('await runImport({');
+    expect(APP_SHELL_SOURCE).toContain('await runExport({ dbPath: notes.dbPath, scope })');
+  });
+
+  it('reveals the first imported row in Browse after a successful import', () => {
+    expect(APP_SHELL_SOURCE).toContain('async function finishImport(');
+    expect(APP_SHELL_SOURCE).toContain('if (activeTab !== \'browse\') switchTab(\'browse\');');
+    expect(APP_SHELL_SOURCE).toContain('if (revealId !== null) notes.reveal(revealId);');
+    expect(APP_SHELL_SOURCE).toContain('setNotice(notice);');
+    expect(APP_SHELL_SOURCE).toContain('setNotice(`导入失败：${errorMessage(error)}`)');
+    expect(APP_SHELL_SOURCE).toContain('setNotice(`导出失败：${errorMessage(error)}`)');
+  });
+
+  it('routes the palette import / export commands through the native-picker flows', () => {
+    expect(APP_SHELL_SOURCE).toContain("exportLibrary: () => void handleExportScope({ kind: 'library' })");
+    expect(APP_SHELL_SOURCE).toContain('importLibrary: () => importLibraryFromPalette()');
+    expect(APP_SHELL_SOURCE).toContain('function importLibraryFromPalette');
+    expect(APP_SHELL_SOURCE).toContain('void handleImportInto(defaultImportParent())');
+    // The old manual-path transfer dialog opener is gone from the palette path.
+    expect(APP_SHELL_SOURCE).not.toContain("openTransferDialog('import')");
+    expect(APP_SHELL_SOURCE).not.toContain("openTransferDialog('export')");
+  });
+
+  it('uses vault-checked native dialogs without a hard-coded export sibling path', () => {
+    expect(APP_SHELL_SOURCE).not.toContain('suggestedExportPath');
+    expect(APP_SHELL_SOURCE).not.toContain('openTransferDialog');
   });
 });

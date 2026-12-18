@@ -18,7 +18,7 @@ const note: MenuNode = { id: 1, title: '项目计划', nodeType: 'note' };
 const folder: MenuNode = { id: 2, title: '工作', nodeType: 'folder' };
 
 describe('single-row menu items', () => {
-  it('offers new note / new folder / open / rename / move / copy-link / delete for a note', () => {
+  it('offers new note / new folder / open / rename / move / import / export / copy-link / delete for a note', () => {
     const items = buildSingleMenuItems(note);
     expect(items.map((item) => item.id)).toEqual([
       'new-note',
@@ -26,9 +26,13 @@ describe('single-row menu items', () => {
       'open',
       'rename',
       'move',
+      'import',
+      'export',
       'copy-link',
       'delete',
     ]);
+    expect(items.find((item) => item.id === 'import')?.label).toBe('导入到此处…');
+    expect(items.find((item) => item.id === 'export')?.label).toBe('导出此笔记…');
     expect(items[0].label).toBe('新建笔记');
     expect(items[1].label).toBe('新建文件夹');
     const copy = items.find((item) => item.id === 'copy-link');
@@ -39,16 +43,20 @@ describe('single-row menu items', () => {
     expect(del).toBe(items[items.length - 1]);
   });
 
-  it('offers new note / new folder / rename / move / copy-link / delete for a folder', () => {
+  it('offers new note / new folder / rename / move / import / export / copy-link / delete for a folder', () => {
     const items = buildSingleMenuItems(folder);
     expect(items.map((item) => item.id)).toEqual([
       'new-note',
       'new-folder',
       'rename',
       'move',
+      'import',
+      'export',
       'copy-link',
       'delete',
     ]);
+    expect(items.find((item) => item.id === 'import')?.label).toBe('导入到此处…');
+    expect(items.find((item) => item.id === 'export')?.label).toBe('导出此文件夹…');
     expect(items.find((item) => item.id === 'new-note')?.label).toBe('新建笔记');
     expect(items.find((item) => item.id === 'new-folder')?.label).toBe('新建文件夹');
     expect(items.find((item) => item.id === 'rename')?.shortcut).toBe('F2');
@@ -61,10 +69,24 @@ describe('single-row menu items', () => {
 });
 
 describe('buildBlankMenuItems', () => {
-  it('offers only new note and new folder for blank space', () => {
+  it('offers new note / new folder / import / export library for blank space', () => {
     const items = buildBlankMenuItems();
-    expect(items.map((item) => item.id)).toEqual(['new-note', 'new-folder']);
-    expect(items.map((item) => item.label)).toEqual(['新建笔记', '新建文件夹']);
+    expect(items.map((item) => item.id)).toEqual(['new-note', 'new-folder', 'import', 'export-library']);
+    expect(items.map((item) => item.label)).toEqual(['新建笔记', '新建文件夹', '导入…', '导出笔记库…']);
+    // Tree mode (or the root of file-manager mode) has no current folder to export.
+    expect(items.some((item) => item.id === 'export-folder')).toBe(false);
+  });
+
+  it('adds "导出当前文件夹…" when directory mode is inside a folder', () => {
+    const items = buildBlankMenuItems({ currentFolder: true });
+    expect(items.map((item) => item.id)).toEqual([
+      'new-note',
+      'new-folder',
+      'import',
+      'export-folder',
+      'export-library',
+    ]);
+    expect(items.find((item) => item.id === 'export-folder')?.label).toBe('导出当前文件夹…');
   });
 });
 
@@ -75,9 +97,10 @@ describe('buildMenuItems', () => {
 
   it('uses the batch menu for several nodes, counting them', () => {
     const items = buildMenuItems([note, folder, { ...note, id: 3 }]);
-    expect(items.map((item) => item.id)).toEqual(['move', 'tag', 'delete']);
+    expect(items.map((item) => item.id)).toEqual(['move', 'tag', 'export', 'delete']);
     expect(items[0].label).toContain('3');
-    expect(items[2].label).toContain('3');
+    expect(items[2].label).toBe('导出选中的 3 项…');
+    expect(items[3].label).toContain('3');
   });
 
   it('returns nothing for an empty selection', () => {

@@ -1,0 +1,111 @@
+/* In-app "import from folder or files" chooser shown before the native picker.
+   All colours come from the design tokens. */
+.import-picker-dialog {
+  width: min(420px, 92vw);
+  margin: auto;
+  padding: 0;
+  color: var(--color-text);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
+}
+
+.import-picker-dialog::backdrop {
+  background: var(--scrim);
+}
+
+.import-picker-body {
+  display: grid;
+  gap: 12px;
+  padding: 22px;
+}
+
+.import-picker-body header,
+.import-picker-body footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.import-picker-body footer {
+  justify-content: flex-end;
+}
+
+.import-picker-body h2,
+.import-picker-body p {
+  margin: 0;
+}
+
+.import-picker-body h2 {
+  font-size: 18px;
+}
+
+.import-picker-body header button {
+  border: 0;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 20px;
+  padding: 0 6px;
+  border-radius: 8px;
+}
+
+.import-picker-body header button:hover {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.import-picker-hint {
+  color: var(--color-text-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.import-picker-options {
+  display: grid;
+  gap: 8px;
+}
+
+.import-picker-option {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.import-picker-option:hover {
+  background: var(--color-surface-muted);
+  border-color: var(--color-border-strong);
+}
+
+.import-picker-option:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+
+.import-picker-option strong {
+  font-size: 14px;
+}
+
+.import-picker-option span {
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.import-picker-body footer button {
+  padding: 9px 16px;
+  border-radius: 8px;
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.import-picker-body footer button:hover {
+  background: var(--color-border);
+}

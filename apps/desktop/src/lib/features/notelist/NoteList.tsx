@@ -8,7 +8,8 @@ import type { NoteSummaryDto } from '../../ipc/bindings';
 import type { NotesStore } from '../../stores/notes';
 import { useStore } from '../../stores/externalStore';
 import { tagsApi } from '../tags/tagsApi';
-import { buildBatchMoveOptions } from '../explorer/batch';
+import { buildBatchMoveTree } from '../explorer/batch';
+import type { ExportScope } from '../export/transferFlow';
 import { buildCopyLink, buildMenuItems, menuNodeFromNote, type ContextActionId } from '../explorer/contextMenu';
 import { buildDeleteConfirm } from '../explorer/deleteConfirm';
 import { planReorder } from '../explorer/dnd';
@@ -21,9 +22,13 @@ import './NoteList.css';
 interface Props {
   store: NotesStore;
   onselect: (noteId: number) => void;
+  /** Import into a folder (`null` = the vault's default folder). */
+  onimport?: (parentId: number | null) => void | Promise<void>;
+  /** Export a note / selection / the whole library. */
+  onexport?: (scope: ExportScope) => void | Promise<void>;
 }
 
-export default function NoteList({ store, onselect }: Props) {
+export default function NoteList({ store, onselect, onimport, onexport }: Props) {
   useStore(store);
   const { askPrompt, askConfirmAt, dialog } = usePrompt();
   const viewport = useRef<HTMLDivElement>(null);
@@ -134,7 +139,7 @@ export default function NoteList({ store, onselect }: Props) {
 
   async function moveIds(ids: number[]) {
     const result = await askPrompt({ title: '移动' + subject(ids), label: '目标文件夹', confirmLabel: '移动',
-      options: buildBatchMoveOptions(store.tree, ids) });
+      tree: buildBatchMoveTree(store.tree, ids) });
     if (result === null) return;
     const target = parseMoveTarget(result);
     if (target === undefined) return;
@@ -216,6 +221,20 @@ export default function NoteList({ store, onselect }: Props) {
         startRename(note);
         break;
       case 'move': return moveIds(ids);
+      case 'import': {
+        await onimport?.(note.parent_id ?? null);
+        return;
+      }
+      case 'export': {
+        // A single note exports through the save dialog; several selected
+        // notes export each into the chosen directory.
+        if (ids.length > 1) {
+          await onexport?.({ kind: 'nodes', nodeIds: ids });
+        } else {
+          await onexport?.({ kind: 'note-file', nodeId: note.id, title: note.title });
+        }
+        return;
+      }
       case 'delete': return deleteIds(ids, anchor);
       case 'copy-link': {
         const link = buildCopyLink(menuNodeFromNote(note));

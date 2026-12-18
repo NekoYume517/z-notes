@@ -269,7 +269,7 @@ describe('editor context menu', () => {
     expect(h.surface.querySelector('table')).not.toBeNull();
   });
 
-  it('uses horizontal icon rows for headings, marks and lists, and labelled vertical rows for edit, block and insert', () => {
+  it('uses horizontal icon rows for edit, headings, marks, alignment and lists, and labelled vertical rows for block and insert', () => {
     const h = mountEditor(makeDoc(paragraph('hello')));
     pointAt(2);
     openMenuAt(h, 40, 40);
@@ -286,7 +286,7 @@ describe('editor context menu', () => {
       '插入',
     ]);
     expect(groups.map((group) => group.getAttribute('data-layout'))).toEqual([
-      'list',
+      'row',
       'row',
       'row',
       'row',
@@ -300,6 +300,7 @@ describe('editor context menu', () => {
 
     const rowGroups = groups.filter((group) => group.getAttribute('data-layout') === 'row');
     expect(rowGroups.map((group) => group.getAttribute('aria-label'))).toEqual([
+      '编辑',
       '标题',
       '文字样式',
       '对齐',
@@ -336,7 +337,6 @@ describe('editor context menu', () => {
 
     const listGroups = groups.filter((group) => group.getAttribute('data-layout') === 'list');
     expect(listGroups.map((group) => group.getAttribute('aria-label'))).toEqual([
-      '编辑',
       '块',
       '插入',
     ]);
@@ -346,7 +346,6 @@ describe('editor context menu', () => {
       Array.from(groupByLabel(label).querySelectorAll<HTMLElement>('.znote-context-menu-label')).map(
         (element) => element.textContent ?? '',
       );
-    expect(labelsOf('编辑')).toEqual(['复制', '剪切', '粘贴', '全选', '撤销', '重做']);
     expect(labelsOf('块')).toEqual(['代码块', '引用', '提示框', '折叠块']);
     expect(labelsOf('插入')).toEqual(['表格', '行内公式', '公式块', '分割线', '链接…', '附件']);
     for (const group of listGroups) {
@@ -357,16 +356,27 @@ describe('editor context menu', () => {
         expect(button.querySelector('.znote-context-menu-label')?.textContent).toBeTruthy();
       }
     }
+    // Edit is now an icon row like the other icon rows; its shortcuts show in the
+    // hover tooltip instead of inline kbd hints (the insert list still shows them).
+    const editGroup = groupByLabel('编辑');
+    expect(editGroup.querySelectorAll('.znote-context-menu-cell')).toHaveLength(6);
+    expect(Array.from(editGroup.querySelectorAll('[data-context-command]')).map((b) => b.getAttribute('data-context-command'))).toEqual(['copy', 'cut', 'paste', 'select-all', 'undo', 'redo']);
+    for (const button of Array.from(editGroup.querySelectorAll<HTMLButtonElement>('button'))) {
+      const clone = button.cloneNode(true) as HTMLButtonElement;
+      clone.querySelector('svg')?.remove();
+      expect(clone.textContent?.trim()).toBe('');
+      expect(button.querySelector('.znote-context-menu-label')).toBeNull();
+      expect(button.querySelector('kbd')).toBeNull();
+    }
+    expect(menu.querySelector('[data-context-command="copy"]')?.getAttribute('data-tooltip')).toBe(
+      '复制（Ctrl+C，请先选择内容）',
+    );
+    expect(menu.querySelector('[data-context-command="redo"]')?.getAttribute('data-tooltip')).toBe('重做（Ctrl+Shift+Z）');
+    expect(menu.querySelector('[data-context-command="bold"]')?.getAttribute('data-tooltip')).toBe('粗体（Ctrl+B）');
     const shortcutOf = (id: string): string | null =>
       menu
         .querySelector<HTMLElement>(`[data-context-command="${id}"] .znote-context-menu-shortcut`)
         ?.textContent ?? null;
-    expect(shortcutOf('copy')).toBe('Ctrl+C');
-    expect(shortcutOf('cut')).toBe('Ctrl+X');
-    expect(shortcutOf('paste')).toBe('Ctrl+V');
-    expect(shortcutOf('select-all')).toBe('Ctrl+A');
-    expect(shortcutOf('undo')).toBe('Ctrl+Z');
-    expect(shortcutOf('redo')).toBe('Ctrl+Shift+Z');
     expect(shortcutOf('link')).toBe('Ctrl+K');
     expect(menu.querySelector('[data-context-command="link"]')?.getAttribute('aria-label')).toBe(
       '链接…',
@@ -408,15 +418,21 @@ describe('editor context menu', () => {
     const menu = menuOf(h)!;
     expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
 
-    // Vertical items already show their label, so no bubble appears.
+    // Edit is now an icon row too: its bubble shows name + shortcut, including
+    // the disabled reason when the row is unavailable (copy/cut on a caret).
+    await hoverCommand(h, 'copy');
+    expect(activeCommand(menu)).toBe('copy');
+    let tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
+    expect(tip?.textContent).toBe('复制（Ctrl+C，请先选择内容）');
     await hoverCommand(h, 'undo');
     expect(activeCommand(menu)).toBe('undo');
-    expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
+    tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
+    expect(tip?.textContent).toBe('撤销（Ctrl+Z）');
 
     await hoverCommand(h, 'bold');
     expect(activeCommand(menu)).toBe('bold');
-    let tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
-    expect(tip?.textContent).toBe('粗体');
+    tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
+    expect(tip?.textContent).toBe('粗体（Ctrl+B）');
     expect(tip?.style.left).not.toBe('');
     expect(tip?.style.top).not.toBe('');
 
@@ -424,11 +440,23 @@ describe('editor context menu', () => {
     tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
     expect(tip?.textContent).toBe('标题 2');
 
+    // Vertical labelled rows already show their label, so no bubble appears.
+    await hoverCommand(h, 'codeblock');
+    expect(activeCommand(menu)).toBe('codeblock');
+    expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
+
     // Keyboard navigation inside the horizontal rows moves the highlight and shows the new name too.
+    await hoverCommand(h, 'bold');
     pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('strike');
+    expect(activeCommand(menu)).toBe('align-left');
     tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
-    expect(tip?.textContent).toBe('删除线');
+    expect(tip?.textContent).toBe('左对齐（Ctrl+Shift+L）');
+
+    await hoverCommand(h, 'bold');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('italic');
+    tip = h.target.querySelector<HTMLElement>('[role="tooltip"]');
+    expect(tip?.textContent).toBe('斜体（Ctrl+I）');
 
     flushSync(() => {
       menu.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
@@ -469,30 +497,32 @@ describe('editor context menu', () => {
 
     // Copy and cut are disabled for a collapsed caret; the first enabled row is paste.
     expect(activeCommand(menu)).toBe('paste');
-    // Edit rows are vertical: left/right stays on the same item.
+    // The edit group is one horizontal row: left/right walks and wraps over enabled cells.
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('select-all');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('undo');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('redo');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('重做（Ctrl+Shift+Z）');
     pressMenuKey(menu, 'ArrowRight');
     expect(activeCommand(menu)).toBe('paste');
-    pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('select-all');
-    pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('undo');
-    pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('redo');
-    pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('paragraph');
-    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('正文');
-    pressMenuKey(menu, 'ArrowRight');
-    expect(activeCommand(menu)).toBe('h1');
-    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('标题 1');
-    // Dropping from the heading row keeps the column in the mark row.
-    pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('italic');
-    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('斜体');
     pressMenuKey(menu, 'ArrowLeft');
-    expect(activeCommand(menu)).toBe('bold');
+    expect(activeCommand(menu)).toBe('redo');
+    // Down from column 5 (redo) lands on column 5 of the heading row (h6? see below).
     pressMenuKey(menu, 'ArrowDown');
-    expect(activeCommand(menu)).toBe('align-left');
-    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('左对齐');
+    expect(activeCommand(menu)).toBe('h5');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('标题 5');
+    pressMenuKey(menu, 'ArrowLeft');
+    expect(activeCommand(menu)).toBe('h4');
+    // Down from column 4 (h4) clamps into the mark row (code).
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('code');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('行内代码');
+    // Down from column 4 clamps to the 3-cell alignment row (right).
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('align-right');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('右对齐（Ctrl+Shift+R）');
     // Leaving the horizontal row for a block-list item hides the tooltip bubble.
     pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('codeblock');
@@ -519,11 +549,18 @@ describe('editor context menu', () => {
     pointAt(2);
     openMenuAt(h, 40, 40);
     let menu = menuOf(h)!;
-    pressMenuKey(menu, 'ArrowDown'); // select-all
-    pressMenuKey(menu, 'ArrowDown'); // undo
-    pressMenuKey(menu, 'ArrowDown'); // redo
-    pressMenuKey(menu, 'ArrowDown'); // paragraph
-    pressMenuKey(menu, 'ArrowRight'); // h1
+    // Start on paste (first enabled edit row cell); two cells left is copy (disabled),
+    // so go down to the heading row where h4 is enabled, then left to h1.
+    expect(activeCommand(menu)).toBe('paste');
+    pressMenuKey(menu, 'ArrowLeft');
+    expect(activeCommand(menu)).toBe('redo');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('h5');
+    pressMenuKey(menu, 'ArrowLeft');
+    pressMenuKey(menu, 'ArrowLeft');
+    pressMenuKey(menu, 'ArrowLeft');
+    pressMenuKey(menu, 'ArrowLeft');
+    expect(activeCommand(menu)).toBe('h1');
     pressMenuKey(menu, 'Enter');
     expect(menuOf(h)).toBeNull();
     expect(h.surface.querySelector('h1')?.textContent).toBe('hello');
@@ -532,11 +569,13 @@ describe('editor context menu', () => {
     pointAt(2);
     openMenuAt(h2, 40, 40);
     menu = menuOf(h2)!;
+    pressMenuKey(menu, 'ArrowLeft');
     pressMenuKey(menu, 'ArrowDown');
-    pressMenuKey(menu, 'ArrowDown');
-    pressMenuKey(menu, 'ArrowDown');
-    pressMenuKey(menu, 'ArrowDown');
-    pressMenuKey(menu, 'ArrowRight');
+    pressMenuKey(menu, 'ArrowLeft');
+    pressMenuKey(menu, 'ArrowLeft');
+    pressMenuKey(menu, 'ArrowLeft');
+    pressMenuKey(menu, 'ArrowLeft');
+    expect(activeCommand(menu)).toBe('h1');
     pressMenuKey(menu, ' ');
     expect(menuOf(h2)).toBeNull();
     expect(h2.surface.querySelector('h1')?.textContent).toBe('world');
@@ -682,8 +721,8 @@ describe('editor context menu dismissal', () => {
     const menus = h.target.querySelectorAll<HTMLElement>('.znote-context-menu');
     expect(menus).toHaveLength(1);
     expect(menus[0].style.left).toBe('120px');
-    // Clamped by the taller fallback height (700px) inside the 768px jsdom viewport.
-    expect(menus[0].style.top).toBe('64px');
+    // The 602px fallback height leaves enough room for 140px in the 768px jsdom viewport.
+    expect(menus[0].style.top).toBe('140px');
     expect(menus[0]).not.toBe(first);
   });
 });
@@ -781,7 +820,7 @@ describe('editor context menu table commands', () => {
     expect(h.target.querySelector('[data-table-toolbar]')).toBeNull();
   });
 
-  it('shows the 3×3 alignment grid inside a table and applies an option', async () => {
+  it('shows the six-button alignment row inside a table and applies each axis independently', async () => {
     const before = paragraph('before');
     const table = tableNode();
     const doc = makeDoc(before, table);
@@ -793,34 +832,133 @@ describe('editor context menu table commands', () => {
     pointAt(cellPos);
     openMenuAt(h, 80, 90);
     const menu = menuOf(h)!;
-    const grid = menu.querySelector<HTMLElement>('[data-layout="grid"]')!;
-    expect(grid).not.toBeNull();
-    expect(grid.getAttribute('aria-label')).toBe('表格对齐');
-    const buttons = Array.from(grid.querySelectorAll<HTMLButtonElement>('[data-context-command]'));
+    // No 3×3 grid any more: one horizontal strip of six icon buttons.
+    expect(menu.querySelector('[data-layout="grid"]')).toBeNull();
+    const row = Array.from(menu.querySelectorAll<HTMLElement>('[role="group"]')).find(
+      (group) => group.getAttribute('aria-label') === '表格对齐',
+    )!;
+    expect(row).not.toBeNull();
+    expect(row.getAttribute('data-layout')).toBe('row');
+    const buttons = Array.from(row.querySelectorAll<HTMLButtonElement>('[data-context-command]'));
     expect(buttons.map((button) => button.getAttribute('data-context-command'))).toEqual([
-      'table-align-left-top',
-      'table-align-center-top',
-      'table-align-right-top',
-      'table-align-left-middle',
-      'table-align-center-middle',
-      'table-align-right-middle',
-      'table-align-left-bottom',
-      'table-align-center-bottom',
-      'table-align-right-bottom',
+      'align-left',
+      'align-center',
+      'align-right',
+      'valign-top',
+      'valign-middle',
+      'valign-bottom',
     ]);
     expect(buttons.every((button) => button.getAttribute('role') === 'menuitemcheckbox')).toBe(true);
+    expect(buttons.every((button) => button.querySelector('svg') !== null)).toBe(true);
+    // A default cell is left-aligned and middle-aligned: one checked button per axis.
     expect(
       buttons
         .filter((button) => button.getAttribute('aria-checked') === 'true')
         .map((button) => button.getAttribute('data-context-command')),
-    ).toEqual(['table-align-left-middle']);
-    await hoverCommand(h, 'table-align-center-top');
-    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('表格中上对齐');
-    clickCommand(h, 'table-align-center-top');
+    ).toEqual(['align-left', 'valign-middle']);
+    await hoverCommand(h, 'align-center');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('表格居中（Ctrl+Shift+E）');
+    // Horizontal button: sets text-align only, vertical alignment stays default (middle).
+    clickCommand(h, 'align-center');
     expect(menuOf(h)).toBeNull();
     const td = h.surface.querySelector('td')!;
     expect(td.getAttribute('style') ?? '').toContain('text-align: center');
-    expect(td.getAttribute('style') ?? '').toContain('vertical-align: top');
+    expect(td.getAttribute('style') ?? '').not.toContain('vertical-align');
+    // Reopen on the same cell: the horizontal check moved, the vertical one did not.
+    pointAt(cellPos);
+    openMenuAt(h, 80, 90);
+    const reopened = menuOf(h)!;
+    const checked = (menuEl: HTMLElement): string[] => {
+      const alignRow = Array.from(menuEl.querySelectorAll<HTMLElement>('[role="group"]')).find(
+        (group) => group.getAttribute('aria-label') === '表格对齐',
+      )!;
+      return Array.from(
+        alignRow.querySelectorAll<HTMLButtonElement>('[aria-checked="true"]'),
+      ).map((button) => button.getAttribute('data-context-command') ?? '');
+    };
+    expect(checked(reopened)).toEqual(['align-center', 'valign-middle']);
+    await hoverCommand(h, 'valign-top');
+    expect(h.target.querySelector('[role="tooltip"]')?.textContent).toBe('表格顶部对齐（Ctrl+Alt+Shift+T）');
+    // Vertical button: sets vertical-align only, keeping the horizontal alignment.
+    clickCommand(h, 'valign-top');
+    expect(menuOf(h)).toBeNull();
+    const tdAfter = h.surface.querySelector('td')!;
+    expect(tdAfter.getAttribute('style') ?? '').toContain('text-align: center');
+    expect(tdAfter.getAttribute('style') ?? '').toContain('vertical-align: top');
+    // Reopen again: now center + top are checked.
+    pointAt(cellPos);
+    openMenuAt(h, 80, 90);
+    expect(checked(menuOf(h)!)).toEqual(['align-center', 'valign-top']);
+    clickCommand(h, 'valign-bottom');
+    const tdBottom = h.surface.querySelector('td')!;
+    expect(tdBottom.getAttribute('style') ?? '').toContain('text-align: center');
+    expect(tdBottom.getAttribute('style') ?? '').toContain('vertical-align: bottom');
+  });
+
+  it('walks the six-button alignment row with the arrow keys inside a table', () => {
+    const before = paragraph('before');
+    const table = tableNode();
+    const doc = makeDoc(before, table);
+    const h = mountEditor(doc);
+    const cellPos = cellTextPosition(before.nodeSize, table, 1, 0);
+    h.instance.selectRange!(cellPos, cellPos);
+    flushSync();
+    pointAt(cellPos);
+    openMenuAt(h, 80, 90);
+    const menu = menuOf(h)!;
+    const tip = (): string | null | undefined =>
+      h.target.querySelector('[role="tooltip"]')?.textContent;
+    // First enabled item is the first table command; move to column 1 of the table row,
+    // then drop into the alignment row at the same column (centre).
+    expect(activeCommand(menu)).toBe('insert-row-above');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('insert-row-below');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('align-center');
+    expect(tip()).toBe('表格居中（Ctrl+Shift+E）');
+    // Left walks the row (alignment row) to the first cell; the 6-button row wraps.
+    pressMenuKey(menu, 'ArrowLeft');
+    expect(activeCommand(menu)).toBe('align-left');
+    expect(tip()).toBe('表格左对齐（Ctrl+Shift+L）');
+    pressMenuKey(menu, 'ArrowLeft');
+    expect(activeCommand(menu)).toBe('valign-bottom');
+    expect(tip()).toBe('表格底部对齐（Ctrl+Alt+Shift+B）');
+    // Right walks across all six buttons and wraps back to the first.
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('align-left');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('align-center');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('align-right');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('valign-top');
+    expect(tip()).toBe('表格顶部对齐（Ctrl+Alt+Shift+T）');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('valign-middle');
+    expect(tip()).toBe('表格中部对齐（Ctrl+Alt+Shift+M）');
+    pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('valign-bottom');
+    // Up from the alignment row keeps the column in the 8-cell table row.
+    pressMenuKey(menu, 'ArrowUp');
+    expect(activeCommand(menu)).toBe('delete-row');
+    // Back down lands on the alignment row again (column clamped), then the
+    // edit row at the same column: redo, whose icon bubble shows the shortcut.
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('valign-bottom');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('redo');
+    expect(tip()).toBe('重做（Ctrl+Shift+Z）');
+    // Down keeps column 5 into the heading row (h5), then clamps to the
+    // mark row's last cell and into the vertical block list, which hides the bubble.
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('h5');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('code');
+    // In table mode the body alignment row is replaced; the next row is the
+    // vertical block list, whose rows hide the bubble.
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('codeblock');
+    expect(h.target.querySelector('[role="tooltip"]')).toBeNull();
   });
 
   it('omits the table group outside a table', () => {
@@ -904,16 +1042,25 @@ describe('editor context menu clipboard commands', () => {
     pointAt(2);
     openMenuAt(h, 40, 40);
     const menu = menuOf(h)!;
-    const labels = Array.from(
-      menu.querySelectorAll<HTMLElement>('[role="group"][aria-label="编辑"] .znote-context-menu-label'),
-    ).map((el) => el.textContent);
-    expect(labels).toEqual(['复制', '剪切', '粘贴', '全选', '撤销', '重做']);
+    const editGroup = menu.querySelector<HTMLElement>('[role="group"][aria-label="编辑"]')!;
+    // Edit is a horizontal icon row: no inline labels, shortcuts live in the tooltip.
+    expect(editGroup.getAttribute('data-layout')).toBe('row');
+    expect(editGroup.querySelectorAll('.znote-context-menu-label')).toHaveLength(0);
+    expect(
+      Array.from(editGroup.querySelectorAll('[data-context-command]')).map((el) =>
+        el.getAttribute('data-context-command'),
+      ),
+    ).toEqual(['copy', 'cut', 'paste', 'select-all', 'undo', 'redo']);
     const button = (id: string) =>
       menu.querySelector<HTMLButtonElement>(`[data-context-command="${id}"]`)!;
+    expect(button('copy').getAttribute('aria-label')).toBe('复制');
     expect(button('copy').disabled).toBe(true);
     expect(button('cut').disabled).toBe(true);
     expect(button('copy').getAttribute('title')).toContain('请先选择内容');
     expect(button('cut').getAttribute('title')).toContain('请先选择内容');
+    expect(button('copy').getAttribute('data-tooltip')).toBe('复制（Ctrl+C，请先选择内容）');
+    expect(button('paste').getAttribute('data-tooltip')).toBe('粘贴（Ctrl+V）');
+    expect(button('redo').getAttribute('data-tooltip')).toBe('重做（Ctrl+Shift+Z）');
     expect(button('paste').disabled).toBe(false);
     expect(button('select-all').disabled).toBe(false);
     expect(button('copy').querySelector('svg')).not.toBeNull();

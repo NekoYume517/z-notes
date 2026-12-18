@@ -1,0 +1,150 @@
+/* Folder-tree control inside the prompt Dialog ("移动到"): a scrollable list
+   of indented folder rows. Every colour/duration comes from the design tokens
+   so light and dark themes stay in sync. */
+.dialog-tree-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dialog-tree-caption {
+  color: var(--color-text-muted);
+  font-size: 13px;
+}
+
+.dialog-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-height: min(280px, 40dvh);
+  overflow-y: auto;
+  padding: 4px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-strong) transparent;
+}
+
+.dialog-tree-empty {
+  margin: 0;
+  padding: var(--space-3) var(--space-2);
+  color: var(--color-text-muted);
+  text-align: center;
+  font-size: 13px;
+}
+
+.dialog-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  min-height: 32px;
+  border-radius: 8px;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.dialog-tree-row:hover {
+  background: var(--color-surface-muted);
+}
+
+.dialog-tree-row.selected {
+  background: var(--color-accent-soft);
+}
+
+.dialog-tree-row.selected:hover {
+  background: var(--color-accent-soft);
+}
+
+.dialog-tree-toggle,
+.dialog-tree-toggle-spacer {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 24px;
+}
+
+.dialog-tree-toggle {
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-subtle);
+  cursor: pointer;
+}
+
+.dialog-tree-toggle:hover {
+  background: var(--color-border);
+}
+
+.dialog-tree-toggle svg {
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+
+.dialog-tree-toggle[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+
+.dialog-tree-option {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 var(--space-2) 0 2px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dialog-tree-option:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: -2px;
+}
+
+.dialog-tree-option svg {
+  flex: none;
+  color: var(--color-text-muted);
+}
+
+.dialog-tree-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialog-tree-row.selected .dialog-tree-option {
+  color: var(--color-accent);
+}
+
+.dialog-tree-row.selected .dialog-tree-option svg {
+  color: var(--color-accent);
+}
+
+.dialog-tree-check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dialog-tree-row,
+  .dialog-tree-toggle svg {
+    transition: none;
+  }
+}

@@ -4,9 +4,34 @@
  * Controlled by the editor session; the bar only renders inputs, the match
  * counter and action buttons. Enter / Shift+Enter step through matches, Esc
  * closes, and the replace row appears in replace mode.
+ *
+ * The grip at the left of the first row drags the bar anywhere within the
+ * viewport (clamped so the whole bar stays visible); double-clicking the grip
+ * resets it to the default top-right position. The position is local to the
+ * mounted bar, so closing and reopening starts from the default spot.
  */
-import { useEffect, useRef, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import Glyph from '../../design/Glyph';
+
+/** Fallback bar box when layout is unavailable (detached / jsdom). */
+const FALLBACK_WIDTH = 430;
+const FALLBACK_HEIGHT = 80;
+/** Minimum gap between the bar and the viewport edges, in CSS pixels. */
+const EDGE_MARGIN = 8;
+
+interface BarPosition {
+  left: number;
+  top: number;
+}
+
+function clampPosition(left: number, top: number, width: number, height: number): BarPosition {
+  const maxLeft = Math.max(EDGE_MARGIN, window.innerWidth - width - EDGE_MARGIN);
+  const maxTop = Math.max(EDGE_MARGIN, window.innerHeight - height - EDGE_MARGIN);
+  return {
+    left: Math.round(Math.min(maxLeft, Math.max(EDGE_MARGIN, left))),
+    top: Math.round(Math.min(maxTop, Math.max(EDGE_MARGIN, top))),
+  };
+}
 
 export interface FindReplaceBarProps {
   mode: 'find' | 'replace';
@@ -49,6 +74,104 @@ export default function FindReplaceBar({
 }: FindReplaceBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const replaceRef = useRef<HTMLInputElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<BarPosition | null>(null);
+  const [moving, setMoving] = useState(false);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originLeft: number;
+    originTop: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const stopDragListenersRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => stopDragListenersRef.current?.(), []);
+
+  function stopDrag(options: { keepPosition?: boolean } = {}): void {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    stopDragListenersRef.current?.();
+    stopDragListenersRef.current = null;
+    if (!options.keepPosition) setMoving(false);
+  }
+
+  function onHandlePointerDown(event: ReactPointerEvent<HTMLButtonElement>): void {
+    if (event.button !== 0) return;
+    // Keep focus in the find input and never let the press reach the editor.
+    event.preventDefault();
+    event.stopPropagation();
+    const bar = barRef.current;
+    if (!bar) return;
+    const rect = bar.getBoundingClientRect();
+    const width = rect.width > 0 ? rect.width : Math.min(FALLBACK_WIDTH, window.innerWidth - 24);
+    const height = rect.height > 0 ? rect.height : FALLBACK_HEIGHT;
+    // Current position: remembered drag position, else the laid-out rect, else
+    // the CSS default (top 64px, right 28px) for zero rects in tests.
+    const originLeft = position
+      ? position.left
+      : rect.left !== 0 || rect.top !== 0
+        ? rect.left
+        : window.innerWidth - 28 - width;
+    const originTop = position
+      ? position.top
+      : rect.left !== 0 || rect.top !== 0
+        ? rect.top
+        : 64;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originLeft,
+      originTop,
+      width,
+      height,
+    };
+    setMoving(true);
+    if (typeof event.currentTarget.setPointerCapture === 'function') {
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Best-effort pointer capture (synthetic events / unsupported host).
+      }
+    }
+    const onMove = (moveEvent: PointerEvent): void => {
+      const drag = dragRef.current;
+      if (!drag || moveEvent.pointerId !== drag.pointerId) return;
+      moveEvent.preventDefault?.();
+      setPosition(
+        clampPosition(
+          drag.originLeft + moveEvent.clientX - drag.startX,
+          drag.originTop + moveEvent.clientY - drag.startY,
+          drag.width,
+          drag.height,
+        ),
+      );
+    };
+    const onEnd = (endEvent: PointerEvent): void => {
+      const drag = dragRef.current;
+      if (!drag || endEvent.pointerId !== drag.pointerId) return;
+      stopDrag();
+    };
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onEnd, true);
+    window.addEventListener('pointercancel', onEnd, true);
+    window.addEventListener('lostpointercapture', onEnd, true);
+    stopDragListenersRef.current = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onEnd, true);
+      window.removeEventListener('pointercancel', onEnd, true);
+      window.removeEventListener('lostpointercapture', onEnd, true);
+    };
+  }
+
+  function onHandleDoubleClick(): void {
+    stopDrag();
+    setPosition(null);
+  }
 
   useEffect(() => {
     const input = mode === 'replace' && query.length > 0 ? replaceRef.current : inputRef.current;
@@ -96,10 +219,17 @@ export default function FindReplaceBar({
   const counter = query.length === 0 ? '' : total === 0 ? '无匹配' : `${activeIndex + 1}/${total}`;
   return (
     <div
-      className={'znote-find-bar' + (mode === 'replace' ? ' with-replace' : '')}
+      ref={barRef}
+      className={
+        'znote-find-bar' +
+        (mode === 'replace' ? ' with-replace' : '') +
+        (position ? ' moved' : '') +
+        (moving ? ' moving' : '')
+      }
       role="search"
       aria-label="查找与替换"
       data-mode={mode}
+      style={position ? { left: position.left, top: position.top, right: 'auto' } : undefined}
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
           event.preventDefault();
@@ -109,6 +239,16 @@ export default function FindReplaceBar({
       }}
     >
       <div className="znote-find-row">
+        <button
+          type="button"
+          className="znote-find-handle"
+          aria-label="拖动查找栏"
+          title="拖动移动查找栏，双击复位"
+          onPointerDown={onHandlePointerDown}
+          onDoubleClick={onHandleDoubleClick}
+        >
+          <Glyph name="grip" size={14} />
+        </button>
         <span className="znote-find-icon" aria-hidden="true">
           <Glyph name="search" size={15} />
         </span>

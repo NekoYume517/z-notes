@@ -19,7 +19,8 @@ use tempfile::tempdir;
 
 use znotes_core::db::{self, open_db};
 use znotes_core::export::{
-    export_tree, export_tree_with_cancel, validate_export_destination, ExportError,
+    export_node_with_cancel, export_note_file_with_cancel, export_tree, export_tree_with_cancel,
+    validate_export_destination, ExportError, ExportMode,
 };
 use znotes_core::import::import_tree;
 
@@ -593,4 +594,92 @@ fn export_allows_destination_outside_vault() {
     assert!(dest.join("0000-note.md").is_file());
     // The vault itself was not touched.
     assert!(vault.path().join(".znotes").is_dir());
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Single-node / subtree export                                                */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn export_folder_into_a_fresh_subfolder() {
+    let assets = tempdir().unwrap();
+    let (asset, size) = make_asset(assets.path());
+    let conn = mem_db();
+    let sample = build_sample(&conn, &asset, size);
+    let dest = tempdir().unwrap();
+
+    let (stats, out_dir) = export_node_with_cancel(
+        &conn,
+        sample.folder,
+        dest.path(),
+        ExportMode::Subfolder,
+        |_, _| true,
+    )
+    .unwrap();
+    assert_eq!(out_dir, dest.path().join("项目导出"));
+    // The chosen folder subtree: 项目, 架构, 周报 — not the unrelated 欢迎 note.
+    assert_eq!(stats.nodes, 3);
+    assert_eq!(stats.folders, 1);
+    assert_eq!(stats.notes, 2);
+    assert_eq!(stats.files, 3);
+    assert_eq!(stats.assets, 1);
+    assert!(out_dir.join("0000-项目").join("_index.md").is_file());
+    assert!(out_dir.join("0000-项目").join("0000-架构.md").is_file());
+    assert!(out_dir.join("0000-项目").join("assets").join("pic.png").is_file());
+    assert!(!out_dir.join("0000-项目").join("0001-欢迎.md").exists());
+}
+
+#[test]
+fn export_same_folder_twice_never_overwrites() {
+    let conn = mem_db();
+    let folder = insert_node(&conn, None, "folder", "项目", 0);
+    let dest = tempdir().unwrap();
+
+    let (_, first) = export_node_with_cancel(&conn, folder, dest.path(), ExportMode::Subfolder, |_, _| true).unwrap();
+    let (_, second) = export_node_with_cancel(&conn, folder, dest.path(), ExportMode::Subfolder, |_, _| true).unwrap();
+    assert_eq!(first, dest.path().join("项目导出"));
+    assert_eq!(second, dest.path().join("项目导出 (2)"));
+    assert!(first.is_dir() && second.is_dir());
+}
+
+#[test]
+fn export_single_note_to_an_exact_file_and_assets() {
+    let assets = tempdir().unwrap();
+    let (asset, size) = make_asset(assets.path());
+    let conn = mem_db();
+    let sample = build_sample(&conn, &asset, size);
+    let dest = tempdir().unwrap();
+    let target = dest.path().join("周报导出.md");
+
+    let stats = export_note_file_with_cancel(&conn, sample.weekly, &target, |_, _| true).unwrap();
+    assert_eq!(stats.nodes, 1);
+    assert_eq!(stats.notes, 1);
+    assert_eq!(stats.files, 1);
+    assert_eq!(stats.assets, 1);
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(text.contains("title: 周报"));
+    assert!(target.parent().unwrap().join("assets").join("pic.png").is_file());
+    // Only that one note is exported.
+    assert!(!dest.path().join("架构导出.md").exists());
+}
+
+#[test]
+fn export_node_rejects_a_missing_or_deleted_node() {
+    let conn = mem_db();
+    let dest = tempdir().unwrap();
+    let err = export_node_with_cancel(&conn, 999, dest.path(), ExportMode::Subfolder, |_, _| true).unwrap_err();
+    assert!(matches!(err, ExportError::NodeNotFound(999)), "{err:?}");
+}
+
+#[test]
+fn export_node_direct_mode_writes_into_the_destination() {
+    let conn = mem_db();
+    let note = insert_node(&conn, None, "page", "欢迎", 1);
+    insert_block(&conn, note, 0, "正文");
+    let dest = tempdir().unwrap();
+    let (stats, out_dir) = export_node_with_cancel(&conn, note, dest.path(), ExportMode::Direct, |_, _| true).unwrap();
+    assert_eq!(out_dir, dest.path());
+    assert_eq!(stats.nodes, 1);
+    assert!(dest.path().join("0001-欢迎.md").is_file());
 }

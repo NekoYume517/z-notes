@@ -35,6 +35,8 @@ import {
   tagCompletionTransaction,
   type TagCompletionController,
 } from './tagPlugin';
+// tagPlugin reuses linkPlugin's shared debounce constant (not re-exported).
+import { DEFAULT_DEBOUNCE_MS } from './linkPlugin';
 import { editorSchema } from './schema';
 
 /* -------------------------------------------------------------------------- */
@@ -314,19 +316,47 @@ describe('Editor # completion', () => {
       target.remove();
     });
 
+    // Wait for BOTH lazy plugins (link + tag). Each dynamic import resolves
+    // independently and reconfigures the editor's plugin list; ProseMirror
+    // destroys and re-creates every plugin view on a reconfigure, and a view's
+    // `destroy()` clears its pending debounce timer. If the link import lands
+    // after we type `#`, it would wipe the tag plugin's scheduled request and
+    // the popup would never open (full-suite only race). Waiting for both
+    // ready markers first means no reconfigure can happen afterwards.
     await vi.waitFor(
-      () => expect(target.querySelector('[data-tagready="true"]')).not.toBeNull(),
-      { timeout: 15000 },
+      () => {
+        expect(target.querySelector('[data-tagready="true"]')).not.toBeNull();
+        expect(target.querySelector('[data-linkready="true"]')).not.toBeNull();
+      },
+      { timeout: 30000 },
     );
 
-    (instance as unknown as { insertPlainText: (text: string) => void }).insertPlainText('#');
+    // Deterministic completion. The plugin debounces the catalogue request by
+    // `DEFAULT_DEBOUNCE_MS`, then resolves `listTags` on a microtask and
+    // dispatches the candidates into the editor, after which React renders the
+    // popup. Racing a wall-clock `vi.waitFor` against that timer flaked under
+    // full-suite load, so fake timers must be installed *before* the insert (so
+    // the plugin's debounce timer is fake), then we advance it and flush the
+    // microtask + React render ourselves — the assertion never waits on real
+    // time. `finally` restores real timers even if the advance throws.
+    vi.useFakeTimers();
+    try {
+      (instance as unknown as { insertPlainText: (text: string) => void }).insertPlainText('#');
+      flushSync();
+      await vi.advanceTimersByTimeAsync(DEFAULT_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+    } finally {
+      vi.useRealTimers();
+    }
     flushSync();
 
     await vi.waitFor(() => {
       const options = Array.from(target.querySelectorAll('[data-tag-path]'));
       expect(options.length).toBe(3);
       expect(options[0]?.textContent).toContain('work');
-    }, { timeout: 15000 });
+    }, { timeout: 2000 });
 
     const surface = target.querySelector<HTMLElement>('.ProseMirror');
     expect(surface).not.toBeNull();
@@ -341,5 +371,5 @@ describe('Editor # completion', () => {
     expect(surface!.textContent).toContain('#work ');
     expect(target.querySelector('.znote-tag-menu')).toBeNull();
     expect(listTags).toHaveBeenCalledWith('/vault.db');
-  }, 30000);
+  }, 60000);
 });

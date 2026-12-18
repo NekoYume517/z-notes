@@ -1,6 +1,8 @@
 import { Fragment, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { isHexColor, isPromptValuesSubmittable, promptKeyAction, type ResolvedPromptConfig } from './promptDialog';
+import DialogTree from './DialogTree';
 import './Dialog.css';
+import './DialogTree.css';
 
 interface Props {
   config: ResolvedPromptConfig;
@@ -89,6 +91,21 @@ export default function Dialog({ config, onconfirm, oncancel }: Props) {
       event.preventDefault();
       return;
     }
+    // Enter on a tree row picks it and submits in one go: a keyboard user tabs
+    // into the tree, arrows to a folder and presses Enter. (Left to the native
+    // button it would only re-pick the row without ever confirming.)
+    if (event.target instanceof HTMLElement) {
+      const option = event.target.closest<HTMLElement>('.dialog-tree-option');
+      if (option && option.dataset.value !== undefined) {
+        event.preventDefault();
+        const next = option.dataset.value;
+        const nextValues = [next, ...values.slice(1)];
+        if (!isPromptValuesSubmittable(config, nextValues)) return;
+        update(0, next);
+        onconfirm(next, values.slice(1));
+        return;
+      }
+    }
     if (event.target instanceof HTMLButtonElement || event.target instanceof HTMLSelectElement) return;
     event.preventDefault();
     submit();
@@ -133,6 +150,13 @@ export default function Dialog({ config, onconfirm, oncancel }: Props) {
                 自定义
               </label>
             </fieldset>
+          ) : config.control === 'tree' ? (
+            <DialogTree
+              label={config.label}
+              nodes={config.tree ?? []}
+              value={values[0]}
+              onPick={(next) => update(0, next)}
+            />
           ) : (
             <>
               {config.label && <label htmlFor={fieldId}>{config.label}</label>}

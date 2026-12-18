@@ -5,10 +5,11 @@ import { useStore } from '../../stores/externalStore';
 import './ExplorerTree.css';
 import type { TreeEntryDto } from '../../ipc/bindings';
 import type { NotesStore } from '../../stores/notes';
-import { buildBatchMoveOptions, dropNestedIds } from './batch';
+import { buildBatchMoveTree, dropNestedIds } from './batch';
 import { readBrowseMode, writeBrowseMode } from './browseMode';
 import { buildMenuItems, buildBlankMenuItems, menuNodeFromEntry } from './contextMenu';
 import { buildDeleteConfirm } from './deleteConfirm';
+import type { ExportScope } from '../export/transferFlow';
 import { MARQUEE_THRESHOLD, marqueeSelection, rectBetween, rectsIntersect } from './multiSelect';
 import ExplorerEmpty from './ExplorerEmpty';
 import ExplorerHeader from './ExplorerHeader';
@@ -39,6 +40,10 @@ interface Props {
   onselectnote?: (noteId: number) => void;
   /** Called after a mutation, so hosts can drop derived caches. */
   onmutate?: () => void;
+  /** Import into a folder (`null` = the vault's default folder). */
+  onimport?: (parentId: number | null) => void | Promise<void>;
+  /** Export a folder subtree / notes / the whole library. */
+  onexport?: (scope: ExportScope) => void | Promise<void>;
 }
 
 function createTree(refresh: () => void) {
@@ -192,7 +197,7 @@ function createTree(refresh: () => void) {
   }
 
   function render(
-    { store, onfolder, oncreate, onselectnote, onmutate }: Props,
+    { store, onfolder, oncreate, onselectnote, onmutate, onimport, onexport }: Props,
     { askPrompt, askConfirmAt, dialog }: ReturnType<typeof usePrompt>,
   ) {
     currentStore = store;
@@ -259,7 +264,9 @@ function createTree(refresh: () => void) {
     const menuNodes = menu && !menu.blank
       ? store.tree.filter((e) => menu!.ids.includes(e.node.id)).map(menuNodeFromEntry)
       : [];
-    const menuItems = menu?.blank ? buildBlankMenuItems() : buildMenuItems(menuNodes);
+    const menuItems = menu?.blank
+      ? buildBlankMenuItems({ currentFolder: browseMode === 'directory' && currentDir !== null })
+      : buildMenuItems(menuNodes);
     const dragIds = drag.getDraggingIds();
     const dragRoots = drag.getDragRoots();
     const dragOver = drag.getDragOver();
@@ -652,7 +659,7 @@ function createTree(refresh: () => void) {
           title: moving.length === 1 ? `移动「${titleOf(moving[0])}」` : `移动选中的 ${moving.length} 项`,
           label: '目标文件夹',
           confirmLabel: '移动',
-          options: buildBatchMoveOptions(store.tree, moving),
+          tree: buildBatchMoveTree(store.tree, moving),
         }),
       askTag: (noteIds) =>
         askPrompt({
@@ -661,6 +668,12 @@ function createTree(refresh: () => void) {
           confirmLabel: '添加',
           placeholder: '例如 项目/计划',
         }),
+      askImport: async (parentId) => {
+        if (onimport) await onimport(parentId);
+      },
+      runExport: async (scope) => {
+        if (onexport) await onexport(scope);
+      },
       getSelection: () => selection,
       setSelection: (next) => {
         selection = next;

@@ -3,6 +3,7 @@ import type { TreeEntryDto } from '../../ipc/bindings';
 import type { NotesStore } from '../../stores/notes';
 import { tagsApi } from '../tags/tagsApi';
 import { buildCopyLink, menuNodeFromEntry, type ContextActionId } from './contextMenu';
+import type { ExportScope } from '../export/transferFlow';
 import { parseMoveTarget } from '../../components/promptDialog';
 import { dropNestedIds, noteIdsFrom, selectedEntries } from './batch';
 import { applyClick, clearSelection, selectOnly, selectedInOrder, type SelectionState } from './selection';
@@ -27,6 +28,14 @@ export interface ExplorerActionsHost {
   askDeleteConfirm: (input: DeleteConfirmInput, point: ConfirmPoint) => Promise<boolean>;
   askMove: (moving: number[]) => Promise<string | null>;
   askTag: (noteIds: number[]) => Promise<string | null>;
+  /**
+   * Import into `parentId` (`null` = the vault's default folder). The host
+   * opens the in-app folder/files chooser + native picker, runs the backend
+   * import, and makes the first imported item visible.
+   */
+  askImport?: (parentId: number | null) => Promise<void>;
+  /** Export a folder subtree / notes / the whole library. */
+  runExport?: (scope: ExportScope) => Promise<void>;
   getSelection: () => SelectionState;
   setSelection: (selection: SelectionState) => void;
   getEditingId: () => number | null;
@@ -328,6 +337,21 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     return host.getBrowseMode() === 'directory' ? host.getCurrentDir() : null;
   }
 
+  /**
+   * Blank-space import target: the current folder in file-manager mode (when
+   * inside one), otherwise the vault's 默认 folder (`null` lets the host/backend
+   * resolve 默认). Never derived from the selected row.
+   */
+  function blankImportTarget(): number | null {
+    const folder = blankFolderTarget();
+    return folder ?? findDefaultFolder(store.tree)?.id ?? null;
+  }
+
+  /** Blank-space "export current folder": only when directory mode is inside a folder. */
+  function blankExportFolderTarget(): number | null {
+    return host.getBrowseMode() === 'directory' ? host.getCurrentDir() : null;
+  }
+
   async function handleMenuAction(action: ContextActionId): Promise<void> {
     const menu = host.getMenu();
     const ids = menu?.ids ?? [];
@@ -342,6 +366,14 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
         refresh();
       } else if (action === 'new-folder') {
         await newFolderIn(blankFolderTarget());
+      } else if (action === 'import') {
+        await host.askImport?.(blankImportTarget());
+      } else if (action === 'export-library') {
+        await host.runExport?.({ kind: 'library' });
+      } else if (action === 'export-folder') {
+        if (blankExportFolderTarget() !== null) {
+          await host.runExport?.({ kind: 'folder', nodeId: blankExportFolderTarget()! });
+        }
       }
       return;
     }
@@ -350,6 +382,26 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     }
     const entry = store.tree.find((row) => row.node.id === ids[0]);
     if (!entry) {
+      return;
+    }
+    if (action === 'import') {
+      // Folder rows import into themselves; a note row imports next to it.
+      const target =
+        entry.node.node_type === 'folder'
+          ? entry.node.id
+          : (entry.node.parent_id ?? host.getParentId());
+      await host.askImport?.(target);
+      return;
+    }
+    if (action === 'export') {
+      if (ids.length > 1) {
+        const roots = dropNestedIds(store.tree, ids);
+        await host.runExport?.({ kind: 'nodes', nodeIds: roots });
+      } else if (entry.node.node_type === 'folder') {
+        await host.runExport?.({ kind: 'folder', nodeId: entry.node.id });
+      } else {
+        await host.runExport?.({ kind: 'note-file', nodeId: entry.node.id, title: entry.node.title });
+      }
       return;
     }
     const newTarget =

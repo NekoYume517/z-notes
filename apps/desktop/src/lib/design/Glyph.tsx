@@ -10,7 +10,7 @@ export default function Glyph({ name, size = 18 }: { name: IconName; size?: numb
       {definition.paths.map(path => <path key={path} d={path} />)}
       {texts.map((run, index) => (
         <text key={`${run.text}-${index}`} x={run.x} y={run.y} fontSize={run.fontSize}
-          fontFamily={run.fontFamily ?? 'Arial, sans-serif'} fontWeight={run.fontWeight ?? 500}>
+          fontFamily={run.fontFamily ?? 'Arial, sans-serif'} fontWeight={run.fontWeight ?? 400}>
           {run.text}
         </text>
       ))}

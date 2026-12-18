@@ -84,6 +84,18 @@ function setInput(input: HTMLInputElement, value: string): void {
   });
 }
 
+function pointerEvent(type: string, x: number, y: number, pointerId = 1): PointerEvent {
+  const event = new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    clientX: x,
+    clientY: y,
+  });
+  Object.defineProperty(event, 'pointerId', { value: pointerId });
+  Object.defineProperty(event, 'button', { value: 0 });
+  return event as unknown as PointerEvent;
+}
+
 describe('findMatches (pure)', () => {
   it('finds every occurrence per textblock with accurate positions', () => {
     const doc = makeDoc('one two one', 'one');
@@ -182,5 +194,93 @@ describe('in-editor find / replace', () => {
     const close = h.target.querySelector<HTMLButtonElement>('.znote-find-close')!;
     flushSync(() => close.click());
     expect(h.target.querySelector('.znote-find-bar')).toBeNull();
+  });
+
+  it('drags the bar by its grip, clamps it inside the viewport and resets on double-click', () => {
+    const h = mountEditor();
+    h.surface.focus();
+    pressKey(h.surface, 'f', { ctrlKey: true });
+    const bar = h.target.querySelector<HTMLElement>('.znote-find-bar')!;
+    const handle = bar.querySelector<HTMLButtonElement>('.znote-find-handle')!;
+    expect(handle).not.toBeNull();
+    expect(handle.getAttribute('aria-label')).toBe('拖动查找栏');
+    expect(handle.getAttribute('title')).toBe('拖动移动查找栏，双击复位');
+    expect(handle.querySelector('svg path')?.getAttribute('d')).toBe(
+      'M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01',
+    );
+    // Default: no inline position, floating by the fixed CSS spot.
+    expect(bar.style.left).toBe('');
+    expect(bar.style.top).toBe('');
+    expect(bar.classList.contains('moved')).toBe(false);
+
+    // jsdom rects are zero; the bar falls back to the CSS default spot
+    // (top 64, right 28) with a 430px fallback width.
+    const startLeft = window.innerWidth - 28 - 430;
+    flushSync(() => handle.dispatchEvent(pointerEvent('pointerdown', 600, 70)));
+    expect(bar.classList.contains('moving')).toBe(true);
+    flushSync(() => window.dispatchEvent(pointerEvent('pointermove', 500, 200)));
+    expect(bar.style.left).toBe(`${startLeft - 100}px`);
+    expect(bar.style.top).toBe('194px');
+    expect(bar.style.right).toBe('auto');
+    expect(bar.classList.contains('moved')).toBe(true);
+
+    // Dragging far past the right/bottom edges clamps the whole bar inside.
+    flushSync(() => window.dispatchEvent(pointerEvent('pointermove', 9999, 9999)));
+    expect(bar.style.left).toBe(`${window.innerWidth - 430 - 8}px`);
+    expect(bar.style.top).toBe(`${window.innerHeight - 80 - 8}px`);
+    // …and past the top/left edges clamps to the 8px margin.
+    flushSync(() => window.dispatchEvent(pointerEvent('pointermove', -9999, -9999)));
+    expect(bar.style.left).toBe('8px');
+    expect(bar.style.top).toBe('8px');
+    flushSync(() => window.dispatchEvent(pointerEvent('pointerup', -9999, -9999)));
+    expect(bar.classList.contains('moving')).toBe(false);
+
+    // A later drag starts from the remembered position, not the CSS default.
+    flushSync(() => handle.dispatchEvent(pointerEvent('pointerdown', 100, 100)));
+    flushSync(() => window.dispatchEvent(pointerEvent('pointermove', 150, 160)));
+    expect(bar.style.left).toBe('58px');
+    expect(bar.style.top).toBe('68px');
+    // pointercancel also ends the drag without leaving it stuck.
+    flushSync(() => window.dispatchEvent(pointerEvent('pointercancel', 150, 160)));
+    expect(bar.classList.contains('moving')).toBe(false);
+
+    // Double-clicking the grip snaps back to the default fixed position.
+    flushSync(() => handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(bar.style.left).toBe('');
+    expect(bar.style.top).toBe('');
+    expect(bar.classList.contains('moved')).toBe(false);
+  });
+
+  it('keeps typing and Escape working after dragging or resetting the bar', () => {
+    const h = mountEditor();
+    h.surface.focus();
+    pressKey(h.surface, 'f', { ctrlKey: true });
+    const bar = h.target.querySelector<HTMLElement>('.znote-find-bar')!;
+    const handle = bar.querySelector<HTMLButtonElement>('.znote-find-handle')!;
+
+    flushSync(() => handle.dispatchEvent(pointerEvent('pointerdown', 100, 100)));
+    flushSync(() => window.dispatchEvent(pointerEvent('pointermove', 300, 300)));
+    flushSync(() => window.dispatchEvent(pointerEvent('pointerup', 300, 300)));
+    expect(bar.classList.contains('moved')).toBe(true);
+
+    const input = h.target.querySelector<HTMLInputElement>('.znote-find-input')!;
+    setInput(input, 'hello');
+    expect(h.surface.querySelectorAll('.znote-find-match')).toHaveLength(2);
+    expect(h.target.querySelector('.znote-find-count')?.textContent).toBe('1/2');
+    pressKey(input, 'Enter');
+    expect(h.target.querySelector('.znote-find-count')?.textContent).toBe('2/2');
+
+    flushSync(() => handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(bar.classList.contains('moved')).toBe(false);
+    setInput(input, 'again');
+    expect(h.target.querySelector('.znote-find-count')?.textContent).toBe('1/1');
+
+    pressKey(input, 'Escape');
+    expect(h.target.querySelector('.znote-find-bar')).toBeNull();
+    // Reopening starts from the default spot again (position is not persisted).
+    pressKey(h.surface, 'f', { ctrlKey: true });
+    const reopened = h.target.querySelector<HTMLElement>('.znote-find-bar')!;
+    expect(reopened.style.left).toBe('');
+    expect(reopened.style.top).toBe('');
   });
 });

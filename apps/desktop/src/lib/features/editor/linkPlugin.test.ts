@@ -582,9 +582,19 @@ describe('Editor [[ completion', () => {
       target.remove();
     });
 
+    // Wait for BOTH lazy plugins (link + tag). Each dynamic import resolves
+    // independently and reconfigures the editor's plugin list; ProseMirror
+    // destroys and re-creates every plugin view on a reconfigure, and a view's
+    // `destroy()` clears its pending debounce timer. If the tag import lands
+    // after we type `[[`, it would wipe the link plugin's scheduled request and
+    // the popup would never open (full-suite only race). Waiting for both
+    // ready markers first means no reconfigure can happen afterwards.
     await vi.waitFor(
-      () => expect(target.querySelector('[data-linkready="true"]')).not.toBeNull(),
-      { timeout: 5000 },
+      () => {
+        expect(target.querySelector('[data-linkready="true"]')).not.toBeNull();
+        expect(target.querySelector('[data-tagready="true"]')).not.toBeNull();
+      },
+      { timeout: 30000 },
     );
 
     // Deterministic completion. The plugin debounces the candidate request by
@@ -600,6 +610,9 @@ describe('Editor [[ completion', () => {
       (instance as unknown as { insertPlainText: (text: string) => void }).insertPlainText('[[');
       flushSync();
       await vi.advanceTimersByTimeAsync(DEFAULT_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
     } finally {
       vi.useRealTimers();
     }
@@ -625,7 +638,7 @@ describe('Editor [[ completion', () => {
     expect(surface!.textContent).toContain('[[项目计划]]');
     expect(target.querySelector('.znote-link-menu')).toBeNull();
     expect(completeLinks).toHaveBeenCalledWith('/vault.db', '', 8);
-  }, 15000);
+  }, 60000);
 });
 
 /* -------------------------------------------------------------------------- */

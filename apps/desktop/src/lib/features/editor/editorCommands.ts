@@ -35,9 +35,14 @@ import { toggleBulletList, toggleOrderedList, toggleTaskList } from './commands/
 import { indentBlock, outdentBlock } from './commands/indent';
 import {
   setTableAlignmentCommand,
+  setTableValignCommand,
   setTextAlignmentCommand,
 } from './commands/align';
-import { tableAlignOptionFromCommand, type TextAlign } from './alignment';
+import {
+  tableAlignOptionFromCommand,
+  type TableValign,
+  type TextAlign,
+} from './alignment';
 import { calloutTypeFromCommand, type EditorContextMenuCommand } from './contextMenu';
 import type { TableCommandId } from './tableCommands';
 import type { FloatingCommandId } from './floatingToolbar';
@@ -193,7 +198,15 @@ export function runContextMenuCommand(
     case 'align-left':
     case 'align-center':
     case 'align-right':
+      // Inside a table this sets only the cell's horizontal alignment and keeps
+      // its vertical alignment; in body text it aligns the paragraphs.
       deps.exec(setTextAlignmentCommand(id.slice('align-'.length) as TextAlign));
+      break;
+    case 'valign-top':
+    case 'valign-middle':
+    case 'valign-bottom':
+      // Vertical row alignment only: the cell's horizontal alignment stays put.
+      deps.exec(setTableValignCommand(id.slice('valign-'.length) as TableValign));
       break;
     case 'insert-row-above':
     case 'insert-row-below':

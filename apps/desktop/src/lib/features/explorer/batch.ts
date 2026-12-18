@@ -10,7 +10,13 @@
 //   that is not itself inside one of the moving subtrees).
 
 import type { TreeEntryDto } from '../../ipc/bindings';
-import { ROOT_OPTION_LABEL, type PromptOption } from '../../components/promptDialog';
+import {
+  ROOT_OPTION_LABEL,
+  treeNodeValue,
+  type FolderTreeNode,
+  type PromptOption,
+} from '../../components/promptDialog';
+import { folderOutline } from './folders';
 import { subtreeIds } from './treeLogic';
 
 /** The selected rows, in tree order. */
@@ -56,13 +62,19 @@ export function dropNestedIds(
 }
 
 /**
- * Move-prompt options for a batch: the root plus every folder that is not the
- * moving node or inside one of the moving subtrees.
+ * Move-prompt folder tree for a batch: the root row (only when every moving
+ * node is a folder) plus every live folder in depth-first order, excluding the
+ * moving nodes and their whole subtrees (a node cannot become its own
+ * ancestor).
+ *
+ * Rows keep the ancestor hierarchy (`depth` drives the indent) and
+ * `hasChildren` only counts folders that remain selectable, so a folder whose
+ * only children are being moved shows no expand chevron.
  */
-export function buildBatchMoveOptions(
+export function buildBatchMoveTree(
   entries: readonly TreeEntryDto[],
   movingIds: readonly number[],
-): PromptOption[] {
+): FolderTreeNode[] {
   const byId = new Map(entries.map((entry) => [entry.node.id, entry]));
   const excluded = new Set<number>();
   for (const id of movingIds) {
@@ -71,32 +83,61 @@ export function buildBatchMoveOptions(
     }
   }
 
-  const pathOf = (entry: TreeEntryDto): string => {
-    const parts: string[] = [];
-    const seen = new Set<number>();
-    let current: TreeEntryDto | undefined = entry;
-    while (current && !seen.has(current.node.id)) {
-      seen.add(current.node.id);
-      parts.unshift(current.node.title.trim() || '未命名');
-      const parentId: number | null = current.node.parent_id ?? null;
-      current = parentId === null ? undefined : byId.get(parentId);
-    }
-    return parts.join(' / ');
-  };
+  const kept = folderOutline(entries).filter((option) => !excluded.has(option.id));
+  const parentIds = new Set<number>();
+  for (const option of kept) {
+    if (option.parentId !== null) parentIds.add(option.parentId);
+  }
 
-  const folders = entries
-    .filter(
-      (entry) =>
-        entry.node.node_type === 'folder' &&
-        !entry.node.deleted &&
-        !excluded.has(entry.node.id),
-    )
-    .map((entry) => ({ value: String(entry.node.id), label: pathOf(entry) }));
+  const folders: FolderTreeNode[] = kept.map((option) => ({
+    id: option.id,
+    title: option.title,
+    depth: option.depth,
+    parentId: option.parentId,
+    hasChildren: parentIds.has(option.id),
+  }));
 
-  // Notes cannot move to the root, so the root option is only offered when
-  // every moving node is a folder.
+  // Notes cannot move to the root, so the root row is only offered when every
+  // moving node is a folder.
   const movingHasNote = movingIds.some(
     (id) => byId.get(id)?.node.node_type !== 'folder',
   );
-  return movingHasNote ? folders : [{ value: '', label: ROOT_OPTION_LABEL }, ...folders];
+  const rootRow: FolderTreeNode = {
+    id: null,
+    title: ROOT_OPTION_LABEL,
+    depth: 0,
+    parentId: null,
+    hasChildren: false,
+  };
+  return movingHasNote ? folders : [rootRow, ...folders];
+}
+
+/** Full folder path (`父 / 子`) for one entry of `entries`. */
+function folderPathOf(byId: ReadonlyMap<number, TreeEntryDto>, id: number): string {
+  const parts: string[] = [];
+  const seen = new Set<number>();
+  let current: TreeEntryDto | undefined = byId.get(id);
+  while (current && !seen.has(current.node.id)) {
+    seen.add(current.node.id);
+    parts.unshift(current.node.title.trim() || '未命名');
+    const parentId: number | null = current.node.parent_id ?? null;
+    current = parentId === null ? undefined : byId.get(parentId);
+  }
+  return parts.join(' / ');
+}
+
+/**
+ * Flat {@link PromptOption} view of {@link buildBatchMoveTree}, kept for
+ * callers/tests that still consume a select-style list. Values are the same
+ * strings (`''` for the root row); labels are full folder paths.
+ */
+export function buildBatchMoveOptions(
+  entries: readonly TreeEntryDto[],
+  movingIds: readonly number[],
+): PromptOption[] {
+  const byId = new Map(entries.map((entry) => [entry.node.id, entry]));
+  return buildBatchMoveTree(entries, movingIds).map((node) => ({
+    value: treeNodeValue(node),
+    label: node.id === null ? node.title : folderPathOf(byId, node.id),
+  }));
 }

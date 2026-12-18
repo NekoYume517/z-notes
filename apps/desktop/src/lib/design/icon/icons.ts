@@ -134,43 +134,43 @@ export const ICONS = {
   'h1': {
     paths: [],
     texts: [
-      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
-      { text: '1', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
+      { text: '1', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
     ],
   },
   'h2': {
     paths: [],
     texts: [
-      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
-      { text: '2', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
+      { text: '2', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
     ],
   },
   'h3': {
     paths: [],
     texts: [
-      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
-      { text: '3', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
+      { text: '3', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
     ],
   },
   'h4': {
     paths: [],
     texts: [
-      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
-      { text: '4', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
+      { text: '4', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
     ],
   },
   'h5': {
     paths: [],
     texts: [
-      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
-      { text: '5', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
+      { text: '5', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
     ],
   },
   'h6': {
     paths: [],
     texts: [
-      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
-      { text: '6', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
+      { text: '6', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 400 },
     ],
   },
   paragraph: { paths: ['M13 4v16', 'M17 4v16', 'M19 4H9.5a4.5 4.5 0 0 0 0 9H13'] },
@@ -299,6 +299,11 @@ export const ICONS = {
   'align-left': { paths: ['M4 6h16M4 10h10M4 14h16M4 18h10'] },
   'align-center': { paths: ['M4 6h16M7 10h10M4 14h16M7 18h10'] },
   'align-right': { paths: ['M4 6h16M10 10h10M4 14h16M10 18h10'] },
+  // Vertical cell alignment: a cell outline with the content bar at the top,
+  // middle or bottom (the vertical counterpart of the horizontal align icons).
+  'valign-top': { paths: ['M4 4h16v16H4Z', 'M7 8h10'] },
+  'valign-middle': { paths: ['M4 4h16v16H4Z', 'M7 12h10'] },
+  'valign-bottom': { paths: ['M4 4h16v16H4Z', 'M7 16h10'] },
   'table-align': {
     paths: [
       'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z',

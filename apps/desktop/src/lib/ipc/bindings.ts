@@ -257,6 +257,41 @@ export const commands = {
 	/** Request cancellation of a running export or import. */
 	cancelTransfer: (options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("cancel_transfer", undefined, options)),
 	/**
+	 * Import a folder, Markdown file(s) or a Docmost export *into* a folder.
+	 * 
+	 * `parent_id` is the destination folder (`None` = the vault's root level,
+	 * where root notes are then adopted into the `默认` folder); `files` carries
+	 * one or more chosen `.md` file paths. When both `files` and `src` are given
+	 * the files win. Returns the summary plus the ids of the created top-level
+	 * nodes so the UI can reveal the first imported item.
+	 */
+	importInto: (dbPath: string, src: string | null, parentId: number | null, files: string[] | null, options?: InvokeOptions) => typedError<ImportOutcomeDto, AppError_Serialize>(__TAURI_INVOKE("import_into", { dbPath, src, parentId, files }, options)),
+	/** Import a list of chosen files (one or more `.md` files) into `parent_id`. */
+	importFiles: (dbPath: string, files: string[], parentId: number | null, options?: InvokeOptions) => typedError<ImportOutcomeDto, AppError_Serialize>(__TAURI_INVOKE("import_files", { dbPath, files, parentId }, options)),
+	/**
+	 * Export one node (a folder subtree or a single note) into the chosen
+	 * directory `dest`. The content lands in a fresh `<title>导出` sub-folder
+	 * inside `dest`; `out_dir` reports it.
+	 */
+	exportNode: (dbPath: string, nodeId: number, dest: string, options?: InvokeOptions) => typedError<ExportOutcomeDto, AppError_Serialize>(__TAURI_INVOKE("export_node", { dbPath, nodeId, dest }, options)),
+	/**
+	 * Export several nodes (the top-most selected rows) into one chosen
+	 * directory; each lands in its own fresh sub-folder inside `dest`.
+	 */
+	exportNodes: (dbPath: string, nodeIds: number[], dest: string, options?: InvokeOptions) => typedError<ExportOutcomeDto, AppError_Serialize>(__TAURI_INVOKE("export_nodes", { dbPath, nodeIds, dest }, options)),
+	/**
+	 * Export one note straight to the chosen file path (native save dialog),
+	 * with its attachments copied next to it into `assets/`.
+	 */
+	exportNoteFile: (dbPath: string, nodeId: number, dest: string, options?: InvokeOptions) => typedError<ExportStatsDto, AppError_Serialize>(__TAURI_INVOKE("export_note_file", { dbPath, nodeId, dest }, options)),
+	/**
+	 * Export the whole library into a fresh `<vault>导出` directory inside the
+	 * chosen folder `dest` (the native directory picker always returns an
+	 * existing folder, so a fresh sub-folder keeps the user's files untouched
+	 * and repeated exports never overwrite each other).
+	 */
+	exportLibraryInto: (dbPath: string, dest: string, options?: InvokeOptions) => typedError<ExportOutcomeDto, AppError_Serialize>(__TAURI_INVOKE("export_library_into", { dbPath, dest }, options)),
+	/**
 	 * Extract text from an attachment and index it for full-text search.
 	 * 
 	 * Returns a "not enabled" error when this build lacks the `ocr` feature, an
@@ -335,8 +370,13 @@ export const commands = {
 	 * keystroke); `limit = 0` uses the core default of 50, and the core caps the
 	 * page at 200. `cursor` is the `next_cursor` echoed back from the previous
 	 * page.
+	 * 
+	 * `sort` picks the result order: `relevance` (the default), `updated` or
+	 * `created`. `fields` limits which tiers may produce hits: any subset of
+	 * `title`, `body`, `tag`, `attachment`; omitted or empty means all of them.
+	 * Both are optional so callers that only search keep the original behaviour.
 	 */
-	search: (dbPath: string, query: string, limit: number, cursor: string | null, options?: InvokeOptions) => typedError<SearchPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("search", { dbPath, query, limit, cursor }, options)),
+	search: (dbPath: string, query: string, limit: number, cursor: string | null, sort: string | null, fields: string[] | null, options?: InvokeOptions) => typedError<SearchPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("search", { dbPath, query, limit, cursor, sort, fields }, options)),
 	/**
 	 * Configure and start the sync session for the open vault.
 	 * 
@@ -1102,6 +1142,15 @@ export type DuplicateGroupDto_Serialize = {
  */
 export type ErrorCode = "NOT_FOUND" | "CONFLICT" | "IO" | "INVALID_QUERY" | "INTERNAL" | "TOO_LARGE";
 
+/**
+ *  Export summary plus the directory that actually received the export
+ *  (a fresh `<title>导出` sub-folder for folder/subtree exports).
+ */
+export type ExportOutcomeDto = {
+	stats: ExportStatsDto,
+	out_dir: string,
+};
+
 /**  Result summary of a tree export. */
 export type ExportStatsDto = {
 	nodes: number,
@@ -1112,6 +1161,15 @@ export type ExportStatsDto = {
 	folders: number,
 	assets: number,
 	skipped: number,
+};
+
+/**
+ *  Import summary plus the ids of the top-level nodes that were created, so
+ *  the UI can select and scroll to the first imported item.
+ */
+export type ImportOutcomeDto = {
+	stats: ImportStatsDto,
+	node_ids: number[],
 };
 
 /**  Result summary of a tree import. */
@@ -1609,6 +1667,12 @@ export type SearchHitDto = {
 	/**  Snippet around the matched span; matched text is wrapped in `[` `]`. */
 	snippet: string,
 	/**
+	 *  Every matched target in the note: one per matching block in document
+	 *  order for body hits (at most `MAX_TARGETS`), a single entry for
+	 *  title / tag / attachment hits.
+	 */
+	targets: SearchTargetDto[],
+	/**
 	 *  BM25 score (lower is better); `0` for tag hits and for multi-term hits
 	 *  (which are ordered by tier and note id).
 	 */
@@ -1640,6 +1704,25 @@ export type SearchPageDto_Serialize = {
 	next_cursor: string | null,
 	/**  The index that answered the query (`prefix` | `bigram` | `substring`). */
 	mode: string,
+};
+
+/**
+ *  One match inside a note: a snippet around the matched span.
+ * 
+ *  A body hit can carry several targets (every matching block, in document
+ *  order); title, tag and attachment hits carry a single target.
+ */
+export type SearchTargetDto = {
+	/**  Snippet around the matched span; matched text is wrapped in `[` `]`. */
+	snippet: string,
+	/**
+	 *  Zero-based index of the highlighted span inside `snippet` that this
+	 *  target is anchored to, counting the rendered `[...]` spans in order.
+	 *  A window's leading context can contain other matches before the anchor,
+	 *  so this is where a caller must jump to open this target. Title / tag /
+	 *  attachment targets always use `0`.
+	 */
+	anchor: number,
 };
 
 /**

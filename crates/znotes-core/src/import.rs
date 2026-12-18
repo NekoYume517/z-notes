@@ -60,9 +60,15 @@ pub enum ImportError {
     /// Filesystem failure while reading the source tree.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    /// The source path is not a directory.
+    /// The source path is not a directory (or Markdown file) we can import.
     #[error("import source is not a directory: {0}")]
     NotADirectory(PathBuf),
+    /// The requested parent folder does not exist (or is not a live folder).
+    #[error("import destination folder does not exist: {0}")]
+    ParentNotFound(i64),
+    /// A single file was offered that is neither Markdown nor a Docmost zip.
+    #[error("import source is not a Markdown file or Docmost export: {0}")]
+    UnsupportedFile(PathBuf),
     /// The source directory lies inside the vault (its root, `notes/`,
     /// `.znotes/`, or the default `export/` dir). Importing it would duplicate
     /// the live subtree and turn `.znotes/` into garbage folder nodes.
@@ -95,6 +101,16 @@ pub struct ImportStats {
     pub assets: usize,
 }
 
+/// Outcome of an import that also reports where the imported rows landed.
+///
+/// `node_ids` holds the top-level nodes created by the call (the folders /
+/// notes a destination folder received), so the UI can jump to the first one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportOutcome {
+    pub stats: ImportStats,
+    pub node_ids: Vec<i64>,
+}
+
 /// Import the Markdown tree rooted at `src` into the database.
 ///
 /// `progress` is called once per Markdown file with `(processed, total)`.
@@ -106,15 +122,18 @@ where
         progress(processed, total);
         true
     };
-    import_tree_with_cancel(conn, src, &mut wrapper)
+    Ok(import_tree_with_cancel(conn, src, &mut wrapper)?.stats)
 }
 
 /// Like [`import_tree`], but the progress callback returns `false` to cancel.
+///
+/// The source directory's children become root-level nodes (the historical
+/// whole-vault import); use [`import_tree_into`] to land them inside a folder.
 pub fn import_tree_with_cancel<F>(
     conn: &mut Connection,
     src: &Path,
     mut progress: F,
-) -> Result<ImportStats, ImportError>
+) -> Result<ImportOutcome, ImportError>
 where
     F: FnMut(usize, usize) -> bool,
 {
@@ -133,8 +152,128 @@ where
         processed: 0,
         stats: ImportStats::default(),
     };
-    import_dir(&mut state, &mut progress, src, None, true)?;
-    Ok(state.stats)
+    let mut roots = Vec::new();
+    import_dir(&mut state, &mut progress, src, None, true, &mut roots)?;
+    Ok(ImportOutcome {
+        stats: state.stats,
+        node_ids: roots,
+    })
+}
+
+/// Import the children of the Markdown directory `src` directly into the
+/// folder `parent` (`None` = root level). The source directory itself is not
+/// turned into a node; its folders and notes become children of `parent`.
+pub fn import_tree_into<F>(
+    conn: &mut Connection,
+    src: &Path,
+    parent: Option<i64>,
+    mut progress: F,
+) -> Result<ImportOutcome, ImportError>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    if !src.is_dir() {
+        return Err(ImportError::NotADirectory(src.to_path_buf()));
+    }
+    ensure_parent_folder(conn, parent)?;
+    let total = count_markdown_files(src)?;
+    if total == 0 {
+        return Err(ImportError::NoMarkdownFiles);
+    }
+    let mut state = ImportState {
+        store_base: store_base(conn),
+        conn,
+        root: src.to_path_buf(),
+        total,
+        processed: 0,
+        stats: ImportStats::default(),
+    };
+    let mut roots = Vec::new();
+    import_dir(&mut state, &mut progress, src, parent, true, &mut roots)?;
+    Ok(ImportOutcome {
+        stats: state.stats,
+        node_ids: roots,
+    })
+}
+
+/// Import one or more Markdown files into the folder `parent` (`None` = root
+/// level). Each file becomes a note directly under `parent`; attachments are
+/// resolved relative to the file's own directory (falling back to the import
+/// root, i.e. the first file's directory's common parent). Non-Markdown paths
+/// are ignored; when none of the files is a readable `.md` file the call fails
+/// with [`ImportError::NoMarkdownFiles`].
+pub fn import_files_into<F>(
+    conn: &mut Connection,
+    files: &[PathBuf],
+    parent: Option<i64>,
+    mut progress: F,
+) -> Result<ImportOutcome, ImportError>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    ensure_parent_folder(conn, parent)?;
+    let markdown: Vec<&PathBuf> = files
+        .iter()
+        .filter(|path| is_markdown_file(path))
+        .collect();
+    if markdown.is_empty() {
+        return Err(ImportError::NoMarkdownFiles);
+    }
+    let root = markdown
+        .first()
+        .and_then(|path| path.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut state = ImportState {
+        store_base: store_base(conn),
+        conn,
+        root,
+        total: markdown.len(),
+        processed: 0,
+        stats: ImportStats::default(),
+    };
+    let mut ids = Vec::with_capacity(markdown.len());
+    for path in markdown {
+        if !path.is_file() {
+            continue;
+        }
+        let id = import_note_file(&mut state, &mut progress, path, parent)?;
+        ids.push(id);
+    }
+    if ids.is_empty() {
+        return Err(ImportError::NoMarkdownFiles);
+    }
+    Ok(ImportOutcome {
+        stats: state.stats,
+        node_ids: ids,
+    })
+}
+
+/// A path counts as a Markdown file when it is a file whose name ends with
+/// `.md` or `.markdown` (case-insensitive).
+pub fn is_markdown_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .file_name()
+            .map(|name| is_markdown_name(&name.to_string_lossy()))
+            .unwrap_or(false)
+}
+
+/// Whether `name` is a `.md` / `.markdown` file name (case-insensitive).
+pub fn is_markdown_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+/// Make sure a non-null `parent` is a live folder before inserting into it.
+pub fn ensure_parent_folder(conn: &Connection, parent: Option<i64>) -> Result<(), ImportError> {
+    let Some(id) = parent else {
+        return Ok(());
+    };
+    match db::get_node(conn, id)? {
+        Some(node) if node.node_type == "folder" && !node.deleted => Ok(()),
+        _ => Err(ImportError::ParentNotFound(id)),
+    }
 }
 
 /// Mutable state threaded through the recursive walk.
@@ -239,16 +378,22 @@ pub fn validate_import_source(conn: &Connection, src: &Path) -> Result<(), Impor
 }
 
 /// Walk one directory, creating its node (unless it is the root) and then its
-/// children. Returns the id of the node created for `dir` (or `None` at root).
+/// children. Returns the id of the node created for `dir` (or `None` at root);
+/// the ids of `dir`'s direct children are appended to `roots` when `collect`
+/// is set (the top-level rows of an import).
 fn import_dir(
     state: &mut ImportState<'_>,
     progress: &mut dyn FnMut(usize, usize) -> bool,
     dir: &Path,
     parent: Option<i64>,
     is_root: bool,
+    roots: &mut Vec<i64>,
 ) -> Result<Option<i64>, ImportError> {
     let self_id = if is_root {
-        None
+        // The root directory itself is not a node: its children land directly
+        // in `parent` (the root level for a whole-tree import, or the chosen
+        // destination folder for `import_tree_into`).
+        parent
     } else {
         let index = dir.join("_index.md");
         let id = if index.is_file() {
@@ -258,6 +403,7 @@ fn import_dir(
         };
         Some(id)
     };
+    let collect = is_root;
 
     let mut entries = list_entries(dir)?;
     entries.sort();
@@ -266,13 +412,20 @@ fn import_dir(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if entry.is_dir() {
-            if name == "assets" {
+        let child_id = if entry.is_dir() {
+            if name.eq_ignore_ascii_case("assets") {
                 continue;
             }
-            import_dir(state, progress, &entry, self_id, false)?;
-        } else if name.ends_with(".md") && name != "_index.md" {
-            import_note_file(state, progress, &entry, self_id)?;
+            import_dir(state, progress, &entry, self_id, false, &mut Vec::new())?
+        } else if is_markdown_name(&name) && name != "_index.md" {
+            Some(import_note_file(state, progress, &entry, self_id)?)
+        } else {
+            None
+        };
+        if collect {
+            if let Some(id) = child_id {
+                roots.push(id);
+            }
         }
     }
     Ok(self_id)
@@ -688,7 +841,7 @@ fn list_entries(dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
     Ok(out)
 }
 
-/// Count `.md` files under `dir`, skipping any `assets/` subtree.
+/// Count `.md` / `.markdown` files under `dir`, skipping any `assets/` subtree.
 fn count_markdown_files(dir: &Path) -> Result<usize, ImportError> {
     let mut count = 0;
     for entry in list_entries(dir)? {
@@ -697,10 +850,10 @@ fn count_markdown_files(dir: &Path) -> Result<usize, ImportError> {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         if entry.is_dir() {
-            if name != "assets" {
+            if !name.eq_ignore_ascii_case("assets") {
                 count += count_markdown_files(&entry)?;
             }
-        } else if name.ends_with(".md") {
+        } else if is_markdown_name(&name) {
             count += 1;
         }
     }

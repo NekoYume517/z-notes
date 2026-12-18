@@ -49,6 +49,8 @@ import TrashPanel from '../trash/TrashPanel';
 import { createTrashApi } from '../trash/trashApi';
 import { installCommandPalette, type PaletteController } from '../palette';
 import type { TransferKind } from '../export/transfer';
+import type { ImportPickKind } from '../export/ImportPickerDialog';
+import { blankImportParent, destinationTitle, runExport, runImport, type ExportScope } from '../export/transferFlow';
 import { openExternal, revealExternal } from './openExternal';
 import { exportAttachmentFile } from './attachmentExport';
 import { loadNoteAttachmentSizes } from './attachmentSizes';
@@ -70,7 +72,7 @@ import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/wind
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { commands } from '../../ipc/bindings';
 import type { FlushResult } from '../editor/autosave';
-import type { DraftSummaryDto, NodeDto, NoteDto, SearchHitDto, SyncStatusDto } from '../../ipc/bindings';
+import type { DraftSummaryDto, NodeDto, NoteDto, SearchHitDto, SearchTargetDto, SyncStatusDto } from '../../ipc/bindings';
 // Account and background sync stay active independently of settings.
 import { AccountSync } from '../sync/accountSync';
 import { syncApi } from '../sync/syncApi';
@@ -1296,71 +1298,131 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (activeTab === 'search') switchTab('browse');
   }
 
-  /** Open a search hit, then try to scroll the editor to the matched block. */
-  async function handleSearchOpen(hit: SearchHitDto): Promise<void> {
+  /**
+   * Open a search hit, then try to scroll the editor to the matched target.
+   *
+   * A body hit can carry several targets (`targets`, one per matching block);
+   * the clicked target's snippet (falling back to `hit.snippet`) is passed to
+   * {@link locateSearchHit} along with its index and `anchor` — the zero-based
+   * highlighted span inside the snippet that this target stands for (a
+   * window's leading context may hold other matches before it).
+   */
+  async function handleSearchOpen(
+    hit: SearchHitDto,
+    target?: SearchTargetDto,
+    targetIndex?: number,
+  ): Promise<void> {
+    // The panel passes the clicked target's index explicitly so identical
+    // snippets in sibling targets still resolve to distinct occurrences; a
+    // legacy caller without an index falls back to the snippet lookup.
+    const index =
+      typeof targetIndex === 'number' && targetIndex >= 0
+        ? targetIndex
+        : target
+          ? Math.max(0, (hit.targets ?? []).findIndex((item) => item.snippet === target.snippet))
+          : 0;
     await openNoteById(hit.node_id);
     if (hit.matched === 'body') {
-      await locateSearchHit(hit.snippet);
+      await locateSearchHit(target?.snippet ?? hit.snippet, index, target?.anchor ?? 0);
     }
   }
 
   /**
-   * Best-effort scroll to the body text of a hit (N23 rework).
+   * Best-effort smooth scroll to the body text of a search target (N23 rework).
    *
    * The needle comes from the escaping-aware snippet parser — not a raw
    * `/\[([^\]]+)\]/`, which grabbed `link` from `see [link](url)` or `0` from
    * `array[0]`. The rendered body can split one phrase across several text
    * nodes (bold/links), so `indexOf` per node misses it; we concatenate the
-   * editor text, find the needle there, then build a Range spanning whichever
-   * nodes it covers. If the needle is absent we scroll nothing rather than
-   * jumping to the wrong place.
+   * editor text, pick the occurrence whose surrounding sentence best matches
+   * the snippet (`locateSnippetMatch`), build a Range spanning whichever nodes
+   * it covers, then smoothly scroll the editor's scroll container so the hit
+   * sits near the middle of the viewport. If the needle is absent we scroll
+   * nothing rather than jumping to the wrong place.
    */
-  async function locateSearchHit(markedSnippet: string): Promise<void> {
-    const { snippetNeedle } = await import('../search/searchLogic');
-    const needle = snippetNeedle(markedSnippet);
+  async function locateSearchHit(
+    markedSnippet: string,
+    targetIndex = 0,
+    anchorIndex = 0,
+  ): Promise<void> {
+    const { locateSnippetMatch, snippetNeedle, snippetNeedleAt } = await import('../search/searchLogic');
+    // Anchor first: the target's own highlighted span. Fall back to the last
+    // span for legacy snippets that carry no usable anchor index.
+    const needle = snippetNeedleAt(markedSnippet, anchorIndex) ?? snippetNeedle(markedSnippet);
     if (!needle) return;
-    await tick();
-    const root = document.querySelector('.editor-body');
-    if (!root) return;
-    try {
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      const nodes: { node: Node; start: number }[] = [];
-      let full = '';
-      let currentNode = walker.nextNode();
-      while (currentNode) {
-        const text = currentNode.nodeValue ?? '';
-        nodes.push({ node: currentNode, start: full.length });
-        full += text;
-        currentNode = walker.nextNode();
-      }
-      const index = full.indexOf(needle);
-      if (index < 0) return;
-      const end = index + needle.length;
-
-      // Map a character offset in `full` to a (text node, offset) pair.
-      const locate = (offset: number): { node: Node; offset: number } | null => {
-        for (let i = nodes.length - 1; i >= 0; i -= 1) {
-          const entry = nodes[i];
-          if (offset >= entry.start) {
-            return { node: entry.node, offset: offset - entry.start };
-          }
+    const reduceMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let attempts = 0;
+    const attempt = (): boolean => {
+      const root = document.querySelector<HTMLElement>('.editor-body');
+      const scroller = document.querySelector<HTMLElement>('.editor-sheet .editor-scroll');
+      if (!root || root.closest('[hidden]')) return false;
+      try {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const nodes: { node: Node; start: number }[] = [];
+        let full = '';
+        let currentNode = walker.nextNode();
+        while (currentNode) {
+          const text = currentNode.nodeValue ?? '';
+          nodes.push({ node: currentNode, start: full.length });
+          full += text;
+          currentNode = walker.nextNode();
         }
-        return null;
-      };
-      const from = locate(index);
-      const to = locate(end);
-      if (!from || !to) return;
+        const index = locateSnippetMatch(full, markedSnippet, targetIndex, anchorIndex);
+        if (index === null) return attempts > 60;
+        const end = index + needle.length;
 
-      const range = document.createRange();
-      range.setStart(from.node, from.offset);
-      range.setEnd(to.node, to.offset);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-      (from.node.parentElement ?? root).scrollIntoView({ block: 'center' });
-    } catch {
-      // Locating the block is best-effort; opening the note is the contract.
-    }
+        // Map a character offset in `full` to a (text node, offset) pair.
+        const locate = (offset: number): { node: Node; offset: number } | null => {
+          for (let i = nodes.length - 1; i >= 0; i -= 1) {
+            const entry = nodes[i];
+            if (offset >= entry.start) {
+              return { node: entry.node, offset: offset - entry.start };
+            }
+          }
+          return null;
+        };
+        const from = locate(index);
+        const to = locate(end);
+        if (!from || !to) return true;
+
+        const range = document.createRange();
+        range.setStart(from.node, from.offset);
+        range.setEnd(to.node, to.offset);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        const anchor = (from.node.parentElement ?? root) as HTMLElement;
+        if (scroller) {
+          const delta =
+            anchor.getBoundingClientRect().top -
+            scroller.getBoundingClientRect().top -
+            scroller.clientHeight / 2;
+          const behavior: ScrollBehavior = reduceMotion ? 'auto' : 'smooth';
+          if (typeof scroller.scrollTo === 'function') {
+            scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + delta), behavior });
+          } else {
+            scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
+          }
+        } else {
+          anchor.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
+        }
+        return true;
+      } catch {
+        // Locating the block is best-effort; opening the note is the contract.
+        return true;
+      }
+    };
+    const schedule = (): void => {
+      if (attempt()) return;
+      attempts += 1;
+      if (attempts > 120) return;
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(schedule);
+      else setTimeout(schedule, 16);
+    };
+    await tick();
+    schedule();
   }
 
   /** Focus the editor body once the lazily loaded ProseMirror surface mounts. */
@@ -1708,8 +1770,8 @@ function createWorkspace(shellId: string, publish: () => void) {
         toggleSidebar: () => layout.toggleSidebar(),
         toggleNoteList: toggleNoteBrowser,
         toggleEditor: navigation.toggleEditorPane,
-        exportLibrary: () => openTransferDialog('export'),
-        importLibrary: () => openTransferDialog('import'),
+        exportLibrary: () => void handleExportScope({ kind: 'library' }),
+        importLibrary: () => importLibraryFromPalette(),
       },
     });
   }
@@ -1725,6 +1787,14 @@ function createWorkspace(shellId: string, publish: () => void) {
    * dialog only mounts while open.
    */
   let transferDialog: { kind: TransferKind; defaultPath: string } | null = null;
+  /**
+   * Pending "import into folder" chooser: set while the small in-app
+   * folder/files dialog is open; resolved with the chosen native picker kind
+   * (or null when cancelled).
+   */
+  let importPicker: { parentId: number | null; destination: string; resolve: (kind: ImportPickKind | null) => void } | null = null;
+  /** Busy label while an import/export from a menu or the palette is running. */
+  let transferBusy = '';
   let unlistenSyncDoc: UnlistenFn | null = null;
   let shareSyncStatus: Pick<SyncStatusDto, 'phase' | 'server_url'> | null = null;
   let unlistenSyncStatus: UnlistenFn | null = null;
@@ -1935,39 +2005,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     setNotice('已应用来自同步服务器的更新。');
   }
 
-  /**
-   * Default export destination: a sibling folder *outside* the vault
-   * (`<parent>/<vault-name>-导出`).
-   *
-   * The old default, `<vault>/export`, lived inside the vault: exporting and
-   * then importing it re-ingested the export as brand-new notes, and it shared
-   * the live vault tree. A sibling is always outside the vault, so the default
-   * can never trip the new path guard or self-duplicate.
-   */
-  function suggestedExportPath(): string {
-    const root = vaultPath.trim().replace(/[\\/]+$/u, '');
-    if (!root) return '';
-    const slash = Math.max(root.lastIndexOf('\\'), root.lastIndexOf('/'));
-    // No parent component (e.g. a bare drive like "C:") — let the user type it.
-    if (slash <= 0) return '';
-    const parent = root.slice(0, slash);
-    const name = root.slice(slash + 1);
-    const sep = root.includes('\\') ? '\\' : '/';
-    return `${parent}${sep}${name}-导出`;
-  }
-
-  function openTransferDialog(kind: TransferKind): void {
-    if (!notes.dbPath) {
-      setNotice('尚未打开笔记库，无法导出或导入。');
-      return;
-    }
-    transferDialog = {
-      kind,
-      defaultPath: kind === 'export' ? suggestedExportPath() : '',
-    };
-    publish();
-  }
-
   function closeTransferDialog(): void {
     transferDialog = null;
     publish();
@@ -1978,6 +2015,109 @@ function createWorkspace(shellId: string, publish: () => void) {
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
     setNotice('导入完成，已刷新目录树与笔记列表。');
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Context-menu / palette import & export (native pickers)                */
+  /* ---------------------------------------------------------------------- */
+
+  /** The vault's 默认 folder id, or null so the backend adopts root notes into it. */
+  function defaultImportParent(): number | null {
+    return findDefaultFolder(notes.tree)?.id ?? null;
+  }
+
+  /** Open the small in-app chooser and resolve with the picked kind. */
+  function chooseImportKind(parentId: number | null): Promise<ImportPickKind | null> {
+    importPicker?.resolve(null);
+    const destination = destinationTitle(notes, parentId);
+    return new Promise<ImportPickKind | null>((resolve) => {
+      importPicker = {
+        parentId,
+        destination,
+        resolve: (kind) => {
+          importPicker = null;
+          resolve(kind);
+          publish();
+        },
+      };
+      publish();
+    });
+  }
+
+  /** Refresh the tree/notes after an import, switch to Browse and reveal the first row. */
+  async function finishImport(revealId: number | null, notice: string): Promise<void> {
+    await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
+    notes.revision += 1;
+    if (activeTab !== 'browse') switchTab('browse');
+    if (revealId !== null) notes.reveal(revealId);
+    setNotice(notice);
+  }
+
+  /** Ask for the picker kind, run the import, and reveal what landed. */
+  async function handleImportInto(parentId: number | null): Promise<void> {
+    if (!notes.dbPath) {
+      setNotice('尚未打开笔记库，无法导入。');
+      return;
+    }
+    const target = parentId ?? blankImportParent(notes, 'tree', null);
+    const choice = await chooseImportKind(target);
+    if (choice === null) return;
+    await runImportWith(target, choice);
+  }
+
+  /** Run the native picker + backend import for an already-chosen kind. */
+  async function runImportWith(parentId: number | null, choice: ImportPickKind): Promise<void> {
+    if (!notes.dbPath) return;
+    transferBusy = '正在导入…';
+    publish();
+    try {
+      const result = await runImport({
+        dbPath: notes.dbPath,
+        store: notes,
+        parentId,
+        choice,
+      });
+      transferBusy = '';
+      if (result === null) {
+        publish();
+        return;
+      }
+      await finishImport(result.revealId, result.notice);
+    } catch (error) {
+      transferBusy = '';
+      setNotice(`导入失败：${errorMessage(error)}`);
+    }
+  }
+
+  /** Palette `library.import`: native picker flow into the 默认 folder. */
+  function importLibraryFromPalette(): void {
+    if (!notes.dbPath) {
+      setNotice('尚未打开笔记库，无法导入。');
+      return;
+    }
+    void handleImportInto(defaultImportParent());
+  }
+
+  /** Run one export scope (folder / notes / note file / whole library). */
+  async function handleExportScope(scope: ExportScope): Promise<void> {
+    if (!notes.dbPath) {
+      setNotice('尚未打开笔记库，无法导出。');
+      return;
+    }
+    transferBusy = '正在导出…';
+    publish();
+    try {
+      const result = await runExport({ dbPath: notes.dbPath, scope });
+      transferBusy = '';
+      if (result === null) {
+        publish();
+        return;
+      }
+      setNotice(result.notice);
+    } catch (error) {
+      transferBusy = '';
+      setNotice(`导出失败：${errorMessage(error)}`);
+    }
   }
   function breadcrumbs() {
     const activeNote = notes.activeNote;
@@ -2398,10 +2538,13 @@ function createWorkspace(shellId: string, publish: () => void) {
         <ShellOverlays
           notice={notice}
           onDismissNotice={() => setNotice(null)}
+          transferBusy={transferBusy}
           transferDialog={transferDialog}
           dbPath={dbPath}
           handleImported={handleImported}
           closeTransferDialog={closeTransferDialog}
+          importPicker={importPicker}
+          onImportPick={(kind) => importPicker?.resolve(kind)}
           closeDialog={closeDialog}
           abandonDialog={abandonDialog}
           permanentSaveFailure={permanentSaveFailure}
@@ -2488,6 +2631,8 @@ function createWorkspace(shellId: string, publish: () => void) {
                           }}
                           oncreate={(parent) => newNote(parent)}
                           onselectnote={(id) => void openNoteById(id)}
+                          onimport={(parentId) => handleImportInto(parentId)}
+                          onexport={(scope) => handleExportScope(scope)}
                         />
                       </div>
                     ) : (
@@ -2502,7 +2647,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                         <SearchPanelComponent
                           dbPath={dbPath}
                           tree={notes.tree}
-                          onopen={(hit) => void handleSearchOpen(hit)}
+                          onopen={(hit, target, targetIndex) => void handleSearchOpen(hit, target, targetIndex)}
                           onclose={closeSearch}
                           embedded
                           active={activeTab === 'search'}

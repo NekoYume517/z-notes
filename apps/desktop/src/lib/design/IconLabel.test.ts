@@ -125,7 +125,7 @@ describe('inline icon set', () => {
           y: 19,
           fontSize: 20,
           fontFamily: 'Arial, sans-serif',
-          fontWeight: 500,
+          fontWeight: 400,
         },
         {
           text: String(level),
@@ -133,9 +133,18 @@ describe('inline icon set', () => {
           y: 19,
           fontSize: 11,
           fontFamily: 'Arial, sans-serif',
-          fontWeight: 500,
+          fontWeight: 400,
         },
       ]);
+    }
+  });
+
+  it('keeps font-text runs at regular weight so heading icons match the 1.75px stroke weight', () => {
+    for (const name of ICON_NAMES) {
+      const definition: IconDefinition = ICONS[name];
+      for (const run of definition.texts ?? []) {
+        expect(run.fontWeight, name).toBeLessThanOrEqual(400);
+      }
     }
   });
 });
@@ -192,7 +201,7 @@ describe('IconLabel', () => {
       expect(source, label).toContain('y={run.y}');
       expect(source, label).toContain('fontSize={run.fontSize}');
       expect(source, label).toContain("fontFamily={run.fontFamily ?? 'Arial, sans-serif'}");
-      expect(source, label).toContain('fontWeight={run.fontWeight ?? 500}');
+      expect(source, label).toContain('fontWeight={run.fontWeight ?? 400}');
       expect(source, label).toContain('{run.text}');
       // Outline style comes from the parent svg: fill none + currentColor
       // stroke with the shared 1.75 stroke width and round caps/joins.

@@ -77,6 +77,9 @@ pub enum ExportError {
     /// The caller cancelled the export through the progress callback.
     #[error("export cancelled")]
     Cancelled,
+    /// The node to export does not exist (or is soft-deleted).
+    #[error("export node not found: {0}")]
+    NodeNotFound(i64),
 }
 
 /// Summary of what an [`export_tree`] call produced.
@@ -97,20 +100,17 @@ pub struct ExportStats {
     pub skipped: usize,
 }
 
-/// Export the whole tree under `dest` as Markdown + `assets/`.
-///
-/// `progress` is called once per node with `(processed, total)` so the command
-/// layer can surface a progress event. Use [`export_tree_with_cancel`] to stop
-/// mid-way.
-pub fn export_tree<F>(conn: &Connection, dest: &Path, progress: F) -> Result<ExportStats, ExportError>
-where
-    F: Fn(usize, usize),
-{
-    let mut wrapper = |processed: usize, total: usize| {
-        progress(processed, total);
-        true
-    };
-    export_tree_with_cancel(conn, dest, &mut wrapper)
+/// Where an export writes a top-level item when the destination already
+/// exists. Only used by the single-node / subtree export: whole-tree export
+/// keeps writing directly into the destination directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportMode {
+    /// Export directly inside the destination directory (`<dest>/<name>`).
+    Direct,
+    /// Export into a fresh sub-directory named `<title>导出` (or
+    /// `<title>导出 (2)`, … when taken) inside the destination. The returned
+    /// `out_dir` reports the chosen directory.
+    Subfolder,
 }
 
 /// Like [`export_tree`], but the progress callback returns `false` to cancel.
@@ -140,6 +140,204 @@ where
     };
     export_children(&mut state, &mut progress, None, dest)?;
     Ok(state.stats)
+}
+
+/// Export the whole tree into a fresh `<label>导出` (or `… (2)`, …) directory
+/// under `dest`, so exporting into an existing folder never mixes with or
+/// overwrites the user's files. Returns the stats and the created directory.
+pub fn export_tree_into_fresh_dir_with_cancel<F>(
+    conn: &Connection,
+    dest: &Path,
+    label: &str,
+    mut progress: F,
+) -> Result<(ExportStats, PathBuf), ExportError>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    if dest.exists() && !dest.is_dir() {
+        return Err(ExportError::NotADirectory(dest.to_path_buf()));
+    }
+    fs::create_dir_all(dest)?;
+    let out = fresh_export_dir(dest, label)?;
+    let total = count_active_nodes(conn)?;
+    let mut state = ExportState {
+        conn,
+        vault_root: crate::attachments::vault_root_for_connection(conn),
+        total,
+        processed: 0,
+        stats: ExportStats::default(),
+    };
+    export_children(&mut state, &mut progress, None, &out)?;
+    Ok((state.stats, out))
+}
+
+/// Export a single note to an exact file path (`dest_file`, normally chosen
+/// through the native save dialog). The note's Markdown is written to that
+/// file and its attachments are copied next to it into `assets/`.
+///
+/// `dest_file` must not be an existing directory. The parent directory is
+/// created when missing. `progress` is called once with `(1, 1)`.
+pub fn export_note_file_with_cancel<F>(
+    conn: &Connection,
+    node_id: i64,
+    dest_file: &Path,
+    mut progress: F,
+) -> Result<ExportStats, ExportError>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    let node = live_node(conn, node_id)?;
+    if dest_file.is_dir() {
+        return Err(ExportError::NotADirectory(dest_file.to_path_buf()));
+    }
+    if let Some(parent) = dest_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut state = ExportState {
+        conn,
+        vault_root: crate::attachments::vault_root_for_connection(conn),
+        total: 1,
+        processed: 0,
+        stats: ExportStats::default(),
+    };
+    state.processed += 1;
+    if !progress(state.processed, state.total) {
+        return Err(ExportError::Cancelled);
+    }
+    state.stats.nodes += 1;
+    if node.node_type == "folder" {
+        state.stats.folders += 1;
+    } else {
+        state.stats.notes += 1;
+    }
+    let blocks = block::blocks_for_node(conn, node.id)?;
+    let body = join_blocks(&blocks);
+    let attrs = node_attributes(conn, node.id)?;
+    let dir = dest_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    copy_attachments(&mut state, &node, dir)?;
+    let content = render_markdown(&node, &body, &attrs);
+    write_atomic(dest_file, content.as_bytes())?;
+    state.stats.files += 1;
+    Ok(state.stats)
+}
+
+/// Export the whole tree under `dest` as Markdown + `assets/`.
+///
+/// `progress` is called once per node with `(processed, total)` so the command
+/// layer can surface a progress event. Use [`export_tree_with_cancel`] to stop
+/// mid-way.
+pub fn export_tree<F>(conn: &Connection, dest: &Path, progress: F) -> Result<ExportStats, ExportError>
+where
+    F: Fn(usize, usize),
+{
+    let mut wrapper = |processed: usize, total: usize| {
+        progress(processed, total);
+        true
+    };
+    export_tree_with_cancel(conn, dest, &mut wrapper)
+}
+
+/// Export one live node (a folder subtree or a single note) into `dest`.
+///
+/// `dest` is the user-chosen directory. With [`ExportMode::Subfolder`] the
+/// content lands in a freshly named `<title>导出` directory under `dest` (so
+/// exporting next to other files never mixes them, and repeated exports do
+/// not overwrite each other); with [`ExportMode::Direct`] the node writes
+/// straight into `dest` (a folder becomes `<dest>/<dir-name>/…`, a leaf note
+/// `<dest>/<file-name>.md` + `assets/`). Returns the stats and the directory
+/// that actually received the export.
+pub fn export_node_with_cancel<F>(
+    conn: &Connection,
+    node_id: i64,
+    dest: &Path,
+    mode: ExportMode,
+    mut progress: F,
+) -> Result<(ExportStats, PathBuf), ExportError>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    let node = live_node(conn, node_id)?;
+    if dest.exists() && !dest.is_dir() {
+        return Err(ExportError::NotADirectory(dest.to_path_buf()));
+    }
+    fs::create_dir_all(dest)?;
+
+    let (target_dir, is_leaf) = match mode {
+        ExportMode::Direct => (dest.to_path_buf(), node.node_type != "folder" && active_child_count(conn, node.id)? == 0),
+        ExportMode::Subfolder => (fresh_export_dir(dest, &node.title)?, false),
+    };
+    let total = count_subtree(conn, node.id)?;
+    let mut state = ExportState {
+        conn,
+        vault_root: crate::attachments::vault_root_for_connection(conn),
+        total,
+        processed: 0,
+        stats: ExportStats::default(),
+    };
+
+    if is_leaf {
+        // Direct export of a single note: write `<dest>/<file>.md` + assets.
+        state.processed += 1;
+        if !progress(state.processed, state.total) {
+            return Err(ExportError::Cancelled);
+        }
+        state.stats.nodes += 1;
+        export_node(&mut state, &mut progress, &node, &target_dir)?;
+        Ok((state.stats, target_dir))
+    } else if matches!(mode, ExportMode::Subfolder) {
+        // Wrap the node in the fresh directory: a folder keeps its own
+        // `<dir-name>` inside it; a note becomes `_index.md` + children/assets.
+        export_wrapped(&mut state, &mut progress, &node, &target_dir)?;
+        Ok((state.stats, target_dir))
+    } else {
+        state.processed += 1;
+        if !progress(state.processed, state.total) {
+            return Err(ExportError::Cancelled);
+        }
+        state.stats.nodes += 1;
+        export_node(&mut state, &mut progress, &node, &target_dir)?;
+        Ok((state.stats, target_dir))
+    }
+}
+
+/// Export `node` and its subtree, wrapped so the node itself always becomes a
+/// directory with `_index.md` under `out_dir` (even a leaf note).
+fn export_wrapped(
+    state: &mut ExportState<'_>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+    node: &Node,
+    out_dir: &Path,
+) -> Result<(), ExportError> {
+    state.processed += 1;
+    if !progress(state.processed, state.total) {
+        return Err(ExportError::Cancelled);
+    }
+    state.stats.nodes += 1;
+    let blocks = block::blocks_for_node(state.conn, node.id)?;
+    let body = join_blocks(&blocks);
+    let attrs = node_attributes(state.conn, node.id)?;
+    let is_folder = node.node_type == "folder";
+    if is_folder {
+        state.stats.folders += 1;
+    } else {
+        state.stats.notes += 1;
+    }
+    // A folder keeps its own `<sort>-<slug>` directory inside the wrapper; a
+    // note (leaf or not) is the `_index.md` of the wrapper directory itself,
+    // with its children next to it.
+    let node_dir = if is_folder {
+        let dir = out_dir.join(dir_name_for(node));
+        fs::create_dir_all(&dir)?;
+        dir
+    } else {
+        out_dir.to_path_buf()
+    };
+    copy_attachments(state, node, &node_dir)?;
+    write_note(state, node, &node_dir.join("_index.md"), &body, &attrs)?;
+    export_children(state, progress, Some(node.id), &node_dir)?;
+    Ok(())
 }
 
 /// Mutable state threaded through the recursive walk.
@@ -345,6 +543,69 @@ fn count_active_nodes(conn: &Connection) -> Result<usize, ExportError> {
         row.get(0)
     })?;
     Ok(count as usize)
+}
+
+/// One live (non-deleted) node by id.
+fn live_node(conn: &Connection, node_id: i64) -> Result<Node, ExportError> {
+    match db::get_node(conn, node_id)? {
+        Some(node) if !node.deleted => Ok(node),
+        _ => Err(ExportError::NodeNotFound(node_id)),
+    }
+}
+
+/// Number of live nodes in the subtree rooted at `node_id` (including it).
+fn count_subtree(conn: &Connection, node_id: i64) -> Result<usize, ExportError> {
+    fn walk(conn: &Connection, id: i64) -> Result<usize, ExportError> {
+        let mut count = 1usize;
+        for child in db::child_nodes(conn, Some(id))? {
+            if !child.deleted {
+                count += walk(conn, child.id)?;
+            }
+        }
+        Ok(count)
+    }
+    walk(conn, node_id)
+}
+
+/// Pick a fresh `<title>导出` (then `… (2)`, `… (3)`, …) directory under
+/// `dest`, creating it. Characters that are unsafe in a Windows folder name are
+/// replaced, so any title yields a valid directory.
+fn fresh_export_dir(dest: &Path, title: &str) -> Result<PathBuf, ExportError> {
+    let base = sanitize_dir_label(title);
+    let first = dest.join(format!("{base}导出"));
+    if !first.exists() {
+        fs::create_dir_all(&first)?;
+        return Ok(first);
+    }
+    for index in 2..10_000u32 {
+        let candidate = dest.join(format!("{base}导出 ({index})"));
+        if !candidate.exists() {
+            fs::create_dir_all(&candidate)?;
+            return Ok(candidate);
+        }
+    }
+    Err(ExportError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free export directory name",
+    )))
+}
+
+/// Turn a node title into a safe directory-name fragment for `<title>导出`.
+fn sanitize_dir_label(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "未命名".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
 }
 
 fn active_child_count(conn: &Connection, id: i64) -> Result<usize, ExportError> {

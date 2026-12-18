@@ -11,15 +11,32 @@
 import type { TreeEntryDto } from '../ipc/bindings';
 
 /**
- * Text field (names, titles), a choice list (`select`), or a colour swatch
- * grid (`swatch` — a palette plus a native custom-colour entry).
+ * Text field (names, titles), a choice list (`select`), a colour swatch grid
+ * (`swatch` — a palette plus a native custom-colour entry), or a folder tree
+ * (`tree` — expandable, indented rows for "move to folder").
  */
-export type PromptControl = 'text' | 'select' | 'swatch';
+export type PromptControl = 'text' | 'select' | 'swatch' | 'tree';
 
 /** One row of a `select` prompt. Values are strings, like native option values. */
 export interface PromptOption {
   value: string;
   label: string;
+}
+
+/**
+ * One row of a folder-tree prompt (`control: 'tree'`).
+ *
+ * Rows are already in depth-first display order; `depth` drives the indent and
+ * `hasChildren` decides whether the expand/collapse chevron is offered. A row
+ * with `id: null` is the special "root (top level)" choice (its value is the
+ * empty string, matching `parseMoveTarget`); it cannot be collapsed.
+ */
+export interface FolderTreeNode {
+  id: number | null;
+  title: string;
+  depth: number;
+  parentId: number | null;
+  hasChildren: boolean;
 }
 
 /** An additional text field after the primary one (e.g. link display text). */
@@ -57,6 +74,12 @@ export interface PromptDialogConfig {
   hint?: string;
   /** Present => render a `select`; absent => render a text input. */
   options?: PromptOption[];
+  /**
+   * Present => render an expandable folder tree instead of a flat select
+   * (used by "移动到"). Rows are in depth-first order; `id: null` is the
+   * optional root choice (`''` value).
+   */
+  tree?: FolderTreeNode[];
   /** Extra text fields rendered under the primary one (link address + text). */
   fields?: PromptFieldConfig[];
   /**
@@ -78,6 +101,7 @@ export interface ResolvedPromptConfig {
   placeholder: string | null;
   hint: string | null;
   options: PromptOption[] | null;
+  tree: FolderTreeNode[] | null;
   control: PromptControl;
   fields: ResolvedPromptField[];
   swatches: string[] | null;
@@ -106,13 +130,32 @@ export function isHexColor(value: string): boolean {
 /** Root option of the move prompt; `''` is the "no parent" sentinel. */
 export const ROOT_OPTION_LABEL = '根节点（顶层）';
 
-/** Fill defaults and pick the control kind (options => select, swatches => swatch). */
+/** The string value of a folder-tree row: `''` for the root row, else the id. */
+export function treeNodeValue(node: Pick<FolderTreeNode, 'id'>): string {
+  return node.id === null ? '' : String(node.id);
+}
+
+/** Fill defaults and pick the control kind (tree => tree, options => select, swatches => swatch). */
 export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptConfig {
   const options = config.options ?? null;
   const swatches = config.swatches ?? null;
-  const control: PromptControl = options ? 'select' : swatches ? 'swatch' : 'text';
+  const tree = config.tree ? config.tree.map((node) => ({ ...node })) : null;
+  const control: PromptControl = tree
+    ? 'tree'
+    : options
+      ? 'select'
+      : swatches
+        ? 'swatch'
+        : 'text';
   let initialValue = config.initialValue ?? '';
-  if (options) {
+  if (tree) {
+    const values = tree.map(treeNodeValue);
+    if (!values.includes(initialValue)) {
+      // Same rule as select: a prefill that is not a selectable row would be
+      // invisible; fall back to the first row (the root row when present).
+      initialValue = values[0] ?? '';
+    }
+  } else if (options) {
     const values = options.map((option) => option.value);
     if (!values.includes(initialValue)) {
       // A prefill that is not selectable would leave the control on a value
@@ -133,6 +176,7 @@ export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptC
     placeholder: config.placeholder ?? null,
     hint: config.hint ?? null,
     options,
+    tree,
     control,
     fields: (config.fields ?? []).map((field) => ({
       label: field.label ?? null,
@@ -151,9 +195,12 @@ export function resolvePromptConfig(config: PromptDialogConfig): ResolvedPromptC
  * any hex colour chosen through the custom entry.
  */
 export function isPromptSubmittable(
-  config: Pick<ResolvedPromptConfig, 'control' | 'options' | 'swatches'>,
+  config: Pick<ResolvedPromptConfig, 'control' | 'options' | 'swatches' | 'tree'>,
   value: string,
 ): boolean {
+  if (config.control === 'tree') {
+    return (config.tree ?? []).some((node) => treeNodeValue(node) === value);
+  }
   if (config.control === 'select') {
     return (config.options ?? []).some((option) => option.value === value);
   }
@@ -169,7 +216,7 @@ export function isPromptSubmittable(
  * like the primary text field; optional ones may stay empty.
  */
 export function isPromptValuesSubmittable(
-  config: Pick<ResolvedPromptConfig, 'control' | 'options' | 'swatches' | 'fields'>,
+  config: Pick<ResolvedPromptConfig, 'control' | 'options' | 'swatches' | 'tree' | 'fields'>,
   values: readonly string[],
 ): boolean {
   if (!isPromptSubmittable(config, values[0] ?? '')) {

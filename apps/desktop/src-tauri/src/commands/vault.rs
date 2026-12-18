@@ -643,6 +643,10 @@ mod tests {
             "export uses the native save dialog: {flat:?}"
         );
         assert!(
+            flat.contains(&"dialog:allow-open".to_string()),
+            "import / folder export use the native open picker: {flat:?}"
+        );
+        assert!(
             !flat.contains(&"opener:allow-reveal-item-in-dir".to_string()),
             "{flat:?}"
         );

@@ -22,7 +22,7 @@ export default function IconLabel({ icon, label, compact, active, onClick }: Pro
       {paths.map(d => <path key={d} d={d} />)}
       {texts.map((run, index) => (
         <text key={`${run.text}-${index}`} x={run.x} y={run.y} fontSize={run.fontSize}
-          fontFamily={run.fontFamily ?? 'Arial, sans-serif'} fontWeight={run.fontWeight ?? 500}>
+          fontFamily={run.fontFamily ?? 'Arial, sans-serif'} fontWeight={run.fontWeight ?? 400}>
           {run.text}
         </text>
       ))}

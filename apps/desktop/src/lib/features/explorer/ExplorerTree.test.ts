@@ -321,7 +321,11 @@ describe('ExplorerTree context menu and drag', () => {
   it('offers new note / new folder on row menus and on right-clicking blank space', () => {
     expect(source).toContain('openBlankMenu');
     expect(source).toContain('buildBlankMenuItems');
-    expect(source).toContain('menu?.blank ? buildBlankMenuItems() : buildMenuItems(menuNodes)');
+    expect(source).toContain('buildBlankMenuItems({ currentFolder: browseMode === \'directory\' && currentDir !== null })');
+    expect(source).toContain(': buildMenuItems(menuNodes)');
+    // The host injects the native-picker import/export callbacks.
+    expect(source).toContain('askImport: async (parentId) => {');
+    expect(source).toContain('runExport: async (scope) => {');
     expect(source).toMatch(/className="explorer"[\s\S]*?onContextMenu=\{/);
     expect(source).toContain("target.closest('.row, input, button')");
     expect(source).toContain("entry.node.node_type === 'folder'");

@@ -23,10 +23,12 @@ use tauri::{AppHandle, Emitter};
 
 use znotes_core::db::open_db;
 use znotes_core::export::{
-    export_tree_with_cancel, validate_export_destination, ExportError, ExportStats,
+    export_node_with_cancel, export_note_file_with_cancel, export_tree_into_fresh_dir_with_cancel,
+    export_tree_with_cancel, validate_export_destination, ExportError, ExportMode, ExportStats,
 };
 use znotes_core::import::{
-    import_tree_with_cancel, validate_import_source, ImportError, ImportStats,
+    ensure_parent_folder, import_files_into as core_import_files_into, import_tree_into,
+    is_markdown_file, validate_import_source, ImportError, ImportOutcome, ImportStats,
 };
 
 use super::attachments::map_attachment_error;
@@ -88,6 +90,31 @@ impl From<ImportStats> for ImportStatsDto {
     }
 }
 
+/// Import summary plus the ids of the top-level nodes that were created, so
+/// the UI can select and scroll to the first imported item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ImportOutcomeDto {
+    pub stats: ImportStatsDto,
+    pub node_ids: Vec<i32>,
+}
+
+impl From<ImportOutcome> for ImportOutcomeDto {
+    fn from(outcome: ImportOutcome) -> Self {
+        Self {
+            stats: outcome.stats.into(),
+            node_ids: outcome.node_ids.into_iter().map(|id| id as i32).collect(),
+        }
+    }
+}
+
+/// Export summary plus the directory that actually received the export
+/// (a fresh `<title>导出` sub-folder for folder/subtree exports).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ExportOutcomeDto {
+    pub stats: ExportStatsDto,
+    pub out_dir: String,
+}
+
 /// Payload of a `export:progress` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct ExportProgressEvent {
@@ -124,6 +151,9 @@ fn map_export_error(error: ExportError) -> AppError {
             "导出目标不能位于笔记库的 notes 或 .znotes 目录内",
             path.display().to_string(),
         ),
+        ExportError::NodeNotFound(id) => {
+            AppError::new(ErrorCode::NotFound, format!("要导出的内容不存在（id={id}）"))
+        }
         ExportError::Db(error) => {
             AppError::with_detail(ErrorCode::Internal, "database error", error.to_string())
         }
@@ -141,7 +171,17 @@ fn map_import_error(error: ImportError) -> AppError {
         ImportError::Cancelled => AppError::new(ErrorCode::Internal, "import cancelled"),
         ImportError::NotADirectory(path) => AppError::with_detail(
             ErrorCode::InvalidQuery,
-            "import source is not a directory",
+            "所选内容不是可导入的文件夹或 Markdown 文件",
+            path.display().to_string(),
+        ),
+        ImportError::ParentNotFound(id) => AppError::with_detail(
+            ErrorCode::NotFound,
+            "导入目标文件夹不存在，请重新选择",
+            format!("id={id}"),
+        ),
+        ImportError::UnsupportedFile(path) => AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "所选文件不是 Markdown 笔记（.md）或 Docmost 导出包（.zip）",
             path.display().to_string(),
         ),
         ImportError::SourceInsideVault(path) => AppError::with_detail(
@@ -149,12 +189,13 @@ fn map_import_error(error: ImportError) -> AppError {
             "不能从笔记库内部导入（笔记库根目录、notes、.znotes、export 均不可作为导入源）",
             path.display().to_string(),
         ),
-        ImportError::NoMarkdownFiles => {
-            AppError::new(ErrorCode::InvalidQuery, "未找到 Markdown 文件")
-        }
+        ImportError::NoMarkdownFiles => AppError::new(
+            ErrorCode::InvalidQuery,
+            "所选内容中没有可导入的 Markdown 笔记（.md）或 Docmost 导出包",
+        ),
         ImportError::NotDocmost => AppError::new(
             ErrorCode::InvalidQuery,
-            "不是 Docmost 导出包：缺少 docmost-metadata.json",
+            "不是 Docmost 导出包：缺少 docmost-metadata.json（只支持导入 .md 文件、Markdown 文件夹或 Docmost 导出包）",
         ),
         ImportError::Attachment(error) => map_attachment_error(error),
         ImportError::Db(error) => {
@@ -230,35 +271,324 @@ pub async fn import_tree(
     db_path: String,
     src: String,
 ) -> Result<ImportStatsDto, AppError> {
+    let outcome = run_import(app, db_path, src, None).await?;
+    Ok(outcome.stats.into())
+}
+
+/// Import a folder, Markdown file(s) or a Docmost export *into* a folder.
+///
+/// `parent_id` is the destination folder (`None` = the vault's root level,
+/// where root notes are then adopted into the `默认` folder); `files` carries
+/// one or more chosen `.md` file paths. When both `files` and `src` are given
+/// the files win. Returns the summary plus the ids of the created top-level
+/// nodes so the UI can reveal the first imported item.
+#[tauri::command]
+pub async fn import_into(
+    app: AppHandle,
+    db_path: String,
+    src: Option<String>,
+    parent_id: Option<i32>,
+    files: Option<Vec<String>>,
+) -> Result<ImportOutcomeDto, AppError> {
+    let picked = files
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| !path.trim().is_empty())
+        .collect::<Vec<_>>();
+    if picked.len() > 1 || (picked.len() == 1 && src.as_deref().map(str::trim).unwrap_or("").is_empty()) {
+        let outcome = run_import_files(app, db_path, picked, parent_id).await?;
+        return Ok(outcome.into());
+    }
+    let single = picked
+        .into_iter()
+        .next()
+        .or_else(|| src.filter(|value| !value.trim().is_empty()))
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidQuery, "没有选择要导入的内容"))?;
+    let single = if is_zip_archive(&single) {
+        // A `.zip` is always treated as a Docmost export archive.
+        single
+    } else {
+        single
+    };
+    Ok(run_import(app, db_path, single, parent_id).await?.into())
+}
+
+/// Import a list of chosen files (one or more `.md` files) into `parent_id`.
+#[tauri::command]
+pub async fn import_files(
+    app: AppHandle,
+    db_path: String,
+    files: Vec<String>,
+    parent_id: Option<i32>,
+) -> Result<ImportOutcomeDto, AppError> {
+    Ok(run_import_files(app, db_path, files, parent_id).await?.into())
+}
+
+/// Export one node (a folder subtree or a single note) into the chosen
+/// directory `dest`. The content lands in a fresh `<title>导出` sub-folder
+/// inside `dest`; `out_dir` reports it.
+#[tauri::command]
+pub async fn export_node(
+    app: AppHandle,
+    db_path: String,
+    node_id: i32,
+    dest: String,
+) -> Result<ExportOutcomeDto, AppError> {
+    if dest.trim().to_ascii_lowercase().ends_with(".zip") {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "zip export is not supported; choose a directory destination",
+        ));
+    }
+    export_targets(app, db_path, vec![node_id], dest).await
+}
+
+/// Export several nodes (the top-most selected rows) into one chosen
+/// directory; each lands in its own fresh sub-folder inside `dest`.
+#[tauri::command]
+pub async fn export_nodes(
+    app: AppHandle,
+    db_path: String,
+    node_ids: Vec<i32>,
+    dest: String,
+) -> Result<ExportOutcomeDto, AppError> {
+    if dest.trim().to_ascii_lowercase().ends_with(".zip") {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "zip export is not supported; choose a directory destination",
+        ));
+    }
+    if node_ids.is_empty() {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "没有选择要导出的内容"));
+    }
+    export_targets(app, db_path, node_ids, dest).await
+}
+
+/// Export the whole library into a fresh `<vault>导出` directory inside the
+/// chosen folder `dest` (the native directory picker always returns an
+/// existing folder, so a fresh sub-folder keeps the user's files untouched
+/// and repeated exports never overwrite each other).
+#[tauri::command]
+pub async fn export_library_into(
+    app: AppHandle,
+    db_path: String,
+    dest: String,
+) -> Result<ExportOutcomeDto, AppError> {
+    if dest.trim().to_ascii_lowercase().ends_with(".zip") {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "zip export is not supported; choose a directory destination",
+        ));
+    }
+    EXPORT_CANCELLED.store(false, Ordering::SeqCst);
+    let label = vault_label_from_db_path(&db_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = open_db(&db_path).map_err(map_open_error)?;
+        validate_export_destination(&conn, Path::new(&dest)).map_err(map_export_error)?;
+        let (stats, out_dir) = export_tree_into_fresh_dir_with_cancel(
+            &conn,
+            Path::new(&dest),
+            &label,
+            |processed, total| {
+                emit_progress(&app, "export", processed, total);
+                !EXPORT_CANCELLED.load(Ordering::SeqCst)
+            },
+        )
+        .map_err(map_export_error)?;
+        Ok::<ExportOutcomeDto, AppError>(ExportOutcomeDto {
+            stats: stats.into(),
+            out_dir: out_dir.display().to_string(),
+        })
+    })
+    .await
+    .map_err(|err| AppError::with_detail(ErrorCode::Internal, "导出任务失败", err.to_string()))?
+}
+
+/// The vault folder name behind `db_path` (`<vault>/.znotes/index.db`), used
+/// to name the fresh `<vault>导出` directory. Falls back to `笔记库`.
+fn vault_label_from_db_path(db_path: &str) -> String {
+    Path::new(db_path)
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "笔记库".to_string())
+}
+
+/// Export one note straight to the chosen file path (native save dialog),
+/// with its attachments copied next to it into `assets/`.
+#[tauri::command]
+pub async fn export_note_file(
+    app: AppHandle,
+    db_path: String,
+    node_id: i32,
+    dest: String,
+) -> Result<ExportStatsDto, AppError> {
+    EXPORT_CANCELLED.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = open_db(&db_path).map_err(map_open_error)?;
+        validate_export_destination(&conn, Path::new(&dest)).map_err(map_export_error)?;
+        let stats = export_note_file_with_cancel(&conn, node_id as i64, Path::new(&dest), |processed, total| {
+            emit_progress(&app, "export", processed, total);
+            !EXPORT_CANCELLED.load(Ordering::SeqCst)
+        })
+        .map_err(map_export_error)?;
+        Ok::<ExportStatsDto, AppError>(stats.into())
+    })
+    .await
+    .map_err(|err| AppError::with_detail(ErrorCode::Internal, "导出任务失败", err.to_string()))?
+}
+
+/// Shared implementation of [`export_node`] / [`export_nodes`].
+async fn export_targets(
+    app: AppHandle,
+    db_path: String,
+    node_ids: Vec<i32>,
+    dest: String,
+) -> Result<ExportOutcomeDto, AppError> {
+    EXPORT_CANCELLED.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = open_db(&db_path).map_err(map_open_error)?;
+        validate_export_destination(&conn, Path::new(&dest)).map_err(map_export_error)?;
+        let mut total_stats = ExportStats::default();
+        let mut out_dir = Path::new(&dest).to_path_buf();
+        for node_id in node_ids {
+            let (stats, target) =
+                export_node_with_cancel(&conn, node_id as i64, Path::new(&dest), ExportMode::Subfolder, |processed, total| {
+                    emit_progress(&app, "export", processed, total);
+                    !EXPORT_CANCELLED.load(Ordering::SeqCst)
+                })
+                .map_err(map_export_error)?;
+            out_dir = target;
+            total_stats.nodes += stats.nodes;
+            total_stats.files += stats.files;
+            total_stats.notes += stats.notes;
+            total_stats.folders += stats.folders;
+            total_stats.assets += stats.assets;
+            total_stats.skipped += stats.skipped;
+        }
+        Ok::<ExportOutcomeDto, AppError>(ExportOutcomeDto {
+            stats: total_stats.into(),
+            out_dir: out_dir.display().to_string(),
+        })
+    })
+    .await
+    .map_err(|err| AppError::with_detail(ErrorCode::Internal, "导出任务失败", err.to_string()))?
+}
+
+/// Whether `path` names a `.zip` archive (case-insensitive).
+fn is_zip_archive(path: &str) -> bool {
+    path.trim().to_ascii_lowercase().ends_with(".zip")
+}
+
+/// Shared import implementation: one source path (folder, Markdown file, or
+/// Docmost folder/zip) landing inside `parent_id`.
+async fn run_import(
+    app: AppHandle,
+    db_path: String,
+    src: String,
+    parent_id: Option<i32>,
+) -> Result<ImportOutcome, AppError> {
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = open_db(&db_path).map_err(map_open_error)?;
         let source = Path::new(&src);
+        let parent = parent_id.map(|id| id as i64);
         validate_import_source(&conn, source).map_err(map_import_error)?;
         let progress = |processed: usize, total: usize| {
             emit_progress(&app, "import", processed, total);
             !IMPORT_CANCELLED.load(Ordering::SeqCst)
         };
-        let stats = if znotes_core::docmost::is_docmost_export(source) {
-            let vault_root = znotes_core::attachments::vault_root_for_connection(&conn);
-            znotes_core::docmost::import_docmost_with_cancel(
-                &mut conn,
-                vault_root.as_deref(),
-                source,
-                progress,
-            )
+        let outcome = if source.is_dir() {
+            let docmost = znotes_core::docmost::is_docmost_export(source);
+            ensure_parent_folder(&conn, parent).map_err(map_import_error)?;
+            if docmost {
+                let vault_root = znotes_core::attachments::vault_root_for_connection(&conn);
+                znotes_core::docmost::import_docmost_into_with_cancel(
+                    &mut conn,
+                    vault_root.as_deref(),
+                    source,
+                    parent,
+                    progress,
+                )
+            } else {
+                import_tree_into(&mut conn, source, parent, progress)
+            }
         } else if source.is_file() {
-            // A plain file is never a Markdown directory; say so instead of
-            // letting the directory walk report a confusing I/O error.
-            Err(ImportError::NotADirectory(source.to_path_buf()))
+            if is_zip_archive(&src) {
+                let docmost = znotes_core::docmost::is_docmost_export(source);
+                ensure_parent_folder(&conn, parent).map_err(map_import_error)?;
+                if !docmost {
+                    return Err(map_import_error(ImportError::NotDocmost));
+                }
+                let vault_root = znotes_core::attachments::vault_root_for_connection(&conn);
+                znotes_core::docmost::import_docmost_into_with_cancel(
+                    &mut conn,
+                    vault_root.as_deref(),
+                    source,
+                    parent,
+                    progress,
+                )
+            } else if is_markdown_file(source) {
+                ensure_parent_folder(&conn, parent).map_err(map_import_error)?;
+                core_import_files_into(&mut conn, &[source.to_path_buf()], parent, progress)
+            } else {
+                Err(ImportError::UnsupportedFile(source.to_path_buf()))
+            }
         } else {
-            import_tree_with_cancel(&mut conn, source, progress)
+            Err(ImportError::NotADirectory(source.to_path_buf()))
         }
         .map_err(map_import_error)?;
-        // Imported root-level notes follow the vault rule: notes live in folders.
-        znotes_core::default_folder::adopt_root_notes(&conn)
-            .map_err(super::tree::map_tree_error)?;
-        Ok::<ImportStatsDto, AppError>(stats.into())
+        // Root-level imported notes follow the vault rule (notes live in
+        // folders): adopt them into the 默认 folder. An explicit destination
+        // folder is left untouched so the returned node ids stay valid.
+        if parent.is_none() {
+            znotes_core::default_folder::adopt_root_notes(&conn)
+                .map_err(super::tree::map_tree_error)?;
+        }
+        Ok(outcome)
+    })
+    .await
+    .map_err(|err| AppError::with_detail(ErrorCode::Internal, "导入任务失败", err.to_string()))?
+}
+
+/// Shared file-list import: one or more chosen `.md` files into `parent_id`.
+async fn run_import_files(
+    app: AppHandle,
+    db_path: String,
+    files: Vec<String>,
+    parent_id: Option<i32>,
+) -> Result<ImportOutcome, AppError> {
+    IMPORT_CANCELLED.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = open_db(&db_path).map_err(map_open_error)?;
+        let parent = parent_id.map(|id| id as i64);
+        let paths: Vec<std::path::PathBuf> = files
+            .iter()
+            .filter(|path| !path.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            return Err(map_import_error(ImportError::NoMarkdownFiles));
+        }
+        for path in &paths {
+            validate_import_source(&conn, path).map_err(map_import_error)?;
+        }
+        ensure_parent_folder(&conn, parent).map_err(map_import_error)?;
+        let progress = |processed: usize, total: usize| {
+            emit_progress(&app, "import", processed, total);
+            !IMPORT_CANCELLED.load(Ordering::SeqCst)
+        };
+        let outcome = core_import_files_into(&mut conn, &paths, parent, progress).map_err(map_import_error)?;
+        // Root-level imported notes follow the vault rule (notes live in
+        // folders): adopt them into the 默认 folder. An explicit destination
+        // folder is left untouched so the returned node ids stay valid.
+        if parent.is_none() {
+            znotes_core::default_folder::adopt_root_notes(&conn)
+                .map_err(super::tree::map_tree_error)?;
+        }
+        Ok(outcome)
     })
     .await
     .map_err(|err| AppError::with_detail(ErrorCode::Internal, "导入任务失败", err.to_string()))?
@@ -274,5 +604,15 @@ pub fn cancel_transfer() -> Result<bool, AppError> {
 
 /// Collects the export/import commands for the shared tauri-specta builder.
 pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
-    tauri_specta::collect_commands![export_tree_zip_or_dir, import_tree, cancel_transfer]
+    tauri_specta::collect_commands![
+        export_tree_zip_or_dir,
+        import_tree,
+        cancel_transfer,
+        import_into,
+        import_files,
+        export_node,
+        export_nodes,
+        export_note_file,
+        export_library_into
+    ]
 }

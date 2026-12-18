@@ -345,6 +345,7 @@ describe('directory mode multi-select', () => {
     expect(menuItems().map((item) => item.textContent?.trim() ?? '')).toEqual([
       '移动 2 项',
       '给 2 项加标签…',
+      '导出选中的 2 项…',
       '删除 2 项',
     ]);
     flushSync(() => document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })));
@@ -366,10 +367,11 @@ describe('directory mode multi-select', () => {
     expect(menuItems().map((item) => item.textContent?.trim() ?? '')).toEqual([
       '移动 2 项',
       '给 2 项加标签…',
+      '导出选中的 2 项…',
       '删除 2 项',
     ]);
     // Confirm the delete menu item opens the batch delete confirmation popover.
-    click(menuItems()[2]);
+    click(menuItems()[3]);
     const panel = document.querySelector<HTMLElement>('.confirm-popover[role="alertdialog"]');
     expect(panel?.querySelector('.confirm-popover-heading')?.textContent).toBe(
       '选中的 2 项将会被放入回收站',

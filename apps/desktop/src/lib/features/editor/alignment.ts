@@ -23,6 +23,8 @@ export const TABLE_VALIGN_VALUES: readonly TableValign[] = ['top', 'middle', 'bo
 
 /** Horizontal alignment for text blocks and table cells. */
 export type AlignCommandId = 'align-left' | 'align-center' | 'align-right';
+/** Vertical alignment for table cells (the second axis of the cell alignment). */
+export type ValignCommandId = 'valign-top' | 'valign-middle' | 'valign-bottom';
 export type TableAlignCommandId =
   | 'table-align-left-top'
   | 'table-align-center-top'
@@ -46,6 +48,31 @@ export const TEXT_ALIGN_OPTIONS: readonly TextAlignOption[] = [
   { align: 'left', id: 'align-left', label: '左对齐', icon: 'align-left', shortcut: 'Ctrl+Shift+L' },
   { align: 'center', id: 'align-center', label: '居中', icon: 'align-center', shortcut: 'Ctrl+Shift+E' },
   { align: 'right', id: 'align-right', label: '右对齐', icon: 'align-right', shortcut: 'Ctrl+Shift+R' },
+];
+
+/** One vertical row alignment option shown in the table right-click menu. */
+export interface VerticalAlignOption {
+  valign: TableValign;
+  id: ValignCommandId;
+  /** Short label, e.g. 「顶部对齐」. */
+  label: string;
+  /** Full accessible name, e.g. 「表格顶部对齐」. */
+  title: string;
+  icon: IconName;
+  /** Keyboard shortcut shown in the right-click menu tooltip. */
+  shortcut: string;
+}
+
+/**
+ * The three vertical row alignments (top / middle / bottom) in visual order.
+ * Used by the table right-click menu's six-button alignment row; the two axes
+ * are independent, so the menu checks exactly one horizontal and one vertical
+ * option for the current cell.
+ */
+export const VERTICAL_ALIGN_OPTIONS: readonly VerticalAlignOption[] = [
+  { valign: 'top', id: 'valign-top', label: '顶部对齐', title: '表格顶部对齐', icon: 'valign-top', shortcut: 'Ctrl+Alt+Shift+T' },
+  { valign: 'middle', id: 'valign-middle', label: '中部对齐', title: '表格中部对齐', icon: 'valign-middle', shortcut: 'Ctrl+Alt+Shift+M' },
+  { valign: 'bottom', id: 'valign-bottom', label: '底部对齐', title: '表格底部对齐', icon: 'valign-bottom', shortcut: 'Ctrl+Alt+Shift+B' },
 ];
 
 export interface TableAlignOption {

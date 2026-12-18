@@ -1880,6 +1880,53 @@ button.znote-url-text:focus-visible {
   color: var(--color-text-subtle);
 }
 
+/* Drag grip at the left of the first row: press and drag to float the bar
+   anywhere in the viewport, double-click to snap it back to the top-right.
+   Same interaction language as the floating format toolbar's grip. */
+.znote-find-bar .znote-find-handle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  min-width: 18px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-subtle, var(--color-text-muted));
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.znote-find-bar .znote-find-handle:hover {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.znote-find-bar .znote-find-handle:active,
+.znote-find-bar.moving .znote-find-handle {
+  cursor: grabbing;
+}
+
+.znote-find-bar .znote-find-handle:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: -2px;
+}
+
+.znote-find-bar .znote-find-handle svg {
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+
+/* Once dragged, the bar is positioned by inline left/top; drop the default
+   entrance animation and keep it glued to the pointer while moving. */
+.znote-find-bar.moved { animation: none; }
+.znote-find-bar.moving { animation: none; }
+
 .znote-find-input,
 .znote-replace-input {
   flex: 1 1 auto;

@@ -29,20 +29,6 @@
   gap: 2px;
 }
 
-/* 3×3 grid of table-cell alignments (left/center/right × top/middle/bottom). */
-.znote-context-menu-group-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 32px);
-  align-items: center;
-  justify-items: center;
-  gap: 2px;
-}
-
-.znote-context-menu-group-grid .znote-context-menu-item.checked {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-}
-
 /* Vertical stack of full menu rows (edit, block, insert). */
 .znote-context-menu-group-list {
   flex-direction: column;
