@@ -337,6 +337,14 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 - **表格感应区收窄**：`nodeviews/table.ts` 的 `HANDLE_SIZE = 12`、`HANDLE_HALF = 6`；`Editor.css` 的 `.znote-col-handle { width: 12px }`、`.znote-row-handle { height: 12px }`（2px 强调色线仍以边界线居中）；`table.test.ts` 新增 12px 几何/CSS 契约用例（边界 −6px 落位、CSS 12px 且不再 32px）。小单元格内部可正常点击编辑，距边界 6px 内仍可抓取拖动调整列宽/行高。
 - **测试**：全量 `208` 个测试文件 / `2964` 个用例通过，`tsc --noEmit` 通过；真实应用验证见 `docs/DESIGN.md` 验收记录「块拖动排序动画、手柄就近显现/居中、图标修复与表格感应区」。`linkPlugin.test.ts`/`tagPlugin.test.ts` 两个易在并发下超时的 Editor 集成测试仅将测试超时放宽到 15s。
 
+## 1.38 拖放区块保持视口位置（2026-12-18）
+
+- **问题与根因**：光标点在上方某段、滚动到页面底部后用左侧块手柄拖动底部区块换位，松手后编辑器直接跳回顶部旧光标处。根因是 `blockHandle.ts` 的 `finishDrag()` 在拖放提交事务上调用 `tr.scrollIntoView()`：ProseMirror 的 `Transaction.scrollIntoView()` 会让 `EditorState.scrollToSelection` 自增，`EditorView.updateStateInner` 随之调用 `scrollToSelection()`，把当前 DOM 选区（留在顶部、已滚出视野的文字光标）滚回视野；`moveBlockTo()`（`blockOps.ts`）在选区位于被移动块之外时会保留原选区，因此视口被拉回旧光标。
+- **修复**：`blockHandle.ts` 的 `finishDrag()` 提交拖放时去掉 `.scrollIntoView()`，改为 `view.dispatch(tr)` 并加注释说明原因；`clearBlockDrag(tr)`、`markStructuralMotion(tr, 'move')` 换位动画、选区映射与撤销栈保持不变；取消路径（Esc / pointercancel）原本就不滚动。
+- **其它移动入口核查**：`Editor.tsx` 的 `runBlockMenuAction`（块手柄右键菜单的上移/下移/转换/创建副本/删除/插入段落）派发的事务不带 `scrollIntoView`，结尾 `v.focus()` 走 `EditorView.focus()` 内部的 `focusPreventScroll`（不滚动）；`blockOps.ts` 的 `moveBlockUp`/`moveBlockDown`（Alt+↑/↓）选区随被移动块移动，保留 `tr.scrollIntoView()` 让选区所在块保持可见。
+- **测试**：`blockHandleController.test.ts`（12 个用例）的 fake view 在 `dispatch` 中记录全部派发事务 `dispatched`，已有向上/向下拖动用例补充 `every(tr => !tr.scrolledIntoView)` 并验证光标仍在原块；新增用例「keeps the viewport on the drop spot when the caret is outside the moved block」（3 块，光标在第一块 pos 2，第三块向上拖到第二块前：重排正确、抬升与提交事务均无 `scrollIntoView`、选区仍为 pos 2）。全量 `208` 个测试文件 / `2965` 个用例通过（原 2964 + 1 新增），`tsc --noEmit` 通过。
+- **真实应用验证（隔离笔记库、2026-12-18 19:16 构建的 exe、1200×800、WebView2 CDP 真实鼠标/键盘）**：快速新建笔记并粘贴 42 个段落（末尾自动占位空段）；真实鼠标点击第 1 段把光标放在块 0，把 `.editor-scroll` 滚到底部（`scrollTop=1198`、clientHeight 679、scrollHeight 1877）；在左侧手柄槽唤出第 42 段手柄（22×24，中心约 418.5, 671.3）按住向上拖到第 39 段之前：拖动中抬升块 transform `matrix(1, 0, 0, 1, 0, -127.156)`、落点线 top 540.125；松手后每 30ms 采样 20 次 `scrollTop` 全部为 `1198`（最大漂移 0），顺序变为 …段落 38、段落 42、段落 39、段落 40、段落 41、占位空段，光标仍在块 0，记录到 4 条 220ms `cubic-bezier(0.16, 1, 0.3, 1)` WAAPI 动画（段落 42 从 `translate(0px, -9.59375px)`、段落 39/40/41 从 `translate(0px, -39.1875px)` 滑到 0），无残留 `.znote-block-dragging`；光标仍在顶部时对第 39 段手柄右键打开块菜单点「上移」：顺序变为 …段落 38、段落 39、段落 42…，`scrollTop` 前后均为 `1198`，菜单正常关闭。详见 `docs/DESIGN.md` 验收记录「拖放区块保持视口位置」。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

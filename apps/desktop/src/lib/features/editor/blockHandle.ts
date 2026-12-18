@@ -643,7 +643,10 @@ export function createBlockHandleController(
       const tr = moveBlockTo(view.state, active.block.pos, target.block.pos, target.before);
       if (tr) {
         clearBlockDrag(tr);
-        view.dispatch(tr.scrollIntoView());
+        // Never scrollIntoView here: a selection outside the dragged block
+        // (e.g. a caret left at the top before scrolling down to drag) stays
+        // put, and `scrollIntoView` would yank the viewport back to it.
+        view.dispatch(tr);
       } else {
         view.dispatch(clearBlockDrag(view.state.tr));
       }

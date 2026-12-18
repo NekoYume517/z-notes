@@ -50,6 +50,7 @@ interface BlockSpec {
 interface Fake {
   view: EditorView;
   dom: HTMLDivElement;
+  dispatched: import('prosemirror-state').Transaction[];
   snapshot: () => BlockHandleSnapshot;
   setPointerPos: (pos: number | null) => void;
   setState: (state: EditorState) => void;
@@ -88,6 +89,7 @@ function fakeView(
   });
   let pointerPos: number | null = null;
   let currentSnapshot: BlockHandleSnapshot | null = null;
+  const dispatched: import('prosemirror-state').Transaction[] = [];
   const view = {
     dom,
     get state() {
@@ -96,12 +98,14 @@ function fakeView(
     posAtCoords: () => (pointerPos === null ? null : { pos: pointerPos, inside: pointerPos, affinity: 0 }),
     nodeDOM: (pos: number) => blocks.get(pos) ?? null,
     dispatch(tr: import('prosemirror-state').Transaction) {
+      dispatched.push(tr);
       state = state.apply(tr);
     },
   } as unknown as EditorView;
   return {
     view,
     dom,
+    dispatched,
     snapshot: () => currentSnapshot!,
     setPointerPos: (pos) => {
       pointerPos = pos;
@@ -194,6 +198,63 @@ describe('createBlockHandleController', () => {
     expect(fake.view.state.doc.child(0).textContent).toBe('two');
     expect(fake.view.state.doc.child(1).textContent).toBe('one');
     expect(current.dragging).toBe(false);
+    // The caret lives in "one" (outside the moved block); the drop must not
+    // request a scroll back to that off-screen selection.
+    expect(fake.dispatched.length).toBeGreaterThan(0);
+    expect(fake.dispatched.every((tr) => !tr.scrolledIntoView)).toBe(true);
+    // The caret stays in "one" (shifted after "two" moved above it).
+    expect(fake.view.state.selection.$from.parent.textContent).toBe('one');
+  });
+
+  it('keeps the viewport on the drop spot when the caret is outside the moved block', () => {
+    const fake = fakeView([
+      { text: 'one', r: rect(10, 0, 200, 20) },
+      { text: 'two', r: rect(10, 40, 200, 20) },
+      { text: 'three', r: rect(10, 80, 200, 20) },
+    ]);
+    let current: BlockHandleSnapshot = {
+      visible: false,
+      left: 0,
+      top: 0,
+      width: 0,
+      height: 0,
+      blockPos: 0,
+      dragging: false,
+      dropTop: null,
+      dropLeft: 0,
+      dropWidth: 0,
+    };
+    const controller = createBlockHandleController(fake.view, {
+      onChange: (snap) => {
+        current = snap;
+      },
+    });
+    cleanup = () => {
+      controller.destroy();
+      fake.dom.remove();
+    };
+    // Caret is in the first block (pos 2), far above the dragged "three".
+    expect(fake.view.state.selection.from).toBe(2);
+    fake.setPointerPos(10); // hover "three"
+    fake.dom.dispatchEvent(pointerEvent('pointermove', 50, 90));
+    const button = document.createElement('button');
+    (button as unknown as { setPointerCapture: () => void }).setPointerCapture = () => {};
+    controller.handlePointerDown(pointerEvent('pointerdown', 10, 90), button);
+    // Drag upward into the top half of "two".
+    window.dispatchEvent(pointerEvent('pointermove', 50, 45));
+    expect(current.dragging).toBe(true);
+    expect(current.dropTop).toBe(40);
+    window.dispatchEvent(pointerEvent('pointerup', 50, 45));
+
+    expect(fake.view.state.doc.child(0).textContent).toBe('one');
+    expect(fake.view.state.doc.child(1).textContent).toBe('three');
+    expect(fake.view.state.doc.child(2).textContent).toBe('two');
+    expect(blockDragState(fake.view.state)).toBeNull();
+    // Neither lifting nor dropping may carry scrollIntoView: ProseMirror would
+    // scroll the untouched caret in "one" back into view.
+    expect(fake.dispatched.some((tr) => tr.docChanged)).toBe(true);
+    expect(fake.dispatched.every((tr) => !tr.scrolledIntoView)).toBe(true);
+    expect(fake.view.state.selection.from).toBe(2);
   });
 
   it('Escape cancels a drag, drops the lift and leaves the document unchanged', () => {
@@ -263,6 +324,7 @@ describe('createBlockHandleController', () => {
     expect(fake.view.state.doc.child(0).textContent).toBe('two');
     expect(fake.view.state.doc.child(1).textContent).toBe('one');
     expect(blockDragState(fake.view.state)).toBeNull();
+    expect(fake.dispatched.every((tr) => !tr.scrolledIntoView)).toBe(true);
   });
 
   it('drops at the bottom before the trailing placeholder blank line', () => {
