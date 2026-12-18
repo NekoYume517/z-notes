@@ -1,3 +1,6 @@
+import { useEffect, useState, type FocusEvent as ReactFocusEvent, type MouseEvent as ReactMouseEvent } from 'react';
+import { createPortal } from 'react-dom';
+
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
 
@@ -8,6 +11,14 @@ interface Props {
   onselect: (tab: WorkspaceTab) => void;
   /** Create a blank note in 默认 and open it straight in the editor. */
   onquicknew: () => void;
+  /** Whether the rail shows its labels in a wide strip form. */
+  expanded: boolean;
+  /** Flip between the compact icon rail and the expanded strip rail. */
+  ontoggle: () => void;
+  /** Expanded rail width in CSS pixels (ignored while compact). */
+  railwidth?: number;
+  /** True while the rail's edge splitter is dragging (disables width transition). */
+  dragging?: boolean;
 }
 
 const TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; icon: IconName }> = [
@@ -18,22 +29,97 @@ const TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; icon: IconName }> =
   { id: 'settings', label: '设置', icon: 'settings' },
 ];
 
+interface RailTip {
+  label: string;
+  left: number;
+  top: number;
+}
+
 /**
  * Left-most functional rail. Each entry is a persistent workspace tab: the
  * shell keeps every tab's DOM mounted, so switching away and back never resets
  * the directory position, search query, or the editor session.
+ *
+ * The rail has two forms: the compact icon rail (default) hides the labels and
+ * shows them in a floating tooltip on hover/focus; the hamburger toggle at the
+ * top-left expands the rail into a strip with a "收起文字" row and labels to
+ * the right of each icon. In the expanded form the rail's right edge is a
+ * Shell Splitter, so the parent owns the width and the drag state.
  */
-export default function WorkspaceNav({ tab, onselect, onquicknew }: Props) {
+export default function WorkspaceNav({
+  tab,
+  onselect,
+  onquicknew,
+  expanded,
+  ontoggle,
+  railwidth,
+  dragging = false,
+}: Props) {
+  const [tip, setTip] = useState<RailTip | null>(null);
+
+  function showTip(
+    event: ReactMouseEvent<HTMLButtonElement> | ReactFocusEvent<HTMLButtonElement>,
+    label: string,
+  ): void {
+    // Labels are already visible in the expanded strip; tooltips only serve
+    // the compact icon rail.
+    if (expanded) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    setTip({ label, left: rect.right + 10, top: rect.top + rect.height / 2 });
+  }
+
+  function hideTip(): void {
+    setTip((current) => (current === null ? current : null));
+  }
+
+  // A tooltip left over from the compact rail must never linger once expanded.
+  useEffect(() => {
+    if (expanded) setTip(null);
+  }, [expanded]);
+
+  const toggleLabel = expanded ? '收起文字' : '展开功能栏';
+
   return (
-    <nav className="workspace-rail" aria-label="功能分区">
+    <nav
+      className={
+        'workspace-rail' +
+        (expanded ? ' expanded' : '') +
+        (dragging ? ' dragging' : '')
+      }
+      data-expanded={expanded ? 'true' : 'false'}
+      style={expanded && railwidth !== undefined ? { width: `${railwidth}px` } : undefined}
+      aria-label="功能分区"
+    >
+      <div className="rail-header">
+        <button
+          type="button"
+          className="rail-toggle"
+          data-action="rail-toggle"
+          aria-label={toggleLabel}
+          aria-expanded={expanded}
+          onClickCapture={() => setTip(null)}
+          onClick={ontoggle}
+          onMouseEnter={(event) => showTip(event, toggleLabel)}
+          onMouseLeave={hideTip}
+          onFocus={(event) => showTip(event, toggleLabel)}
+          onBlur={hideTip}
+        >
+          <Glyph name="menu" size={20} />
+          <span>收起文字</span>
+        </button>
+      </div>
       <div className="rail-tabs">
         <button
           type="button"
           className="rail-tab rail-quick"
           data-action="quick-new"
           aria-label="快速新建"
-          title="快速新建（在默认文件夹新建一篇空笔记）"
+          onClickCapture={() => setTip(null)}
           onClick={onquicknew}
+          onMouseEnter={(event) => showTip(event, '快速新建')}
+          onMouseLeave={hideTip}
+          onFocus={(event) => showTip(event, '快速新建')}
+          onBlur={hideTip}
         >
           <Glyph name="file-add" size={20} />
           <span>快速新建</span>
@@ -48,8 +134,12 @@ export default function WorkspaceNav({ tab, onselect, onquicknew }: Props) {
               data-tab={item.id}
               aria-label={item.label}
               aria-current={active ? 'page' : undefined}
-              title={item.label}
+              onClickCapture={() => setTip(null)}
               onClick={() => onselect(item.id)}
+              onMouseEnter={(event) => showTip(event, item.label)}
+              onMouseLeave={hideTip}
+              onFocus={(event) => showTip(event, item.label)}
+              onBlur={hideTip}
             >
               <Glyph name={item.icon} size={20} />
               <span>{item.label}</span>
@@ -57,6 +147,18 @@ export default function WorkspaceNav({ tab, onselect, onquicknew }: Props) {
           );
         })}
       </div>
+      {tip !== null &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="rail-tooltip"
+            role="tooltip"
+            style={{ left: `${tip.left}px`, top: `${tip.top}px` }}
+          >
+            {tip.label}
+          </div>,
+          document.body,
+        )}
     </nav>
   );
 }

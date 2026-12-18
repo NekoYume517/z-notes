@@ -49,6 +49,8 @@ export const SIDEBAR_MODE_STORAGE_KEY = 'znotes.sidebarModeExplicit';
 export const SIDEBAR_MIN_WIDTH = 120;
 export const SIDEBAR_MAX_WIDTH = 420;
 export const SIDEBAR_DEFAULT_WIDTH = 240;
+/** Minimum width of the expanded functional rail (keeps its labels readable). */
+export const RAIL_MIN_WIDTH = 160;
 export const SIDEBAR_COMPACT_WIDTH = 64;
 /** Below this viewport width, use a rail without persisting the adaptation. */
 export const SIDEBAR_COMPACT_BREAKPOINT = 960;

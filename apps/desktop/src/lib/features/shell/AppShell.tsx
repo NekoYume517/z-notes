@@ -33,13 +33,14 @@ import type { EditorHandle } from '../editor/host';
 import type { Node as PMNode } from 'prosemirror-model';
 
 import WorkspaceNav, { type WorkspaceTab } from './WorkspaceNav';
+import { readRailExpanded, writeRailExpanded } from './railMode';
 import { Splitter } from './PaneControls';
 function motionDuration() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 220;
 }
 import { WorkspaceNavigation } from './navigation';
 import WorkspaceHome from './WorkspaceHome';
-import { LayoutStore, LIST_MIN_WIDTH } from '../../stores/layout';
+import { LayoutStore, LIST_MIN_WIDTH, RAIL_MIN_WIDTH, SIDEBAR_MAX_WIDTH } from '../../stores/layout';
 import { NotesStore } from '../../stores/notes';
 import ExplorerTree from '../explorer/ExplorerTree';
 import { findDefaultFolder } from '../explorer/folders';
@@ -2048,6 +2049,18 @@ function createWorkspace(shellId: string, publish: () => void) {
     dragging = next;
     publish();
   }
+  // The rail edge uses the same shared Splitter, so its handlers live at this
+  // stable scope too: Splitter's cleanup effect calls onDragChange(false) when
+  // that prop's identity changes, and a fresh closure on every layout-driven
+  // re-render would end the drag mid-pointermove.
+  let railDragging = false;
+  function handleRailResize(width: number, commit: boolean): void {
+    layout.setSidebarWidth(width, { persist: commit });
+  }
+  function handleRailDragChange(next: boolean): void {
+    railDragging = next;
+    publish();
+  }
   function toggleNoteBrowser() {
     if (activeTab !== 'browse') switchTab('browse');
   }
@@ -2244,6 +2257,12 @@ function createWorkspace(shellId: string, publish: () => void) {
     useLayoutEffect(syncRevision, [notes.revision]);
     useLayoutEffect(syncTiming, [settings.autosaveDelayMs, settings.snapshotIntervalMs]);
     const [detailVisible, setDetailVisible] = useState(!detailCollapsed);
+    const [railExpanded, setRailExpanded] = useState<boolean>(() => readRailExpanded());
+    function handleRailToggle(): void {
+      const next = !railExpanded;
+      writeRailExpanded(next);
+      setRailExpanded(next);
+    }
     useLayoutEffect(() => {
       if (!detailCollapsed || !motionDuration()) {
         setDetailVisible(!detailCollapsed);
@@ -2270,8 +2289,18 @@ function createWorkspace(shellId: string, publish: () => void) {
       : typeof window !== 'undefined'
         ? window.innerWidth
         : 1200;
-    const railWidth = viewportWidth <= 640 ? 56 : viewportWidth <= 900 ? 72 : 88;
-    const workspaceStageWidth = Math.max(0, viewportWidth - railWidth);
+    const collapsedRailWidth = viewportWidth <= 640 ? 56 : viewportWidth <= 900 ? 72 : 88;
+    const railMaxWidth = Math.max(
+      RAIL_MIN_WIDTH,
+      Math.min(SIDEBAR_MAX_WIDTH, viewportWidth - 6 - 360),
+    );
+    const railWidth = railExpanded
+      ? Math.min(Math.max(layout.sidebarWidth, RAIL_MIN_WIDTH), railMaxWidth)
+      : collapsedRailWidth;
+    const workspaceStageWidth = Math.max(
+      0,
+      viewportWidth - railWidth - (railExpanded ? 6 : 0),
+    );
     // Keep at least ~360px for the editor; the content pane can be dragged
     // between LIST_MIN_WIDTH and min(LIST_MAX_WIDTH, remaining stage width).
     const contentMaxWidth = Math.max(
@@ -2389,7 +2418,25 @@ function createWorkspace(shellId: string, publish: () => void) {
           </div>
         ) : (
           <div className="workspace-main" data-tab={activeTab}>
-            <WorkspaceNav tab={activeTab} onselect={switchTab} onquicknew={() => void quickNew()} />
+            <WorkspaceNav
+              tab={activeTab}
+              onselect={switchTab}
+              onquicknew={() => void quickNew()}
+              expanded={railExpanded}
+              ontoggle={handleRailToggle}
+              railwidth={railWidth}
+              dragging={railDragging}
+            />
+            {railExpanded && (
+              <Splitter
+                value={railWidth}
+                min={RAIL_MIN_WIDTH}
+                max={railMaxWidth}
+                label="调整功能栏宽度"
+                resize={handleRailResize}
+                onDragChange={handleRailDragChange}
+              />
+            )}
             <div className="workspace-stage">
               <div
                 className={

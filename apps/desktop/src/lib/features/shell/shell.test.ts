@@ -29,6 +29,7 @@ import {
   LIST_MAX_WIDTH,
   LIST_MIN_WIDTH,
   LayoutStore,
+  RAIL_MIN_WIDTH,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_COMPACT_WIDTH,
   SIDEBAR_COMPACT_BREAKPOINT,
@@ -721,9 +722,14 @@ describe('AppShell functional rail and three-pane workspace', () => {
     expect(NAV_SOURCE).toContain("id: 'trash', label: '回收站'");
     expect(NAV_SOURCE).toContain("id: 'settings', label: '设置'");
     expect(NAV_SOURCE).not.toContain('全部笔记');
-    expect(APP_SHELL_SOURCE).toContain(
-      '<WorkspaceNav tab={activeTab} onselect={switchTab} onquicknew={() => void quickNew()} />',
-    );
+    const nav = APP_SHELL_SOURCE.split('<WorkspaceNav')[1].split('/>')[0];
+    expect(nav).toContain('tab={activeTab}');
+    expect(nav).toContain('onselect={switchTab}');
+    expect(nav).toContain('onquicknew={() => void quickNew()}');
+    expect(nav).toContain('expanded={railExpanded}');
+    expect(nav).toContain('ontoggle={handleRailToggle}');
+    expect(nav).toContain('railwidth={railWidth}');
+    expect(nav).toContain('dragging={railDragging}');
     expect(APP_SHELL_SOURCE).toContain('data-tab={activeTab}');
     // Old sidebar toggle/menu button and narrow drawer controls are gone.
     expect(APP_SHELL_SOURCE).not.toContain('<MenuButton');
@@ -834,18 +840,53 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(APP_SHELL_SOURCE).toContain('layout.setListWidth(width, { persist: commit })');
     expect(APP_SHELL_SOURCE).toContain("(dragging ? ' dragging' : '')");
     expect(APP_SHELL_SOURCE).toContain('.workspace-split.dragging .workspace-content { transition: none; }');
-    expect(APP_SHELL_SOURCE).toContain('.workspace-split .splitter {');
+    expect(APP_SHELL_SOURCE).toContain('.workspace-split .splitter,');
+    expect(APP_SHELL_SOURCE).toContain('.workspace-main > .splitter {');
     expect(APP_SHELL_SOURCE).toContain('cursor: col-resize;');
-    // The 6px divider keeps an invisible ~24px grab zone (9px each side).
-    const splitterRule = cssRuleBody(APP_SHELL_SOURCE, /\.workspace-split \.splitter\s/);
+    // The 6px divider keeps an invisible ~24px grab zone (9px each side) for
+    // both the rail | stage and content | editor boundaries.
+    const splitterRule = cssRuleBody(APP_SHELL_SOURCE, /\.workspace-split \.splitter/);
     expect(splitterRule).toContain('position: relative');
     expect(splitterRule).toContain('flex: 0 0 6px');
-    const hitZone = APP_SHELL_SOURCE.match(/\.workspace-split \.splitter::after\s*\{([^}]*)\}/)?.[1] ?? '';
+    const hitZone = APP_SHELL_SOURCE.match(/\.workspace-split \.splitter::after[^{]*\{([^}]*)\}/)?.[1] ?? '';
     expect(hitZone).toContain('position: absolute');
     expect(hitZone).toContain('inset: 0 -9px');
     expect(hitZone).toContain('cursor: col-resize');
     // The content pane keeps at least ~360px for the editor.
     expect(APP_SHELL_SOURCE).toContain('workspaceStageWidth - 6 - 360');
+  });
+
+  it('resizes the expanded functional rail from its right edge with the shared splitter', () => {
+    expect(RAIL_MIN_WIDTH).toBe(160);
+    expect(APP_SHELL_SOURCE).toContain(
+      "import { readRailExpanded, writeRailExpanded } from './railMode';",
+    );
+    expect(APP_SHELL_SOURCE).toContain(
+      'const [railExpanded, setRailExpanded] = useState<boolean>(() => readRailExpanded());',
+    );
+    expect(APP_SHELL_SOURCE).toContain('function handleRailToggle(): void {');
+    expect(APP_SHELL_SOURCE).toContain('writeRailExpanded(next);');
+    // Rail resize handlers live at the stable createWorkspace scope, like the
+    // content handlers, so Splitter's cleanup effect does not cancel dragging
+    // on every layout-driven re-render.
+    expect(APP_SHELL_SOURCE).toContain('let railDragging = false;');
+    expect(APP_SHELL_SOURCE).toContain(
+      'function handleRailResize(width: number, commit: boolean): void {',
+    );
+    expect(APP_SHELL_SOURCE).toContain('layout.setSidebarWidth(width, { persist: commit });');
+    expect(APP_SHELL_SOURCE).toContain('function handleRailDragChange(next: boolean): void {');
+    expect(APP_SHELL_SOURCE).toContain('railDragging = next;');
+    expect(APP_SHELL_SOURCE).toContain('Math.min(SIDEBAR_MAX_WIDTH, viewportWidth - 6 - 360)');
+    expect(APP_SHELL_SOURCE).toContain('viewportWidth - railWidth - (railExpanded ? 6 : 0)');
+    expect(APP_SHELL_SOURCE).toContain('{railExpanded && (');
+    expect(APP_SHELL_SOURCE).toContain('label="调整功能栏宽度"');
+    expect(APP_SHELL_SOURCE).toContain('min={RAIL_MIN_WIDTH}');
+    expect(APP_SHELL_SOURCE).toContain('max={railMaxWidth}');
+    expect(APP_SHELL_SOURCE).toContain('resize={handleRailResize}');
+    expect(APP_SHELL_SOURCE).toContain('onDragChange={handleRailDragChange}');
+    expect(APP_SHELL_SOURCE).toContain('.workspace-rail.dragging { transition: none; }');
+    expect(APP_SHELL_SOURCE).toContain('.workspace-main > .splitter');
+    expect(NAV_SOURCE).toContain("(dragging ? ' dragging' : '')");
   });
 
   it('hides the middle column smoothly with the top-bar toggle while keeping the editor toolbar', () => {

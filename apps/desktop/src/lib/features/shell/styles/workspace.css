@@ -28,19 +28,65 @@
   min-height: 0;
   flex-direction: column;
   padding: 12px 8px;
+  overflow: hidden;
   border-right: var(--border-width) solid var(--color-border);
   background: var(--color-bg-sidebar);
+  transition: width var(--duration-slow) var(--ease-standard);
 }
+.workspace-rail.dragging { transition: none; }
+.workspace-rail.expanded { width: 240px; border-right: 0; }
+.rail-header {
+  display: flex;
+  flex: none;
+  height: 32px;
+  margin-bottom: 6px;
+  padding: 0 2px;
+  align-items: center;
+  transition:
+    height var(--duration-slow) var(--ease-standard),
+    margin-bottom var(--duration-slow) var(--ease-standard),
+    padding var(--duration-slow) var(--ease-standard);
+}
+.rail-toggle {
+  display: flex;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    width var(--duration-slow) var(--ease-standard),
+    height var(--duration-slow) var(--ease-standard),
+    padding var(--duration-slow) var(--ease-standard);
+}
+.rail-toggle svg { flex: none; }
+.rail-toggle:hover { background: var(--color-surface-muted); color: var(--color-text); }
+.rail-toggle:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus-ring); outline-offset: 2px; }
 .rail-tabs { display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; gap: 4px; }
 .rail-tab {
   display: flex;
   flex: none;
   height: 58px;
-  flex-direction: column;
+  flex-direction: row;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 0;
   padding: 0 4px;
+  overflow: hidden;
   border: 0;
   border-radius: 10px;
   background: transparent;
@@ -52,13 +98,88 @@
   cursor: pointer;
   transition:
     background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
+    color var(--duration-fast) var(--ease-standard),
+    height var(--duration-slow) var(--ease-standard),
+    padding var(--duration-slow) var(--ease-standard);
 }
 .rail-tab svg { flex: none; }
+.rail-tab > span,
+.rail-toggle > span {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 0;
+  margin-left: 0;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateX(-6px);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  transition:
+    max-width var(--duration-slow) var(--ease-standard),
+    margin-left var(--duration-slow) var(--ease-standard),
+    opacity var(--duration-base) var(--ease-standard),
+    transform var(--duration-slow) var(--ease-standard);
+}
 .rail-tab:hover { background: var(--color-surface-muted); color: var(--color-text); }
 .rail-tab.active, .rail-tab.active:hover { background: var(--color-accent-soft); color: var(--color-accent); font-weight: 600; }
 .rail-tab:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus-ring); outline-offset: 2px; }
 .rail-tab[data-tab='settings'] { margin-top: auto; }
+.workspace-rail.expanded .rail-header {
+  height: 46px;
+  margin-bottom: 4px;
+  padding: 0;
+}
+.workspace-rail.expanded .rail-tab,
+.workspace-rail.expanded .rail-toggle {
+  height: 46px;
+  justify-content: flex-start;
+  padding: 0 12px 0 26px;
+  font-size: 13px;
+}
+.workspace-rail.expanded .rail-toggle {
+  width: 100%;
+  border-radius: 10px;
+}
+.workspace-rail.expanded .rail-tab > span,
+.workspace-rail.expanded .rail-toggle > span {
+  max-width: 150px;
+  margin-left: 12px;
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.rail-tooltip {
+  position: fixed;
+  z-index: var(--z-overlay);
+  padding: 5px 9px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--shadow-popover);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateY(-50%);
+  animation: rail-tooltip-in var(--duration-fast) var(--ease-standard);
+}
+@keyframes rail-tooltip-in {
+  from { opacity: 0; transform: translate(-4px, -50%); }
+  to { opacity: 1; transform: translate(0, -50%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-rail,
+  .rail-header,
+  .rail-tab,
+  .rail-tab > span,
+  .rail-toggle,
+  .rail-toggle > span { transition: none; }
+  .rail-tooltip { animation: none; }
+}
 
 .workspace-tab-panel {
   display: flex;
@@ -110,12 +231,21 @@
 @media (max-width: 900px) {
   .workspace-rail { width: 72px; padding: 10px 6px; }
   .rail-tab { height: 52px; font-size: 10.5px; }
+  .workspace-rail.expanded .rail-header,
+  .workspace-rail.expanded .rail-tab,
+  .workspace-rail.expanded .rail-toggle { height: 44px; }
+  .workspace-rail.expanded .rail-tab,
+  .workspace-rail.expanded .rail-toggle { padding-left: 20px; }
 }
 
 @media (max-width: 640px) {
   .workspace-rail { width: 56px; padding: 8px 4px; }
   .rail-tab { height: 46px; }
-  .rail-tab span { display: none; }
+  .workspace-rail.expanded .rail-header,
+  .workspace-rail.expanded .rail-tab,
+  .workspace-rail.expanded .rail-toggle { height: 42px; }
+  .workspace-rail.expanded .rail-tab,
+  .workspace-rail.expanded .rail-toggle { padding-left: 14px; }
 }
 
 /* Full-page tab stage + collapsible right editor pane (side-by-side split,
@@ -152,7 +282,8 @@
    while fading out; the editor grows into the freed space with its whole
    header/toolbar/title area intact. */
 .workspace-split.middle-hidden .workspace-content { opacity: 0; pointer-events: none; }
-.workspace-split .splitter {
+.workspace-split .splitter,
+.workspace-main > .splitter {
   position: relative;
   z-index: 2;
   flex: 0 0 6px;
@@ -164,16 +295,19 @@
   user-select: none;
 }
 /* Generous invisible grab zone: the 6px strip plus 9px on either side
-   (≈24px total) so the divider between middle column and editor is easy to
-   catch without changing its visual width. */
-.workspace-split .splitter::after {
+   (≈24px total) so the dividers (rail | stage and stage | editor) are easy to
+   catch without changing their visual width. */
+.workspace-split .splitter::after,
+.workspace-main > .splitter::after {
   content: '';
   position: absolute;
   inset: 0 -9px;
   cursor: col-resize;
 }
-.workspace-split .splitter::before { content: ''; width: 1px; background: var(--color-border); }
-.workspace-split .splitter:is(:hover, :focus-visible, :active)::before {
+.workspace-split .splitter::before,
+.workspace-main > .splitter::before { content: ''; width: 1px; background: var(--color-border); }
+.workspace-split .splitter:is(:hover, :focus-visible, :active)::before,
+.workspace-main > .splitter:is(:hover, :focus-visible, :active)::before {
   width: 3px;
   background: var(--color-accent);
 }
