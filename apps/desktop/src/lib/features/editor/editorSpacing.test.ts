@@ -169,4 +169,16 @@ describe('editor block rhythm', () => {
       'display:none',
     );
   });
+
+  it('slides the block drop line smoothly between target boundaries (reduced motion off)', () => {
+    const line = ruleBody(String.raw`\.znote-block-drop-line`);
+    expect(line).toContain('transition:');
+    expect(line).toMatch(/top\s+140ms\s+cubic-bezier\(0\.16,\s*1,\s*0\.3,\s*1\)/);
+    expect(line).toMatch(/left\s+140ms/);
+    expect(line).toMatch(/width\s+140ms/);
+    // Reduced motion turns the drop-line slide off along with the handle/menu transitions.
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.znote-block-drop-line[\s\S]*?transition: none;/,
+    );
+  });
 });

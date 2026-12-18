@@ -673,11 +673,12 @@
     font-weight: var(--weight-semibold);
   }
 
-  /* Column / row resize handles: transparent 32px hit strips centred on the
-     column's right border and the row's bottom border (±16px on each side).
-     Moving into a cell's interior shows nothing; only entering a strip (or
-     dragging it) reveals that border line, like the reading-width grip. Touch
-     screens keep every handle faintly visible. */
+  /* Column / row resize handles: transparent 12px hit strips centred on the
+     column's right border and the row's bottom border (±6px on each side).
+     The narrow strip keeps small cells editable; moving into a cell's interior
+     shows nothing and only entering a strip (or dragging it) reveals that
+     border line, like the reading-width grip. Touch screens keep every handle
+     faintly visible. */
   .znote-surface .znote-table-handles {
     position: absolute;
     top: 0;
@@ -698,12 +699,12 @@
   }
 
   .znote-surface .znote-col-handle {
-    width: 32px;
+    width: 12px;
     cursor: col-resize;
   }
 
   .znote-surface .znote-row-handle {
-    height: 32px;
+    height: 12px;
     cursor: row-resize;
   }
 
@@ -1720,6 +1721,10 @@ button.znote-url-text:focus-visible {
   background: var(--color-accent);
   box-shadow: 0 0 0 1px var(--color-accent-soft);
   pointer-events: none;
+  transition:
+    top 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    left 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    width 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .znote-surface .znote-block-selected {
@@ -1968,6 +1973,7 @@ button.znote-url-text:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .znote-block-handle,
   .znote-block-menu,
+  .znote-block-drop-line,
   .znote-find-bar {
     animation: none;
     transition: none;

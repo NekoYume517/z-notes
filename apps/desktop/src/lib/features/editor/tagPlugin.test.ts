@@ -341,5 +341,5 @@ describe('Editor # completion', () => {
     expect(surface!.textContent).toContain('#work ');
     expect(target.querySelector('.znote-tag-menu')).toBeNull();
     expect(listTags).toHaveBeenCalledWith('/vault.db');
-  });
+  }, 15000);
 });

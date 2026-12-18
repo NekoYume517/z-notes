@@ -98,7 +98,18 @@ import { toggleBulletList } from './commands/lists';
 import { indentBlock } from './commands/indent';
 import { setTableAlignmentCommand, setTextAlignmentCommand } from './commands/align';
 import { buildBlockTransform } from './blockTransform';
-import { ALIGN_DURATION, HEADING_DURATION, INDENT_DURATION, LIST_DURATION } from './structuralMotion';
+import {
+  ALIGN_DURATION,
+  HEADING_DURATION,
+  INDENT_DURATION,
+  LIST_DURATION,
+  MOTION_EASE,
+  MOVE_DURATION,
+  playStructuralMotion,
+  prepareStructuralMotion,
+} from './structuralMotion';
+import { moveBlockTo } from './blockOps';
+import type { EditorView } from 'prosemirror-view';
 
 interface Harness {
   target: HTMLElement;
@@ -245,6 +256,15 @@ describe('structural motion transaction markers', () => {
     expect(
       readStructuralMotion(buildBlockTransform(state, slashFrom, slashTo, 'quote')!),
     ).toBeNull();
+  });
+
+  it('tags block moves (drag drop / Alt+Arrow / block menu) for the WAAPI FLIP', () => {
+    const state = makeCapturingState(doc(paragraph('a'), paragraph('b')));
+    const targetPos = state.doc.child(0).nodeSize;
+    const tr = moveBlockTo(state, 0, targetPos, false);
+    expect(tr).not.toBeNull();
+    expect(readStructuralMotion(tr!)).toBe('move');
+    expect(tr!.getMeta(STRUCTURAL_MOTION_META)).toEqual({ kind: 'move' });
   });
 
   it('withMotionKind wraps third-party commands and mark/read round-trip', () => {
@@ -400,6 +420,126 @@ describe('structural motion in the mounted editor (WAAPI)', () => {
     }
   });
 
+  it('FLIPs top-level blocks with a smooth slide when Alt+ArrowDown reorders them', () => {
+    installAnimateStub();
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ): DOMRect {
+      if (this.tagName === 'P' && this.parentElement?.classList.contains('znote-surface')) {
+        const paragraphs = Array.from(this.parentElement.children).filter(
+          (child) => child.tagName === 'P',
+        );
+        const index = paragraphs.indexOf(this);
+        return new DOMRect(100, 20 + (index >= 0 ? index : 0) * 60, 400, 24);
+      }
+      return originalRect.call(this);
+    } as typeof HTMLElement.prototype.getBoundingClientRect);
+    try {
+      const h = mountEditor(doc(paragraph('alpha'), paragraph('beta')));
+      h.instance.selectRange!(2, 2);
+      animations.length = 0;
+      press(h, 'ArrowDown', { altKey: true });
+      const paragraphs = Array.from(h.surface.children).filter(
+        (child): child is HTMLElement => child.tagName === 'P',
+      );
+      expect(paragraphs.slice(0, 2).map((p) => p.textContent)).toEqual(['beta', 'alpha']);
+      expect(animations).toHaveLength(2);
+      const alpha = animations.find((entry) => entry.el.textContent === 'alpha');
+      const beta = animations.find((entry) => entry.el.textContent === 'beta');
+      expect(alpha).toBeDefined();
+      expect(beta).toBeDefined();
+      expect(alpha!.keyframes[0].transform).toBe('translate(0px, -60px)');
+      expect(alpha!.keyframes[1].transform).toBe('translate(0px, 0px)');
+      expect(beta!.keyframes[0].transform).toBe('translate(0px, 60px)');
+      expect(alpha!.options.duration).toBe(MOVE_DURATION);
+      expect(alpha!.options.easing).toBe(MOTION_EASE);
+      expect(beta!.options.duration).toBe(MOVE_DURATION);
+      expect(MOVE_DURATION).toBeGreaterThanOrEqual(200);
+      expect(MOVE_DURATION).toBeLessThanOrEqual(240);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalRect;
+    }
+  });
+
+  it('starts a dragged block from its lifted rect and compensates scroll changes for unchanged blocks', () => {
+    installAnimateStub();
+    const scrollHost = document.createElement('div');
+    scrollHost.className = 'editor-scroll';
+    const surface = document.createElement('div');
+    surface.className = 'znote-surface';
+    scrollHost.appendChild(surface);
+    document.body.appendChild(scrollHost);
+    const makeEl = (text: string, left: number, top: number) => {
+      const el = document.createElement('p');
+      el.textContent = text;
+      el.getBoundingClientRect = () => new DOMRect(left, top, 400, 24);
+      return el;
+    };
+    const placeholder = editorSchema.node('paragraph', { placeholder: true }, []);
+    const oldDoc = doc(
+      paragraph('A'),
+      paragraph('B'),
+      paragraph('C'),
+      paragraph('X'),
+      placeholder,
+    );
+    const oldState = EditorState.create({ schema: editorSchema, doc: oldDoc });
+    // New order is B, C, A, X (placeholder skipped).
+    const contentTops: Record<string, number> = { B: 0, C: 30, A: 60, X: 150, '': 180 };
+    // Old viewport rects: A is dragged/lifted (+45px) and the scroll offset is 0.
+    const oldViewportTops: Record<string, number> = { A: 45, B: 30, C: 60, X: 150, '': 180 };
+    const oldElements = new Map<number, HTMLElement>();
+    oldDoc.forEach((node, offset) => {
+      const text = node.textContent;
+      const el = makeEl(text, 100, oldViewportTops[text] ?? 0);
+      if (text === 'A') el.style.transform = 'translate(0px, 45px)';
+      surface.appendChild(el);
+      oldElements.set(offset, el);
+    });
+    let nodeMap = oldElements;
+    const view = {
+      dom: surface,
+      nodeDOM: (pos: number) => nodeMap.get(pos) ?? null,
+    } as unknown as EditorView;
+    let cPos = 0;
+    oldDoc.forEach((node, offset) => {
+      if (node.textContent === 'C') cPos = offset;
+    });
+    const newState = oldState.apply(moveBlockTo(oldState, 0, cPos, false)!);
+    const prepared = prepareStructuralMotion(oldState, view, 'move');
+    expect(prepared?.moveFlips).toHaveLength(4);
+
+    // Simulate a scrollIntoView jump during the drop: scrollTop goes 0 → 20,
+    // so every unchanged block moves up 20px in viewport coordinates.
+    scrollHost.scrollTop = 20;
+    surface.replaceChildren();
+    const newElements = new Map<number, HTMLElement>();
+    newState.doc.forEach((node, offset) => {
+      const text = node.textContent;
+      const el = makeEl(text, 100, (contentTops[text] ?? 0) - 20);
+      surface.appendChild(el);
+      newElements.set(offset, el);
+    });
+    nodeMap = newElements;
+    animations.length = 0;
+    playStructuralMotion(view, prepared!, newState);
+
+    const byText = new Map<string, RecordedAnimation>();
+    for (const animation of animations) byText.set(animation.el.textContent ?? '', animation);
+    expect(Array.from(byText.keys()).sort()).toEqual(['A', 'B', 'C']);
+    // A glides from its lifted position (content y=45) to its final slot (60).
+    expect(byText.get('A')!.keyframes[0].transform).toBe('translate(0px, -15px)');
+    expect(byText.get('B')!.keyframes[0].transform).toBe('translate(0px, 30px)');
+    expect(byText.get('C')!.keyframes[0].transform).toBe('translate(0px, 30px)');
+    // X stayed put in content coordinates: zero delta even after the scroll jump.
+    expect(byText.get('X')).toBeUndefined();
+    expect(byText.get('A')!.options.duration).toBe(MOVE_DURATION);
+    expect(byText.get('A')!.options.easing).toBe(MOTION_EASE);
+    surface.remove();
+    scrollHost.remove();
+  });
+
   it('slides table cell content on alignment change and supports the 3×3 toolbar popover', () => {
     installAnimateStub();
     const tableDoc = doc(
@@ -446,6 +586,35 @@ describe('structural motion in the mounted editor (WAAPI)', () => {
     expect(slide).toBeDefined();
     expect(String(slide!.keyframes[0].transform)).toContain('translate(-100px, 10px)');
     expect(slide!.options.duration).toBe(ALIGN_DURATION);
+  });
+
+  it('does not animate block moves under prefers-reduced-motion but still reorders', () => {
+    installAnimateStub();
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+    try {
+      const h = mountEditor(doc(paragraph('alpha'), paragraph('beta')));
+      h.instance.selectRange!(2, 2);
+      animations.length = 0;
+      press(h, 'ArrowDown', { altKey: true });
+      const texts = Array.from(h.surface.children)
+        .filter((child): child is HTMLElement => child.tagName === 'P')
+        .slice(0, 2)
+        .map((p) => p.textContent);
+      expect(texts).toEqual(['beta', 'alpha']);
+      expect(animations).toHaveLength(0);
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 
   it('respects prefers-reduced-motion: no animations play', () => {

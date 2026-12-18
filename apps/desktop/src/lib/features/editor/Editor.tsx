@@ -125,6 +125,7 @@ import {
 } from './findReplace';
 import {
   blockDragPlugin,
+  blockHandleTop,
   blockSelectionPlugin,
   blockSelectionTransaction,
   clearSelectedBlock,
@@ -3123,7 +3124,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
             title="点击全选块，拖动移动，右键打开菜单"
             style={{
               left: `${blockHandleSnapshot.left - BLOCK_HANDLE_LEFT_OFFSET}px`,
-              top: `${blockHandleSnapshot.top + 2}px`,
+              top: `${blockHandleTop(blockHandleSnapshot)}px`,
             }}
             onPointerDown={(event) =>
               blockHandleController?.handlePointerDown(event.nativeEvent, event.currentTarget)

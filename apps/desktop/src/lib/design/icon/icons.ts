@@ -11,11 +11,30 @@
  * several sub-paths, and glyphs that need disjoint strokes (e.g. search's ring
  * plus handle) use more than one entry. Everything is authored on the 24-unit
  * grid with round caps/joins so line weight stays uniform.
+ *
+ * The heading 1–6 icons are font-text glyphs (Arial/sans-serif, weight 500),
+ * rendered with the same stroked outline style as the rest of the set so
+ * they stay crisp without hand-drawn paths. The paragraph (pilcrow) and
+ * callout (message-square-warning) glyphs use the official path data from
+ * the open-source Lucide icon set (ISC License), embedded here as local
+ * inline path data.
  */
+
+export interface IconTextRun {
+  /** Literal text to render inside the SVG (font glyphs such as "H" / "4"). */
+  readonly text: string;
+  readonly x: number;
+  readonly y: number;
+  readonly fontSize: number;
+  readonly fontWeight?: number | string;
+  readonly fontFamily?: string;
+}
 
 export interface IconDefinition {
   /** One or more SVG path `d` strings; all share the icon's stroke settings. */
-  paths: readonly string[];
+  readonly paths: readonly string[];
+  /** Optional font-text runs (stroke-styled by the parent SVG). */
+  readonly texts?: readonly IconTextRun[];
 }
 
 export const ICONS = {
@@ -112,13 +131,49 @@ export const ICONS = {
   },
   'undo': { paths: ['M9 5l-5 5 5 5M4 10h10a5 5 0 0 1 0 10'] },
   'redo': { paths: ['M15 5l5 5-5 5m5-5H10a5 5 0 0 0 0 10'] },
-  'h1': { paths: ['M3 5v14m9-14v14M3 12h9m5-3 2-2v12'] },
-  'h2': { paths: ['M3 5v14m9-14v14M3 12h9m4-2a2.5 2.5 0 1 1 4 2l-4 6h5'] },
-  'h3': { paths: ['M3 5v14m9-14v14M3 12h9m4-3a2.5 2.5 0 1 1 2 3 2.5 2.5 0 1 1-2 5'] },
-  'h4': { paths: ['M3 5v14m9-14v14M3 12h9m5-7v7m0 0a2.5 2.5 0 1 0-2.5 2.5'] },
-  'h5': { paths: ['M3 5v14m9-14v14M3 12h9m4-7h4v5h2a2.5 2.5 0 0 1 0 5'] },
-  'h6': { paths: ['M3 5v14m9-14v14M3 12h9m8-2a3 3 0 1 0-3 3 3 3 0 0 0 3-3Z'] },
-  paragraph: { paths: ['M13 4v16', 'M9 4h7a3.5 3.5 0 0 1 0 7H9'] },
+  'h1': {
+    paths: [],
+    texts: [
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: '1', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+    ],
+  },
+  'h2': {
+    paths: [],
+    texts: [
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: '2', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+    ],
+  },
+  'h3': {
+    paths: [],
+    texts: [
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: '3', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+    ],
+  },
+  'h4': {
+    paths: [],
+    texts: [
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: '4', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+    ],
+  },
+  'h5': {
+    paths: [],
+    texts: [
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: '5', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+    ],
+  },
+  'h6': {
+    paths: [],
+    texts: [
+      { text: 'H', x: 2, y: 19, fontSize: 20, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+      { text: '6', x: 17, y: 19, fontSize: 11, fontFamily: 'Arial, sans-serif', fontWeight: 500 },
+    ],
+  },
+  paragraph: { paths: ['M13 4v16', 'M17 4v16', 'M19 4H9.5a4.5 4.5 0 0 0 0 9H13'] },
   image: {
     paths: [
       'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Z',
@@ -221,9 +276,9 @@ export const ICONS = {
   },
   callout: {
     paths: [
-      'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-6l-4 4v-4H6a2 2 0 0 1-2-2Z',
-      'M12 8v4',
-      'M12 14h.01',
+      'M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z',
+      'M12 15h.01',
+      'M12 7v4',
     ],
   },
   'details-toggle': {

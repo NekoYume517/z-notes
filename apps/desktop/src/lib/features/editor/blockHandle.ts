@@ -21,6 +21,25 @@ import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
 import { moveBlockTo, topBlockAt, type TopBlock } from './blockOps';
 import { isTrailingPlaceholder } from './trailingParagraph';
 
+/** Rendered height of the 22×24 gutter handle (keep in sync with Editor.css). */
+export const BLOCK_HANDLE_HEIGHT = 24;
+
+/**
+ * Viewport `top` for the gutter handle: vertically centred on the block so
+ * multi-line paragraphs/lists/quotes/code blocks get the handle at their
+ * middle (single-line blocks land within ~1.5px of the old first-line spot).
+ */
+export function blockHandleTop(rect: { top: number; height: number }): number {
+  return rect.top + Math.max(0, (rect.height - BLOCK_HANDLE_HEIGHT) / 2);
+}
+
+/** Horizontal tolerance left of the handle lane (42px handle offset + 12px). */
+const GUTTER_HANDLE_ZONE_LEFT = 54;
+/** Extend the gutter zone to the reading edge so the reading-width grip is included. */
+const GUTTER_HANDLE_ZONE_RIGHT = 2;
+/** Vertical slop around block rects so the 12px inter-block gap keeps a handle. */
+const GUTTER_HANDLE_Y_SLOP = 12;
+
 export const BLOCK_SELECTION_KEY = new PluginKey<{ selectedPos: number | null }>(
   'znotes-block-selection',
 );
@@ -371,33 +390,8 @@ export function createBlockHandleController(
     }, 140);
   }
 
-  function updateHoverAt(x: number, y: number): void {
-    if (options.isDisabled?.()) {
-      hovering = null;
-      emit(EMPTY_SNAPSHOT);
-      return;
-    }
-    if (drag?.dragging) return;
-    let coords: { pos: number } | null = null;
-    try {
-      coords = view.posAtCoords({ left: x, top: y });
-    } catch {
-      coords = null;
-    }
-    if (!coords) {
-      scheduleHide();
-      return;
-    }
-    const block = topBlockAt(view.state.doc, coords.pos);
-    if (!block) {
-      scheduleHide();
-      return;
-    }
-    const rect = blockRect(view, block.pos);
-    if (!rect) {
-      scheduleHide();
-      return;
-    }
+  /** Emit / refresh the visible handle snapshot for a hovered block. */
+  function showHover(block: TopBlock, rect: DOMRect): void {
     clearHideTimer();
     hovering = block;
     emit({
@@ -411,13 +405,136 @@ export function createBlockHandleController(
     });
   }
 
-  function onSurfacePointerMove(event: PointerEvent): void {
-    if (drag) return;
-    lastPointer = { x: event.clientX, y: event.clientY };
-    updateHoverAt(event.clientX, event.clientY);
+  /** All top-level blocks with their current viewport rects (document order). */
+  function topLevelEntries(): Array<{ block: TopBlock; rect: DOMRect }> {
+    const doc = view.state.doc;
+    const out: Array<{ block: TopBlock; rect: DOMRect }> = [];
+    let offset = 0;
+    for (let index = 0; index < doc.childCount; index += 1) {
+      const node = doc.child(index);
+      const block: TopBlock = {
+        pos: offset,
+        end: offset + node.nodeSize,
+        index,
+        node,
+      };
+      offset += node.nodeSize;
+      const rect = blockRect(view, block.pos);
+      if (rect) out.push({ block, rect });
+    }
+    return out;
   }
 
-  function onSurfacePointerLeave(): void {
+  /** Resolve a top-level block from the pointer y alone (gutter hover / drop). */
+  function entryAtY(
+    entries: ReadonlyArray<{ block: TopBlock; rect: DOMRect }>,
+    y: number,
+    slop: number,
+  ): { block: TopBlock; rect: DOMRect } | null {
+    let chosen: { block: TopBlock; rect: DOMRect } | null = null;
+    let best = Number.POSITIVE_INFINITY;
+    for (const entry of entries) {
+      const rect = entry.rect;
+      if (y >= rect.top && y <= rect.bottom) return entry;
+      const distance = y < rect.top ? rect.top - y : y - rect.bottom;
+      if (distance < best) {
+        best = distance;
+        chosen = entry;
+      }
+    }
+    return chosen && best <= slop ? chosen : null;
+  }
+
+  function updateHoverAt(x: number, y: number): boolean {
+    if (options.isDisabled?.()) {
+      hovering = null;
+      emit(EMPTY_SNAPSHOT);
+      return true;
+    }
+    if (drag?.dragging) return true;
+    let coords: { pos: number } | null = null;
+    try {
+      coords = view.posAtCoords({ left: x, top: y });
+    } catch {
+      coords = null;
+    }
+    if (!coords) return false;
+    const block = topBlockAt(view.state.doc, coords.pos);
+    if (!block) return false;
+    const rect = blockRect(view, block.pos);
+    if (!rect) return false;
+    showHover(block, rect);
+    return true;
+  }
+
+  /**
+   * Hover in the left gutter / handle lane: the pointer is beside the block
+   * rather than over its text, so resolve the block from its viewport rect
+   * (x in the handle lane around `BLOCK_HANDLE_LEFT_OFFSET`, y inside or near
+   * the block's vertical range). Multi-line blocks respond over their whole
+   * height so the centred handle is reachable from either side.
+   */
+  function updateGutterHover(x: number, y: number): boolean {
+    if (options.isDisabled?.()) return false;
+    if (drag?.dragging) return true;
+    const entries = topLevelEntries();
+    const band = entries.filter(
+      ({ rect }) =>
+        x >= rect.left - GUTTER_HANDLE_ZONE_LEFT && x <= rect.left + GUTTER_HANDLE_ZONE_RIGHT,
+    );
+    const entry = entryAtY(band, y, GUTTER_HANDLE_Y_SLOP);
+    if (!entry) return false;
+    showHover(entry.block, entry.rect);
+    return true;
+  }
+
+  /** Controls above / floating over the editor must not pop a block handle. */
+  const NON_BLOCK_HOVER_SELECTOR = [
+    '.editor-header',
+    '.editor-title-row',
+    '.editor-meta-row',
+    '.save-banner',
+    '.znote-notice',
+    '.znote-large-doc',
+    '.collab-reconnect',
+    '.znote-find-bar',
+    '.znote-context-menu',
+    '.znote-block-menu',
+    '.znote-align-popover',
+    '.znote-toolbar-wrap',
+    '.znote-link-menu',
+    '.znote-tag-menu',
+    '.znote-slash-menu',
+    '.znote-floating',
+    '.comment-marker',
+  ].join(', ');
+
+  function onHostPointerMove(event: PointerEvent): void {
+    if (drag) return;
+    lastPointer = { x: event.clientX, y: event.clientY };
+    if (options.isDisabled?.()) {
+      updateHoverAt(event.clientX, event.clientY);
+      return;
+    }
+    if (menuOpen) return;
+    const target = event.target instanceof Node ? event.target : null;
+    const inSurface = target !== null && (target === view.dom || view.dom.contains(target));
+    if (inSurface) {
+      if (!updateHoverAt(event.clientX, event.clientY)) scheduleHide();
+      return;
+    }
+    if (
+      target instanceof Element &&
+      target.closest(NON_BLOCK_HOVER_SELECTOR) !== null
+    ) {
+      scheduleHide();
+      return;
+    }
+    if (updateGutterHover(event.clientX, event.clientY)) return;
+    scheduleHide();
+  }
+
+  function onHostPointerLeave(): void {
     if (drag?.dragging) return;
     lastPointer = null;
     scheduleHide();
@@ -433,21 +550,18 @@ export function createBlockHandleController(
     if (hovering && !menuOpen) {
       const rect = blockRect(view, hovering.pos);
       if (rect) {
-        emit({
-          ...EMPTY_SNAPSHOT,
-          visible: true,
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-          blockPos: hovering.pos,
-        });
+        showHover(hovering, rect);
       } else {
         hovering = null;
         emit(EMPTY_SNAPSHOT);
       }
     } else if (lastPointer && hovering === null) {
-      updateHoverAt(lastPointer.x, lastPointer.y);
+      if (
+        !updateHoverAt(lastPointer.x, lastPointer.y) &&
+        !updateGutterHover(lastPointer.x, lastPointer.y)
+      ) {
+        scheduleHide();
+      }
     }
   }
 
@@ -455,22 +569,10 @@ export function createBlockHandleController(
    *  placeholder blank line (dropping at the bottom must land before that
    *  invariant blank, after the last real content block). */
   function dropCandidates(excludePos: number): DropCandidate[] {
-    const doc = view.state.doc;
     const candidates: DropCandidate[] = [];
-    let offset = 0;
-    for (let index = 0; index < doc.childCount; index += 1) {
-      const node = doc.child(index);
-      const block: TopBlock = {
-        pos: offset,
-        end: offset + node.nodeSize,
-        index,
-        node,
-      };
-      offset += node.nodeSize;
+    for (const { block, rect } of topLevelEntries()) {
       if (block.pos === excludePos) continue;
-      if (isTrailingPlaceholder(node)) continue;
-      const rect = blockRect(view, block.pos);
-      if (!rect) continue;
+      if (isTrailingPlaceholder(block.node)) continue;
       candidates.push({
         block,
         top: rect.top,
@@ -639,17 +741,7 @@ export function createBlockHandleController(
     if (menuOpen) return;
     if (hovering) {
       const rect = blockRect(view, hovering.pos);
-      if (rect) {
-        emit({
-          ...EMPTY_SNAPSHOT,
-          visible: true,
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-          blockPos: hovering.pos,
-        });
-      }
+      if (rect) showHover(hovering, rect);
     }
   }
 
@@ -657,8 +749,16 @@ export function createBlockHandleController(
     reposition();
   }
 
-  view.dom.addEventListener('pointermove', onSurfacePointerMove);
-  view.dom.addEventListener('pointerleave', onSurfacePointerLeave);
+  // Listen on the wider editor split/column so the left gutter (outside the
+  // editable surface) still reveals the handle beside the block. The handle
+  // lane lives in the pane padding while `.znote-surface` only covers the
+  // reading column; events on the reading-width grip bubble here too.
+  const hoverHost =
+    (view.dom.closest('.editor-split') as HTMLElement | null) ??
+    (view.dom.closest('.editor-column') as HTMLElement | null) ??
+    view.dom;
+  hoverHost.addEventListener('pointermove', onHostPointerMove);
+  hoverHost.addEventListener('pointerleave', onHostPointerLeave);
   const scrollHost = (view.dom.closest('.editor-scroll') as HTMLElement | null) ?? window;
   scrollHost.addEventListener('scroll', onScroll, { passive: true } as AddEventListenerOptions);
   window.addEventListener('resize', onResize);
@@ -682,8 +782,8 @@ export function createBlockHandleController(
       }
       drag = null;
       dropTarget = null;
-      view.dom.removeEventListener('pointermove', onSurfacePointerMove);
-      view.dom.removeEventListener('pointerleave', onSurfacePointerLeave);
+      hoverHost.removeEventListener('pointermove', onHostPointerMove);
+      hoverHost.removeEventListener('pointerleave', onHostPointerLeave);
       scrollHost.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('pointermove', onWindowPointerMove, true);

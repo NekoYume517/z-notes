@@ -14,6 +14,10 @@
  *               FLIP the blocks that moved.
  *  - `indent` — indent/outdent FLIPs the moved item horizontally and the
  *               following content vertically.
+ *  - `move`   — dragging a block by the gutter handle or moving it with
+ *               Alt+Arrow / the block menu glides the block from its old
+ *               position (including the live drag-lift transform) and FLIPs
+ *               the sibling blocks that make room.
  *
  * Everything respects `prefers-reduced-motion: reduce`, cancels any still
  * running motion before measuring (rapid consecutive actions never stack), and
@@ -25,12 +29,14 @@ import type { EditorView } from 'prosemirror-view';
 
 import { alignmentTargetPositions } from './commands/align';
 import type { StructuralMotionKind } from './motionMeta';
+import { isTrailingPlaceholder } from './trailingParagraph';
 
 export const MOTION_EASE = 'cubic-bezier(0.16, 1, 0.3, 1)';
 export const ALIGN_DURATION = 180;
 export const HEADING_DURATION = 200;
 export const LIST_DURATION = 180;
 export const INDENT_DURATION = 200;
+export const MOVE_DURATION = 220;
 
 interface Point {
   left: number;
@@ -40,7 +46,13 @@ interface Point {
 interface FlipCapture {
   type: string;
   key: string;
+  /** Original document node (identity match beats duplicate-text keys). */
+  node: PMNode;
+  /** Viewport coordinates before the change. */
   rect: Point;
+  /** Scroll offsets at capture time; with `rect` they give content coordinates. */
+  scrollLeft: number;
+  scrollTop: number;
   used: boolean;
 }
 
@@ -60,6 +72,8 @@ interface HeadingCapture {
 export interface PreparedStructuralMotion {
   kind: StructuralMotionKind;
   flips?: FlipCapture[];
+  /** Top-level block captures for a `move` transaction (drag lift included). */
+  moveFlips?: FlipCapture[];
   align?: AlignCapture[];
   headings?: HeadingCapture[];
 }
@@ -177,8 +191,22 @@ function hasUsableRect(rect: { width: number; height: number; left: number; top:
   return rect.width !== 0 || rect.height !== 0 || rect.left !== 0 || rect.top !== 0;
 }
 
+function scrollOffset(view: EditorView): Point {
+  try {
+    const host = (view.dom as HTMLElement).closest?.('.editor-scroll') as HTMLElement | null;
+    if (host) return { left: host.scrollLeft || 0, top: host.scrollTop || 0 };
+  } catch {
+    // Standalone view or non-DOM test double: no scroll compensation needed.
+  }
+  if (typeof window !== 'undefined') {
+    return { left: window.scrollX || 0, top: window.scrollY || 0 };
+  }
+  return { left: 0, top: 0 };
+}
+
 function captureFlips(state: EditorState, view: EditorView): FlipCapture[] {
   const out: FlipCapture[] = [];
+  const scroll = scrollOffset(view);
   state.doc.descendants((node, pos) => {
     if (!FLIP_TYPES.has(node.type.name)) return true;
     const el = blockElement(view, pos);
@@ -188,10 +216,43 @@ function captureFlips(state: EditorState, view: EditorView): FlipCapture[] {
     out.push({
       type: node.type.name,
       key: flipKey(node),
+      node,
       rect: { left: rect.left, top: rect.top },
+      scrollLeft: scroll.left,
+      scrollTop: scroll.top,
       used: false,
     });
     return true;
+  });
+  return out;
+}
+
+/**
+ * Capture the top-level blocks only. Nested content moves with its parent, so
+ * one FLIP per top-level block avoids double-translating children. The
+ * trailing placeholder blank line is invariant and skipped. The dragged block
+ * is measured with its live `.znote-block-dragging` transform
+ * (`getBoundingClientRect` includes it), so it glides from where the pointer
+ * left it into its final slot.
+ */
+function captureTopLevelFlips(state: EditorState, view: EditorView): FlipCapture[] {
+  const out: FlipCapture[] = [];
+  const scroll = scrollOffset(view);
+  state.doc.forEach((node, offset) => {
+    if (isTrailingPlaceholder(node)) return;
+    const el = blockElement(view, offset);
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (!hasUsableRect(rect)) return;
+    out.push({
+      type: node.type.name,
+      key: flipKey(node),
+      node,
+      rect: { left: rect.left, top: rect.top },
+      scrollLeft: scroll.left,
+      scrollTop: scroll.top,
+      used: false,
+    });
   });
   return out;
 }
@@ -256,6 +317,10 @@ export function prepareStructuralMotion(
 
   if (kind === 'heading' || kind === 'list' || kind === 'indent') {
     prepared.flips = captureFlips(oldState, view);
+  }
+
+  if (kind === 'move') {
+    prepared.moveFlips = captureTopLevelFlips(oldState, view);
   }
 
   if (kind === 'heading') {
@@ -331,22 +396,39 @@ export function playStructuralMotion(
   // 1. FLIP for blocks that moved to a new position (list toggle / heading /
   // indent). Matching uses type + text so reused or re-created DOM nodes both
   // resolve, and an ancestor already animating suppresses nested duplicates.
+  // Old and new rects are converted to content coordinates with the scroll
+  // offsets at each measurement, so a `scrollIntoView` jump during the update
+  // never adds a spurious delta to otherwise unchanged blocks.
+  const nowScroll = scrollOffset(view);
+  const flipDelta = (match: FlipCapture, rect: DOMRect): Point => ({
+    left: match.rect.left + match.scrollLeft - (rect.left + nowScroll.left),
+    top: match.rect.top + match.scrollTop - (rect.top + nowScroll.top),
+  });
+  const takeMatch = (pool: FlipCapture[], node: PMNode): FlipCapture | undefined => {
+    const key = flipKey(node);
+    const byIdentity = pool.find(
+      (entry) => !entry.used && entry.node === node && entry.type === node.type.name,
+    );
+    if (byIdentity) return byIdentity;
+    const byKey = pool.find(
+      (entry) => !entry.used && entry.type === node.type.name && entry.key === key,
+    );
+    if (byKey) return byKey;
+    // Re-created nodes with the same text/type (e.g. list toggles) match by key.
+    return undefined;
+  };
   if (prepared.flips && prepared.flips.length > 0) {
     const pool = prepared.flips;
     newState.doc.descendants((node, pos) => {
       if (!FLIP_TYPES.has(node.type.name)) return true;
       const el = blockElement(view, pos);
       if (!el) return true;
-      const key = flipKey(node);
-      const match = pool.find(
-        (entry) => !entry.used && entry.type === node.type.name && entry.key === key,
-      );
+      const match = takeMatch(pool, node);
       if (!match) return true;
       match.used = true;
       const rect = el.getBoundingClientRect();
       if (!hasUsableRect(rect)) return true;
-      const dx = match.rect.left - rect.left;
-      const dy = match.rect.top - rect.top;
+      const { left: dx, top: dy } = flipDelta(match, rect);
       if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return true;
       if (hasAnimatedAncestor(el, animated, view)) return true;
       if (!canAnimate(el)) return true;
@@ -360,6 +442,34 @@ export function playStructuralMotion(
       );
       animated.add(el);
       return true;
+    });
+  }
+
+  // 1b. Top-level block reorder: the moved block (measured with its drag-lift
+  // transform before the drop) and the siblings that shift glide into place.
+  if (prepared.moveFlips && prepared.moveFlips.length > 0) {
+    const pool = prepared.moveFlips;
+    newState.doc.forEach((node, pos) => {
+      if (isTrailingPlaceholder(node)) return;
+      const el = blockElement(view, pos);
+      if (!el) return;
+      const match = takeMatch(pool, node);
+      if (!match) return;
+      match.used = true;
+      const rect = el.getBoundingClientRect();
+      if (!hasUsableRect(rect)) return;
+      const { left: dx, top: dy } = flipDelta(match, rect);
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+      if (!canAnimate(el)) return;
+      playAnimation(
+        el,
+        [
+          { transform: `translate(${dx}px, ${dy}px)` },
+          { transform: 'translate(0px, 0px)' },
+        ],
+        { duration: MOVE_DURATION, easing: MOTION_EASE },
+      );
+      animated.add(el);
     });
   }
 

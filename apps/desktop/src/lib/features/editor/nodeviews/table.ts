@@ -41,8 +41,12 @@ import {
   type PointerEventLike,
 } from './tableResize';
 
-/** Hit zone width/height centred on the border line (±16px on each side). */
-const HANDLE_SIZE = 32;
+/**
+ * Hit zone width/height centred on the border line (±6px on each side). A slim
+ * strip keeps the interior of small cells editable instead of turning most of
+ * the cell into a resize target.
+ */
+const HANDLE_SIZE = 12;
 const HANDLE_HALF = HANDLE_SIZE / 2;
 
 function columnCountOf(node: PMNode): number {
@@ -269,7 +273,7 @@ export function createTableNodeView(
         }
       }
       if (!cellRect) continue;
-      // The strip is centred on the column's right border (16px on each side);
+      // The strip is centred on the column's right border (6px on each side);
       // the drawn line sits in its middle.
       handle.style.left = `${cellRect.right - baseLeft - HANDLE_HALF}px`;
       handle.style.top = `${tableRect.top - baseTop}px`;

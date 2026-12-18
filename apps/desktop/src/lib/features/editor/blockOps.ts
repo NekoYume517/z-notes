@@ -17,6 +17,7 @@ import {
 } from 'prosemirror-state';
 
 import { hasNonTextInline } from './commands/block';
+import { markStructuralMotion } from './motionMeta';
 
 /** A top-level block (a direct child of the document). */
 export interface TopBlock {
@@ -157,6 +158,10 @@ export function moveBlockTo(
     const mapped = tr.mapping.map(state.selection.from, -1);
     tr.setSelection(TextSelection.near(tr.doc.resolve(mapped), 1));
   }
+  // Block reordering (gutter drag drop, Alt+Arrow, block menu) gets a short
+  // WAAPI FLIP in the editor: the moved block glides from its last position
+  // (including any drag-lift transform) and the siblings slide to make room.
+  markStructuralMotion(tr, 'move');
   return tr;
 }
 

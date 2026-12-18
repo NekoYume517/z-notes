@@ -1,14 +1,14 @@
 /**
  * Transaction marker for user-triggered structural edits whose DOM change gets
  * a short WAAPI transition (alignment, heading / paragraph switch, list
- * toggle, list indent). Ordinary typing, note opening and remote collaboration
- * fold-ins carry no marker and therefore never animate.
+ * toggle, list indent, block move). Ordinary typing, note opening and remote
+ * collaboration fold-ins carry no marker and therefore never animate.
  */
 import type { Command, Transaction } from 'prosemirror-state';
 
 export const STRUCTURAL_MOTION_META = 'znotes-structural-motion';
 
-export type StructuralMotionKind = 'align' | 'heading' | 'list' | 'indent';
+export type StructuralMotionKind = 'align' | 'heading' | 'list' | 'indent' | 'move';
 
 export function markStructuralMotion(tr: Transaction, kind: StructuralMotionKind): Transaction {
   tr.setMeta(STRUCTURAL_MOTION_META, { kind });
@@ -18,7 +18,11 @@ export function markStructuralMotion(tr: Transaction, kind: StructuralMotionKind
 export function readStructuralMotion(tr: Transaction): StructuralMotionKind | null {
   const meta = tr.getMeta(STRUCTURAL_MOTION_META) as { kind?: unknown } | undefined;
   const kind = meta?.kind;
-  return kind === 'align' || kind === 'heading' || kind === 'list' || kind === 'indent'
+  return kind === 'align' ||
+    kind === 'heading' ||
+    kind === 'list' ||
+    kind === 'indent' ||
+    kind === 'move'
     ? kind
     : null;
 }

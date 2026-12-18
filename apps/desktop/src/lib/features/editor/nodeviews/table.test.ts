@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Node as PMNode } from 'prosemirror-model';
 import { EditorState, type Transaction } from 'prosemirror-state';
 import type { EditorView, NodeView } from 'prosemirror-view';
@@ -276,6 +279,41 @@ describe('table node view resizing', () => {
     expect(restored.map((col) => col.style.width)).toEqual(['400px', '400px']);
     // The stored layout is display-only and never rewritten by fitting.
     expect(node.attrs.colWidths).toEqual([400, 400]);
+  });
+
+  it('uses slim 12px border strips so small cells stay editable', async () => {
+    const { nodeView } = mountView(tableNode({ colWidths: [120, 200] }));
+    const tbody = appendRows(nodeView);
+    const scroll = nodeView.dom.querySelector<HTMLElement>('.znote-table-scroll')!;
+    const table = nodeView.dom.querySelector('table')!;
+    const rows = Array.from(tbody.querySelectorAll('tr'));
+    const cells = Array.from(tbody.querySelectorAll('td, th'));
+    Object.defineProperty(scroll, 'clientLeft', { value: 0, configurable: true });
+    Object.defineProperty(scroll, 'scrollLeft', { value: 0, configurable: true });
+    Object.defineProperty(scroll, 'scrollTop', { value: 0, configurable: true });
+    scroll.getBoundingClientRect = () => new DOMRect(100, 200, 320, 100);
+    table.getBoundingClientRect = () => new DOMRect(100, 200, 320, 100);
+    rows[0].getBoundingClientRect = () => new DOMRect(100, 200, 320, 50);
+    rows[1].getBoundingClientRect = () => new DOMRect(100, 250, 320, 50);
+    cells[0].getBoundingClientRect = () => new DOMRect(100, 200, 120, 50);
+    cells[1].getBoundingClientRect = () => new DOMRect(220, 200, 200, 50);
+    cells[2].getBoundingClientRect = () => new DOMRect(100, 250, 120, 50);
+    cells[3].getBoundingClientRect = () => new DOMRect(220, 250, 200, 50);
+    window.dispatchEvent(new Event('resize'));
+    await settle();
+
+    const colHandles = Array.from(nodeView.dom.querySelectorAll<HTMLElement>('.znote-col-handle'));
+    const rowHandles = Array.from(nodeView.dom.querySelectorAll<HTMLElement>('.znote-row-handle'));
+    // 12px strip centred on the border: 6px into each side.
+    expect(colHandles.map((handle) => handle.style.left)).toEqual(['114px', '314px']);
+    expect(rowHandles.map((handle) => handle.style.top)).toEqual(['44px', '94px']);
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../Editor.css'), 'utf8');
+    expect(css).toMatch(/\.znote-surface\s+\.znote-col-handle\s*\{[^}]*width:\s*12px/);
+    expect(css).toMatch(/\.znote-surface\s+\.znote-row-handle\s*\{[^}]*height:\s*12px/);
+    expect(css).not.toMatch(/\.znote-surface\s+\.znote-col-handle\s*\{[^}]*width:\s*32px/);
+    expect(css).not.toMatch(/\.znote-surface\s+\.znote-row-handle\s*\{[^}]*height:\s*32px/);
   });
 
   it('reveals only the resize handle whose border strip is hovered', async () => {

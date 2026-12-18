@@ -310,7 +310,12 @@ describe('editor context menu', () => {
       expect(cells.every((cell) => cell.classList.contains('znote-context-menu-cell'))).toBe(true);
       expect(cells).toHaveLength(group.querySelectorAll('[data-context-command]').length);
       for (const button of Array.from(group.querySelectorAll<HTMLButtonElement>('button'))) {
-        expect(button.textContent?.trim()).toBe('');
+        // Font-text glyphs inside the icon svg (H1–H6) count towards
+        // textContent; strip the svg so this still asserts the button itself
+        // has no visible text label.
+        const clone = button.cloneNode(true) as HTMLButtonElement;
+        clone.querySelector('svg')?.remove();
+        expect(clone.textContent?.trim()).toBe('');
         expect(button.querySelector('svg')).not.toBeNull();
         expect(button.getAttribute('aria-label')).toBeTruthy();
         // Enabled icon buttons rely on the shared hover bubble instead of a

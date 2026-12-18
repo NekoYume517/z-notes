@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ICONS, ICON_NAMES, type IconName } from './icon/icons';
+import { ICONS, ICON_NAMES, type IconDefinition, type IconName } from './icon/icons';
 
 /**
  * N39 contract tests: the inline SVG icon set and the adaptive IconLabel.
@@ -26,6 +26,7 @@ function readDesktopFile(relativePath: string): string {
 }
 
 const ICON_SOURCE = readDesktopFile('src/lib/design/icon/icons.ts');
+const GLYPH = readDesktopFile('src/lib/design/Glyph.tsx');
 const COMPONENT = readDesktopFile('src/lib/design/IconLabel.tsx') + readDesktopFile('src/lib/design/IconLabel.css');
 
 /* --------------------------------------------------------------------------
@@ -66,27 +67,75 @@ describe('inline icon set', () => {
     }
   });
 
-  it('gives every icon at least one non-empty path', () => {
+  it('gives every icon at least one non-empty path or font-text run', () => {
     for (const name of ICON_NAMES) {
-      const { paths } = ICONS[name];
-      expect(paths.length, name).toBeGreaterThan(0);
-      for (const d of paths) {
+      const definition: IconDefinition = ICONS[name];
+      const texts = definition.texts ?? [];
+      expect(definition.paths.length + texts.length, name).toBeGreaterThan(0);
+      for (const d of definition.paths) {
         expect(typeof d, name).toBe('string');
         expect(d.trim().length, name).toBeGreaterThan(0);
+      }
+      for (const run of texts) {
+        expect(typeof run.text, name).toBe('string');
+        expect(run.text.trim().length, name).toBeGreaterThan(0);
+        expect(Number.isFinite(run.x), name).toBe(true);
+        expect(Number.isFinite(run.y), name).toBe(true);
+        expect(run.fontSize, name).toBeGreaterThan(0);
       }
     }
   });
 
-  it('keeps the icon data local and drawn purely from path data', () => {
+  it('keeps the icon data local and drawn purely from path data or local text runs', () => {
     // No network, no icon library import.
     expect(ICON_SOURCE).not.toMatch(/https?:\/\//i);
     expect(ICON_SOURCE).not.toMatch(/from\s+['"](lucide|@iconify|feather-icons|heroicons|@heroicons)/);
-    // Every glyph is pure SVG path data, so no embedded <image>/<img> is used.
+    // Path entries are pure SVG path data, so no embedded <image>/<img> is used.
     const PATH_DATA = /^[MmLlHhVvCcSsQqTtAaZz0-9eE.,\-\s]+$/;
     for (const name of ICON_NAMES) {
       for (const d of ICONS[name].paths) {
         expect(d, name).toMatch(PATH_DATA);
       }
+    }
+  });
+
+  it('uses the official Lucide path data for paragraph and callout', () => {
+    // These glyphs were previously hand-drawn and rendered malformed in the
+    // block menu; keep the official open-source Lucide geometry instead.
+    expect(ICONS.paragraph.paths).toEqual([
+      'M13 4v16',
+      'M17 4v16',
+      'M19 4H9.5a4.5 4.5 0 0 0 0 9H13',
+    ]);
+    expect(ICONS.callout.paths).toEqual([
+      'M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z',
+      'M12 15h.01',
+      'M12 7v4',
+    ]);
+  });
+
+  it('renders heading 1–6 as font-text glyphs instead of hand-drawn paths', () => {
+    for (const level of [1, 2, 3, 4, 5, 6] as const) {
+      const definition: IconDefinition = ICONS[`h${level}` as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6'];
+      expect(definition.paths).toEqual([]);
+      expect(definition.texts).toEqual([
+        {
+          text: 'H',
+          x: 2,
+          y: 19,
+          fontSize: 20,
+          fontFamily: 'Arial, sans-serif',
+          fontWeight: 500,
+        },
+        {
+          text: String(level),
+          x: 17,
+          y: 19,
+          fontSize: 11,
+          fontFamily: 'Arial, sans-serif',
+          fontWeight: 500,
+        },
+      ]);
     }
   });
 });
@@ -130,6 +179,28 @@ describe('IconLabel', () => {
     expect(COMPONENT).toMatch(/fill="none"/);
     expect(COMPONENT).toMatch(/aria-hidden="true"/);
     expect(COMPONENT).toContain('paths.map(d => <path');
+  });
+
+  it('renders font-text runs inside Glyph and IconLabel without overriding the svg stroke style', () => {
+    for (const [label, source] of [
+      ['Glyph', GLYPH],
+      ['IconLabel', COMPONENT],
+    ] as const) {
+      expect(source, label).toContain('texts.map(');
+      expect(source, label).toMatch(/<text\b/);
+      expect(source, label).toContain('x={run.x}');
+      expect(source, label).toContain('y={run.y}');
+      expect(source, label).toContain('fontSize={run.fontSize}');
+      expect(source, label).toContain("fontFamily={run.fontFamily ?? 'Arial, sans-serif'}");
+      expect(source, label).toContain('fontWeight={run.fontWeight ?? 500}');
+      expect(source, label).toContain('{run.text}');
+      // Outline style comes from the parent svg: fill none + currentColor
+      // stroke with the shared 1.75 stroke width and round caps/joins.
+      expect(source, label).toContain('fill="none"');
+      expect(source, label).toContain('stroke="currentColor"');
+      expect(source, label).not.toContain('fill="currentColor"');
+      expect(source, label).not.toContain('stroke="none"');
+    }
   });
 
   it('drives color, spacing and motion from the design tokens', () => {

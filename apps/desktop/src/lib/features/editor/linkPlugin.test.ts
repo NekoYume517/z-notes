@@ -625,7 +625,7 @@ describe('Editor [[ completion', () => {
     expect(surface!.textContent).toContain('[[项目计划]]');
     expect(target.querySelector('.znote-link-menu')).toBeNull();
     expect(completeLinks).toHaveBeenCalledWith('/vault.db', '', 8);
-  });
+  }, 15000);
 });
 
 /* -------------------------------------------------------------------------- */

@@ -4,8 +4,10 @@ import type { EditorView } from 'prosemirror-view';
 
 import { editorSchema } from './schema';
 import {
+  BLOCK_HANDLE_HEIGHT,
   blockDragPlugin,
   blockDragState,
+  blockHandleTop,
   blockSelectionPlugin,
   createBlockHandleController,
   resolveDropTarget,
@@ -345,6 +347,110 @@ describe('createBlockHandleController', () => {
     window.dispatchEvent(pointerEvent('pointerup', 12, 45));
     expect(fake.view.state.doc.child(0).textContent).toBe('one');
     expect(fake.view.state.doc.child(1).textContent).toBe('two');
+  });
+});
+
+describe('block handle hover and geometry', () => {
+  it('centres the 24px handle vertically on single-line and multi-line blocks', () => {
+    expect(BLOCK_HANDLE_HEIGHT).toBe(24);
+    // Single-line 24px heading: flush with the block top (no negative offset).
+    expect(blockHandleTop({ top: 100, height: 24 })).toBe(100);
+    // Single-line paragraph (~27.2px): centred with a tiny optical offset.
+    expect(blockHandleTop({ top: 100, height: 27.2 })).toBeCloseTo(101.6, 5);
+    // Multi-line block: handle centre equals the block's vertical centre.
+    expect(blockHandleTop({ top: 100, height: 60 })).toBe(118);
+    expect(blockHandleTop({ top: 100, height: 16 })).toBe(100);
+  });
+
+  it('reveals the handle from the left gutter even when the pointer is not over block content', () => {
+    const fake = fakeView([
+      { text: 'one', r: rect(200, 100, 300, 24) },
+      { text: 'two', r: rect(200, 160, 300, 60) },
+    ]);
+    const host = document.createElement('div');
+    host.className = 'editor-split';
+    document.body.appendChild(host);
+    host.appendChild(fake.dom);
+    const controller = createBlockHandleController(fake.view, { onChange: () => {} });
+    cleanup = () => {
+      controller.destroy();
+      fake.dom.remove();
+      host.remove();
+    };
+    fake.setPointerPos(null); // the gutter is outside the editable surface
+
+    // x=160 sits in the handle lane left of the blocks (block left 200 - 42).
+    host.dispatchEvent(pointerEvent('pointermove', 160, 112));
+    expect(controller.snapshot()).toMatchObject({
+      visible: true,
+      blockPos: 0,
+      left: 200,
+      top: 100,
+      width: 300,
+      height: 24,
+    });
+
+    // Moving vertically in the gutter switches to the multi-line block below.
+    host.dispatchEvent(pointerEvent('pointermove', 160, 190));
+    expect(controller.snapshot()).toMatchObject({
+      visible: true,
+      blockPos: 5,
+      left: 200,
+      top: 160,
+      width: 300,
+      height: 60,
+    });
+
+    // The reading-width grip strip just left of the text belongs to the lane too.
+    host.dispatchEvent(pointerEvent('pointermove', 192, 110));
+    expect(controller.snapshot()).toMatchObject({ visible: true, blockPos: 0, top: 100 });
+
+    // Far-left empty gutter outside the handle lane hides the handle after the grace delay.
+    vi.useFakeTimers();
+    try {
+      host.dispatchEvent(pointerEvent('pointermove', 60, 112));
+      expect(controller.snapshot().visible).toBe(true);
+      vi.advanceTimersByTime(160);
+      expect(controller.snapshot().visible).toBe(false);
+
+      // Moving back into the gutter re-reveals it and leaving the host hides it.
+      host.dispatchEvent(pointerEvent('pointermove', 160, 112));
+      expect(controller.snapshot().visible).toBe(true);
+      host.dispatchEvent(new Event('pointerleave'));
+      vi.advanceTimersByTime(160);
+      expect(controller.snapshot().visible).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores header/toolbar targets even when they sit over the gutter x-band', () => {
+    const fake = fakeView([{ text: 'one', r: rect(200, 100, 300, 24) }]);
+    const host = document.createElement('div');
+    host.className = 'editor-split';
+    document.body.appendChild(host);
+    const titleRow = document.createElement('div');
+    titleRow.className = 'editor-title-row';
+    host.appendChild(titleRow);
+    host.appendChild(fake.dom);
+    const controller = createBlockHandleController(fake.view, { onChange: () => {} });
+    cleanup = () => {
+      controller.destroy();
+      fake.dom.remove();
+      titleRow.remove();
+      host.remove();
+    };
+    fake.setPointerPos(null);
+    vi.useFakeTimers();
+    try {
+      host.dispatchEvent(pointerEvent('pointermove', 160, 112));
+      expect(controller.snapshot().visible).toBe(true);
+      titleRow.dispatchEvent(pointerEvent('pointermove', 160, 112));
+      vi.advanceTimersByTime(160);
+      expect(controller.snapshot().visible).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
