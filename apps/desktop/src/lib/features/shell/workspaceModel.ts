@@ -28,6 +28,24 @@ export function tabSwitchDirection(
   return TAB_ORDER.indexOf(to) > TAB_ORDER.indexOf(from) ? 'forward' : 'backward';
 }
 
+/**
+ * Note id to hand off when leaving Home for Browse: if a note is open in
+ * Home's split editor, Browse keeps that editor open and asks the explorer to
+ * reveal the note. Returns null for every other tab transition, or when Home
+ * has no open note.
+ */
+export function homeToBrowseHandoff(
+  from: WorkspaceTab,
+  to: WorkspaceTab,
+  homeEditorOpen: boolean,
+  activeNoteId: number | null,
+  showedNoteId: number | null,
+): number | null {
+  if (from !== 'home' || to !== 'browse' || !homeEditorOpen) return null;
+  if (showedNoteId === null) return null;
+  return activeNoteId ?? showedNoteId;
+}
+
 export type EditorHostModule = typeof import('../editor/host');
 // Type-only derivations keep the shell free of static source/outline imports
 // (the lazy-entry tests treat even a type import as a coupling).

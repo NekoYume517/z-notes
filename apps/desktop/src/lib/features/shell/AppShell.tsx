@@ -101,6 +101,7 @@ import {
   TAB_LABELS,
   isContentTab,
   tabSwitchDirection,
+  homeToBrowseHandoff,
   readDetailPreference,
   writeDetailPreference,
   type DetailTab,
@@ -1496,8 +1497,22 @@ function createWorkspace(shellId: string, publish: () => void) {
     const leavingSettings = activeTab === 'settings';
     const fromContent = isContentTab(activeTab);
     const toContent = isContentTab(next);
+    // A note opened from Home carries into Browse: keep the split editor open
+    // and ask the explorer to reveal that note (expand ancestors in tree mode,
+    // or switch the file-manager listing to its folder, then select + scroll).
+    const browseHandoffNoteId = homeToBrowseHandoff(
+      activeTab,
+      next,
+      editorOpenTabs.home,
+      notes.activeNote?.node.id ?? null,
+      showedNoteId,
+    );
     if (fromContent && !toContent) lastEditorTab = activeTab;
     setActiveTab(next);
+    if (browseHandoffNoteId !== null) {
+      editorOpenTabs.browse = true;
+      notes.reveal(browseHandoffNoteId);
+    }
     if (next === 'search' || next === 'trash' || next === 'settings') {
       visitedTabs[next] = true;
     }
@@ -2456,7 +2471,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                   <div className="workspace-tab-panel" hidden={activeTab !== 'home'}>
                     <WorkspaceHome
                       store={notes}
-                      create={() => newNote(null)}
+                      create={() => void quickNew()}
                       open={(id) => void openNoteById(id)}
                       switchNote={() => void palette?.open('notes')}
                       commands={() => void palette?.open('commands')}

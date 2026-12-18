@@ -20,7 +20,7 @@ import {
   saveFailureKind,
   saveFailureMessage,
 } from './AppShell';
-import { tabSwitchDirection } from './workspaceModel';
+import { homeToBrowseHandoff, tabSwitchDirection } from './workspaceModel';
 
 import {
   DEFAULT_LAYOUT,
@@ -788,7 +788,10 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(APP_SHELL_SOURCE).toContain('home: false,');
     expect(APP_SHELL_SOURCE).toContain('<WorkspaceHome');
     expect(APP_SHELL_SOURCE).toContain('store={notes}');
-    expect(APP_SHELL_SOURCE).toContain('create={() => newNote(null)}');
+    // Home's 新建笔记 reuses the rail's 快速新建 path (reopens a blank 未命名笔记
+    // in 默认 instead of piling up empty notes).
+    expect(APP_SHELL_SOURCE).toContain('create={() => void quickNew()}');
+    expect(APP_SHELL_SOURCE).not.toContain('create={() => newNote(null)}');
     expect(APP_SHELL_SOURCE).toContain('open={(id) => void openNoteById(id)}');
     expect(APP_SHELL_SOURCE).toContain("switchNote={() => void palette?.open('notes')}");
     expect(APP_SHELL_SOURCE).toContain("commands={() => void palette?.open('commands')}");
@@ -924,6 +927,39 @@ describe('AppShell full-page home and slide-in editor sheet', () => {
     expect(switchFn).not.toContain('editorOpenTabs[next] = false');
   });
 
+  it('hands a Home-opened note into Browse: keep the editor open and reveal it in the explorer', () => {
+    expect(homeToBrowseHandoff('home', 'browse', true, 7, 7)).toBe(7);
+    // Active note wins; the last shown id is the fallback during loading.
+    expect(homeToBrowseHandoff('home', 'browse', true, 9, 7)).toBe(9);
+    expect(homeToBrowseHandoff('home', 'browse', true, null, 7)).toBe(7);
+    // Closed Home editor, no note, or any other transition: no handoff.
+    expect(homeToBrowseHandoff('home', 'browse', false, 7, 7)).toBeNull();
+    expect(homeToBrowseHandoff('home', 'browse', true, null, null)).toBeNull();
+    expect(homeToBrowseHandoff('browse', 'home', true, 7, 7)).toBeNull();
+    expect(homeToBrowseHandoff('home', 'search', true, 7, 7)).toBeNull();
+    expect(homeToBrowseHandoff('browse', 'browse', true, 7, 7)).toBeNull();
+    expect(homeToBrowseHandoff('search', 'browse', true, 7, 7)).toBeNull();
+
+    const switchFn = APP_SHELL_SOURCE.split('function switchTab(next: WorkspaceTab)')[1].split('let settingsSection')[0];
+    expect(switchFn).toContain('homeToBrowseHandoff(');
+    expect(switchFn).toContain('activeTab,');
+    expect(switchFn).toContain('editorOpenTabs.home,');
+    expect(switchFn).toContain('notes.activeNote?.node.id ?? null,');
+    expect(switchFn).toContain('showedNoteId,');
+    expect(switchFn).toContain('editorOpenTabs.browse = true;');
+    expect(switchFn).toContain('notes.reveal(browseHandoffNoteId);');
+    // Handing off never flushes or closes the shared editor session.
+    expect(switchFn).not.toContain('markEditorClosed');
+    expect(switchFn).not.toContain('settleEditor');
+    expect(switchFn).not.toContain('controller.flush');
+    expect(switchFn).not.toContain('editorOpenTabs[next] = false');
+    // The handoff runs before publish() so the first render already has both
+    // the open Browse editor and the explorer reveal request.
+    expect(switchFn.indexOf('notes.reveal(browseHandoffNoteId);')).toBeLessThan(
+      switchFn.indexOf('publish();'),
+    );
+  });
+
   it('animates the right-hand content in the direction of the left rail tabs', () => {
     expect(tabSwitchDirection('home', 'browse')).toBe('forward');
     expect(tabSwitchDirection('browse', 'search')).toBe('forward');
@@ -968,6 +1004,9 @@ describe('Quick new tab, default folder and editor folder picker', () => {
     expect(NAV_SOURCE).toContain('<span>快速新建</span>');
     expect(NAV_SOURCE).toContain('onClick={onquicknew}');
     expect(APP_SHELL_SOURCE).toContain('onquicknew={() => void quickNew()}');
+    // Home's 新建笔记 uses the same reuse-first path as the rail action.
+    expect(APP_SHELL_SOURCE).toContain('<WorkspaceHome');
+    expect(APP_SHELL_SOURCE).toContain('create={() => void quickNew()}');
     const quick = APP_SHELL_SOURCE.split('async function quickNew()')[1].split(
       'async function moveActiveNoteToFolder',
     )[0];
