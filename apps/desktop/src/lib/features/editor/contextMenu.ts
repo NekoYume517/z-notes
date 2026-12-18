@@ -30,6 +30,10 @@ export type CalloutTypeCommand = `callout-${CalloutType}`;
 
 /** Commands the editor's own groups can dispatch. */
 export type EditorContextCommand =
+  | 'copy'
+  | 'cut'
+  | 'paste'
+  | 'select-all'
   | 'undo'
   | 'redo'
   | 'paragraph'
@@ -226,6 +230,10 @@ const MENU_GROUPS: readonly {
     label: '编辑',
     layout: 'list',
     items: [
+      { id: 'copy', label: '复制', icon: 'copy', shortcut: 'Ctrl+C' },
+      { id: 'cut', label: '剪切', icon: 'cut', shortcut: 'Ctrl+X' },
+      { id: 'paste', label: '粘贴', icon: 'paste', shortcut: 'Ctrl+V' },
+      { id: 'select-all', label: '全选', icon: 'select-all', shortcut: 'Ctrl+A' },
       { id: 'undo', label: '撤销', icon: 'undo', shortcut: 'Ctrl+Z' },
       { id: 'redo', label: '重做', icon: 'redo', shortcut: 'Ctrl+Shift+Z' },
     ],
@@ -384,6 +392,10 @@ export function contextMenuDisabledForSelection(
 ): Partial<Record<EditorContextMenuCommand, string>> {
   const selection: Selection = state.selection;
   const disabled: Partial<Record<EditorContextMenuCommand, string>> = {};
+  if (selection.empty) {
+    disabled.copy = '请先选择内容';
+    disabled.cut = '请先选择内容';
+  }
   if (!selection.empty && !selection.$from.sameParent(selection.$to)) {
     disabled.link = '跨段落选区暂不支持添加链接';
   }

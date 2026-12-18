@@ -197,7 +197,7 @@ describe('editor context menu', () => {
     expect(menu?.getAttribute('aria-label')).toBe('编辑菜单');
     expect(menu?.style.left).toBe('40px');
     expect(menu?.style.top).toBe('60px');
-    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(31);
+    expect(menu?.querySelectorAll('[data-context-command]').length).toBe(35);
     expect(document.activeElement).toBe(menu);
     expect(menu?.querySelectorAll('[role="group"]')[0]?.getAttribute('aria-label')).toBe('编辑');
   });
@@ -295,7 +295,7 @@ describe('editor context menu', () => {
       'list',
     ]);
     expect(groups.map((group) => group.querySelectorAll('[data-context-command]').length)).toEqual([
-      2, 7, 4, 3, 4, 5, 6,
+      6, 7, 4, 3, 4, 5, 6,
     ]);
 
     const rowGroups = groups.filter((group) => group.getAttribute('data-layout') === 'row');
@@ -341,7 +341,7 @@ describe('editor context menu', () => {
       Array.from(groupByLabel(label).querySelectorAll<HTMLElement>('.znote-context-menu-label')).map(
         (element) => element.textContent ?? '',
       );
-    expect(labelsOf('编辑')).toEqual(['撤销', '重做']);
+    expect(labelsOf('编辑')).toEqual(['复制', '剪切', '粘贴', '全选', '撤销', '重做']);
     expect(labelsOf('块')).toEqual(['代码块', '引用', '提示框', '折叠块']);
     expect(labelsOf('插入')).toEqual(['表格', '行内公式', '公式块', '分割线', '链接…', '附件']);
     for (const group of listGroups) {
@@ -356,6 +356,10 @@ describe('editor context menu', () => {
       menu
         .querySelector<HTMLElement>(`[data-context-command="${id}"] .znote-context-menu-shortcut`)
         ?.textContent ?? null;
+    expect(shortcutOf('copy')).toBe('Ctrl+C');
+    expect(shortcutOf('cut')).toBe('Ctrl+X');
+    expect(shortcutOf('paste')).toBe('Ctrl+V');
+    expect(shortcutOf('select-all')).toBe('Ctrl+A');
     expect(shortcutOf('undo')).toBe('Ctrl+Z');
     expect(shortcutOf('redo')).toBe('Ctrl+Shift+Z');
     expect(shortcutOf('link')).toBe('Ctrl+K');
@@ -458,9 +462,14 @@ describe('editor context menu', () => {
     openMenuAt(h, 40, 40);
     const menu = menuOf(h)!;
 
-    expect(activeCommand(menu)).toBe('undo');
+    // Copy and cut are disabled for a collapsed caret; the first enabled row is paste.
+    expect(activeCommand(menu)).toBe('paste');
     // Edit rows are vertical: left/right stays on the same item.
     pressMenuKey(menu, 'ArrowRight');
+    expect(activeCommand(menu)).toBe('paste');
+    pressMenuKey(menu, 'ArrowDown');
+    expect(activeCommand(menu)).toBe('select-all');
+    pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('undo');
     pressMenuKey(menu, 'ArrowDown');
     expect(activeCommand(menu)).toBe('redo');
@@ -505,6 +514,8 @@ describe('editor context menu', () => {
     pointAt(2);
     openMenuAt(h, 40, 40);
     let menu = menuOf(h)!;
+    pressMenuKey(menu, 'ArrowDown'); // select-all
+    pressMenuKey(menu, 'ArrowDown'); // undo
     pressMenuKey(menu, 'ArrowDown'); // redo
     pressMenuKey(menu, 'ArrowDown'); // paragraph
     pressMenuKey(menu, 'ArrowRight'); // h1
@@ -516,6 +527,8 @@ describe('editor context menu', () => {
     pointAt(2);
     openMenuAt(h2, 40, 40);
     menu = menuOf(h2)!;
+    pressMenuKey(menu, 'ArrowDown');
+    pressMenuKey(menu, 'ArrowDown');
     pressMenuKey(menu, 'ArrowDown');
     pressMenuKey(menu, 'ArrowDown');
     pressMenuKey(menu, 'ArrowRight');
@@ -821,6 +834,250 @@ describe('editor context menu table commands', () => {
 /* -------------------------------------------------------------------------- */
 /* Read-only shares                                                            */
 /* -------------------------------------------------------------------------- */
+
+describe('editor context menu clipboard commands', () => {
+  function stubExecCommand(fn: (command: string) => boolean): () => void {
+    const target = document as unknown as { execCommand?: (command: string) => boolean };
+    const had = Object.prototype.hasOwnProperty.call(target, 'execCommand');
+    const previous = target.execCommand;
+    target.execCommand = fn;
+    return () => {
+      if (had) target.execCommand = previous;
+      else delete target.execCommand;
+    };
+  }
+
+  function stubNavigatorClipboard(clipboard: unknown): () => void {
+    const target = navigator as unknown as { clipboard?: unknown };
+    const had = Object.prototype.hasOwnProperty.call(target, 'clipboard');
+    const previous = target.clipboard;
+    Object.defineProperty(target, 'clipboard', {
+      value: clipboard,
+      configurable: true,
+      writable: true,
+    });
+    return () => {
+      if (had) {
+        Object.defineProperty(target, 'clipboard', {
+          value: previous,
+          configurable: true,
+          writable: true,
+        });
+      } else {
+        delete target.clipboard;
+      }
+    };
+  }
+
+  function browserClipboardEvent(
+    h: Harness,
+    command: string,
+    sink: Array<[string, string]>,
+  ): boolean {
+    const event = new Event(command, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', {
+      value: {
+        clearData: () => {},
+        setData: (type: string, value: string) => sink.push([type, value]),
+        getData: () => '',
+        files: [],
+        items: [],
+      },
+    });
+    flushSync(() => {
+      h.surface.dispatchEvent(event);
+    });
+    return event.defaultPrevented;
+  }
+
+  function blobOf(text: string, type: string): Blob {
+    return { text: async () => text, type } as unknown as Blob;
+  }
+
+  it('shows copy/cut/paste/select-all at the top of the edit group and disables copy/cut without a selection', () => {
+    const h = mountEditor(makeDoc(paragraph('hello')));
+    pointAt(2);
+    openMenuAt(h, 40, 40);
+    const menu = menuOf(h)!;
+    const labels = Array.from(
+      menu.querySelectorAll<HTMLElement>('[role="group"][aria-label="编辑"] .znote-context-menu-label'),
+    ).map((el) => el.textContent);
+    expect(labels).toEqual(['复制', '剪切', '粘贴', '全选', '撤销', '重做']);
+    const button = (id: string) =>
+      menu.querySelector<HTMLButtonElement>(`[data-context-command="${id}"]`)!;
+    expect(button('copy').disabled).toBe(true);
+    expect(button('cut').disabled).toBe(true);
+    expect(button('copy').getAttribute('title')).toContain('请先选择内容');
+    expect(button('cut').getAttribute('title')).toContain('请先选择内容');
+    expect(button('paste').disabled).toBe(false);
+    expect(button('select-all').disabled).toBe(false);
+    expect(button('copy').querySelector('svg')).not.toBeNull();
+    expect(button('cut').querySelector('svg')).not.toBeNull();
+    expect(button('paste').querySelector('svg')).not.toBeNull();
+    expect(button('select-all').querySelector('svg')).not.toBeNull();
+
+    // Right-clicking inside an existing selection keeps it, enabling copy/cut.
+    h.instance.selectRange!(1, 6);
+    flushSync();
+    pointAt(3);
+    openMenuAt(h, 100, 80);
+    const selectedMenu = menuOf(h)!;
+    expect(
+      selectedMenu.querySelector<HTMLButtonElement>('[data-context-command="copy"]')!.disabled,
+    ).toBe(false);
+    expect(
+      selectedMenu.querySelector<HTMLButtonElement>('[data-context-command="cut"]')!.disabled,
+    ).toBe(false);
+  });
+
+  it('copies rich HTML and plain text, cuts removably, and undoes the cut', () => {
+    const doc = makeDoc(
+      editorSchema.node('paragraph', null, [
+        editorSchema.text('hello', [editorSchema.marks.strong.create()]),
+        editorSchema.text(' world'),
+      ]),
+    );
+    const h = mountEditor(doc);
+    const sink: Array<[string, string]> = [];
+    const restore = stubExecCommand((command) => browserClipboardEvent(h, command, sink));
+    try {
+      h.instance.selectRange!(1, 6);
+      flushSync();
+      pointAt(3);
+      openMenuAt(h, 100, 80);
+      clickCommand(h, 'copy');
+      expect(sink.find(([type]) => type === 'text/plain')?.[1]).toBe('hello');
+      expect(sink.find(([type]) => type === 'text/html')?.[1]).toContain('<strong>hello</strong>');
+      expect(h.surface.textContent).toBe('hello world');
+
+      sink.length = 0;
+      pointAt(3);
+      openMenuAt(h, 100, 80);
+      clickCommand(h, 'cut');
+      expect(sink.find(([type]) => type === 'text/plain')?.[1]).toBe('hello');
+      expect(h.surface.textContent).toBe(' world');
+
+      pointAt(2);
+      openMenuAt(h, 60, 60);
+      clickCommand(h, 'undo');
+      expect(h.surface.textContent).toBe('hello world');
+      expect(h.surface.querySelector('strong')?.textContent).toBe('hello');
+    } finally {
+      restore();
+    }
+  });
+
+  it('pastes Markdown blocks, bare URLs and rich HTML through the normal paste pipeline', async () => {
+    const h = mountEditor(makeDoc(paragraph('')));
+    const restore = stubNavigatorClipboard({ readText: async () => '# 标题\n- 项一\n- 项二' });
+    try {
+      pointAt(1);
+      openMenuAt(h, 40, 40);
+      clickCommand(h, 'paste');
+      await vi.waitFor(() => {
+        expect(h.surface.querySelector('h1')?.textContent).toBe('标题');
+      });
+      expect(
+        Array.from(h.surface.querySelectorAll('li')).map((li) => li.textContent),
+      ).toEqual(['项一', '项二']);
+    } finally {
+      restore();
+    }
+    h.destroy();
+    mounted.pop();
+
+    const url = mountEditor(makeDoc(paragraph('')));
+    const restoreUrl = stubNavigatorClipboard({ readText: async () => 'https://example.com/x' });
+    try {
+      pointAt(1);
+      openMenuAt(url, 40, 40);
+      clickCommand(url, 'paste');
+      await vi.waitFor(() => {
+        expect(url.surface.querySelector('a')?.getAttribute('href')).toBe(
+          'https://example.com/x',
+        );
+      });
+    } finally {
+      restoreUrl();
+    }
+    url.destroy();
+    mounted.pop();
+
+    const rich = mountEditor(makeDoc(paragraph('')));
+    const restoreRich = stubNavigatorClipboard({
+      read: async () => [
+        {
+          types: ['text/html', 'text/plain'],
+          getType: async (type: string) =>
+            type === 'text/html'
+              ? blobOf('<p><strong>粗体</strong> <em>斜体</em></p>', type)
+              : blobOf('粗体 斜体', type),
+        },
+      ],
+    });
+    try {
+      pointAt(1);
+      openMenuAt(rich, 40, 40);
+      clickCommand(rich, 'paste');
+      await vi.waitFor(() => {
+        expect(rich.surface.querySelector('strong')?.textContent).toBe('粗体');
+      });
+      expect(rich.surface.querySelector('em')?.textContent).toBe('斜体');
+    } finally {
+      restoreRich();
+    }
+  });
+
+  it('reports an unavailable clipboard instead of failing silently', async () => {
+    const h = mountEditor(makeDoc(paragraph('')));
+    const restoreClipboard = stubNavigatorClipboard({
+      read: async () => {
+        throw new Error('NotAllowedError');
+      },
+      readText: async () => {
+        throw new Error('NotAllowedError');
+      },
+    });
+    const restoreExec = stubExecCommand(() => false);
+    try {
+      pointAt(1);
+      openMenuAt(h, 40, 40);
+      clickCommand(h, 'paste');
+      await vi.waitFor(() => {
+        expect(h.target.querySelector('.znote-notice')?.textContent).toContain(
+          '无法读取剪贴板，请按 Ctrl+V 粘贴',
+        );
+      });
+    } finally {
+      restoreExec();
+      restoreClipboard();
+    }
+  });
+
+  it('selects the whole document with 全选', () => {
+    const h = mountEditor(makeDoc(paragraph('first'), paragraph('second')));
+    const sink: Array<[string, string]> = [];
+    const restore = stubExecCommand((command) => browserClipboardEvent(h, command, sink));
+    try {
+      pointAt(2);
+      openMenuAt(h, 40, 40);
+      clickCommand(h, 'select-all');
+      expect(menuOf(h)).toBeNull();
+
+      // The menu now sees a non-empty document selection and copying it yields both paragraphs.
+      pointAt(2);
+      openMenuAt(h, 40, 40);
+      const copy = h.target.querySelector<HTMLButtonElement>('[data-context-command="copy"]')!;
+      expect(copy.disabled).toBe(false);
+      clickCommand(h, 'copy');
+      const text = sink.find(([type]) => type === 'text/plain')?.[1] ?? '';
+      expect(text).toContain('first');
+      expect(text).toContain('second');
+    } finally {
+      restore();
+    }
+  });
+});
 
 describe('editor context menu in read-only mode', () => {
   it('leaves the native context menu alone in a read-only collaboration share', () => {

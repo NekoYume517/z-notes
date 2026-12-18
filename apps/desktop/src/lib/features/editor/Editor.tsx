@@ -144,6 +144,7 @@ import {
 } from './blockOps';
 import BlockHandleMenu, { type BlockMenuAction } from './BlockHandleMenu';
 import { buildBlockEmbed, buildBlockLink, copyTextToClipboard } from './blockRef';
+import { copySelectionToClipboard, pasteFromSystemClipboard } from './clipboardActions';
 import { insertMarkdownBlocks, markdownBlocksFromText } from './markdownPaste';
 import type { WikiEmbedResolution } from './wikiEmbed';
 // N95: Markdown-as-you-type input rules, the `/` slash menu and the selection
@@ -1627,6 +1628,36 @@ function createEditorSession(props: Props, invalidate: () => void) {
     return true;
   }
 
+  /** Copy/cut the current selection from the context menu. */
+  function runClipboardCommand(command: 'copy' | 'cut'): void {
+    const v = view;
+    if (!v) return;
+    void copySelectionToClipboard(v, command).then((ok) => {
+      if (ok) return;
+      showNotice({
+        severity: 'error',
+        message:
+          command === 'copy'
+            ? '复制失败，请检查剪贴板权限'
+            : '剪切失败，请检查剪贴板权限',
+      });
+    });
+  }
+
+  /** Paste the system clipboard through the editor's normal paste pipeline. */
+  function pasteClipboard(): void {
+    const v = view;
+    if (!v) return;
+    void pasteFromSystemClipboard(v).then((outcome) => {
+      if (outcome === 'unavailable') {
+        showNotice({
+          severity: 'error',
+          message: '无法读取剪贴板，请按 Ctrl+V 粘贴',
+        });
+      }
+    });
+  }
+
   /** Run one command from the context menu, then close it and refocus. */
   function runContextCommand(id: EditorContextMenuCommand): void {
     const v = view;
@@ -1640,6 +1671,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
       runLink: () => void runLink(),
       editLink: () => void editLink(),
       pickAttachment,
+      copy: () => runClipboardCommand('copy'),
+      cut: () => runClipboardCommand('cut'),
+      paste: pasteClipboard,
     });
   }
 

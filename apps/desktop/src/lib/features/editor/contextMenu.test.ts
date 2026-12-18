@@ -58,7 +58,7 @@ describe('buildEditorContextMenu', () => {
       '插入',
     ]);
     expect(groups.map((group) => group.items.map((item) => item.id))).toEqual([
-      ['undo', 'redo'],
+      ['copy', 'cut', 'paste', 'select-all', 'undo', 'redo'],
       ['paragraph', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'],
       ['bold', 'italic', 'strike', 'code'],
       ['align-left', 'align-center', 'align-right'],
@@ -81,7 +81,7 @@ describe('buildEditorContextMenu', () => {
 
   it('gives every row a label and an icon from the shared icon set', () => {
     const items = flat();
-    expect(items).toHaveLength(31);
+    expect(items).toHaveLength(35);
     for (const item of items) {
       expect(item.label.length).toBeGreaterThan(0);
       expect(item.icon.length).toBeGreaterThan(0);
@@ -107,6 +107,10 @@ describe('buildEditorContextMenu', () => {
         .map((item) => [item.id, item.shortcut]),
     );
     expect(shortcuts).toEqual({
+      copy: 'Ctrl+C',
+      cut: 'Ctrl+X',
+      paste: 'Ctrl+V',
+      'select-all': 'Ctrl+A',
       undo: 'Ctrl+Z',
       redo: 'Ctrl+Shift+Z',
       bold: 'Ctrl+B',
@@ -159,7 +163,20 @@ describe('buildEditorContextMenu', () => {
     ] as const) {
       expect(byId.get(id)?.checkable).toBe(true);
     }
-    for (const id of ['undo', 'redo', 'details', 'table', 'hr', 'attachment', 'outdent', 'indent'] as const) {
+    for (const id of [
+      'copy',
+      'cut',
+      'paste',
+      'select-all',
+      'undo',
+      'redo',
+      'details',
+      'table',
+      'hr',
+      'attachment',
+      'outdent',
+      'indent',
+    ] as const) {
       expect(byId.get(id)?.checkable).toBeUndefined();
       expect(byId.get(id)?.checked).toBeUndefined();
     }
@@ -340,7 +357,7 @@ describe('buildEditorContextMenu', () => {
       indexOf('callout-default'),
     );
     expect(moveContextMenuFocus(groups, indexOf('callout-info'), 'down')).toBe(
-      indexOf('undo'),
+      indexOf('copy'),
     );
   });
 });
@@ -391,7 +408,12 @@ describe('contextMenuDisabledForSelection', () => {
     const range = base.apply(base.tr.setSelection(TextSelection.create(base.doc, 1, 6)));
     const expected = { outdent: '仅在列表中可用', indent: '仅在列表中可用' };
     expect(contextMenuDisabledForSelection(range)).toEqual(expected);
-    expect(contextMenuDisabledForSelection(base)).toEqual(expected);
+    expect(contextMenuDisabledForSelection(base)).toEqual({
+      copy: '请先选择内容',
+      cut: '请先选择内容',
+      outdent: '仅在列表中可用',
+      indent: '仅在列表中可用',
+    });
   });
 
   it('enables indent and outdent inside a list item with a previous sibling', () => {
@@ -413,6 +435,8 @@ describe('contextMenuDisabledForSelection', () => {
     });
     const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, twoPos)));
     expect(contextMenuDisabledForSelection(state)).toEqual({
+      copy: '请先选择内容',
+      cut: '请先选择内容',
       'align-left': '列表中不支持段落对齐',
       'align-center': '列表中不支持段落对齐',
       'align-right': '列表中不支持段落对齐',
@@ -438,6 +462,8 @@ describe('contextMenuDisabledForSelection', () => {
     });
     const state = base.apply(base.tr.setSelection(TextSelection.create(base.doc, onePos)));
     expect(contextMenuDisabledForSelection(state)).toEqual({
+      copy: '请先选择内容',
+      cut: '请先选择内容',
       indent: '第一项无法缩进',
       'align-left': '列表中不支持段落对齐',
       'align-center': '列表中不支持段落对齐',
@@ -539,8 +565,8 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
     expect(moveContextMenuFocus(groups, indexOf('callout'), 'down')).toBe(indexOf('details'));
     expect(moveContextMenuFocus(groups, indexOf('details'), 'down')).toBe(indexOf('ordered'));
     // Wrap around top/bottom through the insert list rows.
-    expect(moveContextMenuFocus(groups, indexOf('attachment'), 'down')).toBe(indexOf('undo'));
-    expect(moveContextMenuFocus(groups, indexOf('undo'), 'up')).toBe(indexOf('attachment'));
+    expect(moveContextMenuFocus(groups, indexOf('attachment'), 'down')).toBe(indexOf('copy'));
+    expect(moveContextMenuFocus(groups, indexOf('undo'), 'up')).toBe(indexOf('select-all'));
     expect(moveContextMenuFocus(groups, indexOf('attachment'), 'up')).toBe(indexOf('link'));
   });
 
@@ -560,9 +586,9 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
     expect(moveContextMenuFocus(groups, indexOf('table-align-right-bottom'), 'right')).toBe(
       indexOf('table-align-left-bottom'),
     );
-    // Down from the last grid row enters the next group (edit → undo).
+    // Down from the last grid row enters the next group (edit → copy).
     expect(moveContextMenuFocus(groups, indexOf('table-align-right-bottom'), 'down')).toBe(
-      indexOf('undo'),
+      indexOf('copy'),
     );
   });
 
@@ -573,7 +599,16 @@ describe('mixed-layout keyboard navigation (moveContextMenuFocus)', () => {
   });
 
   it('falls back to the first enabled item for an invalid index and handles empty menus', () => {
-    const groups = buildEditorContextMenu({}, { undo: '不可用' });
+    const groups = buildEditorContextMenu(
+      {},
+      {
+        copy: '不可用',
+        cut: '不可用',
+        paste: '不可用',
+        'select-all': '不可用',
+        undo: '不可用',
+      },
+    );
     const items = flattenEditorContextMenu(groups);
     expect(moveContextMenuFocus(groups, -1, 'right')).toBe(items.findIndex((i) => i.id === 'redo'));
     expect(moveContextMenuFocus([], 0, 'down')).toBe(-1);

@@ -4,6 +4,7 @@
  * side effects; these helpers only translate ids into editor commands.
  */
 import { undo, redo } from 'prosemirror-history';
+import { selectAll } from 'prosemirror-commands';
 import type { Command, EditorState } from 'prosemirror-state';
 import { editorSchema } from './schema';
 import { toggleBold, toggleItalic, toggleStrike, toggleInlineCode, removeLink } from './commands/marks';
@@ -77,6 +78,9 @@ export interface ContextCommandDeps {
   runLink: () => void;
   editLink?: () => void;
   pickAttachment: () => void;
+  copy?: () => void;
+  cut?: () => void;
+  paste?: () => void;
 }
 
 export function runContextMenuCommand(
@@ -84,6 +88,18 @@ export function runContextMenuCommand(
   deps: ContextCommandDeps,
 ): void {
   switch (id) {
+    case 'copy':
+      deps.copy?.();
+      break;
+    case 'cut':
+      deps.cut?.();
+      break;
+    case 'paste':
+      deps.paste?.();
+      break;
+    case 'select-all':
+      deps.exec(selectAll);
+      break;
     case 'undo':
       deps.exec(undo);
       break;
