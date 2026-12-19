@@ -14,7 +14,19 @@ export interface Session {
   email: string;
   deviceId: string;
   serverUrl: string;
+  /**
+   * Local issue time (ms) of the current access token. Sessions stored by an
+   * older build have no value; `loadSession` reports `0`, which counts as
+   * stale so the first use rotates the token.
+   */
+  issuedAt: number;
 }
+
+/**
+ * Age after which a session is proactively refreshed before dialing a socket
+ * or handing out a collaboration identity (the access token lives 15 min).
+ */
+export const SESSION_REFRESH_AGE_MS = 12 * 60 * 1000;
 
 const SESSION_KEY = 'znotes.web.session';
 const DEVICE_KEY = 'znotes.web.device';
@@ -80,6 +92,12 @@ export function loadSession(): Session | null {
         typeof value.serverUrl === 'string' && value.serverUrl
           ? value.serverUrl
           : originOf(),
+      // Older sessions have no issue stamp: treat them as stale (0) so they
+      // are refreshed before the next socket connects.
+      issuedAt:
+        typeof value.issuedAt === 'number' && Number.isFinite(value.issuedAt)
+          ? value.issuedAt
+          : 0,
     };
   } catch {
     return null;
@@ -159,6 +177,7 @@ export async function loginWithPassword(
     email: email.trim(),
     deviceId: tokens.device_id,
     serverUrl,
+    issuedAt: Date.now(),
   };
   saveSession(session);
   return session;
@@ -182,32 +201,138 @@ export async function registerAccount(
   }
 }
 
-/** Exchange the refresh token for a new pair. The server rotates it. */
+/** A refresh failure that means the stored session can never work again. */
+export function isTransientAuthError(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    (error as { code?: unknown }).code === 'network_error' &&
+    (error as { transient?: unknown }).transient === true
+  );
+}
+
+/**
+ * Whether a session's access token is old enough (or has no issue stamp) to
+ * be refreshed before dialing a socket or handing out an identity.
+ */
+export function sessionNeedsRefresh(
+  session: Pick<Session, 'issuedAt'>,
+  nowMs: number = Date.now(),
+): boolean {
+  const issuedAt = session.issuedAt;
+  if (typeof issuedAt !== 'number' || !Number.isFinite(issuedAt) || issuedAt <= 0) return true;
+  return nowMs - issuedAt >= SESSION_REFRESH_AGE_MS;
+}
+
+/**
+ * Exchange the refresh token for a new pair. The server rotates the refresh
+ * token on every use, and reusing one revokes the device's sessions, so:
+ *
+ * * a rejected refresh token (401/403/410 or a malformed answer) clears the
+ *   stored session and throws `{ code: 'session_expired' }`;
+ * * a network failure or a 5xx/429 answer throws `{ code: 'network_error',
+ *   transient: true }` and keeps the session so a later attempt can succeed.
+ */
 export async function refreshSession(
   session: Session,
   fetchImpl: FetchLike = globalThis.fetch.bind(globalThis),
 ): Promise<Session> {
-  const response = await fetchImpl(`${session.serverUrl}/api/auth/refresh`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ refresh_token: session.refresh }),
-  });
+  let response: Response;
+  try {
+    response = await fetchImpl(`${session.serverUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ refresh_token: session.refresh }),
+    });
+  } catch {
+    throw Object.assign(new Error('无法连接服务器，请检查网络'), {
+      code: 'network_error',
+      transient: true,
+    });
+  }
   if (!response.ok) {
+    if (response.status === 400 || response.status === 401 || response.status === 403 || response.status === 410) {
+      clearSession();
+      throw Object.assign(new Error('登录已过期，请重新登录'), {
+        code: 'session_expired',
+      });
+    }
+    throw Object.assign(new Error(`刷新登录状态失败（${response.status}），稍后重试`), {
+      code: 'network_error',
+      transient: true,
+    });
+  }
+  const tokens = (await readJson(response)) as Partial<TokenPair> | null;
+  if (!tokens || typeof tokens.access_token !== 'string' || typeof tokens.refresh_token !== 'string') {
     clearSession();
     throw Object.assign(new Error('登录已过期，请重新登录'), {
       code: 'session_expired',
     });
   }
-  const tokens = (await readJson(response)) as TokenPair;
   const next: Session = {
     ...session,
     access: tokens.access_token,
     refresh: tokens.refresh_token,
-    userId: tokens.user_id,
+    userId: typeof tokens.user_id === 'string' && tokens.user_id ? tokens.user_id : session.userId,
     deviceId: tokens.device_id || session.deviceId,
+    issuedAt: Date.now(),
   };
   saveSession(next);
   return next;
+}
+
+interface InflightRefresh {
+  serverUrl: string;
+  userId: string;
+  refresh: string;
+  promise: Promise<Session>;
+}
+
+let inflightRefresh: InflightRefresh | null = null;
+
+/**
+ * Single-flight wrapper around {@link refreshSession}.
+ *
+ * The server treats a reused refresh token as a stolen one and revokes every
+ * session of the device, so concurrent callers (RPC 401 retry, vault socket
+ * reconnect, collaboration identity) must share one request. Callers that
+ * still hold an older session object get the stored result once another
+ * caller has already rotated the token.
+ */
+export function refreshSessionSingleFlight(
+  session: Session,
+  fetchImpl: FetchLike = globalThis.fetch.bind(globalThis),
+): Promise<Session> {
+  const stored = loadSession();
+  if (
+    stored &&
+    stored.serverUrl === session.serverUrl &&
+    stored.userId === session.userId &&
+    stored.refresh !== session.refresh
+  ) {
+    // Another caller (or tab) already rotated this session.
+    return Promise.resolve(stored);
+  }
+  if (
+    inflightRefresh &&
+    inflightRefresh.serverUrl === session.serverUrl &&
+    inflightRefresh.userId === session.userId &&
+    inflightRefresh.refresh === session.refresh
+  ) {
+    return inflightRefresh.promise;
+  }
+  const entry: InflightRefresh = {
+    serverUrl: session.serverUrl,
+    userId: session.userId,
+    refresh: session.refresh,
+    promise: Promise.resolve(session),
+  };
+  const promise = refreshSession(session, fetchImpl).finally(() => {
+    if (inflightRefresh === entry) inflightRefresh = null;
+  });
+  entry.promise = promise;
+  inflightRefresh = entry;
+  return promise;
 }
 
 export async function logoutSession(

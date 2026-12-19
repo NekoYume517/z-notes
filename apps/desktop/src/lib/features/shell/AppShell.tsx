@@ -65,6 +65,7 @@ import {
   draftDisplayTitle,
   draftNoteAvailable,
   initialSaveState,
+  isSavePending,
   pendingRecoveryDrafts,
   type Autosave,
   type AutosaveBackend,
@@ -79,6 +80,7 @@ import type { DraftSummaryDto, NodeDto, NoteDto, SearchHitDto, SearchTargetDto, 
 import { AccountSync } from '../sync/accountSync';
 import { syncApi } from '../sync/syncApi';
 import { vaultSyncApi, type VaultChangedPayload } from '../sync/vaultSync';
+import { mergeNoteText } from '../sync/noteMerge';
 import type { VaultLiveStatusDto } from '../../ipc/bindings';
 // N85: the doc-id rule the share entry uses. The panel itself keeps all
 // server I/O; the shell only decides whether the entry is usable.
@@ -205,7 +207,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   // Realtime note-text channel: a short debounce batches keystrokes so the
   // latest body of the open note travels over the live WebSocket within a
   // frame or two (autosave + `pushLocal` stay as the accuracy fallback).
-  const NOTE_TEXT_SEND_DEBOUNCE_MS = 70;
+  const NOTE_TEXT_SEND_DEBOUNCE_MS = 40;
   let noteTextTimer: ReturnType<typeof setTimeout> | undefined;
   let noteTextQueued: { uid: string; markdown: string } | null = null;
   let closeDialog: { reason: 'conflict' | 'error'; resolve: (choice: CloseChoice) => void } | null = null;
@@ -618,6 +620,61 @@ function createWorkspace(shellId: string, publish: () => void) {
         return editorHost.editorDocToMarkdown(currentDoc).markdown;
       },
       onState: handleSaveState,
+      // Collaborator conflicts: before surfacing the conflict banner, read the
+      // remote body, merge it line by line with the local text (local typing
+      // wins overlapping lines because its stamp is "now"), fold the merged
+      // document into the open editor, send it back over the realtime channel
+      // and retry the save against the remote version. Returning null keeps
+      // the banner fallback when the editor cannot fold the result.
+      autoMerge: async ({ content }) => {
+        const live = autosave;
+        if (!live || live !== controller) return null;
+        const liveEditor = editorRef;
+        if (
+          !editorHost ||
+          typeof liveEditor?.applyRemoteDocument !== 'function' ||
+          sourceView ||
+          largeDocLevel === 'huge'
+        ) {
+          return null;
+        }
+        const fresh = (await notes.readNote(noteId)) ?? (await notes.openNote(noteId));
+        if (!fresh || fresh.node.id !== noteId || live !== autosave) return null;
+        const remoteMarkdown = markdownFromBlocks(fresh.blocks);
+        const remoteVersion = fresh.node.updated_at;
+        const base = live.lastSavedContent ?? null;
+        // `content` is what the refused save carried; while it waited, the
+        // editor may already hold newer text or a fold-in of the remote body.
+        // Merge with what the editor shows now so that a stale copy can never
+        // overwrite merged or newer typing.
+        let localText = content;
+        try {
+          if (currentDoc) {
+            localText =
+              currentDoc === openedDoc
+                ? openedMarkdown
+                : editorHost.editorDocToMarkdown(currentDoc).markdown;
+          }
+        } catch {
+          localText = content;
+        }
+        const merged = mergeNoteText(base, localText, remoteMarkdown, new Date().toISOString(), remoteVersion);
+        if (merged !== localText) {
+          try {
+            const doc = editorHost.markdownToEditorDoc(merged).doc;
+            currentDoc = doc;
+            openedDoc = doc;
+            openedMarkdown = merged;
+            hugePlaceholderDoc = false;
+            publish();
+            liveEditor.applyRemoteDocument(doc);
+          } catch {
+            return null;
+          }
+        }
+        queueRealtimeNote(note.node.uid, merged);
+        return { content: merged, version: remoteVersion };
+      },
       reload: async () => {
         const reloaded = await notes.openNote(noteId);
         if (!reloaded) return null;
@@ -2045,49 +2102,112 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   /**
-   * A remote update changed a note body (N83 `/sync` or N86 collaboration).
+   * Fold a merged/reloaded body into the open rich editor in place.
    *
-   * Refresh the open note only when it is the affected one and no local edit is
-   * pending, so an incoming update never clobbers in-progress typing.
+   * Parsing the merged text and swapping `currentDoc` keeps the collaboration
+   * session (and every remote caret in it) alive; the editor remaps cached
+   * carets by text. Returns false when the body cannot be parsed, so the
+   * caller can fall back.
+   */
+  function foldMarkdownIntoEditor(markdown: string): boolean {
+    const liveEditor = editorRef;
+    if (
+      !editorHost ||
+      typeof liveEditor?.applyRemoteDocument !== 'function' ||
+      sourceView ||
+      largeDocLevel === 'huge'
+    ) {
+      return false;
+    }
+    try {
+      const doc = editorHost.markdownToEditorDoc(markdown).doc;
+      currentDoc = doc;
+      // The folded-in document was parsed from this exact body (N73).
+      openedDoc = doc;
+      openedMarkdown = markdown;
+      hugePlaceholderDoc = false;
+      publish();
+      liveEditor.applyRemoteDocument(doc);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A remote update changed a note body (whole-vault live channel, `/sync` or
+   * collaboration).
    *
-   * When the rich editor is live and the note is in a normal size class the new
-   * body is folded into that editor in place instead of remounting it: the
-   * collaboration session (and every remote caret in it) survives, and the
-   * editor itself remaps the cached carets by text. Remounting is kept for the
-   * cases that have no live rich surface (source mode, the >5 MB placeholder,
-   * the mind map) where nothing could be preserved anyway.
+   * Local edits in progress are never clobbered: when the autosave controller
+   * holds pending changes the remote body is merged line by line with the
+   * local text and the merge is folded into the editor, then adopted so the
+   * next save writes against the remote version instead of popping a conflict
+   * banner against a stale version. With nothing pending the remote body wins
+   * and is folded in place. Both paths are silent (no per-keystroke toast).
+   *
+   * Without a live rich surface (source mode, the >5 MB placeholder, no
+   * editor) a pending local edit is left alone and the automatic merge-on-save
+   * (`autoMerge`) converges it; with nothing pending the note reloads.
    */
   async function handleRemoteDocUpdate(payload: SyncDocUpdatePayload): Promise<void> {
     if (payload.note_id === null || payload.note_id !== showedNoteId) return;
-    if (saveState.status !== 'saved' && saveState.status !== 'idle') return;
+    const controllerBefore = autosave;
     const reloaded = await notes.openNote(payload.note_id);
     if (!reloaded) return;
-    const liveEditor = editorRef;
-    if (
-      editorHost &&
-      typeof liveEditor?.applyRemoteDocument === 'function' &&
+    // The user switched/closed the note while the remote body was being read.
+    if (showedNoteId !== payload.note_id || autosave !== controllerBefore) return;
+    const remoteMarkdown = markdownFromBlocks(reloaded.blocks);
+    const remoteVersion = reloaded.node.updated_at;
+    const controller = autosave;
+    const pending =
+      !!controller && (isSavePending(controller.state) || controller.state.status === 'saving');
+    const canFold =
+      !!editorHost &&
+      typeof editorRef?.applyRemoteDocument === 'function' &&
       !sourceView &&
-      largeDocLevel !== 'huge'
-    ) {
-      try {
-        const markdown = markdownFromBlocks(reloaded.blocks);
-        const doc = editorHost.markdownToEditorDoc(markdown).doc;
-        currentDoc = doc;
-        // The folded-in document was parsed from this exact body (N73).
-        openedDoc = doc;
-        openedMarkdown = markdown;
-        hugePlaceholderDoc = false;
-        autosave?.adoptRemote(markdown, reloaded.node.updated_at);
-        publish();
-        liveEditor.applyRemoteDocument(doc);
-        setNotice('已应用协作者的更改。', 'success');
+      largeDocLevel !== 'huge';
+    if (pending) {
+      // Source mode / huge document / no editor: keep the local editor as-is
+      // and let the save-time merge resolve the collision.
+      if (!canFold || !controller || !editorHost) return;
+      // The editor shows `openedMarkdown` byte-for-byte until the first edit
+      // (N73); after that `currentDoc` is authoritative.
+      const localMarkdown = currentDoc
+        ? currentDoc === openedDoc
+          ? openedMarkdown
+          : editorHost.editorDocToMarkdown(currentDoc).markdown
+        : (controller.lastSavedContent ?? '');
+      const merged = mergeNoteText(
+        controller.lastSavedContent ?? null,
+        localMarkdown,
+        remoteMarkdown,
+        new Date().toISOString(),
+        remoteVersion,
+      );
+      if (merged !== localMarkdown) {
+        if (!foldMarkdownIntoEditor(merged)) return;
+        // The fold itself is a remote apply (no `onchange`), but the merged
+        // body now in the editor is bytes that must reach disk. Mark a change
+        // so the pending revision covers the merged text too: an in-flight
+        // save of the older local text then leaves a newer pending revision
+        // instead of settling as "saved" with the merge unsaved.
+        const live = autosave ?? controller;
+        live.change();
+        live.adoptRemoteWhilePending(remoteMarkdown, remoteVersion);
+      } else {
+        controller.adoptRemoteWhilePending(remoteMarkdown, remoteVersion);
+      }
+      const uid = notes.activeNote?.node.uid ?? reloaded.node.uid;
+      if (uid) queueRealtimeNote(uid, merged);
+      return;
+    }
+    if (canFold) {
+      if (foldMarkdownIntoEditor(remoteMarkdown)) {
+        autosave?.adoptRemote(remoteMarkdown, remoteVersion);
         return;
-      } catch {
-        // A body the rich schema cannot parse falls back to a full reload below.
       }
     }
     await loadNoteDocument(reloaded);
-    setNotice('已应用来自同步服务器的更新。', 'success');
   }
 
   /* ---------------------------------------------------------------------- */

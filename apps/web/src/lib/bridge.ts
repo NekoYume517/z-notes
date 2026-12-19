@@ -18,12 +18,15 @@
 import { emit } from '../shims/event';
 import {
   clearSession,
+  isTransientAuthError,
   loadSession,
   loginWithPassword,
   logoutSession,
   originOf,
+  refreshSessionSingleFlight,
   registerAccount,
   saveSession,
+  sessionNeedsRefresh,
   websocketOrigin,
   type FetchLike,
   type Session,
@@ -349,6 +352,7 @@ function ensureSocket(noteId: number): void {
     noteId,
     factory: config().socketFactory,
     sessionProvider: loadSession,
+    fetchImpl: config().fetchImpl,
     onText: (text, kind) => {
       void (async () => {
         const cached = await safe(cache.getNote(noteId), null);
@@ -696,7 +700,29 @@ export async function invoke<T>(
       return accountInfo() as T;
     }
     case 'collab_identity': {
-      const session = loadSession();
+      // AppShell polls this every 45 s and reconnects the editor's presence
+      // room when the token changes. Rotate a session older than 12 minutes
+      // here (single-flight with RPC / vault socket) so the room never
+      // captures an access token that is about to expire.
+      let session = loadSession();
+      if (session && sessionNeedsRefresh(session)) {
+        try {
+          session = await refreshSessionSingleFlight(session, config().fetchImpl);
+          saveSession(session);
+        } catch (error) {
+          if (isTransientAuthError(error)) {
+            // Offline: keep the current identity so the room can keep trying
+            // with the token it has; the next poll retries the refresh.
+          } else {
+            sessionLost = true;
+            teardownSockets();
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('znotes:session-lost'));
+            }
+            return null as T;
+          }
+        }
+      }
       // Whole-vault presence room expects a WebSocket scheme; the web login
       // stores the http(s) origin, so normalise it here (the editor also
       // tolerates http, but ws is the canonical form).

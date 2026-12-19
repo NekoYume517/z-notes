@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 
+import { mergeNoteText } from '../sync/noteMerge';
 import {
   AUTOSAVE_DEBOUNCE_MS,
   AUTOSAVE_SNAPSHOT_MS,
@@ -819,5 +820,347 @@ describe('state notifications', () => {
     h.autosave.change();
     expect(seen).toEqual(['idle']);
     h.autosave.dispose();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Collaborator auto-merge (conflict -> merge -> retry, no banner)             */
+/* -------------------------------------------------------------------------- */
+
+describe('collaborator auto-merge on conflict', () => {
+  it('calls autoMerge once on a conflict and retries the save without entering conflict', async () => {
+    const calls: SaveCall[] = [];
+    const autoMerge = vi.fn(async ({ content }: { content: string }) => ({
+      content: `${content}+remote`,
+      version: 'remote-9',
+    }));
+    const h = harness({
+      autoMerge,
+      save: async (content, expectedVersion) => {
+        calls.push({ content, expectedVersion });
+        if (expectedVersion === 'v0') throw new AutosaveConflictError('conflict', 'remote-9');
+        return { version: 'v10' };
+      },
+    });
+
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(autoMerge).toHaveBeenCalledTimes(1);
+    expect(autoMerge).toHaveBeenCalledWith({
+      content: 'local',
+      expectedVersion: 'v0',
+      remoteVersion: 'remote-9',
+    });
+    expect(calls).toEqual([
+      { content: 'local', expectedVersion: 'v0' },
+      { content: 'local+remote', expectedVersion: 'remote-9' },
+    ]);
+    expect(h.autosave.state.status).toBe('saved');
+    expect(h.autosave.state.conflict).toBeNull();
+    expect(h.autosave.state.version).toBe('v10');
+    expect(h.autosave.lastSavedContent).toBe('local+remote');
+    expect(isSavePending(h.autosave.state)).toBe(false);
+    expect(h.deleted).toBe(1);
+  });
+
+  it('falls back to the conflict banner when autoMerge returns null', async () => {
+    const autoMerge = vi.fn(async () => null);
+    const h = harness({
+      autoMerge,
+      save: async () => {
+        throw new AutosaveConflictError('conflict', 'remote-9');
+      },
+    });
+
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(autoMerge).toHaveBeenCalledTimes(1);
+    expect(h.autosave.state.status).toBe('conflict');
+    expect(h.autosave.state.conflict).toEqual({
+      expectedVersion: 'v0',
+      remoteVersion: 'remote-9',
+      localContent: 'local',
+    });
+  });
+
+  it('enters conflict when the merged retry conflicts again', async () => {
+    const calls: SaveCall[] = [];
+    const autoMerge = vi.fn(async ({ content }: { content: string }) => ({
+      content: `${content}+merged`,
+      version: 'remote-9',
+    }));
+    const h = harness({
+      autoMerge,
+      save: async (content, expectedVersion) => {
+        calls.push({ content, expectedVersion });
+        if (expectedVersion === 'v0') throw new AutosaveConflictError('conflict', 'remote-9');
+        throw new AutosaveConflictError('still conflicted', 'remote-12');
+      },
+    });
+
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(autoMerge).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual([
+      { content: 'local', expectedVersion: 'v0' },
+      { content: 'local+merged', expectedVersion: 'remote-9' },
+    ]);
+    expect(h.autosave.state.status).toBe('conflict');
+    expect(h.autosave.state.conflict).toEqual({
+      expectedVersion: 'remote-9',
+      remoteVersion: 'remote-12',
+      localContent: 'local+merged',
+    });
+  });
+
+  it('keeps typing made during the merge and saves the newest content afterwards', async () => {
+    const merged = deferred<{ content: string; version: string } | null>();
+    const calls: SaveCall[] = [];
+    const h = harness({
+      autoMerge: () =>
+        merged.promise.then((value) =>
+          value ? { content: value.content, version: value.version } : null,
+        ),
+      save: async (content, expectedVersion) => {
+        calls.push({ content, expectedVersion });
+        if (calls.length === 1) throw new AutosaveConflictError('conflict', 'remote-9');
+        return { version: `v${calls.length + 9}` };
+      },
+    });
+
+    h.setContent('local base');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    // The first save conflicted and autoMerge is still awaiting the remote read.
+    expect(h.autosave.state.status).toBe('saving');
+    // The user keeps typing while autoMerge runs.
+    h.setContent('local base + newer typing');
+    h.autosave.change();
+    expect(h.autosave.state.revision).toBe(2);
+
+    merged.resolve({ content: 'merged body', version: 'remote-9' });
+    await settle(60);
+    // The retry wrote the merged body against the remote version; the typing
+    // that arrived meanwhile is still pending and its debounce fires next.
+    expect(calls).toEqual([
+      { content: 'local base', expectedVersion: 'v0' },
+      { content: 'merged body', expectedVersion: 'remote-9' },
+    ]);
+    expect(isSavePending(h.autosave.state)).toBe(true);
+    expect(h.autosave.state.status).toBe('idle');
+
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle(60);
+
+    expect(calls.length).toBe(3);
+    expect(calls.at(-1)).toEqual({ content: 'local base + newer typing', expectedVersion: 'v11' });
+    expect(h.autosave.state.status).toBe('saved');
+    expect(isSavePending(h.autosave.state)).toBe(false);
+    expect(h.autosave.lastSavedContent).toBe('local base + newer typing');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Remote update during pending edits: merge in place, then save without a    */
+/* conflict banner (the shell's handleRemoteDocUpdate + autoMerge flow)       */
+/* -------------------------------------------------------------------------- */
+
+describe('remote update while local edits are pending', () => {
+  it('merges the remote body into the editor, adopts it and saves without a conflict', async () => {
+    const calls: SaveCall[] = [];
+    let autoMergeCount = 0;
+    const h = harness({
+      autoMerge: async ({ content, remoteVersion }) => {
+        autoMergeCount += 1;
+        // What AppShell.autoMerge does: readNote -> mergeNoteText -> fold.
+        const remote = 'top\nremote line\nbottom';
+        const merged = mergeNoteText(
+          'top\nbase line\nbottom',
+          content,
+          remote,
+          new Date().toISOString(),
+          remoteVersion ?? '',
+        );
+        return { content: merged, version: remoteVersion ?? 'v0' };
+      },
+      save: async (content, expectedVersion) => {
+        calls.push({ content, expectedVersion });
+        if (expectedVersion === 'v0') throw new AutosaveConflictError('conflict', 'remote-9');
+        return { version: 'v10' };
+      },
+    });
+
+    h.setContent('top\nbase line\nbottom');
+    h.autosave.change();
+    // A remote update arrives first and is merged in place (handleRemoteDocUpdate):
+    // the local pending edit is the newer line, the remote edit is on another line.
+    const remote = 'top\nremote line\nbottom';
+    const local = h.autosave.state;
+    expect(isSavePending(local)).toBe(true);
+    const merged = mergeNoteText(
+      'top\nbase line\nbottom',
+      'top\nbase line\nbottom\nlocal tail',
+      remote,
+      new Date().toISOString(),
+      'remote-9',
+    );
+    expect(merged).toBe('top\nremote line\nbottom\nlocal tail');
+    h.setContent(merged);
+    h.autosave.change();
+    h.autosave.adoptRemoteWhilePending(remote, 'remote-9');
+
+    // The next save uses the remote version and never conflicts.
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(h.autosave.state.status).toBe('saved');
+    expect(h.autosave.state.conflict).toBeNull();
+    expect(calls).toEqual([{ content: merged, expectedVersion: 'remote-9' }]);
+    expect(autoMergeCount).toBe(0);
+  });
+
+  it('falls back to autoMerge if a stale in-flight save still conflicts after a remote edit', async () => {
+    // The old in-flight save (v0) was sent before the remote update arrived;
+    // the remote update could not fold in time, so the save conflicts and the
+    // automatic merge resolves it without a banner.
+    const calls: SaveCall[] = [];
+    const h = harness({
+      autoMerge: async ({ content, remoteVersion }) => ({
+        content: `${content}\nremote line`,
+        version: remoteVersion ?? 'v0',
+      }),
+      save: async (content, expectedVersion) => {
+        calls.push({ content, expectedVersion });
+        if (expectedVersion === 'v0') throw new AutosaveConflictError('conflict', 'remote-9');
+        return { version: 'v10' };
+      },
+    });
+
+    h.setContent('local line');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+
+    expect(h.autosave.state.status).toBe('saved');
+    expect(h.autosave.state.conflict).toBeNull();
+    expect(calls).toEqual([
+      { content: 'local line', expectedVersion: 'v0' },
+      { content: 'local line\nremote line', expectedVersion: 'remote-9' },
+    ]);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* adoptRemoteWhilePending                                                     */
+/* -------------------------------------------------------------------------- */
+
+describe('adoptRemoteWhilePending', () => {
+  it('adopts the baseline and version while keeping a pending edit', async () => {
+    const h = harness();
+    h.setContent('local');
+    h.autosave.change();
+
+    h.autosave.adoptRemoteWhilePending('merged body', 'remote-9');
+
+    expect(h.autosave.lastSavedContent).toBe('merged body');
+    expect(h.autosave.state.version).toBe('remote-9');
+    expect(h.autosave.state.status).toBe('idle');
+    expect(h.autosave.state.conflict).toBeNull();
+    expect(h.autosave.state.error).toBeNull();
+    expect(isSavePending(h.autosave.state)).toBe(true);
+
+    // The debounced save now writes the local text against the remote version.
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    expect(h.saves.at(-1)).toEqual({ content: 'local', expectedVersion: 'remote-9' });
+    expect(h.autosave.state.status).toBe('saved');
+  });
+
+  it('keeps a save in flight as saving and only updates the expected version', async () => {
+    const pendingSave = deferred<{ version: string }>();
+    const calls: SaveCall[] = [];
+    const h = harness({
+      save: async (content, expectedVersion) => {
+        calls.push({ content, expectedVersion });
+        if (calls.length === 1) return pendingSave.promise;
+        return { version: 'v10' };
+      },
+    });
+
+    h.setContent('local');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    expect(h.autosave.state.status).toBe('saving');
+
+    h.autosave.adoptRemoteWhilePending('merged body', 'remote-9');
+    expect(h.autosave.state.status).toBe('saving');
+    expect(h.autosave.state.version).toBe('remote-9');
+    expect(h.autosave.lastSavedContent).toBe('merged body');
+
+    h.setContent('local v2');
+    h.autosave.change();
+    h.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    pendingSave.resolve({ version: 'v10' });
+    await settle(60);
+
+    // The successful in-flight save records its own version; the queued newer
+    // edit is saved immediately afterwards against that version.
+    expect(h.autosave.state.status).toBe('saved');
+    expect(calls.at(-1)).toEqual({ content: 'local v2', expectedVersion: 'v10' });
+  });
+
+  it('behaves like adoptRemote when nothing is pending', () => {
+    const h = harness();
+    h.autosave.adoptRemoteWhilePending('remote body', 'remote-9');
+    expect(h.autosave.lastSavedContent).toBe('remote body');
+    expect(h.autosave.state.version).toBe('remote-9');
+    expect(h.autosave.state.status).toBe('idle');
+    expect(h.autosave.state.revision).toBe(0);
+    expect(isSavePending(h.autosave.state)).toBe(false);
+  });
+
+  it('is ignored while conflicted, failed or disposed', async () => {
+    const conflicted = harness({
+      save: async () => {
+        throw new AutosaveConflictError('conflict', 'remote-9');
+      },
+    });
+    conflicted.setContent('local');
+    conflicted.autosave.change();
+    conflicted.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    conflicted.autosave.adoptRemoteWhilePending('remote body', 'remote-9');
+    expect(conflicted.autosave.state.status).toBe('conflict');
+    expect(conflicted.autosave.state.version).toBe('v0');
+    expect(conflicted.autosave.lastSavedContent).toBeNull();
+
+    const failed = harness({
+      save: async () => {
+        throw new Error('disk full');
+      },
+    });
+    failed.setContent('local');
+    failed.autosave.change();
+    failed.clock.advance(AUTOSAVE_DEBOUNCE_MS);
+    await settle();
+    failed.autosave.adoptRemoteWhilePending('remote body', 'remote-9');
+    expect(failed.autosave.state.status).toBe('error');
+    expect(failed.autosave.state.version).toBe('v0');
+
+    const disposed = harness();
+    disposed.setContent('local');
+    disposed.autosave.change();
+    disposed.autosave.dispose();
+    disposed.autosave.adoptRemoteWhilePending('remote body', 'remote-9');
+    expect(disposed.autosave.state.version).toBe('v0');
+    expect(disposed.autosave.lastSavedContent).toBeNull();
   });
 });

@@ -9,7 +9,13 @@
  * changes.
  */
 
-import { websocketOrigin, type Session } from './auth';
+import {
+  isTransientAuthError,
+  refreshSessionSingleFlight,
+  sessionNeedsRefresh,
+  websocketOrigin,
+  type Session,
+} from './auth';
 
 export interface SocketLike {
   send(data: string): void;
@@ -31,6 +37,8 @@ export interface NoteSocketOptions {
   onClosed?(): void;
   /** Refreshes the session when the access token expired; default reconnects. */
   sessionProvider?: () => Session | null;
+  /** HTTP transport used for the token refresh (defaults to global fetch). */
+  fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
 }
 
 export interface NoteSocket {
@@ -55,15 +63,72 @@ export function openNoteSocket(options: NoteSocketOptions): NoteSocket {
   let attempt = 0;
   let retry: ReturnType<typeof setTimeout> | null = null;
   let lastText: string | null = null;
+  /** Set after an unexpected close so the next dial rotates the token. */
+  let needsRefresh = false;
+  let refreshing = false;
 
-  const connect = (): void => {
+  const scheduleRetry = (): void => {
     if (closed) return;
+    if (attempt < RETRY_DELAYS.length) {
+      const delay = RETRY_DELAYS[attempt++];
+      retry = setTimeout(dial, delay);
+    } else {
+      options.onClosed?.();
+    }
+  };
+
+  /** Dial once a fresh session is in hand (rotating it first when stale). */
+  const dial = (): void => {
+    if (closed || socket || refreshing) return;
     const session = options.sessionProvider?.() ?? options.session;
     if (!session) {
       options.onClosed?.();
       return;
     }
-    const current = factory(socketUrl(session, options.noteId));
+    const force = needsRefresh;
+    needsRefresh = false;
+    if (force || sessionNeedsRefresh(session)) {
+      refreshing = true;
+      void refreshSessionSingleFlight(session, options.fetchImpl).then(
+        () => {
+          refreshing = false;
+          dialNow();
+        },
+        (error: unknown) => {
+          refreshing = false;
+          if (closed) return;
+          if (isTransientAuthError(error)) {
+            // Offline: keep the session and back off.
+            needsRefresh = true;
+            if (attempt < RETRY_DELAYS.length) {
+              retry = setTimeout(dial, RETRY_DELAYS[Math.min(attempt++, RETRY_DELAYS.length - 1)]);
+            }
+          } else {
+            // The session was rejected: stop reconnecting.
+            closed = true;
+            options.onClosed?.();
+          }
+        },
+      );
+      return;
+    }
+    dialNow();
+  };
+
+  const dialNow = (): void => {
+    if (closed || socket) return;
+    const session = options.sessionProvider?.() ?? options.session;
+    if (!session) {
+      options.onClosed?.();
+      return;
+    }
+    let current: SocketLike;
+    try {
+      current = factory(socketUrl(session, options.noteId));
+    } catch {
+      scheduleRetry();
+      return;
+    }
     socket = current;
     current.addEventListener('open', () => {
       attempt = 0;
@@ -89,20 +154,19 @@ export function openNoteSocket(options: NoteSocketOptions): NoteSocket {
       }
     });
     current.addEventListener('close', () => {
+      if (socket !== current) return;
+      socket = null;
       if (closed) return;
-      if (attempt < RETRY_DELAYS.length) {
-        const delay = RETRY_DELAYS[attempt++];
-        retry = setTimeout(connect, delay);
-      } else {
-        options.onClosed?.();
-      }
+      // A drop usually means the access token aged out: rotate before retry.
+      needsRefresh = true;
+      scheduleRetry();
     });
     current.addEventListener('error', () => {
       // The close handler schedules the retry; nothing to add here.
     });
   };
 
-  connect();
+  dial();
 
   return {
     send(text: string): void {

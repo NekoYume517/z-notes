@@ -14,6 +14,19 @@ import { filesOf, type AttachmentFile } from './attachment';
  */
 export const BLOCK_HANDLE_LEFT_OFFSET = 42;
 
+/**
+ * How long a local edit waits before its caret is announced in the
+ * lightweight online room (`presenceOnly`).
+ *
+ * In whole-vault sync the text itself travels over the vault socket (debounced
+ * ~70ms in the Rust publisher and applied on peers ~150ms later), while
+ * presence is sent immediately. Sending the new caret right away made peers
+ * see the cursor jump before the typed text arrived. Holding the caret for a
+ * short trailing window lets the text land first; pure caret moves (arrows,
+ * clicks, drags) still go out immediately.
+ */
+export const PRESENCE_AFTER_TEXT_DELAY_MS = 220;
+
 /** The parts of an `<input type="file">` this module reads. */
 export interface FilePicker {
   files: ArrayLike<AttachmentFile> | null;
@@ -528,12 +541,50 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Tight local-selection highlight overlay (`.znote-local-selection`). */
   let localSelectionEl: HTMLElement | undefined;
   let localSelectionOverlay: LocalSelectionOverlay | null = null;
+  /**
+   * Pending caret announcement after a local edit in the presence-only room.
+   * Trailing debounce: every further edit restarts the timer, so only the
+   * final caret goes out once the typed text has reached peers.
+   */
+  let presenceAfterTextTimer: ReturnType<typeof setTimeout> | null = null;
   /** Stable ref callback: a new inline ref on every render would briefly
       clear and repaint the overlay mid-commit. */
   const bindLocalSelectionEl = (node: HTMLElement | null): void => {
     localSelectionEl = node ?? undefined;
     if (node) localSelectionOverlay?.refresh();
   };
+
+  function clearPresenceAfterText(): void {
+    if (presenceAfterTextTimer === null) return;
+    clearTimeout(presenceAfterTextTimer);
+    presenceAfterTextTimer = null;
+  }
+
+  /**
+   * Announce the caret once the edit's text has had time to reach peers.
+   *
+   * Only the lightweight online room (`presenceOnly`) delays: its text travels
+   * on the vault channel with its own debounce, so an immediate cursor frame
+   * would outrun it. The legacy `/collab` room sends its own document commits
+   * and keeps the immediate path.
+   */
+  function schedulePresenceAfterText(session: CollabRoomSession): void {
+    clearPresenceAfterText();
+    if (!session.presenceOnly) return;
+    presenceAfterTextTimer = setTimeout(() => {
+      presenceAfterTextTimer = null;
+      // The room may have been replaced or closed while the edit settled.
+      if (collabSession !== session || !view) return;
+      if (session.presenceOnly !== true) return;
+      const current = view.state.selection;
+      // Section is derived from the document at send time so it describes the
+      // text the caret now sits in, not the pre-edit snapshot.
+      session.sendSelection(
+        encodeCursor({ anchor: current.anchor, head: current.head }),
+        sectionForPos(view.state.doc, current.head),
+      );
+    }, PRESENCE_AFTER_TEXT_DELAY_MS);
+  }
 
   let toolbarObserver: ResizeObserver | undefined;
   /** External host the toolbar is portaled into (`toolbarSlot` prop). */
@@ -2448,6 +2499,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   function stopCollaboration(): void {
+    clearPresenceAfterText();
     collabUnsub?.();
     collabUnsub = null;
     const session = collabSession;
@@ -2506,6 +2558,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function applyRemoteDocument(doc: PMNode): void {
     const v = view;
     if (!v || v.state.doc.eq(doc)) return;
+    // A pending local caret announcement describes the pre-merge document;
+    // the fold-in re-announces the mapped caret itself below.
+    clearPresenceAfterText();
     const before = v.state.doc;
     const map = docRemapper(before, doc);
     const previous = v.state.selection;
@@ -2863,10 +2918,20 @@ function createEditorSession(props: Props, invalidate: () => void) {
           localSelectionOverlay?.refresh();
           if (collabSession && !remoteApplyInFlight) {
             if (!next.selection.eq(prevSelection)) {
-              collabSession.sendSelection(
-                encodeCursor({ anchor: next.selection.anchor, head: next.selection.head }),
-                sectionForPos(next.doc, next.selection.head),
-              );
+              if (tr.docChanged && collabSession.presenceOnly) {
+                // Online room: text travels on the vault channel and lands
+                // later. Hold this caret and announce the latest one after
+                // the text has had time to arrive (trailing debounce).
+                schedulePresenceAfterText(collabSession);
+              } else {
+                // Pure caret move (arrows, clicks, drags) — or the legacy
+                // `/collab` room, which sends its own commits — goes out now.
+                clearPresenceAfterText();
+                collabSession.sendSelection(
+                  encodeCursor({ anchor: next.selection.anchor, head: next.selection.head }),
+                  sectionForPos(next.doc, next.selection.head),
+                );
+              }
             }
             if (tr.docChanged) {
               collabSession.applyLocalMapping((pos, assoc) => tr.mapping.map(pos, assoc));
@@ -3108,6 +3173,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         focusSeq: 0,
       };
       stopCollaboration();
+      clearPresenceAfterText();
       activeRoomKey = null;
       viewReady = false;
       editorView?.destroy();

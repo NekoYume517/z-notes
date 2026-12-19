@@ -20,7 +20,7 @@ if (typeof rangeProto.getBoundingClientRect !== 'function') {
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import Editor from './Editor';
+import Editor, { PRESENCE_AFTER_TEXT_DELAY_MS } from './Editor';
 import { editorSchema } from './schema';
 import type { CollabRoomTransportHooks } from '../collab/collabSession';
 import { decodeCursor, encodeCursor } from '../collab/cursorAnchor';
@@ -166,12 +166,99 @@ describe('editor lightweight presence room', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 70));
     h.instance.insertPlainText?.('X');
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    // Typing delays the caret announcement until the text has had time to
+    // reach peers (220ms trailing window).
+    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS + 80));
     const typed = presenceFrames(h.sent).at(-1)!;
     expect(typed.type).toBe('presence');
     expect(typed.cursor).not.toBeNull();
     // Typing replaces the selection, leaving a collapsed caret at its end.
     expect(typed.cursor!.anchor).toBe(typed.cursor!.head);
+    // The selection was {1,6}; typing 'X' replaces it and leaves the caret at 2.
+    expect(typed.cursor).toEqual({ anchor: 2, head: 2 });
+  });
+
+  it('holds the caret frame after typing for the after-text window, then sends the new position', async () => {
+    const h = mountPresenceEditor();
+    // Move the caret inside the first line and announce it immediately.
+    flushSync(() => h.instance.selectRange?.(3, 3));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const before = presenceFrames(h.sent).length;
+    expect(presenceFrames(h.sent).at(-1)!.cursor).toEqual({ anchor: 3, head: 3 });
+
+    flushSync(() => h.instance.insertPlainText?.('Z'));
+    // Well inside the window: no frame carrying the new caret yet (only the
+    // old position is still the last one sent).
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const mid = presenceFrames(h.sent);
+    expect(mid.length).toBe(before);
+    expect(mid.at(-1)!.cursor).toEqual({ anchor: 3, head: 3 });
+
+    // After the trailing window the new caret (position 4 in "helZlo world")
+    // is announced.
+    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS));
+    const after = presenceFrames(h.sent);
+    expect(after.length).toBeGreaterThan(before);
+    expect(after.at(-1)!.cursor).toEqual({ anchor: 4, head: 4 });
+    expect(PRESENCE_AFTER_TEXT_DELAY_MS).toBe(220);
+  });
+
+  it('sends a pure caret move (no document change) immediately', async () => {
+    const h = mountPresenceEditor();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const before = presenceFrames(h.sent).length;
+    flushSync(() => h.instance.selectRange?.(3, 7));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const frames = presenceFrames(h.sent);
+    expect(frames.length).toBeGreaterThan(before);
+    expect(frames.at(-1)!.cursor).toEqual({ anchor: 3, head: 7 });
+  });
+
+  it('coalesces rapid typing into a single trailing frame with the final caret', async () => {
+    const h = mountPresenceEditor();
+    flushSync(() => h.instance.selectRange?.(1, 1));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const before = presenceFrames(h.sent).length;
+    // Three quick edits, each restarting the trailing timer.
+    h.instance.insertPlainText?.('a');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    h.instance.insertPlainText?.('b');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    h.instance.insertPlainText?.('c');
+    // Still inside the window: nothing new has gone out.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(presenceFrames(h.sent).length).toBe(before);
+    // Once the final timer fires exactly one frame carries the latest caret.
+    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS + 60));
+    const frames = presenceFrames(h.sent).slice(before);
+    expect(frames).toHaveLength(1);
+    expect(frames[0].cursor).toEqual({ anchor: 4, head: 4 });
+  });
+
+  it('clears a pending typed caret frame when a remote fold-in arrives or the editor closes', async () => {
+    const h = mountPresenceEditor();
+    flushSync(() => h.instance.insertPlainText?.('Q'));
+    // A remote fold-in re-announces the mapped caret itself; the pending
+    // pre-merge frame must not fire again later.
+    flushSync(() => {
+      h.instance.applyRemoteDocument?.(paragraphs('第零行', 'hello world', '第二行'));
+    });
+    // Let the room's own 50ms send coalescing flush the fold-in frame.
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    const afterFold = presenceFrames(h.sent).length;
+    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS));
+    expect(presenceFrames(h.sent).length).toBe(afterFold);
+
+    // Closing the editor while a typed frame is pending sends no caret
+    // presence afterwards (dispose still sends its own presence-leave, which
+    // is not a caret frame).
+    flushSync(() => h.instance.insertPlainText?.('R'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const presenceBeforeClose = presenceFrames(h.sent).length;
+    h.destroy();
+    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS + 80));
+    expect(presenceFrames(h.sent).length).toBe(presenceBeforeClose);
+    expect(h.sent.at(-1)).toEqual({ type: 'presence-leave' });
   });
 
   it('renders a remote peer as a caret, selection rects and an online summary', async () => {

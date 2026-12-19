@@ -119,6 +119,8 @@ export interface CollabSnapshot {
 export class CollabSession {
   readonly client: CollabClient;
   readonly role: CollabRole;
+  /** The postcard `/collab` room carries documents and comments; not presence-only. */
+  readonly presenceOnly = false;
   private readonly store = new CommentStore();
   private readonly listeners = new Set<() => void>();
   private readonly heartbeatMs: number;

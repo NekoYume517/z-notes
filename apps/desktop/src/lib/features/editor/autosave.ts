@@ -389,6 +389,20 @@ export interface AutosaveOptions {
    * available, its text so the saved-content baseline follows the reload.
    */
   reload?: () => Promise<{ version: string; content?: string } | null>;
+  /**
+   * Automatic line-level three-way merge for a refused save (`CONFLICT`).
+   *
+   * Called once per save attempt (before giving up to the conflict banner).
+   * It reads the remote note, merges the local content with it, folds the
+   * merged document back into the editor and resolves with the merged body and
+   * the remote version to retry against; `null` keeps the original conflict
+   * banner path.
+   */
+  autoMerge?: (input: {
+    content: string;
+    expectedVersion: string | null;
+    remoteVersion: string | null;
+  }) => Promise<{ content: string; version: string } | null>;
 }
 
 /**
@@ -448,6 +462,18 @@ export interface Autosave {
    * the text the user is already looking at.
    */
   adoptRemote(content: string, version: string | null): void;
+  /**
+   * Adopt a remote revision while local edits are still pending.
+   *
+   * A collaborator's merged body reached the local cache while the user has
+   * unsaved keystrokes (or a save in flight). The baseline becomes the remote
+   * text and the expected version becomes the remote revision, so the next
+   * local save writes the merged body against the current disk version instead
+   * of failing with `CONFLICT` against the stale one. The pending revision is
+   * kept so it is still saved; without pending edits this equals
+   * [`adoptRemote`].
+   */
+  adoptRemoteWhilePending(content: string, version: string | null): void;
   /** Retry the last failed save. */
   retry(): Promise<void>;
   /**
@@ -566,16 +592,58 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     dispatch({ type: 'save-started', revision });
 
     const current = (async () => {
-      try {
-        const result = await options.backend.save(content, expected);
-        lastSavedContent = content;
-        dispatch({ type: 'save-succeeded', revision, version: result.version });
+      const finishSaved = async (savedContent: string, version: string): Promise<void> => {
+        lastSavedContent = savedContent;
+        dispatch({ type: 'save-succeeded', revision, version });
         if (!isSavePending(state)) {
           stopSnapshot();
           await bestEffort(() => options.backend.deleteDraft());
         }
+      };
+      try {
+        const result = await options.backend.save(content, expected);
+        await finishSaved(content, result.version);
+        return;
       } catch (error) {
         if (isAutosaveConflict(error)) {
+          // Collaborator merges: try the automatic three-way merge once
+          // before falling back to the conflict banner. `autoMerge` reads the
+          // remote body and folds the merged document into the editor; the
+          // retry then writes that merged body against the remote version.
+          if (options.autoMerge) {
+            let merged: { content: string; version: string } | null = null;
+            try {
+              merged = await options.autoMerge({
+                content,
+                expectedVersion: expected,
+                remoteVersion: conflictRemoteVersion(error),
+              });
+            } catch {
+              merged = null;
+            }
+            if (merged) {
+              try {
+                const retryResult = await options.backend.save(merged.content, merged.version);
+                await finishSaved(merged.content, retryResult.version);
+                return;
+              } catch (retryError) {
+                if (!isAutosaveConflict(retryError)) {
+                  dispatch({ type: 'save-failed', revision, message: errorMessage(retryError) });
+                  return;
+                }
+                // A second conflict still reaches the banner below, against
+                // the revision the retry saw.
+                dispatch({
+                  type: 'save-conflicted',
+                  revision,
+                  expectedVersion: merged.version,
+                  remoteVersion: conflictRemoteVersion(retryError),
+                  localContent: merged.content,
+                });
+                return;
+              }
+            }
+          }
           dispatch({
             type: 'save-conflicted',
             revision,
@@ -721,6 +789,36 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     dispatch({ type: 'reset', version });
   }
 
+  /**
+   * Adopt a remote revision while local edits are still pending.
+   *
+   * The merged body now on disk (the shell folded it into the editor) becomes
+   * the baseline and its revision the expected version; the pending revision
+   * counter is kept so the next save still writes the local changes against
+   * the current disk version instead of conflicting with the stale one.
+   */
+  function adoptRemoteWhilePending(content: string, version: string | null): void {
+    if (disposed || autosavePaused()) return;
+    if (!isSavePending(state) && state.status !== 'saving') {
+      adoptRemote(content, version);
+      return;
+    }
+    // The body on disk is now `content` at `version`; the local pending edit
+    // (tracked by revision > savedRevision) still has to be written, against
+    // this new version. Keep revision/savedRevision untouched so
+    // `isSavePending` and the debounced save keep working. A save in flight
+    // stays `saving`; otherwise the state stays idle (not reset to clean).
+    lastSavedContent = content;
+    state = {
+      ...state,
+      version,
+      conflict: null,
+      error: null,
+      status: state.status === 'saving' ? 'saving' : 'idle',
+    };
+    notify();
+  }
+
   function dispose(): void {
     disposed = true;
     if (debounceTimer !== null) {
@@ -749,6 +847,7 @@ export function createAutosave(options: AutosaveOptions): Autosave {
     keepLocal,
     discardLocal,
     adoptRemote,
+    adoptRemoteWhilePending,
     retry,
     setTiming,
     dispose,

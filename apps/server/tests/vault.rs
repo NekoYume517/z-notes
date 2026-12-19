@@ -1654,3 +1654,162 @@ async fn vault_socket_note_text_requires_a_valid_token() {
         other => panic!("expected 401 for an invalid token, got {other:?}"),
     }
 }
+
+/// Regression for the signed-in web editor's「单人编辑也报冲突」bug: the
+/// realtime `note-text` push advances `updated_at` before the autosave's RPC
+/// `write_note` lands with the old `expectedMtime`, and the server body
+/// already equals the content being written. That retry must be an idempotent
+/// success (same current `mtime`, no version bump, no snapshot write); a
+/// genuinely different body under a stale stamp still conflicts.
+#[tokio::test]
+async fn rpc_write_note_same_body_under_stale_stamp_is_idempotent_but_other_body_conflicts() {
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+    let note_uid = "n-1";
+
+    // PUT a snapshot so the note is mapped to note-1.
+    let (status, put) = json_request(
+        &app,
+        "PUT",
+        "/api/vault/snapshot",
+        json!({
+            "version": 0,
+            "folders": [{ "uid": "f-default", "parent_uid": null, "title": "默认", "sort": 0, "created_at": "2026-01-01T00:00:00.000Z" }],
+            "notes": [{ "uid": note_uid, "parent_uid": "f-default", "title": "标题", "note_type": "text",
+                        "sort": 0, "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z",
+                        "markdown": "初始正文" }]
+        }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+
+    async fn rpc(app: &Router, access: &str, command: &str, args: Value) -> Value {
+        let (status, body) = json_request(
+            app,
+            "POST",
+            &format!("/api/web/rpc/{command}"),
+            args,
+            Some(access),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{command}: {body}");
+        body
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+    let mut socket = connect_vault_socket(addr, &account.access).await;
+    let _ = next_json(&mut socket).await;
+
+    // First write under the PUT revision: mtime advances.
+    let first = rpc(
+        &app,
+        &account.access,
+        "write_note",
+        json!({ "dbPath": "vault", "noteId": 1, "content": "正文一", "expectedMtime": "2026-01-01T00:00:00.000Z" }),
+    )
+    .await;
+    assert_eq!(first["status"], "ok", "{first}");
+    let mtime1 = first["data"]["mtime"].as_str().unwrap().to_string();
+    assert_ne!(mtime1, "2026-01-01T00:00:00.000Z");
+
+    // The realtime `note-text` push saves the next body just before autosave
+    // lands: the server advances `updated_at` and a version while the
+    // autosave's `expectedMtime` (`mtime1`) is now stale. This is exactly the
+    // sequence that made every single-user web edit look like a conflict.
+    socket
+        .send(ClientMessage::Text(
+            json!({
+                "type": "note-text",
+                "note_uid": note_uid,
+                "markdown": "正文一 · 实时",
+                "base_updated_at": mtime1,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack = loop {
+        let frame = next_json(&mut socket).await;
+        if frame["type"] == "note-ack" {
+            break frame;
+        }
+    };
+    let current_after_rt = ack["updated_at"].as_str().unwrap().to_string();
+    let version_after_rt = ack["version"].as_i64().unwrap();
+    assert_ne!(current_after_rt, mtime1, "note-text advanced the revision");
+    let snapshot_before = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await.1;
+    assert_eq!(snapshot_before["version"], version_after_rt);
+    assert_eq!(snapshot_before["notes"][0]["markdown"], "正文一 · 实时");
+    assert_eq!(snapshot_before["notes"][0]["updated_at"], current_after_rt);
+
+    // Autosave retry with the STALE `mtime1` and the same body: no conflict,
+    // returns the current revision, does not bump the version or `updated_at`
+    // and leaves the snapshot byte-identical.
+    let retry = rpc(
+        &app,
+        &account.access,
+        "write_note",
+        json!({ "dbPath": "vault", "noteId": 1, "content": "正文一 · 实时", "expectedMtime": mtime1 }),
+    )
+    .await;
+    assert_eq!(retry["status"], "ok", "same-body retry must be idempotent: {retry}");
+    assert_eq!(retry["data"]["note_id"], 1);
+    assert_eq!(retry["data"]["mtime"], current_after_rt);
+    let after_retry = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await.1;
+    assert_eq!(after_retry, snapshot_before, "idempotent retry must not write the snapshot");
+
+    // A DIFFERENT body under the stale stamp still conflicts; detail carries
+    // the current updated_at and nothing is written.
+    let (status, conflict) = json_request(
+        &app,
+        "POST",
+        "/api/web/rpc/write_note",
+        json!({ "dbPath": "vault", "noteId": 1, "content": "正文二（不同）", "expectedMtime": mtime1 }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(conflict["status"], "error", "{conflict}");
+    assert_eq!(conflict["error"]["code"], "CONFLICT");
+    assert_eq!(conflict["error"]["detail"], current_after_rt);
+    let after_conflict = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await.1;
+    assert_eq!(after_conflict, snapshot_before, "a real conflict must not write");
+    assert_eq!(
+        state.doc_text_as(Some(&account.user_id), "note-1").unwrap(),
+        "正文一 · 实时"
+    );
+
+    // A normal (current-stamp) RPC write still updates body, title and revision
+    // and projects to the note-<id> document.
+    let saved = rpc(
+        &app,
+        &account.access,
+        "write_note",
+        json!({ "dbPath": "vault", "noteId": 1, "content": "# 新标题\n\n完整流程正文", "expectedMtime": current_after_rt }),
+    )
+    .await;
+    assert_eq!(saved["status"], "ok", "{saved}");
+    let saved_stamp = saved["data"]["mtime"].as_str().unwrap().to_string();
+    assert_ne!(saved_stamp, current_after_rt);
+    assert_eq!(
+        state.doc_text_as(Some(&account.user_id), "note-1").unwrap(),
+        "# 新标题\n\n完整流程正文"
+    );
+    // The same body again with the same (now stale) stamp is idempotent too.
+    let again = rpc(
+        &app,
+        &account.access,
+        "write_note",
+        json!({ "dbPath": "vault", "noteId": 1, "content": "# 新标题\n\n完整流程正文", "expectedMtime": current_after_rt }),
+    )
+    .await;
+    assert_eq!(again["status"], "ok", "{again}");
+    assert_eq!(again["data"]["mtime"], saved_stamp);
+}

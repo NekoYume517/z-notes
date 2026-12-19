@@ -932,7 +932,15 @@ fn write_note_value(
         let current = snapshot.notes[index].updated_at.clone();
         if let Some(expected) = expected {
             if !expected.is_empty() && expected != current {
-                return Err(RpcError::conflict("笔记已被外部修改。", current));
+                // Idempotent retry: a client (e.g. the signed-in web editor)
+                // may have already pushed this exact body through the
+                // realtime `note-text` channel, which advanced `updated_at`.
+                // Writing the same content again under the old stamp is not a
+                // conflict: answer with the current revision, leave the
+                // snapshot (and its version) untouched.
+                if snapshot.notes[index].markdown != content {
+                    return Err(RpcError::conflict("笔记已被外部修改。", current));
+                }
             }
         }
         let changed = snapshot.notes[index].markdown != content;

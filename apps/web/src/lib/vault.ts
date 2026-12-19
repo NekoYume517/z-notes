@@ -22,7 +22,14 @@
  */
 
 import { emit } from '../shims/event';
-import { refreshSession, websocketOrigin, type FetchLike, type Session } from './auth';
+import {
+  isTransientAuthError,
+  refreshSessionSingleFlight,
+  sessionNeedsRefresh,
+  websocketOrigin,
+  type FetchLike,
+  type Session,
+} from './auth';
 import type { SocketFactory, SocketLike } from './socket';
 import {
   classifyVaultChanges,
@@ -165,6 +172,10 @@ export function createVaultSync(host: VaultHost): VaultSync {
   let closedByUs = false;
   let attempt = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True while a pre-connect token refresh is in flight. */
+  let connecting = false;
+  /** Set after an unexpected drop so the next connect rotates the token. */
+  let reconnectNeedsRefresh = false;
   let phase = 'offline';
   let connected = false;
   let lastError: string | null = null;
@@ -392,9 +403,13 @@ export function createVaultSync(host: VaultHost): VaultSync {
       response = await send(session.access);
       if (response.status === 401) {
         try {
-          session = await refreshSession(session, host.fetchImpl);
+          session = await refreshSessionSingleFlight(session, host.fetchImpl);
           host.setSession(session);
-        } catch {
+        } catch (error) {
+          if (isTransientAuthError(error)) {
+            // Network / server hiccup: keep the session so a later call retries.
+            throw errorOf('NETWORK', '无法连接服务器，请检查网络');
+          }
           host.setSession(null);
           host.onSessionLost();
           throw errorOf('UNAUTHORIZED', '登录已过期，请重新登录');
@@ -727,15 +742,11 @@ export function createVaultSync(host: VaultHost): VaultSync {
         const code = typeof message.code === 'string' ? message.code : '';
         const text = typeof message.message === 'string' ? message.message : '';
         if (code === 'session_revoked') {
-          // Stop the socket first, then notify the host (whose teardown would
-          // otherwise overwrite the state with offline). The final state stays
-          // error so the settings row explains why syncing stopped.
-          stopSocket();
-          host.onSessionLost();
-          lastError = '登录状态已失效，请重新登录';
-          phase = 'error';
-          connected = false;
-          publishStatus();
+          // The server also reports `session_revoked` when the 15-minute
+          // access token simply expired. Rotate the token once before giving
+          // up: a valid refresh keeps the live channel running; a rejected
+          // refresh means the device/session really is gone.
+          void handleSessionRevoked();
           return;
         }
         lastError = text || '同步出错，请稍后重试';
@@ -757,6 +768,8 @@ export function createVaultSync(host: VaultHost): VaultSync {
   function stopSocket(): void {
     started = false;
     closedByUs = true;
+    connecting = false;
+    reconnectNeedsRefresh = false;
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = null;
     const current = socket;
@@ -770,8 +783,68 @@ export function createVaultSync(host: VaultHost): VaultSync {
     }
   }
 
+  /** The session is finished: stop reconnecting, report, show `error`. */
+  function loseSession(): void {
+    stopSocket();
+    host.setSession(null);
+    host.onSessionLost();
+    lastError = '登录状态已失效，请重新登录';
+    phase = 'error';
+    connected = false;
+    publishStatus();
+  }
+
+  /**
+   * Connect once a fresh access token is stored.
+   *
+   * A drop is usually the server closing the socket because the 15-minute
+   * access token expired, so after an unexpected close (or when the stored
+   * session is older than 12 minutes) the token is rotated first through the
+   * single-flight refresh shared with RPC and collab identity. That keeps the
+   * rotating refresh token from ever being presented twice.
+   */
   function connect(): void {
-    if (!started) return;
+    if (!started || socket || connecting) return;
+    const session = host.getSession();
+    if (!session) {
+      stopSocket();
+      setPhase('offline', false);
+      return;
+    }
+    const stale = sessionNeedsRefresh(session);
+    const force = reconnectNeedsRefresh;
+    reconnectNeedsRefresh = false;
+    if (!stale && !force) {
+      dial();
+      return;
+    }
+    connecting = true;
+    if (phase !== 'connecting') setPhase('connecting', false);
+    void refreshSessionSingleFlight(session, host.fetchImpl).then(
+      (next) => {
+        connecting = false;
+        host.setSession(next);
+        if (started) dial();
+      },
+      (error: unknown) => {
+        connecting = false;
+        if (!started) return;
+        if (isTransientAuthError(error)) {
+          // Offline or server hiccup: keep the session and back off.
+          lastError = '无法刷新登录状态，正在重试';
+          publishStatus();
+          reconnectNeedsRefresh = true;
+          scheduleRetry();
+          return;
+        }
+        loseSession();
+      },
+    );
+  }
+
+  /** Dial the vault socket with the stored (fresh) session. */
+  function dial(): void {
+    if (!started || socket) return;
     const session = host.getSession();
     if (!session) {
       stopSocket();
@@ -785,6 +858,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
       current = factory(socketUrl(session));
     } catch (error) {
       setPhase('error', false, error instanceof Error ? error.message : '无法连接同步服务器');
+      reconnectNeedsRefresh = true;
       scheduleRetry();
       return;
     }
@@ -806,6 +880,8 @@ export function createVaultSync(host: VaultHost): VaultSync {
       phase = 'connecting';
       lastError = '与同步服务器的连接已断开，正在重连';
       publishStatus();
+      // Unexpected drop: rotate the token before the next attempt.
+      reconnectNeedsRefresh = true;
       scheduleRetry();
     });
     current.addEventListener('error', () => {
@@ -825,6 +901,58 @@ export function createVaultSync(host: VaultHost): VaultSync {
         connect();
       }
     }, delay);
+  }
+
+  /**
+   * The server sent `session_revoked`. It also sends this when the access
+   * token simply expired, so try one refresh: a valid refresh keeps the live
+   * channel; a rejected one ends the session.
+   */
+  async function handleSessionRevoked(): Promise<void> {
+    if (connecting) return;
+    const session = host.getSession();
+    // Detach the dead socket without flipping `started` off.
+    const current = socket;
+    socket = null;
+    connected = false;
+    if (current) {
+      try {
+        current.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    if (!session || !started) {
+      loseSession();
+      return;
+    }
+    connecting = true;
+    if (phase !== 'connecting') {
+      phase = 'connecting';
+      publishStatus();
+    }
+    void refreshSessionSingleFlight(session, host.fetchImpl).then(
+      (next) => {
+        connecting = false;
+        host.setSession(next);
+        if (!started) return;
+        closedByUs = false;
+        attempt = 0;
+        dial();
+      },
+      (error: unknown) => {
+        connecting = false;
+        if (!started) return;
+        if (isTransientAuthError(error)) {
+          // Cannot tell whether the session is gone: keep it, back off and
+          // rotate again on the next attempt.
+          reconnectNeedsRefresh = true;
+          scheduleRetry();
+          return;
+        }
+        loseSession();
+      },
+    );
   }
 
   return {

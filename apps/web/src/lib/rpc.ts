@@ -9,7 +9,12 @@
  * token, exactly like the desktop client.
  */
 
-import { refreshSession, type FetchLike, type Session } from './auth';
+import {
+  isTransientAuthError,
+  refreshSessionSingleFlight,
+  type FetchLike,
+  type Session,
+} from './auth';
 
 /** The call never reached the server (offline / DNS / connection reset). */
 export class NetworkFailure extends Error {
@@ -98,9 +103,16 @@ export async function callCommand(
   let response = await post(host, command, args, session.access);
   if (response.status === 401) {
     try {
-      session = await refreshSession(session, host.fetchImpl);
+      session = await refreshSessionSingleFlight(session, host.fetchImpl);
       host.setSession(session);
-    } catch {
+    } catch (error) {
+      if (isTransientAuthError(error)) {
+        // Network / server hiccup while refreshing: keep the session so the
+        // next action can retry instead of signing the user out.
+        throw new NetworkFailure(
+          error instanceof Error ? error.message : '无法连接服务器',
+        );
+      }
       host.setSession(null);
       host.onSessionLost?.();
       throw { code: 'UNAUTHORIZED', message: '登录已过期，请重新登录' } satisfies CommandError;

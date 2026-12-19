@@ -552,6 +552,47 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 - **真机**（隔离环境：新库、独立端口 28788、重建后的 exe 与 debug server；1200×800，桌面 WebView2 + 无头 Edge 网页登录同账号 alice@example.com）：① 首次登录上传（2 篇 1 默认文件夹）并「实时同步：已连接」；两端打开「欢迎使用 Z-Notes」点击正文后互见远端光标：桌面看到网页访客只有彩色竖线（caret 宽 2px、高 21px 与选区行高一致；`.cursor` 高 21px）与右上角 8px 圆点（opacity 0.75、pointer-events auto），无永久名字标签；悬停圆点后 `.remote-cursor-detail` 从 opacity 0 / scale 0.9 平滑变到 opacity 0.75 / scale 1，文本「alice@example.com / 浏览器」，移开后收回 opacity 0；网页看到桌面端详情文本「alice@example.com / DESKTOP-ALICE · Z-Notes · Windows」。② 实时文字：桌面在段末键入「甲」，网页 159ms 后正文出现；网页键入「乙」，桌面 156ms 后出现，两端正文均为「…任何笔记。 甲乙 …」。③ 跨行选区：网页从标题「常用快捷键」拖选到列表项，桌面远端选区矩形宽 100/112/46/112/91/23 px（内容列宽 705px），不再延伸到右缘；桌面本地跨行选区 `.znote-local-selection-rect` 矩形相同（100/112/46/112/91/23 px），原生 `::selection` 背景 computed 为 rgba(0,0,0,0)。④ 块间空隙点击：标题「常用快捷键」与下方列表间 12px 空隙，点上沿（近上块）光标落到标题末尾（本地光标 overlay top 175.6、高 27px，标题顶 177.56），点下沿（近下块）落到列表开头（left 28、top 221.6，列表顶 213.56），不再跳到文档末尾。⑤ 截图核对远端光标圆点/悬停详情、紧致选区外观正常。
 - **已知边界**：实时文字为整篇笔记正文（note-text）粒度，非逐字符差量；冲突合并为行级三方合并（同一行冲突取较新一方）；附件不参与 note-text；分享页先文本后光标只在同一 share socket 内保证顺序；桌面端与服务器间为明文快照，无端到端加密；在线光标/选区仅同一账号/分享房间内可见。
 
+## 1.47 协同自动合并、网页幂等保存、光标随文字到达与令牌续期（2026-12-20）
+
+本轮修复实时协同使用中的一个冲突体验问题与网页端长开页面的可靠性：单人编辑不再误报「笔记已被外部修改」冲突，多人同时编辑同一篇时自动按行合并并静默落盘（冲突横幅只作兜底）；打字时光标在文字之后到达，不再「光标先跳、文字后到」；网页端登录令牌接近过期时自动、单次地续期，长时间开着的页面不会同步中断。
+
+### 网页端单人编辑误报冲突修复（服务端 `apps/server/src/web.rs`）
+
+- 原因：共享 AppShell 网页端打字会先经 `/api/web/vault` 的 `note-text` 实时写服务器（约 40–70ms，推进快照中该笔记的 `updated_at`），随后约 500ms 的自动保存仍用旧的 `expectedMtime` 调 RPC `write_note`；`write_note_value` 原逻辑先比较 `expected != current` 就报 `CONFLICT`，导致单人编辑也弹冲突横幅。
+- 修复：`expected` 非空且与当前 `updated_at` 不同时，先比较 `snapshot.notes[index].markdown == content`——相同则**幂等成功**（不改 `updated_at`、不 `commit_snapshot`、不递增版本，返回 `{note_id, mtime: current}`，并照常 `resolve_vault_node_id` 与 `project_note_doc`）；仅内容确实不同才返回 `CONFLICT`（detail 为当前 `updated_at`）。
+- 测试：`rpc_write_note_same_body_under_stale_stamp_is_idempotent_but_other_body_conflicts`（RPC 写 → note-text 推进版本 → 用旧版本号写同一正文成功且快照逐字节不变；用旧版本号写不同正文仍冲突；当前版本正常写入）。服务端测试共 **136 项**（lib 70、archive 3、auth 13、collab 10、devices 2、presence 5、vault 20、web 13），clippy 零告警。
+
+### 协同编辑自动合并、不再弹冲突横幅（共享前端 `features/editor/autosave.ts`、`features/shell/AppShell.tsx`）
+
+- `autosave.ts`：
+  - 新增 `adoptRemoteWhilePending(content, version)`（有待保存/保存中时把 `lastSavedContent` 设为远端正文、`version` 设为远端版本并清 conflict/error，但保留待保存修订计数；无待保存时等同 `adoptRemote`）。
+  - `AutosaveOptions.autoMerge({content, expectedVersion, remoteVersion}) => Promise<{content, version} | null>`：`runSave()` 遇到冲突且尚未重试时调用一次，用返回的合并正文 + 远端版本重试保存一次；成功照常 `save-succeeded`、清理草稿；`autoMerge` 返回 null / 抛错 / 重试再冲突才回退原冲突横幅。`flush/keepLocal/discardLocal` 语义不变。
+- `AppShell.tsx`：
+  - `createAutosaveFor` 提供 `autoMerge`（`notes.readNote` 读远端 → `mergeNoteText(autosave.lastSavedContent, 编辑器当前文本, remoteMarkdown, 当前时间, remoteVersion)` → 富文本编辑器在场则原地 `applyRemoteDocument` 折叠合并结果、更新 `currentDoc/openedDoc/openedMarkdown` 并 `queueRealtimeNote(uid, merged)` → 返回 `{content: merged, version: remoteVersion}`；源码模式/超大文档/无编辑器返回 null 走横幅兜底）。
+  - `handleRemoteDocUpdate` 重写：不再因保存状态 `idle/saving` 提前返回；有待保存修改且富文本编辑器在场时，以 `lastSavedContent` 为基线把本地可见文本与远端正文按行三方合并 → 写回编辑器 → 标记一次变更保证合并结果落盘 → `adoptRemoteWhilePending(remoteMarkdown, remoteVersion)` 推进版本基线 → 实时重发合并结果 → 不弹任何提示；无待保存修改时维持「远端正文获胜 + 原地折叠 + `adoptRemote`」并静默；源码模式/超大文档且有待保存时保留本地编辑器，交给保存时 `autoMerge` 收敛。删除实时更新时每次弹的「已应用协作者的更改」提示（静默同步）。`NOTE_TEXT_SEND_DEBOUNCE_MS` 70→40ms。`shell.test.ts` 新增对应源码契约。
+- 结果：两台设备同时改同一篇时不同段落/不同行都保留，同一行冲突取较新一侧（时间相同取服务器版），不再出现「笔记已被外部修改。保留本地内容会覆盖外部更改；放弃本地将重新载入笔记。」横幅（仅源码模式/超大文档/无法写回或重试仍失败时兜底显示）。
+
+### 光标随文字一起到（`features/editor/Editor.tsx`、`collabSession.ts`）
+
+- 导出 `PRESENCE_AFTER_TEXT_DELAY_MS = 220`；`presenceOnly` 在线房间下，`tr.docChanged` 且选区变化时不立即发 presence，改为 220ms 尾随去抖（连续输入只保留最后一次），到点后用**当前** `view.state.selection` 与 `sectionForPos(view.state.doc, head)` 发送 `sendSelection`；仅选区变化（方向键/点击/拖选）仍立即发送（50ms 节流）；非 `presenceOnly`（旧 `/collab`）保持原行为。
+- 清理点：`stopCollaboration`、`destroy`、`applyRemoteDocument`（合并前清掉过期待发，合并后按现有逻辑立即重发映射后的光标）；定时器回调校验房间仍是同一会话。`CollabSession` 补 `readonly presenceOnly = false`。
+- 测试：`presenceEditor.dom.test.ts` 11 项（输入后 120ms 内不发新位置、220ms 后发新位置；纯光标移动立即发；连续输入只发一帧尾随；远端合并前清待发；销毁后不发）。
+
+### 网页登录令牌自动续期（`apps/web/src/lib/auth.ts`、`rpc.ts`、`vault.ts`、`socket.ts`、`bridge.ts`）
+
+- `Session` 新增 `issuedAt`（ms，登录与刷新写入；`loadSession` 兼容旧会话视为 0/需刷新）；`SESSION_REFRESH_AGE_MS = 12*60*1000`、`sessionNeedsRefresh`；`refreshSession` 区分致命失败（400/401/403/410 或缺令牌 → 清会话抛 `session_expired`）与临时失败（网络/5xx/429 → 保留会话抛 `network_error`）；新增 `refreshSessionSingleFlight`（同一刷新令牌并发共享一次请求；令牌已轮换后旧会话对象直接复用新会话，避免触发服务端刷新令牌重用吊销设备）。
+- `rpc.ts` 401 刷新改单飞、临时失败转 `NetworkFailure` 保留会话；`vault.ts` 的 `/api/web/vault` WS 建连前若会话满 12 分钟先单飞刷新、非主动断开后重连前先刷新再拨号、收到 `session_revoked` 先尝试一次刷新（成功继续连接，被拒才清会话发 `znotes:session-lost` 置 error，临时失败按退避重试）、REST 401 也单飞；`socket.ts` 单篇笔记 `/api/web/sync` 重连前单飞刷新（`ensureSocket` 传入桥接 `fetchImpl`）；`bridge.ts` 的 `collab_identity` 对满 12 分钟的会话先单飞刷新再返回新 `access`（使 AppShell 45 秒轮询拿到新令牌并重连 PresenceSession 在线光标房间；刷新被拒返回 null 并触发会话失效）。
+- 测试：新增 `auth.test.ts`（9）与 `tokenRenewal.test.ts`（12），网页测试共 **6 文件 / 66 用例**，首屏 JS **85.23 KB gzip**（≤150 KB 门禁）。
+
+### 测试计数与交付
+
+- 前端全量 **230 个测试文件 / 3304 个用例**，`tsc --noEmit` 通过；网页端 **6 文件 / 66 用例**，首屏 **85.23 KB gzip**；服务端 **136 项**；桌面 Rust **99 通过（2 ignored）**；核心 **512**；各 clippy 零告警。
+- exe：`D:\code\z-notes\target\release\znotes-desktop.exe` **8,369,664 字节（2026-12-20 02:31 构建）**；网页构建 02:24；debug server 02:25。
+
+### 真实应用验证摘要（详见 `docs/DESIGN.md` 验收记录）
+
+隔离环境（全新库、独立端口 28788、新 debug server 与新 exe；1200×800；桌面 WebView2 + 无头 Edge 网页登录同账号 alice@example.com，同开「欢迎使用 Z-Notes」），第一组 **20/20 通过**：① 网页端独自编辑无冲突横幅、「已保存」、桌面实时可见；② 桌面端独自编辑无横幅、「已保存」、网页可见；③ 两端几乎同时在不同段落输入 → 2.5 秒后两端一致且同时含两处改动、均无横幅、1.2 秒后均「已保存」；④ 同一段落同时输入 → 两端无横幅且收敛一致（较新一侧保留，两端长度相同 342）；⑤ 时序：桌面段末键入「【时序】」，网页端每 8ms 采样——文字 65ms 出现，远端光标 229ms 才到新位置（先文字后光标）；⑥ 快速连打 10 个汉字（间隔 25ms）→ 两端保留全部、无横幅；⑦ 断网再恢复（停隔离服务器 → 桌面输入 → 本地自动保存「已保存」无横幅 → 重启同一数据库服务器）→ 桌面保留编辑、网页重连后收到、两端均无横幅、桌面「已保存」；全过程控制台/运行时错误 0、无冲突横幅。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

@@ -14,6 +14,7 @@ const SESSION: Session = {
   email: 'u@example.com',
   deviceId: 'web-device',
   serverUrl: 'http://127.0.0.1:8787',
+  issuedAt: Date.now(),
 };
 
 function seedSession(): void {

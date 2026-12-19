@@ -2003,9 +2003,58 @@ describe('AppShell import / export flows (native pickers)', () => {
  * Realtime note-text channel (whole-vault live sync)
  * ---------------------------------------------------------------------- */
 
+
+/* --------------------------------------------------------------------------
+ * Collaborator merges: silent merge on remote updates and merge-on-save
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell collaborator merge (no conflict banner)', () => {
+  it('merges a remote update with pending local edits and adopts it without a toast', () => {
+    expect(APP_SHELL_SOURCE).toContain("import { mergeNoteText } from '../sync/noteMerge';");
+    expect(APP_SHELL_SOURCE).toContain('isSavePending,');
+    expect(APP_SHELL_SOURCE).toContain('adoptRemoteWhilePending');
+    const remote = APP_SHELL_SOURCE.split('async function handleRemoteDocUpdate')[1].split(
+      '/* ---------------------------------------------------------------------- */\n  /* Whole-vault sync',
+    )[0];
+    expect(remote).toContain("isSavePending(controller.state) || controller.state.status === 'saving'");
+    expect(remote).toContain('mergeNoteText(');
+    expect(remote).toContain('controller.lastSavedContent ?? null');
+    expect(remote).toContain('adoptRemoteWhilePending(remoteMarkdown, remoteVersion)');
+    expect(remote).toContain('queueRealtimeNote(uid, merged)');
+    expect(remote).toContain('autosave?.adoptRemote(remoteMarkdown, remoteVersion)');
+    expect(remote).toContain('await loadNoteDocument(reloaded)');
+    expect(remote).not.toContain('已应用协作者的更改');
+    expect(remote).not.toContain('已应用来自同步服务器的更新');
+    expect(remote).not.toContain("saveState.status !== 'saved' && saveState.status !== 'idle'");
+    // Source mode / huge doc with pending edits: keep the local editor as-is.
+    expect(remote).toContain('if (!canFold || !controller || !editorHost) return;');
+    // The no-pending path still adopts the remote body and folds it in place.
+    expect(remote).toContain('foldMarkdownIntoEditor(remoteMarkdown)');
+  });
+
+  it('wires the autosave autoMerge to readNote, mergeNoteText, the editor and the live channel', () => {
+    const options = APP_SHELL_SOURCE.split('autoMerge: async ({ content }) => {')[1].split(
+      'reload: async () => {',
+    )[0];
+    expect(options).toContain('await notes.readNote(noteId)');
+    expect(options).toContain('const remoteMarkdown = markdownFromBlocks(fresh.blocks);');
+    expect(options).toContain('const remoteVersion = fresh.node.updated_at;');
+    expect(options).toContain('const base = live.lastSavedContent ?? null;');
+    expect(options).toContain('mergeNoteText(base, localText, remoteMarkdown, new Date().toISOString(), remoteVersion)');
+    expect(options).toContain('liveEditor.applyRemoteDocument(doc)');
+    expect(options).toContain('queueRealtimeNote(note.node.uid, merged)');
+    expect(options).toContain('return { content: merged, version: remoteVersion };');
+    // Unsupported surfaces fall back to the conflict banner.
+    expect(options).toContain('if (!live || live !== controller) return null;');
+    expect(options).toContain('return null;');
+    // The live text is what the user sees now, never a stale refused copy.
+    expect(options).toContain('editorHost.editorDocToMarkdown(currentDoc).markdown');
+  });
+});
+
 describe('AppShell realtime note-text send', () => {
   it('debounces sendNote from rich and source edits when whole-vault sync is ready', () => {
-    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 70');
+    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 40');
     expect(APP_SHELL_SOURCE).toContain('let noteTextTimer: ReturnType<typeof setTimeout> | undefined;');
     expect(APP_SHELL_SOURCE).toContain('function queueRealtimeNote(noteUid: string, markdown: string): void');
     expect(APP_SHELL_SOURCE).toContain('function clearNoteTextSend(): void');
