@@ -34,9 +34,12 @@ import { EditorView } from 'prosemirror-view';
 import type { CollabTransportHooks } from '../collab/collabClient';
 
 import Editor from './Editor';
+import { showToast } from '../../components/toast';
 import { editorSchema } from './schema';
 import { cellTextPosition } from './commands/table';
 import { TABLE_COMMANDS } from './tableCommands';
+
+vi.mock('../../components/toast', () => ({ showToast: vi.fn() }));
 
 interface Harness {
   target: HTMLElement;
@@ -65,6 +68,7 @@ afterEach(() => {
   posSpy?.mockRestore();
   posSpy = null;
   pointerResult = null;
+  vi.mocked(showToast).mockClear();
 });
 
 function pointAt(pos: number, inside = pos): void {
@@ -1196,9 +1200,7 @@ describe('editor context menu clipboard commands', () => {
       openMenuAt(h, 40, 40);
       clickCommand(h, 'paste');
       await vi.waitFor(() => {
-        expect(h.target.querySelector('.znote-notice')?.textContent).toContain(
-          '无法读取剪贴板，请按 Ctrl+V 粘贴',
-        );
+        expect(showToast).toHaveBeenCalledWith('无法读取剪贴板，请按 Ctrl+V 粘贴', 'error');
       });
     } finally {
       restoreExec();

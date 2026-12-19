@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { useEffect, useState, type ComponentProps } from 'react';
 import { readStoredTheme, setTheme } from '../../design/theme';
 import type { AttachmentUsageDto, AppInfoDto_Serialize } from '../../ipc/bindings';
@@ -33,7 +34,6 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
   const [info, setInfo] = useState<AppInfoDto_Serialize>();
   const [usageError, setUsageError] = useState('');
   const [infoError, setInfoError] = useState('');
-  const [folderResult, setFolderResult] = useState('');
   useEffect(() => select(initialSection), [initialSection]);
   useEffect(() => {
     let active = true;
@@ -101,10 +101,9 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
       </span></div>
       <button disabled={!vaultPath} onClick={async () => {
         if (!vaultPath) return;
-        try { await api.openVaultFolder(vaultPath); setFolderResult('已交给系统打开。'); }
-        catch (reason) { setFolderResult(describeSettingsError(reason)); }
+        try { await api.openVaultFolder(vaultPath); showToast('已交给系统打开。', 'success'); }
+        catch (reason) { showToast(describeSettingsError(reason), 'error'); }
       }}>打开库文件夹</button>
-      {folderResult && <small role="status">{folderResult}</small>}
     </section>
     <section hidden={section !== 'about'}>
       <h2>关于 Z-Notes</h2>

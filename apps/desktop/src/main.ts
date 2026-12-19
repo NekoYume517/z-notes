@@ -1,4 +1,5 @@
-import { createElement } from 'react';
+import { ToastHost } from './lib/components/toast';
+import { createElement, Fragment } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import AppShell from './lib/features/shell/AppShell';
@@ -11,7 +12,7 @@ if (!target) {
 }
 
 const app = createRoot(target);
-app.render(createElement(AppShell));
+app.render(createElement(Fragment, null, createElement(ToastHost), createElement(AppShell)));
 
 // Keep file drops inside the app. With Tauri's native drag/drop handler
 // disabled (required for HTML5 row dragging on Windows), WebView2 delivers

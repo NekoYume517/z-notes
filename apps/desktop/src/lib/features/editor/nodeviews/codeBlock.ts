@@ -8,6 +8,7 @@ import type { Node as PMNode } from 'prosemirror-model';
 import type { EditorView, NodeView } from 'prosemirror-view';
 
 import { ICONS, type IconName } from '../../../design/icon/icons';
+import { showToast } from '../../../components/toast';
 import {
   customLanguageCandidate,
   filterLanguagePresets,
@@ -181,7 +182,12 @@ export function createCodeBlockNodeView(
 
   async function handleCopyClick(): Promise<void> {
     const ok = await copyText(current.textContent);
-    if (!ok || destroyed) return;
+    if (destroyed) return;
+    if (!ok) {
+      showToast('复制失败，请检查剪贴板权限', 'error');
+      return;
+    }
+    showToast('已复制代码', 'success');
     if (copyTimer !== undefined) clearTimeout(copyTimer);
     copyButton.classList.add('copied');
     copyButton.setAttribute('aria-label', '已复制');

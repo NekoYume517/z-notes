@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { useEffect, useRef, useState } from 'react';
 import { detectNoteMode, fromNote } from './fromNote';
 import { toNote } from './toNote';
@@ -82,7 +83,7 @@ export default function MindMap({ markdown, readonly = false, onchange }: Props)
   return <section className="mindmap" data-status={status}>
     <header><span>{status === 'loading' ? '正在加载思维导图…' : '思维导图'}</span>
       {(['png','svg'] as const).map(type => <button key={type} disabled={status !== 'ready'}
-        onClick={() => void instance.current?.export(type, true, 'mindmap.' + type).catch(reason => setError(String(reason)))}>
+        onClick={() => void instance.current?.export(type, true, 'mindmap.' + type).catch(reason => showToast(String(reason), 'error'))}>
         导出 {type.toUpperCase()}
       </button>)}
     </header>

@@ -33,8 +33,6 @@ const drafts: DraftSummaryDto[] = [
 
 function baseProps(overrides: Partial<ShellOverlaysProps> = {}): ShellOverlaysProps {
   return {
-    notice: null,
-    onDismissNotice: vi.fn(),
     transferDialog: null,
     dbPath: '/vault/.znotes/index.db',
     handleImported: vi.fn(async () => {}),

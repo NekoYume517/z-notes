@@ -205,6 +205,27 @@
   font-size: 12px;
 }
 
+/* Keep the tree mounted so a second click can reverse the fold in place.
+   The inner clip includes the list's padding and bottom margin at zero. */
+.search-target-fold {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.search-target-fold > div {
+  min-height: 0;
+  overflow: hidden;
+}
+.search-target-fold[inert] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .search-target-fold {
+    transition: grid-template-rows var(--duration-base) var(--ease-standard),
+                opacity var(--duration-fast) var(--ease-standard);
+  }
+}
+
 /* Indented target tree under a multi-target note. */
 .palette.search-panel ul.search-targets {
   display: flex;

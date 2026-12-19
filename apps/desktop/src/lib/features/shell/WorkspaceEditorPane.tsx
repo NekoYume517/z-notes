@@ -583,11 +583,6 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
               </div>
             </div>
           )}
-          {lazyError && (
-            <p className="editor-warning" role="status">
-              {lazyError}
-            </p>
-          )}
           <div className="editor-body">
             <>
               {sourceMode}

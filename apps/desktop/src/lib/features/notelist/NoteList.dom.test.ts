@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
@@ -48,7 +49,10 @@ interface Harness {
 
 let cleanup: (() => void) | null = null;
 
+vi.mock('../../components/toast', () => ({ showToast: vi.fn() }));
+
 afterEach(() => {
+  vi.mocked(showToast).mockClear();
   cleanup?.();
   cleanup = null;
   document.body.innerHTML = '';
@@ -164,6 +168,23 @@ describe('NoteList inline rename', () => {
     await vi.waitFor(() => {
       expect(h.target.querySelector('#note-option-1 strong')?.textContent).toBe('新标题');
     });
+  });
+
+  it('only reports a failed rename once and ignores errors from other actions', async () => {
+    const h = mount();
+    h.store.error = '打开失败';
+    dblclick(h.target.querySelector('#note-option-1 strong')!);
+    expect(showToast).not.toHaveBeenCalled();
+    expect(h.target.querySelector('[role=alert]')).toBeNull();
+    h.spies.renameNode.mockRejectedValueOnce(new Error('重命名失败'));
+    const input = h.target.querySelector<HTMLInputElement>('.item.editing input')!;
+    type(input, '新标题');
+    keydown(input, 'Enter');
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith('重命名失败', 'error'));
+    dblclick(h.target.querySelector('#note-option-1 strong')!);
+    keydown(h.target.querySelector<HTMLInputElement>('.item.editing input')!, 'Escape');
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(h.target.querySelector('[role=alert]')).toBeNull();
   });
 
   it('cancels on Escape and restores the original title', () => {

@@ -53,11 +53,21 @@
     .editor-action { padding-inline: 6px; }
   }
 
-.detail-layer {display:contents}
-.detail-layer .editor-aside {animation:detail-slide 220ms var(--ease-arrive)}
-.detail-layer.leaving .editor-aside {animation:detail-out 220ms ease-in forwards}
-.pane-scrim {animation:shade-in 180ms ease-out}
-.detail-layer.leaving .pane-scrim {animation:shade-in 220ms ease-in reverse forwards}
-@keyframes shade-in {from{opacity:0}to{opacity:1}}
-@keyframes detail-slide {from{translate:100% 0}to{translate:0 0}}
-@keyframes detail-out {from{translate:0 0}to{translate:100% 0}}
+/* AppShell keeps the inert layer mounted during close. Transitions, unlike
+   independent entry/exit keyframes, reverse from the current position. */
+.detail-layer { display: contents; }
+.detail-layer.leaving .editor-aside { translate: 100% 0; }
+.detail-layer.leaving .pane-scrim { opacity: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .detail-layer .editor-aside {
+    transition: translate var(--duration-slow) var(--ease-arrive);
+  }
+  .detail-layer.leaving .editor-aside { transition-duration: var(--duration-base); }
+  .detail-layer .pane-scrim {
+    transition: opacity var(--duration-base) var(--ease-standard);
+  }
+  @starting-style {
+    .detail-layer .editor-aside { translate: 100% 0; }
+    .detail-layer .pane-scrim { opacity: 0; }
+  }
+}

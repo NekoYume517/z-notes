@@ -119,10 +119,14 @@ import {
   findStateOf,
   replaceAllMatches,
   replaceCurrentMatch,
-  scrollToActiveMatch,
   stepFindMatch,
   updateFindState,
 } from './findReplace';
+import {
+  createFindMotionController,
+  type FindMotionController,
+} from './findMotion';
+import { showToast } from '../../components/toast';
 import {
   blockDragPlugin,
   blockHandleTop,
@@ -190,7 +194,6 @@ import { TOOLBAR_TOOL_SIZE } from './toolbarOverflow';
 import ToolbarOverflowMenu from './ToolbarOverflowMenu';
 import EditorToolbar from './EditorToolbar';
 import {
-  EditorNotice,
   LargeDocBanner,
   LinkCompletionMenu,
   NoteHoverCard,
@@ -461,8 +464,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
   } | null = null;
   let ctxMenuToken = 0;
   let active: Record<string, boolean> = {};
-  let notice: ImportNotice | null = null;
-  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
   /* Block gutter handle + its popover menu. */
   let blockHandleController: BlockHandleController | null = null;
@@ -500,6 +501,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     total: 0,
     focusSeq: 0,
   };
+  /** Flying find caret overlay; positioned by `findMotion`. */
+  let findCaretEl: HTMLElement | undefined;
+  let findMotion: FindMotionController | null = null;
 
   let toolbarObserver: ResizeObserver | undefined;
   /** External host the toolbar is portaled into (`toolbarSlot` prop). */
@@ -1074,21 +1078,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       ? createAssetResolver(dbPath, noteDir)
       : (href: string | null | undefined) => href?.trim() || null);
   function showNotice(next: ImportNotice | null): void {
-    if (noticeTimer !== undefined) {
-      clearTimeout(noticeTimer);
-      noticeTimer = undefined;
-    }
-    notice = next;
-    publish();
-    if (next === null) return;
-    noticeTimer = setTimeout(
-      () => {
-        notice = null;
-        publish();
-        noticeTimer = undefined;
-      },
-      next.severity === 'success' ? 2600 : 6000,
-    );
+    if (!next) return;
+    showToast(next.message, next.severity === 'error' ? 'error' : 'success');
   }
 
   function attachmentTarget(): AttachmentTarget | null {
@@ -1215,10 +1206,17 @@ function createEditorSession(props: Props, invalidate: () => void) {
     find.activeIndex = state.activeIndex;
   }
 
-  function scrollToFindMatch(): void {
+  /**
+   * Drive the find feedback for the active match currently in the view:
+   * eased scroll, flying caret and landing pulse all happen inside the
+   * motion controller (WAAPI / rAF), never through React state.
+   */
+  function notifyFindMotion(options: { scroll?: boolean; pulse?: boolean } = {}): void {
     const v = view;
-    if (!v) return;
-    scrollToActiveMatch(v, scrollTargetEl ?? null);
+    if (!v || !findMotion) return;
+    const state = findStateOf(v.state);
+    const active = state.matches[state.activeIndex] ?? null;
+    findMotion.notify({ active, scroll: options.scroll === true, pulse: options.pulse === true });
   }
 
   function openFind(mode: 'find' | 'replace'): void {
@@ -1236,11 +1234,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
       });
       find.total = state.matches.length;
       find.activeIndex = state.activeIndex;
-      scrollToFindMatch();
-    } else if (find.total !== 0 || find.activeIndex !== 0) {
-      find.total = 0;
-      find.activeIndex = 0;
-      clearFindState(v);
+      notifyFindMotion({ scroll: state.matches.length > 0, pulse: state.matches.length > 0 });
+    } else {
+      if (find.total !== 0 || find.activeIndex !== 0) {
+        find.total = 0;
+        find.activeIndex = 0;
+        clearFindState(v);
+      }
+      notifyFindMotion();
     }
     publish();
   }
@@ -1253,9 +1254,17 @@ function createEditorSession(props: Props, invalidate: () => void) {
     find.replacement = '';
     find.activeIndex = 0;
     find.total = 0;
+    findMotion?.clear();
     if (v) clearFindState(v);
     publish();
     if (refocusEditor) v?.focus();
+  }
+
+  /** Expand / collapse the replace row from the visible toggle button. */
+  function toggleFindReplace(): void {
+    if (!find.open) return;
+    find.mode = find.mode === 'replace' ? 'find' : 'replace';
+    publish();
   }
 
   function setFindQuery(query: string): void {
@@ -1265,7 +1274,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       const state = updateFindState(v, { query, caseSensitive: find.caseSensitive });
       find.total = state.matches.length;
       find.activeIndex = state.activeIndex;
-      if (state.matches.length > 0) scrollToFindMatch();
+      const hasMatch = state.matches.length > 0;
+      notifyFindMotion({ scroll: hasMatch, pulse: hasMatch });
     }
     publish();
   }
@@ -1282,7 +1292,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       const state = updateFindState(v, { caseSensitive: find.caseSensitive });
       find.total = state.matches.length;
       find.activeIndex = state.activeIndex;
-      if (state.matches.length > 0) scrollToFindMatch();
+      const hasMatch = state.matches.length > 0;
+      notifyFindMotion({ scroll: hasMatch, pulse: hasMatch });
     }
     publish();
   }
@@ -1293,7 +1304,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const state = stepFindMatch(v, delta);
     find.total = state.matches.length;
     find.activeIndex = state.activeIndex;
-    scrollToFindMatch();
+    notifyFindMotion({ scroll: true, pulse: true });
     publish();
   }
 
@@ -1302,16 +1313,19 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!v) return;
     replaceCurrentMatch(v, find.replacement);
     syncFindFromView();
-    scrollToFindMatch();
+    notifyFindMotion({ scroll: true, pulse: true });
     publish();
   }
 
-  function replaceFindAll(): void {
+  function replaceFindAll(): number {
     const v = view;
-    if (!v) return;
-    replaceAllMatches(v, find.replacement);
+    if (!v) return 0;
+    const count = replaceAllMatches(v, find.replacement);
     syncFindFromView();
+    notifyFindMotion({ scroll: count > 0, pulse: false });
+    if (count > 0) showToast(`已替换 ${count} 处`, 'success');
     publish();
+    return count;
   }
 
   /* ------------------------------------------------------------------------ */
@@ -1409,17 +1423,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
             ? buildBlockLink(currentNoteTitle, block?.node)
             : buildBlockEmbed(currentNoteTitle, block?.node);
         void copyTextToClipboard(text).then((ok) => {
-          showNotice(
-            ok
-              ? {
-                  severity: 'success',
-                  message:
-                    action.kind === 'copy-link'
-                      ? `已复制块链接：${text}`
-                      : `已复制嵌入：${text}`,
-                }
-              : { severity: 'error', message: '复制失败，请检查剪贴板权限' },
-          );
+          if (ok) {
+            showToast(
+              action.kind === 'copy-link' ? `已复制块链接：${text}` : `已复制嵌入：${text}`,
+              'success',
+            );
+          } else {
+            showToast('复制失败，请检查剪贴板权限', 'error');
+          }
         });
         break;
       }
@@ -1635,13 +1646,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!v) return;
     void copySelectionToClipboard(v, command).then((ok) => {
       if (ok) return;
-      showNotice({
-        severity: 'error',
-        message:
-          command === 'copy'
-            ? '复制失败，请检查剪贴板权限'
-            : '剪切失败，请检查剪贴板权限',
-      });
+      showToast(
+        command === 'copy' ? '复制失败，请检查剪贴板权限' : '剪切失败，请检查剪贴板权限',
+        'error',
+      );
     });
   }
 
@@ -1651,10 +1659,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!v) return;
     void pasteFromSystemClipboard(v).then((outcome) => {
       if (outcome === 'unavailable') {
-        showNotice({
-          severity: 'error',
-          message: '无法读取剪贴板，请按 Ctrl+V 粘贴',
-        });
+        showToast('无法读取剪贴板，请按 Ctrl+V 粘贴', 'error');
       }
     });
   }
@@ -2319,7 +2324,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (body.length === 0) return;
     const created = session.addComment(encodePosition(from), body, section);
     if (created === null) {
-      showNotice({ severity: 'error', message: '评论没有发出：协作连接已断开' });
+      showToast('评论没有发出：协作连接已断开', 'error');
       return;
     }
     collabPanelOpen = true;
@@ -2329,7 +2334,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
   function replyToThread(rootId: string, body: string): void {
     const created = collabSession?.reply(rootId, body);
     if (collabSession && created === null) {
-      showNotice({ severity: 'error', message: '回复没有发出：协作连接已断开' });
+      showToast('回复没有发出：协作连接已断开', 'error');
     }
   }
 
@@ -2743,6 +2748,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
       },
       isDisabled: () => isReadonly(),
     });
+    findMotion = createFindMotionController({
+      getView: () => view,
+      getRootEl: () => rootEl,
+      getCaretEl: () => findCaretEl,
+      getScrollHost: () => scrollTargetEl ?? null,
+    });
 
     if (toolbarOrientation === 'vertical' && !toolbarPosition) {
       const rect = toolbarWrapEl?.getBoundingClientRect();
@@ -2878,10 +2889,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
       }
       unlistenDragDrop?.();
       unlistenDragDrop = null;
-      if (noticeTimer !== undefined) {
-        clearTimeout(noticeTimer);
-        noticeTimer = undefined;
-      }
+      findMotion?.destroy();
+      findMotion = null;
+      findCaretEl = undefined;
       cancelHoverOpen();
       cancelHoverClose();
       cancelHoverMoveTrailing();
@@ -3102,7 +3112,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
           aria-hidden="true"
           onChange={(e) => handleFileInput(e.currentTarget, (files) => void runFiles(files))}
         />
-        {notice && <EditorNotice notice={notice} onDismiss={() => showNotice(null)} />}
         {['offline', 'connecting', 'error'].includes(collabStateValue) && (
           <div className="collab-reconnect" role="status" data-collab-state={collabStateValue}>
             {collabStatusLabel}
@@ -3114,6 +3123,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
             mountEl = node ?? undefined;
           }}
           aria-label={ariaLabel}
+        />
+        <div
+          className="znote-find-caret"
+          aria-hidden="true"
+          ref={(node) => {
+            findCaretEl = node ?? undefined;
+          }}
         />
         {!readonly && blockHandleSnapshot.visible && blockMenu === null && !blockHandleSnapshot.dragging && (
           <button
@@ -3174,6 +3190,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
             onReplaceAll={replaceFindAll}
             onClose={() => closeFind()}
             onModeChange={(mode) => openFind(mode)}
+            onToggleReplace={toggleFindReplace}
           />
         )}
         {collabSession && (

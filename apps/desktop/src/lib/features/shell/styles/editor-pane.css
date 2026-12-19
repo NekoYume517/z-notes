@@ -344,6 +344,13 @@
     scrollbar-gutter: stable;
   }
 
+  /* Only a new editor session mounts this scroll host. Opacity keeps fixed
+     menus and the editor's caret/scroll measurements in viewport coordinates. */
+  @media (prefers-reduced-motion: no-preference) {
+    .editor-scroll { animation: note-session-in var(--duration-fast) var(--ease-arrive); }
+    @keyframes note-session-in { from { opacity: 0.35; } }
+  }
+
   .editor-body {
     display: flex;
     flex: 1 0 auto;

@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { useEffect, useRef, useState } from 'react';
 import { usePrompt } from '../../components/usePrompt';
 import type { TagEntryDto } from '../../ipc/bindings';
@@ -40,7 +41,7 @@ export default function TagsPanel({ dbPath, noteId, onfilter }: Props) {
       if (id !== request.current) return;
       if (paths.length) setCount(ids.length);
       onfilter(ids, paths.length > 0);
-    } catch (reason) { if (id === request.current) setError(String(reason)); }
+    } catch (reason) { if (id === request.current) showToast(String(reason), 'error'); }
   }
 
   function changeMode(next: TagFilterMode) {
@@ -73,7 +74,7 @@ export default function TagsPanel({ dbPath, noteId, onfilter }: Props) {
         setEntries(await tagsApi.listTags(dbPath));
         if (selected.length) await filter(selected);
       }
-    } catch (reason) { setError(String(reason)); }
+    } catch (reason) { showToast(String(reason), 'error'); }
   }
 
   return <section className="tags-panel">

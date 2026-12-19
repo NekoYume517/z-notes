@@ -344,38 +344,42 @@ export default function SearchPanel({
                   )}
                 </div>
               </div>
-              {multi && !isCollapsed && (
-                <ul
-                  className="search-targets"
-                  role="group"
-                  aria-label={`${hit.title || '未命名'} 的匹配位置`}
-                >
-                  {targets.map((target, targetIndex) => {
-                    const key = `target-${hitIndex}-${targetIndex}`;
-                    const option: FlatOption = { key, hitIndex, targetIndex };
-                    const flatIndex = flatOptions.findIndex((item) => item.key === key);
-                    const targetActive = flatIndex === effectiveIndex;
-                    return (
-                      <li
-                        key={key}
-                        id={optionId(key)}
-                        role="option"
-                        aria-selected={targetActive}
-                        data-search-option="target"
-                        data-option-index={flatIndex}
-                        className={'search-target-row' + (targetActive ? ' active' : '')}
-                        onClick={() => openOption(option)}
-                        onMouseMove={() => setActiveIndex(flatIndex)}
-                      >
-                        <span className="search-target-bullet" aria-hidden="true" />
-                        <div
-                          className="search-snippet"
-                          dangerouslySetInnerHTML={{ __html: displaySnippetHtml(target.snippet) }}
-                        />
-                      </li>
-                    );
-                  })}
-                </ul>
+              {multi && (
+                <div className="search-target-fold" inert={isCollapsed} aria-hidden={isCollapsed}>
+                  <div>
+                    <ul
+                      className="search-targets"
+                      role="group"
+                      aria-label={`${hit.title || '未命名'} 的匹配位置`}
+                    >
+                      {targets.map((target, targetIndex) => {
+                        const key = `target-${hitIndex}-${targetIndex}`;
+                        const option: FlatOption = { key, hitIndex, targetIndex };
+                        const flatIndex = isCollapsed ? -1 : noteFlatIndex + targetIndex + 1;
+                        const targetActive = flatIndex === effectiveIndex;
+                        return (
+                          <li
+                            key={key}
+                            id={optionId(key)}
+                            role="option"
+                            aria-selected={targetActive}
+                            data-search-option={isCollapsed ? undefined : 'target'}
+                            data-option-index={isCollapsed ? undefined : flatIndex}
+                            className={'search-target-row' + (targetActive ? ' active' : '')}
+                            onClick={() => openOption(option)}
+                            onMouseMove={() => setActiveIndex(flatIndex)}
+                          >
+                            <span className="search-target-bullet" aria-hidden="true" />
+                            <div
+                              className="search-snippet"
+                              dangerouslySetInnerHTML={{ __html: displaySnippetHtml(target.snippet) }}
+                            />
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                </div>
               )}
             </li>
           );

@@ -15,7 +15,7 @@ import ExplorerEmpty from './ExplorerEmpty';
 import ExplorerHeader from './ExplorerHeader';
 import ExplorerRootDrop from './ExplorerRootDrop';
 import ExplorerRow from './ExplorerRow';
-import { createExplorerActions } from './explorerActions';
+import { createExplorerActions, reportOperationError, reportStoreError } from './explorerActions';
 import { createExplorerDrag } from './explorerDrag';
 import {
   clearSelection,
@@ -321,9 +321,10 @@ function createTree(refresh: () => void) {
       void (async () => {
         try {
           await store.renameNode(id, title);
+          reportStoreError(store);
           onmutate?.();
         } catch (reason) {
-          store.error = reason instanceof Error ? reason.message : String(reason);
+          reportOperationError(reason);
         } finally {
           refresh();
         }
@@ -352,11 +353,10 @@ function createTree(refresh: () => void) {
     function renameCurrentFolder(title: string): void {
       if (currentDir === null) return;
       const id = currentDir;
-      void (async () => {
-        await store.renameNode(id, title);
+      run(store.renameNode(id, title).then(() => {
+        reportStoreError(store);
         onmutate?.();
-        refresh();
-      })();
+      }));
     }
 
     function resetDirectorySelection(): void {
@@ -713,7 +713,8 @@ function createTree(refresh: () => void) {
         const ok = await store.moveNode(id, target);
         if (!ok) {
           // One rejected row (e.g. a note dropped on 主目录) stops the rest;
-          // the store already explains why in `store.error`.
+          // capture the error before refreshing any earlier successful moves.
+          reportStoreError(store);
           break;
         }
         moved = true;
@@ -723,14 +724,14 @@ function createTree(refresh: () => void) {
         multiSelect = false;
         onmutate?.();
         await store.refreshTree();
+        reportStoreError(store);
       }
-      // On failure keep `store.error` visible: refreshTree() clears it.
       refresh();
     }
 
     function run(task: Promise<void>) {
       refresh();
-      void task.finally(refresh);
+      void task.catch(reportOperationError).finally(refresh);
     }
     return (
       <>
@@ -794,16 +795,11 @@ function createTree(refresh: () => void) {
                 // Clear the drag state here too, since the drop happened
                 // outside the tree list.
                 drag.resetDrag();
-                void applyCrumbDrop(target, dragged).finally(refresh);
+                run(applyCrumbDrop(target, dragged));
               }
               refresh();
             }}
           />
-          {store.error && (
-            <p className="error" role="alert">
-              {store.error}
-            </p>
-          )}
           {browseMode === 'directory' && (
             <div className="file-columns" aria-hidden="true">
               <span className="col-name">名称</span>

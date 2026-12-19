@@ -44,6 +44,10 @@
     min-width: 0;
   }
 
+  @media (prefers-reduced-motion: no-preference) {
+    .batch-bar { animation: zn-rise var(--duration-base) var(--ease-arrive); }
+  }
+
   .batch-count {
     flex: none;
     color: var(--color-text-muted);

@@ -11,6 +11,7 @@
  * The gesture maths (coordinate transforms, marquee hits, throttling) are pinned
  * in `camera.test.ts`, `scene.test.ts`, `layout.test.ts` and `scheduler.test.ts`.
  */
+import { showToast } from '../../components/toast';
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -87,7 +88,10 @@ beforeEach(() => {
   } as DOMRect);
 });
 
+vi.mock('../../components/toast', () => ({ showToast: vi.fn() }));
+
 afterEach(() => {
+  vi.mocked(showToast).mockClear();
   while (mounted.length > 0) mounted.pop()?.destroy();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -118,7 +122,8 @@ describe('Whiteboard', () => {
     flushSync(() => firstCard.dispatchEvent(pointer('pointerdown', 10, 10)));
 
     expect(api.addEdge).not.toHaveBeenCalled();
-    expect(h.target.textContent).toContain('不能把卡片连到它自己');
+    expect(showToast).toHaveBeenCalledWith('不能把卡片连到它自己', 'warning');
+    expect(h.target.textContent).toContain('点击一张卡片作为起点');
   });
 
   it('creates an edge between two different sections', async () => {

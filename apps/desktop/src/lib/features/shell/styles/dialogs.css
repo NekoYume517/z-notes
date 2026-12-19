@@ -189,6 +189,24 @@
     justify-content: flex-end;
   }
 
+  @media (prefers-reduced-motion: no-preference) {
+    .close-dialog,
+    .import-picker-dialog[open],
+    .transfer-dialog[open],
+    .share-popover[open],
+    .settings-page dialog[open] {
+      animation: zn-reveal var(--duration-slow) var(--ease-arrive);
+    }
+    .close-dialog-scrim,
+    .import-picker-dialog::backdrop,
+    .transfer-dialog::backdrop,
+    .share-popover::backdrop,
+    .settings-page dialog::backdrop {
+      animation: dialog-scrim-in var(--duration-fast) var(--ease-standard);
+    }
+    @keyframes dialog-scrim-in { from { opacity: 0; } }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .draft-recovery-dialog {
       animation: none;

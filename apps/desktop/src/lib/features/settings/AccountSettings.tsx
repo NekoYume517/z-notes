@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { AccountInfoDto_Serialize as Account, DeviceDto_Serialize as Device } from '../../ipc/bindings';
 import { describeSettingsError as message, type SettingsApi } from './devicesApi';
@@ -83,7 +84,8 @@ export default function AccountSettings({ section, api, accountRevision, account
         }
       }
     } catch (reason) {
-      setError(message(reason));
+      if (event) setError(message(reason));
+      else showToast(message(reason), 'error');
     } finally {
       setBusy(false);
     }
@@ -97,7 +99,7 @@ export default function AccountSettings({ section, api, accountRevision, account
     try {
       if (target === 'all') {
         const result = await api.revokeAllDevices();
-        if (result.failed.length) setError('有 ' + result.failed.length + ' 台设备未能退出，请稍后重试。');
+        if (result.failed.length) showToast('有 ' + result.failed.length + ' 台设备未能退出，请稍后重试。', 'error');
       } else {
         await api.revokeDevice(target.device_id);
         setDevices(rows => rows.filter(row => row.device_id !== target.device_id));
@@ -108,7 +110,7 @@ export default function AccountSettings({ section, api, accountRevision, account
       if (!latest.signed_in) await onaccountchange?.(false);
       if (id === generation.current) await refresh(latest, id);
     } catch (reason) {
-      setError(message(reason));
+      showToast(message(reason), 'error');
     } finally {
       setBusy(false);
       setTarget(null);

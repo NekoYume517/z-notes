@@ -1,3 +1,4 @@
+import { showToast, type ToastTone } from '../../components/toast';
 import {
   useId,
   useState,
@@ -153,8 +154,6 @@ function createWorkspace(shellId: string, publish: () => void) {
   /** Last content tab left for Trash/Settings, used to restore editor focus. */
   let lastEditorTab: WorkspaceTab | null = null;
   const visitedTabs = { search: false, trash: false, settings: false };
-  let notice: string | null = null;
-  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let sourceDraftMissingWarned = false;
   let editorHost: EditorHostModule | null = null;
   let EditorComponent: EditorHostModule['Editor'] | null = null;
@@ -227,20 +226,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     return error instanceof Error ? error.message : String(error);
   }
 
-  function setNotice(message: string | null): void {
-    if (noticeTimer !== undefined) {
-      clearTimeout(noticeTimer);
-      noticeTimer = undefined;
-    }
-    notice = message;
+  function setNotice(message: string, tone: ToastTone): void {
+    showToast(message, tone);
     publish();
-    if (message !== null) {
-      noticeTimer = setTimeout(() => {
-        notice = null;
-        noticeTimer = undefined;
-        publish();
-      }, 7000);
-    }
   }
 
   /**
@@ -251,7 +239,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   function warnSourceDraftMissing(): void {
     if (sourceDraftMissingWarned) return;
     sourceDraftMissingWarned = true;
-    setNotice('源码视图尚未就绪，已暂停保存；笔记原文未被覆盖。');
+    setNotice('源码视图尚未就绪，已暂停保存；笔记原文未被覆盖。', 'error');
   }
 
   /* ---------------------------------------------------------------------- */
@@ -300,6 +288,12 @@ function createWorkspace(shellId: string, publish: () => void) {
       publish();
     }
   }
+
+  function reportLoadError(message: string): void {
+    lazyError = message;
+    showToast(message, 'error');
+  }
+
   async function ensureEditorHost(): Promise<boolean> {
     if (editorHost) return true;
     try {
@@ -308,7 +302,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       EditorComponent = module.Editor;
       return true;
     } catch (error) {
-      lazyError = `编辑器加载失败：${errorMessage(error)}`;
+      reportLoadError(`编辑器加载失败：${errorMessage(error)}`);
       return false;
     } finally {
       publish();
@@ -320,7 +314,7 @@ function createWorkspace(shellId: string, publish: () => void) {
         const sourceLazy = await import('../editor/source/lazy');
         SourceModeComponent = (await sourceLazy.loadSourceMode()).default;
       } catch (error) {
-        lazyError = `源码模式加载失败：${errorMessage(error)}`;
+        reportLoadError(`源码模式加载失败：${errorMessage(error)}`);
       }
       publish();
     }
@@ -334,7 +328,7 @@ function createWorkspace(shellId: string, publish: () => void) {
         OutlinePanelComponent = outline.default;
         WordCountComponent = word.default;
       } catch (error) {
-        lazyError = `大纲面板加载失败：${errorMessage(error)}`;
+        reportLoadError(`大纲面板加载失败：${errorMessage(error)}`);
       }
       publish();
     }
@@ -347,7 +341,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       const module = await import('../search/SearchPanel');
       SearchPanelComponent = module.default;
     } catch (error) {
-      lazyError = `搜索面板加载失败：${errorMessage(error)}`;
+      reportLoadError(`搜索面板加载失败：${errorMessage(error)}`);
     }
     publish();
   }
@@ -360,7 +354,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       const module = await import('../links/BacklinksPanel');
       BacklinksPanelComponent = module.default;
     } catch (error) {
-      lazyError = `反向链接面板加载失败：${errorMessage(error)}`;
+      reportLoadError(`反向链接面板加载失败：${errorMessage(error)}`);
     }
     publish();
   }
@@ -371,7 +365,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       const module = await import('../tags/TagsPanel');
       TagsPanelComponent = module.default;
     } catch (error) {
-      lazyError = `标签面板加载失败：${errorMessage(error)}`;
+      reportLoadError(`标签面板加载失败：${errorMessage(error)}`);
     }
     publish();
   }
@@ -382,7 +376,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       const module = await import('../metadata/MetadataPanel');
       MetadataPanelComponent = module.default;
     } catch (error) {
-      lazyError = `属性面板加载失败：${errorMessage(error)}`;
+      reportLoadError(`属性面板加载失败：${errorMessage(error)}`);
     }
     publish();
   }
@@ -646,7 +640,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     controller.change();
     await controller.flush();
     if (saveState.status === 'conflict' || saveState.status === 'error') {
-      setNotice('当前笔记尚未保存，请先处理保存冲突或重试，再离开源码模式。');
+      setNotice('当前笔记尚未保存，请先处理保存冲突或重试，再离开源码模式。', 'warning');
       return false;
     }
     return true;
@@ -792,7 +786,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     notes.selectNode(null);
     notes.activeNote = null;
     layout.selectNote(null);
-    setNotice('已放弃未保存的更改，并从这篇笔记离开。');
+    setNotice('已放弃未保存的更改，并从这篇笔记离开。', 'info');
   }
 
   /** Run the discard exit from the second confirmation. */
@@ -866,7 +860,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (!proceed) {
       event.preventDefault(); // stay open; the user can resolve and retry
       if (choice === 'keep-local') {
-        setNotice('未能保存，窗口保持打开。请先处理保存冲突或重试。');
+        setNotice('未能保存，窗口保持打开。请先处理保存冲突或重试。', 'error');
       }
       return;
     }
@@ -897,7 +891,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (!result.saved) {
       if (!('paused' in result)) {
         // Disposed mid-flush: never tear the session down silently.
-        setNotice('当前笔记尚未保存，请稍后再试。');
+        setNotice('当前笔记尚未保存，请稍后再试。', 'warning');
         return false;
       }
       const reason = result.paused;
@@ -1008,7 +1002,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     try {
       currentDoc = editorHost!.markdownToEditorDoc(huge ? '' : markdown).doc;
     } catch (error) {
-      lazyError = `无法解析笔记内容：${errorMessage(error)}`;
+      reportLoadError(`无法解析笔记内容：${errorMessage(error)}`);
       publish();
       return;
     }
@@ -1104,7 +1098,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (!path) return;
     const title = draftDisplayTitle(draft);
     if (!draftNoteAvailable(draft)) {
-      setNotice(`《${title}》的原笔记已不存在，无法恢复草稿。`);
+      setNotice(`《${title}》的原笔记已不存在，无法恢复草稿。`, 'error');
       return;
     }
     recoveryBusyId = draft.note_id;
@@ -1112,12 +1106,12 @@ function createWorkspace(shellId: string, publish: () => void) {
     try {
       const envelope = await commands.readDraft(path, draft.note_id);
       if (envelope.status === 'error') {
-        setNotice(`无法读取草稿：${envelope.error.message}`);
+        setNotice(`无法读取草稿：${envelope.error.message}`, 'error');
         return;
       }
       if (!envelope.data) {
         removeRecoveryDraft(draft.note_id);
-        setNotice('该草稿已不存在。');
+        setNotice('该草稿已不存在。', 'warning');
         return;
       }
       const content = envelope.data.content;
@@ -1126,7 +1120,7 @@ function createWorkspace(shellId: string, publish: () => void) {
         // The target note is the one on screen: flush its pending edits (or
         // surface a conflict/error gate) before the draft replaces the view.
         if (!(await settleEditor())) {
-          setNotice('当前笔记有未保存的更改，请先处理保存提示后再恢复草稿。');
+          setNotice('当前笔记有未保存的更改，请先处理保存提示后再恢复草稿。', 'warning');
           return;
         }
       } else {
@@ -1134,7 +1128,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       }
       let active = notes.activeNote;
       if (!active || active.node.id !== draft.note_id || showedNoteId !== draft.note_id) {
-        setNotice(`无法打开《${title}》，草稿仍保留。`);
+        setNotice(`无法打开《${title}》，草稿仍保留。`, 'error');
         return;
       }
       // Re-read the stored note so the autosave baseline/version match disk
@@ -1143,12 +1137,12 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (fresh) active = fresh;
       await loadNoteDocument(active, { overrideMarkdown: content });
       if (showedNoteId !== draft.note_id || !currentDoc) {
-        setNotice(`无法载入《${title}》的草稿，草稿仍保留。`);
+        setNotice(`无法载入《${title}》的草稿，草稿仍保留。`, 'error');
         return;
       }
       const controller = autosave;
       if (!controller) {
-        setNotice('编辑器尚未就绪，草稿未恢复。');
+        setNotice('编辑器尚未就绪，草稿未恢复。', 'error');
         return;
       }
       if (sourceView) {
@@ -1156,16 +1150,16 @@ function createWorkspace(shellId: string, publish: () => void) {
         // carries the draft and reports the change itself, so do not flush the
         // placeholder baseline here.
         removeRecoveryDraft(draft.note_id);
-        setNotice(`已恢复《${title}》的草稿，正在载入源码视图。`);
+        setNotice(`已恢复《${title}》的草稿，正在载入源码视图。`, 'success');
         return;
       }
       controller.change();
       const result = await controller.flush();
       removeRecoveryDraft(draft.note_id);
-      if (result.saved) setNotice(`已恢复《${title}》的草稿并保存。`);
-      else setNotice('草稿已载入，但尚未保存成功，请查看保存提示。');
+      if (result.saved) setNotice(`已恢复《${title}》的草稿并保存。`, 'success');
+      else setNotice('草稿已载入，但尚未保存成功，请查看保存提示。', 'warning');
     } catch (error) {
-      setNotice(`恢复草稿失败：${errorMessage(error)}`);
+      setNotice(`恢复草稿失败：${errorMessage(error)}`, 'error');
     } finally {
       recoveryBusyId = null;
       publish();
@@ -1182,12 +1176,12 @@ function createWorkspace(shellId: string, publish: () => void) {
     try {
       const envelope = await commands.discardDraft(path, draft.note_id);
       if (envelope.status === 'error') {
-        setNotice(`无法丢弃草稿：${envelope.error.message}`);
+        setNotice(`无法丢弃草稿：${envelope.error.message}`, 'error');
         return;
       }
       removeRecoveryDraft(draft.note_id);
     } catch (error) {
-      setNotice(`无法丢弃草稿：${errorMessage(error)}`);
+      setNotice(`无法丢弃草稿：${errorMessage(error)}`, 'error');
     } finally {
       recoveryBusyId = null;
       publish();
@@ -1203,7 +1197,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (notes.filterNoteIds && !notes.filterNoteIds.has(noteId)) {
       tagFilterIds = null;
       notes.setFilterNoteIds(null);
-      setNotice('当前笔记不在标签筛选结果中，已清除筛选。');
+      setNotice('当前笔记不在标签筛选结果中，已清除筛选。', 'info');
     }
   }
 
@@ -1265,7 +1259,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     const note = await notes.openNote(noteId);
     if (request !== documentGeneration) return;
     if (!note) {
-      setNotice(notes.error ?? '无法打开这条笔记');
+      setNotice(notes.error ?? '无法打开这条笔记', 'error');
       return;
     }
     clearFilterExcludingNote(noteId);
@@ -1285,7 +1279,7 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   async function openSearch(): Promise<void> {
     if (!notes.dbPath) {
-      setNotice('尚未打开笔记库，无法搜索。');
+      setNotice('尚未打开笔记库，无法搜索。', 'warning');
       return;
     }
     switchTab('search');
@@ -1464,7 +1458,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (folderId !== null) {
       const folder = notes.tree.find(({ node }) => node.id === folderId)?.node;
       if (folder?.node_type !== 'folder') {
-        setNotice('请选择一个文件夹。');
+        setNotice('请选择一个文件夹。', 'warning');
         return;
       }
     }
@@ -1474,7 +1468,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (!(await settleEditor())) return;
       const note = await notes.createNote(folderId, '未命名笔记', { activate: false });
       if (!note) {
-        setNotice(notes.error ?? failureNotice);
+        setNotice(notes.error ?? failureNotice, 'error');
         return;
       }
       await openNoteById(note.node.id);
@@ -1511,7 +1505,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       const folderId = findDefaultFolder(notes.tree)?.id ?? null;
       const note = await notes.createNote(folderId, QUICK_NOTE_TITLE, { activate: false });
       if (!note) {
-        setNotice(notes.error ?? '快速新建失败');
+        setNotice(notes.error ?? '快速新建失败', 'error');
         return;
       }
       await openNoteById(note.node.id);
@@ -1526,7 +1520,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     const note = notes.activeNote;
     if (!note) return false;
     const ok = await notes.moveNode(note.node.id, folderId);
-    if (!ok) setNotice(notes.error ?? '移动失败');
+    if (!ok) setNotice(notes.error ?? '移动失败', 'error');
     publish();
     return ok;
   }
@@ -1543,7 +1537,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     const result = await controller.flush();
     if (controller !== autosave) return false;
     if (!result.saved) {
-      setNotice('当前笔记尚未保存，请先处理保存提示。');
+      setNotice('当前笔记尚未保存，请先处理保存提示。', 'warning');
       return false;
     }
     return true;
@@ -1615,7 +1609,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       // Tauri's `OnNewWindow` handler denies it in the packaged app.
       await openExternal(url);
     } catch (error) {
-      setNotice(`无法打开文件：${errorMessage(error)}`);
+      setNotice(`无法打开文件：${errorMessage(error)}`, 'error');
     }
   }
 
@@ -1624,7 +1618,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     try {
       await revealExternal(url, filename);
     } catch (error) {
-      setNotice(`无法在文件夹中显示文件：${errorMessage(error)}`);
+      setNotice(`无法在文件夹中显示文件：${errorMessage(error)}`, 'error');
     }
   }
 
@@ -1632,9 +1626,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (!url) return;
     try {
       const exported = await exportAttachmentFile(url, filename);
-      if (exported) setNotice(`已导出附件：${filename}`);
+      if (exported) setNotice(`已导出附件：${filename}`, 'success');
     } catch (error) {
-      setNotice(`无法导出附件：${errorMessage(error)}`);
+      setNotice(`无法导出附件：${errorMessage(error)}`, 'error');
     }
   }
 
@@ -1764,7 +1758,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       dbPath: () => notes.dbPath,
       registry,
       onOpenNote: (noteId) => void openNoteFromPalette(noteId),
-      onError: (error) => setNotice(`命令面板出错：${errorMessage(error)}`),
+      onError: (error) => setNotice(`命令面板出错：${errorMessage(error)}`, 'error'),
       commandContext: {
         newNote: () => void newNote(),
         toggleSidebar: () => layout.toggleSidebar(),
@@ -1995,14 +1989,14 @@ function createWorkspace(shellId: string, publish: () => void) {
         autosave?.adoptRemote(markdown, reloaded.node.updated_at);
         publish();
         liveEditor.applyRemoteDocument(doc);
-        setNotice('已应用协作者的更改。');
+        setNotice('已应用协作者的更改。', 'success');
         return;
       } catch {
         // A body the rich schema cannot parse falls back to a full reload below.
       }
     }
     await loadNoteDocument(reloaded);
-    setNotice('已应用来自同步服务器的更新。');
+    setNotice('已应用来自同步服务器的更新。', 'success');
   }
 
   function closeTransferDialog(): void {
@@ -2014,7 +2008,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   async function handleImported(): Promise<void> {
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
-    setNotice('导入完成，已刷新目录树与笔记列表。');
+    setNotice('导入完成，已刷新目录树与笔记列表。', 'success');
   }
 
   /* ---------------------------------------------------------------------- */
@@ -2050,13 +2044,13 @@ function createWorkspace(shellId: string, publish: () => void) {
     notes.revision += 1;
     if (activeTab !== 'browse') switchTab('browse');
     if (revealId !== null) notes.reveal(revealId);
-    setNotice(notice);
+    setNotice(notice, 'success');
   }
 
   /** Ask for the picker kind, run the import, and reveal what landed. */
   async function handleImportInto(parentId: number | null): Promise<void> {
     if (!notes.dbPath) {
-      setNotice('尚未打开笔记库，无法导入。');
+      setNotice('尚未打开笔记库，无法导入。', 'warning');
       return;
     }
     const target = parentId ?? blankImportParent(notes, 'tree', null);
@@ -2085,14 +2079,14 @@ function createWorkspace(shellId: string, publish: () => void) {
       await finishImport(result.revealId, result.notice);
     } catch (error) {
       transferBusy = '';
-      setNotice(`导入失败：${errorMessage(error)}`);
+      setNotice(`导入失败：${errorMessage(error)}`, 'error');
     }
   }
 
   /** Palette `library.import`: native picker flow into the 默认 folder. */
   function importLibraryFromPalette(): void {
     if (!notes.dbPath) {
-      setNotice('尚未打开笔记库，无法导入。');
+      setNotice('尚未打开笔记库，无法导入。', 'warning');
       return;
     }
     void handleImportInto(defaultImportParent());
@@ -2101,7 +2095,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   /** Run one export scope (folder / notes / note file / whole library). */
   async function handleExportScope(scope: ExportScope): Promise<void> {
     if (!notes.dbPath) {
-      setNotice('尚未打开笔记库，无法导出。');
+      setNotice('尚未打开笔记库，无法导出。', 'warning');
       return;
     }
     transferBusy = '正在导出…';
@@ -2113,10 +2107,10 @@ function createWorkspace(shellId: string, publish: () => void) {
         publish();
         return;
       }
-      setNotice(result.notice);
+      setNotice(result.notice, 'success');
     } catch (error) {
       transferBusy = '';
-      setNotice(`导出失败：${errorMessage(error)}`);
+      setNotice(`导出失败：${errorMessage(error)}`, 'error');
     }
   }
   function breadcrumbs() {
@@ -2268,7 +2262,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   async function toggleSourceView(): Promise<void> {
     if (!SourceModeComponent) await ensureEditorPanels();
     if (!SourceModeComponent) {
-      setNotice(lazyError ?? '源码视图尚不可用');
+      setNotice(lazyError ?? '源码视图尚不可用', 'error');
       return;
     }
     // Both directions go through the component's own session: entering from
@@ -2396,7 +2390,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (controller) {
         void controller.flush().finally(() => controller.dispose());
       }
-      if (noticeTimer !== undefined) clearTimeout(noticeTimer);
     };
   }
 
@@ -2536,8 +2529,6 @@ function createWorkspace(shellId: string, publish: () => void) {
           newNote={newNote}
         />
         <ShellOverlays
-          notice={notice}
-          onDismissNotice={() => setNotice(null)}
           transferBusy={transferBusy}
           transferDialog={transferDialog}
           dbPath={dbPath}

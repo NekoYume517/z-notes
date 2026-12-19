@@ -1,3 +1,4 @@
+import { ToastMessage } from '../../components/toast';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { commands } from '../../ipc/bindings';
@@ -67,10 +68,10 @@ export default function CaptureApp() {
         readOnly={capture.status === 'saving' || capture.status === 'saved'}
         onChange={event => setCapture(setText(capture, event.currentTarget.value))}
         onKeyDown={handleKey} />
-      <footer role={capture.status === 'error' ? 'alert' : 'status'}>
-        {capture.status === 'error' ? capture.error : capture.status === 'saved' ? '已保存' :
-          capture.status === 'saving' ? '保存中…' : 'Enter 保存 · Shift+Enter 换行 · Esc 取消'}
-      </footer>
+      <footer>Enter 保存 · Shift+Enter 换行 · Esc 取消</footer>
+      <ToastMessage key={generation.current} scoped message={capture.error} tone="error" />
+      <ToastMessage scoped message={capture.status === 'saved' ? '已保存' : null} tone="success" />
+      <ToastMessage busy message={capture.status === 'saving' ? '保存中…' : null} />
     </main>
   );
 }

@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'react-dom';
 import { createElement } from 'react';
@@ -20,7 +21,10 @@ function entry(id: number, parentId: number | null, nodeType: string, title: str
 }
 
 let cleanup: (() => void) | null = null;
+vi.mock('../../components/toast', () => ({ showToast: vi.fn() }));
+
 afterEach(() => {
+  vi.mocked(showToast).mockClear();
   cleanup?.();
   cleanup = null;
   document.body.innerHTML = '';
@@ -226,6 +230,9 @@ describe('dragging rows onto a breadcrumb crumb moves them into that folder', ()
       expect(h.store.error).toContain('根目录不能放置笔记');
     });
     expect(h.moveNode).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith(h.store.error, 'error');
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(h.target.querySelector('[role=alert]')).toBeNull();
 
     // A folder can move to the root.
     h.store.error = null;

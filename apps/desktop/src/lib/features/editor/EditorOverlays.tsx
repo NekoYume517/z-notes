@@ -7,7 +7,6 @@
  */
 import type { ReactNode } from 'react';
 import { largeDocMessage, type DocSize, type LargeDocLevel } from './large-doc';
-import type { ImportNotice } from './attachment';
 import UrlHoverCard from './UrlHoverCard';
 
 export function LargeDocBanner({
@@ -36,28 +35,6 @@ export function LargeDocBanner({
       )}
       <button className="znote-large-doc-dismiss" onClick={onDismiss}>
         忽略
-      </button>
-    </div>
-  );
-}
-
-export function EditorNotice({
-  notice,
-  onDismiss,
-}: {
-  notice: ImportNotice;
-  onDismiss: () => void;
-}) {
-  return (
-    <div
-      className={'znote-notice' + (notice.severity === 'error' ? ' znote-notice-error' : '')}
-      data-severity={notice.severity}
-      role="status"
-      aria-live="polite"
-    >
-      <span className="znote-notice-text">{notice.message}</span>
-      <button className="znote-notice-dismiss" aria-label="关闭提示" onClick={onDismiss}>
-        ×
       </button>
     </div>
   );

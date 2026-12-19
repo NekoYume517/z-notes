@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { SyncStatusDto } from '../../ipc/bindings';
@@ -86,7 +87,7 @@ export default function SyncSettings({ api = syncApi, live = true, accountName, 
       if (version.current === request) setStatus(next);
       if (action !== 'retry') collapse();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      showToast(reason instanceof Error ? reason.message : String(reason), 'error');
     } finally {
       setBusy(false);
     }

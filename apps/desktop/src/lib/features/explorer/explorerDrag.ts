@@ -1,3 +1,4 @@
+import { reportOperationError, reportStoreError } from './explorerActions';
 import type { DragEvent } from 'react';
 import type { TreeEntryDto } from '../../ipc/bindings';
 import type { NotesStore } from '../../stores/notes';
@@ -440,10 +441,10 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
     if (hint.targetId === null) {
       // Root tail: move to the top level AND sort to the very end of the
       // root siblings (works even when the rows already live at the root).
-      void applyRootDrop(ids).finally(refresh);
+      void applyRootDrop(ids).catch(reportOperationError).finally(refresh);
       return;
     }
-    void applyDrop(ids, hint.targetId, hint.zone as DropZone).finally(refresh);
+    void applyDrop(ids, hint.targetId, hint.zone as DropZone).catch(reportOperationError).finally(refresh);
   }
 
   function onRootDragOver(event: DragEvent): void {
@@ -482,7 +483,7 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
     dragRoots = [];
     dragOver = null;
     if (ids.length > 0) {
-      void applyRootDrop(ids).finally(refresh);
+      void applyRootDrop(ids).catch(reportOperationError).finally(refresh);
     }
   }
 
@@ -508,6 +509,7 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
         if (entry && (entry.node.parent_id ?? null) === null) continue;
         const moved = await store.moveNode(id, null);
         if (!moved) {
+          reportStoreError(store);
           return;
         }
       }
@@ -516,6 +518,7 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
       await explorerApi.reorderNode(dbPath, update.id, update.sort);
     }
     await store.refreshTree();
+    reportStoreError(store);
     store.revision += 1;
     clearSelection();
     onmutate?.();
@@ -538,6 +541,7 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
       for (const id of roots) {
         const moved = await store.moveNode(id, plan.parentId);
         if (!moved) {
+          reportStoreError(store);
           return;
         }
       }
@@ -546,6 +550,7 @@ export function createExplorerDrag(host: ExplorerDragHost): ExplorerDragControll
       await explorerApi.reorderNode(dbPath, update.id, update.sort);
     }
     await store.refreshTree();
+    reportStoreError(store);
     store.revision += 1;
     clearSelection();
     onmutate?.();

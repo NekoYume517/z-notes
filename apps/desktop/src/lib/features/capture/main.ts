@@ -4,7 +4,8 @@
 // out of `main.ts` / `AppShell` means the mini window never pulls in the shell
 // or the editor, and keeping it as a real HTML entry means Vite builds it as a
 // separate page that the Tauri window can load by `capture.html`.
-import { createElement } from 'react';
+import { ToastHost } from '../../components/toast';
+import { createElement, Fragment } from 'react';
 import { createRoot } from 'react-dom/client';
 import CaptureApp from './CaptureApp';
 
@@ -15,6 +16,6 @@ if (!target) {
 }
 
 const app = createRoot(target);
-app.render(createElement(CaptureApp));
+app.render(createElement(Fragment, null, createElement(ToastHost), createElement(CaptureApp)));
 
 export default app;

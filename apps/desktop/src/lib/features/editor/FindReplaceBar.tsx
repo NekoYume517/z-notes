@@ -50,8 +50,16 @@ export interface FindReplaceBarProps {
   onReplace: () => void;
   onReplaceAll: () => void;
   onClose: () => void;
-  /** Switch between find and replace while the bar's inputs are focused. */
+  /**
+   * Switch between find and replace from inside the bar (Ctrl+F / Ctrl+H).
+   * The editor re-applies the query and bumps `focusSeq`.
+   */
   onModeChange?: (mode: 'find' | 'replace') => void;
+  /**
+   * Expand / collapse the replace row from the visible toggle button. Unlike
+   * `onModeChange` this keeps the current query, active match and focus.
+   */
+  onToggleReplace?: () => void;
 }
 
 export default function FindReplaceBar({
@@ -71,12 +79,14 @@ export default function FindReplaceBar({
   onReplaceAll,
   onClose,
   onModeChange,
+  onToggleReplace,
 }: FindReplaceBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const replaceRef = useRef<HTMLInputElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<BarPosition | null>(null);
   const [moving, setMoving] = useState(false);
+  const keepFocusRef = useRef(false);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -174,6 +184,12 @@ export default function FindReplaceBar({
   }
 
   useEffect(() => {
+    // Expanding / collapsing the replace row from the toggle button keeps
+    // whatever input the user is typing in focused.
+    if (keepFocusRef.current) {
+      keepFocusRef.current = false;
+      return;
+    }
     const input = mode === 'replace' && query.length > 0 ? replaceRef.current : inputRef.current;
     const target = mode === 'replace' && focusSeq > 0 ? inputRef.current : input;
     target?.focus();
@@ -207,7 +223,10 @@ export default function FindReplaceBar({
     if (switchModeShortcut(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
-      if (event.shiftKey) onPrev();
+      // Ctrl/Cmd/Alt+Enter replaces every match; plain Enter replaces the
+      // current one and steps on; Shift+Enter steps back to the previous one.
+      if (event.ctrlKey || event.metaKey || event.altKey) onReplaceAll();
+      else if (event.shiftKey) onPrev();
       else onReplace();
     } else if (event.key === 'Escape') {
       event.preventDefault();
@@ -268,6 +287,20 @@ export default function FindReplaceBar({
         </span>
         <button
           type="button"
+          className={'znote-find-toggle-replace' + (mode === 'replace' ? ' active' : '')}
+          aria-label={mode === 'replace' ? '隐藏替换' : '显示替换'}
+          aria-expanded={mode === 'replace'}
+          title="替换（Ctrl+H）"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => {
+            keepFocusRef.current = true;
+            onToggleReplace?.();
+          }}
+        >
+          <Glyph name="replace" size={15} />
+        </button>
+        <button
+          type="button"
           className={'znote-find-case' + (caseSensitive ? ' active' : '')}
           aria-label="区分大小写"
           aria-pressed={caseSensitive}
@@ -325,6 +358,7 @@ export default function FindReplaceBar({
           <button
             type="button"
             className="znote-replace-one"
+            title="替换（Enter）"
             disabled={total === 0}
             onClick={onReplace}
           >
@@ -333,6 +367,7 @@ export default function FindReplaceBar({
           <button
             type="button"
             className="znote-replace-all"
+            title="全部替换（Ctrl+Alt+Enter）"
             disabled={total === 0}
             onClick={onReplaceAll}
           >

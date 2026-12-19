@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { useEffect, useState } from 'react';
 import type { NodeDto } from '../../ipc/bindings';
 import Glyph from '../../design/Glyph';
@@ -74,7 +75,6 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
     });
     if (!confirmed) return;
     setBusy('restoring-all');
-    setError('');
     const failed: string[] = [];
     let lastReason = '';
     for (const entry of targets) {
@@ -88,7 +88,7 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
       }
     }
     if (failed.length) {
-      setError('有 ' + failed.length + ' 项未能恢复：' + failed.join('、') + (lastReason ? '（' + lastReason + '）' : ''));
+      showToast('有 ' + failed.length + ' 项未能恢复：' + failed.join('、') + (lastReason ? '（' + lastReason + '）' : ''), 'error');
     }
     setBusy('');
   }
@@ -110,7 +110,6 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
     });
     if (!confirmed) return;
     setBusy('purging-all');
-    setError('');
     const failed: string[] = [];
     let lastReason = '';
     for (const entry of targets) {
@@ -123,7 +122,7 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
       }
     }
     if (failed.length) {
-      setError('有 ' + failed.length + ' 项未能永久删除：' + failed.join('、') + (lastReason ? '（' + lastReason + '）' : ''));
+      showToast('有 ' + failed.length + ' 项未能永久删除：' + failed.join('、') + (lastReason ? '（' + lastReason + '）' : ''), 'error');
     }
     setBusy('');
   }
@@ -144,12 +143,11 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
     });
     if (!confirmed) return;
     setBusy(entry.uid);
-    setError('');
     try {
       await api.purgeEntry(dbPath, entry.uid);
       setEntries(rows => rows.filter(row => row.uid !== entry.uid));
     } catch (reason) {
-      setError(String(reason));
+      showToast(String(reason), 'error');
     } finally {
       setBusy('');
     }
@@ -157,12 +155,11 @@ export default function TrashPanel({ dbPath, api, retentionDays = RETENTION_DAYS
 
   async function restore(uid: string) {
     setBusy(uid);
-    setError('');
     try {
       const node = await api.restore(dbPath, uid);
       setEntries(rows => rows.filter(entry => entry.uid !== uid));
       onrestore?.(node);
-    } catch (reason) { setError(String(reason)); }
+    } catch (reason) { showToast(String(reason), 'error'); }
     finally { setBusy(''); }
   }
 

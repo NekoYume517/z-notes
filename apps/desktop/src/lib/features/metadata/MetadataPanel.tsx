@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import {
   useEffect,
   useMemo,
@@ -241,7 +242,7 @@ export default function MetadataPanel({
       setTags(list);
       setTagInput('');
     } catch (error) {
-      setTagError(errorMessage(error));
+      showToast(errorMessage(error), 'error');
     }
   }
 
@@ -250,7 +251,7 @@ export default function MetadataPanel({
     try {
       setTags(await tagsClient.unassignTag(dbPath, noteId, tag));
     } catch (error) {
-      setTagError(errorMessage(error));
+      showToast(errorMessage(error), 'error');
     }
   }
 

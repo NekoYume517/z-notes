@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { createElement, type ElementType } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
@@ -60,7 +61,10 @@ beforeEach(() => {
   api.revoke.mockResolvedValue(undefined);
 });
 
+vi.mock('../../components/toast', () => ({ showToast: vi.fn() }));
+
 afterEach(() => {
+  vi.mocked(showToast).mockClear();
   while (mounted.length > 0) {
     mounted.pop()?.destroy();
   }
@@ -141,7 +145,8 @@ describe('SharePanel', () => {
     // A plain-language instruction sits next to the link.
     expect(target.textContent).toContain('在 Z-Notes 或浏览器中打开');
     await vi.waitFor(() => {
-      expect(target.textContent).toContain('链接已复制');
+      expect(showToast).toHaveBeenCalledWith('链接已复制', 'success');
+      expect(target.textContent).not.toContain('链接已复制');
     });
     // The masked token is displayed, the secret is not.
     expect(target.textContent).not.toContain(TOKEN);
@@ -197,7 +202,8 @@ describe('SharePanel', () => {
 
     choose(selectByLabel(target, '修改权限'), 'write');
     await vi.waitFor(() => {
-      expect(target.textContent).toContain('管理员令牌无效');
+      expect(showToast).toHaveBeenCalledWith('管理员令牌无效', 'error');
+      expect(target.textContent).not.toContain('管理员令牌无效');
     });
     // The select snaps back to the still-authoritative permission.
     expect(selectByLabel(target, '修改权限').value).toBe('read');
@@ -323,7 +329,8 @@ describe('ShareButton (shell entry)', () => {
       clipboard.writeText.mock.calls[0][0],
     );
     await vi.waitFor(() => {
-      expect(target.textContent).toContain('链接已复制');
+      expect(showToast).toHaveBeenCalledWith('链接已复制', 'success');
+      expect(target.textContent).not.toContain('链接已复制');
     });
   });
 

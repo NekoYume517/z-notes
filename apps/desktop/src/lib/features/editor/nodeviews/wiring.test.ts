@@ -48,10 +48,11 @@ describe('editor event wiring', () => {
   });
 
   it('renders a visible notice instead of swallowing import failures', () => {
-    expect(editorSource).toMatch(/znote-notice/);
-    expect(editorSource).toMatch(/aria-live="polite"/);
+    // Transient editor feedback is routed to the global bottom-left toast now.
+    expect(editorSource).toMatch(/showToast\(/);
+    expect(editorSource).not.toMatch(/znote-notice/);
     expect(editorSource).toMatch(/noticeForResults|importFilesWithNotice/);
-    expect(editorSource).toMatch(/role="status"/);
+    expect(editorSource).toMatch(/showNotice/);
   });
 
   it('installs asset-aware node views', () => {

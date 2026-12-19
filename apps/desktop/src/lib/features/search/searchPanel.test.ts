@@ -85,7 +85,9 @@ describe('SearchPanel structure', () => {
     expect(SOURCE).toContain('onopen(hit, targets[targetIndex], targetIndex)');
     // A single-target hit keeps its inline snippet (no tree).
     expect(SOURCE).toContain('{!multi && targets[0] && (');
-    expect(SOURCE).toContain('{multi && !isCollapsed && (');
+    expect(SOURCE).toContain('className="search-target-fold" inert={isCollapsed}');
+    expect(CSS).toContain('grid-template-rows: 0fr');
+    expect(CSS).toContain('grid-template-rows: 1fr');
   });
 
   it('clips each target context to three lines without an ellipsis and fades only the first line start and last line end', () => {

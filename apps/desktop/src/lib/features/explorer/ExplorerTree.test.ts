@@ -502,7 +502,7 @@ describe('ExplorerTree multi-select mode and crumb drop', () => {
     expect(source).toContain("drop-target");
     expect(source).toContain('async function applyCrumbDrop(target: number | null, draggedIds: number[]): Promise<void>');
     expect(source).toContain("const ok = await store.moveNode(id, target);");
-    expect(source).toContain('void applyCrumbDrop(target, dragged).finally(refresh);');
+    expect(source).toContain('run(applyCrumbDrop(target, dragged));');
     expect(source).toContain('.explorer-breadcrumb button.crumb.drop-target');
   });
 

@@ -1,3 +1,4 @@
+import { copyNoteLink, reportOperationError, reportStoreError, runNoteBatch } from '../explorer/explorerActions';
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import ContextMenu from '../../components/ContextMenu';
 import InlineRename from '../../components/InlineRename';
@@ -39,7 +40,7 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [hint, setHint] = useState<{ id: number; zone: 'before' | 'after' }>();
   const drag = useRef<number | null>(null);
-  const [error, setError] = useState('');
+  const loadVersion = useRef(0);
   const listNotes = useMemo(() => store.filteredNotes,
     [store, store.notes, store.tree, store.folderId, store.filterNoteIds, store.sort, store.desc, store.revision]);
   const folderNames = useMemo(() => new Map(store.tree.map(({ node }) => [node.id, node.title])), [store.tree]);
@@ -58,8 +59,8 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
     measure();
     const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
     observer?.observe(el);
-    if (store.dbPath && !store.notes.length && !store.loadingNotes) void store.reloadNotes();
-    return () => observer?.disconnect();
+    if (store.dbPath && !store.notes.length && !store.loadingNotes) void load(store.reloadNotes());
+    return () => { loadVersion.current++; observer?.disconnect(); };
   }, [store]);
 
   useLayoutEffect(() => {
@@ -127,10 +128,22 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
     scrollRowIntoView(next);
   }
 
+  async function load(request: Promise<void>) {
+    const version = ++loadVersion.current;
+    const path = store.dbPath;
+    try {
+      await request;
+      if (version === loadVersion.current && path && path === store.dbPath && !store.loadingNotes) {
+        reportStoreError(store);
+      }
+    } catch (reason) {
+      if (version === loadVersion.current) reportOperationError(reason);
+    }
+  }
+
   async function run(task: () => Promise<void>) {
-    setError('');
     try { await task(); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    catch (reason) { reportOperationError(reason); }
   }
 
   function subject(ids: number[]) {
@@ -143,8 +156,9 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
     if (result === null) return;
     const target = parseMoveTarget(result);
     if (target === undefined) return;
-    for (const id of ids) await store.moveNode(id, target);
+    await runNoteBatch(store, ids, id => store.moveNode(id, target));
     await store.reloadNotes();
+    reportStoreError(store);
     setSelection(clearSelection());
   }
 
@@ -161,7 +175,7 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
       detail: copy.detail,
     });
     if (!confirmed) return;
-    for (const id of ids) await store.deleteNode(id);
+    await runNoteBatch(store, ids, id => store.deleteNode(id));
     setSelection(clearSelection());
   }
 
@@ -170,6 +184,7 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
     if (!tag || !store.dbPath) return;
     for (const id of ids) await tagsApi.assignTag(store.dbPath, id, tag);
     await store.reloadNotes();
+    reportStoreError(store);
     store.revision++;
     setSelection(clearSelection());
   }
@@ -193,7 +208,7 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
   function commitRename(note: NoteSummaryDto, title: string) {
     setRenamingId(null);
     focusRowSoon(note.id);
-    void run(async () => { await store.renameNode(note.id, title); });
+    void run(async () => { await store.renameNode(note.id, title); reportStoreError(store); });
   }
 
   function openMenu(note: NoteSummaryDto, event: MouseEvent) {
@@ -238,7 +253,7 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
       case 'delete': return deleteIds(ids, anchor);
       case 'copy-link': {
         const link = buildCopyLink(menuNodeFromNote(note));
-        if (link) await navigator.clipboard.writeText(link);
+        if (link) await copyNoteLink(link);
       }
     }
   }
@@ -250,6 +265,7 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
     if (!store.dbPath || !dragged || dragged.id === target.id) return;
     if (dragged.parent_id !== target.parent_id) {
       if (await store.moveNode(dragged.id, target.parent_id ?? null)) await store.reloadNotes();
+      reportStoreError(store);
       return;
     }
     const siblings = (store.folderNotes ?? store.notes).filter(note => note.parent_id === dragged.parent_id);
@@ -257,6 +273,7 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
     if (!plan.ok) return;
     for (const update of plan.sorts) await explorerApi.reorderNode(store.dbPath, update.id, update.sort);
     await store.refreshTree();
+    reportStoreError(store);
     store.revision++;
   }
 
@@ -270,10 +287,10 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
         <>{canLoadMore ? '已加载' : '共'} {listNotes.length} 条</>}</small>
     </div>
     <div className="controls">
-      <select aria-label="排序字段" value={store.sort} onChange={e => void store.setSort(e.target.value as NotesStore['sort'], store.desc)}>
+      <select aria-label="排序字段" value={store.sort} onChange={e => void load(store.setSort(e.target.value as NotesStore['sort'], store.desc))}>
         <option value="updated">最近更新</option><option value="created">创建时间</option><option value="title">标题</option>
       </select>
-      <button aria-label="切换排序方向" onClick={() => void store.setSort(store.sort, !store.desc)}>{store.desc ? '↓ 降序' : '↑ 升序'}</button>
+      <button aria-label="切换排序方向" onClick={() => void load(store.setSort(store.sort, !store.desc))}>{store.desc ? '↓ 降序' : '↑ 升序'}</button>
     </div>
     {selectionCount(selection) >= 2 && <div role="toolbar" aria-label="批量操作">
       已选 {selectedVisible.length} 条
@@ -286,10 +303,9 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
       }}>删除</button>
       <button aria-label="取消选择" onClick={() => setSelection(clearSelection())}><Glyph name="close" size={14} /></button>
     </div>}
-    {(error || store.error) && <p role="alert">{error || store.error}</p>}
     <div className="note-viewport" ref={viewport} onScroll={({ currentTarget: el }) => {
       setTop(el.scrollTop);
-      if (canLoadMore && !store.loadingNotes && el.scrollTop + el.clientHeight >= (listNotes.length - 6) * ROW_HEIGHT) void store.loadMore();
+      if (canLoadMore && !store.loadingNotes && el.scrollTop + el.clientHeight >= (listNotes.length - 6) * ROW_HEIGHT) void load(store.loadMore());
     }}>
       {!listNotes.length && !store.loadingNotes ? <p>{store.filterActive && canLoadMore ?
         `当前已加载 ${store.notes.length} 条无匹配，可加载更多` : store.filterActive ? '没有匹配此标签的笔记' : '暂无笔记'}</p> :
@@ -353,7 +369,7 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
         </div>}
       {store.loadingNotes && <p role="status">加载中…</p>}
     </div>
-    {canLoadMore && <button disabled={store.loadingNotes} onClick={() => void store.loadMore()}>加载更多</button>}
+    {canLoadMore && <button disabled={store.loadingNotes} onClick={() => void load(store.loadMore())}>加载更多</button>}
     {menu && menuNotes.length > 0 && <ContextMenu x={menu.x} y={menu.y} items={buildMenuItems(menuNotes.map(menuNodeFromNote))}
       onaction={action => void run(() => act(action))} onclose={() => setMenu(undefined)} />}
     {dialog}

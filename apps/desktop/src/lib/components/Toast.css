@@ -1,0 +1,61 @@
+.zn-toast-host {
+  position: fixed;
+  z-index: var(--z-toast);
+  bottom: var(--space-4);
+  left: var(--space-4);
+  width: min(400px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  pointer-events: none;
+}
+
+.zn-toast {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--shadow-xs);
+  font: 400 14px/20px var(--font-sans);
+  pointer-events: auto;
+  animation: zn-toast-in 200ms var(--ease-standard);
+}
+.zn-toast > span {
+  min-width: 0;
+  max-height: max(24px, calc(33vh - 36px));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.zn-toast[data-tone='success'] > svg { color: var(--color-success); }
+.zn-toast[data-tone='warning'] > svg { color: var(--color-warning); }
+.zn-toast[data-tone='error'] > svg { color: var(--color-danger); }
+.zn-toast[data-tone='info'] > svg { color: var(--color-text-muted); }
+.zn-toast > button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+.zn-toast > button:hover { background: var(--color-surface-muted); color: var(--color-text); }
+.zn-toast > button:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus-ring); }
+.zn-toast[data-leaving='true'] { animation: zn-toast-out 150ms var(--ease-standard) forwards; }
+@keyframes zn-toast-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes zn-toast-out { to { opacity: 0; transform: translateY(4px); } }
+@media (prefers-reduced-motion: reduce) {
+  .zn-toast, .zn-toast[data-leaving='true'] { animation: none; }
+}

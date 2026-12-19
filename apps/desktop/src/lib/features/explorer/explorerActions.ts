@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import type { MouseEvent } from 'react';
 import type { TreeEntryDto } from '../../ipc/bindings';
 import type { NotesStore } from '../../stores/notes';
@@ -11,6 +12,33 @@ import { enterMultiSelection, multiClickSelection } from './multiSelect';
 import { nextFolderTitle } from './treeLogic';
 import { findDefaultFolder } from './folders';
 import type { DeleteConfirmInput } from './deleteConfirm';
+
+export function reportOperationError(reason: unknown): void {
+  showToast(reason instanceof Error ? reason.message : String(reason), 'error');
+}
+
+// Read only at the end of a failed mutation or a request that resets error.
+// Observing this shared field on render would replay shell and sibling errors.
+export function reportStoreError(store: NotesStore): void {
+  if (store.error) showToast(store.error, 'error');
+}
+
+export async function runNoteBatch(store: NotesStore, ids: number[], action: (id: number) => Promise<boolean>): Promise<void> {
+  const failures = new Set<string>();
+  for (const id of ids) {
+    if (!await action(id) && store.error) failures.add(store.error);
+  }
+  if (failures.size) showToast([...failures].join('、'), 'error');
+}
+
+export async function copyNoteLink(link: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(link);
+    showToast('链接已复制', 'success');
+  } catch {
+    showToast('复制失败，请检查剪贴板权限', 'error');
+  }
+}
 
 export interface ConfirmPoint {
   x: number;
@@ -155,6 +183,7 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     const title = nextFolderTitle(store.tree, parent);
     const folder = await store.createNode(parent, 'folder', title);
     if (!folder) {
+      reportStoreError(store);
       return;
     }
     let selection = host.getSelection();
@@ -178,6 +207,7 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     for (const id of dropNestedIds(store.tree, ids)) {
       const moved = await store.moveNode(id, parentId);
       if (!moved) {
+        reportStoreError(store);
         break;
       }
     }
@@ -228,9 +258,7 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     if (!ok) {
       return;
     }
-    for (const id of roots) {
-      await store.deleteNode(id);
-    }
+    await runNoteBatch(store, roots, id => store.deleteNode(id));
     host.setSelection(clearSelection());
     onmutate?.();
   }
@@ -254,6 +282,7 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
       await tagsApi.assignTag(dbPath, id, tag);
     }
     await store.reloadNotes();
+    reportStoreError(store);
     store.revision += 1;
     host.setSelection(clearSelection());
     onmutate?.();
@@ -264,11 +293,7 @@ export function createExplorerActions(host: ExplorerActionsHost): ExplorerAction
     if (!link) {
       return;
     }
-    try {
-      await navigator.clipboard.writeText(link);
-    } catch {
-      // Clipboard access can be denied; the menu action simply does nothing.
-    }
+    await copyNoteLink(link);
   }
 
   function openMenu(entry: TreeEntryDto, event: MouseEvent): void {

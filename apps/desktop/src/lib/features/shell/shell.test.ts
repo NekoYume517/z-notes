@@ -1736,7 +1736,7 @@ describe('AppShell N77 close guard wiring', () => {
 
 const errorBannerSource = (): string =>
   APP_SHELL_SOURCE.split("{saveState.status === 'error' &&")[1].split(
-    '{lazyError &&',
+    '<div className="editor-body">',
   )[0];
 
 describe('N64 save failure classification', () => {
@@ -1978,9 +1978,9 @@ describe('AppShell import / export flows (native pickers)', () => {
     expect(APP_SHELL_SOURCE).toContain('async function finishImport(');
     expect(APP_SHELL_SOURCE).toContain('if (activeTab !== \'browse\') switchTab(\'browse\');');
     expect(APP_SHELL_SOURCE).toContain('if (revealId !== null) notes.reveal(revealId);');
-    expect(APP_SHELL_SOURCE).toContain('setNotice(notice);');
-    expect(APP_SHELL_SOURCE).toContain('setNotice(`导入失败：${errorMessage(error)}`)');
-    expect(APP_SHELL_SOURCE).toContain('setNotice(`导出失败：${errorMessage(error)}`)');
+    expect(APP_SHELL_SOURCE).toContain("setNotice(notice, 'success');");
+    expect(APP_SHELL_SOURCE).toContain("setNotice(`导入失败：${errorMessage(error)}`, 'error')");
+    expect(APP_SHELL_SOURCE).toContain("setNotice(`导出失败：${errorMessage(error)}`, 'error')");
   });
 
   it('routes the palette import / export commands through the native-picker flows', () => {

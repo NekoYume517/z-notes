@@ -282,11 +282,18 @@ describe('SearchPanel multi-target tree', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(toggle.getAttribute('aria-label')).toBe('展开匹配');
     expect(h.target.querySelectorAll('[data-search-option="target"]')).toHaveLength(0);
+    const fold = h.target.querySelector<HTMLElement>('.search-target-fold')!;
+    expect(fold.hasAttribute('inert')).toBe(true);
+    expect(fold.getAttribute('aria-hidden')).toBe('true');
+    expect(fold.querySelectorAll('[data-option-index]')).toHaveLength(0);
     // The collapsed note header still shows the match count.
     expect(toggle.closest('.search-note-row')?.textContent).toContain('3 个匹配');
     expect(options(h)).toHaveLength(3);
 
     flushSync(() => toggle.click());
+    expect(h.target.querySelector('.search-target-fold')).toBe(fold);
+    expect(fold.hasAttribute('inert')).toBe(false);
+    expect(fold.getAttribute('aria-hidden')).toBe('false');
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(h.target.querySelectorAll('[data-search-option="target"]')).toHaveLength(3);
     expect(h.onopen).not.toHaveBeenCalled();

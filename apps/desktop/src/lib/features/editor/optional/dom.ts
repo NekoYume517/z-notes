@@ -7,8 +7,9 @@
  * dark, without knowing any palette values.
  */
 
+import { showToast } from '../../../components/toast';
+
 const STYLE_ID = 'znote-optional-styles';
-const HINT_DURATION_MS = 4200;
 
 /**
  * Inject the feature's stylesheet once per document. Scoped class names only, so
@@ -66,23 +67,6 @@ export function ensureOptionalStyles(doc: Document = document): void {
   font-size: var(--text-sm);
   white-space: pre;
 }
-
-.znote-optional-hint {
-  position: fixed;
-  right: var(--space-4);
-  bottom: var(--space-4);
-  z-index: var(--z-toast);
-  max-width: 320px;
-  padding: var(--space-2) var(--space-3);
-  border: var(--border-width) solid var(--color-border-strong);
-  border-radius: var(--radius-pill);
-  background: var(--color-surface-raised);
-  color: var(--color-text);
-  box-shadow: var(--shadow-md);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
-  line-height: var(--line-normal);
-}
 `;
   doc.head.appendChild(style);
 }
@@ -110,33 +94,20 @@ export function buildFallback(source: string, label: string): HTMLElement {
   return wrap;
 }
 
-/** Build the transient, non-blocking "first load" size hint. */
-export function buildHint(name: string, sizeHint?: string): HTMLElement {
-  const el = document.createElement('div');
-  el.className = 'znote-optional-hint';
-  el.setAttribute('role', 'status');
-  el.setAttribute('aria-live', 'polite');
+/** Message for the transient, non-blocking "first load" size hint. */
+export function sizeHintMessage(name: string, sizeHint?: string): string {
   const size = sizeHint ? `（${sizeHint}）` : '';
-  el.textContent = `正在首次加载 ${name}${size}，仅在出现对应内容时按需载入`;
-  return el;
+  return `正在首次加载 ${name}${size}，仅在出现对应内容时按需载入`;
 }
 
 /**
- * Show the size hint once, appended to the document body and auto-dismissed.
- * Returns the element (or `null` when there is no usable document).
+ * Show the size hint once through the global bottom-left toast.
+ * Returns `true` when the hint was announced.
  */
 export function announceSizeHint(
   name: string,
   sizeHint?: string,
-  doc: Document = document,
-): HTMLElement | null {
-  if (typeof doc === 'undefined' || !doc.body) return null;
-  ensureOptionalStyles(doc);
-  const hint = buildHint(name, sizeHint);
-  doc.body.appendChild(hint);
-  const win = doc.defaultView;
-  if (win) {
-    win.setTimeout(() => hint.remove(), HINT_DURATION_MS);
-  }
-  return hint;
+): boolean {
+  showToast(sizeHintMessage(name, sizeHint), 'info');
+  return true;
 }

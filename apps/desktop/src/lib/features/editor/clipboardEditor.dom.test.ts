@@ -29,9 +29,12 @@ if (typeof window !== 'undefined') {
 }
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { showToast } from '../../components/toast';
 
 import Editor from './Editor';
 import { createEmptyDoc, editorSchema } from './schema';
+
+vi.mock('../../components/toast', () => ({ showToast: vi.fn() }));
 
 interface Harness {
   target: HTMLElement;
@@ -43,6 +46,7 @@ interface Harness {
 const mounted: Harness[] = [];
 afterEach(() => {
   while (mounted.length > 0) mounted.pop()?.destroy();
+  vi.mocked(showToast).mockClear();
 });
 
 function mountEditor(initialDoc = createEmptyDoc()): Harness {
@@ -131,9 +135,9 @@ describe('Editor clipboard paste', () => {
     expect(event.defaultPrevented).toBe(true);
     expect(h.surface.querySelector('strong')).toBeNull();
     expect(h.surface.textContent).not.toContain('不应出现');
-    // Without an open note target the attachment path reports its normal error
-    // notice, proving the file branch ran instead of the rich-text paste.
-    expect(h.target.textContent).toContain('尚未打开笔记，无法添加附件');
+    // Without an open note target the attachment path reports its normal
+    // error toast, proving the file branch ran instead of the rich-text paste.
+    expect(showToast).toHaveBeenCalledWith('尚未打开笔记，无法添加附件', 'error');
   });
 
   it('pastes rich HTML into nodes and marks', async () => {

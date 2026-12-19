@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createShareApi, describeShareError, type ShareApi, type ShareUpdate } from './shareApi';
 import {
@@ -32,7 +33,6 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [blocked, setBlocked] = useState('');
-  const [copy, setCopy] = useState('');
   const [pending, setPending] = useState('');
   const [clock, setClock] = useState(now);
   const [loading, setLoading] = useState(false);
@@ -68,7 +68,6 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
   async function generate(retry = false) {
     if (!client || busy) return;
     setError('');
-    setCopy('');
     setBlocked('');
     try {
       buildSnapshotLink(serverUrl, 'zs1.00000000000000000000000000000000.placeholder');
@@ -91,7 +90,7 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
       setCreated(issued);
       setClock(now());
       await refresh();
-    } catch (reason) { setError(describeShareError(reason)); }
+    } catch (reason) { showToast(describeShareError(reason), 'error'); }
     finally { setBusy(''); }
   }
 
@@ -110,7 +109,7 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
         await refresh();
       }
       setClock(now());
-    } catch (reason) { setError(describeShareError(reason)); }
+    } catch (reason) { showToast(describeShareError(reason), 'error'); }
     finally { setBusy(''); }
   }
 
@@ -137,12 +136,11 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
         <div><code>{maskToken(created.token)}</code><button onClick={async () => {
           try {
             const board = clipboard ?? navigator.clipboard;
-            if (!board) return setCopy('当前环境不支持剪贴板，请手动复制');
+            if (!board) return showToast('当前环境不支持剪贴板，请手动复制', 'warning');
             await board.writeText(link);
-            setCopy('链接已复制');
-          } catch (reason) { setCopy('复制失败：' + describeShareError(reason)); }
+            showToast('链接已复制', 'success');
+          } catch (reason) { showToast('复制失败：' + describeShareError(reason), 'error'); }
         }}>复制链接</button></div>
-        {copy && <p role="status">{copy}</p>}
       </>}
       <header><strong>这篇笔记的链接</strong><button disabled={loading || !!busy} onClick={() => { setError(''); void refresh(); }}>刷新</button></header>
       {loading ? <small>加载中…</small> : !rows.length && <small>还没有分享链接。</small>}

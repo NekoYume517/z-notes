@@ -1,3 +1,4 @@
+import { ToastMessage } from '../../components/toast';
 import TransferDialog from '../export/TransferDialog';
 import ImportPickerDialog, { type ImportPickKind } from '../export/ImportPickerDialog';
 import type { TransferKind } from '../export/transfer';
@@ -17,8 +18,6 @@ import {
 } from './sessionGuards';
 
 export interface ShellOverlaysProps {
-  notice: string | null;
-  onDismissNotice: () => void;
   /** Short busy label while a menu/palette import or export runs. */
   transferBusy?: string;
   /** Pending in-app folder/files chooser for import. */
@@ -47,8 +46,6 @@ export interface ShellOverlaysProps {
 }
 
 export default function ShellOverlays({
-  notice,
-  onDismissNotice,
   transferBusy = '',
   importPicker = null,
   onImportPick,
@@ -78,19 +75,7 @@ export default function ShellOverlays({
 
   return (
     <>
-      {notice && (
-        <div className="shell-notice" role="status" aria-live="polite">
-          <span className="shell-notice-text">{notice}</span>
-          <button className="shell-notice-dismiss" aria-label="关闭提示" onClick={() => onDismissNotice()}>
-            ×
-          </button>
-        </div>
-      )}
-      {transferBusy && (
-        <div className="shell-notice shell-notice-busy" role="status" aria-live="polite">
-          <span className="shell-notice-text">{transferBusy}</span>
-        </div>
-      )}
+      <ToastMessage message={transferBusy} busy />
       {importPicker && (
         <ImportPickerDialog
           destination={importPicker.destination}

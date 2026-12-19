@@ -20,5 +20,3 @@
 }
 .capture:focus-within { border-color: var(--color-accent); }
 .capture footer { font-size: 12px; color: var(--color-text-muted); }
-.capture [role=alert] { color: var(--color-danger); }
-.capture[data-status=saved] footer { color: var(--color-success); }

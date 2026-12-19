@@ -26,9 +26,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Node as PMNode } from 'prosemirror-model';
 
 import Editor from '../Editor';
+import { showToast } from '../../../components/toast';
 import { CODE_LANGUAGE_PRESETS } from '../codeLanguages';
 import { editorDocToMarkdown } from '../md/toEditor';
 import { editorSchema } from '../schema';
+
+vi.mock('../../../components/toast', () => ({ showToast: vi.fn() }));
 
 interface Harness {
   target: HTMLElement;
@@ -46,6 +49,7 @@ afterEach(() => {
   while (mounted.length > 0) mounted.pop()?.destroy();
   document.querySelectorAll('.znote-code-lang-menu').forEach((node) => node.remove());
   vi.restoreAllMocks();
+  vi.mocked(showToast).mockClear();
 });
 
 function codeBlock(text: string, params = ''): PMNode {
@@ -299,6 +303,31 @@ describe('code block NodeView', () => {
     expect(copy.querySelector('.znote-code-copy-label')?.textContent).toBe('已复制');
     expect(copy.getAttribute('aria-label')).toBe('已复制');
     expect(copy.classList.contains('copied')).toBe(true);
+    // Copy feedback is also routed to the global bottom-left toast.
+    expect(showToast).toHaveBeenCalledWith('已复制代码', 'success');
+  });
+
+  it('reports a clipboard failure through the toast and keeps the copy label', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const originalExec = document.execCommand;
+    document.execCommand = () => false;
+    try {
+      const h = mountEditor(docOf(codeBlock('const x = 1;', 'js')));
+      const copy = blockOf(h).querySelector<HTMLButtonElement>('.znote-code-copy')!;
+      copy.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+      expect(showToast).toHaveBeenCalledWith('复制失败，请检查剪贴板权限', 'error');
+      expect(copy.querySelector('.znote-code-copy-label')?.textContent).toBe('复制');
+      expect(copy.classList.contains('copied')).toBe(false);
+    } finally {
+      document.execCommand = originalExec;
+    }
   });
 
   it('keeps editing inside the code block and preserves the NodeView and highlighting', () => {

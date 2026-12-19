@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { useLayoutEffect, useReducer, useState } from 'react';
 import './Whiteboard.css';
 import { panViewport, zoomViewportAt, normalizeViewport, fitViewport } from './camera';
@@ -104,7 +105,7 @@ function createBoard({ dbPath, noteId, markdown, api }: Props, refresh: () => vo
         stored = new Set(value.map((card) => card.anchor));
       } catch (cause) {
         if (!isBackendMissing(cause)) {
-          notice = `布局保存失败：${cause instanceof Error ? cause.message : String(cause)}`;
+          showToast(`布局保存失败：${cause instanceof Error ? cause.message : String(cause)}`, 'error');
         }
       } finally {
         if (!destroyed) refresh();
@@ -115,7 +116,7 @@ function createBoard({ dbPath, noteId, markdown, api }: Props, refresh: () => vo
         await current.saveViewport(db, note, value);
       } catch (cause) {
         if (!isBackendMissing(cause)) {
-          notice = `视图保存失败：${cause instanceof Error ? cause.message : String(cause)}`;
+          showToast(`视图保存失败：${cause instanceof Error ? cause.message : String(cause)}`, 'error');
         }
       } finally {
         if (!destroyed) refresh();
@@ -175,10 +176,10 @@ function createBoard({ dbPath, noteId, markdown, api }: Props, refresh: () => vo
       const pruned = await backend.pruneOrphans(dbPath, noteId);
       if (destroyed) return;
       orphans = [];
-      notice = pruned.length > 0 ? `已清理 ${pruned.length} 个孤儿布局` : '没有可清理的孤儿布局';
+      showToast(pruned.length > 0 ? `已清理 ${pruned.length} 个孤儿布局` : '没有可清理的孤儿布局', pruned.length ? 'success' : 'info');
     } catch (cause) {
       if (!isBackendMissing(cause)) {
-        notice = `清理失败：${cause instanceof Error ? cause.message : String(cause)}`;
+        showToast(`清理失败：${cause instanceof Error ? cause.message : String(cause)}`, 'error');
       }
     }
   }
@@ -204,7 +205,8 @@ function createBoard({ dbPath, noteId, markdown, api }: Props, refresh: () => vo
     }
     if (connectFrom === card.anchor) {
       // A section cannot link to itself: reject locally, the backend rejects too.
-      notice = '不能把卡片连到它自己';
+      showToast('不能把卡片连到它自己', 'warning');
+      notice = '点击一张卡片作为起点，再点另一张完成连线（Esc 取消）';
       connectFrom = null;
       return;
     }
@@ -218,7 +220,7 @@ function createBoard({ dbPath, noteId, markdown, api }: Props, refresh: () => vo
         edges = [...edges.filter((item) => !(item.from === edge.from && item.to === edge.to)), edge];
       } catch (cause) {
         if (!isBackendMissing(cause)) {
-          notice = `连线失败：${cause instanceof Error ? cause.message : String(cause)}`;
+          showToast(`连线失败：${cause instanceof Error ? cause.message : String(cause)}`, 'error');
         }
       }
     })().finally(refresh);

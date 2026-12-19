@@ -1,3 +1,4 @@
+import { showToast } from '../../components/toast';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,7 +54,10 @@ interface Harness {
 
 let cleanup: (() => void) | null = null;
 
+vi.mock('../../components/toast', () => ({ showToast: vi.fn() }));
+
 afterEach(() => {
+  vi.mocked(showToast).mockClear();
   cleanup?.();
   cleanup = null;
   document.body.innerHTML = '';
@@ -243,7 +247,7 @@ describe('TrashPanel permanent delete', () => {
     );
     click(buttons()[1]);
     await vi.waitFor(() => {
-      expect(text(h.target, '.trash-error')).toContain('磁盘错误');
+      expect(showToast).toHaveBeenCalledWith(expect.stringContaining('磁盘错误'), 'error');
     });
     expect(h.target.querySelectorAll('.trash-row')).toHaveLength(1);
     h.destroy();
@@ -410,10 +414,10 @@ describe('TrashPanel page', () => {
     });
     click(buttons()[1]);
     await vi.waitFor(() => {
-      expect(text(h.target, '.trash-error')).toContain('有 1 项未能恢复');
+      expect(showToast).toHaveBeenCalledWith(expect.stringContaining('有 1 项未能恢复'), 'error');
     });
-    expect(text(h.target, '.trash-error')).toContain('路线图');
-    expect(text(h.target, '.trash-error')).toContain('节点缺失');
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('路线图'), 'error');
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('节点缺失'), 'error');
     // 会议记录 succeeded and disappeared; 路线图 stays in the list.
     expect(Array.from(h.target.querySelectorAll('.trash-row strong')).map(e => e.textContent)).toEqual(['路线图']);
     expect(h.onrestore).toHaveBeenCalledTimes(1);
@@ -490,10 +494,10 @@ describe('TrashPanel page', () => {
     });
     click(buttons()[1]);
     await vi.waitFor(() => {
-      expect(text(h.target, '.trash-error')).toContain('有 1 项未能永久删除');
+      expect(showToast).toHaveBeenCalledWith(expect.stringContaining('有 1 项未能永久删除'), 'error');
     });
-    expect(text(h.target, '.trash-error')).toContain('路线图');
-    expect(text(h.target, '.trash-error')).toContain('文件被占用');
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('路线图'), 'error');
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('文件被占用'), 'error');
     expect(Array.from(h.target.querySelectorAll('.trash-row strong')).map(e => e.textContent)).toEqual(['路线图']);
   });
 

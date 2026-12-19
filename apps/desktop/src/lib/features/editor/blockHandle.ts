@@ -494,7 +494,6 @@ export function createBlockHandleController(
     '.editor-title-row',
     '.editor-meta-row',
     '.save-banner',
-    '.znote-notice',
     '.znote-large-doc',
     '.collab-reconnect',
     '.znote-find-bar',
