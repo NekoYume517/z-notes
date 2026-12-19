@@ -447,13 +447,29 @@ fn import_note_file(
     let (pairs, body) = split_frontmatter(&text);
 
     let title = pair_value(&pairs, "title").unwrap_or_else(|| fallback_title(path));
-    let node_type = pair_value(&pairs, "type").unwrap_or_else(|| "page".to_string());
+    // The app only knows two node kinds: `note` and `folder`. Every reader
+    // that opens or lists notes (`note::get_note`, `list_notes`, search, tags,
+    // the default-folder migration, the front-end tree) requires `type = 'note'`,
+    // so an imported Markdown file must never land as any other type. Only a
+    // folder's `_index.md` sidecar (written by export with `type: folder`)
+    // keeps `folder`; a missing type, the legacy `page` default (older exports
+    // and older importers wrote it), `note`, or any unknown value all become
+    // `note`. Otherwise the row shows up in the tree but opening it fails with
+    // `note <id> not found`.
+    let node_type = if pair_value(&pairs, "type")
+        .map(|value| value.trim().eq_ignore_ascii_case("folder"))
+        .unwrap_or(false)
+    {
+        "folder"
+    } else {
+        "note"
+    };
     let uid = pair_value(&pairs, "uid");
     let sort = pair_value(&pairs, "sort")
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or_else(|| sort_from_name(path));
 
-    let node_id = insert_node(state.conn, parent, &node_type, &title, sort, uid.as_deref())?;
+    let node_id = insert_node(state.conn, parent, node_type, &title, sort, uid.as_deref())?;
     state.stats.nodes += 1;
     state.stats.files += 1;
 

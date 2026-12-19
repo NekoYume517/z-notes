@@ -555,6 +555,30 @@ describe('ExplorerTree browse modes', () => {
     click(h.target.querySelector('[data-node="2"] .label')!);
     expect(h.spies.onselectnote).toHaveBeenCalledTimes(2);
   });
+
+  it('double-click only opens real notes; a non-folder row of another type never triggers onselectnote', () => {
+    const h = mount({
+      tree: [
+        entry(1, null, 'folder', '默认'),
+        entry(2, null, 'note', '正常笔记'),
+        entry(3, null, 'page', '旧类型行'),
+      ],
+    });
+    toggleMode(h.target);
+    // A legacy/unknown node type is rendered as a row, but get_note would
+    // reject it with `note <id> not found`; the row must not ask to open it.
+    dblclick(h.target.querySelector('[data-node="3"]')!);
+    expect(h.spies.onselectnote).not.toHaveBeenCalled();
+    // Real notes still open on double-click in file-manager mode.
+    dblclick(h.target.querySelector('[data-node="2"]')!);
+    expect(h.spies.onselectnote).toHaveBeenCalledTimes(1);
+    expect(h.spies.onselectnote).toHaveBeenCalledWith(2);
+    // Folders still enter on double-click.
+    dblclick(h.target.querySelector('[data-node="1"]')!);
+    expect(h.target.querySelector('[data-node="1"]')).toBeNull();
+    expect(h.target.querySelectorAll('.explorer-breadcrumb .crumb:not(.ghost)')[1]?.textContent).toBe('默认');
+    expect(h.spies.onselectnote).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('ExplorerTree blank and note-row context menus', () => {

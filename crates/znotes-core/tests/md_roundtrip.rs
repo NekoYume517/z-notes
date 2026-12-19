@@ -96,7 +96,7 @@ fn export_import_roundtrip_preserves_note_directories() {
     let mut note_ids: Vec<(String, i64)> = Vec::new();
     for (index, title) in TRICKY_TITLES.iter().enumerate() {
         let folder = insert_node(&conn, None, "folder", title, index as i64);
-        let child = insert_node(&conn, Some(folder), "page", "Child", 0);
+        let child = insert_node(&conn, Some(folder), "note", "Child", 0);
         insert_block(&conn, child, "![图](assets/pic.png)");
         let dir = note_directory(&conn, child, "notes").unwrap();
         note_ids.push((dir, child));
@@ -114,7 +114,7 @@ fn export_import_roundtrip_preserves_note_directories() {
     // child's title, then compare with the pre-export set.
     let mut after: Vec<String> = Vec::new();
     let mut stmt = imported
-        .prepare("SELECT id FROM nodes WHERE title = 'Child' AND type = 'page' AND deleted = 0")
+        .prepare("SELECT id FROM nodes WHERE title = 'Child' AND type = 'note' AND deleted = 0")
         .unwrap();
     let ids: Vec<i64> = stmt
         .query_map([], |row| row.get(0))

@@ -133,7 +133,10 @@ export default function ExplorerRow({
         if (directory) {
           e.preventDefault();
           if (folder) enterDirectory(node.id);
-          else onselectnote?.(node.id);
+          // Only real notes open in the editor: `get_note` rejects any other
+          // node type with `note <id> not found`, so an unknown/legacy row
+          // must not trigger a failing open.
+          else if (node.node_type === 'note') onselectnote?.(node.id);
           return;
         }
         e.preventDefault();

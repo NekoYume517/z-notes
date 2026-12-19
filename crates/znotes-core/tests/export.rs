@@ -103,17 +103,17 @@ fn weekly_uid_of(conn: &Connection, weekly: i64) -> String {
 ///
 /// ```text
 /// 项目/ (folder, sort 0)
-///   架构.md (page, sort 0, one block)
-///   周报.md (page, sort 1, two blocks, image, status + tags attrs, attachment)
-/// 欢迎.md (page, sort 1, one block)
+///   架构.md (note, sort 0, one block)
+///   周报.md (note, sort 1, two blocks, image, status + tags attrs, attachment)
+/// 欢迎.md (note, sort 1, one block)
 /// ```
 fn build_sample(conn: &Connection, asset_source: &Path, asset_size: i64) -> Sample {
     let folder = insert_node(conn, None, "folder", "项目", 0);
 
-    let arch = insert_node(conn, Some(folder), "page", "架构", 0);
+    let arch = insert_node(conn, Some(folder), "note", "架构", 0);
     insert_block(conn, arch, 0, "架构说明：三层结构。");
 
-    let weekly = insert_node(conn, Some(folder), "page", "周报", 1);
+    let weekly = insert_node(conn, Some(folder), "note", "周报", 1);
     insert_block(conn, weekly, 0, "第一周进展。");
     insert_block(conn, weekly, 1, "![架构图](assets/pic.png)");
     set_attr(conn, weekly, "status", "doing");
@@ -133,7 +133,7 @@ fn build_sample(conn: &Connection, asset_source: &Path, asset_size: i64) -> Samp
     )
     .unwrap();
 
-    let welcome = insert_node(conn, None, "page", "欢迎", 1);
+    let welcome = insert_node(conn, None, "note", "欢迎", 1);
     insert_block(conn, welcome, 0, "# 欢迎\n\n这是首页。");
 
     let weekly_uid = weekly_uid_of(conn, weekly);
@@ -319,7 +319,7 @@ fn export_writes_frontmatter_and_body() {
     let text = std::fs::read_to_string(dest.join("0000-项目").join("0001-周报.md")).unwrap();
     assert!(text.starts_with("---\n"), "frontmatter block first: {text}");
     assert!(text.contains("title: 周报"));
-    assert!(text.contains("type: page"));
+    assert!(text.contains("type: note"));
     assert!(text.contains(&format!("uid: {}", sample.weekly_uid)));
     assert!(text.contains("sort: 1"));
     assert!(text.contains("status: doing"));
@@ -380,9 +380,9 @@ fn import_rebuilds_node_tree() {
     // its `_index.md` sidecar rather than from the slugged directory name.
     let expected: BTreeMap<String, (String, i64)> = [
         ("项目".to_string(), ("folder".to_string(), 0)),
-        ("项目/架构".to_string(), ("page".to_string(), 0)),
-        ("项目/周报".to_string(), ("page".to_string(), 1)),
-        ("欢迎".to_string(), ("page".to_string(), 1)),
+        ("项目/架构".to_string(), ("note".to_string(), 0)),
+        ("项目/周报".to_string(), ("note".to_string(), 1)),
+        ("欢迎".to_string(), ("note".to_string(), 1)),
     ]
     .into_iter()
     .collect();
@@ -501,7 +501,7 @@ fn empty_folder_title_and_spaced_link_survive_export_import() {
     let folder = insert_node(&conn, None, "folder", "My Project (1)", 0);
     // No body, no attributes: the empty folder is the case that used to lose
     // its title.
-    let note = insert_node(&conn, Some(folder), "page", "Notes", 0);
+    let note = insert_node(&conn, Some(folder), "note", "Notes", 0);
     let body = "见 [季度 报告](<assets/季度 报告.pdf>) 与 [x](<my file.md>)。";
     insert_block(&conn, note, 0, body);
 
@@ -555,7 +555,7 @@ fn file_vault() -> (tempfile::TempDir, Connection) {
 #[test]
 fn export_rejects_destination_inside_notes_dir() {
     let (vault, conn) = file_vault();
-    insert_node(&conn, None, "page", "note", 0);
+    insert_node(&conn, None, "note", "note", 0);
 
     let dest = vault.path().join("notes").join("out");
     let err = validate_export_destination(&conn, &dest).unwrap_err();
@@ -569,7 +569,7 @@ fn export_rejects_destination_inside_notes_dir() {
 #[test]
 fn export_rejects_destination_inside_znotes_dir() {
     let (vault, conn) = file_vault();
-    insert_node(&conn, None, "page", "note", 0);
+    insert_node(&conn, None, "note", "note", 0);
 
     let dest = vault.path().join(".znotes").join("out");
     let err = validate_export_destination(&conn, &dest).unwrap_err();
@@ -582,7 +582,7 @@ fn export_rejects_destination_inside_znotes_dir() {
 #[test]
 fn export_allows_destination_outside_vault() {
     let (vault, conn) = file_vault();
-    insert_node(&conn, None, "page", "note", 0);
+    insert_node(&conn, None, "note", "note", 0);
 
     let outside = tempdir().unwrap();
     let dest = outside.path().join("out");
@@ -675,7 +675,7 @@ fn export_node_rejects_a_missing_or_deleted_node() {
 #[test]
 fn export_node_direct_mode_writes_into_the_destination() {
     let conn = mem_db();
-    let note = insert_node(&conn, None, "page", "欢迎", 1);
+    let note = insert_node(&conn, None, "note", "欢迎", 1);
     insert_block(&conn, note, 0, "正文");
     let dest = tempdir().unwrap();
     let (stats, out_dir) = export_node_with_cancel(&conn, note, dest.path(), ExportMode::Direct, |_, _| true).unwrap();

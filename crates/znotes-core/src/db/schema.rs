@@ -46,6 +46,13 @@
 //! the semantic-relatedness experiment. The table persists even while the
 //! graph view is not shipped, so vaults opened by such a build remain readable
 //! by this version (and the cache is ready if the feature returns).
+//!
+//! Migration 9 ([`SCHEMA_V9`]) repairs legacy rows stored with the obsolete
+//! `type = 'page'`: older importers and older exports defaulted Markdown notes
+//! to `page`, but the app only reads notes as `type = 'note'`, so those rows
+//! appeared in the tree yet could not be opened, listed or searched. The
+//! migration rewrites only `page` rows to `note`; `folder` and any other type
+//! are left untouched.
 
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -465,6 +472,22 @@ CREATE TABLE IF NOT EXISTS note_embeddings (
     updated_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS idx_note_embeddings_model ON note_embeddings(model);
+"#;
+
+/// Normalise legacy `page` nodes to `note` (migration version 9).
+///
+/// The app's node model only has `note` (document) and `folder` (directory).
+/// Early builds' importer / exporter defaulted Markdown notes to `page`; such
+/// rows still render in the tree but every note reader (`note::get_note`,
+/// `list_notes`, search, tags, the default-folder adoption) filters on
+/// `type = 'note'`, so opening one fails with `note <id> not found` and it
+/// disappears from the home list and search. This migration is a single
+/// idempotent data fix: rewrite every `page` row to `note`. Folders and any
+/// other type are not touched. It runs before `adopt_root_notes` on vault open,
+/// so legacy root-level `page` rows become ordinary notes and are then adopted
+/// into the `默认` folder.
+pub const SCHEMA_V9: &str = r#"
+UPDATE nodes SET type = 'note' WHERE type = 'page';
 "#;
 
 /// A node in the page tree.

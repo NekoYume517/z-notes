@@ -419,3 +419,87 @@ fn transaction_helper_rolls_back_on_error() {
         .unwrap();
     assert_eq!(count, 0, "failed transaction must roll back");
 }
+
+fn node_type_of(conn: &Connection, id: i64) -> String {
+    conn.query_row("SELECT type FROM nodes WHERE id = ?1", [id], |row| row.get(0))
+        .unwrap()
+}
+
+fn parent_of(conn: &Connection, id: i64) -> Option<i64> {
+    conn.query_row("SELECT parent_id FROM nodes WHERE id = ?1", [id], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn migration_9_rewrites_legacy_page_nodes_to_note_and_is_idempotent() {
+    // Simulate a vault written by an older build: reset the ledger to version 8
+    // and store legacy `page` rows, a folder and an already-correct note.
+    let (_dir, mut conn) = temp_db();
+    conn.execute("DELETE FROM schema_version WHERE version >= 9", [])
+        .unwrap();
+    assert_eq!(migrate::current_version(&conn).unwrap(), 8);
+
+    let page_id = insert_node(&conn, None, "page", "旧版导入笔记", 0);
+    let page_block = insert_block(&conn, page_id, None, "paragraph", 0, "正文");
+    let folder_id = insert_node(&conn, None, "folder", "默认", 1);
+    let note_id = insert_node(&conn, Some(folder_id), "note", "正常笔记", 0);
+    // Any other type (not `page`) must be left untouched.
+    let other_id = insert_node(&conn, Some(folder_id), "canvas", "其他类型", 1);
+
+    // Before migration the legacy row cannot be opened as a note.
+    assert!(matches!(
+        znotes_core::note::get_note(&conn, page_id),
+        Err(znotes_core::tree::TreeError::NotFound(_))
+    ));
+
+    // Opening the vault runs `migrate`, which applies migration 9.
+    let version = migrate::migrate(&mut conn).unwrap();
+    assert_eq!(version, LATEST_VERSION);
+    assert!(LATEST_VERSION >= 9);
+
+    assert_eq!(node_type_of(&conn, page_id), "note", "legacy page rows become notes");
+    assert_eq!(node_type_of(&conn, folder_id), "folder", "folders are untouched");
+    assert_eq!(node_type_of(&conn, note_id), "note");
+    assert_eq!(node_type_of(&conn, other_id), "canvas", "unrelated types are untouched");
+
+    // The repaired row is now readable as a note (this was `note <id> not found`).
+    let repaired = znotes_core::note::get_note(&conn, page_id).unwrap();
+    assert_eq!(repaired.node.node_type, "note");
+    assert_eq!(repaired.node.title, "旧版导入笔记");
+    assert_eq!(repaired.blocks.len(), 1);
+    assert_eq!(repaired.blocks[0].id, page_block);
+
+    // The root-level page row now has type `note`, so the vault-open adoption
+    // (`adopt_root_notes`, run right after migrations) moves it into `默认`.
+    let moved = znotes_core::default_folder::adopt_root_notes(&conn).unwrap();
+    assert_eq!(moved, 1, "the repaired root note is adopted into 默认");
+    let default_folder = znotes_core::default_folder::find_default_folder(&conn)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent_of(&conn, page_id), Some(default_folder.id));
+    let listed = znotes_core::note::list_notes(
+        &conn,
+        &znotes_core::note::NoteQuery {
+            sort: znotes_core::note::NoteSort::Updated,
+            desc: true,
+            limit: 50,
+            cursor: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        listed.notes.iter().any(|n| n.id == page_id),
+        "the repaired note appears in the note list"
+    );
+
+    // Idempotent: running the migration again changes nothing and adds no ledger row.
+    assert_eq!(migrate::migrate(&mut conn).unwrap(), LATEST_VERSION);
+    let ledger: i64 = conn
+        .query_row("SELECT COUNT(*) FROM schema_version WHERE version = 9", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(ledger, 1);
+    assert_eq!(node_type_of(&conn, page_id), "note");
+    assert_eq!(parent_of(&conn, page_id), Some(default_folder.id));
+}
