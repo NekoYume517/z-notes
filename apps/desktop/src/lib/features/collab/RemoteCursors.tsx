@@ -1,42 +1,483 @@
-import type { CSSProperties } from 'react';
+/**
+ * Remote collaborator overlay: coloured caret, name label and selection
+ * highlight for every online peer (plus the text-only presence rail).
+ *
+ * * A non-empty remote selection is drawn as one translucent rectangle per
+ *   line box (`.remote-cursor-selection`), tinted with the peer's colour.
+ * * The caret glides between positions with WAAPI, reusing the local typing
+ *   caret's curve and distance-based duration. Rapid updates cancel the old
+ *   animation and continue from the caret's currently drawn point.
+ * * Names travel with the caret; a peer leaving (or a selection collapsing)
+ *   fades out instead of snapping away, and a new selection fades in
+ *   (120–160 ms).
+ * * `prefers-reduced-motion: reduce` skips WAAPI and lands statically; without
+ *   geometry (jsdom) nothing is placed and nothing throws.
+ */
+import { useEffect, useLayoutEffect, useReducer, useRef, type CSSProperties } from 'react';
 import './RemoteCursors.css';
 import type { Presence } from './collabModel';
 import { presenceSummary } from './collabModel';
+import { FIND_EASE, findEase, interpolateCaretPoint } from '../editor/findMotion';
+import {
+  TYPE_CARET_EASE,
+  typeCaretDuration,
+  typeCaretKeyframes,
+} from '../editor/typeMotion';
+import { motionPrefersReduced } from '../editor/structuralMotion';
 
 interface Point {
   left: number;
   top: number;
+  /** Caret line height; optional for legacy `{left, top}` callers. */
+  height?: number;
+}
+
+/** One line-box of a remote selection, relative to the editor root. */
+export interface RemoteRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Caret + selection geometry resolved for one collaborator. */
+export interface RemotePosition {
+  caret: { left: number; top: number; height?: number } | null;
+  selection?: readonly RemoteRect[];
+}
+
+interface CaretPoint {
+  left: number;
+  top: number;
+  height: number;
+}
+
+interface PeerView {
+  item: Presence;
+  caret: CaretPoint | null;
+  selection: readonly RemoteRect[];
 }
 
 interface Props {
   presence: readonly Presence[];
-  /** Resolve a collaborator to viewport/container coordinates, or `null`. */
-  positions?: (presence: Presence) => Point | null;
+  /**
+   * Resolve a collaborator to editor-root coordinates: either the full
+   * `{ caret, selection }` geometry or a legacy `{ left, top }` caret point.
+   */
+  positions?: (presence: Presence) => Point | RemotePosition | null;
 }
-export default function RemoteCursors({ presence, positions }: Props) {
-  const participants = presence.map((item) => ({ item, point: positions?.(item) }));
-  const rail = participants.filter((p) => !p.point);
+
+export const REMOTE_CARET_FADE_IN_MS = 140;
+export const REMOTE_CARET_FADE_OUT_MS = 120;
+export const REMOTE_SELECTION_FADE_MS = 140;
+export const REMOTE_SELECTION_FADE_OUT_MS = 120;
+
+const LEGACY_CARET_HEIGHT = 22;
+const EPSILON = 0.5;
+
+function isGeometry(value: Point | RemotePosition | null): value is RemotePosition {
+  return !!value && typeof value === 'object' && 'caret' in value;
+}
+
+function toPeerView(item: Presence, value: Point | RemotePosition | null): PeerView | null {
+  if (!value) return null;
+  if (isGeometry(value)) {
+    const caret = value.caret;
+    return {
+      item,
+      caret: caret
+        ? {
+            left: caret.left,
+            top: caret.top,
+            height: caret.height && caret.height > 0 ? caret.height : LEGACY_CARET_HEIGHT,
+          }
+        : null,
+      selection: Array.isArray(value.selection) ? value.selection : [],
+    };
+  }
+  return {
+    item,
+    caret: {
+      left: value.left,
+      top: value.top,
+      height: value.height && value.height > 0 ? value.height : LEGACY_CARET_HEIGHT,
+    },
+    selection: [],
+  };
+}
+
+interface AnimationLike {
+  cancel?: () => void;
+}
+
+interface Flight {
+  start: CaretPoint;
+  end: CaretPoint;
+  startedAt: number;
+  duration: number;
+}
+
+interface CaretMotion {
+  point: CaretPoint;
+  flight: Flight | null;
+  animation: AnimationLike | null;
+}
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function reduced(): boolean {
+  return motionPrefersReduced();
+}
+
+function playAnimate(
+  el: Element | null | undefined,
+  keyframes: Keyframe[],
+  options: KeyframeAnimationOptions,
+): AnimationLike | null {
+  if (!el || reduced()) return null;
+  const animate = (el as HTMLElement).animate;
+  if (typeof animate !== 'function') return null;
+  try {
+    return animate.call(el as HTMLElement, keyframes, options) as unknown as AnimationLike;
+  } catch {
+    return null;
+  }
+}
+
+function samePoint(a: CaretPoint, b: CaretPoint): boolean {
   return (
-    <div className="remote-cursors" aria-live="polite">
-      {participants.map(
-        ({ item, point }) =>
-          point && (
-            <span
-              className="cursor"
-              key={item.clientId}
-              data-client-id={item.clientId}
-              style={{ left: point.left, top: point.top, '--cursor-color': item.color } as CSSProperties}
-            >
-              <span className="caret" aria-hidden="true" />
-              <span className="name">{item.displayName || '用户 ' + item.clientId}</span>
-            </span>
-          ),
-      )}
+    Math.abs(a.left - b.left) < EPSILON &&
+    Math.abs(a.top - b.top) < EPSILON &&
+    Math.abs(a.height - b.height) < EPSILON
+  );
+}
+
+function rectSignature(rect: RemoteRect): string {
+  return `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)}`;
+}
+
+interface SelectionRectProps {
+  rect: RemoteRect;
+  color: string;
+  /** `true` for a rect kept briefly after the selection collapsed. */
+  ghost?: boolean;
+  index: number;
+  clientId: number;
+}
+
+function SelectionRect({ rect, color, ghost, index, clientId }: SelectionRectProps) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const signature = rectSignature(rect);
+  useEffect(() => {
+    if (ghost) return;
+    const el = ref.current;
+    playAnimate(
+      el,
+      [{ opacity: 0 }, { opacity: 1 }],
+      { duration: REMOTE_SELECTION_FADE_MS, easing: TYPE_CARET_EASE, fill: 'both' },
+    );
+    // A geometry change restarts the soft fade on the same line element.
+  }, [signature, ghost]);
+  return (
+    <div
+      ref={ref}
+      className={'remote-cursor-selection' + (ghost ? ' leaving' : '')}
+      data-client-id={clientId}
+      data-line={index}
+      aria-hidden="true"
+      style={
+        {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+          '--cursor-color': color,
+        } as CSSProperties
+      }
+    />
+  );
+}
+
+export default function RemoteCursors({ presence, positions }: Props) {
+  const [, forceRender] = useReducer((n: number) => n + 1, 0);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  /** Drawn caret point / running flight per live client id. */
+  const motionRef = useRef<Map<number, CaretMotion>>(new Map());
+  /** Last live view per client id (kept while fading out). */
+  const lastViewsRef = useRef<Map<number, PeerView>>(new Map());
+  /** Peers that just left: rendered while their fade-out runs. */
+  const leavingRef = useRef<Map<number, PeerView>>(new Map());
+  /** Live peers whose selection just collapsed: rects fading out. */
+  const selectionGhostsRef = useRef<Map<number, readonly RemoteRect[]>>(new Map());
+  /** Last live selection per client id, for change detection. */
+  const selectionRef = useRef<Map<number, readonly RemoteRect[]>>(new Map());
+  /** Running fade-out animations for peers / collapsed selections. */
+  const fadeAnimsRef = useRef<Map<string, AnimationLike>>(new Map());
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const reducedMotion = reduced();
+
+  // Resolve the live peers for this render.
+  const views: PeerView[] = [];
+  for (const item of presence) {
+    const view = toPeerView(item, positions?.(item) ?? null);
+    if (view) views.push(view);
+  }
+  const liveIds = new Set(views.map((view) => view.item.clientId));
+
+  // Derive the retention state synchronously so a disappearing peer (or
+  // selection) stays on screen on the very render that drops it, letting the
+  // layout effect below animate it out before removal.
+  if (!reducedMotion) {
+    for (const view of views) leavingRef.current.delete(view.item.clientId);
+    for (const [id, view] of lastViewsRef.current) {
+      if (!liveIds.has(id)) leavingRef.current.set(id, view);
+    }
+  } else {
+    leavingRef.current.clear();
+    selectionGhostsRef.current.clear();
+  }
+  for (const view of views) {
+    const id = view.item.clientId;
+    const previous = selectionRef.current.get(id);
+    if (!reducedMotion && previous && previous.length > 0 && view.selection.length === 0) {
+      selectionGhostsRef.current.set(id, previous);
+    } else if (view.selection.length > 0) {
+      selectionGhostsRef.current.delete(id);
+    }
+    selectionRef.current.set(id, view.selection);
+    lastViewsRef.current.set(id, view);
+  }
+  for (const id of [...selectionGhostsRef.current.keys()]) {
+    if (!liveIds.has(id)) selectionGhostsRef.current.delete(id);
+  }
+
+  // Render live peers first, then retained leaving peers.
+  const rendered: PeerView[] = [...views];
+  for (const [id, view] of leavingRef.current) {
+    if (!liveIds.has(id)) rendered.push(view);
+  }
+
+  const schedule = (key: string, delay: number, run: () => void): void => {
+    if (timersRef.current.has(key)) return;
+    const timer = setTimeout(() => {
+      timersRef.current.delete(key);
+      run();
+    }, delay);
+    timersRef.current.set(key, timer);
+  };
+
+  useEffect(() => {
+    for (const id of [...lastViewsRef.current.keys()]) {
+      if (!liveIds.has(id)) lastViewsRef.current.delete(id);
+    }
+    for (const id of [...selectionRef.current.keys()]) {
+      if (!liveIds.has(id)) selectionRef.current.delete(id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presence, positions]);
+
+  useEffect(
+    () => () => {
+      for (const timer of timersRef.current.values()) clearTimeout(timer);
+      timersRef.current.clear();
+      for (const animation of fadeAnimsRef.current.values()) animation.cancel?.();
+      fadeAnimsRef.current.clear();
+      for (const motion of motionRef.current.values()) motion.animation?.cancel?.();
+      motionRef.current.clear();
+    },
+    [],
+  );
+
+  // After each commit: glide carets, fade in/out peers and selections.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+
+    // 1. Live carets.
+    for (const view of views) {
+      const id = view.item.clientId;
+      const point = view.caret;
+      if (!point) {
+        motionRef.current.delete(id);
+        continue;
+      }
+      const el = root.querySelector<HTMLElement>(`.cursor[data-client-id="${id}"]`);
+      const motion = motionRef.current.get(id) ?? null;
+      if (!motion) {
+        // First appearance: fade in on the spot, no flight across the page.
+        playAnimate(
+          el,
+          [
+            { opacity: 0, transform: 'scaleY(0.85)' },
+            { opacity: 1, transform: 'scaleY(1)' },
+          ],
+          { duration: REMOTE_CARET_FADE_IN_MS, easing: TYPE_CARET_EASE, fill: 'both' },
+        );
+        motionRef.current.set(id, { point, flight: null, animation: null });
+        continue;
+      }
+      // Where the caret is drawn right now (mid-flight aware).
+      let drawn = motion.point;
+      if (motion.flight && !reducedMotion) {
+        const elapsed = Math.max(0, nowMs() - motion.flight.startedAt);
+        const progress =
+          motion.flight.duration > 0 ? Math.min(1, elapsed / motion.flight.duration) : 1;
+        drawn = interpolateCaretPoint(
+          motion.flight.start,
+          motion.flight.end,
+          findEase(progress),
+        );
+      }
+      if (motion.flight && samePoint(motion.flight.end, point)) continue;
+      if (!motion.flight && samePoint(motion.point, point)) continue;
+      motion.animation?.cancel?.();
+      const dx = drawn.left - point.left;
+      const dy = drawn.top - point.top;
+      const heightChanged = Math.abs(drawn.height - point.height) >= EPSILON;
+      if (Math.abs(dx) < EPSILON && Math.abs(dy) < EPSILON && !heightChanged) {
+        motionRef.current.set(id, { point, flight: null, animation: null });
+        continue;
+      }
+      const distance = Math.hypot(dx, dy);
+      const duration = typeCaretDuration(distance);
+      const animation = playAnimate(el, typeCaretKeyframes(drawn, point), {
+        duration,
+        easing: TYPE_CARET_EASE,
+        fill: 'both',
+      });
+      motionRef.current.set(id, {
+        point,
+        flight: animation
+          ? { start: drawn, end: point, startedAt: nowMs(), duration }
+          : null,
+        animation,
+      });
+    }
+    for (const id of [...motionRef.current.keys()]) {
+      if (!liveIds.has(id)) {
+        motionRef.current.get(id)?.animation?.cancel?.();
+        motionRef.current.delete(id);
+      }
+    }
+
+    // A peer that came back mid-fade cancels its fade-out and is drawn fully.
+    for (const [key, animation] of [...fadeAnimsRef.current]) {
+      if (key.startsWith('peer-') && liveIds.has(Number(key.slice(5)))) {
+        animation.cancel?.();
+        fadeAnimsRef.current.delete(key);
+      }
+    }
+
+    // 2. Leaving peers fade out as a group, then unmount.
+    for (const [id, view] of [...leavingRef.current]) {
+      if (liveIds.has(id)) {
+        leavingRef.current.delete(id);
+        continue;
+      }
+      const key = `peer-${id}`;
+      if (reducedMotion) {
+        leavingRef.current.delete(id);
+        continue;
+      }
+      if (timersRef.current.has(key)) continue;
+      const group = root.querySelector<HTMLElement>(`.remote-peer[data-peer-id="${id}"]`);
+      const animation = playAnimate(group, [{ opacity: 1 }, { opacity: 0 }], {
+        duration: REMOTE_CARET_FADE_OUT_MS,
+        easing: FIND_EASE,
+        fill: 'both',
+      });
+      if (animation) fadeAnimsRef.current.set(key, animation);
+      schedule(key, REMOTE_CARET_FADE_OUT_MS, () => {
+        fadeAnimsRef.current.delete(key);
+        leavingRef.current.delete(id);
+        forceRender();
+      });
+      void view;
+    }
+
+    // 3. Collapsed selections fade out, then unmount.
+    for (const [id, rects] of [...selectionGhostsRef.current]) {
+      if (!liveIds.has(id)) {
+        selectionGhostsRef.current.delete(id);
+        continue;
+      }
+      const key = `selection-${id}`;
+      if (reducedMotion) {
+        selectionGhostsRef.current.delete(id);
+        continue;
+      }
+      if (timersRef.current.has(key)) continue;
+      const layer = root.querySelector<HTMLElement>(
+        `.remote-peer[data-peer-id="${id}"] .remote-cursor-selection.leaving`,
+      );
+      const animation = playAnimate(layer, [{ opacity: 1 }, { opacity: 0 }], {
+        duration: REMOTE_SELECTION_FADE_OUT_MS,
+        easing: FIND_EASE,
+        fill: 'both',
+      });
+      if (animation) fadeAnimsRef.current.set(key, animation);
+      schedule(key, REMOTE_SELECTION_FADE_OUT_MS, () => {
+        fadeAnimsRef.current.delete(key);
+        selectionGhostsRef.current.delete(id);
+        forceRender();
+      });
+      void rects;
+    }
+  });
+
+  const rail = presence.filter((item) => !positions || !toPeerView(item, positions(item) ?? null));
+  return (
+    <div className="remote-cursors" aria-live="polite" ref={rootRef}>
+      {rendered.map(({ item, caret, selection }) => {
+        const id = item.clientId;
+        const color = item.color;
+        const style = { '--cursor-color': color } as CSSProperties;
+        const ghosts = selectionGhostsRef.current.get(id) ?? [];
+        const leavingPeer = !liveIds.has(id);
+        return (
+          <div
+            className={'remote-peer' + (leavingPeer ? ' leaving' : '')}
+            key={id}
+            data-peer-id={id}
+            style={style}
+          >
+            {(leavingPeer ? selection : [...selection, ...ghosts]).map((rect, index) => (
+              <SelectionRect
+                key={(index >= selection.length && !leavingPeer ? 'g' : 'l') + index}
+                rect={rect}
+                color={color}
+                index={index}
+                clientId={id}
+                ghost={!leavingPeer && index >= selection.length}
+              />
+            ))}
+            {caret && (
+              <span
+                className="cursor"
+                data-client-id={id}
+                style={
+                  {
+                    left: caret.left,
+                    top: caret.top,
+                    height: caret.height,
+                    '--cursor-color': color,
+                  } as CSSProperties
+                }
+              >
+                <span className="caret" aria-hidden="true" />
+                <span className="name">{item.displayName || '用户 ' + id}</span>
+              </span>
+            )}
+          </div>
+        );
+      })}
       <div className="presence-rail" role="status">
         <span className="summary">{presenceSummary(presence)}</span>
         {!!rail.length && (
           <ul className="rail-list">
-            {rail.map(({ item }) => (
+            {rail.map((item) => (
               <li
                 className="rail-item"
                 key={item.clientId}

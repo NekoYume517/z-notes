@@ -8,7 +8,7 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 export const commands = {
 	/**
 	 * Returns a structured pong and increments the in-memory ping counter.
-	 * 
+	 *
 	 * `name` defaults to `world`; a blank name is rejected with
 	 * [`ErrorCode::InvalidQuery`] so the unified error path can be exercised.
 	 */
@@ -17,7 +17,7 @@ export const commands = {
 	listTree: (dbPath: string, options?: InvokeOptions) => typedError<TreeEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_tree", { dbPath }, options)),
 	/**
 	 * Create a node under `parent_id` (`None` for a root) and return it.
-	 * 
+	 *
 	 * Notes cannot live at the root, so a note created without a parent is routed
 	 * to the vault's root `默认` folder.
 	 */
@@ -28,7 +28,7 @@ export const commands = {
 	setNodeCreatedAt: (dbPath: string, id: number, createdAt: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("set_node_created_at", { dbPath, id, createdAt }, options)),
 	/**
 	 * Move a node under a new parent (`None` for the root) and return it.
-	 * 
+	 *
 	 * Notes cannot be moved to the root level; folder moves to the root are fine.
 	 */
 	moveNode: (dbPath: string, id: number, newParentId: number | null, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("move_node", { dbPath, id, newParentId }, options)),
@@ -36,7 +36,7 @@ export const commands = {
 	reorderNode: (dbPath: string, id: number, newSort: number, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("reorder_node", { dbPath, id, newSort }, options)),
 	/**
 	 * Move a node and its whole subtree into the trash (soft delete).
-	 * 
+	 *
 	 * Returns whether the node was moved there; `false` means it did not exist or
 	 * was already trashed. Nothing is destroyed: `list_trash` shows the item and
 	 * `restore_trash` brings it back.
@@ -46,7 +46,7 @@ export const commands = {
 	getNoteType: (dbPath: string, id: number, options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("get_note_type", { dbPath, id }, options)),
 	/**
 	 * Switch a note's sub-type, migrating its blocks and returning the result.
-	 * 
+	 *
 	 * A lossy switch (for example task → board grouping tasks by status) succeeds
 	 * and reports the warning(s); the UI asks for confirmation before calling this
 	 * when its local rules say the switch is lossy. The whiteboard guard is
@@ -56,14 +56,14 @@ export const commands = {
 	setNoteType: (dbPath: string, id: number, noteType: string, options?: InvokeOptions) => typedError<SetNoteTypeResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("set_note_type", { dbPath, id, noteType }, options)),
 	/**
 	 * Create a note under `parent_id` and return it.
-	 * 
+	 *
 	 * Notes cannot live at the root: a `None` parent is routed to the vault's
 	 * root `默认` folder (created when missing).
 	 */
 	createNote: (dbPath: string, parentId: number | null, title: string, content: string | null, noteType: string | null, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("create_note", { dbPath, parentId, title, content, noteType }, options)),
 	/**
 	 * Read a note together with its blocks.
-	 * 
+	 *
 	 * Before reading, the note's attachment rows are linked to their blobs
 	 * (backfilling legacy rows from disk), missing cache files are rebuilt, stale
 	 * hrefs are rewritten and legacy HEIC/HEIF files are converted to JPEG
@@ -74,7 +74,7 @@ export const commands = {
 	getNote: (dbPath: string, id: number, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("get_note", { dbPath, id }, options)),
 	/**
 	 * Replace a note's whole block set and return the stored note.
-	 * 
+	 *
 	 * The replace runs in one transaction: on any error the previous body is left
 	 * untouched. `sort` defaults to the array position, `props` to `{}`; an input
 	 * `uid` is kept so wiki links survive the save. The node's `updated_at` is
@@ -87,28 +87,28 @@ export const commands = {
 	listNotes: (dbPath: string, page: ListNotesInputDto_Deserialize, options?: InvokeOptions) => typedError<NotePageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes", { dbPath, page }, options)),
 	/**
 	 * The vault-relative base directory of a note's attachment hrefs.
-	 * 
+	 *
 	 * Since attachments are stored in the database and materialized into a cache,
 	 * this is `.znotes/cache/attachments/<id>` — independent of the note's
 	 * position or title. The editor resolves `assets/x.png` against it, and
 	 * [`znotes_core::attachments::materialize_note_attachments`] (run by
 	 * [`get_note`]) guarantees the file exists there before the note is shown.
 	 * The cache can be deleted at any time; opening the note rebuilds it.
-	 * 
+	 *
 	 * Export no longer depends on this directory: it writes each attachment next
 	 * to the exported note from the `blobs` table.
 	 */
 	noteDirectory: (dbPath: string, id: number, options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("note_directory", { dbPath, id }, options)),
 	/**
 	 * Create a note from `text` in the vault's capture/inbox folder.
-	 * 
+	 *
 	 * **One capture = one note.** A quick capture is a discrete thought the user
 	 * wants filed immediately, so it becomes its own note (title = the first line,
 	 * body = the whole text) rather than being appended to that day's daily note:
 	 * appending would make every capture lose its own title and would silently
 	 * interleave unrelated thoughts. The daily note stays a separate, explicit
 	 * action ([`open_daily_note`]).
-	 * 
+	 *
 	 * `db_path` is the index database; the capture page passes an empty string and
 	 * the command falls back to the vault currently open in [`AppState`], so it
 	 * never opens the wrong (default) vault in a second window.
@@ -116,7 +116,7 @@ export const commands = {
 	captureNote: (text: string, dbPath: string, options?: InvokeOptions) => typedError<NoteDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("capture_note", { text, dbPath }, options)),
 	/**
 	 * Find-or-create the daily note for `date` (`YYYY-MM-DD`) and return its id.
-	 * 
+	 *
 	 * The note is placed in the capture/inbox folder and reused when it already
 	 * exists, so opening the same day repeatedly never duplicates it.
 	 */
@@ -127,7 +127,7 @@ export const commands = {
 	listNotesPage: (dbPath: string, page: ListNotesPageInputDto_Deserialize, options?: InvokeOptions) => typedError<NoteListPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_notes_page", { dbPath, page }, options)),
 	/**
 	 * List every resolved note-to-note link in the vault in one query.
-	 * 
+	 *
 	 * The graph view needs the whole link set; calling [`list_backlinks`] once per
 	 * note would cost one `open_db` (PRAGMA + migration check) per note and block
 	 * the main thread for tens of seconds on a 10k-note vault.
@@ -148,13 +148,13 @@ export const commands = {
 	completeLinks: (dbPath: string, query: string, limit: number, options?: InvokeOptions) => typedError<LinkCompletionDto[], AppError_Serialize>(__TAURI_INVOKE("complete_links", { dbPath, query, limit }, options)),
 	/**
 	 * Repair links that still spell `old_title` after a note was renamed.
-	 * 
+	 *
 	 * Returns the number of link rows rewritten.
 	 */
 	retargetLinks: (dbPath: string, noteId: number, oldTitle: string, options?: InvokeOptions) => typedError<number, AppError_Serialize>(__TAURI_INVOKE("retarget_links", { dbPath, noteId, oldTitle }, options)),
 	/**
 	 * Resolve an `![[…]]` embed target for the note that contains it.
-	 * 
+	 *
 	 * Accepts either the full raw `![[…]]` text or the bare target; resolves a
 	 * live note (excerpt, `#Heading` section or `^block` paragraph) or one of the
 	 * source note's attachments, else `missing`.
@@ -179,7 +179,7 @@ export const commands = {
 	createAttribute: (dbPath: string, name: string, attrType: string, options: string[], _options?: InvokeOptions) => typedError<AttributeDto, AppError_Serialize>(__TAURI_INVOKE("create_attribute", { dbPath, name, attrType, options }, _options)),
 	/**
 	 * Assign (or clear) a value on a note's node.
-	 * 
+	 *
 	 * `None` or a blank string clears the value; the core validates the value
 	 * against the definition's type and options and returns `INVALID_QUERY` with
 	 * the reason when it does not fit.
@@ -187,7 +187,7 @@ export const commands = {
 	setAttributeValue: (dbPath: string, nodeId: number, attributeId: number, value: string | null, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("set_attribute_value", { dbPath, nodeId, attributeId, value }, options)),
 	/**
 	 * Every attribute definition with the value it holds on `note_id`.
-	 * 
+	 *
 	 * Definitions not set on the note come back with `value: None`, so the
 	 * metadata panel can list them as "add property" candidates and show the
 	 * assigned ones in one call.
@@ -205,7 +205,7 @@ export const commands = {
 	removeWhiteboardEdge: (dbPath: string, noteId: number, fromAnchor: string, toAnchor: string, options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("remove_whiteboard_edge", { dbPath, noteId, fromAnchor, toAnchor }, options)),
 	/**
 	 * Drop every stored card whose section no longer exists (explicit cleanup).
-	 * 
+	 *
 	 * Returns the pruned anchor keys. `whiteboard_layout` keeps orphans otherwise
 	 * so a returning section restores its card.
 	 */
@@ -229,7 +229,7 @@ export const commands = {
 	listNoteTags: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<string[], AppError_Serialize>(__TAURI_INVOKE("list_note_tags", { dbPath, noteId }, options)),
 	/**
 	 * Intersect a tag selection with a folder subtree and return matching note ids.
-	 * 
+	 *
 	 * `node_id` limits the search to that node's subtree; omit it to search the
 	 * whole vault. A selected tag also matches its descendants. `mode` combines
 	 * multiple selected tags: `"all"` (default) requires every tag (AND), `"any"`
@@ -238,10 +238,10 @@ export const commands = {
 	crossFilterTags: (dbPath: string, tags: string[], nodeId: number | null, mode: string | null, options?: InvokeOptions) => typedError<number[], AppError_Serialize>(__TAURI_INVOKE("cross_filter_tags", { dbPath, tags, nodeId, mode }, options)),
 	/**
 	 * Export the whole tree to `dest` as Markdown + `assets/`.
-	 * 
+	 *
 	 * `dest` must be a directory path; zip archives are not supported by this
 	 * build (no zip dependency), so a `.zip` destination is rejected up front.
-	 * 
+	 *
 	 * The walk runs on a blocking worker thread (`spawn_blocking`), never on the
 	 * UI/event-loop thread, so the window stays responsive and [`cancel_transfer`]
 	 * can reach the running flag mid-transfer.
@@ -249,7 +249,7 @@ export const commands = {
 	exportTreeZipOrDir: (dbPath: string, dest: string, options?: InvokeOptions) => typedError<ExportStatsDto, AppError_Serialize>(__TAURI_INVOKE("export_tree_zip_or_dir", { dbPath, dest }, options)),
 	/**
 	 * Import a Markdown directory into the tree.
-	 * 
+	 *
 	 * Like [`export_tree_zip_or_dir`], the traversal runs on a blocking worker so a
 	 * long import neither freezes the window nor defers cancellation.
 	 */
@@ -258,7 +258,7 @@ export const commands = {
 	cancelTransfer: (options?: InvokeOptions) => typedError<boolean, AppError_Serialize>(__TAURI_INVOKE("cancel_transfer", undefined, options)),
 	/**
 	 * Import a folder, Markdown file(s) or a Docmost export *into* a folder.
-	 * 
+	 *
 	 * `parent_id` is the destination folder (`None` = the vault's root level,
 	 * where root notes are then adopted into the `默认` folder); `files` carries
 	 * one or more chosen `.md` file paths. When both `files` and `src` are given
@@ -293,7 +293,7 @@ export const commands = {
 	exportLibraryInto: (dbPath: string, dest: string, options?: InvokeOptions) => typedError<ExportOutcomeDto, AppError_Serialize>(__TAURI_INVOKE("export_library_into", { dbPath, dest }, options)),
 	/**
 	 * Extract text from an attachment and index it for full-text search.
-	 * 
+	 *
 	 * Returns a "not enabled" error when this build lacks the `ocr` feature, an
 	 * actionable "models not installed" error when the neural engine is compiled
 	 * in but its model files are missing, a `NOT_FOUND` error when the attachment
@@ -305,7 +305,7 @@ export const commands = {
 	ocrAttachment: (dbPath: string, attachmentId: number, options?: InvokeOptions) => typedError<OcrResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("ocr_attachment", { dbPath, attachmentId }, options)),
 	/**
 	 * Import attachment bytes the frontend already holds (paste / DOM drop).
-	 * 
+	 *
 	 * Returns a `TOO_LARGE` error over the 50 MiB limit, `NOT_FOUND` for an
 	 * unknown note, and the stored metadata otherwise.
 	 */
@@ -317,14 +317,14 @@ export const commands = {
 	importAttachmentBinary: (request: InvokeArgs, options?: InvokeOptions) => typedError<AttachmentDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("import_attachment_binary", Array.isArray(request) ? new Uint8Array(request) : request, options)),
 	/**
 	 * Import an attachment from an absolute OS path (native drag/drop).
-	 * 
+	 *
 	 * The size limit is enforced on the file metadata *before* the bytes are read,
 	 * so an oversized file is rejected without loading it into memory.
 	 */
 	importAttachmentFromPath: (dbPath: string, noteId: number, sourcePath: string, options?: InvokeOptions) => typedError<AttachmentDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("import_attachment_from_path", { dbPath, noteId, sourcePath }, options)),
 	/**
 	 * List attachments with optional note/kind/size filters and paging.
-	 * 
+	 *
 	 * Returns the page plus the total match count, so the UI can page without a
 	 * second round-trip. An unknown `kind` is `INVALID_QUERY`.
 	 */
@@ -333,7 +333,7 @@ export const commands = {
 	findOrphanAttachments: (dbPath: string, options?: InvokeOptions) => typedError<OrphanReportDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("find_orphan_attachments", { dbPath }, options)),
 	/**
 	 * Report orphan files, and remove them only when explicitly forced.
-	 * 
+	 *
 	 * `dry_run` defaults to `true`, so a bare call is read-only. Files are removed
 	 * only when the caller also passes `force = true` *and* `dry_run = false`:
 	 * cleanup is destructive, so deletion needs two explicit signals. A file is
@@ -348,7 +348,7 @@ export const commands = {
 	attachmentUsage: (dbPath: string, options?: InvokeOptions) => typedError<AttachmentUsageDto, AppError_Serialize>(__TAURI_INVOKE("attachment_usage", { dbPath }, options)),
 	/**
 	 * Save a note body, rejecting the write if the note changed since `expected_mtime`.
-	 * 
+	 *
 	 * `expected_mtime` is the note's `updated_at` stamp from when it was opened
 	 * (`null` skips the check — only for an explicit "keep my local version").
 	 * Returns the new stamp; a stale caller gets `CONFLICT` and the note is left
@@ -365,12 +365,12 @@ export const commands = {
 	listDrafts: (dbPath: string, options?: InvokeOptions) => typedError<DraftSummaryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_drafts", { dbPath }, options)),
 	/**
 	 * Search notes by title, body and tags.
-	 * 
+	 *
 	 * A blank query returns an empty page (so the palette can call this on every
 	 * keystroke); `limit = 0` uses the core default of 50, and the core caps the
 	 * page at 200. `cursor` is the `next_cursor` echoed back from the previous
 	 * page.
-	 * 
+	 *
 	 * `sort` picks the result order: `relevance` (the default), `updated` or
 	 * `created`. `fields` limits which tiers may produce hits: any subset of
 	 * `title`, `body`, `tag`, `attachment`; omitted or empty means all of them.
@@ -379,7 +379,7 @@ export const commands = {
 	search: (dbPath: string, query: string, limit: number, cursor: string | null, sort: string | null, fields: string[] | null, options?: InvokeOptions) => typedError<SearchPageDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("search", { dbPath, query, limit, cursor, sort, fields }, options)),
 	/**
 	 * Configure and start the sync session for the open vault.
-	 * 
+	 *
 	 * `server_url` must be a `ws://` or `wss://` URL. The `token` is kept in
 	 * memory only. Reconnecting while a session is already live updates the
 	 * configuration and restarts the supervisor (idempotent for a double-click).
@@ -393,7 +393,7 @@ export const commands = {
 	syncDisconnect: (options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_disconnect", undefined, options)),
 	/**
 	 * Record a locally saved note body as a sync update (N83 write path).
-	 * 
+	 *
 	 * The note body is laid into the document's CRDT text field; the resulting
 	 * `yrs` update is enqueued for delivery. When the text already matches (a
 	 * no-op save, or an echo) nothing is queued, so a save never writes twice.
@@ -401,11 +401,11 @@ export const commands = {
 	syncApplyLocalNote: (noteId: number, markdown: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_apply_local_note", { noteId, markdown }, options)),
 	/**
 	 * Ensure a note lives on the sync server before a share link is created (N94).
-	 * 
+	 *
 	 * The share API refuses a document the server has never seen (`document not
 	 * found`), and a note saved before signing in is never uploaded because its
 	 * text never changes afterwards. This path closes that gap:
-	 * 
+	 *
 	 * * the note's saved body is laid into the same `yrs` document registry the
 	 *   sync pipeline uses (no second store);
 	 * * when the document is missing locally or differs from the registry, its
@@ -413,7 +413,7 @@ export const commands = {
 	 *   apply it; a note the registry already matches is not re-pushed;
 	 * * the call then waits for the supervisor to deliver it, so the subsequent
 	 *   share POST sees the document.
-	 * 
+	 *
 	 * Offline / failed delivery returns [`PublishOutcomeDto::NotSynced`] with a
 	 * plain-language message instead of surfacing the raw server error; the queued
 	 * update stays in the outbox and delivers on the next connection.
@@ -421,7 +421,7 @@ export const commands = {
 	syncEnsureNotePublished: (noteId: number, options?: InvokeOptions) => typedError<PublishNoteResult, AppError_Serialize>(__TAURI_INVOKE("sync_ensure_note_published", { noteId }, options)),
 	/**
 	 * Subscribe the document the editor is showing to its live `/sync` session.
-	 * 
+	 *
 	 * This is what lets a *reader* see a peer's typing: without it only documents
 	 * with queued local work ever open a socket, and the server fans an applied
 	 * update out to the live sockets of its document. The record is in memory and
@@ -431,7 +431,7 @@ export const commands = {
 	syncWatchDoc: (docId: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_watch_doc", { docId }, options)),
 	/**
 	 * Stop watching a document (the note was closed or another one was opened).
-	 * 
+	 *
 	 * The session is released on the supervisor's next tick, so the closed note
 	 * stops receiving immediately; queued work for that document is still
 	 * delivered, which is why the socket lives until its outbox path is empty.
@@ -439,14 +439,14 @@ export const commands = {
 	syncUnwatchDoc: (docId: string, options?: InvokeOptions) => typedError<SyncStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("sync_unwatch_doc", { docId }, options)),
 	/**
 	 * Resolve the signed-in account's collaboration identity for the open vault.
-	 * 
+	 *
 	 * `None` means "stay solo": no vault, no account, an expired session, no
 	 * configured server, or a token that could not be renewed.
 	 */
 	collabIdentity: (options?: InvokeOptions) => typedError<CollabIdentityDto | null, AppError_Serialize>(__TAURI_INVOKE("collab_identity", undefined, options)),
 	/**
 	 * Apply one document update a peer sent inside `CollabMessage::Sync`.
-	 * 
+	 *
 	 * The update is applied through the sync pipeline ([`sync::apply_remote_update`])
 	 * so the merged text lands in the same registry and SQLite body a `/sync`
 	 * update would, then the open note is announced with `sync:doc-update` and the
@@ -469,7 +469,7 @@ export const commands = {
 	revokeDevice: (deviceId: string, options?: InvokeOptions) => typedError<RevokeDeviceDto, AppError_Serialize>(__TAURI_INVOKE("revoke_device", { deviceId }, options)),
 	/**
 	 * Revoke every device of the account ("sign out everywhere").
-	 * 
+	 *
 	 * The current device is revoked too, so a successful call leaves the local
 	 * account signed out. Devices that fail keep the account signed in; the
 	 * response lists both sets so the page can tell the user exactly what happened.
@@ -478,9 +478,75 @@ export const commands = {
 	/** Version and build time for the about section. */
 	appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfoDto_Serialize>("app_info", undefined, options),
 	/**
+	 * Export the local vault as a server-shaped snapshot.
+	 *
+	 * Before a first sync completes this also records the snapshot fingerprint in
+	 * `vault-sync.json` so the status check can tell whether local edits happened
+	 * since. During a live session the worker manages the record itself.
+	 */
+	exportVaultSnapshot: (options?: InvokeOptions) => typedError<VaultSnapshotDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("export_vault_snapshot", undefined, options)),
+	/** Overwrite the local vault with a cloud snapshot (IPCs for tests/scripts). */
+	appliedVaultSnapshot: (snapshot: VaultSnapshotDto_Deserialize, options?: InvokeOptions) => typedError<ApplyReportDto, AppError_Serialize>(__TAURI_INVOKE("applied_vault_snapshot", { snapshot }, options)),
+	/** Compare the local and cloud vault state and recommend the first-sync action. */
+	vaultSyncStatus: (serverUrl: string, options?: InvokeOptions) => typedError<VaultSyncStateDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_status", { serverUrl }, options)),
+	/** Overwrite the cloud vault with the local vault (first-sync "upload"). */
+	vaultSyncUpload: (serverUrl: string, options?: InvokeOptions) => typedError<VaultSyncResultDto, AppError_Serialize>(__TAURI_INVOKE("vault_sync_upload", { serverUrl }, options)),
+	/** Overwrite the local vault with the cloud vault (first-sync "pull"). */
+	vaultSyncPull: (serverUrl: string, options?: InvokeOptions) => typedError<VaultSyncResultDto, AppError_Serialize>(__TAURI_INVOKE("vault_sync_pull", { serverUrl }, options)),
+	/**
+	 * Preview a merge: local tree, cloud tree, merged tree + snapshot + changes.
+	 * Nothing is written on either side.
+	 */
+	vaultSyncMergePreview: (serverUrl: string, options?: InvokeOptions) => typedError<VaultMergePreviewDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_merge_preview", { serverUrl }, options)),
+	/** Merge both sides on the server and apply the merged snapshot locally. */
+	vaultSyncMergeApply: (serverUrl: string, options?: InvokeOptions) => typedError<VaultSyncResultDto, AppError_Serialize>(__TAURI_INVOKE("vault_sync_merge_apply", { serverUrl }, options)),
+	/**
+	 * Merge both sides and keep only one side's exclusive items, atomically.
+	 *
+	 * Unlike the dialog's earlier three-step flow (`mergeApply` → replace local →
+	 * PUT), this runs with the live WebSocket worker paused and waiting for it to
+	 * exit first: no in-flight `save` or 2-second fingerprint poll can race the
+	 * narrowed replace, and the server's broadcast of the merged snapshot cannot
+	 * re-apply the dropped items. Steps:
+	 *
+	 * 1. pause the live channel (wait for the worker thread to stop);
+	 * 2. export local + fetch cloud, ask the server for a merge *preview*
+	 *    (`preview: true`, nothing written);
+	 * 3. diff the three snapshots and drop items exclusive to the other side
+	 *    (`server`: drops client-only; `client`: drops server-only; `all`: none),
+	 *    including descendants of a dropped folder;
+	 * 4. replace the cloud with the narrowed snapshot (`PUT`, version + 1);
+	 * 5. replace the local vault with it, re-export and record the actual local
+	 *    fingerprint + the PUT version;
+	 * 6. restart the live channel (it now sees equal fingerprints and stays quiet).
+	 */
+	vaultSyncMergeKeep: (serverUrl: string, keep: string, options?: InvokeOptions) => typedError<VaultSyncResultDto, AppError_Serialize>(__TAURI_INVOKE("vault_sync_merge_keep", { serverUrl, keep }, options)),
+	/** Start (or restart) the live WebSocket channel for the signed-in account. */
+	vaultSyncStart: (serverUrl: string, options?: InvokeOptions) => typedError<VaultLiveStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_start", { serverUrl }, options)),
+	/** Stop the live WebSocket channel (queued local edits stay in the database). */
+	vaultSyncStop: (options?: InvokeOptions) => typedError<VaultLiveStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_stop", undefined, options)),
+	/**
+	 * Ask the live channel to push local changes now (called after autosave).
+	 *
+	 * A no-op when no worker is running; the next `vault_sync_start` performs a
+	 * handshake compare and catches up anyway.
+	 */
+	vaultSyncPushLocal: (options?: InvokeOptions) => typedError<VaultLiveStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_push_local", undefined, options)),
+	/** Current live channel state (for the settings page). */
+	vaultSyncLiveStatus: (options?: InvokeOptions) => __TAURI_INVOKE<VaultLiveStatusDto_Serialize>("vault_sync_live_status", undefined, options),
+	/** Read the local sync bookkeeping for the current vault and account. */
+	vaultSyncRecord: (options?: InvokeOptions) => typedError<VaultSyncStateDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_record", undefined, options)),
+	/**
+	 * Resolve the current local note id for every requested uid. Run after a
+	 * `vault:changed` event whose `note_uids` carry note uids.
+	 */
+	vaultNoteIds: (uids: string[], options?: InvokeOptions) => typedError<NoteUidMapDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_note_ids", { uids }, options)),
+	/** Current local vault fingerprint (for diagnostics/tests). */
+	vaultLocalFingerprint: (options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("vault_local_fingerprint", undefined, options)),
+	/**
 	 * Open `path` (or the app-data default vault), initialise it if missing, and
 	 * make it the current vault.
-	 * 
+	 *
 	 * Steps: resolve the directory → `create_dir_all` → [`Vault::open_or_create`]
 	 * → [`open_db`] on `<vault>/.znotes/index.db` (runs pending migrations) →
 	 * [`seed::seed_if_empty`] (writes the welcome/tutorial notes on a first open)
@@ -490,7 +556,7 @@ export const commands = {
 	openVault: (path: string | null, options?: InvokeOptions) => typedError<VaultInfoDto, AppError_Serialize>(__TAURI_INVOKE("open_vault", { path }, options)),
 	/**
 	 * Open a file with the OS default program, but only inside the open vault.
-	 * 
+	 *
 	 * Attachment cards resolve their `asset:` URL back to a filesystem path and
 	 * hand it here. The opener plugin's webview command `open_path` is deliberately
 	 * not granted (`capabilities/default.json` only allows URLs): its static scope
@@ -503,14 +569,14 @@ export const commands = {
 	/**
 	 * Read an attachment from the database, materialize it in the OS temp folder
 	 * and reveal that extracted file in the system file manager.
-	 * 
+	 *
 	 * Returns the extracted temp path so callers/tests can verify the database
 	 * source even after the disposable vault cache was deleted.
 	 */
 	revealExternal: (path: string, filename: string | null, options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("reveal_external", { path, filename }, options)),
 	/**
 	 * Export one attachment's database bytes to a user-chosen destination path.
-	 * 
+	 *
 	 * The source lookup reads `blobs` (or the legacy cache fallback), never just
 	 * the disposable cache file. The destination comes from the native save
 	 * dialog and may be anywhere the user has permission to write.
@@ -524,7 +590,7 @@ export const commands = {
 	restoreTrash: (dbPath: string, uid: string, options?: InvokeOptions) => typedError<NodeDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("restore_trash", { dbPath, uid }, options)),
 	/**
 	 * Permanently delete one trashed item by its `uid`, regardless of its age.
-	 * 
+	 *
 	 * This is the manual "永久删除" action in the trash panel: the snapshot and
 	 * the soft-deleted rows are physically removed without waiting for the
 	 * 30-day retention sweep.
@@ -612,7 +678,7 @@ export type AccountInfoDto_Serialize = {
 
 /**
  *  Unified error payload returned by every IPC command.
- * 
+ *
  *  `detail` is omitted from the serialized payload when absent, so the frontend
  *  type is `detail?: string | null`.
  */
@@ -620,7 +686,7 @@ export type AppError = AppError_Serialize | AppError_Deserialize;
 
 /**
  *  Unified error payload returned by every IPC command.
- * 
+ *
  *  `detail` is omitted from the serialized payload when absent, so the frontend
  *  type is `detail?: string | null`.
  */
@@ -635,7 +701,7 @@ export type AppError_Deserialize = {
 
 /**
  *  Unified error payload returned by every IPC command.
- * 
+ *
  *  `detail` is omitted from the serialized payload when absent, so the frontend
  *  type is `detail?: string | null`.
  */
@@ -667,9 +733,16 @@ export type AppInfoDto_Serialize = {
 	build_time: number | null,
 };
 
+/**  What applying a snapshot wrote to the local database. */
+export type ApplyReportDto = {
+	nodes: number,
+	folders: number,
+	notes: number,
+};
+
 /**
  *  One imported attachment as exposed to the UI.
- * 
+ *
  *  `path` is the vault-relative cache path (`.znotes/cache/attachments/<id>/
  *  assets/…`); `href` is `assets/<name>`, relative to the note's cache
  *  directory, so it can be written into Markdown as-is and never changes when
@@ -679,7 +752,7 @@ export type AttachmentDto = AttachmentDto_Serialize | AttachmentDto_Deserialize;
 
 /**
  *  One imported attachment as exposed to the UI.
- * 
+ *
  *  `path` is the vault-relative cache path (`.znotes/cache/attachments/<id>/
  *  assets/…`); `href` is `assets/<name>`, relative to the note's cache
  *  directory, so it can be written into Markdown as-is and never changes when
@@ -714,7 +787,7 @@ export type AttachmentDto_Deserialize = {
 
 /**
  *  One imported attachment as exposed to the UI.
- * 
+ *
  *  `path` is the vault-relative cache path (`.znotes/cache/attachments/<id>/
  *  assets/…`); `href` is `assets/<name>`, relative to the note's cache
  *  directory, so it can be written into Markdown as-is and never changes when
@@ -786,7 +859,7 @@ export type AttachmentEntryDto_Serialize = {
 
 /**
  *  Wire filter for the attachment list.
- * 
+ *
  *  Every field is optional: an omitted field does not narrow the result, and
  *  `offset`/`limit` default to `0` (start / manager default page size).
  */
@@ -794,7 +867,7 @@ export type AttachmentFilterDto = AttachmentFilterDto_Serialize | AttachmentFilt
 
 /**
  *  Wire filter for the attachment list.
- * 
+ *
  *  Every field is optional: an omitted field does not narrow the result, and
  *  `offset`/`limit` default to `0` (start / manager default page size).
  */
@@ -815,7 +888,7 @@ export type AttachmentFilterDto_Deserialize = {
 
 /**
  *  Wire filter for the attachment list.
- * 
+ *
  *  Every field is optional: an omitted field does not narrow the result, and
  *  `offset`/`limit` default to `0` (start / manager default page size).
  */
@@ -973,7 +1046,7 @@ export type CollabApplyDto_Serialize = {
 
 /**
  *  Everything the webview needs to open one collaboration room.
- * 
+ *
  *  The token is an account **access** token (`za1.…`): short-lived, revalidated
  *  by the server on every frame, and renewed here before it lapses. The refresh
  *  token stays in Rust.
@@ -990,9 +1063,9 @@ export type CollabIdentityDto = {
 };
 
 /**  What the room may do, mirroring the desktop's `CollabRole`. */
-export type CollabRoleDto = 
+export type CollabRoleDto =
 /**  Watch, move the caret and leave. */
-"read" | 
+"read" |
 /**  Also write document updates. */
 "write";
 
@@ -1135,7 +1208,7 @@ export type DuplicateGroupDto_Serialize = {
 
 /**
  *  Stable, machine-readable error categories shared with the frontend.
- * 
+ *
  *  Variants serialize to `SCREAMING_SNAKE_CASE` strings, so the wire contract
  *  (`NOT_FOUND`, `CONFLICT`, `IO`, `INVALID_QUERY`, `INTERNAL`, `TOO_LARGE`)
  *  stays stable even if the Rust variant names are ever refactored.
@@ -1285,7 +1358,7 @@ export type NoteAttachmentUsageDto = {
 
 /**
  *  One attribute definition together with its value on a node.
- * 
+ *
  *  `note_attributes` returns every global definition (ordered by name) so the
  *  metadata panel can offer unassigned definitions as "add property" choices;
  *  `value` is `None` when the definition is not set on the node.
@@ -1294,7 +1367,7 @@ export type NoteAttributeValueDto = NoteAttributeValueDto_Serialize | NoteAttrib
 
 /**
  *  One attribute definition together with its value on a node.
- * 
+ *
  *  `note_attributes` returns every global definition (ordered by name) so the
  *  metadata panel can offer unassigned definitions as "add property" choices;
  *  `value` is `None` when the definition is not set on the node.
@@ -1306,7 +1379,7 @@ export type NoteAttributeValueDto_Deserialize = {
 
 /**
  *  One attribute definition together with its value on a node.
- * 
+ *
  *  `note_attributes` returns every global definition (ordered by name) so the
  *  metadata panel can offer unassigned definitions as "add property" choices;
  *  `value` is `None` when the definition is not set on the node.
@@ -1318,7 +1391,7 @@ export type NoteAttributeValueDto_Serialize = {
 
 /**
  *  One content block of a note as exposed to the UI.
- * 
+ *
  *  Every field a [`SaveBlockDto`] can carry is mirrored here so a
  *  `get_note → edit → save_note` round trip is lossless: `props` keeps the
  *  heading level, task state or code language, and `parent_block_id` keeps the
@@ -1328,7 +1401,7 @@ export type NoteBlockDto = NoteBlockDto_Serialize | NoteBlockDto_Deserialize;
 
 /**
  *  One content block of a note as exposed to the UI.
- * 
+ *
  *  Every field a [`SaveBlockDto`] can carry is mirrored here so a
  *  `get_note → edit → save_note` round trip is lossless: `props` keeps the
  *  heading level, task state or code language, and `parent_block_id` keeps the
@@ -1348,7 +1421,7 @@ export type NoteBlockDto_Deserialize = {
 
 /**
  *  One content block of a note as exposed to the UI.
- * 
+ *
  *  Every field a [`SaveBlockDto`] can carry is mirrored here so a
  *  `get_note → edit → save_note` round trip is lossless: `props` keeps the
  *  heading level, task state or code language, and `parent_block_id` keeps the
@@ -1460,6 +1533,19 @@ export type NoteSummaryDto_Serialize = {
 	updated_at: string,
 };
 
+/**  Maps stable note uids to the local integer ids the explorer/editor use. */
+export type NoteUidMapDto = NoteUidMapDto_Serialize | NoteUidMapDto_Deserialize;
+
+/**  Maps stable note uids to the local integer ids the explorer/editor use. */
+export type NoteUidMapDto_Deserialize = {
+	ids?: { [key in string]: number },
+};
+
+/**  Maps stable note uids to the local integer ids the explorer/editor use. */
+export type NoteUidMapDto_Serialize = {
+	ids: { [key in string]: number },
+};
+
 /**  Result of an OCR pass over one attachment. */
 export type OcrResultDto = OcrResultDto_Serialize | OcrResultDto_Deserialize;
 
@@ -1558,11 +1644,11 @@ export type PublishNoteResult = {
 };
 
 /**  What ensuring a note is on the server did (N94). */
-export type PublishOutcomeDto = 
+export type PublishOutcomeDto =
 /**  The server already had this note; nothing extra was queued. */
-"already_published" | 
+"already_published" |
 /**  A full state update was queued and delivered just now. */
-"pushed" | 
+"pushed" |
 /**  The note could not be delivered (no session, or delivery failed). */
 "not_synced";
 
@@ -1598,7 +1684,7 @@ export type RevokeFailureDto = {
 
 /**
  *  One block supplied to [`save_note`].
- * 
+ *
  *  This is deliberately not [`NoteBlockDto`]: a save describes the desired
  *  document, so `sort` and `props` may be omitted (the array index and `{}`
  *  stand in) and `id` is advisory because a wholesale replace allocates new
@@ -1609,7 +1695,7 @@ export type SaveBlockDto = SaveBlockDto_Serialize | SaveBlockDto_Deserialize;
 
 /**
  *  One block supplied to [`save_note`].
- * 
+ *
  *  This is deliberately not [`NoteBlockDto`]: a save describes the desired
  *  document, so `sort` and `props` may be omitted (the array index and `{}`
  *  stand in) and `id` is advisory because a wholesale replace allocates new
@@ -1633,7 +1719,7 @@ export type SaveBlockDto_Deserialize = {
 
 /**
  *  One block supplied to [`save_note`].
- * 
+ *
  *  This is deliberately not [`NoteBlockDto`]: a save describes the desired
  *  document, so `sort` and `props` may be omitted (the array index and `{}`
  *  stand in) and `id` is advisory because a wholesale replace allocates new
@@ -1708,7 +1794,7 @@ export type SearchPageDto_Serialize = {
 
 /**
  *  One match inside a note: a snippet around the matched span.
- * 
+ *
  *  A body hit can carry several targets (every matching block, in document
  *  order); title, tag and attachment hits carry a single target.
  */
@@ -1727,7 +1813,7 @@ export type SearchTargetDto = {
 
 /**
  *  The result of a real switch: the types, warnings, and refreshed note.
- * 
+ *
  *  `note` is read after the switch transaction committed, so its blocks are the
  *  migrated representation the target view renders. Returning it saves the
  *  frontend a second `get_note` call and guarantees the badge, the blocks and
@@ -1737,7 +1823,7 @@ export type SetNoteTypeResultDto = SetNoteTypeResultDto_Serialize | SetNoteTypeR
 
 /**
  *  The result of a real switch: the types, warnings, and refreshed note.
- * 
+ *
  *  `note` is read after the switch transaction committed, so its blocks are the
  *  migrated representation the target view renders. Returning it saves the
  *  frontend a second `get_note` call and guarantees the badge, the blocks and
@@ -1756,7 +1842,7 @@ export type SetNoteTypeResultDto_Deserialize = {
 
 /**
  *  The result of a real switch: the types, warnings, and refreshed note.
- * 
+ *
  *  `note` is read after the switch transaction committed, so its blocks are the
  *  migrated representation the target view renders. Returning it saves the
  *  frontend a second `get_note` call and guarantees the badge, the blocks and
@@ -1782,15 +1868,15 @@ export type SwitchWarningDto = {
 };
 
 /**  The five phases, mirrored for the TypeScript bindings. */
-export type SyncPhaseDto = 
+export type SyncPhaseDto =
 /**  Connected with nothing left to deliver. */
-"idle" | 
+"idle" |
 /**  A session is being established. */
-"connecting" | 
+"connecting" |
 /**  Delivering (or retrying) queued work. */
-"syncing" | 
+"syncing" |
 /**  No session; edits keep queuing locally. */
-"offline" | 
+"offline" |
 /**  Last attempt failed; the UI shows the reason and a retry affordance. */
 "error";
 
@@ -1807,7 +1893,7 @@ export type SyncStatusDto_Deserialize = {
 	pending_segments: number,
 	/**
 	 *  Unix seconds of the last successful delivery, if any.
-	 * 
+	 *
 	 *  Exposed as `f64` because the TypeScript bindings forbid `i64` (BigInt):
 	 *  whole seconds are exact in a JS number well past any realistic date.
 	 */
@@ -1832,7 +1918,7 @@ export type SyncStatusDto_Serialize = {
 	pending_segments: number,
 	/**
 	 *  Unix seconds of the last successful delivery, if any.
-	 * 
+	 *
 	 *  Exposed as `f64` because the TypeScript bindings forbid `i64` (BigInt):
 	 *  whole seconds are exact in a JS number well past any realistic date.
 	 */
@@ -1954,9 +2040,40 @@ export type UntrackedFileDto = {
 	size: number,
 };
 
+/**  Folder / note totals. */
+export type VaultCountsDto = {
+	folders: number,
+	notes: number,
+};
+
+/**  One folder in a vault snapshot (server wire shape). */
+export type VaultFolderSnapshot = VaultFolderSnapshot_Serialize | VaultFolderSnapshot_Deserialize;
+
+/**  One folder in a vault snapshot (server wire shape). */
+export type VaultFolderSnapshot_Deserialize = {
+	/**  Stable node uid shared with the local database and the server. */
+	uid: string,
+	/**  Parent folder uid; `None` for a root folder. */
+	parent_uid?: string | null,
+	title?: string,
+	sort?: number | null,
+	created_at?: string,
+};
+
+/**  One folder in a vault snapshot (server wire shape). */
+export type VaultFolderSnapshot_Serialize = {
+	/**  Stable node uid shared with the local database and the server. */
+	uid: string,
+	/**  Parent folder uid; `None` for a root folder. */
+	parent_uid: string | null,
+	title: string,
+	sort: number | null,
+	created_at: string,
+};
+
 /**
  *  The layout of the currently open vault.
- * 
+ *
  *  `notes_dir` and `capture_dir` are the vault-relative directories from
  *  `config.toml` (defaults `notes` and `inbox`), not absolute paths: they are
  *  what the frontend joins onto `vault_path` when it writes Markdown.
@@ -1970,6 +2087,275 @@ export type VaultInfoDto = {
 	notes_dir: string,
 	/**  Quick-capture directory, relative to the vault. */
 	capture_dir: string,
+};
+
+/**  Live channel connection state. */
+export type VaultLiveStatusDto = VaultLiveStatusDto_Serialize | VaultLiveStatusDto_Deserialize;
+
+/**  Live channel connection state. */
+export type VaultLiveStatusDto_Deserialize = {
+	/**  `offline` / `connecting` / `connected` / `syncing` / `error`. */
+	phase: string,
+	connected: boolean,
+	server_url?: string | null,
+	last_error?: string | null,
+	last_synced_at?: number | null,
+	last_version?: number | null,
+};
+
+/**  Live channel connection state. */
+export type VaultLiveStatusDto_Serialize = {
+	/**  `offline` / `connecting` / `connected` / `syncing` / `error`. */
+	phase: string,
+	connected: boolean,
+	server_url: string | null,
+	last_error: string | null,
+	last_synced_at: number | null,
+	last_version: number | null,
+};
+
+/**  Three-way preview returned before a merge is applied. */
+export type VaultMergePreviewDto = VaultMergePreviewDto_Serialize | VaultMergePreviewDto_Deserialize;
+
+/**  Three-way preview returned before a merge is applied. */
+export type VaultMergePreviewDto_Deserialize = {
+	local: VaultTreeDto_Deserialize,
+	cloud: VaultTreeDto_Deserialize,
+	merged: VaultTreeDto_Deserialize,
+	merged_snapshot: VaultSnapshotDto_Deserialize,
+	changes: VaultSyncChangeDto_Deserialize[],
+	counts: VaultCountsDto,
+	cloud_version: number | null,
+	local_count: number,
+	cloud_count: number,
+};
+
+/**  Three-way preview returned before a merge is applied. */
+export type VaultMergePreviewDto_Serialize = {
+	local: VaultTreeDto_Serialize,
+	cloud: VaultTreeDto_Serialize,
+	merged: VaultTreeDto_Serialize,
+	merged_snapshot: VaultSnapshotDto_Serialize,
+	changes: VaultSyncChangeDto_Serialize[],
+	counts: VaultCountsDto,
+	cloud_version: number | null,
+	local_count: number,
+	cloud_count: number,
+};
+
+/**  One note in a vault snapshot (server wire shape). */
+export type VaultNoteSnapshot = VaultNoteSnapshot_Serialize | VaultNoteSnapshot_Deserialize;
+
+/**  One note in a vault snapshot (server wire shape). */
+export type VaultNoteSnapshot_Deserialize = {
+	uid: string,
+	/**  Parent folder uid; always a folder (orphans are re-homed to `默认`). */
+	parent_uid?: string,
+	title?: string,
+	note_type?: string,
+	icon?: string | null,
+	sort?: number | null,
+	created_at?: string,
+	updated_at?: string,
+	/**  Full Markdown body (the editor stores it as one paragraph block). */
+	markdown?: string,
+	tags?: string[],
+	/**
+	 *  Custom attributes keyed by attribute name (system tag attributes are
+	 *  carried in [`Self::tags`] instead).
+	 */
+	attributes?: { [key in string]: string },
+};
+
+/**  One note in a vault snapshot (server wire shape). */
+export type VaultNoteSnapshot_Serialize = {
+	uid: string,
+	/**  Parent folder uid; always a folder (orphans are re-homed to `默认`). */
+	parent_uid: string,
+	title: string,
+	note_type: string,
+	icon: string | null,
+	sort: number | null,
+	created_at: string,
+	updated_at: string,
+	/**  Full Markdown body (the editor stores it as one paragraph block). */
+	markdown: string,
+	tags: string[],
+	/**
+	 *  Custom attributes keyed by attribute name (system tag attributes are
+	 *  carried in [`Self::tags`] instead).
+	 */
+	attributes: { [key in string]: string },
+};
+
+/**  A complete vault snapshot. */
+export type VaultSnapshotDto = VaultSnapshotDto_Serialize | VaultSnapshotDto_Deserialize;
+
+/**  A complete vault snapshot. */
+export type VaultSnapshotDto_Deserialize = {
+	version?: number | null,
+	folders?: VaultFolderSnapshot_Deserialize[],
+	notes?: VaultNoteSnapshot_Deserialize[],
+};
+
+/**  A complete vault snapshot. */
+export type VaultSnapshotDto_Serialize = {
+	version: number | null,
+	folders: VaultFolderSnapshot_Serialize[],
+	notes: VaultNoteSnapshot_Serialize[],
+};
+
+/**  One changed (or unchanged) item in the merge preview. */
+export type VaultSyncChangeDto = VaultSyncChangeDto_Serialize | VaultSyncChangeDto_Deserialize;
+
+/**  One changed (or unchanged) item in the merge preview. */
+export type VaultSyncChangeDto_Deserialize = {
+	/**  `added`, `updated`, `unchanged`, `local-only` or `remote-only`. */
+	kind: string,
+	/**  `folder` or `note`. */
+	item_kind: string,
+	uid: string,
+	title: string,
+	/**  `local`, `cloud`, `both` or `none` — where the surviving copy comes from. */
+	source: string,
+	updated_at?: string | null,
+};
+
+/**  One changed (or unchanged) item in the merge preview. */
+export type VaultSyncChangeDto_Serialize = {
+	/**  `added`, `updated`, `unchanged`, `local-only` or `remote-only`. */
+	kind: string,
+	/**  `folder` or `note`. */
+	item_kind: string,
+	uid: string,
+	title: string,
+	/**  `local`, `cloud`, `both` or `none` — where the surviving copy comes from. */
+	source: string,
+	updated_at: string | null,
+};
+
+/**  Recommended first-sync action. */
+export type VaultSyncRecommendation =
+/**  Cloud is empty (or missing): overwrite it with the local vault. */
+"upload_local" |
+/**  Local only has the seeded notes: overwrite it with the cloud vault. */
+"pull_cloud" |
+/**  Both sides hold real data: let the user pick. */
+"choose";
+
+/**  Outcome of upload / pull / merge-apply. */
+export type VaultSyncResultDto = {
+	version: number | null,
+	counts: VaultCountsDto,
+	applied: ApplyReportDto,
+	initialized: boolean,
+	last_synced_at: number | null,
+	action: string,
+};
+
+/**  Result of comparing the local and cloud state before a sync. */
+export type VaultSyncStateDto = VaultSyncStateDto_Serialize | VaultSyncStateDto_Deserialize;
+
+/**  Result of comparing the local and cloud state before a sync. */
+export type VaultSyncStateDto_Deserialize = {
+	/**  Local holds only the `默认` folder and the two untouched seeded notes. */
+	local_is_pristine: boolean,
+	local_counts: VaultCountsDto,
+	/**  `GET /api/vault` answered `exists: true`. */
+	cloud_exists: boolean,
+	cloud_version?: number | null,
+	cloud_counts: VaultCountsDto,
+	recommendation: VaultSyncRecommendation,
+	/**
+	 *  This account + server already completed a first sync on this machine and
+	 *  both sides still match the recorded version.
+	 */
+	already_synced: boolean,
+	/**  This account + server completed a first sync on this machine at least once. */
+	initialized: boolean,
+	email?: string | null,
+	last_synced_at?: number | null,
+	server_url: string,
+	/**  Live channel state (`offline` / `connecting` / `connected` / `error`). */
+	live_phase: string,
+	live_connected: boolean,
+	/**  Local directory tree (folders + notes) for the sync dialog. */
+	local_tree?: VaultTreeDto_Deserialize,
+	/**  Cloud directory tree (folders + notes) when the server answered. */
+	cloud_tree?: VaultTreeDto_Deserialize,
+};
+
+/**  Result of comparing the local and cloud state before a sync. */
+export type VaultSyncStateDto_Serialize = {
+	/**  Local holds only the `默认` folder and the two untouched seeded notes. */
+	local_is_pristine: boolean,
+	local_counts: VaultCountsDto,
+	/**  `GET /api/vault` answered `exists: true`. */
+	cloud_exists: boolean,
+	cloud_version: number | null,
+	cloud_counts: VaultCountsDto,
+	recommendation: VaultSyncRecommendation,
+	/**
+	 *  This account + server already completed a first sync on this machine and
+	 *  both sides still match the recorded version.
+	 */
+	already_synced: boolean,
+	/**  This account + server completed a first sync on this machine at least once. */
+	initialized: boolean,
+	email: string | null,
+	last_synced_at: number | null,
+	server_url: string,
+	/**  Live channel state (`offline` / `connecting` / `connected` / `error`). */
+	live_phase: string,
+	live_connected: boolean,
+	/**  Local directory tree (folders + notes) for the sync dialog. */
+	local_tree: VaultTreeDto_Serialize,
+	/**  Cloud directory tree (folders + notes) when the server answered. */
+	cloud_tree: VaultTreeDto_Serialize,
+};
+
+/**  A flattened directory tree plus its totals. */
+export type VaultTreeDto = VaultTreeDto_Serialize | VaultTreeDto_Deserialize;
+
+/**  A flattened directory tree plus its totals. */
+export type VaultTreeDto_Deserialize = {
+	items: VaultTreeItemDto_Deserialize[],
+	counts: VaultCountsDto,
+	latest_updated_at?: string | null,
+};
+
+/**  A flattened directory tree plus its totals. */
+export type VaultTreeDto_Serialize = {
+	items: VaultTreeItemDto_Serialize[],
+	counts: VaultCountsDto,
+	latest_updated_at: string | null,
+};
+
+/**  One row of a directory tree rendered from a snapshot. */
+export type VaultTreeItemDto = VaultTreeItemDto_Serialize | VaultTreeItemDto_Deserialize;
+
+/**  One row of a directory tree rendered from a snapshot. */
+export type VaultTreeItemDto_Deserialize = {
+	uid: string,
+	parent_uid?: string | null,
+	title: string,
+	/**  `folder` or `note`. */
+	kind: string,
+	depth: number,
+	updated_at?: string | null,
+	tags?: string[],
+};
+
+/**  One row of a directory tree rendered from a snapshot. */
+export type VaultTreeItemDto_Serialize = {
+	uid: string,
+	parent_uid: string | null,
+	title: string,
+	/**  `folder` or `note`. */
+	kind: string,
+	depth: number,
+	updated_at: string | null,
+	tags: string[],
 };
 
 /**  One attribute value within a query row. */
@@ -2185,7 +2571,7 @@ export type WriteResultDto = {
 	note_id: number,
 	/**
 	 *  The note's new modification stamp (`nodes.updated_at`).
-	 * 
+	 *
 	 *  Pass it back as `expected_mtime` on the next save.
 	 */
 	mtime: string,

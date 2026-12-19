@@ -37,6 +37,7 @@ import {
 import * as offlineProjection from './offline';
 import { callCommand, isNetworkFailure, type CommandError } from './rpc';
 import { openNoteSocket, type NoteSocket, type SocketFactory } from './socket';
+import { createVaultSync, type VaultSync } from './vault';
 
 const VAULT = 'z-notes-web';
 const FLUSH_INTERVAL_MS = 20_000;
@@ -58,6 +59,72 @@ const sockets = new Map<number, NoteSocket>();
 let flushing = false;
 let flushTimer: ReturnType<typeof setInterval> | null = null;
 let sessionLost = false;
+let vault: VaultSync | null = null;
+/** Mutating RPCs mark a short window where the vault socket's echo of our own
+ * change is not announced as a remote `vault:changed` (the RPC response
+ * already updated the UI's own state). */
+let localMutationUntil = 0;
+const LOCAL_MUTATION_GRACE_MS = 1_200;
+
+function vaultSyncInstance(): VaultSync {
+  if (vault) return vault;
+  vault = createVaultSync({
+    fetchImpl: config().fetchImpl,
+    origin: config().origin,
+    getSession: loadSession,
+    setSession: (session) => {
+      if (session) saveSession(session);
+      else clearSession();
+    },
+    ...(config().socketFactory ? { socketFactory: config().socketFactory } : {}),
+    onSessionLost: () => {
+      sessionLost = true;
+      teardownSockets();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('znotes:session-lost'));
+      }
+    },
+    rpc: (command, args) => callCommand(sessionHost(), command, args),
+    emit: async (name, payload) => {
+      // A local RPC mutation's own server broadcast is not a remote change.
+      if (name === 'vault:changed' && Date.now() < localMutationUntil) return;
+      await emit(name, payload);
+    },
+  });
+  return vault;
+}
+
+function markLocalMutation(): void {
+  localMutationUntil = Date.now() + LOCAL_MUTATION_GRACE_MS;
+}
+
+function noteVaultSaved(noteId: number, content: string): void {
+  const instance = vaultSyncInstance();
+  instance.localNoteSaved(noteId, content);
+  instance.notifyLocalSaved();
+}
+
+/** Commands whose success changes the vault snapshot (own broadcast is silent). */
+const MUTATING_RPC = new Set([
+  'write_note',
+  'save_note',
+  'create_note',
+  'create_node',
+  'capture_note',
+  'rename_node',
+  'move_node',
+  'reorder_node',
+  'delete_node',
+  'trash_node',
+  'update_note_title',
+  'set_note_type',
+  'set_node_created_at',
+  'restore_node',
+  'restore_trash',
+  'open_daily_note',
+  'import_into',
+  'import_files',
+]);
 
 function config(): HostConfig {
   if (!host) {
@@ -77,6 +144,11 @@ export function configureBridge(options: BridgeConfig = {}): void {
   if (options.origin) config().origin = options.origin;
   if (options.socketFactory) config().socketFactory = options.socketFactory;
   config().cache = cache;
+  // A reconfigured transport (tests, a new server) must not keep the old
+  // vault socket bound to the previous fetch/session.
+  vault?.close();
+  vault = null;
+  localMutationUntil = 0;
   const isTest =
     typeof import.meta !== 'undefined' &&
     (import.meta as { env?: { MODE?: string } }).env?.MODE === 'test';
@@ -117,6 +189,7 @@ function sessionHost() {
 function teardownSockets(): void {
   for (const socket of sockets.values()) socket.close();
   sockets.clear();
+  vault?.close();
 }
 
 function statusDto() {
@@ -162,6 +235,10 @@ function unsupported(command: string, message: string): never {
     message,
     detail: command,
   } satisfies CommandError;
+}
+
+function stringArg(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -331,6 +408,7 @@ export async function flushOutbox(): Promise<number> {
           }),
         );
         if (entry.queueId !== undefined) await safe(cache.removeOutbox(entry.queueId));
+        noteVaultSaved(entry.noteId, entry.content);
         sent += 1;
       } catch (error) {
         if (isNetworkFailure(error)) break;
@@ -472,6 +550,7 @@ async function writeNote(args: Record<string, unknown>): Promise<unknown> {
     });
     await safe(cache.deleteDraft(noteId));
     sockets.get(noteId)?.send(content);
+    noteVaultSaved(noteId, content);
     return data;
   } catch (error) {
     if (!isNetworkFailure(error)) throw error;
@@ -591,8 +670,14 @@ export async function invoke<T>(
     }
     case 'collab_identity': {
       const session = loadSession();
+      // Whole-vault presence room expects a WebSocket scheme; the web login
+      // stores the http(s) origin, so normalise it here (the editor also
+      // tolerates http, but ws is the canonical form).
+      const wsUrl = session?.serverUrl
+        ? session.serverUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+        : session?.serverUrl;
       return (session ? {
-        server_url: session.serverUrl,
+        server_url: wsUrl,
         token: session.access,
         role: 'write',
         display_name: session.email,
@@ -604,6 +689,48 @@ export async function invoke<T>(
     case 'sync_disconnect':
     case 'sync_apply_local_note':
       return statusDto() as T;
+    case 'vault_sync_status':
+      return (await vaultSyncInstance().status(stringArg(params.serverUrl))) as T;
+    case 'vault_sync_upload':
+      markLocalMutation();
+      return (await vaultSyncInstance().upload(stringArg(params.serverUrl))) as T;
+    case 'vault_sync_pull':
+      return (await vaultSyncInstance().pull(stringArg(params.serverUrl))) as T;
+    case 'vault_sync_merge_preview':
+      return (await vaultSyncInstance().mergePreview(stringArg(params.serverUrl))) as T;
+    case 'vault_sync_merge_apply':
+      markLocalMutation();
+      return (await vaultSyncInstance().mergeApply(stringArg(params.serverUrl))) as T;
+    case 'vault_sync_merge_keep': {
+      markLocalMutation();
+      const keep = stringArg(params.keep);
+      const normalized: 'all' | 'server' | 'client' =
+        keep === 'server' ? 'server' : keep === 'client' ? 'client' : 'all';
+      return (await vaultSyncInstance().mergeKeep(stringArg(params.serverUrl), normalized)) as T;
+    }
+    case 'vault_sync_start':
+      return (await vaultSyncInstance().start(stringArg(params.serverUrl))) as T;
+    case 'vault_sync_stop':
+      return (await vaultSyncInstance().stop()) as T;
+    case 'vault_sync_push_local':
+      return (await vaultSyncInstance().pushLocal()) as T;
+    case 'vault_sync_live_status':
+      return vaultSyncInstance().liveStatus() as T;
+    case 'vault_sync_record':
+      return (await vaultSyncInstance().record()) as T;
+    case 'vault_note_ids':
+      return {
+        ids: await vaultSyncInstance().noteIds(
+          Array.isArray(params.uids) ? params.uids.filter((item): item is string => typeof item === 'string') : [],
+        ),
+      } as T;
+    case 'vault_local_fingerprint':
+      return (await vaultSyncInstance().fingerprint()) as T;
+    case 'export_vault_snapshot':
+      return (await vaultSyncInstance().exportSnapshot()) as T;
+    case 'applied_vault_snapshot':
+      markLocalMutation();
+      return (await vaultSyncInstance().applySnapshot(params.snapshot as any)) as T;
     case 'open_vault_folder':
       return unsupported(command, '浏览器无法打开本地文件夹；请在桌面端使用该功能。');
     case 'open_external': {
@@ -639,16 +766,21 @@ export async function invoke<T>(
     case 'create_note':
     case 'create_node':
     case 'capture_note': {
+      markLocalMutation();
       const created = await callCommand(sessionHost(), command, params);
       if (created && typeof created === 'object' && 'node' in created) {
         await rememberNote(cacheNoteFromDto(created));
       }
+      noteVaultSaved(Number((created as any)?.node?.id), markdownFromBlocks((created as any)?.blocks));
       return created as T;
     }
     default:
       break;
   }
-  return (await callCommand(sessionHost(), command, params)) as T;
+  if (MUTATING_RPC.has(command)) markLocalMutation();
+  const result = (await callCommand(sessionHost(), command, params)) as T;
+  if (MUTATING_RPC.has(command)) vaultSyncInstance().notifyLocalSaved();
+  return result;
 }
 
 /** Re-exported for the login screen. */

@@ -1,0 +1,477 @@
+//! End-to-end tests for the ephemeral presence relay (online cursors /
+//! selections) over the two JSON realtime sockets:
+//! `/api/web/vault?token=…` (account devices / browser tabs) and
+//! `/api/web/sync?doc=…&token=…` (legacy note sockets and share guests).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as ClientMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tower::ServiceExt;
+
+use znotes_server::presence::{self, account_room, PresenceHub};
+use znotes_server::store::Store;
+use znotes_server::{router, AppState};
+use znotes_sync::collab::{cursor_color, PRESENCE_TTL_MS};
+
+static NEXT_EMAIL: AtomicU64 = AtomicU64::new(1);
+static NEXT_IP: AtomicU64 = AtomicU64::new(1);
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn build() -> (Router, Arc<AppState>) {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = Arc::new(
+        AppState::new(store, Some("admin-secret".to_string()), 8 * 1024 * 1024)
+            .with_trusted_proxy(true),
+    );
+    (router(Arc::clone(&state)), state)
+}
+
+fn next_ip() -> String {
+    let id = NEXT_IP.fetch_add(1, Ordering::Relaxed);
+    format!("198.18.{}.{}", (id / 250) % 250, id % 250 + 1)
+}
+
+async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, body.to_vec())
+}
+
+async fn json_request(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Value,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", next_ip());
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let (status, bytes) = send(app, builder.body(Body::from(body.to_string())).unwrap()).await;
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn get_request(app: &Router, uri: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("x-forwarded-for", next_ip());
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let (status, bytes) = send(app, builder.body(Body::empty()).unwrap()).await;
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+struct Account {
+    access: String,
+    user_id: String,
+    email: String,
+}
+
+async fn register_and_login(app: &Router) -> Account {
+    let id = NEXT_EMAIL.fetch_add(1, Ordering::Relaxed);
+    let email = format!("presence{id}@example.com");
+    let password = "Presence-Test-Pass-42!";
+    let (status, _) = json_request(
+        app,
+        "POST",
+        "/api/auth/register",
+        json!({ "email": email, "password": password }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = json_request(
+        app,
+        "POST",
+        "/api/auth/login",
+        json!({
+            "email": email,
+            "password": password,
+            "device_id": format!("presence-device-{id}"),
+            "device_name": "测试设备",
+            "platform": "desktop",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login: {body}");
+    Account {
+        access: body["access_token"].as_str().unwrap().to_string(),
+        user_id: body["user_id"].as_str().unwrap().to_string(),
+        email,
+    }
+}
+
+async fn serve(app: &Router) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+    addr
+}
+
+async fn next_frame(socket: &mut Socket) -> Value {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .expect("presence socket timed out")
+            .expect("socket open")
+            .expect("frame");
+        match frame {
+            ClientMessage::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+            ClientMessage::Ping(_) | ClientMessage::Pong(_) => continue,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+}
+
+/// Next frame that is not the 25 s server heartbeat.
+async fn next_json(socket: &mut Socket) -> Value {
+    loop {
+        let value = next_frame(socket).await;
+        if value["type"] == "ping" {
+            continue;
+        }
+        return value;
+    }
+}
+
+/// Read until a frame of `kind` arrives (with a bounded number of frames).
+async fn wait_for_type(socket: &mut Socket, kind: &str) -> Value {
+    for _ in 0..20 {
+        let value = next_json(socket).await;
+        if value["type"] == kind {
+            return value;
+        }
+    }
+    panic!("did not receive a {kind} frame");
+}
+
+/// Collect up to `want` frames (in arrival order, skipping heartbeats) so a
+/// test can assert on both of two frames whose relative order is not fixed.
+async fn collect_frames(socket: &mut Socket, want: usize) -> Vec<Value> {
+    let mut frames = Vec::new();
+    for _ in 0..want {
+        frames.push(next_json(socket).await);
+    }
+    frames
+}
+
+async fn connect_vault(addr: std::net::SocketAddr, token: &str) -> Socket {
+    let url = format!("ws://{addr}/api/web/vault?token={token}");
+    let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut socket = socket;
+    let first = next_json(&mut socket).await;
+    assert_eq!(first["type"], "snapshot");
+    socket
+}
+
+async fn connect_sync(addr: std::net::SocketAddr, doc: &str, token: &str) -> Socket {
+    let url = format!("ws://{addr}/api/web/sync?doc={doc}&token={token}");
+    let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut socket = socket;
+    let first = next_json(&mut socket).await;
+    assert_eq!(first["type"], "snapshot");
+    socket
+}
+
+async fn send_presence(socket: &mut Socket, note_uid: &str, anchor: i64, head: i64, section: &str, name: Option<&str>) {
+    let mut message = json!({
+        "type": "presence",
+        "note_uid": note_uid,
+        "cursor": { "anchor": anchor, "head": head },
+        "section": section,
+    });
+    if let Some(name) = name {
+        message["name"] = json!(name);
+    }
+    socket
+        .send(ClientMessage::Text(message.to_string().into()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn vault_sockets_relay_presence_snapshot_leave_and_disconnect() {
+    let (app, _state) = build();
+    let account = register_and_login(&app).await;
+    let addr = serve(&app).await;
+    let note_uid = "3c7e8a91b2d44f60a5e1c2d3b4a59687";
+
+    let mut alice = connect_vault(addr, &account.access).await;
+    let mut bob = connect_vault(addr, &account.access).await;
+
+    // A publishes its cursor first: nobody else is in the room yet, so the
+    // only frame A gets is its own (empty) presence snapshot.
+    send_presence(&mut alice, note_uid, 5, 9, "第一段", Some("伪造名字")).await;
+    let alice_snapshot = wait_for_type(&mut alice, "presence-snapshot").await;
+    assert_eq!(alice_snapshot["peers"], json!([]));
+    let alice_client = alice_snapshot["client_id"].as_u64().unwrap();
+    assert_ne!(alice_client, 0);
+
+    // B joins: its snapshot lists A with the server-assigned id, colour and
+    // the forced account email (the client-sent name is ignored).
+    send_presence(&mut bob, note_uid, 2, 2, "开头", Some("ignored")).await;
+    let snapshot = wait_for_type(&mut bob, "presence-snapshot").await;
+    assert_eq!(snapshot["note_uid"], note_uid);
+    let bob_client = snapshot["client_id"].as_u64().unwrap();
+    assert_ne!(bob_client, alice_client);
+    let peers = snapshot["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0]["client_id"], alice_client);
+    assert_eq!(peers[0]["color"], cursor_color(alice_client));
+    assert_eq!(peers[0]["name"], account.email, "account name is forced to the email");
+    assert_eq!(peers[0]["cursor"], json!({ "anchor": 5, "head": 9 }));
+    assert_eq!(peers[0]["section"], "第一段");
+    assert!(peers[0]["at_ms"].as_i64().unwrap() > 0);
+
+    // A receives B's incremental presence (same client id as B's snapshot).
+    let bob_at_alice = wait_for_type(&mut alice, "presence").await;
+    assert_eq!(bob_at_alice["note_uid"], note_uid);
+    assert_eq!(bob_at_alice["client_id"], bob_client);
+    assert_eq!(bob_at_alice["color"], cursor_color(bob_client));
+    assert_eq!(bob_at_alice["name"], account.email);
+    assert_eq!(bob_at_alice["cursor"], json!({ "anchor": 2, "head": 2 }));
+
+    // A never sees its own presence echoed back: its next non-ping frame after
+    // sending a refresh is only the heartbeat (checked via a short timeout).
+    send_presence(&mut alice, note_uid, 7, 7, "第二段", None).await;
+    let refreshed = wait_for_type(&mut bob, "presence").await;
+    assert_eq!(refreshed["cursor"], json!({ "anchor": 7, "head": 7 }));
+    assert_eq!(refreshed["section"], "第二段");
+    let echo = tokio::time::timeout(Duration::from_millis(300), alice.next()).await;
+    if let Ok(Some(Ok(ClientMessage::Text(text)))) = echo {
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert!(
+            value["type"] != "presence" && value["type"] != "presence-snapshot",
+            "a client must not receive its own presence: {value}"
+        );
+    }
+
+    // Explicit leave reaches the peer.
+    alice
+        .send(ClientMessage::Text(json!({ "type": "presence-leave" }).to_string().into()))
+        .await
+        .unwrap();
+    let leave = wait_for_type(&mut bob, "presence-leave").await;
+    assert_eq!(leave["note_uid"], note_uid);
+    assert_eq!(leave["client_id"], alice_client);
+
+    // Re-join, then disconnect abruptly: the server announces the leave.
+    send_presence(&mut alice, note_uid, 1, 1, "", None).await;
+    let rejoin = wait_for_type(&mut bob, "presence").await;
+    assert_eq!(rejoin["client_id"], alice_client);
+    drop(alice);
+    let gone = wait_for_type(&mut bob, "presence-leave").await;
+    assert_eq!(gone["client_id"], alice_client);
+    let _ = note_uid;
+}
+
+#[tokio::test]
+async fn expired_presence_is_dropped_from_snapshots_and_announced() {
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+    let addr = serve(&app).await;
+    let note_uid = "n-ttl";
+
+    let mut bob = connect_vault(addr, &account.access).await;
+    send_presence(&mut bob, note_uid, 1, 1, "开头", None).await;
+    let bob_snapshot = wait_for_type(&mut bob, "presence-snapshot").await;
+    assert_eq!(bob_snapshot["peers"], json!([]));
+
+    // A peer whose last heartbeat is older than the TTL (simulates a device
+    // that vanished without closing its socket). Injected directly so the
+    // background sweeper cannot race this setup.
+    let stale_id = 424_242u64;
+    let stale_at = presence::now_ms() - PRESENCE_TTL_MS as i64 - 5_000;
+    state.presence.join(
+        &account_room(&account.user_id, note_uid),
+        note_uid,
+        stale_id,
+        "stale@example.com".into(),
+        None,
+        "".into(),
+        stale_at,
+    );
+    // Bob sees the injected peer's presence frame (or it was already pruned by
+    // the sweeper; either way the assertions below hold on the next join).
+    let injected_at_bob = wait_for_type(&mut bob, "presence").await;
+    assert_eq!(injected_at_bob["client_id"], stale_id);
+
+    // A third connection joins: its snapshot must not list the stale peer, and
+    // the pruning announces the stale peer's departure to the room.
+    let mut carol = connect_vault(addr, &account.access).await;
+    send_presence(&mut carol, note_uid, 7, 7, "新段", None).await;
+    let carol_frames = collect_frames(&mut carol, 2).await;
+    let carol_snapshot = carol_frames
+        .iter()
+        .find(|frame| frame["type"] == "presence-snapshot")
+        .expect("presence-snapshot frame")
+        .clone();
+    assert_eq!(carol_snapshot["peers"].as_array().unwrap().len(), 1);
+    assert_ne!(carol_snapshot["peers"][0]["client_id"], stale_id);
+    let stale_leave = carol_frames
+        .iter()
+        .find(|frame| frame["type"] == "presence-leave")
+        .expect("stale presence-leave frame")
+        .clone();
+    assert_eq!(stale_leave["client_id"], stale_id);
+    assert_eq!(stale_leave["note_uid"], note_uid);
+
+    // Bob also gets the leave for the stale peer.
+    let bob_leave = wait_for_type(&mut bob, "presence-leave").await;
+    assert_eq!(bob_leave["client_id"], stale_id);
+
+    // The hub-level prune API is what the sweeper runs.
+    let hub = PresenceHub::new();
+    let room = account_room("u", "n");
+    hub.join(&room, "n", 1, "a".into(), None, "".into(), 1_000);
+    assert_eq!(hub.prune(1_000 + PRESENCE_TTL_MS as i64), 0);
+    assert_eq!(hub.prune(1_001 + PRESENCE_TTL_MS as i64), 1);
+    assert_eq!(hub.snapshot(&room, "n", 2, 10_000_000)["peers"], json!([]));
+}
+
+#[tokio::test]
+async fn share_guest_and_vault_account_share_the_presence_room() {
+    let (app, _state) = build();
+    let account = register_and_login(&app).await;
+
+    // Upload a snapshot with one note (uid n-1 → mapped to note-1) and create
+    // a read-only share for note-1 (read-only guests may still see cursors).
+    let (status, _) = json_request(
+        &app,
+        "PUT",
+        "/api/vault/snapshot",
+        json!({
+            "version": 0,
+            "folders": [{ "uid": "f-default", "parent_uid": null, "title": "默认", "sort": 0, "created_at": "2026-01-01T00:00:00.000Z" }],
+            "notes": [{ "uid": "n-1", "parent_uid": "f-default", "title": "协同笔记", "note_type": "text",
+                        "sort": 0, "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z",
+                        "markdown": "# 协同笔记\n\n一起看这段" }]
+        }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, share) = json_request(
+        &app,
+        "POST",
+        "/api/shares",
+        json!({ "doc_id": "note-1", "permission": "read", "expires_in_secs": null }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{share}");
+    let share_token = share["token"].as_str().unwrap().to_string();
+
+    let addr = serve(&app).await;
+    let mut desktop = connect_vault(addr, &account.access).await;
+    // The desktop opens the note: its presence joins the account room. It gets
+    // an empty snapshot (no one else yet) and sends its cursor.
+    send_presence(&mut desktop, "n-1", 3, 3, "一起看这段", None).await;
+    let own_snapshot = wait_for_type(&mut desktop, "presence-snapshot").await;
+    assert_eq!(own_snapshot["peers"], json!([]));
+
+    // A share guest connects to the legacy note socket for note-1 and sends
+    // presence with a guest name: the room resolves to the snapshot note.
+    let mut guest = connect_sync(addr, "note-1", &share_token).await;
+    send_presence(&mut guest, "ignored", 8, 12, "同一段", Some("访客甲")).await;
+    let guest_snapshot = wait_for_type(&mut guest, "presence-snapshot").await;
+    assert_eq!(guest_snapshot["note_uid"], "n-1", "guest joins the account note room");
+    let peers = guest_snapshot["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "guest sees the desktop peer: {guest_snapshot}");
+    let desktop_client = peers[0]["client_id"].as_u64().unwrap();
+    assert_eq!(peers[0]["name"], account.email);
+    assert_eq!(peers[0]["color"], cursor_color(desktop_client));
+
+    // The desktop receives the guest's presence with the guest's name.
+    let guest_at_desktop = wait_for_type(&mut desktop, "presence").await;
+    let guest_client = guest_at_desktop["client_id"].as_u64().unwrap();
+    assert_eq!(guest_at_desktop["note_uid"], "n-1");
+    assert_eq!(guest_at_desktop["name"], "访客甲");
+    assert_eq!(guest_at_desktop["color"], cursor_color(guest_client));
+    assert_eq!(guest_at_desktop["cursor"], json!({ "anchor": 8, "head": 12 }));
+    assert_eq!(guest_at_desktop["section"], "同一段");
+
+    // A guest without a name falls back to 「访客」, and blank names too.
+    let mut anonymous = connect_sync(addr, "note-1", &share_token).await;
+    send_presence(&mut anonymous, "n-1", 0, 0, "", Some("   ")).await;
+    let anon_at_desktop = wait_for_type(&mut desktop, "presence").await;
+    assert_eq!(anon_at_desktop["name"], "访客");
+
+    // Guest disconnect announces leave to the desktop.
+    drop(guest);
+    let left = wait_for_type(&mut desktop, "presence-leave").await;
+    assert_eq!(left["client_id"], guest_client);
+    assert_eq!(left["note_uid"], "n-1");
+    let _ = &mut anonymous;
+
+    // An account sync socket (`/api/web/sync` with an access token) for the
+    // mapped document joins the same room under the account email.
+    let mut web_sync = connect_sync(addr, "note-1", &account.access).await;
+    send_presence(&mut web_sync, "n-1", 4, 4, "", None).await;
+    let sync_at_desktop = wait_for_type(&mut desktop, "presence").await;
+    assert_ne!(sync_at_desktop["name"], "访客");
+    assert_eq!(sync_at_desktop["name"], account.email);
+}
+
+#[tokio::test]
+async fn unmapped_document_presence_falls_back_to_a_doc_room_without_error() {
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+    // An owned document that is not mapped to any snapshot note.
+    state
+        .set_doc_text_as(Some(&account.user_id), "note-500", "旧文档正文")
+        .unwrap();
+    let addr = serve(&app).await;
+    let mut owner = connect_sync(addr, "note-500", &account.access).await;
+    send_presence(&mut owner, "whatever", 1, 2, "段", None).await;
+    let snapshot = wait_for_type(&mut owner, "presence-snapshot").await;
+    assert_eq!(snapshot["note_uid"], "note-500", "fallback room keeps the doc id");
+    assert_eq!(snapshot["peers"], json!([]));
+}
+
+#[tokio::test]
+async fn presence_requires_valid_credentials() {
+    let (app, _state) = build();
+    let addr = serve(&app).await;
+    // Vault socket with an invalid token.
+    let bad_vault = format!("ws://{addr}/api/web/vault?token=za1.bogus.token");
+    match tokio_tungstenite::connect_async(bad_vault).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected 401 for an invalid vault token, got {other:?}"),
+    }
+    // Sync socket with an invalid share token.
+    let bad_sync = format!("ws://{addr}/api/web/sync?doc=note-1&token=not-a-token");
+    match tokio_tungstenite::connect_async(bad_sync).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected 401 for an invalid share token, got {other:?}"),
+    }
+    let _ = get_request(&app, "/api/vault/snapshot", None).await;
+}

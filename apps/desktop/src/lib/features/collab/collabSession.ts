@@ -24,7 +24,6 @@ import {
   CollabClient,
   randomCollabClientId,
   type CollabClientOptions,
-  type TransportFactory,
 } from './collabClient';
 import { CommentStore } from './commentStore';
 import { mapCursor, type PositionMapper } from './cursorAnchor';
@@ -39,6 +38,34 @@ import {
   type CursorPosition,
   type Presence,
 } from './collabModel';
+
+/**
+ * Transport hooks a room factory receives.
+ *
+ * The `/collab` postcard room passes `Uint8Array` frames; the lightweight
+ * JSON presence room (`/api/web/vault`) passes text frames. The hooks accept
+ * either so one factory shape fits both rooms, while each room only ever
+ * hands its own kind of data to the transport.
+ */
+export interface CollabRoomTransportHooks {
+  onOpen(): void;
+  // The room decides whether `data` is bytes or text; transports forward as-is.
+  onMessage(data: any): void;
+  onClose(reason: string): void;
+}
+
+/** Transport surface for a room: bytes for `/collab`, text for presence rooms. */
+export interface CollabRoomTransport {
+  send(data: any): void;
+  close(): void;
+}
+
+/** Build a room transport for `url` with `token`. */
+export type CollabRoomTransportFactory = (
+  url: string,
+  token: string,
+  hooks: CollabRoomTransportHooks,
+) => CollabRoomTransport;
 
 /** Everything needed to open a collaboration room. */
 export interface CollabRoomConfig {
@@ -59,12 +86,20 @@ export interface CollabRoomConfig {
    * every update is document content.
    */
   onRemoteUpdate?: (update: Uint8Array) => void;
-  transportFactory?: TransportFactory;
+  transportFactory?: CollabRoomTransportFactory;
   now?: () => number;
   autoReconnect?: boolean;
   reconnectDelayMs?: number;
   /** Heartbeat interval; defaults to 15 s. `0` disables the timer. */
   heartbeatMs?: number;
+  /**
+   * Open the lightweight JSON online-presence room (`/api/web/vault`) instead
+   * of the postcard `/collab` room. Only presence/cursors travel; comments are
+   * not available and document updates are ignored.
+   */
+  presenceOnly?: boolean;
+  /** Vault note uid for the online-presence room (defaults to `docId`). */
+  noteUid?: string;
 }
 
 /** Read-only view the editor renders. */
@@ -120,6 +155,11 @@ export class CollabSession {
 
   get clientId(): number {
     return this.client.clientId;
+  }
+
+  /** Whether comment tools and the comment panel apply to this room. */
+  get supportsComments(): boolean {
+    return true;
   }
 
   /**

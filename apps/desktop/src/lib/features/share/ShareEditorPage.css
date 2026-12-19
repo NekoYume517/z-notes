@@ -1,0 +1,218 @@
+.share-editor-page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.share-editor-topbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: 52px;
+  padding: 0 var(--space-5);
+  border-bottom: var(--border-width) solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.share-editor-brand {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--color-text);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.share-editor-mark {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.share-editor-topbar-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share-editor-topbar-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.share-editor-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.share-editor-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--color-success);
+}
+
+.share-editor-status[data-connection='connecting'] .share-editor-dot,
+.share-editor-status[data-connection='reconnecting'] .share-editor-dot {
+  background: var(--color-warning);
+}
+
+.share-editor-sep {
+  color: var(--color-text-subtle);
+}
+
+.share-editor-copy {
+  height: 30px;
+  padding: 0 var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.share-editor-copy:hover {
+  background: var(--color-surface-muted);
+}
+
+.share-editor-copy:focus-visible {
+  outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+
+.share-editor-scroll {
+  --reading-width: 720px;
+  --writing-gutter: clamp(var(--space-4), 4vw, var(--space-6));
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding-inline: var(--space-4);
+  scrollbar-gutter: stable;
+}
+
+.share-editor-column {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  min-height: 0;
+  width: 100%;
+  max-width: 760px;
+  margin-inline: auto;
+}
+
+.share-editor-title {
+  flex: none;
+  width: min(100%, var(--reading-width));
+  margin: var(--space-5) auto var(--space-3);
+  overflow-wrap: anywhere;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-2xl);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+}
+
+.share-editor-body {
+  display: flex;
+  flex: 1 0 auto;
+  min-height: 0;
+  overflow: visible;
+}
+
+.share-editor-body > * {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Read-only links show the formatted document only: no toolbar, no handles. */
+.share-editor-page[data-mode='read'] .znote-toolbar-wrap,
+.share-editor-page[data-mode='read'] .znote-toolbar {
+  display: none;
+}
+
+.share-editor-page[data-mode='read'] .znote-surface.ProseMirror {
+  caret-color: transparent;
+}
+
+.share-editor-loading {
+  margin: var(--space-6) auto;
+  color: var(--color-text-muted);
+  font-size: var(--text-md);
+}
+
+.share-editor-failure {
+  width: min(32rem, calc(100vw - 2rem));
+  margin: 12vh auto 0;
+  padding: var(--space-5);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.share-editor-failure h1 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-xl);
+}
+
+.share-editor-failure p {
+  margin: 0 0 var(--space-2);
+  color: var(--color-text-muted);
+  font-size: var(--text-md);
+}
+
+.share-editor-hint {
+  color: var(--color-text-subtle) !important;
+}
+
+@media (max-width: 640px) {
+  .share-editor-topbar {
+    gap: var(--space-2);
+    padding: 0 var(--space-3);
+  }
+
+  .share-editor-topbar-title {
+    display: none;
+  }
+
+  .share-editor-topbar-actions {
+    margin-inline-start: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .share-editor-copy {
+    transition: none;
+  }
+}

@@ -1,0 +1,3937 @@
+//! Whole-vault synchronisation for a signed-in account.
+//!
+//! The desktop keeps the note tree in one SQLite database
+//! (`<vault>/.znotes/index.db`). Signing in on a new machine therefore has to
+//! reconcile a whole vault rather than a single note. This module owns that
+//! path:
+//!
+//! * `export_vault_snapshot` / `applied_vault_snapshot` convert between the
+//!   local database and the server's JSON snapshot shape (folders + notes with
+//!   markdown, tags and custom attributes, keyed by the stable node `uid`);
+//! * [`vault_sync_status`] compares local and cloud so the first login can
+//!   decide: upload the local vault (cloud is empty), pull the cloud vault
+//!   (local only holds the seeded notes) or ask the user to choose;
+//! * [`vault_sync_upload`] / [`vault_sync_pull`] / [`vault_sync_merge_preview`] /
+//!   [`vault_sync_merge_apply`] perform the three explicit choices;
+//! * [`vault_sync_start`] / [`vault_sync_stop`] / [`vault_sync_push_local`] run
+//!   the live WebSocket channel (`/api/web/vault`): remote snapshots are
+//!   applied locally (or merged through the server when both sides changed),
+//!   local saves are pushed with a base version and conflicts converge through
+//!   `POST /api/vault/merge`.
+//!
+//! Every DTO is plain JSON without any desktop file-path concept, so the same
+//! frontend code runs in the browser build.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tauri::{AppHandle, Emitter, State};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+use znotes_core::db;
+use znotes_core::db::block::blocks_for_node;
+use znotes_core::db::node_type::NoteType;
+use znotes_core::default_folder::DEFAULT_FOLDER_TITLE;
+use znotes_core::recovery::now_iso8601;
+use znotes_core::seed::{TUTORIAL_BODY, TUTORIAL_TITLE, WELCOME_BODY, WELCOME_TITLE};
+use znotes_core::tags::{self, TagRegistry, TAGS_ATTRIBUTE, INLINE_TAGS_ATTRIBUTE};
+use znotes_core::transport::ServerEndpoint;
+use znotes_core::write_atomic;
+
+use super::devices::{
+    self, endpoint_of, http_error, http_request, network_failure, parse_json, ready_account_for,
+    LocalAccount, HttpResponse,
+};
+use super::{AppError, ErrorCode};
+use crate::state::{AppState, VaultPaths};
+
+/// Event emitted when a remote snapshot changed the local vault.
+pub const VAULT_CHANGED_EVENT: &str = "vault:changed";
+/// Event emitted whenever the live channel's connection state changes.
+pub const VAULT_SYNC_STATUS_EVENT: &str = "vault:sync-status";
+/// File name of the local sync bookkeeping under `<vault>/.znotes/sync/`.
+const RECORD_FILE: &str = "vault-sync.json";
+/// Format version of that file.
+const RECORD_VERSION: u32 = 1;
+/// How many rolling database backups live apply keeps under `sync/`.
+const MAX_BACKUPS: usize = 5;
+/// WebSocket connect / first-frame timeout.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Interval between client keepalive pings.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
+/// Maximum reconnect backoff.
+const WS_MAX_BACKOFF_SECS: u64 = 15;
+/// How often the worker compares the local fingerprint with the synced one.
+const PUSH_POLL_INTERVAL_MS: u64 = 2000;
+/// How long a `save` may wait for `ack` / `conflict` before reconnecting.
+const SAVE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/* -------------------------------------------------------------------------- */
+/* DTOs                                                                        */
+/* -------------------------------------------------------------------------- */
+
+/// One folder in a vault snapshot (server wire shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+pub struct VaultFolderSnapshot {
+    /// Stable node uid shared with the local database and the server.
+    pub uid: String,
+    /// Parent folder uid; `None` for a root folder.
+    #[serde(default)]
+    pub parent_uid: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[specta(type = f64)]
+    #[serde(default)]
+    pub sort: i64,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// One note in a vault snapshot (server wire shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+pub struct VaultNoteSnapshot {
+    pub uid: String,
+    /// Parent folder uid; always a folder (orphans are re-homed to `默认`).
+    #[serde(default)]
+    pub parent_uid: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_note_type")]
+    pub note_type: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[specta(type = f64)]
+    #[serde(default)]
+    pub sort: i64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    /// Full Markdown body (the editor stores it as one paragraph block).
+    #[serde(default)]
+    pub markdown: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Custom attributes keyed by attribute name (system tag attributes are
+    /// carried in [`Self::tags`] instead).
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
+fn default_note_type() -> String {
+    "text".to_string()
+}
+
+/// A complete vault snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+pub struct VaultSnapshotDto {
+    #[specta(type = f64)]
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub folders: Vec<VaultFolderSnapshot>,
+    #[serde(default)]
+    pub notes: Vec<VaultNoteSnapshot>,
+}
+
+/// Folder / note totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+pub struct VaultCountsDto {
+    pub folders: u32,
+    pub notes: u32,
+}
+
+/// What applying a snapshot wrote to the local database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+pub struct ApplyReportDto {
+    pub nodes: u32,
+    pub folders: u32,
+    pub notes: u32,
+}
+
+/// Recommended first-sync action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultSyncRecommendation {
+    /// Cloud is empty (or missing): overwrite it with the local vault.
+    UploadLocal,
+    /// Local only has the seeded notes: overwrite it with the cloud vault.
+    PullCloud,
+    /// Both sides hold real data: let the user pick.
+    Choose,
+}
+
+/// Result of comparing the local and cloud state before a sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct VaultSyncStateDto {
+    /// Local holds only the `默认` folder and the two untouched seeded notes.
+    pub local_is_pristine: bool,
+    pub local_counts: VaultCountsDto,
+    /// `GET /api/vault` answered `exists: true`.
+    pub cloud_exists: bool,
+    #[specta(type = f64)]
+    pub cloud_version: Option<i64>,
+    pub cloud_counts: VaultCountsDto,
+    pub recommendation: VaultSyncRecommendation,
+    /// This account + server already completed a first sync on this machine and
+    /// both sides still match the recorded version.
+    pub already_synced: bool,
+    /// This account + server completed a first sync on this machine at least once.
+    pub initialized: bool,
+    pub email: Option<String>,
+    #[specta(type = f64)]
+    pub last_synced_at: Option<i64>,
+    pub server_url: String,
+    /// Live channel state (`offline` / `connecting` / `connected` / `error`).
+    pub live_phase: String,
+    pub live_connected: bool,
+    /// Local directory tree (folders + notes) for the sync dialog.
+    #[serde(default)]
+    pub local_tree: VaultTreeDto,
+    /// Cloud directory tree (folders + notes) when the server answered.
+    #[serde(default)]
+    pub cloud_tree: VaultTreeDto,
+}
+
+/// Outcome of upload / pull / merge-apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct VaultSyncResultDto {
+    #[specta(type = f64)]
+    pub version: i64,
+    pub counts: VaultCountsDto,
+    pub applied: ApplyReportDto,
+    pub initialized: bool,
+    #[specta(type = f64)]
+    pub last_synced_at: i64,
+    pub action: String,
+}
+
+/// One row of a directory tree rendered from a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct VaultTreeItemDto {
+    pub uid: String,
+    pub parent_uid: Option<String>,
+    pub title: String,
+    /// `folder` or `note`.
+    pub kind: String,
+    pub depth: u32,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// A flattened directory tree plus its totals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+pub struct VaultTreeDto {
+    pub items: Vec<VaultTreeItemDto>,
+    pub counts: VaultCountsDto,
+    #[serde(default)]
+    pub latest_updated_at: Option<String>,
+}
+
+/// One changed (or unchanged) item in the merge preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct VaultSyncChangeDto {
+    /// `added`, `updated`, `unchanged`, `local-only` or `remote-only`.
+    pub kind: String,
+    /// `folder` or `note`.
+    pub item_kind: String,
+    pub uid: String,
+    pub title: String,
+    /// `local`, `cloud`, `both` or `none` — where the surviving copy comes from.
+    pub source: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// Three-way preview returned before a merge is applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct VaultMergePreviewDto {
+    pub local: VaultTreeDto,
+    pub cloud: VaultTreeDto,
+    pub merged: VaultTreeDto,
+    pub merged_snapshot: VaultSnapshotDto,
+    pub changes: Vec<VaultSyncChangeDto>,
+    pub counts: VaultCountsDto,
+    #[specta(type = f64)]
+    pub cloud_version: i64,
+    pub local_count: u32,
+    pub cloud_count: u32,
+}
+
+/// Live channel connection state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct VaultLiveStatusDto {
+    /// `offline` / `connecting` / `connected` / `syncing` / `error`.
+    pub phase: String,
+    pub connected: bool,
+    pub server_url: Option<String>,
+    pub last_error: Option<String>,
+    #[specta(type = f64)]
+    pub last_synced_at: Option<i64>,
+    #[specta(type = f64)]
+    pub last_version: Option<i64>,
+}
+
+/// Payload of the `vault:changed` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultChangedPayload {
+    /// `remote`, `merge` or `pull`.
+    pub reason: String,
+    /// Note uids that were added or whose content changed.
+    pub note_uids: Vec<String>,
+    /// Local numeric ids of those notes (when still present locally), so the
+    /// shell can refresh the open note without a second lookup.
+    #[serde(default)]
+    pub changed_note_ids: Vec<i32>,
+    /// Node uids that no longer exist locally (deleted on another device).
+    pub removed_uids: Vec<String>,
+    pub version: i64,
+}
+
+/* -------------------------------------------------------------------------- */
+/* Local sync record                                                           */
+/* -------------------------------------------------------------------------- */
+
+/// Bookkeeping persisted at `<vault>/.znotes/sync/vault-sync.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct VaultSyncRecord {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    server_url: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    last_version: Option<i64>,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    initialized_for: Option<String>,
+    #[serde(default)]
+    last_synced_at: Option<i64>,
+    #[serde(default)]
+    last_action: Option<String>,
+}
+
+impl VaultSyncRecord {
+    /// Identity key scoping the record to one server + account pair.
+    fn identity_key(server_url: &str, user_id: &str) -> String {
+        format!("{}|{}", server_url.trim(), user_id.trim())
+    }
+
+    fn initialized(&self, identity: &str) -> bool {
+        self.initialized_for.as_deref() == Some(identity)
+    }
+}
+
+fn vault_root_of(db_path: &str) -> PathBuf {
+    znotes_core::recovery::vault_root_for_db(db_path)
+}
+
+fn sync_dir_for_db(db_path: &str) -> PathBuf {
+    vault_root_of(db_path).join(".znotes").join("sync")
+}
+
+fn read_record(db_path: &str) -> VaultSyncRecord {
+    let path = sync_dir_for_db(db_path).join(RECORD_FILE);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<VaultSyncRecord>(&text).ok())
+        .filter(|record| record.version <= RECORD_VERSION)
+        .unwrap_or_default()
+}
+
+fn write_record(db_path: &str, mut record: VaultSyncRecord) -> Result<(), AppError> {
+    record.version = RECORD_VERSION;
+    let dir = sync_dir_for_db(db_path);
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法保存同步记录", error.to_string())
+    })?;
+    let text = serde_json::to_vec_pretty(&record).map_err(|error| {
+        AppError::with_detail(ErrorCode::Internal, "无法序列化同步记录", error.to_string())
+    })?;
+    write_atomic(&dir.join(RECORD_FILE), &text).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法保存同步记录", error.to_string())
+    })
+}
+
+/// Whether the currently open vault + signed-in account has completed a
+/// whole-vault first sync on this machine (`initialized_for` matches).
+///
+/// Once true, whole-vault sync (snapshot + `/api/web/vault` WebSocket) is the
+/// only channel: the legacy per-document `/sync` pipeline must become a no-op
+/// so it neither writes `note-<id>` documents the server does not map nor
+/// replays stale queued bodies.
+pub(crate) fn vault_sync_initialized(state: &AppState) -> bool {
+    let Some(vault) = state.vault() else {
+        return false;
+    };
+    let db_path = vault.db_path.to_string_lossy().into_owned();
+    let account = LocalAccount::load(&vault);
+    let Some(user_id) = account
+        .tokens
+        .as_ref()
+        .map(|tokens| tokens.user_id.clone())
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    let server = account.profile.server_url.clone().unwrap_or_default();
+    let identity = VaultSyncRecord::identity_key(&server, &user_id);
+    read_record(&db_path).initialized(&identity)
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or(0)
+}
+
+fn open_conn(db_path: &str) -> Result<Connection, AppError> {
+    db::open_db(db_path).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法打开本地笔记库", error.to_string())
+    })
+}
+
+fn map_db_err(context: &str, error: impl std::fmt::Display) -> AppError {
+    AppError::with_detail(ErrorCode::Internal, context, error.to_string())
+}
+
+/* -------------------------------------------------------------------------- */
+/* Snapshot helpers                                                            */
+/* -------------------------------------------------------------------------- */
+
+/// Note markdown from its blocks: a single paragraph is the whole body; several
+/// blocks are joined with blank lines in document order.
+fn markdown_from_blocks(blocks: &[znotes_core::db::Block]) -> String {
+    if blocks.len() == 1 {
+        return blocks[0].content.clone();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for block in blocks {
+        let content = block.content.trim_end_matches('\n');
+        if !content.trim().is_empty() {
+            parts.push(content);
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn read_note_markdown(conn: &Connection, node_id: i64) -> String {
+    blocks_for_node(conn, node_id)
+        .map(|blocks| markdown_from_blocks(&blocks))
+        .unwrap_or_default()
+}
+
+fn valid_note_type(raw: &str) -> String {
+    NoteType::parse(raw)
+        .map(|kind| kind.as_str().to_string())
+        .unwrap_or_else(|_| "text".to_string())
+}
+
+/// Canonical content hash used to detect real changes (independent of one
+/// side's ordering and of tag-list order).
+///
+/// Tags are sorted (and deduplicated) before hashing: the local database keeps
+/// tag assignments in insertion order, and an apply/re-export round trip may
+/// legitimately reorder them (snapshot tags first, inline `#tag`s appended).
+/// Order-only differences must never look like a content change, or the live
+/// worker would keep pushing an unchanged vault.
+fn snapshot_fingerprint(snapshot: &VaultSnapshotDto) -> String {
+    let mut folders = snapshot.folders.clone();
+    folders.sort_by(|a, b| a.uid.cmp(&b.uid));
+    let mut notes = snapshot.notes.clone();
+    notes.sort_by(|a, b| a.uid.cmp(&b.uid));
+    for note in &mut notes {
+        note.tags.sort();
+        note.tags.dedup();
+    }
+    let canonical = serde_json::json!({
+        "folders": folders,
+        "notes": notes,
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+fn snapshot_counts(snapshot: &VaultSnapshotDto) -> VaultCountsDto {
+    VaultCountsDto {
+        folders: snapshot.folders.len() as u32,
+        notes: snapshot.notes.len() as u32,
+    }
+}
+
+/// Repair a snapshot so it always satisfies the vault's structural rules:
+///
+/// * folder uids are unique and non-empty; parent links only point at folders,
+///   cycles / missing parents are lifted to the root;
+/// * exactly one root folder titled `默认` is kept (duplicate `默认` roots from
+///   two devices are unified, their children re-parented to the first one);
+/// * every note sits in a folder (orphans fall back to `默认`);
+/// * note uids are unique; timestamps and `note_type` are filled in.
+///
+/// Returns the repaired snapshot plus the uid of the default folder.
+pub(crate) fn normalize_snapshot(snapshot: &VaultSnapshotDto) -> (VaultSnapshotDto, String) {
+    let now = now_iso8601();
+    // 1. Folders: dedupe by uid, fill missing uids/timestamps.
+    let mut folders: Vec<VaultFolderSnapshot> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for folder in &snapshot.folders {
+        let mut folder = folder.clone();
+        if folder.uid.trim().is_empty() || !seen.insert(folder.uid.clone()) {
+            if folder.uid.trim().is_empty() {
+                folder.uid = db::new_uid();
+                seen.insert(folder.uid.clone());
+            } else {
+                continue;
+            }
+        }
+        if folder.created_at.trim().is_empty() {
+            folder.created_at = now.clone();
+        }
+        folders.push(folder);
+    }
+
+    // 2. Parent links must name a folder and cannot loop.
+    let folder_uids: HashSet<String> = folders.iter().map(|f| f.uid.clone()).collect();
+    let parent_of: HashMap<String, Option<String>> = folders
+        .iter()
+        .map(|f| (f.uid.clone(), f.parent_uid.clone()))
+        .collect();
+    let folder_count = folders.len();
+    for folder in &mut folders {
+        let mut parent = folder
+            .parent_uid
+            .clone()
+            .filter(|uid| uid != &folder.uid && folder_uids.contains(uid));
+        if let Some(pid) = parent.clone() {
+            // Walk up; a cycle or dangling link lifts the folder to the root.
+            let mut cursor = Some(pid.clone());
+            let mut steps = 0usize;
+            while let Some(current) = cursor {
+                if current == folder.uid || steps > folder_count + 1 {
+                    parent = None;
+                    break;
+                }
+                steps += 1;
+                cursor = parent_of.get(&current).cloned().flatten();
+            }
+        }
+        folder.parent_uid = parent;
+    }
+
+    // 3. Unify root folders titled `默认`: keep the first, re-home the rest.
+    let mut canonical_default: Option<String> = None;
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    for folder in &folders {
+        if folder.parent_uid.is_none() && folder.title.trim() == DEFAULT_FOLDER_TITLE {
+            match &canonical_default {
+                None => canonical_default = Some(folder.uid.clone()),
+                Some(first) => {
+                    renamed.insert(folder.uid.clone(), first.clone());
+                }
+            }
+        }
+    }
+    if !renamed.is_empty() {
+        folders.retain(|folder| !renamed.contains_key(&folder.uid));
+        for folder in &mut folders {
+            if let Some(parent) = folder.parent_uid.as_mut() {
+                if let Some(mapped) = renamed.get(parent) {
+                    *parent = mapped.clone();
+                }
+            }
+        }
+    }
+    let default_uid = canonical_default.unwrap_or_else(|| {
+        let uid = db::new_uid();
+        folders.push(VaultFolderSnapshot {
+            uid: uid.clone(),
+            parent_uid: None,
+            title: DEFAULT_FOLDER_TITLE.to_string(),
+            sort: 0,
+            created_at: now.clone(),
+        });
+        uid
+    });
+    let folder_uids: HashSet<String> = folders.iter().map(|f| f.uid.clone()).collect();
+
+    // 4. Notes: unique uids, parent must be a folder (orphans -> 默认).
+    let mut notes: Vec<VaultNoteSnapshot> = Vec::new();
+    let mut seen_notes: HashSet<String> = HashSet::new();
+    for note in &snapshot.notes {
+        let mut note = note.clone();
+        if note.uid.trim().is_empty() || !seen_notes.insert(note.uid.clone()) {
+            if note.uid.trim().is_empty() {
+                note.uid = db::new_uid();
+                seen_notes.insert(note.uid.clone());
+            } else {
+                continue;
+            }
+        }
+        let mapped_parent = renamed.get(&note.parent_uid).cloned();
+        note.parent_uid = mapped_parent.unwrap_or_else(|| {
+            if folder_uids.contains(&note.parent_uid) {
+                note.parent_uid.clone()
+            } else {
+                default_uid.clone()
+            }
+        });
+        note.note_type = valid_note_type(&note.note_type);
+        if note.created_at.trim().is_empty() {
+            note.created_at = now.clone();
+        }
+        if note.updated_at.trim().is_empty() {
+            note.updated_at = note.created_at.clone();
+        }
+        note.tags = note
+            .tags
+            .into_iter()
+            .filter_map(|tag| {
+                let trimmed = tag.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    // Canonical path form, mirroring `assign_tag`'s normalisation
+                    // so an apply/export round trip never changes a tag's spelling.
+                    Some(tags::normalize_tag(trimmed).unwrap_or_else(|_| trimmed.to_string()))
+                }
+            })
+            .collect();
+        note.attributes.retain(|name, _| {
+            let name = name.trim();
+            !name.is_empty() && name != TAGS_ATTRIBUTE && name != INLINE_TAGS_ATTRIBUTE
+        });
+        notes.push(note);
+    }
+
+    // Deterministic ordering: folders by (sort, uid); notes by parent + sort.
+    folders.sort_by(|a, b| a.sort.cmp(&b.sort).then_with(|| a.uid.cmp(&b.uid)));
+    notes.sort_by(|a, b| {
+        a.parent_uid
+            .cmp(&b.parent_uid)
+            .then_with(|| a.sort.cmp(&b.sort))
+            .then_with(|| a.uid.cmp(&b.uid))
+    });
+
+    (
+        VaultSnapshotDto {
+            version: snapshot.version,
+            folders,
+            notes,
+        },
+        default_uid,
+    )
+}
+
+/* -------------------------------------------------------------------------- */
+/* Export: local database -> snapshot                                          */
+/* -------------------------------------------------------------------------- */
+
+/// Build the local vault snapshot from an open database.
+pub(crate) fn export_snapshot_core(
+    conn: &Connection,
+    version: i64,
+) -> Result<VaultSnapshotDto, AppError> {
+    let entries = znotes_core::tree::list_tree(conn).map_err(|error| map_db_err("读取目录树失败", error))?;
+    let attributes = db::attr::list_attributes(conn).map_err(|error| map_db_err("读取属性失败", error))?;
+    let custom_attribute_ids: HashSet<i64> = attributes
+        .iter()
+        .filter(|attribute| {
+            attribute.name != TAGS_ATTRIBUTE && attribute.name != INLINE_TAGS_ATTRIBUTE
+        })
+        .collect::<Vec<_>>()
+        .iter()
+        .map(|attribute| attribute.id)
+        .collect();
+    let attribute_names: HashMap<i64, String> = attributes
+        .iter()
+        .map(|attribute| (attribute.id, attribute.name.clone()))
+        .collect();
+
+    // Live nodes in a stable order; parent uids only ever name folders.
+    let uid_by_id: HashMap<i64, String> = entries
+        .iter()
+        .map(|entry| (entry.node.id, entry.node.uid.clone()))
+        .collect();
+    let folder_uids: HashSet<String> = entries
+        .iter()
+        .filter(|entry| entry.node.node_type == "folder")
+        .map(|entry| entry.node.uid.clone())
+        .collect();
+
+    let mut folders = Vec::new();
+    let mut notes = Vec::new();
+    for entry in &entries {
+        let node = &entry.node;
+        if node.node_type == "folder" {
+            let parent_uid = node
+                .parent_id
+                .and_then(|parent| uid_by_id.get(&parent).cloned())
+                .filter(|uid| folder_uids.contains(uid));
+            folders.push(VaultFolderSnapshot {
+                uid: node.uid.clone(),
+                parent_uid,
+                title: node.title.clone(),
+                sort: node.sort,
+                created_at: node.created_at.clone(),
+            });
+        } else if node.node_type == "note" {
+            let parent_uid = node
+                .parent_id
+                .and_then(|parent| uid_by_id.get(&parent).cloned())
+                .filter(|uid| folder_uids.contains(uid))
+                .unwrap_or_default();
+            let markdown = read_note_markdown(conn, node.id);
+            let tags = tags::note_tags(conn, node.id).unwrap_or_default();
+            let mut attributes_map: BTreeMap<String, String> = BTreeMap::new();
+            if let Ok(values) = db::attr::attribute_values(conn, node.id) {
+                for value in values {
+                    if !custom_attribute_ids.contains(&value.attribute_id) {
+                        continue;
+                    }
+                    if let (Some(name), Some(raw)) =
+                        (attribute_names.get(&value.attribute_id), value.value)
+                    {
+                        attributes_map.insert(name.clone(), raw);
+                    }
+                }
+            }
+            let note_type: String = conn
+                .query_row(
+                    "SELECT note_type FROM nodes WHERE id = ?1",
+                    [node.id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten()
+                .map(|raw: String| valid_note_type(&raw))
+                .unwrap_or_else(|| "text".to_string());
+            notes.push(VaultNoteSnapshot {
+                uid: node.uid.clone(),
+                parent_uid,
+                title: node.title.clone(),
+                note_type,
+                icon: node.icon.clone(),
+                sort: node.sort,
+                created_at: node.created_at.clone(),
+                updated_at: node.updated_at.clone(),
+                markdown,
+                tags,
+                attributes: attributes_map,
+            });
+        }
+    }
+    let raw = VaultSnapshotDto {
+        version,
+        folders,
+        notes,
+    };
+    let (normalized, _) = normalize_snapshot(&raw);
+    Ok(normalized)
+}
+
+/// Export the local vault as a server-shaped snapshot.
+///
+/// Before a first sync completes this also records the snapshot fingerprint in
+/// `vault-sync.json` so the status check can tell whether local edits happened
+/// since. During a live session the worker manages the record itself.
+#[tauri::command]
+pub fn export_vault_snapshot(state: State<'_, AppState>) -> Result<VaultSnapshotDto, AppError> {
+    let db_path = state
+        .vault()
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库，无法导出笔记"))?
+        .db_path;
+    export_vault_snapshot_at(db_path.to_string_lossy().as_ref())
+}
+
+fn export_vault_snapshot_at(db_path: &str) -> Result<VaultSnapshotDto, AppError> {
+    let conn = open_conn(db_path)?;
+    let snapshot = export_snapshot_core(&conn, 0)?;
+    let mut record = read_record(db_path);
+    if record.last_version.is_none() {
+        record.fingerprint = Some(snapshot_fingerprint(&snapshot));
+        let _ = write_record(db_path, record);
+    }
+    Ok(snapshot)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Apply: snapshot -> local database                                           */
+/* -------------------------------------------------------------------------- */
+
+/// Copy the index database into `<vault>/.znotes/sync/backups/` with SQLite's
+/// `VACUUM INTO` (a consistent copy even while WAL pages are pending), keeping
+/// the most recent [`MAX_BACKUPS`] copies.
+fn backup_database(conn: &Connection, db_path: &str) -> Result<(), AppError> {
+    let dir = sync_dir_for_db(db_path).join("backups");
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法创建本地备份目录", error.to_string())
+    })?;
+    let stamp = now_millis();
+    let target = dir.join(format!("index-{stamp}.db"));
+    let target_text = target.to_string_lossy().into_owned();
+    if let Err(error) = conn.execute("VACUUM INTO ?1", [&target_text]) {
+        // A failed backup must not block the sync, but try a plain copy too.
+        let _ = std::fs::copy(db_path, &target);
+        let _ = error;
+    }
+    let mut files: Vec<(u128, PathBuf)> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let stamp = name
+                        .strip_prefix("index-")
+                        .and_then(|rest| rest.strip_suffix(".db"))
+                        .and_then(|digits| digits.parse::<u128>().ok())?;
+                    Some((stamp, entry.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort_by_key(|item| std::cmp::Reverse(item.0));
+    for (_, stale) in files.into_iter().skip(MAX_BACKUPS) {
+        let _ = std::fs::remove_file(stale);
+    }
+    Ok(())
+}
+
+/// Ensure a global attribute named `name` exists (creating it as `text` when
+/// absent) and return its id.
+fn ensure_attribute_id(conn: &Connection, name: &str) -> Result<i64, AppError> {
+    if let Some(existing) = db::attr::get_attribute_by_name(conn, name)
+        .map_err(|error| map_db_err("读取属性定义失败", error))?
+    {
+        return Ok(existing.id);
+    }
+    let uid = db::new_uid();
+    conn.execute(
+        "INSERT INTO attributes (uid, name, type, options) VALUES (?1, ?2, 'text', '[]')",
+        params![uid, name],
+    )
+    .map_err(|error| map_db_err("创建属性定义失败", error))?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Register tag definitions in `<vault>.znotes/tags.json` (best effort, mirrors
+/// what an inline `#tag` save does).
+fn register_tag_definitions(db_path: &str, tags: &[String]) {
+    if tags.is_empty() {
+        return;
+    }
+    let registry_path = tags::tags_path_for_db(db_path);
+    let Ok(mut registry) = TagRegistry::load(&registry_path) else {
+        return;
+    };
+    let mut changed = false;
+    for tag in tags {
+        if !registry.contains(tag) && registry.create(tag, None).is_ok() {
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = registry.save(&registry_path);
+    }
+}
+
+/// Overwrite the local vault with `snapshot`, preserving the database row ids
+/// of nodes whose uid already exists (so an open editor's note id stays valid).
+///
+/// Runs in one transaction; the database is copied into `sync/backups/` first.
+/// Stale legacy `/sync` queues and crash drafts are dropped afterwards so the
+/// old per-document pipeline can never push replaced content back.
+pub(crate) fn apply_snapshot_core(
+    db_path: &str,
+    snapshot: &VaultSnapshotDto,
+) -> Result<ApplyReportDto, AppError> {
+    let (normalized, _default_uid) = normalize_snapshot(snapshot);
+    let mut conn = open_conn(db_path)?;
+    backup_database(&conn, db_path)?;
+    // The FTS trigger rewrite runs in its own transaction and must precede ours.
+    znotes_core::index::body::ensure_index_truncation(&conn)
+        .map_err(|error| map_db_err("无法准备搜索索引", error))?;
+
+    // Existing uid -> rowid (including trashed rows, so a revive keeps the id).
+    let mut existing: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT uid, id FROM nodes")
+            .map_err(|error| map_db_err("读取本地节点失败", error))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|error| map_db_err("读取本地节点失败", error))?;
+        for row in rows.flatten() {
+            existing.insert(row.0, row.1);
+        }
+    }
+
+    let tx = db::begin_immediate(&mut conn).map_err(|error| map_db_err("无法开始写入事务", error))?;
+    let mut uid_to_id: HashMap<String, i64> = HashMap::new();
+    let mut incoming_uids: HashSet<String> = HashSet::new();
+
+    // Folders first: parents are inserted before children (normalize removed
+    // cycles, so a few passes always terminate).
+    let mut pending_folders = normalized.folders.clone();
+    let mut passes = 0usize;
+    while !pending_folders.is_empty() && passes <= normalized.folders.len() + 1 {
+        passes += 1;
+        let mut deferred = Vec::new();
+        for folder in pending_folders {
+            let parent_missing = folder
+                .parent_uid
+                .as_ref()
+                .is_some_and(|parent| !uid_to_id.contains_key(parent));
+            if parent_missing {
+                deferred.push(folder);
+                continue;
+            }
+            let parent_id = folder
+                .parent_uid
+                .as_ref()
+                .and_then(|parent| uid_to_id.get(parent).copied());
+            let id = match existing.get(&folder.uid).copied() {
+                Some(id) => {
+                    tx.execute(
+                        "UPDATE nodes SET parent_id = ?1, type = 'folder', title = ?2, icon = NULL, \
+                         sort = ?3, created_at = ?4, updated_at = ?4, deleted = 0, note_type = 'text' \
+                         WHERE id = ?5",
+                        params![parent_id, folder.title, folder.sort, folder.created_at, id],
+                    )
+                    .map_err(|error| map_db_err("写入文件夹失败", error))?;
+                    id
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO nodes (uid, parent_id, type, title, icon, sort, created_at, updated_at, deleted, note_type) \
+                         VALUES (?1, ?2, 'folder', ?3, NULL, ?4, ?5, ?5, 0, 'text')",
+                        params![folder.uid, parent_id, folder.title, folder.sort, folder.created_at],
+                    )
+                    .map_err(|error| map_db_err("写入文件夹失败", error))?;
+                    tx.last_insert_rowid()
+                }
+            };
+            uid_to_id.insert(folder.uid.clone(), id);
+            incoming_uids.insert(folder.uid.clone());
+        }
+        pending_folders = deferred;
+    }
+    // Anything still pending (defensive: normalize guarantees a parent exists)
+    // becomes a root folder.
+    for folder in pending_folders {
+        let id = tx
+            .execute(
+                "INSERT INTO nodes (uid, parent_id, type, title, icon, sort, created_at, updated_at, deleted, note_type) \
+                 VALUES (?1, NULL, 'folder', ?2, NULL, ?3, ?4, ?4, 0, 'text')",
+                params![folder.uid, folder.title, folder.sort, folder.created_at],
+            )
+            .map(|_| tx.last_insert_rowid())
+            .map_err(|error| map_db_err("写入文件夹失败", error))?;
+        uid_to_id.insert(folder.uid.clone(), id);
+        incoming_uids.insert(folder.uid.clone());
+    }
+
+    // Notes and their single paragraph block.
+    struct WrittenNote {
+        node_id: i64,
+        tags: Vec<String>,
+    }
+    let mut written_notes: Vec<WrittenNote> = Vec::new();
+    for note in &normalized.notes {
+        let parent_id = uid_to_id.get(&note.parent_uid).copied();
+        let node_type = valid_note_type(&note.note_type);
+        let id = match existing.get(&note.uid).copied() {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE nodes SET parent_id = ?1, type = 'note', title = ?2, icon = ?3, sort = ?4, \
+                     created_at = ?5, updated_at = ?6, deleted = 0, note_type = ?7 WHERE id = ?8",
+                    params![
+                        parent_id,
+                        note.title,
+                        note.icon,
+                        note.sort,
+                        note.created_at,
+                        note.updated_at,
+                        node_type,
+                        id
+                    ],
+                )
+                .map_err(|error| map_db_err("写入笔记失败", error))?;
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO nodes (uid, parent_id, type, title, icon, sort, created_at, updated_at, deleted, note_type) \
+                     VALUES (?1, ?2, 'note', ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+                    params![
+                        note.uid,
+                        parent_id,
+                        note.title,
+                        note.icon,
+                        note.sort,
+                        note.created_at,
+                        note.updated_at,
+                        node_type
+                    ],
+                )
+                .map_err(|error| map_db_err("写入笔记失败", error))?;
+                tx.last_insert_rowid()
+            }
+        };
+        uid_to_id.insert(note.uid.clone(), id);
+        incoming_uids.insert(note.uid.clone());
+        // Replace the note's blocks with one paragraph holding the whole body.
+        tx.execute("DELETE FROM blocks WHERE node_id = ?1", [id])
+            .map_err(|error| map_db_err("替换笔记正文失败", error))?;
+        tx.execute(
+            "INSERT INTO blocks (uid, node_id, parent_block_id, type, sort, content, props) \
+             VALUES (?1, ?2, NULL, 'paragraph', 0, ?3, '{}')",
+            params![db::new_uid(), id, note.markdown],
+        )
+        .map_err(|error| map_db_err("写入笔记正文失败", error))?;
+        // Attachment references describe the replaced content: drop them (the
+        // shared blob rows are kept).
+        tx.execute("DELETE FROM attachments WHERE node_id = ?1", [id])
+            .map_err(|error| map_db_err("清理附件引用失败", error))?;
+        // Custom attribute values are replaced wholesale for this note.
+        tx.execute("DELETE FROM node_attr_values WHERE node_id = ?1", [id])
+            .map_err(|error| map_db_err("清理属性值失败", error))?;
+        for (name, value) in &note.attributes {
+            let name = name.trim();
+            if name.is_empty() || name == TAGS_ATTRIBUTE || name == INLINE_TAGS_ATTRIBUTE {
+                continue;
+            }
+            let attribute_id = ensure_attribute_id(&tx, name)?;
+            tx.execute(
+                "INSERT INTO node_attr_values (node_id, attribute_id, value) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(node_id, attribute_id) DO UPDATE SET value = excluded.value",
+                params![id, attribute_id, value],
+            )
+            .map_err(|error| map_db_err("写入属性值失败", error))?;
+        }
+        written_notes.push(WrittenNote {
+            node_id: id,
+            tags: note.tags.clone(),
+        });
+    }
+
+    // Drop everything the snapshot does not contain (cascades to blocks, attr
+    // values, attachments, links, whiteboards and relations).
+    let stale: Vec<i64> = existing
+        .iter()
+        .filter(|(uid, _)| !incoming_uids.contains(*uid))
+        .map(|(_, id)| *id)
+        .collect();
+    for id in stale {
+        tx.execute("DELETE FROM nodes WHERE id = ?1", [id])
+            .map_err(|error| map_db_err("移除旧节点失败", error))?;
+    }
+    // Folder attribute values are not part of a snapshot either.
+    for folder in &normalized.folders {
+        if let Some(id) = uid_to_id.get(&folder.uid) {
+            tx.execute("DELETE FROM node_attr_values WHERE node_id = ?1", [id])
+                .map_err(|error| map_db_err("清理文件夹属性失败", error))?;
+        }
+    }
+    tx.commit().map_err(|error| map_db_err("提交同步事务失败", error))?;
+
+    // Post-commit indexing: the snapshot's own tags (in their snapshot order)
+    // and wiki links.
+    //
+    // Inline `#tag` extraction (`sync_inline_tags`) is deliberately NOT run
+    // here: the snapshot's `tags` list is authoritative, and inventing extra
+    // tags from the body would make `export(apply(snap))` differ from `snap`
+    // for notes edited elsewhere (e.g. the browser RPC never fills `tags`).
+    // A later local save still runs `sync_inline_tags` as usual.
+    for written in &written_notes {
+        let mut assigned: Vec<String> = Vec::new();
+        for tag in &written.tags {
+            let Ok(normalized) = tags::normalize_tag(tag) else {
+                continue;
+            };
+            if assigned.iter().any(|existing| existing == &normalized) {
+                continue;
+            }
+            match tags::assign_tag(&conn, written.node_id, &normalized) {
+                Ok(next) => assigned = next,
+                Err(_) => assigned.push(normalized),
+            }
+        }
+        register_tag_definitions(db_path, &written.tags);
+        if let Ok(blocks) = blocks_for_node(&conn, written.node_id) {
+            for block in blocks {
+                let _ = znotes_core::index::backlinks::reindex_block(&conn, block.id, &block.content);
+            }
+        }
+    }
+    // Snapshot tags may belong to inline-only notes too; make sure every tag is
+    // represented in the tag catalogue.
+    let all_tags: Vec<String> = normalized
+        .notes
+        .iter()
+        .flat_map(|note| note.tags.iter().cloned())
+        .collect();
+    register_tag_definitions(db_path, &all_tags);
+    drop(conn);
+
+    // The old per-document sync pipeline must not replay replaced content.
+    let sync_dir = sync_dir_for_db(db_path);
+    super::sync::reset_sync_cache(&sync_dir);
+    // Crash drafts refer to old note ids and old bodies.
+    let _ = std::fs::remove_dir_all(znotes_core::recovery::drafts_dir(vault_root_of(db_path)));
+
+    Ok(ApplyReportDto {
+        nodes: (normalized.folders.len() + normalized.notes.len()) as u32,
+        folders: normalized.folders.len() as u32,
+        notes: normalized.notes.len() as u32,
+    })
+}
+
+/// Overwrite the local vault with a cloud snapshot (IPCs for tests/scripts).
+#[tauri::command]
+pub fn applied_vault_snapshot(
+    state: State<'_, AppState>,
+    snapshot: VaultSnapshotDto,
+) -> Result<ApplyReportDto, AppError> {
+    let db_path = state
+        .vault()
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库，无法写入笔记"))?
+        .db_path;
+    apply_snapshot_core(db_path.to_string_lossy().as_ref(), &snapshot)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Trees and merge diff                                                        */
+/* -------------------------------------------------------------------------- */
+
+/// Build the flattened directory tree of a snapshot (same depth-first order the
+/// explorer uses: siblings by `(sort, uid)`).
+pub(crate) fn tree_of_snapshot(snapshot: &VaultSnapshotDto) -> VaultTreeDto {
+    let (normalized, _) = normalize_snapshot(snapshot);
+    let mut children_folders: HashMap<Option<String>, Vec<&VaultFolderSnapshot>> = HashMap::new();
+    for folder in &normalized.folders {
+        children_folders
+            .entry(folder.parent_uid.clone())
+            .or_default()
+            .push(folder);
+    }
+    for list in children_folders.values_mut() {
+        list.sort_by(|a, b| a.sort.cmp(&b.sort).then_with(|| a.uid.cmp(&b.uid)));
+    }
+    let mut children_notes: HashMap<String, Vec<&VaultNoteSnapshot>> = HashMap::new();
+    for note in &normalized.notes {
+        children_notes
+            .entry(note.parent_uid.clone())
+            .or_default()
+            .push(note);
+    }
+    for list in children_notes.values_mut() {
+        list.sort_by(|a, b| a.sort.cmp(&b.sort).then_with(|| a.uid.cmp(&b.uid)));
+    }
+
+    let mut items = Vec::new();
+    fn walk(
+        parent: Option<&str>,
+        depth: u32,
+        folders: &HashMap<Option<String>, Vec<&VaultFolderSnapshot>>,
+        notes: &HashMap<String, Vec<&VaultNoteSnapshot>>,
+        out: &mut Vec<VaultTreeItemDto>,
+    ) {
+        if let Some(list) = folders.get(&parent.map(str::to_string)) {
+            for folder in list {
+                out.push(VaultTreeItemDto {
+                    uid: folder.uid.clone(),
+                    parent_uid: folder.parent_uid.clone(),
+                    title: folder.title.clone(),
+                    kind: "folder".to_string(),
+                    depth,
+                    updated_at: None,
+                    tags: Vec::new(),
+                });
+                walk(Some(&folder.uid), depth + 1, folders, notes, out);
+                if let Some(note_list) = notes.get(&folder.uid) {
+                    push_notes(note_list, depth + 1, out);
+                }
+            }
+        }
+    }
+    fn push_notes(list: &[&VaultNoteSnapshot], depth: u32, out: &mut Vec<VaultTreeItemDto>) {
+        for note in list {
+            out.push(VaultTreeItemDto {
+                uid: note.uid.clone(),
+                parent_uid: Some(note.parent_uid.clone()),
+                title: note.title.clone(),
+                kind: "note".to_string(),
+                depth,
+                updated_at: Some(note.updated_at.clone()),
+                tags: note.tags.clone(),
+            });
+        }
+    }
+    walk(None, 0, &children_folders, &children_notes, &mut items);
+    let latest_updated_at = normalized
+        .notes
+        .iter()
+        .map(|note| note.updated_at.clone())
+        .filter(|value| !value.trim().is_empty())
+        .max();
+    VaultTreeDto {
+        items,
+        counts: snapshot_counts(&normalized),
+        latest_updated_at,
+    }
+}
+
+/// Canonical per-item content used to decide whether two snapshots carry the
+/// same folder/note (timestamps are compared separately for notes).
+fn item_canonical(snapshot: &VaultSnapshotDto, uid: &str) -> Option<String> {
+    if let Some(folder) = snapshot.folders.iter().find(|folder| folder.uid == uid) {
+        return Some(
+            serde_json::to_string(&serde_json::json!({
+                "kind": "folder",
+                "title": folder.title,
+                "parent": folder.parent_uid,
+                "sort": folder.sort,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    snapshot.notes.iter().find(|note| note.uid == uid).map(|note| {
+        serde_json::to_string(&serde_json::json!({
+            "kind": "note",
+            "title": note.title,
+            "parent": note.parent_uid,
+            "sort": note.sort,
+            "note_type": note.note_type,
+            "icon": note.icon,
+            "markdown": note.markdown,
+            "tags": note.tags,
+            "attributes": note.attributes,
+        }))
+        .unwrap_or_default()
+    })
+}
+
+/// Describe what the merge did to every item so the preview can badge each row.
+pub(crate) fn diff_vault_snapshots(
+    local: &VaultSnapshotDto,
+    cloud: &VaultSnapshotDto,
+    merged: &VaultSnapshotDto,
+) -> Vec<VaultSyncChangeDto> {
+    let mut out = Vec::new();
+    let folders_by_uid: HashMap<&str, &VaultFolderSnapshot> =
+        merged.folders.iter().map(|f| (f.uid.as_str(), f)).collect();
+    let notes_by_uid: HashMap<&str, &VaultNoteSnapshot> =
+        merged.notes.iter().map(|n| (n.uid.as_str(), n)).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for folder in &merged.folders {
+        let uid = folder.uid.as_str();
+        seen.insert(uid.to_string());
+        let in_local = local.folders.iter().any(|f| f.uid == uid);
+        let in_cloud = cloud.folders.iter().any(|f| f.uid == uid);
+        let (kind, source) = match (in_local, in_cloud) {
+            (true, false) => ("local-only", "local"),
+            (false, true) => ("remote-only", "cloud"),
+            (true, true) => {
+                let same = item_canonical(local, uid) == item_canonical(cloud, uid);
+                if same {
+                    ("unchanged", "both")
+                } else {
+                    let merged_text = item_canonical(merged, uid);
+                    if merged_text == item_canonical(local, uid) {
+                        ("updated", "local")
+                    } else {
+                        ("updated", "cloud")
+                    }
+                }
+            }
+            (false, false) => ("added", "both"),
+        };
+        let _ = &folders_by_uid;
+        out.push(VaultSyncChangeDto {
+            kind: kind.to_string(),
+            item_kind: "folder".to_string(),
+            uid: uid.to_string(),
+            title: folder.title.clone(),
+            source: source.to_string(),
+            updated_at: None,
+        });
+    }
+    for note in &merged.notes {
+        let uid = note.uid.as_str();
+        seen.insert(uid.to_string());
+        let in_local = local.notes.iter().any(|n| n.uid == uid);
+        let in_cloud = cloud.notes.iter().any(|n| n.uid == uid);
+        let (kind, source) = match (in_local, in_cloud) {
+            (true, false) => ("local-only", "local"),
+            (false, true) => ("remote-only", "cloud"),
+            (true, true) => {
+                let same = item_canonical(local, uid) == item_canonical(cloud, uid);
+                if same {
+                    ("unchanged", "both")
+                } else {
+                    let merged_text = item_canonical(merged, uid);
+                    if merged_text == item_canonical(local, uid) {
+                        ("updated", "local")
+                    } else {
+                        ("updated", "cloud")
+                    }
+                }
+            }
+            (false, false) => ("added", "both"),
+        };
+        let _ = &notes_by_uid;
+        out.push(VaultSyncChangeDto {
+            kind: kind.to_string(),
+            item_kind: "note".to_string(),
+            uid: uid.to_string(),
+            title: note.title.clone(),
+            source: source.to_string(),
+            updated_at: Some(note.updated_at.clone()),
+        });
+    }
+    out
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pristine detection                                                          */
+/* -------------------------------------------------------------------------- */
+
+/// Whether the local database holds only the `默认` folder plus the two seeded
+/// notes with their original bodies — i.e. the user has not created or edited
+/// anything on this machine yet.
+pub(crate) fn local_is_pristine(conn: &Connection) -> bool {
+    let Ok(entries) = znotes_core::tree::list_tree(conn) else {
+        return false;
+    };
+    let mut folders = 0usize;
+    let mut notes: Vec<(String, i64)> = Vec::new();
+    for entry in &entries {
+        match entry.node.node_type.as_str() {
+            "folder" => {
+                folders += 1;
+                if folders > 1 {
+                    return false;
+                }
+            }
+            "note" => notes.push((entry.node.title.clone(), entry.node.id)),
+            _ => return false,
+        }
+    }
+    if folders != 1 || notes.len() != 2 {
+        return false;
+    }
+    let folder = entries
+        .iter()
+        .find(|entry| entry.node.node_type == "folder")
+        .map(|entry| &entry.node);
+    let Some(folder) = folder else {
+        return false;
+    };
+    if folder.title != DEFAULT_FOLDER_TITLE || folder.parent_id.is_some() {
+        return false;
+    }
+    for (title, body) in [(TUTORIAL_TITLE, TUTORIAL_BODY), (WELCOME_TITLE, WELCOME_BODY)] {
+        let Some((_, id)) = notes.iter().find(|(note_title, _)| note_title == title) else {
+            return false;
+        };
+        if read_note_markdown(conn, *id) != body {
+            return false;
+        }
+    }
+    true
+}
+
+/* -------------------------------------------------------------------------- */
+/* HTTP calls                                                                  */
+/* -------------------------------------------------------------------------- */
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct CloudVaultInfo {
+    #[serde(default)]
+    exists: bool,
+    #[serde(default)]
+    version: i64,
+    #[serde(default)]
+    folders: Vec<CloudFolderSummary>,
+    #[serde(default)]
+    notes: Vec<CloudNoteSummary>,
+    #[serde(default)]
+    counts: Option<VaultCountsDto>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct CloudFolderSummary {
+    uid: String,
+    #[serde(default)]
+    parent_uid: Option<String>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    sort: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct CloudNoteSummary {
+    uid: String,
+    #[serde(default)]
+    parent_uid: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    note_type: String,
+    #[serde(default)]
+    sort: i64,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[allow(dead_code)]
+impl CloudVaultInfo {
+    fn counts(&self) -> VaultCountsDto {
+        self.counts.unwrap_or(VaultCountsDto {
+            folders: self.folders.len() as u32,
+            notes: self.notes.len() as u32,
+        })
+    }
+
+    /// Lightweight snapshot (no bodies) used for the cloud directory tree.
+    fn tree(&self) -> VaultTreeDto {
+        let snapshot = VaultSnapshotDto {
+            version: self.version,
+            folders: self
+                .folders
+                .iter()
+                .map(|folder| VaultFolderSnapshot {
+                    uid: folder.uid.clone(),
+                    parent_uid: folder.parent_uid.clone(),
+                    title: folder.title.clone(),
+                    sort: folder.sort,
+                    created_at: String::new(),
+                })
+                .collect(),
+            notes: self
+                .notes
+                .iter()
+                .map(|note| VaultNoteSnapshot {
+                    uid: note.uid.clone(),
+                    parent_uid: note.parent_uid.clone(),
+                    title: note.title.clone(),
+                    note_type: note.note_type.clone(),
+                    icon: None,
+                    sort: note.sort,
+                    created_at: note.created_at.clone(),
+                    updated_at: note.updated_at.clone(),
+                    markdown: String::new(),
+                    tags: note.tags.clone(),
+                    attributes: BTreeMap::new(),
+                })
+                .collect(),
+        };
+        tree_of_snapshot(&snapshot)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudPutResponse {
+    #[serde(default)]
+    version: i64,
+    #[serde(default)]
+    counts: Option<VaultCountsDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudMergeResponse {
+    #[serde(default)]
+    version: i64,
+    #[serde(default)]
+    folders: Vec<VaultFolderSnapshot>,
+    #[serde(default)]
+    notes: Vec<VaultNoteSnapshot>,
+    #[serde(default)]
+    counts: Option<VaultCountsDto>,
+    #[serde(default)]
+    snapshot: Option<VaultSnapshotDto>,
+}
+
+impl CloudMergeResponse {
+    fn into_snapshot(self) -> VaultSnapshotDto {
+        if let Some(snapshot) = self.snapshot {
+            return VaultSnapshotDto {
+                version: if snapshot.version != 0 { snapshot.version } else { self.version },
+                folders: snapshot.folders,
+                notes: snapshot.notes,
+            };
+        }
+        VaultSnapshotDto {
+            version: self.version,
+            folders: self.folders,
+            notes: self.notes,
+        }
+    }
+}
+
+/// Perform one authenticated JSON request against the sync server. Network
+/// errors become the shared user-readable failure message; non-2xx statuses map
+/// through [`http_error`].
+fn api_request(
+    endpoint: &ServerEndpoint,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<HttpResponse, AppError> {
+    let response = http_request(endpoint, method, path, Some(bearer), body)
+        .map_err(|error| network_failure(endpoint, error))?;
+    match response.status {
+        200..=299 => Ok(response),
+        401 => Err(AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "登录状态已失效，请重新登录",
+            "http_401",
+        )),
+        413 => Err(AppError::with_detail(
+            ErrorCode::InvalidQuery,
+            "笔记库内容过大，服务器拒绝接收",
+            "http_413",
+        )),
+        status => Err(http_error(status, &response.body)),
+    }
+}
+
+fn fetch_vault_info(endpoint: &ServerEndpoint, bearer: &str) -> Result<CloudVaultInfo, AppError> {
+    let response = api_request(endpoint, "GET", "/api/vault", bearer, None)?;
+    parse_json(&response)
+}
+
+fn fetch_snapshot(endpoint: &ServerEndpoint, bearer: &str) -> Result<VaultSnapshotDto, AppError> {
+    let response = api_request(endpoint, "GET", "/api/vault/snapshot", bearer, None)?;
+    let mut snapshot: VaultSnapshotDto = parse_json(&response)?;
+    let (normalized, _) = normalize_snapshot(&snapshot);
+    snapshot = normalized;
+    Ok(snapshot)
+}
+
+fn put_snapshot(
+    endpoint: &ServerEndpoint,
+    bearer: &str,
+    snapshot: &VaultSnapshotDto,
+    version: i64,
+) -> Result<(i64, VaultCountsDto), AppError> {
+    let mut body_snapshot = snapshot.clone();
+    body_snapshot.version = version;
+    let body = serde_json::to_value(&body_snapshot).map_err(|error| {
+        AppError::with_detail(ErrorCode::Internal, "无法序列化本地快照", error.to_string())
+    })?;
+    let response = api_request(endpoint, "PUT", "/api/vault/snapshot", bearer, Some(&body))?;
+    let parsed: CloudPutResponse = parse_json(&response)?;
+    let counts = parsed.counts.unwrap_or_else(|| snapshot_counts(snapshot));
+    Ok((parsed.version, counts))
+}
+
+fn post_merge(
+    endpoint: &ServerEndpoint,
+    bearer: &str,
+    snapshot: &VaultSnapshotDto,
+    preview: bool,
+) -> Result<(VaultSnapshotDto, VaultCountsDto), AppError> {
+    let body = serde_json::json!({
+        "snapshot": snapshot,
+        "preview": preview,
+    });
+    let response = api_request(endpoint, "POST", "/api/vault/merge", bearer, Some(&body))?;
+    let parsed: CloudMergeResponse = parse_json(&response)?;
+    let counts = parsed.counts.unwrap_or_default();
+    let merged = parsed.into_snapshot();
+    let (normalized, _) = normalize_snapshot(&merged);
+    Ok((normalized, counts))
+}
+
+/// Which side's exclusive items survive a merge (`all` keeps both sides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeKeepStrategy {
+    All,
+    Server,
+    Client,
+}
+
+impl MergeKeepStrategy {
+    /// Parse the wire spelling (`all` / `server` / `client`).
+    pub(crate) fn parse(raw: &str) -> Result<Self, AppError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "all" | "both" => Ok(MergeKeepStrategy::All),
+            "server" | "cloud" => Ok(MergeKeepStrategy::Server),
+            "client" | "local" => Ok(MergeKeepStrategy::Client),
+            other => Err(AppError::new(
+                ErrorCode::InvalidQuery,
+                format!("不支持的合并保留策略：{other}"),
+            )),
+        }
+    }
+}
+
+/// Precomputed change list for the merge of `local` and `cloud`.
+///
+/// Used by the later steps so a test can exercise the filtering without HTTP.
+pub(crate) fn compute_merge_changes(
+    local: &VaultSnapshotDto,
+    cloud: &VaultSnapshotDto,
+    merged: &VaultSnapshotDto,
+) -> Vec<VaultSyncChangeDto> {
+    diff_vault_snapshots(local, cloud, merged)
+}
+
+/// Narrow a merge result to one side: `Server` drops every item that only the
+/// client had (`local-only` changes and their descendants); `Client` drops
+/// items only the server had (`remote-only` changes and their descendants).
+/// `All` returns the snapshot unchanged.
+pub(crate) fn filter_merge_keep(
+    merged: &VaultSnapshotDto,
+    changes: &[VaultSyncChangeDto],
+    strategy: MergeKeepStrategy,
+) -> VaultSnapshotDto {
+    let mut removed: HashSet<String> = HashSet::new();
+    for change in changes {
+        match strategy {
+            MergeKeepStrategy::Server if change.kind == "local-only" => {
+                removed.insert(change.uid.clone());
+            }
+            MergeKeepStrategy::Client if change.kind == "remote-only" => {
+                removed.insert(change.uid.clone());
+            }
+            _ => {}
+        }
+    }
+    if removed.is_empty() {
+        return merged.clone();
+    }
+    // Descendants of a dropped folder/parent go with it (folders + notes).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for folder in &merged.folders {
+            if let Some(parent) = folder.parent_uid.as_ref() {
+                if removed.contains(parent) && removed.insert(folder.uid.clone()) {
+                    changed = true;
+                }
+            }
+        }
+        for note in &merged.notes {
+            if removed.contains(&note.parent_uid) && removed.insert(note.uid.clone()) {
+                changed = true;
+            }
+        }
+    }
+    let folders: Vec<VaultFolderSnapshot> = merged
+        .folders
+        .iter()
+        .filter(|folder| !removed.contains(&folder.uid))
+        .cloned()
+        .collect();
+    let notes: Vec<VaultNoteSnapshot> = merged
+        .notes
+        .iter()
+        .filter(|note| !removed.contains(&note.uid) && !removed.contains(&note.parent_uid))
+        .cloned()
+        .collect();
+    VaultSnapshotDto {
+        version: merged.version,
+        folders,
+        notes,
+    }
+}
+
+fn vault_paths_of(state: &AppState) -> Result<VaultPaths, AppError> {
+    state
+        .vault()
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库"))
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Live WebSocket worker                                                       */
+/* -------------------------------------------------------------------------- */
+
+struct LiveWorker {
+    stop: Arc<AtomicBool>,
+    /// Set once the worker thread has actually exited (used to wait before a
+    /// paused merge so no in-flight `save`/poll frame can race the PUT).
+    done: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct VaultLiveRuntime {
+    worker: Option<LiveWorker>,
+    generation: u64,
+    phase: String,
+    connected: bool,
+    server_url: Option<String>,
+    last_error: Option<String>,
+    last_synced_at: Option<i64>,
+    last_version: Option<i64>,
+    push_wanted: bool,
+}
+
+fn live_runtime() -> &'static Mutex<VaultLiveRuntime> {
+    static RUNTIME: OnceLock<Mutex<VaultLiveRuntime>> = OnceLock::new();
+    RUNTIME.get_or_init(|| Mutex::new(VaultLiveRuntime::default()))
+}
+
+fn lock_live() -> MutexGuard<'static, VaultLiveRuntime> {
+    live_runtime()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn live_status_of(rt: &VaultLiveRuntime) -> VaultLiveStatusDto {
+    VaultLiveStatusDto {
+        phase: if rt.phase.is_empty() {
+            "offline".to_string()
+        } else {
+            rt.phase.clone()
+        },
+        connected: rt.connected,
+        server_url: rt.server_url.clone(),
+        last_error: rt.last_error.clone(),
+        last_synced_at: rt.last_synced_at,
+        last_version: rt.last_version,
+    }
+}
+
+fn emit_live_status(app: &AppHandle) {
+    let status = {
+        let rt = lock_live();
+        live_status_of(&rt)
+    };
+    let _ = app.emit(VAULT_SYNC_STATUS_EVENT, status);
+}
+
+fn set_live_phase(
+    app: Option<&AppHandle>,
+    phase: &str,
+    connected: bool,
+    last_error: Option<String>,
+) {
+    // One short lock scope: update the state and snapshot the status, then
+    // emit outside the lock. `lock_live()` is a plain (non-reentrant)
+    // `std::sync::Mutex`, so no caller may hold it while calling this.
+    let status = {
+        let mut rt = lock_live();
+        rt.phase = phase.to_string();
+        rt.connected = connected;
+        rt.last_error = last_error;
+        live_status_of(&rt)
+    };
+    if let Some(app) = app {
+        let _ = app.emit(VAULT_SYNC_STATUS_EVENT, status);
+    }
+}
+
+/// Record a confirmed/applied vault version and return the live channel to
+/// "connected" (`syncing` → `connected` after an ack, remote apply or merge).
+///
+/// The version update and the phase change each take the runtime lock in
+/// their own short scope: callers must never hold a `lock_live()` guard across
+/// this call (the mutex is not reentrant — doing so deadlocked the worker and
+/// every IPC that reads the live status).
+fn mark_live_connected(app: Option<&AppHandle>, version: i64) {
+    {
+        let mut rt = lock_live();
+        rt.last_version = Some(version);
+        rt.last_synced_at = Some(now_unix());
+    }
+    set_live_phase(app, "connected", true, None);
+}
+
+/// Record only the synced version/timestamp (same short-lock rule as
+/// [`mark_live_connected`]).
+fn record_live_version(version: i64) {
+    let mut rt = lock_live();
+    rt.last_version = Some(version);
+    rt.last_synced_at = Some(now_unix());
+}
+
+fn emit_vault_changed(app: &AppHandle, payload: VaultChangedPayload) {
+    let _ = app.emit(VAULT_CHANGED_EVENT, payload);
+}
+
+fn sleep_interruptible(stop: &AtomicBool, millis: u64) {
+    let mut left = millis;
+    while left > 0 && !stop.load(Ordering::Relaxed) {
+        let step = left.min(100);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
+    }
+}
+
+fn stop_live_worker() {
+    let worker = {
+        let mut rt = lock_live();
+        rt.generation += 1;
+        rt.worker.take()
+    };
+    if let Some(worker) = worker {
+        worker.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Stop the live worker and wait (bounded) until its thread has exited.
+///
+/// Used right before a narrowed merge so the worker's 2-second fingerprint
+/// poll or an in-flight `save` cannot race the snapshot replace. The worker
+/// polls the stop flag every 120 ms, so the wait is normally a few hundred ms.
+fn stop_live_worker_and_wait(timeout: Duration) -> bool {
+    let worker = {
+        let mut rt = lock_live();
+        rt.generation += 1;
+        rt.worker.take()
+    };
+    let Some(worker) = worker else {
+        return true;
+    };
+    worker.stop.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if worker.done.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    worker.done.load(Ordering::Relaxed)
+}
+
+/// Pause the live channel for an explicit, atomic sync step: wait for the
+/// worker to exit and present the channel as offline. Returns the server URL
+/// spelling to restart afterwards (when initialized).
+fn pause_live_channel() -> Option<String> {
+    // The worker polls the stop flag every 120 ms, but it may be finishing an
+    // in-flight HTTP request (`post_merge`/`save`, up to ~10–20 s). Give it
+    // enough headroom so it really exits before we touch the vault.
+    let exited = stop_live_worker_and_wait(Duration::from_secs(20));
+    if !exited {
+        // The thread is still alive; mark the generation anyway so it stops
+        // at the next loop check and cannot write to the vault after this
+        // point unless its current HTTP call returns.
+        eprintln!("vault live worker did not stop within the pause window");
+    }
+    let mut rt = lock_live();
+    let previous = rt.server_url.clone();
+    rt.phase = "offline".to_string();
+    rt.connected = false;
+    rt.last_error = None;
+    rt.push_wanted = false;
+    previous
+}
+
+/// Compare two local snapshots and list what a remote apply changed.
+fn changed_uids(before: &VaultSnapshotDto, after: &VaultSnapshotDto) -> (Vec<String>, Vec<String>) {
+    let before_nodes: HashSet<&str> = before
+        .folders
+        .iter()
+        .map(|f| f.uid.as_str())
+        .chain(before.notes.iter().map(|n| n.uid.as_str()))
+        .collect();
+    let after_nodes: HashSet<&str> = after
+        .folders
+        .iter()
+        .map(|f| f.uid.as_str())
+        .chain(after.notes.iter().map(|n| n.uid.as_str()))
+        .collect();
+    let mut changed = Vec::new();
+    for note in &after.notes {
+        let existed = before.notes.iter().any(|old| old.uid == note.uid);
+        if !existed || item_canonical(before, &note.uid) != item_canonical(after, &note.uid) {
+            changed.push(note.uid.clone());
+        }
+    }
+    let removed = before_nodes
+        .iter()
+        .filter(|uid| !after_nodes.contains(*uid))
+        .map(|uid| uid.to_string())
+        .collect();
+    (changed, removed)
+}
+
+/// Resolve a fresh bearer token for the live worker (rotating the refresh token
+/// when the access token is near expiry).
+fn live_bearer(vault: &VaultPaths, server_override: Option<&str>) -> Result<(String, String, String), AppError> {
+    let (account, endpoint, bearer) = ready_account_for(vault, server_override, "同步笔记")?;
+    let user_id = account
+        .tokens
+        .as_ref()
+        .map(|tokens| tokens.user_id.clone())
+        .unwrap_or_default();
+    let display = format!("{}://{}", endpoint.scheme.as_str(), endpoint.authority());
+    Ok((bearer, user_id, display))
+}
+
+fn ws_url(endpoint: &ServerEndpoint, bearer: &str) -> String {
+    format!(
+        "{}://{}/api/web/vault?token={}",
+        endpoint.scheme.as_str(),
+        endpoint.authority(),
+        bearer
+    )
+}
+
+type VaultSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn ws_connect(rt: &tokio::runtime::Runtime, url: &str) -> Result<VaultSocket, String> {
+    let upgraded = rt.block_on(async {
+        tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(url)).await
+    });
+    match upgraded {
+        Ok(Ok((stream, _response))) => Ok(stream),
+        // Never format the URL: it carries the access token.
+        Ok(Err(_)) => Err("无法连接实时同步服务器".to_string()),
+        Err(_) => Err("连接实时同步服务器超时".to_string()),
+    }
+}
+
+fn ws_send_json(rt: &tokio::runtime::Runtime, stream: &mut VaultSocket, value: &serde_json::Value) -> bool {
+    let text = match serde_json::to_string(value) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    let sent = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(8), stream.send(Message::Text(text.into()))).await
+    });
+    matches!(sent, Ok(Ok(())))
+}
+
+/// Wait up to `millis` for one text frame; returns `Some(text)` on a text /
+/// binary frame, handles ping/pong internally, and `None` on timeout.
+/// `Err(())` means the socket closed or failed.
+fn ws_poll_text(rt: &tokio::runtime::Runtime, stream: &mut VaultSocket, millis: u64) -> Result<Option<String>, ()> {
+    loop {
+        let next = rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(millis), stream.next()).await
+        });
+        match next {
+            Err(_) => return Ok(None),
+            Ok(Some(Ok(Message::Text(text)))) => return Ok(Some(text.to_string())),
+            Ok(Some(Ok(Message::Binary(data)))) => {
+                return Ok(Some(String::from_utf8_lossy(&data).into_owned()));
+            }
+            Ok(Some(Ok(Message::Ping(payload)))) => {
+                let _ = rt.block_on(async { stream.send(Message::Pong(payload)).await });
+            }
+            Ok(Some(Ok(Message::Pong(_)))) | Ok(Some(Ok(Message::Frame(_)))) => {}
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return Err(()),
+        }
+    }
+}
+
+fn ws_close(rt: &tokio::runtime::Runtime, mut stream: VaultSocket) {
+    rt.block_on(async {
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.close(None)).await;
+    });
+}
+
+/// Apply a remote snapshot to the local vault and announce the change.
+fn apply_remote_snapshot(
+    app: &AppHandle,
+    db_path: &str,
+    version: i64,
+    snapshot: &VaultSnapshotDto,
+    reason: &str,
+) -> Result<String, AppError> {
+    let before = {
+        let conn = open_conn(db_path)?;
+        export_snapshot_core(&conn, 0)?
+    };
+    apply_snapshot_core(db_path, snapshot)?;
+    let after = {
+        let conn = open_conn(db_path)?;
+        export_snapshot_core(&conn, 0)?
+    };
+    let fingerprint = snapshot_fingerprint(&after);
+    let (note_uids, removed_uids) = changed_uids(&before, &after);
+    let changed_note_ids = local_note_ids_for(db_path, &note_uids);
+    emit_vault_changed(
+        app,
+        VaultChangedPayload {
+            reason: reason.to_string(),
+            note_uids,
+            changed_note_ids,
+            removed_uids,
+            version,
+        },
+    );
+    Ok(fingerprint)
+}
+
+/// Current local note ids for a list of uids (non-deleted notes only).
+fn local_note_ids_for(db_path: &str, uids: &[String]) -> Vec<i32> {
+    if uids.is_empty() {
+        return Vec::new();
+    }
+    let Ok(conn) = open_conn(db_path) else {
+        return Vec::new();
+    };
+    let wanted: HashSet<&str> = uids.iter().map(String::as_str).collect();
+    let mut ids = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT uid, id FROM nodes WHERE type = 'note' AND deleted = 0") {
+        if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))) {
+            for (uid, id) in rows.flatten() {
+                if wanted.contains(uid.as_str()) {
+                    ids.push(id as i32);
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn save_record_after_sync(
+    db_path: &str,
+    identity: &str,
+    email: Option<String>,
+    user_id: &str,
+    version: i64,
+    fingerprint: &str,
+    action: &str,
+) {
+    let mut record = read_record(db_path);
+    record.server_url = identity.split('|').next().map(str::to_string);
+    if email.is_some() {
+        record.email = email;
+    }
+    record.user_id = Some(user_id.to_string());
+    record.last_version = Some(version);
+    record.fingerprint = Some(fingerprint.to_string());
+    record.initialized_for = Some(identity.to_string());
+    record.last_synced_at = Some(now_unix());
+    record.last_action = Some(action.to_string());
+    let _ = write_record(db_path, record);
+}
+
+/// One connection's lifetime. Returns whether the loop should reconnect.
+fn live_session(
+    app: &AppHandle,
+    stop: &AtomicBool,
+    vault: &VaultPaths,
+    db_path: &str,
+    server_override: Option<&str>,
+    rt: &tokio::runtime::Runtime,
+) -> bool {
+    let (bearer, user_id, display) = match live_bearer(vault, server_override) {
+        Ok(value) => value,
+        Err(error) => {
+            set_live_phase(Some(app), "error", false, Some(error.message));
+            return true;
+        }
+    };
+    let Ok((endpoint, _)) = endpoint_of(&display) else {
+        set_live_phase(Some(app), "error", false, Some("服务器地址格式不正确".to_string()));
+        return true;
+    };
+    if let Err(error) = devices::ensure_plain_transport(&endpoint) {
+        set_live_phase(Some(app), "error", false, Some(error.message));
+        return true;
+    }
+    let identity = VaultSyncRecord::identity_key(&display, &user_id);
+    let email = LocalAccount::load(vault).email();
+
+    set_live_phase(Some(app), "connecting", false, None);
+    let mut stream = match ws_connect(rt, &ws_url(&endpoint, &bearer)) {
+        Ok(stream) => stream,
+        Err(message) => {
+            set_live_phase(Some(app), "error", false, Some(message));
+            return true;
+        }
+    };
+    set_live_phase(Some(app), "connected", true, None);
+
+    // Outstanding save: (fingerprint of the pushed snapshot, time pushed).
+    let mut pending_save: Option<(String, Instant)> = None;
+    // Fingerprint of the local content we last confirmed (ack) or applied
+    // (remote/merge). Used as a stability guard: if the local export equals
+    // this fingerprint but the record file says otherwise, the record is stale
+    // (e.g. an ack raced an apply) and must be repaired instead of re-pushing.
+    let mut known_fp: Option<String> = read_record(db_path).fingerprint;
+    // Last fingerprint pushed on this connection, so the same snapshot is never
+    // sent twice in a row without a real local change in between.
+    let mut last_push_fp: Option<String> = None;
+    let mut last_ping = Instant::now();
+    let mut last_fingerprint_check = Instant::now();
+    let mut force_push = {
+        let mut runtime = lock_live();
+        std::mem::take(&mut runtime.push_wanted)
+    };
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            ws_close(rt, stream);
+            return false;
+        }
+        // 1. Incoming frames.
+        match ws_poll_text(rt, &mut stream, 120) {
+            Err(()) => {
+                ws_close(rt, stream);
+                set_live_phase(Some(app), "error", false, Some("与实时同步服务器的连接已断开".to_string()));
+                return true;
+            }
+            Ok(Some(text)) => {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let kind = message.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match kind {
+                    "snapshot" | "update" => {
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let Some(raw_snapshot) = message.get("snapshot") else {
+                            continue;
+                        };
+                        let Ok(cloud) = serde_json::from_value::<VaultSnapshotDto>(raw_snapshot.clone()) else {
+                            continue;
+                        };
+                        let (cloud, _) = normalize_snapshot(&cloud);
+                        let record = read_record(db_path);
+                        let local = match open_conn(db_path).and_then(|conn| export_snapshot_core(&conn, 0)) {
+                            Ok(snapshot) => snapshot,
+                            Err(_) => continue,
+                        };
+                        let local_fp = snapshot_fingerprint(&local);
+                        let cloud_fp = snapshot_fingerprint(&cloud);
+                        if cloud_fp == local_fp {
+                            // Same content: just record the version.
+                            if record.last_version != Some(version)
+                                || record.fingerprint.as_deref() != Some(local_fp.as_str())
+                            {
+                                save_record_after_sync(
+                                    db_path, &identity, email.clone(), &user_id, version, &local_fp, "live",
+                                );
+                                known_fp = Some(local_fp.clone());
+                                record_live_version(version);
+                            }
+                            // Local already equals cloud: any outstanding push
+                            // holds the same content, so it is settled.
+                            pending_save = None;
+                        } else {
+                            // Which side has unpushed work? `local_dirty` means
+                            // the local vault differs from what was last synced.
+                            let local_dirty = !record.initialized(&identity)
+                                || record.fingerprint.as_deref() != Some(local_fp.as_str());
+                            if !local_dirty {
+                                // Local has no unpushed edits: the remote snapshot wins.
+                                if let Ok(fp) =
+                                    apply_remote_snapshot(app, db_path, version, &cloud, "remote")
+                                {
+                                    save_record_after_sync(
+                                        db_path, &identity, email.clone(), &user_id, version, &fp, "remote",
+                                    );
+                                    known_fp = Some(fp);
+                                    pending_save = None;
+                                    last_push_fp = None;
+                                    mark_live_connected(Some(app), version);
+                                }
+                            } else {
+                                // Both sides have changes (or first contact with
+                                // data): converge through the server merge so
+                                // neither side loses anything, then apply the
+                                // merged result locally and record the *actual*
+                                // post-apply fingerprint (never the request's).
+                                match post_merge(&endpoint, &bearer, &local, false) {
+                                    Ok((merged, _counts)) => {
+                                        let merged_version = merged.version;
+                                        match apply_remote_snapshot(
+                                            app,
+                                            db_path,
+                                            merged_version,
+                                            &merged,
+                                            "merge",
+                                        ) {
+                                            Ok(fp) => {
+                                                save_record_after_sync(
+                                                    db_path, &identity, email.clone(), &user_id,
+                                                    merged_version, &fp, "merge",
+                                                );
+                                                known_fp = Some(fp);
+                                                pending_save = None;
+                                                last_push_fp = None;
+                                                mark_live_connected(Some(app), merged_version);
+                                            }
+                                            Err(error) => {
+                                                set_live_phase(
+                                                    Some(app), "error", true, Some(error.message),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        set_live_phase(Some(app), "error", true, Some(error.message));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "ack" => {
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if let Some((fp, _)) = pending_save.take() {
+                            save_record_after_sync(
+                                db_path, &identity, email.clone(), &user_id, version, &fp, "push",
+                            );
+                            // The server accepted exactly this fingerprint: the
+                            // local vault (unchanged since the push) is in sync,
+                            // so return to "connected" and clear the push guard.
+                            known_fp = Some(fp);
+                            last_push_fp = None;
+                            mark_live_connected(Some(app), version);
+                        }
+                    }
+                    "conflict" => {
+                        pending_save = None;
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let cloud = message
+                            .get("snapshot")
+                            .and_then(|raw| serde_json::from_value::<VaultSnapshotDto>(raw.clone()).ok())
+                            .map(|snapshot| normalize_snapshot(&snapshot).0);
+                        let local = match open_conn(db_path).and_then(|conn| export_snapshot_core(&conn, 0)) {
+                            Ok(snapshot) => snapshot,
+                            Err(_) => continue,
+                        };
+                        if let Some(cloud) = cloud {
+                            let local_fp = snapshot_fingerprint(&local);
+                            if snapshot_fingerprint(&cloud) == local_fp {
+                                // Someone else already converged to our content.
+                                save_record_after_sync(
+                                    db_path, &identity, email.clone(), &user_id, version, &local_fp, "live",
+                                );
+                                known_fp = Some(local_fp);
+                                last_push_fp = None;
+                                mark_live_connected(Some(app), version);
+                                continue;
+                            }
+                        }
+                        match post_merge(&endpoint, &bearer, &local, false) {
+                            Ok((merged, _counts)) => {
+                                let merged_version = merged.version;
+                                match apply_remote_snapshot(
+                                    app,
+                                    db_path,
+                                    merged_version,
+                                    &merged,
+                                    "merge",
+                                ) {
+                                    Ok(fp) => {
+                                        save_record_after_sync(
+                                            db_path, &identity, email.clone(), &user_id, merged_version, &fp, "merge",
+                                        );
+                                        known_fp = Some(fp);
+                                        pending_save = None;
+                                        last_push_fp = None;
+                                        mark_live_connected(Some(app), merged_version);
+                                    }
+                                    Err(error) => {
+                                        set_live_phase(Some(app), "error", true, Some(error.message));
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                set_live_phase(Some(app), "error", true, Some(error.message));
+                            }
+                        }
+                    }
+                    "pong" => {}
+                    "error" => {
+                        let code = message.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                        if code == "session_revoked" {
+                            ws_close(rt, stream);
+                            set_live_phase(
+                                Some(app),
+                                "error",
+                                false,
+                                Some("登录状态已失效，请重新登录".to_string()),
+                            );
+                            // No reconnect loop until the user signs in again.
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None) => {}
+        }
+
+        // 2. Outbound: push local edits (push command or a changed fingerprint).
+        let wants_push = {
+            let mut runtime = lock_live();
+            std::mem::take(&mut runtime.push_wanted)
+        };
+        force_push |= wants_push;
+        let due = force_push || last_fingerprint_check.elapsed() >= Duration::from_millis(PUSH_POLL_INTERVAL_MS);
+        if pending_save.is_none() && due {
+            force_push = false;
+            last_fingerprint_check = Instant::now();
+            let record = read_record(db_path);
+            if record.initialized(&identity) {
+                let local = match open_conn(db_path).and_then(|conn| export_snapshot_core(&conn, 0)) {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => continue,
+                };
+                let local_fp = snapshot_fingerprint(&local);
+                let differs = record.fingerprint.as_deref() != Some(local_fp.as_str());
+                if differs && known_fp.as_deref() == Some(local_fp.as_str()) {
+                    // Stability guard: the in-memory fingerprint says this exact
+                    // content was already confirmed/applied, so the record file
+                    // is stale (or an echo raced us). Repair the record instead
+                    // of pushing the same snapshot again.
+                    if record.initialized(&identity) {
+                        save_record_after_sync(
+                            db_path,
+                            &identity,
+                            email.clone(),
+                            &user_id,
+                            record.last_version.unwrap_or(0),
+                            &local_fp,
+                            record.last_action.as_deref().unwrap_or("live"),
+                        );
+                    }
+                    last_push_fp = None;
+                } else if differs && last_push_fp.as_deref() != Some(local_fp.as_str()) {
+                    // The loop guard: only a real local change (fingerprint
+                    // differs from what the last sync recorded) is pushed, so
+                    // applying a remote snapshot never echoes back as a save.
+                    let base_version = record.last_version.unwrap_or(0);
+                    let payload = serde_json::json!({
+                        "type": "save",
+                        "base_version": base_version,
+                        "snapshot": local,
+                    });
+                    if ws_send_json(rt, &mut stream, &payload) {
+                        pending_save = Some((local_fp.clone(), Instant::now()));
+                        last_push_fp = Some(local_fp);
+                        set_live_phase(Some(app), "syncing", true, None);
+                    } else {
+                        ws_close(rt, stream);
+                        return true;
+                    }
+                } else {
+                    // Same content as the last push on this connection and no
+                    // save is outstanding (its answer was a conflict that did
+                    // not change the local content): keep the guard so the same
+                    // snapshot is not re-pushed in a loop. A real local edit
+                    // changes the fingerprint and a fresh server update can also
+                    // retry through the merge path.
+                }
+            }
+        }
+        if let Some((_, sent_at)) = &pending_save {
+            if sent_at.elapsed() > SAVE_RESPONSE_TIMEOUT {
+                ws_close(rt, stream);
+                set_live_phase(Some(app), "error", false, Some("等待服务器确认保存超时".to_string()));
+                return true;
+            }
+        }
+
+        // 3. Keepalive.
+        if last_ping.elapsed() >= WS_PING_INTERVAL && pending_save.is_none() {
+            last_ping = Instant::now();
+            if !ws_send_json(rt, &mut stream, &serde_json::json!({ "type": "ping" })) {
+                ws_close(rt, stream);
+                return true;
+            }
+        }
+    }
+}
+
+fn live_worker_loop(
+    app: AppHandle,
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    vault: VaultPaths,
+    db_path: String,
+    server_override: Option<String>,
+) {
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(_) => {
+            set_live_phase(Some(&app), "error", false, Some("无法启动实时同步网络运行时".to_string()));
+            done.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    let mut backoff_secs: u64 = 1;
+    while !stop.load(Ordering::Relaxed) {
+        let reconnect = live_session(
+            &app,
+            &stop,
+            &vault,
+            &db_path,
+            server_override.as_deref(),
+            &rt,
+        );
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if !reconnect {
+            break;
+        }
+        sleep_interruptible(&stop, backoff_secs * 1000);
+        backoff_secs = (backoff_secs * 2).min(WS_MAX_BACKOFF_SECS);
+    }
+    set_live_phase(Some(&app), "offline", false, None);
+    done.store(true, Ordering::Relaxed);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Commands                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/// Compare the local and cloud vault state and recommend the first-sync action.
+#[tauri::command]
+pub async fn vault_sync_status(
+    state: State<'_, AppState>,
+    server_url: String,
+) -> Result<VaultSyncStateDto, AppError> {
+    let vault = vault_paths_of(state.inner())?;
+    let db_path = vault.db_path.clone();
+    let server_override = Some(server_url.trim().to_string()).filter(|value| !value.is_empty());
+    let live = {
+        let rt = lock_live();
+        live_status_of(&rt)
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<VaultSyncStateDto, AppError> {
+        let db_path_text = db_path.to_string_lossy().into_owned();
+        let (account, endpoint, bearer) = ready_account_for(&vault, server_override.as_deref(), "检查同步状态")?;
+        let email = account.email();
+        let user_id = account
+            .tokens
+            .as_ref()
+            .map(|tokens| tokens.user_id.clone())
+            .unwrap_or_default();
+        let display = format!("{}://{}", endpoint.scheme.as_str(), endpoint.authority());
+        let record = read_record(&db_path_text);
+        let identity = VaultSyncRecord::identity_key(&display, &user_id);
+
+        let (local_is_pristine_local, local_counts, local_fp) = {
+            let conn = open_conn(&db_path_text)?;
+            let snapshot = export_snapshot_core(&conn, 0)?;
+            (
+                local_is_pristine(&conn),
+                snapshot_counts(&snapshot),
+                snapshot_fingerprint(&snapshot),
+            )
+        };
+
+        let info = match fetch_vault_info(&endpoint, &bearer) {
+            Ok(info) => info,
+            Err(error) => {
+                devices::clear_session_if_rejected(&vault, &error);
+                return Err(error);
+            }
+        };
+        let cloud_counts = info.counts();
+        let local_tree = {
+            let conn = open_conn(&db_path_text)?;
+            let snapshot = export_snapshot_core(&conn, 0)?;
+            tree_of_snapshot(&snapshot)
+        };
+        let cloud_tree = info.tree();
+        let cloud_exists = info.exists && (cloud_counts.folders > 0 || cloud_counts.notes > 0);
+        let cloud_version = if info.exists { Some(info.version) } else { None };
+        let recommendation = if !cloud_exists {
+            VaultSyncRecommendation::UploadLocal
+        } else if local_is_pristine_local {
+            VaultSyncRecommendation::PullCloud
+        } else {
+            VaultSyncRecommendation::Choose
+        };
+        let initialized = record.initialized(&identity);
+        let already_synced = initialized
+            && record.last_version == cloud_version
+            && record.fingerprint.as_deref() == Some(local_fp.as_str());
+        let live_ok = live.connected && live.server_url.as_deref() == Some(display.as_str());
+        Ok(VaultSyncStateDto {
+            local_is_pristine: local_is_pristine_local,
+            local_counts,
+            cloud_exists,
+            cloud_version,
+            cloud_counts,
+            recommendation,
+            already_synced,
+            initialized,
+            email,
+            last_synced_at: record.last_synced_at.or(live.last_synced_at),
+            server_url: display,
+            live_phase: live.phase.clone(),
+            live_connected: live_ok,
+            local_tree,
+            cloud_tree,
+        })
+    })
+    .await
+    .map_err(|error| AppError::with_detail(ErrorCode::Internal, "检查同步状态失败", error.to_string()))?;
+    result
+}
+
+/// Overwrite the cloud vault with the local vault (first-sync "upload").
+#[tauri::command]
+pub async fn vault_sync_upload(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+) -> Result<VaultSyncResultDto, AppError> {
+    let vault = vault_paths_of(state.inner())?;
+    let db_path = vault.db_path.clone();
+    let server_override = Some(server_url.trim().to_string()).filter(|value| !value.is_empty());
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<VaultSyncResultDto, AppError> {
+        let db_path_text = db_path.to_string_lossy().into_owned();
+        // Pause the live channel while we replace the cloud so no in-flight
+        // save/poll can race the PUT or replay the old content afterwards.
+        let _ = pause_live_channel();
+        let (account, endpoint, bearer) = match ready_account_for(
+            &vault,
+            server_override.as_deref(),
+            "上传笔记",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let email = account.email();
+        let user_id = account
+            .tokens
+            .as_ref()
+            .map(|tokens| tokens.user_id.clone())
+            .unwrap_or_default();
+        let display = format!("{}://{}", endpoint.scheme.as_str(), endpoint.authority());
+        let identity = VaultSyncRecord::identity_key(&display, &user_id);
+        let snapshot = match open_conn(&db_path_text).and_then(|conn| export_snapshot_core(&conn, 0)) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let local_fp = snapshot_fingerprint(&snapshot);
+        let response = match put_snapshot(&endpoint, &bearer, &snapshot, 0) {
+            Ok(response) => response,
+            Err(error) => {
+                devices::clear_session_if_rejected(&vault, &error);
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let (version, counts) = response;
+        save_record_after_sync(&db_path_text, &identity, email, &user_id, version, &local_fp, "upload");
+        let now = now_unix();
+        start_live_from(&app, &vault, server_override.as_deref());
+        Ok(VaultSyncResultDto {
+            version,
+            counts,
+            applied: ApplyReportDto {
+                nodes: snapshot_counts(&snapshot).folders + snapshot_counts(&snapshot).notes,
+                folders: snapshot_counts(&snapshot).folders,
+                notes: snapshot_counts(&snapshot).notes,
+            },
+            initialized: true,
+            last_synced_at: now,
+            action: "upload".to_string(),
+        })
+    })
+    .await
+    .map_err(|error| AppError::with_detail(ErrorCode::Internal, "上传本地笔记失败", error.to_string()))?;
+    result
+}
+
+/// Overwrite the local vault with the cloud vault (first-sync "pull").
+#[tauri::command]
+pub async fn vault_sync_pull(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+) -> Result<VaultSyncResultDto, AppError> {
+    let vault = vault_paths_of(state.inner())?;
+    let db_path = vault.db_path.clone();
+    let server_override = Some(server_url.trim().to_string()).filter(|value| !value.is_empty());
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<VaultSyncResultDto, AppError> {
+        let db_path_text = db_path.to_string_lossy().into_owned();
+        // Pause the live channel while replacing the local vault so its poll
+        // cannot push the half-replaced state to the server.
+        let _ = pause_live_channel();
+        let (account, endpoint, bearer) = match ready_account_for(
+            &vault,
+            server_override.as_deref(),
+            "下载笔记",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let email = account.email();
+        let user_id = account
+            .tokens
+            .as_ref()
+            .map(|tokens| tokens.user_id.clone())
+            .unwrap_or_default();
+        let display = format!("{}://{}", endpoint.scheme.as_str(), endpoint.authority());
+        let identity = VaultSyncRecord::identity_key(&display, &user_id);
+        let cloud = match fetch_snapshot(&endpoint, &bearer) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                devices::clear_session_if_rejected(&vault, &error);
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        if cloud.folders.is_empty() && cloud.notes.is_empty() {
+            start_live_from(&app, &vault, server_override.as_deref());
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "服务器上还没有这个账号的笔记，无法用服务器内容覆盖本机",
+            ));
+        }
+        let before = match open_conn(&db_path_text).and_then(|conn| export_snapshot_core(&conn, 0)) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let applied = match apply_snapshot_core(&db_path_text, &cloud) {
+            Ok(value) => value,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let after = {
+            let conn = open_conn(&db_path_text)?;
+            export_snapshot_core(&conn, 0)?
+        };
+        let fingerprint = snapshot_fingerprint(&after);
+        let (note_uids, removed_uids) = changed_uids(&before, &after);
+        let version = cloud.version;
+        // Record before resuming the live worker (it compares against this).
+        save_record_after_sync(&db_path_text, &identity, email, &user_id, version, &fingerprint, "pull");
+        start_live_from(&app, &vault, server_override.as_deref());
+        let now = now_unix();
+        let changed_note_ids = local_note_ids_for(&db_path_text, &note_uids);
+        emit_vault_changed(
+            &app,
+            VaultChangedPayload {
+                reason: "pull".to_string(),
+                note_uids,
+                changed_note_ids,
+                removed_uids,
+                version,
+            },
+        );
+        Ok(VaultSyncResultDto {
+            version,
+            counts: snapshot_counts(&cloud),
+            applied,
+            initialized: true,
+            last_synced_at: now,
+            action: "pull".to_string(),
+        })
+    })
+    .await
+    .map_err(|error| AppError::with_detail(ErrorCode::Internal, "下载服务器笔记失败", error.to_string()))?;
+    result
+}
+
+/// Preview a merge: local tree, cloud tree, merged tree + snapshot + changes.
+/// Nothing is written on either side.
+#[tauri::command]
+pub async fn vault_sync_merge_preview(
+    state: State<'_, AppState>,
+    server_url: String,
+) -> Result<VaultMergePreviewDto, AppError> {
+    let vault = vault_paths_of(state.inner())?;
+    let db_path = vault.db_path.clone();
+    let server_override = Some(server_url.trim().to_string()).filter(|value| !value.is_empty());
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<VaultMergePreviewDto, AppError> {
+        let db_path_text = db_path.to_string_lossy().into_owned();
+        let (_account, endpoint, bearer) = ready_account_for(&vault, server_override.as_deref(), "预览合并")?;
+        let local = {
+            let conn = open_conn(&db_path_text)?;
+            export_snapshot_core(&conn, 0)?
+        };
+        let cloud = match fetch_snapshot(&endpoint, &bearer) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                devices::clear_session_if_rejected(&vault, &error);
+                return Err(error);
+            }
+        };
+        let (merged, counts) = post_merge(&endpoint, &bearer, &local, true)?;
+        let changes = diff_vault_snapshots(&local, &cloud, &merged);
+        let local_tree = tree_of_snapshot(&local);
+        let cloud_tree = tree_of_snapshot(&cloud);
+        let merged_tree = tree_of_snapshot(&merged);
+        let local_total = local_tree.counts.folders + local_tree.counts.notes;
+        let cloud_total = cloud_tree.counts.folders + cloud_tree.counts.notes;
+        Ok(VaultMergePreviewDto {
+            local: local_tree,
+            cloud: cloud_tree,
+            merged: merged_tree,
+            merged_snapshot: merged,
+            changes,
+            counts,
+            cloud_version: cloud.version,
+            local_count: local_total,
+            cloud_count: cloud_total,
+        })
+    })
+    .await
+    .map_err(|error| AppError::with_detail(ErrorCode::Internal, "预览合并失败", error.to_string()))?;
+    result
+}
+
+/// Merge both sides on the server and apply the merged snapshot locally.
+#[tauri::command]
+pub async fn vault_sync_merge_apply(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+) -> Result<VaultSyncResultDto, AppError> {
+    let vault = vault_paths_of(state.inner())?;
+    let db_path = vault.db_path.clone();
+    let server_override = Some(server_url.trim().to_string()).filter(|value| !value.is_empty());
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<VaultSyncResultDto, AppError> {
+        let db_path_text = db_path.to_string_lossy().into_owned();
+        // Pause the live channel and wait for the worker thread to exit so its
+        // poll/save cannot race the merge's local apply + record update.
+        let _ = pause_live_channel();
+        let (account, endpoint, bearer) = match ready_account_for(
+            &vault,
+            server_override.as_deref(),
+            "合并笔记",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let email = account.email();
+        let user_id = account
+            .tokens
+            .as_ref()
+            .map(|tokens| tokens.user_id.clone())
+            .unwrap_or_default();
+        let display = format!("{}://{}", endpoint.scheme.as_str(), endpoint.authority());
+        let identity = VaultSyncRecord::identity_key(&display, &user_id);
+        let local = match open_conn(&db_path_text).and_then(|conn| export_snapshot_core(&conn, 0)) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let (merged, _counts) = match post_merge(&endpoint, &bearer, &local, false) {
+            Ok(result) => result,
+            Err(error) => {
+                devices::clear_session_if_rejected(&vault, &error);
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let before = local.clone();
+        let applied = match apply_snapshot_core(&db_path_text, &merged) {
+            Ok(value) => value,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let after = {
+            let conn = open_conn(&db_path_text)?;
+            export_snapshot_core(&conn, 0)?
+        };
+        let fingerprint = snapshot_fingerprint(&after);
+        let version = merged.version;
+        let (note_uids, removed_uids) = changed_uids(&before, &after);
+        // Record before resuming the live worker (it compares against this).
+        save_record_after_sync(&db_path_text, &identity, email, &user_id, version, &fingerprint, "merge");
+        start_live_from(&app, &vault, server_override.as_deref());
+        let now = now_unix();
+        let changed_note_ids = local_note_ids_for(&db_path_text, &note_uids);
+        emit_vault_changed(
+            &app,
+            VaultChangedPayload {
+                reason: "merge".to_string(),
+                note_uids,
+                changed_note_ids,
+                removed_uids,
+                version,
+            },
+        );
+        Ok(VaultSyncResultDto {
+            version,
+            counts: snapshot_counts(&merged),
+            applied,
+            initialized: true,
+            last_synced_at: now,
+            action: "merge".to_string(),
+        })
+    })
+    .await
+    .map_err(|error| AppError::with_detail(ErrorCode::Internal, "合并笔记失败", error.to_string()))?;
+    result
+}
+
+/// Merge both sides and keep only one side's exclusive items, atomically.
+///
+/// Unlike the dialog's earlier three-step flow (`mergeApply` → replace local →
+/// PUT), this runs with the live WebSocket worker paused and waiting for it to
+/// exit first: no in-flight `save` or 2-second fingerprint poll can race the
+/// narrowed replace, and the server's broadcast of the merged snapshot cannot
+/// re-apply the dropped items. Steps:
+///
+/// 1. pause the live channel (wait for the worker thread to stop);
+/// 2. export local + fetch cloud, ask the server for a merge *preview*
+///    (`preview: true`, nothing written);
+/// 3. diff the three snapshots and drop items exclusive to the other side
+///    (`server`: drops client-only; `client`: drops server-only; `all`: none),
+///    including descendants of a dropped folder;
+/// 4. replace the cloud with the narrowed snapshot (`PUT`, version + 1);
+/// 5. replace the local vault with it, re-export and record the actual local
+///    fingerprint + the PUT version;
+/// 6. restart the live channel (it now sees equal fingerprints and stays quiet).
+#[tauri::command]
+pub async fn vault_sync_merge_keep(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+    keep: String,
+) -> Result<VaultSyncResultDto, AppError> {
+    let strategy = MergeKeepStrategy::parse(&keep)?;
+    let vault = vault_paths_of(state.inner())?;
+    let db_path = vault.db_path.clone();
+    let server_override = Some(server_url.trim().to_string()).filter(|value| !value.is_empty());
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<VaultSyncResultDto, AppError> {
+        let db_path_text = db_path.to_string_lossy().into_owned();
+        // Pause the live channel before any network call so no pending save or
+        // poll tick can overwrite the narrowed result while we work.
+        let _ = pause_live_channel();
+        let (account, endpoint, bearer) = match ready_account_for(
+            &vault,
+            server_override.as_deref(),
+            "合并并保留所选一侧",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let user_id = account
+            .tokens
+            .as_ref()
+            .map(|tokens| tokens.user_id.clone())
+            .unwrap_or_default();
+        let display = format!("{}://{}", endpoint.scheme.as_str(), endpoint.authority());
+        let identity = VaultSyncRecord::identity_key(&display, &user_id);
+        let outcome = run_merge_keep(&endpoint, &bearer, &db_path_text, strategy);
+        if let Err(error) = &outcome {
+            devices::clear_session_if_rejected(&vault, error);
+        }
+        let (report, before, after, version) = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                // Resume the live channel on failure too (nothing was written).
+                start_live_from(&app, &vault, server_override.as_deref());
+                return Err(error);
+            }
+        };
+        let now = now_unix();
+        let fingerprint = snapshot_fingerprint(&after);
+        let (note_uids, removed_uids) = changed_uids(&before, &after);
+        // Record the narrowed version + actual local fingerprint *before*
+        // resuming the live worker: the worker compares the local export with
+        // the record on its first tick and must see them equal, or it would
+        // push the old (widened) content back to the server.
+        save_record_after_sync(
+            &db_path_text,
+            &identity,
+            None,
+            &user_id,
+            version,
+            &fingerprint,
+            "merge",
+        );
+        start_live_from(&app, &vault, server_override.as_deref());
+        let changed_note_ids = local_note_ids_for(&db_path_text, &note_uids);
+        emit_vault_changed(
+            &app,
+            VaultChangedPayload {
+                reason: "merge".to_string(),
+                note_uids,
+                changed_note_ids,
+                removed_uids,
+                version,
+            },
+        );
+        Ok(VaultSyncResultDto {
+            version,
+            counts: report.counts,
+            applied: report.applied,
+            initialized: true,
+            last_synced_at: now,
+            action: "merge".to_string(),
+        })
+    })
+    .await
+    .map_err(|error| AppError::with_detail(ErrorCode::Internal, "合并笔记失败", error.to_string()))?;
+    result
+}
+
+struct MergeKeepReport {
+    counts: VaultCountsDto,
+    applied: ApplyReportDto,
+}
+
+/// The HTTP + database work of [`vault_sync_merge_keep`] (caller has paused
+/// the live channel). Returns the report, local snapshot before/after and the
+/// PUT version.
+fn run_merge_keep(
+    endpoint: &ServerEndpoint,
+    bearer: &str,
+    db_path: &str,
+    strategy: MergeKeepStrategy,
+) -> Result<(MergeKeepReport, VaultSnapshotDto, VaultSnapshotDto, i64), AppError> {
+    let local = {
+        let conn = open_conn(db_path)?;
+        export_snapshot_core(&conn, 0)?
+    };
+    let cloud = fetch_snapshot(endpoint, bearer)?;
+    let (merged, _) = post_merge(endpoint, bearer, &local, true)?;
+    let changes = compute_merge_changes(&local, &cloud, &merged);
+    let narrowed = match strategy {
+        MergeKeepStrategy::All => merged,
+        _ => filter_merge_keep(&merged, &changes, strategy),
+    };
+    // Write the narrowed snapshot to the server first; its returned version is
+    // the new cloud version (old + 1).
+    let (version, _put_counts) = put_snapshot(endpoint, bearer, &narrowed, 0)?;
+    let applied = apply_snapshot_core(db_path, &narrowed)?;
+    let after = {
+        let conn = open_conn(db_path)?;
+        export_snapshot_core(&conn, 0)?
+    };
+    let counts = snapshot_counts(&narrowed);
+    Ok((
+        MergeKeepReport { counts, applied },
+        local,
+        after,
+        version,
+    ))
+}
+
+/// Start (or restart) the live WebSocket channel for the signed-in account.
+#[tauri::command]
+pub fn vault_sync_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+) -> Result<VaultLiveStatusDto, AppError> {
+    let vault = vault_paths_of(state.inner())?;
+    let server_override = Some(server_url.trim().to_string()).filter(|value| !value.is_empty());
+    start_live_inner(&app, &vault, server_override.as_deref())
+}
+
+/// Best-effort live-channel restart after a successful explicit sync.
+fn start_live_from(app: &AppHandle, vault: &VaultPaths, server_override: Option<&str>) {
+    let _ = start_live_inner(app, vault, server_override);
+}
+
+fn start_live_inner(
+    app: &AppHandle,
+    vault: &VaultPaths,
+    server_override: Option<&str>,
+) -> Result<VaultLiveStatusDto, AppError> {
+    let (account_ok, user_id) = {
+        let account = LocalAccount::load(vault);
+        (
+            account.signed_in(),
+            account.tokens.as_ref().map(|tokens| tokens.user_id.clone()),
+        )
+    };
+    if !account_ok {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "尚未登录账号，无法开启实时同步",
+        ));
+    }
+    let server_override = server_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let display = server_override
+        .clone()
+        .or_else(|| LocalAccount::load(vault).profile.server_url.clone())
+        .unwrap_or_default();
+    let identity = VaultSyncRecord::identity_key(&display, user_id.as_deref().unwrap_or(""));
+
+    // Only start the live channel once this account completed its first sync
+    // on this machine; before that the dialog decides the direction and a
+    // background push could write the wrong way.
+    let record = read_record(vault.db_path.to_string_lossy().as_ref());
+    if !record.initialized(&identity) {
+        stop_live_worker();
+        {
+            let mut rt = lock_live();
+            rt.phase = "offline".to_string();
+            rt.connected = false;
+            rt.server_url = Some(display);
+            rt.last_error = None;
+        }
+        emit_live_status(app);
+        return Ok(live_status_of(&lock_live()));
+    }
+
+    // Idempotent while the worker for this server is already alive: the login
+    // flow may invoke start twice in quick succession (account change hook and
+    // the first-sync dialog). Restarting would drop the socket the first call
+    // just connected and leave callers holding a stale "connecting" status.
+    {
+        let rt = lock_live();
+        let alive = rt.worker.is_some()
+            && rt.server_url.as_deref() == Some(display.as_str())
+            && matches!(rt.phase.as_str(), "connecting" | "connected" | "syncing");
+        if alive {
+            return Ok(live_status_of(&rt));
+        }
+    }
+
+    // Whole-vault sync becomes the only server channel: stop the legacy
+    // single-document `/sync` worker, clear its credentials and drop queued
+    // `note-<id>` ops / document mirrors before the live socket opens. The
+    // whole-vault record (`vault-sync.json`) is kept untouched.
+    super::sync::stop_old_single_doc_sync(app, &vault.vault_path);
+
+    stop_live_worker();
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let mut rt = lock_live();
+        rt.generation += 1;
+        rt.worker = Some(LiveWorker {
+            stop: Arc::clone(&stop),
+            done: Arc::clone(&done),
+        });
+        rt.phase = "connecting".to_string();
+        rt.connected = false;
+        rt.server_url = Some(display.clone());
+        rt.last_error = None;
+        if rt.last_synced_at.is_none() {
+            rt.last_synced_at = record.last_synced_at;
+            rt.last_version = record.last_version;
+        }
+    }
+    emit_live_status(app);
+
+    let app_clone = app.clone();
+    let vault_clone = vault.clone();
+    let db_path = vault.db_path.to_string_lossy().into_owned();
+    std::thread::Builder::new()
+        .name("znotes-vault-sync".to_string())
+        .spawn(move || live_worker_loop(app_clone, stop, done, vault_clone, db_path, server_override))
+        .map_err(|error| {
+            set_live_phase(Some(app), "error", false, Some("无法启动实时同步线程".to_string()));
+            AppError::with_detail(ErrorCode::Internal, "无法启动实时同步", error.to_string())
+        })?;
+    Ok(live_status_of(&lock_live()))
+}
+
+/// Stop the live WebSocket channel (queued local edits stay in the database).
+#[tauri::command]
+pub fn vault_sync_stop(app: AppHandle) -> Result<VaultLiveStatusDto, AppError> {
+    stop_live_worker();
+    {
+        let mut rt = lock_live();
+        rt.phase = "offline".to_string();
+        rt.connected = false;
+        rt.last_error = None;
+        rt.push_wanted = false;
+    }
+    emit_live_status(&app);
+    Ok(live_status_of(&lock_live()))
+}
+
+/// Ask the live channel to push local changes now (called after autosave).
+///
+/// A no-op when no worker is running; the next `vault_sync_start` performs a
+/// handshake compare and catches up anyway.
+#[tauri::command]
+pub fn vault_sync_push_local(app: AppHandle) -> Result<VaultLiveStatusDto, AppError> {
+    let status = {
+        let mut rt = lock_live();
+        if rt.worker.is_some() {
+            rt.push_wanted = true;
+        }
+        live_status_of(&rt)
+    };
+    let _ = app;
+    Ok(status)
+}
+
+/// Current live channel state (for the settings page).
+#[tauri::command]
+pub fn vault_sync_live_status() -> VaultLiveStatusDto {
+    let rt = lock_live();
+    live_status_of(&rt)
+}
+
+/// Read the local sync bookkeeping for the current vault and account.
+#[tauri::command]
+pub fn vault_sync_record(state: State<'_, AppState>) -> Result<VaultSyncStateDto, AppError> {
+    // Reuse the status shape without touching the network: cloud fields are
+    // reported empty on failure so the settings page can show "尚未同步".
+    let vault = vault_paths_of(state.inner())?;
+    let db_path_text = vault.db_path.to_string_lossy().into_owned();
+    let account = LocalAccount::load(&vault);
+    let user_id = account
+        .tokens
+        .as_ref()
+        .map(|tokens| tokens.user_id.clone())
+        .unwrap_or_default();
+    let server = account.profile.server_url.clone().unwrap_or_default();
+    let identity = VaultSyncRecord::identity_key(&server, &user_id);
+    let record = read_record(&db_path_text);
+    let conn = open_conn(&db_path_text)?;
+    let snapshot = export_snapshot_core(&conn, 0)?;
+    let local_counts = snapshot_counts(&snapshot);
+    let local_tree = tree_of_snapshot(&snapshot);
+    let live = {
+        let rt = lock_live();
+        live_status_of(&rt)
+    };
+    Ok(VaultSyncStateDto {
+        local_is_pristine: local_is_pristine(&conn),
+        local_counts,
+        cloud_exists: false,
+        cloud_version: None,
+        cloud_counts: VaultCountsDto::default(),
+        recommendation: VaultSyncRecommendation::Choose,
+        already_synced: false,
+        initialized: record.initialized(&identity),
+        email: account.email(),
+        last_synced_at: record.last_synced_at,
+        server_url: server,
+        live_phase: live.phase,
+        live_connected: live.connected,
+        local_tree,
+        cloud_tree: VaultTreeDto::default(),
+    })
+}
+
+/// Maps stable note uids to the local integer ids the explorer/editor use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NoteUidMapDto {
+    #[serde(default)]
+    pub ids: BTreeMap<String, i32>,
+}
+
+/// Resolve the current local note id for every requested uid. Run after a
+/// `vault:changed` event whose `note_uids` carry note uids.
+#[tauri::command]
+pub fn vault_note_ids(state: State<'_, AppState>, uids: Vec<String>) -> Result<NoteUidMapDto, AppError> {
+    let vault = vault_paths_of(state.inner())?;
+    let conn = open_conn(vault.db_path.to_string_lossy().as_ref())?;
+    let wanted: HashSet<&str> = uids.iter().map(String::as_str).collect();
+    let mut stmt = conn
+        .prepare("SELECT uid, id, type, deleted FROM nodes")
+        .map_err(|error| map_db_err("读取本地节点失败", error))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| map_db_err("读取本地节点失败", error))?;
+    let mut ids = BTreeMap::new();
+    for row in rows.flatten() {
+        let (uid, id, node_type, deleted) = row;
+        if node_type == "note" && deleted == 0 && wanted.contains(uid.as_str()) {
+            ids.insert(uid, id as i32);
+        }
+    }
+    Ok(NoteUidMapDto { ids })
+}
+
+/// Current local vault fingerprint (for diagnostics/tests).
+#[tauri::command]
+pub fn vault_local_fingerprint(state: State<'_, AppState>) -> Result<String, AppError> {
+    let vault = vault_paths_of(state.inner())?;
+    let conn = open_conn(vault.db_path.to_string_lossy().as_ref())?;
+    let snapshot = export_snapshot_core(&conn, 0)?;
+    Ok(snapshot_fingerprint(&snapshot))
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tests                                                                       */
+/* -------------------------------------------------------------------------- */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn now_nanos() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0)
+    }
+
+    struct TempVault {
+        root: PathBuf,
+        db_path: PathBuf,
+    }
+
+    impl TempVault {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "znotes-vault-sync-{tag}-{}-{}",
+                std::process::id(),
+                now_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join(".znotes")).expect("create temp vault");
+            let db_path = root.join(".znotes").join("index.db");
+            let conn = db::open_db(&db_path).expect("open temp db");
+            znotes_core::seed::seed_if_empty(&conn).expect("seed temp vault");
+            znotes_core::default_folder::adopt_root_notes(&conn).expect("adopt seeded notes");
+            Self { root, db_path }
+        }
+
+        fn db_text(&self) -> String {
+            self.db_path.to_string_lossy().into_owned()
+        }
+
+        fn conn(&self) -> Connection {
+            db::open_db(&self.db_path).expect("open temp db")
+        }
+    }
+
+    impl Drop for TempVault {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn export_includes_folders_notes_markdown_tags_and_attributes() {
+        let vault = TempVault::new("export");
+        let conn = vault.conn();
+        let folder = znotes_core::tree::create_node(&conn, None, "folder", "项目").expect("folder");
+        let note = znotes_core::note::create_note(&conn, Some(folder.id), "草稿", Some("# 标题\n\n正文")).expect("note");
+        tags::assign_tag(&conn, note.node.id, "工作/计划").expect("assign tag");
+        znotes_core::db::view::create_attribute(&conn, "来源", "text", &[]).expect("attribute");
+        let attribute = db::attr::get_attribute_by_name(&conn, "来源").expect("lookup").expect("exists");
+        znotes_core::db::view::set_attribute_value(&conn, note.node.id, attribute.id, Some("会议")).expect("value");
+        // Soft-deleted nodes never enter the snapshot.
+        let trashed = znotes_core::note::create_note(&conn, Some(folder.id), "已删除", Some("x")).expect("note2");
+        znotes_core::tree::delete_node(&conn, &vault.db_path, trashed.node.id).expect("trash");
+
+        let snapshot = export_snapshot_core(&conn, 0).expect("export");
+        assert!(snapshot.folders.iter().any(|f| f.uid == folder.uid && f.title == "项目"));
+        assert!(snapshot.folders.iter().any(|f| f.title == "默认" && f.parent_uid.is_none()));
+        let exported = snapshot.notes.iter().find(|n| n.uid == note.node.uid).expect("note exported");
+        assert_eq!(exported.title, "草稿");
+        assert_eq!(exported.markdown, "# 标题\n\n正文");
+        assert_eq!(exported.tags, vec!["工作/计划".to_string()]);
+        assert_eq!(exported.attributes.get("来源").map(String::as_str), Some("会议"));
+        assert!(!exported.attributes.contains_key("tags"));
+        assert!(!snapshot.notes.iter().any(|n| n.title == "已删除"));
+    }
+
+    #[test]
+    fn apply_writes_snapshot_readable_by_get_note_and_round_trips() {
+        let vault = TempVault::new("apply");
+        let snapshot = VaultSnapshotDto {
+            version: 4,
+            folders: vec![
+                VaultFolderSnapshot {
+                    uid: "folder-default".into(),
+                    parent_uid: None,
+                    title: "默认".into(),
+                    sort: 0,
+                    created_at: "2026-01-01T00:00:00.000Z".into(),
+                },
+                VaultFolderSnapshot {
+                    uid: "folder-sub".into(),
+                    parent_uid: Some("folder-default".into()),
+                    title: "子目录".into(),
+                    sort: 1,
+                    created_at: "2026-01-01T00:00:00.000Z".into(),
+                },
+            ],
+            notes: vec![VaultNoteSnapshot {
+                uid: "note-a".into(),
+                parent_uid: "folder-sub".into(),
+                title: "远端笔记".into(),
+                note_type: "text".into(),
+                icon: None,
+                sort: 0,
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+                updated_at: "2026-01-02T00:00:00.000Z".into(),
+                markdown: "## 你好\n\n- [ ] 任务".into(),
+                tags: vec!["标签A".into()],
+                attributes: BTreeMap::from([("优先级".to_string(), "高".to_string())]),
+            }],
+        };
+        let report = apply_snapshot_core(&vault.db_text(), &snapshot).expect("apply");
+        assert_eq!(report.notes, 1);
+        assert_eq!(report.folders, 2);
+        let conn = vault.conn();
+        let entries = znotes_core::tree::list_tree(&conn).expect("tree");
+        let node = entries.iter().find(|e| e.node.uid == "note-a").expect("note node");
+        assert_eq!(node.node.title, "远端笔记");
+        assert_eq!(node.depth, 2);
+        let note = znotes_core::note::get_note(&conn, node.node.id).expect("get note");
+        assert_eq!(note.blocks.len(), 1);
+        assert_eq!(note.blocks[0].content, "## 你好\n\n- [ ] 任务");
+        assert_eq!(tags::note_tags(&conn, node.node.id).expect("tags"), vec!["标签A".to_string()]);
+        let reexported = export_snapshot_core(&conn, 0).expect("re-export");
+        assert_eq!(reexported.notes.len(), 1);
+        let again = reexported.notes.iter().find(|n| n.uid == "note-a").expect("note");
+        assert_eq!(again.markdown, "## 你好\n\n- [ ] 任务");
+        assert_eq!(again.tags, vec!["标签A".to_string()]);
+        assert_eq!(again.attributes.get("优先级").map(String::as_str), Some("高"));
+        assert!(reexported.notes.iter().all(|n| n.parent_uid == "folder-sub"));
+        // A backup copy exists under <vault>/.znotes/sync/backups.
+        let backups = vault.root.join(".znotes").join("sync").join("backups");
+        assert!(std::fs::read_dir(&backups).map(|mut it| it.next().is_some()).unwrap_or(false));
+    }
+
+    #[test]
+    fn apply_keeps_row_ids_for_existing_uids_and_removes_missing_nodes() {
+        let vault = TempVault::new("apply-reuse");
+        // Start from the seeded vault: the two seeded notes keep their row ids
+        // when the cloud snapshot still contains their uids...
+        let conn = vault.conn();
+        let exported = export_snapshot_core(&conn, 0).expect("export");
+        let seeded_ids: Vec<i64> = {
+            let entries = znotes_core::tree::list_tree(&conn).expect("tree");
+            entries.iter().filter(|e| e.node.node_type == "note").map(|e| e.node.id).collect()
+        };
+        drop(conn);
+        // ...a cloud copy that dropped one seeded note and edited the other.
+        let mut cloud = exported.clone();
+        let dropped = cloud.notes.remove(0);
+        cloud.notes[0].markdown = "云端改过".into();
+        cloud.notes[0].updated_at = "2026-02-01T00:00:00.000Z".into();
+        let report = apply_snapshot_core(&vault.db_text(), &cloud).expect("apply");
+        assert_eq!(report.notes, 1);
+        let conn = vault.conn();
+        let entries = znotes_core::tree::list_tree(&conn).expect("tree");
+        let notes: Vec<&znotes_core::TreeEntry> =
+            entries.iter().filter(|e| e.node.node_type == "note").collect();
+        assert_eq!(notes.len(), 1);
+        assert!(seeded_ids.contains(&notes[0].node.id), "kept the row id for the surviving uid");
+        assert_eq!(notes[0].node.uid, cloud.notes[0].uid);
+        assert_ne!(notes[0].node.uid, dropped.uid);
+        let note = znotes_core::note::get_note(&conn, notes[0].node.id).expect("get note");
+        assert_eq!(note.blocks[0].content, "云端改过");
+    }
+
+    #[test]
+    fn orphan_notes_are_rehomed_to_default() {
+        let snapshot = VaultSnapshotDto {
+            version: 1,
+            folders: vec![VaultFolderSnapshot {
+                uid: "other".into(),
+                parent_uid: None,
+                title: "其他".into(),
+                sort: 0,
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+            }],
+            notes: vec![VaultNoteSnapshot {
+                uid: "orphan".into(),
+                parent_uid: "missing-folder".into(),
+                title: "孤儿".into(),
+                note_type: "text".into(),
+                icon: None,
+                sort: 0,
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+                markdown: "内容".into(),
+                tags: vec![],
+                attributes: BTreeMap::new(),
+            }],
+        };
+        let (normalized, default_uid) = normalize_snapshot(&snapshot);
+        assert_eq!(normalized.notes[0].parent_uid, default_uid);
+        let default = normalized.folders.iter().find(|f| f.uid == default_uid).expect("default folder");
+        assert_eq!(default.title, DEFAULT_FOLDER_TITLE);
+    }
+
+    #[test]
+    fn pristine_detection_tracks_seeded_notes_only() {
+        let vault = TempVault::new("pristine");
+        let conn = vault.conn();
+        assert!(local_is_pristine(&conn), "freshly seeded vault is pristine");
+        let folder = znotes_core::default_folder::find_default_folder(&conn).expect("lookup").expect("default folder");
+        znotes_core::note::create_note(&conn, Some(folder.id), "新笔记", Some("内容")).expect("note");
+        assert!(!local_is_pristine(&conn), "an extra note is real data");
+    }
+
+    #[test]
+    fn pristine_is_false_once_a_seeded_note_body_changes() {
+        let vault = TempVault::new("pristine-edit");
+        let conn = vault.conn();
+        let entries = znotes_core::tree::list_tree(&conn).expect("tree");
+        let welcome = entries.iter().find(|e| e.node.title == WELCOME_TITLE).expect("welcome");
+        znotes_core::note::save_note(
+            &conn,
+            welcome.node.id,
+            &[znotes_core::db::block::BlockInput {
+                uid: None,
+                parent_block_id: None,
+                block_type: "paragraph".into(),
+                sort: 0,
+                content: "改过了".into(),
+                props: "{}".into(),
+            }],
+        )
+        .expect("save");
+        assert!(!local_is_pristine(&conn));
+    }
+
+    #[test]
+    fn change_list_marks_added_remote_only_and_updated_items() {
+        let local = VaultSnapshotDto {
+            version: 0,
+            folders: vec![VaultFolderSnapshot {
+                uid: "f".into(),
+                parent_uid: None,
+                title: "默认".into(),
+                sort: 0,
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+            }],
+            notes: vec![
+                note("n-both", "f", "v1", "2026-01-01T00:00:00.000Z"),
+                note("n-local", "f", "本地", "2026-01-01T00:00:00.000Z"),
+            ],
+        };
+        let cloud = VaultSnapshotDto {
+            version: 2,
+            folders: local.folders.clone(),
+            notes: vec![
+                note("n-both", "f", "v2", "2026-01-03T00:00:00.000Z"),
+                note("n-cloud", "f", "云端", "2026-01-02T00:00:00.000Z"),
+            ],
+        };
+        let merged = VaultSnapshotDto {
+            version: 3,
+            folders: local.folders.clone(),
+            notes: vec![
+                note("n-both", "f", "v2", "2026-01-03T00:00:00.000Z"),
+                note("n-local", "f", "本地", "2026-01-01T00:00:00.000Z"),
+                note("n-cloud", "f", "云端", "2026-01-02T00:00:00.000Z"),
+            ],
+        };
+        let changes = diff_vault_snapshots(&local, &cloud, &merged);
+        let by_uid = |uid: &str| changes.iter().find(|c| c.uid == uid).expect("change row");
+        assert_eq!(by_uid("n-both").kind, "updated");
+        assert_eq!(by_uid("n-both").source, "cloud");
+        assert_eq!(by_uid("n-local").kind, "local-only");
+        assert_eq!(by_uid("n-cloud").kind, "remote-only");
+        assert_eq!(by_uid("f").kind, "unchanged");
+    }
+
+    fn note(uid: &str, parent: &str, markdown: &str, updated: &str) -> VaultNoteSnapshot {
+        VaultNoteSnapshot {
+            uid: uid.into(),
+            parent_uid: parent.into(),
+            title: uid.into(),
+            note_type: "text".into(),
+            icon: None,
+            sort: 0,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: updated.into(),
+            markdown: markdown.into(),
+            tags: vec![],
+            attributes: BTreeMap::new(),
+        }
+    }
+
+    /// Minimal HTTP/1.1 stub that answers one request per connection.
+    fn spawn_stub(responses: Vec<(u16, serde_json::Value)>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let total = responses.len();
+            for (index, (status, body)) in responses.into_iter().enumerate() {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                seen.push(String::from_utf8_lossy(&raw).into_owned());
+                let text = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                if index + 1 == total {
+                    break;
+                }
+            }
+            seen
+        });
+        (port, handle)
+    }
+
+    fn stub_endpoint(port: u16) -> ServerEndpoint {
+        let (endpoint, _) = endpoint_of(&format!("ws://127.0.0.1:{port}")).expect("endpoint");
+        endpoint
+    }
+
+    #[test]
+    fn http_stub_parses_vault_info_snapshot_and_put_merge() {
+        let info = serde_json::json!({
+            "exists": true,
+            "version": 3,
+            "folders": [{ "uid": "f", "parent_uid": null, "title": "默认", "sort": 0 }],
+            "notes": [{ "uid": "n", "parent_uid": "f", "title": "N", "note_type": "text",
+                         "sort": 0, "created_at": "2026-01-01T00:00:00.000Z",
+                         "updated_at": "2026-01-01T00:00:00.000Z", "tags": [] }],
+            "counts": { "folders": 1, "notes": 1 }
+        });
+        let snapshot = serde_json::json!({
+            "version": 3,
+            "folders": [{ "uid": "f", "parent_uid": null, "title": "默认", "sort": 0, "created_at": "2026-01-01T00:00:00.000Z" }],
+            "notes": [{ "uid": "n", "parent_uid": "f", "title": "N", "note_type": "text", "icon": null,
+                         "sort": 0, "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z",
+                         "markdown": "正文", "tags": ["t"], "attributes": {} }]
+        });
+        let put_reply = serde_json::json!({ "version": 4, "counts": { "folders": 1, "notes": 1 } });
+        let merge_reply = serde_json::json!({
+            "version": 5,
+            "folders": snapshot["folders"].clone(),
+            "notes": snapshot["notes"].clone(),
+            "counts": { "folders": 1, "notes": 1 }
+        });
+        let (port, handle) = spawn_stub(vec![
+            (200, info),
+            (200, snapshot.clone()),
+            (200, put_reply),
+            (200, merge_reply),
+        ]);
+        let endpoint = stub_endpoint(port);
+        let info = fetch_vault_info(&endpoint, "za1.test").expect("info");
+        assert!(info.exists);
+        assert_eq!(info.version, 3);
+        assert_eq!(info.tree().counts.notes, 1);
+        let fetched = fetch_snapshot(&endpoint, "za1.test").expect("snapshot");
+        assert_eq!(fetched.notes[0].markdown, "正文");
+        let (version, counts) = put_snapshot(&endpoint, "za1.test", &fetched, 3).expect("put");
+        assert_eq!(version, 4);
+        assert_eq!(counts, VaultCountsDto { folders: 1, notes: 1 });
+        let (merged, counts) = post_merge(&endpoint, "za1.test", &fetched, true).expect("merge");
+        assert_eq!(merged.version, 5);
+        assert_eq!(counts.notes, 1);
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 4);
+        assert!(seen[0].starts_with("GET /api/vault HTTP/1.1"));
+        assert!(seen[0].contains("Authorization: Bearer za1.test"));
+        assert!(seen[2].starts_with("PUT /api/vault/snapshot HTTP/1.1"));
+        assert!(seen[3].starts_with("POST /api/vault/merge HTTP/1.1"));
+        assert!(seen[3].contains("\"preview\":true"));
+    }
+
+    #[test]
+    fn http_401_maps_to_relogin_error() {
+        let (port, handle) = spawn_stub(vec![(401, serde_json::json!({ "error": "unauthorized" }))]);
+        let endpoint = stub_endpoint(port);
+        let error = api_request(&endpoint, "GET", "/api/vault", "za1.bad", None).expect_err("401");
+        assert_eq!(error.message, "登录状态已失效，请重新登录");
+        assert!(devices::auth_rejected(&error));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn live_status_defaults_to_offline() {
+        let status = live_status_of(&VaultLiveRuntime::default());
+        assert_eq!(status.phase, "offline");
+        assert!(!status.connected);
+    }
+
+    #[test]
+    fn live_phase_transitions_never_self_deadlock() {
+        // Regression: `mark_live_connected` used to be called while holding a
+        // `lock_live()` guard, and `set_live_phase` re-locked the same
+        // non-reentrant mutex — the worker froze and `vault_sync_live_status`
+        // never returned. Every transition must complete and release the lock.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // syncing → connected (the ack path), then back to offline.
+            set_live_phase(None, "syncing", true, None);
+            mark_live_connected(None, 7);
+            {
+                // Inspect under a fresh lock and assert the guard can be taken
+                // with `try_lock`: a self-deadlock would hang here forever.
+                let rt = live_runtime().try_lock().expect("runtime lock must be free");
+                assert_eq!(rt.phase, "connected");
+                assert!(rt.connected);
+                assert_eq!(rt.last_version, Some(7));
+                assert!(rt.last_synced_at.is_some());
+            }
+            record_live_version(8);
+            set_live_phase(None, "offline", false, None);
+            tx.send(()).expect("signal completion");
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("phase transitions deadlocked (lock_live re-entered)");
+        worker.join().expect("worker thread");
+        let rt = live_runtime().try_lock().expect("lock released after transitions");
+        assert_eq!(rt.phase, "offline");
+        assert!(!rt.connected);
+        assert_eq!(rt.last_version, Some(8));
+    }
+
+    #[test]
+    fn record_round_trips_and_scopes_to_identity() {
+        let vault = TempVault::new("record");
+        let db = vault.db_text();
+        let identity = VaultSyncRecord::identity_key("ws://127.0.0.1:8787", "user-1");
+        save_record_after_sync(&db, &identity, Some("a@b.c".into()), "user-1", 7, "fp-1", "upload");
+        let record = read_record(&db);
+        assert_eq!(record.last_version, Some(7));
+        assert_eq!(record.fingerprint.as_deref(), Some("fp-1"));
+        assert_eq!(record.email.as_deref(), Some("a@b.c"));
+        assert!(record.initialized(&identity));
+        assert!(!record.initialized(&VaultSyncRecord::identity_key("ws://127.0.0.1:8787", "user-2")));
+        assert!(!record.initialized(&VaultSyncRecord::identity_key("ws://other:1", "user-1")));
+    }
+
+    #[test]
+    fn fingerprint_is_order_independent() {
+        let a = VaultSnapshotDto {
+            version: 0,
+            folders: vec![
+                VaultFolderSnapshot { uid: "a".into(), parent_uid: None, title: "A".into(), sort: 0, created_at: "x".into() },
+                VaultFolderSnapshot { uid: "b".into(), parent_uid: None, title: "B".into(), sort: 1, created_at: "x".into() },
+            ],
+            notes: vec![note("n1", "a", "1", "t"), note("n2", "b", "2", "t")],
+        };
+        let mut b = a.clone();
+        b.folders.reverse();
+        b.notes.reverse();
+        b.version = 9;
+        assert_eq!(snapshot_fingerprint(&a), snapshot_fingerprint(&b));
+    }
+
+    #[test]
+    fn fingerprint_survives_export_after_apply_round_trip() {
+        let vault = TempVault::new("fingerprint-roundtrip");
+        // A cloud snapshot with folders, nested folders, notes, tags, attributes
+        // and timestamps in the shapes the server produces.
+        let cloud = VaultSnapshotDto {
+            version: 5,
+            folders: vec![
+                VaultFolderSnapshot { uid: "f-default".into(), parent_uid: None, title: "默认".into(), sort: 0, created_at: "2026-01-01T00:00:00.000Z".into() },
+                VaultFolderSnapshot { uid: "f-work".into(), parent_uid: Some("f-default".into()), title: "工作".into(), sort: 1, created_at: "2026-01-02T00:00:00.000Z".into() },
+                VaultFolderSnapshot { uid: "f-sub".into(), parent_uid: Some("f-work".into()), title: "子目录".into(), sort: 0, created_at: "2026-01-02T00:00:00.000Z".into() },
+            ],
+            notes: vec![
+                VaultNoteSnapshot {
+                    uid: "n-welcome".into(), parent_uid: "f-default".into(), title: "欢迎使用 Z-Notes".into(),
+                    note_type: "text".into(), icon: None, sort: 0,
+                    created_at: "2026-01-01T00:00:00.000Z".into(), updated_at: "2026-01-03T00:00:00.000Z".into(),
+                    markdown: "# 欢迎\n\n正文".into(), tags: vec!["标签A".into()],
+                    attributes: BTreeMap::from([("来源".to_string(), "会议".to_string())]),
+                },
+                VaultNoteSnapshot {
+                    uid: "n-deep".into(), parent_uid: "f-sub".into(), title: "深层笔记".into(),
+                    note_type: "text".into(), icon: None, sort: 2,
+                    created_at: "2026-01-02T00:00:00.000Z".into(), updated_at: "2026-01-04T00:00:00.000Z".into(),
+                    markdown: "## 深层\n\n内容".into(), tags: vec!["工作/计划".into()],
+                    attributes: BTreeMap::new(),
+                },
+            ],
+        };
+        let input_fp = snapshot_fingerprint(&normalize_snapshot(&cloud).0);
+        apply_snapshot_core(&vault.db_text(), &cloud).expect("apply");
+        let exported = {
+            let conn = vault.conn();
+            export_snapshot_core(&conn, 0).expect("export")
+        };
+        let exported_fp = snapshot_fingerprint(&exported);
+        assert_eq!(
+            exported_fp, input_fp,
+            "export(apply(snapshot)) must fingerprint like the input snapshot (or the live worker loops)"
+        );
+        // A second apply/export cycle is a fixed point too.
+        apply_snapshot_core(&vault.db_text(), &exported).expect("re-apply");
+        let exported_again = {
+            let conn = vault.conn();
+            export_snapshot_core(&conn, 0).expect("re-export")
+        };
+        assert_eq!(snapshot_fingerprint(&exported_again), input_fp);
+    }
+
+    #[test]
+    fn fingerprint_is_stable_when_body_has_inline_tags_and_tags_order_varies() {
+        // Regression for the live loop: a note written by the browser/RPC has
+        // `#tag` references in its body but an empty `tags` list, and another
+        // note's snapshot tags arrive in arbitrary order. Applying and
+        // re-exporting must still fingerprint like the input snapshot.
+        let vault = TempVault::new("fingerprint-inline-tags");
+        let cloud = VaultSnapshotDto {
+            version: 5,
+            folders: vec![VaultFolderSnapshot {
+                uid: "f-default".into(), parent_uid: None, title: "默认".into(),
+                sort: 0, created_at: "2026-01-01T00:00:00.000Z".into(),
+            }],
+            notes: vec![
+                VaultNoteSnapshot {
+                    uid: "n-browser".into(), parent_uid: "f-default".into(), title: "网页笔记".into(),
+                    note_type: "text".into(), icon: None, sort: 0,
+                    created_at: "2026-01-01T00:00:00.000Z".into(), updated_at: "2026-01-03T00:00:00.000Z".into(),
+                    markdown: "正文里的 #行内标签 和 #a/b".into(), tags: vec![],
+                    attributes: BTreeMap::new(),
+                },
+                VaultNoteSnapshot {
+                    uid: "n-tagged".into(), parent_uid: "f-default".into(), title: "有标签".into(),
+                    note_type: "text".into(), icon: None, sort: 1,
+                    created_at: "2026-01-01T00:00:00.000Z".into(), updated_at: "2026-01-04T00:00:00.000Z".into(),
+                    markdown: "普通正文".into(), tags: vec!["B".into(), "A".into(), "工作/计划".into()],
+                    attributes: BTreeMap::new(),
+                },
+            ],
+        };
+        let input_fp = snapshot_fingerprint(&normalize_snapshot(&cloud).0);
+        apply_snapshot_core(&vault.db_text(), &cloud).expect("apply");
+        let exported = {
+            let conn = vault.conn();
+            export_snapshot_core(&conn, 0).expect("export")
+        };
+        let browser = exported.notes.iter().find(|n| n.uid == "n-browser").expect("browser note");
+        assert!(browser.tags.is_empty(), "no invented tags from inline #tags: {:?}", browser.tags);
+        assert_eq!(snapshot_fingerprint(&exported), input_fp);
+        // The fingerprint also ignores tag ordering alone.
+        let mut reordered = exported.clone();
+        if let Some(note) = reordered.notes.iter_mut().find(|n| n.uid == "n-tagged") {
+            note.tags.reverse();
+        }
+        assert_eq!(snapshot_fingerprint(&reordered), input_fp);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Narrowed merge (keep server / keep client)                          */
+    /* ------------------------------------------------------------------ */
+
+    fn snapshot_with_keep_fixture() -> (VaultSnapshotDto, VaultSnapshotDto, VaultSnapshotDto) {
+        // local: f-default + client-folder(cn) + n-client; cloud: f-default +
+        // cloud-folder(B) + n-cloud; merged keeps both exclusive sides.
+        let folder = |uid: &str, parent: Option<&str>, title: &str, sort: i64| VaultFolderSnapshot {
+            uid: uid.into(), parent_uid: parent.map(str::to_string), title: title.into(), sort, created_at: "t".into(),
+        };
+        let note = |uid: &str, parent: &str, title: &str, updated: &str| VaultNoteSnapshot {
+            uid: uid.into(), parent_uid: parent.into(), title: title.into(), note_type: "text".into(), icon: None,
+            sort: 0, created_at: "t".into(), updated_at: updated.into(), markdown: title.into(),
+            tags: vec![], attributes: BTreeMap::new(),
+        };
+        let local = VaultSnapshotDto {
+            version: 0,
+            folders: vec![folder("f-default", None, "默认", 0), folder("f-client", Some("f-default"), "客户端文件夹", 1)],
+            notes: vec![note("n-client", "f-client", "客户端独有", "2026-01-02T00:00:00.000Z"), note("n-both", "f-default", "两边有", "2026-01-03T00:00:00.000Z")],
+        };
+        let cloud = VaultSnapshotDto {
+            version: 10,
+            folders: vec![folder("f-default", None, "默认", 0), folder("f-cloud-b", None, "仅云端文件夹B", 1)],
+            notes: vec![note("n-cloud-b", "f-cloud-b", "仅云端笔记B", "2026-01-04T00:00:00.000Z"), note("n-both", "f-default", "两边有", "2026-01-03T00:00:00.000Z")],
+        };
+        let merged = VaultSnapshotDto {
+            version: 0,
+            folders: vec![
+                folder("f-default", None, "默认", 0),
+                folder("f-client", Some("f-default"), "客户端文件夹", 1),
+                folder("f-cloud-b", None, "仅云端文件夹B", 1),
+            ],
+            notes: vec![
+                note("n-client", "f-client", "客户端独有", "2026-01-02T00:00:00.000Z"),
+                note("n-cloud-b", "f-cloud-b", "仅云端笔记B", "2026-01-04T00:00:00.000Z"),
+                note("n-both", "f-default", "两边有", "2026-01-03T00:00:00.000Z"),
+            ],
+        };
+        (local, cloud, merged)
+    }
+
+    #[test]
+    fn filter_merge_keep_strategy_drops_only_the_other_sides_exclusive_items() {
+        let (local, cloud, merged) = snapshot_with_keep_fixture();
+        let changes = compute_merge_changes(&local, &cloud, &merged);
+
+        // all: nothing removed.
+        let all = filter_merge_keep(&merged, &changes, MergeKeepStrategy::All);
+        assert_eq!(all.folders.len(), 3);
+        assert_eq!(all.notes.len(), 3);
+
+        // keep server: client-only note and its client-only folder (plus its
+        // descendants) are removed; server-only stays.
+        let server = filter_merge_keep(&merged, &changes, MergeKeepStrategy::Server);
+        assert_eq!(server.folders.iter().map(|f| f.uid.as_str()).collect::<Vec<_>>(), vec!["f-default", "f-cloud-b"]);
+        assert_eq!(server.notes.iter().map(|n| n.uid.as_str()).collect::<Vec<_>>(), vec!["n-cloud-b", "n-both"]);
+
+        // keep client: server-only folder + note removed; client-only stays.
+        let client = filter_merge_keep(&merged, &changes, MergeKeepStrategy::Client);
+        assert_eq!(client.folders.iter().map(|f| f.uid.as_str()).collect::<Vec<_>>(), vec!["f-default", "f-client"]);
+        assert_eq!(client.notes.iter().map(|n| n.uid.as_str()).collect::<Vec<_>>(), vec!["n-client", "n-both"]);
+    }
+
+    #[test]
+    fn filter_merge_keep_removes_descendants_of_a_dropped_folder() {
+        let folder = |uid: &str, parent: Option<&str>| VaultFolderSnapshot {
+            uid: uid.into(), parent_uid: parent.map(str::to_string), title: uid.into(), sort: 0, created_at: "t".into(),
+        };
+        let note = |uid: &str, parent: &str| VaultNoteSnapshot {
+            uid: uid.into(), parent_uid: parent.into(), title: uid.into(), note_type: "text".into(), icon: None,
+            sort: 0, created_at: "t".into(), updated_at: "t".into(), markdown: String::new(),
+            tags: vec![], attributes: BTreeMap::new(),
+        };
+        let merged = VaultSnapshotDto {
+            version: 0,
+            folders: vec![
+                folder("f-root", None),
+                folder("f-a", Some("f-root")),
+                folder("f-a-child", Some("f-a")),
+                folder("f-keep", Some("f-root")),
+            ],
+            notes: vec![note("n-a", "f-a"), note("n-a-child", "f-a-child"), note("n-keep", "f-keep")],
+        };
+        // Only the top folder is reported as local-only; its nested folder and
+        // both nested notes disappear with it.
+        let changes = vec![VaultSyncChangeDto {
+            kind: "local-only".into(), item_kind: "folder".into(), uid: "f-a".into(),
+            title: "f-a".into(), source: "local".into(), updated_at: None,
+        }];
+        let server = filter_merge_keep(&merged, &changes, MergeKeepStrategy::Server);
+        assert_eq!(server.folders.iter().map(|f| f.uid.as_str()).collect::<Vec<_>>(), vec!["f-root", "f-keep"]);
+        assert_eq!(server.notes.iter().map(|n| n.uid.as_str()).collect::<Vec<_>>(), vec!["n-keep"]);
+    }
+
+    #[test]
+    fn merge_keep_strategy_parses_wire_spellings() {
+        assert_eq!(MergeKeepStrategy::parse("all").unwrap(), MergeKeepStrategy::All);
+        assert_eq!(MergeKeepStrategy::parse("").unwrap(), MergeKeepStrategy::All);
+        assert_eq!(MergeKeepStrategy::parse("server").unwrap(), MergeKeepStrategy::Server);
+        assert_eq!(MergeKeepStrategy::parse("client").unwrap(), MergeKeepStrategy::Client);
+        assert_eq!(MergeKeepStrategy::parse("CLIENT").unwrap(), MergeKeepStrategy::Client);
+        assert_eq!(MergeKeepStrategy::parse("local").unwrap(), MergeKeepStrategy::Client);
+        assert!(MergeKeepStrategy::parse("nope").is_err());
+    }
+
+    #[test]
+    fn run_merge_keep_puts_the_narrowed_snapshot_and_applies_it_locally() {
+        // Stub: GET snapshot (cloud), POST merge preview (full merge), PUT.
+        let (_, cloud, merged) = snapshot_with_keep_fixture();
+        let cloud_json = serde_json::to_value(&cloud).unwrap();
+        let merge_json = serde_json::json!({
+            "version": 0,
+            "folders": merged.folders,
+            "notes": merged.notes,
+            "counts": { "folders": merged.folders.len(), "notes": merged.notes.len() },
+        });
+        let put_reply = serde_json::json!({ "version": 13, "counts": { "folders": 2, "notes": 2 } });
+        let (port, handle) = spawn_stub(vec![(200, cloud_json), (200, merge_json), (200, put_reply)]);
+        let endpoint = stub_endpoint(port);
+        let vault = TempVault::new("merge-keep");
+        // Put the client-side data in the local vault first (its snapshot is
+        // what the merge request is built from).
+        let (local, _, _) = snapshot_with_keep_fixture();
+        apply_snapshot_core(&vault.db_text(), &local).expect("seed local");
+
+        let (report, before, after, version) = run_merge_keep(
+            &endpoint,
+            "za1.test",
+            &vault.db_text(),
+            MergeKeepStrategy::Client,
+        )
+        .expect("merge keep client");
+        assert_eq!(version, 13, "PUT's returned version is recorded");
+        assert_eq!(report.counts, VaultCountsDto { folders: 2, notes: 2 });
+        assert_eq!(before.notes.len(), 2);
+        // Local now holds the narrowed merge: server-only folder/note dropped.
+        assert_eq!(after.notes.iter().map(|n| n.uid.as_str()).collect::<Vec<_>>(), vec!["n-client", "n-both"]);
+        assert_eq!(after.folders.iter().map(|f| f.uid.as_str()).collect::<Vec<_>>(), vec!["f-default", "f-client"]);
+        let conn = vault.conn();
+        let entries = znotes_core::tree::list_tree(&conn).expect("tree");
+        assert!(entries.iter().any(|e| e.node.uid == "n-client"));
+        assert!(!entries.iter().any(|e| e.node.uid == "n-cloud-b"));
+        assert!(!entries.iter().any(|e| e.node.uid == "f-cloud-b"));
+        drop(conn);
+
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].starts_with("GET /api/vault/snapshot HTTP/1.1"));
+        assert!(seen[1].starts_with("POST /api/vault/merge HTTP/1.1"));
+        assert!(seen[1].contains("\"preview\":true"));
+        assert!(seen[2].starts_with("PUT /api/vault/snapshot HTTP/1.1"));
+        // The PUT body is the narrowed snapshot (no server-only items).
+        assert!(!seen[2].contains("n-cloud-b"), "narrowed snapshot must not carry server-only notes");
+        assert!(!seen[2].contains("f-cloud-b"));
+        assert!(seen[2].contains("n-client"));
+        assert!(seen[2].contains("n-both"));
+    }
+}

@@ -1,0 +1,484 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+
+import { clearSession, saveSession, type Session } from './auth';
+import { configureBridge, invoke } from './bridge';
+import { MemoryCache } from './cache';
+import { listen, type UnlistenFn } from '../shims/event';
+import type { SocketFactory, SocketLike } from './socket';
+import {
+  snapshotFingerprint,
+  normalizeVaultSnapshot,
+  vaultTree,
+  diffVaultSnapshots,
+  classifyVaultChanges,
+} from '../../../desktop/src/lib/features/sync/vaultSnapshotModel';
+
+const SESSION: Session = {
+  access: 'za1.access',
+  refresh: 'zr1.refresh',
+  userId: 'user-1',
+  email: 'u@example.com',
+  deviceId: 'web-device',
+  serverUrl: 'http://127.0.0.1:8787',
+};
+
+function seedSession(): void {
+  saveSession({ ...SESSION });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+interface SnapshotLike {
+  version: number;
+  folders: Array<Record<string, unknown>>;
+  notes: Array<Record<string, unknown>>;
+}
+
+const DEFAULT_FOLDER = { uid: 'f-default', parent_uid: null, title: '默认', sort: 0, created_at: '2026-01-01T00:00:00.000Z' };
+const NOTE_A = {
+  uid: 'n-1',
+  parent_uid: 'f-default',
+  title: '笔记一',
+  note_type: 'text',
+  icon: null,
+  sort: 0,
+  created_at: '2026-01-01T00:00:00.000Z',
+  updated_at: '2026-01-02T00:00:00.000Z',
+  markdown: '# 笔记一\n\n正文',
+  tags: ['工作'],
+  attributes: { 作者: '甲' },
+};
+
+function snapshot(version = 1, notes: Array<Record<string, unknown>> = [NOTE_A]): SnapshotLike {
+  return { version, folders: [DEFAULT_FOLDER], notes };
+}
+
+class FakeSocket implements SocketLike {
+  handlers = new Map<string, Array<(event: any) => void>>();
+  sent: string[] = [];
+  closed = false;
+  addEventListener(type: 'open' | 'message' | 'close' | 'error', handler: (event: any) => void): void {
+    const list = this.handlers.get(type) ?? [];
+    list.push(handler);
+    this.handlers.set(type, list);
+  }
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  close(): void {
+    this.closed = true;
+    this.emit('close', {});
+  }
+  emit(type: string, event: any): void {
+    for (const handler of [...(this.handlers.get(type) ?? [])]) handler(event);
+  }
+  emitText(payload: Record<string, unknown>): void {
+    this.emit('message', { data: JSON.stringify(payload) });
+  }
+  frames(): Array<Record<string, any>> {
+    return this.sent.map((raw) => JSON.parse(raw) as Record<string, any>);
+  }
+}
+
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+interface Harness {
+  sockets: FakeSocket[];
+  requests: Array<{ url: string; method: string; body: any }>;
+  cache: MemoryCache;
+  cloud: SnapshotLike;
+}
+
+function setup(cloud: SnapshotLike = snapshot()): Harness {
+  seedSession();
+  const sockets: FakeSocket[] = [];
+  const requests: Array<{ url: string; method: string; body: any }> = [];
+  const state: Harness = { sockets, requests, cache: new MemoryCache(), cloud };
+  const factory: SocketFactory = () => {
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    return socket;
+  };
+  const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ url, method, body });
+    if (url.endsWith('/api/vault/snapshot') && method === 'GET') {
+      return jsonResponse(state.cloud);
+    }
+    if (url.endsWith('/api/vault/snapshot') && method === 'PUT') {
+      // Whole-snapshot replace: the server assigns old version + 1.
+      const next = normalizeVaultSnapshot({
+        ...(body ?? {}),
+        version: state.cloud.version + 1,
+      });
+      state.cloud = JSON.parse(JSON.stringify(next)) as SnapshotLike;
+      return jsonResponse({
+        version: next.version,
+        counts: { folders: next.folders.length, notes: next.notes.length },
+      });
+    }
+    if (url.endsWith('/api/web/rpc/list_tree')) {
+      return jsonResponse({
+        status: 'ok',
+        data: [
+          { node: { id: 0, uid: 'web-root', node_type: 'folder', title: '全部笔记' }, depth: 0 },
+          { node: { id: -1, uid: 'f-default', node_type: 'folder', title: '默认' }, depth: 1 },
+          ...state.cloud.notes.map((note, index) => ({
+            node: {
+              id: 11 + index,
+              uid: note.uid,
+              node_type: 'note',
+              title: note.title,
+            },
+            depth: 2,
+          })),
+        ],
+      });
+    }
+    if (url.endsWith('/api/vault/merge')) {
+      // Server merge: items match by uid, the newer updated_at wins.
+      const merged: SnapshotLike = {
+        version: state.cloud.version,
+        folders: [...state.cloud.folders],
+        notes: state.cloud.notes.map((note) => ({ ...note })),
+      };
+      for (const note of body.snapshot?.notes ?? []) {
+        const existing = merged.notes.find((entry) => entry.uid === note.uid);
+        if (!existing) merged.notes.push({ ...note });
+        else if (String(note.updated_at ?? '') > String(existing.updated_at ?? '')) {
+          Object.assign(existing, note);
+        }
+      }
+      if (!body.preview) {
+        merged.version += 1;
+        state.cloud = merged;
+      }
+      return jsonResponse(merged);
+    }
+    if (url.endsWith('/api/vault') && method === 'GET') {
+      return jsonResponse({
+        exists: true,
+        version: state.cloud.version,
+        folders: state.cloud.folders.map(({ uid, parent_uid, title, sort }) => ({ uid, parent_uid, title, sort })),
+        notes: state.cloud.notes.map(({ uid, parent_uid, title, note_type, sort, created_at, updated_at, tags }) => ({
+          uid, parent_uid, title, note_type, sort, created_at, updated_at, tags,
+        })),
+        counts: { folders: state.cloud.folders.length, notes: state.cloud.notes.length },
+      });
+    }
+    return jsonResponse({ status: 'ok', data: null });
+  };
+  configureBridge({ fetchImpl, cache: state.cache, socketFactory: factory });
+  return state;
+}
+
+beforeEach(() => {
+  clearSession();
+});
+
+describe('vault socket: remote changes become events', () => {
+  it('applies a snapshot baseline silently, then announces a remote update per changed note', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const docUpdates: any[] = [];
+    const statuses: any[] = [];
+    const stops: UnlistenFn[] = [
+      await listen('vault:changed', (event) => vaultChanges.push(event.payload)),
+      await listen('sync:doc-update', (event) => docUpdates.push(event.payload)),
+      await listen('vault:sync-status', (event) => statuses.push(event.payload)),
+    ];
+
+    const started = await invoke<any>('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
+    expect(started.phase).toBe('connecting');
+    expect(harness.sockets).toHaveLength(1);
+    const socket = harness.sockets[0];
+    socket.emit('open', {});
+    socket.emitText({ type: 'snapshot', version: 1, snapshot: snapshot(1) });
+    await tick();
+    expect(vaultChanges).toHaveLength(0);
+    expect(statuses[statuses.length - 1]).toMatchObject({ phase: 'connected', connected: true, last_version: 1 });
+
+    // A remote edit lands: note n-1's body changed.
+    const updatedNote = { ...NOTE_A, markdown: '# 笔记一\n\n远端改过的正文', updated_at: '2026-01-03T00:00:00.000Z' };
+    socket.emitText({ type: 'update', version: 2, snapshot: snapshot(2, [updatedNote]) });
+    await tick();
+    await tick();
+    expect(vaultChanges).toEqual([
+      { reason: 'remote', note_uids: ['n-1'], changed_note_ids: [11], removed_uids: [], version: 2 },
+    ]);
+    expect(docUpdates).toEqual([{ doc_id: 'note-11', note_id: 11 }]);
+
+    await invoke('vault_sync_stop');
+    for (const stop of stops) stop();
+  });
+
+  it('ignores the server echo of our own local save', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const stop = await listen('vault:changed', (event) => vaultChanges.push(event.payload));
+    await invoke('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
+    const socket = harness.sockets[0];
+    socket.emit('open', {});
+    socket.emitText({ type: 'snapshot', version: 1, snapshot: snapshot(1) });
+    await tick();
+
+    // An RPC write succeeds and updates the cloud to the new body.
+    const localNote = { ...NOTE_A, markdown: '本地刚保存的正文', updated_at: '2026-01-04T00:00:00.000Z' };
+    harness.cloud = snapshot(2, [localNote]);
+    await invoke('write_note', {
+      dbPath: 'vault',
+      noteId: 11,
+      content: '本地刚保存的正文',
+      expectedMtime: '2026-01-02T00:00:00.000Z',
+    }).catch(() => undefined);
+
+    // The server broadcasts the same change back over the vault socket.
+    socket.emitText({ type: 'update', version: 2, snapshot: snapshot(2, [localNote]) });
+    await tick();
+    await tick();
+    expect(vaultChanges).toHaveLength(0);
+
+    await invoke('vault_sync_stop');
+    stop();
+  });
+});
+
+describe('vault socket: save, conflict, session revocation', () => {
+  it('sends a compare-and-set save with the latest version and adopts the ack', async () => {
+    const harness = setup();
+    await invoke('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
+    const socket = harness.sockets[0];
+    socket.emit('open', {});
+    socket.emitText({ type: 'snapshot', version: 1, snapshot: snapshot(1) });
+    await tick();
+
+    await invoke('vault_sync_push_local');
+    for (let i = 0; i < 30 && socket.frames().length === 0; i += 1) await tick();
+    const save = socket.frames().find((frame) => frame.type === 'save');
+    expect(save).toMatchObject({ type: 'save', base_version: 1 });
+    expect(save?.snapshot.notes[0].uid).toBe('n-1');
+
+    socket.emitText({ type: 'ack', version: 2 });
+    await tick();
+    const live = await invoke<any>('vault_sync_live_status');
+    expect(live).toMatchObject({ phase: 'connected', connected: true, last_version: 2 });
+    await invoke('vault_sync_stop');
+  });
+
+  it('merges and converges when a save conflicts with a newer cloud version', async () => {
+    const harness = setup(snapshot(5));
+    await invoke('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
+    const socket = harness.sockets[0];
+    socket.emit('open', {});
+    socket.emitText({ type: 'snapshot', version: 5, snapshot: snapshot(5) });
+    await tick();
+
+    // Another device added a note; our save is based on version 5.
+    const remoteNote = { ...NOTE_A, uid: 'n-2', title: '远端新增', markdown: 'remote note', updated_at: '2026-01-06T00:00:00.000Z' };
+    harness.cloud = snapshot(6, [NOTE_A, remoteNote]);
+    socket.emitText({
+      type: 'conflict',
+      version: 6,
+      snapshot: snapshot(6, [NOTE_A, remoteNote]),
+    });
+    for (let i = 0; i < 10; i += 1) await tick();
+
+    const mergeCall = harness.requests.find((request) => request.url.endsWith('/api/vault/merge'));
+    expect(mergeCall).toBeDefined();
+    expect(mergeCall?.body.preview).toBe(false);
+    expect(mergeCall?.body.snapshot.notes.map((note: any) => note.uid)).toEqual(['n-1']);
+
+    const live = await invoke<any>('vault_sync_live_status');
+    expect(live.phase).toBe('connected');
+    expect(live.last_version).toBe(7);
+
+    // The server pushes the merged revision; it is not mistaken for a foreign change.
+    socket.emitText({ type: 'update', version: 7, snapshot: harness.cloud });
+    await tick();
+    await tick();
+    await invoke('vault_sync_stop');
+  });
+
+  it('treats session_revoked as session lost and stops the socket', async () => {
+    const harness = setup();
+    await invoke('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
+    const socket = harness.sockets[0];
+    socket.emit('open', {});
+    let lost = 0;
+    const onLost = () => {
+      lost += 1;
+    };
+    window.addEventListener('znotes:session-lost', onLost);
+    socket.emitText({ type: 'error', code: 'session_revoked', message: 'the session has been revoked' });
+    await tick();
+    expect(lost).toBe(1);
+    expect(socket.closed).toBe(true);
+    const live = await invoke<any>('vault_sync_live_status');
+    expect(live).toMatchObject({ phase: 'error', connected: false });
+    window.removeEventListener('znotes:session-lost', onLost);
+  });
+});
+
+describe('vault sync commands over REST', () => {
+  it('reports status in the desktop DTO shape with trees', async () => {
+    setup(snapshot(3));
+    const status = await invoke<any>('vault_sync_status', { serverUrl: 'http://127.0.0.1:8787' });
+    expect(status).toMatchObject({
+      local_is_pristine: false,
+      already_synced: true,
+      initialized: true,
+      cloud_exists: true,
+      cloud_version: 3,
+      recommendation: 'choose',
+      cloud_counts: { folders: 1, notes: 1 },
+      local_counts: { folders: 1, notes: 1 },
+      email: 'u@example.com',
+      server_url: 'http://127.0.0.1:8787',
+      live_phase: 'offline',
+      live_connected: false,
+    });
+    expect(status.cloud_tree.items.map((item: any) => [item.uid, item.kind, item.depth])).toEqual([
+      ['f-default', 'folder', 0],
+      ['n-1', 'note', 1],
+    ]);
+    expect(status.local_tree.counts).toEqual({ folders: 1, notes: 1 });
+  });
+
+  it('previews a merge without writing and applies one with a version bump', async () => {
+    const harness = setup(snapshot(2));
+    await invoke('vault_sync_pull');
+    harness.cloud = snapshot(2, [NOTE_A, { ...NOTE_A, uid: 'n-cloud', title: '云端新增', markdown: 'cloud' }]);
+    const preview = await invoke<any>('vault_sync_merge_preview', { serverUrl: 'http://127.0.0.1:8787' });
+    expect(preview.cloud_version).toBe(2);
+    expect(preview.merged_snapshot.notes.map((note: any) => note.uid)).toContain('n-cloud');
+    const kinds = Object.fromEntries(
+      preview.changes.map((change: any) => [change.uid, `${change.kind}:${change.source}`]),
+    );
+    expect(kinds['n-cloud']).toBe('remote-only:cloud');
+    expect(kinds['n-1']).toBe('unchanged:both');
+    expect(harness.cloud.version).toBe(2);
+
+    const applied = await invoke<any>('vault_sync_merge_apply', { serverUrl: 'http://127.0.0.1:8787' });
+    expect(applied.action).toBe('merge');
+    expect(applied.version).toBe(3);
+    expect(applied.counts).toEqual({ folders: 1, notes: 2 });
+    expect(harness.cloud.notes).toHaveLength(2);
+  });
+
+  it('narrows a merge with vault_sync_merge_keep (keep server / keep client)', async () => {
+    const clientNote = { ...NOTE_A, uid: 'n-client', title: '客户端独有', markdown: 'client', updated_at: '2026-01-05T00:00:00.000Z' };
+    const cloudNote = { ...NOTE_A, uid: 'n-cloud', title: '服务器独有', markdown: 'cloud', updated_at: '2026-01-06T00:00:00.000Z' };
+    const harness = setup(snapshot(2, [NOTE_A, cloudNote]));
+    await invoke('vault_sync_pull');
+    // Simulate the client having a client-only note (local snapshot) while the
+    // cloud holds NOTE_A + n-cloud.
+    await invoke('applied_vault_snapshot', { snapshot: snapshot(0, [NOTE_A, clientNote]) });
+    harness.cloud = snapshot(3, [NOTE_A, cloudNote]);
+
+    // Keep only the client: the server-only note is dropped; client-only stays.
+    const keptClient = await invoke<any>('vault_sync_merge_keep', {
+      serverUrl: 'http://127.0.0.1:8787',
+      keep: 'client',
+    });
+    expect(keptClient.action).toBe('merge');
+    expect(keptClient.version).toBe(4);
+    expect(harness.cloud.notes.map((note: any) => note.uid)).toEqual(['n-1', 'n-client']);
+    expect(keptClient.counts.notes).toBe(2);
+
+    // Now the cloud gains a server-only note and loses n-client (the local
+    // snapshot still has it): keep only the server drops n-client.
+    const cloudOnly = { ...NOTE_A, uid: 'n-cloud2', title: '服务器再来', markdown: 'c2', updated_at: '2026-01-07T00:00:00.000Z' };
+    harness.cloud = snapshot(5, [NOTE_A, cloudOnly]);
+    const keptServer = await invoke<any>('vault_sync_merge_keep', {
+      serverUrl: 'http://127.0.0.1:8787',
+      keep: 'server',
+    });
+    expect(keptServer.version).toBe(6);
+    expect(harness.cloud.notes.map((note: any) => note.uid)).toEqual(['n-1', 'n-cloud2']);
+
+    // 'all' keeps both sides' exclusives.
+    const cloudMore = { ...NOTE_A, uid: 'n-cloud3', title: '服务器第三篇', markdown: 'c3', updated_at: '2026-01-08T00:00:00.000Z' };
+    harness.cloud = snapshot(7, [NOTE_A, cloudOnly, cloudMore]);
+    const both = await invoke<any>('vault_sync_merge_keep', {
+      serverUrl: 'http://127.0.0.1:8787',
+      keep: 'all',
+    });
+    expect(both.action).toBe('merge');
+    expect(harness.cloud.notes.map((note: any) => note.uid)).toEqual(['n-1', 'n-cloud2', 'n-cloud3']);
+  });
+
+  it('downloads a cloud snapshot and reports note uids as numeric ids', async () => {
+    const harness = setup(snapshot(4));
+    const pulled = await invoke<any>('vault_sync_pull', { serverUrl: 'http://127.0.0.1:8787' });
+    expect(pulled).toMatchObject({ action: 'pull', version: 4, counts: { folders: 1, notes: 1 } });
+    const ids = await invoke<any>('vault_note_ids', { uids: ['n-1', 'missing'] });
+    expect(ids).toEqual({ ids: { 'n-1': 11 } });
+    const fingerprint = await invoke<string>('vault_local_fingerprint');
+    expect(fingerprint).toBe(snapshotFingerprint(normalizeVaultSnapshot(harness.cloud)));
+    const exported = await invoke<any>('export_vault_snapshot');
+    expect(exported.notes[0].markdown).toBe('# 笔记一\n\n正文');
+
+    // A pre-built snapshot sent through applied_vault_snapshot is uploaded.
+    const next = snapshot(0, [NOTE_A, { ...NOTE_A, uid: 'n-9', title: '导入', markdown: 'x' }]);
+    const report = await invoke<any>('applied_vault_snapshot', { snapshot: next });
+    expect(report).toEqual({ nodes: 3, folders: 1, notes: 2 });
+    expect(harness.requests.some((request) => request.method === 'PUT' && request.url.endsWith('/api/vault/snapshot'))).toBe(true);
+  });
+});
+
+describe('shared snapshot model', () => {
+  it('builds a depth-first tree and diffs changes between local and cloud', () => {
+    const nested = normalizeVaultSnapshot({
+      version: 1,
+      folders: [
+        DEFAULT_FOLDER,
+        { uid: 'f-child', parent_uid: 'f-default', title: '子目录', sort: 0, created_at: '' },
+      ],
+      notes: [
+        { ...NOTE_A, uid: 'n-a', parent_uid: 'f-child', sort: 0, updated_at: '2026-01-02T00:00:00.000Z' },
+        { ...NOTE_A, uid: 'n-b', parent_uid: 'f-default', sort: 0, updated_at: '2026-01-02T00:00:00.000Z' },
+      ],
+    });
+    expect(vaultTree(nested).items.map((item) => [item.uid, item.kind, item.depth])).toEqual([
+      ['f-default', 'folder', 0],
+      ['f-child', 'folder', 1],
+      ['n-a', 'note', 2],
+      ['n-b', 'note', 1],
+    ]);
+    const local = normalizeVaultSnapshot({
+      ...nested,
+      notes: [
+        { ...nested.notes[0], markdown: '本地新内容', updated_at: '2026-01-05T00:00:00.000Z' },
+        nested.notes[1],
+      ],
+    });
+    const merged = normalizeVaultSnapshot({
+      ...nested,
+      notes: [
+        {
+          ...nested.notes[0],
+          uid: 'n-a',
+          parent_uid: 'f-child',
+          markdown: '本地新内容',
+          updated_at: '2026-01-05T00:00:00.000Z',
+        },
+        nested.notes[1],
+      ],
+    });
+    const changes = diffVaultSnapshots(local, nested, merged);
+    const byUid = Object.fromEntries(changes.map((change) => [change.uid, `${change.kind}:${change.source}`]));
+    expect(byUid['n-a']).toBe('updated:local');
+    expect(byUid['n-b']).toBe('unchanged:both');
+    expect(byUid['f-default']).toBe('unchanged:both');
+
+    const classified = classifyVaultChanges(nested, local);
+    expect(classified.changedNoteUids).toEqual(['n-a']);
+    expect(classified.removedUids).toEqual([]);
+  });
+});

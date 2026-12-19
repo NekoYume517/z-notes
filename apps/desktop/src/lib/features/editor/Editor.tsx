@@ -215,7 +215,7 @@ import {
   placeUrlHoverCard,
   pointAtPosition,
   remoteCursorPosition,
-  remotePointFor,
+  remoteGeometryFor,
   resolveRemoteHoverTarget,
   scrollToPosition as scrollToPositionInView,
   selectRange as selectRangeInView,
@@ -225,7 +225,8 @@ import { createToolbarGroups, planEditorToolbar, toolbarAvailableLengthFor, type
 import { placeCaretAt, runAttachmentFiles, runAttachmentPaths } from './editorAttachments';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
-import { CollabSession, type CollabRoomConfig } from '../collab/collabSession';
+import { CollabSession, type CollabRoomConfig, type CollabSnapshot } from '../collab/collabSession';
+import { PresenceSession } from '../collab/presenceClient';
 import { tauriCollabBridge, type CollabHostBridge } from '../collab/collabBridge';
 import {
   decodePosition,
@@ -354,7 +355,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let view: EditorView | null = null;
   /** Outer element; the collaboration overlay positions against it. */
   let rootEl: HTMLElement | undefined;
-  let collabSession: CollabSession | null = null;
+  /**
+   * The open room: the `/collab` postcard session (comments + presence) or
+   * the lightweight JSON presence session used by vault sync. Both expose the
+   * same minimal surface the editor reads.
+   */
+  type CollabRoomSession = CollabSession | PresenceSession;
+  let collabSession: CollabRoomSession | null = null;
   let collabPresence: Presence[] = [];
   let collabThreads: CommentThread[] = [];
   let collabStateValue: CollabState = 'idle';
@@ -373,8 +380,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
    */
   let remoteApplyInFlight = false;
   function canComment() {
+    const enabled = !!collabSession && collabSession.supportsComments;
     return (
-      collabSession?.role === 'write' && (collabStateValue === 'online' || collabStateValue === 'syncing')
+      enabled &&
+      collabSession?.role === 'write' &&
+      (collabStateValue === 'online' || collabStateValue === 'syncing')
     );
   }
   const HOVER_OPEN_DELAY = 300;
@@ -2282,7 +2292,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       runLink: () => void runLink(),
       pickAttachment,
       openTableAlign: (anchor) => openTableAlignPopover(anchor),
-      comments: collabSession
+      comments: collabSession && collabSession.supportsComments
         ? {
             canAdd: canComment(),
             panelOpen: collabPanelOpen,
@@ -2301,8 +2311,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     return collabSession ? presenceSummary(collabPresence) : '';
   }
 
-  function applyCollabSnapshot(session: CollabSession): void {
-    const snapshot = session.snapshot;
+  function applyCollabSnapshot(session: CollabRoomSession): void {
+    const snapshot: CollabSnapshot = session.snapshot;
     collabPresence = snapshot.presence.slice();
     collabThreads = snapshot.threads.slice();
     collabStateValue = snapshot.state;
@@ -2340,7 +2350,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   function toggleCommentPanel(): void {
-    if (!collabSession) return;
+    if (!collabSession || !collabSession.supportsComments) return;
     collabPanelOpen = !collabPanelOpen;
     publish();
   }
@@ -2349,7 +2359,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
   async function addCommentAtSelection(): Promise<void> {
     const v = view;
     const session = collabSession;
-    if (!v || !session || !canComment()) return;
+    if (!v || !session || !canComment() || !(session instanceof CollabSession)) return;
     const { from } = v.state.selection;
     const section = sectionForPos(v.state.doc, from);
     const values = await askPrompt({
@@ -2392,7 +2402,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
    */
   function roomKeyOf(config: CollabRoomConfig | null | undefined): string | null {
     if (!config) return null;
-    return [config.docId, config.serverUrl, config.token, config.role, config.displayName].join('\u0000');
+    return [
+      config.docId,
+      config.serverUrl,
+      config.token,
+      config.role,
+      config.displayName,
+      config.presenceOnly ? 'presence' : 'collab',
+      config.noteUid ?? '',
+      config.clientId ?? '',
+    ].join(' ');
   }
 
   /**
@@ -2434,12 +2453,19 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
 
   function startCollaboration(config: CollabRoomConfig): void {
-    const session = new CollabSession({
-      ...config,
-      onRemoteUpdate: (update) => {
-        void applyRemoteUpdateFromPeer(update);
-      },
-    });
+    let session: CollabRoomSession;
+    if (config.presenceOnly) {
+      // Lightweight JSON online room: presence only, no comments, no document
+      // updates (`onRemoteUpdate` is never wired here).
+      session = new PresenceSession(config);
+    } else {
+      session = new CollabSession({
+        ...config,
+        onRemoteUpdate: (update) => {
+          void applyRemoteUpdateFromPeer(update);
+        },
+      });
+    }
     collabSession = session;
     collabUnsub = session.subscribe(() => applyCollabSnapshot(session));
     applyCollabSnapshot(session);
@@ -2511,10 +2537,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
     }
   }
 
-  /** Where a collaborator's caret currently sits, or `null` if unresolvable. */
-  function remotePoint(presence: Presence): { left: number; top: number } | null {
+  /**
+   * A collaborator's caret point plus per-line selection rects, relative to
+   * the editor root; `null` when the caret cannot be resolved.
+   */
+  function remoteGeometry(presence: Presence): ReturnType<typeof remoteGeometryFor> {
     void collabTick;
-    return remotePointFor(view, rootEl, presence);
+    return remoteGeometryFor(view, rootEl, presence);
   }
 
   function remoteCursorPos(clientId: number): number | null {
@@ -3268,7 +3297,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         )}
         {collabSession && (
           <div className="znote-collab" aria-live="polite">
-            <RemoteCursors presence={collabPresence} positions={remotePoint} />
+            <RemoteCursors presence={collabPresence} positions={remoteGeometry} />
             {collabThreads.map((thread) => {
               const point = commentMarkerPoint(thread);
               const { id, body, section } = thread.root;
@@ -3292,7 +3321,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
             })}
           </div>
         )}
-        {collabSession && collabPanelOpen && (
+        {collabSession && collabSession.supportsComments && collabPanelOpen && (
           <aside className="collab-panel" aria-label="评论面板">
             <CommentThreads
               threads={collabThreads}

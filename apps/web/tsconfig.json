@@ -17,5 +17,5 @@
     "forceConsistentCasingInFileNames": true,
     "noEmit": true
   },
-  "include": ["../desktop/src/lib/features/mindmap/simple-mind-map.d.ts", "src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]
+  "include": ["../desktop/src/types/markdown-it-texmath.d.ts", "../desktop/src/lib/features/mindmap/simple-mind-map.d.ts", "src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]
 }

@@ -7,7 +7,7 @@ import type { EditorView } from 'prosemirror-view';
 import type { Node as PMNode } from 'prosemirror-model';
 import { editorSchema } from './schema';
 import { externalLinkRuns, type ExternalLinkHit } from './externalLink';
-import { clampSelection, decodeCursor } from '../collab/cursorAnchor';
+import { clampSelection, decodeCursor, type EditorSelection } from '../collab/cursorAnchor';
 import type { Presence } from '../collab/collabModel';
 
 export function scrollToPosition(v: EditorView | null, pos: number): void {
@@ -60,6 +60,129 @@ export function remotePointFor(
   const decoded = decodeCursor(presence.cursor);
   if (!decoded) return null;
   return pointAtPosition(v, rootEl, clampSelection(decoded, v.state.doc.content.size).head);
+}
+
+/** One line-box of a remote selection, relative to `.znote-editor`. */
+export interface RemoteSelectionRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Everything the overlay draws for one collaborator, in root coordinates. */
+export interface RemoteCursorGeometry {
+  caret: { left: number; top: number; height: number };
+  /** Line-by-line highlight rects for a non-empty remote selection. */
+  selection: RemoteSelectionRect[];
+}
+
+function clampPos(value: number, docSize: number): number {
+  return Math.max(0, Math.min(docSize, Math.trunc(value)));
+}
+
+/**
+ * Map a document range to per-line rects relative to `rootEl`.
+ *
+ * `getClientRects()` returns one rect per line box, so a multi-line selection
+ * becomes one rectangle per line. Without layout (jsdom) the list is empty and
+ * a zero-size bounding rect is ignored, so the helper returns `[]` safely.
+ */
+export function selectionRectsFor(
+  v: EditorView | null,
+  rootEl: HTMLElement | undefined,
+  anchor: number,
+  head: number,
+): RemoteSelectionRect[] {
+  if (!v) return [];
+  const docSize = v.state.doc.content.size;
+  const from = clampPos(Math.min(anchor, head), docSize);
+  const to = clampPos(Math.max(anchor, head), docSize);
+  if (to <= from) return [];
+  try {
+    const start = v.domAtPos(from);
+    const end = v.domAtPos(to);
+    const doc = start.node.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    if (!doc) return [];
+    const range = doc.createRange();
+    range.setStart(start.node, start.offset);
+    range.setEnd(end.node, end.offset);
+    const rootRect = rootEl?.getBoundingClientRect();
+    const originLeft = rootRect?.left ?? 0;
+    const originTop = rootRect?.top ?? 0;
+    const raw: Array<{ left: number; top: number; right: number; bottom: number }> = [];
+    const list = typeof range.getClientRects === 'function' ? range.getClientRects() : null;
+    if (list && list.length > 0) {
+      for (let i = 0; i < list.length; i += 1) {
+        const rect = list[i];
+        if (rect) raw.push(rect);
+      }
+    } else if (typeof range.getBoundingClientRect === 'function') {
+      const rect = range.getBoundingClientRect();
+      // jsdom returns an all-zero rect: no layout → no selection highlight.
+      if (rect && (rect.width > 0 || rect.height > 0)) raw.push(rect);
+    }
+    const out: RemoteSelectionRect[] = [];
+    for (const rect of raw) {
+      const left = rect.left - originLeft;
+      const top = rect.top - originTop;
+      const width = rect.right - rect.left;
+      const height = rect.bottom - rect.top;
+      if (!(width > 0) || !(height > 0)) continue;
+      out.push({ left, top, width, height });
+    }
+    out.sort((a, b) => a.top - b.top || a.left - b.left);
+    return out;
+  } catch {
+    // Positions ProseMirror cannot resolve to DOM (or detached views): no rects.
+    return [];
+  }
+}
+
+/** Rects for a decoded selection, supporting a backwards selection. */
+export function rangeRectsForSelection(
+  v: EditorView | null,
+  rootEl: HTMLElement | undefined,
+  selection: EditorSelection,
+): RemoteSelectionRect[] {
+  if (selection.anchor === selection.head) return [];
+  return selectionRectsFor(v, rootEl, selection.anchor, selection.head);
+}
+
+/**
+ * Geometry of one collaborator's remote caret and selection.
+ *
+ * Returns `null` when the presence has no cursor or the caret cannot be
+ * resolved; `selection` is `[]` for a collapsed caret or without layout.
+ */
+export function remoteGeometryFor(
+  v: EditorView | null,
+  rootEl: HTMLElement | undefined,
+  presence: Presence,
+): RemoteCursorGeometry | null {
+  if (!v || !presence.cursor) return null;
+  const decoded = decodeCursor(presence.cursor);
+  if (!decoded) return null;
+  const docSize = v.state.doc.content.size;
+  const clamped = clampSelection(decoded, docSize);
+  try {
+    const coords = v.coordsAtPos(clamped.head);
+    const rect = rootEl?.getBoundingClientRect();
+    const rawHeight = coords.bottom - coords.top;
+    // Without layout (jsdom) coords are all zero: keep a sensible caret height
+    // so the peer still has a visible (static) cursor element; no animation
+    // runs there because geometry never moves.
+    const height = rawHeight > 0 ? rawHeight : 22;
+    const left = coords.left - (rect?.left ?? 0);
+    const top = coords.top - (rect?.top ?? 0);
+    if (!Number.isFinite(left) || !Number.isFinite(top)) return null;
+    return {
+      caret: { left, top, height },
+      selection: rangeRectsForSelection(v, rootEl, clamped),
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**

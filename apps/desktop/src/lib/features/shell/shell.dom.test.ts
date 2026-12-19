@@ -22,7 +22,7 @@ import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 
-import { shareEntryAvailability, collabRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell';
+import { shareEntryAvailability, collabRoomFor, presenceRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell';
 import { isOwnComment } from '../collab/collabModel';
 import { hasBodyBeyondHeadings } from '../mindmap/fromNote';
 import MindMap from '../mindmap/MindMap';
@@ -284,8 +284,8 @@ describe('AppShell breadcrumb markup', () => {
 describe('AppShell collaboration wiring (N86)', () => {
   it('builds a room descriptor from the open note, server and host identity', () => {
     expect(APP_SHELL_SOURCE).toContain("import type { CollabRoomConfig } from '../collab/collabSession'");
-    expect(APP_SHELL_SOURCE).toContain('const collabConfig: CollabRoomConfig | null = collabRoomFor(');
-    expect(APP_SHELL_SOURCE).toMatch(/collabRoomFor\(\s*collabIdentity,\s*shareSyncStatus/);
+    expect(APP_SHELL_SOURCE).toContain('const collabConfig: CollabRoomConfig | null =');
+    expect(APP_SHELL_SOURCE).toMatch(/collabRoomFor\(\s*collabIdentity,\s*shareSyncStatus,\s*activeNote\?\.node\.id \?\? null\s*\)/);
     expect(APP_SHELL_SOURCE).toContain('handleSyncStatus(event.payload)');
     expect(APP_SHELL_SOURCE).toContain('await commands.collabIdentity()');
   });
@@ -321,6 +321,48 @@ describe('AppShell collaboration wiring (N86)', () => {
     const handler = APP_SHELL_SOURCE.split('function handleSyncStatus')[1].split('\n  }\n')[0];
     expect(handler).toContain("next.phase === 'offline'");
     expect(handler).toContain('collabIdentity = null');
+  });
+
+  it('builds a presence-only room over the live vault channel in whole-vault mode', () => {
+    const identity = {
+      server_url: 'ws://hub:8787',
+      token: 'za1.aaaa.bbbb',
+      display_name: 'alice@example.com',
+    };
+    const note = { node: { id: 7, uid: 'abc123def456' } };
+    const connected = { phase: 'connected', connected: true };
+    expect(presenceRoomFor(identity, connected, note)).toEqual({
+      docId: 'note-7',
+      serverUrl: 'ws://hub:8787',
+      token: 'za1.aaaa.bbbb',
+      role: 'write',
+      displayName: 'alice@example.com',
+      presenceOnly: true,
+      noteUid: 'abc123def456',
+    });
+    // syncing is still a live channel
+    expect(presenceRoomFor(identity, { phase: 'syncing', connected: true }, note)?.presenceOnly).toBe(true);
+    // no connection / connecting / error / offline → no presence room
+    expect(presenceRoomFor(identity, null, note)).toBeNull();
+    expect(presenceRoomFor(identity, { phase: 'connecting', connected: false }, note)).toBeNull();
+    expect(presenceRoomFor(identity, { phase: 'error', connected: false }, note)).toBeNull();
+    expect(presenceRoomFor(identity, { phase: 'offline', connected: false }, note)).toBeNull();
+    // no note / no uid / no identity → null
+    expect(presenceRoomFor(identity, connected, null)).toBeNull();
+    expect(presenceRoomFor(identity, connected, { node: { id: 7, uid: '' } })).toBeNull();
+    expect(presenceRoomFor(null, connected, note)).toBeNull();
+    expect(presenceRoomFor({ ...identity, token: '' }, connected, note)).toBeNull();
+  });
+
+  it('uses the presence room only in whole-vault mode and keeps legacy collab otherwise', () => {
+    expect(APP_SHELL_SOURCE).toContain('presenceRoomFor');
+    expect(APP_SHELL_SOURCE).toContain('wholeVaultMode');
+    expect(APP_SHELL_SOURCE).toContain('presenceRoomFor(collabIdentity, vaultLiveStatus, activeNote)');
+    expect(APP_SHELL_SOURCE).toContain('collabRoomFor(collabIdentity, shareSyncStatus, activeNote?.node.id ?? null)');
+    // The presence identity is resolved as soon as the live vault channel is up.
+    const listener = APP_SHELL_SOURCE.split("listen<VaultLiveStatusDto>('vault:sync-status'")[1].split('})\n      .then')[0];
+    expect(listener).toContain('refreshCollabIdentity()');
+    expect(listener).toContain('wholeVaultSyncReady = true');
   });
 
   it('hands the room to the rich editor', () => {

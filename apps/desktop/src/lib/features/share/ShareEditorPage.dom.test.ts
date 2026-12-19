@@ -1,0 +1,264 @@
+import { createElement, forwardRef, useEffect, useImperativeHandle } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CollabRoomConfig } from '../collab/collabSession';
+import { createPresenceSession } from '../collab/presenceClient';
+import ShareEditorPage from './ShareEditorPage';
+
+/** Probe standing in for the lazy editor chunk (keeps the test light). */
+const editorProbe = vi.hoisted(() => ({
+  rooms: [] as Array<CollabRoomConfig | null>,
+  applied: [] as string[],
+}));
+
+vi.mock('./ShareEditorSurface', () => {
+  const Probe = forwardRef(function Probe(
+    props: {
+      initialMarkdown: string;
+      onLocalChange: (markdown: string) => void;
+      presenceRoom?: CollabRoomConfig | null;
+      onready?: () => void;
+    },
+    ref,
+  ) {
+    editorProbe.rooms.push(props.presenceRoom ?? null);
+    useImperativeHandle(ref, () => ({
+      applyRemoteMarkdown: (markdown: string) => {
+        editorProbe.applied.push(markdown);
+      },
+    }));
+    useEffect(() => {
+      props.onready?.();
+    }, []);
+    return createElement('div', { 'data-testid': 'editor-probe' }, props.initialMarkdown);
+  });
+  return { default: Probe };
+});
+
+class FakeSocket {
+  static instances: FakeSocket[] = [];
+  readyState = 0;
+  sent: string[] = [];
+  url = '';
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(url: string) {
+    this.url = url;
+    FakeSocket.instances.push(this);
+  }
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  close(): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.onclose?.();
+  }
+  serverOpen(): void {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+  serverSend(payload: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+  frames(): Array<Record<string, any>> {
+    return this.sent.map((raw) => JSON.parse(raw) as Record<string, any>);
+  }
+}
+
+let root: ReturnType<typeof createRoot> | null = null;
+let container: HTMLElement | null = null;
+
+afterEach(() => {
+  if (root) {
+    flushSync(() => root?.unmount());
+    root = null;
+  }
+  container?.remove();
+  container = null;
+  FakeSocket.instances = [];
+  editorProbe.rooms = [];
+  editorProbe.applied = [];
+  document.body.innerHTML = '';
+});
+
+function mountPage(shared: Record<string, unknown>, token = 'zs1.token') {
+  const fetchImpl = vi.fn(async () =>
+    new Response(JSON.stringify(shared), { status: 200, headers: { 'content-type': 'application/json' } }),
+  ) as unknown as typeof fetch;
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  flushSync(() =>
+    root!.render(
+      createElement(ShareEditorPage, {
+        token,
+        origin: 'http://127.0.0.1:8787',
+        fetchImpl,
+        websocketImpl: FakeSocket as unknown as typeof WebSocket,
+      }),
+    ),
+  );
+  return { fetchImpl };
+}
+
+const flush = async (): Promise<void> => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  flushSync(() => {});
+};
+
+const baseShare = {
+  doc_id: 'note-7',
+  title: '共享笔记',
+  text: '# 共享笔记\n\n正文',
+  permission: 'write',
+  can_write: true,
+};
+
+describe('ShareEditorPage presence over the share socket', () => {
+  it('shows a remote peer name after a presence frame and lists it in the snapshot', async () => {
+    mountPage(baseShare);
+    await flush();
+    expect(FakeSocket.instances).toHaveLength(1);
+    const socket = FakeSocket.instances[0];
+    expect(socket.url).toContain('/api/web/sync?doc=note-7&token=zs1.token');
+    socket.serverOpen();
+    await flush();
+
+    socket.serverSend({
+      type: 'presence-snapshot',
+      note_uid: 'n-rot',
+      client_id: 99,
+      peers: [{ client_id: 7, name: '小周', color: '#12a594', cursor: { anchor: 1, head: 1 }, section: '正文', at_ms: 1 }],
+    });
+    await flush();
+    const status = container!.querySelector('.share-editor-status')!;
+    expect(status.textContent).toContain('小周 也在编辑');
+    expect(status.getAttribute('data-online')).toBe('1');
+
+    // A second peer joins through an incremental presence frame.
+    socket.serverSend({
+      type: 'presence',
+      note_uid: 'n-rot',
+      client_id: 8,
+      name: '阿甲',
+      color: '#e5484d',
+      cursor: null,
+      section: '',
+      at_ms: 2,
+    });
+    await flush();
+    expect(container!.querySelector('.share-editor-status')!.textContent).toContain('小周、阿甲 正在编辑');
+
+    // A leave frame removes the first peer again.
+    socket.serverSend({ type: 'presence-leave', note_uid: 'n-rot', client_id: 7 });
+    await flush();
+    expect(container!.querySelector('.share-editor-status')!.textContent).toContain('阿甲 也在编辑');
+  });
+
+  it('passes a presence-only room to the editor and bridges its frames over the share socket', async () => {
+    mountPage(baseShare);
+    await flush();
+    const socket = FakeSocket.instances[0];
+    socket.serverOpen();
+    await flush();
+
+    const room = editorProbe.rooms[editorProbe.rooms.length - 1];
+    expect(room).not.toBeNull();
+    expect(room).toMatchObject({
+      docId: 'note-7',
+      role: 'write',
+      presenceOnly: true,
+    });
+    expect(room!.displayName).toMatch(/^访客-/);
+
+    // Drive the real presence session over the room's injected transport: it
+    // must send its own `presence` frame over the same share socket.
+    expect(room!.transportFactory).toBeTypeOf('function');
+    const session = createPresenceSession(room!);
+    session.subscribe(() => {});
+    session.connect();
+    await flush();
+    const presenceFrames = socket.frames().filter((frame) => frame.type === 'presence');
+    expect(presenceFrames.length).toBeGreaterThanOrEqual(1);
+    expect(presenceFrames[presenceFrames.length - 1]).toMatchObject({ type: 'presence', name: room!.displayName });
+    expect(presenceFrames.every((frame) => typeof frame.cursor === 'object' || frame.cursor === null)).toBe(true);
+
+    // A server presence frame (with the server's resolved note uid) reaches
+    // the room despite the share page not knowing that uid, and a local
+    // selection is broadcast through the same socket.
+    socket.serverSend({
+      type: 'presence',
+      note_uid: 'n-server-uid',
+      client_id: 7,
+      name: '小周',
+      color: '#12a594',
+      cursor: { anchor: 2, head: 6 },
+      section: '正文',
+      at_ms: Date.now(),
+    });
+    await flush();
+    const peers = session.snapshot.presence;
+    expect(peers).toHaveLength(1);
+    expect(peers[0]).toMatchObject({ clientId: 7, displayName: '小周', section: '正文' });
+    expect(peers[0].cursor).not.toBeNull();
+
+    // Broadcast the local selection and see it on the wire.
+    const before = socket.frames().filter((frame) => frame.type === 'presence').length;
+    // Presence sends are coalesced (50 ms gap), so wait past the window.
+    session.sendSelection({ anchor: new Uint8Array([0, 0, 0, 1]), head: new Uint8Array([0, 0, 0, 4]) }, '第二段');
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    await flush();
+    const after = socket.frames().filter((frame) => frame.type === 'presence');
+    expect(after.length).toBeGreaterThan(before);
+    expect(after[after.length - 1]).toMatchObject({ section: '第二段' });
+
+    session.dispose();
+  });
+
+  it('keeps the read-only room on a read link and still shows remote cursors', async () => {
+    mountPage({ ...baseShare, permission: 'read', can_write: false });
+    await flush();
+    const socket = FakeSocket.instances[0];
+    socket.serverOpen();
+    await flush();
+    const room = editorProbe.rooms[editorProbe.rooms.length - 1];
+    expect(room).toMatchObject({ role: 'read', presenceOnly: true });
+    expect(container!.querySelector('.share-editor-status')!.textContent).toContain('只读查看');
+
+    socket.serverSend({
+      type: 'presence',
+      note_uid: 'n-server-uid',
+      client_id: 7,
+      name: '小周',
+      color: '#12a594',
+      cursor: { anchor: 2, head: 2 },
+      section: '',
+      at_ms: Date.now(),
+    });
+    await flush();
+    expect(container!.querySelector('.share-editor-status')!.textContent).toContain('小周 也在编辑');
+  });
+
+  it('drops the presence room registry when a revoked link stops the page', async () => {
+    mountPage(baseShare);
+    await flush();
+    const socket = FakeSocket.instances[0];
+    socket.serverOpen();
+    await flush();
+    socket.serverSend({ type: 'error', code: 'share_revoked' });
+    await flush();
+    expect(container!.querySelector('.share-editor-failure h1')?.textContent).toBe('分享链接已被撤销');
+    expect(socket.readyState).toBe(3);
+    // No presence frame is sent after the failure tore the connection down.
+    socket.sent = [];
+    socket.serverSend({ type: 'presence', client_id: 5, name: 'x' });
+    await flush();
+    expect(container!.querySelector('.share-editor-status')).toBeNull();
+  });
+});

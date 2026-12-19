@@ -172,22 +172,22 @@ pub struct AppInfoDto {
 /* -------------------------------------------------------------------------- */
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct ProfileFile {
-    version: u32,
-    device_id: String,
-    server_url: Option<String>,
-    email: Option<String>,
+pub(crate) struct ProfileFile {
+    pub(crate) version: u32,
+    pub(crate) device_id: String,
+    pub(crate) server_url: Option<String>,
+    pub(crate) email: Option<String>,
 }
 
-struct LocalAccount {
-    profile_path: PathBuf,
-    profile: ProfileFile,
-    store: AuthStore,
-    tokens: Option<znotes_core::auth::SessionTokens>,
+pub(crate) struct LocalAccount {
+    pub(crate) profile_path: PathBuf,
+    pub(crate) profile: ProfileFile,
+    pub(crate) store: AuthStore,
+    pub(crate) tokens: Option<znotes_core::auth::SessionTokens>,
 }
 
 impl LocalAccount {
-    fn load(vault: &VaultPaths) -> Self {
+    pub(crate) fn load(vault: &VaultPaths) -> Self {
         let meta = vault.vault_path.join(".znotes");
         let profile_path = meta.join(ACCOUNT_FILE);
         let store = AuthStore::at_path(meta.join(znotes_core::auth::AUTH_FILE));
@@ -205,14 +205,14 @@ impl LocalAccount {
         }
     }
 
-    fn signed_in(&self) -> bool {
+    pub(crate) fn signed_in(&self) -> bool {
         self.tokens
             .as_ref()
             .map(|tokens| !tokens.refresh_expired(now_unix()))
             .unwrap_or(false)
     }
 
-    fn email(&self) -> Option<String> {
+    pub(crate) fn email(&self) -> Option<String> {
         self.profile.email.clone()
     }
 
@@ -236,7 +236,7 @@ impl LocalAccount {
         })
     }
 
-    fn clear_session(&mut self) -> Result<(), AppError> {
+    pub(crate) fn clear_session(&mut self) -> Result<(), AppError> {
         self.store.clear().map_err(|error| {
             AppError::with_detail(ErrorCode::Io, "无法清除本地登录状态", error.to_string())
         })?;
@@ -246,7 +246,7 @@ impl LocalAccount {
     }
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs() as i64)
@@ -283,12 +283,13 @@ fn new_device_id() -> String {
 /* Minimal HTTP/1.1 client                                                     */
 /* -------------------------------------------------------------------------- */
 
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
+#[derive(Debug)]
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
-fn endpoint_of(raw: &str) -> Result<(ServerEndpoint, String), AppError> {
+pub(crate) fn endpoint_of(raw: &str) -> Result<(ServerEndpoint, String), AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AppError::new(
@@ -316,7 +317,7 @@ fn endpoint_of(raw: &str) -> Result<(ServerEndpoint, String), AppError> {
     Ok((endpoint, display))
 }
 
-fn ensure_plain_transport(endpoint: &ServerEndpoint) -> Result<(), AppError> {
+pub(crate) fn ensure_plain_transport(endpoint: &ServerEndpoint) -> Result<(), AppError> {
     if endpoint.scheme == Scheme::Wss {
         return Err(AppError::new(
             ErrorCode::Io,
@@ -326,7 +327,7 @@ fn ensure_plain_transport(endpoint: &ServerEndpoint) -> Result<(), AppError> {
     Ok(())
 }
 
-fn http_request(
+pub(crate) fn http_request(
     endpoint: &ServerEndpoint,
     method: &str,
     path: &str,
@@ -449,7 +450,7 @@ struct ServerErrorBody {
 /// account's point of view and must leave the stored session in place.
 const AUTH_REJECTED_DETAIL: &str = "http_401";
 
-fn http_error(status: u16, body: &[u8]) -> AppError {
+pub(crate) fn http_error(status: u16, body: &[u8]) -> AppError {
     let parsed = serde_json::from_slice::<ServerErrorBody>(body).ok();
     let code = parsed.as_ref().and_then(|body| body.error.clone());
     let message = parsed
@@ -494,7 +495,7 @@ fn http_error(status: u16, body: &[u8]) -> AppError {
 }
 
 /// Whether `error` was produced by a definitive 401.
-fn auth_rejected(error: &AppError) -> bool {
+pub(crate) fn auth_rejected(error: &AppError) -> bool {
     error.detail.as_deref() == Some(AUTH_REJECTED_DETAIL)
 }
 
@@ -502,7 +503,7 @@ fn auth_rejected(error: &AppError) -> bool {
 ///
 /// Transient failures are ignored: they must keep the login so the user can
 /// retry instead of being signed out by one HTTP 500 or a flaky network.
-fn clear_session_if_rejected(vault: &VaultPaths, error: &AppError) {
+pub(crate) fn clear_session_if_rejected(vault: &VaultPaths, error: &AppError) {
     if !auth_rejected(error) {
         return;
     }
@@ -510,7 +511,7 @@ fn clear_session_if_rejected(vault: &VaultPaths, error: &AppError) {
     let _ = account.clear_session();
 }
 
-fn parse_json<T: for<'de> Deserialize<'de>>(response: &HttpResponse) -> Result<T, AppError> {
+pub(crate) fn parse_json<T: for<'de> Deserialize<'de>>(response: &HttpResponse) -> Result<T, AppError> {
     serde_json::from_slice(&response.body).map_err(|error| {
         AppError::with_detail(
             ErrorCode::Internal,
@@ -542,7 +543,7 @@ impl ServerTokens {
     }
 }
 
-fn network_failure(endpoint: &ServerEndpoint, error: String) -> AppError {
+pub(crate) fn network_failure(endpoint: &ServerEndpoint, error: String) -> AppError {
     AppError::with_detail(
         ErrorCode::Io,
         format!("无法连接服务器（{}），请检查网络与服务器地址", endpoint.authority()),
@@ -550,11 +551,20 @@ fn network_failure(endpoint: &ServerEndpoint, error: String) -> AppError {
     )
 }
 
-fn refreshed_tokens(
+pub(crate) fn refreshed_tokens(
     account: &mut LocalAccount,
     endpoint: &ServerEndpoint,
     now: i64,
 ) -> Result<znotes_core::auth::SessionTokens, AppError> {
+    // Rotating a refresh token is single-use: the server revokes every device
+    // session if the same refresh token is presented twice. Serialise the whole
+    // "load, decide, rotate, persist" sequence with the collaboration path and
+    // re-read the persisted pair once the gate is held, so a caller that waited
+    // behind a rotation observes the new tokens instead of the consumed pair.
+    let _gate = super::collab::lock_refresh_gate();
+    if let Ok(Some(latest)) = account.store.load() {
+        account.tokens = Some(latest);
+    }
     let Some(tokens) = account.tokens.clone() else {
         return Err(AppError::new(
             ErrorCode::InvalidQuery,
@@ -773,8 +783,18 @@ struct ServerDeviceList {
 
 /// Load the local account, make sure it can talk to the server, and refresh
 /// the access token when it is about to lapse.
-fn ready_account(
+pub(crate) fn ready_account(
     vault: &VaultPaths,
+    what: &str,
+) -> Result<(LocalAccount, ServerEndpoint, String), AppError> {
+    ready_account_for(vault, None, what)
+}
+
+/// [`ready_account`] with an optional caller-supplied server spelling (a blank
+/// value falls back to the signed-in profile's own server address).
+pub(crate) fn ready_account_for(
+    vault: &VaultPaths,
+    server_override: Option<&str>,
     what: &str,
 ) -> Result<(LocalAccount, ServerEndpoint, String), AppError> {
     let mut account = LocalAccount::load(vault);
@@ -784,12 +804,17 @@ fn ready_account(
             format!("尚未登录账号，无法{what}"),
         ));
     }
-    let server = account.profile.server_url.clone().ok_or_else(|| {
-        AppError::new(
-            ErrorCode::InvalidQuery,
-            format!("尚未设置服务器地址，无法{what}"),
-        )
-    })?;
+    let server = server_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| account.profile.server_url.clone())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidQuery,
+                format!("尚未设置服务器地址，无法{what}"),
+            )
+        })?;
     let (endpoint, _) = endpoint_of(&server)?;
     ensure_plain_transport(&endpoint)?;
     let now = now_unix();

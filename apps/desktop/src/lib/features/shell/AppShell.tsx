@@ -19,6 +19,7 @@ import {
 import {
   COLLAB_IDENTITY_CHECK_MS,
   collabRoomFor,
+  presenceRoomFor,
   shareEntryAvailability,
   type CloseChoice,
   CLOSE_PAUSED_ACTIONS,
@@ -77,6 +78,8 @@ import type { DraftSummaryDto, NodeDto, NoteDto, SearchHitDto, SearchTargetDto, 
 // Account and background sync stay active independently of settings.
 import { AccountSync } from '../sync/accountSync';
 import { syncApi } from '../sync/syncApi';
+import { vaultSyncApi, type VaultChangedPayload } from '../sync/vaultSync';
+import type { VaultLiveStatusDto } from '../../ipc/bindings';
 // N85: the doc-id rule the share entry uses. The panel itself keeps all
 // server I/O; the shell only decides whether the entry is usable.
 import { docIdForNote } from '../share/shareModel';
@@ -275,6 +278,9 @@ function createWorkspace(shellId: string, publish: () => void) {
       initState = 'ready';
       publish();
       await accountSync.signedIn();
+      // Reconnect the live whole-vault channel when this account already
+      // completed its first sync on this machine.
+      void startVaultLiveForAccount();
       // Crash snapshots from the previous session are offered once startup
       // has settled (never blocks the shell; errors are silently ignored).
       void checkRecoveryDrafts(info.db_path, generation);
@@ -491,9 +497,23 @@ function createWorkspace(shellId: string, publish: () => void) {
       // N83 write path: a successful save is a local edit that must enter the
       // sync outbox. Fire-and-forget: a sync hiccup (no session configured, a
       // queue write error) must never turn a successful save into a failure.
-      if (showedNoteId !== null && typeof autosave?.lastSavedContent === 'string') {
+      // Once whole-vault sync is active for this account, the legacy
+      // single-document `/sync` path is bypassed (the backend ignores it too),
+      // so do not queue there: the vault live channel carries the edit.
+      if (
+        showedNoteId !== null &&
+        !wholeVaultSyncReady &&
+        typeof autosave?.lastSavedContent === 'string'
+      ) {
         void syncApi.enqueueLocal(showedNoteId, autosave.lastSavedContent).catch(() => {
           /* queueing is best-effort; the note is already durable on disk */
+        });
+      }
+      // Whole-vault sync: tell the live channel a local edit landed so it can
+      // push when connected. Fire-and-forget and a no-op before first sync.
+      if (showedNoteId !== null) {
+        void vaultSyncApi.pushLocal().catch(() => {
+          /* the background channel re-checks the fingerprint anyway */
         });
       }
     }
@@ -1792,6 +1812,11 @@ function createWorkspace(shellId: string, publish: () => void) {
   let unlistenSyncDoc: UnlistenFn | null = null;
   let shareSyncStatus: Pick<SyncStatusDto, 'phase' | 'server_url'> | null = null;
   let unlistenSyncStatus: UnlistenFn | null = null;
+  let unlistenVaultChanged: UnlistenFn | null = null;
+  let unlistenVaultLive: UnlistenFn | null = null;
+  let vaultLiveStatus: VaultLiveStatusDto | null = null;
+  /** True once whole-vault sync is the account's active channel (first sync done). */
+  let wholeVaultSyncReady = false;
   let collabIdentity: {
     server_url: string;
     token: string;
@@ -1826,8 +1851,19 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   async function handleAccountChange(signedIn: boolean): Promise<void> {
-    if (signedIn) await accountSync.signedIn();
-    else await accountSync.signOut();
+    if (signedIn) {
+      await accountSync.signedIn();
+      // The backend only connects once this account's first sync completed;
+      // before that this is a no-op and the settings dialog drives the sync.
+      void startVaultLiveForAccount();
+    } else {
+      await accountSync.signOut();
+      void vaultSyncApi.stop().catch(() => {});
+      vaultLiveStatus = null;
+      wholeVaultSyncReady = false;
+      collabIdentity = null;
+      publish();
+    }
   }
 
   /**
@@ -1840,7 +1876,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
     if (!next.server_url || next.phase === 'offline' || next.phase === 'error') {
       syncSessionOnline = false;
-      collabIdentity = null;
+      // Whole-vault mode keeps the presence identity alive (the legacy /sync
+      // session is a no-op there); only the legacy room depends on it.
+      if (!wholeVaultSyncReady && !vaultLiveStatus?.connected) collabIdentity = null;
       return;
     }
     const cameOnline = !syncSessionOnline;
@@ -1997,6 +2035,107 @@ function createWorkspace(shellId: string, publish: () => void) {
     }
     await loadNoteDocument(reloaded);
     setNotice('已应用来自同步服务器的更新。', 'success');
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Whole-vault sync (sign-in / live channel)                              */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * The live vault channel (or an explicit sync) changed the local vault.
+   *
+   * Refresh the tree and note list, invalidate derived caches, and reload the
+   * open note when it was among the changed notes and has no unsaved local
+   * edit (an in-progress edit is never clobbered; the user keeps typing and
+   * the next save pushes local over the remote change). A changed note that
+   * is no longer present locally (deleted on another device) closes the
+   * editor through `syncNote` once the tree refreshes.
+   */
+  async function handleVaultChanged(payload: VaultChangedPayload): Promise<void> {
+    await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
+    notes.revision += 1;
+    publish();
+    const shown = showedNoteId;
+    if (shown === null) return;
+    const changedIds = Array.isArray(payload.changed_note_ids) ? payload.changed_note_ids : [];
+    const stillExists = notes.tree.some((entry) => entry.node.id === shown && entry.node.node_type === 'note');
+    if (!stillExists) {
+      // Deleted on another device: clear the open note (syncNote collapses the
+      // editor tabs when `activeNote` becomes null).
+      notes.activeNote = null;
+      publish();
+      return;
+    }
+    if (payload.reason === 'upload') return;
+    // Which local notes did this change affect? The backend sends the local
+    // numeric ids directly; fall back to the uid map when only uids are known.
+    let touched = changedIds.includes(shown);
+    if (!touched && payload.note_uids.length > 0) {
+      const activeUid = notes.activeNote?.node.uid;
+      if (activeUid) {
+        const map = await vaultSyncApi.noteIds([activeUid]).catch(() => ({} as Record<string, number>));
+        touched = map[activeUid] === shown;
+      }
+    }
+    if (!touched && payload.reason === 'pull' && changedIds.length === 0 && payload.note_uids.length === 0) {
+      // Empty change list (defensive): a pull replaced everything.
+      touched = true;
+    }
+    if (!touched) return;
+    await handleRemoteDocUpdate({ doc_id: docIdForNote(shown), note_id: shown });
+  }
+
+  /**
+   * Establish the live vault channel for the signed-in account: on startup
+   * (only once a first sync completed on this machine — the backend refuses
+   * before that) and after sign-in / explicit sync. Fire-and-forget.
+   */
+  function startVaultLive(serverUrl: string | null | undefined): void {
+    const url = (serverUrl ?? '').trim();
+    if (!url) return;
+    void vaultSyncApi.start(url).then((status) => {
+      vaultLiveStatus = status;
+      wholeVaultSyncReady = wholeVaultSyncReady || status.connected;
+      // The presence-only room needs the host identity (server/token/email).
+      if (!collabIdentity) void refreshCollabIdentity();
+      publish();
+    }).catch(() => {
+      /* not signed in or no server: the settings row shows the last phase */
+    });
+  }
+
+  async function startVaultLiveForAccount(): Promise<void> {
+    try {
+      // Read the local record (no network): `initialized` tells us whether
+      // whole-vault sync owns this vault + account, so the legacy single-doc
+      // path is bypassed from the first save on.
+      const record = await vaultSyncApi.record?.().catch(() => null);
+      wholeVaultSyncReady = !!record?.initialized;
+      if (wholeVaultSyncReady) publish();
+      const info = await commands.accountInfo();
+      if (info?.signed_in && info.server_url) startVaultLive(info.server_url);
+    } catch {
+      /* no account info outside a Tauri webview */
+    }
+  }
+
+  /**
+   * A sync dialog action replaced or merged the local vault. The backend's
+   * `vault:changed` event covers the same refresh; this is the dialog's own
+   * callback so the settings flow stays correct even before event delivery.
+   */
+  async function handleVaultSyncChanged(_reason: string): Promise<void> {
+    await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
+    notes.revision += 1;
+    publish();
+    if (showedNoteId !== null) {
+      const exists = notes.tree.some((entry) => entry.node.id === showedNoteId && entry.node.node_type === 'note');
+      if (exists) await handleRemoteDocUpdate({ doc_id: docIdForNote(showedNoteId), note_id: showedNoteId });
+      else {
+        notes.activeNote = null;
+        publish();
+      }
+    }
   }
 
   function closeTransferDialog(): void {
@@ -2350,6 +2489,33 @@ function createWorkspace(shellId: string, publish: () => void) {
       .catch(() => {
         /* no event bridge outside a Tauri webview */
       });
+    // Whole-vault sync: another device (or an applied merge) changed the
+    // vault; refresh the tree, list and the open note.
+    void listen<VaultChangedPayload>('vault:changed', (event) => {
+      void handleVaultChanged(event.payload);
+    })
+      .then((stop) => {
+        unlistenVaultChanged = stop;
+      })
+      .catch(() => {
+        /* no event bridge outside a Tauri webview */
+      });
+    void listen<VaultLiveStatusDto>('vault:sync-status', (event) => {
+      vaultLiveStatus = event.payload;
+      // A live channel that reported connecting/connected/syncing only runs
+      // once the account finished its first sync here.
+      if (event.payload.connected || event.payload.phase !== 'offline') wholeVaultSyncReady = true;
+      // Whole-vault mode uses the host identity for the presence-only room;
+      // resolve it as soon as the live channel comes up.
+      if (event.payload.connected && !collabIdentity) void refreshCollabIdentity();
+      publish();
+    })
+      .then((stop) => {
+        unlistenVaultLive = stop;
+      })
+      .catch(() => {
+        /* no event bridge outside a Tauri webview */
+      });
     window.addEventListener('beforeunload', handleBeforeUnload);
     // N77: the real close guard. `beforeunload` cannot await the in-app dialog,
     // so intercept the Tauri window's close request instead.
@@ -2367,6 +2533,10 @@ function createWorkspace(shellId: string, publish: () => void) {
       unlistenSyncDoc = null;
       unlistenSyncStatus?.();
       unlistenSyncStatus = null;
+      unlistenVaultChanged?.();
+      unlistenVaultChanged = null;
+      unlistenVaultLive?.();
+      unlistenVaultLive = null;
       if (collabIdentityTimer !== undefined) {
         clearInterval(collabIdentityTimer);
         collabIdentityTimer = undefined;
@@ -2457,11 +2627,16 @@ function createWorkspace(shellId: string, publish: () => void) {
     );
     const contentWidth = Math.min(layout.listWidth, contentMaxWidth);
     const shareAvailability = shareEntryAvailability(shareSyncStatus);
-    const collabConfig: CollabRoomConfig | null = collabRoomFor(
-      collabIdentity,
-      shareSyncStatus,
-      activeNote?.node.id ?? null,
-    );
+    // Whole-vault mode: the legacy `/sync`/`/collab` channel is bypassed, so the
+    // editor joins the presence-only room over the live vault socket (remote
+    // cursors/selections). Uninitialised accounts keep the legacy collab room.
+    const wholeVaultMode =
+      wholeVaultSyncReady ||
+      (vaultLiveStatus !== null && vaultLiveStatus.phase !== 'offline') ||
+      (vaultLiveStatus?.connected ?? false);
+    const collabConfig: CollabRoomConfig | null = wholeVaultMode
+      ? presenceRoomFor(collabIdentity, vaultLiveStatus, activeNote)
+      : collabRoomFor(collabIdentity, shareSyncStatus, activeNote?.node.id ?? null);
     const permanentSaveFailure =
       saveState.status === 'error' &&
       (lastSaveFailureKind ?? saveFailureKind(saveState.error)) === 'permanent';
@@ -2670,6 +2845,8 @@ function createWorkspace(shellId: string, publish: () => void) {
                         vaultPath={vaultPath}
                         dbPath={dbPath}
                         syncServerUrl={shareAvailability.serverUrl || null}
+                        liveStatus={vaultLiveStatus}
+                        onvaultchanged={(reason) => void handleVaultSyncChanged(reason)}
                         onaccountchange={handleAccountChange}
                         accountRevision={accountRevision}
                         accountSyncError={accountSyncError}

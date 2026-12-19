@@ -331,7 +331,7 @@ type RefreshFn = dyn Fn(&str, &SessionTokens, i64) -> Result<SessionTokens, Stri
 /// spent the token twice and signed the user out everywhere. Holding this gate
 /// around the whole sequence means the later caller waits for the winner and
 /// then reads the pair it persisted, so the token is spent exactly once.
-fn lock_refresh_gate() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_refresh_gate() -> MutexGuard<'static, ()> {
     static GATE: OnceLock<Mutex<()>> = OnceLock::new();
     GATE.get_or_init(|| Mutex::new(()))
         .lock()
@@ -437,6 +437,9 @@ pub async fn collab_identity(
     let Some(vault) = state.vault() else {
         return Ok(None);
     };
+    // Whole-vault mode still resolves the identity: the editor uses it for the
+    // presence-only room on `/api/web/vault` (remote cursors), and the legacy
+    // `sync_connect` it triggers is a no-op once whole-vault sync is active.
     let sync_server = super::sync::sync_status()
         .ok()
         .and_then(|status| status.server_url);

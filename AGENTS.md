@@ -421,6 +421,77 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 - **样式与降级**：`Editor.css` 的 `.znote-editor` 内 `.znote-caret` 宽 2px、圆角 1px、`--color-accent`、`pointer-events: none`、`z-index: 5`，位于远端光标下方。移动时保持实心，停下后按 `znote-caret-blink` 约 1.06 秒一个周期步进闪烁。系统减少动态效果时不调用 WAAPI，直接到位，不闪烁。正文光标和查找光标互斥。
 - **测试**：`typeMotion.test.ts` 15 例、`typeMotion.dom.test.ts` 10 例；前端全量 `221` 个测试文件 / `3160` 个用例通过。人工复验见 `docs/ACCEPTANCE-LOCAL.md`「正文输入光标动画」。
 
+## 1.45 服务端整库同步、首次登录合并预览、分享协同编辑器与实时在线光标（2026-12-19）
+
+本轮把同步与协作从「单篇笔记文本」升级为「整个笔记库（文件夹 + 笔记 + 标签 + 自定义属性）」：服务端以版本化快照保存整库，桌面端与网页端首次登录时自动判定上传 / 拉取 / 需用户选择，需要选择时弹出合并预览对话框；分享页直接用共享编辑器打开，支持多人同时编辑；新增纯在线的实时光标/选区中继，网页端与分享页都能看到对方光标。以下为已实现并由自动化与隔离环境真机验证的事实。
+
+### 共享前端一份代码
+
+- 网页端（`apps/web`）通过 Vite alias 直接编译 `apps/desktop/src` 的 `AppShell` 与共享组件，不再维护第二套界面；浏览器只保留传输适配：`apps/web/src/shims/*`、`lib/bridge.ts`、`lib/rpc.ts`、`lib/auth.ts`、`lib/socket.ts`、`lib/cache.ts`、`lib/offline.ts`、`lib/vault.ts`。新命令 `vault_sync_*` 在桌面端走 Tauri 命令，网页端由 `bridge` 同名承接。
+- 分享页共享组件：`apps/desktop/src/lib/features/share/ShareEditorPage.tsx`（+ `ShareEditorSurface.tsx`、`ShareEditorPage.css`、`shareCollab.ts`），`apps/web/src/ShareView.tsx` 只负责取 token 并懒加载渲染的薄壳；旧 `apps/web/src/ShareView.css` 删除。网页端首屏 JS gzip `82.22KB`（≤150KB 门禁）。
+
+### 服务端（apps/server）
+
+- **`store.rs`**：`SCHEMA_VERSION` 6；迁移 6 新增 `vault_snapshots(user_id, version, snapshot JSON, updated_at)` 与 `vault_node_ids(user_id, node_uid, node_id)` 持久化映射（笔记正 id、文件夹负 id、根 `web-root`/0）。
+- **`vault.rs`**：
+  - 快照 JSON `{version, folders:[{uid,parent_uid,title,sort,created_at}], notes:[{uid,parent_uid,title,note_type,icon,sort,created_at,updated_at,markdown,tags,attributes}]}`；
+  - `GET /api/vault` 结构摘要；`GET /api/vault/snapshot`（不存在返回 `version:0, folders:[], notes:[]`）；`PUT /api/vault/snapshot`（整体替换，服务端分配 `version+1`，返回 `{version,counts}`，超限 `413 too_large`）；`POST /api/vault/merge {snapshot, preview}`（同 uid 取 `updated_at` 较新、相同取云端，仅单边存在则保留，孤儿归「默认」；`preview:true` 不落盘；返回合并快照 + 外层 `counts`）；`normalize` 校验与规范化、`merge_snapshots`。
+  - **快照写路径统一投影**：`save_locked`（PUT / merge / RPC）与 `/api/web/vault` WS 的 `save` 分支在写快照后把每篇笔记 `markdown` 投影到 `note-<id>` 文档（`resolve_vault_node_id` 取/分配 id、`set_doc_text_as`，同文本跳过并认领 owner），线程局部 `ProjectingGuard` 防重入死锁；`maintain_from_doc_write` 只更新已映射到快照的 `note-<id>`（未映射写入忽略、不再自动以 `n-<id>` 新建重复笔记）。分享链接 `POST /api/shares`（`doc_id: note-<id>`）与分享页读写因此与快照一致。
+  - **`/api/web/vault?token=<access>` JSON WS**：连接后下发 `{"type":"snapshot","version","snapshot"}`；任何写推 `{"type":"update","version","snapshot"}`（`vault_events` broadcast）；客户端 `{"type":"save","base_version","snapshot"}` → `{"type":"ack","version"}` 或 `{"type":"conflict","version","snapshot"}`；支持 `pull`、`ping/pong`；token 每 250ms 及收消息时校验，失效 / 退出 / 踢设备下发 `{"type":"error","code":"session_revoked"}`；`AppState::vault_events: broadcast::Sender<VaultChanged>`。CORS 允许方法补 `PUT`。
+- **`web.rs` RPC（`/api/web/rpc/{command}`）**全部改读写快照：`list_tree`（根 0 `web-root`「全部笔记」+ 负 id 文件夹 + 正 id 笔记，`node_type` `folder|note`）、`list_notes` / `list_notes_page` / `get_note`（`raw_block` 返回 markdown）/ `write_note` / `save_note` / `create_note` / `create_node` / `capture_note` / `open_daily_note` / `rename_node` / `move_node` / `reorder_node` / `delete_node` / `trash_node` / `update_note_title` / `get_note_type` / `set_note_type` / `search` / `list_tags` / `list_note_tags` / `assign_tag` / `unassign_tag`；旧 `vault:<user>` manifest 首次读取自动迁成快照并保留原 id；RPC 写笔记同步投影 `note-<id>`。
+- **`presence.rs`**：纯内存的在线光标中继 `PresenceHub`（房间 `(user_id, note_uid)`、连接级自增 `client_id`、TTL 30s + 每秒 sweeper、Drop 自动 leave）；`/api/web/vault` 与 `/api/web/sync` 两个 JSON WS 通用消息：
+  - 客户端→服务端 `{"type":"presence","note_uid","client_id"(忽略),"cursor":{anchor,head}|null,"section","name"(仅分享访客)}`、`{"type":"presence-leave"}`；
+  - 服务端→同房间其他连接 `{"type":"presence","note_uid","client_id","name","color","cursor","section","at_ms"}` 与 `{"type":"presence-leave","note_uid","client_id"}`；
+  - 首次进房间回发送者 `{"type":"presence-snapshot","note_uid","client_id"(自己),"peers":[…]}`；
+  - 账号连接名字强制为邮箱；分享连接按 doc 映射到同账号房间（`/api/web/sync` 忽略访客发来的 `note_uid`），未映射时退回 `note-<id>` 独立房间；颜色 `cursor_color(client_id)` 与前端一致；只读分享可收发 presence。路由注册 `presence::spawn_sweeper`。
+- **测试**：`apps/server/tests/vault.rs` 17 例、`apps/server/tests/presence.rs` 5 例，`tests/web.rs` 部分用例按新契约调整（未映射 `note-7` 写入被忽略、已映射写入更新快照）；`cargo test -p znotes-server` 共 132 项通过（lib 69、archive 3、auth 13、collab 10、devices 2、presence 5、vault 17、web 13），clippy 零告警。
+
+### 桌面端 Rust（apps/desktop/src-tauri/src/commands/vault_sync.rs 等）
+
+- 新增 15 个 Tauri 命令：`vault_sync_status/upload/pull/merge_preview/merge_apply/merge_keep/start/stop/push_local/live_status/record`、`vault_note_ids`、`vault_local_fingerprint`、`export_vault_snapshot`、`applied_vault_snapshot`；DTO `VaultSyncStateDto / VaultSyncResultDto / VaultMergePreviewDto / VaultTreeDto / VaultSyncChangeDto / VaultLiveStatusDto / VaultSnapshotDto / ApplyReportDto`；事件 `vault:changed {reason,note_uids,changed_note_ids,removed_uids,version}` 与 `vault:sync-status`（负载同 `VaultLiveStatusDto`）。
+- **导出**：uid 保留、多个 block 以空行连接、携带 tags / 自定义属性（排除 `tags`/`inline_tags` 系统属性）、软删除不导出。
+- **应用**：单事务 + `VACUUM INTO` 备份到 `.znotes/sync/backups/`（保留最近 5 份）、按 uid 保留本地行号、每篇笔记单个 paragraph block、同步标签/属性/索引、清旧 `/sync` outbox 与 `docs/note-*.bin`。
+- **首次同步推荐**：云端无数据→`upload_local`；本地只有「默认」+ 两篇未改种子笔记（`local_is_pristine` 比对 `WELCOME_BODY/TUTORIAL_BODY`）→`pull_cloud`；两边都有→`choose`；`initialized_for = server|user_id` 记在 `.znotes/sync/vault-sync.json`。
+- **实时 WS 线程**：连 `/api/web/vault?token=`，收到 `snapshot/update` 比较指纹（`blake3`，标签排序去重、不计顺序）不同则应用并 emit `vault:changed`；2s 轮询本地指纹 + `push_local` 立即触发 `save {base_version, snapshot}`；`ack` 更新版本/指纹并回 `connected`；`conflict` 或本地有未推改动时 `POST /api/vault/merge` 合并→应用→按重新导出的本地指纹记录；`known_fp`/`last_push_fp` 护栏防回环；`apply_snapshot_core` 不再自动补行内标签（以快照 tags 为准，避免「应用→导出」指纹漂移）；token 过期刷新重连，`session_revoked` 停止。
+- **整库初始化后旧单篇 `/sync` 短路**：`vault_sync_initialized` 为真时 `sync_connect/sync_now/sync_watch_doc/sync_apply_local_note/ensure_note_published` 变 no-op，`stop_old_single_doc_sync` 清旧 outbox 与笔记镜像；`collab_identity` 不再短路，仍返回身份供在线房间使用；`AppShell` 在整库已就绪后保存不再 `enqueueLocal`、只 `pushLocal`。
+- **原子收窄合并 `vault_sync_merge_keep(server_url, keep: "all"|"server"|"client") -> VaultSyncResultDto`**：先暂停实时通道并等待 worker 退出 → 导出本地 + 拉云端 + `POST /api/vault/merge {preview:true}` 计算变更 → `filter_merge_keep`（`server` 去掉仅客户端独有项及其子孙；`client` 去掉仅服务器独有项及其子孙；`all` 不变）→ `PUT /api/vault/snapshot` 整体替换（服务端版本 +1）→ 本地 apply → 以 apply 后重新导出的本地指纹写入 `vault-sync.json` → 恢复实时通道 → emit `vault:changed`。`vault_sync_merge_apply`、`vault_sync_upload`、`vault_sync_pull` 同样先暂停实时通道再操作，消除远端广播 / 2 秒轮询与提交互相覆盖的竞态（此前「只保留客户端」会被覆盖回全保留）。Rust 单测 `run_merge_keep_puts_the_narrowed_snapshot_and_applies_it_locally` 断言 PUT 请求体与本地 DB 只含所选一侧。
+- **`lock_live` 自死锁修复**：`set_live_phase` 单次短锁后在锁外 emit，新增 `mark_live_connected`/`record_live_version` 短锁辅助，不再持锁调用；新增 `live_phase_transitions_never_self_deadlock` 回归测试。`devices.rs`/`collab.rs` 的 `refreshed_tokens` 与协作刷新共用同一刷新令牌闸门。`Cargo.toml` 新增 `blake3`、`rusqlite`。
+
+### 桌面端 / 共享前端（整库同步界面）
+
+- `features/sync/vaultSync.ts`（API 封装）、`vaultSyncModel.ts`（决策/徽标/树/文案，15 测试）、`VaultSyncDialog.tsx/.css`、`vaultSnapshotModel.ts`（网页端与共享的规范化、树、差异、指纹、`vault:changed` 构造）。
+  - `VaultSyncDialog` 通过 `createPortal` 挂到 `body`，脱离 `.settings-page` 全局 `label/input` 样式；三段式：固定头部（标题「这台电脑和服务器上都有笔记」+ 说明 + 关闭按钮）、`.vsd-body` 唯一滚动区、固定底栏 `.vsd-foot`（「取消 / 开始同步」+ 说明「取消不会改动任何一边的笔记，登录状态保持不变；之后可以在『设置 → 账号与同步』里重新同步。」）。
+  - 顶部上下两棵参考「移动到」对话框样式的目录树：标题「服务器」与「客户端」（原「本机」已改称「客户端」），各带「N 篇笔记、M 个文件夹」计数与服务器最近更新时间；树为带最大高度限制的独立滚动列表（行高约 32px、文件夹可展开折叠、图标与层级缩进），内部滚动不影响整窗。
+  - 同步方式三个选项卡同一行三列：「合并两边（推荐）· 保留两边的内容，同一篇笔记取较新的一版。」「用服务器覆盖客户端 · 客户端会被服务器上的内容替换，客户端独有的修改会丢失。」「用客户端覆盖服务器 · 服务器上现有的内容会被客户端替换。」；单选圆点 16×16 在左与标题同行。
+  - 选中「合并两边」后，上方两棵树平滑交叉整合为一份合并结果树（保留条目位移动画滑到合并行位置，被覆盖侧独有条目淡出，新增条目淡入；减少动态效果时直接切换）；树标题显示「服务器 / 客户端」，计数「合并后：N 篇笔记、M 个文件夹」与「新增或仅一侧 X 项 · 更新 Y 项 · 未变 Z 项」，每行带来源徽标：仅客户端、仅服务器、更新 · 取客户端版、更新 · 取服务器版、新增、未变；合并树带最大高度滚动。
+  - 合并结果下提供两个保留策略切换「只保留服务器」「只保留客户端」：只保留服务器时去掉仅客户端独有项，只保留客户端时去掉仅服务器独有项（两边都有仍取较新版）；标题旁显示当前策略徽标，统计随过滤更新；开始同步时按过滤后的结果应用到客户端并上传到服务器。改选「用服务器覆盖客户端」或「用客户端覆盖服务器」时，上方恢复两棵独立目录树、不显示合并树。
+  - 对话框 `runSync`：策略 `all` 调 `mergeApply`，策略 `server`/`client` 直接调 `mergeKeep`（原子收窄合并，开始同步即一次完成，不经过预览再改）；网页端由 `bridge.ts` 同名 invoke 承接（`apps/web/src/lib/vault.ts` 的 `mergeKeep`：merge preview → 过滤 → PUT → adopt）。
+  - Esc / 取消 / 错误重试；`VaultSyncDialog.dom.test.ts` 19 例，覆盖布局、树滚动、合并动画、保留策略、`mergeKeep` 断言与取消/Esc/错误重试；`vaultSyncModel.ts` 15 测试。
+- `AccountSettings.tsx`：登录后调 `vault_sync_status` 自动判断 `upload/pull/choose`；`beginFirstSync`；常驻「同步方式」摘要行 + 「实时同步：已连接 / 正在保存 / 正在连接… / 未连接 / 连接出错」行 + 「同步设置…」重新打开对话框；`applyLive` 合并规则防止迟到的 `connecting` 回退状态；1.5s 轻量轮询兜底。
+- `AppShell.tsx`：`wholeVaultSyncReady`、监听 `vault:changed` 刷新树/列表/当前笔记且不覆盖未保存的编辑、监听 `vault:sync-status` 更新、启动并登录后调用 `start`。
+- `sessionGuards.ts` 新增 `presenceRoomFor(identity, liveStatus, activeNote)`：整库模式下已打开笔记且 live 已连接时返回 `{docId:'note-<id>', presenceOnly:true, noteUid, role:'write', displayName}`；未初始化仍走旧 `collabRoomFor`。
+
+### 编辑器协作增强（features/collab + editor）
+
+- `presenceClient.ts`：轻量 JSON 在线房间 `PresenceSession`（`CollabRoomConfig` 新增 `presenceOnly?`、`noteUid?`、`transportFactory` 通用 `data:any`）；连接 `/api/web/vault?token=`，忽略 vault 帧，处理 `presence` / `presence-snapshot` / `presence-leave`，用 snapshot 中的 `client_id` 识别自己；8s 心跳、50ms `sendSelection` 节流 + 尾随、断线退避 1s/3s/5s…10s 重连、每 5s 清理 30s TTL、`dispose` 发 leave；`applyLocalMapping` 重映射远端光标；`supportsComments=false`，Editor 在 `presenceOnly` 时不加入工具栏「评论」组、不渲染评论面板与标记。
+- `RemoteCursors.tsx/.css` 重写：每个在线者 `.remote-peer` 含按行拆分的 `.remote-cursor-selection` 半透明选区矩形（`--cursor-color` + `color-mix`）、`.cursor`（2px `--cursor-color` 竖线 + 随光标移动的名字标签）；远端光标位移用 WAAPI 平滑（复用 `TYPE_CARET_EASE`/`typeCaretDuration`/`typeCaretKeyframes`，首次淡入、快速连续从当前绘制位置接续、离场 120ms 淡出、选区淡入 140ms/淡出 120ms、reduced-motion 直接到位、jsdom 安全跳过）。
+- `editorViewOps.ts` 新增 `remoteGeometryFor` / `selectionRectsFor` / `rangeRectsForSelection`（`getClientRects` 逐行、反向选区、夹取、jsdom 兜底）。`Editor.tsx` 中 `collabSession` 类型放宽为 `CollabSession | PresenceSession`，`roomKeyOf` 增加 `presenceOnly/noteUid/clientId`，评论相关以 `supportsComments` 为前提，`<RemoteCursors positions={remoteGeometry}/>`。
+- 在线胶囊 `.online-chip` 显示 `presenceSummary`（「仅你在线 / X 也在编辑」）。
+- **测试**：`presenceClient.test.ts` 19、`RemoteCursors.dom.test.ts` 12、`presenceEditor.dom.test.ts` 7；旧 `collabClient/collabSession/collabProtocol/collabModel/commentStore/cursorAnchor` 与 `collabEditor.dom.test.ts` 保持通过。
+- **轮次自动化计数**：前端全量 `228` 个测试文件 / `3248` 个用例与 `tsc --noEmit` 通过；网页端 4 文件 / 38 用例（首屏 82.22KB gzip）；服务端 `cargo test -p znotes-server` 132 项；桌面 Rust 85 passed（2 ignored，含 4 个 `merge_keep` 相关单测）；核心 512；各 clippy 零告警。
+
+### 网页端（apps/web）
+
+- `lib/vault.ts`：`createVaultSync`（REST + `/api/web/vault` WS），构建出与桌面同名的 `vault_sync_*`/`export_vault_snapshot`/`applied_vault_snapshot`/`vault_note_ids`/`vault_local_fingerprint`/`vault_sync_record`，本地保存 120ms 防抖 `save`、`conflict` 自动 `merge`、`ack` 采纳版本、`session_revoked` 走 `znotes:session-lost`；收到远端变化 emit `vault:changed` 与按笔记的 `sync:doc-update`、`vault:sync-status`；`isSelfEcho` 静默本机回显。
+- `bridge.ts` 承接全部命令，`collab_identity` 的 `server_url` 做 `http→ws` 规范化。`ShareView.tsx` 为薄壳。
+- **分享页** `ShareEditorPage` 新行为：打开即编辑器（可写链接直接协同编辑，无「编辑/保存」按钮；只读链接用只读协作房间锁住编辑器、隐藏工具栏）；`/api/web/sync` 文本 WS 150ms 防抖发 `update`、`decideIncomingText` 忽略自己回显/ack、重连保留未确认本地并重发、`permission` 降为只读立即锁定并 toast、`share_revoked/share_expired/invalid_token/read_only` 对应整页失败卡或 toast。
+- 分享页在线光标：复用同一条 `/api/web/sync` socket 收发 presence 帧（`transportFactory` 注入 `PresenceSession`），顶栏显示「已连接 · 小周 也在编辑 / 小周、阿甲 正在编辑 / 小周 等 3 人正在编辑」；访客名用 sessionStorage 记住「访客-XXXX」，只读访客也显示他人光标并发送自己的阅读位置；`shareCollab.ts` 纯逻辑 `parseSharePeer/applyPresenceFrame/pruneSharePeers/sharePresenceLabel/shareGuestName/shareClientId`。
+- **测试**：网页端 4 文件 / 38 例（`vault.test.ts` 10、`shareCollab.test.ts` 16、`bridge.test.ts` 7、`offline.test.ts` 5），首屏 82.22KB gzip。
+
+### 真机验证摘要（详见 `docs/DESIGN.md` 验收记录「整库同步、分享协同与在线光标」）
+
+隔离笔记库 + 隔离测试服务器 127.0.0.1:28787、1200×800、WebView2 CDP 真实鼠标/键盘 + 无头 Edge 分享页（2026-12-20 00:01 构建的 `znotes-desktop.exe`，8,335,872 字节）：首次登录上传（提示、设置页摘要与「实时同步：已连接」）、实时编辑上云不重复、分享页可写打开即编辑器且两处编辑同时保留、双向在线光标（名字/颜色/选区高亮/平滑移动/切笔记离房）、第二套隔离库首次拉取、客户端新建 + 云端新建后的合并预览（上下两棵目录树、「客户端」计数、同一行三列选项卡、合并结果徽标与保留策略）、固定底栏与 16×16 单选圆点；最终对话框形态截图与「只保留服务器 / 只保留客户端」原子收窄合并（`merge_keep`）复验：只保留服务器后预览 7 篇笔记 4 个文件夹、独有行消失，开始同步后云端 version 13、客户端独有项被去掉不回升、`last_action merge`、实时通道回 connected；只保留客户端由 `merge_keep` 修复不再被覆盖回全保留。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

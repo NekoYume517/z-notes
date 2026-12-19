@@ -6792,7 +6792,9 @@ dependencies = [
 name = "znotes-desktop"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "futures-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "specta",

@@ -871,6 +871,96 @@ fn ensure_runtime(rt: &mut SyncRuntime, state: &AppState) -> Result<(), AppError
     Ok(())
 }
 
+/// Drop the old per-document sync cache (offline outbox + CRDT document
+/// mirrors) after a whole-vault snapshot was applied locally.
+///
+/// The legacy `/sync` pipeline queues note bodies in `outbox.toml`; a queue
+/// written before the vault was replaced would replay the replaced content back
+/// to the server on the next connect. Clearing it (plus the in-memory runtime
+/// when it belongs to the same vault) keeps that from happening while leaving
+/// the account/session configuration untouched.
+pub(crate) fn reset_sync_cache(sync_dir: &Path) {
+    let outbox_path = sync_dir.join(OUTBOX_FILE);
+    let docs_dir = sync_dir.join(DOCS_DIR);
+    {
+        let mut rt = lock_runtime();
+        if rt.outbox_path.as_deref() == Some(outbox_path.as_path()) {
+            stop_worker(&mut rt);
+            rt.outbox = None;
+            rt.docs = None;
+            rt.outbox_path = None;
+            rt.docs_dir = None;
+            rt.watched.clear();
+        }
+    }
+    let _ = std::fs::remove_file(&outbox_path);
+    let _ = std::fs::remove_dir_all(&docs_dir);
+}
+
+/// Whether whole-vault sync owns this vault + account (first sync completed).
+///
+/// When true the legacy per-document `/sync` pipeline is bypassed entirely:
+/// whole-vault snapshot pushes over `/api/web/vault` are the only server
+/// channel, so queued `note-<id>` updates and `/sync` sockets would only
+/// conflict with (or pollute) the snapshot.
+fn vault_whole_sync_active(state: &AppState) -> bool {
+    super::vault_sync::vault_sync_initialized(state)
+}
+
+/// Stop the legacy single-document `/sync` pipeline for good on this vault
+/// once whole-vault sync is the active channel: stop its worker, clear the
+/// session credentials and drop queued ops + `note-*.bin` mirrors (keeping
+/// `vault-sync.json` and the account profile). Idempotent.
+pub fn stop_old_single_doc_sync(app: &AppHandle, vault_path: &Path) {
+    let status = stop_old_single_doc_sync_inner(vault_path);
+    emit_status(app, &status);
+}
+
+/// The AppHandle-free core of [`stop_old_single_doc_sync`], so tests can pin
+/// what is cleared and what is kept without a webview.
+fn stop_old_single_doc_sync_inner(vault_path: &Path) -> SyncStatusDto {
+    let now = now_unix();
+    let status = {
+        let mut rt = lock_runtime();
+        stop_worker(&mut rt);
+        rt.token = None;
+        rt.server_url = None;
+        rt.watched.clear();
+        if let Some(outbox) = rt.outbox.as_mut() {
+            let _ = outbox.disconnect(now);
+            // Persist the disconnect to keep the state machine valid, then
+            // drop the open outbox + registry with the stale cache below.
+            let _ = outbox.save();
+        }
+        rt.outbox = None;
+        rt.docs = None;
+        rt.outbox_path = None;
+        rt.docs_dir = None;
+        status_of(&rt)
+    };
+    let sync_dir = vault_path.join(".znotes").join("sync");
+    let outbox_path = sync_dir.join(OUTBOX_FILE);
+    let docs_dir = sync_dir.join(DOCS_DIR);
+    // Drop the queued ops and only the `note-*.bin` document mirrors; the
+    // whole-vault record (`vault-sync.json`) lives beside them and stays.
+    let _ = std::fs::remove_file(&outbox_path);
+    clear_legacy_note_mirrors(&docs_dir);
+    status
+}
+
+/// Remove `note-*.bin` mirrors from `docs_dir` (the legacy per-document CRDT
+/// cache), leaving unrelated files alone.
+fn clear_legacy_note_mirrors(docs_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(docs_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("note-") && name.ends_with(".bin") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Configure and start the sync session for the open vault.
 ///
 /// `server_url` must be a `ws://` or `wss://` URL. The `token` is kept in
@@ -901,6 +991,19 @@ pub fn sync_connect(
     // previous session alone.
     parse_server_url(&server_url)
         .map_err(|error| AppError::new(ErrorCode::InvalidQuery, error.to_string()))?;
+
+    // Whole-vault sync is the only server channel once its first sync finished:
+    // an account login flow that still calls `sync_connect` must not start a
+    // `/sync` supervisor (which would push `note-<id>` writes the snapshot does
+    // not map). Return the current (offline) status without connecting.
+    if vault_whole_sync_active(&state) {
+        let status = {
+            let rt = lock_runtime();
+            status_of(&rt)
+        };
+        emit_status(&app, &status);
+        return Ok(status);
+    }
 
     let now = now_unix();
     let status = {
@@ -933,7 +1036,15 @@ pub fn sync_status() -> Result<SyncStatusDto, AppError> {
 
 /// Retry immediately: reconnect/flush without waiting for the backoff timer.
 #[tauri::command]
-pub fn sync_now(app: AppHandle) -> Result<SyncStatusDto, AppError> {
+pub fn sync_now(app: AppHandle, state: State<'_, AppState>) -> Result<SyncStatusDto, AppError> {
+    if vault_whole_sync_active(&state) {
+        let status = {
+            let rt = lock_runtime();
+            status_of(&rt)
+        };
+        emit_status(&app, &status);
+        return Ok(status);
+    }
     let now = now_unix();
     let status = {
         let mut rt = lock_runtime();
@@ -1005,6 +1116,11 @@ pub fn enqueue_local_op(
             "sync update must name a document",
         ));
     }
+    // Whole-vault sync active: the legacy queue is ignored (no outbox write).
+    if vault_whole_sync_active(state) {
+        let rt = lock_runtime();
+        return Ok(status_of(&rt));
+    }
     let now = now_unix();
 
     let mut rt = lock_runtime();
@@ -1046,6 +1162,10 @@ pub fn sync_watch_doc(
     let doc_id = doc_id.trim().to_string();
     if !valid_session_doc_id(&doc_id) {
         return Err(AppError::new(ErrorCode::InvalidQuery, "同步文档标识不正确"));
+    }
+    if vault_whole_sync_active(&state) {
+        let rt = lock_runtime();
+        return Ok(status_of(&rt));
     }
     let mut rt = lock_runtime();
     ensure_runtime(&mut rt, &state)?;
@@ -1163,6 +1283,16 @@ pub fn sync_apply_local_note(
     note_id: i32,
     markdown: String,
 ) -> Result<SyncStatusDto, AppError> {
+    // Whole-vault sync active: a save is carried by the vault live channel, so
+    // this legacy path must neither touch the CRDT registry nor the outbox.
+    if vault_whole_sync_active(&state) {
+        let status = {
+            let rt = lock_runtime();
+            status_of(&rt)
+        };
+        emit_status(&app, &status);
+        return Ok(status);
+    }
     let doc_id = doc_for_note(i64::from(note_id));
     let now = now_unix();
 
@@ -1373,6 +1503,17 @@ pub async fn sync_ensure_note_published(
     note_id: i32,
 ) -> Result<PublishNoteResult, AppError> {
     let doc_id = doc_for_note(i64::from(note_id));
+    if vault_whole_sync_active(&state) {
+        // The whole-vault snapshot already owns publication: nothing to queue
+        // on the legacy `/sync` channel. Report "already published" when the
+        // vault record exists, otherwise let the caller show its not-synced hint.
+        let outcome = if super::vault_sync::vault_sync_initialized(&state) {
+            PublishOutcomeDto::AlreadyPublished
+        } else {
+            PublishOutcomeDto::NotSynced
+        };
+        return Ok(PublishNoteResult::new(outcome, &doc_id));
+    }
     let now = now_unix();
 
     let immediate = {
@@ -2672,6 +2813,128 @@ mod tests {
 
         drop(writer);
         drop(observer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Whole-vault sync bypasses the legacy single-document pipeline        */
+    /* ------------------------------------------------------------------ */
+
+    fn temp_vault_for_bypass(tag: &str) -> (PathBuf, crate::state::AppState) {
+        let dir = temp_sync_dir(tag);
+        let meta = dir.join(".znotes");
+        std::fs::create_dir_all(meta.join("sync")).expect("create .znotes/sync");
+        let db_path = meta.join("index.db");
+        let _ = znotes_core::db::open_db(&db_path).expect("open db");
+        // Signed-in account for the vault (server ws://127.0.0.1:8787, user-1).
+        let store = znotes_core::auth::AuthStore::at_path(meta.join(znotes_core::auth::AUTH_FILE));
+        let now = now_unix();
+        store
+            .save(&znotes_core::auth::SessionTokens {
+                user_id: "user-1".into(),
+                device_id: "dev-1".into(),
+                access_token: "za1.aaaa.bbbb".into(),
+                refresh_token: "zr1.cccc.dddd".into(),
+                access_expires_at: now + 3600,
+                refresh_expires_at: now + 86_400,
+            })
+            .expect("save tokens");
+        std::fs::write(
+            meta.join("account.json"),
+            br#"{"version":1,"device_id":"dev-1","server_url":"ws://127.0.0.1:8787","email":"alice@example.com"}"#,
+        )
+        .expect("write profile");
+        let state = crate::state::AppState::default();
+        state.set_vault(crate::state::VaultPaths {
+            vault_path: dir.clone(),
+            db_path,
+            notes_dir: "notes".to_string(),
+            capture_dir: "inbox".to_string(),
+        });
+        (dir, state)
+    }
+
+    fn mark_whole_vault_initialized(dir: &Path) {
+        let record = serde_json::json!({
+            "version": 1,
+            "server_url": "ws://127.0.0.1:8787",
+            "email": "alice@example.com",
+            "user_id": "user-1",
+            "last_version": 3,
+            "fingerprint": "fp-1",
+            "initialized_for": "ws://127.0.0.1:8787|user-1",
+            "last_synced_at": 1_700_000_000,
+            "last_action": "upload",
+        });
+        std::fs::write(
+            dir.join(".znotes").join("sync").join("vault-sync.json"),
+            serde_json::to_vec(&record).expect("serialize"),
+        )
+        .expect("write vault-sync.json");
+    }
+
+    #[test]
+    fn whole_vault_initialized_is_false_until_the_record_matches_the_account() {
+        let (dir, state) = temp_vault_for_bypass("bypass-flag");
+        assert!(
+            !super::super::vault_sync::vault_sync_initialized(&state),
+            "a fresh signed-in vault without a first sync is not initialized"
+        );
+        mark_whole_vault_initialized(&dir);
+        assert!(super::super::vault_sync::vault_sync_initialized(&state));
+        // Another server or account does not match.
+        std::fs::write(
+            dir.join(".znotes").join("sync").join("vault-sync.json"),
+            serde_json::to_vec(&serde_json::json!({ "version": 1, "initialized_for": "ws://other:1|user-1" }))
+                .expect("serialize"),
+        )
+        .expect("rewrite record");
+        assert!(!super::super::vault_sync::vault_sync_initialized(&state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_local_op_is_a_noop_once_whole_vault_sync_is_initialized() {
+        let (dir, state) = temp_vault_for_bypass("bypass-enqueue");
+        // Before initialization the legacy queue accepts work as usual.
+        let _status = enqueue_local_op(&state, "note-2", vec![1, 2, 3]).expect("enqueue before init");
+        let outbox_path = dir.join(".znotes").join("sync").join(OUTBOX_FILE);
+        assert!(outbox_path.exists(), "legacy outbox written before initialization");
+        let before = std::fs::read(&outbox_path).expect("read outbox");
+        mark_whole_vault_initialized(&dir);
+        // After initialization: no-op, the outbox file is untouched.
+        let _ = enqueue_local_op(&state, "note-2", vec![9, 9, 9]).expect("enqueue after init");
+        let after = std::fs::read(&outbox_path).expect("read outbox");
+        assert_eq!(before, after, "queued ops must not change once whole-vault sync is active");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_old_single_doc_sync_clears_outbox_and_note_mirrors_but_keeps_vault_record() {
+        let (dir, state) = temp_vault_for_bypass("bypass-stop");
+        mark_whole_vault_initialized(&dir);
+        let sync_dir = dir.join(".znotes").join("sync");
+        let docs_dir = sync_dir.join(DOCS_DIR);
+        std::fs::create_dir_all(&docs_dir).expect("create docs dir");
+        // Stale legacy state: queued op + CRDT mirrors.
+        let mut outbox = SyncOutbox::open(sync_dir.join(OUTBOX_FILE)).expect("open outbox");
+        outbox.enqueue("note-2", vec![1, 2, 3], now_unix()).expect("enqueue");
+        assert!(!outbox.queue().is_empty());
+        std::fs::write(docs_dir.join("note-2.bin"), b"crdt").expect("write mirror");
+        std::fs::write(docs_dir.join("other.bin"), b"keep").expect("write unrelated mirror");
+        let _ = &state;
+
+        let status = stop_old_single_doc_sync_inner(&dir);
+        assert!(status.server_url.is_none());
+        assert_eq!(status.phase, SyncPhaseDto::Offline);
+        assert!(!sync_dir.join(OUTBOX_FILE).exists(), "queued outbox ops dropped");
+        assert!(!docs_dir.join("note-2.bin").exists(), "note CRDT mirror dropped");
+        assert!(docs_dir.join("other.bin").exists(), "unrelated files stay");
+        assert!(
+            sync_dir.join("vault-sync.json").exists(),
+            "whole-vault record must survive"
+        );
+        assert!(dir.join(".znotes").join("account.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

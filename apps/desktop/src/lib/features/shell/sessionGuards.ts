@@ -7,7 +7,7 @@
  * exported from this module so tests can exercise the same decisions as the live editor.
  */
 import type { FlushResult } from '../editor/autosave';
-import type { CollabIdentityDto, SyncStatusDto } from '../../ipc/bindings';
+import type { CollabIdentityDto, SyncStatusDto, VaultLiveStatusDto } from '../../ipc/bindings';
 import type { CollabRole } from '../collab/collabModel';
 
 /** The collaboration room the open editor should join. */
@@ -17,6 +17,14 @@ export interface CollabRoomChoice {
   token: string;
   role: CollabRole;
   displayName: string;
+  /**
+   * Presence-only room over `/api/web/vault` (whole-vault sync mode): the
+   * editor only exchanges cursors/presence, document content travels through
+   * the vault snapshot.
+   */
+  presenceOnly?: boolean;
+  /** Snapshot note uid the presence room is scoped to. */
+  noteUid?: string;
 }
 
 /**
@@ -58,6 +66,39 @@ export function collabRoomFor(
     token: identity.token,
     role: identity.role === 'read' ? 'read' : 'write',
     displayName: identity.display_name,
+  };
+}
+
+/**
+ * Decide whether the open note joins the whole-vault presence room (remote
+ * cursors/selections over `/api/web/vault`) instead of the legacy `/collab`
+ * document room.
+ *
+ * The presence room exists only in whole-vault mode: the account's live vault
+ * channel (`vault:sync-status`) must be connected/syncing, the host must have
+ * resolved an identity (signed in, access token fresh) and a note must be open
+ * with a stable vault uid. Returns `null` otherwise, which keeps the legacy
+ * single-document collaboration untouched.
+ */
+export function presenceRoomFor(
+  identity: Pick<CollabIdentityDto, 'server_url' | 'token' | 'display_name'> | null,
+  liveStatus: Pick<VaultLiveStatusDto, 'phase' | 'connected'> | null | undefined,
+  note: { node: { id: number; uid?: string | null } } | null | undefined,
+): CollabRoomChoice | null {
+  if (!identity || !identity.token || !identity.server_url) return null;
+  if (!note || note.node.id === undefined || !Number.isFinite(note.node.id)) return null;
+  const noteUid = (note.node.uid ?? '').trim();
+  if (!noteUid) return null;
+  if (!liveStatus || !liveStatus.connected) return null;
+  if (liveStatus.phase !== 'connected' && liveStatus.phase !== 'syncing') return null;
+  return {
+    docId: `note-${Math.trunc(note.node.id)}`,
+    serverUrl: identity.server_url,
+    token: identity.token,
+    role: 'write',
+    displayName: identity.display_name,
+    presenceOnly: true,
+    noteUid,
   };
 }
 

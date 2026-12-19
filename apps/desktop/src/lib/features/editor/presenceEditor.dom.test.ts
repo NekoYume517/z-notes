@@ -1,0 +1,277 @@
+/**
+ * Lightweight online-presence room inside the real editor: the non-postcard
+ * `presenceOnly` room of `CollabRoomConfig` connects over JSON, broadcasts
+ * local selection/typing as presence frames, mirrors remote presence into the
+ * overlay and the meta-row summary, hides comment tools, and re-maps cached
+ * remote cursors after a remote document fold-in.
+ */
+import { flushSync, mount, unmount } from './testEditor';
+
+const rangeProto = Range.prototype as Range & {
+  getClientRects?: () => DOMRectList;
+  getBoundingClientRect?: () => DOMRect;
+};
+if (typeof rangeProto.getClientRects !== 'function') {
+  rangeProto.getClientRects = () => [] as unknown as DOMRectList;
+}
+if (typeof rangeProto.getBoundingClientRect !== 'function') {
+  rangeProto.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+}
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import Editor from './Editor';
+import { editorSchema } from './schema';
+import type { CollabRoomTransportHooks } from '../collab/collabSession';
+import { decodeCursor, encodeCursor } from '../collab/cursorAnchor';
+
+interface SentPresence {
+  type: string;
+  note_uid?: string;
+  client_id?: number;
+  cursor?: { anchor: number; head: number } | null;
+  section?: string;
+  name?: string;
+}
+
+interface Harness {
+  target: HTMLElement;
+  instance: {
+    onlinePeople?: () => string;
+    insertPlainText?: (text: string) => void;
+    selectRange?: (from: number, to: number) => void;
+    applyRemoteDocument?: (doc: ReturnType<typeof paragraphs>) => void;
+    remoteCursorPos?: (clientId: number) => number | null;
+  };
+  sent: SentPresence[];
+  hooks: () => CollabRoomTransportHooks | null;
+  url: () => string;
+  deliver: (frame: unknown) => void;
+  destroy: () => void;
+}
+
+const mounted: Harness[] = [];
+afterEach(() => {
+  while (mounted.length > 0) mounted.pop()?.destroy();
+});
+
+function paragraphs(...lines: string[]) {
+  return editorSchema.node(
+    'doc',
+    null,
+    lines.map((line) =>
+      editorSchema.node('paragraph', null, line ? [editorSchema.text(line)] : []),
+    ),
+  );
+}
+
+function remotePresence(
+  clientId: number,
+  cursor: { anchor: number; head: number } | null,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    type: 'presence',
+    note_uid: 'n-1',
+    client_id: clientId,
+    name: 'bob',
+    color: '#0091ff',
+    cursor,
+    section: '第一行',
+    at_ms: 1_000,
+    ...overrides,
+  };
+}
+
+function mountPresenceEditor(lines: string[] = ['hello world', '第二行']): Harness {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const sent: SentPresence[] = [];
+  let captured: CollabRoomTransportHooks | null = null;
+  let capturedUrl = '';
+  const collab = {
+    docId: 'note-1',
+    noteUid: 'n-1',
+    serverUrl: 'ws://hub:8787',
+    token: 'za1.tok',
+    role: 'write' as const,
+    displayName: 'alice',
+    clientId: 7,
+    heartbeatMs: 0,
+    autoReconnect: false,
+    now: () => Date.now(),
+    presenceOnly: true as const,
+    transportFactory: (url: string, _token: string, hooks: CollabRoomTransportHooks) => {
+      capturedUrl = url;
+      captured = hooks;
+      hooks.onOpen();
+      return {
+        send: (data: string) => sent.push(JSON.parse(data) as SentPresence),
+        close: () => hooks.onClose('closed'),
+      };
+    },
+  };
+  const instance = mount(Editor as never, {
+    target,
+    props: { initialDoc: paragraphs(...lines), collab } as never,
+  });
+  flushSync();
+  const harness: Harness = {
+    target,
+    instance: instance as never,
+    sent,
+    hooks: () => captured,
+    url: () => capturedUrl,
+    deliver: (frame: unknown) => {
+      flushSync(() => {
+        captured?.onMessage(typeof frame === 'string' ? frame : JSON.stringify(frame));
+      });
+    },
+    destroy: () => {
+      unmount(instance);
+      target.remove();
+    },
+  };
+  mounted.push(harness);
+  return harness;
+}
+
+function presenceFrames(sent: SentPresence[]): SentPresence[] {
+  return sent.filter((frame) => frame.type === 'presence');
+}
+
+describe('editor lightweight presence room', () => {
+  it('connects to the vault socket and announces presence as JSON, not postcard bytes', () => {
+    const h = mountPresenceEditor();
+    expect(h.url()).toBe('ws://hub:8787/api/web/vault?token=za1.tok');
+    expect(h.sent.length).toBeGreaterThan(0);
+    expect(presenceFrames(h.sent)[0]).toMatchObject({
+      type: 'presence',
+      note_uid: 'n-1',
+      client_id: 7,
+      cursor: null,
+      name: 'alice',
+    });
+    expect(h.instance.onlinePeople?.()).toBe('仅你在线');
+  });
+
+  it('sends the local selection and typing as presence frames with wire-int cursors', async () => {
+    const h = mountPresenceEditor();
+    flushSync(() => h.instance.selectRange?.(1, 6));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const selected = presenceFrames(h.sent).at(-1)!;
+    expect(selected.cursor).toEqual({ anchor: 1, head: 6 });
+    expect(typeof selected.section).toBe('string');
+
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    h.instance.insertPlainText?.('X');
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const typed = presenceFrames(h.sent).at(-1)!;
+    expect(typed.type).toBe('presence');
+    expect(typed.cursor).not.toBeNull();
+    // Typing replaces the selection, leaving a collapsed caret at its end.
+    expect(typed.cursor!.anchor).toBe(typed.cursor!.head);
+  });
+
+  it('renders a remote peer as a caret, selection rects and an online summary', async () => {
+    const h = mountPresenceEditor();
+    // Remote selection from position 1 to 6 on the first line.
+    h.deliver(remotePresence(21, { anchor: 1, head: 6 }, { name: 'bob' }));
+    const peerEl = h.target.querySelector<HTMLElement>('.remote-peer[data-peer-id="21"]');
+    expect(peerEl).not.toBeNull();
+    expect(peerEl!.querySelector('.cursor[data-client-id="21"]')).not.toBeNull();
+    expect(peerEl!.querySelector('.name')?.textContent).toBe('bob');
+    // Selection highlight is drawn when geometry is available (not in jsdom),
+    // and the peer still renders its caret + name.
+    expect(peerEl!.style.getPropertyValue('--cursor-color')).toBe('#0091ff');
+    expect(h.instance.onlinePeople?.()).toBe('bob 也在编辑');
+    expect(h.instance.remoteCursorPos?.(21)).toBe(6);
+
+    // A presence-snapshot replaces the roster and uses its client_id: 90 as
+    // this connection (ignoring our own echo in the peers list).
+    h.deliver({
+      type: 'presence-snapshot',
+      note_uid: 'n-1',
+      client_id: 90,
+      peers: [
+        { client_id: 22, name: 'carol', color: '#e5484d', cursor: { anchor: 2, head: 2 }, section: '第二行', at_ms: 1 },
+        { client_id: 90, name: 'alice', color: '#46a758', cursor: null, section: '', at_ms: 1 },
+      ],
+    });
+    expect(h.instance.onlinePeople?.()).toBe('carol 也在编辑');
+    expect(h.target.querySelector('.remote-peer[data-peer-id="22"] .name')?.textContent).toBe('carol');
+    // The replaced peer fades out briefly before its element unmounts.
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    flushSync();
+    expect(h.target.querySelector('.remote-peer[data-peer-id="21"]')).toBeNull();
+    expect(h.target.querySelector('.remote-peer[data-peer-id="90"]')).toBeNull();
+
+    // A leave removes the peer from the roster; the element lingers only for
+    // its short fade-out, then unmounts.
+    h.deliver({ type: 'presence-leave', note_uid: 'n-1', client_id: 22 });
+    expect(h.instance.onlinePeople?.()).toBe('仅你在线');
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    flushSync();
+    expect(h.target.querySelector('.remote-peer[data-peer-id="22"]')).toBeNull();
+  });
+
+  it('ignores presence for another note and vault sync frames', () => {
+    const h = mountPresenceEditor();
+    h.deliver(remotePresence(21, null, { note_uid: 'other-note' }));
+    h.deliver({ type: 'snapshot', version: 2, snapshot: {} });
+    h.deliver({ type: 'update', version: 3, snapshot: {} });
+    h.deliver({ type: 'ping' });
+    expect(h.target.querySelector('.remote-peer')).toBeNull();
+    expect(h.instance.onlinePeople?.()).toBe('仅你在线');
+  });
+
+  it('hides the comment tools and panel in a presence-only room', () => {
+    const h = mountPresenceEditor();
+    const toolbar = h.target.querySelector('[aria-label="格式工具栏"]')!;
+    const groups = [...toolbar.querySelectorAll('[role="group"]')].map((group) =>
+      group.getAttribute('aria-label'),
+    );
+    expect(groups).toEqual(['文本样式', '列表', '对齐', '插入']);
+    expect(h.target.querySelector('[data-role="comment"]')).toBeNull();
+    expect(h.target.querySelector('[data-role="comment-add"]')).toBeNull();
+    expect(h.target.querySelector('.collab-panel')).toBeNull();
+    expect(h.target.querySelector('.comment-marker')).toBeNull();
+  });
+
+  it('keeps remote cursors anchored through a remote document fold-in and re-broadcasts the caret', async () => {
+    const h = mountPresenceEditor();
+    h.deliver(remotePresence(21, { anchor: 4, head: 4 }));
+    expect(h.instance.remoteCursorPos?.(21)).toBe(4);
+    // The local caret sits at the end of the first line too (position 12).
+    flushSync(() => h.instance.selectRange?.(12, 12));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const before = presenceFrames(h.sent).length;
+
+    // A new line is folded in at the top: the peer's caret follows its text.
+    flushSync(() => {
+      h.instance.applyRemoteDocument?.(paragraphs('第零行', 'hello world', '第二行'));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    expect(h.target.querySelector('.ProseMirror')?.textContent).toContain('第零行');
+    expect(h.instance.remoteCursorPos?.(21)).toBe(9);
+    // The local caret was carried across and re-announced as presence.
+    const frames = presenceFrames(h.sent);
+    expect(frames.length).toBeGreaterThan(before);
+
+    // The remapped cached cursor decodes back to the carried position, and the
+    // outgoing frames carry valid wire-int cursors.
+    expect(decodeCursor(encodeCursor({ anchor: 9, head: 9 }))).toEqual({ anchor: 9, head: 9 });
+    expect(h.target.querySelector('.remote-peer[data-peer-id="21"]')).not.toBeNull();
+    expect(frames.every((frame) => frame.cursor === null || Number.isInteger(frame.cursor?.anchor))).toBe(true);
+  });
+
+  it('does not apply peer document updates from the presence room', () => {
+    const h = mountPresenceEditor();
+    // No peer update surface exists on the presence room; sending sync-like
+    // frames must not throw or change the document.
+    const before = h.target.querySelector('.ProseMirror')?.textContent;
+    h.deliver({ type: 'sync', note_uid: 'n-1', update: [1, 2, 3] });
+    expect(h.target.querySelector('.ProseMirror')?.textContent).toBe(before);
+  });
+});

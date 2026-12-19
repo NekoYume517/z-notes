@@ -1,14 +1,44 @@
+/* Remote collaborator overlay: selection highlights, gliding carets and
+   name labels. All colours are tokens or color-mix() of the peer's
+   --cursor-color (set per peer from the server palette), so light and dark
+   themes stay readable. */
 .remote-cursors {
-    position: relative;
+  position: relative;
+  pointer-events: none;
+
+  .remote-peer {
+    position: absolute;
+    inset: 0;
     pointer-events: none;
+  }
+
+  /* One line-box of a remote selection: translucent tint of the peer colour
+     behind the text, never intercepting clicks. */
+  .remote-cursor-selection {
+    position: absolute;
+    z-index: 1;
+    box-sizing: border-box;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--cursor-color, #0091ff) 22%, transparent);
+    pointer-events: none;
+  }
+
+  /* Kept briefly when a selection collapses, so JS can fade it out instead of
+     snapping; without motion it is removed immediately. */
+  .remote-cursor-selection.leaving {
+    pointer-events: none;
+  }
+
   .cursor {
     position: absolute;
-    z-index: 12;
+    z-index: 3;
     display: inline-flex;
     align-items: flex-start;
     gap: 2px;
     transform: translateY(-2px);
     pointer-events: none;
+    will-change: transform, opacity;
+    transform-origin: center;
   }
 
   .caret {
@@ -16,17 +46,20 @@
     height: 1.2em;
     border-radius: 1px;
     background: var(--cursor-color, #0091ff);
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.65);
+    box-shadow:
+      0 0 0 1px var(--color-surface),
+      0 0 0 2px color-mix(in srgb, var(--cursor-color, #0091ff) 18%, transparent);
   }
 
   .name {
     padding: 0 var(--space-1);
     border-radius: var(--radius-chip, 4px);
     background: var(--cursor-color, #0091ff);
-    color: #fff;
+    color: var(--color-accent-contrast, #fff);
     font-size: 0.6875rem;
     line-height: 1.4;
     white-space: nowrap;
+    box-shadow: var(--shadow-xs);
   }
 
   .presence-rail {

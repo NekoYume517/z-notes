@@ -39,7 +39,7 @@ use thiserror::Error;
 use znotes_sync::collab::CommentRecord;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -354,6 +354,34 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ALTER TABLE comments ADD COLUMN author_key TEXT;
     "#,
     ),
+    (
+        6,
+        r#"
+    -- Account-level whole-vault snapshots (plaintext JSON, one per account).
+    -- `version` advances on every accepted write and is the compare-and-set
+    -- token used by the realtime vault socket; the snapshot JSON itself is
+    -- opaque to SQLite and only interpreted by the vault module.
+    CREATE TABLE IF NOT EXISTS vault_snapshots (
+        user_id    TEXT PRIMARY KEY REFERENCES users (user_id) ON DELETE CASCADE,
+        version    INTEGER NOT NULL,
+        snapshot   TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    -- Stable web-editor ids for snapshot nodes. Note uids map to globally
+    -- unique positive ids (the `note-<id>` document name); folders map to
+    -- negative ids so both share one id space without colliding with root 0.
+    CREATE TABLE IF NOT EXISTS vault_node_ids (
+        user_id TEXT NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+        node_uid TEXT NOT NULL,
+        node_id INTEGER NOT NULL UNIQUE,
+        PRIMARY KEY (user_id, node_uid)
+    );
+
+    CREATE INDEX IF NOT EXISTS vault_node_ids_by_user
+        ON vault_node_ids (user_id, node_id);
+    "#,
+    ),
 ];
 
 /// SQLite-backed store. Cloneable handle over one shared connection.
@@ -574,6 +602,222 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(u64::try_from(max).unwrap_or(0))
+    }
+
+    // ---- account vault snapshots ------------------------------------------
+
+    /// Stored vault snapshot `(version, snapshot_json, updated_at)` for one
+    /// account, or `None` when the account has never uploaded one.
+    pub fn get_vault_snapshot(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<(i64, String, i64)>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT version, snapshot, updated_at FROM vault_snapshots WHERE user_id = ?1",
+                params![user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// Atomically replace an account's snapshot and bump its version.
+    ///
+    /// Returns `(old_version, new_version)`. The compare is done inside the
+    /// transaction; callers that need optimistic concurrency check
+    /// `old_version` against the version they read.
+    pub fn put_vault_snapshot(
+        &self,
+        user_id: &str,
+        snapshot: &str,
+    ) -> Result<(i64, i64), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let old: i64 = tx
+            .query_row(
+                "SELECT version FROM vault_snapshots WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let new = old.saturating_add(1);
+        tx.execute(
+            "INSERT INTO vault_snapshots (user_id, version, snapshot, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 version = excluded.version,
+                 snapshot = excluded.snapshot,
+                 updated_at = excluded.updated_at",
+            params![user_id, new, snapshot, now_unix()],
+        )?;
+        tx.commit()?;
+        Ok((old, new))
+    }
+
+    /// Compare-and-set write: only stores when `expected_version` matches the
+    /// current version (0 means "must not exist yet"). Returns the new version
+    /// or `None` when the current version differs.
+    pub fn compare_and_put_vault_snapshot(
+        &self,
+        user_id: &str,
+        expected_version: i64,
+        snapshot: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let current: i64 = tx
+            .query_row(
+                "SELECT version FROM vault_snapshots WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if current != expected_version {
+            return Ok(None);
+        }
+        let new = current.saturating_add(1);
+        tx.execute(
+            "INSERT INTO vault_snapshots (user_id, version, snapshot, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 version = excluded.version,
+                 snapshot = excluded.snapshot,
+                 updated_at = excluded.updated_at",
+            params![user_id, new, snapshot, now_unix()],
+        )?;
+        tx.commit()?;
+        Ok(Some(new))
+    }
+
+    /// Persistent uid → web-editor id mapping for one account. Global note ids
+    /// live above this value so a new id never collides with any `note-<id>`
+    /// document the server already stores.
+    pub fn max_vault_note_id(&self) -> Result<u64, StoreError> {
+        let conn = self.conn();
+        let max: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(node_id), 0) FROM vault_node_ids WHERE node_id > 0",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(max).unwrap_or(0))
+    }
+
+    /// All uid → id mappings for one account.
+    pub fn vault_node_ids(&self, user_id: &str) -> Result<Vec<(String, i64)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT node_uid, node_id FROM vault_node_ids WHERE user_id = ?1 ORDER BY node_id ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Look up (or assign) the stable web-editor id of a snapshot node uid.
+    ///
+    /// Folders use negative ids (allocated below the lowest existing negative
+    /// id) and notes use positive ids above both this table's maximum and
+    /// [`Store::max_note_id`], so the mapping is deterministic across requests
+    /// and never collides with an existing `note-<id>` document.
+    pub fn resolve_vault_node_id(
+        &self,
+        user_id: &str,
+        node_uid: &str,
+        is_folder: bool,
+    ) -> Result<i64, StoreError> {
+        let conn = self.conn();
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT node_id FROM vault_node_ids WHERE user_id = ?1 AND node_uid = ?2",
+                params![user_id, node_uid],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(existing);
+        }
+        let id: i64 = if is_folder {
+            let min: i64 = conn.query_row(
+                "SELECT COALESCE(MIN(node_id), 0) FROM vault_node_ids WHERE node_id < 0",
+                [],
+                |row| row.get(0),
+            )?;
+            min.saturating_sub(1).min(-1)
+        } else {
+            let local: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(node_id), 0) FROM vault_node_ids WHERE node_id > 0",
+                [],
+                |row| row.get(0),
+            )?;
+            let docs: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(CAST(SUBSTR(doc_id, 6) AS INTEGER)), 0)
+                 FROM documents WHERE doc_id LIKE 'note-%'",
+                [],
+                |row| row.get(0),
+            )?;
+            local.max(docs).saturating_add(1).max(1)
+        };
+        conn.execute(
+            "INSERT INTO vault_node_ids (user_id, node_uid, node_id) VALUES (?1, ?2, ?3)",
+            params![user_id, node_uid, id],
+        )?;
+        Ok(id)
+    }
+
+    /// The uid mapped to a web-editor id, if any.
+    pub fn vault_uid_for_id(&self, user_id: &str, node_id: i64) -> Result<Option<String>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT node_uid FROM vault_node_ids WHERE user_id = ?1 AND node_id = ?2",
+                params![user_id, node_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// Reserve a specific positive id for `node_uid` (used when adopting an
+    /// existing `note-<id>` document into the snapshot). Returns `Ok(false)`
+    /// when the id already belongs to a different uid of this account or uid
+    /// already has a different id.
+    pub fn bind_vault_node_id(
+        &self,
+        user_id: &str,
+        node_uid: &str,
+        node_id: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let existing_uid: Option<i64> = conn
+            .query_row(
+                "SELECT node_id FROM vault_node_ids WHERE user_id = ?1 AND node_uid = ?2",
+                params![user_id, node_uid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing_uid {
+            return Ok(existing == node_id);
+        }
+        let taken: Option<String> = conn
+            .query_row(
+                "SELECT node_uid FROM vault_node_ids WHERE user_id = ?1 AND node_id = ?2",
+                params![user_id, node_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if taken.is_some() {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO vault_node_ids (user_id, node_uid, node_id) VALUES (?1, ?2, ?3)",
+            params![user_id, node_uid, node_id],
+        )?;
+        Ok(true)
     }
 
     // ---- comments (N87) ---------------------------------------------------

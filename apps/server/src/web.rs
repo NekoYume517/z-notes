@@ -31,8 +31,9 @@
 //! receives an encryption key. This is the same protection level as the native
 //! sync documents, which already carry Markdown.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
@@ -43,14 +44,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use axum::Router;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{authenticate, AuthContext};
 use crate::share::{AuthFailure, SharedQuery};
 use crate::store::{now_unix, Permission, ShareRecord};
+use crate::vault::{VaultFolder, VaultNote, VaultSnapshot};
 use crate::{ApiError, AppError, AppState, DocChanged};
 
 /// Serve `dir` as a single-page application. Unknown paths fall back to
@@ -132,230 +133,8 @@ async fn static_cache_headers(request: HttpRequest, next: Next) -> Response {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Vault catalogue                                                            */
+/* Vault snapshot backing                                                     */
 /* -------------------------------------------------------------------------- */
-
-/// The manifest document holding one account's note catalogue.
-pub(crate) fn manifest_doc_id(user_id: &str) -> String {
-    format!("vault:{user_id}")
-}
-
-/// One catalogue row. `version` is the opaque stamp the editor sends back as
-/// `expectedMtime`; it changes on every save so a stale editor conflicts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ManifestEntry {
-    #[serde(default)]
-    pub parent_id: i64,
-    #[serde(default)]
-    pub note_type: String,
-    #[serde(default)]
-    pub sort: Option<i64>,
-    pub id: u64,
-    pub title: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-    #[serde(default)]
-    pub version: String,
-    /// Monotonic per-note revision. Bumped on every accepted body change, so the
-    /// opaque version stamp advances even when two writes land inside the same
-    /// second (or millisecond). A stale editor therefore conflicts reliably
-    /// instead of silently overwriting newer content.
-    #[serde(default)]
-    pub seq: u64,
-    /// SHA-256 of the last stored body. This lets the post-write hook tell a
-    /// genuine edit apart from the transport echo of a save it already recorded,
-    /// without depending on timestamp resolution.
-    #[serde(default)]
-    pub body_hash: String,
-}
-
-impl ManifestEntry {
-    pub(crate) fn version_or_default(&self) -> String {
-        if self.version.is_empty() {
-            iso_from_unix_ms(self.updated_at.saturating_mul(1000))
-        } else {
-            self.version.clone()
-        }
-    }
-}
-
-// Folder ids are negative to keep them disjoint from CRDT note ids.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WebFolder {
-    id: i64,
-    title: String,
-    parent_id: i64,
-    sort: i64,
-    created_at: i64,
-}
-
-impl WebFolder {
-    fn view(&self) -> Value {
-        let time = iso_from_unix_ms(self.created_at.saturating_mul(1000));
-        json!({
-            "id": self.id, "uid": format!("web-folder-{}", self.id),
-            "parent_id": self.parent_id, "node_type": "folder", "title": self.title,
-            "icon": null, "sort": self.sort, "created_at": time, "updated_at": time,
-            "deleted": false
-        })
-    }
-}
-
-/// The whole catalogue.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct VaultManifest {
-    #[serde(default)]
-    folders: Vec<WebFolder>,
-    #[serde(default)]
-    last_folder: i64,
-    #[serde(default)]
-    pub next_id: u64,
-    #[serde(default)]
-    pub notes: Vec<ManifestEntry>,
-}
-
-impl VaultManifest {
-    fn validate_parent(&self, mut parent: i64, moving: Option<i64>) -> Result<(), RpcError> {
-        for _ in 0..=self.folders.len() {
-            if parent == 0 { return Ok(()); }
-            if Some(parent) == moving { break; }
-            parent = self.folders.iter().find(|f| f.id == parent)
-                .ok_or_else(|| RpcError::invalid("上级必须是文件夹"))?.parent_id;
-        }
-        Err(RpcError::invalid("不能移动到自身或子目录"))
-    }
-
-    fn append_tree(&self, tree: &mut Vec<Value>) {
-        let mut children = std::collections::HashMap::<i64, Vec<Value>>::new();
-        for folder in &self.folders {
-            children.entry(folder.parent_id).or_default().push(folder.view());
-        }
-        for note in &self.notes {
-            children.entry(note.parent_id).or_default().push(node_view(note));
-        }
-        let mut stack = vec![(0_i64, 0_usize, Value::Null)];
-        while let Some((id, depth, node)) = stack.pop() {
-            if id != 0 { tree.push(json!({ "node": node, "depth": depth })); }
-            if let Some(mut rows) = children.remove(&id) {
-                rows.sort_by_key(|row| (row["sort"].as_i64(), row["id"].as_i64()));
-                for row in rows.into_iter().rev() {
-                    if let Some(child) = row["id"].as_i64() {
-                        stack.push((child, depth + 1, row));
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn entry(&self, id: u64) -> Option<&ManifestEntry> {
-        self.notes.iter().find(|entry| entry.id == id)
-    }
-
-    pub(crate) fn entry_mut(&mut self, id: u64) -> Option<&mut ManifestEntry> {
-        self.notes.iter_mut().find(|entry| entry.id == id)
-    }
-
-    /// Insert or update one row, keeping `next_id` ahead of every id in use.
-    ///
-    /// `version`, `seq` and `body_hash` travel together so every code path that
-    /// stamps a row advances the monotonic revision and records the body it
-    /// describes.
-    pub(crate) fn record(
-        &mut self,
-        id: u64,
-        title: String,
-        created_at: i64,
-        updated_at: i64,
-        version: String,
-        seq: u64,
-        body_hash: String,
-    ) {
-        self.next_id = self.next_id.max(id.saturating_add(1));
-        match self.entry_mut(id) {
-            Some(entry) => {
-                entry.title = title;
-                entry.updated_at = updated_at;
-                entry.version = version;
-                entry.seq = seq;
-                entry.body_hash = body_hash;
-            }
-            None => self.notes.push(ManifestEntry {
-                parent_id: 0,
-                note_type: "text".into(),
-                sort: None,
-                id,
-                title,
-                created_at,
-                updated_at,
-                version,
-                seq,
-                body_hash,
-            }),
-        }
-    }
-
-    /// Remove one row.
-    pub(crate) fn remove(&mut self, id: u64) -> bool {
-        let before = self.notes.len();
-        self.notes.retain(|entry| entry.id != id);
-        before != self.notes.len()
-    }
-}
-
-/// Serialise every manifest mutation in this process. The manifest is a
-/// read-modify-write of one CRDT document; one lock is enough for a
-/// single-process server and avoids losing a concurrent create.
-static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
-
-fn manifest_guard() -> std::sync::MutexGuard<'static, ()> {
-    MANIFEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-pub(crate) fn read_manifest(state: &AppState, user_id: &str) -> VaultManifest {
-    let doc_id = manifest_doc_id(user_id);
-    match state.doc_text_as(Some(user_id), &doc_id) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).unwrap_or_default(),
-        _ => VaultManifest::default(),
-    }
-}
-
-fn write_manifest(state: &AppState, user_id: &str, manifest: &VaultManifest) {
-    let doc_id = manifest_doc_id(user_id);
-    if let Ok(text) = serde_json::to_string(manifest) {
-        let _ = state.set_doc_text_as(Some(user_id), &doc_id, &text);
-    }
-}
-
-/// Upsert the catalogue row for a `note-<id>` document from its Markdown.
-///
-/// Called after every accepted document write (see
-/// [`AppState`]'s post-write hook), whichever transport carried it. A desktop
-/// sync therefore makes the note visible to browsers.
-pub(crate) fn maintain_manifest_entry(state: &AppState, user_id: &str, note_id: u64, text: &str) {
-    let _guard = manifest_guard();
-    let mut manifest = read_manifest(state, user_id);
-    let now = now_unix();
-    let title = title_from_markdown(text);
-    let hash = body_hash(text);
-    // The body is the source of truth: only it decides whether the revision
-    // advances. A matching hash is the transport echo of a write already
-    // recorded, or a no-op re-save, and needs no new stamp. A *different* body
-    // always advances the revision, even within the same wall-clock second.
-    if let Some(entry) = manifest.entry(note_id) {
-        if !entry.body_hash.is_empty() && entry.body_hash == hash {
-            return;
-        }
-    }
-    let (created_at, seq) = match manifest.entry(note_id) {
-        Some(entry) => (entry.created_at, entry.seq.saturating_add(1)),
-        None => (now, 1),
-    };
-    let version = version_for(seq, note_id);
-    manifest.record(note_id, title, created_at, now, version, seq, hash);
-    write_manifest(state, user_id, &manifest);
-}
 
 /* -------------------------------------------------------------------------- */
 /* Time + title helpers                                                       */
@@ -370,21 +149,6 @@ fn unix_millis() -> i64 {
 
 fn iso_now_ms() -> String {
     iso_from_unix_ms(unix_millis())
-}
-
-/// Stable, collision-resistant fingerprint of a note body. Used by the catalogue
-/// hook to decide whether a write actually changed the text.
-pub(crate) fn body_hash(text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// The opaque version stamp for revision `seq` of note `id`. It changes strictly
-/// on every bump (the `seq` component is monotonic), so the stamp no longer
-/// depends on clock resolution.
-pub(crate) fn version_for(seq: u64, note_id: u64) -> String {
-    format!("v{seq}-{note_id}")
 }
 
 /// ISO-8601 UTC with milliseconds, e.g. `2026-12-11T08:00:00.123Z`.
@@ -435,101 +199,6 @@ pub(crate) fn title_from_markdown(text: &str) -> String {
         }
     }
     "无标题笔记".to_string()
-}
-
-/* -------------------------------------------------------------------------- */
-/* DTO builders                                                               */
-/* -------------------------------------------------------------------------- */
-
-fn node_view(entry: &ManifestEntry) -> Value {
-    let updated = iso_from_unix_ms(entry.updated_at.saturating_mul(1000));
-    let created = iso_from_unix_ms(entry.created_at.saturating_mul(1000));
-    json!({
-        "id": entry.id,
-        "uid": format!("web-note-{}", entry.id),
-        "parent_id": entry.parent_id,
-        "node_type": "note",
-        "title": entry.title,
-        "icon": null,
-        "sort": entry.sort.unwrap_or(entry.id as i64),
-        "created_at": created,
-        "updated_at": updated,
-        "deleted": false,
-    })
-}
-
-fn summary_view(entry: &ManifestEntry) -> Value {
-    let updated = iso_from_unix_ms(entry.updated_at.saturating_mul(1000));
-    let created = iso_from_unix_ms(entry.created_at.saturating_mul(1000));
-    json!({
-        "id": entry.id,
-        "uid": format!("web-note-{}", entry.id),
-        "parent_id": entry.parent_id,
-        "title": entry.title,
-        "sort": entry.sort.unwrap_or(entry.id as i64),
-        "created_at": created,
-        "updated_at": updated,
-    })
-}
-
-fn sorted_entries(manifest: &VaultManifest, sort: &str, desc: bool) -> Vec<ManifestEntry> {
-    let mut entries = manifest.notes.clone();
-    if sort == "title" {
-        entries.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
-    } else if sort == "created" {
-        entries.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    } else {
-        entries.sort_by(|a, b| {
-            a.updated_at
-                .cmp(&b.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
-    if desc {
-        entries.reverse();
-    }
-    entries
-}
-
-fn page_entries(
-    manifest: &VaultManifest,
-    sort: &str,
-    desc: bool,
-    limit: usize,
-    cursor: Option<&Value>,
-) -> (Vec<ManifestEntry>, Option<Value>, bool) {
-    let all = sorted_entries(manifest, sort, desc);
-    let start = match cursor {
-        Some(cursor) => {
-            let cursor_id = cursor.get("id").and_then(Value::as_u64);
-            match cursor_id.and_then(|id| all.iter().position(|entry| entry.id == id)) {
-                Some(position) => position + 1,
-                None => 0,
-            }
-        }
-        None => 0,
-    };
-    let end = (start + limit).min(all.len());
-    let page = all
-        .get(start..end)
-        .map(<[ManifestEntry]>::to_vec)
-        .unwrap_or_default();
-    let has_more = end < all.len();
-    let next_cursor = if has_more {
-        page.last().map(|entry| {
-            json!({
-                "sort_value": entry.updated_at.to_string(),
-                "id": entry.id,
-            })
-        })
-    } else {
-        None
-    };
-    (page, next_cursor, has_more)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -641,33 +310,6 @@ fn arg_id(args: &Value, key: &str) -> Option<u64> {
 
 fn note_doc_id(note_id: u64) -> String {
     format!("note-{note_id}")
-}
-
-/// The full note rendering: the Markdown body as one raw block, which the
-/// desktop shell's `blocksToMarkdown` emits verbatim.
-fn note_dto(
-    state: &AppState,
-    user_id: &str,
-    _manifest: &VaultManifest,
-    entry: &ManifestEntry,
-) -> Value {
-    let markdown = state
-        .doc_text_as(Some(user_id), &note_doc_id(entry.id))
-        .unwrap_or_default();
-    let mut node = node_view(entry);
-    node["updated_at"] = Value::String(entry.version_or_default());
-    json!({
-        "node": node,
-        "blocks": [{
-            "id": 1,
-            "uid": format!("block-{}", entry.id),
-            "block_type": "raw_block",
-            "sort": 0,
-            "content": markdown,
-            "props": "{}",
-            "parent_block_id": null,
-        }],
-    })
 }
 
 /// Offline-friendly draft storage: drafts ride the same document store under
@@ -787,203 +429,40 @@ async fn dispatch(
         }
 
         /* ------------------------------ notes -------------------------------- */
-        "list_tree" => {
-            let _guard = manifest_guard();
-            let manifest = read_manifest(state, user_id);
-            let now = now_unix();
-            let root = json!({
-                "node": {
-                    "id": 0,
-                    "uid": "web-root",
-                    "parent_id": null,
-                    "node_type": "folder",
-                    "title": "全部笔记",
-                    "icon": null,
-                    "sort": 0,
-                    "created_at": iso_from_unix_ms(now.saturating_mul(1000)),
-                    "updated_at": iso_from_unix_ms(now.saturating_mul(1000)),
-                    "deleted": false,
-                },
-                "depth": 0,
-            });
-            let mut tree = vec![root];
-            manifest.append_tree(&mut tree);
-            Ok(Value::Array(tree))
-        }
-        "list_notes" => {
-            let _guard = manifest_guard();
-            let manifest = read_manifest(state, user_id);
-            let page = args.get("page").cloned().unwrap_or_else(|| json!({}));
-            let sort = page
-                .get("sort")
-                .and_then(Value::as_str)
-                .unwrap_or("updated");
-            let desc = page.get("desc").and_then(Value::as_bool).unwrap_or(true);
-            let limit = page
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|value| value.clamp(1, 200) as usize)
-                .unwrap_or(50);
-            let (entries, next_cursor, has_more) =
-                page_entries(&manifest, sort, desc, limit, page.get("cursor"));
-            Ok(json!({
-                "notes": entries.iter().map(summary_view).collect::<Vec<Value>>(),
-                "next_cursor": next_cursor,
-                "has_more": has_more,
-            }))
-        }
-        "list_notes_page" => {
-            let _guard = manifest_guard();
-            let manifest = read_manifest(state, user_id);
-            let page = args.get("page").cloned().unwrap_or_else(|| json!({}));
-            let filter = page.get("filter").cloned().unwrap_or_else(|| json!({}));
-            let sort = filter
-                .get("sort")
-                .and_then(Value::as_str)
-                .unwrap_or("updated");
-            let desc = filter.get("desc").and_then(Value::as_bool).unwrap_or(true);
-            let limit = page
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|value| value.clamp(1, 200) as usize)
-                .unwrap_or(50);
-            let (entries, next_cursor, _) =
-                page_entries(&manifest, sort, desc, limit, page.get("cursor"));
-            Ok(json!({
-                "items": entries.iter().map(summary_view).collect::<Vec<Value>>(),
-                "total": manifest.notes.len(),
-                "next_cursor": next_cursor,
-            }))
-        }
-        "get_note" => {
-            let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
-            let _guard = manifest_guard();
-            let manifest = read_manifest(state, user_id);
-            let entry = manifest
-                .entry(id)
-                .cloned()
-                .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
-            Ok(note_dto(state, user_id, &manifest, &entry))
-        }
+        // Every note operation reads and writes the account's vault snapshot
+        // (`vault_snapshots`), the same JSON document desktop sync and the
+        // `/api/vault` REST endpoints use. The legacy `vault:<user>` manifest
+        // (and any `note-<id>` documents) are migrated on first read.
+        "list_tree" => list_tree(state, user_id),
+        "list_notes" => list_notes(state, user_id, args),
+        "list_notes_page" => list_notes_page(state, user_id, args),
+        "get_note" => get_note(state, user_id, args),
         "write_note" => {
             let note_id =
                 arg_id(args, "noteId").ok_or_else(|| RpcError::invalid("noteId is required"))?;
             let content = arg_str(args, "content").unwrap_or("");
             let expected = arg_str(args, "expectedMtime");
-            write_note_body(state, user_id, note_id, content, expected)
+            write_note_value(state, user_id, note_id, content, expected)
         }
         "save_note" => {
             let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
             let markdown = blocks_to_markdown(args.get("blocks"));
-            let value = write_note_value(state, user_id, id, &markdown, None)?;
-            Ok(value)
+            write_note_value(state, user_id, id, &markdown, None)?;
+            Ok(note_dto(state, user_id, id).ok_or_else(|| RpcError::not_found("这条笔记不存在"))?)
         }
-        "update_note_title" => {
-            let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
-            let title = arg_str(args, "title")
-                .unwrap_or("无标题笔记")
-                .trim()
-                .to_string();
-            let _guard = manifest_guard();
-            let mut manifest = read_manifest(state, user_id);
-            let now = now_unix();
-            // A title change is a catalogue change, so it advances the revision
-            // (but leaves the recorded body hash untouched).
-            let (created_at, seq, hash) = match manifest.entry(id) {
-                Some(entry) => (
-                    entry.created_at,
-                    entry.seq.saturating_add(1),
-                    entry.body_hash.clone(),
-                ),
-                None => (now, 1, String::new()),
-            };
-            manifest.record(id, title, created_at, now, version_for(seq, id), seq, hash);
-            write_manifest(state, user_id, &manifest);
-            let entry = manifest
-                .entry(id)
-                .cloned()
-                .ok_or_else(|| RpcError::internal("manifest entry missing"))?;
-            Ok(note_dto(state, user_id, &manifest, &entry))
-        }
+        "update_note_title" => update_note_title(state, user_id, args),
         "create_note" | "create_node" => create_note(state, user_id, args, command),
-        "rename_node" | "move_node" | "reorder_node" => {
-            let id = args["id"].as_i64().ok_or_else(|| RpcError::invalid("id is required"))?;
-            let _guard = manifest_guard();
-            let mut manifest = read_manifest(state, user_id);
-            let parent = parent_arg(args, "newParentId")?;
-            let title = arg_str(args, "title").unwrap_or("").trim();
-            let sort = args["newSort"].as_i64().unwrap_or_default();
-            if command == "move_node" { manifest.validate_parent(parent, Some(id))?; }
-            if command == "rename_node" && title.is_empty() { return Err(RpcError::invalid("名称不能为空")); }
-            let node = if id < 0 {
-                let folder = manifest.folders.iter_mut().find(|f| f.id == id)
-                    .ok_or_else(|| RpcError::not_found("找不到文件夹"))?;
-                match command {
-                    "rename_node" => folder.title = title.to_owned(),
-                    "move_node" => folder.parent_id = parent,
-                    _ => folder.sort = sort,
-                }
-                folder.view()
-            } else {
-                let note = manifest.entry_mut(id as u64).ok_or_else(|| RpcError::not_found("找不到笔记"))?;
-                match command {
-                    "rename_node" => note.title = title.to_owned(),
-                    "move_node" => note.parent_id = parent,
-                    _ => note.sort = Some(sort),
-                }
-                node_view(note)
-            };
-            write_manifest(state, user_id, &manifest);
-            Ok(node)
-        }
-        "delete_node" | "trash_node" if args["id"].as_i64().is_some_and(|id| id < 0) => {
-            let id = args["id"].as_i64().unwrap_or_default();
-            let _guard = manifest_guard();
-            let mut manifest = read_manifest(state, user_id);
-            if manifest.notes.iter().any(|n| n.parent_id == id) ||
-               manifest.folders.iter().any(|f| f.parent_id == id) {
-                return Err(RpcError::invalid("请先移出文件夹中的内容"));
-            }
-            manifest.folders.retain(|f| f.id != id);
-            write_manifest(state, user_id, &manifest);
-            Ok(Value::Bool(true))
-        }
-        "delete_node" | "trash_node" => {
-            let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
-            let _guard = manifest_guard();
-            let mut manifest = read_manifest(state, user_id);
-            if !manifest.remove(id) {
-                return Err(RpcError::not_found("这条笔记不存在"));
-            }
-            write_manifest(state, user_id, &manifest);
-            Ok(Value::Bool(true))
-        }
+        "rename_node" | "move_node" | "reorder_node" => node_mutation(state, user_id, args, command),
+        "delete_node" | "trash_node" => delete_node(state, user_id, args),
         "note_directory" => Ok(Value::String("notes".to_string())),
-        "get_note_type" | "set_note_type" => {
-            let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
-            let _guard = manifest_guard();
-            let mut manifest = read_manifest(state, user_id);
-            let entry = manifest.entry_mut(id).ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
-            let from = if entry.note_type.is_empty() { "text".to_owned() } else { entry.note_type.clone() };
-            if command == "get_note_type" { return Ok(Value::String(from)); }
-            let to = requested_kind(args)?;
-            entry.note_type = to.to_owned();
-            let updated = entry.clone();
-            write_manifest(state, user_id, &manifest);
-            Ok(json!({
-                "from": from,
-                "to": to,
-                "warnings": [],
-                "note": note_dto(state, user_id, &manifest, &updated),
-            }))
-        }
+        "get_note_type" | "set_note_type" => note_type(state, user_id, args, command),
         "capture_note" => {
             let text = arg_str(args, "text").unwrap_or("");
-            create_note_with_body(state, user_id, title_from_markdown(text), text, "text", 0)
+            create_note_with_body(state, user_id, title_from_markdown(text), text, "text", None)
         }
         "open_daily_note" => {
             let title = format!("日记 {}", arg_str(args, "date").unwrap_or(""));
-            let value = create_note_with_body(state, user_id, title, "", "text", 0)?;
+            let value = create_note_with_body(state, user_id, title, "", "text", None)?;
             value
                 .get("node")
                 .and_then(|node| node.get("id"))
@@ -1033,61 +512,17 @@ async fn dispatch(
         "list_drafts" => Ok(Value::Array(Vec::new())),
 
         /* ------------------------------ search ------------------------------- */
-        "search" => {
-            let query = arg_str(args, "query").unwrap_or("").to_lowercase();
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|value| value.clamp(1, 100) as usize)
-                .unwrap_or(50);
-            let _guard = manifest_guard();
-            let manifest = read_manifest(state, user_id);
-            let mut items = Vec::new();
-            for entry in &manifest.notes {
-                if items.len() >= limit {
-                    break;
-                }
-                let (matched, snippet) = if entry.title.to_lowercase().contains(&query) {
-                    ("title", entry.title.clone())
-                } else {
-                    let body = state
-                        .doc_text_as(Some(user_id), &note_doc_id(entry.id))
-                        .unwrap_or_default();
-                    match body.to_lowercase().find(&query) {
-                        Some(position) => {
-                            let start = position.saturating_sub(30);
-                            let end = (position + query.len() + 30).min(body.len());
-                            let snippet =
-                                body.get(start..end).unwrap_or_default().replace('\n', " ");
-                            ("body", snippet)
-                        }
-                        None => continue,
-                    }
-                };
-                items.push(json!({
-                    "node_id": entry.id,
-                    "uid": format!("web-note-{}", entry.id),
-                    "title": entry.title,
-                    "matched": matched,
-                    "snippet": snippet,
-                    "rank": null,
-                }));
-            }
-            Ok(json!({
-                "items": items,
-                "has_more": false,
-                "next_cursor": null,
-                "mode": "substring",
-            }))
-        }
+        "search" => search_notes(state, user_id, args),
 
-        /* --------------------- graceful, empty read paths -------------------- */
+        /* --------------------- tags and other read paths -------------------- */
+        "list_tags" => list_tags(state, user_id),
+        "list_note_tags" => list_note_tags(state, user_id, args),
+        "assign_tag" => assign_tag(state, user_id, args, true),
+        "unassign_tag" => assign_tag(state, user_id, args, false),
         "list_links"
         | "list_backlinks"
         | "list_unresolved_links"
         | "complete_links"
-        | "list_tags"
-        | "list_note_tags"
         | "list_views"
         | "list_trash" => Ok(Value::Array(Vec::new())),
         "list_attachments" => Ok(json!({
@@ -1145,32 +580,335 @@ async fn dispatch(
     }
 }
 
-/// Write one note body under an optimistic-concurrency stamp.
-fn write_note_body(
-    state: &Arc<AppState>,
+/// Resolve the web-editor id for a snapshot note uid (persistent mapping).
+fn note_id_for(state: &AppState, user_id: &str, uid: &str) -> Result<i64, RpcError> {
+    state
+        .store
+        .resolve_vault_node_id(user_id, uid, false)
+        .map_err(|error| RpcError::internal(error.to_string()))
+}
+
+/// Resolve the web-editor id for a snapshot folder uid (negative).
+fn folder_id_for(state: &AppState, user_id: &str, uid: &str) -> Result<i64, RpcError> {
+    state
+        .store
+        .resolve_vault_node_id(user_id, uid, true)
+        .map_err(|error| RpcError::internal(error.to_string()))
+}
+
+/// Persist a snapshot mutation made through the RPC and broadcast it.
+fn commit_snapshot(
+    state: &AppState,
+    user_id: &str,
+    snapshot: &mut VaultSnapshot,
+) -> Result<i64, RpcError> {
+    crate::vault::save_locked(state, user_id, snapshot).map_err(RpcError::internal)
+}
+
+fn node_view_from_folder(state: &AppState, user_id: &str, folder: &VaultFolder) -> Result<Value, RpcError> {
+    let id = folder_id_for(state, user_id, &folder.uid)?;
+    let parent_id = match &folder.parent_uid {
+        Some(parent) => Some(folder_id_for(state, user_id, parent)?),
+        None => None,
+    };
+    let created = if folder.created_at.trim().is_empty() {
+        iso_now_ms()
+    } else {
+        folder.created_at.clone()
+    };
+    Ok(json!({
+        "id": id,
+        "uid": folder.uid,
+        "parent_id": parent_id,
+        "node_type": "folder",
+        "title": folder.title,
+        "icon": null,
+        "sort": folder.sort,
+        "created_at": created,
+        "updated_at": created,
+        "deleted": false,
+    }))
+}
+
+fn node_view_from_note(state: &AppState, user_id: &str, note: &VaultNote) -> Result<Value, RpcError> {
+    let id = note_id_for(state, user_id, &note.uid)?;
+    let parent_id = match &note.parent_uid {
+        Some(parent) => Some(folder_id_for(state, user_id, parent)?),
+        None => None,
+    };
+    Ok(json!({
+        "id": id,
+        "uid": note.uid,
+        "parent_id": parent_id,
+        "node_type": "note",
+        "title": note.title,
+        "icon": note.icon,
+        "sort": note.sort,
+        "created_at": note.created_at,
+        "updated_at": note.updated_at,
+        "deleted": false,
+    }))
+}
+
+fn summary_from_note(state: &AppState, user_id: &str, note: &VaultNote) -> Result<Value, RpcError> {
+    let id = note_id_for(state, user_id, &note.uid)?;
+    let parent_id = match &note.parent_uid {
+        Some(parent) => Some(folder_id_for(state, user_id, parent)?),
+        None => None,
+    };
+    Ok(json!({
+        "id": id,
+        "uid": note.uid,
+        "parent_id": parent_id,
+        "title": note.title,
+        "sort": note.sort,
+        "created_at": note.created_at,
+        "updated_at": note.updated_at,
+    }))
+}
+
+/// `list_tree`: root entry (`web-root`) + flattened folders and notes in tree
+/// order with depths.
+fn list_tree(state: &Arc<AppState>, user_id: &str) -> Result<Value, RpcError> {
+    let _guard = crate::vault::lock();
+    let (snapshot, _) = crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let now = iso_now_ms();
+    let root = json!({
+        "node": {
+            "id": 0,
+            "uid": "web-root",
+            "parent_id": null,
+            "node_type": "folder",
+            "title": "全部笔记",
+            "icon": null,
+            "sort": 0,
+            "created_at": now,
+            "updated_at": now,
+            "deleted": false,
+        },
+        "depth": 0,
+    });
+    // Build adjacency: parent id (0 = root) → rows sorted by (sort, id).
+    let mut children: HashMap<i64, Vec<(i64, i64, Value)>> = HashMap::new();
+    for folder in &snapshot.folders {
+        let view = node_view_from_folder(state, user_id, folder)?;
+        let id = view["id"].as_i64().unwrap_or_default();
+        let parent = view["parent_id"].as_i64().unwrap_or(0);
+        let sort = view["sort"].as_i64().unwrap_or(0);
+        children.entry(parent).or_default().push((sort, id, view));
+    }
+    for note in &snapshot.notes {
+        let view = node_view_from_note(state, user_id, note)?;
+        let id = view["id"].as_i64().unwrap_or_default();
+        let parent = view["parent_id"].as_i64().unwrap_or(0);
+        let sort = view["sort"].as_i64().unwrap_or(0);
+        children.entry(parent).or_default().push((sort, id, view));
+    }
+    let mut tree = vec![root];
+    let mut stack: Vec<(i64, usize, Value)> = vec![(0, 0, Value::Null)];
+    let mut guard = 0usize;
+    while let Some((id, depth, node)) = stack.pop() {
+        guard += 1;
+        if guard > 100_000 {
+            break;
+        }
+        if id != 0 {
+            tree.push(json!({ "node": node, "depth": depth }));
+        }
+        if let Some(mut rows) = children.remove(&id) {
+            rows.sort_by_key(|(sort, id, _)| (*sort, *id));
+            for (_, child, row) in rows.into_iter().rev() {
+                stack.push((child, depth + 1, row));
+            }
+        }
+    }
+    Ok(Value::Array(tree))
+}
+
+fn sorted_notes<'a>(snapshot: &'a VaultSnapshot, sort: &str, desc: bool) -> Vec<&'a VaultNote> {
+    let mut notes: Vec<&VaultNote> = snapshot.notes.iter().collect();
+    if sort == "title" {
+        notes.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.uid.cmp(&b.uid)));
+    } else if sort == "created" {
+        notes.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.uid.cmp(&b.uid))
+        });
+    } else {
+        notes.sort_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.uid.cmp(&b.uid))
+        });
+    }
+    if desc {
+        notes.reverse();
+    }
+    notes
+}
+
+type NotePage = (Vec<Value>, Option<Value>, bool);
+
+fn page_of_notes(
+    state: &AppState,
+    user_id: &str,
+    snapshot: &VaultSnapshot,
+    sort: &str,
+    desc: bool,
+    limit: usize,
+    cursor: Option<&Value>,
+) -> Result<NotePage, RpcError> {
+    let all = sorted_notes(snapshot, sort, desc);
+    let start = match cursor {
+        Some(cursor) => {
+            let cursor_id = cursor.get("id").and_then(Value::as_i64);
+            match cursor_id {
+                Some(id) => {
+                    let cursor_uid = state.store.vault_uid_for_id(user_id, id).ok().flatten();
+                    match cursor_uid.and_then(|uid| all.iter().position(|n| n.uid == uid)) {
+                        Some(position) => position + 1,
+                        None => 0,
+                    }
+                }
+                None => 0,
+            }
+        }
+        None => 0,
+    };
+    let end = (start + limit).min(all.len());
+    let page: Vec<VaultNote> = all
+        .get(start..end)
+        .map(|slice| slice.iter().map(|n| (*n).clone()).collect())
+        .unwrap_or_default();
+    let has_more = end < all.len();
+    let mut views = Vec::with_capacity(page.len());
+    for note in &page {
+        views.push(summary_from_note(state, user_id, note)?);
+    }
+    let next_cursor = if has_more {
+        page.last().map(|note| {
+            let id = state
+                .store
+                .resolve_vault_node_id(user_id, &note.uid, false)
+                .unwrap_or(0);
+            json!({ "sort_value": note.updated_at, "id": id })
+        })
+    } else {
+        None
+    };
+    Ok((views, next_cursor, has_more))
+}
+
+fn list_notes(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+    let _guard = crate::vault::lock();
+    let (snapshot, _) = crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let page = args.get("page").cloned().unwrap_or_else(|| json!({}));
+    let sort = page.get("sort").and_then(Value::as_str).unwrap_or("updated");
+    let desc = page.get("desc").and_then(Value::as_bool).unwrap_or(true);
+    let limit = page
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(1, 200) as usize)
+        .unwrap_or(50);
+    let (views, next_cursor, has_more) =
+        page_of_notes(state, user_id, &snapshot, sort, desc, limit, page.get("cursor"))?;
+    Ok(json!({
+        "notes": views,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }))
+}
+
+fn list_notes_page(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+    let _guard = crate::vault::lock();
+    let (snapshot, _) = crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let page = args.get("page").cloned().unwrap_or_else(|| json!({}));
+    let filter = page.get("filter").cloned().unwrap_or_else(|| json!({}));
+    let sort = filter.get("sort").and_then(Value::as_str).unwrap_or("updated");
+    let desc = filter.get("desc").and_then(Value::as_bool).unwrap_or(true);
+    let limit = page
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(1, 200) as usize)
+        .unwrap_or(50);
+    let (views, next_cursor, _has_more) =
+        page_of_notes(state, user_id, &snapshot, sort, desc, limit, page.get("cursor"))?;
+    Ok(json!({
+        "items": views,
+        "total": snapshot.notes.len(),
+        "next_cursor": next_cursor,
+    }))
+}
+
+fn snapshot_note<'a>(snapshot: &'a VaultSnapshot, uid: &str) -> Option<&'a VaultNote> {
+    snapshot.notes.iter().find(|n| n.uid == uid)
+}
+
+/// The full note rendering: the Markdown body as one raw block, which the
+/// desktop shell's `blocksToMarkdown` emits verbatim.
+fn note_dto(state: &AppState, user_id: &str, note_id: u64) -> Option<Value> {
+    let _guard = crate::vault::lock();
+    let (snapshot, _) = crate::vault::load_locked(state, user_id).ok()?;
+    let uid = state
+        .store
+        .vault_uid_for_id(user_id, note_id as i64)
+        .ok()
+        .flatten()?;
+    let note = snapshot_note(&snapshot, &uid)?;
+    Some(note_dto_from(state, user_id, note))
+}
+
+fn note_dto_from(state: &AppState, user_id: &str, note: &VaultNote) -> Value {
+    let node = node_view_from_note(state, user_id, note).unwrap_or_else(|_| json!({}));
+    json!({
+        "node": node,
+        "blocks": [{
+            "id": 1,
+            "uid": format!("block-{}", note.uid),
+            "block_type": "raw_block",
+            "sort": 0,
+            "content": note.markdown,
+            "props": "{}",
+            "parent_block_id": null,
+        }],
+    })
+}
+
+/// Find the snapshot note for a web id; `NOT_FOUND` when absent.
+fn note_for_id(
+    state: &AppState,
     user_id: &str,
     note_id: u64,
-    content: &str,
-    expected: Option<&str>,
-) -> Result<Value, RpcError> {
-    write_note_value(state, user_id, note_id, content, expected)
-}
-
-/// Map a document-store error onto the RPC envelope. A cross-user document is
-/// reported as `NOT_FOUND`, so probing another account's note learns nothing.
-fn doc_error(error: AppError) -> RpcError {
-    match error {
-        AppError::AccessDenied => RpcError::not_found("这条笔记不存在"),
-        other => RpcError::internal(other.to_string()),
+) -> Result<(VaultSnapshot, String), RpcError> {
+    let (snapshot, _) = crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let uid = state
+        .store
+        .vault_uid_for_id(user_id, note_id as i64)
+        .map_err(|error| RpcError::internal(error.to_string()))?
+        .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+    if !snapshot.notes.iter().any(|n| n.uid == uid) {
+        return Err(RpcError::not_found("这条笔记不存在"));
     }
+    Ok((snapshot, uid))
 }
 
-/// The actual write, returning a `WriteResultDto` (`{ note_id, mtime }`).
+fn get_note(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+    let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
+    let _guard = crate::vault::lock();
+    let (snapshot, uid) = note_for_id(state, user_id, id)?;
+    let note = snapshot_note(&snapshot, &uid)
+        .cloned()
+        .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+    Ok(note_dto_from(state, user_id, &note))
+}
+
+/// Write one note body under an optimistic-concurrency stamp.
 ///
-/// The catalogue's revision is advanced by the shared post-write hook, so every
-/// transport — this RPC, the WebSocket bridge, the native `/sync` socket — moves
-/// the version forward on exactly the same rule. This function only *checks* the
-/// caller's stamp before writing, then reads the resulting version back.
+/// The snapshot row is updated (markdown, title derived from the body,
+/// `updated_at` advanced, snapshot version bumped and broadcast). The write is
+/// also projected onto the `note-<id>` document so native `/sync` sockets and
+/// existing shares keep seeing the same content.
 fn write_note_value(
     state: &Arc<AppState>,
     user_id: &str,
@@ -1178,148 +916,76 @@ fn write_note_value(
     content: &str,
     expected: Option<&str>,
 ) -> Result<Value, RpcError> {
-    // Conflict check: a stale editor must be refused before anything is written.
-    let previous_version = {
-        let _guard = manifest_guard();
-        read_manifest(state, user_id)
-            .entry(note_id)
-            .map(|entry| entry.version_or_default())
-    };
-    if let (Some(expected), Some(current)) = (expected, previous_version.as_ref()) {
-        if !expected.is_empty() && expected != current {
-            return Err(RpcError::conflict("笔记已被外部修改。", current.clone()));
-        }
-    }
-    // The document write fires the shared catalogue hook, which bumps the
-    // revision when (and only when) the body actually changed.
-    state
-        .set_doc_text_as(Some(user_id), &note_doc_id(note_id), content)
-        .map_err(doc_error)?;
-    let version = {
-        let _guard = manifest_guard();
-        read_manifest(state, user_id)
-            .entry(note_id)
-            .map(|entry| entry.version_or_default())
-            .unwrap_or_default()
-    };
-    Ok(json!({ "note_id": note_id, "mtime": version }))
-}
-
-/// Build a note DTO for a freshly created note.
-fn requested_kind(args: &Value) -> Result<&str, RpcError> {
-    match arg_str(args, "noteType").unwrap_or("text") {
-        kind @ ("text" | "task" | "board" | "table" | "whiteboard") => Ok(kind),
-        _ => Err(RpcError::invalid("未知笔记类型")),
-    }
-}
-
-fn parent_arg(args: &Value, key: &str) -> Result<i64, RpcError> {
-    if args[key].is_null() { return Ok(0); }
-    args[key].as_i64().ok_or_else(|| RpcError::invalid("文件夹编号无效"))
-}
-
-fn create_note(
-    state: &Arc<AppState>,
-    user_id: &str,
-    args: &Value,
-    command: &str,
-) -> Result<Value, RpcError> {
-    let parent_id = parent_arg(args, "parentId")?;
-    let title = arg_str(args, "title").unwrap_or("无标题笔记").trim().to_owned();
-    if title.is_empty() { return Err(RpcError::invalid("名称不能为空")); }
-    if command == "create_node" && arg_str(args, "nodeType") == Some("folder") {
-        let _guard = manifest_guard();
-        let mut manifest = read_manifest(state, user_id);
-        manifest.validate_parent(parent_id, None)?;
-        manifest.last_folder -= 1;
-        let folder = WebFolder {
-            id: manifest.last_folder, title, parent_id,
-            sort: manifest.folders.len() as i64, created_at: now_unix(),
-        };
-        let view = folder.view();
-        manifest.folders.push(folder);
-        write_manifest(state, user_id, &manifest);
-        return Ok(view);
-    }
-    let content = arg_str(args, "content").unwrap_or("");
-    let value = create_note_with_body(state, user_id, title, content, requested_kind(args)?, parent_id)?;
-    if command == "create_node" { Ok(value["node"].clone()) } else { Ok(value) }
-}
-
-/// Allocate the next note id and store an empty (or provided) body.
-///
-/// Note ids must be unique *globally*, not per account: the CRDT document that
-/// backs a note is named `note-<id>` and its ownership is enforced there. A
-/// per-account counter would hand a second account the id 1 it already has its
-/// own doc for, colliding with the first account's `note-1` and producing a
-/// catalogue row that can never be opened. We therefore pick an id above every
-/// note document the server already knows about (plus this account's own
-/// reserved next id). Creation is serialised by the catalogue lock, so two
-/// concurrent creates cannot choose the same id.
-fn create_note_with_body(
-    state: &Arc<AppState>,
-    user_id: &str,
-    title: String,
-    content: &str,
-    kind: &str,
-    parent_id: i64,
-) -> Result<Value, RpcError> {
-    let now = now_unix();
-    let id = {
-        let _guard = manifest_guard();
-        let mut manifest = read_manifest(state, user_id);
-        manifest.validate_parent(parent_id, None)?;
-        let id = state
+    let new_version;
+    {
+        let _guard = crate::vault::lock();
+        let (mut snapshot, _) =
+            crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+        let uid = state
             .store
-            .max_note_id()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(manifest.next_id)
-            .max(1);
-        // Reserve the row up front so a concurrent create cannot pick this id,
-        // and so an empty-bodied note still has a catalogue entry (the hook only
-        // fires for a genuine body change).
-        manifest.record(id, title.clone(), now, now, version_for(1, id), 1, String::new());
-        if let Some(row) = manifest.entry_mut(id) {
-            row.note_type = kind.to_owned();
-            row.parent_id = parent_id;
+            .vault_uid_for_id(user_id, note_id as i64)
+            .map_err(|error| RpcError::internal(error.to_string()))?
+            .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+        let Some(index) = snapshot.notes.iter().position(|n| n.uid == uid) else {
+            return Err(RpcError::not_found("这条笔记不存在"));
+        };
+        let current = snapshot.notes[index].updated_at.clone();
+        if let Some(expected) = expected {
+            if !expected.is_empty() && expected != current {
+                return Err(RpcError::conflict("笔记已被外部修改。", current));
+            }
         }
-        write_manifest(state, user_id, &manifest);
-        id
-    };
-    if let Err(error) = state.set_doc_text_as(Some(user_id), &note_doc_id(id), content) {
-        // A failed body write must not leave an empty shell row behind.
-        let _guard = manifest_guard();
-        let mut manifest = read_manifest(state, user_id);
-        manifest.remove(id);
-        write_manifest(state, user_id, &manifest);
-        return Err(doc_error(error));
-    }
-    // The hook recorded a (possibly non-empty) body and, if so, advanced the
-    // revision. At creation the requested title is authoritative (that is what
-    // the caller and the list show), so re-label the row without moving the
-    // revision.
-    let _guard = manifest_guard();
-    let mut manifest = read_manifest(state, user_id);
-    if let Some(entry) = manifest.entry(id).cloned() {
-        if entry.title != title {
-            manifest.record(
-                id,
-                title,
-                entry.created_at,
-                entry.updated_at,
-                entry.version,
-                entry.seq,
-                entry.body_hash,
-            );
-            write_manifest(state, user_id, &manifest);
+        let changed = snapshot.notes[index].markdown != content;
+        if changed {
+            snapshot.notes[index].markdown = content.to_string();
+            snapshot.notes[index].title = title_from_markdown(content);
+            snapshot.notes[index].updated_at = crate::vault::next_stamp(&current);
+            commit_snapshot(state, user_id, &mut snapshot)?;
         }
+        new_version = snapshot.notes[index].updated_at.clone();
+        let _ = state.store.resolve_vault_node_id(user_id, &uid, false);
     }
-    let entry = manifest
-        .entry(id)
-        .cloned()
-        .ok_or_else(|| RpcError::internal("manifest entry missing"))?;
-    Ok(note_dto(state, user_id, &manifest, &entry))
+    // Project the body onto the shared `note-<id>` document so `/sync` and
+    // shares see the same content. The post-write hook sees the snapshot
+    // already carries `content` and does not bump again.
+    project_note_doc(state, user_id, note_id, content);
+    Ok(json!({ "note_id": note_id, "mtime": new_version }))
+}
+
+/// Best-effort projection of a snapshot note body onto its `note-<id>`
+/// document (ignored when the doc already holds the text).
+fn project_note_doc(state: &Arc<AppState>, user_id: &str, note_id: u64, content: &str) {
+    let doc_id = note_doc_id(note_id);
+    match state.doc_text_as(Some(user_id), &doc_id) {
+        Ok(existing) if existing == content => return,
+        Ok(_) => {}
+        Err(AppError::AccessDenied) => return,
+        Err(_) => {}
+    }
+    let _ = state.set_doc_text_as(Some(user_id), &doc_id, content);
+}
+
+fn update_note_title(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+    let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
+    let title = arg_str(args, "title").unwrap_or("无标题笔记").trim().to_string();
+    let dto;
+    {
+        let _guard = crate::vault::lock();
+        let (mut snapshot, uid) = note_for_id(state, user_id, id)?;
+        let index = snapshot
+            .notes
+            .iter()
+            .position(|n| n.uid == uid)
+            .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+        let current = snapshot.notes[index].updated_at.clone();
+        if snapshot.notes[index].title != title {
+            snapshot.notes[index].title = title;
+            snapshot.notes[index].updated_at = crate::vault::next_stamp(&current);
+            commit_snapshot(state, user_id, &mut snapshot)?;
+        }
+        dto = note_dto_from(state, user_id, &snapshot.notes[index]);
+    }
+    Ok(dto)
 }
 
 /// Degraded block → Markdown: the browser writes Markdown directly; this only
@@ -1334,6 +1000,477 @@ fn blocks_to_markdown(blocks: Option<&Value>) -> String {
         .filter(|content| !content.trim().is_empty())
         .collect::<Vec<&str>>()
         .join("\n\n")
+}
+
+fn requested_kind(args: &Value) -> Result<String, RpcError> {
+    match arg_str(args, "noteType").unwrap_or("text") {
+        kind @ ("text" | "task" | "board" | "table" | "whiteboard") => Ok(kind.to_string()),
+        _ => Err(RpcError::invalid("未知笔记类型")),
+    }
+}
+
+/// Resolve a caller-provided parent id (folder id) to a snapshot folder uid.
+/// `None` (root) resolves to the default folder uid.
+fn folder_uid_for_parent(
+    state: &AppState,
+    user_id: &str,
+    snapshot: &mut VaultSnapshot,
+    parent_id: Option<i64>,
+) -> Result<String, RpcError> {
+    let Some(parent_id) = parent_id.filter(|id| *id != 0) else {
+        let now = iso_now_ms();
+        return Ok(crate::vault::ensure_default_folder(snapshot, &now));
+    };
+    if parent_id >= 0 {
+        // A positive parent id is a note, not a folder.
+        return Err(RpcError::invalid("上级必须是文件夹"));
+    }
+    let uid = state
+        .store
+        .vault_uid_for_id(user_id, parent_id)
+        .map_err(|error| RpcError::internal(error.to_string()))?
+        .ok_or_else(|| RpcError::invalid("上级必须是文件夹"))?;
+    if !snapshot.folders.iter().any(|f| f.uid == uid) {
+        return Err(RpcError::invalid("上级必须是文件夹"));
+    }
+    Ok(uid)
+}
+
+fn parent_arg(args: &Value, key: &str) -> Result<Option<i64>, RpcError> {
+    if args.get(key).is_none() || args[key].is_null() {
+        return Ok(None);
+    }
+    args[key]
+        .as_i64()
+        .map(Some)
+        .ok_or_else(|| RpcError::invalid("文件夹编号无效"))
+}
+
+fn create_note(
+    state: &Arc<AppState>,
+    user_id: &str,
+    args: &Value,
+    command: &str,
+) -> Result<Value, RpcError> {
+    let parent_id = parent_arg(args, "parentId")?;
+    let title = arg_str(args, "title").unwrap_or("无标题笔记").trim().to_owned();
+    if title.is_empty() {
+        return Err(RpcError::invalid("名称不能为空"));
+    }
+    if command == "create_node" && arg_str(args, "nodeType") == Some("folder") {
+        let view;
+        {
+            let _guard = crate::vault::lock();
+            let (mut snapshot, _) =
+                crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+            let parent_uid = match parent_id {
+                None | Some(0) => None,
+                Some(id) if id < 0 => {
+                    Some(folder_uid_for_parent(state, user_id, &mut snapshot, Some(id))?)
+                }
+                Some(_) => return Err(RpcError::invalid("上级必须是文件夹")),
+            };
+            let used: std::collections::HashSet<String> = snapshot
+                .folders
+                .iter()
+                .map(|f| f.uid.clone())
+                .chain(snapshot.notes.iter().map(|n| n.uid.clone()))
+                .collect();
+            let mut candidate = format!("f-{}", hex::encode(random_bytes(8)));
+            while used.contains(&candidate) {
+                candidate = format!("f-{}", hex::encode(random_bytes(8)));
+            }
+            let max_sort = snapshot
+                .folders
+                .iter()
+                .filter(|f| f.parent_uid == parent_uid)
+                .map(|f| f.sort)
+                .max()
+                .unwrap_or(-1);
+            let folder = VaultFolder {
+                uid: candidate,
+                parent_uid,
+                title,
+                sort: max_sort.saturating_add(1),
+                created_at: iso_now_ms(),
+            };
+            snapshot.folders.push(folder.clone());
+            commit_snapshot(state, user_id, &mut snapshot)?;
+            view = node_view_from_folder(state, user_id, &folder)?;
+        }
+        return Ok(view);
+    }
+    let content = arg_str(args, "content").unwrap_or("");
+    let value =
+        create_note_with_body(state, user_id, title, content, &requested_kind(args)?, parent_id)?;
+    if command == "create_node" {
+        Ok(value["node"].clone())
+    } else {
+        Ok(value)
+    }
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    if getrandom::fill(&mut bytes).is_err() {
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = (unix_millis() as u64).wrapping_add(index as u64) as u8;
+        }
+    }
+    bytes
+}
+
+/// Create a note in the snapshot (in the default folder when `parent_id` is
+/// root), bind a globally unique web id and project the body onto its
+/// `note-<id>` document.
+fn create_note_with_body(
+    state: &Arc<AppState>,
+    user_id: &str,
+    title: String,
+    content: &str,
+    kind: &str,
+    parent_id: Option<i64>,
+) -> Result<Value, RpcError> {
+    let note_id;
+    {
+        let _guard = crate::vault::lock();
+        let (mut snapshot, _) =
+            crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+        let parent_uid = folder_uid_for_parent(state, user_id, &mut snapshot, parent_id)?;
+        let sort = snapshot
+            .notes
+            .iter()
+            .filter(|n| n.parent_uid.as_deref() == Some(parent_uid.as_str()))
+            .count() as i64;
+        // Allocate the globally unique id first so the uid can be derived from
+        // it (`n-<id>`), keeping legacy-style uids while staying stable.
+        let max_local = state
+            .store
+            .max_vault_note_id()
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        let max_docs = state
+            .store
+            .max_note_id()
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        let next_id = max_local.max(max_docs).saturating_add(1).max(1);
+        let uid = format!("n-{next_id}");
+        state
+            .store
+            .bind_vault_node_id(user_id, &uid, next_id as i64)
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        let now = iso_now_ms();
+        let note = VaultNote {
+            uid,
+            parent_uid: Some(parent_uid),
+            title,
+            note_type: kind.to_string(),
+            icon: None,
+            sort,
+            created_at: now.clone(),
+            updated_at: now,
+            markdown: content.to_string(),
+            tags: Vec::new(),
+            attributes: serde_json::Map::new(),
+        };
+        snapshot.notes.push(note);
+        commit_snapshot(state, user_id, &mut snapshot)?;
+        note_id = next_id;
+    }
+    project_note_doc(state, user_id, note_id, content);
+    note_dto(state, user_id, note_id).ok_or_else(|| RpcError::internal("created note missing"))
+}
+
+fn node_mutation(
+    state: &Arc<AppState>,
+    user_id: &str,
+    args: &Value,
+    command: &str,
+) -> Result<Value, RpcError> {
+    let id = args["id"]
+        .as_i64()
+        .ok_or_else(|| RpcError::invalid("id is required"))?;
+    let title = arg_str(args, "title").unwrap_or("").trim().to_string();
+    let sort = args["newSort"].as_i64().unwrap_or_default();
+    if command == "rename_node" && title.is_empty() {
+        return Err(RpcError::invalid("名称不能为空"));
+    }
+    let _guard = crate::vault::lock();
+    let (mut snapshot, _) = crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let uid = state
+        .store
+        .vault_uid_for_id(user_id, id)
+        .map_err(|error| RpcError::internal(error.to_string()))?
+        .ok_or_else(|| RpcError::not_found("找不到节点"))?;
+    if id < 0 {
+        let index = snapshot
+            .folders
+            .iter()
+            .position(|f| f.uid == uid)
+            .ok_or_else(|| RpcError::not_found("找不到文件夹"))?;
+        match command {
+            "rename_node" => snapshot.folders[index].title = title,
+            "move_node" => {
+                let parent = parent_arg(args, "newParentId")?;
+                let parent_uid = match parent {
+                    None | Some(0) => None,
+                    Some(parent_id) if parent_id < 0 => {
+                        let candidate =
+                            folder_uid_for_parent(state, user_id, &mut snapshot, Some(parent_id))?;
+                        // Break cycles: the target must not be this folder or a descendant.
+                        if candidate == uid || folder_is_descendant(&snapshot, &candidate, &uid) {
+                            return Err(RpcError::invalid("不能移动到自身或子目录"));
+                        }
+                        Some(candidate)
+                    }
+                    Some(_) => return Err(RpcError::invalid("上级必须是文件夹")),
+                };
+                snapshot.folders[index].parent_uid = parent_uid;
+            }
+            _ => snapshot.folders[index].sort = sort,
+        }
+        let folder = snapshot.folders[index].clone();
+        commit_snapshot(state, user_id, &mut snapshot)?;
+        return node_view_from_folder(state, user_id, &folder);
+    }
+    let index = snapshot
+        .notes
+        .iter()
+        .position(|n| n.uid == uid)
+        .ok_or_else(|| RpcError::not_found("找不到笔记"))?;
+    let new_stamp = crate::vault::next_stamp(&snapshot.notes[index].updated_at);
+    match command {
+        "rename_node" => snapshot.notes[index].title = title,
+        "move_node" => {
+            let parent = parent_arg(args, "newParentId")?;
+            let parent_uid = folder_uid_for_parent(state, user_id, &mut snapshot, parent)?;
+            snapshot.notes[index].parent_uid = Some(parent_uid);
+        }
+        _ => snapshot.notes[index].sort = sort,
+    }
+    snapshot.notes[index].updated_at = new_stamp;
+    let note = snapshot.notes[index].clone();
+    commit_snapshot(state, user_id, &mut snapshot)?;
+    node_view_from_note(state, user_id, &note)
+}
+
+fn folder_is_descendant(snapshot: &VaultSnapshot, candidate: &str, ancestor: &str) -> bool {
+    let mut cursor = Some(candidate.to_string());
+    let mut guard = 0;
+    while let Some(current) = cursor {
+        guard += 1;
+        if guard > 1024 {
+            return true;
+        }
+        if current == ancestor {
+            return true;
+        }
+        cursor = snapshot
+            .folders
+            .iter()
+            .find(|f| f.uid == current)
+            .and_then(|f| f.parent_uid.clone());
+    }
+    false
+}
+
+fn delete_node(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+    let id = args["id"]
+        .as_i64()
+        .ok_or_else(|| RpcError::invalid("id is required"))?;
+    let _guard = crate::vault::lock();
+    let (mut snapshot, _) = crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let uid = state
+        .store
+        .vault_uid_for_id(user_id, id)
+        .map_err(|error| RpcError::internal(error.to_string()))?
+        .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+    if id < 0 {
+        if snapshot
+            .notes
+            .iter()
+            .any(|n| n.parent_uid.as_deref() == Some(uid.as_str()))
+            || snapshot
+                .folders
+                .iter()
+                .any(|f| f.parent_uid.as_deref() == Some(uid.as_str()))
+        {
+            return Err(RpcError::invalid("请先移出文件夹中的内容"));
+        }
+        let before = snapshot.folders.len();
+        snapshot.folders.retain(|f| f.uid != uid);
+        if before == snapshot.folders.len() {
+            return Err(RpcError::not_found("找不到文件夹"));
+        }
+        commit_snapshot(state, user_id, &mut snapshot)?;
+        return Ok(Value::Bool(true));
+    }
+    let before = snapshot.notes.len();
+    snapshot.notes.retain(|n| n.uid != uid);
+    if before == snapshot.notes.len() {
+        return Err(RpcError::not_found("这条笔记不存在"));
+    }
+    commit_snapshot(state, user_id, &mut snapshot)?;
+    Ok(Value::Bool(true))
+}
+
+fn note_type(
+    state: &Arc<AppState>,
+    user_id: &str,
+    args: &Value,
+    command: &str,
+) -> Result<Value, RpcError> {
+    let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
+    let _guard = crate::vault::lock();
+    let (mut snapshot, uid) = note_for_id(state, user_id, id)?;
+    let index = snapshot
+        .notes
+        .iter()
+        .position(|n| n.uid == uid)
+        .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+    let from = if snapshot.notes[index].note_type.is_empty() {
+        "text".to_owned()
+    } else {
+        snapshot.notes[index].note_type.clone()
+    };
+    if command == "get_note_type" {
+        return Ok(Value::String(from));
+    }
+    let to = requested_kind(args)?;
+    snapshot.notes[index].note_type = to.clone();
+    snapshot.notes[index].updated_at = crate::vault::next_stamp(&snapshot.notes[index].updated_at);
+    commit_snapshot(state, user_id, &mut snapshot)?;
+    let note = snapshot.notes[index].clone();
+    Ok(json!({
+        "from": from,
+        "to": to,
+        "warnings": [],
+        "note": note_dto_from(state, user_id, &note),
+    }))
+}
+
+fn search_notes(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+    let query = arg_str(args, "query").unwrap_or("").to_lowercase();
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(1, 100) as usize)
+        .unwrap_or(50);
+    let _guard = crate::vault::lock();
+    let (snapshot, _) = crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let mut items = Vec::new();
+    for note in &snapshot.notes {
+        if items.len() >= limit {
+            break;
+        }
+        let (matched, snippet) = if note.title.to_lowercase().contains(&query) {
+            ("title", note.title.clone())
+        } else if note
+            .tags
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(&query))
+        {
+            ("tag", note.tags.join(", "))
+        } else {
+            match note.markdown.to_lowercase().find(&query) {
+                Some(position) => {
+                    let start = position.saturating_sub(30);
+                    let end = (position + query.len() + 30).min(note.markdown.len());
+                    let snippet = note
+                        .markdown
+                        .get(start..end)
+                        .unwrap_or_default()
+                        .replace('\n', " ");
+                    ("body", snippet)
+                }
+                None => continue,
+            }
+        };
+        let id = note_id_for(state, user_id, &note.uid)?;
+        items.push(json!({
+            "node_id": id,
+            "uid": note.uid,
+            "title": note.title,
+            "matched": matched,
+            "snippet": snippet,
+            "targets": [{ "snippet": snippet, "anchor": 0 }],
+            "rank": null,
+        }));
+    }
+    Ok(json!({
+        "items": items,
+        "has_more": false,
+        "next_cursor": null,
+        "mode": "substring",
+    }))
+}
+
+fn list_tags(state: &Arc<AppState>, user_id: &str) -> Result<Value, RpcError> {
+    let _guard = crate::vault::lock();
+    let (snapshot, _) = crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for note in &snapshot.notes {
+        for tag in &note.tags {
+            if !tag.trim().is_empty() {
+                *counts.entry(tag.clone()).or_default() += 1;
+            }
+        }
+    }
+    let rows: Vec<Value> = counts
+        .into_iter()
+        .map(|(path, count)| {
+            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+            let depth = path.matches('/').count();
+            json!({ "path": path, "name": name, "depth": depth, "color": null, "count": count })
+        })
+        .collect();
+    Ok(Value::Array(rows))
+}
+
+fn list_note_tags(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+    let id = arg_id(args, "noteId").ok_or_else(|| RpcError::invalid("noteId is required"))?;
+    let _guard = crate::vault::lock();
+    let (snapshot, uid) = note_for_id(state, user_id, id)?;
+    let tags = snapshot_note(&snapshot, &uid)
+        .map(|n| n.tags.clone())
+        .unwrap_or_default();
+    Ok(json!(tags))
+}
+
+fn assign_tag(
+    state: &Arc<AppState>,
+    user_id: &str,
+    args: &Value,
+    assign: bool,
+) -> Result<Value, RpcError> {
+    let id = arg_id(args, "noteId").ok_or_else(|| RpcError::invalid("noteId is required"))?;
+    let tag = arg_str(args, "tag").unwrap_or("").trim().to_string();
+    if tag.is_empty() {
+        return Err(RpcError::invalid("标签不能为空"));
+    }
+    let _guard = crate::vault::lock();
+    let (mut snapshot, uid) = note_for_id(state, user_id, id)?;
+    let index = snapshot
+        .notes
+        .iter()
+        .position(|n| n.uid == uid)
+        .ok_or_else(|| RpcError::not_found("这条笔记不存在"))?;
+    let changed = if assign {
+        if snapshot.notes[index].tags.iter().any(|t| t == &tag) {
+            false
+        } else {
+            snapshot.notes[index].tags.push(tag.clone());
+            true
+        }
+    } else {
+        let before = snapshot.notes[index].tags.len();
+        snapshot.notes[index].tags.retain(|t| t != &tag);
+        before != snapshot.notes[index].tags.len()
+    };
+    if changed {
+        snapshot.notes[index].updated_at = crate::vault::next_stamp(&snapshot.notes[index].updated_at);
+        commit_snapshot(state, user_id, &mut snapshot)?;
+    }
+    Ok(json!(snapshot.notes[index].tags))
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1636,7 +1773,58 @@ fn socket_json(value: Value) -> Message {
     Message::Text(value.to_string().into())
 }
 
+/// Resolve the presence room for a sync socket: a mapped `note-<id>` document
+/// joins the same `(account, snapshot note uid)` room as `/api/web/vault`
+/// sockets; anything unmapped falls back to a per-document room.
+fn presence_target(state: &AppState, scope: &SocketScope) -> (String, String) {
+    let doc_id = scope.doc_id.as_str();
+    let owner = match &scope.owner {
+        Some(owner) => Some(owner.clone()),
+        None => state.store.doc_owner(doc_id).ok().flatten(),
+    };
+    if let (Some(user_id), Some(note_id)) = (
+        owner,
+        doc_id
+            .strip_prefix("note-")
+            .and_then(|raw| raw.parse::<i64>().ok()),
+    ) {
+        if let Ok(Some(uid)) = state.store.vault_uid_for_id(&user_id, note_id) {
+            if let Ok((snapshot, _)) = crate::vault::read_snapshot(state, &user_id) {
+                if snapshot.notes.iter().any(|note| note.uid == uid) {
+                    let room = crate::presence::account_room(&user_id, &uid);
+                    return (room, uid);
+                }
+            }
+        }
+    }
+    (crate::presence::doc_room(doc_id), doc_id.to_string())
+}
+
+fn account_name(state: &AppState, user_id: &str) -> String {
+    state
+        .store
+        .get_user_by_id(user_id)
+        .ok()
+        .flatten()
+        .map(|user| user.email)
+        .filter(|email| !email.trim().is_empty())
+        .unwrap_or_else(|| user_id.to_string())
+}
+
 async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketScope) {
+    let (presence_room, presence_note_uid) = presence_target(&state, &scope);
+    // Account sockets always present under the account email; share guests use
+    // the sanitised name they send (default 「访客」).
+    let account_presence_name = scope
+        .owner
+        .as_ref()
+        .map(|owner| account_name(&state, owner));
+    let mut presence_events = state.presence.subscribe();
+    let presence_client_id = state.presence.next_client_id();
+    let mut presence = crate::presence::PresenceSession::new(
+        Arc::clone(&state.presence),
+        presence_client_id,
+    );
     let permission = match scope.live_permission(&state) {
         Ok(permission) => permission,
         Err(error) => {
@@ -1715,6 +1903,35 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                                     }
                                 }
                             }
+                            Some("presence") => {
+                                let input = crate::presence::parse_presence(&value);
+                                let name = match &account_presence_name {
+                                    Some(email) => email.clone(),
+                                    None => crate::presence::sanitize_name(
+                                        input.name.as_deref().unwrap_or(""),
+                                        "访客",
+                                    ),
+                                };
+                                let entered = presence.enter_room(presence_room.clone());
+                                let snapshot = state.presence.join(
+                                    &presence_room,
+                                    &presence_note_uid,
+                                    presence_client_id,
+                                    name,
+                                    input.cursor,
+                                    input.section,
+                                    crate::presence::now_ms(),
+                                );
+                                presence.mark_joined();
+                                if entered
+                                    && socket.send(socket_json(snapshot)).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some("presence-leave") => {
+                                presence.leave();
+                            }
                             Some("ping") => {
                                 let _ = socket.send(socket_json(json!({ "type": "pong" }))).await;
                             }
@@ -1746,6 +1963,20 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                         }
                     }
                     Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+            presence_event = presence_events.recv() => {
+                match presence_event {
+                    Ok(event) => {
+                        if event.origin != presence_client_id
+                            && presence.room() == Some(event.room.as_str())
+                            && socket.send(socket_json(event.payload)).await.is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => break,
                 }
@@ -1794,28 +2025,12 @@ mod tests {
     }
 
     #[test]
-    fn manifest_record_keeps_next_id_ahead() {
-        let mut manifest = VaultManifest::default();
-        manifest.record(7, "七".into(), 1, 2, "v1".into(), 1, body_hash("七"));
-        assert_eq!(manifest.next_id, 8);
-        manifest.record(7, "七改".into(), 1, 3, "v2".into(), 2, body_hash("七改"));
-        assert_eq!(manifest.notes.len(), 1);
-        assert_eq!(manifest.entry(7).unwrap().title, "七改");
-        assert_eq!(manifest.entry(7).unwrap().seq, 2);
-        assert!(manifest.remove(7));
-        assert!(manifest.notes.is_empty());
-    }
-
-    #[test]
-    fn versions_are_strictly_monotonic_even_without_clock_progress() {
-        // The old stamp was `iso_now_ms()`, so two saves inside one millisecond
-        // (or one second, for the second-precision `updated_at`) could be
-        // indistinguishable. The revision is what guarantees progress.
-        let mut manifest = VaultManifest::default();
-        manifest.record(3, "a".into(), 1, 1, version_for(1, 3), 1, body_hash("a"));
-        let first = manifest.entry(3).unwrap().version.clone();
-        manifest.record(3, "b".into(), 1, 1, version_for(2, 3), 2, body_hash("b"));
-        let second = manifest.entry(3).unwrap().version.clone();
-        assert_ne!(first, second);
+    fn vault_timestamps_roundtrip() {
+        assert_eq!(crate::vault::parse_iso_ms("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(
+            crate::vault::parse_iso_ms("2026-12-11T08:00:00.123Z"),
+            Some(1_796_976_000_123)
+        );
+        assert_eq!(crate::vault::parse_iso_ms("not-a-date"), None);
     }
 }

@@ -225,19 +225,39 @@ async fn login_lists_notes_and_saves_with_a_version_guard() {
 }
 
 #[tokio::test]
-async fn a_desktop_sync_document_appears_in_the_browser_catalogue() {
+async fn a_desktop_sync_write_reaches_a_snapshot_note_in_the_browser_catalogue() {
     let (app, state) = build();
     let account = register_and_login(&app).await;
 
+    // The account vault snapshot owns the catalogue; uploading it projects each
+    // note's Markdown onto its `note-<id>` document (note-1 here).
+    let auth = format!("Bearer {}", account.access);
+    let (status, _) = json_request(
+        &app,
+        "PUT",
+        "/api/vault/snapshot",
+        json!({
+            "version": 0,
+            "folders": [{ "uid": "f-default", "parent_uid": null, "title": "默认", "sort": 0, "created_at": "2026-03-01T00:00:00.000Z" }],
+            "notes": [{
+                "uid": "n-1", "parent_uid": "f-default", "title": "旧标题", "note_type": "text",
+                "sort": 0, "created_at": "2026-03-01T00:00:00.000Z", "updated_at": "2026-03-01T00:00:00.000Z",
+                "markdown": "# 旧标题
+
+旧内容"
+            }]
+        }),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
     // A desktop client writes the same document the native sync path uses,
-    // addressed by the shared `note-<id>` rule.
-    let mut registry = DocRegistry::new();
-    registry.create_with_client_id("note-7", 21);
-    let update = registry
-        .append_text("note-7", "# 桌面端写的笔记\n\n内容")
-        .unwrap();
+    // addressed by the shared `note-<id>` rule for that mapped note.
     state
-        .apply_update_as(Some(&account.user_id), "note-7", &update)
+        .set_doc_text_as(Some(&account.user_id), "note-1", "# 桌面端写的笔记
+
+内容")
         .unwrap();
 
     let listed = rpc_ok(
@@ -248,18 +268,45 @@ async fn a_desktop_sync_document_appears_in_the_browser_catalogue() {
     )
     .await;
     let notes = listed["notes"].as_array().unwrap();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0]["id"], 7);
+    assert_eq!(notes.len(), 1, "no duplicate note is created: {listed}");
+    assert_eq!(notes[0]["id"], 1);
     assert_eq!(notes[0]["title"], "桌面端写的笔记");
 
     let opened = rpc_ok(
         &app,
         &account,
         "get_note",
-        json!({ "dbPath": "vault", "id": 7 }),
+        json!({ "dbPath": "vault", "id": 1 }),
     )
     .await;
-    assert_eq!(opened["blocks"][0]["content"], "# 桌面端写的笔记\n\n内容");
+    assert_eq!(opened["blocks"][0]["content"], "# 桌面端写的笔记
+
+内容");
+
+    // An unmapped `note-<id>` write from another device is ignored: it must not
+    // grow the vault with a duplicate note.
+    let mut stray = DocRegistry::new();
+    stray.create_with_client_id("note-7", 22);
+    let stray_update = stray
+        .append_text("note-7", "# 游离笔记
+
+不属于快照")
+        .unwrap();
+    state
+        .apply_update_as(Some(&account.user_id), "note-7", &stray_update)
+        .unwrap();
+    let listed = rpc_ok(
+        &app,
+        &account,
+        "list_notes",
+        json!({ "dbPath": "vault", "page": { "sort": "updated", "desc": true, "limit": 50 } }),
+    )
+    .await;
+    assert_eq!(
+        listed["notes"].as_array().unwrap().len(),
+        1,
+        "unknown desktop docs must not create notes: {listed}"
+    );
 }
 
 #[tokio::test]

@@ -102,8 +102,26 @@ export {
 export {
   CollabSession,
   type CollabRoomConfig,
+  type CollabRoomTransport,
+  type CollabRoomTransportFactory,
+  type CollabRoomTransportHooks,
   type CollabSnapshot,
 } from './collabSession';
+
+export {
+  PresenceSession,
+  PRESENCE_HEARTBEAT_MS_JSON,
+  PRESENCE_PRUNE_INTERVAL_MS,
+  PRESENCE_RECONNECT_BASE_MS,
+  PRESENCE_RECONNECT_MAX_MS,
+  PRESENCE_RECONNECT_STEP_MS,
+  PRESENCE_SEND_GAP_MS,
+  createPresenceSession,
+  encodeWireCursor,
+  parseCursor,
+  presenceSocketUrl,
+  type PresenceSessionOptions,
+} from './presenceClient';
 
 
 export { default as CommentThreads } from './CommentThreads';

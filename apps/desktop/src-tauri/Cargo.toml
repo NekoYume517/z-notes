@@ -49,6 +49,11 @@ znotes-core = { path = "../../../crates/znotes-core" }
 # it over a WebSocket; `yrs` is used directly to reconcile a saved note body
 # into an incremental CRDT update.
 znotes-sync = { path = "../../../crates/znotes-sync" }
+# Local content fingerprint for whole-vault sync change detection (already in
+# the lockfile through znotes-core, so no new crate is fetched).
+blake3 = "1"
+# Direct SQLite access for the whole-vault snapshot export / apply path.
+rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 yrs = "0.28"
 tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 tokio-tungstenite = "0.28"

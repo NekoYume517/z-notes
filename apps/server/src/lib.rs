@@ -29,8 +29,10 @@ pub mod archive;
 pub mod auth;
 pub mod collab;
 pub mod device;
+pub mod presence;
 pub mod share;
 pub mod store;
+pub mod vault;
 pub mod web;
 pub mod ws;
 
@@ -166,6 +168,14 @@ pub struct DocChanged {
     pub doc_id: String,
 }
 
+/// An account's vault snapshot changed. Every open `/api/web/vault` socket
+/// subscribed to this broadcast re-reads the snapshot and pushes it.
+#[derive(Debug, Clone)]
+pub struct VaultChanged {
+    pub user_id: String,
+    pub version: i64,
+}
+
 /// Shared server state.
 pub struct AppState {
     pub store: Arc<Store>,
@@ -186,6 +196,12 @@ pub struct AppState {
     /// Every accepted document write, regardless of transport (N70). Browser
     /// sync sockets fan this out to open tabs.
     pub doc_events: broadcast::Sender<DocChanged>,
+    /// Every accepted vault snapshot write. `/api/web/vault` sockets fan this
+    /// out to the account's other devices/tabs.
+    pub vault_events: broadcast::Sender<VaultChanged>,
+    /// Ephemeral online cursors / selections (never persisted), shared by the
+    /// `/api/web/vault` and `/api/web/sync` JSON sockets.
+    pub presence: Arc<presence::PresenceHub>,
     /// Built browser client (`apps/web/dist`), served at the server root.
     /// `None` disables static serving; tests drive the router without it.
     /// Behind a mutex because [`serve`] fills it from [`Config`] after
@@ -206,6 +222,7 @@ impl fmt::Debug for AppState {
 impl AppState {
     pub fn new(store: Arc<Store>, admin_token: Option<String>, max_message_bytes: usize) -> Self {
         let (doc_events, _) = broadcast::channel(256);
+        let (vault_events, _) = broadcast::channel(256);
         Self {
             store,
             docs: Mutex::new(DocRegistry::new()),
@@ -220,6 +237,8 @@ impl AppState {
             ),
             trust_forwarded_headers: false,
             doc_events,
+            vault_events,
+            presence: Arc::new(presence::PresenceHub::new()),
             web_dir: Mutex::new(None),
         }
     }
@@ -422,7 +441,7 @@ impl AppState {
     }
 
     /// Post-write hooks shared by every transport: tell browser sockets and
-    /// keep the browser vault catalogue in step with `note-<id>` documents.
+    /// keep the account vault snapshot in step with `note-<id>` documents.
     fn after_doc_write(&self, owner: Option<&str>, doc_id: &str) {
         let _ = self.doc_events.send(DocChanged {
             doc_id: doc_id.to_string(),
@@ -437,7 +456,7 @@ impl AppState {
             };
             if let Some(owner) = owner {
                 if let Ok(text) = self.doc_text_as(Some(&owner), doc_id) {
-                    web::maintain_manifest_entry(self, &owner, note_id, &text);
+                    vault::maintain_from_doc_write(self, &owner, note_id, &text);
                 }
             }
         }
@@ -529,7 +548,7 @@ async fn desktop_cors(request: axum::extract::Request, next: axum::middleware::N
         let headers = response.headers_mut();
         headers.insert("access-control-allow-origin", origin);
         headers.append("vary", axum::http::HeaderValue::from_static("Origin"));
-        headers.insert("access-control-allow-methods", axum::http::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"));
+        headers.insert("access-control-allow-methods", axum::http::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"));
         headers.insert("access-control-allow-headers", axum::http::HeaderValue::from_static("authorization, content-type"));
     }
     response
@@ -540,6 +559,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     // Start the presence TTL sweeper for the collaboration rooms; outside a
     // Tokio runtime this is a no-op.
     collab::spawn_presence_sweeper(Arc::clone(&state.collab_hub));
+    // Drop stale online cursors (TTL) and announce their leave.
+    presence::spawn_sweeper(Arc::clone(&state.presence));
     let upload_limit = axum::extract::DefaultBodyLimit::max(archive::MAX_UPLOAD_BYTES);
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -574,6 +595,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/web/share", get(web::share_json))
         .route("/api/web/share/update", post(web::share_update))
         .route("/api/web/sync", get(web::sync_route))
+        // Account-level whole-vault snapshots (plaintext JSON) and their
+        // realtime socket.
+        .route(
+            "/api/vault",
+            get(vault::get_vault).layer(upload_limit),
+        )
+        .route(
+            "/api/vault/snapshot",
+            get(vault::get_snapshot)
+                .put(vault::put_snapshot)
+                .layer(upload_limit),
+        )
+        .route(
+            "/api/vault/merge",
+            post(vault::merge_snapshot).layer(upload_limit),
+        )
+        .route("/api/web/vault", get(vault::vault_ws_route))
         .route("/share", get(web::share_page))
         // Encrypted whole-vault snapshots (N69). Raw envelope bytes in, raw
         // envelope bytes out; the server never has the key.
