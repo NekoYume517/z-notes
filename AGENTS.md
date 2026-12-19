@@ -593,6 +593,49 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 
 隔离环境（全新库、独立端口 28788、新 debug server 与新 exe；1200×800；桌面 WebView2 + 无头 Edge 网页登录同账号 alice@example.com，同开「欢迎使用 Z-Notes」），第一组 **20/20 通过**：① 网页端独自编辑无冲突横幅、「已保存」、桌面实时可见；② 桌面端独自编辑无横幅、「已保存」、网页可见；③ 两端几乎同时在不同段落输入 → 2.5 秒后两端一致且同时含两处改动、均无横幅、1.2 秒后均「已保存」；④ 同一段落同时输入 → 两端无横幅且收敛一致（较新一侧保留，两端长度相同 342）；⑤ 时序：桌面段末键入「【时序】」，网页端每 8ms 采样——文字 65ms 出现，远端光标 229ms 才到新位置（先文字后光标）；⑥ 快速连打 10 个汉字（间隔 25ms）→ 两端保留全部、无横幅；⑦ 断网再恢复（停隔离服务器 → 桌面输入 → 本地自动保存「已保存」无横幅 → 重启同一数据库服务器）→ 桌面保留编辑、网页重连后收到、两端均无横幅、桌面「已保存」；全过程控制台/运行时错误 0、无冲突横幅。
 
+## 1.48 历史版本回滚、块级修改者与历史权限（2026-12-20）
+
+本轮为已登录账号新增「笔记历史」：服务端记录每篇笔记的正文版本与按块归属的修改者（账号 + 设备 + 时间），编辑器详情栏新增第 5 个页签「历史」可查看版本时间线、只读预览、回滚到任意历史版本，并查看当前正文各块由谁在何时修改。历史与回滚只对账号开放，分享链接匿名访客不可用；旧快照与旧笔记保持兼容。
+
+### 服务端（`apps/server/src/history.rs`、`store.rs` 迁移 7、`vault.rs`、`web.rs`、`lib.rs`）
+
+- **迁移 7（`SCHEMA_VERSION` 6→7）**：新表 `note_versions(id TEXT PK, user_id, note_uid, markdown, author, device, created_at INTEGER)` + 索引 `(user_id, note_uid, created_at DESC)`；Store 方法 `insert_note_version / update_note_version / latest_note_version / list_note_versions / get_note_version / prune_note_versions`；版本 id 形如 `v-<毫秒>-<4位十六进制>`；每篇笔记保留最新 **50** 个版本（`prune_note_versions`）。
+- **块划分与归属**：`markdown_blocks`（按空行分块、跟踪 ```/~~~ 围栏，围栏内空行不切块）、`block_hash`（trim 后 SHA-256 前 16 位十六进制）、`update_attribution(old_markdown, old_attr, new_markdown, author, device, now)`（未变块沿用旧归属、新/变更块记为当前作者、只保留当前存在的块）；`VaultNote` 新增 `attribution: Map<hash, {author, device, updated_at}>`（空时不序列化，旧快照兼容）；`author` 为账号邮箱、`device` 复用 presence 设备标签（如 `DESKTOP-ALICE · Z-Notes · Windows` / `浏览器`）。在 `note-text`、RPC `write_note`、整库保存（PUT / merge / WS save）、回滚所有正文变更路径上更新归属并记录版本。
+- **版本合并**：同一作者 + 同一设备 + 距最新版本 ≤ **120 秒**合并进最新一条（同 id 更新 markdown/created_at）；**首次记录的基线版本（该笔记只有 1 条版本时）永不覆盖**，首次上传后 120 秒内的首次编辑也新增版本，确保能回滚到最初内容；回滚（`record_version_forced`）总是插入新版本不合并。
+- **接口**（均只接受账号 Bearer 令牌，按账号隔离；跨账号/未知笔记 404 `not_found`「这条笔记不存在」，无令牌/分享令牌 401）：
+  - `GET /api/vault/notes/{note_uid}/history` → `{ versions: [{id, created_at, author, device, chars, preview, current}], attribution: [{hash, preview, author, device, updated_at}] }`；versions 新→旧、`current` 指向与当前正文一致的最新版本；preview 折叠连续空白为单空格（版本前 120 字、块前 80 字）；attribution 按当前正文块顺序；无版本的老笔记即时补一条（作者=请求者）。
+  - `GET /api/vault/notes/{note_uid}/versions/{version_id}` → `{id, created_at, author, device, markdown}`。
+  - `POST /api/vault/notes/{note_uid}/rollback` body `{version_id}` → `{version, updated_at, markdown, title}`：锁内恢复正文、推进 `updated_at`、标题保持当前、归属 diff（未变块保留 / 变更块记回滚者）、快照版本 +1、只投影该笔记 `note-<id>` 文档（分享页 `/api/web/sync` 收到 `update`）、强制插入一条新版本（作者=回滚者）、经 `note-text` 广播给该账号全部 vault 连接（`origin_socket_id = u64::MAX`，含发起者）。
+
+### 桌面端 Rust（`apps/desktop/src-tauri/src/commands/history.rs`、`bindings.rs`）
+
+- 三个异步 Tauri 命令 `note_history_list(note_uid)` / `note_history_read(note_uid, version_id)` / `note_history_rollback(note_uid, version_id)`（参数校验 `[A-Za-z0-9._-]`，401 清会话，404 透传中文消息）；DTO `NoteHistoryDto / NoteVersionSummaryDto / BlockAttributionDto / NoteVersionDetailDto / NoteHistoryRollbackDto`；`export_bindings` 重新生成 `bindings.ts`（`commands.noteHistoryList/Read/Rollback`）。桌面 Rust 单测 +4。
+
+### 网页端（`apps/web/src/lib/history.ts`、`bridge.ts`）
+
+- `createHistoryApi` 用 Bearer 调 REST（401 单飞刷新重试一次、刷新被拒清会话并发 `znotes:session-lost`、网络失败 `network_error`）；`bridge.ts` 新增 `note_history_list`、`note_history_read`、`note_history_rollback` 三个 invoke case（读 `params.noteUid`/`params.versionId`，回退 snake_case）；新增 `history.test.ts` 8 例。
+
+### 共享前端界面（`features/history/*`、`workspaceModel.ts`、`WorkspaceEditorPane.tsx`、`AppShell.tsx`）
+
+- `DETAIL_TABS` 增加第 5 个页签 `{ id: 'history', label: '历史' }`（顺序 大纲 / 反链 / 标签 / 属性 / 历史）。
+- `HistoryPanel.tsx`（`section.history-panel[aria-label="笔记历史"]`）：顶栏「历史版本」+ 刷新按钮；版本记录时间线（`.history-version-item[role=option][data-version-id]`，显示本地时间、作者、设备 title、预览、`当前` 徽章，新→旧）；选中加载只读 `<pre>` 预览（`readVersion`，请求竞态丢弃过期结果）；「回滚到此版本」点击出现内联确认条（文案「回滚到这一版本？当前内容会自动保留为新版本，之后可以再回滚回来。」按钮「取消」/「确认回滚」），确认后调用回滚、成功 `showToast('已回滚到所选版本','success')` 并刷新列表与详情、取消不调用；失败行内错误保留选中；「各段修改者」区按当前块顺序显示 preview / author / device / time，空态「暂无修改记录」；加载中「正在读取历史版本…」、空列表「这篇笔记还没有历史版本」、失败/离线 `role=alert` +「重试」（实测离线文案「无法连接服务器（host），请检查网络与服务器地址」）；延迟动态加载（`ensureHistoryPanel`/`HistoryPanelComponent`），`onHistoryRolledBack` → `handleVaultSyncChanged('rollback')` 主动刷新当前笔记（另有服务端 `note-text` 广播兜底）；`historyApi.ts` 解包 `{status:'ok'|'error'}` 并转中文错误。
+- 测试：`HistoryPanel.dom.test.ts` 10 例；`shell.test.ts` / `shell.dom.test.ts` 更新五页签与历史接线契约。
+
+### 产品规则
+
+- 历史 / 回滚仅限已登录账号（分享链接匿名访客无侧边栏、调接口 401/404）；离线显示错误与重试。
+- 每篇保留最近 50 个版本；同一人 120 秒内连续编辑合并为一个版本，基线版本永不覆盖。
+- 回滚生成新版本、可逆，并实时同步其它设备与分享页。
+
+### 测试计数与交付
+
+- 前端全量 **231 个测试文件 / 3316 个用例**，`tsc --noEmit` 通过；网页端 **7 文件 / 74 用例**，首屏 **85.63 KB gzip**（≤150 KB）；服务端 **146 项**（lib 70、vault 20、web 13、auth 13、collab 10、history 10、presence 5、archive 3、devices 2）；桌面 Rust **103 通过（2 ignored）**；核心 lib **83**；各 clippy 零告警。
+- exe：`D:\code\z-notes\target\release\znotes-desktop.exe` **8,432,640 字节（2026-12-20 02:56 构建）**；网页构建 02:49；debug server 03:05。用户开发库 `znotes-v091.sqlite` 已迁移到 schema 7（迁移前备份 `znotes-v091-before-history.sqlite`）。
+
+### 真实应用验证摘要（详见 `docs/DESIGN.md` 验收记录）
+
+隔离环境（全新库、独立端口 28789、新 debug server 与新 exe；1200×800；桌面 WebView2 + 无头 Edge 网页登录同账号 alice@example.com，同开「欢迎使用 Z-Notes」），第一组 **13/13 通过**：① 桌面在段末输入「【桌面A】」、网页在另一段输入「【网页B】」→ 云端正文同时含两处、归属 8 个块含桌面设备与 `浏览器` 两种设备、alice@example.com；② 桌面详情栏打开「历史」页签（`…` 菜单 → 展开详情栏 → 历史）列出 3 个版本（原始基线 + 桌面编辑 + 网页编辑），显示时间、alice@example.com、设备、预览与「当前」徽章，各段修改者列出桌面/浏览器设备；③ 选中最旧基线版本：预览 350 字且不含新编辑；点击「回滚到此版本」出现确认条（含「当前内容会自动保留为新版本，之后可以再回滚回来。」），确认后桌面编辑器与网页编辑器都回滚为原始正文，列表 3→4 条新当前版本（作者=桌面设备）；④ 选中第 2 条（含两处编辑）预览确认含两处 → 回滚 → 两端都恢复含两处编辑的正文（回滚可逆）；⑤ 网页登录端工作区同样打开「历史」页签（5 个版本、8 条修改者）；⑥ 权限与极端：另一账号 bob 访问 alice 笔记的 history/version/rollback 全部 404、未带令牌 401、未知版本对他人 404；停掉隔离服务器后点历史面板刷新显示「无法连接服务器（127.0.0.1:28789），请检查网络与服务器地址」+「重试」，重启服务器后点重试版本列表恢复（第二组 **8/8 通过**）。验证过程中发现并修复「首次上传的基线版本被 120 秒内同人首次编辑合并覆盖」缺陷（修复后重跑 13/13 与 8/8 全通过）。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

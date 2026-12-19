@@ -79,7 +79,9 @@ export interface WorkspaceEditorPaneProps {
   BacklinksPanelComponent: typeof import('../links/BacklinksPanel').default | null;
   TagsPanelComponent: typeof import('../tags/TagsPanel').default | null;
   MetadataPanelComponent: typeof import('../metadata/MetadataPanel').default | null;
+  HistoryPanelComponent: typeof import('../history/HistoryPanel').default | null;
   onRenameTitle?: (title: string) => Promise<boolean | void> | boolean | void;
+  onHistoryRolledBack?: () => void;
   WordCountComponent: typeof import('../editor/outline/WordCount').default | null;
   EditorComponent: EditorHostModule['Editor'] | null;
   sourceMode: ReactNode;
@@ -161,7 +163,9 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     BacklinksPanelComponent,
     TagsPanelComponent,
     MetadataPanelComponent,
+    HistoryPanelComponent,
     onRenameTitle,
+    onHistoryRolledBack,
     WordCountComponent,
     EditorComponent,
     sourceMode,
@@ -431,13 +435,21 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                         onSetCreatedAt={(iso) => notes.setCreatedAt(activeNote.node.id, iso)}
                       />
                     )
-                  : TagsPanelComponent && (
-                      <TagsPanelComponent
-                        dbPath={dbPath}
-                        noteId={activeNote.node.id}
-                        onfilter={handleTagFilter}
-                      />
-                    ))}
+                  : detailTab === 'history'
+                    ? HistoryPanelComponent && (
+                        <HistoryPanelComponent
+                          key={activeNote.node.id}
+                          noteUid={activeNote.node.uid}
+                          onRolledBack={onHistoryRolledBack}
+                        />
+                      )
+                    : TagsPanelComponent && (
+                        <TagsPanelComponent
+                          dbPath={dbPath}
+                          noteId={activeNote.node.id}
+                          onfilter={handleTagFilter}
+                        />
+                      ))}
         </div>
         {WordCountComponent && (
           <div className="editor-count">

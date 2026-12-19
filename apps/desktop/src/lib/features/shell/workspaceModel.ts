@@ -51,13 +51,14 @@ export type EditorHostModule = typeof import('../editor/host');
 // (the lazy-entry tests treat even a type import as a coupling).
 export type OutlineItem = ReturnType<EditorHostModule['outlineOf']>[number];
 export type WordCount = ReturnType<EditorHostModule['countDocument']>;
-export type DetailTab = 'outline' | 'backlinks' | 'tags' | 'metadata';
+export type DetailTab = 'outline' | 'backlinks' | 'tags' | 'metadata' | 'history';
 export const DETAIL_STORAGE_KEY = 'znotes.layout.detail';
 export const DETAIL_TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
   { id: 'outline', label: '大纲' },
   { id: 'backlinks', label: '反链' },
   { id: 'tags', label: '标签' },
   { id: 'metadata', label: '属性' },
+  { id: 'history', label: '历史' },
 ];
 
 export interface DetailPreference {

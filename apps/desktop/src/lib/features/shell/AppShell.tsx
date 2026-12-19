@@ -169,6 +169,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   let BacklinksPanelComponent: typeof import('../links/BacklinksPanel').default | null = null;
   let TagsPanelComponent: typeof import('../tags/TagsPanel').default | null = null;
   let MetadataPanelComponent: typeof import('../metadata/MetadataPanel').default | null = null;
+  let HistoryPanelComponent: typeof import('../history/HistoryPanel').default | null = null;
   let editorRef: EditorHandle | null = null;
   const bindEditor = (ref: EditorHandle | null) => {
     editorRef = ref;
@@ -395,6 +396,17 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
   }
 
+  async function ensureHistoryPanel(): Promise<void> {
+    if (HistoryPanelComponent) return;
+    try {
+      const module = await import('../history/HistoryPanel');
+      HistoryPanelComponent = module.default;
+    } catch (error) {
+      reportLoadError(`历史版本面板加载失败：${errorMessage(error)}`);
+    }
+    publish();
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Detail drawer (N75)                                                     */
   /* ---------------------------------------------------------------------- */  /* ---------------------------------------------------------------------- */
@@ -409,6 +421,8 @@ function createWorkspace(shellId: string, publish: () => void) {
       void ensureBacklinksPanel();
     } else if (detailTab === 'metadata') {
       void ensureMetadataPanel();
+    } else if (detailTab === 'history') {
+      void ensureHistoryPanel();
     } else {
       void ensureTagsPanel();
     }
@@ -445,6 +459,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (detailTab === 'backlinks') void ensureBacklinksPanel();
     else if (detailTab === 'tags') void ensureTagsPanel();
     else if (detailTab === 'metadata') void ensureMetadataPanel();
+    else if (detailTab === 'history') void ensureHistoryPanel();
     else void ensureEditorPanels();
   }
 
@@ -2311,6 +2326,11 @@ function createWorkspace(shellId: string, publish: () => void) {
     }
   }
 
+  /** A version was restored from the history panel: refresh the open note. */
+  function handleHistoryRolledBack(): void {
+    void handleVaultSyncChanged('rollback');
+  }
+
   function closeTransferDialog(): void {
     transferDialog = null;
     publish();
@@ -3076,7 +3096,9 @@ function createWorkspace(shellId: string, publish: () => void) {
                     BacklinksPanelComponent={BacklinksPanelComponent}
                     TagsPanelComponent={TagsPanelComponent}
                     MetadataPanelComponent={MetadataPanelComponent}
+                    HistoryPanelComponent={HistoryPanelComponent}
                     onRenameTitle={renameActiveNoteTitle}
+                    onHistoryRolledBack={handleHistoryRolledBack}
                     WordCountComponent={WordCountComponent}
                     EditorComponent={EditorComponent}
                     sourceMode={sourceMode}

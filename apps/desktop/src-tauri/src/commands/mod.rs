@@ -10,6 +10,7 @@ pub mod capture;
 pub mod collab;
 pub mod devices;
 pub mod export;
+pub mod history;
 pub mod links;
 pub mod list;
 pub mod notetype;

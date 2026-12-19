@@ -1304,7 +1304,7 @@ describe('AppShell N43 rework contracts', () => {
  * ---------------------------------------------------------------------- */
 
 describe('AppShell detail sidebar (N75)', () => {
-  it('renders a collapsible token-sized aside with four tabs', () => {
+  it('renders a collapsible token-sized aside with five tabs', () => {
     expect(APP_SHELL_SOURCE).toContain('className="editor-aside"');
     expect(APP_SHELL_SOURCE).toContain('aria-label="详情栏"');
     expect(cssRuleBody(APP_SHELL_SOURCE, /\.editor-aside\s/)).toContain('flex: 0 0 var(--detail-width)');
@@ -1317,6 +1317,7 @@ describe('AppShell detail sidebar (N75)', () => {
       "{ id: 'backlinks', label: '反链' }",
       "{ id: 'tags', label: '标签' }",
       "{ id: 'metadata', label: '属性' }",
+      "{ id: 'history', label: '历史' }",
     ]) {
       expect(APP_SHELL_SOURCE).toContain(tab);
     }
@@ -1335,6 +1336,9 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain('title={activeNote.node.title}');
     expect(APP_SHELL_SOURCE).toContain('onRenameTitle={onRenameTitle}');
     expect(APP_SHELL_SOURCE).toContain('notes.setCreatedAt(activeNote.node.id, iso)');
+    expect(APP_SHELL_SOURCE).toContain('<HistoryPanelComponent');
+    expect(APP_SHELL_SOURCE).toContain('noteUid={activeNote.node.uid}');
+    expect(APP_SHELL_SOURCE).toContain('onRolledBack={onHistoryRolledBack}');
     // The cross-filter result is surfaced even while another tab is active.
     expect(APP_SHELL_SOURCE).toContain('function handleTagFilter(ids: number[], active = false)');
     expect(APP_SHELL_SOURCE).toContain("aria-label={tagFilterIds.length + ' 条匹配'}");
@@ -1378,12 +1382,28 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain("await import('../links/BacklinksPanel')");
     expect(APP_SHELL_SOURCE).toContain("await import('../tags/TagsPanel')");
     expect(APP_SHELL_SOURCE).toContain("await import('../metadata/MetadataPanel')");
+    expect(APP_SHELL_SOURCE).toContain("await import('../history/HistoryPanel')");
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/links\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/tags\//);
     expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/metadata\//);
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/history\//);
     // The retired mind-map and whiteboard views are not imported at all.
     expect(APP_SHELL_SOURCE).not.toContain("'../mindmap/");
     expect(APP_SHELL_SOURCE).not.toContain("'../whiteboard/");
+  });
+
+  it('wires the history tab to a lazy-loaded panel and refreshes after rollback', () => {
+    expect(APP_SHELL_SOURCE).toContain('async function ensureHistoryPanel()');
+    expect(APP_SHELL_SOURCE).toContain("detailTab === 'history'");
+    expect(APP_SHELL_SOURCE).toContain('void ensureHistoryPanel();');
+    expect(APP_SHELL_SOURCE).toContain('HistoryPanelComponent={HistoryPanelComponent}');
+    expect(APP_SHELL_SOURCE).toContain('onHistoryRolledBack={handleHistoryRolledBack}');
+    expect(APP_SHELL_SOURCE).toContain('function handleHistoryRolledBack()');
+    expect(APP_SHELL_SOURCE).toContain("handleVaultSyncChanged('rollback')");
+    const historySnippet = APP_SHELL_SOURCE.split('<HistoryPanelComponent')[1].split('/>')[0];
+    expect(historySnippet).toContain('key={activeNote.node.id}');
+    expect(historySnippet).toContain('noteUid={activeNote.node.uid}');
+    expect(historySnippet).toContain('onRolledBack={onHistoryRolledBack}');
   });
 });
 

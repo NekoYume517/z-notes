@@ -348,6 +348,7 @@ async fn dispatch(
     args: &Value,
 ) -> Result<Value, RpcError> {
     let user_id = context.user_id.as_str();
+    let actor = crate::history::actor_for_context(state, context);
     match command {
         /* ---------------------------- vault / app ---------------------------- */
         "open_vault" => Ok(json!({
@@ -442,27 +443,37 @@ async fn dispatch(
                 arg_id(args, "noteId").ok_or_else(|| RpcError::invalid("noteId is required"))?;
             let content = arg_str(args, "content").unwrap_or("");
             let expected = arg_str(args, "expectedMtime");
-            write_note_value(state, user_id, note_id, content, expected)
+            write_note_value(state, &actor, user_id, note_id, content, expected)
         }
         "save_note" => {
             let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
             let markdown = blocks_to_markdown(args.get("blocks"));
-            write_note_value(state, user_id, id, &markdown, None)?;
+            write_note_value(state, &actor, user_id, id, &markdown, None)?;
             Ok(note_dto(state, user_id, id).ok_or_else(|| RpcError::not_found("这条笔记不存在"))?)
         }
-        "update_note_title" => update_note_title(state, user_id, args),
-        "create_note" | "create_node" => create_note(state, user_id, args, command),
-        "rename_node" | "move_node" | "reorder_node" => node_mutation(state, user_id, args, command),
-        "delete_node" | "trash_node" => delete_node(state, user_id, args),
+        "update_note_title" => update_note_title(state, &actor, user_id, args),
+        "create_note" | "create_node" => create_note(state, &actor, user_id, args, command),
+        "rename_node" | "move_node" | "reorder_node" => {
+            node_mutation(state, &actor, user_id, args, command)
+        }
+        "delete_node" | "trash_node" => delete_node(state, &actor, user_id, args),
         "note_directory" => Ok(Value::String("notes".to_string())),
-        "get_note_type" | "set_note_type" => note_type(state, user_id, args, command),
+        "get_note_type" | "set_note_type" => note_type(state, &actor, user_id, args, command),
         "capture_note" => {
             let text = arg_str(args, "text").unwrap_or("");
-            create_note_with_body(state, user_id, title_from_markdown(text), text, "text", None)
+            create_note_with_body(
+                state,
+                &actor,
+                user_id,
+                title_from_markdown(text),
+                text,
+                "text",
+                None,
+            )
         }
         "open_daily_note" => {
             let title = format!("日记 {}", arg_str(args, "date").unwrap_or(""));
-            let value = create_note_with_body(state, user_id, title, "", "text", None)?;
+            let value = create_note_with_body(state, &actor, user_id, title, "", "text", None)?;
             value
                 .get("node")
                 .and_then(|node| node.get("id"))
@@ -517,8 +528,8 @@ async fn dispatch(
         /* --------------------- tags and other read paths -------------------- */
         "list_tags" => list_tags(state, user_id),
         "list_note_tags" => list_note_tags(state, user_id, args),
-        "assign_tag" => assign_tag(state, user_id, args, true),
-        "unassign_tag" => assign_tag(state, user_id, args, false),
+        "assign_tag" => assign_tag(state, &actor, user_id, args, true),
+        "unassign_tag" => assign_tag(state, &actor, user_id, args, false),
         "list_links"
         | "list_backlinks"
         | "list_unresolved_links"
@@ -597,12 +608,22 @@ fn folder_id_for(state: &AppState, user_id: &str, uid: &str) -> Result<i64, RpcE
 }
 
 /// Persist a snapshot mutation made through the RPC and broadcast it.
+/// Attribution and history versions are refreshed by `save_locked_by` using
+/// the acting request identity.
 fn commit_snapshot(
     state: &AppState,
+    actor: &crate::history::Actor,
     user_id: &str,
     snapshot: &mut VaultSnapshot,
 ) -> Result<i64, RpcError> {
-    crate::vault::save_locked(state, user_id, snapshot).map_err(RpcError::internal)
+    crate::vault::save_locked_by(
+        state,
+        user_id,
+        snapshot,
+        Some(&actor.author),
+        Some(&actor.device),
+    )
+    .map_err(RpcError::internal)
 }
 
 fn node_view_from_folder(state: &AppState, user_id: &str, folder: &VaultFolder) -> Result<Value, RpcError> {
@@ -911,6 +932,7 @@ fn get_note(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value,
 /// existing shares keep seeing the same content.
 fn write_note_value(
     state: &Arc<AppState>,
+    actor: &crate::history::Actor,
     user_id: &str,
     note_id: u64,
     content: &str,
@@ -948,7 +970,7 @@ fn write_note_value(
             snapshot.notes[index].markdown = content.to_string();
             snapshot.notes[index].title = title_from_markdown(content);
             snapshot.notes[index].updated_at = crate::vault::next_stamp(&current);
-            commit_snapshot(state, user_id, &mut snapshot)?;
+            commit_snapshot(state, actor, user_id, &mut snapshot)?;
         }
         new_version = snapshot.notes[index].updated_at.clone();
         let _ = state.store.resolve_vault_node_id(user_id, &uid, false);
@@ -973,7 +995,12 @@ fn project_note_doc(state: &Arc<AppState>, user_id: &str, note_id: u64, content:
     let _ = state.set_doc_text_as(Some(user_id), &doc_id, content);
 }
 
-fn update_note_title(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+fn update_note_title(
+    state: &Arc<AppState>,
+    actor: &crate::history::Actor,
+    user_id: &str,
+    args: &Value,
+) -> Result<Value, RpcError> {
     let id = arg_id(args, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
     let title = arg_str(args, "title").unwrap_or("无标题笔记").trim().to_string();
     let dto;
@@ -989,7 +1016,7 @@ fn update_note_title(state: &Arc<AppState>, user_id: &str, args: &Value) -> Resu
         if snapshot.notes[index].title != title {
             snapshot.notes[index].title = title;
             snapshot.notes[index].updated_at = crate::vault::next_stamp(&current);
-            commit_snapshot(state, user_id, &mut snapshot)?;
+            commit_snapshot(state, actor, user_id, &mut snapshot)?;
         }
         dto = note_dto_from(state, user_id, &snapshot.notes[index]);
     }
@@ -1056,6 +1083,7 @@ fn parent_arg(args: &Value, key: &str) -> Result<Option<i64>, RpcError> {
 
 fn create_note(
     state: &Arc<AppState>,
+    actor: &crate::history::Actor,
     user_id: &str,
     args: &Value,
     command: &str,
@@ -1103,14 +1131,21 @@ fn create_note(
                 created_at: iso_now_ms(),
             };
             snapshot.folders.push(folder.clone());
-            commit_snapshot(state, user_id, &mut snapshot)?;
+            commit_snapshot(state, actor, user_id, &mut snapshot)?;
             view = node_view_from_folder(state, user_id, &folder)?;
         }
         return Ok(view);
     }
     let content = arg_str(args, "content").unwrap_or("");
-    let value =
-        create_note_with_body(state, user_id, title, content, &requested_kind(args)?, parent_id)?;
+    let value = create_note_with_body(
+        state,
+        actor,
+        user_id,
+        title,
+        content,
+        &requested_kind(args)?,
+        parent_id,
+    )?;
     if command == "create_node" {
         Ok(value["node"].clone())
     } else {
@@ -1133,6 +1168,7 @@ fn random_bytes(len: usize) -> Vec<u8> {
 /// `note-<id>` document.
 fn create_note_with_body(
     state: &Arc<AppState>,
+    actor: &crate::history::Actor,
     user_id: &str,
     title: String,
     content: &str,
@@ -1179,9 +1215,10 @@ fn create_note_with_body(
             markdown: content.to_string(),
             tags: Vec::new(),
             attributes: serde_json::Map::new(),
+            attribution: serde_json::Map::new(),
         };
         snapshot.notes.push(note);
-        commit_snapshot(state, user_id, &mut snapshot)?;
+        commit_snapshot(state, actor, user_id, &mut snapshot)?;
         note_id = next_id;
     }
     project_note_doc(state, user_id, note_id, content);
@@ -1190,6 +1227,7 @@ fn create_note_with_body(
 
 fn node_mutation(
     state: &Arc<AppState>,
+    actor: &crate::history::Actor,
     user_id: &str,
     args: &Value,
     command: &str,
@@ -1237,7 +1275,7 @@ fn node_mutation(
             _ => snapshot.folders[index].sort = sort,
         }
         let folder = snapshot.folders[index].clone();
-        commit_snapshot(state, user_id, &mut snapshot)?;
+        commit_snapshot(state, actor, user_id, &mut snapshot)?;
         return node_view_from_folder(state, user_id, &folder);
     }
     let index = snapshot
@@ -1257,7 +1295,7 @@ fn node_mutation(
     }
     snapshot.notes[index].updated_at = new_stamp;
     let note = snapshot.notes[index].clone();
-    commit_snapshot(state, user_id, &mut snapshot)?;
+    commit_snapshot(state, actor, user_id, &mut snapshot)?;
     node_view_from_note(state, user_id, &note)
 }
 
@@ -1281,7 +1319,12 @@ fn folder_is_descendant(snapshot: &VaultSnapshot, candidate: &str, ancestor: &st
     false
 }
 
-fn delete_node(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {
+fn delete_node(
+    state: &Arc<AppState>,
+    actor: &crate::history::Actor,
+    user_id: &str,
+    args: &Value,
+) -> Result<Value, RpcError> {
     let id = args["id"]
         .as_i64()
         .ok_or_else(|| RpcError::invalid("id is required"))?;
@@ -1309,7 +1352,7 @@ fn delete_node(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Val
         if before == snapshot.folders.len() {
             return Err(RpcError::not_found("找不到文件夹"));
         }
-        commit_snapshot(state, user_id, &mut snapshot)?;
+        commit_snapshot(state, actor, user_id, &mut snapshot)?;
         return Ok(Value::Bool(true));
     }
     let before = snapshot.notes.len();
@@ -1317,12 +1360,13 @@ fn delete_node(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Val
     if before == snapshot.notes.len() {
         return Err(RpcError::not_found("这条笔记不存在"));
     }
-    commit_snapshot(state, user_id, &mut snapshot)?;
+    commit_snapshot(state, actor, user_id, &mut snapshot)?;
     Ok(Value::Bool(true))
 }
 
 fn note_type(
     state: &Arc<AppState>,
+    actor: &crate::history::Actor,
     user_id: &str,
     args: &Value,
     command: &str,
@@ -1346,7 +1390,7 @@ fn note_type(
     let to = requested_kind(args)?;
     snapshot.notes[index].note_type = to.clone();
     snapshot.notes[index].updated_at = crate::vault::next_stamp(&snapshot.notes[index].updated_at);
-    commit_snapshot(state, user_id, &mut snapshot)?;
+    commit_snapshot(state, actor, user_id, &mut snapshot)?;
     let note = snapshot.notes[index].clone();
     Ok(json!({
         "from": from,
@@ -1446,6 +1490,7 @@ fn list_note_tags(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<
 
 fn assign_tag(
     state: &Arc<AppState>,
+    actor: &crate::history::Actor,
     user_id: &str,
     args: &Value,
     assign: bool,
@@ -1476,7 +1521,7 @@ fn assign_tag(
     };
     if changed {
         snapshot.notes[index].updated_at = crate::vault::next_stamp(&snapshot.notes[index].updated_at);
-        commit_snapshot(state, user_id, &mut snapshot)?;
+        commit_snapshot(state, actor, user_id, &mut snapshot)?;
     }
     Ok(json!(snapshot.notes[index].tags))
 }

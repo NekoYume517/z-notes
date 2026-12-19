@@ -641,6 +641,21 @@ describe('AppShell read-only mind map data safety (N81)', () => {
   });
 });
 
+describe('AppShell history detail tab wiring', () => {
+  it('adds the history tab last and lazily loads its panel', () => {
+    expect(APP_SHELL_SOURCE).toContain("{ id: 'history', label: '历史' }");
+    expect(APP_SHELL_SOURCE).toContain("await import('../history/HistoryPanel')");
+    expect(APP_SHELL_SOURCE).not.toMatch(/from '\.\.\/history\//);
+    expect(APP_SHELL_SOURCE).toContain('async function ensureHistoryPanel()');
+    expect(APP_SHELL_SOURCE).toContain('HistoryPanelComponent={HistoryPanelComponent}');
+    expect(APP_SHELL_SOURCE).toContain('onHistoryRolledBack={handleHistoryRolledBack}');
+    const snippet = APP_SHELL_SOURCE.split('<HistoryPanelComponent')[1].split('/>')[0];
+    expect(snippet).toContain('key={activeNote.node.id}');
+    expect(snippet).toContain('noteUid={activeNote.node.uid}');
+    expect(snippet).toContain('onRolledBack={onHistoryRolledBack}');
+  });
+});
+
 describe('AppShell format toolbar slot and created-at row', () => {
   it('puts the format toolbar slot in the editor header left of the "…" menu', () => {
     const header = APP_SHELL_SOURCE.split('className="editor-header"')[1].split('</div>')[0];

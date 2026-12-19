@@ -29,6 +29,7 @@ pub mod archive;
 pub mod auth;
 pub mod collab;
 pub mod device;
+pub mod history;
 pub mod presence;
 pub mod share;
 pub mod store;
@@ -629,6 +630,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/vault/merge",
             post(vault::merge_snapshot).layer(upload_limit),
+        )
+        // Note revision history, block attribution and rollback (account
+        // bearer tokens only; anonymous share tokens are rejected).
+        .route(
+            "/api/vault/notes/{note_uid}/history",
+            get(history::note_history),
+        )
+        .route(
+            "/api/vault/notes/{note_uid}/versions/{version_id}",
+            get(history::note_version),
+        )
+        .route(
+            "/api/vault/notes/{note_uid}/rollback",
+            post(history::rollback_note),
         )
         .route("/api/web/vault", get(vault::vault_ws_route))
         .route("/share", get(web::share_page))

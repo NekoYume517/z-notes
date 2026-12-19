@@ -84,6 +84,11 @@ pub struct VaultNote {
     pub tags: Vec<String>,
     #[serde(default, deserialize_with = "lenient_map")]
     pub attributes: Map<String, Value>,
+    /// Per-block attribution keyed by [`crate::history::block_hash`]:
+    /// `{ "author": "…", "device": "…", "updated_at": "ISO" }`. Maintained by
+    /// the server; absent on legacy snapshots.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub attribution: Map<String, Value>,
 }
 
 /// The whole account vault snapshot.
@@ -165,7 +170,7 @@ fn unix_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn iso_now() -> String {
+pub(crate) fn iso_now() -> String {
     iso_from_unix_ms(unix_millis())
 }
 
@@ -560,6 +565,7 @@ fn legacy_manifest_to_snapshot(
             markdown,
             tags: Vec::new(),
             attributes: Map::new(),
+            attribution: Map::new(),
         });
     }
     normalize(&mut snapshot, now);
@@ -683,7 +689,7 @@ fn project_snapshot_docs_locked(state: &AppState, user_id: &str, snapshot: &Vaul
 /// page's `/api/web/sync` socket gets an `update` through `doc_events`) and do
 /// **not** broadcast the whole snapshot — the caller fans out the small
 /// `note-text` frame instead. Caller must hold [`lock`].
-fn save_note_text_locked(
+pub(crate) fn save_note_text_locked(
     state: &AppState,
     user_id: &str,
     snapshot: &mut VaultSnapshot,
@@ -719,12 +725,15 @@ enum NoteTextOutcome {
 }
 
 /// Apply one realtime `note-text` edit under the vault lock.
+#[allow(clippy::too_many_arguments)]
 fn apply_note_text(
     state: &AppState,
     user_id: &str,
     note_uid: &str,
     markdown: &str,
     base_updated_at: Option<&str>,
+    author: &str,
+    device: &str,
 ) -> Result<NoteTextOutcome, String> {
     if markdown.len() > state.max_message_bytes {
         return Ok(NoteTextOutcome::TooLarge);
@@ -744,13 +753,38 @@ fn apply_note_text(
             });
         }
     }
-    if snapshot.notes[index].markdown == markdown {
+    let old_markdown = snapshot.notes[index].markdown.clone();
+    if old_markdown == markdown {
         // Identical body: acknowledge without writing or broadcasting.
         return Ok(NoteTextOutcome::Ack {
             version: snapshot.version,
             updated_at: current_updated_at,
             wrote: false,
         });
+    }
+    let now_iso = iso_now();
+    let now_secs = now_unix();
+    // Refresh block attribution and record a history version for the edit.
+    let old_attr = snapshot.notes[index].attribution.clone();
+    snapshot.notes[index].attribution = crate::history::update_attribution(
+        &old_markdown,
+        &old_attr,
+        markdown,
+        author,
+        device,
+        &now_iso,
+    );
+    if let Err(error) = crate::history::record_version_if_changed(
+        state,
+        user_id,
+        note_uid,
+        &old_markdown,
+        markdown,
+        author,
+        device,
+        now_secs,
+    ) {
+        tracing::warn!(error = %error, "recording note version failed");
     }
     // Only the body and its revision move; the title is user-owned (desktop
     // titles may be custom) and stays untouched here.
@@ -786,6 +820,124 @@ pub(crate) fn save_locked(
     project_snapshot_docs_locked(state, user_id, snapshot);
     publish_changed(state, user_id, stored_version);
     Ok(stored_version)
+}
+
+/// Refresh `new`'s per-note block attribution against the previously persisted
+/// `old` snapshot and record history versions for every note whose body
+/// changed. New notes attribute every block to `author` / `device`; changed
+/// notes keep attribution for unchanged blocks and attribute new/changed
+/// blocks to the current actor. With `author = None` (internal doc-write
+/// hooks without a request identity) attribution is recomputed with an empty
+/// author and no version is recorded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_attribution(
+    state: &AppState,
+    user_id: &str,
+    old: &VaultSnapshot,
+    new: &mut VaultSnapshot,
+    author: Option<&str>,
+    device: Option<&str>,
+    now_iso: &str,
+    now_secs: i64,
+) {
+    let author_label = author.unwrap_or("");
+    let device_label = device.unwrap_or("");
+    for note in new.notes.iter_mut() {
+        let old_note = if note.uid.is_empty() {
+            None
+        } else {
+            old.notes.iter().find(|candidate| candidate.uid == note.uid)
+        };
+        match old_note {
+            Some(old_note) if old_note.markdown == note.markdown => {
+                // Unchanged body: keep the server-side attribution. A note
+                // uploaded with explicit attribution before any recorded edit
+                // keeps that map instead.
+                if !old_note.attribution.is_empty() {
+                    note.attribution = old_note.attribution.clone();
+                }
+            }
+            Some(old_note) => {
+                note.attribution = crate::history::update_attribution(
+                    &old_note.markdown,
+                    &old_note.attribution,
+                    &note.markdown,
+                    author_label,
+                    device_label,
+                    now_iso,
+                );
+                if let Some(author) = author {
+                    if let Err(error) = crate::history::record_version_if_changed(
+                        state,
+                        user_id,
+                        &note.uid,
+                        &old_note.markdown,
+                        &note.markdown,
+                        author,
+                        device_label,
+                        now_secs,
+                    ) {
+                        tracing::warn!(error = %error, "recording note version failed");
+                    }
+                }
+            }
+            None => {
+                // New note (first upload): keep any attribution the snapshot
+                // carried and fill missing blocks with the current actor.
+                note.attribution = crate::history::update_attribution(
+                    "",
+                    &note.attribution,
+                    &note.markdown,
+                    author_label,
+                    device_label,
+                    now_iso,
+                );
+                if let Some(author) = author {
+                    if let Err(error) = crate::history::record_version_if_changed(
+                        state,
+                        user_id,
+                        &note.uid,
+                        "",
+                        &note.markdown,
+                        author,
+                        device_label,
+                        now_secs,
+                    ) {
+                        tracing::warn!(error = %error, "recording note version failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Persist `snapshot` like [`save_locked`], first diffing each note against
+/// the previously stored snapshot to refresh attribution and record versions.
+/// Caller must hold [`lock`].
+pub(crate) fn save_locked_by(
+    state: &AppState,
+    user_id: &str,
+    snapshot: &mut VaultSnapshot,
+    author: Option<&str>,
+    device: Option<&str>,
+) -> Result<i64, String> {
+    let now = iso_now();
+    let now_secs = now_unix();
+    let old = match load_locked(state, user_id) {
+        Ok((old, _exists)) => old,
+        Err(_) => VaultSnapshot::default(),
+    };
+    apply_attribution(
+        state,
+        user_id,
+        &old,
+        snapshot,
+        author,
+        device,
+        &now,
+        now_secs,
+    );
+    save_locked(state, user_id, snapshot)
 }
 
 /// Broadcast that an account's vault changed (no-op if nobody listens).
@@ -848,7 +1000,7 @@ pub(crate) fn maintain_from_doc_write(state: &AppState, user_id: &str, note_id: 
     note.markdown = text.to_string();
     note.title = crate::web::title_from_markdown(text);
     note.updated_at = next_stamp(&note.updated_at);
-    let _ = save_locked(state, user_id, &mut snapshot);
+    let _ = save_locked_by(state, user_id, &mut snapshot, None, None);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -859,6 +1011,10 @@ fn auth_user(state: &AppState, headers: &HeaderMap) -> Result<String, Response> 
     authenticate(state, headers)
         .map(|context| context.user_id)
         .map_err(IntoResponse::into_response)
+}
+
+fn auth_context(state: &AppState, headers: &HeaderMap) -> Result<crate::auth::AuthContext, Response> {
+    authenticate(state, headers).map_err(IntoResponse::into_response)
 }
 
 fn too_large() -> Response {
@@ -943,10 +1099,12 @@ pub async fn put_snapshot(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let user_id = match auth_user(&state, &headers) {
-        Ok(user_id) => user_id,
+    let context = match auth_context(&state, &headers) {
+        Ok(context) => context,
         Err(response) => return response,
     };
+    let user_id = context.user_id.clone();
+    let actor = crate::history::actor_for_context(&state, &context);
     if body.len() > state.max_message_bytes {
         return too_large();
     }
@@ -963,7 +1121,13 @@ pub async fn put_snapshot(
     // the server (old cloud version + 1).
     let mut replacement = incoming;
     replacement.version = current.version;
-    match save_locked(&state, &user_id, &mut replacement) {
+    match save_locked_by(
+        &state,
+        &user_id,
+        &mut replacement,
+        Some(&actor.author),
+        Some(&actor.device),
+    ) {
         Ok(version) => Json(json!({
             "version": version,
             "counts": replacement.counts(),
@@ -986,10 +1150,12 @@ pub async fn merge_snapshot(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let user_id = match auth_user(&state, &headers) {
-        Ok(user_id) => user_id,
+    let context = match auth_context(&state, &headers) {
+        Ok(context) => context,
         Err(response) => return response,
     };
+    let user_id = context.user_id.clone();
+    let actor = crate::history::actor_for_context(&state, &context);
     if body.len() > state.max_message_bytes {
         return too_large();
     }
@@ -1008,7 +1174,13 @@ pub async fn merge_snapshot(
         merged.version = cloud.version;
         return Json(snapshot_with_counts(&merged)).into_response();
     }
-    match save_locked(&state, &user_id, &mut merged) {
+    match save_locked_by(
+        &state,
+        &user_id,
+        &mut merged,
+        Some(&actor.author),
+        Some(&actor.device),
+    ) {
         Ok(_version) => Json(snapshot_with_counts(&merged)).into_response(),
         Err(error) => ApiError::internal(error).into_response(),
     }
@@ -1239,6 +1411,16 @@ async fn run_vault_socket(
                                                 let mut replacement = local;
                                                 replacement.version = current_version;
                                                 normalize(&mut replacement, &now);
+                                                apply_attribution(
+                                                    &state,
+                                                    &user_id,
+                                                    &cloud,
+                                                    &mut replacement,
+                                                    Some(&presence_name),
+                                                    Some(&presence_device),
+                                                    &now,
+                                                    now_unix(),
+                                                );
                                                 let next = current_version.saturating_add(1);
                                                 replacement.version = next;
                                                 let serialized = serde_json::to_string(&replacement);
@@ -1329,6 +1511,8 @@ async fn run_vault_socket(
                                     &note_uid,
                                     markdown,
                                     base_updated_at,
+                                    &presence_name,
+                                    &presence_device,
                                 );
                                 let mut fan_out: Option<(i64, String)> = None;
                                 let frame = match outcome {
@@ -1639,7 +1823,7 @@ mod tests {
         crate::vault::save_locked(&state, "u1", &mut snapshot).unwrap();
 
         // Correct base updated_at: writes, bumps version, keeps the custom title.
-        let outcome = apply_note_text(&state, "u1", "n-1", "新正文", Some("2026-01-01T00:00:00.000Z")).unwrap();
+        let outcome = apply_note_text(&state, "u1", "n-1", "新正文", Some("2026-01-01T00:00:00.000Z"), "u1@example.com", "浏览器").unwrap();
         let (version, updated_at) = match outcome {
             NoteTextOutcome::Ack { version, updated_at, wrote } => {
                 assert!(wrote);
@@ -1655,7 +1839,7 @@ mod tests {
         assert_eq!(after.notes[0].updated_at, updated_at);
 
         // Identical body: ack with the current revision, no write.
-        match apply_note_text(&state, "u1", "n-1", "新正文", None).unwrap() {
+        match apply_note_text(&state, "u1", "n-1", "新正文", None, "u1@example.com", "浏览器").unwrap() {
             NoteTextOutcome::Ack { version, updated_at: at, wrote } => {
                 assert_eq!(version, 2);
                 assert_eq!(at, updated_at);
@@ -1665,7 +1849,7 @@ mod tests {
         }
 
         // Stale base: conflict carrying the server body, no write.
-        match apply_note_text(&state, "u1", "n-1", "旧冲突", Some("2026-01-01T00:00:00.000Z")).unwrap() {
+        match apply_note_text(&state, "u1", "n-1", "旧冲突", Some("2026-01-01T00:00:00.000Z"), "u1@example.com", "浏览器").unwrap() {
             NoteTextOutcome::Conflict { version, updated_at: at, markdown } => {
                 assert_eq!(version, 2);
                 assert_eq!(at, updated_at);
@@ -1676,11 +1860,11 @@ mod tests {
 
         // Unknown uid and oversized body.
         assert!(matches!(
-            apply_note_text(&state, "u1", "n-missing", "x", None).unwrap(),
+            apply_note_text(&state, "u1", "n-missing", "x", None, "u1@example.com", "浏览器").unwrap(),
             NoteTextOutcome::NotFound
         ));
         assert!(matches!(
-            apply_note_text(&state, "u1", "n-1", &"x".repeat(4097), None).unwrap(),
+            apply_note_text(&state, "u1", "n-1", &"x".repeat(4097), None, "u1@example.com", "浏览器").unwrap(),
             NoteTextOutcome::TooLarge
         ));
         let (unchanged, _) = read_snapshot(&state, "u1").unwrap();

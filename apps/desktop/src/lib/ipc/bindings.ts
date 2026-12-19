@@ -554,6 +554,12 @@ export const commands = {
 	vaultNoteIds: (uids: string[], options?: InvokeOptions) => typedError<NoteUidMapDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_note_ids", { uids }, options)),
 	/** Current local vault fingerprint (for diagnostics/tests). */
 	vaultLocalFingerprint: (options?: InvokeOptions) => typedError<string, AppError_Serialize>(__TAURI_INVOKE("vault_local_fingerprint", undefined, options)),
+	/** List a note's saved versions and per-block attribution. */
+	noteHistoryList: (noteUid: string, options?: InvokeOptions) => typedError<NoteHistoryDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("note_history_list", { noteUid }, options)),
+	/** Read the full Markdown body of one saved version. */
+	noteHistoryRead: (noteUid: string, versionId: string, options?: InvokeOptions) => typedError<NoteVersionDetailDto, AppError_Serialize>(__TAURI_INVOKE("note_history_read", { noteUid, versionId }, options)),
+	/** Restore a saved version as the note's current content. */
+	noteHistoryRollback: (noteUid: string, versionId: string, options?: InvokeOptions) => typedError<NoteHistoryRollbackDto, AppError_Serialize>(__TAURI_INVOKE("note_history_rollback", { noteUid, versionId }, options)),
 	/**
 	 * Open `path` (or the app-data default vault), initialise it if missing, and
 	 * make it the current vault.
@@ -993,6 +999,15 @@ export type BacklinkDto = {
 	note_title: string,
 	/**  Raw `[[target]]` text used by the source link. */
 	target: string,
+};
+
+/**  Which author last wrote one block of the note. */
+export type BlockAttributionDto = {
+	hash: string,
+	preview: string,
+	author: string,
+	device: string,
+	updated_at: string,
 };
 
 /**  One untracked file that could not be deleted. */
@@ -1471,6 +1486,29 @@ export type NoteDto_Serialize = {
 	blocks: NoteBlockDto_Serialize[],
 };
 
+/**  History list plus per-block attribution for one note. */
+export type NoteHistoryDto = NoteHistoryDto_Serialize | NoteHistoryDto_Deserialize;
+
+/**  History list plus per-block attribution for one note. */
+export type NoteHistoryDto_Deserialize = {
+	versions?: NoteVersionSummaryDto[],
+	attribution?: BlockAttributionDto[],
+};
+
+/**  History list plus per-block attribution for one note. */
+export type NoteHistoryDto_Serialize = {
+	versions: NoteVersionSummaryDto[],
+	attribution: BlockAttributionDto[],
+};
+
+/**  Result of restoring a saved version as the note's current content. */
+export type NoteHistoryRollbackDto = {
+	version: number | null,
+	updated_at: string,
+	markdown: string,
+	title: string,
+};
+
 /**  The sort configuration for a paged note-list request. */
 export type NoteListFilterDto = {
 	/**  `updated` | `title` | `created` (blank defaults to `updated`). */
@@ -1555,6 +1593,26 @@ export type NoteUidMapDto_Deserialize = {
 /**  Maps stable note uids to the local integer ids the explorer/editor use. */
 export type NoteUidMapDto_Serialize = {
 	ids: { [key in string]: number },
+};
+
+/**  Full body of one saved version. */
+export type NoteVersionDetailDto = {
+	id: string,
+	created_at: string,
+	author: string,
+	device: string,
+	markdown: string,
+};
+
+/**  One saved version of a note, newest first. */
+export type NoteVersionSummaryDto = {
+	id: string,
+	created_at: string,
+	author: string,
+	device: string,
+	chars: number,
+	preview: string,
+	current: boolean,
 };
 
 /**  Result of an OCR pass over one attachment. */

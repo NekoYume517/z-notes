@@ -39,7 +39,7 @@ use thiserror::Error;
 use znotes_sync::collab::CommentRecord;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -189,6 +189,27 @@ pub fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+/// Unix milliseconds, clamped to `i64`.
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// One stored version of a snapshot note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteVersionRecord {
+    pub id: String,
+    pub user_id: String,
+    pub note_uid: String,
+    pub markdown: String,
+    pub author: String,
+    pub device: String,
+    /// Unix seconds.
+    pub created_at: i64,
 }
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -380,6 +401,28 @@ const MIGRATIONS: &[(i64, &str)] = &[
 
     CREATE INDEX IF NOT EXISTS vault_node_ids_by_user
         ON vault_node_ids (user_id, node_id);
+    "#,
+    ),
+    (
+        7,
+        r#"
+    -- Note revision history (one row per saved version of a snapshot note).
+    -- `created_at` is Unix seconds; consecutive edits by the same author and
+    -- device within the merge window collapse into one row. Rows are pruned to
+    -- the most recent versions per (user_id, note_uid).
+    CREATE TABLE IF NOT EXISTS note_versions (
+        id         TEXT PRIMARY KEY,
+        user_id    TEXT NOT NULL,
+        note_uid   TEXT NOT NULL,
+        markdown   TEXT NOT NULL,
+        author     TEXT NOT NULL,
+        device     TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS note_versions_by_note
+        ON note_versions (user_id, note_uid, created_at DESC);
     "#,
     ),
 ];
@@ -818,6 +861,168 @@ impl Store {
             params![user_id, node_uid, node_id],
         )?;
         Ok(true)
+    }
+
+    // ---- note revision history --------------------------------------------
+
+    /// Insert a new version row for one note. The id is
+    /// `v-<unix_millis>-<4 hex>` and is guaranteed unique by probing the
+    /// primary key before inserting. `created_at` is Unix seconds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_note_version(
+        &self,
+        user_id: &str,
+        note_uid: &str,
+        markdown: &str,
+        author: &str,
+        device: &str,
+        created_at: i64,
+    ) -> Result<NoteVersionRecord, StoreError> {
+        let conn = self.conn();
+        for _ in 0..32u32 {
+            let millis = now_millis();
+            let mut rnd = [0u8; 2];
+            if getrandom::fill(&mut rnd).is_err() {
+                rnd = [(millis & 0xff) as u8, ((millis >> 8) & 0xff) as u8];
+            }
+            let id = format!("v-{millis}-{}", hex::encode(rnd));
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM note_versions WHERE id = ?1",
+                    params![&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO note_versions
+                     (id, user_id, note_uid, markdown, author, device, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, user_id, note_uid, markdown, author, device, created_at],
+            )?;
+            return Ok(NoteVersionRecord {
+                id,
+                user_id: user_id.to_string(),
+                note_uid: note_uid.to_string(),
+                markdown: markdown.to_string(),
+                author: author.to_string(),
+                device: device.to_string(),
+                created_at,
+            });
+        }
+        Err(StoreError::Conflict(
+            "could not allocate a unique note version id".into(),
+        ))
+    }
+
+    /// Replace the body and timestamp of an existing version row (used when
+    /// consecutive edits by the same author/device merge into one version).
+    pub fn update_note_version(
+        &self,
+        user_id: &str,
+        note_uid: &str,
+        version_id: &str,
+        markdown: &str,
+        created_at: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE note_versions SET markdown = ?4, created_at = ?5
+             WHERE id = ?1 AND user_id = ?2 AND note_uid = ?3",
+            params![version_id, user_id, note_uid, markdown, created_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The most recent version of one note, if any.
+    pub fn latest_note_version(
+        &self,
+        user_id: &str,
+        note_uid: &str,
+    ) -> Result<Option<NoteVersionRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, user_id, note_uid, markdown, author, device, created_at
+                 FROM note_versions
+                 WHERE user_id = ?1 AND note_uid = ?2
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![user_id, note_uid],
+                row_to_note_version,
+            )
+            .optional()?)
+    }
+
+    /// Versions of one note, newest first, up to `limit` rows.
+    pub fn list_note_versions(
+        &self,
+        user_id: &str,
+        note_uid: &str,
+        limit: usize,
+    ) -> Result<Vec<NoteVersionRecord>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT id, user_id, note_uid, markdown, author, device, created_at
+             FROM note_versions
+             WHERE user_id = ?1 AND note_uid = ?2
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![user_id, note_uid, limit as i64],
+            row_to_note_version,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// One version row, scoped to its owning account and note.
+    pub fn get_note_version(
+        &self,
+        user_id: &str,
+        note_uid: &str,
+        version_id: &str,
+    ) -> Result<Option<NoteVersionRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, user_id, note_uid, markdown, author, device, created_at
+                 FROM note_versions
+                 WHERE id = ?1 AND user_id = ?2 AND note_uid = ?3",
+                params![version_id, user_id, note_uid],
+                row_to_note_version,
+            )
+            .optional()?)
+    }
+
+    /// Keep only the newest `keep` versions of one note; returns how many rows
+    /// were deleted.
+    pub fn prune_note_versions(
+        &self,
+        user_id: &str,
+        note_uid: &str,
+        keep: usize,
+    ) -> Result<usize, StoreError> {
+        let keep = keep.max(1);
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM note_versions
+             WHERE user_id = ?1 AND note_uid = ?2
+               AND id NOT IN (
+                   SELECT id FROM note_versions
+                   WHERE user_id = ?1 AND note_uid = ?2
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT ?3
+               )",
+            params![user_id, note_uid, keep as i64],
+        )?;
+        Ok(changed)
     }
 
     // ---- comments (N87) ---------------------------------------------------
@@ -1826,6 +2031,18 @@ pub enum RefreshOutcome {
 /// Unix milliseconds as a SQLite `INTEGER` (clamped).
 fn to_millis(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+fn row_to_note_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteVersionRecord> {
+    Ok(NoteVersionRecord {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        note_uid: row.get(2)?,
+        markdown: row.get(3)?,
+        author: row.get(4)?,
+        device: row.get(5)?,
+        created_at: row.get(6)?,
+    })
 }
 
 fn row_to_comment(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommentRecord> {

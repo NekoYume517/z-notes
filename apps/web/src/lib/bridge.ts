@@ -40,6 +40,7 @@ import {
 import * as offlineProjection from './offline';
 import { callCommand, isNetworkFailure, type CommandError } from './rpc';
 import { openNoteSocket, type NoteSocket, type SocketFactory } from './socket';
+import { createHistoryApi } from './history';
 import { createVaultSync, type VaultSync } from './vault';
 
 const VAULT = 'z-notes-web';
@@ -68,6 +69,25 @@ let vault: VaultSync | null = null;
  * already updated the UI's own state). */
 let localMutationUntil = 0;
 const LOCAL_MUTATION_GRACE_MS = 1_200;
+
+function historyApiInstance() {
+  return createHistoryApi({
+    fetchImpl: config().fetchImpl,
+    origin: config().origin,
+    getSession: loadSession,
+    setSession: (session) => {
+      if (session) saveSession(session);
+      else clearSession();
+    },
+    onSessionLost: () => {
+      sessionLost = true;
+      teardownSockets();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('znotes:session-lost'));
+      }
+    },
+  });
+}
 
 function vaultSyncInstance(): VaultSync {
   if (vault) return vault;
@@ -793,6 +813,40 @@ export async function invoke<T>(
     case 'applied_vault_snapshot':
       markLocalMutation();
       return (await vaultSyncInstance().applySnapshot(params.snapshot as any)) as T;
+    case 'note_history_list': {
+      const noteUid = typeof params.noteUid === 'string'
+        ? params.noteUid
+        : typeof params.note_uid === 'string'
+          ? params.note_uid
+          : '';
+      return (await historyApiInstance().list(noteUid)) as T;
+    }
+    case 'note_history_read': {
+      const noteUid = typeof params.noteUid === 'string'
+        ? params.noteUid
+        : typeof params.note_uid === 'string'
+          ? params.note_uid
+          : '';
+      const versionId = typeof params.versionId === 'string'
+        ? params.versionId
+        : typeof params.version_id === 'string'
+          ? params.version_id
+          : '';
+      return (await historyApiInstance().read(noteUid, versionId)) as T;
+    }
+    case 'note_history_rollback': {
+      const noteUid = typeof params.noteUid === 'string'
+        ? params.noteUid
+        : typeof params.note_uid === 'string'
+          ? params.note_uid
+          : '';
+      const versionId = typeof params.versionId === 'string'
+        ? params.versionId
+        : typeof params.version_id === 'string'
+          ? params.version_id
+          : '';
+      return (await historyApiInstance().rollback(noteUid, versionId)) as T;
+    }
     case 'open_vault_folder':
       return unsupported(command, '浏览器无法打开本地文件夹；请在桌面端使用该功能。');
     case 'open_external': {
