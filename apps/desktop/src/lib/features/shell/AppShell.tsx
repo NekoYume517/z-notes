@@ -21,6 +21,7 @@ import {
   collabRoomFor,
   presenceRoomFor,
   shareEntryAvailability,
+  vaultShareAvailability,
   type CloseChoice,
   CLOSE_PAUSED_ACTIONS,
   type CloseChoiceHandlers,
@@ -1940,6 +1941,8 @@ function createWorkspace(shellId: string, publish: () => void) {
   let unlistenVaultChanged: UnlistenFn | null = null;
   let unlistenVaultLive: UnlistenFn | null = null;
   let vaultLiveStatus: VaultLiveStatusDto | null = null;
+  /** Server address of the signed-in account (whole-vault share fallback). */
+  let accountServerUrl = '';
   /** True once whole-vault sync is the account's active channel (first sync done). */
   let wholeVaultSyncReady = false;
   let collabIdentity: {
@@ -1975,6 +1978,25 @@ function createWorkspace(shellId: string, publish: () => void) {
     await accountSync.refresh();
   }
 
+  /**
+   * Whether whole-vault sync owns this account on this vault. Once it does,
+   * the legacy single-note `/sync` channel is short-circuited by the backend,
+   * so share availability, ensure-published and retry must use the live vault
+   * channel instead of the stale legacy status.
+   */
+  function wholeVaultModeActive(): boolean {
+    return (
+      wholeVaultSyncReady ||
+      (vaultLiveStatus !== null && vaultLiveStatus.phase !== 'offline') ||
+      (vaultLiveStatus?.connected ?? false)
+    );
+  }
+
+  /** Server address for sharing in whole-vault mode. */
+  function vaultShareServerUrl(): string {
+    return (vaultLiveStatus?.server_url || accountServerUrl || collabIdentity?.server_url || '').trim();
+  }
+
   async function handleAccountChange(signedIn: boolean): Promise<void> {
     if (signedIn) {
       await accountSync.signedIn();
@@ -1986,6 +2008,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       void vaultSyncApi.stop().catch(() => {});
       vaultLiveStatus = null;
       wholeVaultSyncReady = false;
+      accountServerUrl = '';
       collabIdentity = null;
       publish();
     }
@@ -2087,6 +2110,13 @@ function createWorkspace(shellId: string, publish: () => void) {
    * to a plain-language "not synced" answer the panel turns into a retry.
    */
   async function publishNoteBeforeShare(docId: string): Promise<PublishNoteResult> {
+    // Whole-vault mode: the note already lives in the server snapshot and is
+    // projected onto its `note-<id>` document, so there is nothing to push
+    // through the legacy (short-circuited) single-document `/sync` channel.
+    // The share entry is disabled while the live channel is offline.
+    if (wholeVaultModeActive()) {
+      return { outcome: 'already_published', doc_id: docId, message: '' };
+    }
     const match = /^note-(\d+)$/.exec(docId);
     const noteId = match ? Number(match[1]) : NaN;
     if (!Number.isSafeInteger(noteId)) {
@@ -2109,6 +2139,9 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   /** Nudge a stalled/offline sync session before the panel retries (N94). */
   async function retryShareSync(): Promise<void> {
+    // Whole-vault mode: the live vault channel reconnects on its own (and the
+    // legacy `/sync` session is a no-op once vault sync is initialized).
+    if (wholeVaultModeActive()) return;
     try {
       await syncApi.now();
     } catch {
@@ -2281,6 +2314,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   function startVaultLive(serverUrl: string | null | undefined): void {
     const url = (serverUrl ?? '').trim();
     if (!url) return;
+    accountServerUrl = url;
     void vaultSyncApi.start(url).then((status) => {
       vaultLiveStatus = status;
       wholeVaultSyncReady = wholeVaultSyncReady || status.connected;
@@ -2301,7 +2335,11 @@ function createWorkspace(shellId: string, publish: () => void) {
       wholeVaultSyncReady = !!record?.initialized;
       if (wholeVaultSyncReady) publish();
       const info = await commands.accountInfo();
-      if (info?.signed_in && info.server_url) startVaultLive(info.server_url);
+      if (info?.signed_in && info.server_url) {
+        accountServerUrl = info.server_url.trim();
+        publish();
+        startVaultLive(info.server_url);
+      }
     } catch {
       /* no account info outside a Tauri webview */
     }
@@ -2467,6 +2505,10 @@ function createWorkspace(shellId: string, publish: () => void) {
   function setShareOpenNote(noteId: number | null): void {
     shareOpenNoteId = noteId;
     publish();
+    // The share panel authenticates with the host identity's access token; make
+    // sure one is (freshly) resolved whenever the panel opens, especially in
+    // whole-vault mode where the identity is only used for presence/share.
+    if (noteId !== null) void refreshCollabIdentity();
   }
   function handleTitleFocus(value: string): void {
     titleEditing = true;
@@ -2821,7 +2863,6 @@ function createWorkspace(shellId: string, publish: () => void) {
       Math.min(480, workspaceStageWidth - 6 - 360),
     );
     const contentWidth = Math.min(layout.listWidth, contentMaxWidth);
-    const shareAvailability = shareEntryAvailability(shareSyncStatus);
     // Whole-vault mode: the legacy `/sync`/`/collab` channel is bypassed, so the
     // editor joins the presence-only room over the live vault socket (remote
     // cursors/selections). Uninitialised accounts keep the legacy collab room.
@@ -2829,6 +2870,12 @@ function createWorkspace(shellId: string, publish: () => void) {
       wholeVaultSyncReady ||
       (vaultLiveStatus !== null && vaultLiveStatus.phase !== 'offline') ||
       (vaultLiveStatus?.connected ?? false);
+    // Share availability: whole-vault mode follows the live vault channel
+    // (the legacy `/sync` status is stale/offline there); otherwise the legacy
+    // single-document status decides.
+    const shareAvailability = wholeVaultMode
+      ? vaultShareAvailability(vaultLiveStatus, vaultShareServerUrl())
+      : shareEntryAvailability(shareSyncStatus);
     const collabConfig: CollabRoomConfig | null = wholeVaultMode
       ? presenceRoomFor(collabIdentity, vaultLiveStatus, activeNote)
       : collabRoomFor(collabIdentity, shareSyncStatus, activeNote?.node.id ?? null);

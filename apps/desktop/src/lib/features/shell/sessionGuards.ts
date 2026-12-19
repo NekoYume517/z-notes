@@ -139,6 +139,45 @@ export function shareEntryAvailability(
   return { available: true, serverUrl: status.server_url, reason: '' };
 }
 
+/**
+ * Share-entry availability in whole-vault sync mode.
+ *
+ * The legacy single-note sync status (`shareEntryAvailability`) is stale here:
+ * once whole-vault sync owns the account the legacy `/sync` channel is
+ * short-circuited, so its status would read offline even while the live vault
+ * channel is connected. In whole-vault mode the live channel itself decides:
+ *
+ * * connected/syncing: shareable against `serverUrl` (shareApi converts the
+ *   ws:// address to http itself);
+ * * offline / not connected: unavailable, explain the server is offline;
+ * * no server address at all (not signed in / unknown): unavailable, explain
+ *   that signing in and connecting is needed first.
+ */
+export function vaultShareAvailability(
+  liveStatus: Pick<VaultLiveStatusDto, 'phase' | 'connected' | 'server_url'> | null | undefined,
+  serverUrl: string | null | undefined,
+): ShareEntryAvailability {
+  const url = (liveStatus?.server_url || serverUrl || '').trim();
+  if (!url) {
+    return {
+      available: false,
+      serverUrl: '',
+      reason: '先登录账号并连接同步服务器才能分享。',
+    };
+  }
+  const phase = liveStatus?.phase ?? 'offline';
+  const connected =
+    !!liveStatus?.connected || phase === 'connected' || phase === 'syncing';
+  if (!connected) {
+    return {
+      available: false,
+      serverUrl: url,
+      reason: '同步服务器当前离线，恢复连接后再分享。',
+    };
+  }
+  return { available: true, serverUrl: url, reason: '' };
+}
+
 /** Explanation shown by the in-app close/switch dialog while paused. */
 export const CLOSE_PAUSED_PROMPT =
   '有未保存的更改处于冲突或保存失败状态，直接关闭会丢失最近的编辑。请选择如何处理：';

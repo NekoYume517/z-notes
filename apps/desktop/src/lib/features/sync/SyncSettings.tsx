@@ -6,6 +6,15 @@ import { syncApi, type SyncApi } from './syncApi';
 import { normalizeConnectInput, validateConnectInput } from './syncConnect';
 import { describeSync, formatSyncTooltip, initialSyncStatus, isSpinning } from './syncStatus';
 
+/**
+ * Legacy single-note `/sync` connect/status panel.
+ *
+ * Kept for the signed-out connect (token) path and for tests; signed-in
+ * accounts use whole-vault sync in `AccountSettings` (where the legacy
+ * commands are short-circuited once vault sync is initialized, so this panel
+ * would otherwise read "离线" next to a connected live channel) — the account
+ * page no longer renders it while signed in.
+ */
 interface Props {
   api?: Pick<SyncApi, 'status' | 'now' | 'connect' | 'disconnect'>;
   live?: boolean;

@@ -374,7 +374,13 @@ export default function AccountSettings({
           <button className="settings-primary" disabled={busy}>{busy ? '正在登录…' : '登录'}</button>
         </form>
       </>}
-      {section === 'account' && <SyncSettings accountName={account?.signed_in ? account.email || '已登录' : null} compact />}
+      {/* Legacy single-note `/sync` panel: only for the signed-out connect
+          path. A signed-in account uses whole-vault sync above (the legacy
+          commands are short-circuited once vault sync owns the account, so the
+          old panel would always read "离线" and mislead the user). */}
+      {section === 'account' && !account?.signed_in && (
+        <SyncSettings accountName={null} compact />
+      )}
     </section>
     <section hidden={section !== 'devices'} aria-labelledby="settings-devices">
       <div className="settings-row"><h2 id="settings-devices">设备</h2>

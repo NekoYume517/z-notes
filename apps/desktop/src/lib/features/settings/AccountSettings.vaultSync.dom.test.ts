@@ -292,6 +292,43 @@ describe('AccountSettings first-login vault sync', () => {
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
   });
 
+  it('hides the legacy single-note sync panel for a signed-in account (no misleading 离线/重试同步/高级连接)', async () => {
+    const settings = fakeSettingsApi(true);
+    const status = syncState({
+      initialized: true,
+      already_synced: true,
+      last_synced_at: 1_700_000_000,
+      cloud_exists: true,
+      cloud_version: 4,
+      local_is_pristine: false,
+      recommendation: 'choose',
+      live_phase: 'connected',
+      live_connected: true,
+    });
+    const vault = fakeVaultApi({ status: vi.fn().mockResolvedValue(status) });
+    const { target } = mount(settings, vault, { liveStatus: live({ phase: 'connected', connected: true }) });
+    await vi.waitFor(() => expect(target.querySelector('[data-testid="vault-live-status"]')?.textContent).toContain('实时同步：已连接'));
+    const accountSection = target.querySelector('section[aria-labelledby="settings-account"]') as HTMLElement;
+    expect(accountSection.querySelector('.sync-settings')).toBeNull();
+    expect(accountSection.textContent).not.toContain('离线');
+    expect(accountSection.textContent).not.toContain('重试同步');
+    expect(accountSection.textContent).not.toContain('高级连接');
+    expect(accountSection.textContent).not.toContain('无法连接服务器');
+    // Whole-vault status row and the dialog button remain.
+    expect(accountSection.querySelector('[data-testid="vault-live-status"]')?.textContent).toContain('实时同步：已连接');
+    expect(accountSection.textContent).toContain('同步设置…');
+  });
+
+  it('keeps the legacy 高级连接 panel for the signed-out account', async () => {
+    const settings = fakeSettingsApi(false);
+    const vault = fakeVaultApi();
+    const { target } = mount(settings, vault);
+    await vi.waitFor(() => expect(target.querySelector('input[type="email"]')).not.toBeNull());
+    const accountSection = target.querySelector('section[aria-labelledby="settings-account"]') as HTMLElement;
+    expect(accountSection.textContent).toContain('高级连接');
+    expect(accountSection.querySelector('.advanced-toggle')).not.toBeNull();
+  });
+
   it('stops the live channel and clears the sync summary on logout', async () => {
     const settings = fakeSettingsApi(true);
     const vault = fakeVaultApi({ status: vi.fn().mockResolvedValue(syncState({ initialized: true, already_synced: true, last_synced_at: 1_700_000_000 })) });

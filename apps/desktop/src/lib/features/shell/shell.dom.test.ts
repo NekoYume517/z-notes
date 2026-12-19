@@ -22,7 +22,7 @@ import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 
-import { shareEntryAvailability, collabRoomFor, presenceRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell';
+import { shareEntryAvailability, vaultShareAvailability, collabRoomFor, presenceRoomFor, COLLAB_IDENTITY_CHECK_MS } from './AppShell';
 import { isOwnComment } from '../collab/collabModel';
 import { hasBodyBeyondHeadings } from '../mindmap/fromNote';
 import MindMap from '../mindmap/MindMap';
@@ -216,6 +216,63 @@ describe('shareEntryAvailability', () => {
   });
 });
 
+describe('vaultShareAvailability (whole-vault sync mode)', () => {
+  it('offers sharing while the live vault channel is connected or syncing', () => {
+    for (const phase of ['connected', 'syncing'] as const) {
+      const ready = vaultShareAvailability(
+        { phase, connected: true, server_url: 'ws://127.0.0.1:8787' },
+        '',
+      );
+      expect(ready.available).toBe(true);
+      expect(ready.serverUrl).toBe('ws://127.0.0.1:8787');
+      expect(ready.reason).toBe('');
+    }
+    // `connected` flag alone (phase lagging) still counts as connected.
+    const flagOnly = vaultShareAvailability(
+      { phase: 'connecting', connected: true, server_url: 'ws://127.0.0.1:8787' },
+      null,
+    );
+    expect(flagOnly.available).toBe(true);
+  });
+
+  it('keeps the entry disabled with an offline reason while the live channel is down', () => {
+    for (const phase of ['offline', 'connecting', 'error'] as const) {
+      const offline = vaultShareAvailability(
+        { phase, connected: false, server_url: 'ws://127.0.0.1:8787' },
+        '',
+      );
+      expect(offline.available).toBe(false);
+      expect(offline.serverUrl).toBe('ws://127.0.0.1:8787');
+      expect(offline.reason).toContain('离线');
+    }
+    // No live status yet: still offline, not available.
+    const missing = vaultShareAvailability(null, 'ws://127.0.0.1:8787');
+    expect(missing.available).toBe(false);
+    expect(missing.reason).toContain('离线');
+  });
+
+  it('falls back to the account server url and asks to sign in when none is known', () => {
+    const fallback = vaultShareAvailability(
+      { phase: 'connected', connected: true, server_url: null },
+      'ws://127.0.0.1:8787',
+    );
+    expect(fallback.available).toBe(true);
+    expect(fallback.serverUrl).toBe('ws://127.0.0.1:8787');
+
+    const noAccount = vaultShareAvailability(
+      { phase: 'connected', connected: true, server_url: null },
+      '',
+    );
+    expect(noAccount.available).toBe(false);
+    expect(noAccount.serverUrl).toBe('');
+    expect(noAccount.reason).toContain('登录');
+
+    const signedOut = vaultShareAvailability(null, null);
+    expect(signedOut.available).toBe(false);
+    expect(signedOut.reason).toContain('登录');
+  });
+});
+
 describe('AppShell share entry wiring', () => {
   it('mounts the share entry in the editor toolbar via the "…" menu', () => {
     expect(APP_SHELL_SOURCE).toContain("import { ShareButton } from '../share/SharePanel'");
@@ -240,9 +297,42 @@ describe('AppShell share entry wiring', () => {
 
   it('tracks the sync connection and never offers the entry without one', () => {
     expect(APP_SHELL_SOURCE).toContain('shareEntryAvailability(shareSyncStatus)');
+    expect(APP_SHELL_SOURCE).toContain('vaultShareAvailability(vaultLiveStatus, vaultShareServerUrl())');
+    expect(APP_SHELL_SOURCE).toContain('const shareAvailability = wholeVaultMode');
+    expect(APP_SHELL_SOURCE).toContain('vaultLiveStatus?.server_url || accountServerUrl || collabIdentity?.server_url');
     expect(APP_SHELL_SOURCE).toContain('await syncApi.status()');
     expect(APP_SHELL_SOURCE).toContain("listen<SyncStatusDto>('sync:status'");
     expect(APP_SHELL_SOURCE).toContain('unlistenSyncStatus?.()');
+  });
+
+  it('skips the legacy ensure-published and retry calls in whole-vault mode', () => {
+    const publish = APP_SHELL_SOURCE.split('async function publishNoteBeforeShare')[1].split(
+      'async function retryShareSync',
+    )[0];
+    const wholeVaultBranch = publish.split('if (wholeVaultModeActive()) {')[1]?.split('}')[0] ?? '';
+    expect(wholeVaultBranch).toContain("outcome: 'already_published'");
+    expect(wholeVaultBranch).toContain("message: ''");
+    expect(wholeVaultBranch).not.toContain('ensurePublished');
+    expect(publish.indexOf('wholeVaultModeActive()')).toBeLessThan(publish.indexOf('syncApi.ensurePublished'));
+
+    const retry = APP_SHELL_SOURCE.split('async function retryShareSync')[1].split(
+      'function foldMarkdownIntoEditor',
+    )[0];
+    expect(retry).toContain('if (wholeVaultModeActive()) return;');
+    expect(retry.indexOf('wholeVaultModeActive()')).toBeLessThan(retry.indexOf('syncApi.now()'));
+  });
+
+  it('refreshes the host identity when the share panel opens so its token is present', () => {
+    const setter = APP_SHELL_SOURCE.split('function setShareOpenNote')[1].split(
+      'function handleTitleFocus',
+    )[0];
+    expect(setter).toContain('shareOpenNoteId = noteId;');
+    expect(setter).toContain('if (noteId !== null) void refreshCollabIdentity();');
+    expect(APP_SHELL_SOURCE).toContain("accessToken={collabIdentity?.token ?? ''}");
+    // The account server url is remembered for the whole-vault share fallback.
+    expect(APP_SHELL_SOURCE).toContain("let accountServerUrl = '';");
+    expect(APP_SHELL_SOURCE).toContain('accountServerUrl = info.server_url.trim();');
+    expect(APP_SHELL_SOURCE).toContain('accountServerUrl = url;');
   });
 
   it('keeps note actions on the same single line as the toolbar without clipping the share popover', () => {
