@@ -202,6 +202,12 @@ function createWorkspace(shellId: string, publish: () => void) {
   let documentGeneration = 0,
     autosave: Autosave | null = null,
     saveState: SaveState = initialSaveState();
+  // Realtime note-text channel: a short debounce batches keystrokes so the
+  // latest body of the open note travels over the live WebSocket within a
+  // frame or two (autosave + `pushLocal` stay as the accuracy fallback).
+  const NOTE_TEXT_SEND_DEBOUNCE_MS = 70;
+  let noteTextTimer: ReturnType<typeof setTimeout> | undefined;
+  let noteTextQueued: { uid: string; markdown: string } | null = null;
   let closeDialog: { reason: 'conflict' | 'error'; resolve: (choice: CloseChoice) => void } | null = null;
   let lastSaveFailureKind: SaveFailureKind | null = null;
   let abandonDialog = false;
@@ -924,11 +930,50 @@ function createWorkspace(shellId: string, publish: () => void) {
     return true;
   }
 
+  /** Drop any queued realtime note edit (switching/closing a note, unmount). */
+  function clearNoteTextSend(): void {
+    if (noteTextTimer !== undefined) clearTimeout(noteTextTimer);
+    noteTextTimer = undefined;
+    noteTextQueued = null;
+  }
+
+  /**
+   * Queue the latest body of `noteUid` for the realtime `note-text` channel.
+   *
+   * Only active once whole-vault sync owns the account, for a real open note,
+   * when this editor may edit (not a read-only collaborator) and not for the
+   * >5 MB placeholder document. Fire-and-forget: a failed send is covered by
+   * autosave's `pushLocal` and the periodic whole-vault reconcile.
+   */
+  function queueRealtimeNote(noteUid: string, markdown: string): void {
+    if (!wholeVaultSyncReady) return;
+    if (!noteUid) return;
+    if (collabIdentity?.role === 'read') return;
+    noteTextQueued = { uid: noteUid, markdown };
+    if (noteTextTimer !== undefined) clearTimeout(noteTextTimer);
+    noteTextTimer = setTimeout(() => {
+      noteTextTimer = undefined;
+      const queued = noteTextQueued;
+      noteTextQueued = null;
+      if (!queued) return;
+      void vaultSyncApi.sendNote?.(queued.uid, queued.markdown).catch(() => {
+        /* autosave + the periodic reconcile still converge the vault */
+      });
+    }, NOTE_TEXT_SEND_DEBOUNCE_MS);
+  }
+
   function handleEditorChange(doc: PMNode): void {
     const same = currentDoc?.eq(doc) ?? false;
     currentDoc = doc;
     publish();
     if (!same) autosave?.change();
+    if (!same && wholeVaultSyncReady && notes.activeNote && largeDocLevel !== 'huge' && editorHost) {
+      try {
+        queueRealtimeNote(notes.activeNote.node.uid, editorHost.editorDocToMarkdown(doc).markdown);
+      } catch {
+        /* serialization for the realtime hint is best-effort */
+      }
+    }
   }
 
   function handleSourceDocChange(doc: PMNode): void {
@@ -962,10 +1007,13 @@ function createWorkspace(shellId: string, publish: () => void) {
    */
   function handleSourceDraftChange(doc: PMNode): void {
     if (!currentDoc?.eq(doc)) currentDoc = doc;
-    const controller = autosave;
-    if (!controller) return;
     const draft = sourceModeRef?.currentMarkdown?.();
     if (typeof draft !== 'string') return;
+    if (wholeVaultSyncReady && notes.activeNote && largeDocLevel !== 'huge') {
+      queueRealtimeNote(notes.activeNote.node.uid, draft);
+    }
+    const controller = autosave;
+    if (!controller) return;
     if (draft === controller.lastSavedContent) return;
     controller.change();
   }
@@ -975,6 +1023,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     // mode so the toolbar button reflects it (and never unmounts the view
     // while unsaved source text is inside the session).
     sourceView = active;
+    // Entering/leaving source mode replaces the editable surface; a queued
+    // realtime hint from the previous surface must not fire after the switch.
+    clearNoteTextSend();
     publish();
   }
 
@@ -986,6 +1037,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     note: NoteDto,
     options: { recreateAutosave?: boolean; overrideMarkdown?: string } = {},
   ): Promise<void> {
+    clearNoteTextSend();
     const { recreateAutosave = true, overrideMarkdown } = options;
     const generation = (documentGeneration += 1);
     const noteId = note.node.id;
@@ -1239,6 +1291,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Flush the draft before sliding out; a paused/conflicting save keeps the
     // sheet open so no edit is silently lost.
     if (!(await settleEditor())) return;
+    clearNoteTextSend();
     markEditorClosed();
     navigation.focused = false;
     publish();
@@ -2413,6 +2466,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   function syncNote() {
     const activeNote = notes.activeNote;
     if (activeNote === null && showedNoteId !== null) {
+      clearNoteTextSend();
       navigation.focused = false;
       // Deleting the open note (or a folder containing it) clears notes.activeNote;
       // no tab may keep an empty editor sheet open after that.
@@ -2537,6 +2591,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       unlistenVaultChanged = null;
       unlistenVaultLive?.();
       unlistenVaultLive = null;
+      clearNoteTextSend();
       if (collabIdentityTimer !== undefined) {
         clearInterval(collabIdentityTimer);
         collabIdentityTimer = undefined;

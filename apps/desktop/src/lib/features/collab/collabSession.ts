@@ -100,6 +100,8 @@ export interface CollabRoomConfig {
   presenceOnly?: boolean;
   /** Vault note uid for the online-presence room (defaults to `docId`). */
   noteUid?: string;
+  /** Optional device label announced with this connection's presence. */
+  device?: string;
 }
 
 /** Read-only view the editor renders. */

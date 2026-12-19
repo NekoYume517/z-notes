@@ -73,6 +73,8 @@ export interface VaultSyncApi {
   stop(): Promise<VaultLiveStatusDto>;
   /** Ask the live channel to push local changes now (after a save). */
   pushLocal(): Promise<VaultLiveStatusDto>;
+  /** Send one edited note body over the realtime `note-text` channel. */
+  sendNote(noteUid: string, markdown: string): Promise<VaultLiveStatusDto>;
   /** Current live channel state. */
   liveStatus(): Promise<VaultLiveStatusDto>;
   /** Local sync bookkeeping (no network): whether this account is initialized. */
@@ -96,6 +98,7 @@ export const vaultSyncApi: VaultSyncApi = {
   start: async (serverUrl) => unwrap(await commands.vaultSyncStart(serverUrl)),
   stop: async () => unwrap(await commands.vaultSyncStop()),
   pushLocal: async () => unwrap(await commands.vaultSyncPushLocal()),
+  sendNote: async (noteUid, markdown) => unwrap(await commands.vaultSyncSendNote(noteUid, markdown)),
   liveStatus: async () => unwrap({ status: 'ok', data: await commands.vaultSyncLiveStatus() }),
   record: async () => unwrap(await commands.vaultSyncRecord()),
   exportSnapshot: async () => unwrap(await commands.exportVaultSnapshot()),
@@ -115,6 +118,7 @@ export function createVaultSyncApi(bindings = commands): VaultSyncApi {
     start: async (serverUrl) => unwrap(await bindings.vaultSyncStart(serverUrl)),
     stop: async () => unwrap(await bindings.vaultSyncStop()),
     pushLocal: async () => unwrap(await bindings.vaultSyncPushLocal()),
+    sendNote: async (noteUid, markdown) => unwrap(await bindings.vaultSyncSendNote(noteUid, markdown)),
     liveStatus: async () => await bindings.vaultSyncLiveStatus(),
     record: async () => unwrap(await bindings.vaultSyncRecord()),
     exportSnapshot: async () => unwrap(await bindings.exportVaultSnapshot()),

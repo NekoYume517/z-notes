@@ -73,7 +73,7 @@ export function clipboardFiles(carrier: ClipboardCarrier | null | undefined): At
   }
   return files;
 }
-import { EditorState, TextSelection, type Command, type Transaction } from 'prosemirror-state';
+import { EditorState, TextSelection, type Command, type Selection as PMSelection, type Transaction } from 'prosemirror-state';
 import { EditorView } from 'prosemirror-view';
 import { history } from 'prosemirror-history';
 import { keymap } from 'prosemirror-keymap';
@@ -210,6 +210,8 @@ import { playStructuralMotion, prepareStructuralMotion } from './structuralMotio
 import { calloutTypeAtPosition, calloutTypeAtSelection } from './calloutModel';
 import { floatingBarForSelection, runContextMenuCommand, runFloatingCommand } from './editorCommands';
 import {
+  blankClickBlock,
+  createLocalSelectionOverlay,
   insertLinkIntoView,
   insertPlainText as insertPlainTextIntoView,
   placeUrlHoverCard,
@@ -219,6 +221,8 @@ import {
   resolveRemoteHoverTarget,
   scrollToPosition as scrollToPositionInView,
   selectRange as selectRangeInView,
+  topLevelBlockRects,
+  type LocalSelectionOverlay,
   typeText as typeTextIntoView,
 } from './editorViewOps';
 import { createToolbarGroups, planEditorToolbar, toolbarAvailableLengthFor, type ToolbarGroup } from './toolbarConfig';
@@ -521,6 +525,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Smooth typing caret overlay (`.znote-caret`); positioned by `typeMotion`. */
   let typeCaretEl: HTMLElement | undefined;
   let typeMotion: TypeCaretController | null = null;
+  /** Tight local-selection highlight overlay (`.znote-local-selection`). */
+  let localSelectionEl: HTMLElement | undefined;
+  let localSelectionOverlay: LocalSelectionOverlay | null = null;
+  /** Stable ref callback: a new inline ref on every render would briefly
+      clear and repaint the overlay mid-commit. */
+  const bindLocalSelectionEl = (node: HTMLElement | null): void => {
+    localSelectionEl = node ?? undefined;
+    if (node) localSelectionOverlay?.refresh();
+  };
 
   let toolbarObserver: ResizeObserver | undefined;
   /** External host the toolbar is portaled into (`toolbarSlot` prop). */
@@ -2176,6 +2189,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // The overlay anchors to viewport coordinates, so a scroll moves every
     // remote caret and comment marker; repaint them with the surface.
     collabTick += 1;
+    localSelectionOverlay?.refresh();
     publish();
     // The floating toolbar anchors to the selection, which scrolls with the
     // text; recompute its position (or hide it if it no longer applies).
@@ -2557,6 +2571,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
 
   function selectRange(from: number, to: number): void {
     selectRangeInView(view, from, to);
+    localSelectionOverlay?.refresh();
   }
 
   function insertPlainText(text: string): void {
@@ -2607,9 +2622,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     scrollTargetEl = rootEl?.closest<HTMLElement>('.editor-scroll') ?? mountEl;
     scrollTargetEl.addEventListener('scroll', onSurfaceScroll, { passive: true });
 
-    // Clicking the empty area below the last block puts the caret in the
-    // trailing empty paragraph (ProseMirror's own coordinate mapping can miss
-    // padding-only clicks).
+    // Clicking container space (gutters, gaps between blocks, empty space
+    // below the content) resolves to the nearest block under the pointer
+    // instead of always jumping to the end of the document.
     const blankHost = scrollTargetEl;
     const onBlankAreaMouseDown = (event: MouseEvent): void => {
       const target = event.target;
@@ -2624,15 +2639,62 @@ function createEditorSession(props: Props, invalidate: () => void) {
       const activeView = view;
       if (!activeView) return;
       event.preventDefault();
-      const last = activeView.state.doc.lastChild;
-      const end = activeView.state.doc.content.size;
-      let selection = TextSelection.near(activeView.state.doc.resolve(end), -1);
+      const doc = activeView.state.doc;
+      const end = doc.content.size;
+
+      // Nearest block for this pointer position; `null` when the blocks have
+      // no layout (jsdom) or the pointer is below the last block.
+      const blockHit = blankClickBlock(topLevelBlockRects(activeView), {
+        x: event.clientX,
+        y: event.clientY,
+      });
+      if (blockHit) {
+        const node = doc.nodeAt(blockHit.pos);
+        if (node) {
+          const innerStart = blockHit.pos + 1;
+          const innerEnd = blockHit.pos + node.nodeSize - 1;
+          let selection: PMSelection | null = null;
+          // Inside a block's vertical band the text position nearest to the
+          // pointer wins (ProseMirror resolves it against the block); when
+          // that fails or lands outside the block, fall back to the block's
+          // near edge. Gap/above hits land straight on the chosen edge.
+          if (blockHit.zone === 'inside') {
+            try {
+              const hit = activeView.posAtCoords({
+                left: event.clientX,
+                top: event.clientY,
+              });
+              if (hit && hit.pos >= innerStart && hit.pos <= innerEnd) {
+                selection = TextSelection.near(doc.resolve(hit.pos));
+              }
+            } catch {
+              selection = null;
+            }
+          }
+          if (!selection) {
+            const at = blockHit.where === 'start' ? innerStart : innerEnd;
+            const clamped = Math.max(1, Math.min(at, end));
+            if (node.isTextblock) {
+              selection = TextSelection.create(doc, clamped);
+            } else if (blockHit.where === 'start') {
+              selection = TextSelection.near(doc.resolve(clamped), 1);
+            } else {
+              selection = TextSelection.near(doc.resolve(clamped), -1);
+            }
+          }
+          activeView.dispatch(activeView.state.tr.setSelection(selection));
+          activeView.focus();
+          return;
+        }
+      }
+
+      // Below the last block (the real empty area): put the caret in the
+      // trailing empty paragraph as before.
+      const last = doc.lastChild;
+      let selection = TextSelection.near(doc.resolve(end), -1);
       if (last && last.type.name === 'paragraph') {
         const pos = end - last.nodeSize + 1 + last.content.size;
-        selection = TextSelection.create(
-          activeView.state.doc,
-          Math.max(1, Math.min(pos, end)),
-        );
+        selection = TextSelection.create(doc, Math.max(1, Math.min(pos, end)));
       }
       activeView.dispatch(activeView.state.tr.setSelection(selection));
       activeView.focus();
@@ -2798,6 +2860,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
           // Enter, arrows, paste, undo, click, format & block commands).
           // Skipped during remote fold-ins (the peer's edit is not ours).
           if (!remoteApplyInFlight) syncTypeCaret();
+          localSelectionOverlay?.refresh();
           if (collabSession && !remoteApplyInFlight) {
             if (!next.selection.eq(prevSelection)) {
               collabSession.sendSelection(
@@ -2842,9 +2905,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
         rootEl?.classList.toggle('show-type-caret', visible);
       },
     });
+    localSelectionOverlay = createLocalSelectionOverlay({
+      getView: () => view,
+      getRootEl: () => rootEl,
+      getLayerEl: () => localSelectionEl,
+    });
     // Initial state: a standalone editor mounted into a focused surface
     // shows its caret right away.
     syncTypeCaret();
+    localSelectionOverlay.refresh();
 
     if (toolbarOrientation === 'vertical' && !toolbarPosition) {
       const rect = toolbarWrapEl?.getBoundingClientRect();
@@ -2983,6 +3052,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
       typeMotion?.destroy();
       typeMotion = null;
       typeCaretEl = undefined;
+      localSelectionOverlay?.destroy();
+      localSelectionOverlay = null;
+      localSelectionEl = undefined;
       rootEl?.classList.remove('show-type-caret');
       findMotion?.destroy();
       findMotion = null;
@@ -3218,6 +3290,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
             mountEl = node ?? undefined;
           }}
           aria-label={ariaLabel}
+        />
+        <div
+          className="znote-local-selection"
+          aria-hidden="true"
+          ref={bindLocalSelectionEl}
         />
         <div
           className="znote-find-caret"

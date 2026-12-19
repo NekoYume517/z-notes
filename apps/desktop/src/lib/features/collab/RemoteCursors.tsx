@@ -1,28 +1,32 @@
 /**
- * Remote collaborator overlay: coloured caret, name label and selection
- * highlight for every online peer (plus the text-only presence rail).
+ * Remote collaborator overlay: coloured caret, collapsed dot, hover detail
+ * and selection highlight for every online peer (plus the text-only presence
+ * rail).
  *
  * * A non-empty remote selection is drawn as one translucent rectangle per
  *   line box (`.remote-cursor-selection`), tinted with the peer's colour.
+ * * The caret itself is only a coloured bar spanning the real line height —
+ *   no permanent name label covering the text. A small 75%-opaque dot sits at
+ *   its top-right corner; moving the pointer onto the dot (or its detail)
+ *   smoothly expands a 75%-opaque detail card just right of the caret top
+ *   showing who is editing (account name + device).
  * * The caret glides between positions with WAAPI, reusing the local typing
  *   caret's curve and distance-based duration. Rapid updates cancel the old
- *   animation and continue from the caret's currently drawn point.
- * * Names travel with the caret; a peer leaving (or a selection collapsing)
- *   fades out instead of snapping away, and a new selection fades in
- *   (120–160 ms).
- * * `prefers-reduced-motion: reduce` skips WAAPI and lands statically; without
- *   geometry (jsdom) nothing is placed and nothing throws.
+ *   animation and continue from the caret's currently drawn point. The dot and
+ *   detail travel with the caret; the caret bar alone does the landing scale
+ *   settle so the detail text is never stretched.
+ * * A peer leaving (or a selection collapsing) fades out instead of snapping
+ *   away, and a new selection fades in (120–160 ms).
+ * * `prefers-reduced-motion: reduce` skips WAAPI and the CSS expand/retract
+ *   transitions (states swap directly); without geometry (jsdom) nothing is
+ *   placed and nothing throws.
  */
-import { useEffect, useLayoutEffect, useReducer, useRef, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, type CSSProperties } from 'react';
 import './RemoteCursors.css';
 import type { Presence } from './collabModel';
 import { presenceSummary } from './collabModel';
 import { FIND_EASE, findEase, interpolateCaretPoint } from '../editor/findMotion';
-import {
-  TYPE_CARET_EASE,
-  typeCaretDuration,
-  typeCaretKeyframes,
-} from '../editor/typeMotion';
+import { TYPE_CARET_EASE, typeCaretDuration } from '../editor/typeMotion';
 import { motionPrefersReduced } from '../editor/structuralMotion';
 
 interface Point {
@@ -71,9 +75,21 @@ export const REMOTE_CARET_FADE_IN_MS = 140;
 export const REMOTE_CARET_FADE_OUT_MS = 120;
 export const REMOTE_SELECTION_FADE_MS = 140;
 export const REMOTE_SELECTION_FADE_OUT_MS = 120;
-
+export const REMOTE_DETAIL_FADE_IN_MS = 180;
+export const REMOTE_DETAIL_FADE_OUT_MS = 180;
 const LEGACY_CARET_HEIGHT = 22;
 const EPSILON = 0.5;
+
+/** ScaleY settle for the caret bar itself (never the name label). */
+function caretScaleKeyframes(fromHeight: number, toHeight: number): Keyframe[] {
+  const scaleFrom =
+    fromHeight > 0 && toHeight > 0 ? Math.min(2, Math.max(0.5, fromHeight / toHeight)) : 1;
+  return [
+    { transform: `scaleY(${scaleFrom})`, offset: 0 },
+    { transform: 'scaleY(1.05)', offset: 0.78 },
+    { transform: 'scaleY(1)', offset: 1 },
+  ];
+}
 
 function isGeometry(value: Point | RemotePosition | null): value is RemotePosition {
   return !!value && typeof value === 'object' && 'caret' in value;
@@ -120,7 +136,8 @@ interface Flight {
 interface CaretMotion {
   point: CaretPoint;
   flight: Flight | null;
-  animation: AnimationLike | null;
+  /** Running animations: the cursor translate, the caret scale, fade-ins. */
+  animations: AnimationLike[];
 }
 
 function nowMs(): number {
@@ -156,6 +173,70 @@ function samePoint(a: CaretPoint, b: CaretPoint): boolean {
 
 function rectSignature(rect: RemoteRect): string {
   return `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)}`;
+}
+
+/**
+ * One remote caret: the coloured bar (height = the real line height), a small
+ * dot at its top-right, and a hover/focus detail card showing who is editing.
+ * The detail only appears while the pointer is over the dot/card or the dot
+ * has keyboard focus, so the body text stays unobstructed.
+ */
+interface RemoteCursorProps {
+  clientId: number;
+  displayName: string;
+  device?: string;
+  color: string;
+  caret: CaretPoint;
+}
+
+function RemoteCursor({ clientId, displayName, device, color, caret }: RemoteCursorProps) {
+  const [open, setOpen] = useState(false);
+  const name = displayName || '用户 ' + clientId;
+  return (
+    <span
+      className={'cursor' + (open ? ' open' : '')}
+      data-client-id={clientId}
+      data-open={open ? 'true' : 'false'}
+      style={
+        {
+          left: caret.left,
+          top: caret.top,
+          height: caret.height,
+          '--cursor-color': color,
+        } as CSSProperties
+      }
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+    >
+      <span className="caret" aria-hidden="true" />
+      <span
+        className="remote-cursor-dot"
+        role="img"
+        tabIndex={0}
+        aria-label={'协作者：' + name + (device ? '（' + device + '）' : '')}
+        onPointerDown={(event) => event.stopPropagation()}
+        onMouseDown={(event) => {
+          // Pressing the dot must not move the local caret or steal focus
+          // from the editor.
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') setOpen(false);
+        }}
+      />
+      <span className="remote-cursor-detail" role="tooltip">
+        <span className="remote-cursor-name">{name}</span>
+        {device && <span className="remote-cursor-device">{device}</span>}
+      </span>
+    </span>
+  );
 }
 
 interface SelectionRectProps {
@@ -284,7 +365,9 @@ export default function RemoteCursors({ presence, positions }: Props) {
       timersRef.current.clear();
       for (const animation of fadeAnimsRef.current.values()) animation.cancel?.();
       fadeAnimsRef.current.clear();
-      for (const motion of motionRef.current.values()) motion.animation?.cancel?.();
+      for (const motion of motionRef.current.values()) {
+        for (const running of motion.animations) running.cancel?.();
+      }
       motionRef.current.clear();
     },
     [],
@@ -304,18 +387,27 @@ export default function RemoteCursors({ presence, positions }: Props) {
         continue;
       }
       const el = root.querySelector<HTMLElement>(`.cursor[data-client-id="${id}"]`);
+      const caretEl = el?.querySelector<HTMLElement>('.caret') ?? null;
       const motion = motionRef.current.get(id) ?? null;
       if (!motion) {
         // First appearance: fade in on the spot, no flight across the page.
-        playAnimate(
+        // The wrapper only fades; the caret bar does the scale settle so the
+        // name label is never squashed.
+        const fade = playAnimate(
           el,
-          [
-            { opacity: 0, transform: 'scaleY(0.85)' },
-            { opacity: 1, transform: 'scaleY(1)' },
-          ],
+          [{ opacity: 0 }, { opacity: 1 }],
           { duration: REMOTE_CARET_FADE_IN_MS, easing: TYPE_CARET_EASE, fill: 'both' },
         );
-        motionRef.current.set(id, { point, flight: null, animation: null });
+        const grow = playAnimate(
+          caretEl,
+          [{ transform: 'scaleY(0.85)' }, { transform: 'scaleY(1)' }],
+          { duration: REMOTE_CARET_FADE_IN_MS, easing: TYPE_CARET_EASE, fill: 'both' },
+        );
+        motionRef.current.set(id, {
+          point,
+          flight: null,
+          animations: [fade, grow].filter((a): a is AnimationLike => a !== null),
+        });
         continue;
       }
       // Where the caret is drawn right now (mid-flight aware).
@@ -332,32 +424,49 @@ export default function RemoteCursors({ presence, positions }: Props) {
       }
       if (motion.flight && samePoint(motion.flight.end, point)) continue;
       if (!motion.flight && samePoint(motion.point, point)) continue;
-      motion.animation?.cancel?.();
+      for (const running of motion.animations) running.cancel?.();
       const dx = drawn.left - point.left;
       const dy = drawn.top - point.top;
       const heightChanged = Math.abs(drawn.height - point.height) >= EPSILON;
       if (Math.abs(dx) < EPSILON && Math.abs(dy) < EPSILON && !heightChanged) {
-        motionRef.current.set(id, { point, flight: null, animation: null });
+        motionRef.current.set(id, { point, flight: null, animations: [] });
         continue;
       }
       const distance = Math.hypot(dx, dy);
       const duration = typeCaretDuration(distance);
-      const animation = playAnimate(el, typeCaretKeyframes(drawn, point), {
+      const timing: KeyframeAnimationOptions = {
         duration,
         easing: TYPE_CARET_EASE,
         fill: 'both',
-      });
+      };
+      // The wrapper glides (carrying the name label), while the caret bar
+      // alone scales from its old line height and settles at the landing
+      // point — a scale on the wrapper would stretch the label text.
+      const glide = playAnimate(
+        el,
+        [
+          { transform: `translate(${dx}px, ${dy}px)`, offset: 0 },
+          { transform: 'translate(0px, 0px)', offset: 1 },
+        ],
+        timing,
+      );
+      const settle = playAnimate(
+        caretEl,
+        caretScaleKeyframes(drawn.height, point.height),
+        timing,
+      );
+      const animations = [glide, settle].filter((a): a is AnimationLike => a !== null);
       motionRef.current.set(id, {
         point,
-        flight: animation
+        flight: glide
           ? { start: drawn, end: point, startedAt: nowMs(), duration }
           : null,
-        animation,
+        animations,
       });
     }
     for (const id of [...motionRef.current.keys()]) {
       if (!liveIds.has(id)) {
-        motionRef.current.get(id)?.animation?.cancel?.();
+        for (const running of motionRef.current.get(id)?.animations ?? []) running.cancel?.();
         motionRef.current.delete(id);
       }
     }
@@ -454,21 +563,13 @@ export default function RemoteCursors({ presence, positions }: Props) {
               />
             ))}
             {caret && (
-              <span
-                className="cursor"
-                data-client-id={id}
-                style={
-                  {
-                    left: caret.left,
-                    top: caret.top,
-                    height: caret.height,
-                    '--cursor-color': color,
-                  } as CSSProperties
-                }
-              >
-                <span className="caret" aria-hidden="true" />
-                <span className="name">{item.displayName || '用户 ' + id}</span>
-              </span>
+              <RemoteCursor
+                clientId={id}
+                displayName={item.displayName}
+                device={item.device}
+                color={color}
+                caret={caret}
+              />
             )}
           </div>
         );

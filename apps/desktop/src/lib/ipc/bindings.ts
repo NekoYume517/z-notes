@@ -532,6 +532,17 @@ export const commands = {
 	 * handshake compare and catches up anyway.
 	 */
 	vaultSyncPushLocal: (options?: InvokeOptions) => typedError<VaultLiveStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_push_local", undefined, options)),
+	/**
+	 * Queue the latest body of one note for the realtime `note-text` channel.
+	 *
+	 * The whole-vault `push_local` remains the accuracy fallback (and the offline
+	 * path); this fast path sends the edited note body over the same live socket
+	 * so typing reaches the server within a frame or two. A newer edit replaces
+	 * the previous pending one. When the live worker is not running the edit is
+	 * not queued: local autosave still writes the offline cache and the next full
+	 * save/merge converges it.
+	 */
+	vaultSyncSendNote: (noteUid: string, markdown: string, options?: InvokeOptions) => typedError<VaultLiveStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_send_note", { noteUid, markdown }, options)),
 	/** Current live channel state (for the settings page). */
 	vaultSyncLiveStatus: (options?: InvokeOptions) => __TAURI_INVOKE<VaultLiveStatusDto_Serialize>("vault_sync_live_status", undefined, options),
 	/** Read the local sync bookkeeping for the current vault and account. */

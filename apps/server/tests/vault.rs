@@ -1438,3 +1438,219 @@ async fn vault_socket_conflict_does_not_project_and_fresh_save_does() {
     assert_eq!(ack["version"], 2);
     assert_eq!(state.doc_text_as(Some(&account.user_id), "note-1").unwrap(), "v2 正文");
 }
+
+/// Realtime `note-text` over `/api/web/vault`: a correct `base_updated_at`
+/// saves the note body, acks the writer, fans a compact `note-text` frame out
+/// to the account's other vault sockets (never echoing the sender), bumps the
+/// snapshot version without changing the title, and projects the note onto its
+/// `note-<id>` document so the share page's `/api/web/sync` socket receives an
+/// `update`.
+#[tokio::test]
+async fn vault_socket_note_text_saves_acks_fans_out_and_projects_to_share_socket() {
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+    let note_uid = "n-realtime-1";
+    let (status, put) = json_request(
+        &app,
+        "PUT",
+        "/api/vault/snapshot",
+        json!({
+            "version": 0,
+            "folders": [{ "uid": "f-default", "parent_uid": null, "title": "默认", "sort": 0, "created_at": "2026-01-01T00:00:00.000Z" }],
+            "notes": [{ "uid": note_uid, "parent_uid": "f-default", "title": "自定义标题", "note_type": "text",
+                        "sort": 0, "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z",
+                        "markdown": "# 自定义标题\n\n旧正文" }]
+        }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+    assert_eq!(put["version"], 1);
+
+    // A share link on note-1 (the mapped document) opens `/api/web/sync`.
+    let (status, share) = json_request(
+        &app,
+        "POST",
+        "/api/shares",
+        json!({ "doc_id": "note-1", "permission": "write", "expires_in_secs": null }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{share}");
+    let share_token = share["token"].as_str().unwrap().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+
+    // A and B are two vault sockets of the same account; S is the share page.
+    let mut a = connect_vault_socket(addr, &account.access).await;
+    let first_a = next_json(&mut a).await;
+    assert_eq!(first_a["type"], "snapshot");
+    let mut b = connect_vault_socket(addr, &account.access).await;
+    let first_b = next_json(&mut b).await;
+    assert_eq!(first_b["type"], "snapshot");
+    let mut s = {
+        let url = format!("ws://{addr}/api/web/sync?doc=note-1&token={share_token}");
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        socket
+    };
+    let share_snapshot = next_json(&mut s).await;
+    assert_eq!(share_snapshot["type"], "snapshot");
+    assert_eq!(share_snapshot["text"], "# 自定义标题\n\n旧正文");
+
+    let base = "2026-01-01T00:00:00.000Z";
+    a.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "markdown": "实时同步的新正文",
+            "base_updated_at": base,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    // A is acked with a new revision and version 2 (no whole-snapshot broadcast).
+    let ack = next_json(&mut a).await;
+    assert_eq!(ack["type"], "note-ack", "{ack}");
+    assert_eq!(ack["note_uid"], note_uid);
+    assert_eq!(ack["version"], 2);
+    let new_updated_at = ack["updated_at"].as_str().unwrap().to_string();
+    assert_ne!(new_updated_at, base);
+
+    // B receives the compact note-text fan-out with the same body/revision/version.
+    let fan = next_json(&mut b).await;
+    assert_eq!(fan["type"], "note-text", "{fan}");
+    assert_eq!(fan["note_uid"], note_uid);
+    assert_eq!(fan["markdown"], "实时同步的新正文");
+    assert_eq!(fan["updated_at"], new_updated_at);
+    assert_eq!(fan["version"], 2);
+    assert!(fan.get("snapshot").is_none(), "no whole-vault snapshot is pushed");
+
+    // A does not receive its own note-text echo.
+    let own = tokio::time::timeout(Duration::from_millis(300), a.next()).await;
+    if let Ok(Some(Ok(ClientMessage::Text(text)))) = own {
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_ne!(value["type"], "note-text", "sender must not receive its own echo: {value}");
+    }
+
+    // The share page's `/api/web/sync` socket receives the text update (the
+    // projection wrote the `note-<id>` document and `doc_events` fired).
+    let update = next_json(&mut s).await;
+    assert_eq!(update["type"], "update", "{update}");
+    assert_eq!(update["text"], "实时同步的新正文");
+
+    // The snapshot reflects the new body under version 2; the custom title is
+    // untouched, and the note count did not change.
+    let (_, snapshot) = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await;
+    assert_eq!(snapshot["version"], 2);
+    let notes = snapshot["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["markdown"], "实时同步的新正文");
+    assert_eq!(notes[0]["title"], "自定义标题");
+    assert_eq!(notes[0]["updated_at"], new_updated_at);
+    assert_eq!(state.doc_text_as(Some(&account.user_id), "note-1").unwrap(), "实时同步的新正文");
+
+    // Identical body: acked with the current version, nothing written or fanned out.
+    a.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "markdown": "实时同步的新正文",
+            "base_updated_at": new_updated_at,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let echo_ack = next_json(&mut a).await;
+    assert_eq!(echo_ack["type"], "note-ack", "{echo_ack}");
+    assert_eq!(echo_ack["version"], 2);
+    assert_eq!(echo_ack["updated_at"], new_updated_at);
+    let quiet = tokio::time::timeout(Duration::from_millis(250), b.next()).await;
+    if let Ok(Some(Ok(ClientMessage::Text(text)))) = quiet {
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_ne!(value["type"], "note-text", "same body must not fan out: {value}");
+    }
+
+    // A stale base_updated_at conflicts with the server's current body and
+    // leaves the snapshot/version untouched.
+    let before_conflict = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await.1;
+    a.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "markdown": "陈旧的本地内容",
+            "base_updated_at": base,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let conflict = next_json(&mut a).await;
+    assert_eq!(conflict["type"], "note-conflict", "{conflict}");
+    assert_eq!(conflict["note_uid"], note_uid);
+    assert_eq!(conflict["markdown"], "实时同步的新正文");
+    assert_eq!(conflict["updated_at"], new_updated_at);
+    assert_eq!(conflict["version"], 2);
+    let after_conflict = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await.1;
+    assert_eq!(before_conflict, after_conflict, "a conflict must not write");
+
+    // Unknown note_uid: note-error not_found.
+    a.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": "n-does-not-exist",
+            "markdown": "x",
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let missing = next_json(&mut a).await;
+    assert_eq!(missing["type"], "note-error", "{missing}");
+    assert_eq!(missing["note_uid"], "n-does-not-exist");
+    assert_eq!(missing["code"], "not_found");
+    assert!(missing["message"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn vault_socket_note_text_requires_a_valid_token() {
+    let (app, _state) = build();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+    // Unauthenticated vault socket is refused before any message is accepted.
+    let result = tokio_tungstenite::connect_async(format!("ws://{addr}/api/web/vault")).await;
+    match result {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected 401 without a token, got {other:?}"),
+    }
+    // An invalid access token gets the same refusal; note-text can never be
+    // sent without a live account session (the oversized path is covered by
+    // the unit test in vault.rs where the frame limit does not mask it).
+    let result = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/web/vault?token=za1.invalid.token"
+    ))
+    .await;
+    match result {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected 401 for an invalid token, got {other:?}"),
+    }
+}

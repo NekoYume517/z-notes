@@ -492,6 +492,66 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 
 隔离笔记库 + 隔离测试服务器 127.0.0.1:28787、1200×800、WebView2 CDP 真实鼠标/键盘 + 无头 Edge 分享页（2026-12-20 00:01 构建的 `znotes-desktop.exe`，8,335,872 字节）：首次登录上传（提示、设置页摘要与「实时同步：已连接」）、实时编辑上云不重复、分享页可写打开即编辑器且两处编辑同时保留、双向在线光标（名字/颜色/选区高亮/平滑移动/切笔记离房）、第二套隔离库首次拉取、客户端新建 + 云端新建后的合并预览（上下两棵目录树、「客户端」计数、同一行三列选项卡、合并结果徽标与保留策略）、固定底栏与 16×16 单选圆点；最终对话框形态截图与「只保留服务器 / 只保留客户端」原子收窄合并（`merge_keep`）复验：只保留服务器后预览 7 篇笔记 4 个文件夹、独有行消失，开始同步后云端 version 13、客户端独有项被去掉不回升、`last_action merge`、实时通道回 connected；只保留客户端由 `merge_keep` 修复不再被覆盖回全保留。
 
+## 1.46 实时文字同步、服务器优先架构、远端光标新外观与编辑细节（2026-12-20）
+
+本轮把整库同步从「保存后整库推送 + 15 秒级校对」推进为「笔记级即时文字同步（note-text）为主、15 秒整库校准兜底」的服务器优先架构；补充冲突行级三方合并、远端光标新外观（彩色竖线 + 右上角圆点悬停详情 + 设备名）、跨行选区紧致高亮与块间空白点击就近落点。
+
+### 服务端（apps/server）
+
+- **笔记级实时文字（`/api/web/vault` JSON WS，`vault.rs` + `web.rs`）**：
+  - 客户端→服务端 `{"type":"note-text","note_uid","markdown","base_updated_at"(ISO 可选)}`；
+  - 服务端→发送者 `{"type":"note-ack","note_uid","updated_at","version"}`；冲突 `{"type":"note-conflict","note_uid","markdown"(服务器当前正文),"updated_at","version"}`；错误 `{"type":"note-error","note_uid","code":"not_found"|"too_large"|"write_failed","message"}`；
+  - 服务端→同账号其它 vault 连接 `{"type":"note-text","note_uid","markdown","updated_at","version"}`（不回显发送者）。
+  - `AppState.note_events: broadcast::Sender<NoteTextEvent{user_id,note_uid,markdown,updated_at,version,origin_socket_id}>`（容量 256）；`vault::apply_note_text`：未找到→`not_found`、超限→`too_large`、`base_updated_at` 非空且 ≠ 当前 `updated_at` → `note-conflict` 不写、正文相同→`ack` 不写不广播、否则更新 markdown 与 `updated_at=next_stamp`（不改标题）；`save_note_text_locked` 版本 +1；只把该笔记投影到 `note-<id>`（`project_note_doc_locked` + `ProjectingGuard`）；**不调用 `publish_changed`**（不广播整库快照），随后 `note_events.send` + ack；投影的 `set_doc_text_as` 触发 `doc_events`，分享页 `/api/web/sync` 收到 `update`。
+- **presence 新增 `device` 字段（≤80 字符，服务端解析、不接受客户端伪造）**：`/api/web/vault` 账号连接按 session→device 记录拼 `{name}[ · Windows/macOS/Linux]`（平台 `web` / 查不到→`浏览器`）；`/api/web/sync` 分享/匿名/管理员→`浏览器`；`presence` 帧与 `presence-snapshot.peers[]` 每项都带 `device`。
+- **测试**：`tests/vault.rs` 19 例、`tests/presence.rs` 5 例；`cargo test -p znotes-server` 共 135 项通过（lib 70、archive 3、auth 13、collab 10、devices 2、presence 5、vault 19、web 13），clippy 零告警。
+
+### 桌面端 Rust（apps/desktop/src-tauri/src/commands/vault_sync.rs）
+
+- 新 Tauri 命令 `vault_sync_send_note(note_uid: String, markdown: String) -> Result<VaultLiveStatusDto, AppError>`（空 uid 报错；worker 未运行/未连接不入队直接返回；在线时存 `pending_note`，新覆盖旧）；`bindings.rs` 注册并重新生成 `bindings.ts`（`commands.vaultSyncSendNote(noteUid, markdown)`）。
+- **live 线程新状态**：`note_server_updated`、`note_base_markdown`、`in_flight_note`、`in_flight_base`、`in_flight_sent_at`、`last_reconcile`、`maps_ready`、`note_error_retry_after`；有在途编辑时轮询 35ms、空闲 120ms；`snapshot/update` 先刷新 maps 再走现有收敛。
+- **出站 `note-text` 带 `base_updated_at`**；`note-ack` 仅匹配当前在途帧才更新 maps / 清 in-flight / 推进 record 版本并回 `connected`（不写本地 SQLite）。
+- **远端 `note-text`**：本地无该 uid 忽略；本地有待发/在途 → 用旧 base 三方合并 `merge_note_text` 写本地（`apply_note_text_local`：单事务写 `nodes.updated_at=服务器值`、blocks 替换为单 paragraph、不改标题与 id、reindex、返回新整库指纹）、emit `vault:changed`（reason `note-text`），合并结果 ≠ 服务器正文则以新 base 重发，否则清待发；本地无待发 → 直接写服务器正文（`updated_at` 用服务器值），更新前本地干净则同步更新 record 指纹。
+- **`note-conflict`** → 三方合并、更新 base、写本地、重发；**`note-error`** → `not_found`/`too_large` 丢弃待发，`write_failed` 保留正文走全量回退并退避 1.5s；`NOTE_ACK_TIMEOUT=5s`，断开/超时把待发放回待发；停止/暂停清空待发。
+- **`merge_note_text(base, local, remote, local_updated_at, remote_updated_at)` 行级三方合并**：相同→local；无 base→更新时间较新（相等取 remote）；remote==base→local；local==base→remote；否则按行 LCS 合并双方不重叠改动，重叠冲突取较新一侧（相等取 remote）；两端同位置追加都保留；保留 LF/CRLF/CR 与末尾无换行；与前端 `noteMerge.ts` 镜像。
+- **周期整库校准**：`RECONCILE_INTERVAL_MS = 15_000`，空闲且无待发/在途/pending_save 时发 `{"type":"pull"}`（服务端回 `snapshot` 走现有收敛：本地干净应用服务器快照、本地有未推改动则 `POST /api/vault/merge` 后应用），连接首帧与收到 snapshot 重置计时；新增「内容指纹（忽略笔记 `updated_at`）」，防止时间戳差异引发整库合并/反复推回。
+- **桌面 Rust 测试**：99 通过（2 ignored，含 9 个合并单测与 `apply_note_text_local`、内容指纹、`queue_note_edit` 等新单测）。
+
+### 共享前端
+
+- `features/sync/noteMerge.ts`（`mergeNoteText`，`noteMerge.test.ts` 15 单测）+ `vaultSync.ts` 增加 `sendNote(noteUid, markdown)`（`vaultSyncApi`/`createVaultSyncApi`）。
+- `AppShell.tsx`：`NOTE_TEXT_SEND_DEBOUNCE_MS = 70`，`handleEditorChange`（整库同步就绪、有打开笔记、非只读、非超大文档，用 `editorHost.editorDocToMarkdown(doc).markdown`）与 `handleSourceDraftChange` 调 `queueRealtimeNote` 去抖发送 `vaultSyncApi.sendNote`；切换/关闭笔记、删除当前笔记、进出源码模式、卸载时清定时器；原有 `handleSaveState` 的 `pushLocal()`/`enqueueLocal` 保留作准确性回退与离线路径。`shell.test.ts` 增加源码契约。
+
+### 网页端（apps/web）
+
+- `apps/web/src/lib/vault.ts` 增 `sendNote(noteUid, markdown)`：WS 已连接发 `note-text` 带 `base_updated_at` 并记 `pendingNotes`，离线不发送；维护 `noteBases`（快照刷新）；处理 `note-ack`（更新 `lastVersion`/base/清 pending/恢复 connected/回写 IndexedDB）、远端 `note-text`（更新内存快照与 base；本地有 pending 且不同则 `mergeNoteText` 合并后以 `base_updated_at=remote.updated_at` 重发；有变化写回 IndexedDB 并 emit `vault:changed`（reason `note-text`）+ `sync:doc-update`）、`note-conflict`（三方合并、更新 base、更新快照、以远端 `updated_at` 为重发基础并通知界面）、`note-error`（清 pending 不抛错）；收到整库 `snapshot/update` 时本机 pending 与快照不同则合并并重发；未知帧忽略。
+- `bridge.ts` 新增 `case 'vault_sync_send_note'`（读 `params.noteUid`/`note_uid` + `params.markdown`，调 `sendNote`）；`createVaultSync` 注入 `persistNote` 回写 IndexedDB；`vault:changed` 的本地改动静默窗口仅对非 `note-text` 生效。
+- `ShareEditorPage.tsx`：`SEND_DEBOUNCE_MS` 150→60；新增 `deferredPresence`——有文本改动待发时暂缓 presence 帧，文本 `update` 发出后立即补发，保证同一 socket 先文本后光标；断线/停止清理。
+- `vault.test.ts` +7（共 45 例：sendNote 带 base/离线不发/远端 note-text 更新并通知/有 pending 合并重发/note-conflict 合并重发/note-ack 更新版本与 base/note-error 清 pending）。
+- **测试**：网页端 4 文件 / 45 用例，首屏 84.46KB gzip。
+
+### 远端光标新外观
+
+- `RemoteCursors.tsx/.css`、`collabModel.ts`、`presenceClient.ts`、`shareCollab.ts`：去掉固定 `.caret{height:1.2em}` 与 `.cursor{translateY(-2px)}`；`.cursor` 仅定位锚点（left/top/height 取 `coordsAtPos` 的行高），`.caret` 高 100% 撑满所在行（正文约 27px 高度随行、标题/引用/代码块按实际行高）；不再有常驻名字标签，只留 peer 颜色竖线。
+- 右上角 8px 圆点 `.remote-cursor-dot`（left 4px/top -3px、opacity 0.75、`pointer-events:auto`、mousedown 阻止默认与冒泡）；悬停圆点或键盘聚焦时平滑展开详情 `.remote-cursor-detail`（定位光标右上角 left 8px/top -6px、`opacity:0.75`、peer 色底白字、`transform-origin:left top` scale 0.9→1 180ms、离开/失焦收回；减少动态效果直接切换），第一行 `displayName`（账号）、第二行 `device`（设备，缺省省略）。
+- 位移动画在 `.cursor`（translate）与 `.caret`（scaleY 回弹）分离，圆点/详情不被拉伸；平滑移动/连续接续/淡入淡出/离场语义不变。
+- `Presence` 新增可选 `device?: string`（`normalizePresence` trim 截断 80、空白省略），`presenceClient.ts` 解析 `device`（presence 与 snapshot peers）并随本地 presence 发送（`CollabRoomConfig.device?`），`shareCollab.ts` 的 `SharePeer`/`PresenceFrameWire`/`parseSharePeer` 补可选 `device`。
+
+### 跨行选区不涂右侧空白（紧致选区）
+
+- `editorViewOps.ts` 的 `selectionRectsFor` 重写为按文本节点裁紧：`TreeWalker(SHOW_TEXT)` 遍历选区范围、与选区 Range 求交，对每个文本节点单独 `Range.setStart/setEnd` 后取 `getClientRects()`（无 `intersectsNode` 时用 `compareDocumentPosition` 回退），每行矩形只覆盖实际文字、不再延伸到块右缘；跨段落/多行/反向选区适用；jsdom 安全返回 `[]`。
+- 本地选区覆盖层：`.znote-surface ::selection { background: transparent; color: inherit }`（保留原生选区用于复制与键盘），`.znote-editor` 内 `.znote-local-selection`（absolute inset 0、z-index 1、pointer-events none、`mix-blend-mode: multiply`，深色主题 screen）+ `.znote-local-selection-rect`（`var(--color-selection)`、圆角 2px）；`createLocalSelectionOverlay` 在事务/选区变化/滚动/resize 重算，折叠/失焦/无布局清空隐藏；远端选区在 `.znote-collab`（z-index 20）高于本地。
+
+### 块间空白点击就近落点
+
+- `Editor.tsx`、`editorViewOps.ts`：新增纯函数 `blankClickBlock(blocks, point)`、`topLevelBlockRects(view)`；`onBlankAreaMouseDown` 改为：落在某块垂直范围（含左右留白）→ 先用 `posAtCoords`，取不到则左半取块首文本、右半取块尾；落在块 i 与 i+1 空隙→上半区落上块内容末尾、下半区落下块内容开头（容器块用 `TextSelection.near`）；首块上方→首块开头；末块下方（真正底部空白）→仍末尾占位空段末尾；jsdom 无布局回退旧行为；仍 `preventDefault()`+`focus()`，块内文字/按钮/手柄不改写。
+
+### 测试与真机验证摘要
+
+- **自动化**：`RemoteCursors.dom.test.ts` 20 例（重写扩充）；新增 `selectionGeometry.dom.test.ts` 11 例；`presenceClient.test.ts` +3、`collabModel.test.ts` +1；`presenceEditor.dom.test.ts` 更新；桌面 Rust 99 通过（2 ignored）；前端全量 **230 个测试文件 / 3288 个用例**、`tsc --noEmit` 通过；网页 4 文件 / 45 用例、首屏 84.46KB gzip；服务端 135；核心 512。
+- **真机**（隔离环境：新库、独立端口 28788、重建后的 exe 与 debug server；1200×800，桌面 WebView2 + 无头 Edge 网页登录同账号 alice@example.com）：① 首次登录上传（2 篇 1 默认文件夹）并「实时同步：已连接」；两端打开「欢迎使用 Z-Notes」点击正文后互见远端光标：桌面看到网页访客只有彩色竖线（caret 宽 2px、高 21px 与选区行高一致；`.cursor` 高 21px）与右上角 8px 圆点（opacity 0.75、pointer-events auto），无永久名字标签；悬停圆点后 `.remote-cursor-detail` 从 opacity 0 / scale 0.9 平滑变到 opacity 0.75 / scale 1，文本「alice@example.com / 浏览器」，移开后收回 opacity 0；网页看到桌面端详情文本「alice@example.com / DESKTOP-ALICE · Z-Notes · Windows」。② 实时文字：桌面在段末键入「甲」，网页 159ms 后正文出现；网页键入「乙」，桌面 156ms 后出现，两端正文均为「…任何笔记。 甲乙 …」。③ 跨行选区：网页从标题「常用快捷键」拖选到列表项，桌面远端选区矩形宽 100/112/46/112/91/23 px（内容列宽 705px），不再延伸到右缘；桌面本地跨行选区 `.znote-local-selection-rect` 矩形相同（100/112/46/112/91/23 px），原生 `::selection` 背景 computed 为 rgba(0,0,0,0)。④ 块间空隙点击：标题「常用快捷键」与下方列表间 12px 空隙，点上沿（近上块）光标落到标题末尾（本地光标 overlay top 175.6、高 27px，标题顶 177.56），点下沿（近下块）落到列表开头（left 28、top 221.6，列表顶 213.56），不再跳到文档末尾。⑤ 截图核对远端光标圆点/悬停详情、紧致选区外观正常。
+- **已知边界**：实时文字为整篇笔记正文（note-text）粒度，非逐字符差量；冲突合并为行级三方合并（同一行冲突取较新一方）；附件不参与 note-text；分享页先文本后光标只在同一 share socket 内保证顺序；桌面端与服务器间为明文快照，无端到端加密；在线光标/选区仅同一账号/分享房间内可见。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

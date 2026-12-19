@@ -73,6 +73,19 @@ const WS_MAX_BACKOFF_SECS: u64 = 15;
 const PUSH_POLL_INTERVAL_MS: u64 = 2000;
 /// How long a `save` may wait for `ack` / `conflict` before reconnecting.
 const SAVE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often an idle live session asks the server for a fresh full snapshot
+/// (`{"type":"pull"}`). Realtime `note-text` frames keep edits fast; this
+/// periodic whole-vault reconcile keeps them accurate (a missed frame, a
+/// failed reconnect or another device's structural change is caught here).
+const RECONCILE_INTERVAL_MS: u64 = 15_000;
+/// Poll interval of the live socket while no realtime note edit is pending.
+const LIVE_POLL_IDLE_MS: u64 = 120;
+/// Poll interval while a note edit is queued or awaiting its `note-ack`
+/// (about one frame per 30–50 ms so typing reaches the server promptly).
+const LIVE_POLL_ACTIVE_MS: u64 = 35;
+/// How long a `note-text` frame may wait for `note-ack` / `note-conflict` /
+/// `note-error` before the worker reconnects and resends it.
+const NOTE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /* -------------------------------------------------------------------------- */
 /* DTOs                                                                        */
@@ -458,6 +471,21 @@ fn valid_note_type(raw: &str) -> String {
 /// Order-only differences must never look like a content change, or the live
 /// worker would keep pushing an unchanged vault.
 fn snapshot_fingerprint(snapshot: &VaultSnapshotDto) -> String {
+    snapshot_fingerprint_with(snapshot, false)
+}
+
+/// Whole-vault fingerprint that ignores each note's `updated_at` stamp.
+///
+/// A realtime `note-text` ack stamps a new server revision on the note while
+/// the local cache keeps the autosave stamp; the content is identical but the
+/// full fingerprint differs. Comparing this content fingerprint tells the live
+/// worker when the only difference is that revision stamp, so it can adopt the
+/// server stamp instead of pushing a redundant whole-vault save or merge.
+fn snapshot_content_fingerprint(snapshot: &VaultSnapshotDto) -> String {
+    snapshot_fingerprint_with(snapshot, true)
+}
+
+fn snapshot_fingerprint_with(snapshot: &VaultSnapshotDto, ignore_note_updated: bool) -> String {
     let mut folders = snapshot.folders.clone();
     folders.sort_by(|a, b| a.uid.cmp(&b.uid));
     let mut notes = snapshot.notes.clone();
@@ -465,6 +493,9 @@ fn snapshot_fingerprint(snapshot: &VaultSnapshotDto) -> String {
     for note in &mut notes {
         note.tags.sort();
         note.tags.dedup();
+        if ignore_note_updated {
+            note.updated_at.clear();
+        }
     }
     let canonical = serde_json::json!({
         "folders": folders,
@@ -479,6 +510,304 @@ fn snapshot_counts(snapshot: &VaultSnapshotDto) -> VaultCountsDto {
         folders: snapshot.folders.len() as u32,
         notes: snapshot.notes.len() as u32,
     }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Line-level three-way merge for realtime note bodies                        */
+/* -------------------------------------------------------------------------- */
+
+/// A line with its own terminator kept (`\n`, `\r\n`, `\r`, or empty for a
+/// final line without a newline).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MergeLine {
+    text: String,
+    eol: String,
+}
+
+/// A change block turning `base` into one side, in base-line coordinates.
+/// An empty base range (`start == end`) is an insertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MergeHunk {
+    base_start: usize,
+    base_end: usize,
+    lines: Vec<MergeLine>,
+}
+
+const MAX_MERGE_LCS_CELLS: usize = 4_000_000;
+
+fn parse_merge_lines(text: &str) -> Vec<MergeLine> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            lines.push(MergeLine { text: text[start..i].to_string(), eol: "\n".to_string() });
+            start = i + 1;
+        } else if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                lines.push(MergeLine { text: text[start..i].to_string(), eol: "\r\n".to_string() });
+                i += 1;
+                start = i + 1;
+            } else {
+                lines.push(MergeLine { text: text[start..i].to_string(), eol: "\r".to_string() });
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        lines.push(MergeLine { text: text[start..].to_string(), eol: String::new() });
+    }
+    lines
+}
+
+/// LCS alignment of two line lists compared by content. Returns `None` when
+/// the table would be too large (the caller treats the middle as one block).
+fn lcs_matches(a: &[MergeLine], b: &[MergeLine]) -> Option<Vec<(usize, usize)>> {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 || m == 0 {
+        return Some(Vec::new());
+    }
+    if n.saturating_mul(m) > MAX_MERGE_LCS_CELLS {
+        return None;
+    }
+    let w = m + 1;
+    let mut dp = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * w + j] = if a[i].text == b[j].text {
+                dp[(i + 1) * w + j + 1] + 1
+            } else {
+                dp[(i + 1) * w + j].max(dp[i * w + j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i].text == b[j].text {
+            out.push((i, j));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Change blocks turning `base` into `side`.
+fn diff_merge_hunks(base: &[MergeLine], side: &[MergeLine]) -> Vec<MergeHunk> {
+    let n = base.len();
+    let m = side.len();
+    let mut prefix = 0usize;
+    while prefix < n && prefix < m && base[prefix].text == side[prefix].text {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < n - prefix
+        && suffix < m - prefix
+        && base[n - 1 - suffix].text == side[m - 1 - suffix].text
+    {
+        suffix += 1;
+    }
+    let base_middle = n - prefix - suffix;
+    let side_middle = m - prefix - suffix;
+    if base_middle == 0 && side_middle == 0 {
+        return Vec::new();
+    }
+    let base_mid = &base[prefix..prefix + base_middle];
+    let side_mid = &side[prefix..prefix + side_middle];
+    let Some(matches) = lcs_matches(base_mid, side_mid) else {
+        return vec![MergeHunk {
+            base_start: prefix,
+            base_end: prefix + base_middle,
+            lines: side_mid.to_vec(),
+        }];
+    };
+    let mut hunks = Vec::new();
+    let (mut base_pos, mut side_pos) = (0usize, 0usize);
+    for (mi, mj) in matches.into_iter().chain(std::iter::once((base_middle, side_middle))) {
+        if mi > base_pos || mj > side_pos {
+            hunks.push(MergeHunk {
+                base_start: prefix + base_pos,
+                base_end: prefix + mi,
+                lines: side_mid[side_pos..mj].to_vec(),
+            });
+        }
+        base_pos = mi + 1;
+        side_pos = mj + 1;
+    }
+    hunks
+}
+
+/// Whether two change blocks touch the same base content. Two insertions never
+/// conflict (both survive); an insertion strictly inside a replacement does.
+fn merge_hunks_overlap(a: &MergeHunk, b: &MergeHunk) -> bool {
+    let a_insert = a.base_start == a.base_end;
+    let b_insert = b.base_start == b.base_end;
+    if a_insert && b_insert {
+        return false;
+    }
+    if a_insert {
+        return b.base_start < a.base_start && a.base_start < b.base_end;
+    }
+    if b_insert {
+        return a.base_start < b.base_start && b.base_start < a.base_end;
+    }
+    a.base_start < b.base_end && b.base_start < a.base_end
+}
+
+fn first_merge_eol(lines: &[MergeLine]) -> String {
+    lines
+        .iter()
+        .find(|line| !line.eol.is_empty())
+        .map(|line| line.eol.clone())
+        .unwrap_or_default()
+}
+
+fn join_merge_lines(lines: &[MergeLine], fallback_eol: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        out.push_str(&line.text);
+        if !line.eol.is_empty() {
+            out.push_str(&line.eol);
+        } else if index + 1 < lines.len() {
+            out.push_str(fallback_eol);
+        }
+    }
+    out
+}
+
+/// Line-level three-way merge of note Markdown bodies.
+///
+/// * `local == remote` → local;
+/// * no base → the newer `updated_at` side wins (ties keep remote);
+/// * `remote == base` → local; `local == base` → remote;
+/// * otherwise both sides' edits against `base` are diffed by line (LCS) into
+///   change blocks; non-overlapping blocks from both sides are applied; when
+///   blocks overlap on the same base lines the side with the newer
+///   `updated_at` wins (ties keep remote).
+///
+/// Lines keep their own endings (LF, CRLF or a lone CR) and a missing final
+/// newline is preserved, so lines neither side touched are never reformatted.
+pub(crate) fn merge_note_text(
+    base: Option<&str>,
+    local: &str,
+    remote: &str,
+    local_updated_at: &str,
+    remote_updated_at: &str,
+) -> String {
+    if local == remote {
+        return local.to_string();
+    }
+    let Some(base) = base else {
+        // ISO-8601 UTC strings sort chronologically as plain text; ties keep
+        // the remote (server-authoritative) copy.
+        return if local_updated_at > remote_updated_at {
+            local.to_string()
+        } else {
+            remote.to_string()
+        };
+    };
+    if remote == base {
+        return local.to_string();
+    }
+    if local == base {
+        return remote.to_string();
+    }
+    let local_newer = local_updated_at > remote_updated_at;
+    let base_lines = parse_merge_lines(base);
+    let local_lines = parse_merge_lines(local);
+    let remote_lines = parse_merge_lines(remote);
+    let local_hunks = diff_merge_hunks(&base_lines, &local_lines);
+    let remote_hunks = diff_merge_hunks(&base_lines, &remote_lines);
+    let kept_local: Vec<MergeHunk> = if local_newer {
+        local_hunks.clone()
+    } else {
+        local_hunks
+            .iter()
+            .filter(|hunk| !remote_hunks.iter().any(|other| merge_hunks_overlap(hunk, other)))
+            .cloned()
+            .collect()
+    };
+    let kept_remote: Vec<MergeHunk> = if local_newer {
+        remote_hunks
+            .iter()
+            .filter(|hunk| !local_hunks.iter().any(|other| merge_hunks_overlap(hunk, other)))
+            .cloned()
+            .collect()
+    } else {
+        remote_hunks.clone()
+    };
+
+    let mut local_inserts: BTreeMap<usize, Vec<MergeLine>> = BTreeMap::new();
+    let mut remote_inserts: BTreeMap<usize, Vec<MergeLine>> = BTreeMap::new();
+    let mut replace_at: BTreeMap<usize, MergeHunk> = BTreeMap::new();
+    for hunk in &kept_local {
+        if hunk.base_start == hunk.base_end {
+            local_inserts
+                .entry(hunk.base_start)
+                .or_default()
+                .extend(hunk.lines.iter().cloned());
+        } else {
+            replace_at.insert(hunk.base_start, hunk.clone());
+        }
+    }
+    for hunk in &kept_remote {
+        if hunk.base_start == hunk.base_end {
+            remote_inserts
+                .entry(hunk.base_start)
+                .or_default()
+                .extend(hunk.lines.iter().cloned());
+        } else {
+            replace_at.entry(hunk.base_start).or_insert_with(|| hunk.clone());
+        }
+    }
+
+    let mut merged: Vec<MergeLine> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor <= base_lines.len() {
+        if let Some(insert) = local_inserts.get(&cursor) {
+            merged.extend(insert.iter().cloned());
+        }
+        if let Some(insert) = remote_inserts.get(&cursor) {
+            merged.extend(insert.iter().cloned());
+        }
+        if cursor == base_lines.len() {
+            break;
+        }
+        if let Some(replacement) = replace_at.get(&cursor) {
+            merged.extend(replacement.lines.iter().cloned());
+            cursor = (cursor + 1).max(replacement.base_end);
+            continue;
+        }
+        merged.push(base_lines[cursor].clone());
+        cursor += 1;
+    }
+    let fallback = {
+        let base_eol = first_merge_eol(&base_lines);
+        if !base_eol.is_empty() {
+            base_eol
+        } else {
+            let local_eol = first_merge_eol(&local_lines);
+            if !local_eol.is_empty() {
+                local_eol
+            } else {
+                let remote_eol = first_merge_eol(&remote_lines);
+                if !remote_eol.is_empty() {
+                    remote_eol
+                } else {
+                    "\n".to_string()
+                }
+            }
+        }
+    };
+    join_merge_lines(&merged, &fallback)
 }
 
 /// Repair a snapshot so it always satisfies the vault's structural rules:
@@ -1124,6 +1453,97 @@ pub fn applied_vault_snapshot(
 }
 
 /* -------------------------------------------------------------------------- */
+/* Realtime note-text local cache write                                        */
+/* -------------------------------------------------------------------------- */
+
+/// Result of writing one note's body into the local (offline cache) database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoteTextLocalWrite {
+    /// Local rowid of the note (unchanged across the write).
+    pub note_id: i64,
+    /// Whitelist of the whole-vault fingerprint after the write (for the sync
+    /// record when the local vault was clean beforehand).
+    pub fingerprint: String,
+}
+
+/// Existing local (non-deleted) rowid for a note uid.
+fn local_note_id_for_uid(conn: &Connection, note_uid: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT id FROM nodes WHERE uid = ?1 AND type = 'note' AND deleted = 0",
+        [note_uid],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// Local cached body of a note by uid (empty string when missing).
+fn local_note_markdown(db_path: &str, note_uid: &str) -> Option<String> {
+    let conn = open_conn(db_path).ok()?;
+    let id = local_note_id_for_uid(&conn, note_uid)?;
+    Some(read_note_markdown(&conn, id))
+}
+
+/// Write a note's server-provided Markdown into the local vault cache.
+///
+/// The body lives in one paragraph block (the same shape `apply_snapshot_core`
+/// writes and autosave expects); `nodes.updated_at` becomes the server's
+/// revision stamp, the title is left untouched (titles are user-owned), and
+/// the block's wiki links are re-indexed. Returns the local note id and the
+/// post-write whole-vault fingerprint, or `None` when the uid does not exist
+/// locally (unknown notes are ignored).
+pub(crate) fn apply_note_text_local(
+    db_path: &str,
+    note_uid: &str,
+    markdown: &str,
+    updated_at: &str,
+) -> Result<Option<NoteTextLocalWrite>, AppError> {
+    let mut conn = open_conn(db_path)?;
+    let Some(note_id) = local_note_id_for_uid(&conn, note_uid) else {
+        return Ok(None);
+    };
+    // The FTS trigger rewrite runs in its own transaction and must precede ours.
+    znotes_core::index::body::ensure_index_truncation(&conn)
+        .map_err(|error| map_db_err("无法准备搜索索引", error))?;
+    let tx = db::begin_immediate(&mut conn).map_err(|error| map_db_err("无法开始写入事务", error))?;
+    tx.execute(
+        "UPDATE nodes SET updated_at = ?1 WHERE id = ?2",
+        params![updated_at, note_id],
+    )
+    .map_err(|error| map_db_err("写入笔记时间失败", error))?;
+    tx.execute("DELETE FROM blocks WHERE node_id = ?1", [note_id])
+        .map_err(|error| map_db_err("替换笔记正文失败", error))?;
+    tx.execute(
+        "INSERT INTO blocks (uid, node_id, parent_block_id, type, sort, content, props) \
+         VALUES (?1, ?2, NULL, 'paragraph', 0, ?3, '{}')",
+        params![db::new_uid(), note_id, markdown],
+    )
+    .map_err(|error| map_db_err("写入笔记正文失败", error))?;
+    tx.commit().map_err(|error| map_db_err("提交笔记缓存失败", error))?;
+    if let Ok(blocks) = blocks_for_node(&conn, note_id) {
+        for block in blocks {
+            let _ = znotes_core::index::backlinks::reindex_block(&conn, block.id, &block.content);
+        }
+    }
+    let fingerprint = export_snapshot_core(&conn, 0)
+        .map(|snapshot| snapshot_fingerprint(&snapshot))
+        .unwrap_or_default();
+    Ok(Some(NoteTextLocalWrite { note_id, fingerprint }))
+}
+
+/// Local `nodes.updated_at` of a note uid, when present.
+fn local_note_updated_at(db_path: &str, note_uid: &str) -> Option<String> {
+    let conn = open_conn(db_path).ok()?;
+    local_note_id_for_uid(&conn, note_uid).and_then(|id| {
+        conn.query_row("SELECT updated_at FROM nodes WHERE id = ?1", [id], |row| row.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+    })
+}
+
+/* -------------------------------------------------------------------------- */
 /* Trees and merge diff                                                        */
 /* -------------------------------------------------------------------------- */
 
@@ -1701,6 +2121,10 @@ struct VaultLiveRuntime {
     last_synced_at: Option<i64>,
     last_version: Option<i64>,
     push_wanted: bool,
+    /// Most recent note edit waiting to go out on the realtime `note-text`
+    /// channel: `(note_uid, markdown)`. A newer edit for the same note simply
+    /// replaces the older one (full-text frames are idempotent).
+    pending_note: Option<(String, String)>,
 }
 
 fn live_runtime() -> &'static Mutex<VaultLiveRuntime> {
@@ -1782,6 +2206,120 @@ fn record_live_version(version: i64) {
     rt.last_synced_at = Some(now_unix());
 }
 
+/// Store one pending note edit for the realtime `note-text` channel.
+///
+/// Only one edit is kept at a time and a newer edit replaces the previous
+/// one (the frame carries the whole note body, so it is idempotent). While no
+/// live worker is running the edit is not queued: local autosave still writes
+/// it to the cache, and the next connection converges with a full save/merge.
+fn queue_note_edit(rt: &mut VaultLiveRuntime, note_uid: &str, markdown: &str) {
+    // Only queue while a live session is actually alive; a stopped, offline or
+    // errored worker would otherwise hold an edit nobody ever sends. Local
+    // autosave keeps the body in the offline cache and the next connection
+    // converges with a full save/merge.
+    if rt.worker.is_none() || !rt.connected {
+        return;
+    }
+    rt.pending_note = Some((note_uid.to_string(), markdown.to_string()));
+}
+
+/// Build the `note-text` frame; `base_updated_at` is omitted when the note has
+/// no known server revision yet (the server then accepts the body as-is).
+fn note_text_payload(note_uid: &str, markdown: &str, base_updated_at: Option<&str>) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "type": "note-text",
+        "note_uid": note_uid,
+        "markdown": markdown,
+    });
+    if let Some(base) = base_updated_at.filter(|base| !base.is_empty()) {
+        payload["base_updated_at"] = serde_json::Value::String(base.to_string());
+    }
+    payload
+}
+
+/// Take the pending note edit out of the runtime for sending (short lock).
+fn take_pending_note() -> Option<(String, String)> {
+    let mut rt = lock_live();
+    rt.pending_note.take()
+}
+
+/// Queue the merged body to resend after a merge (`note-text` or
+/// `note-conflict`). Never drops newer keystrokes: if an edit newer than the
+/// one this loop processed is already queued, it is folded with `merged` (the
+/// newer local typing is the base-to-result delta on top of the merge).
+fn queue_note_resend_after_merge(
+    uid: &str,
+    local_markdown: &str,
+    merged: Option<&str>,
+    local_updated_at: &str,
+    remote_updated_at: &str,
+) {
+    let mut rt = lock_live();
+    let Some(merged) = merged else {
+        // Nothing to resend: drop the pending copy this merge consumed. A
+        // newer edit queued meanwhile (different text) is kept for sending.
+        if rt
+            .pending_note
+            .as_ref()
+            .is_some_and(|(pending_uid, pending_md)| pending_uid == uid && pending_md == local_markdown)
+        {
+            rt.pending_note = None;
+        }
+        return;
+    };
+    let next = match rt.pending_note.take() {
+        Some((pending_uid, pending_md)) if pending_uid == uid && pending_md != local_markdown => {
+            // Base = the text this loop merged, local = the newer keystrokes,
+            // remote = the merge result. The keystrokes arrived after the
+            // remote revision, so on overlapping lines they win: when the
+            // stamps would let the remote side win, pass a local stamp that
+            // sorts after any ISO timestamp.
+            let local_stamp = if local_updated_at > remote_updated_at {
+                local_updated_at
+            } else {
+                "~"
+            };
+            merge_note_text(Some(local_markdown), &pending_md, merged, local_stamp, remote_updated_at)
+        }
+        Some((pending_uid, pending_md)) if pending_uid != uid => {
+            // A different note is queued: put it back, then queue this resend
+            // (only one pending slot exists; the other note's edit stays in
+            // the local cache and is converged by the next full save/merge).
+            let _ = (pending_uid, pending_md);
+            merged.to_string()
+        }
+        _ => merged.to_string(),
+    };
+    rt.pending_note = Some((uid.to_string(), next));
+}
+
+/// Drop any pending edit for `uid`.
+fn clear_pending_note_for(uid: &str) {
+    let mut rt = lock_live();
+    if rt.pending_note.as_ref().is_some_and(|(pending_uid, _)| pending_uid == uid) {
+        rt.pending_note = None;
+    }
+}
+
+/// Put an unsent in-flight note edit back into the runtime pending slot (unless
+/// an even newer edit is already queued, or no live session is alive anymore).
+fn restore_in_flight_note(flight: Option<(String, String)>) {
+    let Some(flight) = flight else { return };
+    let mut rt = lock_live();
+    if rt.pending_note.is_none() && rt.worker.is_some() && rt.connected {
+        rt.pending_note = Some(flight);
+    }
+}
+
+/// Current pending edit for `uid`, if any.
+fn pending_note_for(uid: &str) -> Option<String> {
+    let rt = lock_live();
+    rt.pending_note
+        .as_ref()
+        .filter(|(pending_uid, _)| pending_uid == uid)
+        .map(|(_, markdown)| markdown.clone())
+}
+
 fn emit_vault_changed(app: &AppHandle, payload: VaultChangedPayload) {
     let _ = app.emit(VAULT_CHANGED_EVENT, payload);
 }
@@ -1799,6 +2337,7 @@ fn stop_live_worker() {
     let worker = {
         let mut rt = lock_live();
         rt.generation += 1;
+        rt.pending_note = None;
         rt.worker.take()
     };
     if let Some(worker) = worker {
@@ -1815,6 +2354,7 @@ fn stop_live_worker_and_wait(timeout: Duration) -> bool {
     let worker = {
         let mut rt = lock_live();
         rt.generation += 1;
+        rt.pending_note = None;
         rt.worker.take()
     };
     let Some(worker) = worker else {
@@ -1851,6 +2391,7 @@ fn pause_live_channel() -> Option<String> {
     rt.connected = false;
     rt.last_error = None;
     rt.push_wanted = false;
+    rt.pending_note = None;
     previous
 }
 
@@ -2037,6 +2578,29 @@ fn save_record_after_sync(
     let _ = write_record(db_path, record);
 }
 
+/// Bump only the record's `last_version` (a realtime `note-text` revision),
+/// leaving the synced fingerprint untouched.
+///
+/// `note-text` updates the server snapshot version without a full snapshot
+/// round trip, and the local cache still differs from the *full-save*
+/// fingerprint until a reconcile (the `updated_at` stamp moved). Keeping the
+/// version in step stops the next full-save fallback from using a stale
+/// `base_version` (which the server would answer with a conflict), while
+/// leaving the fingerprint alone keeps the existing convergence guards intact.
+fn advance_live_record_version(db_path: &str, identity: &str, version: i64) {
+    if version <= 0 {
+        return;
+    }
+    let mut record = read_record(db_path);
+    if !record.initialized(identity) {
+        return;
+    }
+    if record.last_version.map_or(true, |old| version > old) {
+        record.last_version = Some(version);
+    }
+    let _ = write_record(db_path, record);
+}
+
 /// One connection's lifetime. Returns whether the loop should reconnect.
 fn live_session(
     app: &AppHandle,
@@ -2090,15 +2654,48 @@ fn live_session(
         let mut runtime = lock_live();
         std::mem::take(&mut runtime.push_wanted)
     };
+    // Realtime per-note text channel state:
+    // * `note_server_updated` / `note_base_markdown` track the server's view
+    //   of each note (its `updated_at` to send as `base_updated_at`, and the
+    //   body last known from the server, used as the 3-way merge base);
+    // * `in_flight_note` is the `note-text` frame awaiting `note-ack` /
+    //   `note-conflict` / `note-error`;
+    // * `last_reconcile` throttles the periodic full-vault `pull`.
+    let mut note_server_updated: HashMap<String, String> = HashMap::new();
+    let mut note_base_markdown: HashMap<String, String> = HashMap::new();
+    let mut in_flight_note: Option<(String, String)> = None;
+    // The server revision the in-flight frame was sent against (`base_updated_at`).
+    let mut in_flight_base: Option<String> = None;
+    let mut last_reconcile = Instant::now();
+    // The first snapshot/update frame fills the revision maps. Until it
+    // arrives an edit has no `base_updated_at` to send (the server would take
+    // it as-is and could overwrite a remote change), so realtime sends wait
+    // for it — but only briefly, so an edit is never stuck if the frame is
+    // late.
+    let mut maps_ready = false;
+    let first_frame_deadline = Instant::now() + Duration::from_secs(3);
+    // Retry backoff after a `note-error write_failed`.
+    let mut note_error_retry_after: Option<Instant> = None;
+    // When the in-flight `note-text` frame was sent (for the ack timeout).
+    let mut in_flight_sent_at: Option<Instant> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             ws_close(rt, stream);
             return false;
         }
+        // Poll faster while a note edit is waiting or in flight so typing
+        // reaches the server promptly (about one frame per 30–50 ms, capped by
+        // the server's own broadcast); idle sessions stay at 120 ms.
+        let has_note_work = in_flight_note.is_some()
+            || lock_live().pending_note.is_some();
+        let poll_ms = if has_note_work { LIVE_POLL_ACTIVE_MS } else { LIVE_POLL_IDLE_MS };
         // 1. Incoming frames.
-        match ws_poll_text(rt, &mut stream, 120) {
+        match ws_poll_text(rt, &mut stream, poll_ms) {
             Err(()) => {
+                if let Some(flight) = in_flight_note.take() {
+                    restore_in_flight_note(Some(flight));
+                }
                 ws_close(rt, stream);
                 set_live_phase(Some(app), "error", false, Some("与实时同步服务器的连接已断开".to_string()));
                 return true;
@@ -2118,6 +2715,20 @@ fn live_session(
                             continue;
                         };
                         let (cloud, _) = normalize_snapshot(&cloud);
+                        // Server is the source of truth: refresh the per-note
+                        // base/revision maps before converging, so the next
+                        // realtime edit sends the right `base_updated_at` and
+                        // merges against the right base.
+                        for note in &cloud.notes {
+                            note_server_updated.insert(note.uid.clone(), note.updated_at.clone());
+                            note_base_markdown.insert(note.uid.clone(), note.markdown.clone());
+                        }
+                        maps_ready = true;
+                        if kind == "snapshot" {
+                            // First frame or a periodic `pull` reply: restart the
+                            // reconciliation clock.
+                            last_reconcile = Instant::now();
+                        }
                         let record = read_record(db_path);
                         let local = match open_conn(db_path).and_then(|conn| export_snapshot_core(&conn, 0)) {
                             Ok(snapshot) => snapshot,
@@ -2125,7 +2736,28 @@ fn live_session(
                         };
                         let local_fp = snapshot_fingerprint(&local);
                         let cloud_fp = snapshot_fingerprint(&cloud);
-                        if cloud_fp == local_fp {
+                        // A realtime `note-text` ack only advances the server
+                        // revision stamp of a note; when the content is otherwise
+                        // identical, adopt the server stamps locally (a no-op
+                        // write when there are none) and record the result, so
+                        // no full merge churns `updated_at` back onto the local
+                        // clock and the 2s fingerprint poll stays quiet.
+                        let content_equal = cloud_fp != local_fp
+                            && snapshot_content_fingerprint(&cloud)
+                                == snapshot_content_fingerprint(&local);
+                        if content_equal {
+                            let fp = match apply_remote_snapshot(app, db_path, version, &cloud, "remote") {
+                                Ok(fp) => fp,
+                                Err(_) => continue,
+                            };
+                            save_record_after_sync(
+                                db_path, &identity, email.clone(), &user_id, version, &fp, "remote",
+                            );
+                            known_fp = Some(fp);
+                            pending_save = None;
+                            last_push_fp = None;
+                            mark_live_connected(Some(app), version);
+                        } else if cloud_fp == local_fp {
                             // Same content: just record the version.
                             if record.last_version != Some(version)
                                 || record.fingerprint.as_deref() != Some(local_fp.as_str())
@@ -2264,6 +2896,320 @@ fn live_session(
                             }
                         }
                     }
+                    "note-ack" => {
+                        let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
+                        let updated_at = message.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if !note_uid.is_empty() {
+                            let acked_markdown = match &in_flight_note {
+                                Some((uid, markdown)) if uid == note_uid => Some(markdown.clone()),
+                                _ => None,
+                            };
+                            // Only an ack for the frame we actually sent settles
+                            // the realtime channel; a stray ack for another note
+                            // (or a delayed older revision) must not move the
+                            // base backwards.
+                            let matches_flight = acked_markdown.is_some()
+                                && in_flight_base
+                                    .as_deref()
+                                    .map_or(true, |base| base.is_empty() || updated_at >= base);
+                            if matches_flight {
+                                in_flight_note = None;
+                                in_flight_base = None;
+                                in_flight_sent_at = None;
+                            }
+                            let is_current = note_server_updated
+                                .get(note_uid)
+                                .map_or(true, |existing| updated_at >= existing.as_str());
+                            if matches_flight && is_current && !updated_at.is_empty() {
+                                note_server_updated.insert(note_uid.to_string(), updated_at.to_string());
+                                if let Some(markdown) = acked_markdown {
+                                    note_base_markdown.insert(note_uid.to_string(), markdown);
+                                }
+                                // The note body itself is already in the local
+                                // offline cache (autosave wrote it); only the
+                                // server revision bookkeeping moves here.
+                                advance_live_record_version(db_path, &identity, version);
+                                // Don't interrupt an outstanding whole-vault save.
+                                if pending_save.is_none() {
+                                    mark_live_connected(Some(app), version);
+                                }
+                            }
+                        }
+                    }
+                    "note-text" => {
+                        let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
+                        let markdown = message.get("markdown").and_then(|v| v.as_str()).unwrap_or("");
+                        let updated_at = message.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        // Any remote `note-text` proves the snapshot revision
+                        // maps are current, so queued edits may go out.
+                        if !note_uid.is_empty() {
+                            maps_ready = true;
+                            // Unknown uids (created on another device before the
+                            // snapshot caught up) are applied by the next
+                            // periodic pull, not here.
+                            let is_fresh = note_server_updated
+                                .get(note_uid)
+                                .map_or(true, |existing| updated_at >= existing.as_str());
+                            if let Some(db_markdown) = local_note_markdown(db_path, note_uid) {
+                                if is_fresh {
+                                    let in_flight_markdown = match &in_flight_note {
+                                        Some((uid, text)) if uid == note_uid => Some(text.clone()),
+                                        _ => None,
+                                    };
+                                    let pending_markdown = pending_note_for(note_uid);
+                                    // Any queued or in-flight frame is an
+                                    // unsent local edit — even when it already
+                                    // equals the local cache (autosave wrote
+                                    // the same text), because the server has
+                                    // not confirmed it yet.
+                                    let has_pending =
+                                        in_flight_markdown.is_some() || pending_markdown.is_some();
+                                    let local_markdown = pending_markdown
+                                        .clone()
+                                        .or_else(|| in_flight_markdown.clone())
+                                        .unwrap_or_else(|| db_markdown.clone());
+                                    let old_base = note_base_markdown.get(note_uid).cloned();
+                                    note_server_updated
+                                        .insert(note_uid.to_string(), updated_at.to_string());
+                                    note_base_markdown
+                                        .insert(note_uid.to_string(), markdown.to_string());
+                                    let local_updated_at = local_note_updated_at(db_path, note_uid)
+                                        .unwrap_or_else(|| updated_at.to_string());
+                                    let before_fp = open_conn(db_path)
+                                        .and_then(|conn| export_snapshot_core(&conn, 0))
+                                        .ok()
+                                        .map(|snapshot| snapshot_fingerprint(&snapshot));
+                                    let (final_markdown, resend) = if has_pending
+                                        && local_markdown != markdown
+                                    {
+                                        let merged = merge_note_text(
+                                            old_base.as_deref(),
+                                            &local_markdown,
+                                            markdown,
+                                            &local_updated_at,
+                                            updated_at,
+                                        );
+                                        let resend = if merged != markdown {
+                                            Some(merged.clone())
+                                        } else {
+                                            None
+                                        };
+                                        (merged, resend)
+                                    } else {
+                                        // No local edit (or ours already equals
+                                        // the server body): the server wins.
+                                        (markdown.to_string(), None)
+                                    };
+                                    // The in-flight frame (if it was for this
+                                    // note) is superseded by the merged resend
+                                    // or by the adopted server body.
+                                    if in_flight_markdown.is_some() {
+                                        in_flight_note = None;
+                                        in_flight_base = None;
+                                        in_flight_sent_at = None;
+                                    }
+                                    match apply_note_text_local(
+                                        db_path,
+                                        note_uid,
+                                        &final_markdown,
+                                        updated_at,
+                                    ) {
+                                        Ok(Some(written)) => {
+                                            emit_vault_changed(
+                                                app,
+                                                VaultChangedPayload {
+                                                    reason: "note-text".to_string(),
+                                                    note_uids: vec![note_uid.to_string()],
+                                                    changed_note_ids: vec![written.note_id as i32],
+                                                    removed_uids: Vec::new(),
+                                                    version,
+                                                },
+                                            );
+                                            if has_pending {
+                                                queue_note_resend_after_merge(
+                                                    note_uid,
+                                                    &local_markdown,
+                                                    resend.as_deref(),
+                                                    &local_updated_at,
+                                                    updated_at,
+                                                );
+                                                advance_live_record_version(db_path, &identity, version);
+                                            } else {
+                                                record_live_version(version);
+                                                let record = read_record(db_path);
+                                                if before_fp.is_some()
+                                                    && record.fingerprint == before_fp
+                                                {
+                                                    // Local was clean before:
+                                                    // move the record to the
+                                                    // new post-write fingerprint
+                                                    // so the 2s fingerprint poll
+                                                    // does not push it back.
+                                                    save_record_after_sync(
+                                                        db_path,
+                                                        &identity,
+                                                        email.clone(),
+                                                        &user_id,
+                                                        version,
+                                                        &written.fingerprint,
+                                                        "remote",
+                                                    );
+                                                    known_fp = Some(written.fingerprint);
+                                                } else {
+                                                    advance_live_record_version(db_path, &identity, version);
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            set_live_phase(
+                                                Some(app),
+                                                "error",
+                                                true,
+                                                Some(error.message),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "note-conflict" => {
+                        let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
+                        let server_markdown = message.get("markdown").and_then(|v| v.as_str()).unwrap_or("");
+                        let updated_at = message.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if !note_uid.is_empty() {
+                            let in_flight_markdown = match &in_flight_note {
+                                Some((uid, text)) if uid == note_uid => Some(text.clone()),
+                                _ => None,
+                            };
+                            if in_flight_markdown.is_some() {
+                                in_flight_note = None;
+                                in_flight_base = None;
+                                in_flight_sent_at = None;
+                            }
+                            let is_fresh = note_server_updated
+                                .get(note_uid)
+                                .map_or(true, |existing| updated_at >= existing.as_str());
+                            if is_fresh && !updated_at.is_empty() {
+                                // The server rejected our frame against this
+                                // revision: record it as the base for the merge
+                                // and for any later send, even when the uid is
+                                // not (yet) in the local cache.
+                                note_server_updated
+                                    .insert(note_uid.to_string(), updated_at.to_string());
+                                note_base_markdown
+                                    .insert(note_uid.to_string(), server_markdown.to_string());
+                            }
+                            if let Some(db_markdown) = local_note_markdown(db_path, note_uid) {
+                                if is_fresh {
+                                    let pending_markdown = pending_note_for(note_uid);
+                                    let local_markdown = in_flight_markdown
+                                        .or(pending_markdown)
+                                        .unwrap_or(db_markdown);
+                                    let local_updated_at = local_note_updated_at(db_path, note_uid)
+                                        .unwrap_or_else(|| updated_at.to_string());
+                                    let base = note_base_markdown.get(note_uid).cloned();
+                                    let merged = merge_note_text(
+                                        base.as_deref(),
+                                        &local_markdown,
+                                        server_markdown,
+                                        &local_updated_at,
+                                        updated_at,
+                                    );
+                                    match apply_note_text_local(
+                                        db_path,
+                                        note_uid,
+                                        &merged,
+                                        updated_at,
+                                    ) {
+                                        Ok(Some(written)) => {
+                                            emit_vault_changed(
+                                                app,
+                                                VaultChangedPayload {
+                                                    reason: "note-text".to_string(),
+                                                    note_uids: vec![note_uid.to_string()],
+                                                    changed_note_ids: vec![written.note_id as i32],
+                                                    removed_uids: Vec::new(),
+                                                    version,
+                                                },
+                                            );
+                                            if merged != server_markdown {
+                                                // Resend the merged body with
+                                                // the conflict's revision as
+                                                // the new base. A newer edit
+                                                // typed meanwhile is folded on
+                                                // top of the merge, never lost.
+                                                queue_note_resend_after_merge(
+                                                    note_uid,
+                                                    &local_markdown,
+                                                    Some(&merged),
+                                                    &local_updated_at,
+                                                    updated_at,
+                                                );
+                                            } else {
+                                                queue_note_resend_after_merge(
+                                                    note_uid,
+                                                    &local_markdown,
+                                                    None,
+                                                    &local_updated_at,
+                                                    updated_at,
+                                                );
+                                            }
+                                            advance_live_record_version(db_path, &identity, version);
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            set_live_phase(
+                                                Some(app),
+                                                "error",
+                                                true,
+                                                Some(error.message),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "note-error" => {
+                        let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
+                        let code = message.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                        if !note_uid.is_empty() {
+                            if matches!(in_flight_note.as_ref(), Some((uid, _)) if uid == note_uid) {
+                                in_flight_note = None;
+                                in_flight_base = None;
+                                in_flight_sent_at = None;
+                            }
+                            match code {
+                                "not_found" | "too_large" => clear_pending_note_for(note_uid),
+                                "write_failed" => {
+                                    // The server could not persist this edit.
+                                    // Keep it for the full-save fallback (the
+                                    // local cache holds the body), but don't
+                                    // hammer the socket: realtime resends back off.
+                                    note_error_retry_after =
+                                        Some(Instant::now() + Duration::from_millis(1500));
+                                    let message_text = message
+                                        .get("message")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    if !message_text.is_empty() {
+                                        set_live_phase(
+                                            Some(app),
+                                            "error",
+                                            true,
+                                            Some(format!("实时保存笔记失败：{message_text}")),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     "pong" => {}
                     "error" => {
                         let code = message.get("code").and_then(|v| v.as_str()).unwrap_or("");
@@ -2285,14 +3231,72 @@ fn live_session(
             Ok(None) => {}
         }
 
+        // 2a. Outbound: realtime note-text frames. Only one frame is in
+        // flight at a time; a newer edit replaces the pending one (each frame
+        // carries the whole note body). The frame's `base_updated_at` is the
+        // server revision we last knew for that note, so a concurrent edit
+        // from another device comes back as `note-conflict` and is merged.
+        // A frame is only sent while the maps agree with the server: after a
+        // socket drop the maps are cleared and refreshed by the reconnected
+        // snapshot before anything goes out.
+
+        if in_flight_note.is_none() && (maps_ready || Instant::now() >= first_frame_deadline) {
+            let retry_allowed = note_error_retry_after.map_or(true, |after| Instant::now() >= after);
+            if let Some((uid, markdown)) = if retry_allowed { take_pending_note() } else { None } {
+                let base = note_server_updated.get(&uid).cloned();
+                let payload = note_text_payload(&uid, &markdown, base.as_deref());
+                if ws_send_json(rt, &mut stream, &payload) {
+                    in_flight_note = Some((uid, markdown));
+                    in_flight_base = base;
+                    in_flight_sent_at = Some(Instant::now());
+                } else {
+                    // Put the edit back (unless an even newer one arrived
+                    // meanwhile) and reconnect; the next connection resends.
+                    {
+                        let mut runtime = lock_live();
+                        if runtime.pending_note.is_none() {
+                            runtime.pending_note = Some((uid, markdown));
+                        }
+                    }
+                    if let Some(flight) = in_flight_note.take() {
+                        restore_in_flight_note(Some(flight));
+                    }
+                    ws_close(rt, stream);
+                    return true;
+                }
+            }
+        }
+
+        // 2b. Periodic whole-vault reconcile: when idle, ask the server for a
+        // fresh snapshot (`pull` → `snapshot` frame) so anything the small
+        // note-text frames did not cover (a missed frame, structural changes,
+        // another device) is converged through the existing snapshot/merge
+        // logic. Skipped while any push or note edit is outstanding.
+        if pending_save.is_none()
+            && in_flight_note.is_none()
+            && last_reconcile.elapsed() >= Duration::from_millis(RECONCILE_INTERVAL_MS)
+            && lock_live().pending_note.is_none()
+        {
+            last_reconcile = Instant::now();
+            if !ws_send_json(rt, &mut stream, &serde_json::json!({ "type": "pull" })) {
+                if let Some(flight) = in_flight_note.take() {
+                    restore_in_flight_note(Some(flight));
+                }
+                ws_close(rt, stream);
+                return true;
+            }
+        }
+
         // 2. Outbound: push local edits (push command or a changed fingerprint).
         let wants_push = {
             let mut runtime = lock_live();
             std::mem::take(&mut runtime.push_wanted)
         };
         force_push |= wants_push;
+        let note_work_pending =
+            in_flight_note.is_some() || lock_live().pending_note.is_some();
         let due = force_push || last_fingerprint_check.elapsed() >= Duration::from_millis(PUSH_POLL_INTERVAL_MS);
-        if pending_save.is_none() && due {
+        if pending_save.is_none() && !note_work_pending && due {
             force_push = false;
             last_fingerprint_check = Instant::now();
             let record = read_record(db_path);
@@ -2335,6 +3339,9 @@ fn live_session(
                         last_push_fp = Some(local_fp);
                         set_live_phase(Some(app), "syncing", true, None);
                     } else {
+                        if let Some(flight) = in_flight_note.take() {
+                            restore_in_flight_note(Some(flight));
+                        }
                         ws_close(rt, stream);
                         return true;
                     }
@@ -2350,8 +3357,24 @@ fn live_session(
         }
         if let Some((_, sent_at)) = &pending_save {
             if sent_at.elapsed() > SAVE_RESPONSE_TIMEOUT {
+                if let Some(flight) = in_flight_note.take() {
+                    restore_in_flight_note(Some(flight));
+                }
                 ws_close(rt, stream);
                 set_live_phase(Some(app), "error", false, Some("等待服务器确认保存超时".to_string()));
+                return true;
+            }
+        }
+        if let Some(flight_sent_at) = in_flight_sent_at {
+            if flight_sent_at.elapsed() > NOTE_ACK_TIMEOUT {
+                let flight = in_flight_note.take();
+                if let Some(flight) = flight {
+                    let mut runtime = lock_live();
+                    if runtime.pending_note.is_none() {
+                        runtime.pending_note = Some(flight);
+                    }
+                }
+                ws_close(rt, stream);
                 return true;
             }
         }
@@ -2360,6 +3383,9 @@ fn live_session(
         if last_ping.elapsed() >= WS_PING_INTERVAL && pending_save.is_none() {
             last_ping = Instant::now();
             if !ws_send_json(rt, &mut stream, &serde_json::json!({ "type": "ping" })) {
+                if let Some(flight) = in_flight_note.take() {
+                    restore_in_flight_note(Some(flight));
+                }
                 ws_close(rt, stream);
                 return true;
             }
@@ -3083,6 +4109,7 @@ pub fn vault_sync_stop(app: AppHandle) -> Result<VaultLiveStatusDto, AppError> {
         rt.connected = false;
         rt.last_error = None;
         rt.push_wanted = false;
+        rt.pending_note = None;
     }
     emit_live_status(&app);
     Ok(live_status_of(&lock_live()))
@@ -3102,6 +4129,31 @@ pub fn vault_sync_push_local(app: AppHandle) -> Result<VaultLiveStatusDto, AppEr
         live_status_of(&rt)
     };
     let _ = app;
+    Ok(status)
+}
+
+/// Queue the latest body of one note for the realtime `note-text` channel.
+///
+/// The whole-vault `push_local` remains the accuracy fallback (and the offline
+/// path); this fast path sends the edited note body over the same live socket
+/// so typing reaches the server within a frame or two. A newer edit replaces
+/// the previous pending one. When the live worker is not running the edit is
+/// not queued: local autosave still writes the offline cache and the next full
+/// save/merge converges it.
+#[tauri::command]
+pub fn vault_sync_send_note(
+    note_uid: String,
+    markdown: String,
+) -> Result<VaultLiveStatusDto, AppError> {
+    let note_uid = note_uid.trim().to_string();
+    if note_uid.is_empty() {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "笔记标识不能为空"));
+    }
+    let status = {
+        let mut rt = lock_live();
+        queue_note_edit(&mut rt, &note_uid, &markdown);
+        live_status_of(&rt)
+    };
     Ok(status)
 }
 
@@ -3933,5 +4985,298 @@ mod tests {
         assert!(!seen[2].contains("f-cloud-b"));
         assert!(seen[2].contains("n-client"));
         assert!(seen[2].contains("n-both"));
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* Realtime note-text: merge, local cache write and protocol helpers       */
+    /* ---------------------------------------------------------------------- */
+
+    const T_LOCAL_NEW: &str = "2026-01-02T00:00:02.000Z";
+    const T_REMOTE_OLD: &str = "2026-01-02T00:00:01.000Z";
+    const T_LOCAL_OLD: &str = "2026-01-02T00:00:01.000Z";
+    const T_REMOTE_NEW: &str = "2026-01-02T00:00:02.000Z";
+
+    #[test]
+    fn merge_keeps_local_when_only_local_changed() {
+        let base = "line1\nline2\nline3";
+        assert_eq!(
+            merge_note_text(Some(base), "line1\nline2 local\nline3", base, T_LOCAL_OLD, T_REMOTE_NEW),
+            "line1\nline2 local\nline3",
+        );
+        assert_eq!(
+            merge_note_text(Some(base), "local only", base, T_LOCAL_OLD, T_REMOTE_NEW),
+            "local only",
+        );
+    }
+
+    #[test]
+    fn merge_keeps_remote_when_only_remote_changed() {
+        let base = "line1\nline2\nline3";
+        assert_eq!(
+            merge_note_text(Some(base), base, "line1\nline2 remote\nline3", T_LOCAL_NEW, T_REMOTE_OLD),
+            "line1\nline2 remote\nline3",
+        );
+    }
+
+    #[test]
+    fn merge_combines_non_overlapping_edits_from_both_sides() {
+        let base = "a\nb\nc\nd\ne";
+        let local = "A\nb\nc\nd\ne"; // edited line 0
+        let remote = "a\nb\nc\nd\nE"; // edited line 4
+        assert_eq!(
+            merge_note_text(Some(base), local, remote, T_LOCAL_OLD, T_REMOTE_NEW),
+            "A\nb\nc\nd\nE",
+        );
+        // And the reverse timestamp order gives the same combined result.
+        assert_eq!(
+            merge_note_text(Some(base), local, remote, T_LOCAL_NEW, T_REMOTE_OLD),
+            "A\nb\nc\nd\nE",
+        );
+    }
+
+    #[test]
+    fn merge_overlapping_conflict_takes_newer_local_side() {
+        let base = "header\nmiddle\nfooter";
+        let local = "header\nlocal wins\nfooter";
+        let remote = "header\nremote loses\nfooter";
+        assert_eq!(
+            merge_note_text(Some(base), local, remote, T_LOCAL_NEW, T_REMOTE_OLD),
+            "header\nlocal wins\nfooter",
+        );
+    }
+
+    #[test]
+    fn merge_overlapping_conflict_takes_newer_remote_side_and_ties_keep_remote() {
+        let base = "header\nmiddle\nfooter";
+        let local = "header\nlocal loses\nfooter";
+        let remote = "header\nremote wins\nfooter";
+        assert_eq!(
+            merge_note_text(Some(base), local, remote, T_LOCAL_OLD, T_REMOTE_NEW),
+            "header\nremote wins\nfooter",
+        );
+        // Equal stamps: remote (server-authoritative) wins.
+        assert_eq!(
+            merge_note_text(Some(base), local, remote, T_REMOTE_NEW, T_REMOTE_NEW),
+            "header\nremote wins\nfooter",
+        );
+    }
+
+    #[test]
+    fn merge_without_base_takes_newer_updated_at_and_ties_remote() {
+        assert_eq!(
+            merge_note_text(None, "local body", "remote body", T_LOCAL_NEW, T_REMOTE_OLD),
+            "local body",
+        );
+        assert_eq!(
+            merge_note_text(None, "local body", "remote body", T_LOCAL_OLD, T_REMOTE_NEW),
+            "remote body",
+        );
+        assert_eq!(
+            merge_note_text(None, "local body", "remote body", T_LOCAL_NEW, T_LOCAL_NEW),
+            "remote body",
+        );
+        // Identical bodies always return local.
+        assert_eq!(
+            merge_note_text(None, "same", "same", T_LOCAL_OLD, T_REMOTE_NEW),
+            "same",
+        );
+    }
+
+    #[test]
+    fn merge_appends_different_lines_from_both_sides_at_the_end() {
+        let base = "one\ntwo\n";
+        let local = "one\ntwo\nlocal three\n";
+        let remote = "one\ntwo\nremote three\n";
+        // Two appends at the same spot are both insertions, not a conflict:
+        // both survive (local first, then remote), matching the TS mirror.
+        assert_eq!(
+            merge_note_text(Some(base), local, remote, T_LOCAL_NEW, T_REMOTE_OLD),
+            "one\ntwo\nlocal three\nremote three\n",
+        );
+        assert_eq!(
+            merge_note_text(Some(base), local, remote, T_LOCAL_OLD, T_REMOTE_NEW),
+            "one\ntwo\nlocal three\nremote three\n",
+        );
+        // Insertions at different base positions both survive too.
+        let base = "one\ntwo\nthree\n";
+        let local = "one\nlocal inserted\ntwo\nthree\n";
+        let remote = "one\ntwo\nthree\nremote appended\n";
+        assert_eq!(
+            merge_note_text(Some(base), local, remote, T_LOCAL_OLD, T_REMOTE_OLD),
+            "one\nlocal inserted\ntwo\nthree\nremote appended\n",
+        );
+    }
+
+    #[test]
+    fn merge_preserves_crlf_and_missing_final_newline() {
+        let base = "a\r\nb\r\nc";
+        let local = "A\r\nb\r\nc";
+        let remote = "a\r\nb\r\nC";
+        let merged = merge_note_text(Some(base), local, remote, T_LOCAL_NEW, T_REMOTE_OLD);
+        assert_eq!(merged, "A\r\nb\r\nC");
+        assert!(!merged.ends_with('\n'));
+        assert_eq!(merged.matches("\r\n").count(), 2);
+    }
+
+    #[test]
+    fn note_text_payload_omits_empty_base_and_keeps_values() {
+        let with_base = note_text_payload("note-1", "body", Some("2026-01-01T00:00:00.000Z"));
+        assert_eq!(with_base["type"], "note-text");
+        assert_eq!(with_base["note_uid"], "note-1");
+        assert_eq!(with_base["markdown"], "body");
+        assert_eq!(with_base["base_updated_at"], "2026-01-01T00:00:00.000Z");
+        let without_base = note_text_payload("note-1", "body", None);
+        assert!(without_base.get("base_updated_at").is_none());
+        let empty_base = note_text_payload("note-1", "body", Some(""));
+        assert!(empty_base.get("base_updated_at").is_none());
+    }
+
+    #[test]
+    fn apply_note_text_local_writes_body_updated_at_and_keeps_title_and_id() {
+        let vault = TempVault::new("note-text-local");
+        let db = vault.db_text();
+        let conn = vault.conn();
+        let folder = znotes_core::default_folder::find_default_folder(&conn)
+            .expect("default lookup")
+            .expect("default folder");
+        let created = znotes_core::note::create_note(&conn, Some(folder.id), "原标题", Some("旧正文"))
+            .expect("create note");
+        let note_id = created.node.id;
+        let note_uid = created.node.uid.clone();
+        drop(conn);
+
+        let written = apply_note_text_local(&db, &note_uid, "服务器写入的新正文\n\n第二段", "2026-03-04T05:06:07.000Z")
+            .expect("apply local")
+            .expect("note exists");
+        assert_eq!(written.note_id, note_id);
+        assert!(!written.fingerprint.is_empty());
+
+        let conn = vault.conn();
+        let note = znotes_core::note::get_note(&conn, note_id).expect("get note");
+        assert_eq!(note.node.title, "原标题");
+        assert_eq!(note.node.id, note_id);
+        assert_eq!(note.node.updated_at, "2026-03-04T05:06:07.000Z");
+        assert_eq!(note.blocks.len(), 1);
+        assert_eq!(note.blocks[0].content, "服务器写入的新正文\n\n第二段");
+        let tree = znotes_core::tree::list_tree(&conn).expect("tree");
+        assert_eq!(tree.iter().filter(|entry| entry.node.uid == note_uid).count(), 1);
+        let reexport = export_snapshot_core(&conn, 0).expect("export");
+        let exported = reexport.notes.iter().find(|n| n.uid == note_uid).expect("note exported");
+        assert_eq!(exported.markdown, "服务器写入的新正文\n\n第二段");
+        assert_eq!(exported.updated_at, "2026-03-04T05:06:07.000Z");
+        assert_eq!(exported.title, "原标题");
+        assert_eq!(snapshot_fingerprint(&reexport), written.fingerprint);
+        drop(conn);
+
+        // Unknown uid: nothing is written and no error is raised.
+        assert!(apply_note_text_local(&db, "missing-uid", "x", "2026-03-04T05:06:07.000Z")
+            .expect("missing ok")
+            .is_none());
+        assert_eq!(local_note_markdown(&db, &note_uid).as_deref(), Some("服务器写入的新正文\n\n第二段"));
+        assert_eq!(local_note_updated_at(&db, &note_uid).as_deref(), Some("2026-03-04T05:06:07.000Z"));
+        assert_eq!(local_note_markdown(&db, "missing-uid"), None);
+    }
+
+    #[test]
+    fn content_fingerprint_ignores_note_updated_at_but_full_fingerprint_does_not() {
+        let vault = TempVault::new("content-fp");
+        let conn = vault.conn();
+        let snapshot = export_snapshot_core(&conn, 0).expect("export");
+        let mut restamped = snapshot.clone();
+        for note in &mut restamped.notes {
+            note.updated_at = "2099-01-01T00:00:00.000Z".to_string();
+        }
+        assert_ne!(snapshot_fingerprint(&snapshot), snapshot_fingerprint(&restamped));
+        assert_eq!(
+            snapshot_content_fingerprint(&snapshot),
+            snapshot_content_fingerprint(&restamped),
+        );
+        // A real body change still moves the content fingerprint.
+        let mut edited = restamped.clone();
+        edited.notes[0].markdown.push_str("编辑");
+        assert_ne!(
+            snapshot_content_fingerprint(&snapshot),
+            snapshot_content_fingerprint(&edited),
+        );
+    }
+
+    #[test]
+    fn queue_note_edit_keeps_latest_and_ignores_without_worker() {
+        let mut runtime = VaultLiveRuntime::default();
+        // No worker: nothing is queued.
+        queue_note_edit(&mut runtime, "note-a", "body 1");
+        assert!(runtime.pending_note.is_none());
+        // A worker slot without a live connection (offline/error) does not queue.
+        runtime.worker = Some(LiveWorker {
+            stop: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+        });
+        runtime.phase = "offline".to_string();
+        runtime.connected = false;
+        queue_note_edit(&mut runtime, "note-a", "body 1");
+        assert!(runtime.pending_note.is_none());
+        runtime.phase = "connected".to_string();
+        runtime.connected = true;
+        queue_note_edit(&mut runtime, "note-a", "body 1");
+        queue_note_edit(&mut runtime, "note-a", "body 2");
+        assert_eq!(runtime.pending_note, Some(("note-a".to_string(), "body 2".to_string())));
+        queue_note_edit(&mut runtime, "note-b", "other");
+        assert_eq!(runtime.pending_note, Some(("note-b".to_string(), "other".to_string())));
+    }
+
+    #[test]
+    fn resend_after_merge_folds_newer_pending_keystrokes_and_never_drops_them() {
+        // No pending queued: the merged body becomes the pending edit.
+        {
+            let mut rt = lock_live();
+            rt.pending_note = None;
+        }
+        queue_note_resend_after_merge("note-resend", "base", Some("base\nmerged"), T_LOCAL_OLD, T_REMOTE_NEW);
+        assert_eq!(
+            pending_note_for("note-resend"),
+            Some("base\nmerged".to_string()),
+        );
+        // A newer local edit typed while merging is folded on top of the merge
+        // and wins on overlapping lines even when the remote stamp is newer.
+        {
+            let mut rt = lock_live();
+            rt.pending_note = Some(("note-resend".to_string(), "base\nmerged\ntyped".to_string()));
+        }
+        queue_note_resend_after_merge(
+            "note-resend",
+            "base\nmerged",
+            Some("base\nmerged"),
+            T_LOCAL_OLD,
+            T_REMOTE_NEW,
+        );
+        assert_eq!(
+            pending_note_for("note-resend"),
+            Some("base\nmerged\ntyped".to_string()),
+        );
+        // merged == remote: no resend, the pending edit clears.
+        {
+            let mut rt = lock_live();
+            rt.pending_note = Some(("note-resend".to_string(), "base".to_string()));
+        }
+        queue_note_resend_after_merge("note-resend", "base", None, T_LOCAL_OLD, T_REMOTE_NEW);
+        assert_eq!(pending_note_for("note-resend"), None);
+    }
+
+    #[test]
+    fn advance_live_record_version_only_moves_version_for_initialized_identity() {
+        let vault = TempVault::new("advance-version");
+        let db = vault.db_text();
+        let identity = VaultSyncRecord::identity_key("ws://127.0.0.1:8787", "user-1");
+        // Not initialized: untouched.
+        advance_live_record_version(&db, &identity, 12);
+        assert_eq!(read_record(&db).last_version, None);
+        save_record_after_sync(&db, &identity, Some("a@b.c".into()), "user-1", 5, "fp-1", "upload");
+        advance_live_record_version(&db, &identity, 12);
+        let record = read_record(&db);
+        assert_eq!(record.last_version, Some(12));
+        assert_eq!(record.fingerprint.as_deref(), Some("fp-1"));
+        // Never moves backwards.
+        advance_live_record_version(&db, &identity, 9);
+        assert_eq!(read_record(&db).last_version, Some(12));
     }
 }

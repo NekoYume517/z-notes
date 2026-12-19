@@ -85,9 +85,36 @@ function vaultSyncInstance(): VaultSync {
       }
     },
     rpc: (command, args) => callCommand(sessionHost(), command, args),
+    persistNote: (noteUid, noteId, markdown, updatedAt) => {
+      // Keep the IndexedDB reference copy in step with the realtime body so
+      // the note stays readable (and editable) when the network drops.
+      if (noteId === null) return;
+      void (async () => {
+        const existing = await safe(cache.getNote(noteId), null);
+        const now = Date.now();
+        const parsed = typeof updatedAt === 'string' && updatedAt ? Date.parse(updatedAt) : NaN;
+        const note: CachedNote = {
+          id: noteId,
+          title: offlineProjection.titleFromMarkdown(markdown),
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: Number.isFinite(parsed) ? parsed : now,
+          version: updatedAt || existing?.version || '',
+          markdown,
+        };
+        await rememberNote(note);
+      })();
+      void noteUid;
+    },
     emit: async (name, payload) => {
       // A local RPC mutation's own server broadcast is not a remote change.
-      if (name === 'vault:changed' && Date.now() < localMutationUntil) return;
+      // Realtime per-note edits only ever arrive from another device, so they
+      // are never suppressed by the local-mutation grace window.
+      const realtime =
+        name === 'vault:changed' &&
+        !!payload &&
+        typeof payload === 'object' &&
+        (payload as { reason?: unknown }).reason === 'note-text';
+      if (name === 'vault:changed' && !realtime && Date.now() < localMutationUntil) return;
       await emit(name, payload);
     },
   });
@@ -714,6 +741,15 @@ export async function invoke<T>(
       return (await vaultSyncInstance().stop()) as T;
     case 'vault_sync_push_local':
       return (await vaultSyncInstance().pushLocal()) as T;
+    case 'vault_sync_send_note': {
+      const noteUid = typeof params.noteUid === 'string'
+        ? params.noteUid
+        : typeof params.note_uid === 'string'
+          ? params.note_uid
+          : '';
+      const markdown = typeof params.markdown === 'string' ? params.markdown : '';
+      return (await vaultSyncInstance().sendNote(noteUid, markdown)) as T;
+    }
     case 'vault_sync_live_status':
       return vaultSyncInstance().liveStatus() as T;
     case 'vault_sync_record':

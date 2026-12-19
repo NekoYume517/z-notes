@@ -243,6 +243,11 @@ async fn vault_sockets_relay_presence_snapshot_leave_and_disconnect() {
     assert_eq!(peers[0]["client_id"], alice_client);
     assert_eq!(peers[0]["color"], cursor_color(alice_client));
     assert_eq!(peers[0]["name"], account.email, "account name is forced to the email");
+    // Device is resolved server-side from the session's device row
+    // (`device_name: 测试设备`, platform `desktop` → unknown platform appended).
+    let device = peers[0]["device"].as_str().unwrap();
+    assert!(device.contains("测试设备"), "vault presence carries the device name: {peers:?}");
+    assert!(device.contains('·'), "device describes name and platform: {device}");
     assert_eq!(peers[0]["cursor"], json!({ "anchor": 5, "head": 9 }));
     assert_eq!(peers[0]["section"], "第一段");
     assert!(peers[0]["at_ms"].as_i64().unwrap() > 0);
@@ -253,6 +258,7 @@ async fn vault_sockets_relay_presence_snapshot_leave_and_disconnect() {
     assert_eq!(bob_at_alice["client_id"], bob_client);
     assert_eq!(bob_at_alice["color"], cursor_color(bob_client));
     assert_eq!(bob_at_alice["name"], account.email);
+    assert!(bob_at_alice["device"].as_str().unwrap().contains("测试设备"));
     assert_eq!(bob_at_alice["cursor"], json!({ "anchor": 2, "head": 2 }));
 
     // A never sees its own presence echoed back: its next non-ping frame after
@@ -311,6 +317,7 @@ async fn expired_presence_is_dropped_from_snapshots_and_announced() {
         note_uid,
         stale_id,
         "stale@example.com".into(),
+        "浏览器".into(),
         None,
         "".into(),
         stale_at,
@@ -347,7 +354,7 @@ async fn expired_presence_is_dropped_from_snapshots_and_announced() {
     // The hub-level prune API is what the sweeper runs.
     let hub = PresenceHub::new();
     let room = account_room("u", "n");
-    hub.join(&room, "n", 1, "a".into(), None, "".into(), 1_000);
+    hub.join(&room, "n", 1, "a".into(), "浏览器".into(), None, "".into(), 1_000);
     assert_eq!(hub.prune(1_000 + PRESENCE_TTL_MS as i64), 0);
     assert_eq!(hub.prune(1_001 + PRESENCE_TTL_MS as i64), 1);
     assert_eq!(hub.snapshot(&room, "n", 2, 10_000_000)["peers"], json!([]));
@@ -405,12 +412,14 @@ async fn share_guest_and_vault_account_share_the_presence_room() {
     let desktop_client = peers[0]["client_id"].as_u64().unwrap();
     assert_eq!(peers[0]["name"], account.email);
     assert_eq!(peers[0]["color"], cursor_color(desktop_client));
+    assert!(peers[0]["device"].as_str().unwrap().contains("测试设备"));
 
     // The desktop receives the guest's presence with the guest's name.
     let guest_at_desktop = wait_for_type(&mut desktop, "presence").await;
     let guest_client = guest_at_desktop["client_id"].as_u64().unwrap();
     assert_eq!(guest_at_desktop["note_uid"], "n-1");
     assert_eq!(guest_at_desktop["name"], "访客甲");
+    assert_eq!(guest_at_desktop["device"], "浏览器", "share guests present as 浏览器");
     assert_eq!(guest_at_desktop["color"], cursor_color(guest_client));
     assert_eq!(guest_at_desktop["cursor"], json!({ "anchor": 8, "head": 12 }));
     assert_eq!(guest_at_desktop["section"], "同一段");
@@ -420,6 +429,7 @@ async fn share_guest_and_vault_account_share_the_presence_room() {
     send_presence(&mut anonymous, "n-1", 0, 0, "", Some("   ")).await;
     let anon_at_desktop = wait_for_type(&mut desktop, "presence").await;
     assert_eq!(anon_at_desktop["name"], "访客");
+    assert_eq!(anon_at_desktop["device"], "浏览器");
 
     // Guest disconnect announces leave to the desktop.
     drop(guest);

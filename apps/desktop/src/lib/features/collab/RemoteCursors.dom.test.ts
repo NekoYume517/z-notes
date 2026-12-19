@@ -1,6 +1,8 @@
-import { createElement } from 'react';
+import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { flushSync } from 'react-dom';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import RemoteCursors, {
@@ -127,36 +129,47 @@ afterEach(() => {
   }
   window.matchMedia = originalMatchMedia as typeof window.matchMedia;
 });
-
 describe('RemoteCursors rendering', () => {
-  it('renders a translucent selection rect per line, the caret and the name label', () => {
+  it('renders a translucent selection rect per line, the caret, the dot and a hidden detail', () => {
     positions[2] = {
-      caret: { left: 120, top: 40, height: 24 },
+      caret: { left: 120, top: 40, height: 27 },
       selection: [
-        { left: 100, top: 40, width: 80, height: 24 },
-        { left: 20, top: 64, width: 60, height: 24 },
+        { left: 100, top: 40, width: 80, height: 27 },
+        { left: 20, top: 67, width: 60, height: 27 },
       ],
     };
-    const view = render([peer(2, { displayName: 'bob', color: '#0091ff' })], (item) => positions[item.clientId]);
+    const view = render(
+      [peer(2, { displayName: 'alice@example.com', device: 'DESKTOP-ALICE · Z-Notes · Windows', color: '#6e56cf' })],
+      (item) => positions[item.clientId],
+    );
     const rects = view.target.querySelectorAll<HTMLElement>('.remote-cursor-selection');
     expect(rects).toHaveLength(2);
     expect(rects[0].style.left).toBe('100px');
     expect(rects[0].style.top).toBe('40px');
     expect(rects[0].style.width).toBe('80px');
-    expect(rects[0].style.height).toBe('24px');
-    expect(rects[0].style.getPropertyValue('--cursor-color')).toBe('#0091ff');
-    expect(rects[1].style.top).toBe('64px');
-    expect(rects[1].style.getPropertyValue('--cursor-color')).toBe('#0091ff');
+    expect(rects[0].style.height).toBe('27px');
+    expect(rects[0].style.getPropertyValue('--cursor-color')).toBe('#6e56cf');
+    expect(rects[1].style.top).toBe('67px');
     expect(rects[0].getAttribute('aria-hidden')).toBe('true');
 
+    // Caret anchor carries the real line height from geometry (no fixed em).
     const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
     expect(cursor.dataset.clientId).toBe('2');
     expect(cursor.style.left).toBe('120px');
     expect(cursor.style.top).toBe('40px');
-    expect(cursor.style.height).toBe('24px');
-    expect(cursor.style.getPropertyValue('--cursor-color')).toBe('#0091ff');
-    expect(view.target.querySelector('.caret')).not.toBeNull();
-    expect(view.target.querySelector('.name')?.textContent).toBe('bob');
+    expect(cursor.style.height).toBe('27px');
+    expect(cursor.style.getPropertyValue('--cursor-color')).toBe('#6e56cf');
+    expect(cursor.querySelector('.caret')).not.toBeNull();
+    // Collapsed state: only the dot is visible; no permanent `.name` label.
+    expect(cursor.querySelector('.remote-cursor-dot')).not.toBeNull();
+    expect(cursor.querySelector('.name')).toBeNull();
+    expect(view.target.querySelector('.name')).toBeNull();
+    // The detail exists but is collapsed (CSS opacity 0/visibility hidden).
+    const detail = cursor.querySelector<HTMLElement>('.remote-cursor-detail')!;
+    expect(detail.getAttribute('role')).toBe('tooltip');
+    expect(detail.textContent).toContain('alice@example.com');
+    expect(detail.textContent).toContain('DESKTOP-ALICE · Z-Notes · Windows');
+    expect(cursor.dataset.open).toBe('false');
   });
 
   it('renders a caret without selection rects for a collapsed remote cursor', () => {
@@ -164,7 +177,9 @@ describe('RemoteCursors rendering', () => {
     const view = render([peer(3)], (item) => positions[item.clientId]);
     expect(view.target.querySelectorAll('.remote-cursor-selection')).toHaveLength(0);
     expect(view.target.querySelector('.cursor')).not.toBeNull();
-    expect(view.target.querySelector('.name')?.textContent).toBe('user-3');
+    const detail = view.target.querySelector<HTMLElement>('.remote-cursor-detail')!;
+    expect(detail.querySelector('.remote-cursor-name')?.textContent).toBe('user-3');
+    expect(detail.querySelector('.remote-cursor-device')).toBeNull();
   });
 
   it('keeps ignoring the legacy {left, top} position shape and falls back to a generic label', () => {
@@ -173,7 +188,7 @@ describe('RemoteCursors rendering', () => {
     expect(cursor.style.left).toBe('30px');
     expect(cursor.style.top).toBe('40px');
     expect(view.target.querySelectorAll('.remote-cursor-selection')).toHaveLength(0);
-    expect(view.target.querySelector('.name')?.textContent).toBe('用户 4');
+    expect(view.target.querySelector('.remote-cursor-name')?.textContent).toBe('用户 4');
   });
 
   it('shows peers without geometry in the presence rail and the summary', () => {
@@ -187,18 +202,115 @@ describe('RemoteCursors rendering', () => {
   });
 });
 
-describe('RemoteCursors motion', () => {
-  it('glides the caret and name from the old point to the new one with the typing-caret curve', () => {
+describe('RemoteCursors dot and hover detail', () => {
+  it('expands the detail on pointer enter and collapses it on leave', () => {
+    const item = peer(2, { displayName: 'alice@example.com', device: 'DESKTOP-ALICE · Z-Notes · Windows' });
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
+    const view = render([item], (entry) => positions[entry.clientId]);
+    const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
+    const dot = cursor.querySelector<HTMLElement>('.remote-cursor-dot')!;
+    expect(cursor.classList.contains('open')).toBe(false);
+    expect(cursor.dataset.open).toBe('false');
+
+    act(() => {
+      dot.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
+    });
+    expect(cursor.classList.contains('open')).toBe(true);
+    expect(cursor.dataset.open).toBe('true');
+    const detail = cursor.querySelector<HTMLElement>('.remote-cursor-detail')!;
+    expect(detail.textContent).toContain('alice@example.com');
+    expect(detail.textContent).toContain('DESKTOP-ALICE · Z-Notes · Windows');
+
+    // Leaving the cursor (dot + detail share one anchor) collapses it again.
+    act(() => {
+      cursor.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+    });
+    expect(cursor.classList.contains('open')).toBe(false);
+    expect(cursor.dataset.open).toBe('false');
+  });
+
+  it('opens the detail when the dot receives keyboard focus, closes on Escape', () => {
+    const item = peer(2, { displayName: 'bob', device: '浏览器' });
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
+    const view = render([item], (entry) => positions[entry.clientId]);
+    const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
+    const dot = cursor.querySelector<HTMLElement>('.remote-cursor-dot')!;
+    expect(dot.tabIndex).toBe(0);
+    act(() => dot.focus());
+    expect(cursor.classList.contains('open')).toBe(true);
+    expect(dot.getAttribute('aria-label')).toContain('bob');
+    expect(dot.getAttribute('aria-label')).toContain('浏览器');
+    act(() => {
+      dot.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(cursor.classList.contains('open')).toBe(false);
+  });
+
+  it('keeps pressing the dot from stealing focus or moving the editor caret', () => {
     const item = peer(2, { displayName: 'bob' });
-    positions[2] = { caret: { left: 40, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
+    const view = render([item], (entry) => positions[entry.clientId]);
+    const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
+    const dot = cursor.querySelector<HTMLElement>('.remote-cursor-dot')!;
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    flushSync(() => dot.dispatchEvent(down));
+    expect(down.defaultPrevented).toBe(true);
+    const pointer = new Event('pointerdown', { bubbles: true, cancelable: true });
+    flushSync(() => dot.dispatchEvent(pointer));
+    // The pointerdown does not bubble out of the cursor anchor to the editor.
+    expect(pointer.defaultPrevented).toBe(false);
+  });
+
+  it('keeps the detail attached to the moving caret anchor', () => {
+    const item = peer(2, { displayName: 'bob' });
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
+    const view = render([item], (entry) => positions[entry.clientId]);
+    const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
+    const dot = cursor.querySelector<HTMLElement>('.remote-cursor-dot')!;
+    const detail = cursor.querySelector<HTMLElement>('.remote-cursor-detail')!;
+    expect(dot.parentElement).toBe(cursor);
+    expect(detail.parentElement).toBe(cursor);
+    act(() => dot.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body })));
+    positions[2] = { caret: { left: 340, top: 160, height: 27 }, selection: [] };
+    view.set([item]);
+    expect(cursor.classList.contains('open')).toBe(true);
+    expect(cursor.style.left).toBe('340px');
+    expect(cursor.style.top).toBe('160px');
+  });
+
+  it('keeps the caret height from geometry (no fixed 1.2em) and scales only the caret bar on flight', () => {
+    const item = peer(2, { displayName: 'bob' });
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
+    const view = render([item], (entry) => positions[entry.clientId]);
+    positions[2] = { caret: { left: 340, top: 100, height: 27 }, selection: [] };
+    view.set([item]);
+    const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
+    const caretEl = cursor.querySelector<HTMLElement>('.caret')!;
+    const dot = cursor.querySelector<HTMLElement>('.remote-cursor-dot')!;
+    const detail = cursor.querySelector<HTMLElement>('.remote-cursor-detail')!;
+    // The wrapper only glides; the caret bar alone carries the scale settle.
+    const glide = animations.filter((entry) => entry.el === cursor).at(-1)!;
+    expect(glide.keyframes.every((frame) => String(frame.transform ?? '').indexOf('scaleY') < 0)).toBe(true);
+    const settle = animations.filter((entry) => entry.el === caretEl).at(-1)!;
+    expect(String(settle.keyframes.at(-2)?.transform)).toContain('scaleY(1.05)');
+    expect(String(settle.keyframes.at(-1)?.transform)).toContain('scaleY(1)');
+    // Neither the dot nor the detail is ever scaled by the landing settle.
+    const touched = animations.filter((entry) => entry.el === dot || entry.el === detail);
+    expect(touched).toHaveLength(0);
+  });
+});
+
+describe('RemoteCursors motion', () => {
+  it('glides the caret and dot from the old point to the new one with the typing-caret curve', () => {
+    const item = peer(2, { displayName: 'bob' });
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
     const view = render([item], (entry) => positions[entry.clientId]);
     // First appearance fades in on the spot: no flight transform.
     const first = animations.find((entry) => entry.el.classList.contains('cursor'));
     expect(first?.keyframes[0]).toMatchObject({ opacity: 0 });
-    expect(animations).toHaveLength(1);
 
     // Move the caret right 300px at the same height.
-    positions[2] = { caret: { left: 340, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 340, top: 100, height: 27 }, selection: [] };
     view.set([item]);
     const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
     expect(cursor.style.left).toBe('340px');
@@ -209,39 +321,30 @@ describe('RemoteCursors motion', () => {
     expect(Number(flight.options.duration)).toBeLessThanOrEqual(TYPE_CARET_DURATION_MAX);
     // `fill: both` keeps the caret at the old spot only for the flight.
     expect(flight.options.fill).toBe('both');
-    // The name label sits inside the moving cursor element.
-    expect(cursor.querySelector('.name')?.textContent).toBe('bob');
-
-    // Landing feedback: arrives with a slight vertical settle (scaleY 1.05).
-    expect(flight.keyframes.at(-2)?.transform).toContain('scaleY(1.05)');
-    expect(flight.keyframes.at(-1)?.transform).toContain('scaleY(1)');
+    // The dot and detail live inside the moving cursor anchor.
+    expect(cursor.querySelector('.remote-cursor-dot')).not.toBeNull();
+    expect(cursor.querySelector('.remote-cursor-detail')).not.toBeNull();
   });
 
   it('cancels the previous flight and continues from the currently drawn mid-flight point', () => {
     const item = peer(2);
-    positions[2] = { caret: { left: 0, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 0, top: 100, height: 27 }, selection: [] };
     const view = render([item], (entry) => positions[entry.clientId]);
-    positions[2] = { caret: { left: 300, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 300, top: 100, height: 27 }, selection: [] };
     view.set([item]);
     const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
     const first = animations.filter((entry) => entry.el === cursor).at(-1)!;
-    // Advance halfway through the flight (progress 0.5 with the strong
-    // ease-out curve is already well past halfway).
     clock = Number(first.options.duration) / 2;
-    positions[2] = { caret: { left: 900, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 900, top: 100, height: 27 }, selection: [] };
     view.set([item]);
     expect(first.cancelled).toBe(true);
     const second = animations.filter((entry) => entry.el === cursor).at(-1)!;
     expect(second).not.toBe(first);
-    // The new flight starts from the drawn point (between 0 and 300 px left),
-    // not from the previous target (300px) and not from the old anchor (0px).
     const match = /translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/.exec(String(second.keyframes[0].transform));
     expect(match).not.toBeNull();
     const dx = Number(match![1]);
     expect(dx).toBeLessThan(0);
     expect(dx).toBeGreaterThan(-900);
-    // Mid-flight easing: at 50% time the strong ease-out curve has already
-    // drawn the caret past halfway between 0 and 300px (drawn = 900 + dx).
     const drawn = 900 + dx;
     expect(drawn).toBeGreaterThan(150);
     expect(drawn).toBeLessThan(300);
@@ -250,9 +353,9 @@ describe('RemoteCursors motion', () => {
 
   it('does not cancel a finished flight when the same target repeats', () => {
     const item = peer(2);
-    positions[2] = { caret: { left: 0, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 0, top: 100, height: 27 }, selection: [] };
     const view = render([item], (entry) => positions[entry.clientId]);
-    positions[2] = { caret: { left: 200, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 200, top: 100, height: 27 }, selection: [] };
     view.set([item]);
     const cursor = view.target.querySelector<HTMLElement>('.cursor')!;
     const count = animations.filter((entry) => entry.el === cursor).length;
@@ -260,12 +363,12 @@ describe('RemoteCursors motion', () => {
     expect(animations.filter((entry) => entry.el === cursor)).toHaveLength(count);
   });
 
-  it('fades a selection in on change and keeps vanished caret/selection elements to fade out, then removes them', () => {
+  it('fades a selection in on change and keeps vanished selection elements to fade out, then removes them', () => {
     vi.useFakeTimers();
     const item = peer(2);
     positions[2] = {
-      caret: { left: 40, top: 100, height: 24 },
-      selection: [{ left: 40, top: 100, width: 120, height: 24 }],
+      caret: { left: 40, top: 100, height: 27 },
+      selection: [{ left: 40, top: 100, width: 120, height: 27 }],
     };
     const view = render([item], (entry) => positions[entry.clientId]);
     const rect = view.target.querySelector<HTMLElement>('.remote-cursor-selection')!;
@@ -277,7 +380,7 @@ describe('RemoteCursors motion', () => {
 
     // Selection collapses to a caret: the rect stays briefly as a ghost and
     // fades out, then is removed.
-    positions[2] = { caret: { left: 40, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
     view.set([item]);
     const ghost = view.target.querySelector<HTMLElement>('.remote-cursor-selection.leaving')!;
     expect(ghost).not.toBeNull();
@@ -291,12 +394,12 @@ describe('RemoteCursors motion', () => {
     vi.useRealTimers();
   });
 
-  it('fades a departing peer out and removes its caret, selection and name after the fade', () => {
+  it('fades a departing peer out and removes its caret, dot and detail after the fade', () => {
     vi.useFakeTimers();
     const bob = peer(2, { displayName: 'bob' });
     const carol = peer(3, { displayName: 'carol' });
-    positions[2] = { caret: { left: 40, top: 100, height: 24 }, selection: [] };
-    positions[3] = { caret: { left: 80, top: 200, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
+    positions[3] = { caret: { left: 80, top: 200, height: 27 }, selection: [] };
     const view = render([bob, carol], (entry) => positions[entry.clientId]);
     expect(view.target.querySelectorAll('.cursor')).toHaveLength(2);
 
@@ -309,19 +412,19 @@ describe('RemoteCursors motion', () => {
     expect(fade?.keyframes).toEqual([{ opacity: 1 }, { opacity: 0 }]);
     expect(fade?.options.easing).toBe(TYPE_CARET_EASE);
     expect(Number(fade?.options.duration)).toBe(REMOTE_CARET_FADE_OUT_MS);
-    expect(view.target.querySelector('.remote-peer[data-peer-id="2"] .name')?.textContent).toBe('bob');
+    expect(view.target.querySelector('.remote-peer[data-peer-id="2"] .remote-cursor-detail')?.textContent).toContain('bob');
 
     flushSync(() => vi.advanceTimersByTime(REMOTE_CARET_FADE_OUT_MS + 10));
     expect(view.target.querySelector('.remote-peer[data-peer-id="2"]')).toBeNull();
     expect(view.target.querySelectorAll('.cursor')).toHaveLength(1);
-    expect(view.target.querySelector('.name')?.textContent).toBe('carol');
+    expect(view.target.querySelector('.remote-cursor-detail')?.textContent).toContain('carol');
     vi.useRealTimers();
   });
 
   it('cancels a fade-out when the peer returns before it finishes', () => {
     vi.useFakeTimers();
     const bob = peer(2, { displayName: 'bob' });
-    positions[2] = { caret: { left: 40, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
     const view = render([bob], (entry) => positions[entry.clientId]);
     view.set([]);
     const group = view.target.querySelector<HTMLElement>('.remote-peer[data-peer-id="2"]')!;
@@ -337,9 +440,9 @@ describe('RemoteCursors motion', () => {
   it('skips WAAPI under prefers-reduced-motion: positions land statically and departures remove at once', () => {
     setReducedMotion(true);
     const item = peer(2);
-    positions[2] = { caret: { left: 40, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 40, top: 100, height: 27 }, selection: [] };
     const view = render([item], (entry) => positions[entry.clientId]);
-    positions[2] = { caret: { left: 300, top: 100, height: 24 }, selection: [] };
+    positions[2] = { caret: { left: 300, top: 100, height: 27 }, selection: [] };
     view.set([item]);
     expect(animations).toHaveLength(0);
     expect(view.target.querySelector<HTMLElement>('.cursor')!.style.left).toBe('300px');
@@ -355,5 +458,56 @@ describe('RemoteCursors motion', () => {
     expect(view.target.querySelectorAll('.remote-cursor-selection')).toHaveLength(0);
     view.set([peer(2), peer(3)]);
     expect(view.target.querySelectorAll('.rail-item')).toHaveLength(2);
+  });
+});
+
+
+describe('RemoteCursors CSS contract', () => {
+  const css = readFileSync(resolve(process.cwd(), 'src/lib/features/collab/RemoteCursors.css'), 'utf8');
+
+  function ruleBody(selector: string): string {
+    const marker = '\n  ' + selector + ' {';
+    const start = css.indexOf(marker);
+    if (start < 0) throw new Error('missing rule ' + selector);
+    const from = start + marker.length;
+    const end = css.indexOf('}', from);
+    return css.slice(from, end);
+  }
+
+  it('fills the caret to the anchor height with no offset and keeps no permanent label in flow', () => {
+    const cursor = ruleBody('.cursor');
+    expect(cursor).not.toContain('translateY');
+    const caret = ruleBody('.caret');
+    expect(caret).toContain('height: 100%');
+    expect(caret).toContain('width: 2px');
+    expect(caret).not.toContain('1.2em');
+  });
+
+  it('puts the collapsed dot at the caret top-right, 75% opaque and hoverable', () => {
+    const dot = ruleBody('.remote-cursor-dot');
+    expect(dot).toContain('opacity: 0.75');
+    expect(dot).toContain('pointer-events: auto');
+    expect(dot).toContain('border-radius: 50%');
+    expect(dot).toContain('left: 4px');
+    expect(dot).toContain('top: -3px');
+  });
+
+  it('expands the detail at the caret top-right, 75% opaque, with smooth transitions', () => {
+    const detail = ruleBody('.remote-cursor-detail');
+    expect(detail).toContain('left: 8px');
+    expect(detail).toContain('top: -6px');
+    expect(detail).toContain('opacity: 0');
+    expect(detail).toContain('pointer-events: auto');
+    expect(detail).toContain('transform-origin: left top');
+    expect(detail).toContain('180ms cubic-bezier(0.16, 1, 0.3, 1)');
+    const open = ruleBody('.cursor.open .remote-cursor-detail');
+    expect(open).toContain('opacity: 0.75');
+    expect(open).toContain('visibility: visible');
+    expect(open).toContain('scale(1)');
+    // Reduced motion: transitions off and no transform.
+    const reduce = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'));
+    expect(reduce).toContain('.remote-cursor-detail');
+    expect(reduce).toContain('transition: none');
+    expect(reduce).toContain('transform: none');
   });
 });

@@ -1998,3 +1998,62 @@ describe('AppShell import / export flows (native pickers)', () => {
     expect(APP_SHELL_SOURCE).not.toContain('openTransferDialog');
   });
 });
+
+/* --------------------------------------------------------------------------
+ * Realtime note-text channel (whole-vault live sync)
+ * ---------------------------------------------------------------------- */
+
+describe('AppShell realtime note-text send', () => {
+  it('debounces sendNote from rich and source edits when whole-vault sync is ready', () => {
+    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 70');
+    expect(APP_SHELL_SOURCE).toContain('let noteTextTimer: ReturnType<typeof setTimeout> | undefined;');
+    expect(APP_SHELL_SOURCE).toContain('function queueRealtimeNote(noteUid: string, markdown: string): void');
+    expect(APP_SHELL_SOURCE).toContain('function clearNoteTextSend(): void');
+    expect(APP_SHELL_SOURCE).toContain('vaultSyncApi.sendNote?.(queued.uid, queued.markdown)');
+    expect(APP_SHELL_SOURCE).toContain('}, NOTE_TEXT_SEND_DEBOUNCE_MS);');
+    const queue = APP_SHELL_SOURCE.split('function queueRealtimeNote')[1].split('function handleEditorChange')[0];
+    expect(queue).toContain('if (!wholeVaultSyncReady) return;');
+    expect(queue).toContain("if (collabIdentity?.role === 'read') return;");
+    expect(queue).toContain('clearTimeout(noteTextTimer)');
+    expect(queue).not.toContain('await ');
+
+    const rich = APP_SHELL_SOURCE.split('function handleEditorChange')[1].split(
+      'function handleSourceDocChange',
+    )[0];
+    expect(rich).toContain("wholeVaultSyncReady && notes.activeNote && largeDocLevel !== 'huge'");
+    expect(rich).toContain('editorHost.editorDocToMarkdown(doc).markdown');
+    expect(rich).toContain('queueRealtimeNote(notes.activeNote.node.uid');
+    // The accuracy fallback path stays unchanged.
+    expect(rich).toContain('if (!same) autosave?.change();');
+    expect(APP_SHELL_SOURCE).toContain('void vaultSyncApi.pushLocal().catch(() => {');
+    expect(APP_SHELL_SOURCE).toContain('void syncApi.enqueueLocal(showedNoteId, autosave.lastSavedContent)');
+
+    const source = APP_SHELL_SOURCE.split('function handleSourceDraftChange')[1].split(
+      'function handleSourceModeChange',
+    )[0];
+    expect(source).toContain("const draft = sourceModeRef?.currentMarkdown?.();");
+    expect(source).toContain('queueRealtimeNote(notes.activeNote.node.uid, draft)');
+    expect(source).toContain('controller.change()');
+  });
+
+  it('clears the queued realtime send on note switch, close, delete and unmount', () => {
+    const load = APP_SHELL_SOURCE.split('async function loadNoteDocument')[1].split(
+      'clearNoteTextSend();',
+    );
+    expect(load.length).toBeGreaterThan(1);
+    const close = APP_SHELL_SOURCE.split('async function closeEditor')[1].split(
+      'async function openNoteById',
+    )[0];
+    expect(close).toContain('clearNoteTextSend();');
+    const sync = APP_SHELL_SOURCE.split('function syncNote()')[1].split('let seenRevision')[0];
+    expect(sync).toContain('clearNoteTextSend();');
+    const unmount = APP_SHELL_SOURCE.split('unlistenVaultLive = null;')[1].split(
+      'if (collabIdentityTimer !== undefined)',
+    )[0];
+    expect(unmount).toContain('clearNoteTextSend();');
+    const sourceMode = APP_SHELL_SOURCE.split('function handleSourceModeChange')[1].split(
+      '/* Note opening',
+    )[0];
+    expect(sourceMode).toContain('clearNoteTextSend();');
+  });
+});

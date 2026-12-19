@@ -248,6 +248,8 @@ export interface SharePeer {
   /** Editor positions from the wire (`null` = online but not placing a caret). */
   cursor: { anchor: number; head: number } | null;
   section: string;
+  /** Optional device label broadcast by the server (not used in the top-bar label). */
+  device?: string;
   atMs: number;
 }
 
@@ -264,6 +266,7 @@ export interface PresenceFrameWire {
   color?: string;
   cursor?: PresenceCursorWire | null;
   section?: string;
+  device?: string;
   at_ms?: number;
   peers?: unknown[];
 }
@@ -289,7 +292,8 @@ export function parseSharePeer(raw: unknown, nowMs: number): SharePeer | null {
   const clientId = Number(record.client_id ?? record.clientId);
   if (!Number.isSafeInteger(clientId) || clientId === 0) return null;
   const atMs = Number(record.at_ms ?? record.atMs);
-  return {
+  const device = wireString(record.device, 80).trim();
+  const peer: SharePeer = {
     clientId,
     noteUid: wireString(record.note_uid ?? record.noteUid, 128),
     displayName: wireString(record.name ?? record.display_name, 64) || `访客 ${clientId}`,
@@ -298,6 +302,8 @@ export function parseSharePeer(raw: unknown, nowMs: number): SharePeer | null {
     section: wireString(record.section, 120),
     atMs: Number.isFinite(atMs) && atMs > 0 ? atMs : nowMs,
   };
+  if (device) peer.device = device;
+  return peer;
 }
 
 /**

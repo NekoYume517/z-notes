@@ -281,6 +281,46 @@ describe('PresenceSession incoming presence mirror', () => {
     expect(peer.cursor).toBeNull();
   });
 
+  it('parses the optional device label (trimmed, clamped) and leaves it absent when missing', () => {
+    const h = make();
+    h.last().receive(peerFrame({ client_id: 21, device: '  DESKTOP-ALICE · Z-Notes · Windows  ' }));
+    h.last().receive(peerFrame({ client_id: 22, name: 'carol' }));
+    h.last().receive(
+      peerFrame({ client_id: 23, name: 'dave', device: 'x'.repeat(200) }),
+    );
+    const [bob, carol, dave] = h.session.snapshot.presence;
+    expect(bob.device).toBe('DESKTOP-ALICE · Z-Notes · Windows');
+    expect(carol.device).toBeUndefined();
+    expect('device' in carol).toBe(false);
+    expect(dave.device).toHaveLength(80);
+  });
+
+  it('carries device through a presence-snapshot peers list', () => {
+    const h = make();
+    h.last().receive({
+      type: 'presence-snapshot',
+      note_uid: 'uid-1',
+      client_id: 90,
+      peers: [
+        { client_id: 31, name: 'bob', color: '#0091ff', cursor: null, section: '', device: '浏览器', at_ms: 1 },
+        { client_id: 32, name: 'carol', color: '#e5484d', cursor: null, section: '', at_ms: 1 },
+      ],
+    });
+    const [bob, carol] = h.session.snapshot.presence;
+    expect(bob.device).toBe('浏览器');
+    expect(carol.device).toBeUndefined();
+  });
+
+  it('announces its own device with presence when configured', () => {
+    const h = make({ device: ' DESKTOP-ALICE · Z-Notes · Windows ' });
+    expect(h.last().presenceFrames.at(-1)).toMatchObject({
+      type: 'presence',
+      device: 'DESKTOP-ALICE · Z-Notes · Windows',
+    });
+    const plain = make();
+    expect('device' in plain.last().presenceFrames.at(-1)!).toBe(false);
+  });
+
   it('removes a peer on presence-leave and ignores a leave for someone unknown', () => {
     const h = make();
     h.last().receive(peerFrame({ client_id: 21 }));

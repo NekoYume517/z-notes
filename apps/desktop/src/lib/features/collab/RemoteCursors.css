@@ -1,7 +1,8 @@
-/* Remote collaborator overlay: selection highlights, gliding carets and
-   name labels. All colours are tokens or color-mix() of the peer's
-   --cursor-color (set per peer from the server palette), so light and dark
-   themes stay readable. */
+/* Remote collaborator overlay: selection highlights, gliding carets, a
+   collapsed dot at the caret's top-right and a hover detail card (account +
+   device). All colours are tokens or color-mix() of the peer's --cursor-color
+   (set per peer from the server palette), so light and dark themes stay
+   readable. */
 .remote-cursors {
   position: relative;
   pointer-events: none;
@@ -13,7 +14,9 @@
   }
 
   /* One line-box of a remote selection: translucent tint of the peer colour
-     behind the text, never intercepting clicks. */
+     behind the text, never intercepting clicks. Sits above the local
+     selection layer (z-index 1 inside `.znote-collab`, which itself is above
+     the local overlay). */
   .remote-cursor-selection {
     position: absolute;
     z-index: 1;
@@ -29,37 +32,113 @@
     pointer-events: none;
   }
 
+  /* Positioning anchor only: left/top/height come straight from
+     `coordsAtPos`, so the caret spans the real line height (27px body text,
+     taller headings/quotes/code). No vertical offset. */
   .cursor {
     position: absolute;
     z-index: 3;
-    display: inline-flex;
-    align-items: flex-start;
-    gap: 2px;
-    transform: translateY(-2px);
+    display: block;
     pointer-events: none;
     will-change: transform, opacity;
-    transform-origin: center;
   }
 
+  /* Hovering the dot (or focusing it from the keyboard) expands the detail
+     card attached to the same anchor; React toggles `.open` on pointer enter
+     / leave so moving from the dot into the card stays inside one scope. */
+  .cursor.open .remote-cursor-detail {
+    opacity: 0.75;
+    visibility: visible;
+    transform: translate(0, 0) scale(1);
+    transition:
+      opacity 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      visibility 0s linear 0s;
+  }
+
+  /* Thin bar that fills the anchor's full height — the only persistent mark
+     for a remote caret. The scaleY landing settle runs on this element alone,
+     so the dot and detail card are never stretched. */
   .caret {
+    position: absolute;
+    left: 0;
+    top: 0;
     width: 2px;
-    height: 1.2em;
+    height: 100%;
     border-radius: 1px;
     background: var(--cursor-color, #0091ff);
     box-shadow:
       0 0 0 1px var(--color-surface),
       0 0 0 2px color-mix(in srgb, var(--cursor-color, #0091ff) 18%, transparent);
+    transform-origin: center;
   }
 
-  .name {
-    padding: 0 var(--space-1);
-    border-radius: var(--radius-chip, 4px);
+  /* Collapsed state: a small dot hugging the caret's top-right corner, 75%
+     opaque. It is the only hover target while collapsed. */
+  .remote-cursor-dot {
+    position: absolute;
+    left: 4px;
+    top: -3px;
+    width: 8px;
+    height: 8px;
+    box-sizing: border-box;
+    border-radius: 50%;
+    background: var(--cursor-color, #0091ff);
+    opacity: 0.75;
+    box-shadow:
+      0 0 0 1px var(--color-surface),
+      0 0 0 2px color-mix(in srgb, var(--cursor-color, #0091ff) 22%, transparent);
+    pointer-events: auto;
+    cursor: default;
+  }
+
+  /* Hover detail: a compact 75%-opaque card opening right of the caret's top
+     (the green box in the user's mockup), so it never covers the current
+     line's text. Starts collapsed at the dot's position and grows out. */
+  .remote-cursor-detail {
+    position: absolute;
+    left: 8px;
+    top: -6px;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    max-width: 15rem;
+    padding: 3px var(--space-2);
+    border-radius: 8px;
     background: var(--cursor-color, #0091ff);
     color: var(--color-accent-contrast, #fff);
     font-size: 0.6875rem;
-    line-height: 1.4;
+    line-height: 1.35;
     white-space: nowrap;
-    box-shadow: var(--shadow-xs);
+    box-shadow: var(--shadow-popover);
+    pointer-events: auto;
+    opacity: 0;
+    visibility: hidden;
+    transform-origin: left top;
+    transform: translate(-4px, 2px) scale(0.9);
+    transition:
+      opacity 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      visibility 0s linear 180ms;
+  }
+
+  .remote-cursor-name,
+  .remote-cursor-device {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .remote-cursor-name {
+    font-weight: 600;
+  }
+
+  .remote-cursor-device {
+    font-size: 0.625rem;
+    opacity: 0.9;
   }
 
   .presence-rail {
@@ -98,5 +177,13 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     opacity: 0.75;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-cursors .cursor .remote-cursor-detail,
+  .remote-cursors .cursor.open .remote-cursor-detail {
+    transition: none;
+    transform: none;
   }
 }

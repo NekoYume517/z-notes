@@ -176,6 +176,20 @@ pub struct VaultChanged {
     pub version: i64,
 }
 
+/// One note's Markdown changed through the `note-text` realtime message. Kept
+/// separate from [`VaultChanged`] so a per-keystroke text edit fans out as a
+/// small note-sized frame instead of re-sending the whole vault snapshot.
+#[derive(Debug, Clone)]
+pub struct NoteTextEvent {
+    pub user_id: String,
+    pub note_uid: String,
+    pub markdown: String,
+    pub updated_at: String,
+    pub version: i64,
+    /// Socket that produced the edit; never receives its own echo.
+    pub origin_socket_id: u64,
+}
+
 /// Shared server state.
 pub struct AppState {
     pub store: Arc<Store>,
@@ -199,6 +213,9 @@ pub struct AppState {
     /// Every accepted vault snapshot write. `/api/web/vault` sockets fan this
     /// out to the account's other devices/tabs.
     pub vault_events: broadcast::Sender<VaultChanged>,
+    /// Per-note Markdown edits from the `note-text` realtime message, fanned
+    /// out to the account's other `/api/web/vault` sockets.
+    pub note_events: broadcast::Sender<NoteTextEvent>,
     /// Ephemeral online cursors / selections (never persisted), shared by the
     /// `/api/web/vault` and `/api/web/sync` JSON sockets.
     pub presence: Arc<presence::PresenceHub>,
@@ -223,6 +240,7 @@ impl AppState {
     pub fn new(store: Arc<Store>, admin_token: Option<String>, max_message_bytes: usize) -> Self {
         let (doc_events, _) = broadcast::channel(256);
         let (vault_events, _) = broadcast::channel(256);
+        let (note_events, _) = broadcast::channel(256);
         Self {
             store,
             docs: Mutex::new(DocRegistry::new()),
@@ -238,6 +256,7 @@ impl AppState {
             trust_forwarded_headers: false,
             doc_events,
             vault_events,
+            note_events,
             presence: Arc::new(presence::PresenceHub::new()),
             web_dir: Mutex::new(None),
         }

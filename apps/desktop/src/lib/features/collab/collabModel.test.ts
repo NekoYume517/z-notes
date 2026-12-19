@@ -83,6 +83,19 @@ describe('presence helpers', () => {
     expect(normalized.atMs).toBe(5_000);
   });
 
+  it('keeps an optional device label trimmed and clamped to 80 characters', () => {
+    const withDevice = normalizePresence(
+      presence(4, { device: '  DESKTOP-ALICE · Z-Notes · Windows  ' }),
+      5_000,
+    );
+    expect(withDevice.device).toBe('DESKTOP-ALICE · Z-Notes · Windows');
+    const long = normalizePresence(presence(4, { device: '设'.repeat(200) }), 5_000);
+    expect(long.device).toHaveLength(80);
+    const blank = normalizePresence(presence(4, { device: '   ' }), 5_000);
+    expect(blank.device).toBeUndefined();
+    expect(normalizePresence(presence(4), 5_000).device).toBeUndefined();
+  });
+
   it('upserts without duplicating and never shows ourselves', () => {
     let list = [presence(2)];
     list = upsertPresence(list, presence(2, { section: '第二段' }), 1, 2_000);

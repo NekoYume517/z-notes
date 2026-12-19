@@ -28,6 +28,8 @@ export interface Presence {
   cursor: CursorPosition | null;
   /** Paragraph label shown by the server as "who is editing which part". */
   section: string;
+  /** Optional device label broadcast by the server (e.g. `DESKTOP-X · Z-Notes · Windows`). */
+  device?: string;
   atMs: number;
 }
 
@@ -78,6 +80,8 @@ export const CURSOR_COLORS: readonly string[] = [
 export const MAX_DISPLAY_NAME = 64;
 /** Maximum accepted section label length. */
 export const MAX_SECTION_LABEL = 120;
+/** Maximum accepted device label length. */
+export const MAX_DEVICE_LABEL = 80;
 /** Maximum accepted comment body length. */
 export const MAX_COMMENT_BODY = 10_000;
 
@@ -116,7 +120,11 @@ export function clampChars(value: string, max: number): string {
  * Locally constructed rows fall back to {@link cursorColor}.
  */
 export function normalizePresence(presence: Presence, nowMs: number): Presence {
-  return {
+  const device =
+    typeof presence.device === 'string' && presence.device.trim() !== ''
+      ? clampChars(presence.device.trim(), MAX_DEVICE_LABEL)
+      : undefined;
+  const normalized: Presence = {
     ...presence,
     color: CURSOR_COLORS.includes(presence.color)
       ? presence.color
@@ -125,6 +133,9 @@ export function normalizePresence(presence: Presence, nowMs: number): Presence {
     section: clampChars(presence.section, MAX_SECTION_LABEL),
     atMs: nowMs,
   };
+  if (device === undefined) delete normalized.device;
+  else normalized.device = device;
+  return normalized;
 }
 
 /** Upsert one collaborator, excluding ourselves. */

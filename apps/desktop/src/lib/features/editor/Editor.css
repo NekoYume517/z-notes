@@ -1988,6 +1988,42 @@ button.znote-url-text:focus-visible {
   }
 }
 
+/* Tight local selection highlight. The native ::selection paint is made
+   transparent (the DOM selection itself stays, so copying and keyboard
+   navigation are untouched) and replaced by rectangles that cover only the
+   selected characters — no tinting of the empty space to the block's right
+   edge on wrapped or multi-block selections. Rects are measured relative to
+   `.znote-editor` and repainted on transaction / selection / scroll / resize. */
+.znote-surface ::selection {
+  background: transparent;
+  color: inherit;
+}
+
+.znote-local-selection {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  /* The layer paints above the text so the same tight rects also cover
+     selections inside blocks with their own background (code, callouts).
+     Multiply keeps dark text dark and tints the backdrop with the selection
+     colour, reproducing the native selection look; the dark theme swaps to
+     screen so light text stays light. */
+  mix-blend-mode: multiply;
+}
+
+html[data-theme='dark'] .znote-local-selection {
+  mix-blend-mode: screen;
+}
+
+.znote-local-selection-rect {
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: 2px;
+  background: var(--color-selection);
+  pointer-events: none;
+}
+
 /* Thin accent bar that marks the active find match; findMotion glides it
    between matches with WAAPI transforms, so its persistent position is
    inline left/top/height and opacity. */

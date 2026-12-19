@@ -45,7 +45,7 @@ export interface ShareEditorPageProps {
   websocketImpl?: typeof WebSocket;
 }
 
-const SEND_DEBOUNCE_MS = 150;
+const SEND_DEBOUNCE_MS = 60;
 const PRESENCE_TYPES = new Set(['presence', 'presence-snapshot', 'presence-leave']);
 
 function wsOriginFor(httpOrigin: string): string {
@@ -131,6 +131,8 @@ export default function ShareEditorPage({
   /** True while a local edit is waiting for the send debounce. */
   const typing = useRef(false);
   const sendTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** A presence frame held back so a pending text update goes out first. */
+  const deferredPresence = useRef<(() => void) | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const stopped = useRef(false);
   const canWriteRef = useRef(false);
@@ -180,13 +182,34 @@ export default function ShareEditorPage({
         return {
           send(data: unknown): void {
             if (bridge.closed) return;
-            const ws = socketRef.current;
-            if (!ws || ws.readyState !== 1) return;
+            const frame = typeof data === 'string' ? data : JSON.stringify(data);
+            let isPresence = false;
             try {
-              ws.send(typeof data === 'string' ? data : JSON.stringify(data));
+              isPresence = JSON.parse(frame)?.type === 'presence';
             } catch {
-              // A dying socket surfaces through the close callback.
+              isPresence = false;
             }
+            const transmit = (): void => {
+              if (bridge.closed) return;
+              const ws = socketRef.current;
+              if (!ws || ws.readyState !== 1) return;
+              try {
+                ws.send(frame);
+              } catch {
+                // A dying socket surfaces through the close callback.
+              }
+            };
+            // A text update is about to go out on this same socket: hold the
+            // cursor frame until after it so peers apply the text first and
+            // then map the cursor onto the new document.
+            const textPending =
+              canWriteRef.current && localDirty.current && sendTimer.current !== null;
+            if (isPresence && textPending) {
+              deferredPresence.current = transmit;
+              return;
+            }
+            if (!isPresence) deferredPresence.current = null;
+            transmit();
           },
           close(): void {
             if (bridge.closed) return;
@@ -232,7 +255,15 @@ export default function ShareEditorPage({
         clearTimeout(sendTimer.current);
         sendTimer.current = null;
       }
+      deferredPresence.current = null;
     };
+
+    /** Flush a presence frame that was held back during a text update. */
+    function flushDeferredPresence(): void {
+      const pending = deferredPresence.current;
+      deferredPresence.current = null;
+      pending?.();
+    }
 
     /** Send the newest local text now (no-op when nothing unconfirmed). */
     function sendLatest(): void {
@@ -252,6 +283,7 @@ export default function ShareEditorPage({
       } catch {
         // The close handler reconnects; the dirty flag keeps the text pending.
       }
+      flushDeferredPresence();
     }
 
     function detachPresence(): void {
@@ -508,6 +540,10 @@ export default function ShareEditorPage({
       } catch {
         // The reconnect path resends the latest text on open.
       }
+      // The cursor frame held during this debounce window follows the text.
+      const pending = deferredPresence.current;
+      deferredPresence.current = null;
+      pending?.();
     }, SEND_DEBOUNCE_MS);
   }
 

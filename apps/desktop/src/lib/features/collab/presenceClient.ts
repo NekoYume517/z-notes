@@ -19,6 +19,7 @@
  */
 
 import {
+  MAX_DEVICE_LABEL,
   MAX_DISPLAY_NAME,
   MAX_SECTION_LABEL,
   PRESENCE_TTL_MS,
@@ -126,6 +127,7 @@ interface IncomingPeer {
   color?: unknown;
   cursor?: unknown;
   section?: unknown;
+  device?: unknown;
 }
 
 interface IncomingFrame {
@@ -136,6 +138,7 @@ interface IncomingFrame {
   color?: unknown;
   cursor?: unknown;
   section?: unknown;
+  device?: unknown;
   peers?: unknown;
 }
 
@@ -154,6 +157,7 @@ export class PresenceSession {
   readonly role: CollabRole;
   private readonly noteUid: string;
   private readonly displayNameValue: string;
+  private readonly deviceValue: string | undefined;
   private readonly serverUrl: string;
   private readonly token: string;
   private readonly transportFactory: (
@@ -189,6 +193,11 @@ export class PresenceSession {
     this.serverUrl = config.serverUrl;
     this.token = config.token;
     this.displayNameValue = config.displayName;
+    const ownDevice =
+      typeof config.device === 'string' && config.device.trim() !== ''
+        ? clampChars(config.device.trim(), MAX_DEVICE_LABEL)
+        : undefined;
+    this.deviceValue = ownDevice;
     this.selfIdValue = config.clientId ?? randomCollabClientId();
     this.now = config.now ?? (() => Date.now());
     this.heartbeatMs = config.heartbeatMs ?? PRESENCE_HEARTBEAT_MS_JSON;
@@ -457,7 +466,11 @@ export class PresenceSession {
         ? clampChars(raw.name.trim(), MAX_DISPLAY_NAME)
         : `用户 ${id}`;
     const section = typeof raw.section === 'string' ? clampChars(raw.section, MAX_SECTION_LABEL) : '';
-    return {
+    const device =
+      typeof raw.device === 'string' && raw.device.trim() !== ''
+        ? clampChars(raw.device.trim(), MAX_DEVICE_LABEL)
+        : undefined;
+    const presence: Presence = {
       docId: this.noteUid,
       clientId: id,
       displayName: name,
@@ -467,6 +480,8 @@ export class PresenceSession {
       // Local receipt time keeps TTL pruning independent of server clock skew.
       atMs: nowMs,
     };
+    if (device !== undefined) presence.device = device;
+    return presence;
   }
 
   private handleClose(reason: string): void {
@@ -573,7 +588,7 @@ export class PresenceSession {
 
   private sendPresenceNow(): void {
     if (!this.transport || !this.open) return;
-    const frame = {
+    const frame: Record<string, unknown> = {
       type: 'presence',
       note_uid: this.noteUid,
       client_id: this.selfIdValue,
@@ -581,6 +596,8 @@ export class PresenceSession {
       section: clampChars(this.lastSection, MAX_SECTION_LABEL),
       name: this.displayNameValue,
     };
+    const ownDevice = this.deviceValue;
+    if (ownDevice) frame.device = ownDevice;
     this.lastSentAt = this.now();
     try {
       this.transport.send(JSON.stringify(frame));

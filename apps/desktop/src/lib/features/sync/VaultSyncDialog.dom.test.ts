@@ -114,6 +114,7 @@ function fakeApi(overrides: Partial<VaultSyncApi> = {}): VaultSyncApi & Record<s
     start: vi.fn(),
     stop: vi.fn(),
     pushLocal: vi.fn(),
+    sendNote: vi.fn(),
     liveStatus: vi.fn(),
     record: vi.fn(),
     exportSnapshot: vi.fn(),

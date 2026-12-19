@@ -43,6 +43,8 @@ use znotes_sync::collab::{cursor_color, PRESENCE_TTL_MS};
 pub const MAX_NAME_CHARS: usize = 64;
 /// Maximum stored length (in Unicode scalar values) of the section label.
 pub const MAX_SECTION_CHARS: usize = 120;
+/// Maximum stored length (in Unicode scalar values) of the device label.
+pub const MAX_DEVICE_CHARS: usize = 80;
 
 /// Room key for an account's snapshot note.
 pub fn account_room(user_id: &str, note_uid: &str) -> String {
@@ -77,6 +79,9 @@ pub struct PresenceBroadcast {
 pub struct Peer {
     pub name: String,
     pub color: String,
+    /// Server-resolved device description (e.g. `DESKTOP-X · Z-Notes · Windows`
+    /// or `浏览器`), never client supplied.
+    pub device: String,
     pub cursor: Option<Value>,
     pub section: String,
     pub at_ms: i64,
@@ -88,6 +93,7 @@ impl Peer {
             "client_id": client_id,
             "name": self.name,
             "color": self.color,
+            "device": self.device,
             "cursor": self.cursor,
             "section": self.section,
             "at_ms": self.at_ms,
@@ -101,6 +107,7 @@ impl Peer {
             "client_id": client_id,
             "name": self.name,
             "color": self.color,
+            "device": self.device,
             "cursor": self.cursor,
             "section": self.section,
             "at_ms": self.at_ms,
@@ -189,6 +196,7 @@ impl PresenceHub {
         note_uid: &str,
         client_id: u64,
         name: String,
+        device: String,
         cursor: Option<Value>,
         section: String,
         now_ms: i64,
@@ -220,6 +228,7 @@ impl PresenceHub {
         let peer = Peer {
             color: cursor_color(client_id),
             name,
+            device: clean_text(&device, MAX_DEVICE_CHARS),
             cursor,
             section,
             at_ms: now_ms,
@@ -471,7 +480,7 @@ mod tests {
         let hub = PresenceHub::new();
         let mut rx = hub.subscribe();
         let room = account_room("u1", "n1");
-        let snap = hub.join(&room, "n1", 1, "a@example.com".into(), cursor(1, 1), "开头".into(), 1_000);
+        let snap = hub.join(&room, "n1", 1, "a@example.com".into(), "浏览器".into(), cursor(1, 1), "开头".into(), 1_000);
         assert_eq!(snap["type"], "presence-snapshot");
         assert_eq!(snap["client_id"], 1);
         assert_eq!(snap["peers"], json!([]));
@@ -483,7 +492,7 @@ mod tests {
         assert_eq!(own.payload["cursor"], json!({ "anchor": 1, "head": 1 }));
         assert_eq!(own.payload["section"], "开头");
 
-        let snap2 = hub.join(&room, "n1", 2, "b@example.com".into(), None, "正文".into(), 1_001);
+        let snap2 = hub.join(&room, "n1", 2, "b@example.com".into(), "浏览器".into(), None, "正文".into(), 1_001);
         let peers = snap2["peers"].as_array().unwrap();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0]["client_id"], 1);
@@ -509,7 +518,7 @@ mod tests {
         let hub = PresenceHub::new();
         let mut rx = hub.subscribe();
         let room = account_room("u1", "n1");
-        hub.join(&room, "n1", 1, "老".into(), None, "".into(), 1_000);
+        hub.join(&room, "n1", 1, "老".into(), "浏览器".into(), None, "".into(), 1_000);
         let _ = rx.try_recv().unwrap();
         // Still inside the TTL: nothing pruned.
         assert_eq!(hub.prune(1_000 + PRESENCE_TTL_MS as i64), 0);

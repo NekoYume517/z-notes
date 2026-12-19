@@ -632,44 +632,137 @@ impl Drop for ProjectingGuard {
     }
 }
 
-/// Project every snapshot note's Markdown onto its `note-<id>` document so the
+/// Project one snapshot note's Markdown onto its `note-<id>` document so the
 /// legacy single-note transports (`/sync`, `/api/web/sync`, share links and
 /// `GET /api/documents/note-<id>`) see the same body as the snapshot.
 ///
 /// Ids come from the persistent `vault_node_ids` mapping, so a projected note
 /// is also the note whose doc the desktop later writes. The caller must hold
-/// [`lock`]; `PROJECTING_DOCS` makes the resulting post-write hook skip the
-/// vault lock instead of deadlocking.
+/// [`lock`] and have set `PROJECTING_DOCS` (via [`ProjectingGuard`]) so the
+/// resulting post-write hook skips the vault lock instead of deadlocking.
+fn project_note_doc_locked(state: &AppState, user_id: &str, note: &VaultNote) {
+    let Ok(note_id) = state.store.resolve_vault_node_id(user_id, &note.uid, false) else {
+        return;
+    };
+    let doc_id = format!("note-{note_id}");
+    // Never touch a document owned by another account.
+    match state.store.doc_owner(&doc_id) {
+        Ok(Some(owner)) if owner != user_id => return,
+        Err(_) => return,
+        _ => {}
+    }
+    let existing = match state.doc_text_as(Some(user_id), &doc_id) {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+    if existing == note.markdown {
+        // Same body: avoid a redundant CRDT edit, but still claim an unowned
+        // document (an empty note never wrote bytes) so share creation's
+        // ownership check can pass.
+        if matches!(state.store.doc_owner(&doc_id), Ok(None)) {
+            if let Ok(bytes) = state.doc_snapshot_as(Some(user_id), &doc_id) {
+                let _ = state.store.save_doc_owned(Some(user_id), &doc_id, &bytes);
+            }
+        }
+        return;
+    }
+    let _ = state.set_doc_text_as(Some(user_id), &doc_id, &note.markdown);
+}
+
+/// Project every snapshot note's Markdown onto its `note-<id>` document.
+/// Caller must hold [`lock`]; see [`project_note_doc_locked`].
 fn project_snapshot_docs_locked(state: &AppState, user_id: &str, snapshot: &VaultSnapshot) {
     let _guard = ProjectingGuard(PROJECTING_DOCS.with(|flag| flag.replace(true)));
     for note in &snapshot.notes {
-        let Ok(note_id) = state.store.resolve_vault_node_id(user_id, &note.uid, false) else {
-            continue;
-        };
-        let doc_id = format!("note-{note_id}");
-        // Never touch a document owned by another account.
-        match state.store.doc_owner(&doc_id) {
-            Ok(Some(owner)) if owner != user_id => continue,
-            Err(_) => continue,
-            _ => {}
-        }
-        let existing = match state.doc_text_as(Some(user_id), &doc_id) {
-            Ok(text) => text,
-            Err(_) => continue,
-        };
-        if existing == note.markdown {
-            // Same body: avoid a redundant CRDT edit, but still claim an
-            // unowned document (an empty note never wrote bytes) so share
-            // creation's ownership check can pass.
-            if matches!(state.store.doc_owner(&doc_id), Ok(None)) {
-                if let Ok(bytes) = state.doc_snapshot_as(Some(user_id), &doc_id) {
-                    let _ = state.store.save_doc_owned(Some(user_id), &doc_id, &bytes);
-                }
-            }
-            continue;
-        }
-        let _ = state.set_doc_text_as(Some(user_id), &doc_id, &note.markdown);
+        project_note_doc_locked(state, user_id, note);
     }
+}
+
+/// Persist a snapshot after a `note-text` edit: bump the version, store it,
+/// project only the changed note onto its `note-<id>` document (so the share
+/// page's `/api/web/sync` socket gets an `update` through `doc_events`) and do
+/// **not** broadcast the whole snapshot — the caller fans out the small
+/// `note-text` frame instead. Caller must hold [`lock`].
+fn save_note_text_locked(
+    state: &AppState,
+    user_id: &str,
+    snapshot: &mut VaultSnapshot,
+    changed_uid: &str,
+) -> Result<i64, String> {
+    let next = snapshot.version.saturating_add(1).max(1);
+    snapshot.version = next;
+    let text = serde_json::to_string(snapshot).map_err(|e| e.to_string())?;
+    let (_old, stored_version) = state
+        .store
+        .put_vault_snapshot(user_id, &text)
+        .map_err(|e| e.to_string())?;
+    snapshot.version = stored_version;
+    if let Some(note) = snapshot.notes.iter().find(|note| note.uid == changed_uid) {
+        let _guard = ProjectingGuard(PROJECTING_DOCS.with(|flag| flag.replace(true)));
+        project_note_doc_locked(state, user_id, note);
+    }
+    Ok(stored_version)
+}
+
+/// Outcome of handling one `note-text` message.
+enum NoteTextOutcome {
+    /// `wrote` is false for the identical-body echo: acknowledge without
+    /// broadcasting.
+    Ack {
+        version: i64,
+        updated_at: String,
+        wrote: bool,
+    },
+    Conflict { version: i64, updated_at: String, markdown: String },
+    NotFound,
+    TooLarge,
+}
+
+/// Apply one realtime `note-text` edit under the vault lock.
+fn apply_note_text(
+    state: &AppState,
+    user_id: &str,
+    note_uid: &str,
+    markdown: &str,
+    base_updated_at: Option<&str>,
+) -> Result<NoteTextOutcome, String> {
+    if markdown.len() > state.max_message_bytes {
+        return Ok(NoteTextOutcome::TooLarge);
+    }
+    let _guard = lock();
+    let (mut snapshot, _exists) = load_locked(state, user_id)?;
+    let Some(index) = snapshot.notes.iter().position(|note| note.uid == note_uid) else {
+        return Ok(NoteTextOutcome::NotFound);
+    };
+    let current_updated_at = snapshot.notes[index].updated_at.clone();
+    if let Some(base) = base_updated_at.filter(|base| !base.is_empty()) {
+        if base != current_updated_at {
+            return Ok(NoteTextOutcome::Conflict {
+                version: snapshot.version,
+                updated_at: current_updated_at,
+                markdown: snapshot.notes[index].markdown.clone(),
+            });
+        }
+    }
+    if snapshot.notes[index].markdown == markdown {
+        // Identical body: acknowledge without writing or broadcasting.
+        return Ok(NoteTextOutcome::Ack {
+            version: snapshot.version,
+            updated_at: current_updated_at,
+            wrote: false,
+        });
+    }
+    // Only the body and its revision move; the title is user-owned (desktop
+    // titles may be custom) and stays untouched here.
+    snapshot.notes[index].markdown = markdown.to_string();
+    snapshot.notes[index].updated_at = next_stamp(&current_updated_at);
+    let version = save_note_text_locked(state, user_id, &mut snapshot, note_uid)?;
+    let updated_at = snapshot.notes[index].updated_at.clone();
+    Ok(NoteTextOutcome::Ack {
+        version,
+        updated_at,
+        wrote: true,
+    })
 }
 
 /// Serialise and persist `snapshot` as the next version, project its notes
@@ -990,6 +1083,49 @@ fn presence_socket_json(value: Value) -> Message {
     Message::Text(value.to_string().into())
 }
 
+/// Device description for presence, resolved server-side once per connection:
+/// `{name}[ · {platform}]` where `web` (or unknown) collapses to the browser
+/// label.
+pub fn presence_device_label(name: &str, platform: &str) -> String {
+    let name = name.trim();
+    let platform = platform.trim();
+    let label = if name.is_empty() {
+        "浏览器".to_string()
+    } else {
+        name.to_string()
+    };
+    let platform = platform.to_ascii_lowercase();
+    if platform.is_empty() || platform == "web" {
+        return crate::presence::clean_text(&label, crate::presence::MAX_DEVICE_CHARS);
+    }
+    let pretty = match platform.as_str() {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    };
+    crate::presence::clean_text(
+        &format!("{label} · {pretty}"),
+        crate::presence::MAX_DEVICE_CHARS,
+    )
+}
+
+/// Resolve the device label of the session bound to a vault socket.
+fn vault_socket_device_label(state: &AppState, user_id: &str, session_id: &str) -> String {
+    let device_id = state
+        .store
+        .get_session(session_id)
+        .ok()
+        .flatten()
+        .map(|session| session.device_id);
+    if let Some(device_id) = device_id {
+        if let Ok(Some(device)) = state.store.get_device(user_id, &device_id) {
+            return presence_device_label(&device.name, &device.platform);
+        }
+    }
+    "浏览器".to_string()
+}
+
 /// Account display name for presence (the account email, or the user id when
 /// the row is gone).
 fn account_presence_name(state: &AppState, user_id: &str) -> String {
@@ -1023,6 +1159,7 @@ async fn run_vault_socket(
     let mut presence_events = state.presence.subscribe();
     let presence_client_id = state.presence.next_client_id();
     let presence_name = account_presence_name(&state, &user_id);
+    let presence_device = vault_socket_device_label(&state, &user_id, &session_id);
     let mut presence = crate::presence::PresenceSession::new(
         Arc::clone(&state.presence),
         presence_client_id,
@@ -1030,6 +1167,7 @@ async fn run_vault_socket(
     let (socket_id, mut close_rx) = state
         .hub
         .register_account_session(&session_id, Some(token_expires_at));
+    let mut note_events = state.note_events.subscribe();
 
     let current = match read_snapshot(&state, &user_id) {
         Ok((snapshot, _)) => snapshot,
@@ -1172,6 +1310,86 @@ async fn run_vault_socket(
                                     }
                                 }
                             }
+                            Some("note-text") => {
+                                let note_uid = value
+                                    .get("note_uid")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let markdown = value
+                                    .get("markdown")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let base_updated_at = value
+                                    .get("base_updated_at")
+                                    .and_then(Value::as_str);
+                                let outcome = apply_note_text(
+                                    &state,
+                                    &user_id,
+                                    &note_uid,
+                                    markdown,
+                                    base_updated_at,
+                                );
+                                let mut fan_out: Option<(i64, String)> = None;
+                                let frame = match outcome {
+                                    Ok(NoteTextOutcome::Ack { version, updated_at, wrote }) => {
+                                        if wrote {
+                                            fan_out = Some((version, updated_at.clone()));
+                                        }
+                                        json!({
+                                            "type": "note-ack",
+                                            "note_uid": note_uid,
+                                            "updated_at": updated_at,
+                                            "version": version,
+                                        })
+                                    }
+                                    Ok(NoteTextOutcome::Conflict {
+                                        version,
+                                        updated_at,
+                                        markdown: server_markdown,
+                                    }) => json!({
+                                        "type": "note-conflict",
+                                        "note_uid": note_uid,
+                                        "markdown": server_markdown,
+                                        "updated_at": updated_at,
+                                        "version": version,
+                                    }),
+                                    Ok(NoteTextOutcome::NotFound) => json!({
+                                        "type": "note-error",
+                                        "note_uid": note_uid,
+                                        "code": "not_found",
+                                        "message": "笔记不存在",
+                                    }),
+                                    Ok(NoteTextOutcome::TooLarge) => json!({
+                                        "type": "note-error",
+                                        "note_uid": note_uid,
+                                        "code": "too_large",
+                                        "message": "笔记内容过大",
+                                    }),
+                                    Err(message) => json!({
+                                        "type": "note-error",
+                                        "note_uid": note_uid,
+                                        "code": "write_failed",
+                                        "message": message,
+                                    }),
+                                };
+                                if let Some((version, updated_at)) = fan_out {
+                                    // Small note-sized fan-out to this account's
+                                    // other vault sockets; the sender is skipped
+                                    // via `origin_socket_id`.
+                                    let _ = state.note_events.send(crate::NoteTextEvent {
+                                        user_id: user_id.clone(),
+                                        note_uid: note_uid.clone(),
+                                        markdown: markdown.to_string(),
+                                        updated_at,
+                                        version,
+                                        origin_socket_id: socket_id,
+                                    });
+                                }
+                                if socket.send(socket_json(frame)).await.is_err() {
+                                    break 'outer;
+                                }
+                            }
                             Some("pull") => {
                                 if let Ok((snapshot, _)) = read_snapshot(&state, &user_id) {
                                     last_version = snapshot.version;
@@ -1193,6 +1411,7 @@ async fn run_vault_socket(
                                     &note_uid,
                                     presence_client_id,
                                     presence_name.clone(),
+                                    presence_device.clone(),
                                     input.cursor,
                                     input.section,
                                     crate::presence::now_ms(),
@@ -1252,6 +1471,25 @@ async fn run_vault_socket(
                             }
                         }
                     }
+                    Err(broadcast::error::RecvError::Closed) => break 'outer,
+                }
+            }
+            note_event = note_events.recv() => {
+                match note_event {
+                    Ok(event) if event.user_id == user_id && event.origin_socket_id != socket_id => {
+                        let frame = json!({
+                            "type": "note-text",
+                            "note_uid": event.note_uid,
+                            "markdown": event.markdown,
+                            "updated_at": event.updated_at,
+                            "version": event.version,
+                        });
+                        if socket.send(socket_json(frame)).await.is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break 'outer,
                 }
             }
@@ -1368,5 +1606,85 @@ mod tests {
         assert_eq!(n2.markdown, "local-only");
         let n3 = merged.notes.iter().find(|n| n.uid == "n-3").unwrap();
         assert_eq!(n3.parent_uid.as_deref(), Some("f-1"));
+    }
+
+    #[test]
+    fn note_text_apply_acks_writes_conflicts_and_rejects_oversized_or_unknown() {
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        store
+            .create_user("u1", "u1@example.com", "hash", 1)
+            .unwrap();
+        let state = crate::AppState::new(Arc::clone(&store), None, 4096);
+        // Seed a snapshot through the same lock the socket uses (no broadcast).
+        let mut snapshot = VaultSnapshot {
+            version: 0,
+            folders: vec![VaultFolder {
+                uid: "f-default".into(),
+                parent_uid: None,
+                title: "默认".into(),
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+                ..Default::default()
+            }],
+            notes: vec![VaultNote {
+                uid: "n-1".into(),
+                parent_uid: Some("f-default".into()),
+                title: "自定义标题".into(),
+                note_type: "text".into(),
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+                markdown: "旧".into(),
+                ..Default::default()
+            }],
+        };
+        crate::vault::save_locked(&state, "u1", &mut snapshot).unwrap();
+
+        // Correct base updated_at: writes, bumps version, keeps the custom title.
+        let outcome = apply_note_text(&state, "u1", "n-1", "新正文", Some("2026-01-01T00:00:00.000Z")).unwrap();
+        let (version, updated_at) = match outcome {
+            NoteTextOutcome::Ack { version, updated_at, wrote } => {
+                assert!(wrote);
+                (version, updated_at)
+            }
+            _ => panic!("expected ack"),
+        };
+        assert_eq!(version, 2);
+        assert_ne!(updated_at, "2026-01-01T00:00:00.000Z");
+        let (after, _) = read_snapshot(&state, "u1").unwrap();
+        assert_eq!(after.notes[0].markdown, "新正文");
+        assert_eq!(after.notes[0].title, "自定义标题");
+        assert_eq!(after.notes[0].updated_at, updated_at);
+
+        // Identical body: ack with the current revision, no write.
+        match apply_note_text(&state, "u1", "n-1", "新正文", None).unwrap() {
+            NoteTextOutcome::Ack { version, updated_at: at, wrote } => {
+                assert_eq!(version, 2);
+                assert_eq!(at, updated_at);
+                assert!(!wrote);
+            }
+            _ => panic!("expected echo ack"),
+        }
+
+        // Stale base: conflict carrying the server body, no write.
+        match apply_note_text(&state, "u1", "n-1", "旧冲突", Some("2026-01-01T00:00:00.000Z")).unwrap() {
+            NoteTextOutcome::Conflict { version, updated_at: at, markdown } => {
+                assert_eq!(version, 2);
+                assert_eq!(at, updated_at);
+                assert_eq!(markdown, "新正文");
+            }
+            _ => panic!("expected conflict"),
+        }
+
+        // Unknown uid and oversized body.
+        assert!(matches!(
+            apply_note_text(&state, "u1", "n-missing", "x", None).unwrap(),
+            NoteTextOutcome::NotFound
+        ));
+        assert!(matches!(
+            apply_note_text(&state, "u1", "n-1", &"x".repeat(4097), None).unwrap(),
+            NoteTextOutcome::TooLarge
+        ));
+        let (unchanged, _) = read_snapshot(&state, "u1").unwrap();
+        assert_eq!(unchanged.version, 2);
+        assert_eq!(unchanged.notes[0].markdown, "新正文");
     }
 }

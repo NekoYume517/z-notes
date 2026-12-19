@@ -1686,6 +1686,9 @@ struct SocketScope {
     owner: Option<String>,
     permission: &'static str,
     share_id: Option<String>,
+    /// Server-resolved device label for presence (account sockets only; share
+    /// guests present as「浏览器」).
+    device: String,
 }
 
 impl SocketScope {
@@ -1729,11 +1732,19 @@ fn resolve_socket_scope(state: &AppState, query: &SyncQuery) -> Result<SocketSco
         state
             .authorize_doc(Some(&session.user_id), doc)
             .map_err(|error| error.into_response())?;
+        let device = state
+            .store
+            .get_device(&session.user_id, &session.device_id)
+            .ok()
+            .flatten()
+            .map(|device| crate::vault::presence_device_label(&device.name, &device.platform))
+            .unwrap_or_else(|| "浏览器".to_string());
         Ok(SocketScope {
             doc_id: doc.to_string(),
             owner: Some(session.user_id),
             permission: "write",
             share_id: None,
+            device,
         })
     } else {
         let record = resolve_share(state, token).map_err(share_error)?;
@@ -1749,6 +1760,7 @@ fn resolve_socket_scope(state: &AppState, query: &SyncQuery) -> Result<SocketSco
             owner: None,
             permission: record.permission.as_str(),
             share_id: Some(record.share_id),
+            device: "浏览器".to_string(),
         })
     }
 }
@@ -1918,6 +1930,7 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                                     &presence_note_uid,
                                     presence_client_id,
                                     name,
+                                    scope.device.clone(),
                                     input.cursor,
                                     input.section,
                                     crate::presence::now_ms(),

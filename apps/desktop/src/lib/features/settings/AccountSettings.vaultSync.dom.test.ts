@@ -99,6 +99,7 @@ function fakeVaultApi(overrides: Partial<VaultSyncApi> = {}): VaultSyncApi & Rec
     start: vi.fn().mockResolvedValue(live({ phase: 'connected', connected: true })),
     stop: vi.fn().mockResolvedValue(live()),
     pushLocal: vi.fn(),
+    sendNote: vi.fn().mockResolvedValue(live()),
     liveStatus: vi.fn(),
     record: vi.fn().mockResolvedValue(syncState()),
     exportSnapshot: vi.fn(),

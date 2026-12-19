@@ -78,6 +78,7 @@ function remotePresence(
     color: '#0091ff',
     cursor,
     section: '第一行',
+    device: 'DESKTOP-ALICE · Z-Notes · Windows',
     at_ms: 1_000,
     ...overrides,
   };
@@ -180,10 +181,17 @@ describe('editor lightweight presence room', () => {
     const peerEl = h.target.querySelector<HTMLElement>('.remote-peer[data-peer-id="21"]');
     expect(peerEl).not.toBeNull();
     expect(peerEl!.querySelector('.cursor[data-client-id="21"]')).not.toBeNull();
-    expect(peerEl!.querySelector('.name')?.textContent).toBe('bob');
+    expect(peerEl!.querySelector('.remote-cursor-name')?.textContent).toBe('bob');
     // Selection highlight is drawn when geometry is available (not in jsdom),
     // and the peer still renders its caret + name.
     expect(peerEl!.style.getPropertyValue('--cursor-color')).toBe('#0091ff');
+    // The hover detail carries the device label; the collapsed view shows no
+    // permanent name text.
+    expect(peerEl!.querySelector('.remote-cursor-detail')?.textContent).toContain(
+      'DESKTOP-ALICE · Z-Notes · Windows',
+    );
+    expect(peerEl!.querySelector('.remote-cursor-dot')).not.toBeNull();
+    expect(peerEl!.querySelector('.name')).toBeNull();
     expect(h.instance.onlinePeople?.()).toBe('bob 也在编辑');
     expect(h.instance.remoteCursorPos?.(21)).toBe(6);
 
@@ -199,7 +207,7 @@ describe('editor lightweight presence room', () => {
       ],
     });
     expect(h.instance.onlinePeople?.()).toBe('carol 也在编辑');
-    expect(h.target.querySelector('.remote-peer[data-peer-id="22"] .name')?.textContent).toBe('carol');
+    expect(h.target.querySelector('.remote-peer[data-peer-id="22"] .remote-cursor-name')?.textContent).toBe('carol');
     // The replaced peer fades out briefly before its element unmounts.
     await new Promise((resolve) => setTimeout(resolve, 160));
     flushSync();

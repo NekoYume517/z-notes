@@ -482,3 +482,170 @@ describe('shared snapshot model', () => {
     expect(classified.removedUids).toEqual([]);
   });
 });
+
+describe('vault socket: realtime note-text protocol', () => {
+  const T0 = '2026-01-02T00:00:00.000Z';
+
+  async function connectWithBaseline(harness: Harness, note: Record<string, unknown> = NOTE_A) {
+    await invoke('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
+    const socket = harness.sockets[0];
+    socket.emit('open', {});
+    socket.emitText({ type: 'snapshot', version: 1, snapshot: snapshot(1, [note]) });
+    await tick();
+    return socket;
+  }
+
+  it('sends note-text with base_updated_at taken from the server baseline', async () => {
+    const harness = setup();
+    const socket = await connectWithBaseline(harness);
+    const status = await invoke<any>('vault_sync_send_note', {
+      noteUid: 'n-1',
+      markdown: '# 笔记一\n\n本地新正文',
+    });
+    expect(status.phase).toBe('connected');
+    const frame = socket.frames().find((entry) => entry.type === 'note-text');
+    expect(frame).toEqual({
+      type: 'note-text',
+      note_uid: 'n-1',
+      markdown: '# 笔记一\n\n本地新正文',
+      base_updated_at: T0,
+    });
+    await invoke('vault_sync_stop');
+  });
+
+  it('does not send when the vault socket is offline', async () => {
+    const harness = setup();
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: '离线正文' });
+    expect(harness.sockets).toHaveLength(0);
+  });
+
+  it('applies a remote note-text, emits vault:changed and sync:doc-update', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const docUpdates: any[] = [];
+    const stops: UnlistenFn[] = [
+      await listen('vault:changed', (event) => vaultChanges.push(event.payload)),
+      await listen('sync:doc-update', (event) => docUpdates.push(event.payload)),
+    ];
+    const socket = await connectWithBaseline(harness);
+    const nextStamped = '2026-01-03T00:00:00.000Z';
+    socket.emitText({
+      type: 'note-text',
+      note_uid: 'n-1',
+      markdown: '远端实时改过的正文',
+      updated_at: nextStamped,
+      version: 5,
+    });
+    await tick();
+    await tick();
+    await tick();
+    expect(vaultChanges).toEqual([
+      { reason: 'note-text', note_uids: ['n-1'], changed_note_ids: [11], removed_uids: [], version: 5 },
+    ]);
+    expect(docUpdates).toEqual([{ doc_id: 'note-11', note_id: 11 }]);
+    const live = await invoke<any>('vault_sync_live_status');
+    expect(live.last_version).toBe(5);
+    await invoke('vault_sync_stop');
+    for (const stop of stops) stop();
+  });
+
+  it('merges a remote note-text with a pending local edit and resends the merged body', async () => {
+    const harness = setup();
+    const base = { ...NOTE_A, markdown: 'a\nb\nc\n' };
+    const vaultChanges: any[] = [];
+    const stop = await listen('vault:changed', (event) => vaultChanges.push(event.payload));
+    const socket = await connectWithBaseline(harness, base);
+
+    // Local: line 3 changed (pending, based on T0).
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: 'a\nb\nLOCAL\n' });
+    // Remote: line 1 changed meanwhile.
+    const remoteAt = '2026-01-03T00:00:00.000Z';
+    socket.emitText({
+      type: 'note-text',
+      note_uid: 'n-1',
+      markdown: 'A\nb\nc\n',
+      updated_at: remoteAt,
+      version: 6,
+    });
+    for (let i = 0; i < 6; i += 1) await tick();
+
+    const resend = socket
+      .frames()
+      .filter((entry) => entry.type === 'note-text')
+      .pop();
+    expect(resend).toEqual({
+      type: 'note-text',
+      note_uid: 'n-1',
+      markdown: 'A\nb\nLOCAL\n',
+      base_updated_at: remoteAt,
+    });
+    const merged = vaultChanges[vaultChanges.length - 1];
+    expect(merged).toMatchObject({
+      reason: 'note-text',
+      note_uids: ['n-1'],
+      changed_note_ids: [11],
+      version: 6,
+    });
+    await invoke('vault_sync_stop');
+    stop();
+  });
+
+  it('merges a conflicting note-conflict response and resends against the server stamp', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const stop = await listen('vault:changed', (event) => vaultChanges.push(event.payload));
+    const socket = await connectWithBaseline(harness, { ...NOTE_A, markdown: 'one\ntwo\nthree\n' });
+
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: 'one\ntwo\nLOCAL\n' });
+    const conflictAt = '2026-01-04T00:00:00.000Z';
+    socket.emitText({
+      type: 'note-conflict',
+      note_uid: 'n-1',
+      markdown: 'one\ntwo\nREMOTE\n',
+      updated_at: conflictAt,
+      version: 9,
+    });
+    for (let i = 0; i < 6; i += 1) await tick();
+
+    const lastFrame = socket.frames().filter((entry) => entry.type === 'note-text').pop();
+    expect(lastFrame?.type).toBe('note-text');
+    expect(lastFrame?.base_updated_at).toBe(conflictAt);
+    // Both sides edited the same line: remote is newer (conflictAt > T0) and wins.
+    expect(lastFrame?.markdown).toBe('one\ntwo\nREMOTE\n');
+    expect(vaultChanges[vaultChanges.length - 1]).toMatchObject({
+      reason: 'note-text',
+      note_uids: ['n-1'],
+      version: 9,
+    });
+    await invoke('vault_sync_stop');
+    stop();
+  });
+
+  it('adopts the acknowledged version and stamp for the next sendNote', async () => {
+    const harness = setup();
+    const socket = await connectWithBaseline(harness);
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: 'first' });
+    const ackAt = '2026-01-06T00:00:00.000Z';
+    socket.emitText({ type: 'note-ack', note_uid: 'n-1', updated_at: ackAt, version: 12 });
+    await tick();
+    const live = await invoke<any>('vault_sync_live_status');
+    expect(live).toMatchObject({ phase: 'connected', connected: true, last_version: 12 });
+
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: 'second' });
+    const frames = socket.frames().filter((entry) => entry.type === 'note-text');
+    expect(frames).toHaveLength(2);
+    expect(frames[1]).toMatchObject({ markdown: 'second', base_updated_at: ackAt });
+    await invoke('vault_sync_stop');
+  });
+
+  it('drops the pending edit on note-error without throwing', async () => {
+    const harness = setup();
+    const socket = await connectWithBaseline(harness);
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: 'bad' });
+    socket.emitText({ type: 'note-error', note_uid: 'n-1', code: 'not_found', message: '笔记不存在' });
+    await tick();
+    const live = await invoke<any>('vault_sync_live_status');
+    expect(live.last_error).toBe('笔记不存在');
+    await invoke('vault_sync_stop');
+  });
+});

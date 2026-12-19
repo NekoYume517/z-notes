@@ -36,6 +36,7 @@ import {
   type VaultChangedPayload,
   type VaultSnapshot,
 } from '../../../desktop/src/lib/features/sync/vaultSnapshotModel';
+import { mergeNoteText } from '../../../desktop/src/lib/features/sync/noteMerge';
 import type {
   ApplyReportDto,
   VaultCountsDto,
@@ -63,6 +64,12 @@ export interface VaultHost {
   now?: () => number;
   /** Shortcut for `emit` in tests; defaults to the Tauri event shim. */
   emit?: (name: string, payload: unknown) => Promise<void>;
+  /**
+   * Write a note body learned over the realtime channel into the local
+   * IndexedDB cache (the web bridge implements this). `noteId` is `null` when
+   * the uid has no numeric browser id yet.
+   */
+  persistNote?: (noteUid: string, noteId: number | null, markdown: string, updatedAt: string) => void;
 }
 
 export interface VaultSync {
@@ -79,6 +86,12 @@ export interface VaultSync {
   start(serverUrl?: string): Promise<VaultLiveStatusDto>;
   stop(): Promise<VaultLiveStatusDto>;
   pushLocal(): Promise<VaultLiveStatusDto>;
+  /**
+   * Send one note's Markdown immediately over the vault socket (`note-text`).
+   * A no-op returning the current status while the socket is offline; the
+   * periodic full `save`/merge converges later edits.
+   */
+  sendNote(noteUid: string, markdown: string): Promise<VaultLiveStatusDto>;
   liveStatus(): VaultLiveStatusDto;
   record(): Promise<VaultSyncStateDto>;
   noteIds(uids: string[]): Promise<Record<string, number>>;
@@ -121,9 +134,26 @@ interface SocketJson {
   type?: string;
   version?: number;
   snapshot?: unknown;
+  note_uid?: string;
+  markdown?: string;
+  updated_at?: string;
   code?: string;
   message?: string;
   [key: string]: unknown;
+}
+
+interface NoteBase {
+  /** Server `updated_at` the base body belongs to. */
+  updatedAt: string;
+  /** Server-view body the local edits are based on. */
+  markdown: string;
+}
+
+interface PendingNote {
+  /** Latest local body sent (or merged) and not yet acknowledged. */
+  markdown: string;
+  /** True when the pending body was produced by merging a remote edit. */
+  mergedFromRemote: boolean;
 }
 
 /** Build the vault-sync surface over one injected host (tests use a fake). */
@@ -148,6 +178,171 @@ export function createVaultSync(host: VaultHost): VaultSync {
   const uidToId = new Map<string, number>();
   /** Numeric note id → last locally saved body, to silence our own echo. */
   const selfWrites = new Map<number, { markdown: string; at: number }>();
+  /** uid → the server-view note body this browser's edits are based on. */
+  const noteBases = new Map<string, NoteBase>();
+  /** uid → a local text frame sent (or merged) and not yet acknowledged. */
+  const pendingNotes = new Map<string, PendingNote>();
+
+  function refreshNoteBases(snap: VaultSnapshot): void {
+    for (const note of snap.notes) {
+      noteBases.set(note.uid, { updatedAt: note.updated_at, markdown: note.markdown });
+    }
+  }
+
+  function snapshotNote(uid: string): VaultSnapshot['notes'][number] | undefined {
+    return snapshot?.notes.find((note) => note.uid === uid);
+  }
+
+  /** Replace one note's body in the in-memory snapshot (keeps the rest). */
+  function patchSnapshotNote(uid: string, markdown: string, updatedAt: string): void {
+    if (!snapshot) return;
+    let changed = false;
+    const notes = snapshot.notes.map((note) => {
+      if (note.uid !== uid || (note.markdown === markdown && note.updated_at === updatedAt)) return note;
+      changed = true;
+      return { ...note, markdown, updated_at: updatedAt };
+    });
+    if (changed) snapshot = { ...snapshot, notes };
+  }
+
+  /** Tell the UI (and the cache) that one note's body changed remotely. */
+  async function announceNoteChange(
+    uid: string,
+    markdown: string,
+    updatedAt: string,
+    version: number,
+    reason: string,
+  ): Promise<void> {
+    const ids = await resolveIds([uid]);
+    const id = ids[uid];
+    if (host.persistNote) {
+      try {
+        host.persistNote(uid, id ?? null, markdown, updatedAt);
+      } catch {
+        // Cache writes are best-effort; the server remains the source of truth.
+      }
+    }
+    if (typeof version === 'number' && Number.isFinite(version)) lastVersion = version;
+    lastSyncedAt = Math.floor(now() / 1000);
+    const payload: VaultChangedPayload = {
+      reason,
+      note_uids: [uid],
+      changed_note_ids: id !== undefined ? [id] : [],
+      removed_uids: [],
+      version: lastVersion ?? 0,
+    };
+    await sendEvent('vault:changed', payload);
+    if (id !== undefined) {
+      await sendEvent('sync:doc-update', { doc_id: 'note-' + id, note_id: id });
+    }
+  }
+
+  /** Send one note's local body over the socket, remembering it as pending. */
+  function transmitNote(uid: string, markdown: string, baseUpdatedAt: string | undefined): boolean {
+    const frame: Record<string, unknown> = { type: 'note-text', note_uid: uid, markdown };
+    if (baseUpdatedAt && baseUpdatedAt !== '') frame.base_updated_at = baseUpdatedAt;
+    return sendFrame(frame);
+  }
+
+  async function handleRemoteNoteText(message: SocketJson): Promise<void> {
+    const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
+    if (!uid || typeof message.markdown !== 'string') return;
+    const remoteMarkdown = message.markdown;
+    const remoteUpdatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
+    const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
+    const pending = pendingNotes.get(uid);
+    const base = noteBases.get(uid);
+    const local = snapshotNote(uid);
+    if (pending && pending.markdown !== remoteMarkdown) {
+      const merged = mergeNoteText(
+        base?.markdown ?? null,
+        pending.markdown,
+        remoteMarkdown,
+        local?.updated_at ?? base?.updatedAt ?? '',
+        remoteUpdatedAt,
+      );
+      noteBases.set(uid, { updatedAt: remoteUpdatedAt, markdown: remoteMarkdown });
+      patchSnapshotNote(uid, merged, remoteUpdatedAt);
+      if (snapshot) snapshot = { ...snapshot, version };
+      // Both sides edited: always re-send the merged body against the remote
+      // stamp so the server converges on the merge (an identical body is
+      // acknowledged without another write).
+      pendingNotes.set(uid, { markdown: merged, mergedFromRemote: true });
+      transmitNote(uid, merged, remoteUpdatedAt);
+      await announceNoteChange(uid, merged, remoteUpdatedAt, version, 'note-text');
+      return;
+    }
+    noteBases.set(uid, { updatedAt: remoteUpdatedAt, markdown: remoteMarkdown });
+    if (snapshot) snapshot = { ...snapshot, version };
+    // The remote body already equals our pending edit: it is confirmed.
+    if (pending) pendingNotes.delete(uid);
+    if (local && local.markdown === remoteMarkdown && local.updated_at === remoteUpdatedAt) return;
+    patchSnapshotNote(uid, remoteMarkdown, remoteUpdatedAt);
+    await announceNoteChange(uid, remoteMarkdown, remoteUpdatedAt, version, 'note-text');
+  }
+
+  async function handleNoteConflict(message: SocketJson): Promise<void> {
+    const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
+    if (!uid) return;
+    const remoteMarkdown = typeof message.markdown === 'string' ? message.markdown : '';
+    const remoteUpdatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
+    const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
+    const pending = pendingNotes.get(uid);
+    const base = noteBases.get(uid);
+    const local = snapshotNote(uid);
+    const localMarkdown = pending?.markdown ?? local?.markdown ?? '';
+    const localUpdatedAt = local?.updated_at ?? base?.updatedAt ?? '';
+    const merged = mergeNoteText(
+      base?.markdown ?? null,
+      localMarkdown,
+      remoteMarkdown,
+      localUpdatedAt,
+      remoteUpdatedAt,
+    );
+    noteBases.set(uid, { updatedAt: remoteUpdatedAt, markdown: remoteMarkdown });
+    patchSnapshotNote(uid, merged, remoteUpdatedAt);
+    if (snapshot) snapshot = { ...snapshot, version };
+    // Re-send the merged body against the server's stamp (an identical body is
+    // acknowledged without another write).
+    pendingNotes.set(uid, { markdown: merged, mergedFromRemote: true });
+    transmitNote(uid, merged, remoteUpdatedAt);
+    await announceNoteChange(uid, merged, remoteUpdatedAt, version, 'note-text');
+  }
+
+  function handleNoteAck(message: SocketJson): void {
+    const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
+    if (!uid) return;
+    const updatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
+    const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
+    const pending = pendingNotes.get(uid);
+    const markdown = pending?.markdown ?? noteBases.get(uid)?.markdown ?? snapshotNote(uid)?.markdown ?? '';
+    pendingNotes.delete(uid);
+    noteBases.set(uid, { updatedAt, markdown });
+    patchSnapshotNote(uid, markdown, updatedAt);
+    if (snapshot) snapshot = { ...snapshot, version };
+    lastVersion = version;
+    lastSyncedAt = Math.floor(now() / 1000);
+    if (host.persistNote) {
+      const persist = host.persistNote;
+      void resolveIds([uid]).then((ids) => {
+        try {
+          persist(uid, ids[uid] ?? null, markdown, updatedAt);
+        } catch {
+          // Best effort.
+        }
+      });
+    }
+    if (phase !== 'connected') setPhase('connected', true);
+  }
+
+  function handleNoteError(message: SocketJson): void {
+    const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
+    if (uid) pendingNotes.delete(uid);
+    const code = typeof message.code === 'string' ? message.code : '';
+    if (code === 'not_found' || code === 'too_large') {
+      lastError = typeof message.message === 'string' && message.message ? message.message : '笔记同步失败';
+    }
+  }
 
   function phaseStatus(): VaultLiveStatusDto {
     const session = host.getSession();
@@ -319,15 +514,61 @@ export function createVaultSync(host: VaultHost): VaultSync {
     options: { emitChange: boolean },
   ): Promise<void> {
     const before = snapshot ?? emptySnapshot();
-    const after = normalizeVaultSnapshot({ ...vaultSnapshotDto(incoming), version: incoming.version });
+    let after = normalizeVaultSnapshot({ ...vaultSnapshotDto(incoming), version: incoming.version });
     const hadBaseline = baselineReady;
+    // A full snapshot can arrive from another device's bulk save while this
+    // tab still has an unacknowledged per-note edit: keep both edits by
+    // merging the pending local body into the snapshot copy and resending it.
+    const reconciled: string[] = [];
+    /** uids whose pending edit the snapshot already contains (our own echo). */
+    const ownEcho = new Set<string>();
+    if (baselineReady && pendingNotes.size > 0) {
+      for (const [uid, pending] of [...pendingNotes]) {
+        const remoteNote = after.notes.find((note) => note.uid === uid);
+        if (!remoteNote) continue;
+        if (remoteNote.markdown === pending.markdown) {
+          pendingNotes.delete(uid);
+          ownEcho.add(uid);
+          continue;
+        }
+        const base = noteBases.get(uid);
+        const localUpdatedAt = base?.updatedAt ?? remoteNote.updated_at;
+        const merged = mergeNoteText(
+          base?.markdown ?? null,
+          pending.markdown,
+          remoteNote.markdown,
+          localUpdatedAt,
+          remoteNote.updated_at,
+        );
+        after = {
+          ...after,
+          notes: after.notes.map((note) =>
+            note.uid === uid ? { ...note, markdown: merged, updated_at: remoteNote.updated_at } : note,
+          ),
+        };
+        if (merged !== remoteNote.markdown) {
+          pendingNotes.set(uid, { markdown: merged, mergedFromRemote: true });
+          reconciled.push(uid);
+        } else {
+          pendingNotes.delete(uid);
+        }
+      }
+    }
     snapshot = after;
+    refreshNoteBases(after);
     lastVersion = after.version;
     lastSyncedAt = Math.floor(now() / 1000);
     baselineReady = true;
+    for (const uid of reconciled) {
+      const base = noteBases.get(uid);
+      transmitNote(uid, pendingNotes.get(uid)?.markdown ?? '', base?.updatedAt);
+    }
     if (!options.emitChange || !hadBaseline) return;
     const { changedNoteUids, removedUids } = classifyVaultChanges(before, after);
-    const remoteChanged = changedNoteUids.filter((uid) => !isSelfEcho(uid, after));
+    const reconciledSet = new Set(reconciled);
+    const remoteChanged = changedNoteUids.filter(
+      (uid) => !ownEcho.has(uid) && (reconciledSet.has(uid) || !isSelfEcho(uid, after)),
+    );
     if (remoteChanged.length === 0 && removedUids.length === 0) return;
     const changedNoteIds = remoteChanged.length > 0 ? await resolveIds(remoteChanged) : {};
     const payload: VaultChangedPayload = {
@@ -464,6 +705,18 @@ export function createVaultSync(host: VaultHost): VaultSync {
       }
       case 'conflict':
         handleConflict(message);
+        break;
+      case 'note-text':
+        void handleRemoteNoteText(message);
+        break;
+      case 'note-conflict':
+        void handleNoteConflict(message);
+        break;
+      case 'note-ack':
+        handleNoteAck(message);
+        break;
+      case 'note-error':
+        handleNoteError(message);
         break;
       case 'ping':
         sendFrame({ type: 'pong' });
@@ -756,6 +1009,21 @@ export function createVaultSync(host: VaultHost): VaultSync {
     async pushLocal(): Promise<VaultLiveStatusDto> {
       if (!started || !connected) pushWanted = true;
       else pushNow();
+      return phaseStatus();
+    },
+
+    async sendNote(noteUid: string, markdown: string): Promise<VaultLiveStatusDto> {
+      const uid = noteUid.trim();
+      if (!uid) return phaseStatus();
+      // Offline: the IndexedDB cache/outbox already holds the edit; the next
+      // full save/merge after reconnect converges it.
+      if (!started || !connected || !socket) return phaseStatus();
+      const base = noteBases.get(uid);
+      const local = snapshotNote(uid);
+      const baseUpdatedAt = base?.updatedAt ?? local?.updated_at;
+      pendingNotes.set(uid, { markdown, mergedFromRemote: false });
+      patchSnapshotNote(uid, markdown, local?.updated_at ?? baseUpdatedAt ?? '');
+      transmitNote(uid, markdown, baseUpdatedAt);
       return phaseStatus();
     },
 
