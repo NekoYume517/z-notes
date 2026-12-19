@@ -2006,6 +2006,53 @@ button.znote-url-text:focus-visible {
   transform-origin: center;
 }
 
+/* Smooth typing caret overlay: a thin accent bar that glides between caret
+   positions (typeMotion.ts). It sits in `.znote-editor` coordinates above the
+   text and below `.znote-collab` (z-index 20). While the overlay is visible the
+   native caret is made transparent so two carets never show at once. */
+.znote-editor.show-type-caret .znote-surface {
+  caret-color: transparent;
+}
+
+.znote-caret {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 5;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-accent) 14%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  will-change: transform, opacity;
+  transform-origin: center;
+}
+
+.znote-caret.is-visible {
+  visibility: visible;
+  opacity: 1;
+  animation: znote-caret-blink 1.06s steps(1, end) infinite;
+}
+
+/* While gliding, the caret stays solid so the blink never interrupts a move. */
+.znote-caret.is-visible.is-moving {
+  animation: none;
+  opacity: 1;
+}
+
+@keyframes znote-caret-blink {
+  0%,
+  54% {
+    opacity: 1;
+  }
+  55%,
+  100% {
+    opacity: 0;
+  }
+}
+
 .znote-surface .znote-find-match {
   border-radius: 2px;
   background: color-mix(in srgb, var(--color-accent) 24%, transparent);
@@ -2022,9 +2069,15 @@ button.znote-url-text:focus-visible {
   .znote-block-drop-line,
   .znote-find-bar,
   .znote-find-row.znote-replace-row,
-  .znote-find-caret {
+  .znote-find-caret,
+  .znote-caret {
     animation: none;
     transition: none;
+  }
+  /* Reduced motion keeps a steady caret: no blink animation, always solid. */
+  .znote-caret.is-visible {
+    opacity: 1;
+    animation: none;
   }
 }
 

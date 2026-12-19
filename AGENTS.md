@@ -414,6 +414,13 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 
 - **真实应用**：2026-12-19 15:24 构建的 `znotes-desktop.exe`（8,011,776 字节）在隔离笔记库中完成 69 项检查，全部通过，控制台错误 0。长文查找与减少动效、详情栏和搜索折叠、设置切换、批量替换及复制链接提示的实测见 `docs/DESIGN.md` 末尾。
 
+## 1.44 正文输入光标动画（2026-12-19）
+
+- **显示条件**：`features/editor/Editor.tsx` 中 `typeCaretAllowed()` 检查编辑器与窗口聚焦、文档可见、可编辑、未处于输入法组合、查找栏未打开；`typeMotion.ts` 只处理折叠的文本选区。`syncTypeCaret()` 在 `dispatchTransaction`、`selectionchange`、`focus`、`blur` 等时机同步。只有定位成功才给 `.znote-editor` 加 `.show-type-caret`，使 `.znote-surface` 的 `caret-color` 透明。选中文字、失焦、窗口隐藏、输入法组合、只读分享或查找栏打开时隐藏覆盖层，恢复原生光标样式；无布局（如 jsdom）时安全跳过。
+- **定位与动效**：`typeMotion.ts` 的 `createTypeCaretController` 复用 `findMotion.ts` 的坐标测量和 `cubic-bezier(0.16, 1, 0.3, 1)` 曲线。点击、输入、退格或删除、换行、方向键、粘贴、撤销重做、块操作改变文本光标位置时，`typeCaretDuration` 按 `120 + 距离(px) × 0.45` 计算时长，限于 120–300ms；`typeCaretKeyframes` 用 WAAPI 从 `translate(dx,dy) scaleY(原高度/新高度)` 回到原位，落点轻微纵向伸长 5% 后恢复。新操作取消旧动画，从当前画面位置接续，不排队、不改变真实选区。首次出现或从非空选区恢复时只在落点淡入 140ms。
+- **样式与降级**：`Editor.css` 的 `.znote-editor` 内 `.znote-caret` 宽 2px、圆角 1px、`--color-accent`、`pointer-events: none`、`z-index: 5`，位于远端光标下方。移动时保持实心，停下后按 `znote-caret-blink` 约 1.06 秒一个周期步进闪烁。系统减少动态效果时不调用 WAAPI，直接到位，不闪烁。正文光标和查找光标互斥。
+- **测试**：`typeMotion.test.ts` 15 例、`typeMotion.dom.test.ts` 10 例；前端全量 `221` 个测试文件 / `3160` 个用例通过。人工复验见 `docs/ACCEPTANCE-LOCAL.md`「正文输入光标动画」。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

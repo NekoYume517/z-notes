@@ -126,6 +126,10 @@ import {
   createFindMotionController,
   type FindMotionController,
 } from './findMotion';
+import {
+  createTypeCaretController,
+  type TypeCaretController,
+} from './typeMotion';
 import { showToast } from '../../components/toast';
 import {
   blockDragPlugin,
@@ -504,6 +508,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Flying find caret overlay; positioned by `findMotion`. */
   let findCaretEl: HTMLElement | undefined;
   let findMotion: FindMotionController | null = null;
+  /** Smooth typing caret overlay (`.znote-caret`); positioned by `typeMotion`. */
+  let typeCaretEl: HTMLElement | undefined;
+  let typeMotion: TypeCaretController | null = null;
 
   let toolbarObserver: ResizeObserver | undefined;
   /** External host the toolbar is portaled into (`toolbarSlot` prop). */
@@ -1194,6 +1201,34 @@ function createEditorSession(props: Props, invalidate: () => void) {
     publish();
   }
 
+  /**
+   * Whether the smooth typing-caret overlay may show right now: the editor
+   * has DOM focus (and the window/document is focused & visible), the
+   * session is editable, no IME composition is active and the find bar is not
+   * taking over the caret. Collapsed-selection checks live in `typeMotion`.
+   */
+  function typeCaretAllowed(): boolean {
+    const v = view;
+    if (!v || isReadonly()) return false;
+    if (v.composing) return false;
+    if (find.open) return false;
+    if (typeof document !== 'undefined') {
+      if (document.visibilityState === 'hidden') return false;
+      if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    }
+    try {
+      return v.hasFocus();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Re-measure the typing caret after any selection / focus change. */
+  function syncTypeCaret(options: { animate?: boolean } = {}): void {
+    typeMotion?.sync(options);
+  }
+
+
   /* ------------------------------------------------------------------------ */
   /* Find / replace                                                             */
   /* ------------------------------------------------------------------------ */
@@ -1243,6 +1278,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       }
       notifyFindMotion();
     }
+    syncTypeCaret();
     publish();
   }
 
@@ -1258,6 +1294,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (v) clearFindState(v);
     publish();
     if (refocusEditor) v?.focus();
+    // The find caret is gone: hand the caret back to the editor.
+    typeMotion?.reset();
+    syncTypeCaret();
   }
 
   /** Expand / collapse the replace row from the visible toggle button. */
@@ -2389,6 +2428,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     collabTick += 1;
     if (view) view.setProps({ editable: () => true });
     if (session) onpresence?.([]);
+    // Leaving a read-only share restores the typing caret.
+    syncTypeCaret();
     publish();
   }
 
@@ -2408,6 +2449,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (session.role === 'read') {
       closeContextMenu();
       view?.setProps({ editable: () => false });
+      // Read-only shares keep the native caret (no overlay).
+      syncTypeCaret();
     }
   }
 
@@ -2455,6 +2498,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     }
     collabSession?.applyLocalMapping(map);
     collabTick += 1;
+    // The caret may have moved onto a mapped position: follow it once the
+    // fold-in has landed.
+    syncTypeCaret();
     if (moved && collabSession) {
       // Keep peers in step with the caret we just moved to.
       const selection = v.state.selection;
@@ -2719,6 +2765,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
             }
           }
           refresh(next);
+          // Typing caret: follow selection / content changes (typing, delete,
+          // Enter, arrows, paste, undo, click, format & block commands).
+          // Skipped during remote fold-ins (the peer's edit is not ours).
+          if (!remoteApplyInFlight) syncTypeCaret();
           if (collabSession && !remoteApplyInFlight) {
             if (!next.selection.eq(prevSelection)) {
               collabSession.sendSelection(
@@ -2754,6 +2804,18 @@ function createEditorSession(props: Props, invalidate: () => void) {
       getCaretEl: () => findCaretEl,
       getScrollHost: () => scrollTargetEl ?? null,
     });
+    typeMotion = createTypeCaretController({
+      getView: () => view,
+      getRootEl: () => rootEl,
+      getCaretEl: () => typeCaretEl,
+      shouldShow: () => typeCaretAllowed(),
+      onVisibilityChange: (visible) => {
+        rootEl?.classList.toggle('show-type-caret', visible);
+      },
+    });
+    // Initial state: a standalone editor mounted into a focused surface
+    // shows its caret right away.
+    syncTypeCaret();
 
     if (toolbarOrientation === 'vertical' && !toolbarPosition) {
       const rect = toolbarWrapEl?.getBoundingClientRect();
@@ -2889,6 +2951,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
       }
       unlistenDragDrop?.();
       unlistenDragDrop = null;
+      typeMotion?.destroy();
+      typeMotion = null;
+      typeCaretEl = undefined;
+      rootEl?.classList.remove('show-type-caret');
       findMotion?.destroy();
       findMotion = null;
       findCaretEl = undefined;
@@ -3129,6 +3195,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
           aria-hidden="true"
           ref={(node) => {
             findCaretEl = node ?? undefined;
+          }}
+        />
+        <div
+          className="znote-caret"
+          aria-hidden="true"
+          ref={(node) => {
+            typeCaretEl = node ?? undefined;
           }}
         />
         {!readonly && blockHandleSnapshot.visible && blockMenu === null && !blockHandleSnapshot.dragging && (
