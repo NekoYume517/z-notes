@@ -620,9 +620,30 @@
 - **滚动跟随**：发送消息、切换/新建会话、重新打开面板、出现工具卡片、回答完成时平滑滚到底部；流式输出期间即时贴底；用户向上滚动时暂停跟随并出现「回到底部」按钮，点击回到底部继续跟随；减少动态效果时直接跳转。
 - **打开 AI 列时的页面布局**：未打开编辑器时侧栏列宽收为 0，首页/设置/搜索/回收站等全宽页面铺满左侧（不再留下空白列）；打开编辑器时仍为内容+编辑器分栏；窄屏下 AI 列以浮层显示。
 
+### 本机 MCP 服务与长文性能（2026-12-20，commit cd83317）
+
+**AI 工具工作流**
+
+- AI 修改长笔记按「搜索 → 大纲 / 分段读 → 精确补丁 → 核对」进行：分段按行读（默认 120 行、最多 400 行，带行号与是否截断）、笔记内检索（字面/正则、行号列号、上下文）、标题大纲、补丁替换（唯一匹配才替换，零匹配或多处匹配时提示候选行号，可全部替换或限定标题/行范围并返回 diff）。
+- 一次对话最多 64 步工具调用（可配置）；同一调用连续重复 3 次自动停止；有 200 万 token 与 300 秒的时间预算兜底；随时可停止并仍记录用量。
+
+**设置 → MCP（给其它桌面 Agent 调用本机笔记）**
+
+- 新增「MCP」页签，默认关闭；开启后只在本机 `127.0.0.1` 提供 MCP 服务（Streamable HTTP `POST /mcp`），需 Bearer 令牌访问，拒绝带浏览器 `Origin` 的请求并校验 `Host`，端口被占用自动换下一个；配置保存在本机 `.znotes/mcp.json`，不随账号同步。
+- 可选只读或可读写模式；提供 13 个工具：查看文件夹、完整目录树、笔记列表、搜索、分段读取笔记、标题大纲、标签列表、新建笔记、更新笔记（补丁或整体替换/追加/前置）、重命名、移动、加标签、移除标签。
+- 页内给出可复制的配置片段：Claude Code、Claude Desktop（HTTP 与 stdio 两种）、Codex `config.toml`。`znotes-desktop.exe --mcp-stdio`（别名 `--mcp-proxy`）可在应用运行时把标准输入输出转发给本机 MCP 服务（冒烟通过，未做真实桌面窗口端到端验证）。
+- 通过 MCP 做的修改会立即刷新界面并进入整库同步（`vault:changed`，原因 `mcp`）。
+
+**长文打开、滚动与选区的流畅性**
+
+- 长笔记（实测约 17 万字符、241 个大块）打开时只渲染可见区域附近的内容（初始约 25 块），其余块随滚动就近加载；公式、代码高亮、图片、音视频、PDF 与嵌入卡片也只在接近视口时才渲染。
+- 空闲时不再有无限播放的光标闪烁动画；聚焦空闲时 CPU 从约 19% 降到 1% 以下，GPU 与任务时间同步大幅下降。
+- 首次点击长笔记聚焦不再被懒加载卡住数十秒：按下时暂停懒加载并提前聚焦，约 0.4 秒后恢复；全选整个长文档（`Ctrl+A`）走编辑器状态层，约 0.25 秒完成、可完整复制、可输入替换再撤销。
+- 拖选、滚动条拖动与切换前后台保持低延迟；多行选区只绘制可见部分；行内代码上反向拖选不再误选整段。
+
 ## 验收记录
 
-- 自动化检查：以本轮全量测试为准（当前 255 个测试文件 / 3477 个用例与类型检查通过；网页端 11 文件 / 93 用例、首屏 86.81KB gzip；服务端 168 项；桌面 Rust 119 通过、2 忽略；核心新增 tests/ai.rs 13 全通过），网页端类型检查 / 测试 / 构建体积门禁均通过。
+- 自动化检查：以本轮全量测试为准（当前 263 个测试文件 / 3541 个用例与类型检查通过；网页端 12 文件 / 96 用例、首屏 92.82KB gzip（正式构建 90.49KB）；桌面 Rust 167 通过、2 忽略（含 MCP 48）；核心 AI 25 项；服务端 168 项），网页端类型检查 / 测试 / 构建体积门禁均通过。
 - 代码结构整理（2026-12-16，纯重构，界面与行为不变）：`AppShell.tsx`（2626→2212 行）拆出 `workspaceModel.ts`、`WorkspaceEditorPane.tsx`、`ShellTopBar.tsx`、`ShellOverlays.tsx`；`AppShell.css` 拆为 9 个主题分区（`features/shell/styles/`）并删除 74 条已无 DOM 对应的旧样式规则；`Editor.tsx`（3213→2486 行）拆出 `EditorToolbar.tsx`、`EditorOverlays.tsx`、`toolbarConfig.ts`、`editorCommands.ts`、`editorActive.ts`、`editorViewOps.ts`、`editorAttachments.ts`；`ExplorerTree.tsx`（1338→530 行）拆出 `explorerDrag.ts`、`explorerActions.ts`、`treeKeyboard.ts`、`ExplorerRow.tsx`、`ExplorerHeader.tsx`、`ExplorerEmpty.tsx`、`ExplorerRootDrop.tsx`、`browseMode.ts`。真实应用对首页、浏览（目录树/文件管理）、搜索、回收站、设置、编辑器浅/深色、隐藏中间栏 9 个状态做重构前后对比：页面结构快照除构建时间外逐字一致，截图逐像素一致（仅编辑器浅色标题一处 20×20px 文字抗锯齿差异）；另验证输入、自定义右键菜单与格式工具栏正常。
 - 默认文件夹 / 快速新建 / 编辑器文件夹选择（2026-12-16）：全新建库打开后根目录只有「默认」文件夹，欢迎与教程笔记都在其中；顶栏「新建」在根目录上下文位置显示「默认」；点左侧「快速新建」不弹标题框，立即在「默认」新建「未命名笔记」并打开编辑器，焦点已在正文且可输入；标题下方文件夹胶囊打开文件夹树面板（「默认 / 工作 / 论文（缩进）/ 生活」，当前项带勾、无根目录选项），选择「工作」后面板关闭、胶囊与顶部面包屑同步变为「工作」、树中笔记父级更新；Esc 可关闭面板；后端拒绝把笔记移动到根目录（提示「根目录不能放置笔记，请选择文件夹」），`create_note(null)` 自动落到「默认」；模拟旧库（删除「默认」并把全部笔记置回根目录）重启后，所有根目录笔记按原顺序迁入新建的「默认」文件夹，原根目录文件夹保持不变。
 - 缩进重做（2026-12-16）：真实应用（隔离笔记库、全新构建 exe）里，普通段落中工具栏「减少缩进 / 增加缩进」均置灰并提示「仅在列表中可用」，按 `Ctrl+]` / `Ctrl+[` 段落保持原样；在无序列表第二项按 `Ctrl+]` 嵌套为子列表（工具栏「减少缩进」可用，「增加缩进」因是第一项置灰并提示「第一项无法缩进」），`Ctrl+[`、`Tab`、`Shift+Tab` 和工具栏按钮往返正常；保存后的 Markdown 为标准 `正文示例\n\n- 第一项\n  - 第二项\n`（没有段落前导空格）；源码视图显示同样的标准 Markdown，光标移到嵌套行按 `Ctrl+[` 降级、`Ctrl+]` 恢复，切回富文本后嵌套保留；设置 → 编辑开启「段落首行缩进」后，顶层段落计算样式 `text-indent` 为 32px（2em），列表项内段落保持 0px，保存的 Markdown 不变，偏好写入 `znotes.settings`，重开笔记后显示类仍在且正文 `ProseMirror` 类未被覆盖。
@@ -746,3 +767,9 @@
   - **已知限制**：API Key 明文保存在本地 `preferences.json` 与自托管服务器账号快照（账号隔离，无端到端加密），不进笔记正文/标题/属性/搜索/`note-<id>` 投影/Markdown 导出；偏好整份按 `updated_at` 覆盖；浏览器端本轮仅降级；用量按 UTC 日、仅本机；agent 最多 8 步；只传文本；AI 改当前打开笔记时同行冲突本地未保存优先。Phase 2 待做：浏览器端经服务器转发、对外 MCP 服务。
 - AI 助手面板返工（2026-12-20，commit 9006772；2026-12-20 15:58 构建的 `znotes-desktop.exe`，9,778,176 字节；网页首屏 `index-CXBWLSQ9.js`）：`AiMarkdown.tsx` 用 markdown-it 转 React 渲染（标题/粗斜体/删除线/嵌套与任务列表/引用/表格/行内代码/代码块语言标签+复制+highlight.js 高亮；链接仅 `http`/`https`/`mailto` 且 `rel="noopener noreferrer"`；原始 HTML 当文本不执行；流式约 60ms 节流）；用户消息右侧气泡、AI 回复无重边框、工具卡片图标+状态色+执行中动画（减少动态效果关闭）、输入框 52–160px 自动增高；`aiScroll.ts` 平滑跟随（发送/切换会话/重开面板/工具卡片/回答完成平滑到底，流式即时跟随，用户上滑暂停并显示「回到底部」，减少动态效果直接跳转）；布局空白修复（`.workspace-split:not(.editor-open) .editor-sheet { flex: 0 0 0; width: 0; max-width: 0; overflow: hidden }` + 全宽页面内容区 `flex: 1 1 auto; width: auto`，AI 列打开时设置/首页/搜索/回收站铺满左侧、编辑器打开时仍分栏、窄屏 AI 浮层）。
   - **自动化计数**：桌面全量 255 个测试文件 / 3477 个用例通过，`tsc --noEmit` 通过；网页端 11 文件 / 93 用例，首屏 JS 86.81KB gzip（`index-CXBWLSQ9.js`）；服务端 168 项 / 桌面 Rust 119 通过（2 忽略）/ 核心 tests/ai.rs 13 未改；exe 已重启。
+- AI 工具重做、本机 MCP 服务与长文性能修复（2026-12-20，commit cd83317；2026-12-20 20:06 构建的 `znotes-desktop.exe`，11,007,488 字节；网页首屏 92.82KB gzip，正式构建 90.49KB）：
+  - **AI 工具重做**：`read_note` 分段按行读取（`offset`/`limit` 默认 120 最大 400，行号/`total_lines`/`truncated`/`next_offset`）、`search_note` 笔记内 grep（字面/正则、上下文、行号列号）、`get_note_outline`、`edit_note` 补丁替换（`old_string`/`new_string` 唯一匹配、多处/零匹配候选行号、`replace_all`、标题/行范围、返回 diff）；`update_note`/`replace_in_note` 仅兼容；工具数 11；系统提示引导「搜索→大纲/分段读→精确补丁→核对」；多步上限 8→64、连续重复调用保护 3 次、token 预算 2,000,000、时间预算 300s、可覆盖（`AgentOptions`）、可取消并记录用量。
+  - **本机 MCP 服务**：设置「MCP」页签（默认关闭），仅 `127.0.0.1`、Streamable HTTP `POST /mcp`（initialize/ping/tools/list/tools/call、notifications/initialized、批量）、Bearer 令牌常量时间比较、拒绝 Origin、Host 校验、请求上限；`.znotes/mcp.json` 本机配置不同步；只读/可读写模式，端口冲突自动顺延；13 工具（list_folders/get_tree/list_notes/search_notes/read_note 分段/get_note_outline/list_tags/create_note/update_note 补丁或 replace|append|prepend/rename_note/move_note/add_tag/remove_tag）；修改走 `vault:changed`（reason `mcp`）；配置片段 Claude Code、Claude Desktop HTTP/stdio、Codex config.toml；`znotes-desktop.exe --mcp-stdio`（别名 `--mcp-proxy`）在单实例守卫前代理 stdio JSON-RPC；Tauri 命令 `mcp_server_status/update_config/start/stop/regenerate_token/test`。
+  - **长文性能与交互修复**（真实隔离 AGENTS.md 173,197 字符、241 顶层块）：① 移除无限 `znote-caret-blink`：聚焦空闲 CPU 18.7%/GPU 8.8%/Task 0.60s/6s → 0.3%/0.5%/0.011s，打开 AI 面板空闲 7.3% → 0.5%；② `content-visibility:auto` + KaTeX/高亮/图片/音视频/PDF/嵌入卡片 IntersectionObserver 就近加载，初始渲染块 25、中部 65、底部 84/241；③ 首次聚焦不再因懒加载卡 47–60 秒（按下临时 `.lazy-paused` + `focus preventScroll`，400ms 恢复；press 274ms / 响应 317ms）；`Ctrl+A` 改 ProseMirror 状态层全选（249ms，复制 173,821 字完整，输入 X 替换全篇与撤销恢复）；大选区用小原生选区 + 覆盖层并限制可见块；④ 修复行内代码反向拖选（`collectTextRanges` 仅在 `intersectsNode` 缺失时用 `Range.comparePoint` 回退；右缘 `" 后"`、中间 `"gamma delta 后"`、左缘 `"alpha beta gamma delta 后"`）；⑤ 拖选合并 rAF、去掉 `mix-blend-mode`、矩形复用与视口过滤：拖选 613 字平均 4.33ms；滚动条拖拽平均 4.7ms/p95 7.8ms/0 长任务；前后台切换 5 轮 1.3–4.6ms/0 长任务；查找/大纲/搜索结果/Wiki 跳转临时展开目标块并分阶段对齐。
+  - **自动化计数**：核心 AI 25 项；桌面 Rust 167 项（2 ignored）含 MCP 48；桌面全量 263 个测试文件 / 3541 个用例（一次并发偶发失败单独复跑通过），`tsc --noEmit` 通过；网页端 12 文件 / 96 用例，首屏 92.82KB gzip（正式构建 90.49KB）；新增 `lazyRendering.test.ts`、`selectionGeometry.dom.test.ts` 等。
+  - **已知**：`--mcp-stdio` 冒烟通过但未做真实桌面窗口端到端；AI 与长文性能真机由隔离环境验证；exe 已重启。

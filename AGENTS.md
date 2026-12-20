@@ -824,6 +824,33 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 - **布局空白修复**：`.workspace-split:not(.editor-open) .editor-sheet { flex: 0 0 0; width: 0; max-width: 0; overflow: hidden }` + 全宽页面内容区 `flex: 1 1 auto; width: auto`——AI 列打开时设置/首页/搜索/回收站页面铺满左侧（不再因新列留下空白），编辑器打开时仍分栏；窄屏 AI 仍为浮层。
 - **测试与交付**：桌面全量 **255 个测试文件 / 3477 个用例**通过，`tsc --noEmit` 通过；网页端 11 文件 / 93 用例，首屏 **86.81KB gzip**（`index-CXBWLSQ9.js`）；exe `D:\code\z-notes\target\release\znotes-desktop.exe` **9,778,176 字节（2026-12-20 15:58 构建）**，已重启。
 
+## 1.54 AI 工具重做、本机 MCP 服务与长文性能修复（2026-12-20，commit cd83317）
+
+### A. AI 工具重做（类似 Codex / Claude Code 的工作流）
+
+- **工具**：`read_note` 分段按行读取（`offset`/`limit`，默认 120 行、最大 400 行，返回行号、`total_lines`、`truncated`、`next_offset`）；`search_note` 笔记内 grep（字面 / 正则、上下文、行号与列号）；`get_note_outline` 标题大纲；`edit_note` 补丁替换（`old_string`/`new_string` 唯一匹配，多处或零匹配时给出候选行号，支持 `replace_all`、按标题 / 行范围限定，返回 diff）；`update_note`、`replace_in_note` 仅保留作兼容。共 **11** 个工具。
+- **系统提示**引导工作流「搜索 → 大纲 / 分段读 → 精确补丁 → 核对」。
+- **循环约束**：多步调用上限 8 → **64**；新增连续重复调用保护（同一调用连续 3 次即中止）；token 预算 2,000,000、时间预算 300s；均可通过 `AgentOptions` 覆盖；仍可取消并记录用量。
+- **测试**：核心 AI 25 项；桌面 Rust 167 项（2 ignored）含 MCP 48 项；桌面全量 **263 个测试文件 / 3541 个用例**（一次并发偶发失败单独复跑通过），`tsc --noEmit` 通过；网页端 **12 个文件 / 96 个用例**，首屏 **92.82KB gzip**（正式构建 90.49KB）。
+
+### B. 对外本机 MCP 服务（设置新增「MCP」页签，默认关闭）
+
+- 仅监听 `127.0.0.1`，Streamable HTTP `POST /mcp`（支持 `initialize` / `ping` / `tools/list` / `tools/call`、`notifications/initialized`、批量请求）；Bearer 令牌常量时间比较、拒绝带 `Origin` 的请求、校验 `Host`、限制请求大小；配置保存在本机 `.znotes/mcp.json`，不同步。
+- 只读 / 可读写两种模式；端口被占用时自动顺延。13 个工具：`list_folders`、`get_tree`、`list_notes`、`search_notes`、`read_note`（分段）、`get_note_outline`、`list_tags`、`create_note`、`update_note`（补丁或 `replace|append|prepend`）、`rename_note`、`move_note`、`add_tag`、`remove_tag`。
+- MCP 修改经 `vault:changed`（reason `mcp`）刷新界面；设置页提供配置片段：Claude Code、Claude Desktop（HTTP / stdio）、Codex `config.toml`。
+- `znotes-desktop.exe --mcp-stdio`（别名 `--mcp-proxy`）在单实例守卫之前把 stdio JSON-RPC 代理到本机运行中的 MCP 服务；Tauri 命令 `mcp_server_status / update_config / start / stop / regenerate_token / test`。
+- 已知：`--mcp-stdio` 冒烟通过，但未做真实桌面窗口端到端验证。
+
+### C. 长文性能与交互修复（真实隔离 AGENTS.md 173,197 字符、241 个顶层块）
+
+- **移除无限光标闪烁动画**：去掉无限 `znote-caret-blink` 动画；聚焦空闲时 CPU 18.7% / GPU 8.8% / 6 秒内 Task 0.60s → 0.3% / 0.5% / 0.011s；打开 AI 面板空闲 7.3% → 0.5%。
+- **懒渲染**：`content-visibility: auto` + KaTeX / 代码高亮 / 图片 / 音视频 / PDF / 嵌入卡片用 IntersectionObserver 就近加载；初始渲染块 25、滚动到中部 65、底部 84/241。
+- **修复首次聚焦卡顿**：contenteditable 首次聚焦因懒加载卡 47–60 秒的问题——指针按下时临时加 `.lazy-paused` 并 `focus({ preventScroll: true })`，400ms 后恢复（按键 274ms / 响应 317ms）；`Ctrl+A` 改为 ProseMirror 状态层全选（249ms，复制 173,821 字完整，输入 X 替换全篇与撤销恢复）；大选区用小原生选区 + 覆盖层绘制并限制只处理可见块。
+- **行内代码反向拖选修复**：`collectTextRanges` 仅在缺少 `intersectsNode` 时用 `Range.comparePoint` 回退；实测拖到右缘得 `" 后"`、中间得 `"gamma delta 后"`、左缘得 `"alpha beta gamma delta 后"`。
+- **选区与渲染性能**：拖选合并到 rAF、去掉 `mix-blend-mode`、矩形复用与视口过滤；拖选 613 字平均 4.33ms；滚动条拖拽平均 4.7ms / p95 7.8ms / 0 长任务；前后台切换 5 轮 1.3–4.6ms / 0 长任务；查找 / 大纲 / 搜索结果 / Wiki 跳转临时展开目标块并分阶段对齐。
+- 新增 `lazyRendering.test.ts`、`selectionGeometry.dom.test.ts` 等测试；全量 263 文件 / 3541 用例通过。
+- **交付**：`target/release/znotes-desktop.exe` **11,007,488 字节（2026-12-20 20:06 构建）**，已重启；网页首屏 92.82KB。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**
