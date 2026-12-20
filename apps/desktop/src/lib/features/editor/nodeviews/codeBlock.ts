@@ -8,6 +8,11 @@ import type { Node as PMNode } from 'prosemirror-model';
 import type { EditorView, NodeView } from 'prosemirror-view';
 
 import { ICONS, type IconName } from '../../../design/icon/icons';
+import {
+  markCodeBlockNear,
+  setCodeHighlightLazyGating,
+} from '../codeHighlight';
+import { observeNearViewport } from '../lazyVisibility';
 import { showToast } from '../../../components/toast';
 import {
   customLanguageCandidate,
@@ -84,6 +89,11 @@ function sameLanguage(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
+// Real browsers gate highlight.js work to code blocks near the viewport.
+if (typeof IntersectionObserver !== 'undefined') {
+  setCodeHighlightLazyGating(true);
+}
+
 interface MenuEntry {
   value: string;
   label: string;
@@ -102,6 +112,7 @@ export function createCodeBlockNodeView(
   let menuReturnFocus: HTMLElement | null = null;
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let destroyed = false;
+  let near = false;
 
   const dom = document.createElement('div');
   dom.className = 'znote-code-block';
@@ -154,6 +165,21 @@ export function createCodeBlockNodeView(
   dom.append(header, pre);
 
   const contentDOM = code;
+
+  const markNear = (): void => {
+    const pos = getPos();
+    if (typeof pos === 'number') markCodeBlockNear(pos, view);
+  };
+
+  const visibility = observeNearViewport(
+    dom,
+    () => {
+      if (destroyed || near) return;
+      near = true;
+      markNear();
+    },
+    { rootMargin: '900px 0px' },
+  );
 
   function sync(next: PMNode): void {
     const language = languageFromParams(next.attrs.params);
@@ -441,6 +467,7 @@ export function createCodeBlockNodeView(
       if (updated.type !== current.type) return false;
       current = updated;
       sync(updated);
+      if (near) markNear();
       return true;
     },
     stopEvent(event: Event): boolean {
@@ -452,6 +479,7 @@ export function createCodeBlockNodeView(
     },
     destroy(): void {
       destroyed = true;
+      visibility.destroy();
       closeMenu(false);
       if (copyTimer !== undefined) clearTimeout(copyTimer);
       copyTimer = undefined;

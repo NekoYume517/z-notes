@@ -21,9 +21,16 @@ use crate::recovery;
 use crate::search::SearchOptions;
 use crate::tree;
 
-/// Maximum characters of a note body returned by `read_note` (the rest is
-/// reported as truncated so the model can ask for targeted searches instead).
-pub const READ_NOTE_CHAR_LIMIT: usize = 60_000;
+/// Default number of lines returned by `read_note` when `limit` is omitted.
+/// Long notes are read in small numbered slices (like a code editor's Read).
+pub const READ_NOTE_DEFAULT_LINES: usize = 120;
+/// Maximum number of lines a single `read_note` call returns; larger limits
+/// are clamped and reported via `limit_clamped`.
+pub const READ_NOTE_MAX_LINES: usize = 400;
+/// Maximum matches returned by one `search_note` call.
+pub const SEARCH_NOTE_MAX_MATCHES: usize = 200;
+/// Maximum characters of a single line shown in search / diff snippets.
+const LINE_PREVIEW_CHARS: usize = 240;
 
 /// Structured result of one tool invocation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,9 +59,12 @@ pub fn tool_display_name(name: &str) -> &'static str {
         "list_folders" => "查看文件夹",
         "list_notes" => "查看笔记列表",
         "search_notes" => "检索笔记",
-        "read_note" => "读取笔记",
+        "search_note" => "搜索笔记",
+        "get_note_outline" => "查看大纲",
+        "read_note" => "读取笔记范围",
         "create_note" => "创建笔记",
         "update_note" => "修改笔记",
+        "edit_note" => "编辑笔记补丁",
         "replace_in_note" => "替换笔记内容",
         "run_javascript" => "执行代码",
         _ => "调用工具",
@@ -87,7 +97,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "search_notes",
-            "在笔记库中全文检索（标题、正文、标签、附件 OCR），返回匹配的笔记 id、标题与匹配片段。",
+            "在笔记库中全文检索（标题、正文、标签、附件 OCR），返回匹配的笔记 id、标题与匹配片段。用于跨笔记定位，之后用 get_note_outline / search_note / read_note 查看具体内容。",
             json!({
                 "type": "object",
                 "properties": {
@@ -99,13 +109,45 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
-            "read_note",
-            "读取指定笔记的 Markdown 正文与元信息。正文超过 60,000 字符时会截断（truncated=true）；需要修改长笔记的局部内容时请使用 replace_in_note，无需先读完整篇。",
+            "search_note",
+            "在单篇笔记内按行搜索（类似编辑器内查找/grep）：query 为普通文本（默认不区分大小写），regex=true 时按正则表达式匹配；case_sensitive=true 区分大小写；context 为匹配行前后附带的上下文行数（0-3，默认 1）。返回匹配总数、每个匹配的行号/列号/该行文本与上下文。定位后再用 read_note 读取附近行、用 edit_note 精确修改。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "integer", "description": "笔记的数字 id" },
+                    "uid": { "type": "string", "description": "笔记的稳定 uid（与 note_id 二选一）" },
+                    "query": { "type": "string", "description": "要搜索的文本或正则表达式" },
+                    "regex": { "type": "boolean", "description": "是否把 query 当作正则表达式（默认 false）" },
+                    "case_sensitive": { "type": "boolean", "description": "是否区分大小写（默认 false）" },
+                    "context": { "type": "integer", "description": "每个匹配前后附带的上下文行数（0-3，默认 1）" },
+                    "limit": { "type": "integer", "description": "最多返回的匹配数，默认 50，最大 200" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "get_note_outline",
+            "返回指定笔记的标题大纲：每个 Markdown 标题的层级、标题文本、起始行号与结束行号，以及笔记的总行数与总字符数。用于在长笔记中快速了解结构，决定 read_note 的 offset/limit。",
             json!({
                 "type": "object",
                 "properties": {
                     "note_id": { "type": "integer", "description": "笔记的数字 id" },
                     "uid": { "type": "string", "description": "笔记的稳定 uid（与 note_id 二选一）" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "read_note",
+            "分段读取指定笔记的 Markdown 正文（带行号）。用 offset（起始行，从 1 开始，默认 1）和 limit（读取行数，默认 120，最大 400）读取小范围；返回带行号的 content、total_lines、start_line/end_line 与 truncated（后面还有内容时为 true，可用 offset=end_line+1 继续读）。长笔记不要整篇读取，先用 get_note_outline 或 search_note 定位，只读需要的行。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "integer", "description": "笔记的数字 id" },
+                    "uid": { "type": "string", "description": "笔记的稳定 uid（与 note_id 二选一）" },
+                    "offset": { "type": "integer", "description": "起始行号，从 1 开始，默认 1" },
+                    "limit": { "type": "integer", "description": "读取行数，默认 120，最大 400" }
                 },
                 "additionalProperties": false
             }),
@@ -126,7 +168,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "update_note",
-            "修改已有笔记的正文：mode=replace 替换整篇正文，mode=append 在原文末尾追加内容；可选同时重命名标题。注意 replace 会整篇覆盖，长笔记局部修改请改用 replace_in_note。",
+            "修改已有笔记的正文：mode=replace 替换整篇正文，mode=append 在原文末尾追加内容；可选同时重命名标题。注意 replace 会整篇覆盖，长笔记局部修改请优先使用 edit_note。",
             json!({
                 "type": "object",
                 "properties": {
@@ -145,8 +187,27 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
+            "edit_note",
+            "精确编辑笔记的局部内容（补丁式替换）：把 old_string 替换为 new_string，old_string 必须与笔记原文完全一致（包含空白和换行）。默认要求 old_string 在范围内唯一匹配；找不到或多处匹配时返回错误、候选行号与上下文，请补充更多上下文，或用 heading / start_line+end_line 缩小范围，或 replace_all=true 替换范围内全部匹配。new_string 为空字符串表示删除。修改后返回变更行号与 diff。修改长笔记优先使用本工具，不要整篇重写。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "integer", "description": "要修改的笔记 id" },
+                    "uid": { "type": "string", "description": "笔记的稳定 uid（与 note_id 二选一）" },
+                    "old_string": { "type": "string", "description": "要替换的原文（必须与笔记完全一致，含空白/换行）" },
+                    "new_string": { "type": "string", "description": "替换后的新文本（空字符串表示删除）" },
+                    "replace_all": { "type": "boolean", "description": "替换范围内全部匹配（默认 false，只允许唯一匹配）" },
+                    "heading": { "type": "string", "description": "只在指定标题（不含 # 号的标题文本）的章节内查找（可选）" },
+                    "start_line": { "type": "integer", "description": "限定查找范围的起始行（从 1 开始，含，可选）" },
+                    "end_line": { "type": "integer", "description": "限定查找范围的结束行（含，可选；不传则到笔记末尾）" }
+                },
+                "required": ["old_string", "new_string"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "replace_in_note",
-            "在笔记中按旧文本精确查找并替换为新文本（不需要先读完整篇，适合长笔记的局部修改）。默认要求唯一匹配；多处匹配时用 occurrence（第几处，从 1 开始）或 all=true（全部替换），也可用 heading（只在指定标题的章节内查找）或 paragraph（只在第 N 段内查找）限定范围。找不到或多处匹配时会返回错误和候选位置。",
+            "在笔记中按旧文本精确查找并替换为新文本（兼容工具；新调用优先使用 edit_note）。默认要求唯一匹配；多处匹配时用 occurrence（第几处，从 1 开始）或 all=true（全部替换），也可用 heading（只在指定标题的章节内查找）或 paragraph（只在第 N 段内查找）限定范围。找不到或多处匹配时会返回错误和候选位置。",
             json!({
                 "type": "object",
                 "properties": {
@@ -165,7 +226,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "run_javascript",
-            "在隔离的 JavaScript 沙箱（Web Worker，无 DOM/本地存储/本地文件访问）中执行一段异步 JS 代码，适合批量搜索替换、解析网页结果并写回笔记等复杂任务。用 return 返回结果，console.log 输出日志。沙箱提供：fetch(url, options)（仅 http/https，桌面端经本地代理绕过 CORS；返回 {status, ok, headers, text(), json()}）、notes.search(query, opts)、notes.read(idOrUid)、notes.replace(idOrUid, oldText, newText, opts)、notes.update(idOrUid, content, opts)、notes.create({title, content, folder_id})、notes.listFolders()、notes.listNotes(opts)。限制：执行超时 10 秒，输出与返回值有长度上限。安全提示：执行前请确认用户意图；notes 修改会真实写入笔记（可撤销/进历史），不要执行删除性、破坏性或泄露隐私的代码。",
+            "在隔离的 JavaScript 沙箱（Web Worker，无 DOM/本地存储/本地文件访问）中执行一段异步 JS 代码，适合批量搜索替换、解析网页结果并写回笔记等复杂任务。用 return 返回结果，console.log 输出日志。沙箱提供：fetch(url, options)（仅 http/https，桌面端经本地代理绕过 CORS；返回 {status, ok, headers, text(), json()}）、notes.search(query, opts)、notes.read(idOrUid, {offset, limit})（返回带行号的 content、total_lines、truncated）、notes.replace(idOrUid, oldText, newText, opts)、notes.update(idOrUid, content, opts)、notes.create({title, content, folder_id})、notes.listFolders()、notes.listNotes(opts)。限制：执行超时 10 秒，输出与返回值有长度上限。安全提示：执行前请确认用户意图；notes 修改会真实写入笔记（可撤销/进历史），不要执行删除性、破坏性或泄露隐私的代码。",
             json!({
                 "type": "object",
                 "properties": {
@@ -421,22 +482,162 @@ fn resolve_note_id(conn: &Connection, args: &Value) -> Result<i64, String> {
     Err("缺少 note_id 或 uid".to_string())
 }
 
+/// Split Markdown into lines the same way `str::lines` does (LF / CRLF aware,
+/// no trailing empty line for a final newline).
+fn markdown_lines(markdown: &str) -> Vec<&str> {
+    markdown.lines().collect()
+}
+
+/// Truncate a single line for previews, appending `…` when cut.
+fn truncate_line(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Format `lines` as `  12\ttext` rows starting at 1-based `start_line`.
+fn format_numbered_lines(lines: &[&str], start_line: usize) -> String {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| format!("{:>4}\t{}", start_line + index, line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Context lines before / after `line_index` (0-based), each truncated.
+fn line_context(lines: &[&str], line_index: usize, context: usize) -> (Vec<String>, Vec<String>) {
+    let before_start = line_index.saturating_sub(context);
+    let before: Vec<String> = if line_index > before_start {
+        lines[before_start..line_index]
+            .iter()
+            .map(|line| truncate_line(line, LINE_PREVIEW_CHARS))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let after_end = (line_index + 1 + context).min(lines.len());
+    let after: Vec<String> = if after_end > line_index + 1 {
+        lines[line_index + 1..after_end]
+            .iter()
+            .map(|line| truncate_line(line, LINE_PREVIEW_CHARS))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (before, after)
+}
+
+/// Byte range covering lines `start_line..=end_line` (1-based, inclusive).
+/// Returns `None` when the range does not exist in `markdown`.
+fn line_byte_range(markdown: &str, start_line: usize, end_line: usize) -> Option<(usize, usize)> {
+    if start_line == 0 || end_line < start_line {
+        return None;
+    }
+    let mut offset = 0usize;
+    let mut start = None;
+    let mut end = None;
+    for (index, line) in markdown.split_inclusive('\n').enumerate() {
+        let number = index + 1;
+        if number == start_line {
+            start = Some(offset);
+        }
+        offset += line.len();
+        if number == end_line {
+            end = Some(offset);
+        }
+    }
+    match (start, end) {
+        (Some(start), Some(end)) => Some((start, end)),
+        _ => None,
+    }
+}
+
 fn tool_read_note(conn: &Connection, args: &Value) -> ToolExecution {
     let note_id = match resolve_note_id(conn, args) {
         Ok(id) => id,
         Err(error) => return failure("read_note", error),
     };
+    let offset_arg = arg_i64(args, "offset").or_else(|| arg_i64(args, "start_line"));
+    let limit_arg = arg_i64(args, "limit");
+    let offset = match offset_arg.unwrap_or(1) {
+        value if value < 1 => {
+            return failure_with_details(
+                "read_note",
+                "offset 必须是从 1 开始的行号",
+                json!({ "offset": value }),
+            );
+        }
+        value => value as usize,
+    };
+    if let Some(limit) = limit_arg {
+        if limit < 1 {
+            return failure_with_details(
+                "read_note",
+                "limit 必须大于 0",
+                json!({ "limit": limit }),
+            );
+        }
+    }
     match note::get_note(conn, note_id) {
         Ok(note) => match note_markdown(conn, note_id) {
             Ok(markdown) => {
+                let lines = markdown_lines(&markdown);
+                let total_lines = lines.len();
                 let total_chars = markdown.chars().count();
-                let truncated = total_chars > READ_NOTE_CHAR_LIMIT;
-                let body: String = if truncated {
-                    markdown.chars().take(READ_NOTE_CHAR_LIMIT).collect()
-                } else {
-                    markdown
-                };
                 let title = note.node.title.clone();
+                let display_title = if title.trim().is_empty() { "未命名" } else { title.as_str() };
+                if total_lines == 0 {
+                    if offset > 1 {
+                        return failure_with_details(
+                            "read_note",
+                            format!("起始行 {offset} 超出范围（这篇笔记为空，共 0 行）"),
+                            json!({ "total_lines": 0, "offset": offset }),
+                        );
+                    }
+                    return success(
+                        "read_note",
+                        json!({
+                            "ok": true,
+                            "id": note.node.id,
+                            "title": title,
+                            "folder_id": note.node.parent_id,
+                            "created_at": note.node.created_at,
+                            "updated_at": note.node.updated_at,
+                            "total_lines": 0,
+                            "total_chars": 0,
+                            "offset": 1,
+                            "limit": READ_NOTE_DEFAULT_LINES,
+                            "start_line": 0,
+                            "end_line": 0,
+                            "truncated": false,
+                            "content": "",
+                        }),
+                        format!("读取笔记《{display_title}》（空笔记）"),
+                        false,
+                        Some(note.node.id),
+                        None,
+                    );
+                }
+                if offset > total_lines {
+                    return failure_with_details(
+                        "read_note",
+                        format!("起始行 {offset} 超出范围（共 {total_lines} 行）"),
+                        json!({ "total_lines": total_lines, "offset": offset }),
+                    );
+                }
+                let requested_limit = limit_arg.unwrap_or(READ_NOTE_DEFAULT_LINES as i64).max(1) as usize;
+                let limit = requested_limit.min(READ_NOTE_MAX_LINES);
+                let limit_clamped = requested_limit > READ_NOTE_MAX_LINES;
+                let start_index = offset - 1;
+                let end_index = (start_index + limit).min(total_lines);
+                let end_line = end_index; // 1-based inclusive line number
+                let truncated = end_index < total_lines;
+                let numbered = format_numbered_lines(&lines[start_index..end_index], offset);
                 let mut payload = json!({
                     "ok": true,
                     "id": note.node.id,
@@ -444,20 +645,39 @@ fn tool_read_note(conn: &Connection, args: &Value) -> ToolExecution {
                     "folder_id": note.node.parent_id,
                     "created_at": note.node.created_at,
                     "updated_at": note.node.updated_at,
-                    "markdown": body,
-                    "truncated": truncated,
+                    "total_lines": total_lines,
                     "total_chars": total_chars,
-                    "shown_chars": if truncated { READ_NOTE_CHAR_LIMIT } else { total_chars },
+                    "offset": offset,
+                    "limit": limit,
+                    "start_line": offset,
+                    "end_line": end_line,
+                    "truncated": truncated,
+                    "content": numbered,
                 });
-                if truncated {
-                    payload["hint"] = json!(
-                        "正文已截断，未显示后面的内容。修改长笔记的局部内容请使用 replace_in_note（按 old_text 精确替换，可指定 occurrence/all/heading/paragraph），不要用 update_note 的 replace 整篇覆盖，以免丢失未读内容。"
-                    );
+                if limit_clamped {
+                    payload["limit_clamped"] = json!(true);
                 }
+                if truncated {
+                    let next_offset = end_line + 1;
+                    payload["next_offset"] = json!(next_offset);
+                    payload["hint"] = json!(format!(
+                        "仅显示第 {offset}–{end_line} 行（共 {total_lines} 行）。继续读取请用 offset={next_offset}；定位内容可用 search_note 或 get_note_outline；局部修改请用 edit_note（old_string/new_string），不要用 update_note 整篇覆盖未读内容。"
+                    ));
+                }
+                let range_label = if offset == end_line {
+                    format!("第 {offset} 行")
+                } else {
+                    format!("第 {offset}–{end_line} 行")
+                };
+                let summary = if truncated || offset > 1 {
+                    format!("读取笔记《{display_title}》（{range_label}，共 {total_lines} 行）")
+                } else {
+                    format!("读取笔记《{display_title}》（共 {total_lines} 行）")
+                };
                 success(
                     "read_note",
                     payload,
-                    format!("读取笔记《{}》", if title.trim().is_empty() { "未命名" } else { &title }),
+                    summary,
                     false,
                     Some(note.node.id),
                     None,
@@ -467,6 +687,168 @@ fn tool_read_note(conn: &Connection, args: &Value) -> ToolExecution {
         },
         Err(error) => failure("read_note", error.to_string()),
     }
+}
+
+fn tool_search_note(conn: &Connection, args: &Value) -> ToolExecution {
+    let name = "search_note";
+    let note_id = match resolve_note_id(conn, args) {
+        Ok(id) => id,
+        Err(error) => return failure(name, error),
+    };
+    let query = arg_str(args, "query").unwrap_or_default();
+    if query.is_empty() {
+        return failure(name, "搜索内容不能为空");
+    }
+    let regex_mode = args.get("regex").and_then(Value::as_bool).unwrap_or(false);
+    let case_sensitive = args.get("case_sensitive").and_then(Value::as_bool).unwrap_or(false);
+    let context = arg_i64(args, "context").unwrap_or(1).clamp(0, 3) as usize;
+    let limit = arg_i64(args, "limit").unwrap_or(50).clamp(1, SEARCH_NOTE_MAX_MATCHES as i64) as usize;
+    let pattern = if regex_mode {
+        query.clone()
+    } else {
+        regex::escape(&query)
+    };
+    let compiled = match regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        .build()
+    {
+        Ok(regex) => regex,
+        Err(error) => {
+            return failure_with_details(
+                name,
+                format!("正则表达式无效：{error}"),
+                json!({ "query": query, "regex": regex_mode }),
+            );
+        }
+    };
+    let note = match note::get_note(conn, note_id) {
+        Ok(note) => note,
+        Err(error) => return failure(name, error.to_string()),
+    };
+    let markdown = match note_markdown(conn, note_id) {
+        Ok(markdown) => markdown,
+        Err(error) => return failure(name, error),
+    };
+    let lines = markdown_lines(&markdown);
+    let mut match_count = 0usize;
+    let mut matches: Vec<Value> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        for found in compiled.find_iter(line) {
+            match_count += 1;
+            if matches.len() >= limit {
+                continue;
+            }
+            let column = line[..found.start()].chars().count() + 1;
+            let end_column = line[..found.end()].chars().count() + 1;
+            let (before, after) = line_context(&lines, index, context);
+            matches.push(json!({
+                "line": index + 1,
+                "column": column,
+                "end_column": end_column,
+                "text": truncate_line(line, LINE_PREVIEW_CHARS),
+                "before": before,
+                "after": after,
+            }));
+        }
+    }
+    let returned = matches.len();
+    let title = note.node.title.clone();
+    let display_title = if title.trim().is_empty() { "未命名" } else { title.as_str() };
+    let mut payload = json!({
+        "ok": true,
+        "id": note.node.id,
+        "title": title,
+        "query": query,
+        "regex": regex_mode,
+        "case_sensitive": case_sensitive,
+        "total_lines": lines.len(),
+        "match_count": match_count,
+        "returned": returned,
+        "truncated": match_count > returned,
+        "matches": matches,
+    });
+    if match_count > returned {
+        payload["hint"] = json!(format!(
+            "只显示前 {returned} 处匹配（共 {match_count} 处），可用更精确的 query、regex=true 或 case_sensitive=true 缩小范围。"
+        ));
+    }
+    success(
+        name,
+        payload,
+        format!("搜索笔记《{display_title}》「{query}」：{match_count} 处匹配"),
+        false,
+        Some(note.node.id),
+        None,
+    )
+}
+
+fn tool_get_note_outline(conn: &Connection, args: &Value) -> ToolExecution {
+    let name = "get_note_outline";
+    let note_id = match resolve_note_id(conn, args) {
+        Ok(id) => id,
+        Err(error) => return failure(name, error),
+    };
+    let note = match note::get_note(conn, note_id) {
+        Ok(note) => note,
+        Err(error) => return failure(name, error.to_string()),
+    };
+    let markdown = match note_markdown(conn, note_id) {
+        Ok(markdown) => markdown,
+        Err(error) => return failure(name, error),
+    };
+    let lines = markdown_lines(&markdown);
+    let total_lines = lines.len();
+    let total_chars = markdown.chars().count();
+    let headings = heading_lines(&markdown);
+    let line_numbers: Vec<usize> = headings
+        .iter()
+        .map(|heading| markdown[..heading.line_start].matches('\n').count() + 1)
+        .collect();
+    let outline: Vec<Value> = headings
+        .iter()
+        .enumerate()
+        .map(|(index, heading)| {
+            let line = line_numbers[index];
+            let end_line = headings
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .find(|(_, next)| next.level <= heading.level)
+                .map(|(next_index, _)| line_numbers[next_index].saturating_sub(1).max(line))
+                .unwrap_or(total_lines);
+            json!({
+                "line": line,
+                "end_line": end_line,
+                "level": heading.level,
+                "title": heading.text,
+            })
+        })
+        .collect();
+    let title = note.node.title.clone();
+    let display_title = if title.trim().is_empty() { "未命名" } else { title.as_str() };
+    let mut payload = json!({
+        "ok": true,
+        "id": note.node.id,
+        "title": title,
+        "total_lines": total_lines,
+        "total_chars": total_chars,
+        "heading_count": outline.len(),
+        "headings": outline,
+    });
+    if headings.is_empty() {
+        payload["hint"] = json!(
+            "这篇笔记没有 Markdown 标题。可用 search_note 按关键词定位行号，再用 read_note(offset, limit) 分段读取。"
+        );
+    }
+    success(
+        name,
+        payload,
+        format!("查看笔记《{display_title}》大纲（{} 个标题，共 {total_lines} 行）", headings.len()),
+        false,
+        Some(note.node.id),
+        None,
+    )
 }
 
 fn tool_create_note(conn: &Connection, args: &Value) -> ToolExecution {
@@ -728,7 +1110,12 @@ fn char_index_at(text: &str, byte_offset: usize) -> usize {
 }
 
 fn line_col_at(text: &str, byte_offset: usize) -> (usize, usize) {
-    let before = &text[..byte_offset];
+    // Clamp to a UTF-8 char boundary so callers may pass `end - 1` safely.
+    let mut index = byte_offset.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    let before = &text[..index];
     let line = before.matches('\n').count() + 1;
     let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
     let col = before[line_start..].chars().count() + 1;
@@ -949,6 +1336,413 @@ fn tool_replace_in_note(conn: &Connection, args: &Value) -> ToolExecution {
     )
 }
 
+/// Fuzzy candidate lines for a zero-match `edit_note`: lines in scope that
+/// contain the first line of `old_string` (or a short prefix of it).
+fn edit_fuzzy_candidates(
+    markdown: &str,
+    old: &str,
+    scope_start: usize,
+    scope_end: usize,
+    max: usize,
+) -> Vec<Value> {
+    let lines = markdown_lines(markdown);
+    let mut needles: Vec<String> = Vec::new();
+    let first_line = old.lines().next().unwrap_or("").trim();
+    if !first_line.is_empty() {
+        let chars: Vec<char> = first_line.chars().collect();
+        for size in [chars.len(), 24, 12, 8, 4] {
+            if size >= 4 && size <= chars.len() {
+                let needle: String = chars[..size].iter().collect();
+                let lower = needle.to_lowercase();
+                if !needles.contains(&lower) {
+                    needles.push(lower);
+                }
+            }
+        }
+    }
+    if needles.is_empty() {
+        for token in old.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '`'
+                )
+        }) {
+            let token = token.trim();
+            if token.chars().count() >= 4 {
+                let lower = token.to_lowercase();
+                if !needles.contains(&lower) {
+                    needles.push(lower);
+                }
+            }
+        }
+    }
+    if needles.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let mut offset = 0usize;
+    for (index, raw) in markdown.split_inclusive('\n').enumerate() {
+        let line_start = offset;
+        offset += raw.len();
+        let line_end = offset;
+        if line_end <= scope_start || line_start >= scope_end {
+            continue;
+        }
+        let lower = raw.to_lowercase();
+        if needles.iter().any(|needle| lower.contains(needle)) {
+            let text = raw.trim_end_matches(['\n', '\r']);
+            let (before, after) = line_context(&lines, index, 1);
+            candidates.push(json!({
+                "line": index + 1,
+                "text": truncate_line(text, LINE_PREVIEW_CHARS),
+                "before": before,
+                "after": after,
+            }));
+            if candidates.len() >= max {
+                break;
+            }
+        }
+    }
+    candidates
+}
+
+/// Short outline (line / level / title) included in zero-match errors so the
+/// model can navigate long notes without a full read.
+fn heading_brief(markdown: &str) -> Vec<Value> {
+    heading_lines(markdown)
+        .into_iter()
+        .take(20)
+        .map(|heading| {
+            let line = markdown[..heading.line_start].matches('\n').count() + 1;
+            json!({ "line": line, "level": heading.level, "title": heading.text })
+        })
+        .collect()
+}
+
+fn match_candidates_for_edit(
+    markdown: &str,
+    absolute_matches: &[usize],
+    needle_len: usize,
+    scope_label: &str,
+) -> Value {
+    let lines = markdown_lines(markdown);
+    let list: Vec<Value> = absolute_matches
+        .iter()
+        .take(20)
+        .enumerate()
+        .map(|(index, absolute)| {
+            let (line, column) = line_col_at(markdown, *absolute);
+            let (before, after) = line_context(&lines, line.saturating_sub(1), 1);
+            json!({
+                "occurrence": index + 1,
+                "line": line,
+                "column": column,
+                "snippet": snippet_around(markdown, *absolute, *absolute + needle_len, 40),
+                "text": truncate_line(
+                    lines.get(line.saturating_sub(1)).copied().unwrap_or(""),
+                    LINE_PREVIEW_CHARS
+                ),
+                "before": before,
+                "after": after,
+            })
+        })
+        .collect();
+    json!({
+        "occurrences": absolute_matches.len(),
+        "scope": scope_label,
+        "matches": list,
+        "matches_truncated": absolute_matches.len() > 20,
+    })
+}
+
+/// Build a compact unified-diff style hunk for one replacement: up to two
+/// lines of context before/after, removed old lines (`-`) and added new lines (`+`).
+fn edit_diff(
+    old_markdown: &str,
+    new_markdown: &str,
+    old_start: usize,
+    old_text: &str,
+    new_start: usize,
+    new_text: &str,
+) -> String {
+    const CONTEXT: usize = 2;
+    const LINE_LIMIT: usize = 300;
+    let old_lines = markdown_lines(old_markdown);
+    let new_lines = markdown_lines(new_markdown);
+    let old_first = line_col_at(old_markdown, old_start).0;
+    let old_last = if old_text.is_empty() {
+        old_first.saturating_sub(1)
+    } else {
+        line_col_at(old_markdown, old_start + old_text.len() - 1).0
+    };
+    let new_first = line_col_at(new_markdown, new_start).0;
+    let new_last = if new_text.is_empty() {
+        new_first.saturating_sub(1)
+    } else {
+        line_col_at(new_markdown, new_start + new_text.len() - 1).0
+    };
+    let old_count = if old_last >= old_first {
+        old_last - old_first + 1
+    } else {
+        0
+    };
+    let new_count = if new_last >= new_first {
+        new_last - new_first + 1
+    } else {
+        0
+    };
+    let mut out: Vec<String> = vec![format!(
+        "@@ -{old_first},{old_count} +{new_first},{new_count} @@"
+    )];
+    let before_start = old_first.saturating_sub(1).saturating_sub(CONTEXT);
+    for line in old_lines
+        .iter()
+        .take(old_first.saturating_sub(1))
+        .skip(before_start)
+    {
+        out.push(format!(" {}", truncate_line(line, LINE_LIMIT)));
+    }
+    if old_count > 0 {
+        for line in old_lines.iter().skip(old_first - 1).take(old_count) {
+            out.push(format!("-{}", truncate_line(line, LINE_LIMIT)));
+        }
+    }
+    if new_count > 0 {
+        for line in new_lines.iter().skip(new_first - 1).take(new_count) {
+            out.push(format!("+{}", truncate_line(line, LINE_LIMIT)));
+        }
+    }
+    let after_start = new_last.max(new_first.saturating_sub(1));
+    for line in new_lines.iter().skip(after_start).take(CONTEXT) {
+        out.push(format!(" {}", truncate_line(line, LINE_LIMIT)));
+    }
+    out.join("\n")
+}
+
+fn tool_edit_note(conn: &Connection, args: &Value) -> ToolExecution {
+    let name = "edit_note";
+    let note_id = match resolve_note_id(conn, args) {
+        Ok(id) => id,
+        Err(error) => return failure(name, error),
+    };
+    let Some(old_string) = arg_str(args, "old_string") else {
+        return failure(name, "缺少 old_string");
+    };
+    if old_string.is_empty() {
+        return failure(name, "old_string 不能为空");
+    }
+    let Some(new_string) = arg_str(args, "new_string") else {
+        return failure(name, "缺少 new_string");
+    };
+    if old_string == new_string {
+        return failure(name, "old_string 与 new_string 相同，无需修改");
+    }
+    let replace_all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let heading = arg_str(args, "heading")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let start_line = arg_i64(args, "start_line").or_else(|| arg_i64(args, "line"));
+    let end_line = arg_i64(args, "end_line");
+    if heading.is_some() && (start_line.is_some() || end_line.is_some()) {
+        return failure(name, "heading 与 start_line/end_line 只能指定一个");
+    }
+    if start_line.is_none() && end_line.is_some() {
+        return failure(name, "指定 end_line 时必须同时指定 start_line");
+    }
+    if let Some(value) = start_line {
+        if value < 1 {
+            return failure(name, "start_line 必须是从 1 开始的行号");
+        }
+    }
+    if let Some(value) = end_line {
+        if value < 1 {
+            return failure(name, "end_line 必须是从 1 开始的行号");
+        }
+    }
+
+    let existing = match note::get_note(conn, note_id) {
+        Ok(note) => note,
+        Err(error) => return failure(name, error.to_string()),
+    };
+    let markdown = match note_markdown(conn, note_id) {
+        Ok(markdown) => markdown,
+        Err(error) => return failure(name, error),
+    };
+    let total_lines = markdown_lines(&markdown).len();
+
+    let (scope_start, scope_end, scope_label) = if let Some(wanted) = heading.as_deref() {
+        match heading_section_range(&markdown, wanted) {
+            Ok((start, end, matched)) => (start, end, format!("标题「{matched}」")),
+            Err((message, candidates)) => {
+                return failure_with_details(
+                    name,
+                    message,
+                    json!({ "heading_candidates": candidates }),
+                );
+            }
+        }
+    } else if let Some(start) = start_line {
+        let start = start as usize;
+        let end = end_line.unwrap_or(total_lines as i64) as usize;
+        if start > total_lines {
+            return failure_with_details(
+                name,
+                format!("start_line {start} 超出范围（共 {total_lines} 行）"),
+                json!({ "total_lines": total_lines, "start_line": start }),
+            );
+        }
+        if end > total_lines {
+            return failure_with_details(
+                name,
+                format!("end_line {end} 超出范围（共 {total_lines} 行）"),
+                json!({ "total_lines": total_lines, "end_line": end }),
+            );
+        }
+        if end < start {
+            return failure(name, "end_line 不能小于 start_line");
+        }
+        let Some((start_byte, end_byte)) = line_byte_range(&markdown, start, end) else {
+            return failure_with_details(
+                name,
+                format!("行范围 {start}–{end} 无效（共 {total_lines} 行）"),
+                json!({ "total_lines": total_lines }),
+            );
+        };
+        let label = if start == end {
+            format!("第 {start} 行")
+        } else {
+            format!("第 {start}–{end} 行")
+        };
+        (start_byte, end_byte, label)
+    } else {
+        (0, markdown.len(), "整篇笔记".to_string())
+    };
+
+    let scope = &markdown[scope_start..scope_end];
+    let absolute_matches: Vec<usize> = scope
+        .match_indices(&old_string)
+        .map(|(offset, _)| scope_start + offset)
+        .collect();
+    if absolute_matches.is_empty() {
+        let candidates = edit_fuzzy_candidates(&markdown, &old_string, scope_start, scope_end, 8);
+        let headings = heading_brief(&markdown);
+        return failure_with_details(
+            name,
+            format!(
+                "在{scope_label}中未找到 old_string（共 {total_lines} 行）。请确认原文与空白/换行完全一致；可先用 search_note 或 read_note(offset, limit) 核对，也可用 heading 或 start_line/end_line 限定范围"
+            ),
+            json!({
+                "occurrences": 0,
+                "scope": scope_label,
+                "total_lines": total_lines,
+                "candidates": candidates,
+                "headings": headings,
+            }),
+        );
+    }
+    let selected: Vec<usize> = if replace_all || absolute_matches.len() == 1 {
+        absolute_matches.clone()
+    } else {
+        return failure_with_details(
+            name,
+            format!(
+                "在{scope_label}中共找到 {} 处匹配，请提供更多上下文使 old_string 唯一，或设置 replace_all=true，或用 heading / start_line+end_line 缩小范围",
+                absolute_matches.len()
+            ),
+            match_candidates_for_edit(&markdown, &absolute_matches, old_string.len(), &scope_label),
+        );
+    };
+
+    let mut new_markdown =
+        String::with_capacity(markdown.len() + selected.len() * new_string.len());
+    let mut last = 0usize;
+    for absolute in &selected {
+        new_markdown.push_str(&markdown[last..*absolute]);
+        new_markdown.push_str(&new_string);
+        last = absolute + old_string.len();
+    }
+    new_markdown.push_str(&markdown[last..]);
+
+    let first_old = selected[0];
+    let before_snippet = snippet_around(&markdown, first_old, first_old + old_string.len(), 40);
+    let after_snippet = snippet_around(
+        &new_markdown,
+        first_old,
+        first_old + new_string.len(),
+        40,
+    );
+    let diff = edit_diff(
+        &markdown,
+        &new_markdown,
+        first_old,
+        &old_string,
+        first_old,
+        &new_string,
+    );
+    let mut changed_lines: Vec<Value> = Vec::new();
+    let mut byte_delta: isize = 0;
+    for absolute in &selected {
+        let old_line = line_col_at(&markdown, *absolute).0;
+        let shifted = (*absolute as isize + byte_delta).max(0) as usize;
+        let new_line = line_col_at(&new_markdown, shifted.min(new_markdown.len())).0;
+        changed_lines.push(json!({ "old_line": old_line, "new_line": new_line }));
+        byte_delta += new_string.len() as isize - old_string.len() as isize;
+    }
+    let changed_lines_truncated = changed_lines.len() > 50;
+    if changed_lines_truncated {
+        changed_lines.truncate(50);
+    }
+    let old_start_line = line_col_at(&markdown, first_old).0;
+    let shifted_first = first_old; // the first replacement starts at the same byte offset
+    let new_start_line = line_col_at(&new_markdown, shifted_first.min(new_markdown.len())).0;
+
+    if let Err(error) = recovery::save_note_body(conn, note_id, &new_markdown, None) {
+        return failure(name, error.to_string());
+    }
+    let final_node = crate::db::get_node(conn, note_id)
+        .ok()
+        .flatten()
+        .unwrap_or(existing.node.clone());
+    let title = if final_node.title.trim().is_empty() {
+        "未命名".to_string()
+    } else {
+        final_node.title.clone()
+    };
+    let replaced = selected.len();
+    let mut payload = json!({
+        "ok": true,
+        "id": note_id,
+        "title": title,
+        "replaced": replaced,
+        "occurrences": absolute_matches.len(),
+        "scope": scope_label,
+        "old_start_line": old_start_line,
+        "new_start_line": new_start_line,
+        "changed_lines": changed_lines,
+        "before": before_snippet,
+        "after": after_snippet,
+        "diff": diff,
+        "updated_at": final_node.updated_at,
+        "chars": new_markdown.chars().count(),
+        "total_lines": markdown_lines(&new_markdown).len(),
+    });
+    if changed_lines_truncated {
+        payload["changed_lines_truncated"] = json!(true);
+    }
+    success(
+        name,
+        payload,
+        format!("编辑笔记《{title}》（第 {old_start_line} 行，替换 {replaced} 处）"),
+        true,
+        Some(note_id),
+        None,
+    )
+}
+
 /// Execute one tool call by name with a raw JSON argument string.
 ///
 /// Unknown tools and malformed arguments return a failed [`ToolExecution`]
@@ -968,9 +1762,12 @@ pub fn execute_tool(conn: &Connection, name: &str, arguments: &str) -> ToolExecu
         "list_folders" => tool_list_folders(conn),
         "list_notes" => tool_list_notes(conn, &args),
         "search_notes" => tool_search_notes(conn, &args),
+        "search_note" => tool_search_note(conn, &args),
+        "get_note_outline" => tool_get_note_outline(conn, &args),
         "read_note" => tool_read_note(conn, &args),
         "create_note" => tool_create_note(conn, &args),
         "update_note" => tool_update_note(conn, &args),
+        "edit_note" => tool_edit_note(conn, &args),
         "replace_in_note" => tool_replace_in_note(conn, &args),
         "run_javascript" => failure(
             "run_javascript",

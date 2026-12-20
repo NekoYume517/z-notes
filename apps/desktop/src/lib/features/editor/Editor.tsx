@@ -86,7 +86,7 @@ export function clipboardFiles(carrier: ClipboardCarrier | null | undefined): At
   }
   return files;
 }
-import { EditorState, TextSelection, type Command, type Selection as PMSelection, type Transaction } from 'prosemirror-state';
+import { AllSelection, EditorState, TextSelection, type Command, type Selection as PMSelection, type Transaction } from 'prosemirror-state';
 import { EditorView } from 'prosemirror-view';
 import { history } from 'prosemirror-history';
 import { keymap } from 'prosemirror-keymap';
@@ -108,6 +108,7 @@ import { clipboardText, createClipboardParser } from './clipboard';
 import { codeHighlightPlugin } from './codeHighlight';
 import { codeEditingPlugin } from './codeEditingPlugin';
 import { detailsBehaviorPlugin } from './nodeviews/details';
+import { revealBlockAtPos } from './blockReveal';
 import { mathOpenPlugin } from './mathEditorOpen';
 import { attachmentIsolationPlugin, normalizeAttachmentDoc } from './attachmentLayout';
 import {
@@ -541,6 +542,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Tight local-selection highlight overlay (`.znote-local-selection`). */
   let localSelectionEl: HTMLElement | undefined;
   let localSelectionOverlay: LocalSelectionOverlay | null = null;
+  /** True after a pointer-originated selection transaction until mouseup. */
+  let deferredPointerSelection = false;
+  /** True while a huge selection's native DOM range is intentionally not synced. */
+  let hugeNativeSkipped = false;
+  /** Restore the full native DOM selection (used before unsupported input). */
+  let restoreHugeNativeSelection: () => void = () => {};
+  let lazyResumeTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Pending caret announcement after a local edit in the presence-only room.
    * Trailing debounce: every further edit restarts the timer, so only the
@@ -1339,6 +1347,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!v || !findMotion) return;
     const state = findStateOf(v.state);
     const active = state.matches[state.activeIndex] ?? null;
+    // The target block may be far outside the viewport and skipped by
+    // content-visibility: force its real layout before measuring/scrolling.
+    if (active) revealBlockAtPos(v, active.from, 1400);
     findMotion.notify({ active, scroll: options.scroll === true, pulse: options.pulse === true });
   }
 
@@ -2247,18 +2258,47 @@ function createEditorSession(props: Props, invalidate: () => void) {
     }
   }
 
+  let scrollCommitFrame: number | null = null;
+
+  /** Deferred scroll work: one layout/React update per animation frame. */
+  function commitSurfaceScroll(): void {
+    // The overlay anchors to viewport coordinates, so a scroll moves every
+    // remote caret and comment marker; repaint them with the surface.
+    collabTick += 1;
+    localSelectionOverlay?.scheduleRefresh(true);
+    // The floating toolbar anchors to the selection, which scrolls with the
+    // text; recompute its position (or hide it if it no longer applies).
+    const hadFloating = floatBar.visible;
+    refreshFloating();
+    // Only re-render React when scroll actually changes React-visible state
+    // (floating selection bar or remote collaborator cursors). Plain scrollbar
+    // drags otherwise update DOM overlays only and stay off the React path.
+    if (collabPresence.length > 0 || hadFloating || floatBar.visible) publish();
+  }
+
+  function flushDeferredPointerSelection(): void {
+    if (!deferredPointerSelection) return;
+    deferredPointerSelection = false;
+    if (!view) return;
+    refresh(view.state);
+    localSelectionOverlay?.refresh();
+  }
+
   function onSurfaceScroll(): void {
     // A scroll invalidates the menu's fixed anchor; dismiss it before the
     // floating bar is recomputed below.
     if (ctxMenu !== null) closeContextMenu();
-    // The overlay anchors to viewport coordinates, so a scroll moves every
-    // remote caret and comment marker; repaint them with the surface.
-    collabTick += 1;
-    localSelectionOverlay?.refresh();
-    publish();
-    // The floating toolbar anchors to the selection, which scrolls with the
-    // text; recompute its position (or hide it if it no longer applies).
-    refreshFloating();
+    // Coalesce high-frequency scroll bursts (scrollbar drags) into one
+    // animation frame instead of repainting overlays / re-rendering React for
+    // every native scroll event.
+    if (typeof requestAnimationFrame !== 'function') {
+      commitSurfaceScroll();
+    } else if (scrollCommitFrame === null) {
+      scrollCommitFrame = requestAnimationFrame(() => {
+        scrollCommitFrame = null;
+        commitSurfaceScroll();
+      });
+    }
     // Cancel whatever is showing *or still pending*: a scroll under a waiting
     // pointer must not let a stale dwell pop a card, and the card's fixed
     // anchor is stale as soon as the surface scrolls. An open inline URL editor
@@ -2273,6 +2313,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
     hoverEditing = false;
     hoverCardHovered = false;
     hoverToken += 1;
+    // Hover cards are transient UI that must disappear immediately on scroll
+    // (and their tests do not wait for the deferred scroll commit).
+    publish();
   }
 
   function openHoverNote(): void {
@@ -2692,6 +2735,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     mounted = true;
     window.addEventListener('pointerdown', onWindowPointerDown);
     window.addEventListener('keydown', onWindowKeydown);
+    window.addEventListener('mouseup', flushDeferredPointerSelection);
     if (!mountEl) return;
 
     // The shell scrolls one shared container around the title, created-at row
@@ -2713,6 +2757,24 @@ function createEditorSession(props: Props, invalidate: () => void) {
         target.classList.contains('editor-scroll') ||
         target.classList.contains('znote-editor');
       if (!isContainer) return;
+      // A mousedown on the native scrollbar targets the scroll container too;
+      // never treat dragging the scrollbar as a blank-area click (that would
+      // select a block, steal focus and force a full block layout pass).
+      if (target === blankHost) {
+        try {
+          const scrollerRect = blankHost.getBoundingClientRect();
+          const visibleWidth = blankHost.clientWidth || scrollerRect.width;
+          if (
+            scrollerRect.width > 0 &&
+            (event.clientX >= scrollerRect.left + visibleWidth - 0.5 ||
+              event.clientY >= scrollerRect.top + (blankHost.clientHeight || scrollerRect.height))
+          ) {
+            return;
+          }
+        } catch {
+          // No layout: fall through to the normal blank-area handling.
+        }
+      }
       const activeView = view;
       if (!activeView) return;
       event.preventDefault();
@@ -2872,8 +2934,55 @@ function createEditorSession(props: Props, invalidate: () => void) {
         // N95: convert Markdown triggers as they are typed (`# `, `- `, …).
         handleTextInput: markdownTextInput,
         handleDOMEvents: {
+          keydown(editorView, event) {
+            const key = event as KeyboardEvent;
+            if (
+              (key.ctrlKey || key.metaKey) &&
+              !key.altKey &&
+              !key.shiftKey &&
+              key.key.toLowerCase() === 'a'
+            ) {
+              // Select all against ProseMirror's own document instead of the
+              // browser's native select-all (which walks/synchronously lays
+              // out every content-visibility block and stalls for ~50s on a
+              // long note). Copy/typing still use the real state selection.
+              key.preventDefault();
+              editorView.dispatch(
+                editorView.state.tr.setSelection(new AllSelection(editorView.state.doc)),
+              );
+              return true;
+            }
+            return false;
+          },
           beforeinput(editorView, event) {
             const input = event as InputEvent;
+            if (hugeNativeSkipped) {
+              // The native DOM selection was kept small to preserve lazy
+              // rendering for a huge selection. Apply simple text/delete input
+              // directly against ProseMirror's real selection; for anything
+              // else (IME, complex edits) restore the native range first.
+              if (!input.isComposing) {
+                const selection = editorView.state.selection;
+                if (input.inputType === 'insertText' && input.data) {
+                  input.preventDefault();
+                  editorView.dispatch(
+                    editorView.state.tr.insertText(input.data, selection.from, selection.to),
+                  );
+                  return true;
+                }
+                if (
+                  input.inputType === 'deleteContentBackward' ||
+                  input.inputType === 'deleteContentForward' ||
+                  input.inputType === 'deleteContent'
+                ) {
+                  input.preventDefault();
+                  editorView.dispatch(editorView.state.tr.deleteSelection());
+                  return true;
+                }
+              }
+              restoreHugeNativeSelection();
+              return false;
+            }
             if (input.inputType !== 'insertText' || input.isComposing) return false;
             const data = input.data ?? '';
             if (data.length === 0) return false;
@@ -2932,12 +3041,26 @@ function createEditorSession(props: Props, invalidate: () => void) {
               syncUrlHoverAfterTransaction(next, (pos, assoc) => tr.mapping.map(pos, assoc));
             }
           }
-          refresh(next);
+          // Pointer selection drags fire a transaction per mousemove. React
+          // would commit the whole editor each time (React's selection restore
+          // walks the DOM and the floating toolbar measures layout); defer the
+          // React-facing refresh to mouseup and only update the DOM overlay
+          // on animation frames while dragging.
+          const pointerSelecting =
+            !tr.docChanged &&
+            !!(v as unknown as { input?: { mouseSelecting?: unknown } }).input?.mouseSelecting;
+          if (pointerSelecting) {
+            deferredPointerSelection = true;
+          } else {
+            deferredPointerSelection = false;
+            refresh(next);
+          }
           // Typing caret: follow selection / content changes (typing, delete,
           // Enter, arrows, paste, undo, click, format & block commands).
           // Skipped during remote fold-ins (the peer's edit is not ours).
           if (!remoteApplyInFlight) syncTypeCaret();
-          localSelectionOverlay?.refresh();
+          if (pointerSelecting) localSelectionOverlay?.scheduleRefresh();
+          else localSelectionOverlay?.refresh();
           if (collabSession && !remoteApplyInFlight) {
             if (!next.selection.eq(prevSelection)) {
               if (tr.docChanged && collabSession.presenceOnly) {
@@ -2968,6 +3091,121 @@ function createEditorSession(props: Props, invalidate: () => void) {
     );
 
     view = editorView;
+    // Chromium/WebView2 spell-checking a large contenteditable document can
+    // block the first focus for tens of seconds and re-run on selection/edit
+    // changes. The editor owns its rendering, so keep spellcheck off on the
+    // ProseMirror surface (code blocks already do the same on their code DOM).
+    editorView.dom.spellcheck = false;
+    editorView.dom.setAttribute('spellcheck', 'false');
+    // Focus the editable surface on pointerdown before Chromium's native
+    // contenteditable activation runs. On a long document the first native
+    // click activation otherwise blocks for tens of seconds (measured ~47s in
+    // WebView2 with content-visibility blocks); pre-focusing takes ~20ms and
+    // keeps normal click/drag selection working because default actions are
+    // not prevented.
+    const focusSurfaceOnPointerDown = (event: PointerEvent): void => {
+      if (event.button !== 0 || !(event.target instanceof Node)) return;
+      if (!editorView.dom.contains(event.target) || editorView.hasFocus()) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (
+        target &&
+        target.closest('button, a, input, textarea, select, [contenteditable="false"]') !== null
+      ) {
+        return;
+      }
+      // Chromium's native contenteditable activation stalls on long notes when
+      // many top-level blocks are skipped by content-visibility: auto. Pause
+      // lazy rendering only for this focus transition, focus the surface, then
+      // restore lazy blocks once activation has settled (lazy rendering stays
+      // active while reading/editing afterwards).
+      const pauseHost = rootEl ?? editorView.dom.parentElement;
+      pauseHost?.classList.add('lazy-paused');
+      if (lazyResumeTimer !== null) clearTimeout(lazyResumeTimer);
+      lazyResumeTimer = setTimeout(() => {
+        lazyResumeTimer = null;
+        pauseHost?.classList.remove('lazy-paused');
+      }, 400);
+      // Flush style/layout with all blocks rendered *before* the browser's
+      // native contenteditable activation runs; otherwise it can block for
+      // tens of seconds pathologically on skipped content-visibility blocks.
+      try {
+        void editorView.dom.offsetHeight;
+      } catch {
+        // No layout.
+      }
+      try {
+        editorView.dom.focus({ preventScroll: true });
+      } catch {
+        editorView.dom.focus();
+      }
+    };
+    editorView.dom.addEventListener('pointerdown', focusSurfaceOnPointerDown, true);
+    // Very large selections (Ctrl+A or a drag spanning most of a long note)
+    // would make Chromium render every `content-visibility: auto` block they
+    // touch, undoing lazy rendering and forcing a multi-hundred-ms layout.
+    // Keep the native DOM selection around its previous small caret for such
+    // selections: ProseMirror state still owns copy/cut/edit, and the local
+    // selection overlay paints the visible selected blocks.
+    const domSel = (
+      editorView as unknown as {
+        domSel?: {
+          sync?: (force?: boolean) => void;
+          readRange?: () => unknown;
+          range?: unknown;
+          active?: boolean;
+          synced?: boolean;
+        };
+      }
+    ).domSel;
+    if (domSel && typeof domSel.sync === 'function') {
+      const originalSync = domSel.sync.bind(domSel);
+      domSel.sync = (force?: boolean): void => {
+        const selection = editorView.state.selection;
+        if (selection.to - selection.from > 10_000) {
+          try {
+            const nativeSel = editorView.dom.ownerDocument.getSelection?.();
+            let anchorInside = !!(
+              nativeSel &&
+              nativeSel.rangeCount > 0 &&
+              nativeSel.anchorNode &&
+              editorView.dom.contains(nativeSel.anchorNode)
+            );
+            if (nativeSel && !anchorInside) {
+              // Ctrl+A on a freshly focused editor (e.g. programmatic focus)
+              // may have no native range inside the editor yet. Collapse a
+              // small native caret at the selection start instead of
+              // selecting all blocks natively (which stalled Chromium).
+              try {
+                const docSize = editorView.state.doc.content.size;
+                const at = editorView.domAtPos(Math.min(selection.from, docSize));
+                nativeSel.setBaseAndExtent(at.node, at.offset, at.node, at.offset);
+                anchorInside = true;
+              } catch {
+                anchorInside = false;
+              }
+            }
+            if (anchorInside || !nativeSel) {
+              if (typeof domSel.readRange === 'function') {
+                domSel.range = domSel.readRange();
+              }
+              domSel.active = true;
+              domSel.synced = true;
+              hugeNativeSkipped = true;
+              return;
+            }
+          } catch {
+            // Fall back to the regular native selection sync.
+          }
+        }
+        hugeNativeSkipped = false;
+        originalSync(force);
+      };
+      restoreHugeNativeSelection = () => {
+        if (!hugeNativeSkipped) return;
+        hugeNativeSkipped = false;
+        originalSync(true);
+      };
+    }
     cachedDockedToolbarWidth = measureDockedToolbarWidth();
     refresh(startState);
     viewReady = true;
@@ -3119,7 +3357,17 @@ function createEditorSession(props: Props, invalidate: () => void) {
       mounted = false;
       window.removeEventListener('pointerdown', onWindowPointerDown);
       window.removeEventListener('keydown', onWindowKeydown);
+      window.removeEventListener('mouseup', flushDeferredPointerSelection);
+      deferredPointerSelection = false;
       scrollTargetEl?.removeEventListener('scroll', onSurfaceScroll);
+      editorView?.dom.removeEventListener('pointerdown', focusSurfaceOnPointerDown, true);
+      if (lazyResumeTimer !== null) clearTimeout(lazyResumeTimer);
+      lazyResumeTimer = null;
+      (rootEl ?? editorView?.dom.parentElement)?.classList.remove('lazy-paused');
+      if (scrollCommitFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollCommitFrame);
+      }
+      scrollCommitFrame = null;
       blankHost?.removeEventListener('mousedown', onBlankAreaMouseDown, true);
       scrollTargetEl = undefined;
       settlePrompt(null);

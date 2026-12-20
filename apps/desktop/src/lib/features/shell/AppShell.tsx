@@ -34,6 +34,7 @@ import {
 } from './sessionGuards';
 export * from './sessionGuards';
 import type { EditorHandle } from '../editor/host';
+import { alignEditorElementInView, revealContainingEditorBlock } from '../editor/blockReveal';
 import type { Node as PMNode } from 'prosemirror-model';
 
 import WorkspaceNav, { type WorkspaceTab } from './WorkspaceNav';
@@ -1680,17 +1681,12 @@ function createWorkspace(shellId: string, publish: () => void) {
         selection?.removeAllRanges();
         selection?.addRange(range);
         const anchor = (from.node.parentElement ?? root) as HTMLElement;
+        revealContainingEditorBlock(anchor, 3200);
         if (scroller) {
-          const delta =
-            anchor.getBoundingClientRect().top -
-            scroller.getBoundingClientRect().top -
-            scroller.clientHeight / 2;
-          const behavior: ScrollBehavior = reduceMotion ? 'auto' : 'smooth';
-          if (typeof scroller.scrollTo === 'function') {
-            scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + delta), behavior });
-          } else {
-            scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
-          }
+          void alignEditorElementInView(scroller, anchor, {
+            desiredOffset: Math.max(8, scroller.clientHeight / 2 - 40),
+            maxPasses: 6,
+          });
         } else {
           anchor.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
         }
@@ -1957,9 +1953,8 @@ function createWorkspace(shellId: string, publish: () => void) {
               (el.textContent ?? '').replace(/\s+/g, ' ').trim().toLowerCase() === needle,
           );
           if (headingEl) {
-            const delta =
-              headingEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-            scroller.scrollTop = Math.max(0, scroller.scrollTop + delta - 8);
+            revealContainingEditorBlock(headingEl, 3200);
+            void alignEditorElementInView(scroller, headingEl, { desiredOffset: 8 });
             return;
           }
         }

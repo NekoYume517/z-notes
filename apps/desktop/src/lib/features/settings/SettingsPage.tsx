@@ -12,12 +12,14 @@ import AccountSettings from './AccountSettings';
 import AiSettingsSection from '../ai/AiSettingsSection';
 import AiUsageSection from '../ai/AiUsageSection';
 import type { AiApi } from '../ai/aiApi';
+import McpSettingsSection from '../mcp/McpSettingsSection';
+import type { McpApi } from '../mcp/mcpApi';
 import { settingsApi, describeSettingsError, type SettingsApi } from './devicesApi';
 import { formatBuildTime, formatDurationMs } from './settingsModel';
 import './SettingsPage.css';
 
 interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' | 'api'> {
-  initialSection?: 'appearance' | 'editing' | 'ai' | 'usage' | 'account' | 'devices' | 'storage' | 'about';
+  initialSection?: 'appearance' | 'editing' | 'ai' | 'mcp' | 'usage' | 'account' | 'devices' | 'storage' | 'about';
   settings: SettingsStore;
   api?: SettingsApi;
   vaultPath?: string;
@@ -25,6 +27,8 @@ interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' |
   onclose?: () => void;
   /** Injectable AI surface (settings provider config + usage page). */
   aiApi?: AiApi;
+  /** Injectable MCP channel surface (settings section). */
+  mcpApi?: McpApi;
   /** Bumped when synced preferences changed so the AI form reloads. */
   preferencesRevision?: number;
   /** Controlled theme preference (synced across devices by the shell). */
@@ -32,11 +36,11 @@ interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' |
   onthemechange?: (theme: ThemePreference) => void;
 }
 
-const tabs = { appearance: '外观', editing: '编辑', ai: 'AI', usage: '用量', account: '我的', devices: '设备', storage: '存储', about: '关于' };
+const tabs = { appearance: '外观', editing: '编辑', ai: 'AI', mcp: 'MCP', usage: '用量', account: '我的', devices: '设备', storage: '存储', about: '关于' };
 const themes = [['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']] as const;
 
 export default function SettingsPage({ initialSection = 'appearance', settings, api = settingsApi,
-  vaultPath, dbPath, onclose, aiApi, preferencesRevision, theme: controlledTheme,
+  vaultPath, dbPath, onclose, aiApi, mcpApi, preferencesRevision, theme: controlledTheme,
   onthemechange, ...accountProps }: Props) {
   useStore(settings);
   const [section, select] = useState<string>(initialSection);
@@ -110,6 +114,9 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
     </section>
     <section hidden={section !== 'ai'} aria-label="AI 设置">
       {section === 'ai' && <AiSettingsSection api={aiApi} revision={preferencesRevision} />}
+    </section>
+    <section hidden={section !== 'mcp'} aria-label="MCP 通道">
+      {section === 'mcp' && <McpSettingsSection api={mcpApi} />}
     </section>
     <section hidden={section !== 'usage'} aria-label="用量">
       {section === 'usage' && <AiUsageSection api={aiApi} />}

@@ -944,6 +944,13 @@ export async function invoke<T>(
     }
     case 'ai_js_result':
       return true as T;
+    case 'mcp_server_status':
+    case 'mcp_server_update_config':
+    case 'mcp_server_start':
+    case 'mcp_server_stop':
+    case 'mcp_server_regenerate_token':
+    case 'mcp_server_test':
+      return unsupported(command, 'MCP 通道仅在桌面端 Z-Notes 中可用；浏览器端无法启动本机 MCP 服务。');
     case 'open_vault_folder':
       return unsupported(command, '浏览器无法打开本地文件夹；请在桌面端使用该功能。');
     case 'open_external': {

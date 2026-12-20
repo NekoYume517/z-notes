@@ -6,6 +6,8 @@ import {
   codeHighlightKey,
   codeHighlightPlugin,
   highlightCodeRanges,
+  markCodeBlockNear,
+  setCodeHighlightLazyGating,
   type CodeTokenRange,
 } from './codeHighlight';
 import { editorSchema } from './schema';
@@ -25,6 +27,7 @@ function hasClass(ranges: readonly CodeTokenRange[], code: string, text: string,
 
 afterEach(() => {
   clearCodeHighlightCache();
+  setCodeHighlightLazyGating(false);
 });
 
 describe('highlightCodeRanges', () => {
@@ -167,5 +170,35 @@ describe('codeHighlightPlugin', () => {
     const refreshed = codeHighlightKey.getState(next)!;
     const nextFound = refreshed.find(1, 1 + code.length);
     expect(nextFound.some((deco) => classesOf(deco).includes('hljs-keyword'))).toBe(false);
+  });
+
+  it('skips highlighting offscreen code blocks until they enter the near-viewport band', async () => {
+    const code = 'const offscreen = 42;';
+    const doc = editorSchema.nodes.doc.create(null, [
+      editorSchema.nodes.code_block.create({ params: 'js', fence: '```' }, [
+        editorSchema.text(code),
+      ]),
+    ]);
+    setCodeHighlightLazyGating(true);
+    let state = EditorState.create({ schema: editorSchema, doc, plugins: [codeHighlightPlugin] });
+    const classesOf = (deco: unknown): string =>
+      String((deco as { type?: { attrs?: { class?: unknown } } }).type?.attrs?.class ?? '');
+    expect(codeHighlightKey.getState(state)!.find(1, 1 + code.length)).toHaveLength(0);
+
+    const view = {
+      get state() {
+        return state;
+      },
+      dispatch(tr: import('prosemirror-state').Transaction) {
+        state = state.apply(tr);
+      },
+    } as unknown as import('prosemirror-view').EditorView;
+    markCodeBlockNear(0, view);
+    await Promise.resolve();
+    await Promise.resolve();
+    const highlighted = codeHighlightKey.getState(state)!.find(1, 1 + code.length);
+    expect(highlighted.some((deco) => classesOf(deco).includes('hljs-keyword'))).toBe(true);
+    // The refresh transaction is meta-only and stays out of undo history.
+    expect(state.doc.eq(doc)).toBe(true);
   });
 });

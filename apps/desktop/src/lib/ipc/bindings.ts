@@ -618,6 +618,18 @@ export const commands = {
 	tempShareRemove: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<TempShareMappingDto[], AppError_Serialize>(__TAURI_INVOKE("temp_share_remove", { dbPath, noteId }, options)),
 	/** Drop mappings whose expiry is at or before `now` (Unix seconds). */
 	tempSharePruneExpired: (dbPath: string, now: number | null, options?: InvokeOptions) => typedError<TempShareMappingDto[], AppError_Serialize>(__TAURI_INVOKE("temp_share_prune_expired", { dbPath, now }, options)),
+	/** Current MCP channel status and device-local config. */
+	mcpServerStatus: (options?: InvokeOptions) => __TAURI_INVOKE<McpStatusDto_Serialize>("mcp_server_status", undefined, options),
+	/** Update enabled/port/read-only and apply immediately (restart if enabled). */
+	mcpServerUpdateConfig: (update: McpConfigUpdateDto_Deserialize, options?: InvokeOptions) => typedError<McpStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_update_config", { update }, options)),
+	/** Enable and start the MCP server. */
+	mcpServerStart: (options?: InvokeOptions) => typedError<McpStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_start", undefined, options)),
+	/** Disable and stop the MCP server. */
+	mcpServerStop: (options?: InvokeOptions) => typedError<McpStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_stop", undefined, options)),
+	/** Generate a new bearer token (the old token stops working immediately). */
+	mcpServerRegenerateToken: (options?: InvokeOptions) => typedError<McpStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_regenerate_token", undefined, options)),
+	/** Probe the running server with the configured token. */
+	mcpServerTest: (options?: InvokeOptions) => typedError<McpTestResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_test", undefined, options)),
 	/**
 	 * Open `path` (or the app-data default vault), initialise it if missing, and
 	 * make it the current vault.
@@ -1719,6 +1731,112 @@ export type ListNotesPageInputDto_Serialize = {
 	cursor: NoteCursorDto | null,
 	/**  Maximum rows to return (0 falls back to [`core_list::DEFAULT_PAGE_SIZE`]). */
 	limit: number,
+};
+
+/**  Partial config update; omitted fields keep their stored value. */
+export type McpConfigUpdateDto = McpConfigUpdateDto_Serialize | McpConfigUpdateDto_Deserialize;
+
+/**  Partial config update; omitted fields keep their stored value. */
+export type McpConfigUpdateDto_Deserialize = {
+	enabled?: boolean | null,
+	port?: number | null,
+	read_only?: boolean | null,
+};
+
+/**  Partial config update; omitted fields keep their stored value. */
+export type McpConfigUpdateDto_Serialize = {
+	enabled: boolean | null,
+	port: number | null,
+	read_only: boolean | null,
+};
+
+/**  Current MCP channel state plus the device-local config. */
+export type McpStatusDto = McpStatusDto_Serialize | McpStatusDto_Deserialize;
+
+/**  Current MCP channel state plus the device-local config. */
+export type McpStatusDto_Deserialize = {
+	/**  Whether a vault is open (MCP can only be configured/run with a vault). */
+	available: boolean,
+	/**  Whether the loopback server is listening right now. */
+	running: boolean,
+	/**  Whether the saved config asks the server to run on vault open. */
+	enabled: boolean,
+	/**  Configured (preferred) port. */
+	port: number,
+	/**  Port actually bound (may differ after a port-conflict fallback). */
+	actual_port?: number | null,
+	/**  Full MCP endpoint URL when running, e.g. `http://127.0.0.1:3927/mcp`. */
+	url?: string | null,
+	/**  When true, mutating tools are rejected. */
+	read_only: boolean,
+	/**  Full bearer token (local settings page only; needed for config snippets). */
+	token: string,
+	/**  Masked token hint such as `••••••••abcd`. */
+	token_hint: string,
+	/**  Last start/bind error, if any. */
+	error?: string | null,
+	/**  Informational notice (for example a port-conflict fallback). */
+	notice?: string | null,
+	/**  Path of the running executable (for the `--mcp-stdio` snippet). */
+	executable_path: string,
+	/**  Tools exposed by the channel. */
+	tools: McpToolPreviewDto[],
+};
+
+/**  Current MCP channel state plus the device-local config. */
+export type McpStatusDto_Serialize = {
+	/**  Whether a vault is open (MCP can only be configured/run with a vault). */
+	available: boolean,
+	/**  Whether the loopback server is listening right now. */
+	running: boolean,
+	/**  Whether the saved config asks the server to run on vault open. */
+	enabled: boolean,
+	/**  Configured (preferred) port. */
+	port: number,
+	/**  Port actually bound (may differ after a port-conflict fallback). */
+	actual_port: number | null,
+	/**  Full MCP endpoint URL when running, e.g. `http://127.0.0.1:3927/mcp`. */
+	url: string | null,
+	/**  When true, mutating tools are rejected. */
+	read_only: boolean,
+	/**  Full bearer token (local settings page only; needed for config snippets). */
+	token: string,
+	/**  Masked token hint such as `••••••••abcd`. */
+	token_hint: string,
+	/**  Last start/bind error, if any. */
+	error: string | null,
+	/**  Informational notice (for example a port-conflict fallback). */
+	notice: string | null,
+	/**  Path of the running executable (for the `--mcp-stdio` snippet). */
+	executable_path: string,
+	/**  Tools exposed by the channel. */
+	tools: McpToolPreviewDto[],
+};
+
+/**  Result of the settings page "test connection" probe. */
+export type McpTestResultDto = McpTestResultDto_Serialize | McpTestResultDto_Deserialize;
+
+/**  Result of the settings page "test connection" probe. */
+export type McpTestResultDto_Deserialize = {
+	ok: boolean,
+	message: string,
+	latency_ms?: number | null,
+	tool_count?: number | null,
+};
+
+/**  Result of the settings page "test connection" probe. */
+export type McpTestResultDto_Serialize = {
+	ok: boolean,
+	message: string,
+	latency_ms: number | null,
+	tool_count: number | null,
+};
+
+/**  One tool in the settings page preview list. */
+export type McpToolPreviewDto = {
+	name: string,
+	description: string,
+	read_only: boolean,
 };
 
 /**  A node as exposed through a view query. */

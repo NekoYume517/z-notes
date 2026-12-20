@@ -14,9 +14,9 @@ pub mod usage;
 
 pub use agent::{
     build_system_prompt, context_length_for, estimate_tokens, history_messages, run_agent,
-    run_agent_with_runner,
-    today_utc, AgentEvent, AgentOptions, AgentOutcome, AiError, ChatTransport, NoteContext,
-    RequestUsage,
+    run_agent_with_runner, today_utc, AgentEvent, AgentOptions, AgentOutcome, AiError,
+    ChatTransport, NoteContext, RequestUsage, DEFAULT_AGENT_MAX_DURATION_MS,
+    DEFAULT_AGENT_TOKEN_BUDGET, MAX_AGENT_STEPS, MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS,
 };
 pub use config::{
     chat_completions_url, default_models_for_provider, infer_model_capabilities, models_url,
@@ -35,7 +35,7 @@ pub use protocol::{
 };
 pub use tools::{
     execute_tool, note_markdown, tool_definitions, tool_display_name, ToolExecution,
-    READ_NOTE_CHAR_LIMIT,
+    READ_NOTE_DEFAULT_LINES, READ_NOTE_MAX_LINES, SEARCH_NOTE_MAX_MATCHES,
 };
 pub use usage::{
     now_ms, record_usage, usage_summary, DailyUsage, ModelUsage, UsageRecord, UsageSummary,

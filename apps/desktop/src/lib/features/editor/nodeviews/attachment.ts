@@ -36,6 +36,7 @@ import { ICONS, type IconName } from '../../../design/icon/icons';
 import { basename, cardMeta, type AttachmentKind } from '../attachment';
 import { parseWidthRef, stripWidthRef, withWidthRef } from '../md/attachment-markdown';
 import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
+import { observeNearViewport } from '../lazyVisibility';
 import {
   attachWidthResizer,
   DEFAULT_MAX_WIDTH,
@@ -84,14 +85,13 @@ const KIND_ICON: Record<AttachmentKind, string> = {
   file: '\u{1F4CE}',
 };
 
-function mediaElement(kind: AttachmentKind, url: string | null): HTMLElement | null {
+function mediaElement(kind: AttachmentKind): HTMLElement | null {
   if (kind === 'pdf') {
     const preview = document.createElement('span');
     preview.className = 'znote-attachment-preview';
     const embed = document.createElement('embed');
     embed.className = 'znote-attachment-pdf';
     embed.setAttribute('type', 'application/pdf');
-    if (url !== null) embed.setAttribute('src', url);
     preview.appendChild(embed);
     return preview;
   }
@@ -99,8 +99,7 @@ function mediaElement(kind: AttachmentKind, url: string | null): HTMLElement | n
     const audio = document.createElement('audio');
     audio.className = 'znote-attachment-audio';
     audio.controls = true;
-    audio.preload = 'metadata';
-    if (url !== null) audio.setAttribute('src', url);
+    audio.preload = 'none';
     return audio;
   }
   if (kind === 'video') {
@@ -108,14 +107,18 @@ function mediaElement(kind: AttachmentKind, url: string | null): HTMLElement | n
     video.className = 'znote-attachment-video';
     video.controls = true;
     // `playsinline` keeps iOS/WebView media playing inside the note instead of
-    // going full screen; `preload=metadata` shows the first frame without
-    // downloading the whole file.
+    // going full screen; the src/preload are only activated when the card is
+    // near the viewport so offscreen media is not downloaded or decoded.
     video.setAttribute('playsinline', '');
-    video.preload = 'metadata';
-    if (url !== null) video.setAttribute('src', url);
+    video.preload = 'none';
     return video;
   }
   return null;
+}
+
+function mediaTarget(kind: AttachmentKind, media: HTMLElement): HTMLElement {
+  if (kind === 'pdf') return media.querySelector('embed') ?? media;
+  return media;
 }
 
 type AttachmentActionHandler = () => void | Promise<void>;
@@ -208,6 +211,11 @@ export function createAttachmentNodeView(
 ): NodeView {
   let current = node;
   let videoEl: HTMLVideoElement | null = null;
+  let mediaEl: HTMLElement | null = null;
+  let mediaKind: AttachmentKind | null = null;
+  let mediaUrl: string | null = null;
+  let near = false;
+  let destroyedNodeView = false;
   /** Width read from the stored href; the drag preview does not change it. */
   let explicitWidth: number | null = null;
 
@@ -224,6 +232,35 @@ export function createAttachmentNodeView(
   resizeHandle.hidden = true;
 
   const storedHref = (): string => String(current.attrs.href ?? '');
+
+  /** Attach or detach media sources based on viewport proximity. */
+  const syncMediaSource = (): void => {
+    if (!mediaEl || !mediaKind || mediaUrl === null) return;
+    const target = mediaTarget(mediaKind, mediaEl);
+    if (near) {
+      if (target.getAttribute('src') !== mediaUrl) target.setAttribute('src', mediaUrl);
+      if (mediaKind === 'audio' || mediaKind === 'video') {
+        mediaEl.setAttribute('preload', 'metadata');
+      }
+      mediaEl.dataset.lazy = 'false';
+    } else {
+      if (target.hasAttribute('src')) target.removeAttribute('src');
+      if (mediaKind === 'audio' || mediaKind === 'video') {
+        mediaEl.setAttribute('preload', 'none');
+      }
+      mediaEl.dataset.lazy = 'true';
+    }
+  };
+
+  const visibility = observeNearViewport(
+    dom,
+    () => {
+      if (destroyedNodeView || near) return;
+      near = true;
+      syncMediaSource();
+    },
+    { rootMargin: '900px 0px' },
+  );
 
   /** Size the rendered player only; the stored href is untouched until commit. */
   const applyVideoWidth = (width: number | null): void => {
@@ -355,7 +392,7 @@ export function createAttachmentNodeView(
     if (url !== null) {
       children.push(attachmentActions(url, meta.title, options));
     }
-    const media = mediaElement(meta.kind, url);
+    const media = mediaElement(meta.kind);
     if (media !== null) children.push(media);
 
     explicitWidth = meta.kind === 'video' ? parseWidthRef(href) : null;
@@ -370,6 +407,10 @@ export function createAttachmentNodeView(
     resizeHandle.hidden = !resizable;
 
     dom.replaceChildren(...children);
+    mediaEl = media;
+    mediaKind = meta.kind;
+    mediaUrl = url;
+    syncMediaSource();
     applyVideoWidth(explicitWidth);
   };
 
@@ -394,8 +435,12 @@ export function createAttachmentNodeView(
       return target.closest('a, button, audio, video, embed, .znote-resize-handle') !== null;
     },
     destroy(): void {
+      destroyedNodeView = true;
+      visibility.destroy();
       disposeResizer();
       videoEl = null;
+      mediaEl = null;
+      mediaUrl = null;
     },
   };
 }

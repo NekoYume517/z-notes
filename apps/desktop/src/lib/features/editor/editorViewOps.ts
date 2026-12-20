@@ -7,6 +7,7 @@ import type { EditorView } from 'prosemirror-view';
 import type { Node as PMNode } from 'prosemirror-model';
 import { editorSchema } from './schema';
 import { externalLinkRuns, type ExternalLinkHit } from './externalLink';
+import { alignEditorElementInView, revealBlockAtPos } from './blockReveal';
 import { clampSelection, decodeCursor, type EditorSelection } from '../collab/cursorAnchor';
 import type { Presence } from '../collab/collabModel';
 
@@ -14,8 +15,17 @@ export function scrollToPosition(v: EditorView | null, pos: number): void {
   if (!v) return;
   const clamped = Math.max(0, Math.min(v.state.doc.content.size, pos));
   const selection = TextSelection.near(v.state.doc.resolve(clamped));
+  // Outline / link jumps can land in blocks whose content-visibility is
+  // currently skipped; reveal the destination so scrolling uses real layout.
+  const targetBlock = revealBlockAtPos(v, clamped, 3200);
   v.dispatch(v.state.tr.setSelection(selection).scrollIntoView());
   v.focus();
+  // content-visibility can leave the one-shot scroll short when far-off
+  // blocks change from intrinsic to real height; refine across frames.
+  const scroller = (v.dom as HTMLElement).closest?.<HTMLElement>('.editor-scroll') ?? null;
+  if (targetBlock && scroller) {
+    void alignEditorElementInView(scroller, targetBlock, { desiredOffset: 8 });
+  }
 }
 
 /** Replace the selection (or the caret) with `text` linked to `href`. */
@@ -86,48 +96,200 @@ function clampPos(value: number, docSize: number): number {
 
 const SHOW_TEXT = 4; // NodeFilter.SHOW_TEXT (jsdom may not expose NodeFilter globally)
 
+/** Tight per-text-node measurement caps for very large selections. */
+const MAX_SELECTION_TEXT_PARTS = 240;
+const MAX_SELECTION_CHARS = 12_000;
+const MAX_SELECTION_DOC_SPAN = 6_000;
+const MAX_SELECTION_RECTS = 500;
+/** Extra room above/below the scroll viewport whose rects are painted. */
+const SELECTION_VIEWPORT_MARGIN = 200;
+
 interface TextRange {
   node: Text;
   start: number;
   end: number;
 }
 
-function collectTextRanges(doc: Document, range: Range): TextRange[] {
+/** Whether a text node intersects `range`, without expensive DOM-order walks. */
+function textNodeIntersectsRange(range: Range, node: Text): boolean {
+  if (typeof range.intersectsNode === 'function') {
+    try {
+      return range.intersectsNode(node);
+    } catch {
+      // Fall through to the point-comparison path below.
+    }
+  }
+  try {
+    if (typeof range.comparePoint === 'function') {
+      // comparePoint: -1 before the range, 0 inside, 1 after.
+      const startCmp = range.comparePoint(node, 0);
+      const endCmp = range.comparePoint(node, node.data.length);
+      return startCmp <= 0 && endCmp >= 0;
+    }
+  } catch {
+    // Fall through: no reliable DOM Range helpers.
+  }
+  return false;
+}
+
+function collectTextRanges(
+  doc: Document,
+  range: Range,
+  limits: { maxParts: number; maxChars: number } = {
+    maxParts: MAX_SELECTION_TEXT_PARTS,
+    maxChars: MAX_SELECTION_CHARS,
+  },
+): { parts: TextRange[]; truncated: boolean } {
   const rootNode = range.commonAncestorContainer;
   const root = rootNode.nodeType === 3 ? (rootNode.parentNode as Node | null) : rootNode;
-  if (!root || typeof doc.createTreeWalker !== 'function') return [];
-  const walker = doc.createTreeWalker(root, SHOW_TEXT);
+  if (!root || typeof doc.createTreeWalker !== 'function') return { parts: [], truncated: false };
   const out: TextRange[] = [];
-  let current = walker.nextNode() as Text | null;
-  while (current) {
-    const next = walker.nextNode() as Text | null;
-    const length = current.data.length;
-    let intersects = false;
-    try {
-      intersects = range.intersectsNode(current);
-    } catch {
-      intersects = false;
-    }
-    if (!intersects) {
-      // Fallback for DOMs without Range.intersectsNode: compare boundaries
-      // against the range's start/end containers when the nodes are equal or
-      // one contains the other.
-      try {
-        const startCmp = current.compareDocumentPosition(range.startContainer);
-        const endCmp = current.compareDocumentPosition(range.endContainer);
-        const afterStart = current === range.startContainer || !!(startCmp & 2);
-        const beforeEnd = current === range.endContainer || !!(endCmp & 4);
-        intersects = afterStart && beforeEnd;
-      } catch {
-        intersects = false;
+  let chars = 0;
+  let truncated = false;
+
+  const visit = (walker: TreeWalker, stopAfterEnd: boolean): boolean => {
+    let current = walker.nextNode() as Text | null;
+    while (current) {
+      const length = current.data.length;
+      const intersects = length > 0 && textNodeIntersectsRange(range, current);
+      if (intersects) {
+        const start = current === range.startContainer ? range.startOffset : 0;
+        const end = current === range.endContainer ? range.endOffset : length;
+        if (end > start) {
+          out.push({ node: current, start, end });
+          chars += end - start;
+          if (out.length >= limits.maxParts || chars >= limits.maxChars) {
+            truncated = true;
+            return false;
+          }
+        }
+      } else if (stopAfterEnd && out.length > 0) {
+        // Stop as soon as the walk passes the selection end instead of
+        // traversing every remaining text node in a large document.
+        try {
+          if (typeof range.comparePoint === 'function' && range.comparePoint(current, 0) === 1) {
+            return false;
+          }
+        } catch {
+          // Ignore and continue.
+        }
       }
+      current = walker.nextNode() as Text | null;
     }
-    if (intersects && length > 0) {
-      const start = current === range.startContainer ? range.startOffset : 0;
-      const end = current === range.endContainer ? range.endOffset : length;
-      if (end > start) out.push({ node: current, start, end });
+    return true;
+  };
+
+  const container = root as Element;
+  // When the selection spans multiple top-level blocks, `commonAncestor` is
+  // the whole `.znote-surface`; walk only the blocks between the selection's
+  // start and end blocks instead of all text in the note.
+  if (
+    typeof container.classList?.contains === 'function' &&
+    container.classList.contains('znote-surface') &&
+    typeof doc.createTreeWalker === 'function'
+  ) {
+    const blockFor = (node: Node): Element | null => {
+      let el: Element | null = node.nodeType === 1 ? (node as Element) : node.parentElement;
+      while (el && el.parentElement !== container) el = el.parentElement;
+      return el;
+    };
+    let block = blockFor(range.startContainer) ?? container.firstElementChild;
+    const endBlock = blockFor(range.endContainer) ?? container.lastElementChild;
+    while (block) {
+      const walker = doc.createTreeWalker(block, SHOW_TEXT);
+      if (!visit(walker, block === endBlock)) break;
+      if (block === endBlock) break;
+      block = block.nextElementSibling;
     }
-    current = next;
+    return { parts: out, truncated };
+  }
+
+  const walker = doc.createTreeWalker(root, SHOW_TEXT);
+  visit(walker, true);
+  return { parts: out, truncated };
+}
+
+interface VisibleBand {
+  top: number;
+  bottom: number;
+}
+
+function selectionVisibleBand(
+  rootEl: HTMLElement | undefined,
+  originTop: number,
+): VisibleBand | null {
+  const scroller = rootEl?.closest<HTMLElement>('.editor-scroll');
+  if (!scroller || typeof scroller.getBoundingClientRect !== 'function') return null;
+  const scrollerRect = scroller.getBoundingClientRect();
+  if (!(scrollerRect.height > 0)) return null;
+  return {
+    top: scrollerRect.top - originTop - SELECTION_VIEWPORT_MARGIN,
+    bottom: scrollerRect.bottom - originTop + SELECTION_VIEWPORT_MARGIN,
+  };
+}
+
+/**
+ * O(blocks) fallback for very large selections (e.g. Ctrl+A or a drag across
+ * hundreds of blocks): one simplified rectangle per visible selected
+ * top-level block instead of walking/measuring every text node in the note.
+ */
+function simplifiedBlockSelectionRects(
+  v: EditorView,
+  rootEl: HTMLElement | undefined,
+  originLeft: number,
+  originTop: number,
+  from: number,
+  to: number,
+  band: VisibleBand | null,
+): SelectionRect[] {
+  const out: SelectionRect[] = [];
+  const doc = v.state.doc;
+  // Narrow the selected span to the blocks actually visible in the scroll
+  // viewport first, so Ctrl+A / huge drags read a handful of rects instead of
+  // forcing geometry for every selected block.
+  let visibleFrom = from;
+  let visibleTo = to;
+  const scroller = rootEl?.closest<HTMLElement>('.editor-scroll');
+  if (scroller && typeof scroller.getBoundingClientRect === 'function') {
+    try {
+      const scRect = scroller.getBoundingClientRect();
+      if (scRect.height > 0 && typeof v.posAtCoords === 'function') {
+        const probeX = scRect.left + scRect.width * 0.5;
+        const topHit = v.posAtCoords({ left: probeX, top: scRect.top + 8 });
+        const bottomHit = v.posAtCoords({ left: probeX, top: scRect.bottom - 8 });
+        if (topHit && bottomHit) {
+          const low = Math.min(topHit.pos, bottomHit.pos);
+          const high = Math.max(topHit.pos, bottomHit.pos);
+          visibleFrom = Math.max(from, low - 2);
+          visibleTo = Math.min(to, high + 2);
+        }
+      }
+    } catch {
+      // Fall back to the full selected span.
+    }
+  }
+  let pos = 0;
+  for (let index = 0; index < doc.childCount; index += 1) {
+    const child = doc.child(index);
+    const start = pos;
+    const end = pos + child.nodeSize;
+    pos = end;
+    if (end <= visibleFrom || start >= visibleTo) continue;
+    if (end <= from || start >= to) continue;
+    let dom: Node | null = null;
+    try {
+      dom = v.nodeDOM(start) ?? v.nodeDOM(start + 1);
+    } catch {
+      dom = null;
+    }
+    if (!(dom instanceof HTMLElement)) continue;
+    const rect = dom.getBoundingClientRect();
+    if (!(rect.width > 0) || !(rect.height > 0)) continue;
+    const left = rect.left - originLeft;
+    const top = rect.top - originTop;
+    if (band && (top + rect.height < band.top || top > band.bottom)) continue;
+    out.push({ left, top, width: rect.width, height: rect.height });
+    if (out.length >= MAX_SELECTION_RECTS) break;
   }
   return out;
 }
@@ -158,6 +320,16 @@ export function selectionRectsFor(
   const to = clampPos(Math.max(anchor, head), docSize);
   if (to <= from) return [];
   try {
+    const rootRect = rootEl?.getBoundingClientRect();
+    const originLeft = rootRect?.left ?? 0;
+    const originTop = rootRect?.top ?? 0;
+    const band = selectionVisibleBand(rootEl, originTop);
+    // Huge selections (Ctrl+A, drag across many blocks) would only hit the
+    // caps after walking hundreds of text nodes; go straight to the O(blocks)
+    // visible-block approximation instead.
+    if (to - from > MAX_SELECTION_DOC_SPAN) {
+      return simplifiedBlockSelectionRects(v, rootEl, originLeft, originTop, from, to, band);
+    }
     const start = v.domAtPos(from);
     const end = v.domAtPos(to);
     const doc = start.node.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
@@ -165,9 +337,12 @@ export function selectionRectsFor(
     const range = doc.createRange();
     range.setStart(start.node, start.offset);
     range.setEnd(end.node, end.offset);
-    const rootRect = rootEl?.getBoundingClientRect();
-    const originLeft = rootRect?.left ?? 0;
-    const originTop = rootRect?.top ?? 0;
+    const collected = collectTextRanges(doc, range);
+    if (collected.truncated) {
+      // Very large selection: simplify to visible top-level block rectangles
+      // rather than measuring hundreds of text ranges on every drag frame.
+      return simplifiedBlockSelectionRects(v, rootEl, originLeft, originTop, from, to, band);
+    }
     const out: SelectionRect[] = [];
     const measure = (target: Range): void => {
       if (typeof target.getClientRects !== 'function') return;
@@ -180,10 +355,13 @@ export function selectionRectsFor(
         const width = rect.right - rect.left;
         const height = rect.bottom - rect.top;
         if (!(width > 0) || !(height > 0)) continue;
+        if (band && (top + height < band.top || top > band.bottom)) continue;
         out.push({ left, top, width, height });
+        if (out.length >= MAX_SELECTION_RECTS) return;
       }
     };
-    for (const part of collectTextRanges(doc, range)) {
+    for (const part of collected.parts) {
+      if (out.length >= MAX_SELECTION_RECTS) break;
       const textRange = doc.createRange();
       textRange.setStart(part.node, part.start);
       textRange.setEnd(part.node, part.end);
@@ -230,6 +408,8 @@ export function localSelectionRects(
 export interface LocalSelectionOverlay {
   /** Recompute and repaint the rects (call after transactions / scroll / resize). */
   refresh(): void;
+  /** Coalesce a recompute into the next animation frame (scroll bursts, drags). */
+  scheduleRefresh(force?: boolean): void;
   /** Hide the overlay without dropping listeners. */
   hide(): void;
   destroy(): void;
@@ -267,6 +447,11 @@ export function createLocalSelectionOverlay(
   const listeners: Array<() => void> = [];
   let lastRects: SelectionRect[] | null = null;
   let destroyed = false;
+  let scheduledFrame: number | null = null;
+  let scheduledForce = false;
+  let lastKey = '';
+  let lastDoc: unknown = null;
+  const rectPool: HTMLElement[] = [];
 
   function currentRoot(): HTMLElement | undefined {
     const root = getRootEl();
@@ -293,21 +478,29 @@ export function createLocalSelectionOverlay(
   function paint(layer: HTMLElement, rects: SelectionRect[]): void {
     const doc = layer.ownerDocument;
     try {
-      layer.textContent = '';
       if (rects.length === 0) {
+        for (const child of rectPool.splice(0)) child.remove();
         layer.style.display = 'none';
         return;
       }
       layer.style.display = '';
-      for (const rect of rects) {
+      while (rectPool.length > rects.length) rectPool.pop()?.remove();
+      while (rectPool.length < rects.length) {
         const child = doc.createElement('div');
         child.className = 'znote-local-selection-rect';
         child.setAttribute('aria-hidden', 'true');
+        layer.appendChild(child);
+        rectPool.push(child);
+      }
+      // Reuse the rect elements across frames instead of rebuilding the
+      // overlay DOM for every selection/scroll update.
+      for (let i = 0; i < rects.length; i += 1) {
+        const rect = rects[i];
+        const child = rectPool[i];
         child.style.left = `${rect.left}px`;
         child.style.top = `${rect.top}px`;
         child.style.width = `${rect.width}px`;
         child.style.height = `${rect.height}px`;
-        layer.appendChild(child);
       }
     } catch {
       // Detached layer.
@@ -320,7 +513,7 @@ export function createLocalSelectionOverlay(
     if (layer) paint(layer, []);
   }
 
-  function refresh(): void {
+  function refreshNow(): void {
     if (destroyed) return;
     const layer = getLayerEl();
     if (!layer) return;
@@ -329,6 +522,47 @@ export function createLocalSelectionOverlay(
     if (lastRects !== null && rectsEqual(rects, lastRects)) return;
     lastRects = rects;
     paint(layer, rects);
+  }
+
+  function refresh(): void {
+    if (destroyed) return;
+    const view = getView();
+    if (!view) {
+      refreshNow();
+      return;
+    }
+    const selection = view.state.selection;
+    const active = belongsToEditor();
+    const key = `${selection.from}:${selection.to}:${selection.empty ? 1 : 0}:${active ? 1 : 0}`;
+    // selectionchange and ProseMirror's dispatchTransaction often fire for the
+    // same selection change; skip the duplicate geometry pass.
+    if (view.state.doc === lastDoc && key === lastKey) return;
+    lastDoc = view.state.doc;
+    lastKey = key;
+    refreshNow();
+  }
+
+  function scheduleRefresh(force = false): void {
+    if (force) {
+      scheduledForce = true;
+      lastDoc = null;
+      lastKey = '';
+    }
+    if (destroyed || scheduledFrame !== null) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      scheduledForce = false;
+      refreshNow();
+      return;
+    }
+    scheduledFrame = requestAnimationFrame(() => {
+      scheduledFrame = null;
+      if (scheduledForce) {
+        scheduledForce = false;
+        lastDoc = null;
+        lastKey = '';
+      }
+      refresh();
+    });
   }
 
   const on = (target: EventTarget | null | undefined, type: string, handler: EventListener): void => {
@@ -349,7 +583,17 @@ export function createLocalSelectionOverlay(
   const root = currentRoot();
   const doc = root?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
   const win = doc?.defaultView ?? (typeof window !== 'undefined' ? window : null);
-  on(doc, 'selectionchange', () => refresh());
+  on(doc, 'selectionchange', () => {
+    const input = (getView() as unknown as { input?: { mouseDown?: unknown } } | null)?.input;
+    // During a mouse drag the browser fires selectionchange for every move;
+    // coalesce those into one animation frame instead of measuring twice per
+    // frame (dispatchTransaction schedules the same refresh).
+    if (input?.mouseDown) {
+      scheduleRefresh();
+      return;
+    }
+    refresh();
+  });
   on(doc, 'mouseup', () => refresh());
   on(doc, 'keyup', () => refresh());
   on(doc, 'focusin', () => refresh());
@@ -359,15 +603,28 @@ export function createLocalSelectionOverlay(
     if (typeof queueMicrotask === 'function') queueMicrotask(() => refresh());
     else setTimeout(() => refresh(), 0);
   });
-  on(win, 'resize', () => refresh());
-  on(win, 'focus', () => refresh());
-  on(win, 'blur', () => refresh());
+  on(win, 'resize', () => {
+    lastDoc = null;
+    lastKey = '';
+    refresh();
+  });
+  // Window blur/focus does not change the DOM selection inside the editor;
+  // re-measuring selection rects here forced a full document layout on every
+  // window refocus for large notes. document focusin/focusout/selectionchange
+  // already keep the overlay in sync for real focus moves.
 
   return {
     refresh,
+    scheduleRefresh,
     hide,
     destroy() {
       destroyed = true;
+      if (scheduledFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scheduledFrame);
+      }
+      scheduledFrame = null;
+      scheduledForce = false;
+      rectPool.length = 0;
       for (const remove of listeners.splice(0)) remove();
     },
   };

@@ -173,6 +173,9 @@ export function createTypeCaretController(
 
   let visible = false;
   let lastPoint: TypeCaretPoint | null = null;
+  let lastHead: number | null = null;
+  let lastDoc: unknown = null;
+  let suspended = false;
   let flight: CaretFlight | null = null;
   let flightAnimation: AnimationLike | null = null;
   let flightTimer: ReturnType<typeof setTimeout> | undefined;
@@ -223,8 +226,29 @@ export function createTypeCaretController(
     const caretEl = getCaretEl();
     cancelAnimation();
     lastPoint = null;
+    lastHead = null;
+    lastDoc = null;
+    suspended = false;
     updateCaretClasses(caretEl, false, false);
     emitVisibility(false);
+  }
+
+  /**
+   * Hide the overlay while the window/page is inactive without dropping the
+   * last measured position. On focus return `sync()` can restore the caret
+   * from that cached point instead of forcing a fresh layout measurement of
+   * a possibly very large document.
+   */
+  function suspend(): void {
+    if (!lastPoint) {
+      hide();
+      return;
+    }
+    const caretEl = getCaretEl();
+    cancelAnimation();
+    updateCaretClasses(caretEl, false, false);
+    emitVisibility(false);
+    suspended = true;
   }
 
   function reset(): void {
@@ -299,13 +323,26 @@ export function createTypeCaretController(
       hide();
       return;
     }
+    const reusePoint =
+      suspended &&
+      lastPoint !== null &&
+      lastHead === selection.head &&
+      lastDoc === view.state.doc
+        ? lastPoint
+        : null;
+    suspended = false;
     const rootEl = getRootEl();
-    const point = measure(view, selection.head, rootEl);
+    let point = reusePoint;
+    if (!point) {
+      point = measure(view, selection.head, rootEl);
+    }
     if (!point) {
       // No layout (jsdom / detached): stay hidden, keep the native caret.
       hide();
       return;
     }
+    lastHead = selection.head;
+    lastDoc = view.state.doc;
 
     const animateEnabled = syncOptions.animate !== false;
     const reduced = prefersReduced();
@@ -460,10 +497,10 @@ export function createTypeCaretController(
       sync();
     };
     const onHide = (): void => {
-      hide();
+      suspend();
     };
     const onVisibility = (): void => {
-      if (doc?.visibilityState === 'hidden') hide();
+      if (doc?.visibilityState === 'hidden') suspend();
       else sync();
     };
     const onResize = (): void => {
@@ -471,7 +508,14 @@ export function createTypeCaretController(
     };
 
     on(dom, 'focus', onSync);
-    on(dom, 'blur', onSync);
+    on(dom, 'blur', () => {
+      const docFocused =
+        typeof document === 'undefined' ||
+        typeof document.hasFocus !== 'function' ||
+        document.hasFocus();
+      if (docFocused) sync();
+      else suspend();
+    });
     on(dom, 'compositionstart', onSync);
     on(dom, 'compositionend', onSync);
     on(doc, 'selectionchange', onSync);

@@ -461,6 +461,43 @@
     margin-block: 0 var(--space-3);
   }
 
+/* Long documents: top-level blocks outside the viewport skip layout, style
+   and paint work until they come near the viewport (Chromium content-
+   visibility). ProseMirror still owns the whole document, so editing,
+   selection, undo and decorations keep working; the fallback intrinsic size
+   only affects never-rendered blocks while scrolling, and the `auto` keyword
+   remembers each block's real size after its first render. */
+.znote-surface > * {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 96px;
+  }
+
+.znote-surface > h1 { contain-intrinsic-size: auto 48px; }
+.znote-surface > h2 { contain-intrinsic-size: auto 40px; }
+.znote-surface > h3 { contain-intrinsic-size: auto 34px; }
+.znote-surface > h4,
+.znote-surface > h5,
+.znote-surface > h6 { contain-intrinsic-size: auto 28px; }
+.znote-surface > hr { contain-intrinsic-size: auto 13px; }
+.znote-surface > pre { contain-intrinsic-size: auto 150px; }
+.znote-surface > table { contain-intrinsic-size: auto 140px; }
+.znote-surface > .znote-callout,
+.znote-surface > .znote-details { contain-intrinsic-size: auto 72px; }
+.znote-surface > .znote-math-block { contain-intrinsic-size: auto 72px; }
+
+/* Programmatic navigation (find, outline, search hits, wiki anchors) forces
+   the destination block to lay out before measuring/scrolling. */
+.znote-surface > .znote-block-revealed {
+    content-visibility: visible;
+    contain-intrinsic-size: none;
+  }
+
+/* Paused only during a native pointer focus transition on long documents. */
+.znote-editor.lazy-paused .znote-surface > * {
+    content-visibility: visible;
+    contain-intrinsic-size: none;
+  }
+
 /* Display-only paragraph first-line indent (Settings → 编辑 → 段落首行缩进).
    The class lives on the outer wrapper so React never overwrites the
    ProseMirror-managed class on the editable surface when the setting changes.
@@ -483,6 +520,7 @@
    inherit the display-only first-line indent. */
 .znote-surface > p:has(> .znote-attachment) {
     line-height: 0;
+    contain-intrinsic-size: auto 220px;
   }
 
 .znote-editor.first-line-indent .znote-surface > p:has(> .znote-attachment) {
@@ -495,6 +533,7 @@
 .znote-surface > p:has(> .znote-image),
 .znote-surface > p:has(> img) {
     line-height: 0;
+    contain-intrinsic-size: auto 220px;
   }
 
 .znote-editor.first-line-indent .znote-surface > p:has(> .znote-image),
@@ -2006,14 +2045,14 @@ button.znote-url-text:focus-visible {
   pointer-events: none;
   /* The layer paints above the text so the same tight rects also cover
      selections inside blocks with their own background (code, callouts).
-     Multiply keeps dark text dark and tints the backdrop with the selection
-     colour, reproducing the native selection look; the dark theme swaps to
-     screen so light text stays light. */
-  mix-blend-mode: multiply;
+     A plain translucent fill keeps the text readable underneath without the
+     expensive per-frame blend-mode compositing (multiply/screen) that made
+     dragging large selections laggy. */
+  opacity: 0.58;
 }
 
 html[data-theme='dark'] .znote-local-selection {
-  mix-blend-mode: screen;
+  opacity: 0.64;
 }
 
 .znote-local-selection-rect {
@@ -2066,27 +2105,18 @@ html[data-theme='dark'] .znote-local-selection {
   transform-origin: center;
 }
 
+/* Steady caret: no perpetual CSS blink animation. A compositor/paint
+   animation on the caret kept the renderer and GPU busy every frame while the
+   editor sat idle (~20% of a core measured), so the overlay now stays solid
+   (matching the reduced-motion appearance) and only animates during actual
+   typing flights driven by typeMotion. */
 .znote-caret.is-visible {
   visibility: visible;
   opacity: 1;
-  animation: znote-caret-blink 1.06s steps(1, end) infinite;
 }
 
-/* While gliding, the caret stays solid so the blink never interrupts a move. */
 .znote-caret.is-visible.is-moving {
-  animation: none;
   opacity: 1;
-}
-
-@keyframes znote-caret-blink {
-  0%,
-  54% {
-    opacity: 1;
-  }
-  55%,
-  100% {
-    opacity: 0;
-  }
 }
 
 .znote-surface .znote-find-match {

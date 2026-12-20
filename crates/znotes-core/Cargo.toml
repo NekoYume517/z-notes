@@ -28,6 +28,9 @@ ocr-ocrs = ["ocr", "dep:ocrs", "dep:rten", "dep:image"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# In-note grep (`search_note`) supports regex queries and case-insensitive
+# literal matching with Unicode-aware offsets.
+regex = "1"
 thiserror = "2"
 toml = "1"
 tempfile = "3"

@@ -464,11 +464,12 @@ describe('typeMotion CSS contract', () => {
     expect(Number(z![1])).toBeGreaterThan(0);
     expect(Number(z![1])).toBeLessThan(20); // below .znote-collab
     expect(css).toContain('var(--color-accent)');
-    expect(css).toMatch(/\.znote-caret\.is-visible\s*\{[^}]*animation:\s*znote-caret-blink/);
-    expect(css).toMatch(/\.znote-caret\.is-visible\.is-moving\s*\{[^}]*animation:\s*none/);
-    expect(css).toMatch(/@keyframes\s+znote-caret-blink/);
-    // Reduced motion turns the blink off while keeping the caret solid.
+    // No perpetual blink animation: it burned renderer/GPU time while idle.
+    expect(css).toMatch(/\.znote-caret\.is-visible\s*\{[^}]*opacity:\s*1/);
+    expect(css).not.toContain('animation: znote-caret-blink');
+    expect(css).not.toMatch(/@keyframes\s+znote-caret-blink/);
+    // Reduced motion keeps the same steady solid caret.
     const reduce = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'));
-    expect(reduce).toMatch(/\.znote-caret\.is-visible\s*\{[^}]*animation:\s*none/);
+    expect(reduce).toMatch(/\.znote-caret\.is-visible\s*\{[^}]*opacity:\s*1/);
   });
 });

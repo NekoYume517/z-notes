@@ -1529,7 +1529,10 @@ describe('AppShell full-text search entry (N23)', () => {
     expect(fn).toContain('createTreeWalker');
     expect(fn).toContain('locateSnippetMatch');
     expect(fn).toContain('createRange');
-    expect(fn).toContain('scrollTo');
+    // Far-off hits align iteratively because content-visibility blocks start
+    // with approximate intrinsic heights.
+    expect(fn).toContain('revealContainingEditorBlock');
+    expect(fn).toContain('alignEditorElementInView');
     expect(fn).toContain('smooth');
     expect(fn).toContain('prefers-reduced-motion: reduce');
     expect(fn).toContain('scrollIntoView');

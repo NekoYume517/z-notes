@@ -1,5 +1,6 @@
 pub mod bindings;
 pub mod commands;
+pub mod mcp;
 pub mod state;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -217,6 +218,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // `--mcp-stdio` / `--mcp-proxy`: act as a stdio bridge to the running
+    // desktop app's loopback MCP server. This must run before Tauri (and its
+    // single-instance guard) so a client can spawn the same executable as a
+    // child process without being mistaken for a second app launch.
+    if mcp::stdio::is_stdio_mode() {
+        std::process::exit(mcp::stdio::run_stdio_bridge());
+    }
+
     let builder = bindings::builder();
 
     tauri::Builder::default()
@@ -276,6 +285,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(builder.invoke_handler())
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                commands::mcp::stop_for_exit(app_handle);
+            }
+        });
 }

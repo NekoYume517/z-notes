@@ -14,6 +14,7 @@ pub mod export;
 pub mod history;
 pub mod links;
 pub mod list;
+pub mod mcp;
 pub mod notetype;
 pub mod notes;
 pub mod ocr;

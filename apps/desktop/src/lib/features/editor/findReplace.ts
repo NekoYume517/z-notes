@@ -10,6 +10,7 @@
  */
 import type { Node as PMNode } from 'prosemirror-model';
 import { closeHistory } from 'prosemirror-history';
+import { revealBlockAtPos } from './blockReveal';
 import { Plugin, PluginKey, type EditorState, type Transaction } from 'prosemirror-state';
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
 
@@ -288,6 +289,7 @@ export function scrollToActiveMatch(view: EditorView, scrollHost: HTMLElement | 
   const match = fs.matches[fs.activeIndex];
   if (!match) return;
   try {
+    revealBlockAtPos(view, match.from, 1400);
     const coords = view.coordsAtPos(match.from);
     const host = scrollHost ?? view.dom;
     const hostRect = host.getBoundingClientRect();

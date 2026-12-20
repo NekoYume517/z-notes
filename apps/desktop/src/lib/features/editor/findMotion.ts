@@ -25,6 +25,7 @@
  * still land on the active match instantly).
  */
 import type { EditorView } from 'prosemirror-view';
+import { revealBlockAtPos } from './blockReveal';
 
 import { MOTION_EASE, motionPrefersReduced } from './structuralMotion';
 
@@ -330,6 +331,8 @@ export function createFindMotionController(
   const pulseAnimations = new Set<AnimationLike>();
   let scrollFrame: number | null = null;
   let scrollCleanup: (() => void) | null = null;
+  let scrollToken = 0;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
   function cancelSet(set: Set<AnimationLike>): void {
     set.forEach((animation) => {
@@ -370,6 +373,11 @@ export function createFindMotionController(
   }
 
   function cancelScroll(): void {
+    scrollToken += 1;
+    if (settleTimer !== null) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
     if (scrollFrame !== null) {
       cancelFrame(scrollFrame);
       scrollFrame = null;
@@ -384,11 +392,124 @@ export function createFindMotionController(
     }
   }
 
-  function scrollToMatch(view: EditorView, match: FindTarget): void {
+  /**
+   * After the eased scroll finishes, content-visibility may render the
+   * destination's neighbours with their real heights and shift the match out
+   * of view. Wait one paint, verify the match is inside the viewport, and if
+   * not retry the eased scroll from the new layout (bounded attempts).
+   */
+  function scheduleSettle(
+    token: number,
+    view: EditorView,
+    host: HTMLElement,
+    match: FindTarget,
+    attempt: number,
+    useTimer = false,
+  ): boolean {
+    const maxPasses = 24;
+    let passes = attempt;
+    let insideAt = 0;
+    if (!(host.clientHeight > 0)) return false;
+    const check = (): void => {
+      if (token !== scrollToken) return;
+      settleTimer = null;
+      scrollFrame = null;
+      let coords: { top: number; bottom: number } | null = null;
+      try {
+        coords = view.coordsAtPos(match.from);
+      } catch {
+        coords = null;
+      }
+      if (!coords) {
+        cancelScroll();
+        return;
+      }
+      const hostRect = host.getBoundingClientRect();
+      const top = hostRect.top;
+      const bottom = top + host.clientHeight;
+      if (coords.top >= top + 4 && coords.bottom <= bottom - 4) {
+        const now = Date.now();
+        if (insideAt === 0) {
+          insideAt = now;
+          updateCaret(view, getRootEl(), getCaretEl(), match);
+        }
+        // Content-visibility blocks around the destination can still finish
+        // laying out a few frames after the scroll; wait briefly and verify the
+        // match stays inside the viewport before declaring success.
+        if (now - insideAt < 180) {
+          settleTimer = setTimeout(check, 200 - (now - insideAt));
+          return;
+        }
+        cancelScroll();
+        updateCaret(view, getRootEl(), getCaretEl(), match);
+        return;
+      }
+      insideAt = 0;
+      if (passes >= maxPasses) {
+        cancelScroll();
+        updateCaret(view, getRootEl(), getCaretEl(), match);
+        return;
+      }
+      passes += 1;
+      // Iterative correction: content-visibility gives never-rendered blocks
+      // approximate heights, so the active match can still be below the
+      // viewport after the first (even clamped) scroll. Move by the measured
+      // delta, wait for the newly-near blocks to lay out, then re-measure.
+      const desiredTop = top + Math.max(24, Math.min(host.clientHeight / 3, Math.max(24, host.clientHeight - 80)));
+      const delta = coords.top - desiredTop;
+      revealBlockAtPos(view, match.from, 3200);
+      if (Math.abs(delta) >= 2) {
+        const maxScroll = Math.max(0, (host.scrollHeight || 0) - host.clientHeight);
+        const next = Math.max(0, Math.min(maxScroll, (host.scrollTop || 0) + delta));
+        if (Math.abs(next - (host.scrollTop || 0)) >= 0.5) host.scrollTop = next;
+      }
+      const scheduleNext = (): void => {
+        if (token !== scrollToken) return;
+        if (useTimer) {
+          settleTimer = setTimeout(check, 24);
+          return;
+        }
+        const afterPaint = (): void => {
+          if (token !== scrollToken) return;
+          scrollFrame = null;
+          const inner = requestFrame(check);
+          if (inner === null) check();
+          else scrollFrame = inner;
+        };
+        const outer = requestFrame(afterPaint);
+        if (outer === null) check();
+        else scrollFrame = outer;
+      };
+      scheduleNext();
+    };
+    if (useTimer) {
+      // Reduced motion jumps synchronously; verify/correct with timers so no
+      // animation frame is queued.
+      settleTimer = setTimeout(check, 60);
+      return true;
+    }
+    const afterPaint = (): void => {
+      if (token !== scrollToken) return;
+      scrollFrame = null;
+      const inner = requestFrame(check);
+      if (inner === null) check();
+      else scrollFrame = inner;
+    };
+    const outer = requestFrame(afterPaint);
+    if (outer === null) {
+      check();
+      return true;
+    }
+    scrollFrame = outer;
+    return true;
+  }
+
+  function scrollToMatch(view: EditorView, match: FindTarget, attempt = 0): void {
     cancelScroll();
     try {
       const host = getScrollHost() ?? (view.dom as HTMLElement);
       if (!host) return;
+      const token = scrollToken;
       const coords = view.coordsAtPos(match.from);
       const hostRect = host.getBoundingClientRect();
       const viewportHeight = host.clientHeight || 0;
@@ -408,6 +529,7 @@ export function createFindMotionController(
       const { target, duration } = plan;
       if (prefersReduced()) {
         host.scrollTop = target;
+        if (!scheduleSettle(token, view, host, match, attempt, true)) cancelScroll();
         return;
       }
       // A user wheel / touch gesture takes over the scroll: stop the loop and
@@ -431,14 +553,25 @@ export function createFindMotionController(
       };
       let startTime: number | null = null;
       let expected = start;
+      let lastScrollHeight = host.scrollHeight || 0;
       const step = (timestamp: number): void => {
         scrollFrame = null;
         // The user (scrollbar drag, keyboard, another programmatic scroll)
         // moved the host away from where this loop last wrote: yield to them.
+        // Content-visibility layout/scroll-anchoring can also move scrollTop
+        // while scrollHeight is changing — replan from the new offset instead
+        // of aborting, otherwise the match stays far offscreen.
         if (Math.abs((host.scrollTop || 0) - expected) > SCROLL_DEVIATION) {
+          const scrollHeight = host.scrollHeight || 0;
+          if (scrollHeight !== lastScrollHeight && attempt < 6) {
+            cancelScroll();
+            scrollToMatch(view, match, attempt + 1);
+            return;
+          }
           cancelScroll();
           return;
         }
+        lastScrollHeight = host.scrollHeight || 0;
         const t =
           typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : now();
         if (startTime === null) startTime = t;
@@ -447,6 +580,7 @@ export function createFindMotionController(
         if (progress >= 1) {
           host.scrollTop = target;
           expected = target;
+          if (scheduleSettle(token, view, host, match, attempt)) return;
           cancelScroll();
           return;
         }

@@ -65,7 +65,7 @@ const originals = {
 };
 
 let animations: RecordedAnimation[] = [];
-let posSpy: { mockRestore(): void } | null = null;
+let posSpy: { mockRestore(): void; mock: { calls: unknown[][] } } | null = null;
 let posAtSpy: { mockRestore(): void } | null = null;
 let nowValue = 0;
 let nowSpy: ReturnType<typeof vi.spyOn> | null = null;
@@ -174,7 +174,7 @@ function installLayout(h: Harness): void {
     .mockImplementation((pos: number) => {
       const top = 200 + Math.max(0, pos) * 10;
       return { left: 140, top, bottom: top + 24, right: 142 };
-    });
+    }) as unknown as typeof posSpy;
 }
 
 function caretAnimations(): RecordedAnimation[] {
@@ -451,6 +451,23 @@ describe('typing caret overlay', () => {
     flushSync();
     expect(h.caret.classList.contains('is-visible')).toBe(true);
     expect(h.root.classList.contains('show-type-caret')).toBe(true);
+  });
+
+  it('reuses the measured caret on window blur/focus without forcing a new layout read', () => {
+    const h = mountEditor();
+    installLayout(h);
+    focusAndSettle(h);
+    const callsBefore = posSpy!.mock.calls.length;
+    window.dispatchEvent(new Event('blur'));
+    flushSync();
+    expect(h.caret.classList.contains('is-visible')).toBe(false);
+    expect(h.root.classList.contains('show-type-caret')).toBe(false);
+
+    window.dispatchEvent(new Event('focus'));
+    flushSync();
+    expect(h.caret.classList.contains('is-visible')).toBe(true);
+    expect(h.root.classList.contains('show-type-caret')).toBe(true);
+    expect(posSpy!.mock.calls.length).toBe(callsBefore);
   });
 
   it('yields to the find bar so the two carets never overlap, then returns on close', () => {

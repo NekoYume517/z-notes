@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use crate::commands::mcp::McpRuntime;
+
 /// The layout of the vault the frontend currently has open.
 ///
 /// Filled by [`crate::commands::vault::open_vault`]; the config-derived
@@ -30,6 +32,8 @@ pub struct AppState {
     ping_count: AtomicU32,
     /// The most recently opened vault, if any.
     vault: Mutex<Option<VaultPaths>>,
+    /// Local MCP channel runtime (config snapshot + listener shutdown handle).
+    mcp: Mutex<McpRuntime>,
 }
 
 impl AppState {
@@ -61,5 +65,10 @@ impl AppState {
     /// worth aborting over.
     fn lock_vault(&self) -> MutexGuard<'_, Option<VaultPaths>> {
         self.vault.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Lock the local MCP runtime (recovers a poisoned guard like the vault).
+    pub fn mcp(&self) -> MutexGuard<'_, McpRuntime> {
+        self.mcp.lock().unwrap_or_else(|error| error.into_inner())
     }
 }

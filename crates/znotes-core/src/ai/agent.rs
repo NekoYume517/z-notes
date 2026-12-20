@@ -10,7 +10,7 @@
 //! tested with a scripted mock; the desktop crate supplies the real
 //! HTTPS/SSE implementation.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,20 @@ use super::config::{AiConfig, DEFAULT_CONTEXT_LENGTH};
 use super::protocol::{build_chat_body, ChatMessage, ChatResponse, Usage};
 use super::tools::{execute_tool, tool_definitions, tool_display_name, ToolExecution};
 
-/// Default maximum number of model round-trips per user message.
-pub const MAX_AGENT_STEPS: usize = 8;
+/// Default maximum number of model round-trips per user message. Multi-step
+/// tool workflows (search -> ranged read -> patch -> verify) can legitimately
+/// take more than a handful of rounds, so the default is generous; runaway
+/// loops are stopped by the repeat/token/time guards below.
+pub const MAX_AGENT_STEPS: usize = 64;
+/// Stop when the model repeats the exact same tool call (name + arguments)
+/// this many times in a row.
+pub const MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS: usize = 3;
+/// Default token budget for one assistant turn (prompt + completion across
+/// every model request). `0` in [`AgentOptions`] uses this default.
+pub const DEFAULT_AGENT_TOKEN_BUDGET: u64 = 2_000_000;
+/// Default wall-clock budget for one assistant turn in milliseconds. `0` in
+/// [`AgentOptions`] uses this default.
+pub const DEFAULT_AGENT_MAX_DURATION_MS: u64 = 300_000;
 /// Maximum characters of the open note included in the system prompt.
 pub const NOTE_CONTEXT_CHAR_LIMIT: usize = 12_000;
 
@@ -32,6 +44,8 @@ pub enum AiError {
     Cancelled,
     /// Configuration is incomplete (missing API key / model / base URL).
     Config(String),
+    /// A safety guard stopped the turn (token/time budget or repeated calls).
+    Budget(String),
     /// The HTTP request failed (status + provider message).
     Http { status: u16, message: String },
     /// The response could not be parsed.
@@ -45,6 +59,7 @@ impl std::fmt::Display for AiError {
         match self {
             AiError::Cancelled => write!(f, "已取消"),
             AiError::Config(message) => write!(f, "{message}"),
+            AiError::Budget(message) => write!(f, "{message}"),
             AiError::Http { status, message } => {
                 if message.is_empty() {
                     write!(f, "AI 服务返回错误（HTTP {status}）")
@@ -120,8 +135,16 @@ pub struct NoteContext {
 /// Per-turn options.
 #[derive(Debug, Clone, Default)]
 pub struct AgentOptions {
+    /// Maximum model round-trips; `0` uses [`MAX_AGENT_STEPS`].
     pub max_steps: usize,
     pub current_note: Option<NoteContext>,
+    /// Token budget for the whole turn; `0` uses [`DEFAULT_AGENT_TOKEN_BUDGET`].
+    pub max_total_tokens: u64,
+    /// Wall-clock budget for the whole turn; `0` uses [`DEFAULT_AGENT_MAX_DURATION_MS`].
+    pub max_duration_ms: u64,
+    /// Stop after this many consecutive identical tool calls; `0` uses
+    /// [`MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS`].
+    pub max_consecutive_repeats: usize,
 }
 
 /// One model request's usage (returned for recording).
@@ -192,15 +215,16 @@ pub fn build_system_prompt(options: &AgentOptions) -> String {
     let mut prompt = String::new();
     prompt.push_str(
         "你是 Z-Notes 笔记库中的 AI 助手。你可以调用工具查看、检索、创建和修改用户的笔记。\n\
-规则：\n\
+工作方式（像代码编辑器一样：先定位，小步读取，精确修改，再核对）：\n\
 1. 使用与用户相同的语言回答（默认中文），简洁、准确。\n\
 2. 涉及笔记内容时必须先调用工具读取或检索，不要编造不存在的笔记或正文。\n\
-3. 需要定位笔记时先使用 list_folders / list_notes / search_notes，再按需 read_note。\n\
-4. 修改长笔记的局部内容时优先使用 replace_in_note（按 old_text 精确替换，可指定 occurrence/all/heading/paragraph），不需要先读完整篇；read_note 返回 truncated=true 时不要用 update_note 的 replace 整篇覆盖，以免丢失未读内容。update_note 仅用于确知完整正文时。\n\
-5. 用户明确要求修改或创建笔记时，直接调用 replace_in_note / update_note / create_note；若指令含糊，先确认再改。\n\
-6. 修改笔记后简要说明改了哪篇笔记（标题与 id）以及改了什么。\n\
-7. 工具返回的 JSON 是真实数据；失败时根据错误信息调整参数或向用户说明。\n\
-8. 需要批量处理、解析网页/接口数据或一次完成多步搜索与替换时，可使用 run_javascript 在隔离沙箱中执行 JavaScript（支持 fetch 与 notes.*，超时 10 秒）；沙箱里的笔记修改会真实保存并进入历史，执行前确认符合用户意图，不要执行破坏性、删除性或泄露隐私的代码。\n",
+3. 定位：跨笔记用 list_folders / list_notes / search_notes；在单篇笔记内先用 get_note_outline 查看标题大纲（带行号），或用 search_note 按关键词/正则找匹配行号与上下文。\n\
+4. 读取：用 read_note 的 offset（起始行，从 1 开始）与 limit（行数，默认 120，最大 400）分段读取带行号的小范围；返回 total_lines、start_line/end_line 与 truncated。不要一次读取长笔记全文；truncated=true 时用 offset=end_line+1 继续读，只读完成任务需要的部分。\n\
+5. 修改：局部修改优先用 edit_note（old_string/new_string，精确匹配原文含空白/换行，默认要求唯一匹配）。找不到或多处匹配时，根据返回的候选行号/上下文补充更多上下文，或用 heading / start_line+end_line 限定范围，或用 replace_all=true。只有确知完整正文时才用 update_note（整篇覆盖/追加），不要用 update_note replace 覆盖未完整读取的长笔记；replace_in_note 为兼容工具。\n\
+6. 修改后可以再用 read_note 或 search_note 核对结果；简要说明改了哪篇笔记（标题与 id）以及改了什么。\n\
+7. 工具返回的 JSON 是真实数据；失败时根据错误信息（含行号/候选位置）调整参数或向用户说明。\n\
+8. 用户明确要求修改或创建笔记时直接执行；若指令含糊，先确认再改。\n\
+9. 需要批量处理、解析网页/接口数据或一次完成多步搜索与替换时，可使用 run_javascript 在隔离沙箱中执行 JavaScript（支持 fetch 与 notes.*，超时 10 秒）；notes.read(id, {offset, limit}) 返回带行号的 content。沙箱里的笔记修改会真实保存并进入历史，执行前确认符合用户意图，不要执行破坏性、删除性或泄露隐私的代码。\n",
     );
     prompt.push_str(&format!("当前日期：{}。\n", today_utc()));
     if let Some(note) = &options.current_note {
@@ -222,7 +246,7 @@ pub fn build_system_prompt(options: &AgentOptions) -> String {
             } else {
                 markdown.clone()
             };
-            prompt.push_str("当前笔记正文（编辑器中可见内容，供参考；需要最新内容可调用 read_note）：\n<<<\n");
+            prompt.push_str("当前笔记正文开头（编辑器中的预览，可能已截断；需要最新或更多内容请调用 read_note(offset, limit)）：\n<<<\n");
             prompt.push_str(&body);
             prompt.push_str("\n>>>\n");
         }
@@ -330,6 +354,29 @@ pub fn run_agent_with_runner(
     } else {
         options.max_steps
     };
+    let token_budget = if options.max_total_tokens == 0 {
+        DEFAULT_AGENT_TOKEN_BUDGET
+    } else {
+        options.max_total_tokens
+    };
+    let max_duration_ms = if options.max_duration_ms == 0 {
+        DEFAULT_AGENT_MAX_DURATION_MS
+    } else {
+        options.max_duration_ms
+    };
+    let repeat_limit = if options.max_consecutive_repeats == 0 {
+        MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS
+    } else {
+        options.max_consecutive_repeats
+    };
+    let started_at = Instant::now();
+    let time_exceeded = || started_at.elapsed().as_millis() as u64 >= max_duration_ms;
+    let time_budget_error = || {
+        AiError::Budget(format!(
+            "本轮 AI 处理已超过时间上限（{}），已停止",
+            duration_label(max_duration_ms)
+        ))
+    };
     let tools = tool_definitions();
     let mut messages = vec![ChatMessage::system(build_system_prompt(options))];
     messages.extend(history_messages(history));
@@ -339,10 +386,16 @@ pub fn run_agent_with_runner(
     let mut tool_fallback_used = false;
     let mut step: u32 = 0;
     let mut model = config.model.clone();
+    let mut total_tokens: u64 = 0;
+    let mut last_call_signature: Option<String> = None;
+    let mut repeat_count: usize = 0;
 
     while (step as usize) < max_steps {
         if cancel() {
             return Err(AiError::Cancelled);
+        }
+        if time_exceeded() {
+            return Err(time_budget_error());
         }
         let request_body = build_chat_body(
             &config,
@@ -383,9 +436,6 @@ pub fn run_agent_with_runner(
         if cancel() {
             return Err(AiError::Cancelled);
         }
-        if cancel() {
-            return Err(AiError::Cancelled);
-        }
         if let Some(reported) = response.model.as_ref().filter(|name| !name.trim().is_empty()) {
             model = reported.clone();
         }
@@ -400,9 +450,18 @@ pub fn run_agent_with_runner(
         outcome.usages.push(RequestUsage {
             step,
             model: model.clone(),
-            usage,
+            usage: usage.clone(),
         });
         outcome.steps = step as usize + 1;
+        total_tokens = total_tokens.saturating_add(usage.total_tokens);
+        if total_tokens > token_budget {
+            return Err(AiError::Budget(format!(
+                "本轮 AI 处理已用 {total_tokens} tokens，超过预算 {token_budget} tokens，已停止"
+            )));
+        }
+        if time_exceeded() {
+            return Err(time_budget_error());
+        }
 
         if tools_enabled && !response.tool_calls.is_empty() {
             let mut assistant = ChatMessage {
@@ -424,6 +483,22 @@ pub fn run_agent_with_runner(
             for call in &response.tool_calls {
                 if cancel() {
                     return Err(AiError::Cancelled);
+                }
+                if time_exceeded() {
+                    return Err(time_budget_error());
+                }
+                let signature = tool_call_signature(&call.name, &call.arguments);
+                if last_call_signature.as_deref() == Some(signature.as_str()) {
+                    repeat_count += 1;
+                } else {
+                    last_call_signature = Some(signature);
+                    repeat_count = 1;
+                }
+                if repeat_count >= repeat_limit {
+                    return Err(AiError::Budget(format!(
+                        "模型连续 {repeat_count} 次重复调用相同的工具「{}」，已停止以避免死循环",
+                        tool_display_name(&call.name)
+                    )));
                 }
                 let label = tool_display_name(&call.name).to_string();
                 let parsed = call.parsed_arguments();
@@ -469,6 +544,58 @@ pub fn run_agent_with_runner(
     Err(AiError::Protocol(format!(
         "工具调用超过 {max_steps} 步仍未得到最终回答，已停止"
     )))
+}
+
+fn duration_label(ms: u64) -> String {
+    if ms >= 1000 {
+        if ms % 1000 == 0 {
+            format!("{} 秒", ms / 1000)
+        } else {
+            format!("{:.1} 秒", ms as f64 / 1000.0)
+        }
+    } else {
+        format!("{ms} 毫秒")
+    }
+}
+
+/// Deterministic JSON serialisation (object keys sorted) so equivalent tool
+/// arguments hash to the same repeat-guard signature.
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_default(),
+                        canonical_json(&map[key])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn tool_call_signature(name: &str, arguments: &str) -> String {
+    let trimmed = arguments.trim();
+    let normalized = if trimmed.is_empty() {
+        "{}".to_string()
+    } else {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => canonical_json(&value),
+            Err(_) => trimmed.to_string(),
+        }
+    };
+    format!("{name}:{normalized}")
 }
 
 /// Rough token estimate for a text (used only for tests / diagnostics).

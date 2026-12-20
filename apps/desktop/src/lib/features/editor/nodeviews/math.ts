@@ -17,6 +17,7 @@ import {
   openMathEditor,
 } from '../mathEditor';
 import { paintMath } from '../mathRender';
+import { observeNearViewport } from '../lazyVisibility';
 import './Math.css';
 
 type MathKind = 'inline' | 'block';
@@ -30,6 +31,7 @@ function createMathNodeView(
   let current = node;
   let destroyed = false;
   let renderSeq = 0;
+  let near = false;
 
   const displayMode = kind === 'block';
   const dom = document.createElement(displayMode ? 'div' : 'span');
@@ -42,8 +44,25 @@ function createMathNodeView(
   renderHost.className = 'znote-math-render';
   dom.appendChild(renderHost);
 
+  function renderPlaceholder(source: string): void {
+    renderSeq += 1;
+    dom.dataset.mathState = 'lazy';
+    const placeholder = document.createElement(displayMode ? 'div' : 'span');
+    placeholder.className = 'znote-math-placeholder';
+    const text = source.trim();
+    placeholder.textContent = text ? (text.length > 80 ? `${text.slice(0, 80)}…` : text) : '公式';
+    renderHost.replaceChildren(placeholder);
+  }
+
   function renderSource(): void {
     const source = String(current.attrs.source ?? '');
+    if (!near) {
+      // Offscreen: keep a lightweight source placeholder and never load
+      // KaTeX / lay out the formula until the block approaches the viewport.
+      renderPlaceholder(source);
+      return;
+    }
+    dom.dataset.mathState = 'ready';
     const seq = ++renderSeq;
     void paintMath(renderHost, source, displayMode, () => !destroyed && seq === renderSeq);
   }
@@ -98,6 +117,16 @@ function createMathNodeView(
     }
   });
 
+  const visibility = observeNearViewport(
+    dom,
+    () => {
+      if (destroyed) return;
+      near = true;
+      renderSource();
+    },
+    { rootMargin: '900px 0px' },
+  );
+
   sync(current);
 
   return {
@@ -118,6 +147,7 @@ function createMathNodeView(
     destroy(): void {
       destroyed = true;
       renderSeq += 1;
+      visibility.destroy();
       dom.removeEventListener(MATH_OPEN_EVENT, openEditor);
       // Close the popup only when this (now removed) node owned it; a popup
       // belonging to another formula must stay open.

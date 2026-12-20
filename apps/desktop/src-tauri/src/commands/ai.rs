@@ -1065,12 +1065,13 @@ pub fn ai_chat(
                 })
                 .collect();
             let options = AgentOptions {
-                max_steps: 8,
+                max_steps: znotes_core::ai::agent::MAX_AGENT_STEPS,
                 current_note: request.note_context.map(|context| NoteContext {
                     note_id: context.note_id.map(i64::from),
                     title: context.title,
                     markdown: context.markdown,
                 }),
+                ..AgentOptions::default()
             };
             let mut transport = DesktopTransport;
             let provider = config.provider.clone();

@@ -225,9 +225,39 @@ describe('tight selection rects (selectionRectsFor)', () => {
   it('returns nothing for an empty or invalid range', () => {
     expect(selectionRectsFor(null, undefined, 1, 2)).toEqual([]);
   });
+
+  it('does not include unrelated text or inline code when a selection starts at a mark boundary', () => {
+    const codeMark = editorSchema.marks.code.create();
+    const doc = editorSchema.node('doc', null, [
+      editorSchema.node('paragraph', null, [
+        editorSchema.text('before '),
+        editorSchema.text('alpha beta', [codeMark]),
+        editorSchema.text(' after'),
+      ]),
+    ]);
+    const h = mountEditor(doc);
+    const layout = installTightTextLayout(h);
+    // Paragraph content starts at doc pos 1: 'before ' (7), code (10), ' after' (6).
+    // Start exactly at the end of the inline code (boundary resolved to the
+    // paragraph element by ProseMirror) and end 4 chars into the following text.
+    flushSync(() => h.instance.selectRange?.(18, 22));
+    expect(layout.rangesMeasured.length).toBeGreaterThan(0);
+    // Only the 4 selected characters after the code are measured; the text
+    // before it and the whole inline code span are untouched.
+    expect(layout.rangesMeasured.every((text) => text.length <= 4)).toBe(true);
+    const rects = [...h.layer.querySelectorAll<HTMLElement>('.znote-local-selection-rect')];
+    expect(rects).toHaveLength(1);
+    expect(rects[0].style.width).not.toBe('600px');
+  });
 });
 
 describe('local selection overlay in the mounted editor', () => {
+  it('disables native spellchecking on the large-document editing surface', () => {
+    const h = mountEditor(makeDoc('first line of text'));
+    expect(h.surface.spellcheck).toBe(false);
+    expect(h.surface.getAttribute('spellcheck')).toBe('false');
+  });
+
   it('renders tight rects for a non-empty selection and hides them for a collapsed caret', () => {
     const h = mountEditor(makeDoc('first line of text', 'second line of text'));
     installTightTextLayout(h);

@@ -162,7 +162,32 @@ fn chat_request_and_response_follow_the_openai_shape() {
         ..AiConfig::default()
     };
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 11);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "list_folders",
+        "list_notes",
+        "search_notes",
+        "search_note",
+        "get_note_outline",
+        "read_note",
+        "create_note",
+        "update_note",
+        "edit_note",
+        "replace_in_note",
+        "run_javascript",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+    let read_schema = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "read_note")
+        .unwrap();
+    assert!(read_schema["function"]["parameters"]["properties"]["offset"].is_object());
+    assert!(read_schema["function"]["parameters"]["properties"]["limit"].is_object());
     let body = build_chat_body(
         &config,
         &[ChatMessage::system("sys"), ChatMessage::user("hi")],
@@ -172,7 +197,7 @@ fn chat_request_and_response_follow_the_openai_shape() {
     assert_eq!(body["model"], "deepseek-chat");
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"]["include_usage"], true);
-    assert_eq!(body["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 11);
     assert_eq!(body["tool_choice"], "auto");
     assert!((body["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
     assert_eq!(body["messages"][0]["role"], "system");
@@ -328,10 +353,15 @@ fn note_tools_read_search_create_and_update_through_the_vault() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["id"], nested.note_id.unwrap());
 
-    // read_note returns the full Markdown body.
+    // read_note returns numbered lines plus total line count.
     let read = execute_tool(&conn, "read_note", &json!({"note_id": created_id}).to_string());
     assert!(read.ok);
-    assert_eq!(parsed(&read)["markdown"], "第一行");
+    let read_payload = parsed(&read);
+    assert_eq!(read_payload["content"], "   1\t第一行");
+    assert_eq!(read_payload["total_lines"], 1);
+    assert_eq!(read_payload["start_line"], 1);
+    assert_eq!(read_payload["end_line"], 1);
+    assert_eq!(read_payload["truncated"], false);
 
     // update_note append keeps the old body, replace swaps it and renames.
     let before = note::get_note(&conn, created_id).unwrap().node.updated_at;
@@ -342,7 +372,8 @@ fn note_tools_read_search_create_and_update_through_the_vault() {
     );
     assert!(appended.ok && appended.mutated);
     let after_append = execute_tool(&conn, "read_note", &json!({"note_id": created_id}).to_string());
-    assert_eq!(parsed(&after_append)["markdown"], "第一行\n\n第二行");
+    assert_eq!(parsed(&after_append)["content"], "   1\t第一行\n   2\t\n   3\t第二行");
+    assert_eq!(parsed(&after_append)["total_lines"], 3);
     let after = note::get_note(&conn, created_id).unwrap().node.updated_at;
     assert!(after > before, "updated_at advances on AI edits");
 
@@ -355,7 +386,7 @@ fn note_tools_read_search_create_and_update_through_the_vault() {
     let reloaded = note::get_note(&conn, created_id).unwrap();
     assert_eq!(reloaded.node.title, "改名后的纪要");
     let read2 = execute_tool(&conn, "read_note", &json!({"note_id": created_id}).to_string());
-    assert_eq!(parsed(&read2)["markdown"], "全新正文");
+    assert_eq!(parsed(&read2)["content"], "   1\t全新正文");
 
     // The search index sees the new body and drops the replaced one.
     let old_search = execute_tool(&conn, "search_notes", r#"{"query":"第二行"}"#);
@@ -383,6 +414,7 @@ struct MockTransport {
     responses: VecDeque<Result<ChatResponse, AiError>>,
     requests: Vec<Value>,
     models: Vec<ModelInfo>,
+    delay_ms: u64,
 }
 
 impl MockTransport {
@@ -391,6 +423,7 @@ impl MockTransport {
             responses: responses.into(),
             requests: Vec::new(),
             models: Vec::new(),
+            delay_ms: 0,
         }
     }
 }
@@ -405,6 +438,9 @@ impl ChatTransport for MockTransport {
         _is_cancelled: &dyn Fn() -> bool,
     ) -> Result<ChatResponse, AiError> {
         self.requests.push(body.clone());
+        if self.delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+        }
         let response = self
             .responses
             .pop_front()
@@ -494,6 +530,7 @@ fn agent_loop_executes_tools_in_rust_and_feeds_results_back() {
             title: "旧标题".into(),
             markdown: Some("旧内容".into()),
         }),
+        ..Default::default()
     };
     let mut events = Vec::new();
     let outcome = znotes_core::ai::run_agent(
@@ -622,7 +659,7 @@ fn agent_requires_configuration_and_respects_cancel_and_step_limit() {
         &mut looping,
         &config,
         &[ChatMessage::user("hi")],
-        &AgentOptions { max_steps: 2, current_note: None },
+        &AgentOptions { max_steps: 2, current_note: None, ..Default::default() },
         &mut |_| {},
         &|| false,
     )
@@ -833,17 +870,26 @@ fn replace_in_note_replaces_large_notes_without_reading_the_whole_body() {
     let body = format!(
         "# 大文档\n\n开头段落\n\n## 第一节\n\n重复文本 alpha\n\n中间\n\n重复文本 alpha\n\n## 第二节\n\n唯一标记 UNIQUE_TOKEN 在这里\n\n{filler}末尾唯一标记 TAIL_TOKEN"
     );
-    assert!(body.chars().count() > znotes_core::ai::READ_NOTE_CHAR_LIMIT);
+    assert!(body.lines().count() > 10_000);
     let created = note::create_note(&conn, Some(folder.id), "长文", Some(&body)).unwrap();
     let id = created.node.id;
 
-    // read_note truncates and points the model at replace_in_note.
+    // read_note returns only the first slice of a long note and points the
+    // model at ranged reads + edit_note instead of a whole-body rewrite.
     let read = execute_tool(&conn, "read_note", &json!({"note_id": id}).to_string());
     assert!(read.ok);
     let read_payload = parsed(&read);
     assert_eq!(read_payload["truncated"], true);
-    assert!(read_payload["total_chars"].as_u64().unwrap() > 60_000);
-    assert!(read_payload["hint"].as_str().unwrap().contains("replace_in_note"));
+    assert_eq!(read_payload["start_line"], 1);
+    assert_eq!(read_payload["end_line"], znotes_core::ai::READ_NOTE_DEFAULT_LINES);
+    assert_eq!(read_payload["next_offset"], znotes_core::ai::READ_NOTE_DEFAULT_LINES + 1);
+    assert!(read_payload["total_lines"].as_u64().unwrap() > 10_000);
+    assert!(read_payload["content"].as_str().unwrap().starts_with("   1\t# 大文档"));
+    assert_eq!(
+        read_payload["content"].as_str().unwrap().lines().count(),
+        znotes_core::ai::READ_NOTE_DEFAULT_LINES
+    );
+    assert!(read_payload["hint"].as_str().unwrap().contains("edit_note"));
 
     // A unique replacement beyond the truncation boundary works without reading.
     let before = note::get_note(&conn, id).unwrap().node.updated_at;
@@ -999,4 +1045,472 @@ fn agent_runner_executes_frontend_js_tool_and_reports_note_ids() {
     let tool_message = &transport.requests[1]["messages"].as_array().unwrap()[3];
     assert_eq!(tool_message["role"], "tool");
     assert!(tool_message["content"].as_str().unwrap().contains("\"value\":\"1\""));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Codex-style incremental workflow: outline / grep / ranged read / patch      */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn read_note_returns_numbered_line_ranges_with_bounds_and_truncation() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let body = (1..=500)
+        .map(|number| format!("line {number}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let created = note::create_note(&conn, Some(folder.id), "行号", Some(&body)).unwrap();
+    let id = created.node.id;
+    let read = |args: Value| execute_tool(&conn, "read_note", &args.to_string());
+
+    // Default read returns the first 120 numbered lines and reports more.
+    let first = parsed(&read(json!({"note_id": id})));
+    assert_eq!(first["total_lines"], 500);
+    assert_eq!(first["start_line"], 1);
+    assert_eq!(first["end_line"], znotes_core::ai::READ_NOTE_DEFAULT_LINES);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["next_offset"], znotes_core::ai::READ_NOTE_DEFAULT_LINES + 1);
+    let content = first["content"].as_str().unwrap();
+    assert!(content.starts_with("   1\tline 1\n"));
+    assert!(content.ends_with(" 120\tline 120"));
+    assert_eq!(content.lines().count(), znotes_core::ai::READ_NOTE_DEFAULT_LINES);
+
+    // Offset/limit read a middle slice.
+    let middle = parsed(&read(json!({"note_id": id, "offset": 121, "limit": 100})));
+    assert_eq!(middle["start_line"], 121);
+    assert_eq!(middle["end_line"], 220);
+    assert_eq!(middle["truncated"], true);
+    assert!(middle["content"].as_str().unwrap().starts_with(" 121\tline 121"));
+    assert_eq!(middle["content"].as_str().unwrap().lines().count(), 100);
+
+    // The tail slice is not truncated and has no next_offset.
+    let tail = parsed(&read(json!({"note_id": id, "offset": 490, "limit": 50})));
+    assert_eq!(tail["start_line"], 490);
+    assert_eq!(tail["end_line"], 500);
+    assert_eq!(tail["truncated"], false);
+    assert!(tail.get("next_offset").is_none());
+    assert_eq!(tail["content"].as_str().unwrap().lines().count(), 11);
+
+    // Limits above READ_NOTE_MAX_LINES are clamped and reported.
+    let clamped = parsed(&read(json!({"note_id": id, "offset": 1, "limit": 1000})));
+    assert_eq!(clamped["limit"], znotes_core::ai::READ_NOTE_MAX_LINES);
+    assert_eq!(clamped["limit_clamped"], true);
+    assert_eq!(clamped["end_line"], znotes_core::ai::READ_NOTE_MAX_LINES);
+    assert_eq!(clamped["truncated"], true);
+
+    // Out-of-range and invalid bounds return structured errors.
+    let beyond = read(json!({"note_id": id, "offset": 501}));
+    assert!(!beyond.ok);
+    assert_eq!(parsed(&beyond)["total_lines"], 500);
+    assert!(!read(json!({"note_id": id, "offset": 0})).ok);
+    assert!(!read(json!({"note_id": id, "limit": 0})).ok);
+    assert_eq!(znotes_core::ai::tool_display_name("read_note"), "读取笔记范围");
+
+    // An empty note reads cleanly as zero lines.
+    let empty = note::create_note(&conn, Some(folder.id), "空", Some("")).unwrap();
+    let empty_read = parsed(&read(json!({"note_id": empty.node.id})));
+    assert_eq!(empty_read["total_lines"], 0);
+    assert_eq!(empty_read["content"], "");
+    assert_eq!(empty_read["truncated"], false);
+}
+
+#[test]
+fn search_note_supports_literal_and_regex_queries_with_line_context() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let body = "line one Alpha\nline two beta\nline three ALPHA alpha\nline four gamma\n";
+    let created = note::create_note(&conn, Some(folder.id), "搜索", Some(body)).unwrap();
+    let id = created.node.id;
+    let search = |args: Value| execute_tool(&conn, "search_note", &args.to_string());
+
+    // Literal, case-insensitive by default, with context lines.
+    let literal_result = search(json!({"note_id": id, "query": "alpha", "context": 1}));
+    assert!(literal_result.ok, "{}", literal_result.content);
+    let literal = parsed(&literal_result);
+    assert_eq!(literal["match_count"], 3);
+    assert_eq!(literal["returned"], 3);
+    assert_eq!(literal["truncated"], false);
+    let matches = literal["matches"].as_array().unwrap();
+    assert_eq!(matches[0]["line"], 1);
+    assert_eq!(matches[0]["column"], 10);
+    assert_eq!(matches[0]["end_column"], 15);
+    assert!(matches[0]["before"].as_array().unwrap().is_empty());
+    assert_eq!(matches[0]["after"][0], "line two beta");
+    assert_eq!(matches[1]["line"], 3);
+    assert_eq!(matches[1]["column"], 12);
+    assert_eq!(matches[2]["line"], 3);
+    assert_eq!(matches[2]["column"], 18);
+    assert_eq!(matches[2]["before"][0], "line two beta");
+    assert_eq!(matches[2]["after"][0], "line four gamma");
+    assert!(literal_result.summary.contains("3 处匹配"));
+
+    // Case-sensitive narrows to the exact casing.
+    let sensitive = parsed(&search(json!({"note_id": id, "query": "Alpha", "case_sensitive": true})));
+    assert_eq!(sensitive["match_count"], 1);
+    assert_eq!(sensitive["matches"][0]["line"], 1);
+
+    // Regex mode.
+    let regex = parsed(&search(json!({"note_id": id, "query": "line (one|three)", "regex": true})));
+    assert_eq!(regex["match_count"], 2);
+    assert_eq!(regex["matches"][0]["line"], 1);
+    assert_eq!(regex["matches"][1]["line"], 3);
+    let invalid = search(json!({"note_id": id, "query": "(unclosed", "regex": true}));
+    assert!(!invalid.ok);
+    assert!(parsed(&invalid)["error"].as_str().unwrap().contains("正则表达式无效"));
+
+    // No matches, empty query and truncation by limit.
+    let none = parsed(&search(json!({"note_id": id, "query": "missing"})));
+    assert_eq!(none["match_count"], 0);
+    assert!(none["matches"].as_array().unwrap().is_empty());
+    assert!(!search(json!({"note_id": id, "query": ""})).ok);
+    let limited = parsed(&search(json!({"note_id": id, "query": "alpha", "limit": 1})));
+    assert_eq!(limited["match_count"], 3);
+    assert_eq!(limited["returned"], 1);
+    assert_eq!(limited["truncated"], true);
+    assert_eq!(znotes_core::ai::tool_display_name("search_note"), "搜索笔记");
+}
+
+#[test]
+fn get_note_outline_lists_headings_with_line_numbers() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let body = "# 标题一\n\n正文\n\n## 子标题\n\n更多\n\n```md\n# 代码里的标题\n```\n\n# 标题二\n\n结尾";
+    let created = note::create_note(&conn, Some(folder.id), "大纲", Some(body)).unwrap();
+    let id = created.node.id;
+    let outline = parsed(&execute_tool(&conn, "get_note_outline", &json!({"note_id": id}).to_string()));
+    assert_eq!(outline["total_lines"], 15);
+    assert_eq!(outline["heading_count"], 3);
+    let headings = outline["headings"].as_array().unwrap();
+    assert_eq!(headings[0]["level"], 1);
+    assert_eq!(headings[0]["title"], "标题一");
+    assert_eq!(headings[0]["line"], 1);
+    assert_eq!(headings[0]["end_line"], 12);
+    assert_eq!(headings[1]["level"], 2);
+    assert_eq!(headings[1]["title"], "子标题");
+    assert_eq!(headings[1]["line"], 5);
+    assert_eq!(headings[1]["end_line"], 12);
+    assert_eq!(headings[2]["title"], "标题二");
+    assert_eq!(headings[2]["line"], 13);
+    assert_eq!(headings[2]["end_line"], 15);
+
+    let plain = note::create_note(&conn, Some(folder.id), "无标题", Some("只有正文\n第二行")).unwrap();
+    let empty = parsed(&execute_tool(&conn, "get_note_outline", &json!({"note_id": plain.node.id}).to_string()));
+    assert_eq!(empty["heading_count"], 0);
+    assert!(empty["hint"].as_str().unwrap().contains("search_note"));
+    assert_eq!(znotes_core::ai::tool_display_name("get_note_outline"), "查看大纲");
+}
+
+#[test]
+fn edit_note_enforces_unique_match_with_candidates_and_returns_diff() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let body = "# 第一节\n\n相同内容\n\n第一段 target\n\n## 第二节\n\n相同内容\n\n第二段 target\n\n## 第三节\n\n重复 重复\n";
+    let created = note::create_note(&conn, Some(folder.id), "补丁", Some(body)).unwrap();
+    let id = created.node.id;
+    let edit = |args: Value| execute_tool(&conn, "edit_note", &args.to_string());
+    let text = || znotes_core::ai::note_markdown(&conn, id).unwrap();
+
+    // Ambiguous matches: error with candidate line numbers + context.
+    let ambiguous = edit(json!({"note_id": id, "old_string": "相同内容", "new_string": "改后"}));
+    assert!(!ambiguous.ok);
+    let error = parsed(&ambiguous);
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["occurrences"], 2);
+    let matches = error["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["line"], 3);
+    assert_eq!(matches[1]["line"], 9);
+    assert!(matches[0]["snippet"].as_str().unwrap().contains("相同内容"));
+    assert_eq!(matches[0]["before"][0], "");
+    assert_eq!(matches[0]["after"][0], "");
+    assert!(ambiguous.summary.contains("编辑笔记补丁失败"));
+    assert_eq!(text(), body);
+
+    // Zero matches: error with fuzzy candidate lines + heading outline.
+    let missing = edit(json!({"note_id": id, "old_string": "相同内容但不完全一样", "new_string": "x"}));
+    assert!(!missing.ok);
+    let error = parsed(&missing);
+    assert_eq!(error["occurrences"], 0);
+    let candidates = error["candidates"].as_array().unwrap();
+    assert!(!candidates.is_empty());
+    assert_eq!(candidates[0]["line"], 3);
+    assert!(candidates[0]["text"].as_str().unwrap().contains("相同内容"));
+    assert_eq!(candidates[0]["after"][0], "");
+    let headings = error["headings"].as_array().unwrap();
+    assert!(headings.iter().any(|heading| heading["title"] == "第一节" && heading["line"] == 1));
+    assert_eq!(text(), body);
+
+    // Unique match replaces and returns changed lines + diff.
+    let before = note::get_note(&conn, id).unwrap().node.updated_at;
+    let unique = edit(json!({"note_id": id, "old_string": "第一段 target", "new_string": "第一段 已修改"}));
+    assert!(unique.ok, "{}", unique.content);
+    assert!(unique.mutated);
+    let payload = parsed(&unique);
+    assert_eq!(payload["replaced"], 1);
+    assert_eq!(payload["occurrences"], 1);
+    assert_eq!(payload["old_start_line"], 5);
+    assert_eq!(payload["new_start_line"], 5);
+    assert_eq!(payload["changed_lines"][0]["old_line"], 5);
+    assert_eq!(payload["changed_lines"][0]["new_line"], 5);
+    let diff = payload["diff"].as_str().unwrap();
+    assert!(diff.contains("@@ -5,1 +5,1 @@"));
+    assert!(diff.contains("-第一段 target"));
+    assert!(diff.contains("+第一段 已修改"));
+    assert!(diff.contains(" 相同内容"));
+    assert!(payload["after"].as_str().unwrap().contains("第一段 已修改"));
+    let after = note::get_note(&conn, id).unwrap().node.updated_at;
+    assert!(after > before);
+    assert!(unique.summary.contains("编辑笔记《补丁》"));
+    assert!(text().contains("第一段 已修改"));
+
+    // replace_all replaces every match in scope.
+    let all = edit(json!({"note_id": id, "old_string": "重复", "new_string": "改", "replace_all": true}));
+    assert!(all.ok, "{}", all.content);
+    assert_eq!(parsed(&all)["replaced"], 2);
+    assert_eq!(parsed(&all)["occurrences"], 2);
+    assert!(!text().contains("重复"));
+    assert!(text().contains("改 改"));
+
+    // heading scope disambiguates repeated text.
+    let heading = edit(json!({"note_id": id, "old_string": "相同内容", "new_string": "只改第二节", "heading": "第二节"}));
+    assert!(heading.ok, "{}", heading.content);
+    let scoped = text();
+    assert!(scoped.contains("# 第一节\n\n相同内容"));
+    assert!(scoped.contains("## 第二节\n\n只改第二节"));
+
+    // Line range scope (1-based inclusive) selects only that range.
+    let ranged = edit(json!({"note_id": id, "old_string": "相同内容", "new_string": "按行修改", "start_line": 2, "end_line": 4}));
+    assert!(ranged.ok, "{}", ranged.content);
+    assert!(parsed(&ranged)["scope"].as_str().unwrap().contains("第 2–4 行"));
+    assert!(text().contains("按行修改"));
+
+    // Multi-line replacement and deletion.
+    let multiline = edit(json!({"note_id": id, "old_string": "第一段 已修改\n\n## 第二节", "new_string": "合并段落"}));
+    assert!(multiline.ok, "{}", multiline.content);
+    assert!(text().contains("合并段落\n\n只改第二节"));
+    assert!(!text().contains("第一段 已修改"));
+    let deleted = edit(json!({"note_id": id, "old_string": "第二段 target", "new_string": ""}));
+    assert!(deleted.ok, "{}", deleted.content);
+    assert!(!text().contains("第二段 target"));
+    assert!(parsed(&deleted)["diff"].as_str().unwrap().contains("-第二段 target"));
+
+    // Invalid arguments and out-of-range scopes are structured failures.
+    assert!(!edit(json!({"note_id": id, "old_string": "x", "new_string": "x"})).ok);
+    assert!(!edit(json!({"note_id": id, "old_string": "", "new_string": "x"})).ok);
+    let out_of_range = edit(json!({"note_id": id, "old_string": "x", "new_string": "y", "start_line": 999}));
+    assert!(!out_of_range.ok);
+    assert!(parsed(&out_of_range)["total_lines"].as_u64().unwrap() > 0);
+    assert!(!edit(json!({"note_id": id, "old_string": "x", "new_string": "y", "start_line": 3, "end_line": 2})).ok);
+    assert!(!edit(json!({"note_id": id, "old_string": "x", "new_string": "y", "end_line": 2})).ok);
+    assert!(!edit(json!({"note_id": id, "old_string": "x", "new_string": "y", "heading": "第一节", "start_line": 1})).ok);
+    assert!(!edit(json!({"note_id": 999999, "old_string": "x", "new_string": "y"})).ok);
+    assert_eq!(znotes_core::ai::tool_display_name("edit_note"), "编辑笔记补丁");
+}
+
+#[test]
+fn agent_loop_runs_search_outline_read_edit_workflow_and_reports_mutations() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let body = "# 计划\n\n第一项：旧内容\n\n第二项：保留\n";
+    let created = note::create_note(&conn, Some(folder.id), "计划", Some(body)).unwrap();
+    let id = created.node.id;
+    let mut transport = MockTransport::new(vec![
+        Ok(tool_response("c1", "get_note_outline", &json!({"note_id": id}).to_string(), (5, 2))),
+        Ok(tool_response("c2", "search_note", &json!({"note_id": id, "query": "旧内容"}).to_string(), (8, 2))),
+        Ok(tool_response("c3", "read_note", &json!({"note_id": id, "offset": 1, "limit": 3}).to_string(), (10, 2))),
+        Ok(tool_response(
+            "c4",
+            "edit_note",
+            &json!({"note_id": id, "old_string": "第一项：旧内容", "new_string": "第一项：新内容"}).to_string(),
+            (12, 2),
+        )),
+        Ok(tool_response("c5", "read_note", &json!({"note_id": id, "offset": 1, "limit": 3}).to_string(), (14, 2))),
+        Ok(final_response("已更新第一项。", (16, 4))),
+    ]);
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+    let mut events = Vec::new();
+    let outcome = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("把第一项改成新内容")],
+        &AgentOptions::default(),
+        &mut |event| events.push(event),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(outcome.content, "已更新第一项。");
+    assert!(outcome.mutated);
+    assert_eq!(outcome.steps, 6);
+    assert_eq!(outcome.usages.len(), 6);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolFinished { name, mutated: true, note_id: Some(touched), .. }
+            if name == "edit_note" && *touched == id
+    )));
+    // The edit tool result (fed back to the model) carries the diff.
+    let edit_tool_message = &transport.requests[4]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(edit_tool_message["role"], "tool");
+    assert!(edit_tool_message["content"].as_str().unwrap().contains("+第一项：新内容"));
+    let body_after = znotes_core::ai::note_markdown(&conn, id).unwrap();
+    assert!(body_after.contains("第一项：新内容"));
+    assert!(body_after.contains("第二项：保留"));
+}
+
+#[test]
+fn agent_loop_completes_more_than_eight_tool_rounds() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let created = note::create_note(&conn, Some(folder.id), "多步", Some("a\nb\nc")).unwrap();
+    let mut responses: Vec<Result<ChatResponse, AiError>> = Vec::new();
+    for index in 1..=12u64 {
+        responses.push(Ok(tool_response(
+            &format!("call_{index}"),
+            "read_note",
+            &json!({"note_id": created.node.id, "offset": 1, "limit": index}).to_string(),
+            (2, 1),
+        )));
+    }
+    responses.push(Ok(final_response("多步完成。", (3, 2))));
+    let mut transport = MockTransport::new(responses);
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+    let mut events = Vec::new();
+    let outcome = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("多读几次")],
+        &AgentOptions::default(),
+        &mut |event| events.push(event),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(outcome.content, "多步完成。");
+    assert_eq!(outcome.steps, 13);
+    assert_eq!(outcome.usages.len(), 13);
+    assert_eq!(transport.requests.len(), 13);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::ToolFinished { ok: true, .. }))
+            .count(),
+        12
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Usage { .. }))
+            .count(),
+        13
+    );
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::Done { .. })));
+    assert_eq!(znotes_core::ai::agent::MAX_AGENT_STEPS, 64);
+}
+
+#[test]
+fn agent_loop_stops_on_repeated_identical_tool_calls() {
+    let (_dir, _db, conn) = temp_db();
+    let responses = (0..6)
+        .map(|index| Ok(tool_response(&format!("c{index}"), "list_folders", "{}", (1, 1))))
+        .collect();
+    let mut transport = MockTransport::new(responses);
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("loop")],
+        &AgentOptions::default(),
+        &mut |_| {},
+        &|| false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, AiError::Budget(ref message) if message.contains("重复调用") && message.contains("查看文件夹")),
+        "unexpected: {error:?}"
+    );
+    assert_eq!(
+        transport.requests.len(),
+        znotes_core::ai::agent::MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS
+    );
+}
+
+#[test]
+fn agent_loop_enforces_token_and_time_budgets() {
+    let (_dir, _db, conn) = temp_db();
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+
+    // Token budget: 20 + 20 exceeds the 25-token budget on the second call.
+    let mut transport = MockTransport::new(vec![
+        Ok(tool_response("c1", "list_folders", "{}", (10, 10))),
+        Ok(final_response("ok", (10, 10))),
+    ]);
+    let options = AgentOptions { max_total_tokens: 25, ..Default::default() };
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("hi")],
+        &options,
+        &mut |_| {},
+        &|| false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, AiError::Budget(ref message) if message.contains("tokens")),
+        "unexpected: {error:?}"
+    );
+    assert_eq!(transport.requests.len(), 2);
+
+    // Time budget: the transport takes longer than the allowed wall clock.
+    let mut slow = MockTransport::new(vec![Ok(final_response("late", (1, 1)))]);
+    slow.delay_ms = 15;
+    let options = AgentOptions { max_duration_ms: 1, ..Default::default() };
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut slow,
+        &config,
+        &[ChatMessage::user("hi")],
+        &options,
+        &mut |_| {},
+        &|| false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, AiError::Budget(ref message) if message.contains("时间上限")),
+        "unexpected: {error:?}"
+    );
+}
+
+#[test]
+fn agent_loop_cancels_mid_tool_loop() {
+    let (_dir, _db, conn) = temp_db();
+    let mut transport = MockTransport::new(vec![
+        Ok(tool_response("c1", "list_folders", "{}", (1, 1))),
+        Ok(final_response("never", (1, 1))),
+    ]);
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+    let cancelled = std::cell::Cell::new(false);
+    let mut events = Vec::new();
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("stop")],
+        &AgentOptions::default(),
+        &mut |event| {
+            if matches!(event, AgentEvent::ToolFinished { .. }) {
+                cancelled.set(true);
+            }
+            events.push(event);
+        },
+        &|| cancelled.get(),
+    )
+    .unwrap_err();
+    assert_eq!(error, AiError::Cancelled);
+    assert_eq!(transport.requests.len(), 1);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::ToolFinished { name, .. } if name == "list_folders")));
+    assert!(!events.iter().any(|event| matches!(event, AgentEvent::Done { .. })));
 }

@@ -31,6 +31,7 @@ import type { EditorView, NodeView } from 'prosemirror-view';
 
 import { parseWidthRef, withWidthRef } from '../md/attachment-markdown';
 import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
+import { observeNearViewport } from '../lazyVisibility';
 import {
   attachWidthResizer,
   DEFAULT_MAX_WIDTH,
@@ -60,12 +61,15 @@ export function createImageNodeView(
   let src: string | null = null;
   let altText = '';
   let state: 'ok' | 'missing' | 'error' = 'missing';
+  let near = false;
 
   const dom = document.createElement('span');
   dom.className = 'znote-image';
 
   const img = document.createElement('img');
   img.className = 'znote-image-el';
+  img.loading = 'lazy';
+  img.decoding = 'async';
 
   const missing = document.createElement('span');
   missing.className = 'znote-image-missing';
@@ -91,6 +95,18 @@ export function createImageNodeView(
   dom.append(img, missing, fallback, resizeHandle);
 
   const storedSrc = (): string => String(current.attrs.src ?? '');
+
+  /** Only assign `src` (and start downloading) once the image is near the viewport. */
+  const syncImageSrc = (): void => {
+    if (src === null || state !== 'ok') return;
+    if (near) {
+      if (img.getAttribute('src') !== src) img.src = src;
+      img.dataset.lazy = 'false';
+    } else {
+      if (img.hasAttribute('src')) img.removeAttribute('src');
+      img.dataset.lazy = 'true';
+    }
+  };
 
   /** Apply a width to the rendered image only (never the stored attribute). */
   const applyWidth = (width: number | null): void => {
@@ -238,8 +254,8 @@ export function createImageNodeView(
       return;
     }
 
-    img.src = nextSrc;
     setState('ok');
+    syncImageSrc();
   };
 
   img.addEventListener('error', () => {
@@ -248,6 +264,17 @@ export function createImageNodeView(
     // compact card and the open action.
     showFallback();
   });
+
+  let destroyedNodeView = false;
+  const visibility = observeNearViewport(
+    dom,
+    () => {
+      if (destroyedNodeView || near) return;
+      near = true;
+      syncImageSrc();
+    },
+    { rootMargin: '900px 0px' },
+  );
 
   render(current);
 
@@ -278,6 +305,8 @@ export function createImageNodeView(
       );
     },
     destroy(): void {
+      destroyedNodeView = true;
+      visibility.destroy();
       disposeResizer();
       fallbackAction?.remove();
     },

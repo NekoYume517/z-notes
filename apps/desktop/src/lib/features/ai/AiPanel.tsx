@@ -51,9 +51,12 @@ const TOOL_ICONS: Record<string, IconName> = {
   list_folders: 'folder',
   list_notes: 'file',
   search_notes: 'search',
+  search_note: 'search',
+  get_note_outline: 'tree',
   read_note: 'file',
   create_note: 'file-add',
   update_note: 'replace',
+  edit_note: 'replace',
   replace_in_note: 'replace',
   run_javascript: 'codeblock',
 };

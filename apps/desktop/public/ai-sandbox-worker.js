@@ -96,8 +96,13 @@
       }
       return hostCall('notes', 'search_notes', args);
     },
-    read: function (target) {
-      return hostCall('notes', 'read_note', targetArgs(target));
+    read: function (target, opts) {
+      var args = targetArgs(target);
+      if (opts && typeof opts === 'object') {
+        if (opts.offset != null) args.offset = opts.offset;
+        if (opts.limit != null) args.limit = opts.limit;
+      }
+      return hostCall('notes', 'read_note', args);
     },
     replace: function (target, oldText, newText, opts) {
       var args = Object.assign(targetArgs(target), {

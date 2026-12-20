@@ -14,7 +14,7 @@
  */
 import type { Node as PMNode } from 'prosemirror-model';
 import { Plugin, PluginKey } from 'prosemirror-state';
-import { Decoration, DecorationSet } from 'prosemirror-view';
+import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
 import hljs from 'highlight.js/lib/common';
 
 import {
@@ -34,6 +34,60 @@ export interface CodeTokenRange {
 
 const CACHE_LIMIT = 240;
 const rangeCache = new Map<string, readonly CodeTokenRange[]>();
+
+/**
+ * Viewport-gated highlighting (real browsers only).
+ *
+ * With `content-visibility: auto` top-level blocks far outside the viewport
+ * are not laid out; running highlight.js for their code blocks is wasted work.
+ * When gating is enabled, `nearCodePositions` holds the start positions of
+ * code blocks currently within (or once within) the near-viewport band and
+ * only those are highlighted. Positions are mapped through document changes
+ * and refreshed when a new block enters the band. In jsdom (no
+ * IntersectionObserver) gating stays off and every block is highlighted,
+ * preserving the synchronous test behaviour.
+ */
+let lazyGating = false;
+let nearCodePositions = new Set<number>();
+const pendingViews = new Set<EditorView>();
+
+export function setCodeHighlightLazyGating(active: boolean): void {
+  lazyGating = active;
+  if (!active) nearCodePositions = new Set();
+}
+
+export function isCodeHighlightLazyGatingEnabled(): boolean {
+  return lazyGating;
+}
+
+function scheduleRefresh(view: EditorView): void {
+  if (!view || pendingViews.has(view)) return;
+  pendingViews.add(view);
+  const flush = () => {
+    pendingViews.delete(view);
+    try {
+      view.dispatch(
+        view.state.tr
+          .setMeta(codeHighlightKey, true)
+          .setMeta('addToHistory', false),
+      );
+    } catch {
+      // View destroyed before the refresh ran.
+    }
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(flush);
+  else Promise.resolve().then(flush);
+}
+
+/** A code block at `pos` came within the near-viewport band. */
+export function markCodeBlockNear(pos: number, view: EditorView | null | undefined): void {
+  if (!lazyGating) return;
+  if (typeof pos !== 'number' || !Number.isFinite(pos) || pos < 0) return;
+  const start = Math.trunc(pos);
+  if (nearCodePositions.has(start)) return;
+  nearCodePositions.add(start);
+  if (view) scheduleRefresh(view);
+}
 
 /** Drop memoized highlight results (used by tests / language changes). */
 export function clearCodeHighlightCache(): void {
@@ -109,6 +163,10 @@ function buildDecorations(doc: PMNode): DecorationSet {
   const decorations: Decoration[] = [];
   doc.descendants((node, pos) => {
     if (node.type.name !== 'code_block') return true;
+    if (lazyGating && !nearCodePositions.has(pos)) {
+      // Offscreen code block: skip highlight.js until it approaches the viewport.
+      return false;
+    }
     const language = languageFromParams(node.attrs.params);
     const code = node.textContent;
     const ranges = highlightCodeRanges(code, language);
@@ -139,6 +197,15 @@ export const codeHighlightPlugin = new Plugin<DecorationSet>({
       return buildDecorations(state.doc);
     },
     apply(tr, previous) {
+      if (lazyGating && tr.docChanged) {
+        const mapped = new Set<number>();
+        for (const pos of nearCodePositions) {
+          const next = tr.mapping.map(pos, 1);
+          if (typeof next === 'number' && Number.isFinite(next) && next >= 0) mapped.add(next);
+        }
+        nearCodePositions = mapped;
+      }
+      if (tr.getMeta(codeHighlightKey)) return buildDecorations(tr.doc);
       if (!tr.docChanged) return previous;
       return buildDecorations(tr.doc);
     },

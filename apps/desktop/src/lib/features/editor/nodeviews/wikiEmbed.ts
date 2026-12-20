@@ -21,6 +21,7 @@ import { ICONS, type IconName } from '../../../design/icon/icons';
 import { cardMeta } from '../attachment';
 import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
 import type { WikiEmbedResolution } from '../wikiEmbed';
+import { observeNearViewport } from '../lazyVisibility';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -71,6 +72,7 @@ export function createWikiEmbedNodeView(
   let destroyed = false;
   let seq = 0;
   let resolved: WikiEmbedResolution | null = null;
+  let near = false;
 
   const dom = document.createElement('span');
   dom.className = 'znote-wiki-embed';
@@ -249,7 +251,9 @@ export function createWikiEmbedNodeView(
   }
 
   function refresh(): void {
-    if (destroyed || !resolved) return;
+    // Only embeds that have actually been mounted near the viewport refresh
+    // on focus / save / visibility events; offscreen cards stay untouched.
+    if (destroyed || !resolved || !near) return;
     void resolve(false);
   }
 
@@ -285,7 +289,16 @@ export function createWikiEmbedNodeView(
     document.addEventListener('visibilitychange', onVisibility);
   }
 
-  void resolve(true);
+  renderLoading();
+  const visibility = observeNearViewport(
+    dom,
+    () => {
+      if (destroyed || near) return;
+      near = true;
+      if (!resolved) void resolve(true);
+    },
+    { rootMargin: '900px 0px' },
+  );
 
   return {
     dom,
@@ -296,7 +309,11 @@ export function createWikiEmbedNodeView(
       if (rawOf() !== before) {
         dom.setAttribute('data-wiki-embed', rawOf());
         resolved = null;
-        void resolve(true);
+        if (near) {
+          void resolve(true);
+        } else {
+          renderLoading();
+        }
       }
       return true;
     },
@@ -309,6 +326,7 @@ export function createWikiEmbedNodeView(
     destroy(): void {
       destroyed = true;
       seq += 1;
+      visibility.destroy();
       dom.removeEventListener('click', onClick);
       dom.removeEventListener('keydown', onKeyDown);
       if (typeof window !== 'undefined') {

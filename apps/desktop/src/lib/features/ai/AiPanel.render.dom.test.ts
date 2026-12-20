@@ -179,4 +179,68 @@ describe('AiPanel rendered replies and tool cards', () => {
     expect(jsCard.textContent).toContain('返回 2');
     expect(jsCard.querySelector('.ai-tool-icon svg')).not.toBeNull();
   });
+
+  it('renders incremental-workflow tool cards (outline, grep, ranged read, patch)', async () => {
+    const { api, emit } = fakeApi();
+    const target = mountPanel(api);
+    await vi.waitFor(() => expect(api.getPreferences).toHaveBeenCalled());
+    const textarea = target.querySelector('textarea') as HTMLTextAreaElement;
+    setTextarea(textarea, '改一下长文');
+    pressEnter(textarea);
+    await vi.waitFor(() => expect(api.chat).toHaveBeenCalled());
+
+    // Outline tool.
+    emit({ kind: 'tool_started', call_id: 'n1', name: 'get_note_outline', label: '查看大纲', arguments: { note_id: 8 } });
+    emit({
+      kind: 'tool_finished', call_id: 'n1', name: 'get_note_outline', ok: true,
+      summary: '查看笔记《长文》大纲（4 个标题，共 300 行）', mutated: false,
+    });
+    const outlineCard = target.querySelector('[data-tool="get_note_outline"]') as HTMLElement;
+    expect(outlineCard.dataset.status).toBe('done');
+    expect(outlineCard.textContent).toContain('查看大纲');
+    expect(outlineCard.textContent).toContain('共 300 行');
+    expect(outlineCard.querySelector('.ai-tool-icon svg')).not.toBeNull();
+
+    // In-note grep tool.
+    emit({ kind: 'tool_started', call_id: 'n2', name: 'search_note', label: '搜索笔记', arguments: { note_id: 8, query: '目标' } });
+    emit({
+      kind: 'tool_finished', call_id: 'n2', name: 'search_note', ok: true,
+      summary: '搜索笔记《长文》「目标」：2 处匹配', mutated: false,
+    });
+    const searchCard = target.querySelector('[data-tool="search_note"]') as HTMLElement;
+    expect(searchCard.dataset.status).toBe('done');
+    expect(searchCard.textContent).toContain('搜索笔记');
+    expect(searchCard.textContent).toContain('2 处匹配');
+    expect(searchCard.querySelector('.ai-tool-icon svg')).not.toBeNull();
+
+    // Ranged read tool keeps the range in its summary.
+    emit({
+      kind: 'tool_started', call_id: 'n3', name: 'read_note', label: '读取笔记范围',
+      arguments: { note_id: 8, offset: 121, limit: 120 },
+    });
+    emit({
+      kind: 'tool_finished', call_id: 'n3', name: 'read_note', ok: true,
+      summary: '读取笔记《长文》（第 121–240 行，共 300 行）', mutated: false,
+    });
+    const readCard = target.querySelector('[data-tool="read_note"]') as HTMLElement;
+    expect(readCard.dataset.status).toBe('done');
+    expect(readCard.textContent).toContain('读取笔记范围');
+    expect(readCard.textContent).toContain('第 121–240 行');
+
+    // Patch tool shows the mutated badge and diff summary.
+    emit({
+      kind: 'tool_started', call_id: 'n4', name: 'edit_note', label: '编辑笔记补丁',
+      arguments: { note_id: 8, old_string: '旧', new_string: '新' },
+    });
+    emit({
+      kind: 'tool_finished', call_id: 'n4', name: 'edit_note', ok: true,
+      summary: '编辑笔记《长文》（第 130 行，替换 1 处）', mutated: true, note_id: 8,
+    });
+    const editCard = target.querySelector('[data-tool="edit_note"]') as HTMLElement;
+    expect(editCard.dataset.status).toBe('done');
+    expect(editCard.textContent).toContain('编辑笔记补丁');
+    expect(editCard.textContent).toContain('第 130 行');
+    expect(editCard.querySelector('.ai-tool-badge')?.textContent).toContain('已修改笔记');
+    expect(editCard.querySelector('.ai-tool-icon svg')).not.toBeNull();
+  });
 });

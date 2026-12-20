@@ -735,7 +735,10 @@ export function createBlockHandleController(
     else if (!overHandle) scheduleHide();
   }
 
-  function onScroll(): void {
+  let scrollFrame: number | null = null;
+
+  function processScroll(): void {
+    scrollFrame = null;
     if (drag) {
       if (lastPointer) updateDropTarget(lastPointer.y);
       return;
@@ -745,6 +748,17 @@ export function createBlockHandleController(
       const rect = blockRect(view, hovering.pos);
       if (rect) showHover(hovering, rect);
     }
+  }
+
+  function onScroll(): void {
+    if (typeof requestAnimationFrame !== 'function') {
+      processScroll();
+      return;
+    }
+    // High-frequency scrollbar drags fire many scroll events per frame;
+    // coalesce geometry work into one layout read per animation frame.
+    if (scrollFrame !== null) return;
+    scrollFrame = requestAnimationFrame(processScroll);
   }
 
   function onResize(): void {
@@ -774,6 +788,10 @@ export function createBlockHandleController(
     reposition,
     destroy() {
       destroyFlag = true;
+      if (scrollFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollFrame);
+      }
+      scrollFrame = null;
       clearHideTimer();
       if (drag?.dragging) {
         try {

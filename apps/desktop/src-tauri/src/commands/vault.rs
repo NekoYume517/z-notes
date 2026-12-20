@@ -183,6 +183,12 @@ pub fn open_vault(
     let cleanup_db = paths.db_path.to_string_lossy().into_owned();
     state.set_vault(paths);
 
+    // Load this vault's device-local MCP config and start the loopback MCP
+    // server when it is enabled (disabled by default). A bind failure is
+    // recorded in the runtime and surfaced on the settings page; it never
+    // blocks opening the vault.
+    super::mcp::on_vault_opened(&app, state.inner());
+
     // N44: now that the real index database is known, schedule the 30-day
     // trash retention sweep. It runs on a background thread and only logs
     // failures, so a slow or broken sweep never blocks opening the vault.
