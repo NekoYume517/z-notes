@@ -1,6 +1,8 @@
 /* Right-hand AI assistant column: a docked, normal flex column at the far
    right of the workspace (the workspace stage shrinks beside it, and the shared
-   Splitter on its left edge resizes it; width is set inline from LayoutStore). */
+   Splitter on its left edge resizes it; width is set inline from LayoutStore).
+   Opening/closing animates width + opacity (and slides the inner panel in from
+   the right); the closed column stays mounted at width 0 so state survives. */
 .ai-sheet {
   display: flex;
   flex: 0 0 auto;
@@ -11,11 +13,74 @@
   flex-direction: column;
   overflow: hidden;
   border-left: var(--border-width) solid var(--color-border);
+  border-left-width: 0;
   background: var(--color-surface);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    width 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-left-width 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    visibility 0s linear 200ms;
 }
 
-.ai-sheet:not(.open) {
-  display: none;
+.ai-sheet.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  border-left-width: var(--border-width);
+  transition:
+    width 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-left-width 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    visibility 0s;
+}
+
+/* Width dragging must track the pointer 1:1, never lag behind a transition. */
+.ai-sheet.dragging {
+  transition: none;
+}
+
+.ai-sheet .ai-panel,
+.ai-sheet .ai-sheet-loading {
+  opacity: 0;
+  transform: translateX(18px);
+  transition:
+    transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.ai-sheet.open .ai-panel,
+.ai-sheet.open .ai-sheet-loading {
+  opacity: 1;
+  transform: none;
+  transition:
+    transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* The divider travels with the column: 0 → 6px on open, back to 0 then
+   unmounted after the close animation. Inert while not fully open so it
+   cannot be focused or dragged mid-transition. */
+.workspace-main > .splitter.ai-splitter {
+  flex: 0 0 auto;
+  width: 0;
+  min-width: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    width 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.workspace-main > .splitter.ai-splitter.open {
+  width: 6px;
+  opacity: 1;
+  pointer-events: auto;
+  transition:
+    width 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .ai-sheet-loading {
@@ -1579,6 +1644,17 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .ai-sheet,
+  .ai-sheet.open,
+  .ai-sheet.dragging,
+  .ai-sheet .ai-panel,
+  .ai-sheet .ai-sheet-loading,
+  .ai-sheet.open .ai-panel,
+  .ai-sheet.open .ai-sheet-loading,
+  .workspace-main > .splitter.ai-splitter,
+  .workspace-main > .splitter.ai-splitter.open {
+    transition: none;
+  }
   .ai-panel-icon-button,
   .ai-jump-bottom,
   .ai-suggestions button,

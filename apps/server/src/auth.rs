@@ -235,7 +235,7 @@ pub(crate) fn client_key(headers: &HeaderMap, peer: Option<IpAddr>, trust_forwar
 // Password hashing
 // ---------------------------------------------------------------------------
 
-fn hash_password(password: &str) -> Result<String, AuthError> {
+pub(crate) fn hash_password(password: &str) -> Result<String, AuthError> {
     let mut salt_bytes = [0u8; 16];
     getrandom::fill(&mut salt_bytes).map_err(|e| AuthError::Random(e.to_string()))?;
     let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| AuthError::Hash(e.to_string()))?;
@@ -264,7 +264,7 @@ fn dummy_verify(password: &str) {
     let _ = verify_password(password, hash);
 }
 
-fn validate_password(password: &str) -> Result<(), String> {
+pub(crate) fn validate_password(password: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD_LEN {
         return Err(format!(
             "password must be at least {MIN_PASSWORD_LEN} characters"
@@ -284,7 +284,7 @@ fn validate_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_email(raw: &str) -> Option<String> {
+pub(crate) fn normalize_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
     if email.is_empty() || email.len() > 254 || email.contains(char::is_whitespace) {
         return None;
@@ -374,6 +374,12 @@ fn issue_tokens(store: &Store, session_id: &str, now: i64) -> Result<IssuedToken
 pub struct RegisterRequest {
     pub email: String,
     pub password: String,
+    /// Required when the server's registration mode is `invite`.
+    #[serde(default)]
+    pub invite_code: Option<String>,
+    /// Required when the server's registration mode is `email_code`.
+    #[serde(default)]
+    pub email_code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -396,6 +402,21 @@ pub struct RefreshRequest {
 pub struct UserView {
     pub user_id: String,
     pub email: String,
+    /// `"admin"` or `"user"`.
+    pub role: String,
+    /// Convenience flag for clients deciding whether to show the admin entry.
+    pub is_admin: bool,
+}
+
+impl UserView {
+    pub fn from_record(user: &UserRecord) -> Self {
+        Self {
+            user_id: user.user_id.clone(),
+            email: user.email.clone(),
+            role: user.role.clone(),
+            is_admin: user.is_admin(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -406,17 +427,30 @@ pub struct TokenResponse {
     pub expires_in: i64,
     pub user_id: String,
     pub device_id: String,
+    /// `"admin"` or `"user"`.
+    pub role: String,
+    /// True for管理员 accounts; the browser shows the `/admin` entry based on
+    /// this (admins are otherwise ordinary users).
+    pub is_admin: bool,
+    pub email: String,
 }
 
 impl TokenResponse {
-    fn new(tokens: IssuedTokens, user_id: String, device_id: String) -> Self {
+    pub(crate) fn new(
+        tokens: IssuedTokens,
+        user: &UserRecord,
+        device_id: String,
+    ) -> Self {
         Self {
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
             token_type: "Bearer",
             expires_in: ACCESS_TTL_SECS,
-            user_id,
+            user_id: user.user_id.clone(),
             device_id,
+            role: user.role.clone(),
+            is_admin: user.is_admin(),
+            email: user.email.clone(),
         }
     }
 }
@@ -427,6 +461,16 @@ pub struct AuthContext {
     pub user_id: String,
     pub session_id: String,
     pub device_id: String,
+    /// `"admin"` or `"user"` (loaded from the account row on every request so
+    /// role changes take effect immediately).
+    pub role: String,
+    pub is_admin: bool,
+}
+
+impl AuthContext {
+    pub fn is_admin(&self) -> bool {
+        self.is_admin
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -553,11 +597,31 @@ pub fn authenticate_token(state: &AppState, raw: &str) -> Result<AuthContext, Ap
             "the session has been revoked",
         ));
     }
+    let user = state
+        .store
+        .get_user_by_id(&session.user_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(invalid_token)?;
+    if user.disabled {
+        return Err(account_disabled_error());
+    }
+    let is_admin = user.is_admin();
     Ok(AuthContext {
         user_id: session.user_id,
         session_id: session.session_id,
         device_id: session.device_id,
+        role: user.role,
+        is_admin,
     })
+}
+
+/// Uniform error for a disabled account (login, refresh and live tokens).
+pub(crate) fn account_disabled_error() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "account_disabled",
+        "该账号已被管理员禁用，请联系管理员",
+    )
 }
 
 /// Scope resolved for an account WebSocket connection (see
@@ -658,6 +722,15 @@ pub fn authenticate_ws_token(
             "the session has been revoked",
         ));
     }
+    if let Some(user) = state
+        .store
+        .get_user_by_id(&session.user_id)
+        .map_err(ApiError::from)?
+    {
+        if user.disabled {
+            return Err(account_disabled_error());
+        }
+    }
     let doc = requested_doc
         .filter(|value| crate::valid_doc_id(value))
         .ok_or_else(|| {
@@ -698,6 +771,50 @@ pub async fn register(
     if let Err(message) = validate_password(&req.password) {
         return ApiError::bad_request("weak_password", message).into_response();
     }
+    let now = now_unix();
+    let mode = crate::admin::registration_mode(&state.store);
+    match state.store.get_user_by_email(&email) {
+        Ok(Some(_)) => return email_taken_response(),
+        Ok(None) => {}
+        Err(err) => return ApiError::from(err).into_response(),
+    }
+    let invite_code = req
+        .invite_code
+        .as_deref()
+        .map(|value| value.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let invite_code = invite_code.as_str();
+    let email_code = req.email_code.as_deref().map(str::trim).unwrap_or("");
+    match mode.as_str() {
+        "invite" => {
+            if invite_code.is_empty() {
+                return ApiError::bad_request(
+                    "invite_required",
+                    "当前仅支持邀请码注册，请填写邀请码",
+                )
+                .into_response();
+            }
+            if !crate::admin::invite_is_usable(&state.store, invite_code, now) {
+                return invalid_invite_response();
+            }
+        }
+        "email_code" => {
+            if email_code.is_empty() {
+                return ApiError::bad_request(
+                    "email_code_required",
+                    "当前注册需要邮箱验证码，请先获取邮箱验证码",
+                )
+                .into_response();
+            }
+            if let Err(problem) =
+                crate::admin::consume_email_code(&state.store, &email, email_code, now)
+            {
+                return ApiError::bad_request("invalid_email_code", problem.message())
+                    .into_response();
+            }
+        }
+        _ => {}
+    }
     let password_hash = match hash_password(&req.password) {
         Ok(hash) => hash,
         Err(err) => return ApiError::from(err).into_response(),
@@ -706,26 +823,41 @@ pub async fn register(
         Ok(id) => id,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    match state
-        .store
-        .create_user(&user_id, &email, &password_hash, now_unix())
-    {
-        Ok(user) => (
-            StatusCode::CREATED,
-            Json(UserView {
-                user_id: user.user_id,
-                email: user.email,
-            }),
-        )
-            .into_response(),
-        Err(StoreError::Conflict(_)) => ApiError::new(
-            StatusCode::CONFLICT,
-            "email_taken",
-            "an account with that email already exists",
-        )
-        .into_response(),
+    match state.store.create_user(&user_id, &email, &password_hash, now) {
+        Ok(user) => {
+            if mode == "invite" {
+                let consumed = crate::admin::consume_invite(&state.store, invite_code, now)
+                    .unwrap_or(false);
+                if !consumed {
+                    let _ = crate::admin::delete_user_row(&state.store, &user.user_id);
+                    return invalid_invite_response();
+                }
+            }
+            crate::metrics::record_activity(
+                &state.store,
+                "register",
+                "",
+                Some(&user.user_id),
+                "新用户注册",
+            );
+            (StatusCode::CREATED, Json(UserView::from_record(&user))).into_response()
+        }
+        Err(StoreError::Conflict(_)) => email_taken_response(),
         Err(err) => ApiError::from(err).into_response(),
     }
+}
+
+fn email_taken_response() -> Response {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "email_taken",
+        "an account with that email already exists",
+    )
+    .into_response()
+}
+
+fn invalid_invite_response() -> Response {
+    ApiError::bad_request("invalid_invite", "邀请码无效、已过期或已用完").into_response()
 }
 
 /// `POST /api/auth/login`.
@@ -749,6 +881,13 @@ pub async fn login(
         // Uniform response: do not distinguish a malformed email from a
         // nonexistent account, and still pay the verify cost.
         dummy_verify(&req.password);
+        crate::metrics::record_activity(
+            &state.store,
+            "login_failed",
+            req.email.trim(),
+            None,
+            "邮箱格式无效",
+        );
         return invalid_credentials().into_response();
     };
     let user: Option<UserRecord> = match state.store.get_user_by_email(&email) {
@@ -763,10 +902,34 @@ pub async fn login(
         }
     };
     let Some(user) = user else {
+        crate::metrics::record_activity(
+            &state.store,
+            "login_failed",
+            &email,
+            None,
+            "邮箱或密码错误",
+        );
         return invalid_credentials().into_response();
     };
     if !password_ok {
+        crate::metrics::record_activity(
+            &state.store,
+            "login_failed",
+            &email,
+            Some(&user.user_id),
+            "密码错误",
+        );
         return invalid_credentials().into_response();
+    }
+    if user.disabled {
+        crate::metrics::record_activity(
+            &state.store,
+            "login_failed",
+            &email,
+            Some(&user.user_id),
+            "账号已被禁用",
+        );
+        return account_disabled_error().into_response();
     }
 
     let now = now_unix();
@@ -794,13 +957,32 @@ pub async fn login(
         ip_digest.as_deref(),
         now,
     ) {
-        Ok((tokens, device)) => (
-            StatusCode::OK,
-            Json(TokenResponse::new(tokens, user.user_id, device.device_id)),
-        )
-            .into_response(),
+        Ok((tokens, device)) => {
+            touch_user_last_active(&state.store, &user.user_id, now);
+            crate::metrics::record_activity(
+                &state.store,
+                "login",
+                &user.email,
+                Some(&user.user_id),
+                &format!("{name} · {platform}"),
+            );
+            (
+                StatusCode::OK,
+                Json(TokenResponse::new(tokens, &user, device.device_id)),
+            )
+                .into_response()
+        }
         Err(err) => err.into_response(),
     }
+}
+
+/// Update `users.last_active_at` (best effort).
+pub(crate) fn touch_user_last_active(store: &Store, user_id: &str, now: i64) {
+    let conn = store.conn();
+    let _ = conn.execute(
+        "UPDATE users SET last_active_at = MAX(last_active_at, ?2) WHERE user_id = ?1",
+        rusqlite::params![user_id, now],
+    );
 }
 
 /// `POST /api/auth/refresh`.
@@ -827,6 +1009,14 @@ pub async fn refresh(
     };
     match outcome {
         RefreshOutcome::Valid { session, .. } => {
+            let user = match state.store.get_user_by_id(&session.user_id) {
+                Ok(Some(user)) => user,
+                Ok(None) => return invalid_credentials().into_response(),
+                Err(err) => return ApiError::from(err).into_response(),
+            };
+            if user.disabled {
+                return account_disabled_error().into_response();
+            }
             let ip_digest = client_ip_string(&headers, peer, state.trust_forwarded_headers)
                 .and_then(|ip| state.store.ip_digest(&ip).ok());
             let _ = state.store.touch_device(
@@ -835,14 +1025,11 @@ pub async fn refresh(
                 ip_digest.as_deref(),
                 now,
             );
+            touch_user_last_active(&state.store, &session.user_id, now);
             match issue_tokens(&state.store, &session.session_id, now) {
                 Ok(tokens) => (
                     StatusCode::OK,
-                    Json(TokenResponse::new(
-                        tokens,
-                        session.user_id,
-                        session.device_id,
-                    )),
+                    Json(TokenResponse::new(tokens, &user, session.device_id)),
                 )
                     .into_response(),
                 Err(err) => ApiError::from(err).into_response(),

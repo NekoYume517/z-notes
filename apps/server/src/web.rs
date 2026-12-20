@@ -359,12 +359,20 @@ async fn dispatch(
         })),
         "app_info" => Ok(json!({ "version": "web-0.1.0", "build_time": null })),
         "account_info" => {
-            let email = state
+            let user = state
                 .store
                 .get_user_by_id(user_id)
                 .ok()
-                .flatten()
-                .map(|user| user.email);
+                .flatten();
+            let email = user.as_ref().map(|user| user.email.clone());
+            let role = user
+                .as_ref()
+                .map(|user| user.role.clone())
+                .unwrap_or_else(|| context.role.clone());
+            let is_admin = user
+                .as_ref()
+                .map(|user| user.is_admin())
+                .unwrap_or(context.is_admin);
             let device = state
                 .store
                 .get_device(user_id, &context.device_id)
@@ -374,6 +382,8 @@ async fn dispatch(
                 "signed_in": true,
                 "email": email,
                 "user_id": user_id,
+                "role": role,
+                "is_admin": is_admin,
                 "device_id": context.device_id,
                 "server_url": null,
                 "device_name": device.map(|d| d.name).unwrap_or_else(|| "浏览器".to_string()),
@@ -537,6 +547,7 @@ async fn dispatch(
         | "list_views"
         | "list_trash" => Ok(Value::Array(Vec::new())),
         "list_attachments" => list_attachments(state, user_id, args),
+        "storage_usage" => storage_usage_value(state, user_id),
         "attachment_usage" => Ok(empty_attachment_usage()),
         "find_orphan_attachments" | "list_duplicate_attachments" => Ok(Value::Array(Vec::new())),
         "purge_trash" => Ok(json!({ "scanned": 0, "purged": 0 })),
@@ -918,6 +929,26 @@ fn note_for_id(
         return Err(RpcError::not_found("这条笔记不存在"));
     }
     Ok((snapshot, uid))
+}
+
+/// Storage breakdown for the browser workspace: the account's snapshot notes
+/// plus its attachment rows (reference-based; shared global blobs are counted
+/// once per account), with the server database size.
+fn storage_usage_value(state: &AppState, user_id: &str) -> Result<Value, RpcError> {
+    let _guard = crate::vault::lock();
+    let (snapshot, _exists) =
+        crate::vault::load_locked(state, user_id).map_err(RpcError::internal)?;
+    let attachments = state
+        .store
+        .list_vault_attachments(user_id)
+        .map_err(|error| RpcError::internal(error.to_string()))?;
+    let db_bytes = state
+        .store
+        .database_bytes()
+        .map(|value| value.max(0) as u64)
+        .unwrap_or(0);
+    let usage = crate::storage::account_storage_usage(&snapshot, &attachments, db_bytes);
+    serde_json::to_value(&usage).map_err(|error| RpcError::internal(error.to_string()))
 }
 
 /// `list_attachments` for the browser workspace: rows uploaded for the note

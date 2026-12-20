@@ -248,13 +248,9 @@ describe('bridge offline behaviour', () => {
       code: 'INVALID_QUERY',
     });
     expect(await invoke('app_info')).toEqual({ version: 'web-0.1.0', build_time: null });
-    expect(await invoke<any>('storage_usage', { dbPath: 'z-notes-web' })).toMatchObject({
-      vault_path: '浏览器端（笔记保存在服务器）',
-      total_bytes: 0,
-      note_count: 0,
-      by_folder: [],
-      attachment_kinds: [],
-    });
+    await expect(invoke('storage_usage', { dbPath: 'z-notes-web' })).rejects.toBeInstanceOf(
+      NetworkFailure,
+    );
     expect((await invoke<any>('sync_status')).phase).toBe('idle');
   });
 });

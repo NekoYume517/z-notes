@@ -39,6 +39,32 @@ export interface AiDockProps {
 
 type AiPanelComponent = typeof import('./AiPanel').default;
 
+/** Matches the closing transition duration in AiPanel.css. */
+const AI_DOCK_CLOSE_ANIMATION_MS = 200;
+
+/**
+ * Whether the dock should animate open/close. Environments without
+ * matchMedia (jsdom tests) and users asking for reduced motion get instant
+ * show/hide with no timers or animation frames.
+ */
+function dockMotionAllowed(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches !== true;
+  } catch {
+    return false;
+  }
+}
+
+function nextFrame(callback: () => void): () => void {
+  if (typeof requestAnimationFrame === 'function') {
+    const id = requestAnimationFrame(() => callback());
+    return () => cancelAnimationFrame(id);
+  }
+  const id = window.setTimeout(callback, 16);
+  return () => window.clearTimeout(id);
+}
+
 export const AiDock = memo(function AiDock({
   store,
   layout,
@@ -66,6 +92,49 @@ export const AiDock = memo(function AiDock({
   }, []);
   const [Panel, setPanel] = useState<AiPanelComponent | null>(null);
   const [loadError, setLoadError] = useState('');
+
+  // Smooth show/hide state machine. `entered` flips the dock from its
+  // zero-width closed layout to its open class one frame after mounting so the
+  // first open transitions in; `closing` keeps the splitter mounted while the
+  // column animates back to width 0, then unmounts it and resets `entered`.
+  // Rapid toggles reverse the CSS transitions from the current frame.
+  const open = store.open;
+  const motion = dockMotionAllowed();
+  const [entered, setEntered] = useState(!motion);
+  const [closing, setClosing] = useState(false);
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) {
+      setClosing(false);
+    } else if (motion && entered) {
+      setClosing(true);
+    }
+  }
+
+  useEffect(() => {
+    if (!open || entered || !motion) return;
+    let cancelInner: (() => void) | null = null;
+    const cancelOuter = nextFrame(() => {
+      cancelInner = nextFrame(() => {
+        cancelInner = null;
+        setEntered(true);
+      });
+    });
+    return () => {
+      cancelOuter();
+      cancelInner?.();
+    };
+  }, [open, entered, motion]);
+
+  useEffect(() => {
+    if (!closing) return;
+    const timer = window.setTimeout(() => {
+      setClosing(false);
+      setEntered(false);
+    }, AI_DOCK_CLOSE_ANIMATION_MS);
+    return () => window.clearTimeout(timer);
+  }, [closing]);
 
   useEffect(() => {
     if (!store.open || Panel) return;
@@ -118,11 +187,20 @@ export const AiDock = memo(function AiDock({
 
   const max = Math.max(AI_MIN_WIDTH, Math.min(AI_MAX_WIDTH, maxWidth ?? AI_MAX_WIDTH));
   const width = Math.max(AI_MIN_WIDTH, Math.min(storedWidth, max));
+  // Visual open state: closed during the one startup frame before `entered`
+  // flips (without motion, or when closed, it simply follows `open`).
+  const visualOpen = open && (entered || !motion);
+  const showSplitter = open || closing;
 
   return (
     <>
-      {store.open && (
+      {showSplitter && (
         <Splitter
+          className={
+            'ai-splitter' + (visualOpen ? ' open' : '') + (closing ? ' closing' : '')
+          }
+          inert={!visualOpen}
+          ariaHidden={!visualOpen}
           value={width}
           min={AI_MIN_WIDTH}
           max={max}
@@ -135,13 +213,14 @@ export const AiDock = memo(function AiDock({
       <aside
         className={
           'ai-sheet' +
-          (store.open ? ' open' : '') +
+          (visualOpen ? ' open' : '') +
+          (closing ? ' closing' : '') +
           (dragging ? ' dragging' : '')
         }
-        style={{ width }}
+        style={{ width: visualOpen ? width : 0 }}
         aria-label="AI 助手"
-        aria-hidden={!store.open}
-        inert={!store.open}
+        aria-hidden={!open}
+        inert={!open}
       >
         {Panel ? (
           <Panel

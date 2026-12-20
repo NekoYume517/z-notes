@@ -214,6 +214,50 @@ mod tests {
     }
 
     #[test]
+    fn command_counts_imported_images_videos_and_files_in_nested_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(".znotes").join("index.db").to_string_lossy().into_owned();
+        let conn = open_db(&db).unwrap();
+        let work = tree::create_node(&conn, None, "folder", "工作").unwrap();
+        let project = tree::create_node(&conn, Some(work.id), "folder", "项目").unwrap();
+        let note = note::create_note(&conn, Some(project.id), "计划", Some("hello")).unwrap();
+        let note2 = note::create_note(&conn, Some(work.id), "记录", Some("world")).unwrap();
+        // Picture imported twice, plus a PDF and a video: four attachment rows,
+        // three distinct blobs.
+        import_attachment(&conn, dir.path(), note.node.id, "notes", "pic.png", b"png-bytes").unwrap();
+        import_attachment(&conn, dir.path(), note2.node.id, "notes", "pic.png", b"png-bytes").unwrap();
+        import_attachment(&conn, dir.path(), note.node.id, "notes", "doc.pdf", b"%PDF-1.7").unwrap();
+        import_attachment(&conn, dir.path(), note2.node.id, "notes", "clip.mp4", b"mp4-video").unwrap();
+        drop(conn);
+
+        let dto = storage_usage(db).unwrap();
+        assert_eq!(dto.note_count, 2);
+        assert_eq!(dto.attachment_count, 4);
+        assert_eq!(dto.attachment_file_count, 3);
+        assert_eq!(dto.note_bytes, dto.by_type.iter().find(|t| t.kind == "text").unwrap().bytes);
+        // Unique payload bytes: picture (9) + PDF (8) + video (9).
+        let pic_bytes = b"png-bytes".len() as f64;
+        let pdf_bytes = b"%PDF-1.7".len() as f64;
+        let video_bytes = b"mp4-video".len() as f64;
+        assert_eq!(dto.attachment_bytes, pic_bytes + pdf_bytes + video_bytes);
+        assert_eq!(dto.total_bytes, dto.note_bytes + dto.attachment_bytes);
+        let by_type = |kind: &str| dto.by_type.iter().find(|t| t.kind == kind).unwrap();
+        assert_eq!(by_type("image").bytes, pic_bytes);
+        assert_eq!(by_type("image").count, 2);
+        assert_eq!(by_type("video").bytes, video_bytes);
+        assert_eq!(by_type("video").count, 1);
+        assert_eq!(by_type("file").bytes, pdf_bytes);
+        assert_eq!(by_type("file").count, 1);
+        assert_eq!(dto.attachment_kinds.len(), 3);
+        // Both notes and all four attachments roll up to the root folder 工作.
+        assert_eq!(dto.by_folder.len(), 1);
+        assert_eq!(dto.by_folder[0].title, "工作");
+        assert_eq!(dto.by_folder[0].note_count, 2);
+        assert_eq!(dto.by_folder[0].attachment_count, 4);
+        assert_eq!(dto.by_folder[0].bytes, dto.total_bytes);
+    }
+
+    #[test]
     fn command_handles_an_empty_vault() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join(".znotes").join("index.db").to_string_lossy().into_owned();

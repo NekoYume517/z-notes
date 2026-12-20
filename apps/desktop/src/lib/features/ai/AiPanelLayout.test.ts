@@ -60,7 +60,46 @@ describe('AI panel workspace layout', () => {
     expect(sheet).not.toContain('bottom: 0');
     expect(sheet).not.toContain('z-index');
     expect(sheet).not.toContain('box-shadow');
-    expect(ruleBody(panelCss, '.ai-sheet:not(.open)')).toContain('display: none');
+
+    // Smooth show/hide: the closed column stays mounted at width 0 (faded out,
+    // hidden and click-through) instead of display:none, and transitions in/out
+    // over ~240ms / 200ms on the shared ease-out curve.
+    expect(panelCss).not.toContain('.ai-sheet:not(.open)');
+    expect(sheet).toContain('opacity: 0');
+    expect(sheet).toContain('visibility: hidden');
+    expect(sheet).toContain('pointer-events: none');
+    expect(sheet).toContain('border-left-width: 0');
+    expect(sheet).toContain('width 200ms cubic-bezier(0.16, 1, 0.3, 1)');
+    const openSheet = ruleBody(panelCss, '.ai-sheet.open');
+    expect(openSheet).toContain('opacity: 1');
+    expect(openSheet).toContain('visibility: visible');
+    expect(openSheet).toContain('pointer-events: auto');
+    expect(openSheet).toContain('border-left-width: var(--border-width)');
+    expect(openSheet).toContain('width 240ms cubic-bezier(0.16, 1, 0.3, 1)');
+    expect(openSheet).toContain('opacity 200ms cubic-bezier(0.16, 1, 0.3, 1)');
+    expect(openSheet).toContain('visibility 0s');
+    // Dragging the splitter never fights a width transition.
+    expect(ruleBody(panelCss, '.ai-sheet.dragging')).toContain('transition: none');
+    // Inner content slides in from the right while fading.
+    const inner = ruleBody(panelCss, '.ai-sheet .ai-panel, .ai-sheet .ai-sheet-loading');
+    expect(inner).toContain('opacity: 0');
+    expect(inner).toContain('transform: translateX(18px)');
+    const innerOpen = ruleBody(panelCss, '.ai-sheet.open .ai-panel, .ai-sheet.open .ai-sheet-loading');
+    expect(innerOpen).toContain('opacity: 1');
+    expect(innerOpen).toContain('transform: none');
+    expect(innerOpen).toContain('transform 240ms cubic-bezier(0.16, 1, 0.3, 1)');
+    // The dock's splitter grows/shrinks with the column and stays click-through
+    // until fully open.
+    const splitterClosed = ruleBody(panelCss, '.workspace-main > .splitter.ai-splitter');
+    expect(splitterClosed).toContain('width: 0');
+    expect(splitterClosed).toContain('opacity: 0');
+    expect(splitterClosed).toContain('pointer-events: none');
+    expect(splitterClosed).toContain('width 200ms cubic-bezier(0.16, 1, 0.3, 1)');
+    const splitterOpen = ruleBody(panelCss, '.workspace-main > .splitter.ai-splitter.open');
+    expect(splitterOpen).toContain('width: 6px');
+    expect(splitterOpen).toContain('opacity: 1');
+    expect(splitterOpen).toContain('pointer-events: auto');
+    expect(splitterOpen).toContain('width 240ms cubic-bezier(0.16, 1, 0.3, 1)');
 
     // The editor sheet keeps shrinking in the editor-open row.
     const editorSheet = ruleBody(workspaceCss, '.editor-sheet');
@@ -99,9 +138,22 @@ describe('AI panel workspace layout', () => {
     expect(aiDock).toContain('layout.setAiWidth(width, { persist: commit })');
     expect(aiDock).toContain('useSyncExternalStore(layout.subscribe');
     expect(aiDock).toContain("'ai-sheet'");
-    expect(aiDock).toContain("store.open ? ' open' : ''");
-    expect(aiDock).toContain('style={{ width }}');
-    expect(aiDock).toContain('{store.open && (');
+    expect(aiDock).toContain("visualOpen ? ' open' : ''");
+    expect(aiDock).toContain("(closing ? ' closing' : '')");
+    expect(aiDock).toContain('style={{ width: visualOpen ? width : 0 }}');
+    expect(aiDock).toContain('const showSplitter = open || closing;');
+    expect(aiDock).toContain("'ai-splitter'");
+    expect(aiDock).toContain('inert={!visualOpen}');
+    expect(aiDock).toContain('ariaHidden={!visualOpen}');
+    expect(aiDock).toContain('const AI_DOCK_CLOSE_ANIMATION_MS = 200');
+    expect(aiDock).toContain("matchMedia('(prefers-reduced-motion: reduce)')");
+    expect(aiDock).toContain('const [entered, setEntered] = useState(!motion)');
+    expect(aiDock).toContain('setClosing(true)');
+    expect(aiDock).toContain('nextFrame');
+    // The splitter accepts animation/inert hooks without changing its API.
+    expect(paneControls).toContain('className?: string');
+    expect(paneControls).toContain('inert = false');
+    expect(paneControls).toContain('if (inert) return;');
     const aiToggle = readFileSync(resolve(here, 'AiToggleButton.tsx'), 'utf8');
     expect(aiToggle).toContain('memo(function AiToggleButton');
 
@@ -147,5 +199,9 @@ describe('AI panel workspace layout', () => {
     expect(reduced).toContain('.ai-tool-spinner');
     expect(reduced).toContain('.ai-thinking-dots span');
     expect(reduced).toContain('animation: none');
+    // Reduced motion also disables the dock show/hide transitions.
+    expect(reduced).toContain('.ai-sheet.open');
+    expect(reduced).toContain('.workspace-main > .splitter.ai-splitter.open');
+    expect(reduced).toContain('transition: none');
   });
 });

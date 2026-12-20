@@ -136,6 +136,101 @@ pub fn normalize_mime(name: &str, content_type: Option<&str>) -> String {
     guess_mime(name).to_string()
 }
 
+/// Wire kind label for an attachment MIME, matching the desktop editor's
+/// `kindFor`: `image` / `pdf` / `audio` / `video` / `file`.
+pub fn kind_for_mime(mime: Option<&str>, name: &str) -> &'static str {
+    let resolved = mime
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| guess_mime(name).to_string());
+    let lowered = resolved.to_ascii_lowercase();
+    if lowered == "application/pdf" {
+        "pdf"
+    } else if lowered.starts_with("image/") {
+        "image"
+    } else if lowered.starts_with("audio/") {
+        "audio"
+    } else if lowered.starts_with("video/") {
+        "video"
+    } else {
+        "file"
+    }
+}
+
+/// Final path component of a file name (`/` and `\` both count).
+fn base_file_name(raw: &str) -> &str {
+    raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim()
+}
+
+/// Sanitize the stem of an uploaded file name into a path-safe slug.
+fn slug_component(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    let mut chars = 0usize;
+    for ch in raw.chars() {
+        if chars >= 48 {
+            break;
+        }
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+            chars += 1;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+            chars += 1;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Build the content-addressed stored name for a web upload: `<slug>-<hash8>.<ext>`.
+///
+/// Mirrors the desktop importer's `name-<hash8>.<ext>` convention, so the same
+/// behaviour (unique per content, extension preserved for the MIME table) holds
+/// for browser uploads.
+pub fn stored_attachment_name(original: &str, hash: &str) -> String {
+    let base = base_file_name(original);
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= 10
+                && ext.chars().all(|ch| ch.is_ascii_alphanumeric()) =>
+        {
+            (stem, ext.to_ascii_lowercase())
+        }
+        _ => (base, String::new()),
+    };
+    let slug = slug_component(stem);
+    let short: String = hash.chars().take(8).collect();
+    let suffix = if short.is_empty() { "0" } else { short.as_str() };
+    if ext.is_empty() {
+        format!("{slug}-{suffix}")
+    } else {
+        format!("{slug}-{suffix}.{ext}")
+    }
+}
+
+/// Insert a numeric suffix before the extension (`name-2.ext`) for collisions.
+fn suffixed_name(name: &str, index: usize) -> String {
+    if index <= 1 {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}-{index}.{ext}")
+        }
+        _ => format!("{name}-{index}"),
+    }
+}
+
 /// Whether a Markdown body references `assets/<name>` (optionally followed by
 /// a `#znotes-w=…` width fragment or other link punctuation).
 ///
@@ -225,6 +320,18 @@ pub struct AttachmentAuthQuery {
 #[derive(Debug, Deserialize)]
 pub struct AttachmentUploadQuery {
     pub note_uid: Option<String>,
+    /// Numeric web-editor note id (resolved to its snapshot uid), used by the
+    /// browser upload endpoint where the client only knows `note.id`.
+    #[serde(default)]
+    pub note_id: Option<i64>,
+}
+
+/// Query for `POST /api/vault/attachments` (browser upload).
+#[derive(Debug, Deserialize)]
+pub struct CreateAttachmentQuery {
+    pub filename: Option<String>,
+    pub note_uid: Option<String>,
+    pub note_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -429,6 +536,161 @@ pub async fn put_attachment(
     .into_response()
 }
 
+/// `POST /api/vault/attachments?filename=…&note_id=…` — browser upload.
+///
+/// Unlike the desktop `PUT /{name}` route (where the desktop importer already
+/// picked a content-addressed `slug-<hash8>.<ext>` name), the browser hands
+/// over the original file name and raw bytes. The server derives the stored
+/// name from the name + BLAKE3 hash, de-duplicates identical bytes per note,
+/// records the row for the account (linking it to the note via `note_uid`) and
+/// returns the desktop `AttachmentDto` fields the editor needs to build the
+/// image / attachment card.
+pub async fn create_attachment(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CreateAttachmentQuery>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let context = match authenticate(&state, &headers) {
+        Ok(context) => context,
+        Err(error) => return error.into_response(),
+    };
+    let original = query
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(original) = original else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_name", "缺少附件文件名");
+    };
+    if body.len() > MAX_ATTACHMENT_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "附件过大（上限 50 MB）",
+        );
+    }
+    // Resolve the owning snapshot note: prefer an explicit `note_uid`, else
+    // map the numeric web-editor id. A numeric id that does not map to a note
+    // is rejected instead of silently detaching the attachment.
+    let note_uid_owned: Option<String> = match query
+        .note_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+    {
+        Some(uid) => Some(uid.to_string()),
+        None => match query.note_id {
+            Some(node_id) => match state.store.vault_uid_for_id(&context.user_id, node_id) {
+                Ok(Some(uid)) => Some(uid),
+                Ok(None) => {
+                    return json_error(StatusCode::NOT_FOUND, "not_found", "这条笔记不存在")
+                }
+                Err(error) => return store_error(error),
+            },
+            None => None,
+        },
+    };
+    let note_uid = note_uid_owned.as_deref();
+
+    let hash = blake3::hash(&body).to_hex().to_string();
+    let size = body.len() as i64;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    let mime = normalize_mime(base_file_name(original), content_type);
+
+    // Same bytes already referenced by this note: reuse the existing stored
+    // name so re-dropping one file does not create duplicate rows.
+    let account_rows = match state.store.list_vault_attachments(&context.user_id) {
+        Ok(rows) => rows,
+        Err(error) => return store_error(error),
+    };
+    if let Some(uid) = note_uid {
+        if let Some(existing) = account_rows
+            .iter()
+            .find(|row| row.note_uid.as_deref() == Some(uid) && row.hash == hash && row.size == size)
+        {
+            return attachment_created_json(
+                &existing.name,
+                &existing.hash,
+                existing.size,
+                existing.mime.as_deref().unwrap_or(&mime),
+                note_uid,
+                true,
+            );
+        }
+    }
+
+    let base_name = stored_attachment_name(original, &hash);
+    let mut name = base_name.clone();
+    let mut attempts = 1usize;
+    while let Some(existing) = account_rows.iter().find(|row| row.name == name) {
+        if existing.hash == hash
+            && existing.size == size
+            && existing.note_uid.as_deref() == note_uid
+        {
+            return attachment_created_json(
+                &existing.name,
+                &existing.hash,
+                existing.size,
+                existing.mime.as_deref().unwrap_or(&mime),
+                note_uid,
+                true,
+            );
+        }
+        attempts += 1;
+        if attempts > 200 {
+            return json_error(
+                StatusCode::CONFLICT,
+                "conflict",
+                "无法为附件分配唯一文件名",
+            );
+        }
+        name = suffixed_name(&base_name, attempts);
+    }
+
+    let deduplicated = match state.store.put_vault_attachment(&crate::store::NewVaultAttachment {
+        user_id: &context.user_id,
+        name: &name,
+        hash: &hash,
+        mime: Some(&mime),
+        size,
+        note_uid,
+        data: &body,
+    }) {
+        Ok(value) => value,
+        Err(error) => return store_error(error),
+    };
+    attachment_created_json(&name, &hash, size, &mime, note_uid, deduplicated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attachment_created_json(
+    name: &str,
+    hash: &str,
+    size: i64,
+    mime: &str,
+    note_uid: Option<&str>,
+    deduplicated: bool,
+) -> Response {
+    let href = format!("assets/{name}");
+    Json(json!({
+        "ok": true,
+        "name": name,
+        "filename": name,
+        "hash": hash,
+        "size": size,
+        "mime": mime,
+        "kind": kind_for_mime(Some(mime), name),
+        "href": href,
+        "path": href,
+        "note_uid": note_uid,
+        "deduplicated": deduplicated,
+    }))
+    .into_response()
+}
+
 /// `GET /api/vault/attachments` — manifest of the caller's uploaded attachments.
 pub async fn list_attachments(
     State(state): State<Arc<AppState>>,
@@ -596,6 +858,33 @@ mod tests {
         assert_eq!(resolve_byte_range("bytes=0-1,3-4", 10), None);
         assert_eq!(resolve_byte_range("items=0-1", 10), None);
         assert_eq!(resolve_byte_range("bytes=0-0", 0), None);
+    }
+
+    #[test]
+    fn stored_names_are_content_addressed_and_path_safe() {
+        assert_eq!(
+            stored_attachment_name("My Photo (1).PNG", "abcdef0123456789"),
+            "My-Photo-1-abcdef01.png"
+        );
+        assert_eq!(
+            stored_attachment_name("../报告 2026.pdf", "0123456789abcdef"),
+            "报告-2026-01234567.pdf"
+        );
+        assert_eq!(stored_attachment_name("noext", "deadbeefcafebabe"), "noext-deadbeef");
+        assert_eq!(stored_attachment_name("..", "deadbeefcafebabe"), "file-deadbeef");
+        assert_eq!(suffixed_name("photo-abcdef01.png", 2), "photo-abcdef01-2.png");
+        assert_eq!(suffixed_name("noext-abcdef01", 3), "noext-abcdef01-3");
+        assert!(valid_attachment_name(&stored_attachment_name("a/b\\c:d.png", "abcdef0123456789")));
+    }
+
+    #[test]
+    fn kind_labels_follow_mime_or_extension() {
+        assert_eq!(kind_for_mime(Some("image/png"), "x"), "image");
+        assert_eq!(kind_for_mime(Some("application/pdf"), "x"), "pdf");
+        assert_eq!(kind_for_mime(Some("audio/mpeg"), "x"), "audio");
+        assert_eq!(kind_for_mime(Some("video/mp4"), "x"), "video");
+        assert_eq!(kind_for_mime(None, "clip.mp4"), "video");
+        assert_eq!(kind_for_mime(Some("application/zip"), "x.zip"), "file");
     }
 
     #[test]

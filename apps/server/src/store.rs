@@ -39,7 +39,7 @@ use thiserror::Error;
 use znotes_sync::collab::CommentRecord;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -527,6 +527,133 @@ const MIGRATIONS: &[(i64, &str)] = &[
         ON vault_attachments (user_id, note_uid);
     "#,
     ),
+    (
+        11,
+        r#"
+    -- Global content-addressed attachment blobs (migration 11).
+    --
+    -- The blob payload is stored ONCE per `(hash, size)` across the whole
+    -- server — every account, note and upload shares the same row — while
+    -- `vault_attachments` keeps the per-account (user_id, name) references
+    -- that decide who may read which bytes. The old table was keyed by `hash`
+    -- alone; rebuilding it with the composite key keeps global BLAKE3
+    -- de-duplication explicit and adds `last_referenced_at` so unreferenced
+    -- payloads can be garbage-collected after the retention window.
+    CREATE TABLE vault_attachment_blobs_v11 (
+        hash               TEXT NOT NULL,
+        size               INTEGER NOT NULL,
+        data               BLOB NOT NULL,
+        created_at         INTEGER NOT NULL,
+        last_referenced_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (hash, size)
+    );
+
+    INSERT INTO vault_attachment_blobs_v11 (hash, size, data, created_at, last_referenced_at)
+    SELECT hash, size, data, created_at, created_at FROM vault_attachment_blobs;
+
+    DROP TABLE vault_attachment_blobs;
+    ALTER TABLE vault_attachment_blobs_v11 RENAME TO vault_attachment_blobs;
+
+    ALTER TABLE vault_attachments ADD COLUMN referenced INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE vault_attachments ADD COLUMN last_referenced_at INTEGER NOT NULL DEFAULT 0;
+    UPDATE vault_attachments SET last_referenced_at = updated_at;
+    "#,
+    ),
+    (
+        12,
+        r#"
+    -- Admin panel, first-deployment setup, registration modes, SMTP settings,
+    -- invites, email verification codes, traffic / sync metrics and audit log.
+
+    -- Accounts gain a role ('admin' | 'user'), a disabled flag and a
+    -- last-active stamp (updated on login / refresh / device activity).
+    ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';
+    ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN last_active_at INTEGER NOT NULL DEFAULT 0;
+    UPDATE users SET last_active_at = COALESCE(
+        (SELECT MAX(d.last_active_at) FROM devices d WHERE d.user_id = users.user_id),
+        created_at
+    );
+    -- Existing deployments (users predating the admin role) keep one admin:
+    -- the oldest account is promoted so the admin panel is reachable.
+    UPDATE users SET role = 'admin'
+    WHERE user_id = (SELECT user_id FROM users ORDER BY created_at ASC, user_id ASC LIMIT 1);
+
+    -- Runtime server settings (registration_mode, smtp_config JSON, …).
+    CREATE TABLE IF NOT EXISTS server_settings (
+        name       TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    -- Invite codes for registration mode = invite. max_uses = 0 is unlimited.
+    CREATE TABLE IF NOT EXISTS invites (
+        code       TEXT PRIMARY KEY,
+        created_by TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        max_uses   INTEGER NOT NULL DEFAULT 1,
+        uses       INTEGER NOT NULL DEFAULT 0,
+        revoked    INTEGER NOT NULL DEFAULT 0,
+        note       TEXT NOT NULL DEFAULT ''
+    );
+
+    -- Pending registration email verification codes (hashed, TTL + attempts).
+    CREATE TABLE IF NOT EXISTS email_codes (
+        email        TEXT PRIMARY KEY,
+        code_hash    TEXT NOT NULL,
+        created_at   INTEGER NOT NULL,
+        expires_at   INTEGER NOT NULL,
+        attempts     INTEGER NOT NULL DEFAULT 0,
+        last_sent_at INTEGER NOT NULL
+    );
+
+    -- Persistent daily / hourly traffic and sync counters (UTC buckets).
+    CREATE TABLE IF NOT EXISTS traffic_daily (
+        day            TEXT PRIMARY KEY,
+        upload_bytes   INTEGER NOT NULL DEFAULT 0,
+        download_bytes INTEGER NOT NULL DEFAULT 0,
+        requests       INTEGER NOT NULL DEFAULT 0,
+        errors         INTEGER NOT NULL DEFAULT 0,
+        sync_ops       INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS traffic_hourly (
+        hour           TEXT PRIMARY KEY,
+        upload_bytes   INTEGER NOT NULL DEFAULT 0,
+        download_bytes INTEGER NOT NULL DEFAULT 0,
+        requests       INTEGER NOT NULL DEFAULT 0,
+        errors         INTEGER NOT NULL DEFAULT 0,
+        sync_ops       INTEGER NOT NULL DEFAULT 0
+    );
+
+    -- Recent activity / audit events (logins, registrations, note writes,
+    -- admin actions, failed logins). Pruned to the newest 2000 rows.
+    CREATE TABLE IF NOT EXISTS activity (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        kind       TEXT NOT NULL,
+        actor      TEXT NOT NULL DEFAULT '',
+        user_id    TEXT,
+        detail     TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS activity_by_time ON activity (created_at DESC, id DESC);
+
+    -- Persisted system monitoring samples (kept 24h; memory ring keeps 1h).
+    CREATE TABLE IF NOT EXISTS system_samples (
+        id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+        sampled_at             INTEGER NOT NULL,
+        cpu_percent            REAL NOT NULL DEFAULT 0,
+        process_cpu_percent    REAL NOT NULL DEFAULT 0,
+        process_rss_bytes      INTEGER NOT NULL DEFAULT 0,
+        system_mem_used_bytes  INTEGER NOT NULL DEFAULT 0,
+        system_mem_total_bytes INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS system_samples_by_time ON system_samples (sampled_at);
+    "#,
+    ),
 ];
 
 /// Metadata for one account attachment (no bytes).
@@ -551,6 +678,28 @@ pub struct NewVaultAttachment<'a> {
     pub size: i64,
     pub note_uid: Option<&'a str>,
     pub data: &'a [u8],
+}
+
+/// One attachment reference row with its retention state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultAttachmentReference {
+    pub user_id: String,
+    pub name: String,
+    pub hash: String,
+    pub size: i64,
+    pub note_uid: Option<String>,
+    /// Whether the latest reconciliation found a live note/share reference.
+    pub referenced: bool,
+    /// Unix seconds when the row was last known referenced (or when it first
+    /// became unreferenced — the start of its retention grace window).
+    pub last_referenced_at: i64,
+}
+
+/// Counts returned by [`Store::cleanup_vault_attachments`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttachmentCleanupReport {
+    pub removed_attachments: usize,
+    pub removed_blobs: usize,
 }
 
 /// One account attachment including its bytes.
@@ -588,6 +737,9 @@ pub struct AiUsageRecord {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// In-process traffic / sync counters and system sampler state (owned by
+    /// the store so each server instance / test has its own metrics).
+    metrics: Arc<crate::metrics::Metrics>,
     /// `get_share` call counter. Test builds only: the read path's liveness
     /// cache must be provably avoiding the database, not just avoiding an
     /// obvious code path.
@@ -651,6 +803,7 @@ impl Store {
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
             #[cfg(test)]
             share_lookups: Arc::new(AtomicU64::new(0)),
         };
@@ -664,10 +817,18 @@ impl Store {
         Self::open_sqlite(":memory:")
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    /// Lock the shared SQLite connection. Exposed crate-wide so feature
+    /// modules (admin panel, metrics) can run their own statements without
+    /// duplicating accessors in this file.
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the connection mutex does not corrupt the data
         // model (SQLite rolls back), so recover instead of panicking handlers.
         self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Shared metrics handle for this store / server instance.
+    pub fn metrics(&self) -> Arc<crate::metrics::Metrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// Apply pending schema migrations. Idempotent.
@@ -853,7 +1014,19 @@ impl Store {
             params![user_id, new, snapshot, now_unix()],
         )?;
         tx.commit()?;
+        drop(conn);
+        self.after_vault_snapshot_write(user_id);
         Ok((old, new))
+    }
+
+    /// Shared bookkeeping after an accepted snapshot write: count the sync
+    /// operation for the admin dashboard and append a throttled `note_write`
+    /// activity row for the account.
+    fn after_vault_snapshot_write(&self, user_id: &str) {
+        self.metrics.record_sync();
+        if self.metrics.note_activity_due(user_id) {
+            crate::metrics::record_activity(self, "note_write", "", Some(user_id), "同步保存笔记");
+        }
     }
 
     /// Compare-and-set write: only stores when `expected_version` matches the
@@ -889,6 +1062,8 @@ impl Store {
             params![user_id, new, snapshot, now_unix()],
         )?;
         tx.commit()?;
+        drop(conn);
+        self.after_vault_snapshot_write(user_id);
         Ok(Some(new))
     }
 
@@ -1747,11 +1922,21 @@ impl Store {
             .is_some_and(|(old_hash, old_mime, old_size, _)| {
                 old_hash == hash && old_size == &size && old_mime.as_deref() == mime
             });
+        // Global content-addressed blob store: identical bytes (`hash` + `size`)
+        // live once across every account. Re-uploading the same payload only
+        // refreshes `last_referenced_at`; the row itself is per-account below.
         tx.execute(
-            "INSERT INTO vault_attachment_blobs (hash, data, size, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(hash) DO NOTHING",
-            params![hash, data, size, now],
+            "INSERT INTO vault_attachment_blobs
+                 (hash, size, data, created_at, last_referenced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT DO NOTHING",
+            params![hash, size, data, now, now],
+        )?;
+        tx.execute(
+            "UPDATE vault_attachment_blobs
+             SET last_referenced_at = MAX(last_referenced_at, ?3)
+             WHERE hash = ?1 AND size = ?2",
+            params![hash, size, now],
         )?;
         let keep_note_uid = existing
             .as_ref()
@@ -1759,14 +1944,27 @@ impl Store {
             .or_else(|| note_uid.map(str::to_string));
         tx.execute(
             "INSERT INTO vault_attachments
-                 (user_id, name, hash, mime, size, note_uid, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 (user_id, name, hash, mime, size, note_uid, created_at, updated_at,
+                  referenced, last_referenced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 0, ?7)
              ON CONFLICT(user_id, name) DO UPDATE SET
                  hash = excluded.hash,
                  mime = excluded.mime,
                  size = excluded.size,
                  note_uid = excluded.note_uid,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at,
+                 referenced = CASE
+                     WHEN vault_attachments.hash = excluded.hash
+                      AND vault_attachments.size = excluded.size
+                     THEN vault_attachments.referenced
+                     ELSE 0
+                 END,
+                 last_referenced_at = CASE
+                     WHEN vault_attachments.hash = excluded.hash
+                      AND vault_attachments.size = excluded.size
+                     THEN vault_attachments.last_referenced_at
+                     ELSE excluded.last_referenced_at
+                 END",
             params![user_id, name, hash, mime, size, keep_note_uid, now],
         )?;
         tx.commit()?;
@@ -1784,7 +1982,7 @@ impl Store {
             .query_row(
                 "SELECT a.name, a.hash, a.mime, a.size, a.note_uid, b.data, a.created_at, a.updated_at
                  FROM vault_attachments a
-                 JOIN vault_attachment_blobs b ON b.hash = a.hash
+                 JOIN vault_attachment_blobs b ON b.hash = a.hash AND b.size = a.size
                  WHERE a.user_id = ?1 AND a.name = ?2",
                 params![user_id, name],
                 |row| {
@@ -1842,6 +2040,159 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Every attachment row (with its reference-tracking state) for one
+    /// account, used by the reference reconciler / retention sweeper.
+    pub fn list_vault_attachment_refs_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<VaultAttachmentReference>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, name, hash, size, note_uid, referenced, last_referenced_at
+             FROM vault_attachments
+             WHERE user_id = ?1
+             ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id], row_to_vault_attachment_reference)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Every account that currently has at least one attachment row.
+    pub fn list_vault_attachment_users(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT user_id FROM vault_attachments ORDER BY user_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Update the reference state of one attachment row.
+    pub fn set_vault_attachment_reference(
+        &self,
+        user_id: &str,
+        name: &str,
+        referenced: bool,
+        last_referenced_at: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE vault_attachments
+             SET referenced = ?3, last_referenced_at = ?4
+             WHERE user_id = ?1 AND name = ?2",
+            params![user_id, name, if referenced { 1 } else { 0 }, last_referenced_at],
+        )?;
+        Ok(())
+    }
+
+    /// Bump a blob's `last_referenced_at` (monotonic, never moves backwards).
+    pub fn touch_vault_attachment_blob(
+        &self,
+        hash: &str,
+        size: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE vault_attachment_blobs
+             SET last_referenced_at = MAX(last_referenced_at, ?3)
+             WHERE hash = ?1 AND size = ?2",
+            params![hash, size, now],
+        )?;
+        Ok(())
+    }
+
+    /// Delete attachment rows whose reference was lost at least `cutoff`
+    /// seconds ago and any blob left with no rows at all whose own
+    /// `last_referenced_at` is at or before `cutoff`.
+    pub fn cleanup_vault_attachments(&self, cutoff: i64) -> Result<AttachmentCleanupReport, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let removed_attachments = tx.execute(
+            "DELETE FROM vault_attachments
+             WHERE referenced = 0 AND last_referenced_at <= ?1",
+            params![cutoff],
+        )?;
+        let removed_blobs = tx.execute(
+            "DELETE FROM vault_attachment_blobs
+             WHERE last_referenced_at <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM vault_attachments a
+                   WHERE a.hash = vault_attachment_blobs.hash
+                     AND a.size = vault_attachment_blobs.size
+               )",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(AttachmentCleanupReport {
+            removed_attachments,
+            removed_blobs,
+        })
+    }
+
+    /// Snapshot JSON of every account (used by the all-account reference
+    /// reconciler / retention sweeper).
+    pub fn list_all_vault_snapshots(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, snapshot FROM vault_snapshots ORDER BY user_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// `(owner_id, doc_id)` of every live share document that belongs to an
+    /// account (revoked / expired / temporary shares excluded).
+    pub fn list_live_share_docs(&self, now: i64) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT d.owner_id, s.doc_id
+             FROM shares s
+             JOIN documents d ON d.doc_id = s.doc_id
+             WHERE s.revoked = 0
+               AND s.doc_id NOT LIKE 'temp-%'
+               AND (s.expires_at IS NULL OR s.expires_at > ?1)
+               AND d.owner_id IS NOT NULL
+             ORDER BY s.doc_id ASC",
+        )?;
+        let rows = stmt.query_map(params![now], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Size of the SQLite database in bytes (`page_count * page_size`).
+    pub fn database_bytes(&self) -> Result<i64, StoreError> {
+        let conn = self.conn();
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        Ok(page_count.saturating_mul(page_size))
+    }
+
+    /// Number of distinct content-addressed blob rows in the global store
+    /// (diagnostics / tests for cross-account de-duplication).
+    pub fn count_vault_attachment_blobs(&self) -> Result<i64, StoreError> {
+        let conn = self.conn();
+        conn.query_row("SELECT COUNT(*) FROM vault_attachment_blobs", [], |row| row.get(0))
+            .map_err(StoreError::from)
     }
 
     // ---- temporary single-document shares --------------------------------
@@ -1977,6 +2328,9 @@ impl Store {
                 email: email.to_string(),
                 password_hash: password_hash.to_string(),
                 created_at,
+                role: "user".to_string(),
+                disabled: false,
+                last_active_at: 0,
             }),
             Err(err) if is_unique_violation(&err) => Err(StoreError::Conflict(
                 "an account with that email already exists".into(),
@@ -1990,7 +2344,8 @@ impl Store {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT user_id, email, password_hash, created_at FROM users WHERE email = ?1",
+                "SELECT user_id, email, password_hash, created_at, role, disabled, last_active_at
+                 FROM users WHERE email = ?1",
                 params![email],
                 row_to_user,
             )
@@ -2002,7 +2357,8 @@ impl Store {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT user_id, email, password_hash, created_at FROM users WHERE user_id = ?1",
+                "SELECT user_id, email, password_hash, created_at, role, disabled, last_active_at
+                 FROM users WHERE user_id = ?1",
                 params![user_id],
                 row_to_user,
             )
@@ -2366,6 +2722,20 @@ fn row_to_vault_attachment_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vau
     })
 }
 
+fn row_to_vault_attachment_reference(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<VaultAttachmentReference> {
+    Ok(VaultAttachmentReference {
+        user_id: row.get(0)?,
+        name: row.get(1)?,
+        hash: row.get(2)?,
+        size: row.get(3)?,
+        note_uid: row.get(4)?,
+        referenced: row.get::<_, i64>(5)? != 0,
+        last_referenced_at: row.get(6)?,
+    })
+}
+
 fn row_to_share(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ShareRecord, StoreError>> {
     let share_id: String = row.get(0)?;
     let doc_id: String = row.get(1)?;
@@ -2398,6 +2768,19 @@ pub struct UserRecord {
     pub email: String,
     pub password_hash: String,
     pub created_at: i64,
+    /// `"admin"` or `"user"` (admin is only a role: admins use every normal
+    /// user feature identically plus the `/api/admin/*` APIs).
+    pub role: String,
+    /// Disabled accounts cannot log in, refresh tokens or call any API.
+    pub disabled: bool,
+    /// Last login / token refresh time (Unix seconds).
+    pub last_active_at: i64,
+}
+
+impl UserRecord {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
 }
 
 impl fmt::Debug for UserRecord {
@@ -2407,6 +2790,9 @@ impl fmt::Debug for UserRecord {
             .field("email", &self.email)
             .field("password_hash", &"<redacted>")
             .field("created_at", &self.created_at)
+            .field("role", &self.role)
+            .field("disabled", &self.disabled)
+            .field("last_active_at", &self.last_active_at)
             .finish()
     }
 }
@@ -2584,6 +2970,9 @@ fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
         email: row.get(1)?,
         password_hash: row.get(2)?,
         created_at: row.get(3)?,
+        role: row.get(4)?,
+        disabled: row.get::<_, i64>(5)? != 0,
+        last_active_at: row.get(6)?,
     })
 }
 
@@ -2664,6 +3053,78 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.migrate().unwrap(), SCHEMA_VERSION);
         store.ping().unwrap();
+    }
+
+    #[test]
+    fn migration_11_rebuilds_global_blob_store_and_keeps_existing_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+                 CREATE TABLE server_secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL);
+                 CREATE TABLE users (
+                     user_id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE,
+                     password_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE devices (
+                     user_id TEXT NOT NULL, device_id TEXT NOT NULL, name TEXT NOT NULL,
+                     platform TEXT NOT NULL, ip_digest TEXT, created_at INTEGER NOT NULL,
+                     last_active_at INTEGER NOT NULL, PRIMARY KEY (user_id, device_id)
+                 );
+                 CREATE TABLE vault_attachment_blobs (
+                     hash TEXT PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE vault_attachments (
+                     user_id TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL, mime TEXT,
+                     size INTEGER NOT NULL, note_uid TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (user_id, name)
+                 );
+                 INSERT INTO schema_migrations (version, applied_at) VALUES (10, 100);
+                 INSERT INTO vault_attachment_blobs (hash, size, data, created_at) VALUES ('h1', 2, X'0102', 111);
+                 INSERT INTO vault_attachments (user_id, name, hash, mime, size, note_uid, created_at, updated_at)
+                     VALUES ('u1', 'a.png', 'h1', 'image/png', 2, 'n-1', 111, 222);",
+            )
+            .unwrap();
+        }
+        let store = Store::open_sqlite(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let record = store.get_vault_attachment("u1", "a.png").unwrap().unwrap();
+        assert_eq!(record.data, vec![1, 2]);
+        assert_eq!(record.mime.as_deref(), Some("image/png"));
+        assert_eq!(record.note_uid.as_deref(), Some("n-1"));
+        let refs = store.list_vault_attachment_refs_for_user("u1").unwrap();
+        assert_eq!(refs.len(), 1);
+        assert!(!refs[0].referenced);
+        assert_eq!(refs[0].last_referenced_at, 222);
+        // The rebuilt blob table is keyed by (hash, size) and still globally
+        // de-duplicates identical uploads for another account.
+        {
+            let conn = store.conn();
+            let mut stmt = conn.prepare("PRAGMA table_info(vault_attachment_blobs)").unwrap();
+            let pk_columns = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?)))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|(_, pk)| *pk > 0)
+                .count();
+            assert_eq!(pk_columns, 2);
+        }
+        let deduplicated = store
+            .put_vault_attachment(&NewVaultAttachment {
+                user_id: "u2",
+                name: "copy.png",
+                hash: "h1",
+                mime: Some("image/png"),
+                size: 2,
+                note_uid: Some("n-2"),
+                data: &[1, 2],
+            })
+            .unwrap();
+        assert!(!deduplicated);
+        assert_eq!(store.count_vault_attachment_blobs().unwrap(), 1);
+        assert_eq!(store.get_vault_attachment("u2", "copy.png").unwrap().unwrap().data, vec![1, 2]);
     }
 
     #[test]

@@ -321,6 +321,148 @@ function stringArg(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+/** Mirrors `znotes_core::attachments::MAX_ATTACHMENT_BYTES` (50 MiB). */
+const MAX_WEB_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
+function sessionOrigin(session: Session): string {
+  return (session.serverUrl || config().origin)
+    .replace(/^ws:/i, 'http:')
+    .replace(/^wss:/i, 'https:')
+    .replace(/\/+$/, '');
+}
+
+function loseWebSession(): void {
+  clearSession();
+  sessionLost = true;
+  teardownSockets();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('znotes:session-lost'));
+  }
+}
+
+/**
+ * Obtain a session for a raw HTTP upload. When `force` is true a refresh is
+ * attempted regardless of the stored token age (the server just answered 401);
+ * a transient refresh failure keeps the session for a later retry, while a
+ * rejected refresh signs the browser out.
+ */
+async function uploadSession(force: boolean): Promise<Session> {
+  const current = loadSession();
+  if (!current) {
+    throw { code: 'UNAUTHORIZED', message: '请先登录' } satisfies CommandError;
+  }
+  if (!force && !sessionNeedsRefresh(current)) return current;
+  try {
+    const next = await refreshSessionSingleFlight(current, config().fetchImpl);
+    saveSession(next);
+    return next;
+  } catch (error) {
+    if (isTransientAuthError(error)) {
+      if (!force) return current;
+      throw new Error('无法连接服务器');
+    }
+    loseWebSession();
+    throw { code: 'UNAUTHORIZED', message: '登录已过期，请重新登录' } satisfies CommandError;
+  }
+}
+
+function bytesArg(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (Array.isArray(value)) return Uint8Array.from(value as number[]);
+  if (ArrayBuffer.isView(value)) {
+    const view = value as ArrayBufferView;
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  }
+  return new Uint8Array(0);
+}
+
+/**
+ * Browser implementation of the desktop `import_attachment` command.
+ *
+ * The shared editor drops/pastes `File` objects and calls this IPC command
+ * with the raw bytes. On the desktop it stores the blob in the local vault
+ * database; in the browser there is no local vault, so the bytes are uploaded
+ * to the account-scoped server endpoint (`POST /api/vault/attachments`) which
+ * stores the payload once in the global content-addressed blob table, records
+ * the per-account attachment row linked to the snapshot note and returns the
+ * metadata the editor turns into an image / attachment card.
+ */
+async function importWebAttachment(params: Record<string, unknown>): Promise<unknown> {
+  const noteIdRaw = params.noteId ?? params.note_id;
+  const noteId = typeof noteIdRaw === 'number' ? noteIdRaw : Number(noteIdRaw);
+  if (!Number.isFinite(noteId)) {
+    throw { code: 'INVALID_QUERY', message: '缺少笔记编号，无法添加附件' } satisfies CommandError;
+  }
+  const fileName =
+    stringArg(params.fileName) ?? stringArg(params.file_name) ?? 'attachment';
+  const bytes = bytesArg(params.bytes);
+  if (bytes.byteLength > MAX_WEB_ATTACHMENT_BYTES) {
+    throw {
+      code: 'TOO_LARGE',
+      message: '文件过大（上限 50 MB）',
+      detail: `size=${bytes.byteLength} max=${MAX_WEB_ATTACHMENT_BYTES}`,
+    } satisfies CommandError;
+  }
+  let session = await uploadSession(false);
+  const url =
+    `${sessionOrigin(session)}/api/vault/attachments` +
+    `?filename=${encodeURIComponent(fileName)}&note_id=${encodeURIComponent(String(noteId))}`;
+  const send = async (access: string): Promise<Response> => {
+    try {
+      return await config().fetchImpl(url, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${access}` },
+        body: bytes as unknown as BodyInit,
+      });
+    } catch (error) {
+      throw new Error(error instanceof Error ? error.message : '无法连接服务器');
+    }
+  };
+  let response = await send(session.access);
+  if (response.status === 401) {
+    session = await uploadSession(true);
+    response = await send(session.access);
+    if (response.status === 401) {
+      loseWebSession();
+      throw { code: 'UNAUTHORIZED', message: '登录已过期，请重新登录' } satisfies CommandError;
+    }
+  }
+  const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!response.ok) {
+    if (response.status === 413) {
+      throw {
+        code: 'TOO_LARGE',
+        message: '文件过大（上限 50 MB）',
+        detail: `size=${bytes.byteLength} max=${MAX_WEB_ATTACHMENT_BYTES}`,
+      } satisfies CommandError;
+    }
+    throw {
+      code: typeof body?.error === 'string' ? body.error : `http_${response.status}`,
+      message: typeof body?.message === 'string' ? body.message : '附件上传失败',
+      detail: typeof body?.detail === 'string' ? body.detail : null,
+    } satisfies CommandError;
+  }
+  const name = typeof body?.name === 'string' ? body.name : '';
+  if (!name) {
+    throw { code: 'INTERNAL', message: '附件上传响应缺少文件名' } satisfies CommandError;
+  }
+  const href = typeof body?.href === 'string' ? body.href : `assets/${name}`;
+  return {
+    id: 0,
+    uid: `web-attachment-${name}`,
+    node_id: noteId,
+    hash: typeof body?.hash === 'string' ? body.hash : '',
+    mime: typeof body?.mime === 'string' ? body.mime : null,
+    size: Number(body?.size) || bytes.byteLength,
+    path: href,
+    href,
+    filename: typeof body?.filename === 'string' ? body.filename : name,
+    kind: typeof body?.kind === 'string' ? body.kind : 'file',
+    deduplicated: Boolean(body?.deduplicated),
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Cache projections                                                          */
 /* -------------------------------------------------------------------------- */
@@ -765,27 +907,19 @@ export async function invoke<T>(
     case 'app_info':
       return { version: 'web-0.1.0', build_time: null } as T;
     case 'storage_usage':
-      // The browser build keeps no local vault database; return an empty
-      // breakdown so the shared settings page shows its empty state instead of
-      // an RPC error.
-      return {
-        vault_path: '浏览器端（笔记保存在服务器）',
-        total_bytes: 0,
-        note_bytes: 0,
-        attachment_bytes: 0,
-        db_bytes: 0,
-        note_count: 0,
-        attachment_count: 0,
-        attachment_file_count: 0,
-        by_type: [
-          { kind: 'text', bytes: 0, count: 0 },
-          { kind: 'image', bytes: 0, count: 0 },
-          { kind: 'video', bytes: 0, count: 0 },
-          { kind: 'file', bytes: 0, count: 0 },
-        ],
-        by_folder: [],
-        attachment_kinds: [],
-      } as T;
+      // The browser has no local vault database; the shared settings storage
+      // page asks the server to aggregate the account snapshot and attachment
+      // rows instead of showing a hard-coded empty breakdown.
+      return (await callCommand(sessionHost(), 'storage_usage', {
+        dbPath: stringArg(params.dbPath) ?? VAULT,
+      })) as T;
+    case 'import_attachment':
+      return (await importWebAttachment(params)) as T;
+    case 'import_attachment_from_path':
+      return unsupported(
+        command,
+        '浏览器端不能读取本地文件路径，请直接把文件拖入编辑器或点击「附件」选择文件。',
+      );
     case 'account_info':
       return accountInfo() as T;
     case 'account_login':

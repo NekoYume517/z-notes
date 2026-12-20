@@ -3871,6 +3871,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                         settings={settings}
                         vaultPath={vaultPath}
                         dbPath={dbPath}
+                        active={activeTab === 'settings'}
                         preferencesRevision={preferencesRevision}
                         theme={themePreference}
                         onthemechange={(next) => {

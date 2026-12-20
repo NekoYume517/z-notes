@@ -20,6 +20,9 @@ export interface StorageSettingsSectionProps {
   api: SettingsApi;
   vaultPath?: string;
   dbPath?: string | null;
+  /** True while the settings tab is visible; becoming active refetches so
+   *  attachments or notes added in another tab are reflected immediately. */
+  active?: boolean;
 }
 
 const DONUT_RADIUS = 44;
@@ -46,7 +49,7 @@ function donutLabel(model: StorageModel): string {
 }
 
 /** Settings "存储" page: path card, summary tiles, type donut and folder bars. */
-export default function StorageSettingsSection({ api, vaultPath, dbPath }: StorageSettingsSectionProps) {
+export default function StorageSettingsSection({ api, vaultPath, dbPath, active = true }: StorageSettingsSectionProps) {
   const [usage, setUsage] = useState<StorageUsageDto | null>(null);
   const [loading, setLoading] = useState(Boolean(dbPath));
   const [error, setError] = useState('');
@@ -55,12 +58,19 @@ export default function StorageSettingsSection({ api, vaultPath, dbPath }: Stora
   const copyTimer = useRef<number | null>(null);
 
   useEffect(() => {
-    let active = true;
+    let alive = true;
     setError('');
     if (!dbPath) {
       setUsage(null);
       setLoading(false);
-      return () => { active = false; };
+      return () => { alive = false; };
+    }
+    // The settings tab stays mounted (hidden) while the user edits notes in
+    // another tab; skip fetching until it is visible again, then refetch so
+    // newly imported attachments show up without pressing 刷新.
+    if (!active) {
+      setLoading(false);
+      return () => { alive = false; };
     }
     setLoading(true);
     const request = api.storageUsage
@@ -68,17 +78,17 @@ export default function StorageSettingsSection({ api, vaultPath, dbPath }: Stora
       : api.attachmentUsage(dbPath).then((legacy) => usageFromAttachmentUsage(legacy, vaultPath));
     void request
       .then((value) => {
-        if (!active) return;
+        if (!alive) return;
         setUsage(value);
         setLoading(false);
       })
       .catch((reason) => {
-        if (!active) return;
+        if (!alive) return;
         setError(describeSettingsError(reason));
         setLoading(false);
       });
-    return () => { active = false; };
-  }, [api, dbPath, vaultPath, reloadKey]);
+    return () => { alive = false; };
+  }, [api, dbPath, vaultPath, reloadKey, active]);
 
   useEffect(() => () => {
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);

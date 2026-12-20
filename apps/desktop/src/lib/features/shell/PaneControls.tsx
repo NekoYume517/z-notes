@@ -22,9 +22,16 @@ interface Props {
    * column), dragging left grows it: pointer movement and arrow keys invert.
    */
   invert?: boolean;
+  /** Extra class names on the separator (e.g. animated dock dividers). */
+  className?: string;
+  /** While inert the divider is hidden from assistive tech and ignores input. */
+  inert?: boolean;
+  ariaHidden?: boolean;
 }
 
-export function Splitter({ value, min, max, label, resize, onDragChange, invert = false }: Props) {
+export function Splitter({
+  value, min, max, label, resize, onDragChange, invert = false, className, inert = false, ariaHidden = false,
+}: Props) {
   const drag = useRef<{ id: number; origin: number; last: number } | null>(null);
   useEffect(() => () => { if (drag.current) onDragChange(false); }, [onDragChange]);
 
@@ -36,10 +43,12 @@ export function Splitter({ value, min, max, label, resize, onDragChange, invert 
     resize(last, true);
   }
 
-  return <div role="separator" className="splitter" tabIndex={0} aria-label={label} aria-orientation="vertical"
+  return <div role="separator" className={className ? `splitter ${className}` : 'splitter'}
+    tabIndex={inert ? -1 : 0} aria-hidden={ariaHidden || undefined} inert={inert || undefined}
+    aria-label={label} aria-orientation="vertical"
     aria-valuemin={min} aria-valuemax={max} aria-valuenow={value} aria-valuetext={value + ' 像素'}
     onPointerDown={event => {
-      if (event.button !== 0 || drag.current) return;
+      if (inert || event.button !== 0 || drag.current) return;
       event.currentTarget.setPointerCapture(event.pointerId);
       drag.current = {
         id: event.pointerId,
@@ -58,6 +67,7 @@ export function Splitter({ value, min, max, label, resize, onDragChange, invert 
     }}
     onPointerUp={finish} onPointerCancel={finish} onLostPointerCapture={finish}
     onKeyDown={event => {
+      if (inert) return;
       const next = event.key === 'Home' ? min : event.key === 'End' ? max :
         event.key === 'ArrowLeft' ? stepWidth(value, invert ? 1 : -1, min, max, 16) :
         event.key === 'ArrowRight' ? stepWidth(value, invert ? -1 : 1, min, max, 16) : null;

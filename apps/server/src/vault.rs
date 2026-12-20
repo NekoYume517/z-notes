@@ -767,6 +767,14 @@ pub(crate) fn save_note_text_locked(
         let _guard = ProjectingGuard(PROJECTING_DOCS.with(|flag| flag.replace(true)));
         project_note_doc_locked(state, user_id, note);
     }
+    if let Err(error) = crate::attachment_gc::reconcile_after_snapshot_write(
+        state,
+        user_id,
+        snapshot,
+        crate::store::now_unix(),
+    ) {
+        tracing::warn!(error = %error, "reconciling attachment references failed");
+    }
     Ok(stored_version)
 }
 
@@ -879,6 +887,14 @@ pub(crate) fn save_locked(
     snapshot.version = stored_version;
     project_snapshot_docs_locked(state, user_id, snapshot);
     publish_changed(state, user_id, stored_version);
+    if let Err(error) = crate::attachment_gc::reconcile_after_snapshot_write(
+        state,
+        user_id,
+        snapshot,
+        crate::store::now_unix(),
+    ) {
+        tracing::warn!(error = %error, "reconciling attachment references failed");
+    }
     Ok(stored_version)
 }
 
@@ -1037,30 +1053,36 @@ fn snapshot_with_counts(snapshot: &VaultSnapshot) -> Value {
 /// sync write from another device must not grow the vault with duplicates.
 /// A write whose Markdown already equals the snapshot copy is the transport
 /// echo of a snapshot-originated save and is ignored.
-pub(crate) fn maintain_from_doc_write(state: &AppState, user_id: &str, note_id: u64, text: &str) {
+pub(crate) fn maintain_from_doc_write(
+    state: &AppState,
+    user_id: &str,
+    note_id: u64,
+    text: &str,
+) -> bool {
     // Snapshot-originated projection: the snapshot already holds this Markdown
     // and the caller holds the vault lock (re-entering would deadlock).
     if is_projecting_docs() {
-        return;
+        return false;
     }
     let _guard = lock();
     let Ok((mut snapshot, _exists)) = load_locked(state, user_id) else {
-        return;
+        return false;
     };
     let uid = match state.store.vault_uid_for_id(user_id, note_id as i64) {
         Ok(Some(uid)) => uid,
-        _ => return,
+        _ => return false,
     };
     let Some(note) = snapshot.notes.iter_mut().find(|n| n.uid == uid) else {
-        return;
+        return false;
     };
     if note.markdown == text {
-        return;
+        return false;
     }
     note.markdown = text.to_string();
     note.title = crate::web::title_from_markdown(text);
     note.updated_at = next_stamp(&note.updated_at);
     let _ = save_locked_by(state, user_id, &mut snapshot, None, None);
+    true
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1529,6 +1551,19 @@ async fn run_vault_socket(
                                                                 &replacement,
                                                             );
                                                             publish_changed(&state, &user_id, stored);
+                                                            if let Err(error) =
+                                                                crate::attachment_gc::reconcile_after_snapshot_write(
+                                                                    &state,
+                                                                    &user_id,
+                                                                    &replacement,
+                                                                    crate::store::now_unix(),
+                                                                )
+                                                            {
+                                                                tracing::warn!(
+                                                                    error = %error,
+                                                                    "reconciling attachment references failed"
+                                                                );
+                                                            }
                                                             SaveOutcome::Saved(replacement)
                                                         }
                                                         Ok(None) => match load_locked(&state, &user_id) {

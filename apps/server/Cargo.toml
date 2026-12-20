@@ -48,6 +48,10 @@ tower-http = { version = "0.6", features = ["fs"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 regex = "1"
+# Traffic accounting middleware wraps request/response bodies to count bytes.
+http-body = "1"
+# Root certificates for the minimal SMTP client's STARTTLS / implicit TLS.
+webpki-roots = "1"
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"

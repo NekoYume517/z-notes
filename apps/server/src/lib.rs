@@ -24,17 +24,24 @@
 // no `is_empty` sibling and is not part of the public surface, so the style
 // lint does not apply. Scoped here rather than editing the shared share module.
 #![allow(clippy::len_without_is_empty)]
+// The admin overview builds one large `json!` object (wide macro nesting).
+#![recursion_limit = "512"]
 
+pub mod admin;
 pub mod ai;
 pub mod archive;
+pub mod attachment_gc;
 pub mod attachments;
 pub mod auth;
 pub mod collab;
 pub mod device;
 pub mod device_auth;
 pub mod history;
+pub mod mail;
+pub mod metrics;
 pub mod presence;
 pub mod share;
+pub mod storage;
 pub mod store;
 pub mod temp_share;
 pub mod vault;
@@ -228,6 +235,12 @@ pub struct AppState {
     pub presence: Arc<presence::PresenceHub>,
     /// Short-lived browser device-authorization flows (never persisted).
     pub device_auth: Arc<device_auth::DeviceAuthStore>,
+    /// Traffic / sync counters and system sampler state (shared with the
+    /// store so every accepted snapshot write is counted).
+    pub metrics: Arc<metrics::Metrics>,
+    /// Transactional mail sender (real SMTP by default; tests inject a
+    /// recording sender via [`AppState::with_mailer`]).
+    pub mailer: Arc<dyn mail::MailSender>,
     /// Built browser client (`apps/web/dist`), served at the server root.
     /// `None` disables static serving; tests drive the router without it.
     /// Behind a mutex because [`serve`] fills it from [`Config`] after
@@ -250,6 +263,7 @@ impl AppState {
         let (doc_events, _) = broadcast::channel(256);
         let (vault_events, _) = broadcast::channel(256);
         let (note_events, _) = broadcast::channel(256);
+        let metrics = store.metrics();
         Self {
             store,
             docs: Mutex::new(DocRegistry::new()),
@@ -272,8 +286,22 @@ impl AppState {
             note_events,
             presence: Arc::new(presence::PresenceHub::new()),
             device_auth: Arc::new(device_auth::DeviceAuthStore::new()),
+            metrics,
+            mailer: Arc::new(mail::SmtpMailer),
             web_dir: Mutex::new(None),
         }
+    }
+
+    /// Replace the mail sender (tests inject a recording implementation).
+    #[must_use]
+    pub fn with_mailer(mut self, mailer: Arc<dyn mail::MailSender>) -> Self {
+        self.mailer = mailer;
+        self
+    }
+
+    /// Shared mail sender handle.
+    pub fn mailer(&self) -> Arc<dyn mail::MailSender> {
+        Arc::clone(&self.mailer)
     }
 
     /// Serve the built browser client from `dir` (see [`AppState::web_dir`]).
@@ -494,7 +522,16 @@ impl AppState {
             };
             if let Some(owner) = owner {
                 if let Ok(text) = self.doc_text_as(Some(&owner), doc_id) {
-                    vault::maintain_from_doc_write(self, &owner, note_id, &text);
+                    let updated = vault::maintain_from_doc_write(self, &owner, note_id, &text);
+                    if !updated {
+                        if let Err(error) = crate::attachment_gc::reconcile_user_references(
+                            self,
+                            &owner,
+                            crate::store::now_unix(),
+                        ) {
+                            tracing::warn!(error = %error, "reconciling attachment references failed");
+                        }
+                    }
                 }
             }
         }
@@ -609,6 +646,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     presence::spawn_sweeper(Arc::clone(&state.presence));
     // Physically delete expired temporary single-note shares.
     temp_share::spawn_sweeper(Arc::clone(&state));
+    // Traffic flush + system monitoring sampler for the admin dashboard.
+    metrics::spawn_background(Arc::clone(&state));
     let upload_limit = axum::extract::DefaultBodyLimit::max(archive::MAX_UPLOAD_BYTES);
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -634,6 +673,49 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/refresh", post(auth::refresh))
         .route("/api/auth/logout", post(auth::logout))
+        // Current account incl. role / is_admin (browser admin entry gating).
+        .route("/api/auth/me", get(admin::auth_me))
+        // Registration email verification code (registration mode = email_code).
+        .route("/api/auth/email-code", post(admin::send_email_code))
+        // First-deployment setup flow (only available while no account exists).
+        .route("/api/setup/status", get(admin::setup_status))
+        .route("/api/setup/complete", post(admin::setup_complete))
+        .route("/api/setup/smtp/test", post(admin::setup_smtp_test))
+        // Admin panel APIs (administrator bearer token required; 401/403).
+        .route(
+            "/api/admin/settings",
+            get(admin::get_settings).put(admin::put_settings),
+        )
+        .route(
+            "/api/admin/registration",
+            get(admin::get_registration).put(admin::put_registration),
+        )
+        .route("/api/admin/smtp/test", post(admin::smtp_test))
+        .route("/api/admin/users", get(admin::list_users))
+        .route(
+            "/api/admin/users/{user_id}",
+            get(admin::get_user)
+                .patch(admin::update_user)
+                .delete(admin::delete_user),
+        )
+        .route(
+            "/api/admin/users/{user_id}/reset-password",
+            post(admin::reset_user_password),
+        )
+        .route(
+            "/api/admin/invites",
+            get(admin::list_invites).post(admin::create_invite),
+        )
+        .route("/api/admin/invites/{code}", delete(admin::revoke_invite))
+        .route("/api/admin/attachments", get(admin::list_attachments))
+        .route(
+            "/api/admin/attachments/cleanup",
+            post(admin::cleanup_attachments),
+        )
+        .route("/api/admin/overview", get(admin::overview))
+        .route("/api/admin/system", get(admin::system_status))
+        .route("/api/admin/activity", get(admin::list_activity))
+        .route("/api/admin/maintenance", post(admin::maintenance))
         // Browser device authorization (OAuth device-flow style): the desktop
         // opens /authorize?code=… in the browser; the browser approves with
         // its account bearer token; the desktop polls for its token pair.
@@ -691,7 +773,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         // GET accepts the access token in a query string for media tags.
         .route(
             "/api/vault/attachments",
-            get(attachments::list_attachments),
+            get(attachments::list_attachments)
+                .post(attachments::create_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    attachments::MAX_ATTACHMENT_BYTES + 4096,
+                )),
         )
         .route(
             "/api/vault/attachments/{name}",
@@ -744,6 +830,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .layer(upload_limit),
         )
         .with_state(Arc::clone(&state))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            metrics::traffic_middleware,
+        ))
         .layer(axum::middleware::from_fn(desktop_cors));
 
     // The browser client's single-page app is the last resort: any path not
@@ -894,6 +984,9 @@ pub async fn serve(config: Config, state: Arc<AppState>) -> ExitCode {
     if state.web_dir().is_none() {
         state.set_web_dir(config.web_dir.clone());
     }
+    // Reconcile attachment references and reap unreferenced blobs after the
+    // 30-day retention window (runs once at startup, then hourly).
+    attachment_gc::spawn_sweeper(Arc::clone(&state));
     let app = router(state);
     let listener = match TcpListener::bind(&config.bind).await {
         Ok(listener) => listener,

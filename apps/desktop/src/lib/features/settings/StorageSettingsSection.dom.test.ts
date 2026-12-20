@@ -287,4 +287,56 @@ describe('StorageSettingsSection', () => {
     });
     expect(storageUsage).toHaveBeenCalledTimes(2);
   });
+
+  it('refetches when the settings tab becomes active again (attachments added in another tab)', async () => {
+    const storageUsage = vi
+      .fn()
+      .mockResolvedValueOnce(sampleUsage({ attachment_count: 0, attachment_bytes: 0 }))
+      .mockResolvedValueOnce(sampleUsage({ attachment_count: 4, attachment_bytes: 800 }));
+    const api = fakeApi({ storageUsage });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const root = createRoot(target);
+    const render = (active: boolean) => {
+      flushSync(() =>
+        root.render(
+          createElement(StorageSettingsSection, {
+            api,
+            vaultPath: CANONICAL_PATH,
+            dbPath: 'C:\Users\alice\vault\.znotes\index.db',
+            active,
+          }),
+        ),
+      );
+    };
+    mounted.push({
+      target,
+      destroy: () => {
+        root.unmount();
+        target.remove();
+      },
+    });
+
+    // Hidden settings tab (stayed mounted while the user edited notes): no
+    // fetch and no stale summary shown.
+    render(false);
+    expect(storageUsage).not.toHaveBeenCalled();
+    expect(target.querySelector('[data-testid="storage-summary"]')).toBeNull();
+
+    // Visible: fetches once.
+    render(true);
+    await waitFor(() => {
+      expect(target.querySelector('[data-testid="storage-summary-attachments"]')?.textContent).toContain('0');
+    });
+    expect(storageUsage).toHaveBeenCalledTimes(1);
+
+    // Leave to another tab (hidden), then return: refetches and shows the
+    // newly added attachment usage.
+    render(false);
+    render(true);
+    await waitFor(() => {
+      expect(target.querySelector('[data-testid="storage-summary-attachments"]')?.textContent).toContain('4');
+    });
+    expect(storageUsage).toHaveBeenCalledTimes(2);
+  });
 });

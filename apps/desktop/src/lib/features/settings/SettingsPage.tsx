@@ -23,6 +23,9 @@ interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' |
   api?: SettingsApi;
   vaultPath?: string;
   dbPath?: string | null;
+  /** True while the settings tab is visible (passed to the storage section so
+   *  it refetches after notes/attachments were added in another tab). */
+  active?: boolean;
   onclose?: () => void;
   /** Injectable AI surface (settings provider config + usage page). */
   aiApi?: AiApi;
@@ -39,7 +42,7 @@ const tabs = { appearance: '外观', editing: '编辑', ai: 'AI', mcp: 'MCP', us
 const themes = [['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']] as const;
 
 export default function SettingsPage({ initialSection = 'appearance', settings, api = settingsApi,
-  vaultPath, dbPath, onclose, aiApi, mcpApi, preferencesRevision, theme: controlledTheme,
+  vaultPath, dbPath, active = true, onclose, aiApi, mcpApi, preferencesRevision, theme: controlledTheme,
   onthemechange, ...accountProps }: Props) {
   useStore(settings);
   const [section, select] = useState<string>(initialSection);
@@ -115,7 +118,7 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
     </section>
     <AccountSettings {...accountProps} api={api} section={section} />
     <section hidden={section !== 'storage'} aria-label="存储">
-      {section === 'storage' && <StorageSettingsSection api={api} vaultPath={vaultPath} dbPath={dbPath} />}
+      {section === 'storage' && <StorageSettingsSection api={api} vaultPath={vaultPath} dbPath={dbPath} active={active} />}
     </section>
     <section hidden={section !== 'about'}>
       <h2>关于 Z-Notes</h2>

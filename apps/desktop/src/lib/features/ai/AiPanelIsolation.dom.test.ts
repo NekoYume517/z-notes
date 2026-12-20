@@ -315,6 +315,213 @@ describe('AI width layout state', () => {
   });
 });
 
+describe('AI dock smooth show/hide motion', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubMotion(reduce: boolean) {
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((query: string) => ({
+        matches: reduce && query.includes('prefers-reduced-motion'),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })),
+    );
+  }
+
+  function mountDock(store: AiPanelStore, layout: LayoutStore): HTMLElement {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const root = createRoot(target);
+    mounted.push({
+      target,
+      destroy: () => {
+        root.unmount();
+        target.remove();
+      },
+    });
+    flushSync(() =>
+      root.render(
+        createElement(AiDock, {
+          store,
+          layout,
+          maxWidth: AI_MAX_WIDTH,
+          activeNoteId: null,
+          activeNoteTitle: '',
+          getNoteMarkdown: () => null,
+          onOpenSettings: () => {},
+          onNotesMutated: () => {},
+          revision: 0,
+        }),
+      ),
+    );
+    return target;
+  }
+
+  it('starts closed at width 0, then transitions open to the stored width', async () => {
+    stubMotion(false);
+    const store = new AiPanelStore();
+    const layout = new LayoutStore(memoryStorage());
+    const target = mountDock(store, layout);
+
+    flushSync(() => store.toggle());
+    const sheet = target.querySelector<HTMLElement>('.ai-sheet')!;
+    expect(sheet).not.toBeNull();
+    // First frame: mounted closed so the browser has a 0-width start state.
+    expect(sheet.classList.contains('open')).toBe(false);
+    expect(sheet.style.width).toBe('0px');
+    const divider = target.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(divider.classList.contains('ai-splitter')).toBe(true);
+    expect(divider.classList.contains('open')).toBe(false);
+    expect(divider.hasAttribute('inert')).toBe(true);
+    expect(divider.getAttribute('aria-hidden')).toBe('true');
+    expect(divider.tabIndex).toBe(-1);
+
+    await vi.waitFor(() => expect(sheet.classList.contains('open')).toBe(true));
+    expect(sheet.style.width).toBe(`${AI_DEFAULT_WIDTH}px`);
+    const settled = target.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(settled).toBe(divider);
+    expect(settled.classList.contains('open')).toBe(true);
+    expect(settled.hasAttribute('inert')).toBe(false);
+    expect(settled.getAttribute('aria-hidden')).toBeNull();
+    expect(settled.tabIndex).toBe(0);
+    await vi.waitFor(() => expect(target.querySelector('[data-testid="fake-ai-panel"]')).not.toBeNull());
+    expect(target.querySelector('[data-testid="fake-ai-panel"]')?.getAttribute('data-open')).toBe('true');
+  });
+
+  it('animates closed, keeps the panel mounted, and removes the inert splitter afterwards', async () => {
+    stubMotion(false);
+    const store = new AiPanelStore();
+    const layout = new LayoutStore(memoryStorage());
+    const target = mountDock(store, layout);
+    flushSync(() => store.toggle());
+    const sheet = target.querySelector<HTMLElement>('.ai-sheet')!;
+    await vi.waitFor(() => expect(sheet.classList.contains('open')).toBe(true));
+    await vi.waitFor(() => expect(target.querySelector('[data-testid="fake-ai-panel"]')).not.toBeNull());
+    const panelNode = target.querySelector('[data-testid="fake-ai-panel"]');
+
+    flushSync(() => store.close());
+    // Closing render keeps the column and splitter mounted in their closing
+    // state (width 0, faded, inert) instead of jumping to display:none.
+    expect(sheet.classList.contains('open')).toBe(false);
+    expect(sheet.classList.contains('closing')).toBe(true);
+    expect(sheet.style.width).toBe('0px');
+    expect(sheet.getAttribute('aria-hidden')).toBe('true');
+    expect(sheet.hasAttribute('inert')).toBe(true);
+    const divider = target.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(divider).not.toBeNull();
+    expect(divider.classList.contains('open')).toBe(false);
+    expect(divider.classList.contains('closing')).toBe(true);
+    expect(divider.hasAttribute('inert')).toBe(true);
+    expect(divider.tabIndex).toBe(-1);
+
+    // The closing splitter ignores pointer and keyboard resizing.
+    divider.setPointerCapture = vi.fn();
+    function pointer(type: string, clientX: number) {
+      const event = new MouseEvent(type, { clientX, bubbles: true });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      divider.dispatchEvent(event);
+    }
+    pointer('pointerdown', 500);
+    pointer('pointermove', 420);
+    pointer('pointerup', 420);
+    divider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    expect(layout.aiWidth).toBe(AI_DEFAULT_WIDTH);
+
+    // Chat state survives: the same panel node stays mounted, closed.
+    expect(target.querySelector('[data-testid="fake-ai-panel"]')).toBe(panelNode);
+    expect(target.querySelector('[data-testid="fake-ai-panel"]')?.getAttribute('data-open')).toBe('false');
+
+    // After ~200ms the splitter is unmounted; the column stays mounted closed.
+    await vi.waitFor(() => expect(target.querySelector('[role="separator"]')).toBeNull());
+    expect(target.querySelector('.ai-sheet')).toBe(sheet);
+    expect(sheet.classList.contains('closing')).toBe(false);
+    expect(sheet.style.width).toBe('0px');
+  });
+
+  it('reverses smoothly when reopened mid-close and cancels the pending unmount', async () => {
+    stubMotion(false);
+    const store = new AiPanelStore();
+    const layout = new LayoutStore(memoryStorage());
+    const target = mountDock(store, layout);
+    flushSync(() => store.toggle());
+    const sheet = target.querySelector<HTMLElement>('.ai-sheet')!;
+    await vi.waitFor(() => expect(sheet.classList.contains('open')).toBe(true));
+
+    flushSync(() => store.close());
+    expect(sheet.classList.contains('closing')).toBe(true);
+    expect(target.querySelector('[role="separator"]')).not.toBeNull();
+
+    flushSync(() => store.toggle());
+    expect(sheet.classList.contains('open')).toBe(true);
+    expect(sheet.classList.contains('closing')).toBe(false);
+    expect(sheet.style.width).toBe(`${AI_DEFAULT_WIDTH}px`);
+    expect(target.querySelectorAll('[role="separator"]').length).toBe(1);
+    const divider = target.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(divider.classList.contains('open')).toBe(true);
+    expect(divider.hasAttribute('inert')).toBe(false);
+
+    // The cancelled close timer must not unmount the reopened splitter.
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(sheet.classList.contains('open')).toBe(true);
+    expect(target.querySelectorAll('[role="separator"]').length).toBe(1);
+
+    flushSync(() => store.close());
+    await vi.waitFor(() => expect(target.querySelector('[role="separator"]')).toBeNull());
+  });
+
+  it('handles closing before the first animation frame without leaving a stale splitter', async () => {
+    stubMotion(false);
+    const store = new AiPanelStore();
+    const layout = new LayoutStore(memoryStorage());
+    const target = mountDock(store, layout);
+    flushSync(() => store.toggle());
+    expect(target.querySelector('[role="separator"]')).not.toBeNull();
+    flushSync(() => store.close());
+    expect(target.querySelector('[role="separator"]')).toBeNull();
+    const sheet = target.querySelector<HTMLElement>('.ai-sheet')!;
+    expect(sheet.classList.contains('open')).toBe(false);
+    expect(sheet.style.width).toBe('0px');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(target.querySelector('[role="separator"]')).toBeNull();
+    expect(sheet.classList.contains('open')).toBe(false);
+
+    // A later open still animates from closed to open.
+    flushSync(() => store.toggle());
+    expect(target.querySelector<HTMLElement>('.ai-sheet')!.classList.contains('open')).toBe(false);
+    await vi.waitFor(() =>
+      expect(target.querySelector<HTMLElement>('.ai-sheet')!.classList.contains('open')).toBe(true),
+    );
+  });
+
+  it('shows and hides instantly when reduced motion is requested', () => {
+    stubMotion(true);
+    const store = new AiPanelStore();
+    const layout = new LayoutStore(memoryStorage());
+    const target = mountDock(store, layout);
+    flushSync(() => store.toggle());
+    const sheet = target.querySelector<HTMLElement>('.ai-sheet')!;
+    expect(sheet.classList.contains('open')).toBe(true);
+    expect(sheet.style.width).toBe(`${AI_DEFAULT_WIDTH}px`);
+    const divider = target.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(divider.classList.contains('open')).toBe(true);
+    expect(divider.hasAttribute('inert')).toBe(false);
+
+    flushSync(() => store.close());
+    expect(sheet.classList.contains('open')).toBe(false);
+    expect(sheet.classList.contains('closing')).toBe(false);
+    expect(sheet.style.width).toBe('0px');
+    expect(target.querySelector('[role="separator"]')).toBeNull();
+  });
+});
+
 describe('AiPanel streaming render isolation', () => {
   it('memoizes messages and tool cards so token deltas only re-render the active part', () => {
     const source = readFileSync(resolve(__dirname, 'AiPanel.tsx'), 'utf8');
