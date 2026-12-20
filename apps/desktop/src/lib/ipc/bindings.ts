@@ -463,6 +463,21 @@ export const commands = {
 	 * even when the server cannot be reached.
 	 */
 	accountLogout: (options?: InvokeOptions) => typedError<AccountInfoDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("account_logout", undefined, options)),
+	/**
+	 * Start browser authorization for `server_url`: asks the server for a flow,
+	 * remembers it in process memory and opens the system browser. The frontend
+	 * receives the user code and authorize URL (for "reopen browser").
+	 */
+	accountBrowserLoginStart: (serverUrl: string, options?: InvokeOptions) => typedError<BrowserLoginStartDto, AppError_Serialize>(__TAURI_INVOKE("account_browser_login_start", { serverUrl }, options)),
+	/**
+	 * Poll a pending browser authorization. Approved flows save the session and
+	 * return the account snapshot; denied/expired flows are cleared.
+	 */
+	accountBrowserLoginPoll: (flowId: string, options?: InvokeOptions) => typedError<BrowserLoginPollDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("account_browser_login_poll", { flowId }, options)),
+	/** Forget a pending browser authorization (user cancelled the login gate). */
+	accountBrowserLoginCancel: (flowId: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("account_browser_login_cancel", { flowId }, options)),
+	/** Open an http(s) URL in the system browser (used by "重新打开浏览器"). */
+	openBrowserUrl: (url: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("open_browser_url", { url }, options)),
 	/** List the account's signed-in devices from the server. */
 	listDevices: (options?: InvokeOptions) => typedError<DeviceListDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("list_devices", undefined, options)),
 	/** Revoke every session of one device (kick it offline). */
@@ -1008,6 +1023,39 @@ export type BlockAttributionDto = {
 	author: string,
 	device: string,
 	updated_at: string,
+};
+
+/**  Response of [`account_browser_login_poll`]. */
+export type BrowserLoginPollDto = BrowserLoginPollDto_Serialize | BrowserLoginPollDto_Deserialize;
+
+/**  Response of [`account_browser_login_poll`]. */
+export type BrowserLoginPollDto_Deserialize = {
+	/**  `pending`, `approved`, `denied` or `expired`. */
+	status: string,
+	/**  Signed-in account snapshot once approved. */
+	account?: AccountInfoDto_Deserialize | null,
+};
+
+/**  Response of [`account_browser_login_poll`]. */
+export type BrowserLoginPollDto_Serialize = {
+	/**  `pending`, `approved`, `denied` or `expired`. */
+	status: string,
+	/**  Signed-in account snapshot once approved. */
+	account: AccountInfoDto_Serialize | null,
+};
+
+/**  Response of [`account_browser_login_start`]: a browser authorization flow. */
+export type BrowserLoginStartDto = {
+	/**  Opaque local handle for polling/cancelling this flow. */
+	flow_id: string,
+	/**  Human-readable code shown on both the desktop and the browser page. */
+	user_code: string,
+	/**  Browser URL the desktop opens (`http(s)://…/authorize?code=…`). */
+	authorize_url: string,
+	/**  Seconds until the browser request expires. */
+	expires_in: number,
+	/**  Suggested polling interval in seconds. */
+	interval: number,
 };
 
 /**  One untracked file that could not be deleted. */

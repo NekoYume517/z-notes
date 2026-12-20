@@ -719,6 +719,26 @@ export async function invoke<T>(
       teardownSockets();
       return accountInfo() as T;
     }
+    case 'account_browser_login_start':
+    case 'account_browser_login_poll':
+    case 'account_browser_login_cancel':
+      // The browser build is already a browser session: it never runs the
+      // desktop first-launch gate or its device-authorization commands.
+      throw {
+        code: 'INVALID_QUERY',
+        message: '网页端已通过当前会话登录，无需浏览器授权',
+      } satisfies CommandError;
+    case 'open_browser_url': {
+      const url = typeof params.url === 'string' ? params.url.trim() : '';
+      if (!/^https?:\/\//i.test(url)) {
+        throw {
+          code: 'INVALID_QUERY',
+          message: '只能打开 http:// 或 https:// 地址',
+        } satisfies CommandError;
+      }
+      if (typeof window !== 'undefined') window.open(url, '_blank', 'noopener,noreferrer');
+      return null as T;
+    }
     case 'collab_identity': {
       // AppShell polls this every 45 s and reconnects the editor's presence
       // room when the token changes. Rotate a session older than 12 minutes

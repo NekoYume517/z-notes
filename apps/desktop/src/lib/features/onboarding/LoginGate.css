@@ -1,0 +1,53 @@
+.login-gate {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+
+.login-gate-progress {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  min-width: 0;
+}
+
+.login-gate-progress h1 {
+  margin: 0;
+  color: var(--color-text);
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+
+.login-gate-progress p {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.login-gate-error p[role='alert'] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: 13px;
+}
+
+.login-gate-actions {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+}
+
+.login-gate-actions .blp-primary,
+.login-gate-actions .blp-secondary {
+  flex: 1 1 0;
+  min-width: 0;
+}

@@ -74,10 +74,20 @@ function live(partial: Partial<VaultLiveStatusDto> = {}): VaultLiveStatusDto {
   };
 }
 
-function fakeSettingsApi(signedIn: boolean): SettingsApi {
+function fakeSettingsApi(signedIn: boolean) {
   const api = {
     accountInfo: vi.fn().mockResolvedValue(signedIn ? ACCOUNT : SIGNED_OUT),
     login: vi.fn().mockResolvedValue(ACCOUNT),
+    browserLoginStart: vi.fn().mockResolvedValue({
+      flow_id: 'flow-1',
+      user_code: 'ABCD-1234',
+      authorize_url: 'http://127.0.0.1:8787/authorize?code=ABCD1234',
+      expires_in: 600,
+      interval: 2,
+    }),
+    browserLoginPoll: vi.fn().mockResolvedValue({ status: 'approved', account: ACCOUNT }),
+    browserLoginCancel: vi.fn().mockResolvedValue(undefined),
+    openBrowserUrl: vi.fn().mockResolvedValue(undefined),
     logout: vi.fn().mockResolvedValue(SIGNED_OUT),
     listDevices: vi.fn().mockResolvedValue([]),
     revokeDevice: vi.fn(),
@@ -86,7 +96,7 @@ function fakeSettingsApi(signedIn: boolean): SettingsApi {
     appInfo: vi.fn(),
     openVaultFolder: vi.fn(),
   };
-  return api as unknown as SettingsApi;
+  return api as unknown as SettingsApi & typeof api;
 }
 
 function fakeVaultApi(overrides: Partial<VaultSyncApi> = {}): VaultSyncApi & Record<string, ReturnType<typeof vi.fn>> {
@@ -129,6 +139,7 @@ function mount(settingsApi: SettingsApi, vaultApi: VaultSyncApi, extra: Record<s
         vaultApi,
         onaccountchange,
         onvaultchanged,
+        browserPollIntervalMs: 5,
         ...extra,
       }),
     ),
@@ -159,14 +170,11 @@ function targetStart(vault: VaultSyncApi): ReturnType<typeof vi.fn> {
 }
 
 async function submitLogin(target: HTMLElement): Promise<void> {
-  await vi.waitFor(() => expect(target.querySelector('input[type="email"]')).not.toBeNull());
-  flushSync(() => {
-    (target.querySelector('input[type="email"]') as HTMLInputElement).value = 'alice@example.com';
-    (target.querySelector('input[type="email"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
-    (target.querySelector('input[type="password"]') as HTMLInputElement).value = 'secret123';
-    (target.querySelector('input[type="password"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
-  });
-  flushSync(() => buttonByText(target, '登录').click());
+  await vi.waitFor(() => expect(buttonByText(target, '在浏览器中登录')).toBeTruthy());
+  flushSync(() => buttonByText(target, '在浏览器中登录').click());
+  await vi.waitFor(() =>
+    expect(target.querySelector('[data-testid="account-email"]')?.textContent).toContain('alice@example.com'),
+  );
 }
 
 describe('AccountSettings first-login vault sync', () => {
@@ -314,10 +322,15 @@ describe('AccountSettings first-login vault sync', () => {
     await vi.waitFor(() => expect(target.querySelector('[data-testid="vault-live-status"]')?.textContent).toContain('实时同步：已连接'));
     const accountSection = target.querySelector('section[aria-labelledby="settings-account"]') as HTMLElement;
     expect(accountSection.querySelector('.sync-settings')).toBeNull();
-    expect(accountSection.textContent).not.toContain('离线');
+    expect(accountSection.textContent).not.toContain('离线 · 重试同步');
     expect(accountSection.textContent).not.toContain('重试同步');
     expect(accountSection.textContent).not.toContain('高级连接');
     expect(accountSection.textContent).not.toContain('无法连接服务器');
+    // The redesigned 我的 page: profile card + 数据与连接 rows.
+    expect(accountSection.textContent).toContain('我的');
+    expect(accountSection.textContent).toContain('数据与连接');
+    expect(accountSection.textContent).toContain('离线使用');
+    expect(accountSection.textContent).toContain('导出与导入数据包');
     // Whole-vault status row and the dialog button remain.
     expect(accountSection.querySelector('[data-testid="vault-live-status"]')?.textContent).toContain('实时同步：已连接');
     expect(accountSection.textContent).toContain('同步设置…');
@@ -391,14 +404,18 @@ describe('AccountSettings first-login vault sync', () => {
     expect(vault.start).not.toHaveBeenCalled();
   });
 
-  it('keeps the legacy 高级连接 panel for the signed-out account', async () => {
+  it('keeps the legacy 高级连接 panel for the signed-out account (browser login only, no password form)', async () => {
     const settings = fakeSettingsApi(false);
     const vault = fakeVaultApi();
     const { target } = mount(settings, vault);
-    await vi.waitFor(() => expect(target.querySelector('input[type="email"]')).not.toBeNull());
+    await vi.waitFor(() => expect(buttonByText(target, '在浏览器中登录')).toBeTruthy());
     const accountSection = target.querySelector('section[aria-labelledby="settings-account"]') as HTMLElement;
     expect(accountSection.textContent).toContain('高级连接');
     expect(accountSection.querySelector('.advanced-toggle')).not.toBeNull();
+    expect(accountSection.textContent).toContain('登录 Z-Notes');
+    expect(accountSection.textContent).toContain('连接其他自建服务器');
+    expect(accountSection.querySelector('input[type="password"]')).toBeNull();
+    expect(accountSection.querySelector('input[type="email"]')).toBeNull();
   });
 
   it('stops the live channel and clears the sync summary on logout', async () => {
@@ -408,7 +425,7 @@ describe('AccountSettings first-login vault sync', () => {
     await vi.waitFor(() => expect(target.querySelector('[data-testid="vault-sync-summary"]')?.textContent).toContain('客户端与服务器已同步'));
     flushSync(() => buttonByText(target, '退出登录').click());
     await vi.waitFor(() => expect(vault.stop).toHaveBeenCalled());
-    await vi.waitFor(() => expect(target.querySelector('input[type="email"]')).not.toBeNull());
+    await vi.waitFor(() => expect(buttonByText(target, '在浏览器中登录')).toBeTruthy());
   });
 
   it('shows a failed silent upload as a retryable error and keeps the login', async () => {

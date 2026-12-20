@@ -55,3 +55,23 @@ describe('settings entry in the shell', () => {
     expect(SHELL).toContain("const visitedTabs = { search: false, trash: false, settings: false };");
   });
 });
+
+describe('first-launch login gate in the shell', () => {
+  it('decides the gate through the shared rules and renders it over the workspace', () => {
+    expect(SHELL).toContain("import LoginGate from '../onboarding/LoginGate'");
+    expect(SHELL).toContain("import { readLoginGateOffline, shouldShowLoginGate } from '../onboarding/loginGateState'");
+    expect(SHELL).toContain('void checkLoginGate(generation);');
+    expect(SHELL).toContain('if (readLoginGateOffline()) {');
+    expect(SHELL).toContain('loginGateOpen = shouldShowLoginGate(info, readLoginGateOffline());');
+    expect(SHELL).toContain('{loginGateOpen && (');
+    expect(SHELL).toContain('<LoginGate');
+    expect(SHELL).toContain('onaccountchange={handleAccountChange}');
+    expect(SHELL).toContain('onvaultchanged={(reason: string) => void handleVaultSyncChanged(reason)}');
+    expect(SHELL).toContain('onclose={closeLoginGate}');
+  });
+
+  it('wires the 我的 export/import rows to the existing transfer flows', () => {
+    expect(SHELL).toContain("onexportlibrary={() => void handleExportScope({ kind: 'library' })}");
+    expect(SHELL).toContain("onimportlibrary={() => void handleImportInto(defaultImportParent())}");
+  });
+});

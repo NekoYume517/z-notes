@@ -929,6 +929,23 @@ async fn static_assets_are_immutable_and_the_shell_revalidates_with_an_etag() {
         .unwrap();
     assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
 
+    // The SPA fallback also serves the device-authorization route.
+    let authorize = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/authorize?code=ABCD1234")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorize.status(), StatusCode::OK);
+    assert_eq!(
+        authorize.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-cache"
+    );
+
     // Fingerprinted assets are cached immutably for a year.
     let asset = app
         .clone()

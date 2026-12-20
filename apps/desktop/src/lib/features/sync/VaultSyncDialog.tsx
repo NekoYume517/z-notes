@@ -629,7 +629,7 @@ export default function VaultSyncDialog({ serverUrl, status, api = vaultSyncApi,
               {busy ? '正在同步…' : '开始同步'}
             </button>
           </div>
-          <p className="vsd-note">取消不会改动任何一边的笔记，登录状态保持不变；之后可以在「设置 → 账号与同步」里重新同步。</p>
+          <p className="vsd-note">取消不会改动任何一边的笔记，登录状态保持不变；之后可以在「设置 → 我的」里重新同步。</p>
         </footer>
       </div>
     </div>

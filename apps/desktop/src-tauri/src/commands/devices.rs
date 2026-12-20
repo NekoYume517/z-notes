@@ -41,14 +41,17 @@
 //! address go into `<vault>/.znotes/account.json`. Neither file is part of the
 //! note tree, so a Markdown export can never carry them.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 
 use znotes_core::auth::AuthStore;
 use znotes_core::transport::{parse_server_url, Scheme, ServerEndpoint};
@@ -103,6 +106,46 @@ impl AccountInfoDto {
             platform: std::env::consts::OS.to_string(),
         }
     }
+}
+
+/// Response of [`account_browser_login_start`]: a browser authorization flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct BrowserLoginStartDto {
+    /// Opaque local handle for polling/cancelling this flow.
+    pub flow_id: String,
+    /// Human-readable code shown on both the desktop and the browser page.
+    pub user_code: String,
+    /// Browser URL the desktop opens (`http(s)://…/authorize?code=…`).
+    pub authorize_url: String,
+    /// Seconds until the browser request expires.
+    pub expires_in: u32,
+    /// Suggested polling interval in seconds.
+    pub interval: u32,
+}
+
+/// Response of [`account_browser_login_poll`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct BrowserLoginPollDto {
+    /// `pending`, `approved`, `denied` or `expired`.
+    pub status: String,
+    /// Signed-in account snapshot once approved.
+    pub account: Option<AccountInfoDto>,
+}
+
+/// One pending browser authorization kept in process memory.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingBrowserLogin {
+    pub(crate) device_code: String,
+    /// Normalized server address (`ws://host:port`).
+    pub(crate) server_url: String,
+    pub(crate) device_name: String,
+    pub(crate) platform: String,
+    pub(crate) expires_at: i64,
+}
+
+fn pending_browser_logins() -> &'static Mutex<HashMap<String, PendingBrowserLogin>> {
+    static PENDING: OnceLock<Mutex<HashMap<String, PendingBrowserLogin>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// One device row from `GET /api/devices`.
@@ -784,6 +827,578 @@ pub async fn account_logout(state: State<'_, AppState>) -> Result<AccountInfoDto
     })
 }
 
+/* -------------------------------------------------------------------------- */
+/* Browser device authorization (OAuth device-flow style)                     */
+/* -------------------------------------------------------------------------- */
+
+/// Convert the normalized server address (`ws://`/`wss://`) to the browser
+/// origin (`http://`/`https://`).
+fn browser_base_url(display_server_url: &str) -> Result<String, AppError> {
+    if let Some(rest) = display_server_url.strip_prefix("ws://") {
+        Ok(format!("http://{rest}"))
+    } else if let Some(rest) = display_server_url.strip_prefix("wss://") {
+        Ok(format!("https://{rest}"))
+    } else {
+        Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "服务器地址格式不正确（需以 ws:// 或 wss:// 开头）",
+        ))
+    }
+}
+
+/// Accept only a same-origin relative `/authorize` path from the server; a
+/// malicious or misconfigured server must not redirect the desktop browser to
+/// another origin or scheme.
+pub(crate) fn validate_verification_path(path: &str) -> Result<(), AppError> {
+    let trimmed = path.trim();
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or("");
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.contains("://")
+        || trimmed.chars().any(char::is_whitespace)
+        || path_only != "/authorize"
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "服务器返回的授权地址无效",
+        ));
+    }
+    Ok(())
+}
+
+/// Build the absolute browser URL from the normalized server address and the
+/// server's relative verification path.
+pub(crate) fn authorize_url_for(
+    display_server_url: &str,
+    verification_path: &str,
+) -> Result<String, AppError> {
+    validate_verification_path(verification_path)?;
+    let base = browser_base_url(display_server_url)?;
+    Ok(format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        verification_path.trim()
+    ))
+}
+
+fn display_user_code(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.len() == 8 {
+        format!("{}-{}", &cleaned[..4], &cleaned[4..])
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn browser_http_error(status: u16, body: &[u8]) -> AppError {
+    let parsed = serde_json::from_slice::<ServerErrorBody>(body).ok();
+    if let Some(message) = parsed
+        .and_then(|body| body.message)
+        .map(|message| message.trim().to_string())
+        .filter(|message| !message.is_empty())
+    {
+        let code = if status == 429 {
+            ErrorCode::Io
+        } else if status >= 500 {
+            ErrorCode::Internal
+        } else {
+            ErrorCode::InvalidQuery
+        };
+        return AppError::new(code, message);
+    }
+    http_error(status, body)
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerDeviceStart {
+    device_code: String,
+    user_code: String,
+    expires_in: i64,
+    #[serde(default)]
+    interval: Option<i64>,
+    verification_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerDevicePoll {
+    status: String,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// Outcome of one `POST /api/auth/device/poll` exchange.
+pub(crate) enum BrowserPollOutcome {
+    Pending,
+    Denied,
+    Expired,
+    Approved {
+        access_token: String,
+        refresh_token: String,
+        user_id: String,
+        device_id: String,
+        email: String,
+    },
+}
+
+/// `POST /api/auth/device/start`: returns the DTO and the pending entry to keep
+/// in memory until the browser approves. The HTTP call is injected for tests.
+pub(crate) fn start_browser_login_with<F>(
+    server_url: &str,
+    device_id: &str,
+    device_name: &str,
+    platform: &str,
+    now: i64,
+    flow_id: &str,
+    post: &mut F,
+) -> Result<(BrowserLoginStartDto, PendingBrowserLogin), AppError>
+where
+    F: FnMut(&ServerEndpoint, &str, Option<&serde_json::Value>) -> Result<HttpResponse, String>,
+{
+    let device_id = device_id.trim();
+    if device_id.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "缺少设备标识，无法发起登录",
+        ));
+    }
+    let (endpoint, display) = endpoint_of(server_url)?;
+    ensure_plain_transport(&endpoint)?;
+    let body = serde_json::json!({
+        "device_id": device_id,
+        "device_name": device_name,
+        "platform": platform,
+    });
+    let response = post(&endpoint, "/api/auth/device/start", Some(&body))
+        .map_err(|error| network_failure(&endpoint, error))?;
+    if response.status != 200 {
+        return Err(browser_http_error(response.status, &response.body));
+    }
+    let parsed: ServerDeviceStart = parse_json(&response)?;
+    if parsed.device_code.trim().is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Internal,
+            "服务器返回的授权响应不完整",
+        ));
+    }
+    let authorize_url = authorize_url_for(&display, &parsed.verification_path)?;
+    let expires_in = parsed.expires_in.max(1);
+    let interval = parsed.interval.unwrap_or(2).max(1);
+    let pending = PendingBrowserLogin {
+        device_code: parsed.device_code,
+        server_url: display,
+        device_name: device_name.to_string(),
+        platform: platform.to_string(),
+        expires_at: now.saturating_add(expires_in),
+    };
+    Ok((
+        BrowserLoginStartDto {
+            flow_id: flow_id.to_string(),
+            user_code: display_user_code(&parsed.user_code),
+            authorize_url,
+            expires_in: expires_in.min(u32::MAX as i64) as u32,
+            interval: interval.min(u32::MAX as i64) as u32,
+        },
+        pending,
+    ))
+}
+
+/// One `POST /api/auth/device/poll` exchange against the server.
+pub(crate) fn poll_browser_login_with<F>(
+    pending: &PendingBrowserLogin,
+    post: &mut F,
+) -> Result<BrowserPollOutcome, AppError>
+where
+    F: FnMut(&ServerEndpoint, &str, Option<&serde_json::Value>) -> Result<HttpResponse, String>,
+{
+    let (endpoint, _display) = endpoint_of(&pending.server_url)?;
+    ensure_plain_transport(&endpoint)?;
+    let body = serde_json::json!({ "device_code": pending.device_code });
+    let response = post(&endpoint, "/api/auth/device/poll", Some(&body))
+        .map_err(|error| network_failure(&endpoint, error))?;
+    match response.status {
+        200 => {
+            let parsed: ServerDevicePoll = parse_json(&response)?;
+            match parsed.status.as_str() {
+                "pending" => Ok(BrowserPollOutcome::Pending),
+                "approved" => {
+                    let (
+                        Some(access_token),
+                        Some(refresh_token),
+                        Some(user_id),
+                        Some(device_id),
+                        Some(email),
+                    ) = (
+                        parsed.access_token,
+                        parsed.refresh_token,
+                        parsed.user_id,
+                        parsed.device_id,
+                        parsed.email,
+                    )
+                    else {
+                        return Err(AppError::new(
+                            ErrorCode::Internal,
+                            "服务器返回的登录结果不完整",
+                        ));
+                    };
+                    Ok(BrowserPollOutcome::Approved {
+                        access_token,
+                        refresh_token,
+                        user_id,
+                        device_id,
+                        email,
+                    })
+                }
+                _ => Err(AppError::new(
+                    ErrorCode::Internal,
+                    "服务器返回了未知的授权状态",
+                )),
+            }
+        }
+        403 => Ok(BrowserPollOutcome::Denied),
+        410 => Ok(BrowserPollOutcome::Expired),
+        status => Err(browser_http_error(status, &response.body)),
+    }
+}
+
+/// The approved browser session data persisted by [`save_browser_session`].
+pub(crate) struct BrowserSessionRecord<'a> {
+    pub(crate) server_url: &'a str,
+    pub(crate) device_name: &'a str,
+    pub(crate) platform: &'a str,
+    pub(crate) user_id: &'a str,
+    pub(crate) device_id: &'a str,
+    pub(crate) email: &'a str,
+    pub(crate) access_token: &'a str,
+    pub(crate) refresh_token: &'a str,
+}
+
+/// Persist the approved browser session using the same AuthStore/profile files
+/// as [`account_login`].
+pub(crate) fn save_browser_session(
+    vault: &VaultPaths,
+    record: &BrowserSessionRecord<'_>,
+    now: i64,
+) -> Result<AccountInfoDto, AppError> {
+    let session = znotes_core::auth::SessionTokens {
+        user_id: record.user_id.to_string(),
+        device_id: record.device_id.to_string(),
+        access_token: record.access_token.to_string(),
+        refresh_token: record.refresh_token.to_string(),
+        access_expires_at: now.saturating_add(15 * 60),
+        refresh_expires_at: now.saturating_add(REFRESH_TTL_SECS),
+    };
+    let mut account = LocalAccount::load(vault);
+    account.store.save(&session).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法保存登录令牌", error.to_string())
+    })?;
+    account.tokens = Some(session);
+    account.profile.device_id = record.device_id.to_string();
+    account.profile.server_url = Some(record.server_url.to_string());
+    account.profile.email = Some(record.email.to_string());
+    account.save_profile()?;
+    Ok(AccountInfoDto {
+        signed_in: true,
+        email: Some(record.email.to_string()),
+        user_id: Some(record.user_id.to_string()),
+        device_id: Some(record.device_id.to_string()),
+        server_url: Some(record.server_url.to_string()),
+        device_name: record.device_name.to_string(),
+        platform: record.platform.to_string(),
+    })
+}
+
+/// Poll one pending flow against an explicit map (unit tests only; the command
+/// drives the process-wide pending map asynchronously).
+#[cfg(test)]
+pub(crate) fn poll_pending_login_with<F>(
+    pending_map: &mut HashMap<String, PendingBrowserLogin>,
+    vault: &VaultPaths,
+    flow_id: &str,
+    now: i64,
+    post: &mut F,
+) -> Result<BrowserLoginPollDto, AppError>
+where
+    F: FnMut(&ServerEndpoint, &str, Option<&serde_json::Value>) -> Result<HttpResponse, String>,
+{
+    pending_map.retain(|_, entry| entry.expires_at > now);
+    let Some(pending) = pending_map.get(flow_id).cloned() else {
+        return Ok(BrowserLoginPollDto {
+            status: "expired".to_string(),
+            account: None,
+        });
+    };
+    match poll_browser_login_with(&pending, post)? {
+        BrowserPollOutcome::Pending => Ok(BrowserLoginPollDto {
+            status: "pending".to_string(),
+            account: None,
+        }),
+        BrowserPollOutcome::Denied => {
+            pending_map.remove(flow_id);
+            Ok(BrowserLoginPollDto {
+                status: "denied".to_string(),
+                account: None,
+            })
+        }
+        BrowserPollOutcome::Expired => {
+            pending_map.remove(flow_id);
+            Ok(BrowserLoginPollDto {
+                status: "expired".to_string(),
+                account: None,
+            })
+        }
+        BrowserPollOutcome::Approved {
+            access_token,
+            refresh_token,
+            user_id,
+            device_id,
+            email,
+        } => {
+            if pending_map.remove(flow_id).is_none() {
+                // Cancelled while the poll was in flight.
+                return Ok(BrowserLoginPollDto {
+                    status: "expired".to_string(),
+                    account: None,
+                });
+            }
+            let record = BrowserSessionRecord {
+                server_url: &pending.server_url,
+                device_name: &pending.device_name,
+                platform: &pending.platform,
+                user_id: &user_id,
+                device_id: &device_id,
+                email: &email,
+                access_token: &access_token,
+                refresh_token: &refresh_token,
+            };
+            let account = save_browser_session(vault, &record, now)?;
+            Ok(BrowserLoginPollDto {
+                status: "approved".to_string(),
+                account: Some(account),
+            })
+        }
+    }
+}
+
+/// Only http(s) URLs may be handed to the system browser.
+pub(crate) fn validate_browser_url(url: &str) -> Result<String, AppError> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || !(lower.starts_with("http://") || lower.starts_with("https://"))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "只能打开 http:// 或 https:// 地址",
+        ));
+    }
+    let rest = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "只能打开 http:// 或 https:// 地址",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Start browser authorization for `server_url`: asks the server for a flow,
+/// remembers it in process memory and opens the system browser. The frontend
+/// receives the user code and authorize URL (for "reopen browser").
+#[tauri::command]
+pub async fn account_browser_login_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+) -> Result<BrowserLoginStartDto, AppError> {
+    let vault = vault_of(&state).ok_or_else(|| {
+        AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库，无法登录账号")
+    })?;
+    let mut account = LocalAccount::load(&vault);
+    if account.profile.device_id.is_empty() {
+        account.profile.device_id = new_device_id();
+        account.save_profile()?;
+    }
+    let device_id = account.profile.device_id.clone();
+    let device_name = default_device_name(Some(&app));
+    let platform = std::env::consts::OS.to_string();
+    let now = now_unix();
+    let flow_id = format!("bl-{}", new_device_id());
+    let request_server = server_url.clone();
+    let request_flow = flow_id.clone();
+    let request_device_name = device_name.clone();
+    let request_platform = platform.clone();
+    let (dto, pending) = tauri::async_runtime::spawn_blocking(move || {
+        let mut post = |endpoint: &ServerEndpoint,
+                        path: &str,
+                        body: Option<&serde_json::Value>| {
+            http_request(endpoint, "POST", path, None, body)
+        };
+        start_browser_login_with(
+            &request_server,
+            &device_id,
+            &request_device_name,
+            &request_platform,
+            now,
+            &request_flow,
+            &mut post,
+        )
+    })
+    .await
+    .map_err(|error| {
+        AppError::with_detail(ErrorCode::Internal, "发起登录请求失败", error.to_string())
+    })??;
+    {
+        let mut pending_map = pending_browser_logins()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending_map.retain(|_, entry| entry.expires_at > now);
+        pending_map.insert(flow_id, pending);
+    }
+    // Opening the browser is best effort: when it fails the user can still
+    // press "重新打开浏览器" (the URL carries no secret beyond the public code).
+    if app
+        .opener()
+        .open_url(dto.authorize_url.clone(), None::<&str>)
+        .is_err()
+    {
+        eprintln!("failed to open the system browser for device authorization");
+    }
+    Ok(dto)
+}
+
+/// Poll a pending browser authorization. Approved flows save the session and
+/// return the account snapshot; denied/expired flows are cleared.
+#[tauri::command]
+pub async fn account_browser_login_poll(
+    state: State<'_, AppState>,
+    flow_id: String,
+) -> Result<BrowserLoginPollDto, AppError> {
+    let vault = vault_of(&state).ok_or_else(|| {
+        AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库，无法登录账号")
+    })?;
+    let now = now_unix();
+    let pending = {
+        let mut pending_map = pending_browser_logins()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending_map.retain(|_, entry| entry.expires_at > now);
+        pending_map.get(&flow_id).cloned()
+    };
+    let Some(pending) = pending else {
+        return Ok(BrowserLoginPollDto {
+            status: "expired".to_string(),
+            account: None,
+        });
+    };
+    let request_pending = pending.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let mut post = |endpoint: &ServerEndpoint,
+                        path: &str,
+                        body: Option<&serde_json::Value>| {
+            http_request(endpoint, "POST", path, None, body)
+        };
+        poll_browser_login_with(&request_pending, &mut post)
+    })
+    .await
+    .map_err(|error| {
+        AppError::with_detail(ErrorCode::Internal, "登录状态查询失败", error.to_string())
+    })??;
+    match outcome {
+        BrowserPollOutcome::Pending => Ok(BrowserLoginPollDto {
+            status: "pending".to_string(),
+            account: None,
+        }),
+        BrowserPollOutcome::Denied => {
+            pending_browser_logins()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&flow_id);
+            Ok(BrowserLoginPollDto {
+                status: "denied".to_string(),
+                account: None,
+            })
+        }
+        BrowserPollOutcome::Expired => {
+            pending_browser_logins()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&flow_id);
+            Ok(BrowserLoginPollDto {
+                status: "expired".to_string(),
+                account: None,
+            })
+        }
+        BrowserPollOutcome::Approved {
+            access_token,
+            refresh_token,
+            user_id,
+            device_id,
+            email,
+        } => {
+            let removed = pending_browser_logins()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&flow_id);
+            let Some(pending) = removed else {
+                // Cancelled while the poll was in flight.
+                return Ok(BrowserLoginPollDto {
+                    status: "expired".to_string(),
+                    account: None,
+                });
+            };
+            let record = BrowserSessionRecord {
+                server_url: &pending.server_url,
+                device_name: &pending.device_name,
+                platform: &pending.platform,
+                user_id: &user_id,
+                device_id: &device_id,
+                email: &email,
+                access_token: &access_token,
+                refresh_token: &refresh_token,
+            };
+            let account = save_browser_session(&vault, &record, now)?;
+            Ok(BrowserLoginPollDto {
+                status: "approved".to_string(),
+                account: Some(account),
+            })
+        }
+    }
+}
+
+/// Forget a pending browser authorization (user cancelled the login gate).
+#[tauri::command]
+pub fn account_browser_login_cancel(flow_id: String) -> Result<(), AppError> {
+    pending_browser_logins()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&flow_id);
+    Ok(())
+}
+
+/// Open an http(s) URL in the system browser (used by "重新打开浏览器").
+#[tauri::command]
+pub fn open_browser_url(app: AppHandle, url: String) -> Result<(), AppError> {
+    let url = validate_browser_url(&url)?;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|error| AppError::with_detail(ErrorCode::Io, "无法打开系统浏览器", error.to_string()))
+}
+
 #[derive(Deserialize)]
 struct ServerDevice {
     device_id: String,
@@ -1133,5 +1748,295 @@ mod tests {
         assert_eq!(http_error(429, b"").code, ErrorCode::Io);
         assert_eq!(http_error(500, b"").code, ErrorCode::Internal);
         assert_eq!(http_error(503, b"").code, ErrorCode::Internal);
+    }
+
+    struct TempVault {
+        root: PathBuf,
+    }
+
+    impl TempVault {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "znotes-devices-{tag}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|value| value.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join(".znotes")).expect("create temp vault");
+            Self { root }
+        }
+
+        fn paths(&self) -> VaultPaths {
+            VaultPaths {
+                vault_path: self.root.clone(),
+                db_path: self.root.join(".znotes").join("index.db"),
+                notes_dir: "notes".to_string(),
+                capture_dir: "inbox".to_string(),
+            }
+        }
+    }
+
+    impl Drop for TempVault {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn json_response(status: u16, value: serde_json::Value) -> HttpResponse {
+        HttpResponse {
+            status,
+            body: serde_json::to_vec(&value).unwrap(),
+        }
+    }
+
+    #[test]
+    fn browser_login_start_builds_authorize_url_and_display_code() {
+        let seen: std::cell::RefCell<Vec<(String, serde_json::Value)>> =
+            std::cell::RefCell::new(Vec::new());
+        let mut post = |_endpoint: &ServerEndpoint, path: &str, body: Option<&serde_json::Value>| {
+            seen.borrow_mut().push((
+                path.to_string(),
+                body.cloned().unwrap_or(serde_json::Value::Null),
+            ));
+            Ok(json_response(
+                200,
+                serde_json::json!({
+                    "device_code": "secret-device-code",
+                    "user_code": "ABCD-1234",
+                    "expires_in": 600,
+                    "interval": 2,
+                    "verification_path": "/authorize?code=ABCD1234",
+                }),
+            ))
+        };
+        let (dto, pending) = start_browser_login_with(
+            "http://127.0.0.1:8787",
+            "device-1",
+            "DESKTOP-TEST",
+            "windows",
+            1_000,
+            "flow-1",
+            &mut post,
+        )
+        .expect("start succeeds");
+        assert_eq!(dto.flow_id, "flow-1");
+        assert_eq!(dto.user_code, "ABCD-1234");
+        assert_eq!(dto.authorize_url, "http://127.0.0.1:8787/authorize?code=ABCD1234");
+        assert_eq!(dto.expires_in, 600);
+        assert_eq!(dto.interval, 2);
+        assert_eq!(pending.device_code, "secret-device-code");
+        assert_eq!(pending.server_url, "ws://127.0.0.1:8787");
+        assert_eq!(pending.expires_at, 1_600);
+        let calls = seen.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/api/auth/device/start");
+        assert_eq!(calls[0].1["device_id"], "device-1");
+        assert_eq!(calls[0].1["device_name"], "DESKTOP-TEST");
+        assert_eq!(calls[0].1["platform"], "windows");
+    }
+
+    #[test]
+    fn browser_login_start_rejects_foreign_verification_paths() {
+        for path in [
+            "https://evil.example/authorize?code=ABCD1234",
+            "//evil.example/authorize",
+            "/other?code=ABCD1234",
+            "/authorize/../api/auth/login",
+            "",
+        ] {
+            let mut post = |_endpoint: &ServerEndpoint,
+                            _path: &str,
+                            _body: Option<&serde_json::Value>| {
+                Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "device_code": "secret",
+                        "user_code": "ABCD-1234",
+                        "expires_in": 600,
+                        "interval": 2,
+                        "verification_path": path,
+                    }),
+                ))
+            };
+            let err = start_browser_login_with(
+                "ws://127.0.0.1:8787",
+                "device-1",
+                "Desktop",
+                "windows",
+                10,
+                "flow-1",
+                &mut post,
+            )
+            .expect_err("foreign verification path must be rejected");
+            assert!(err.message.contains("授权地址无效"), "{path}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn browser_login_poll_pending_then_approved_saves_session() {
+        let now = now_unix();
+        let vault = TempVault::new("poll");
+        let paths = vault.paths();
+        let mut pending_map = HashMap::new();
+        pending_map.insert(
+            "flow-1".to_string(),
+            PendingBrowserLogin {
+                device_code: "secret".to_string(),
+                server_url: "ws://127.0.0.1:8787".to_string(),
+                device_name: "DESKTOP-TEST".to_string(),
+                platform: "windows".to_string(),
+                expires_at: now + 1_000,
+            },
+        );
+        let mut calls = 0;
+        let mut post = |_endpoint: &ServerEndpoint,
+                        path: &str,
+                        body: Option<&serde_json::Value>| {
+            assert_eq!(path, "/api/auth/device/poll");
+            assert_eq!(body.unwrap()["device_code"], "secret");
+            calls += 1;
+            if calls == 1 {
+                Ok(json_response(200, serde_json::json!({ "status": "pending" })))
+            } else {
+                Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "status": "approved",
+                        "access_token": "za1.a.b",
+                        "refresh_token": "zr1.c.d",
+                        "user_id": "user-1",
+                        "device_id": "device-1",
+                        "email": "alice@example.com",
+                    }),
+                ))
+            }
+        };
+        let pending = poll_pending_login_with(&mut pending_map, &paths, "flow-1", now, &mut post)
+            .expect("first poll");
+        assert_eq!(pending.status, "pending");
+        assert!(pending.account.is_none());
+        assert!(pending_map.contains_key("flow-1"));
+
+        let approved = poll_pending_login_with(&mut pending_map, &paths, "flow-1", now + 1, &mut post)
+            .expect("second poll");
+        assert_eq!(approved.status, "approved");
+        let account = approved.account.expect("account snapshot");
+        assert!(account.signed_in);
+        assert_eq!(account.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(account.server_url.as_deref(), Some("ws://127.0.0.1:8787"));
+        assert_eq!(account.device_name, "DESKTOP-TEST");
+        assert_eq!(account.platform, "windows");
+        assert!(pending_map.is_empty(), "approved flow is consumed");
+
+        // The token pair and profile were persisted like a password login.
+        let stored = LocalAccount::load(&paths);
+        assert!(stored.signed_in());
+        assert_eq!(stored.email().as_deref(), Some("alice@example.com"));
+        assert_eq!(stored.profile.server_url.as_deref(), Some("ws://127.0.0.1:8787"));
+        assert_eq!(stored.profile.device_id, "device-1");
+        let tokens = stored.tokens.expect("tokens saved");
+        assert_eq!(tokens.access_token, "za1.a.b");
+        assert_eq!(tokens.refresh_token, "zr1.c.d");
+        assert_eq!(tokens.access_expires_at, now + 1 + 15 * 60);
+        assert_eq!(tokens.refresh_expires_at, now + 1 + REFRESH_TTL_SECS);
+
+        // A later poll with the consumed flow id reports expired without HTTP.
+        let after = poll_pending_login_with(&mut pending_map, &paths, "flow-1", now + 2, &mut post)
+            .expect("third poll");
+        assert_eq!(after.status, "expired");
+        assert!(after.account.is_none());
+        assert_eq!(calls, 2);
+    }
+
+    fn pending_entry(expires_at: i64) -> PendingBrowserLogin {
+        PendingBrowserLogin {
+            device_code: "secret".to_string(),
+            server_url: "ws://127.0.0.1:8787".to_string(),
+            device_name: "Desktop".to_string(),
+            platform: "windows".to_string(),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn browser_login_poll_maps_denied_expired_and_network_errors() {
+        let vault = TempVault::new("poll-errors");
+        let paths = vault.paths();
+
+        let mut map = HashMap::from([("denied".to_string(), pending_entry(10_000))]);
+        let mut denied_post = |_endpoint: &ServerEndpoint,
+                               _path: &str,
+                               _body: Option<&serde_json::Value>| {
+            Ok(json_response(
+                403,
+                serde_json::json!({ "error": "access_denied", "message": "授权已取消" }),
+            ))
+        };
+        let result = poll_pending_login_with(&mut map, &paths, "denied", 100, &mut denied_post)
+            .expect("denied is a status, not an error");
+        assert_eq!(result.status, "denied");
+        assert!(result.account.is_none());
+        assert!(map.is_empty());
+
+        let mut map = HashMap::from([("expired".to_string(), pending_entry(10_000))]);
+        let mut expired_post = |_endpoint: &ServerEndpoint,
+                                _path: &str,
+                                _body: Option<&serde_json::Value>| {
+            Ok(json_response(
+                410,
+                serde_json::json!({ "error": "flow_expired", "message": "授权已过期，请重新打开浏览器" }),
+            ))
+        };
+        let result = poll_pending_login_with(&mut map, &paths, "expired", 100, &mut expired_post)
+            .expect("expired is a status");
+        assert_eq!(result.status, "expired");
+        assert!(map.is_empty());
+
+        // Locally expired flows are never sent over the network.
+        let mut map = HashMap::from([("local".to_string(), pending_entry(50))]);
+        let mut never = |_endpoint: &ServerEndpoint,
+                         _path: &str,
+                         _body: Option<&serde_json::Value>| -> Result<HttpResponse, String> {
+            panic!("expired flows must not hit the server");
+        };
+        let result = poll_pending_login_with(&mut map, &paths, "local", 100, &mut never)
+            .expect("local expiry");
+        assert_eq!(result.status, "expired");
+        assert!(map.is_empty());
+
+        // Network failures propagate and keep the pending flow for a retry.
+        let mut map = HashMap::from([("network".to_string(), pending_entry(10_000))]);
+        let mut failing = |_endpoint: &ServerEndpoint,
+                           _path: &str,
+                           _body: Option<&serde_json::Value>| -> Result<HttpResponse, String> {
+            Err("connection refused".to_string())
+        };
+        let err = poll_pending_login_with(&mut map, &paths, "network", 100, &mut failing)
+            .expect_err("network error");
+        assert!(err.message.contains("无法连接服务器"), "{}", err.message);
+        assert!(map.contains_key("network"));
+    }
+
+    #[test]
+    fn browser_urls_are_restricted_to_http_and_https() {
+        assert_eq!(
+            validate_browser_url(" http://127.0.0.1:8787/authorize?code=ABCD1234 ")
+                .expect("http allowed"),
+            "http://127.0.0.1:8787/authorize?code=ABCD1234"
+        );
+        assert!(validate_browser_url("https://notes.example.com/authorize").is_ok());
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ws://127.0.0.1:8787/authorize",
+            "http://",
+            "http://exa mple.com/authorize",
+            "",
+        ] {
+            assert!(validate_browser_url(bad).is_err(), "{bad} must be rejected");
+        }
     }
 }

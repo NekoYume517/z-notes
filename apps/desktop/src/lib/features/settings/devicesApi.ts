@@ -11,6 +11,8 @@ import type {
   AppError,
   AppInfoDto_Serialize,
   AttachmentUsageDto,
+  BrowserLoginPollDto_Serialize,
+  BrowserLoginStartDto,
   DeviceDto_Serialize,
   RevokeAllDto,
   RevokeDeviceDto,
@@ -21,6 +23,14 @@ type Envelope<T> = { status: 'ok'; data: T } | { status: 'error'; error: AppErro
 export interface SettingsApi {
   accountInfo(): Promise<AccountInfoDto_Serialize>;
   login(serverUrl: string, email: string, password: string): Promise<AccountInfoDto_Serialize>;
+  /** Start a browser device-authorization flow; the backend opens the browser. */
+  browserLoginStart(serverUrl: string): Promise<BrowserLoginStartDto>;
+  /** Poll one pending browser flow; approved flows save the session backend-side. */
+  browserLoginPoll(flowId: string): Promise<BrowserLoginPollDto_Serialize>;
+  /** Forget a pending browser flow (user cancelled). */
+  browserLoginCancel(flowId: string): Promise<void>;
+  /** Re-open an http(s) URL (the authorization page) in the system browser. */
+  openBrowserUrl(url: string): Promise<void>;
   logout(): Promise<AccountInfoDto_Serialize>;
   listDevices(): Promise<DeviceDto_Serialize[]>;
   revokeDevice(deviceId: string): Promise<RevokeDeviceDto>;
@@ -56,6 +66,16 @@ export function createSettingsApi(bindings = commands): SettingsApi {
     accountInfo: () => bindings.accountInfo(),
     login: async (serverUrl, email, password) =>
       unwrap(await bindings.accountLogin(serverUrl, email, password)),
+    browserLoginStart: async (serverUrl) =>
+      unwrap(await bindings.accountBrowserLoginStart(serverUrl)),
+    browserLoginPoll: async (flowId) =>
+      unwrap(await bindings.accountBrowserLoginPoll(flowId)),
+    browserLoginCancel: async (flowId) => {
+      unwrap(await bindings.accountBrowserLoginCancel(flowId));
+    },
+    openBrowserUrl: async (url) => {
+      unwrap(await bindings.openBrowserUrl(url));
+    },
     logout: async () => unwrap(await bindings.accountLogout()),
     listDevices: async () => unwrap(await bindings.listDevices()).devices,
     revokeDevice: async (deviceId) => unwrap(await bindings.revokeDevice(deviceId)),

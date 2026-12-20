@@ -29,6 +29,7 @@ pub mod archive;
 pub mod auth;
 pub mod collab;
 pub mod device;
+pub mod device_auth;
 pub mod history;
 pub mod presence;
 pub mod share;
@@ -220,6 +221,8 @@ pub struct AppState {
     /// Ephemeral online cursors / selections (never persisted), shared by the
     /// `/api/web/vault` and `/api/web/sync` JSON sockets.
     pub presence: Arc<presence::PresenceHub>,
+    /// Short-lived browser device-authorization flows (never persisted).
+    pub device_auth: Arc<device_auth::DeviceAuthStore>,
     /// Built browser client (`apps/web/dist`), served at the server root.
     /// `None` disables static serving; tests drive the router without it.
     /// Behind a mutex because [`serve`] fills it from [`Config`] after
@@ -259,6 +262,7 @@ impl AppState {
             vault_events,
             note_events,
             presence: Arc::new(presence::PresenceHub::new()),
+            device_auth: Arc::new(device_auth::DeviceAuthStore::new()),
             web_dir: Mutex::new(None),
         }
     }
@@ -606,6 +610,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/refresh", post(auth::refresh))
         .route("/api/auth/logout", post(auth::logout))
+        // Browser device authorization (OAuth device-flow style): the desktop
+        // opens /authorize?code=… in the browser; the browser approves with
+        // its account bearer token; the desktop polls for its token pair.
+        .route("/api/auth/device/start", post(device_auth::start))
+        .route("/api/auth/device/poll", post(device_auth::poll))
+        .route("/api/auth/device/request", get(device_auth::request))
+        .route("/api/auth/device/approve", post(device_auth::approve))
         .route("/api/devices", get(device::list_devices))
         .route("/api/devices/{device_id}", delete(device::revoke_device))
         // Browser client bridge (N70): one JSON command endpoint speaking the

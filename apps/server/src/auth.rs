@@ -227,7 +227,7 @@ fn client_ip_string(
     peer.map(|ip| ip.to_string())
 }
 
-fn client_key(headers: &HeaderMap, peer: Option<IpAddr>, trust_forwarded: bool) -> String {
+pub(crate) fn client_key(headers: &HeaderMap, peer: Option<IpAddr>, trust_forwarded: bool) -> String {
     client_ip_string(headers, peer, trust_forwarded).unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -302,13 +302,13 @@ fn normalize_email(raw: &str) -> Option<String> {
 // Tokens
 // ---------------------------------------------------------------------------
 
-fn sha256_hex(input: &str) -> String {
+pub(crate) fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())
 }
 
-fn random_hex(bytes: usize) -> Result<String, AuthError> {
+pub(crate) fn random_hex(bytes: usize) -> Result<String, AuthError> {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).map_err(|e| AuthError::Random(e.to_string()))?;
     Ok(hex::encode(buf))
@@ -336,9 +336,9 @@ fn is_refresh_token(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-struct IssuedTokens {
-    access_token: String,
-    refresh_token: String,
+pub(crate) struct IssuedTokens {
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: String,
 }
 
 fn issue_tokens(store: &Store, session_id: &str, now: i64) -> Result<IssuedTokens, AuthError> {
@@ -465,6 +465,41 @@ fn rate_limited() -> ApiError {
         "rate_limited",
         "too many authentication attempts, try again later",
     )
+}
+
+/// Keyed digest of the caller's IP address for device registration, if known.
+pub(crate) fn client_ip_digest(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+) -> Option<String> {
+    client_ip_string(headers, peer, state.trust_forwarded_headers)
+        .and_then(|ip| state.store.ip_digest(&ip).ok())
+}
+
+/// Register/update the caller's device, open a fresh session and mint the
+/// access/refresh token pair. Shared by password login and the browser device
+/// authorization flow so both produce identical sessions and device rows.
+pub(crate) fn issue_device_session(
+    state: &AppState,
+    user_id: &str,
+    device_id: &str,
+    device_name: &str,
+    platform: &str,
+    ip_digest: Option<&str>,
+    now: i64,
+) -> Result<(IssuedTokens, crate::store::DeviceRecord), ApiError> {
+    let device = state
+        .store
+        .upsert_device(user_id, device_id, device_name, platform, ip_digest, now)
+        .map_err(ApiError::from)?;
+    let session_id = random_hex(16).map_err(ApiError::from)?;
+    state
+        .store
+        .create_session(&session_id, user_id, &device.device_id, now)
+        .map_err(ApiError::from)?;
+    let tokens = issue_tokens(&state.store, &session_id, now).map_err(ApiError::from)?;
+    Ok((tokens, device))
 }
 
 /// Resolve a bearer access token into session context, or an auth error.
@@ -732,9 +767,9 @@ pub async fn login(
         .filter(|value| !value.is_empty())
         .unwrap_or("unknown")
         .to_string();
-    let ip_digest = client_ip_string(&headers, peer, state.trust_forwarded_headers)
-        .and_then(|ip| state.store.ip_digest(&ip).ok());
-    let device = match state.store.upsert_device(
+    let ip_digest = client_ip_digest(&state, &headers, peer);
+    match issue_device_session(
+        &state,
         &user.user_id,
         device_id,
         &name,
@@ -742,26 +777,12 @@ pub async fn login(
         ip_digest.as_deref(),
         now,
     ) {
-        Ok(device) => device,
-        Err(err) => return ApiError::from(err).into_response(),
-    };
-    let session_id = match random_hex(16) {
-        Ok(id) => id,
-        Err(err) => return ApiError::from(err).into_response(),
-    };
-    if let Err(err) = state
-        .store
-        .create_session(&session_id, &user.user_id, &device.device_id, now)
-    {
-        return ApiError::from(err).into_response();
-    }
-    match issue_tokens(&state.store, &session_id, now) {
-        Ok(tokens) => (
+        Ok((tokens, device)) => (
             StatusCode::OK,
             Json(TokenResponse::new(tokens, user.user_id, device.device_id)),
         )
             .into_response(),
-        Err(err) => ApiError::from(err).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 

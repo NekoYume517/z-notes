@@ -42,6 +42,10 @@ function fakeApi() {
   const api = {
     accountInfo: vi.fn(),
     login: vi.fn(),
+    browserLoginStart: vi.fn(),
+    browserLoginPoll: vi.fn(),
+    browserLoginCancel: vi.fn(),
+    openBrowserUrl: vi.fn(),
     logout: vi.fn(),
     listDevices: vi.fn(),
     revokeDevice: vi.fn(),
@@ -52,6 +56,16 @@ function fakeApi() {
   };
   api.accountInfo.mockResolvedValue(ACCOUNT);
   api.login.mockResolvedValue(ACCOUNT);
+  api.browserLoginStart.mockResolvedValue({
+    flow_id: 'flow-1',
+    user_code: 'ABCD-1234',
+    authorize_url: 'http://127.0.0.1:8787/authorize?code=ABCD1234',
+    expires_in: 600,
+    interval: 2,
+  });
+  api.browserLoginPoll.mockResolvedValue({ status: 'approved', account: ACCOUNT });
+  api.browserLoginCancel.mockResolvedValue(undefined);
+  api.openBrowserUrl.mockResolvedValue(undefined);
   api.logout.mockResolvedValue({ ...ACCOUNT, signed_in: false, email: null });
   api.listDevices.mockResolvedValue([CURRENT, OTHER]);
   api.revokeDevice.mockResolvedValue({ device_id: OTHER.device_id, revoked_sessions: 1 });
@@ -82,6 +96,7 @@ function mountPage(api: SettingsApi, store = new SettingsStore(null), onaccountc
   const instance = createRoot(target);
   flushSync(() => instance.render(createElement(SettingsPage, {
     settings: store, api, onaccountchange,
+    browserPollIntervalMs: 5,
     vaultPath: 'D:/Notes', dbPath: 'D:/Notes/.znotes/index.db',
   })));
   mounted.push({
@@ -178,31 +193,23 @@ describe('SettingsPage', () => {
     });
   });
 
-  it('logs in and then loads the server device list', async () => {
+  it('logs in through browser authorization and then loads the server device list', async () => {
     const api = fakeApi();
     api.accountInfo.mockResolvedValue({ ...ACCOUNT, signed_in: false, email: null });
     const onaccountchange = vi.fn().mockResolvedValue(undefined);
     const target = mountPage(api, new SettingsStore(null), onaccountchange);
     await waitFor(() => {
-      expect(target.querySelector('input[type="email"]')).not.toBeNull();
+      expect(buttonByText(target, '在浏览器中登录')).toBeTruthy();
     });
-    const inputs = target.querySelectorAll('input');
-    flushSync(() => {
-      (target.querySelector('input[type="email"]') as HTMLInputElement).value = 'alice@example.com';
-      (target.querySelector('input[type="email"]') as HTMLInputElement).dispatchEvent(
-        new Event('input', { bubbles: true }),
-      );
-      (target.querySelector('input[type="password"]') as HTMLInputElement).value = 'secret123';
-      (target.querySelector('input[type="password"]') as HTMLInputElement).dispatchEvent(
-        new Event('input', { bubbles: true }),
-      );
-    });
-    expect(inputs.length).toBeGreaterThan(1);
-    flushSync(() => buttonByText(target, '登录').click());
+    // No client-side password form on the 我的 page.
+    expect(target.querySelector('input[type="password"]')).toBeNull();
+    flushSync(() => buttonByText(target, '在浏览器中登录').click());
     await waitFor(() => {
-      expect(api.login).toHaveBeenCalled();
+      expect(api.browserLoginStart).toHaveBeenCalledWith('ws://127.0.0.1:8787');
     });
-    expect(api.login.mock.calls[0][1]).toBe('alice@example.com');
+    await waitFor(() => {
+      expect(api.browserLoginPoll).toHaveBeenCalledWith('flow-1');
+    });
     expect(onaccountchange).toHaveBeenCalledWith(true);
     expect(target.textContent).not.toContain('访问令牌');
     await waitFor(() => {
@@ -218,7 +225,27 @@ describe('SettingsPage', () => {
     flushSync(() => buttonByText(target, '退出登录').click());
     await waitFor(() => expect(api.logout).toHaveBeenCalledOnce());
     expect(onaccountchange).toHaveBeenCalledWith(false);
-    await waitFor(() => expect(target.querySelector('input[type="email"]')).not.toBeNull());
+    await waitFor(() => expect(buttonByText(target, '在浏览器中登录')).toBeTruthy());
+  });
+
+  it('labels the account tab 我的 and shows the redesigned profile / data cards', async () => {
+    const api = fakeApi();
+    const target = mountPage(api);
+    await waitFor(() => expect(target.querySelector('[data-testid="account-email"]')).not.toBeNull());
+    const navButton = Array.from(target.querySelectorAll('nav button')).find(
+      (button) => button.textContent?.trim() === '我的',
+    );
+    expect(navButton).toBeTruthy();
+    expect(target.textContent).not.toContain('账号与同步');
+    flushSync(() => (navButton as HTMLButtonElement).click());
+    const section = target.querySelector('section[aria-labelledby="settings-account"]') as HTMLElement;
+    expect(section.textContent).toContain('管理个人资料与工作区数据。');
+    expect(section.querySelector('.account-profile-card')).not.toBeNull();
+    expect(section.querySelector('.account-avatar')?.textContent).toBe('A');
+    expect(section.textContent).toContain('同步服务器');
+    expect(section.textContent).toContain('数据与连接');
+    expect(section.textContent).toContain('离线使用');
+    expect(section.textContent).toContain('导出与导入数据包');
   });
 
   it('applies an autosave delay change to the store immediately', async () => {

@@ -2478,7 +2478,7 @@ fn live_account_signed_in(vault: &VaultPaths) -> bool {
 /// every fresh token cannot be hammered.
 fn take_live_connection_healthy() -> bool {
     let mut rt = lock_live();
-    let healthy = rt.connected_since.map_or(false, |since| {
+    let healthy = rt.connected_since.is_some_and(|since| {
         since.elapsed() >= Duration::from_secs(LIVE_HEALTHY_CONNECTION_SECS)
     });
     rt.connected_since = None;

@@ -22,7 +22,7 @@ interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' |
   onclose?: () => void;
 }
 
-const tabs = { appearance: '外观', editing: '编辑', account: '账号与同步', devices: '设备', storage: '存储', about: '关于' };
+const tabs = { appearance: '外观', editing: '编辑', account: '我的', devices: '设备', storage: '存储', about: '关于' };
 const themes = [['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']] as const;
 
 export default function SettingsPage({ initialSection = 'appearance', settings, api = settingsApi,

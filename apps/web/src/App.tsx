@@ -6,16 +6,18 @@ import { currentSession, flushOutbox, markSessionRestored } from './lib/bridge';
 
 const shareMode = location.pathname === '/share' ||
   location.pathname.startsWith('/share/') || location.pathname === '/api/shared/doc';
+const authorizeMode = location.pathname === '/authorize';
 
 const ShareView = lazy(() => import('./ShareView'));
+const AuthorizeView = lazy(() => import('./Authorize'));
 
 export default function App() {
-  const [session, setSession] = useState(() => shareMode ? null : currentSession());
+  const [session, setSession] = useState(() => (shareMode || authorizeMode) ? null : currentSession());
   const [Page, setPage] = useState<ComponentType | null>(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (shareMode || !session) return;
+    if (shareMode || authorizeMode || !session) return;
     let active = true;
     const reload = () => location.reload();
     if (session) {
@@ -35,6 +37,7 @@ export default function App() {
     };
   }, [session]);
 
+  if (authorizeMode) return <Suspense fallback={<p className="boot">正在打开授权页…</p>}><AuthorizeView /></Suspense>;
   if (shareMode) return <Suspense fallback={<p className="boot">正在打开分享…</p>}><ShareView /></Suspense>;
   if (!session) return <Login serverUrl={location.origin} onlogin={setSession} />;
   if (error) return <p className="boot boot-error">{error}</p>;

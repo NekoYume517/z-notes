@@ -100,6 +100,8 @@ import { classifyDoc, measureDoc, type DocSize, type LargeDocLevel } from '../ed
 // N71: settings page (account, devices, storage, editing, about) and the
 // persisted editor timings it controls.
 import SettingsPage from '../settings/SettingsPage';
+import LoginGate from '../onboarding/LoginGate';
+import { readLoginGateOffline, shouldShowLoginGate } from '../onboarding/loginGateState';
 import { SettingsStore } from '../../stores/settings';
 import WorkspaceEditorPane, { VaultErrorPage } from './WorkspaceEditorPane';
 import ShellTopBar from './ShellTopBar';
@@ -291,6 +293,8 @@ function createWorkspace(shellId: string, publish: () => void) {
       // Reconnect the live whole-vault channel when this account already
       // completed its first sync on this machine.
       void startVaultLiveForAccount();
+      // First launch of a brand-new vault: offer browser login (or offline).
+      void checkLoginGate(generation);
       // Crash snapshots from the previous session are offered once startup
       // has settled (never blocks the shell; errors are silently ignored).
       void checkRecoveryDrafts(info.db_path, generation);
@@ -303,6 +307,27 @@ function createWorkspace(shellId: string, publish: () => void) {
     } finally {
       publish();
     }
+  }
+
+  /** Whether the first-launch login gate should cover the workspace. */
+  async function checkLoginGate(generation: number): Promise<void> {
+    if (readLoginGateOffline()) {
+      loginGateOpen = false;
+      return;
+    }
+    try {
+      const info = await commands.accountInfo();
+      if (generation !== initGeneration) return;
+      loginGateOpen = shouldShowLoginGate(info, readLoginGateOffline());
+      publish();
+    } catch {
+      /* no account info outside a Tauri webview */
+    }
+  }
+
+  function closeLoginGate(): void {
+    loginGateOpen = false;
+    publish();
   }
 
   function reportLoadError(message: string): void {
@@ -1890,7 +1915,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     // N83: connection entry from the command palette.
     registry.register({
       id: 'sync.connect',
-      title: '账号与同步设置…',
+      title: '我的设置…',
       category: '同步',
       icon: 'share',
       keywords: ['sync', 'connect', 'server', 'tongbu', 'lianjie'],
@@ -1954,6 +1979,8 @@ function createWorkspace(shellId: string, publish: () => void) {
   let collabIdentityTimer: ReturnType<typeof setInterval> | undefined;
   let accountSyncError: string | null = null,
     accountRevision = 0;
+  /** True while the first-launch login gate covers the workspace. */
+  let loginGateOpen = false;
   let collaborators: Array<{ id: number; name: string; color: string }> = [];
   function onPresence(people: typeof collaborators) {
     collaborators = people;
@@ -3092,6 +3119,8 @@ function createWorkspace(shellId: string, publish: () => void) {
                         onaccountchange={handleAccountChange}
                         accountRevision={accountRevision}
                         accountSyncError={accountSyncError}
+                        onexportlibrary={() => void handleExportScope({ kind: 'library' })}
+                        onimportlibrary={() => void handleImportInto(defaultImportParent())}
                       />
                     </div>
                   )}
@@ -3194,6 +3223,13 @@ function createWorkspace(shellId: string, publish: () => void) {
               </div>
             </div>
           </div>
+        )}
+        {loginGateOpen && (
+          <LoginGate
+            onaccountchange={handleAccountChange}
+            onvaultchanged={(reason: string) => void handleVaultSyncChanged(reason)}
+            onclose={closeLoginGate}
+          />
         )}
       </div>
     );
