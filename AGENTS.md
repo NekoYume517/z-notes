@@ -717,6 +717,36 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 
 隔离全新库、隔离端口 28792、新 server 与新 exe、1200×800、CDP 真实点击：① 新库首次启动出现全屏登录门（`.login-gate`，`role=dialog`、`aria-label="登录 Z-Notes"`），文案「Z-NOTES · 本地优先的笔记工作区 / 笔记有序，思考有着落。/ 记录笔记 / 整理知识 / 同步协作」「你的笔记工作区 / 登录 Z-Notes」，按钮「在浏览器中登录」「连接其他自建服务器」「不连接服务器，离线使用」，DOM 中无任何 `input`（无客户端密码表单）。② 点「连接其他自建服务器」填 `ws://127.0.0.1:28792` → 点「在浏览器中登录」→ 系统浏览器打开 `/authorize?code=LWCB-U52C`；桌面显示「在浏览器中确认以下授权码 / LWCB-U52C / 重新打开浏览器 / 取消」。③ 无头 Edge 打开授权页：未登录显示 Z-Notes 双栏登录页与提示「登录后确认登录到 Z-Notes 桌面端。」；用测试账号登录后进入确认页显示授权码 `LWCB-U52C`、应用 `Z-Notes 桌面客户端`、设备 `DESKTOP-ALICE · Z-Notes · Windows`、当前账号 `gate-test@example.com`、确认登录/取消；点确认后页面显示「授权完成 / 授权完成，可以返回 Z-Notes 桌面客户端继续。」；桌面登录门自动关闭进入首页「我的笔记」，提示「已把本地笔记同步到服务器」。④ 设置 → 我的：页签为 外观/编辑/我的/设备/存储/关于；「我的」页展示首字母头像 G、gate-test@example.com、已登录 · DESKTOP-ALICE · Z-Notes · Windows、同步服务器 ws://127.0.0.1:28792、「同步设置…」；「数据与连接」含当前连接说明、同步方式（已同步 · 2 篇笔记、1 个文件夹）、实时同步：已连接、离线使用 + 退出登录、导出与导入数据包 + 导出/导入按钮；浅色截图核对卡片/头像/行布局贴近参考图但为 Z-Notes 品牌。⑤ 同账号多设备接口实测：第二会话（`dev-web-second` 密码登录）与第三设备（`dev-third` 经 `/api/auth/device/start→request→approve→poll`）得到同一 `user_id`、不同 `device_id`，均可访问同一 `/api/vault`（`exists true, version 1, folders 1, notes 2`），`/api/devices` 列出两台设备；服务端测试覆盖实时 `note-text` 与 presence 互通。
 
+## 1.51 浏览页同账号协作在线标记与文件夹聚合（2026-12-20）
+
+同账号其他设备正在查看某篇笔记时，浏览页（目录树与文件管理两种形式）在该笔记行显示对方设备专属颜色的圆角框，让人不用打开笔记就知道「谁在看哪篇」。框右上角有一个小点，悬停/键盘聚焦平滑展开卡片列出账号与设备；未打开的文件夹把内部在线人员聚合到文件夹行；打开文件夹或展开树时小框平滑移动到对应笔记行；不做自动滚动。
+
+### 服务端（`apps/server/src/presence.rs`、`vault.rs`）
+
+- `/api/web/vault` JSON WS 新增账号级 `note-location` 频道：
+  - 客户端发 `{"type":"note-location","note_uid":"<uid>"|null}`（兼 8 秒心跳）与 `{"type":"note-location-leave"}`；
+  - 服务端仅向同账号其他 watcher 广播快照 `note-locations`（含 `self_client_id` 与 `peers[{client_id,note_uid,name,device,color,at_ms}]`）、增量 `note-location`（`note_uid` 为 null 表示关闭）与 `note-location-leave`（显式离开 / 断线 / TTL 30 秒过期）；
+  - 姓名 = 邮箱、设备标签、颜色由服务端分配（与光标 presence 同源）；只在发送过 `note-location` 的连接间传播、账号隔离；桌面 Rust live worker 与网页 vault socket 忽略未知帧，无需改动。
+- `apps/server/tests/presence.rs` 新增 note-location 中继 / 隔离 / TTL 测试；presence 8 项，服务端 `cargo test -p znotes-server` **159 项**通过，clippy 无告警。
+
+### 共享前端
+
+- **`features/collab/notePresence.ts`**（`NotePresenceSession`，复用 `presenceClient.ts` 导出的 WebSocket 传输）：登录身份可用时由 `AppShell` 启动一条独立 watcher 连接，跨页签保持；切换账号 / 令牌变化重建，退出 / 销毁时发 leave；只上报当前活动页签可见编辑器的笔记（关闭编辑器或切到未展开编辑器的页签会撤下标记）。
+- **`features/explorer/presenceMap.ts`**：`presenceByRow(entries, ...)` 纯映射——树模式折叠祖先聚合、文件管理模式当前目录直属笔记与子文件夹聚合；忽略已删/不存在的笔记；同一行多人时排序取第一个颜色并全部列出。
+- **`ExplorerPresenceMarker.tsx`**：行内框（`.row-presence`，设备专属颜色圆角框，75% 不透明）+ 右上角小点按钮（8px，75% 不透明，与远端光标小点一致）+ body Portal 卡片（fixed、视口夹取，标题「正在查看这个笔记的人：」，列账号 / 设备，文件夹聚合项还显示笔记标题）；悬停 / 键盘聚焦展开、Esc / 外部点击 / 移开关闭、平滑展开，减少动态效果跳过；小点拦截点击/双击/右键/拖动，不触发打开/进入/重命名/拖拽。
+- **`ExplorerRow.tsx/.css`** 接入；打开文件夹 / 展开树之前抓取旧标记位置，渲染后新标记用 WAAPI 220ms `cubic-bezier(0.16, 1, 0.3, 1)` 从旧位置滑到新位置（树折叠 / 展开、文件管理进入 / 后退 / 前进 / 上一级）；不做自动滚动。
+- 已知限制：在线位置按活动页签可见编辑器上报，切到未展开编辑器的页签或关闭编辑器会撤下标记。
+
+### 测试计数与交付
+
+- 新增 `notePresence.test.ts`（10）、`presenceMap.test.ts`（8）、`ExplorerTree.presence.dom.test.ts`（10）、`notePresenceWiring.test.ts`（4）；`ExplorerTree.test.ts` 新增 4 条源码/样式契约。
+- 桌面全量 **239 个测试文件 / 3393 个用例**通过，`tsc --noEmit` 通过；网页端 **10 文件 / 91 用例**通过，首屏 JS **86.55KB gzip**（`index-DeDc1a9e.js`）；桌面 Rust 111 通过（2 ignored，未改）；服务端 **159 项**通过。
+- exe：`D:\code\z-notes\target\release\znotes-desktop.exe` **8,486,400 字节（2026-12-20 14:26 构建）**；网页构建 14:24 左右 `index-DeDc1a9e.js`；用户 8787 服务器已重建（14:30）并重启，桌面端已用新 exe 重启（14:30）；隔离环境已清理。
+
+### 真实应用验证摘要（详见 `docs/DESIGN.md` 验收记录）
+
+隔离全新库、隔离端口 28793、新 debug server 与 2026-12-20 14:26 构建的 exe（8,486,400 字节）、1200×800；桌面端 A 通过浏览器设备授权登录并打开「欢迎使用 Z-Notes」，网页端无头 Edge 登录同账号打开浏览页实测：① 树状模式（默认展开）：「欢迎使用 Z-Notes」行出现 `.row-presence` 框与小点，颜色 `#0091ff`，小点 computed opacity 0.75、框 opacity 0.75；悬停小点展开卡片 `role=dialog` 文本「正在查看这个笔记的人： | pres-test@example.com | DESKTOP-ALICE · Z-Notes · Windows」。② 折叠「默认」文件夹：标记聚合到「默认」文件夹行（`data-presence-aggregated=true`），标题 `aria-label` 为「正在查看这个笔记的人：pres-test@example.com（DESKTOP-ALICE · Z-Notes · Windows）」；再展开：捕获 WAAPI 动画 `row-presence` 220ms `cubic-bezier(0.16, 1, 0.3, 1)`，标记回到「欢迎使用 Z-Notes」笔记行。③ 切换到文件夹（文件管理）形式：根目录「默认」文件夹行聚合标记（aggregated=true）；点击进入「默认」后包裹层动画记录 `row-presence` 220ms 同曲线 `translate(0px, 46px) → translate(0px, 0px)`，标记平滑落到「欢迎使用 Z-Notes」笔记行（aggregated=false）；面包屑「主目录 / 默认」。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**

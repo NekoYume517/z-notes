@@ -587,9 +587,18 @@
 
 - 同一账号在两台设备上各自通过浏览器授权登录后是两台独立设备、各自会话，共享同一份整库快照、实时文字与在线光标；不新增跨账号共享或权限模型。设备列表里会看到两台设备。
 
+### 浏览页同账号协作在线标记（2026-12-20）
+
+- **在哪里出现**：同账号其他设备（或网页端、分享页协作会话）正在查看某篇笔记时，浏览页——无论是目录树还是文件夹/文件管理形式——在该笔记行显示对方设备专属颜色的圆角框；框右上角有一个小点。只显示当前在编辑区打开的笔记的查看者，关闭编辑器或切到未展开编辑器的页签会撤下标记。
+- **外观与透明度**：框与小点都用对方专属色且 75% 不透明（与编辑区远端光标的小点一致）；同一行有多人时共用一个框/点，颜色取第一个人的颜色，卡片里全部列出。
+- **悬停卡片**：鼠标悬停小点或键盘聚焦时平滑展开卡片（fixed 定位并夹在视口内），标题「正在查看这个笔记的人：」，下面逐行列出账号与设备（如「pres-test@example.com | DESKTOP-ALICE · Z-Notes · Windows」）；文件夹聚合时同时显示各条笔记标题；Esc、点击外部或移开即关闭；系统开启减少动态效果时直接显示不播放动画。小点可点可悬停但不触发行的打开/进入/重命名/拖动。
+- **文件夹聚合**：折叠的文件夹（树模式未展开的祖先、文件管理模式还未进入的子文件夹）把内部在线人员聚合显示在文件夹行上，框与小点列出里面的人；打开文件夹或展开树后，小框从文件夹行平滑移动到对应笔记行（220ms 强缓出；若目标在更深层未展开的文件夹内则落到下一级可见文件夹行）。树折叠/展开、进入/后退/前进/上一级文件夹时都平滑移动。
+- **不做自动滚动**：在线标记的出现、移动或消失都不会改变列表滚动位置，不打断用户当前浏览。
+- 已知限制：在线位置按活动页签的可见编辑器上报；离线或超过 30 秒无心跳的在线者会自动从标记中移除。
+
 ## 验收记录
 
-- 自动化检查：以本轮全量测试为准（当前 235 个测试文件 / 3357 个用例与类型检查通过；网页端 10 文件 / 91 用例、首屏 86.55KB gzip；服务端 154 项；桌面 Rust 111 通过、2 忽略；核心 lib 83），网页端类型检查 / 测试 / 构建体积门禁均通过。
+- 自动化检查：以本轮全量测试为准（当前 239 个测试文件 / 3393 个用例与类型检查通过；网页端 10 文件 / 91 用例、首屏 86.55KB gzip；服务端 159 项；桌面 Rust 111 通过、2 忽略；核心 lib 83），网页端类型检查 / 测试 / 构建体积门禁均通过。
 - 代码结构整理（2026-12-16，纯重构，界面与行为不变）：`AppShell.tsx`（2626→2212 行）拆出 `workspaceModel.ts`、`WorkspaceEditorPane.tsx`、`ShellTopBar.tsx`、`ShellOverlays.tsx`；`AppShell.css` 拆为 9 个主题分区（`features/shell/styles/`）并删除 74 条已无 DOM 对应的旧样式规则；`Editor.tsx`（3213→2486 行）拆出 `EditorToolbar.tsx`、`EditorOverlays.tsx`、`toolbarConfig.ts`、`editorCommands.ts`、`editorActive.ts`、`editorViewOps.ts`、`editorAttachments.ts`；`ExplorerTree.tsx`（1338→530 行）拆出 `explorerDrag.ts`、`explorerActions.ts`、`treeKeyboard.ts`、`ExplorerRow.tsx`、`ExplorerHeader.tsx`、`ExplorerEmpty.tsx`、`ExplorerRootDrop.tsx`、`browseMode.ts`。真实应用对首页、浏览（目录树/文件管理）、搜索、回收站、设置、编辑器浅/深色、隐藏中间栏 9 个状态做重构前后对比：页面结构快照除构建时间外逐字一致，截图逐像素一致（仅编辑器浅色标题一处 20×20px 文字抗锯齿差异）；另验证输入、自定义右键菜单与格式工具栏正常。
 - 默认文件夹 / 快速新建 / 编辑器文件夹选择（2026-12-16）：全新建库打开后根目录只有「默认」文件夹，欢迎与教程笔记都在其中；顶栏「新建」在根目录上下文位置显示「默认」；点左侧「快速新建」不弹标题框，立即在「默认」新建「未命名笔记」并打开编辑器，焦点已在正文且可输入；标题下方文件夹胶囊打开文件夹树面板（「默认 / 工作 / 论文（缩进）/ 生活」，当前项带勾、无根目录选项），选择「工作」后面板关闭、胶囊与顶部面包屑同步变为「工作」、树中笔记父级更新；Esc 可关闭面板；后端拒绝把笔记移动到根目录（提示「根目录不能放置笔记，请选择文件夹」），`create_note(null)` 自动落到「默认」；模拟旧库（删除「默认」并把全部笔记置回根目录）重启后，所有根目录笔记按原顺序迁入新建的「默认」文件夹，原根目录文件夹保持不变。
 - 缩进重做（2026-12-16）：真实应用（隔离笔记库、全新构建 exe）里，普通段落中工具栏「减少缩进 / 增加缩进」均置灰并提示「仅在列表中可用」，按 `Ctrl+]` / `Ctrl+[` 段落保持原样；在无序列表第二项按 `Ctrl+]` 嵌套为子列表（工具栏「减少缩进」可用，「增加缩进」因是第一项置灰并提示「第一项无法缩进」），`Ctrl+[`、`Tab`、`Shift+Tab` 和工具栏按钮往返正常；保存后的 Markdown 为标准 `正文示例\n\n- 第一项\n  - 第二项\n`（没有段落前导空格）；源码视图显示同样的标准 Markdown，光标移到嵌套行按 `Ctrl+[` 降级、`Ctrl+]` 恢复，切回富文本后嵌套保留；设置 → 编辑开启「段落首行缩进」后，顶层段落计算样式 `text-indent` 为 32px（2em），列表项内段落保持 0px，保存的 Markdown 不变，偏好写入 `znotes.settings`，重开笔记后显示类仍在且正文 `ProseMirror` 类未被覆盖。
@@ -696,3 +705,9 @@
   - **同账号多设备**：第二会话（`dev-web-second` 密码登录）与第三设备（`dev-third` 经 `/api/auth/device/start→request→approve→poll`）得到同一 `user_id`、不同 `device_id`，均可访问同一 `/api/vault`（`exists true, version 1, folders 1, notes 2`），`/api/devices` 列出两台设备；服务端测试覆盖实时 `note-text` 与 presence 互通。
   - **用户环境更新**：重建 `target/debug/znotes-server.exe`（14:06）并重启用户 8787 服务器（healthz ok、`/authorize` 200、提供新网页 `index-cnv-dHqF.js`），重启桌面端（新 exe）已连接 8787；隔离测试环境已清理。
   - **自动化计数**：服务端 `cargo test -p znotes-server` 154 项通过（lib 72、device_auth 6、auth 13、vault 20、web 13 等），clippy 无告警；桌面 Rust `cargo test -p znotes-desktop --lib` 111 通过 / 2 ignored，clippy 无告警；桌面前端全量 235 个测试文件 / 3357 个用例通过，`tsc --noEmit` 通过；网页端 10 个文件 / 91 个用例通过，首屏 JS 86.55KB gzip（`index-cnv-dHqF.js`，新页面/表单样式重新构建）。
+- 浏览页同账号协作在线标记与文件夹聚合（2026-12-20 14:26 构建的 `znotes-desktop.exe`，8,486,400 字节；网页构建 14:24 左右 `index-DeDc1a9e.js`）：隔离全新库、隔离端口 28793、新 debug server 与新 exe、1200×800；桌面端 A 通过浏览器设备授权登录并打开「欢迎使用 Z-Notes」，网页端无头 Edge 登录同账号（pres-test@example.com）打开浏览页实测。
+  - **树状模式（默认展开）**：「欢迎使用 Z-Notes」行出现 `.row-presence` 框与小点，颜色 `#0091ff`，小点 computed opacity 0.75、框 opacity 0.75；悬停小点展开卡片（`role=dialog`）文本「正在查看这个笔记的人： | pres-test@example.com | DESKTOP-ALICE · Z-Notes · Windows」。
+  - **树折叠聚合与移动**：折叠「默认」文件夹后标记聚合到「默认」文件夹行（`data-presence-aggregated=true`），标题 `aria-label` 为「正在查看这个笔记的人：pres-test@example.com（DESKTOP-ALICE · Z-Notes · Windows）」；再展开：捕获 WAAPI 动画 `row-presence` 220ms `cubic-bezier(0.16, 1, 0.3, 1)`，标记回到「欢迎使用 Z-Notes」笔记行。
+  - **文件夹（文件管理）形式聚合与进入移动**：根目录「默认」文件夹行聚合标记（aggregated=true）；点击进入「默认」后包裹层动画记录 `row-presence` 220ms 同曲线 `translate(0px, 46px) → translate(0px, 0px)`，标记平滑落到「欢迎使用 Z-Notes」笔记行（aggregated=false）；面包屑「主目录 / 默认」。
+  - **收尾**：用户 8787 服务器已重建（14:30）并重启，桌面端已用新 exe 重启（14:30）；隔离环境已清理。
+  - **自动化计数**：桌面全量 239 个测试文件 / 3393 个用例（新增 `notePresence.test.ts` 10、`presenceMap.test.ts` 8、`ExplorerTree.presence.dom.test.ts` 10、`notePresenceWiring.test.ts` 4，`ExplorerTree.test.ts` 新增 4 条源码/样式契约），`tsc --noEmit` 通过；网页端 10 文件 / 91 用例，首屏 JS 86.55KB gzip（`index-DeDc1a9e.js`）；服务端 159 项（presence 8 项，含 note-location 中继/隔离/TTL 测试）；桌面 Rust 111 通过（2 ignored，未改）；各 clippy 无告警。
