@@ -3756,6 +3756,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                         onOpenSettings={openAiSettings}
                         onNotesMutated={(ids) => void handleAiNotesMutated(ids)}
                         revision={preferencesRevision}
+                        open={aiOpen}
                       />
                     ) : (
                       <p className="ai-sheet-loading">正在加载 AI 助手…</p>

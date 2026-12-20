@@ -320,6 +320,18 @@
 }
 .editor-sheet > .editor-split,
 .editor-sheet > .editor-placeholder { flex: 1 1 auto; min-width: 0; min-height: 0; }
+/* A closed editor sheet keeps no flex share. Without this, opening the AI
+   column on a full-width page (settings / home / search / trash) let the
+   hidden editor sheet take half the row and left a blank column between the
+   page and the AI panel. */
+.workspace-split:not(.editor-open) .editor-sheet {
+  flex: 0 0 0;
+  width: 0;
+  min-width: 0;
+  max-width: 0;
+  border-left-width: 0;
+  overflow: hidden;
+}
 .editor-close { flex: none; margin-left: 2px; }
 .browse-page {
   display: flex;
