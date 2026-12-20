@@ -5,6 +5,7 @@
  */
 
 import type { AiEventPayload } from './aiApi';
+import type { AiImage } from './aiImages';
 
 export type AiToolStatus = 'running' | 'done' | 'error';
 
@@ -37,16 +38,37 @@ export interface AiTurnUsage {
 
 export type AiMessageStatus = 'streaming' | 'done' | 'error' | 'cancelled';
 
+/** Metadata attached to the synthetic "上下文摘要" message created by auto-compaction. */
+export interface AiCompactionMeta {
+  kind: 'compaction';
+  /** Generated summary text (empty when the summary call failed and only trimmed). */
+  summary: string;
+  compactedAt: number;
+  /** Number of old messages replaced by this summary message. */
+  compactedMessages: number;
+  /** Number of recent messages kept after the summary. */
+  keptMessages: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  /** True when the summary request failed and the oldest messages were only trimmed. */
+  fallback?: boolean;
+  error?: string;
+}
+
 export interface AiMessage {
   id: string;
   role: 'user' | 'assistant';
   /** User message text (assistant text lives in `parts`). */
   content?: string;
+  /** Images attached to a user message (data URLs). */
+  images?: AiImage[];
   parts: AiPart[];
   reasoning?: string;
   status?: AiMessageStatus;
   error?: string;
   usage?: AiTurnUsage;
+  /** Set on the synthetic context-summary message produced by auto-compaction. */
+  compaction?: AiCompactionMeta;
 }
 
 export interface AiConversation {
@@ -80,9 +102,15 @@ export function createConversation(now: number = Date.now()): AiConversation {
 
 /** Derive a short conversation title from its first user message. */
 export function conversationTitle(messages: readonly AiMessage[]): string {
-  const first = messages.find((message) => message.role === 'user' && (message.content ?? '').trim());
+  const first = messages.find(
+    (message) =>
+      message.role === 'user' &&
+      !message.compaction &&
+      ((message.content ?? '').trim() || (message.images?.length ?? 0) > 0),
+  );
   if (!first) return '新对话';
   const text = (first.content ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return '图片';
   const chars = Array.from(text);
   return chars.length > 22 ? `${chars.slice(0, 22).join('')}…` : text;
 }
@@ -92,11 +120,13 @@ export function withUserTurn(
   conversation: AiConversation,
   content: string,
   now: number = Date.now(),
+  images: AiImage[] = [],
 ): { conversation: AiConversation; assistantId: string } {
   const userMessage: AiMessage = {
     id: newAiId('msg'),
     role: 'user',
     content,
+    ...(images.length > 0 ? { images } : {}),
     parts: [],
   };
   const assistantId = newAiId('msg');
@@ -107,9 +137,14 @@ export function withUserTurn(
     status: 'streaming',
   };
   const all = [...conversation.messages, userMessage, assistantMessage];
-  const trimmed = all.length > MAX_MESSAGES_PER_CONVERSATION
-    ? all.slice(-MAX_MESSAGES_PER_CONVERSATION)
-    : all;
+  let trimmed = all;
+  if (all.length > MAX_MESSAGES_PER_CONVERSATION) {
+    // Keep the leading compaction summary anchor when trimming old turns.
+    const anchor = all[0]?.compaction ? all[0] : null;
+    trimmed = anchor
+      ? [anchor, ...all.slice(-(MAX_MESSAGES_PER_CONVERSATION - 1))]
+      : all.slice(-MAX_MESSAGES_PER_CONVERSATION);
+  }
   return {
     assistantId,
     conversation: {
@@ -130,13 +165,50 @@ export function assistantText(message: AiMessage): string {
     .join('');
 }
 
-/** Conversation history sent to the model (user/assistant text only). */
-export function chatHistoryFor(messages: readonly AiMessage[]): Array<{ role: 'user' | 'assistant'; content: string }> {
-  const history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+/** Request image part (snake_case matches the Rust DTOs / server API). */
+export interface AiRequestImage {
+  data_url: string;
+}
+
+export interface AiRequestMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  images?: AiRequestImage[];
+}
+
+/** Maximum number of historical images forwarded with one request. */
+export const MAX_HISTORY_IMAGES = 8;
+
+/**
+ * Conversation history sent to the model. User messages keep their attached
+ * images (bounded to the most recent {@link MAX_HISTORY_IMAGES} images) so
+ * vision models can refer back to earlier screenshots; text-only turns keep
+ * the exact `{ role, content }` shape.
+ */
+export function chatHistoryFor(
+  messages: readonly AiMessage[],
+  maxImages: number = MAX_HISTORY_IMAGES,
+): AiRequestMessage[] {
+  const history: AiRequestMessage[] = [];
   for (const message of messages) {
+    if (message.compaction) {
+      const summary = (message.compaction.summary ?? '').trim();
+      if (summary) {
+        history.push({
+          role: 'user',
+          content: `以下为此前对话的上下文摘要（已自动压缩，请据此继续后续交流）：\n${summary}`,
+        });
+      }
+      continue;
+    }
     if (message.role === 'user') {
       const content = (message.content ?? '').trim();
-      if (content) history.push({ role: 'user', content });
+      const images: AiRequestImage[] = (message.images ?? [])
+        .filter((image) => typeof image.dataUrl === 'string' && image.dataUrl.startsWith('data:image/'))
+        .map((image) => ({ data_url: image.dataUrl }));
+      if (content || images.length > 0) {
+        history.push(images.length > 0 ? { role: 'user', content, images } : { role: 'user', content });
+      }
     } else {
       if (message.status === 'streaming') continue;
       const content = assistantText(message).trim();
@@ -144,7 +216,26 @@ export function chatHistoryFor(messages: readonly AiMessage[]): Array<{ role: 'u
     }
   }
   // Keep the tail bounded so long conversations never blow the context window.
-  return history.slice(-24);
+  const tail = history.slice(-24);
+  // Bound forwarded images (newest first) so requests stay within body limits.
+  let imageBudget = Math.max(0, maxImages);
+  for (let index = tail.length - 1; index >= 0; index -= 1) {
+    const message = tail[index];
+    if (!message.images || message.images.length === 0) continue;
+    if (imageBudget <= 0) {
+      if (!message.content) {
+        tail.splice(index, 1);
+        continue;
+      }
+      delete message.images;
+      continue;
+    }
+    if (message.images.length > imageBudget) {
+      message.images = message.images.slice(-imageBudget);
+    }
+    imageBudget -= message.images.length;
+  }
+  return tail;
 }
 
 function updateAssistant(

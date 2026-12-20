@@ -299,6 +299,7 @@ function bridgeBindings() {
     aiConfigUpdate: (input: unknown) => envelope(() => invoke('ai_config_update', { input })),
     aiListModels: (input: unknown) => envelope(() => invoke('ai_list_models', { input })),
     aiChat: (request: unknown) => envelope(() => invoke('ai_chat', { request })),
+    aiSummarize: (request: unknown) => envelope(() => invoke('ai_summarize', { request })),
     aiCancel: (requestId: string) => invoke<boolean>('ai_cancel', { requestId }),
     aiUsageSummary: (days: number) => envelope(() => invoke('ai_usage_summary', { days })),
   } as unknown as typeof import('../../../desktop/src/lib/ipc/bindings').commands;
@@ -391,7 +392,7 @@ describe('web bridge AI commands', () => {
       {
         request_id: 'req-web',
         session_id: 'sess-web',
-        messages: [{ role: 'user', content: '读一下' }],
+        messages: [{ role: 'user', content: '读一下', images: [] }],
         note_context: { note_id: 7, title: '周报', markdown: '# 周报' },
       },
       (event) => events.push(event),
@@ -475,5 +476,65 @@ describe('web bridge AI commands', () => {
       expect.objectContaining({ request_id: 'req-bus', kind: 'text_delta', text: '巴士' }),
       expect.objectContaining({ request_id: 'req-bus', kind: 'done', content: '巴士' }),
     ]);
+  });
+});
+
+describe('createAiClient image attachments', () => {
+  it('forwards image attachments in the chat request body', async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const stream = controlledStream();
+    const { host } = hostWith(async (url, init) => {
+      requests.push({ url, init });
+      return stream.response;
+    });
+    const client = createAiClient(host);
+    const image = 'data:image/png;base64,iVBORw0KGgo=';
+    const request = chatRequest({
+      messages: [
+        { role: 'user', content: '最后一行图片是什么？', images: [{ data_url: image }] },
+      ],
+    });
+    await client.startChat(request);
+    expect(requests).toHaveLength(1);
+    const body = JSON.parse(String(requests[0].init?.body));
+    expect(body.messages).toEqual([
+      { role: 'user', content: '最后一行图片是什么？', images: [{ data_url: image }] },
+    ]);
+    stream.close();
+  });
+});
+
+describe('web bridge ai_summarize', () => {
+  it('forwards summary requests and cancellation to the server RPC', async () => {
+    seedSession();
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      calls.push({ url, body });
+      if (url.endsWith('/rpc/ai_summarize')) {
+        return jsonResponse({ status: 'ok', data: { summary: '压缩后的摘要' } });
+      }
+      if (url.endsWith('/rpc/ai_cancel')) {
+        return jsonResponse({ status: 'ok', data: true });
+      }
+      return jsonResponse({ status: 'ok', data: null });
+    };
+    configureBridge({ fetchImpl, cache: new MemoryCache(), origin: SESSION.serverUrl });
+    const api = createAiApi(bridgeBindings(), listen as never);
+    const result = await api.summarize({
+      request_id: 'sum-web-1',
+      text: '[用户] 旧问题',
+      max_chars: 1200,
+    });
+    expect(result).toEqual({ summary: '压缩后的摘要' });
+    const summaryCall = calls.find((call) => call.url.endsWith('/rpc/ai_summarize'));
+    expect(summaryCall?.url).toBe('http://127.0.0.1:8787/api/web/rpc/ai_summarize');
+    expect(summaryCall?.body).toEqual({
+      request: { request_id: 'sum-web-1', text: '[用户] 旧问题', max_chars: 1200 },
+    });
+    await api.cancel('sum-web-1');
+    await tick();
+    const cancelCall = calls.find((call) => call.url.endsWith('/rpc/ai_cancel'));
+    expect(cancelCall?.body).toEqual({ request_id: 'sum-web-1' });
   });
 });

@@ -3,6 +3,7 @@ import type { AiUsageSummaryDto } from '../../ipc/bindings';
 import { aiApi, describeAiError, type AiApi } from './aiApi';
 import {
   dailyBars,
+  formatCompactTokens,
   formatTokens,
   hasUsage,
   maxDailyTotal,
@@ -84,15 +85,15 @@ export default function AiUsageSection({ api = aiApi, initialDays = 7 }: AiUsage
             </div>
             <div className="ai-usage-card" data-testid="usage-prompt">
               <span>输入 Token</span>
-              <strong>{formatTokens(numberOrZero(totals?.prompt_tokens))}</strong>
+              <strong>{formatCompactTokens(numberOrZero(totals?.prompt_tokens))}</strong>
             </div>
             <div className="ai-usage-card" data-testid="usage-completion">
               <span>输出 Token</span>
-              <strong>{formatTokens(numberOrZero(totals?.completion_tokens))}</strong>
+              <strong>{formatCompactTokens(numberOrZero(totals?.completion_tokens))}</strong>
             </div>
             <div className="ai-usage-card" data-testid="usage-total">
               <span>总 Token</span>
-              <strong>{formatTokens(numberOrZero(totals?.total_tokens))}</strong>
+              <strong>{formatCompactTokens(numberOrZero(totals?.total_tokens))}</strong>
             </div>
           </div>
 
@@ -104,13 +105,13 @@ export default function AiUsageSection({ api = aiApi, initialDays = 7 }: AiUsage
               <div
                 className="ai-usage-bars"
                 role="img"
-                aria-label={`每日 token 用量柱状图，峰值 ${formatTokens(peak)} tokens`}
+                aria-label={`每日 token 用量柱状图，峰值 ${formatCompactTokens(peak)} tokens`}
               >
                 {bars.map((bar, index) => (
                   <div
                     key={bar.date}
                     className="ai-usage-bar-col"
-                    title={`${bar.date}：${formatTokens(bar.totalTokens)} tokens · ${bar.requests} 次请求`}
+                    title={`${bar.date}：${formatCompactTokens(bar.totalTokens)} tokens · ${bar.requests} 次请求`}
                     data-date={bar.date}
                   >
                     <div className="ai-usage-bar-track">
@@ -126,7 +127,7 @@ export default function AiUsageSection({ api = aiApi, initialDays = 7 }: AiUsage
                 ))}
               </div>
               <div className="ai-usage-axis">
-                <span>峰值 {formatTokens(peak)} tokens</span>
+                <span>峰值 {formatCompactTokens(peak)} tokens</span>
                 <span>共 {bars.length} 天</span>
               </div>
             </figure>
@@ -157,9 +158,9 @@ export default function AiUsageSection({ api = aiApi, initialDays = 7 }: AiUsage
                       <td className="ai-usage-model-name">{row.model}</td>
                       <td>{providerLabel(row.provider)}</td>
                       <td>{formatTokens(row.requests)}</td>
-                      <td>{formatTokens(row.promptTokens)}</td>
-                      <td>{formatTokens(row.completionTokens)}</td>
-                      <td>{formatTokens(row.totalTokens)}</td>
+                      <td>{formatCompactTokens(row.promptTokens)}</td>
+                      <td>{formatCompactTokens(row.completionTokens)}</td>
+                      <td>{formatCompactTokens(row.totalTokens)}</td>
                       <td className="ai-usage-share">
                         <span className="ai-usage-share-track">
                           <span

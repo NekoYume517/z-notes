@@ -6964,6 +6964,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-specta",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.28.0",
@@ -6980,6 +6981,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "blake3",
  "futures-util",
  "getrandom 0.3.4",
  "hex",

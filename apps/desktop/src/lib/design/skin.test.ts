@@ -124,7 +124,8 @@ describe('dark palette', () => {
         '',
       )
         .replace(/--code-syntax-[a-z-]+\s*:[^;]+;/g, '')
-        .replace(/--callout-[a-z-]+\s*:[^;]+;/g, '');
+        .replace(/--callout-[a-z-]+\s*:[^;]+;/g, '')
+        .replace(/--storage-chart-[a-z-]+\s*:[^;]+;/g, '');
       for (const hex of neutral.match(/#[0-9a-f]{6}/gi) ?? []) {
         expect(new Set(hex.slice(1).match(/../g)).size, hex).toBe(1);
       }

@@ -59,6 +59,8 @@ export interface WorkspaceEditorPaneProps {
   noteDir: string | null;
   noteDirReady: boolean;
   attachmentSizes: AttachmentSizeMap;
+  /** Browser build: map `assets/<name>` references to server attachment URLs. */
+  resolveAssetUrl?: (href: string | null | undefined) => string | null;
   editorSessionKey: number;
   editorKey: number;
   sourceView: boolean;
@@ -150,6 +152,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     noteDir,
     noteDirReady,
     attachmentSizes,
+    resolveAssetUrl,
     editorSessionKey,
     editorKey,
     sourceView,
@@ -634,6 +637,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                     noteId={activeNote.node.id}
                     noteDir={noteDir ?? undefined}
                     attachmentSizes={attachmentSizes}
+                    resolveAssetUrl={resolveAssetUrl}
                     bodyBytes={docSize.bytes}
                     bodyLines={docSize.lines}
                     onswitchsource={() => void toggleSourceView()}

@@ -28,6 +28,7 @@ pub mod ocr;
 pub mod recovery;
 pub mod search;
 pub mod seed;
+pub mod storage_usage;
 pub mod sync_state;
 pub mod tags;
 pub mod transport;

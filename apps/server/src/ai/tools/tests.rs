@@ -431,3 +431,66 @@ fn replace_in_note_supports_occurrence_paragraph_and_heading_scopes() {
     assert!(!missing_heading.ok);
     assert!(payload(&missing_heading)["heading_candidates"].is_array());
 }
+
+#[test]
+fn read_note_hints_images_and_view_note_image_reports_server_limitation() {
+    let (ctx, _id) = setup();
+    let replaced = call(
+        &ctx,
+        "edit_note",
+        json!({
+            "uid": "n-1",
+            "old_string": "# 标题\n\n第一段 alpha\n\n- 项目 alpha\n- 项目 beta\n",
+            "new_string": "# 九九乘法表\n\n最后一行：\n\n![乘法表](assets/table.png)\n"
+        }),
+    );
+    assert!(replaced.ok, "{}", replaced.content);
+    let read = call(&ctx, "read_note", json!({ "uid": "n-1" }));
+    assert!(read.ok, "{}", read.content);
+    assert!(read.images.is_empty());
+    let read_body = payload(&read);
+    assert_eq!(read_body["images"][0]["href"], "assets/table.png");
+    assert!(read_body["image_hint"].as_str().unwrap().contains("view_note_image"));
+    assert!(read_body["content"].as_str().unwrap().contains("![乘法表](assets/table.png)"));
+
+    let view = call(&ctx, "view_note_image", json!({ "uid": "n-1", "href": "assets/table.png" }));
+    assert!(!view.ok);
+    assert!(view.images.is_empty());
+    let view_body = payload(&view);
+    assert_eq!(view_body["attached"], false);
+    assert!(view_body["error"].as_str().unwrap().contains("浏览器/服务端模式"));
+    assert_eq!(view.summary, "查看图片失败：当前为浏览器/服务端模式，无法读取本机笔记库的附件图片（附件保存在你的桌面端 Z-Notes 中）；只能看到 Markdown 图片引用，请在桌面端查看图片内容或如实告知用户。");
+    assert_eq!(tool_display_name("view_note_image"), "查看图片");
+
+    // Inline data URL images work even on the server.
+    let inline = format!("data:image/png;base64,iVBORw0KGgo=");
+    let replaced = call(
+        &ctx,
+        "edit_note",
+        json!({
+            "uid": "n-1",
+            "old_string": "![乘法表](assets/table.png)",
+            "new_string": format!("![内联]({inline})")
+        }),
+    );
+    assert!(replaced.ok, "{}", replaced.content);
+    let view = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
+    assert!(view.ok, "{}", view.content);
+    assert_eq!(view.images, vec![inline]);
+
+    // No image references -> friendly failure.
+    let plain = call(
+        &ctx,
+        "create_note",
+        json!({ "title": "纯文本", "content": "没有图片" }),
+    );
+    assert!(plain.ok);
+    let plain_id = payload(&plain)["id"].as_i64().unwrap();
+    let none = call(&ctx, "view_note_image", json!({ "note_id": plain_id }));
+    assert!(!none.ok);
+    assert!(payload(&none)["error"].as_str().unwrap().contains("没有图片"));
+    let plain_read = call(&ctx, "read_note", json!({ "note_id": plain_id }));
+    assert!(plain_read.ok);
+    assert!(plain_read.images.is_empty());
+    assert!(payload(&plain_read).get("images").is_none());
+}

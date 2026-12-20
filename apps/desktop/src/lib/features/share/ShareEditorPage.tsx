@@ -20,6 +20,7 @@ import {
   type SharePermission,
 } from './shareCollab';
 import type { ShareEditorApi } from './ShareEditorSurface';
+import { createShareAssetResolver } from '../sync/attachmentUrl';
 import './ShareEditorPage.css';
 
 const ShareEditorSurface = lazy(() => import('./ShareEditorSurface'));
@@ -116,6 +117,13 @@ export default function ShareEditorPage({
 }: ShareEditorPageProps) {
   const [docId, setDocId] = useState('');
   const [title, setTitle] = useState('');
+  // Resolve Markdown `assets/<name>` references (pasted images/files) through
+  // the share attachment route, carrying the share token in the query string.
+  const shareAssetBase = origin || (typeof location !== 'undefined' ? location.origin : '');
+  const shareResolveAssetUrl = useMemo(
+    () => createShareAssetResolver(shareAssetBase, token),
+    [shareAssetBase, token],
+  );
   const [canWrite, setCanWrite] = useState(false);
   const [ready, setReady] = useState(false);
   const [failure, setFailure] = useState<ShareFailureCopy | null>(null);
@@ -693,6 +701,7 @@ export default function ShareEditorPage({
                   onLocalChange={onLocalChange}
                   presenceRoom={presenceRoom}
                   onpresence={onPresencePeople}
+                  resolveAssetUrl={shareResolveAssetUrl}
                   onready={() => {
                     // Fold in any remote frame that arrived while the lazy
                     // editor chunk was still loading (same text is a no-op).

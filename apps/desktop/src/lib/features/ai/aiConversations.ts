@@ -8,10 +8,12 @@ import {
   conversationTitle,
   createConversation,
   MAX_MESSAGES_PER_CONVERSATION,
+  type AiCompactionMeta,
   type AiConversation,
   type AiMessage,
   type AiPart,
 } from './aiChatModel';
+import { AI_MAX_IMAGES, normalizeStoredImage } from './aiImages';
 
 export const AI_CONVERSATIONS_KEY = 'znotes.ai.conversations.v1';
 export const MAX_CONVERSATIONS = 20;
@@ -85,11 +87,47 @@ function normalizeMessage(raw: unknown): AiMessage | null {
           : undefined,
     };
   }
+  const compaction = normalizeCompaction(record.compaction);
+  if (compaction) {
+    return {
+      id,
+      role: 'user',
+      content: typeof record.content === 'string' ? record.content : '',
+      compaction,
+      parts: [],
+    };
+  }
+  const images = Array.isArray(record.images)
+    ? record.images
+        .map(normalizeStoredImage)
+        .filter((image): image is NonNullable<typeof image> => image !== null)
+        .slice(0, AI_MAX_IMAGES)
+    : [];
   return {
     id,
     role: 'user',
     content: typeof record.content === 'string' ? record.content : '',
+    ...(images.length > 0 ? { images } : {}),
     parts: [],
+  };
+}
+
+function normalizeCompaction(raw: unknown): AiCompactionMeta | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  if (record.kind !== 'compaction') return null;
+  const number = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  return {
+    kind: 'compaction',
+    summary: typeof record.summary === 'string' ? record.summary : '',
+    compactedAt: number(record.compactedAt) || Date.now(),
+    compactedMessages: number(record.compactedMessages),
+    keptMessages: number(record.keptMessages),
+    tokensBefore: number(record.tokensBefore),
+    tokensAfter: number(record.tokensAfter),
+    ...(record.fallback === true ? { fallback: true } : {}),
+    ...(typeof record.error === 'string' && record.error ? { error: record.error } : {}),
   };
 }
 
@@ -159,13 +197,36 @@ export function saveConversations(
       .slice(0, MAX_CONVERSATIONS)
       .map((conversation) => ({
         ...conversation,
-        messages: conversation.messages.slice(-MAX_MESSAGES_PER_CONVERSATION),
+        messages: conversation.messages
+          .slice(-MAX_MESSAGES_PER_CONVERSATION)
+          .map((message) =>
+            message.images && message.images.length > 0
+              ? { ...message, images: message.images.map((image) => ({ ...image })) }
+              : { ...message },
+          ),
       }));
     const serialize = () => JSON.stringify({ activeId: state.activeId, conversations });
     let json = serialize();
-    // Keep the stored payload bounded: drop the oldest non-active
-    // conversations first, then the oldest messages, so a long session can
-    // never freeze the main thread on a huge JSON.stringify / quota error.
+    // Keep the stored payload bounded: first drop the oldest attached images
+    // (conversation text stays intact), then the oldest non-active
+    // conversations, then the oldest messages, so a long session can never
+    // freeze the main thread on a huge JSON.stringify / quota error.
+    const stripOldestImage = (): boolean => {
+      for (let ci = conversations.length - 1; ci >= 0; ci -= 1) {
+        const messages = conversations[ci].messages;
+        for (const message of messages) {
+          if (!message.images || message.images.length === 0) continue;
+          if (message.images.length > 1) message.images = message.images.slice(1);
+          else delete message.images;
+          json = serialize();
+          return true;
+        }
+      }
+      return false;
+    };
+    while (json.length > MAX_STORED_CHARS && stripOldestImage()) {
+      /* keep stripping images until the payload fits or none remain */
+    }
     while (json.length > MAX_STORED_CHARS && conversations.length > 1) {
       let dropIndex = -1;
       for (let i = conversations.length - 1; i >= 0; i -= 1) {

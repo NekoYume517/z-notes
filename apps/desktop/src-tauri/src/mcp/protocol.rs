@@ -25,7 +25,7 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", 
 /// Version answered when the client asks for something unknown.
 pub const FALLBACK_PROTOCOL_VERSION: &str = "2025-03-26";
 
-const SERVER_INSTRUCTIONS: &str = "Z-Notes 本地笔记库 MCP 通道。请先调用 tools/list 查看可用工具；修改笔记前建议先用 search_notes / read_note 获取准确原文，再用 update_note 的 old_string/new_string 做精确替换。所有改动会实时同步到正在运行的 Z-Notes 窗口；只读模式下只能查询与读取。";
+const SERVER_INSTRUCTIONS: &str = "Z-Notes 本地笔记库 MCP 通道。请先调用 tools/list 查看可用工具；修改笔记前建议先用 search_notes / read_note 获取准确原文，再用 update_note 的 old_string/new_string 做精确替换；需要查看笔记里的图片、视频、PDF 等附件时，用 export_attachment 导出为本地文件后自行打开读取；上传本机文件到笔记用 upload_file。所有改动会实时同步到正在运行的 Z-Notes 窗口；只读模式下只能查询、读取与导出附件。";
 
 /// Per-request vault context.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

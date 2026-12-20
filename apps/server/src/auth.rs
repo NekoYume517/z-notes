@@ -511,6 +511,23 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthContext
             "an access token is required",
         )
     })?;
+    authenticate_token(state, raw)
+}
+
+/// Resolve a raw access token (already stripped of any `Bearer ` prefix) into
+/// session context.
+///
+/// Shared by header authentication and by endpoints that also accept the token
+/// in a query string (media tags such as `<img>`/`<video>` cannot set headers).
+pub fn authenticate_token(state: &AppState, raw: &str) -> Result<AuthContext, ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "an access token is required",
+        ));
+    }
     if !is_access_token(raw) {
         return Err(invalid_token());
     }

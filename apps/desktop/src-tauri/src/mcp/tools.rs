@@ -7,9 +7,14 @@
 //! editor. The module is pure (no HTTP, no Tauri) so it is fully unit-testable.
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use znotes_core::attachments::{
+    self as core_attach, mime_for_file_name, read_attachment_bytes_for_path, AttachmentKind,
+    MAX_ATTACHMENT_BYTES,
+};
 use znotes_core::db::block::blocks_for_node;
 use znotes_core::db::{open_db, Node};
 use znotes_core::index::query as core_query;
@@ -27,23 +32,25 @@ pub const READ_NOTE_DEFAULT_LINES: usize = 200;
 pub const READ_NOTE_MAX_LINES: usize = 2000;
 
 /// Tools that mutate the vault (rejected in read-only mode).
-pub const MUTATING_TOOLS: [&str; 6] = [
+pub const MUTATING_TOOLS: [&str; 7] = [
     "create_note",
     "update_note",
     "rename_note",
     "move_note",
     "add_tag",
     "remove_tag",
+    "upload_file",
 ];
 
 /// Every tool name this server exposes.
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 15] = [
     "list_folders",
     "get_tree",
     "list_notes",
     "search_notes",
     "read_note",
     "get_note_outline",
+    "export_attachment",
     "list_tags",
     "create_note",
     "update_note",
@@ -51,6 +58,7 @@ pub const TOOL_NAMES: [&str; 13] = [
     "move_note",
     "add_tag",
     "remove_tag",
+    "upload_file",
 ];
 
 /// Whether `name` is one of the exposed tools.
@@ -259,6 +267,20 @@ pub fn tool_definitions() -> Vec<Value> {
             true,
         ),
         tool_def(
+            "export_attachment",
+            "导出笔记中的一个附件（图片、视频、音频、PDF 或任意文件）到本机临时文件并返回文件路径，供你用自己的文件工具打开读取。用 index（按在笔记中出现的顺序，从 1 开始）、href（Markdown 引用地址或文件名，如 assets/xxx.pdf）或 filename（附件文件名）指定附件；都不传时只列出该笔记的附件清单（序号、文件名、类型、大小、href），不导出文件。不提供笔记标识时可用 query 在库内按文件名关键词查找附件并列出所在笔记。导出到系统临时目录，文件名会清洗并保留扩展名，重复调用复用/覆盖同一路径，不会修改笔记；只读模式也可用，单文件上限 50 MB。",
+            schema(
+                note_ref_props(vec![
+                    ("index", json!({ "type": "integer", "description": "第几个附件，按在笔记中出现的顺序从 1 开始" })),
+                    ("href", json!({ "type": "string", "description": "Markdown 中的附件引用地址或文件名（如 assets/xxx.pdf）" })),
+                    ("filename", json!({ "type": "string", "description": "附件文件名（如 photo.png）" })),
+                    ("query", json!({ "type": "string", "description": "按文件名关键词筛选；不提供笔记标识时在库内查找附件" })),
+                ]),
+                &[],
+            ),
+            true,
+        ),
+        tool_def(
             "list_tags",
             "列出笔记库中的全部标签（层级路径、名称、颜色与笔记数量）。",
             schema(object(vec![]), &[]),
@@ -340,6 +362,19 @@ pub fn tool_definitions() -> Vec<Value> {
                     json!({ "type": "string", "description": "要移除的标签路径" }),
                 )]),
                 &["tag"],
+            ),
+            false,
+        ),
+        tool_def(
+            "upload_file",
+            "上传文件：把本机磁盘上的一个文件（图片、视频、音频、PDF 或任意文件）导入 Z-Notes 笔记库并附加到指定笔记，把附件引用追加到笔记正文末尾。单文件上限 50 MB。source_path 必须是本机存在的文件，不能指向笔记库内部配置或数据库文件（.znotes 等）；可选 filename 覆盖文件名、caption 覆盖正文中的显示文字。返回附件 href、文件名、类型、大小与更新后的笔记信息。只读模式下不可用。",
+            schema(
+                note_ref_props(vec![
+                    ("source_path", json!({ "type": "string", "description": "本机磁盘上要导入的文件路径（必填）" })),
+                    ("filename", json!({ "type": "string", "description": "覆盖附件文件名（可选，默认使用源文件名）" })),
+                    ("caption", json!({ "type": "string", "description": "正文中的显示文字 / 说明（可选，默认使用文件名）" })),
+                ]),
+                &["source_path"],
             ),
             false,
         ),
@@ -1440,6 +1475,1151 @@ fn tool_remove_tag(conn: &Connection, args: &Value) -> ToolOutcome {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Attachments: export & upload                                                */
+/* -------------------------------------------------------------------------- */
+
+fn attachment_basename(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).trim().to_string()
+}
+
+/// Remove the importer's `-<8..32 hex>` content-hash suffix before the
+/// extension so `assets/photo.png` still matches `photo-1a2b3c4d.png`.
+fn strip_hash_suffix(name: &str) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    if let Some(pos) = stem.rfind('-') {
+        let suffix = &stem[pos + 1..];
+        if (8..=32).contains(&suffix.len()) && suffix.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return format!("{}{}", &stem[..pos], ext);
+        }
+    }
+    name.to_string()
+}
+
+fn normalize_attachment_target(raw: &str) -> String {
+    let mut target = raw.trim();
+    if target.starts_with('<') {
+        if let Some(end) = target.find('>') {
+            target = &target[1..end];
+        }
+    }
+    let target = target.trim();
+    let cut = target.find(['#', '?']).unwrap_or(target.len());
+    target[..cut].replace('\\', "/").trim().to_string()
+}
+
+fn attachment_target_key(raw: &str) -> String {
+    let normalized = normalize_attachment_target(raw);
+    attachment_basename(&normalized).to_ascii_lowercase()
+}
+
+fn attachment_names_match(left: &str, right: &str) -> bool {
+    let left = attachment_target_key(left);
+    let right = attachment_target_key(right);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    left == right
+        || strip_hash_suffix(&left) == right
+        || left == strip_hash_suffix(&right)
+        || strip_hash_suffix(&left) == strip_hash_suffix(&right)
+}
+
+fn is_remote_or_inline_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("//")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+}
+
+fn push_attachment_ref(refs: &mut Vec<String>, raw: &str) {
+    let target = normalize_attachment_target(raw);
+    if target.is_empty()
+        || is_remote_or_inline_target(&target)
+        || target.starts_with('#')
+        || target.starts_with('/')
+    {
+        return;
+    }
+    if !refs
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&target))
+    {
+        refs.push(target);
+    }
+}
+
+fn html_tag_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let mut search_from = 0usize;
+    while let Some(found) = lower[search_from..].find(&needle) {
+        let index = search_from + found;
+        let before = lower[..index].chars().next_back();
+        let boundary = before.map(|ch| ch.is_whitespace() || ch == '<').unwrap_or(false);
+        if boundary {
+            let value_start = index + needle.len();
+            let rest = tag[value_start..].trim_start();
+            if let Some(quote) = rest.chars().next().filter(|ch| *ch == '"' || *ch == '\'') {
+                let inner = &rest[1..];
+                if let Some(end) = inner.find(quote) {
+                    return Some(inner[..end].to_string());
+                }
+            } else {
+                let end = rest
+                    .find(|ch: char| ch.is_whitespace() || ch == '>' || ch == '/')
+                    .unwrap_or(rest.len());
+                return Some(rest[..end].to_string());
+            }
+        }
+        search_from = index + needle.len();
+    }
+    None
+}
+
+/// Local attachment references in a note body, in document order.
+///
+/// Recognises Markdown image / link destinations (`![alt](assets/x.png)`,
+/// `[name](assets/x.pdf "application/pdf")`), Obsidian-style embeds
+/// (`![[x.png]]`) and HTML `<img src>` / `<a href>`. Code fences and inline
+/// code spans are skipped. Remote URLs, data URLs, anchors and external-looking
+/// targets are ignored; only relative, extension-bearing destinations are kept.
+fn extract_attachment_refs(markdown: &str) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::new();
+    let mut fence: Option<String> = None;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        if let Some(marker) = fence.clone() {
+            if is_fence && trimmed.starts_with(marker.as_str()) {
+                fence = None;
+            }
+            continue;
+        }
+        if is_fence {
+            fence = Some(trimmed.chars().take(3).collect());
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'`' => {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    let ticks = i - start;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if bytes[i] == b'`' {
+                            let run_start = i;
+                            while i < bytes.len() && bytes[i] == b'`' {
+                                i += 1;
+                            }
+                            if i - run_start == ticks {
+                                closed = true;
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if !closed {
+                        break;
+                    }
+                }
+                b'!'
+                    if i + 2 < bytes.len()
+                        && bytes[i + 1] == b'['
+                        && bytes[i + 2] == b'[' =>
+                {
+                    if let Some(close) = line[i + 3..].find("]]") {
+                        let inner = &line[i + 3..i + 3 + close];
+                        let name = inner
+                            .split('|')
+                            .next()
+                            .unwrap_or("")
+                            .split('#')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let base = attachment_basename(name);
+                        if base.contains('.') && !base.ends_with('.') {
+                            push_attachment_ref(&mut refs, name);
+                        }
+                        i = i + 3 + close + 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'[' => {
+                    let mut j = i + 1;
+                    let mut depth = 0usize;
+                    let mut close_bracket = None;
+                    while j < bytes.len() {
+                        match bytes[j] {
+                            b'\\' => j += 2,
+                            b'[' => {
+                                depth += 1;
+                                j += 1;
+                            }
+                            b']' => {
+                                if depth == 0 {
+                                    close_bracket = Some(j);
+                                    break;
+                                }
+                                depth -= 1;
+                                j += 1;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                    let Some(close) = close_bracket else {
+                        i += 1;
+                        continue;
+                    };
+                    if close + 1 < bytes.len() && bytes[close + 1] == b'(' {
+                        let rest = &line[close + 2..];
+                        let trimmed_rest = rest.trim_start();
+                        let raw_target = if let Some(stripped) = trimmed_rest.strip_prefix('<') {
+                            match stripped.find('>') {
+                                Some(end) => &stripped[..end],
+                                None => trimmed_rest.split(')').next().unwrap_or(""),
+                            }
+                        } else {
+                            let end = trimmed_rest
+                                .find(|ch: char| ch.is_whitespace() || ch == ')')
+                                .unwrap_or(trimmed_rest.len());
+                            &trimmed_rest[..end]
+                        };
+                        let normalized = normalize_attachment_target(raw_target);
+                        let base = attachment_basename(&normalized);
+                        if base.contains('.') && !base.ends_with('.') && !base.starts_with('.') {
+                            push_attachment_ref(&mut refs, raw_target);
+                        }
+                        match rest.find(')') {
+                            Some(end) => i = close + 2 + end + 1,
+                            None => i = close + 2,
+                        }
+                    } else {
+                        i = close + 1;
+                    }
+                }
+                b'<' => {
+                    let rest = &line[i..];
+                    let lower = rest.to_ascii_lowercase();
+                    let attr = if lower.starts_with("<img") {
+                        Some("src")
+                    } else if lower.starts_with("<a ") {
+                        Some("href")
+                    } else {
+                        None
+                    };
+                    if let Some(attr) = attr {
+                        if let Some(tag_end) = rest.find('>') {
+                            let tag = &rest[..tag_end];
+                            if let Some(value) = html_tag_attr(tag, attr) {
+                                push_attachment_ref(&mut refs, &value);
+                            }
+                            i += tag_end + 1;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    refs
+}
+
+fn attachment_mime(row: &znotes_core::db::Attachment) -> Option<String> {
+    let name = attachment_basename(&row.path);
+    if let Some(mime) = row
+        .mime
+        .as_deref()
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+    {
+        return Some(mime.to_ascii_lowercase());
+    }
+    mime_for_file_name(&name).map(str::to_string)
+}
+
+#[derive(Debug, Clone)]
+struct NoteAttachmentEntry {
+    index: usize,
+    href: String,
+    row: znotes_core::db::Attachment,
+    referenced: bool,
+}
+
+fn note_attachment_entries(
+    conn: &Connection,
+    note_id: i64,
+    markdown: &str,
+) -> Result<Vec<NoteAttachmentEntry>, String> {
+    let rows = znotes_core::db::attachments_for_node(conn, note_id)
+        .map_err(|error| error.to_string())?;
+    let refs = extract_attachment_refs(markdown);
+    let mut used: Vec<i64> = Vec::new();
+    let mut entries: Vec<NoteAttachmentEntry> = Vec::new();
+    for href in refs {
+        let Some(row) = rows.iter().find(|row| {
+            !used.contains(&row.id)
+                && attachment_names_match(&href, &attachment_basename(&row.path))
+        }) else {
+            continue;
+        };
+        used.push(row.id);
+        entries.push(NoteAttachmentEntry {
+            index: entries.len() + 1,
+            href,
+            row: row.clone(),
+            referenced: true,
+        });
+    }
+    for row in rows {
+        if used.contains(&row.id) {
+            continue;
+        }
+        let name = attachment_basename(&row.path);
+        entries.push(NoteAttachmentEntry {
+            index: entries.len() + 1,
+            href: format!("assets/{name}"),
+            row,
+            referenced: false,
+        });
+    }
+    Ok(entries)
+}
+
+fn attachment_entry_json(entry: &NoteAttachmentEntry) -> Value {
+    let mime = attachment_mime(&entry.row);
+    let kind = AttachmentKind::from_mime(mime.as_deref()).as_str();
+    json!({
+        "index": entry.index,
+        "href": entry.href,
+        "filename": attachment_basename(&entry.row.path),
+        "mime": mime,
+        "size_bytes": entry.row.size.max(0),
+        "kind": kind,
+        "attachment_id": entry.row.id,
+        "referenced": entry.referenced,
+    })
+}
+
+fn select_attachment_entry<'a>(
+    entries: &'a [NoteAttachmentEntry],
+    args: &Value,
+) -> Result<&'a NoteAttachmentEntry, ToolOutcome> {
+    let list: Vec<Value> = entries.iter().map(attachment_entry_json).collect();
+    let candidates = || {
+        json!({
+            "count": entries.len(),
+            "attachments": list,
+        })
+    };
+    if let Some(index) = arg_i64(args, "index") {
+        if index < 1 {
+            return Err(ToolOutcome::failure(
+                "index 必须是从 1 开始的整数",
+                candidates(),
+            ));
+        }
+        return entries.get((index - 1) as usize).ok_or_else(|| {
+            ToolOutcome::failure(
+                format!("index {index} 超出范围（这篇笔记共有 {} 个附件）", entries.len()),
+                candidates(),
+            )
+        });
+    }
+    let selector = arg_str(args, "href")
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| arg_str(args, "filename").filter(|value| !value.trim().is_empty()));
+    let Some(selector) = selector else {
+        return Err(ToolOutcome::failure(
+            "缺少附件选择：请提供 index、href 或 filename",
+            candidates(),
+        ));
+    };
+    let selector = selector.trim();
+    let wanted_path = normalize_attachment_target(selector).to_ascii_lowercase();
+    let wanted_key = attachment_target_key(selector);
+    if let Some(entry) = entries.iter().find(|entry| {
+        let filename = attachment_basename(&entry.row.path);
+        attachment_names_match(selector, &filename)
+            || (!wanted_path.is_empty()
+                && normalize_attachment_target(&entry.href).to_ascii_lowercase() == wanted_path)
+            || entry.href.eq_ignore_ascii_case(selector)
+            || (!wanted_key.is_empty() && attachment_target_key(&entry.href) == wanted_key)
+    }) {
+        return Ok(entry);
+    }
+    Err(ToolOutcome::failure(
+        format!("未找到附件「{selector}」"),
+        json!({
+            "count": entries.len(),
+            "attachments": list,
+            "selector": selector,
+            "hint": if entries.is_empty() {
+                "这篇笔记没有附件"
+            } else {
+                "请使用列表中的 index、href 或 filename"
+            },
+        }),
+    ))
+}
+
+fn read_attachment_row_bytes(
+    conn: &Connection,
+    vault_root: &Path,
+    row: &znotes_core::db::Attachment,
+) -> Result<Vec<u8>, String> {
+    if let Some(hash) = row.blob_hash.as_deref().filter(|hash| !hash.is_empty()) {
+        if let Some(bytes) = znotes_core::db::blob_bytes(conn, hash).map_err(|e| e.to_string())? {
+            return Ok(bytes);
+        }
+    }
+    if !row.hash.is_empty()
+        && znotes_core::db::blob_exists(conn, &row.hash).map_err(|e| e.to_string())?
+    {
+        if let Some(bytes) =
+            znotes_core::db::blob_bytes(conn, &row.hash).map_err(|e| e.to_string())?
+        {
+            return Ok(bytes);
+        }
+    }
+    let relative = row.path.replace('\\', "/");
+    match read_attachment_bytes_for_path(conn, vault_root, &relative) {
+        Ok(Some(bytes)) => Ok(bytes.bytes),
+        Ok(None) => Err(format!(
+            "无法读取附件内容：{}（数据库与笔记库中都没有该文件的数据）",
+            attachment_basename(&row.path)
+        )),
+        Err(error) => Err(format!("无法读取附件内容：{error}")),
+    }
+}
+
+fn extension_for_mime(mime: Option<&str>) -> &'static str {
+    match mime.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "image/png" => ".png",
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        "image/svg+xml" => ".svg",
+        "image/bmp" => ".bmp",
+        "image/tiff" => ".tiff",
+        "image/avif" => ".avif",
+        "image/heic" | "image/heif" => ".heic",
+        "application/pdf" => ".pdf",
+        "audio/mpeg" => ".mp3",
+        "audio/wav" => ".wav",
+        "audio/ogg" => ".ogg",
+        "audio/mp4" => ".m4a",
+        "video/mp4" => ".mp4",
+        "video/webm" => ".webm",
+        "video/quicktime" => ".mov",
+        "text/plain" => ".txt",
+        "text/markdown" | "text/x-markdown" => ".md",
+        _ => "",
+    }
+}
+
+/// Turn an attachment basename into a single safe temporary-file component.
+fn sanitize_export_filename(raw: &str, mime: Option<&str>) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let mut cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if cleaned == "." || cleaned == ".." {
+        cleaned.clear();
+    }
+    if cleaned.is_empty() {
+        cleaned = format!("attachment{}", extension_for_mime(mime));
+    } else if !cleaned.contains('.') {
+        let ext = extension_for_mime(mime);
+        if !ext.is_empty() {
+            cleaned.push_str(ext);
+        }
+    }
+    if cleaned.chars().count() > 140 {
+        let ext = cleaned
+            .rsplit_once('.')
+            .map(|(_, extension)| format!(".{extension}"))
+            .unwrap_or_default();
+        let budget = 140usize.saturating_sub(ext.chars().count()).max(1);
+        let stem: String = cleaned.chars().take(budget).collect();
+        let stem = stem.trim_end_matches(['.', ' ']);
+        cleaned = format!("{stem}{ext}");
+    }
+    if cleaned.is_empty() {
+        "attachment".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Best-effort width/height sniffing for common raster formats.
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+        return None;
+    }
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+        return None;
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut index = 2usize;
+        while index + 9 < bytes.len() {
+            if bytes[index] != 0xFF {
+                index += 1;
+                continue;
+            }
+            let marker = bytes[index + 1];
+            if marker == 0xD8
+                || marker == 0xD9
+                || marker == 0x01
+                || (0xD0..=0xD7).contains(&marker)
+            {
+                index += 2;
+                continue;
+            }
+            if marker == 0xFF {
+                index += 1;
+                continue;
+            }
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            let length = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]) as usize;
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) {
+                let height = u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]) as u32;
+                let width = u16::from_be_bytes([bytes[index + 7], bytes[index + 8]]) as u32;
+                if width > 0 && height > 0 {
+                    return Some((width, height));
+                }
+                return None;
+            }
+            if length < 2 {
+                break;
+            }
+            index += 2 + length;
+        }
+        return None;
+    }
+    if bytes.len() >= 30 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP".as_slice() {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8X".as_slice() {
+            let width = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let height = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+        } else if chunk == b"VP8 ".as_slice() {
+            let width = u16::from_le_bytes([bytes[26], bytes[27]]) as u32 & 0x3FFF;
+            let height = u16::from_le_bytes([bytes[28], bytes[29]]) as u32 & 0x3FFF;
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+        } else if chunk == b"VP8L".as_slice() && bytes.len() >= 25 {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let width = (bits & 0x3FFF) + 1;
+            let height = ((bits >> 14) & 0x3FFF) + 1;
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+        }
+    }
+    None
+}
+
+fn search_attachments_in_vault(conn: &Connection, query: &str) -> ToolOutcome {
+    let needle = query.to_ascii_lowercase();
+    let mut statement = match conn.prepare(
+        "SELECT a.id, a.uid, a.node_id, a.hash, a.mime, a.size, a.path, a.blob_hash, a.created_at, \
+                n.title AS note_title, n.uid AS note_uid \
+         FROM attachments a JOIN nodes n ON n.id = a.node_id \
+         WHERE n.type = 'note' AND n.deleted = 0 ORDER BY a.id",
+    ) {
+        Ok(statement) => statement,
+        Err(error) => return ToolOutcome::failure(error.to_string(), json!({})),
+    };
+    let rows = match statement.query_map([], |row| {
+        let attachment = znotes_core::db::Attachment::from_row(row)?;
+        let note_title: String = row.get("note_title")?;
+        let note_uid: String = row.get("note_uid")?;
+        Ok((attachment, note_title, note_uid))
+    }) {
+        Ok(rows) => rows,
+        Err(error) => return ToolOutcome::failure(error.to_string(), json!({})),
+    };
+    let mut matches: Vec<Value> = Vec::new();
+    let mut total = 0usize;
+    for row in rows {
+        let Ok((attachment, note_title, note_uid)) = row else {
+            continue;
+        };
+        let filename = attachment_basename(&attachment.path);
+        if !filename.to_ascii_lowercase().contains(&needle) {
+            continue;
+        }
+        total += 1;
+        if matches.len() >= 50 {
+            continue;
+        }
+        let mime = attachment_mime(&attachment);
+        matches.push(json!({
+            "attachment_id": attachment.id,
+            "note_id": attachment.node_id,
+            "uid": note_uid,
+            "note_title": note_title,
+            "filename": filename,
+            "href": format!("assets/{filename}"),
+            "mime": mime,
+            "size_bytes": attachment.size.max(0),
+            "kind": AttachmentKind::from_mime(mime.as_deref()).as_str(),
+        }));
+    }
+    let count = matches.len();
+    ToolOutcome::ok(json!({
+        "ok": true,
+        "query": query,
+        "count": count,
+        "total": total,
+        "truncated": total > count,
+        "attachments": matches,
+        "hint": if count == 0 {
+            "没有找到文件名包含该关键词的附件"
+        } else {
+            "请使用返回的 note_id 配合 index、href 或 filename 再次调用 export_attachment 导出对应附件。"
+        },
+    }))
+}
+
+fn tool_export_attachment(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let has_note_ref = present(args, "note_id")
+        || arg_str(args, "uid")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        || arg_str(args, "title")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+    if !has_note_ref {
+        let query = arg_str(args, "query")
+            .or_else(|| arg_str(args, "filename"))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let Some(query) = query else {
+            return ToolOutcome::failure(
+                "缺少笔记标识：请提供 note_id、uid 或 title；如需在库内查找附件，请提供 query（文件名关键词）",
+                json!({}),
+            );
+        };
+        return search_attachments_in_vault(conn, &query);
+    }
+    let node = match resolve_note(conn, args) {
+        Ok(node) => node,
+        Err(error) => return resolve_failure(error),
+    };
+    let markdown = match note_markdown(conn, node.id) {
+        Ok(markdown) => markdown,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let entries = match note_attachment_entries(conn, node.id, &markdown) {
+        Ok(entries) => entries,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let selector_present = present(args, "index")
+        || arg_str(args, "href")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        || arg_str(args, "filename")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+    let query = arg_str(args, "query")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if !selector_present {
+        let filtered: Vec<&NoteAttachmentEntry> = entries
+            .iter()
+            .filter(|entry| match query.as_deref() {
+                Some(needle) => {
+                    let needle = needle.to_ascii_lowercase();
+                    attachment_basename(&entry.row.path)
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                        || entry.href.to_ascii_lowercase().contains(&needle)
+                }
+                None => true,
+            })
+            .collect();
+        let list: Vec<Value> = filtered.iter().map(|entry| attachment_entry_json(entry)).collect();
+        let count = list.len();
+        let hint = if entries.is_empty() {
+            "这篇笔记没有附件；可先用 upload_file 上传文件，或提供其他笔记标识。"
+        } else if query.is_some() && count == 0 {
+            "没有文件名匹配 query 的附件"
+        } else {
+            "请用 index、href 或 filename 再次调用 export_attachment 导出某个附件。"
+        };
+        return ToolOutcome::ok(json!({
+            "ok": true,
+            "note_id": node.id,
+            "uid": node.uid,
+            "title": node.title,
+            "query": query,
+            "count": count,
+            "total": entries.len(),
+            "attachments": list,
+            "hint": hint,
+        }));
+    }
+    if entries.is_empty() {
+        return ToolOutcome::failure_with_code(
+            "no_attachments",
+            "这篇笔记中没有附件",
+            json!({ "note_id": node.id, "count": 0 }),
+        );
+    }
+    let entry = match select_attachment_entry(&entries, args) {
+        Ok(entry) => entry,
+        Err(outcome) => return outcome,
+    };
+    if entry.row.size > MAX_ATTACHMENT_BYTES as i64 {
+        return ToolOutcome::failure_with_code(
+            "too_large",
+            format!(
+                "附件过大（{} 字节，上限 {} MB）",
+                entry.row.size,
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ),
+            json!({
+                "size_bytes": entry.row.size,
+                "limit_bytes": MAX_ATTACHMENT_BYTES,
+            }),
+        );
+    }
+    let vault_root = recovery::vault_root_for_db(db_path);
+    let bytes = match read_attachment_row_bytes(conn, &vault_root, &entry.row) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            return ToolOutcome::failure(
+                message,
+                json!({
+                    "href": entry.href,
+                    "filename": attachment_basename(&entry.row.path),
+                }),
+            )
+        }
+    };
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return ToolOutcome::failure_with_code(
+            "too_large",
+            format!(
+                "附件过大（{} 字节，上限 {} MB）",
+                bytes.len(),
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ),
+            json!({
+                "size_bytes": bytes.len(),
+                "limit_bytes": MAX_ATTACHMENT_BYTES,
+            }),
+        );
+    }
+    let mime = attachment_mime(&entry.row);
+    let kind = AttachmentKind::from_mime(mime.as_deref()).as_str();
+    let filename = sanitize_export_filename(&attachment_basename(&entry.row.path), mime.as_deref());
+    let hash = core_attach::content_hash(&bytes);
+    let key: String = hash.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(16).collect();
+    let key = if key.is_empty() { "misc".to_string() } else { key };
+    let dir = std::env::temp_dir().join("znotes-mcp-attachments").join(&key);
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        return ToolOutcome::failure(
+            format!("无法创建临时导出目录：{error}"),
+            json!({ "dir": dir.to_string_lossy() }),
+        );
+    }
+    let path = dir.join(&filename);
+    if let Err(error) = std::fs::write(&path, &bytes) {
+        return ToolOutcome::failure(
+            format!("无法写入临时导出文件：{error}"),
+            json!({ "path": path.to_string_lossy() }),
+        );
+    }
+    let mut payload = json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "filename": filename,
+        "mime": mime,
+        "size_bytes": bytes.len(),
+        "kind": kind,
+        "note_id": node.id,
+        "uid": node.uid,
+        "note_uid": node.uid,
+        "title": node.title,
+        "href": entry.href,
+        "index": entry.index,
+        "total": entries.len(),
+        "attachment_id": entry.row.id,
+        "hint": "附件已导出为本地文件，请直接用你的文件工具打开或读取 path 指向的文件。",
+    });
+    if kind == "image" {
+        if let Some((width, height)) = image_dimensions(&bytes) {
+            payload["width"] = json!(width);
+            payload["height"] = json!(height);
+        }
+    }
+    ToolOutcome::ok(payload)
+}
+
+fn escape_md_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn escape_md_title(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_md_destination(href: &str) -> String {
+    if href.contains('<') || href.contains('>') {
+        return href.to_string();
+    }
+    let mut depth: i32 = 0;
+    let mut unbalanced = false;
+    for ch in href.chars() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth < 0 {
+                unbalanced = true;
+                break;
+            }
+        }
+    }
+    if href.chars().any(char::is_whitespace) || unbalanced || depth != 0 {
+        format!("<{href}>")
+    } else {
+        href.to_string()
+    }
+}
+
+fn render_attachment_markdown(
+    file_name: &str,
+    href: &str,
+    mime: Option<&str>,
+    caption: Option<&str>,
+    kind: &str,
+) -> String {
+    let destination = render_md_destination(href);
+    if kind == "image" {
+        // Image alt text carries the caption; the label defaults to the stored name.
+        let alt = caption.unwrap_or(file_name);
+        return format!("![{}]({destination})", escape_md_label(alt));
+    }
+    // Non-image cards are recognised in the editor only when the link label is
+    // the stored file name (or the same name without the content-hash suffix).
+    let escaped_label = escape_md_label(file_name);
+    let title = caption
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| mime.map(str::trim).filter(|value| !value.is_empty()));
+    match title {
+        Some(title) => format!(
+            "[{escaped_label}]({destination} \"{}\")",
+            escape_md_title(title)
+        ),
+        None => format!("[{escaped_label}]({destination})"),
+    }
+}
+
+fn upload_file_name(args: &Value, source: &Path) -> Result<String, String> {
+    if let Some(raw) = arg_str(args, "filename") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if trimmed.contains(['/', '\\']) || trimmed.chars().any(char::is_control) {
+                return Err("filename 不能包含路径分隔符或控制字符".to_string());
+            }
+            if trimmed == "." || trimmed == ".." || trimmed.chars().count() > 200 {
+                return Err("filename 不是有效的文件名".to_string());
+            }
+            return Ok(trimmed.to_string());
+        }
+    }
+    source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .filter(|name| !name.trim().is_empty() && name != "." && name != "..")
+        .ok_or_else(|| "无法从 source_path 得到有效文件名，请提供 filename".to_string())
+}
+
+/// Reject uploads of Z-Notes' own configuration / database files.
+fn ensure_safe_upload_source(canonical_source: &Path, vault_root: &Path) -> Result<(), String> {
+    let components: Vec<String> = canonical_source
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if components
+        .iter()
+        .any(|name| matches!(name.as_str(), ".znotes" | ".git" | ".ssh"))
+    {
+        return Err(
+            "不能上传笔记库内部或隐藏配置目录（.znotes / .git / .ssh）中的文件".to_string(),
+        );
+    }
+    let canonical_vault =
+        std::fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
+    if canonical_source.starts_with(&canonical_vault) {
+        let ext = canonical_source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "db" | "sqlite" | "sqlite3" | "db-wal" | "db-shm" | "sqlite-wal" | "sqlite-shm"
+        ) {
+            return Err("不能上传笔记库数据库文件".to_string());
+        }
+    }
+    let name = canonical_source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "index.db" | "mcp.json" | "preferences.json" | "auth.json" | "vault-sync.json"
+    ) {
+        return Err("不能上传 Z-Notes 内部配置文件".to_string());
+    }
+    Ok(())
+}
+
+fn tool_upload_file(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let node = match resolve_note(conn, args) {
+        Ok(node) => node,
+        Err(error) => return resolve_failure(error),
+    };
+    let raw_source = arg_str(args, "source_path")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    if raw_source.is_empty() {
+        return ToolOutcome::failure(
+            "缺少 source_path：请提供本机磁盘上要导入的文件路径",
+            json!({}),
+        );
+    }
+    let source = PathBuf::from(&raw_source);
+    let canonical = match std::fs::canonicalize(&source) {
+        Ok(path) => path,
+        Err(error) => {
+            return ToolOutcome::failure(
+                format!("无法访问文件 source_path：{error}"),
+                json!({ "source_path": raw_source }),
+            )
+        }
+    };
+    let metadata = match std::fs::metadata(&canonical) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return ToolOutcome::failure(
+                format!("无法读取文件信息：{error}"),
+                json!({ "source_path": raw_source }),
+            )
+        }
+    };
+    if !metadata.is_file() {
+        return ToolOutcome::failure(
+            "source_path 不是文件（目录或其他类型无法上传）",
+            json!({ "source_path": raw_source }),
+        );
+    }
+    if metadata.len() > MAX_ATTACHMENT_BYTES {
+        return ToolOutcome::failure_with_code(
+            "too_large",
+            format!(
+                "文件过大（{} 字节，上限 {} MB）",
+                metadata.len(),
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ),
+            json!({
+                "size_bytes": metadata.len(),
+                "limit_bytes": MAX_ATTACHMENT_BYTES,
+            }),
+        );
+    }
+    let vault_root = recovery::vault_root_for_db(db_path);
+    if let Err(message) = ensure_safe_upload_source(&canonical, &vault_root) {
+        return ToolOutcome::failure_with_code(
+            "forbidden_path",
+            message,
+            json!({ "source_path": raw_source }),
+        );
+    }
+    let file_name = match upload_file_name(args, &canonical) {
+        Ok(name) => name,
+        Err(message) => return ToolOutcome::failure(message, json!({})),
+    };
+    let bytes = match std::fs::read(&canonical) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return ToolOutcome::failure(format!("读取文件失败：{error}"), json!({}))
+        }
+    };
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return ToolOutcome::failure_with_code(
+            "too_large",
+            format!(
+                "文件过大（{} 字节，上限 {} MB）",
+                bytes.len(),
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ),
+            json!({
+                "size_bytes": bytes.len(),
+                "limit_bytes": MAX_ATTACHMENT_BYTES,
+            }),
+        );
+    }
+    let notes_dir = crate::commands::attachments::notes_dir(&vault_root);
+    let note_dir = match core_attach::note_directory(conn, node.id, &notes_dir) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return ToolOutcome::failure(format!("无法解析笔记目录：{error}"), json!({}))
+        }
+    };
+    let imported = match core_attach::import_attachment(
+        conn,
+        &vault_root,
+        node.id,
+        &note_dir,
+        &file_name,
+        &bytes,
+    ) {
+        Ok(imported) => imported,
+        Err(error) => {
+            return ToolOutcome::failure(format!("导入附件失败：{error}"), json!({}))
+        }
+    };
+    let mime = imported
+        .attachment
+        .mime
+        .clone()
+        .or_else(|| mime_for_file_name(&imported.filename).map(str::to_string));
+    let kind = imported.kind.as_str();
+    let caption = arg_str(args, "caption")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let attachment_md = render_attachment_markdown(
+        &imported.filename,
+        &imported.href,
+        mime.as_deref(),
+        caption.as_deref(),
+        kind,
+    );
+    let existing = match note_markdown(conn, node.id) {
+        Ok(markdown) => markdown,
+        Err(error) => {
+            return ToolOutcome::failure(
+                format!(
+                    "附件已导入（{}），但读取笔记正文失败：{error}",
+                    imported.href
+                ),
+                json!({ "href": imported.href, "filename": imported.filename }),
+            )
+        }
+    };
+    let new_markdown = if existing.trim().is_empty() {
+        attachment_md.clone()
+    } else {
+        format!("{}\n\n{}", existing.trim_end(), attachment_md)
+    };
+    if let Err(error) = recovery::save_note_body(conn, node.id, &new_markdown, None) {
+        return ToolOutcome::failure(
+            format!(
+                "附件已导入（{}），但写入笔记正文失败：{error}",
+                imported.href
+            ),
+            json!({ "href": imported.href, "filename": imported.filename }),
+        );
+    }
+    let updated = match tree::get_node(conn, node.id) {
+        Ok(node) => node,
+        Err(error) => return ToolOutcome::failure(error.to_string(), json!({})),
+    };
+    ToolOutcome::ok(json!({
+        "ok": true,
+        "note_id": updated.id,
+        "uid": updated.uid,
+        "title": updated.title,
+        "updated_at": updated.updated_at,
+        "attachment_id": imported.attachment.id,
+        "href": imported.href,
+        "filename": imported.filename,
+        "mime": mime,
+        "size_bytes": imported.attachment.size,
+        "kind": kind,
+        "deduplicated": imported.deduplicated,
+        "markdown": attachment_md,
+        "hint": "文件已导入笔记库并附加到笔记正文末尾，可调用 read_note 查看。",
+    }))
+    .mutated(updated.id, updated.uid)
+}
+
+/* -------------------------------------------------------------------------- */
 /* Dispatch                                                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -1477,6 +2657,7 @@ pub fn execute(db_path: &str, read_only: bool, name: &str, args: &Value) -> Tool
         "search_notes" => tool_search_notes(&conn, args),
         "read_note" => tool_read_note(&conn, args),
         "get_note_outline" => tool_get_note_outline(&conn, args),
+        "export_attachment" => tool_export_attachment(&conn, db_path, args),
         "list_tags" => tool_list_tags(&conn, db_path),
         "create_note" => tool_create_note(&conn, args),
         "update_note" => tool_update_note(&conn, args),
@@ -1484,6 +2665,7 @@ pub fn execute(db_path: &str, read_only: bool, name: &str, args: &Value) -> Tool
         "move_note" => tool_move_note(&conn, args),
         "add_tag" => tool_add_tag(&conn, db_path, args),
         "remove_tag" => tool_remove_tag(&conn, args),
+        "upload_file" => tool_upload_file(&conn, db_path, args),
         _ => return ToolCall::UnknownTool,
     };
     ToolCall::Outcome(outcome)
@@ -1890,6 +3072,7 @@ mod tests {
             ("move_note", json!({ "note_id": note_id, "folder_path": "默认" })),
             ("add_tag", json!({ "note_id": note_id, "tag": "x" })),
             ("remove_tag", json!({ "note_id": note_id, "tag": "x" })),
+            ("upload_file", json!({ "note_id": note_id, "source_path": "x" })),
         ] {
             let outcome = vault.call_readonly(name, args);
             assert!(!outcome.ok, "{name} should be rejected in read-only mode");
@@ -1901,6 +3084,370 @@ mod tests {
         assert_eq!(read.payload["markdown"], "原文");
         assert!(vault.call_readonly("list_folders", json!({})).ok);
         assert!(vault.call_readonly("search_notes", json!({ "query": "原文" })).ok);
+    }
+
+    const TINY_PNG: [u8; 24] = [
+        0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', // signature
+        0, 0, 0, 13, b'I', b'H', b'D', b'R', // IHDR length + type
+        0, 0, 0, 3, // width 3
+        0, 0, 0, 4, // height 4
+    ];
+
+    fn temp_source_dir(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "znotes-mcp-src-{name}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_source(dir: &Path, name: &str, bytes: &[u8]) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn cleanup_exported(path: &str) {
+        let path = PathBuf::from(path);
+        let _ = std::fs::remove_file(&path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+            if let Some(grand) = parent.parent() {
+                let _ = std::fs::remove_dir(grand);
+            }
+        }
+    }
+
+    #[test]
+    fn upload_then_export_attachments_of_any_kind_from_blobs() {
+        let vault = TestVault::new("attachments");
+        let created = vault.call("create_note", json!({ "title": "附件笔记", "content": "# 附件" }));
+        let note_id = created.payload["id"].as_i64().unwrap();
+        let uid = created.payload["uid"].as_str().unwrap().to_string();
+        let src = temp_source_dir("export");
+        let png = TINY_PNG.to_vec();
+        let video = b"FAKE-MP4-VIDEO-BYTES-0123456789".to_vec();
+        let pdf = b"%PDF-1.4 fake pdf bytes".to_vec();
+        let text = b"plain text attachment".to_vec();
+        let png_path = write_source(&src, "photo.png", &png);
+        let video_path = write_source(&src, "clip.mp4", &video);
+        let pdf_path = write_source(&src, "report.pdf", &pdf);
+        let text_path = write_source(&src, "notes.txt", &text);
+
+        let uploaded_png = vault.call(
+            "upload_file",
+            json!({ "note_id": note_id, "source_path": png_path }),
+        );
+        assert!(uploaded_png.ok, "{:?}", uploaded_png.payload);
+        assert_eq!(uploaded_png.payload["kind"], "image");
+        assert_eq!(uploaded_png.payload["mime"], "image/png");
+        assert_eq!(uploaded_png.payload["size_bytes"], png.len());
+        assert!(uploaded_png.mutated);
+        let png_href = uploaded_png.payload["href"].as_str().unwrap().to_string();
+        let png_file = uploaded_png.payload["filename"].as_str().unwrap().to_string();
+        assert!(png_href.starts_with("assets/"));
+        assert!(png_href.ends_with(".png"));
+
+        let uploaded_video = vault.call(
+            "upload_file",
+            json!({ "uid": uid, "source_path": video_path }),
+        );
+        assert!(uploaded_video.ok, "{:?}", uploaded_video.payload);
+        assert_eq!(uploaded_video.payload["kind"], "video");
+        assert_eq!(uploaded_video.payload["size_bytes"], video.len());
+
+        let uploaded_pdf = vault.call(
+            "upload_file",
+            json!({
+                "note_id": note_id,
+                "source_path": pdf_path,
+                "caption": "季度报告",
+            }),
+        );
+        assert!(uploaded_pdf.ok, "{:?}", uploaded_pdf.payload);
+        assert_eq!(uploaded_pdf.payload["kind"], "pdf");
+        assert_eq!(uploaded_pdf.payload["mime"], "application/pdf");
+        let pdf_markdown = uploaded_pdf.payload["markdown"].as_str().unwrap();
+        assert!(pdf_markdown.starts_with("[report-"));
+        assert!(pdf_markdown.contains("](assets/"));
+        assert!(pdf_markdown.ends_with("\"季度报告\")"));
+
+        let uploaded_text = vault.call(
+            "upload_file",
+            json!({
+                "note_id": note_id,
+                "source_path": text_path,
+                "filename": "说明.txt",
+            }),
+        );
+        assert!(uploaded_text.ok, "{:?}", uploaded_text.payload);
+        assert_eq!(uploaded_text.payload["kind"], "file");
+        assert_eq!(uploaded_text.payload["mime"], "text/plain");
+
+        let read = vault.call("read_note", json!({ "note_id": note_id }));
+        assert!(read.ok);
+        let markdown = read.payload["markdown"].as_str().unwrap();
+        assert!(markdown.contains("# 附件"));
+        assert!(markdown.contains(&format!("![{png_file}]({png_href})")));
+        assert!(markdown.contains(png_href.as_str()));
+        assert!(markdown.contains("clip.mp4") || markdown.contains(".mp4"));
+        assert!(markdown.contains("\"video/mp4\""));
+        assert!(markdown.contains("\"季度报告\""));
+
+        // The blob bytes stored in the database match each uploaded file.
+        let conn = open_db(&vault.db_path).unwrap();
+        let rows = znotes_core::db::attachments_for_node(&conn, note_id).unwrap();
+        assert_eq!(rows.len(), 4);
+        for (row, expected) in rows.iter().zip([&png, &video, &pdf, &text]) {
+            let hash = row.blob_hash.as_ref().expect("blob hash recorded");
+            let stored = znotes_core::db::blob_bytes(&conn, hash).unwrap().unwrap();
+            assert_eq!(&stored, expected);
+        }
+        drop(conn);
+
+        // Listing without a selector returns every attachment in document order.
+        let listed = vault.call("export_attachment", json!({ "note_id": note_id }));
+        assert!(listed.ok, "{:?}", listed.payload);
+        assert_eq!(listed.payload["count"], 4);
+        let items = listed.payload["attachments"].as_array().unwrap();
+        assert_eq!(items[0]["kind"], "image");
+        assert_eq!(items[1]["kind"], "video");
+        assert_eq!(items[2]["kind"], "pdf");
+        assert_eq!(items[3]["kind"], "file");
+        assert!(items[0]["referenced"].as_bool().unwrap());
+        assert_eq!(items[0]["index"], 1);
+
+        // Export by index: the file exists with matching bytes and metadata.
+        let exported = vault.call("export_attachment", json!({ "note_id": note_id, "index": 1 }));
+        assert!(exported.ok, "{:?}", exported.payload);
+        let path = exported.payload["path"].as_str().unwrap().to_string();
+        assert!(Path::new(&path).is_file());
+        assert!(Path::new(&path).starts_with(std::env::temp_dir().join("znotes-mcp-attachments")));
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        assert_eq!(exported.payload["kind"], "image");
+        assert_eq!(exported.payload["mime"], "image/png");
+        assert_eq!(exported.payload["size_bytes"], png.len());
+        assert_eq!(exported.payload["width"], 3);
+        assert_eq!(exported.payload["height"], 4);
+        assert_eq!(exported.payload["note_id"], note_id);
+        assert_eq!(exported.payload["uid"], uid);
+        assert_eq!(exported.payload["href"], png_href);
+        assert_eq!(exported.payload["index"], 1);
+        assert!(exported.payload["hint"].as_str().unwrap().contains("path"));
+
+        // Delete the disposable cache file: the bytes still come from blobs.
+        let cache_file = vault
+            .root
+            .join(".znotes")
+            .join("cache")
+            .join("attachments")
+            .join(note_id.to_string())
+            .join("assets")
+            .join(&png_file);
+        let _ = std::fs::remove_file(&cache_file);
+
+        // Export by href again: same deterministic path, overwritten with same bytes.
+        let again = vault.call(
+            "export_attachment",
+            json!({ "note_id": note_id, "href": png_href }),
+        );
+        assert!(again.ok, "{:?}", again.payload);
+        assert_eq!(again.payload["path"].as_str().unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+
+        // Export by filename for the PDF.
+        let pdf_file = uploaded_pdf.payload["filename"].as_str().unwrap().to_string();
+        let pdf_export = vault.call(
+            "export_attachment",
+            json!({ "note_id": note_id, "filename": pdf_file }),
+        );
+        assert!(pdf_export.ok, "{:?}", pdf_export.payload);
+        assert_eq!(pdf_export.payload["kind"], "pdf");
+        assert_eq!(
+            std::fs::read(pdf_export.payload["path"].as_str().unwrap()).unwrap(),
+            pdf
+        );
+
+        // Read-only mode still allows exporting.
+        let readonly_export = vault.call_readonly(
+            "export_attachment",
+            json!({ "note_id": note_id, "index": 2 }),
+        );
+        assert!(readonly_export.ok, "{:?}", readonly_export.payload);
+        assert_eq!(
+            std::fs::read(readonly_export.payload["path"].as_str().unwrap()).unwrap(),
+            video
+        );
+        assert!(!readonly_export.mutated);
+
+        // Vault-wide search by filename fragment finds the note and attachment.
+        let found = vault.call("export_attachment", json!({ "query": "report" }));
+        assert!(found.ok, "{:?}", found.payload);
+        assert_eq!(found.payload["count"], 1);
+        assert_eq!(found.payload["attachments"][0]["note_id"], note_id);
+        assert_eq!(found.payload["attachments"][0]["note_title"], "附件笔记");
+        assert_eq!(found.payload["attachments"][0]["kind"], "pdf");
+
+        cleanup_exported(&path);
+        cleanup_exported(pdf_export.payload["path"].as_str().unwrap());
+        cleanup_exported(readonly_export.payload["path"].as_str().unwrap());
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn export_attachment_reports_missing_non_attachment_oversized_and_traversal() {
+        let vault = TestVault::new("export-errors");
+        let with_attach = vault.call("create_note", json!({ "title": "有附件", "content": "正文" }));
+        let with_id = with_attach.payload["id"].as_i64().unwrap();
+        let empty = vault.call("create_note", json!({ "title": "无附件", "content": "正文" }));
+        let empty_id = empty.payload["id"].as_i64().unwrap();
+        let src = temp_source_dir("errors");
+        let source = write_source(&src, "data.bin", b"binary payload");
+        let uploaded = vault.call(
+            "upload_file",
+            json!({ "note_id": with_id, "source_path": source }),
+        );
+        assert!(uploaded.ok, "{:?}", uploaded.payload);
+
+        // Note without attachments: listing is empty, selecting errors.
+        let empty_list = vault.call("export_attachment", json!({ "note_id": empty_id }));
+        assert!(empty_list.ok);
+        assert_eq!(empty_list.payload["count"], 0);
+        let empty_export = vault.call("export_attachment", json!({ "note_id": empty_id, "index": 1 }));
+        assert!(!empty_export.ok);
+        assert_eq!(empty_export.payload["code"], "no_attachments");
+
+        // Missing note / selector errors.
+        assert!(!vault.call("export_attachment", json!({ "note_id": 9999 })).ok);
+        assert!(!vault.call("export_attachment", json!({})).ok);
+        let missing = vault.call(
+            "export_attachment",
+            json!({ "note_id": with_id, "href": "assets/nope.png" }),
+        );
+        assert!(!missing.ok);
+        assert!(missing.payload["error"].as_str().unwrap().contains("未找到附件"));
+        assert_eq!(missing.payload["count"], 1);
+        assert!(!vault.call("export_attachment", json!({ "note_id": with_id, "index": 0 })).ok);
+        let out_of_range =
+            vault.call("export_attachment", json!({ "note_id": with_id, "index": 9 }));
+        assert!(!out_of_range.ok);
+        assert!(out_of_range.payload["error"].as_str().unwrap().contains("超出范围"));
+
+        // Path traversal in the selector never reads outside the vault attachments.
+        let traversal = vault.call(
+            "export_attachment",
+            json!({ "note_id": with_id, "href": "../../secret.txt" }),
+        );
+        assert!(!traversal.ok);
+        let traversal_file = vault.call(
+            "export_attachment",
+            json!({ "note_id": with_id, "filename": "../../secret.txt" }),
+        );
+        assert!(!traversal_file.ok);
+        assert!(traversal_file.payload["path"].is_null());
+
+        // Oversized attachment rows are rejected before reading bytes.
+        let conn = open_db(&vault.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO attachments (uid, node_id, hash, blob_hash, mime, size, path) \
+             VALUES (?1, ?2, ?3, NULL, 'application/octet-stream', ?4, ?5)",
+            rusqlite::params![
+                "mcp-test-oversize-uid",
+                with_id,
+                "deadbeef",
+                (MAX_ATTACHMENT_BYTES + 1) as i64,
+                format!(".znotes/cache/attachments/{with_id}/assets/huge.bin"),
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        let oversized = vault.call(
+            "export_attachment",
+            json!({ "note_id": with_id, "filename": "huge.bin" }),
+        );
+        assert!(!oversized.ok);
+        assert_eq!(oversized.payload["code"], "too_large");
+        assert_eq!(oversized.payload["limit_bytes"], MAX_ATTACHMENT_BYTES);
+
+        // Filename sanitising strips directories and illegal characters.
+        assert_eq!(
+            sanitize_export_filename("../../evil<name>.png", Some("image/png")),
+            "evil_name_.png"
+        );
+        assert_eq!(sanitize_export_filename("noext", Some("image/png")), "noext.png");
+        assert_eq!(sanitize_export_filename("..", Some("application/pdf")), "attachment.pdf");
+        assert_eq!(sanitize_export_filename("a.txt", None), "a.txt");
+
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn upload_file_validates_sources_and_rejects_sensitive_paths() {
+        let vault = TestVault::new("upload-errors");
+        let created = vault.call("create_note", json!({ "title": "上传校验", "content": "" }));
+        let note_id = created.payload["id"].as_i64().unwrap();
+        let src = temp_source_dir("upload-check");
+
+        assert!(!vault.call("upload_file", json!({ "note_id": note_id })).ok);
+        let missing = vault.call(
+            "upload_file",
+            json!({ "note_id": note_id, "source_path": src.join("missing.bin").to_string_lossy() }),
+        );
+        assert!(!missing.ok);
+        let directory = vault.call(
+            "upload_file",
+            json!({ "note_id": note_id, "source_path": src.to_string_lossy() }),
+        );
+        assert!(!directory.ok);
+        assert!(directory.payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("不是文件"));
+
+        // A file inside .znotes (config / secrets) is rejected.
+        let secret = vault.root.join(".znotes").join("mcp.json");
+        std::fs::write(&secret, b"{\"token\":\"secret\"}").unwrap();
+        let forbidden = vault.call(
+            "upload_file",
+            json!({ "note_id": note_id, "source_path": secret.to_string_lossy() }),
+        );
+        assert!(!forbidden.ok);
+        assert_eq!(forbidden.payload["code"], "forbidden_path");
+
+        // Traversal / illegal characters in the override filename are rejected.
+        let good_source = write_source(&src, "ok.txt", b"hello");
+        let bad_name = vault.call(
+            "upload_file",
+            json!({ "note_id": note_id, "source_path": good_source, "filename": "../../evil.txt" }),
+        );
+        assert!(!bad_name.ok);
+
+        // Oversized source files are rejected by metadata before reading.
+        let huge_path = src.join("huge.bin");
+        let huge = std::fs::File::create(&huge_path).unwrap();
+        huge.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+        drop(huge);
+        let too_large = vault.call(
+            "upload_file",
+            json!({ "note_id": note_id, "source_path": huge_path.to_string_lossy() }),
+        );
+        assert!(!too_large.ok);
+        assert_eq!(too_large.payload["code"], "too_large");
+        let _ = std::fs::remove_file(&huge_path);
+
+        // Nothing was attached by the failed attempts.
+        let conn = open_db(&vault.db_path).unwrap();
+        assert!(znotes_core::db::attachments_for_node(&conn, note_id).unwrap().is_empty());
+        drop(conn);
+        let read = vault.call("read_note", json!({ "note_id": note_id }));
+        assert_eq!(read.payload["markdown"], "");
+
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     #[test]

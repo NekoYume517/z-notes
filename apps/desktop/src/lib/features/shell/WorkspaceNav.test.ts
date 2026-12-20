@@ -211,6 +211,112 @@ describe('WorkspaceNav dual-form rail styles', () => {
     );
   });
 
+  it('styles the account footer below 设置: expanded name + logout icon, compact logout icon only', () => {
+    const account = ruleBody(String.raw`\.rail-account`);
+    expect(account).toContain('height: 58px');
+    expect(account).toContain('flex: none');
+    expect(account).toContain('justify-content: center');
+    expect(account).toContain('margin-top: 4px');
+    expect(account).toContain('border-radius: 10px');
+    expect(account).toContain('background: transparent');
+    expect(account).toContain('color: var(--color-text-muted)');
+    expect(account).toContain('font-family: var(--font-sans)');
+    expect(account).toContain('font-size: 11.5px');
+
+    const logout = ruleBody(String.raw`\.rail-account-logout`);
+    expect(logout).toContain('flex: 1 1 auto');
+    expect(logout).toContain('height: 58px');
+    expect(logout).toContain('justify-content: center');
+    expect(logout).toContain('background: transparent');
+    expect(logout).toContain('color: inherit');
+    expect(logout).toContain('border: 0');
+
+    // Compact form: the name block is collapsed like the other rail labels.
+    const name = ruleBody(String.raw`\.rail-account-name`);
+    expect(name).toContain('max-width: 0');
+    expect(name).toContain('opacity: 0');
+    expect(name).toContain('overflow: hidden');
+    expect(name).toContain('white-space: nowrap');
+    expect(name).toContain('transition: max-width var(--duration-slow) var(--ease-standard)');
+
+    const offlineHover = ruleBody(String.raw`\.rail-account-offline:hover`);
+    expect(offlineHover).toContain('background: var(--color-surface-muted)');
+    expect(offlineHover).toContain('color: var(--color-text)');
+    expect(ruleBody(String.raw`\.rail-account-logout:hover`)).toBe(offlineHover);
+    expect(ruleBody(String.raw`\.rail-account-offline:focus-visible`)).toContain(
+      'outline: var(--focus-ring-width) solid var(--color-focus-ring)',
+    );
+    expect(ruleBody(String.raw`\.rail-account-logout:focus-visible`)).toContain(
+      'outline: var(--focus-ring-width) solid var(--color-focus-ring)',
+    );
+
+    // Expanded form: name visible at the shared icon/text rail, logout at the right.
+    const expandedAccount = ruleBody(String.raw`\.workspace-rail\.expanded \.rail-account`);
+    expect(expandedAccount).toContain('height: 46px');
+    expect(expandedAccount).toContain('justify-content: flex-start');
+    expect(expandedAccount).toContain('padding: 0 12px 0 26px');
+    expect(expandedAccount).toContain('font-size: 13px');
+
+    const expandedName = ruleBody(String.raw`\.workspace-rail\.expanded \.rail-account-name`);
+    expect(expandedName).toContain('max-width: 150px');
+    expect(expandedName).toContain('opacity: 1');
+    expect(expandedName).toContain('transform: translateX(0)');
+    const expandedLabels = ruleBody(
+      String.raw`\.workspace-rail\.expanded \.rail-account-name > span,\s*\.workspace-rail\.expanded \.rail-account-label`,
+    );
+    expect(expandedLabels).toContain('max-width: 150px');
+    expect(expandedLabels).toContain('margin-left: 12px');
+    expect(expandedLabels).toContain('opacity: 1');
+
+    const expandedLogout = ruleBody(String.raw`\.workspace-rail\.expanded \.rail-account-logout`);
+    expect(expandedLogout).toContain('flex: none');
+    expect(expandedLogout).toContain('width: 28px');
+    expect(expandedLogout).toContain('height: 28px');
+    expect(expandedLogout).toContain('margin-left: auto');
+
+    // 设置 keeps its bottom push so the account row sits below it.
+    expect(ruleBody(String.raw`\.rail-tab\[data-tab='settings'\]`)).toContain('margin-top: auto');
+  });
+
+  it('aligns the account footer at narrow breakpoints and disables its transitions for reduced motion', () => {
+    const media900 = css.slice(css.indexOf('@media (max-width: 900px)'), css.indexOf('@media (max-width: 640px)'));
+    const media640 = css.slice(css.indexOf('@media (max-width: 640px)'), css.indexOf('/* Full-page tab stage'));
+    expect(media900).toContain('.rail-account { height: 52px; font-size: 10.5px; }');
+    expect(media900).toContain('.rail-account-logout { height: 52px; }');
+    expect(media900).toContain('.workspace-rail.expanded .rail-account { height: 44px; padding-left: 20px; }');
+    expect(media640).toContain('.rail-account { height: 46px; }');
+    expect(media640).toContain('.rail-account-logout { height: 46px; }');
+    expect(media640).toContain('.workspace-rail.expanded .rail-account { height: 42px; padding-left: 14px; }');
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{\s*\.rail-account,\s*\.rail-account-name,\s*\.rail-account-name > span,\s*\.rail-account-label,\s*\.rail-account-logout \{ transition: none; \}\s*\}/,
+    );
+  });
+
+  it('wires the account footer props, offline label and logout tooltip', () => {
+    expect(source).toContain('accountname?: string | null');
+    expect(source).toContain('accountsignedin?: boolean');
+    expect(source).toContain('onlogout?: () => void');
+    expect(source).toContain('onopenaccount?: () => void');
+    expect(source).toContain("const accountLabel = accountsignedin ? (accountname ?? '').trim() || '已登录' : '离线使用';");
+    expect(source).toContain('className="rail-account"');
+    expect(source).toContain('className="rail-account-name"');
+    expect(source).toContain('<Glyph name="user" size={20} />');
+    expect(source).toContain('name="logout"');
+    expect(source).toContain('className="rail-account-logout"');
+    expect(source).toContain('data-action="logout"');
+    expect(source).toContain('aria-label="退出登录"');
+    expect(source).toContain('onClick={onlogout}');
+    expect(source).toContain("showTip(event, '退出登录', true)");
+    expect(source).toContain('className="rail-account rail-account-offline"');
+    expect(source).toContain('data-action="account"');
+    expect(source).toContain('aria-label="离线使用"');
+    expect(source).toContain('onClick={onopenaccount}');
+    expect(source).toContain('<span className="rail-account-label">离线使用</span>');
+    // The account footer follows the .rail-tabs block (below 设置).
+    expect(source.indexOf('</div>\n      {accountsignedin ? (')).toBeGreaterThan(source.indexOf('className="rail-tabs"'));
+    expect(source).not.toContain('title=');
+  });
+
   it('wires the controlled expanded props, "收起文字" toggle row and portal tooltip', () => {
     expect(source).toContain("import { createPortal } from 'react-dom'");
     expect(source).not.toContain('readRailExpanded');

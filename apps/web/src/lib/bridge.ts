@@ -44,6 +44,7 @@ import { createHistoryApi } from './history';
 import { createAiClient, type AiClient } from './ai';
 import { runWebNoteTool } from './aiNoteTools';
 import { createVaultSync, type VaultSync } from './vault';
+import { normalizeAttachmentServerInfo } from '../../../desktop/src/lib/features/sync/attachmentUrl';
 
 const VAULT = 'z-notes-web';
 const FLUSH_INTERVAL_MS = 20_000;
@@ -735,8 +736,56 @@ export async function invoke<T>(
         notes_dir: 'notes',
         capture_dir: 'inbox',
       } as T;
+    case 'attachment_server_info': {
+      // Shared shell resolver for Markdown `assets/<name>` references: the
+      // browser has no local vault, so media loads from the server's
+      // account attachment endpoint with the access token in the query.
+      let session = loadSession();
+      if (!session) return null as T;
+      if (sessionNeedsRefresh(session)) {
+        try {
+          session = await refreshSessionSingleFlight(session, config().fetchImpl);
+          saveSession(session);
+        } catch (error) {
+          if (!isTransientAuthError(error)) {
+            sessionLost = true;
+            teardownSockets();
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('znotes:session-lost'));
+            }
+            return null as T;
+          }
+        }
+      }
+      const baseUrl = (session.serverUrl || config().origin)
+        .replace(/^ws:/i, 'http:')
+        .replace(/^wss:/i, 'https:');
+      return normalizeAttachmentServerInfo({ baseUrl, token: session.access }) as T;
+    }
     case 'app_info':
       return { version: 'web-0.1.0', build_time: null } as T;
+    case 'storage_usage':
+      // The browser build keeps no local vault database; return an empty
+      // breakdown so the shared settings page shows its empty state instead of
+      // an RPC error.
+      return {
+        vault_path: '浏览器端（笔记保存在服务器）',
+        total_bytes: 0,
+        note_bytes: 0,
+        attachment_bytes: 0,
+        db_bytes: 0,
+        note_count: 0,
+        attachment_count: 0,
+        attachment_file_count: 0,
+        by_type: [
+          { kind: 'text', bytes: 0, count: 0 },
+          { kind: 'image', bytes: 0, count: 0 },
+          { kind: 'video', bytes: 0, count: 0 },
+          { kind: 'file', bytes: 0, count: 0 },
+        ],
+        by_folder: [],
+        attachment_kinds: [],
+      } as T;
     case 'account_info':
       return accountInfo() as T;
     case 'account_login':
@@ -906,6 +955,7 @@ export async function invoke<T>(
       markLocalMutation();
       return (await callCommand(sessionHost(), command, params)) as T;
     case 'ai_list_models':
+    case 'ai_summarize':
     case 'ai_usage_summary':
       return (await callCommand(sessionHost(), command, params)) as T;
     case 'ai_chat': {

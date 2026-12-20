@@ -51,6 +51,7 @@ function fakeApi() {
     revokeDevice: vi.fn(),
     revokeAllDevices: vi.fn(),
     attachmentUsage: vi.fn(),
+    storageUsage: vi.fn(),
     appInfo: vi.fn(),
     openVaultFolder: vi.fn(),
   };
@@ -71,6 +72,37 @@ function fakeApi() {
   api.revokeDevice.mockResolvedValue({ device_id: OTHER.device_id, revoked_sessions: 1 });
   api.revokeAllDevices.mockResolvedValue({ revoked: [CURRENT.device_id, OTHER.device_id], failed: [] });
   api.attachmentUsage.mockResolvedValue({ total_bytes: 2048, total_count: 2, kinds: [], top_notes: [] });
+  api.storageUsage.mockResolvedValue({
+    vault_path: 'D:/Notes',
+    total_bytes: 2048,
+    note_bytes: 1024,
+    attachment_bytes: 1024,
+    db_bytes: 8192,
+    note_count: 3,
+    attachment_count: 2,
+    attachment_file_count: 2,
+    by_type: [
+      { kind: 'text', bytes: 1024, count: 3 },
+      { kind: 'image', bytes: 1024, count: 2 },
+      { kind: 'video', bytes: 0, count: 0 },
+      { kind: 'file', bytes: 0, count: 0 },
+    ],
+    by_folder: [
+      {
+        title: '默认',
+        bytes: 2048,
+        note_count: 3,
+        attachment_count: 2,
+        bytes_by_type: [
+          { kind: 'text', bytes: 1024, count: 3 },
+          { kind: 'image', bytes: 1024, count: 2 },
+          { kind: 'video', bytes: 0, count: 0 },
+          { kind: 'file', bytes: 0, count: 0 },
+        ],
+      },
+    ],
+    attachment_kinds: [{ kind: 'image', bytes: 1024, count: 2 }],
+  });
   api.appInfo.mockResolvedValue({ version: '0.1.0', build_time: 1_700_000_000 });
   api.openVaultFolder.mockResolvedValue(undefined);
   return api as unknown as SettingsApi & typeof api;
@@ -281,23 +313,29 @@ describe('SettingsPage', () => {
     expect(store.firstLineIndent).toBe(false);
   });
 
-  it('shows attachment usage and the vault path', async () => {
+  it('renders the redesigned storage section from storage_usage', async () => {
     const api = fakeApi();
     const target = mountPage(api);
+    flushSync(() => buttonByText(target, '存储').click());
     await waitFor(() => {
-      expect(target.textContent).toContain('2 个附件');
+      expect(target.querySelector('[data-testid="storage-summary"]')).not.toBeNull();
     });
-    expect(target.textContent).toContain('D:/Notes');
+    expect(api.storageUsage).toHaveBeenCalledWith('D:/Notes/.znotes/index.db');
+    expect(target.querySelector('[data-testid="storage-path"]')?.textContent).toBe('D:/Notes');
+    expect(target.querySelector('[data-testid="storage-summary-attachments"]')?.textContent).toContain('2');
+    expect(target.querySelector('[data-testid="storage-type-text"]')?.textContent).toContain('文本');
+    expect(target.querySelector('[data-testid="storage-folder-row"]')?.textContent).toContain('默认');
     expect(target.textContent).toContain('0.1.0');
   });
 
   it('opens the vault folder through the shared open-external path', async () => {
     const api = fakeApi();
     const target = mountPage(api);
+    flushSync(() => buttonByText(target, '存储').click());
     await waitFor(() => {
-      expect(target.textContent).toContain('D:/Notes');
+      expect(target.querySelector('[data-testid="storage-path"]')?.textContent).toBe('D:/Notes');
     });
-    flushSync(() => buttonByText(target, '打开库文件夹').click());
+    flushSync(() => buttonByText(target, '在文件夹中打开').click());
     await waitFor(() => {
       expect(api.openVaultFolder).toHaveBeenCalledWith('D:/Notes');
     });

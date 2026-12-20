@@ -62,6 +62,68 @@ export const COL_OFF_CLASS = 'znote-col-off';
 export const ROW_SPACER_CLASS = 'znote-table-row-spacer';
 export const COL_SPACER_CLASS = 'znote-table-col-spacer';
 
+/**
+ * Body class present while a primary-button drag is in progress.
+ *
+ * The row/column resize handles are transparent 12px strips over every cell
+ * border (`pointer-events: auto` so they can be dragged). During a text
+ * selection drag, Chromium hit-tests those empty overlay elements under the
+ * pointer and snaps the native selection to the start/end of the table —
+ * selecting everything before or after the pointer. The CSS rule keyed on
+ * this class turns the handles' pointer events off for the duration of the
+ * drag so hit-testing falls through to the cell text underneath; direct
+ * presses on a handle are excluded here, so resizing still works.
+ */
+export const TABLE_SELECTING_CLASS = 'znote-table-selecting';
+
+const HANDLE_SELECTOR = '.znote-col-handle, .znote-row-handle';
+
+let selectionGuardUsers = 0;
+let selectionGuardInstalled = false;
+
+function onSelectionGuardDown(event: Event): void {
+  const pointer = event as unknown as PointerEventLike;
+  if (pointer.button !== undefined && pointer.button !== 0) return;
+  const target = event.target;
+  if (target instanceof Element && target.closest(HANDLE_SELECTOR) !== null) return;
+  if (typeof document === 'undefined') return;
+  document.body.classList.add(TABLE_SELECTING_CLASS);
+}
+
+function clearSelectionGuard(): void {
+  if (typeof document === 'undefined') return;
+  document.body.classList.remove(TABLE_SELECTING_CLASS);
+}
+
+/** Shared window listeners; one reference per mounted table node view. */
+function attachTableSelectionGuard(): () => void {
+  selectionGuardUsers += 1;
+  if (!selectionGuardInstalled && typeof window !== 'undefined') {
+    selectionGuardInstalled = true;
+    window.addEventListener('pointerdown', onSelectionGuardDown, true);
+    window.addEventListener('mousedown', onSelectionGuardDown, true);
+    window.addEventListener('pointerup', clearSelectionGuard, true);
+    window.addEventListener('mouseup', clearSelectionGuard, true);
+    window.addEventListener('pointercancel', clearSelectionGuard, true);
+    window.addEventListener('blur', clearSelectionGuard);
+  }
+  return () => {
+    selectionGuardUsers = Math.max(0, selectionGuardUsers - 1);
+    if (selectionGuardUsers === 0 && selectionGuardInstalled) {
+      selectionGuardInstalled = false;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointerdown', onSelectionGuardDown, true);
+        window.removeEventListener('mousedown', onSelectionGuardDown, true);
+        window.removeEventListener('pointerup', clearSelectionGuard, true);
+        window.removeEventListener('mouseup', clearSelectionGuard, true);
+        window.removeEventListener('pointercancel', clearSelectionGuard, true);
+        window.removeEventListener('blur', clearSelectionGuard);
+      }
+      clearSelectionGuard();
+    }
+  };
+}
+
 /** Contiguous row range `[start, end]` intersecting the buffered viewport. */
 export function visibleRowRange(
   heights: readonly number[],
@@ -270,6 +332,7 @@ export function createTableNodeView(
 ): NodeView {
   let current = node;
   let destroyed = false;
+  const detachSelectionGuard = attachTableSelectionGuard();
   let scheduled = false;
   let observer: MutationObserver | undefined;
   let classObserver: MutationObserver | undefined;
@@ -1857,6 +1920,7 @@ export function createTableNodeView(
       wrap.removeEventListener('pointermove', onPointerMove);
       wrap.removeEventListener('pointerleave', onPointerLeave);
       resizeController.dispose();
+      detachSelectionGuard();
       while (colHandles.length > 0) colHandles.pop()?.remove();
       while (rowHandles.length > 0) rowHandles.pop()?.remove();
       removeRowSpacers();

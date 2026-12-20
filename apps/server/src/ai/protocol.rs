@@ -63,6 +63,9 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Image data URLs attached to a user message (`data:image/...;base64,...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +79,23 @@ impl ChatMessage {
         Self {
             role: "system".to_string(),
             content: Some(content.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: Some(content.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: Some(content.into()),
+            images,
             ..Self::default()
         }
     }
@@ -99,7 +119,19 @@ impl ChatMessage {
     pub fn to_wire(&self) -> Value {
         let mut object = serde_json::Map::new();
         object.insert("role".to_string(), Value::String(self.role.clone()));
-        if let Some(content) = &self.content {
+        if !self.images.is_empty() {
+            let mut parts: Vec<Value> = Vec::new();
+            if let Some(content) = self.content.as_ref().filter(|text| !text.is_empty()) {
+                parts.push(json!({ "type": "text", "text": content }));
+            }
+            for url in &self.images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": url },
+                }));
+            }
+            object.insert("content".to_string(), Value::Array(parts));
+        } else if let Some(content) = &self.content {
             object.insert("content".to_string(), Value::String(content.clone()));
         } else if self.role != "assistant" || self.tool_calls.is_empty() {
             object.insert("content".to_string(), Value::String(String::new()));
@@ -185,6 +217,50 @@ pub fn build_chat_body(
         }
     }
     Value::Object(body)
+}
+
+/// Maximum images accepted on one chat message.
+pub const MAX_IMAGES_PER_MESSAGE: usize = 4;
+/// Maximum images accepted across one chat request.
+pub const MAX_IMAGES_PER_REQUEST: usize = 8;
+/// Maximum length (characters) of one image data URL.
+pub const MAX_IMAGE_DATA_URL_CHARS: usize = 4_000_000;
+
+/// Validate one image data URL (`data:image/png|jpeg|webp|gif;base64,...`).
+pub fn validate_image_data_url(data_url: &str) -> Result<(), String> {
+    let trimmed = data_url.trim();
+    if trimmed.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if trimmed.len() > MAX_IMAGE_DATA_URL_CHARS {
+        return Err("图片过大（压缩后仍超过限制）".to_string());
+    }
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return Err("图片数据格式无效，请重新选择图片".to_string());
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return Err("图片数据格式无效，请重新选择图片".to_string());
+    };
+    let mut pieces = meta.split(';');
+    let mime = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
+    let is_base64 = pieces.any(|piece| piece.trim().eq_ignore_ascii_case("base64"));
+    if !matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+    ) {
+        return Err("只支持 PNG、JPEG、WebP、GIF 图片".to_string());
+    }
+    if !is_base64 {
+        return Err("图片数据格式无效，请重新选择图片".to_string());
+    }
+    if payload.trim().is_empty()
+        || !payload
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '\r' | '\n'))
+    {
+        return Err("图片数据格式无效，请重新选择图片".to_string());
+    }
+    Ok(())
 }
 
 /* -------------------------------------------------------------------------- */

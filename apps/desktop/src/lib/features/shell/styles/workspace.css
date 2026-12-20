@@ -134,6 +134,127 @@
   transform: translateX(0);
 }
 
+/* Account footer below 设置: signed in shows the account name with a logout
+   icon on the right; the compact rail hides the name and keeps only the
+   centred logout icon. Signed out / offline shows the 离线使用 entry. */
+.rail-account {
+  display: flex;
+  flex: none;
+  height: 58px;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  margin-top: 4px;
+  padding: 0 4px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: default;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    height var(--duration-slow) var(--ease-standard),
+    padding var(--duration-slow) var(--ease-standard);
+}
+.rail-account > svg { flex: none; }
+.rail-account-offline { cursor: pointer; }
+.rail-account-offline:hover { background: var(--color-surface-muted); color: var(--color-text); }
+.rail-account-offline:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus-ring); outline-offset: 2px; }
+.rail-account-name {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  min-width: 0;
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateX(-6px);
+  white-space: nowrap;
+  transition:
+    max-width var(--duration-slow) var(--ease-standard),
+    opacity var(--duration-base) var(--ease-standard),
+    transform var(--duration-slow) var(--ease-standard);
+}
+.rail-account-name > svg { flex: none; }
+.rail-account-name > span,
+.rail-account-label {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 0;
+  margin-left: 0;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateX(-6px);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  transition:
+    max-width var(--duration-slow) var(--ease-standard),
+    margin-left var(--duration-slow) var(--ease-standard),
+    opacity var(--duration-base) var(--ease-standard),
+    transform var(--duration-slow) var(--ease-standard);
+}
+.rail-account-logout {
+  display: flex;
+  flex: 1 1 auto;
+  height: 58px;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    height var(--duration-slow) var(--ease-standard),
+    width var(--duration-slow) var(--ease-standard),
+    padding var(--duration-slow) var(--ease-standard);
+}
+.rail-account-logout > svg { flex: none; }
+.rail-account-logout:hover { background: var(--color-surface-muted); color: var(--color-text); }
+.rail-account-logout:focus-visible { outline: var(--focus-ring-width) solid var(--color-focus-ring); outline-offset: 2px; }
+.workspace-rail.expanded .rail-account {
+  height: 46px;
+  justify-content: flex-start;
+  padding: 0 12px 0 26px;
+  font-size: 13px;
+}
+.workspace-rail.expanded .rail-account-name {
+  max-width: 150px;
+  opacity: 1;
+  transform: translateX(0);
+}
+.workspace-rail.expanded .rail-account-name > span,
+.workspace-rail.expanded .rail-account-label {
+  max-width: 150px;
+  margin-left: 12px;
+  opacity: 1;
+  transform: translateX(0);
+}
+.workspace-rail.expanded .rail-account-logout {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+  padding: 0;
+  border-radius: 8px;
+}
+
 .rail-tooltip {
   position: fixed;
   z-index: var(--z-overlay);
@@ -163,6 +284,13 @@
   .rail-toggle,
   .rail-toggle > span { transition: none; }
   .rail-tooltip { animation: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rail-account,
+  .rail-account-name,
+  .rail-account-name > span,
+  .rail-account-label,
+  .rail-account-logout { transition: none; }
 }
 
 .workspace-tab-panel {
@@ -218,6 +346,9 @@
   .rail-toggle { height: 52px; font-size: 10.5px; }
   .workspace-rail.expanded .rail-tab,
   .workspace-rail.expanded .rail-toggle { height: 44px; padding-left: 20px; }
+  .rail-account { height: 52px; font-size: 10.5px; }
+  .rail-account-logout { height: 52px; }
+  .workspace-rail.expanded .rail-account { height: 44px; padding-left: 20px; }
 }
 
 @media (max-width: 640px) {
@@ -226,6 +357,9 @@
   .rail-toggle { height: 46px; }
   .workspace-rail.expanded .rail-tab,
   .workspace-rail.expanded .rail-toggle { height: 42px; padding-left: 14px; }
+  .rail-account { height: 46px; }
+  .rail-account-logout { height: 46px; }
+  .workspace-rail.expanded .rail-account { height: 42px; padding-left: 14px; }
 }
 
 /* Full-page tab stage + collapsible right editor pane (side-by-side split,

@@ -27,6 +27,7 @@
 
 pub mod ai;
 pub mod archive;
+pub mod attachments;
 pub mod auth;
 pub mod collab;
 pub mod device;
@@ -664,6 +665,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/web/rpc/{command}", post(web::rpc))
         .route("/api/web/share", get(web::share_json))
         .route("/api/web/share/update", post(web::share_update))
+        .route(
+            "/api/web/share/attachment/{name}",
+            get(attachments::get_share_attachment),
+        )
         .route("/api/web/sync", get(web::sync_route))
         // Account-level whole-vault snapshots (plaintext JSON) and their
         // realtime socket.
@@ -680,6 +685,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/vault/merge",
             post(vault::merge_snapshot).layer(upload_limit),
+        )
+        // Account-scoped attachment bytes (pasted images/files). The upload
+        // route gets its own body limit (50 MiB + a small metadata margin);
+        // GET accepts the access token in a query string for media tags.
+        .route(
+            "/api/vault/attachments",
+            get(attachments::list_attachments),
+        )
+        .route(
+            "/api/vault/attachments/{name}",
+            get(attachments::get_attachment)
+                .put(attachments::put_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    attachments::MAX_ATTACHMENT_BYTES + 4096,
+                )),
         )
         // Note revision history, block attribution and rollback (account
         // bearer tokens only; anonymous share tokens are rejected).

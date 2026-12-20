@@ -19,6 +19,8 @@ interface HostOptions {
   tab?: WorkspaceTab;
   width?: number;
   dragging?: boolean;
+  accountName?: string | null;
+  accountSignedIn?: boolean;
 }
 
 interface Harness {
@@ -27,9 +29,13 @@ interface Harness {
   toggle: () => HTMLButtonElement;
   tab: (id: WorkspaceTab) => HTMLButtonElement;
   quick: () => HTMLButtonElement;
+  logout: () => HTMLButtonElement | null;
+  account: () => HTMLElement | null;
   select: ReturnType<typeof vi.fn>;
   quickNew: ReturnType<typeof vi.fn>;
   toggleSpy: ReturnType<typeof vi.fn>;
+  logoutSpy: ReturnType<typeof vi.fn>;
+  openAccountSpy: ReturnType<typeof vi.fn>;
   destroy: () => void;
 }
 
@@ -39,7 +45,16 @@ function mountHost(options: HostOptions = {}): Harness {
   const select = vi.fn();
   const quickNew = vi.fn();
   const toggleSpy = vi.fn();
-  const { initialExpanded = false, tab = 'home', width = 240, dragging = false } = options;
+  const logoutSpy = vi.fn();
+  const openAccountSpy = vi.fn();
+  const {
+    initialExpanded = false,
+    tab = 'home',
+    width = 240,
+    dragging = false,
+    accountName = null,
+    accountSignedIn = false,
+  } = options;
 
   function Host() {
     const [expanded, setExpanded] = useState(initialExpanded);
@@ -54,6 +69,10 @@ function mountHost(options: HostOptions = {}): Harness {
       },
       railwidth: width,
       dragging,
+      accountname: accountName,
+      accountsignedin: accountSignedIn,
+      onlogout: logoutSpy,
+      onopenaccount: openAccountSpy,
     });
   }
 
@@ -74,9 +93,13 @@ function mountHost(options: HostOptions = {}): Harness {
     toggle: () => nav().querySelector<HTMLButtonElement>('.rail-toggle')!,
     tab: (id) => nav().querySelector<HTMLButtonElement>(`[data-tab="${id}"]`)!,
     quick: () => nav().querySelector<HTMLButtonElement>('[data-action="quick-new"]')!,
+    logout: () => nav().querySelector<HTMLButtonElement>('[data-action="logout"]'),
+    account: () => nav().querySelector<HTMLElement>('.rail-account'),
     select,
     quickNew,
     toggleSpy,
+    logoutSpy,
+    openAccountSpy,
     destroy,
   };
 }
@@ -262,6 +285,94 @@ describe('WorkspaceNav dual-form rail', () => {
     await hoverIn(search);
     expect(tooltip()).not.toBeNull();
     h.destroy();
+    expect(tooltip()).toBeNull();
+  });
+
+  it('renders the signed-in account footer below 设置 with the name and a logout icon', () => {
+    const h = mountHost({ initialExpanded: true, accountSignedIn: true, accountName: 'alice@example.com' });
+    const nav = h.nav();
+    const tabs = nav.querySelector('.rail-tabs')!;
+    const account = h.account()!;
+    expect(account).not.toBeNull();
+    // The account row is the last thing in the rail, below the settings tab.
+    expect(nav.lastElementChild).toBe(account);
+    expect(account.previousElementSibling).toBe(tabs);
+    expect(tabs.lastElementChild).toBe(h.tab('settings'));
+
+    expect(account.getAttribute('data-account')).toBe('signed-in');
+    expect(account.querySelector('.rail-account-name')?.textContent).toBe('alice@example.com');
+    expect(account.querySelector('.rail-account-name svg')).not.toBeNull();
+    const logout = h.logout()!;
+    expect(logout.getAttribute('aria-label')).toBe('退出登录');
+    expect(logout.querySelector('svg')).not.toBeNull();
+    expect(logout.textContent).toBe('');
+
+    flushSync(() => logout.click());
+    expect(h.logoutSpy).toHaveBeenCalledTimes(1);
+    expect(h.select).not.toHaveBeenCalled();
+  });
+
+  it('keeps only the logout icon in the compact rail for a signed-in account', () => {
+    const h = mountHost({ accountSignedIn: true, accountName: 'alice@example.com' });
+    expect(h.nav().classList.contains('expanded')).toBe(false);
+    const logout = h.logout()!;
+    expect(logout).not.toBeNull();
+    // The name stays in the DOM (hidden by the compact CSS) but the only
+    // visible control of the account row is the logout button.
+    expect(h.account()!.querySelector('.rail-account-name')?.textContent).toBe('alice@example.com');
+    expect(logout.getAttribute('aria-label')).toBe('退出登录');
+  });
+
+  it('shows the logout tooltip in both compact and expanded form (icon-only control)', async () => {
+    const compact = mountHost({ accountSignedIn: true, accountName: 'alice@example.com' });
+    const compactLogout = compact.logout()!;
+    mockRect(compactLogout, { left: 8, right: 80, top: 600, height: 58 });
+    await hoverIn(compactLogout);
+    expect(tooltip()?.textContent).toBe('退出登录');
+    expect(tooltip()?.style.left).toBe('90px');
+    flushSync(() => compactLogout.click());
+    expect(tooltip()).toBeNull();
+    expect(compact.logoutSpy).toHaveBeenCalledTimes(1);
+    compact.destroy();
+
+    const expanded = mountHost({
+      initialExpanded: true,
+      accountSignedIn: true,
+      accountName: 'alice@example.com',
+    });
+    const expandedLogout = expanded.logout()!;
+    mockRect(expandedLogout, { left: 196, right: 224, top: 660, height: 28 });
+    await hoverIn(expandedLogout);
+    expect(tooltip()?.textContent).toBe('退出登录');
+    await hoverOut(expandedLogout);
+    expect(tooltip()).toBeNull();
+  });
+
+  it('falls back to 已登录 when a signed-in account has no email', () => {
+    const h = mountHost({ initialExpanded: true, accountSignedIn: true, accountName: '' });
+    expect(h.account()?.querySelector('.rail-account-name')?.textContent).toBe('已登录');
+    expect(h.logout()).not.toBeNull();
+  });
+
+  it('shows 离线使用 when signed out and opens the account entry on click', async () => {
+    const h = mountHost({ initialExpanded: true, accountSignedIn: false });
+    const account = h.account()!;
+    expect(account.getAttribute('data-account')).toBe('offline');
+    expect(account.classList.contains('rail-account-offline')).toBe(true);
+    expect(account.getAttribute('data-action')).toBe('account');
+    expect(account.getAttribute('aria-label')).toBe('离线使用');
+    expect(account.textContent).toBe('离线使用');
+    expect(h.logout()).toBeNull();
+    flushSync(() => account.click());
+    expect(h.openAccountSpy).toHaveBeenCalledTimes(1);
+    h.destroy();
+
+    const compact = mountHost({ accountSignedIn: false });
+    const offline = compact.account()!;
+    mockRect(offline, { left: 8, right: 80, top: 600, height: 58 });
+    await hoverIn(offline);
+    expect(tooltip()?.textContent).toBe('离线使用');
+    await hoverOut(offline);
     expect(tooltip()).toBeNull();
   });
 });

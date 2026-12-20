@@ -536,13 +536,7 @@ async fn dispatch(
         | "complete_links"
         | "list_views"
         | "list_trash" => Ok(Value::Array(Vec::new())),
-        "list_attachments" => Ok(json!({
-            "items": [],
-            "total": 0,
-            "offset": 0,
-            "limit": 0,
-            "has_more": false,
-        })),
+        "list_attachments" => list_attachments(state, user_id, args),
         "attachment_usage" => Ok(empty_attachment_usage()),
         "find_orphan_attachments" | "list_duplicate_attachments" => Ok(Value::Array(Vec::new())),
         "purge_trash" => Ok(json!({ "scanned": 0, "purged": 0 })),
@@ -574,6 +568,7 @@ async fn dispatch(
         "preferences_update" => crate::ai::rpc_preferences_update(state, &actor, user_id, args),
         "ai_config_update" => crate::ai::rpc_ai_config_update(state, &actor, user_id, args),
         "ai_list_models" => crate::ai::rpc_ai_list_models(state, user_id, args).await,
+        "ai_summarize" => crate::ai::rpc_ai_summarize(state, user_id, args).await,
         "ai_usage_summary" => crate::ai::rpc_ai_usage_summary(state, user_id, args),
         "ai_cancel" => crate::ai::rpc_ai_cancel(user_id, args),
 
@@ -923,6 +918,75 @@ fn note_for_id(
         return Err(RpcError::not_found("这条笔记不存在"));
     }
     Ok((snapshot, uid))
+}
+
+/// `list_attachments` for the browser workspace: rows uploaded for the note
+/// whose numeric web id is passed in `filter.node_id` (the desktop manager
+/// shape, so `loadNoteAttachmentSizes` can recover byte sizes for cards).
+fn list_attachments(
+    state: &Arc<AppState>,
+    user_id: &str,
+    args: &Value,
+) -> Result<Value, RpcError> {
+    let filter = args
+        .get("filter")
+        .cloned()
+        .or_else(|| args.get("page").cloned())
+        .unwrap_or_else(|| json!({}));
+    let node_id = filter
+        .get("node_id")
+        .or_else(|| filter.get("nodeId"))
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| value.as_str()?.parse().ok())
+        });
+    let offset = filter
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let limit = filter
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(1, 1000) as usize)
+        .unwrap_or(100);
+    let mut items: Vec<Value> = Vec::new();
+    if let Some(node_id) = node_id {
+        let uid = state
+            .store
+            .vault_uid_for_id(user_id, node_id as i64)
+            .map_err(|error| RpcError::internal(error.to_string()))?;
+        if let Some(uid) = uid {
+            let rows = state
+                .store
+                .list_vault_attachments_for_note(user_id, &uid)
+                .map_err(|error| RpcError::internal(error.to_string()))?;
+            for (index, row) in rows.into_iter().enumerate() {
+                items.push(json!({
+                    "id": index as i64 + 1,
+                    "uid": format!("web-attachment-{}", row.name),
+                    "node_id": node_id,
+                    "hash": row.hash,
+                    "mime": row.mime,
+                    "size": row.size,
+                    "path": format!("assets/{}", row.name),
+                    "filename": row.name,
+                    "created_at": iso_from_unix_ms(row.created_at.saturating_mul(1000)),
+                }));
+            }
+        }
+    }
+    let total = items.len();
+    let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset + page.len() < total;
+    Ok(json!({
+        "items": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+    }))
 }
 
 fn get_note(state: &Arc<AppState>, user_id: &str, args: &Value) -> Result<Value, RpcError> {

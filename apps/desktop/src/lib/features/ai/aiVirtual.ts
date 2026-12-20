@@ -89,9 +89,11 @@ export function estimatePartHeight(part: AiPart): number {
 /** Rough height of a whole message (used until it is measured). */
 export function estimateMessageHeight(message: AiMessage): number {
   if (message.role === 'user') {
+    if (message.compaction) return 64;
     const text = message.content ?? '';
-    const lines = Math.max(1, Math.ceil(text.length / 30));
-    return Math.max(42, 26 + Math.min(600, lines * 22));
+    const lines = Math.max(text ? 1 : 0, Math.ceil(text.length / 30));
+    const imageHeight = (message.images?.length ?? 0) > 0 ? 104 : 0;
+    return Math.max(42, 26 + imageHeight + Math.min(600, lines * 22));
   }
   let height = 28; // head + gap
   if (message.reasoning) {

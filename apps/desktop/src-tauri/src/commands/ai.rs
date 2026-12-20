@@ -30,12 +30,13 @@ use znotes_core::ai::preferences::{
     load_preferences, now_iso_utc, save_preferences, EditorPreferences, Preferences,
 };
 use znotes_core::ai::protocol::{
-    parse_chat_response, parse_sse_data, sse_data_from_line, sse_error_message, ChatMessage,
-    ChatResponse, SseAccumulator, SseEvent,
+    parse_chat_response, parse_sse_data, sse_data_from_line, sse_error_message,
+    validate_image_data_url, ChatMessage, ChatResponse, SseAccumulator, SseEvent,
+    MAX_IMAGES_PER_MESSAGE,
 };
 use znotes_core::ai::usage::{now_ms, record_usage, usage_summary, UsageRecord};
 use znotes_core::ai::usage::now_ms as usage_now_ms;
-use znotes_core::ai::{execute_tool, run_agent_with_runner, ToolExecution};
+use znotes_core::ai::{execute_tool, execute_tool_with_options, run_agent_with_runner, ToolExecution};
 use znotes_core::db::open_db;
 
 use super::{AppError, ErrorCode};
@@ -195,11 +196,34 @@ pub struct AiChatNoteContextDto {
     pub markdown: Option<String>,
 }
 
+/// One image attached to a chat message (base64 data URL).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct AiChatImageDto {
+    pub data_url: String,
+}
+
 /// One conversation turn from the frontend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct AiChatMessageDto {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<AiChatImageDto>,
+}
+
+/// Request for a lightweight one-shot conversation summary (auto-compaction).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct AiSummarizeRequestDto {
+    pub request_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub max_chars: Option<u32>,
+}
+
+/// Result of one conversation summary call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct AiSummarizeResultDto {
+    pub summary: String,
 }
 
 /// Start a chat turn.
@@ -762,6 +786,7 @@ fn javascript_failure(message: impl Into<String>, stdout: Option<String>, value:
         note_id: None,
         created_note_id: None,
         note_ids: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -870,6 +895,7 @@ fn run_javascript_via_frontend(
             note_id: note_ids.first().copied(),
             created_note_id: None,
             note_ids,
+            images: Vec::new(),
         };
     }
     let summary = if !value.is_empty() && value != "undefined" {
@@ -894,6 +920,7 @@ fn run_javascript_via_frontend(
         note_id: note_ids.first().copied(),
         created_note_id: None,
         note_ids,
+        images: Vec::new(),
     }
 }
 
@@ -1014,6 +1041,171 @@ pub async fn ai_fetch(
     .map_err(|error| AppError::with_detail(ErrorCode::Internal, "请求失败", error.to_string()))?
 }
 
+/// Maximum images accepted across one chat request.
+pub const MAX_CHAT_IMAGES_PER_REQUEST: usize = 8;
+
+/// Validate every image attached to a chat request.
+pub fn validate_chat_images(messages: &[AiChatMessageDto]) -> Result<(), String> {
+    let mut total = 0usize;
+    for message in messages {
+        if message.images.len() > MAX_IMAGES_PER_MESSAGE {
+            return Err(format!("单条消息最多只能包含 {MAX_IMAGES_PER_MESSAGE} 张图片"));
+        }
+        total += message.images.len();
+        if total > MAX_CHAT_IMAGES_PER_REQUEST {
+            return Err(format!(
+                "一次对话最多只能包含 {MAX_CHAT_IMAGES_PER_REQUEST} 张图片，请新开对话后重试"
+            ));
+        }
+        for image in &message.images {
+            validate_image_data_url(&image.data_url)?;
+        }
+    }
+    Ok(())
+}
+
+/// Convert frontend chat DTOs into core messages (including image data URLs).
+pub fn history_from_dto(messages: &[AiChatMessageDto]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|message| ChatMessage {
+            role: message.role.clone(),
+            content: Some(message.content.clone()),
+            images: message
+                .images
+                .iter()
+                .map(|image| image.data_url.trim().to_string())
+                .filter(|url| !url.is_empty())
+                .collect(),
+            ..ChatMessage::default()
+        })
+        .collect()
+}
+
+/// Limits for the one-shot conversation summary used by auto-compaction.
+pub const MAX_SUMMARY_INPUT_CHARS: usize = 120_000;
+pub const DEFAULT_SUMMARY_MAX_CHARS: u32 = 1200;
+pub const MIN_SUMMARY_MAX_CHARS: u32 = 200;
+pub const MAX_SUMMARY_MAX_CHARS: u32 = 4000;
+
+/// System prompt for the standalone summary request (no tools, no tool loop).
+pub fn summary_system_prompt(max_chars: u32) -> String {
+    format!(
+        "你是一个对话压缩助手。请把用户提供的旧对话记录压缩成一段简洁、信息完整的摘要，用于替代原对话继续后续交流。\n\
+要求：\n\
+1. 保留用户的目标、关键事实、已确认的结论与决定、未完成事项与待办、重要的笔记标题与 id、文件路径、数值、代码要点和工具调用结果。\n\
+2. 忽略寒暄与重复内容，不要编造原文没有的信息。\n\
+3. 按主题或时间顺序分点组织，尽量控制在 {max_chars} 字以内。\n\
+4. 只输出摘要正文，不要添加多余说明或 Markdown 代码围栏。"
+    )
+}
+
+/// Summarise an old slice of the conversation with a single non-tool model
+/// call (used by the AI panel's automatic context compaction).
+#[tauri::command]
+pub async fn ai_summarize(
+    state: State<'_, AppState>,
+    request: AiSummarizeRequestDto,
+) -> Result<AiSummarizeResultDto, AppError> {
+    let request_id = request.request_id.trim().to_string();
+    if request_id.is_empty() {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "缺少请求标识"));
+    }
+    let text = request.text.trim().to_string();
+    if text.is_empty() {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "要压缩的对话内容为空"));
+    }
+    if text.chars().count() > MAX_SUMMARY_INPUT_CHARS {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "要压缩的对话内容过长"));
+    }
+    let vault = state
+        .vault()
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库"))?;
+    let db_path = vault.db_path.to_string_lossy().into_owned();
+    let vault_path = vault.vault_path.clone();
+    let max_chars = request
+        .max_chars
+        .unwrap_or(DEFAULT_SUMMARY_MAX_CHARS)
+        .clamp(MIN_SUMMARY_MAX_CHARS, MAX_SUMMARY_MAX_CHARS);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut registry = request_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(previous) = registry.insert(request_id.clone(), cancel_flag.clone()) {
+            previous.store(true, Ordering::Relaxed);
+        }
+    }
+    let thread_request_id = request_id.clone();
+    let usage_session_id = request_id.clone();
+    let thread_cancel = Arc::clone(&cancel_flag);
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<AiSummarizeResultDto, AiError> {
+        let config = {
+            let _guard = preferences_lock().lock().unwrap_or_else(|error| error.into_inner());
+            load_preferences(&vault_path).ai
+        };
+        let messages = vec![
+            ChatMessage::system(summary_system_prompt(max_chars)),
+            ChatMessage::user(format!("请压缩以下旧对话记录：\n\n{text}")),
+        ];
+        let body = znotes_core::ai::build_chat_body(&config, &messages, None, false);
+        let mut transport = DesktopTransport;
+        let response = transport.chat(
+            &config,
+            &body,
+            &mut |_| {},
+            &mut |_| {},
+            &|| thread_cancel.load(Ordering::Relaxed),
+        )?;
+        let summary = response.content.trim().to_string();
+        if summary.is_empty() {
+            return Err(AiError::Protocol("摘要服务返回了空内容".to_string()));
+        }
+        let usage = response.usage.normalized();
+        if usage.total_tokens > 0 {
+            if let Ok(conn) = open_db(&db_path) {
+                let model = response
+                    .model
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| config.model.clone());
+                let _ = record_usage(
+                    &conn,
+                    &UsageRecord {
+                        created_at_ms: usage_now_ms(),
+                        provider: config.provider.clone(),
+                        model,
+                        request_kind: "summary".to_string(),
+                        session_id: Some(usage_session_id),
+                        prompt_tokens: usage.prompt_tokens,
+                        completion_tokens: usage.completion_tokens,
+                        total_tokens: usage.total_tokens,
+                    },
+                );
+            }
+        }
+        Ok(AiSummarizeResultDto { summary })
+    })
+    .await
+    .unwrap_or_else(|error| Err(AiError::Transport(error.to_string())));
+    {
+        let mut registry = request_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if registry
+            .get(&thread_request_id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &cancel_flag))
+        {
+            registry.remove(&thread_request_id);
+        }
+    }
+    match result {
+        Ok(value) => Ok(value),
+        Err(AiError::Cancelled) => Err(AppError::new(ErrorCode::InvalidQuery, "已取消压缩")),
+        Err(error) => Err(AppError::new(ErrorCode::Internal, error.to_string())),
+    }
+}
+
 /// Start one assistant turn. Returns immediately; streamed text, tool cards,
 /// usage and completion arrive on `ai:event`.
 #[tauri::command]
@@ -1025,6 +1217,8 @@ pub fn ai_chat(
     if request.request_id.trim().is_empty() {
         return Err(AppError::new(ErrorCode::InvalidQuery, "缺少请求标识"));
     }
+    validate_chat_images(&request.messages)
+        .map_err(|message| AppError::new(ErrorCode::InvalidQuery, message))?;
     let vault = state
         .vault()
         .ok_or_else(|| AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库"))?;
@@ -1055,15 +1249,7 @@ pub fn ai_chat(
         let outcome: Result<(), AiError> = (|| {
             let conn = open_db(&db_path)
                 .map_err(|error| AiError::Transport(format!("无法打开笔记库：{error}")))?;
-            let history: Vec<ChatMessage> = request
-                .messages
-                .iter()
-                .map(|message| ChatMessage {
-                    role: message.role.clone(),
-                    content: Some(message.content.clone()),
-                    ..ChatMessage::default()
-                })
-                .collect();
+            let history: Vec<ChatMessage> = history_from_dto(&request.messages);
             let options = AgentOptions {
                 max_steps: znotes_core::ai::agent::MAX_AGENT_STEPS,
                 current_note: request.note_context.map(|context| NoteContext {
@@ -1103,6 +1289,7 @@ pub fn ai_chat(
                     }
                     emit_event(&event);
                 };
+                let allow_images = config.supports_images;
                 let mut runner = |name: &str, arguments: &str| -> ToolExecution {
                     if name == "run_javascript" {
                         run_javascript_via_frontend(
@@ -1113,7 +1300,7 @@ pub fn ai_chat(
                             &cancel_flag,
                         )
                     } else {
-                        execute_tool(&conn, name, arguments)
+                        execute_tool_with_options(&conn, name, arguments, allow_images)
                     }
                 };
                 run_agent_with_runner(
@@ -1475,6 +1662,163 @@ mod tests {
         assert!(seen[0].starts_with("POST /v1/chat/completions HTTP/1.1"));
         assert!(seen[0].to_ascii_lowercase().contains("authorization: bearer sk-test"));
         assert!(seen[1].starts_with("GET /v1/models HTTP/1.1"));
+    }
+
+    #[test]
+    fn chat_message_dto_parses_images_and_validation_rejects_bad_payloads() {
+        let request: AiChatRequestDto = serde_json::from_value(serde_json::json!({
+            "request_id": "req-1",
+            "session_id": "sess-1",
+            "messages": [
+                { "role": "user", "content": "看图", "images": [{ "data_url": "data:image/png;base64,iVBORw0KGgo=" }] },
+                { "role": "assistant", "content": "好的" }
+            ],
+            "note_context": null
+        }))
+        .expect("request with images deserializes");
+        assert_eq!(request.messages[0].images.len(), 1);
+        assert_eq!(request.messages[0].images[0].data_url, "data:image/png;base64,iVBORw0KGgo=");
+        assert!(request.messages[1].images.is_empty());
+        validate_chat_images(&request.messages).expect("valid image passes");
+
+        let history = history_from_dto(&request.messages);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].images, vec!["data:image/png;base64,iVBORw0KGgo=".to_string()]);
+        assert!(history[1].images.is_empty());
+        assert_eq!(history[0].content.as_deref(), Some("看图"));
+
+        // Unsupported MIME / malformed payloads are rejected with a clear message.
+        let bad = vec![AiChatMessageDto {
+            role: "user".into(),
+            content: "看图".into(),
+            images: vec![AiChatImageDto { data_url: "data:image/svg+xml;base64,PHN2Zz4=".into() }],
+        }];
+        assert!(validate_chat_images(&bad).unwrap_err().contains("只支持"));
+
+        // Per-message image limit.
+        let too_many = vec![AiChatMessageDto {
+            role: "user".into(),
+            content: "看图".into(),
+            images: (0..5)
+                .map(|_| AiChatImageDto { data_url: "data:image/png;base64,iVBORw0KGgo=".into() })
+                .collect(),
+        }];
+        assert!(validate_chat_images(&too_many).unwrap_err().contains("最多"));
+
+        // Total image limit across history.
+        let too_many_total: Vec<AiChatMessageDto> = (0..3)
+            .map(|_| AiChatMessageDto {
+                role: "user".into(),
+                content: String::new(),
+                images: (0..3)
+                    .map(|_| AiChatImageDto { data_url: "data:image/png;base64,iVBORw0KGgo=".into() })
+                    .collect(),
+            })
+            .collect();
+        assert!(validate_chat_images(&too_many_total).unwrap_err().contains("一次对话"));
+
+        // A request without images still serializes with an empty images array.
+        let plain: AiChatRequestDto = serde_json::from_value(serde_json::json!({
+            "request_id": "req-2", "session_id": "s", "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap();
+        assert!(plain.messages[0].images.is_empty());
+    }
+
+    #[test]
+    fn summary_prompt_and_non_streaming_transport_return_summary_content() {
+        assert!(summary_system_prompt(500).contains("500 字"));
+        let json = r#"{"model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"  早期摘要  "}}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}"#;
+        let (port, handle) = spawn_http_stub(vec![(200, "application/json", json.to_string())]);
+        let config = AiConfig {
+            provider: "custom".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: "sk-test".into(),
+            model: "gpt-4o".into(),
+            ..AiConfig::default()
+        }
+        .normalized();
+        let messages = vec![
+            ChatMessage::system(summary_system_prompt(500)),
+            ChatMessage::user("请压缩以下旧对话记录：\n\n[用户] 旧问题"),
+        ];
+        let body = znotes_core::ai::build_chat_body(&config, &messages, None, false);
+        let mut transport = DesktopTransport;
+        let mut streamed = String::new();
+        let response = transport
+            .chat(
+                &config,
+                &body,
+                &mut |delta| streamed.push_str(delta),
+                &mut |_| {},
+                &|| false,
+            )
+            .expect("summary over http");
+        assert_eq!(response.content.trim(), "早期摘要");
+        assert_eq!(response.usage.total_tokens, 16);
+        assert!(streamed.contains("早期摘要"));
+        let seen = handle.join().expect("stub join");
+        let body_json: serde_json::Value =
+            serde_json::from_str(seen[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(body_json.get("stream").is_none());
+        assert!(body_json.get("tools").is_none());
+        assert!(body_json["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("500 字"));
+        assert!(body_json["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("旧问题"));
+
+        // DTO accepts a request without max_chars.
+        let request: AiSummarizeRequestDto = serde_json::from_value(serde_json::json!({
+            "request_id": "sum-1",
+            "text": "旧对话"
+        }))
+        .unwrap();
+        assert_eq!(request.max_chars, None);
+        assert_eq!(request.request_id, "sum-1");
+    }
+
+    #[test]
+    fn http_transport_forwards_multimodal_image_parts_to_provider() {
+        let sse = [
+            r#"data: {"choices":[{"delta":{"content":"看到了"}}]}"#,
+            "",
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            "",
+            "data: [DONE]",
+            "",
+        ]
+        .join("\n");
+        let (port, handle) = spawn_http_stub(vec![(200, "text/event-stream", sse)]);
+        let config = AiConfig {
+            provider: "custom".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: "sk-test".into(),
+            model: "gpt-4o".into(),
+            supports_images: true,
+            ..AiConfig::default()
+        }
+        .normalized();
+        let data_url = "data:image/png;base64,iVBORw0KGgo=";
+        let message = ChatMessage::user_with_images("看图", vec![data_url.to_string()]);
+        let body = znotes_core::ai::build_chat_body(&config, &[message], None, true);
+        let mut transport = DesktopTransport;
+        let response = transport
+            .chat(&config, &body, &mut |_| {}, &mut |_| {}, &|| false)
+            .expect("chat over http");
+        assert_eq!(response.content, "看到了");
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 1);
+        let body_json: serde_json::Value =
+            serde_json::from_str(seen[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let content = &body_json["messages"][0]["content"];
+        assert!(content.is_array(), "{content}");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], data_url);
     }
 
     #[test]

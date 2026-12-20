@@ -733,6 +733,10 @@ describe('AppShell functional rail and three-pane workspace', () => {
     expect(nav).toContain('ontoggle={handleRailToggle}');
     expect(nav).toContain('railwidth={railWidth}');
     expect(nav).toContain('dragging={railDragging}');
+    expect(nav).toContain('accountsignedin={railAccount.signedIn}');
+    expect(nav).toContain('accountname={railAccount.email}');
+    expect(nav).toContain('onlogout={() => void handleRailLogout()}');
+    expect(nav).toContain('onopenaccount={handleRailOpenAccount}');
     expect(APP_SHELL_SOURCE).toContain('data-tab={activeTab}');
     // Old sidebar toggle/menu button and narrow drawer controls are gone.
     expect(APP_SHELL_SOURCE).not.toContain('<MenuButton');

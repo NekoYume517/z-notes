@@ -36,6 +36,9 @@ pub const DEFAULT_AGENT_TOKEN_BUDGET: u64 = 2_000_000;
 pub const DEFAULT_AGENT_MAX_DURATION_MS: u64 = 300_000;
 /// Maximum characters of the open note included in the system prompt.
 pub const NOTE_CONTEXT_CHAR_LIMIT: usize = 12_000;
+/// Maximum image parts injected into the conversation from tool results in
+/// one model step.
+pub const MAX_TOOL_IMAGES_PER_STEP: usize = 6;
 
 /// Errors surfaced by the agent loop.
 #[derive(Debug, Clone, PartialEq)]
@@ -224,7 +227,8 @@ pub fn build_system_prompt(options: &AgentOptions) -> String {
 6. 修改后可以再用 read_note 或 search_note 核对结果；简要说明改了哪篇笔记（标题与 id）以及改了什么。\n\
 7. 工具返回的 JSON 是真实数据；失败时根据错误信息（含行号/候选位置）调整参数或向用户说明。\n\
 8. 用户明确要求修改或创建笔记时直接执行；若指令含糊，先确认再改。\n\
-9. 需要批量处理、解析网页/接口数据或一次完成多步搜索与替换时，可使用 run_javascript 在隔离沙箱中执行 JavaScript（支持 fetch 与 notes.*，超时 10 秒）；notes.read(id, {offset, limit}) 返回带行号的 content。沙箱里的笔记修改会真实保存并进入历史，执行前确认符合用户意图，不要执行破坏性、删除性或泄露隐私的代码。\n",
+9. 需要批量处理、解析网页/接口数据或一次完成多步搜索与替换时，可使用 run_javascript 在隔离沙箱中执行 JavaScript（支持 fetch 与 notes.*，超时 10 秒）；notes.read(id, {offset, limit}) 返回带行号的 content。沙箱里的笔记修改会真实保存并进入历史，执行前确认符合用户意图，不要执行破坏性、删除性或泄露隐私的代码。\n\
+10. 笔记里的图片在正文中只是 Markdown 引用（如 ![说明](assets/xxx.jpg)、![[xxx.png]] 或 <img src='...'>）。read_note / search_note 只返回引用文本，不包含图片画面；当用户询问图片内容、或工具结果提示存在图片引用时，必须调用 view_note_image（note_id/uid + href 或 index）查看图片后再回答，不要只说看不到图片。图片支持 PNG、JPEG、WebP、GIF，单张上限 4 MB；若工具返回无法读取（图片不存在、过大、格式不支持或当前模型不支持图片），如实说明原因。\n",
     );
     prompt.push_str(&format!("当前日期：{}。\n", today_utc()));
     if let Some(note) = &options.current_note {
@@ -254,25 +258,81 @@ pub fn build_system_prompt(options: &AgentOptions) -> String {
     prompt
 }
 
-/// Keep only user/assistant turns with text from the frontend history.
+/// Keep only user/assistant turns with text or images from the frontend history.
 pub fn history_messages(history: &[ChatMessage]) -> Vec<ChatMessage> {
     history
         .iter()
         .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
         .filter_map(|message| {
             let content = message.content.clone().unwrap_or_default();
-            if content.trim().is_empty() && message.tool_calls.is_empty() {
+            let images: Vec<String> = if message.role == "user" {
+                message
+                    .images
+                    .iter()
+                    .map(|url| url.trim().to_string())
+                    .filter(|url| !url.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if content.trim().is_empty() && images.is_empty() && message.tool_calls.is_empty() {
                 return None;
             }
             Some(ChatMessage {
                 role: message.role.clone(),
                 content: Some(content),
+                images,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 name: None,
             })
         })
         .collect()
+}
+
+fn looks_like_image_unsupported(error: &AiError) -> bool {
+    match error {
+        AiError::Http { status, message } => {
+            if !(400..500).contains(status) {
+                return false;
+            }
+            let lower = message.to_ascii_lowercase();
+            let mentions_image = lower.contains("image")
+                || lower.contains("vision")
+                || lower.contains("multimodal")
+                || lower.contains("image_url")
+                || message.contains("图片");
+            let unsupported = lower.contains("not support")
+                || lower.contains("unsupported")
+                || lower.contains("not allowed")
+                || lower.contains("does not support")
+                || lower.contains("unknown")
+                || lower.contains("invalid")
+                || lower.contains("cannot")
+                || lower.contains("only supports text")
+                || message.contains("不支持");
+            mentions_image && unsupported
+        }
+        _ => false,
+    }
+}
+
+fn friendly_image_error(error: AiError) -> AiError {
+    match error {
+        AiError::Http { status, message } => {
+            let detail = message.trim();
+            let friendly = if detail.is_empty() {
+                "当前模型不支持图片输入，请切换到支持图片的模型或移除图片后重试".to_string()
+            } else {
+                format!("当前模型不支持图片输入，请切换到支持图片的模型或移除图片后重试（{detail}）")
+            };
+            AiError::Http {
+                status,
+                message: friendly,
+            }
+        }
+        other => other,
+    }
 }
 
 fn looks_like_tool_unsupported(error: &AiError) -> bool {
@@ -380,6 +440,7 @@ pub fn run_agent_with_runner(
     let tools = tool_definitions();
     let mut messages = vec![ChatMessage::system(build_system_prompt(options))];
     messages.extend(history_messages(history));
+    let mut conversation_has_images = messages.iter().any(|message| !message.images.is_empty());
 
     let mut outcome = AgentOutcome::default();
     let mut tools_enabled = true;
@@ -416,6 +477,9 @@ pub fn run_agent_with_runner(
             cancel,
         ) {
             Ok(response) => response,
+            Err(error) if conversation_has_images && looks_like_image_unsupported(&error) => {
+                return Err(friendly_image_error(error));
+            }
             Err(error) if tools_enabled && !tool_fallback_used && looks_like_tool_unsupported(&error) => {
                 // Model does not support function calling: retry the same
                 // conversation without tools and tell the model to answer
@@ -471,6 +535,7 @@ pub fn run_agent_with_runner(
                 } else {
                     Some(response.content.clone())
                 },
+                images: Vec::new(),
                 tool_calls: response.tool_calls.clone(),
                 tool_call_id: None,
                 name: None,
@@ -480,6 +545,8 @@ pub fn run_agent_with_runner(
                 assistant.content = Some(String::new());
             }
             messages.push(assistant);
+            let mut pending_tool_images: Vec<String> = Vec::new();
+            let mut tool_image_sources: Vec<String> = Vec::new();
             for call in &response.tool_calls {
                 if cancel() {
                     return Err(AiError::Cancelled);
@@ -512,6 +579,16 @@ pub fn run_agent_with_runner(
                 if execution.mutated {
                     outcome.mutated = true;
                 }
+                if config.supports_images && !execution.images.is_empty() {
+                    if !tool_image_sources.iter().any(|name| name == &call.name) {
+                        tool_image_sources.push(call.name.clone());
+                    }
+                    for url in &execution.images {
+                        if pending_tool_images.len() < MAX_TOOL_IMAGES_PER_STEP {
+                            pending_tool_images.push(url.clone());
+                        }
+                    }
+                }
                 emit(AgentEvent::ToolFinished {
                     call_id: call.id.clone(),
                     name: call.name.clone(),
@@ -524,6 +601,21 @@ pub fn run_agent_with_runner(
                     note_ids: execution.note_ids.clone(),
                 });
                 messages.push(ChatMessage::tool(call.id.clone(), call.name.clone(), execution.content));
+            }
+            if config.supports_images && !pending_tool_images.is_empty() {
+                let count = pending_tool_images.len();
+                let source_label = if tool_image_sources.is_empty() {
+                    "工具".to_string()
+                } else {
+                    format!("工具 {}", tool_image_sources.join("、"))
+                };
+                messages.push(ChatMessage::user_with_images(
+                    format!(
+                        "{source_label} 返回了 {count} 张笔记图片（图片内容见本条消息的图片附件）。请直接查看图片内容并继续完成用户的请求。"
+                    ),
+                    pending_tool_images,
+                ));
+                conversation_has_images = true;
             }
             step += 1;
             continue;

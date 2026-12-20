@@ -10,6 +10,7 @@ import ShareEditorPage from './ShareEditorPage';
 const editorProbe = vi.hoisted(() => ({
   rooms: [] as Array<CollabRoomConfig | null>,
   applied: [] as string[],
+  resolvers: [] as Array<((href: string | null | undefined) => string | null) | undefined>,
   renders: 0,
 }));
 
@@ -20,11 +21,13 @@ vi.mock('./ShareEditorSurface', () => {
       onLocalChange: (markdown: string) => void;
       presenceRoom?: CollabRoomConfig | null;
       onready?: () => void;
+      resolveAssetUrl?: (href: string | null | undefined) => string | null;
     },
     ref,
   ) {
     editorProbe.renders += 1;
     editorProbe.rooms.push(props.presenceRoom ?? null);
+    editorProbe.resolvers.push(props.resolveAssetUrl);
     useImperativeHandle(ref, () => ({
       applyRemoteMarkdown: (markdown: string) => {
         editorProbe.applied.push(markdown);
@@ -84,6 +87,7 @@ afterEach(() => {
   FakeSocket.instances = [];
   editorProbe.rooms = [];
   editorProbe.applied = [];
+  editorProbe.resolvers = [];
   editorProbe.renders = 0;
   document.body.innerHTML = '';
 });
@@ -124,6 +128,19 @@ const baseShare = {
 };
 
 describe('ShareEditorPage presence over the share socket', () => {
+  it('resolves Markdown assets references through the share attachment route', async () => {
+    mountPage(baseShare);
+    await flush();
+    // The editor surface is lazy-loaded; wait for its first render.
+    await vi.waitFor(() => expect(editorProbe.resolvers.length).toBeGreaterThan(0));
+    const resolve = editorProbe.resolvers.at(-1);
+    expect(typeof resolve).toBe('function');
+    expect(resolve?.('assets/pic-1.png#znotes-w=300')).toBe(
+      'http://127.0.0.1:8787/api/web/share/attachment/pic-1.png?token=zs1.token',
+    );
+    expect(resolve?.('../outside.png')).toBeNull();
+  });
+
   it('shows a remote peer name after a presence frame and lists it in the snapshot', async () => {
     mountPage(baseShare);
     await flush();

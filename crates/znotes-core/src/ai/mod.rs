@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod config;
+pub mod images;
 pub mod preferences;
 pub mod protocol;
 pub mod tools;
@@ -28,14 +29,18 @@ pub use preferences::{
     load_preferences, merge_preferences, now_iso_utc, preferences_path, save_preferences,
     EditorPreferences, Preferences,
 };
+pub use images::{
+    base64_encode, extract_image_targets, image_data_url, normalized_image_mime, NOTE_IMAGE_MAX_BYTES,
+    NOTE_IMAGE_MAX_PER_CALL,
+};
 pub use protocol::{
     build_chat_body, parse_chat_response, parse_sse_data, sse_data_from_line, sse_error_message,
-    ChatMessage, ChatResponse, SseAccumulator, SseDelta, SseEvent, ToolCall, ToolCallDelta,
-    Usage,
+    validate_image_data_url, ChatMessage, ChatResponse, SseAccumulator, SseDelta, SseEvent,
+    ToolCall, ToolCallDelta, Usage, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_DATA_URL_CHARS,
 };
 pub use tools::{
-    execute_tool, note_markdown, tool_definitions, tool_display_name, ToolExecution,
-    READ_NOTE_DEFAULT_LINES, READ_NOTE_MAX_LINES, SEARCH_NOTE_MAX_MATCHES,
+    execute_tool, execute_tool_with_options, note_markdown, tool_definitions, tool_display_name,
+    ToolExecution, READ_NOTE_DEFAULT_LINES, READ_NOTE_MAX_LINES, SEARCH_NOTE_MAX_MATCHES,
 };
 pub use usage::{
     now_ms, record_usage, usage_summary, DailyUsage, ModelUsage, UsageRecord, UsageSummary,

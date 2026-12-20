@@ -39,7 +39,7 @@ use thiserror::Error;
 use znotes_sync::collab::CommentRecord;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -495,7 +495,76 @@ const MIGRATIONS: &[(i64, &str)] = &[
         ON ai_usage (user_id, created_at_ms);
     "#,
     ),
+    (
+        10,
+        r#"
+    -- Account-scoped attachment bytes uploaded by desktop clients. The bytes
+    -- live once per content hash (BLAKE3) in `vault_attachment_blobs`; a row
+    -- in `vault_attachments` maps the `assets/<name>` reference used in
+    -- Markdown to that blob for one account. `note_uid` records the snapshot
+    -- note the reference came from so the web workspace can recover sizes and
+    -- share links can stay scoped to the shared note.
+    CREATE TABLE IF NOT EXISTS vault_attachment_blobs (
+        hash       TEXT PRIMARY KEY,
+        data       BLOB NOT NULL,
+        size       INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS vault_attachments (
+        user_id    TEXT NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        hash       TEXT NOT NULL,
+        mime       TEXT,
+        size       INTEGER NOT NULL,
+        note_uid   TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, name)
+    );
+
+    CREATE INDEX IF NOT EXISTS vault_attachments_by_note
+        ON vault_attachments (user_id, note_uid);
+    "#,
+    ),
 ];
+
+/// Metadata for one account attachment (no bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultAttachmentMeta {
+    pub name: String,
+    /// BLAKE3 content hash (lowercase hex), matching the desktop vault hash.
+    pub hash: String,
+    pub mime: Option<String>,
+    pub size: i64,
+    pub note_uid: Option<String>,
+    pub created_at: i64,
+}
+
+/// Input for [`Store::put_vault_attachment`].
+#[derive(Debug, Clone, Copy)]
+pub struct NewVaultAttachment<'a> {
+    pub user_id: &'a str,
+    pub name: &'a str,
+    pub hash: &'a str,
+    pub mime: Option<&'a str>,
+    pub size: i64,
+    pub note_uid: Option<&'a str>,
+    pub data: &'a [u8],
+}
+
+/// One account attachment including its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultAttachmentRecord {
+    pub name: String,
+    pub hash: String,
+    pub mime: Option<String>,
+    pub size: i64,
+    pub note_uid: Option<String>,
+    pub data: Vec<u8>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
 
 /// One recorded server-side AI model request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1641,6 +1710,140 @@ impl Store {
         Ok(out)
     }
 
+    // ---- account attachments ---------------------------------------------
+
+    /// Store (or replace) one attachment row for `user_id`/`name`.
+    ///
+    /// The bytes are de-duplicated in `vault_attachment_blobs` by their BLAKE3
+    /// hash. Returns `true` when an identical row already existed (same hash,
+    /// size and MIME), so the caller can report a deduplicated upload without
+    /// rewriting anything.
+    pub fn put_vault_attachment(
+        &self,
+        attachment: &NewVaultAttachment<'_>,
+    ) -> Result<bool, StoreError> {
+        let NewVaultAttachment {
+            user_id,
+            name,
+            hash,
+            mime,
+            size,
+            note_uid,
+            data,
+        } = *attachment;
+        let mut conn = self.conn();
+        let now = now_unix();
+        let tx = conn.transaction()?;
+        let existing: Option<(String, Option<String>, i64, Option<String>)> = tx
+            .query_row(
+                "SELECT hash, mime, size, note_uid FROM vault_attachments
+                 WHERE user_id = ?1 AND name = ?2",
+                params![user_id, name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let deduplicated = existing
+            .as_ref()
+            .is_some_and(|(old_hash, old_mime, old_size, _)| {
+                old_hash == hash && old_size == &size && old_mime.as_deref() == mime
+            });
+        tx.execute(
+            "INSERT INTO vault_attachment_blobs (hash, data, size, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(hash) DO NOTHING",
+            params![hash, data, size, now],
+        )?;
+        let keep_note_uid = existing
+            .as_ref()
+            .and_then(|(_, _, _, uid)| uid.clone())
+            .or_else(|| note_uid.map(str::to_string));
+        tx.execute(
+            "INSERT INTO vault_attachments
+                 (user_id, name, hash, mime, size, note_uid, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(user_id, name) DO UPDATE SET
+                 hash = excluded.hash,
+                 mime = excluded.mime,
+                 size = excluded.size,
+                 note_uid = excluded.note_uid,
+                 updated_at = excluded.updated_at",
+            params![user_id, name, hash, mime, size, keep_note_uid, now],
+        )?;
+        tx.commit()?;
+        Ok(deduplicated)
+    }
+
+    /// Fetch one account attachment (with bytes).
+    pub fn get_vault_attachment(
+        &self,
+        user_id: &str,
+        name: &str,
+    ) -> Result<Option<VaultAttachmentRecord>, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT a.name, a.hash, a.mime, a.size, a.note_uid, b.data, a.created_at, a.updated_at
+                 FROM vault_attachments a
+                 JOIN vault_attachment_blobs b ON b.hash = a.hash
+                 WHERE a.user_id = ?1 AND a.name = ?2",
+                params![user_id, name],
+                |row| {
+                    Ok(VaultAttachmentRecord {
+                        name: row.get(0)?,
+                        hash: row.get(1)?,
+                        mime: row.get(2)?,
+                        size: row.get(3)?,
+                        note_uid: row.get(4)?,
+                        data: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Metadata of every attachment uploaded by one account.
+    pub fn list_vault_attachments(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<VaultAttachmentMeta>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT name, hash, mime, size, note_uid, created_at
+             FROM vault_attachments
+             WHERE user_id = ?1
+             ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id], row_to_vault_attachment_meta)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Metadata of attachments uploaded for one snapshot note.
+    pub fn list_vault_attachments_for_note(
+        &self,
+        user_id: &str,
+        note_uid: &str,
+    ) -> Result<Vec<VaultAttachmentMeta>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT name, hash, mime, size, note_uid, created_at
+             FROM vault_attachments
+             WHERE user_id = ?1 AND note_uid = ?2
+             ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id, note_uid], row_to_vault_attachment_meta)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     // ---- temporary single-document shares --------------------------------
 
     /// Insert the owner-side bookkeeping row for a temporary share.
@@ -2150,6 +2353,17 @@ async fn spawn_blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
+}
+
+fn row_to_vault_attachment_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<VaultAttachmentMeta> {
+    Ok(VaultAttachmentMeta {
+        name: row.get(0)?,
+        hash: row.get(1)?,
+        mime: row.get(2)?,
+        size: row.get(3)?,
+        note_uid: row.get(4)?,
+        created_at: row.get(5)?,
+    })
 }
 
 fn row_to_share(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ShareRecord, StoreError>> {

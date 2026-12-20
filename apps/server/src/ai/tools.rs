@@ -53,6 +53,10 @@ pub struct ToolExecution {
     /// Every note id touched by this call.
     #[serde(default)]
     pub note_ids: Vec<i64>,
+    /// Image data URLs returned by `view_note_image` (injected as multimodal
+    /// user content by the agent loop when the model supports images).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// Context one agent turn executes tool calls in.
@@ -76,6 +80,7 @@ pub fn tool_display_name(name: &str) -> &'static str {
         "update_note" => "修改笔记",
         "edit_note" => "编辑笔记补丁",
         "replace_in_note" => "替换笔记内容",
+        "view_note_image" => "查看图片",
         _ => "调用工具",
     }
 }
@@ -152,7 +157,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "read_note",
-            "分段读取指定笔记的 Markdown 正文（带行号）。用 offset（起始行，从 1 开始，默认 1）和 limit（读取行数，默认 120，最大 400）读取小范围；返回带行号的 content、total_lines、start_line/end_line 与 truncated（后面还有内容时为 true，可用 offset=end_line+1 继续读）。长笔记不要整篇读取，先用 get_note_outline 或 search_note 定位，只读需要的行。",
+            "分段读取指定笔记的 Markdown 正文（带行号）。用 offset（起始行，从 1 开始，默认 1）和 limit（读取行数，默认 120，最大 400）读取小范围；返回带行号的 content、total_lines、start_line/end_line 与 truncated（后面还有内容时为 true，可用 offset=end_line+1 继续读）。长笔记不要整篇读取，先用 get_note_outline 或 search_note 定位，只读需要的行。正文中的图片只返回 Markdown 引用文本；需要查看图片画面时调用 view_note_image。",
             json!({
                 "type": "object",
                 "properties": {
@@ -160,6 +165,20 @@ pub fn tool_definitions() -> Vec<Value> {
                     "uid": { "type": "string", "description": "笔记的稳定 uid（与 note_id 二选一）" },
                     "offset": { "type": "integer", "description": "起始行号，从 1 开始，默认 1" },
                     "limit": { "type": "integer", "description": "读取行数，默认 120，最大 400" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "view_note_image",
+            "查看笔记中的一张图片内容。参数：note_id 或 uid；图片用 href（Markdown 图片引用里的地址或文件名，如 assets/xxx.jpg）或 index（在笔记中出现的顺序，从 1 开始）指定。read_note 只返回 Markdown 图片引用文本，不包含图片画面；用户询问图片内容时调用本工具。注意：浏览器/服务端模式无法读取桌面端本机笔记库里的附件图片，会返回明确提示。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "integer", "description": "笔记的数字 id" },
+                    "uid": { "type": "string", "description": "笔记的稳定 uid（与 note_id 二选一）" },
+                    "href": { "type": "string", "description": "Markdown 中的图片引用地址或文件名（如 assets/xxx.jpg）" },
+                    "index": { "type": "integer", "description": "第几张图片，按在笔记中出现的顺序从 1 开始" }
                 },
                 "additionalProperties": false
             }),
@@ -261,6 +280,7 @@ fn failure(name: &str, message: impl Into<String>) -> ToolExecution {
         note_id: None,
         created_note_id: None,
         note_ids: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -288,6 +308,7 @@ fn success(
         note_id,
         created_note_id: created,
         note_ids,
+        images: Vec::new(),
     }
 }
 
@@ -307,6 +328,7 @@ fn failure_with_details(name: &str, message: impl Into<String>, details: Value) 
         note_id: None,
         created_note_id: None,
         note_ids: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -1071,6 +1093,262 @@ fn tool_search_notes(ctx: &ToolContext, snapshot: &VaultSnapshot, args: &Value) 
     )
 }
 
+fn target_file_name(target: &str) -> &str {
+    target.rsplit(['/', '\\']).next().unwrap_or(target)
+}
+
+fn strip_image_fragment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let trimmed = if let Some(rest) = trimmed.strip_prefix('<') {
+        rest.find('>').map(|end| &rest[..end]).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let cut = trimmed.find(['#', '?']).unwrap_or(trimmed.len());
+    trimmed[..cut].trim().to_string()
+}
+
+fn image_targets_in(text: &str) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let push = |value: String, targets: &mut Vec<String>| {
+        if !value.is_empty() && !targets.contains(&value) {
+            targets.push(value);
+        }
+    };
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            if i + 2 < bytes.len() && bytes[i + 2] == b'[' {
+                if let Some(close) = text[i + 3..].find("]]") {
+                    let inner = &text[i + 3..i + 3 + close];
+                    let name = inner
+                        .split('|')
+                        .next()
+                        .unwrap_or("")
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    let lower = name.to_ascii_lowercase();
+                    if [".png", ".jpg", ".jpeg", ".webp", ".gif"]
+                        .iter()
+                        .any(|ext| lower.ends_with(ext))
+                    {
+                        push(name.to_string(), &mut targets);
+                    }
+                    i = i + 3 + close + 2;
+                    continue;
+                }
+            }
+            if let Some(close_alt) = text[i + 2..].find(']') {
+                let after_alt = i + 2 + close_alt + 1;
+                if after_alt < bytes.len() && bytes[after_alt] == b'(' {
+                    let rest = &text[after_alt + 1..];
+                    let trimmed = rest.trim_start();
+                    let ws = rest.len() - trimmed.len();
+                    let (raw, consumed) = if let Some(stripped) = trimmed.strip_prefix('<') {
+                        match stripped.find('>') {
+                            Some(end) => (&stripped[..end], 1 + end + 1),
+                            None => (trimmed.split(')').next().unwrap_or(""), trimmed.len()),
+                        }
+                    } else {
+                        let end = trimmed
+                            .find(|ch: char| ch.is_whitespace() || ch == ')')
+                            .unwrap_or(trimmed.len());
+                        (&trimmed[..end], end)
+                    };
+                    push(strip_image_fragment(raw), &mut targets);
+                    i = after_alt + 1 + ws + consumed;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'<' {
+            let rest = &text[i..];
+            if rest.to_ascii_lowercase().starts_with("<img") {
+                if let Some(end) = rest.find('>') {
+                    let tag = &rest[..end];
+                    let lower = tag.to_ascii_lowercase();
+                    if let Some(pos) = lower.find("src=") {
+                        let after = tag[pos + 4..].trim_start();
+                        let quote = after.chars().next();
+                        let raw = if matches!(quote, Some('"') | Some('\'')) {
+                            let q = quote.unwrap();
+                            after[1..].split(q).next().unwrap_or("")
+                        } else {
+                            after
+                                .split(|ch: char| ch.is_whitespace() || ch == '>' || ch == '/')
+                                .next()
+                                .unwrap_or("")
+                        };
+                        push(strip_image_fragment(raw), &mut targets);
+                    }
+                    i += end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn valid_inline_image_data_url(data_url: &str) -> bool {
+    let Some(rest) = data_url.strip_prefix("data:") else {
+        return false;
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return false;
+    };
+    let mut pieces = meta.split(';');
+    let mime = pieces.next().unwrap_or("").to_ascii_lowercase();
+    if !matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+    ) {
+        return false;
+    }
+    if !pieces.any(|piece| piece.eq_ignore_ascii_case("base64")) {
+        return false;
+    }
+    !payload.is_empty()
+        && data_url.len() <= 4_000_000
+        && payload
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '\r' | '\n'))
+}
+
+fn image_ref_list(targets: &[String]) -> Vec<Value> {
+    targets
+        .iter()
+        .enumerate()
+        .map(|(index, href)| {
+            json!({
+                "index": index + 1,
+                "href": href,
+                "filename": target_file_name(href),
+            })
+        })
+        .collect()
+}
+
+fn tool_view_note_image(
+    ctx: &ToolContext,
+    snapshot: &VaultSnapshot,
+    args: &Value,
+    include_images: bool,
+) -> ToolExecution {
+    let name = "view_note_image";
+    let resolved = match resolve_note(ctx, snapshot, args) {
+        Ok(value) => value,
+        Err(error) => return failure(name, error),
+    };
+    let note = &snapshot.notes[resolved.index];
+    let markdown = note.markdown.clone();
+    let title = note.title.clone();
+    let display = display_title(&title).to_string();
+    let targets = image_targets_in(&markdown);
+    if targets.is_empty() {
+        return failure_with_details(
+            name,
+            format!("笔记《{display}》中没有图片引用"),
+            json!({ "id": resolved.id, "title": title, "images": [] }),
+        );
+    }
+    let href_arg = ["href", "image", "src", "target", "filename", "name"]
+        .iter()
+        .find_map(|key| arg_str(args, key))
+        .map(|value| strip_image_fragment(&value))
+        .filter(|value| !value.is_empty());
+    let index_arg = arg_i64(args, "index")
+        .or_else(|| arg_i64(args, "image_index"))
+        .or_else(|| arg_i64(args, "which"));
+    let target = if let Some(href) = href_arg {
+        targets
+            .iter()
+            .find(|item| {
+                item.eq_ignore_ascii_case(&href)
+                    || target_file_name(item).eq_ignore_ascii_case(target_file_name(&href))
+            })
+            .cloned()
+            .unwrap_or(href)
+    } else if let Some(index) = index_arg {
+        if index < 1 || index as usize > targets.len() {
+            return failure_with_details(
+                name,
+                format!("index={index} 超出范围（这篇笔记共有 {} 张图片）", targets.len()),
+                json!({ "id": resolved.id, "title": title, "images": image_ref_list(&targets) }),
+            );
+        }
+        targets[(index - 1) as usize].clone()
+    } else if targets.len() == 1 {
+        targets[0].clone()
+    } else {
+        return failure_with_details(
+            name,
+            format!(
+                "这篇笔记有 {} 张图片，请用 href 或 index（1 到 {}）指定要查看哪一张",
+                targets.len(),
+                targets.len()
+            ),
+            json!({ "id": resolved.id, "title": title, "images": image_ref_list(&targets) }),
+        );
+    };
+    if target.starts_with("data:image/") {
+        if !include_images {
+            return failure_with_details(
+                name,
+                "当前模型标记为不支持图片（supports_images=false），未附带图片内容",
+                json!({ "id": resolved.id, "title": title, "images": image_ref_list(&targets) }),
+            );
+        }
+        if !valid_inline_image_data_url(&target) {
+            return failure_with_details(
+                name,
+                "内联图片数据无效或过大",
+                json!({ "id": resolved.id, "title": title, "images": image_ref_list(&targets) }),
+            );
+        }
+        let payload = json!({
+            "ok": true,
+            "id": resolved.id,
+            "title": title,
+            "href": target,
+            "attached": true,
+            "image_count": targets.len(),
+            "images": image_ref_list(&targets),
+            "hint": "图片内容已作为下一条用户消息的图片附件提供给你；请直接查看图片内容并回答，不要声称看不到图片。",
+        });
+        let mut execution = success(
+            payload,
+            format!("查看笔记《{display}》图片"),
+            false,
+            Some(resolved.id),
+            None,
+        );
+        execution.images.push(target);
+        return execution;
+    }
+    let reason = "当前为浏览器/服务端模式，无法读取本机笔记库的附件图片（附件保存在你的桌面端 Z-Notes 中）；只能看到 Markdown 图片引用，请在桌面端查看图片内容或如实告知用户。";
+    let mut execution = failure_with_details(
+        name,
+        reason,
+        json!({
+            "id": resolved.id,
+            "title": title,
+            "href": target,
+            "filename": target_file_name(&target),
+            "attached": false,
+            "image_count": targets.len(),
+            "images": image_ref_list(&targets),
+            "reason": reason,
+        }),
+    );
+    execution.note_id = Some(resolved.id);
+    execution
+}
+
 fn tool_read_note(ctx: &ToolContext, snapshot: &VaultSnapshot, args: &Value) -> ToolExecution {
     let resolved = match resolve_note(ctx, snapshot, args) {
         Ok(value) => value,
@@ -1175,6 +1453,15 @@ fn tool_read_note(ctx: &ToolContext, snapshot: &VaultSnapshot, args: &Value) -> 
         payload["next_offset"] = json!(next_offset);
         payload["hint"] = json!(format!(
             "仅显示第 {offset}–{end_line} 行（共 {total_lines} 行）。继续读取请用 offset={next_offset}；定位内容可用 search_note 或 get_note_outline；局部修改请用 edit_note（old_string/new_string），不要用 update_note 整篇覆盖未读内容。"
+        ));
+    }
+    let range_text = lines[start_index..end_index].join("\n");
+    let image_targets = image_targets_in(&range_text);
+    if !image_targets.is_empty() {
+        payload["images"] = json!(image_ref_list(&image_targets));
+        payload["image_hint"] = json!(format!(
+            "读取范围内有 {} 个图片引用（见 images）。read_note 只返回 Markdown 图片引用文本，不包含图片画面；需要查看图片内容时请调用 view_note_image（note_id 或 uid + href 或 index，index 从 1 开始）。注意：浏览器/服务端模式无法读取桌面端本机附件图片。",
+            image_targets.len()
         ));
     }
     let range_label = if offset == end_line {
@@ -1937,6 +2224,18 @@ fn tool_edit_note(
 /// [`ToolExecution`] whose `content` is a JSON error object the model can
 /// recover from; this function never panics on model output.
 pub fn execute_tool(ctx: &ToolContext, name: &str, arguments: &str) -> ToolExecution {
+    execute_tool_with_options(ctx, name, arguments, true)
+}
+
+/// Like [`execute_tool`], with `include_images` controlling whether
+/// `view_note_image` may return inline image data URLs (false when the
+/// configured model is marked as not supporting images).
+pub fn execute_tool_with_options(
+    ctx: &ToolContext,
+    name: &str,
+    arguments: &str,
+    include_images: bool,
+) -> ToolExecution {
     let args: Value = if arguments.trim().is_empty() {
         json!({})
     } else {
@@ -1963,6 +2262,9 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, arguments: &str) -> ToolExecu
         "read_note" => {
             with_snapshot_read(ctx, name, |snapshot| tool_read_note(ctx, snapshot, &args))
         }
+        "view_note_image" => with_snapshot_read(ctx, name, |snapshot| {
+            tool_view_note_image(ctx, snapshot, &args, include_images)
+        }),
         "create_note" => with_snapshot_mutation(ctx, name, |snapshot| {
             tool_create_note(ctx, snapshot, &args)
         }),

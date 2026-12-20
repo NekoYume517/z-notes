@@ -320,6 +320,13 @@ export const ICONS = {
   'table-center-bottom': { paths: ['M4 4h16v16H4Z', 'M9 13h6M10 16.5h4'] },
   'table-right-bottom': { paths: ['M4 4h16v16H4Z', 'M11 13h6M12 16.5h5'] },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
+  // Account footer in the functional rail: a person outline and a sign-out arrow.
+  user: {
+    paths: ['M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z', 'M4 20a8 8 0 0 1 16 0'],
+  },
+  logout: {
+    paths: ['M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4', 'M16 17l5-5-5-5', 'M21 12H9'],
+  },
   // AI assistant: a four-point sparkle plus a small companion star.
   ai: {
     paths: [

@@ -23,6 +23,8 @@ interface Props {
   onready?: () => void;
   /** The room's live presence list (TTL-pruned by the room itself). */
   onpresence?: (people: Array<{ id: number; name: string; color: string }>) => void;
+  /** Maps Markdown `assets/<name>` references to the share attachment route. */
+  resolveAssetUrl?: (href: string | null | undefined) => string | null;
 }
 
 /**
@@ -33,7 +35,7 @@ interface Props {
  * must never be part of the first-paint bundle.
  */
 const ShareEditorSurface = forwardRef<ShareEditorApi, Props>(function ShareEditorSurface(
-  { initialMarkdown, onLocalChange, presenceRoom, onready, onpresence },
+  { initialMarkdown, onLocalChange, presenceRoom, onready, onpresence, resolveAssetUrl },
   ref,
 ) {
   const inner = useRef<EditorHandle>(null);
@@ -65,6 +67,7 @@ const ShareEditorSurface = forwardRef<ShareEditorApi, Props>(function ShareEdito
       onchange={(doc) => onLocalChange(editorDocToMarkdown(doc).markdown)}
       collab={presenceRoom ?? null}
       onpresence={onpresence}
+      resolveAssetUrl={resolveAssetUrl}
     />
   );
 });

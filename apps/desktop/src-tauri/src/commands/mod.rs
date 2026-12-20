@@ -6,6 +6,7 @@
 //! `message`.
 
 pub mod ai;
+pub mod attachment_sync;
 pub mod attachments;
 pub mod capture;
 pub mod collab;
@@ -20,6 +21,7 @@ pub mod notes;
 pub mod ocr;
 pub mod ping;
 pub mod search;
+pub mod storage;
 pub mod sync;
 pub mod tags;
 pub mod temp_share;

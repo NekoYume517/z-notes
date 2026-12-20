@@ -258,6 +258,40 @@ describe('table resizing in the mounted editor', () => {
   });
 });
 
+describe('table selection drags in the mounted editor', () => {
+  it('marks the document as selecting on a cell press and clears it on release', async () => {
+    const doc = editorSchema.nodes.doc.create(null, [table({ colWidths: [120, 200] })]);
+    const h = mountEditor(doc);
+    await tick();
+    flushSync();
+    const cell = h.surface.querySelector<HTMLElement>('table td')!;
+    const handle = h.surface.querySelector<HTMLElement>('.znote-col-handle')!;
+    try {
+      flushSync(() => {
+        cell.dispatchEvent(pointer('pointerdown', { clientX: 20, clientY: 20 }));
+      });
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(true);
+      // A handle press during a drag is not a resize: the guard class is still
+      // what disables the strips' hit-testing.
+      flushSync(() => {
+        window.dispatchEvent(pointer('pointerup', { clientX: 20, clientY: 20 }));
+      });
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(false);
+
+      // Pressing a handle itself never sets the guard class.
+      flushSync(() => {
+        handle.dispatchEvent(pointer('pointerdown', { clientX: 100, clientY: 20 }));
+      });
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(false);
+      flushSync(() => {
+        window.dispatchEvent(pointer('pointerup', { clientX: 100, clientY: 20 }));
+      });
+    } finally {
+      document.body.classList.remove('znote-table-selecting');
+    }
+  });
+});
+
 describe('table scrollbar pointer handling in the mounted editor', () => {
   function mockTableScroller(h: Harness): HTMLElement {
     const scroll = h.surface.querySelector<HTMLElement>('.znote-table-scroll')!;

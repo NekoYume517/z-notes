@@ -16,6 +16,7 @@ import type {
   DeviceDto_Serialize,
   RevokeAllDto,
   RevokeDeviceDto,
+  StorageUsageDto,
 } from '../../ipc/bindings';
 
 type Envelope<T> = { status: 'ok'; data: T } | { status: 'error'; error: AppError };
@@ -36,6 +37,12 @@ export interface SettingsApi {
   revokeDevice(deviceId: string): Promise<RevokeDeviceDto>;
   revokeAllDevices(): Promise<RevokeAllDto>;
   attachmentUsage(dbPath: string): Promise<AttachmentUsageDto>;
+  /**
+   * Aggregate storage usage for the settings "存储" page (path, totals,
+   * by-type and by-folder breakdowns). Optional so older fakes keep compiling;
+   * the storage section falls back to `attachmentUsage` when it is absent.
+   */
+  storageUsage?(dbPath: string): Promise<StorageUsageDto>;
   appInfo(): Promise<AppInfoDto_Serialize>;
   /**
    * Open `path` in the OS file manager. Reuses the app's vault-checked
@@ -81,6 +88,7 @@ export function createSettingsApi(bindings = commands): SettingsApi {
     revokeDevice: async (deviceId) => unwrap(await bindings.revokeDevice(deviceId)),
     revokeAllDevices: async () => unwrap(await bindings.revokeAllDevices()),
     attachmentUsage: async (dbPath) => unwrap(await bindings.attachmentUsage(dbPath)),
+    storageUsage: async (dbPath) => unwrap(await bindings.storageUsage(dbPath)),
     appInfo: () => bindings.appInfo(),
     openVaultFolder: async (path) => {
       unwrap(await bindings.openExternal(path));

@@ -277,6 +277,11 @@ html[data-theme='light'] {
   --callout-default-bg: #ededed;
   --callout-default-border: #e2e2e2;
   --callout-default-icon: #535353;
+  /* Storage usage charts (light): four distinguishable hues on white. */
+  --storage-chart-text: #2563eb;
+  --storage-chart-image: #0f766e;
+  --storage-chart-video: #b45309;
+  --storage-chart-file: #7c3aed;
 }
 
 html[data-theme='dark'] {
@@ -360,6 +365,11 @@ html[data-theme='dark'] {
   --callout-default-bg: #2b2b2b;
   --callout-default-border: #343434;
   --callout-default-icon: #bbbbbb;
+  /* Storage usage charts (dark): lighter, desaturated variants on #1e1e1e. */
+  --storage-chart-text: #79c0ff;
+  --storage-chart-image: #56d4dd;
+  --storage-chart-video: #ffa657;
+  --storage-chart-file: #d2a8ff;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1127,6 +1127,417 @@
   line-height: 1.7;
 }
 
+
+/* ---- Image attachments, context ring and lightbox ---- */
+
+.ai-panel.dragging .ai-composer-box {
+  border-color: var(--color-accent);
+  border-style: dashed;
+  background: var(--color-accent-soft);
+}
+
+.ai-composer-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 4px 4px;
+}
+
+.ai-pending-image {
+  position: relative;
+  width: 54px;
+  height: 54px;
+  flex: none;
+}
+
+.ai-pending-image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-muted);
+}
+
+.ai-pending-image-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: grid;
+  width: 18px;
+  height: 18px;
+  place-items: center;
+  padding: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 50%;
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--shadow-xs);
+  cursor: pointer;
+}
+
+.ai-pending-image-remove:hover {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.ai-composer-notice {
+  margin: 0;
+  padding: 0 4px 2px;
+  color: var(--color-danger);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ai-composer-notice.warning {
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.ai-composer-attach {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  padding: 0;
+  border: var(--border-width) solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.ai-composer-attach:hover:not(:disabled) {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.ai-composer-attach:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ai-image-input {
+  display: none;
+}
+
+.ai-context-ring {
+  display: inline-grid;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  color: var(--color-accent);
+}
+
+.ai-context-ring svg {
+  display: block;
+}
+
+.ai-context-ring-track {
+  stroke: var(--color-border);
+}
+
+.ai-context-ring-fill {
+  stroke: currentColor;
+  transition: stroke-dasharray var(--duration-base) var(--ease-standard);
+}
+
+.ai-context-ring.normal {
+  color: var(--color-accent);
+}
+
+.ai-context-ring.warning {
+  color: var(--callout-warning-icon);
+}
+
+.ai-context-ring.danger {
+  color: var(--color-danger);
+}
+
+.ai-context-ring.unknown {
+  color: var(--color-text-subtle);
+}
+
+.ai-user-images {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 86%;
+}
+
+.ai-user-image {
+  display: block;
+  padding: 0;
+  overflow: hidden;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-muted);
+  cursor: zoom-in;
+}
+
+.ai-user-image img {
+  display: block;
+  max-width: 160px;
+  max-height: 120px;
+  object-fit: cover;
+}
+
+.ai-image-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--color-text) 78%, transparent);
+}
+
+.ai-image-lightbox img {
+  display: block;
+  max-width: min(100%, 1100px);
+  max-height: 100%;
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  background: var(--color-surface);
+}
+
+.ai-image-lightbox-close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  padding: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 50%;
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+
+/* ---- Tool groups / expandable tool details ---- */
+
+.ai-tool-group {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--color-border);
+}
+
+.ai-tool-group-head {
+  color: var(--color-text-subtle);
+  font-size: 10.5px;
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.02em;
+}
+
+.ai-tool-toggle {
+  display: grid;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-left: 2px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-subtle);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.ai-tool-toggle:hover {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.ai-tool-details {
+  display: grid;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: var(--border-width) solid var(--color-border);
+}
+
+.ai-tool-detail-row {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ai-tool-detail-label {
+  color: var(--color-text-subtle);
+  font-size: 10.5px;
+  font-weight: var(--weight-medium);
+}
+
+.ai-tool-detail-value {
+  margin: 0;
+  max-height: 180px;
+  overflow: auto;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ai-tool-detail-value.empty {
+  color: var(--color-text-subtle);
+  font-family: var(--font-sans);
+}
+
+/* ---- Auto-compaction card + progress ---- */
+
+.ai-message.compaction-message {
+  display: block;
+}
+
+.ai-compaction-card {
+  min-width: 0;
+  overflow: hidden;
+  border: var(--border-width) dashed var(--color-border);
+  border-radius: 12px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+}
+
+.ai-compaction-card.fallback {
+  border-color: color-mix(in srgb, var(--callout-warning-icon) 45%, var(--color-border));
+}
+
+.ai-compaction-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ai-compaction-head:hover {
+  background: var(--color-surface);
+}
+
+.ai-compaction-icon {
+  display: grid;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 7px;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+}
+
+.ai-compaction-titles {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 1px;
+  min-width: 0;
+}
+
+.ai-compaction-title {
+  color: var(--color-text);
+  font-size: 11.5px;
+  font-weight: var(--weight-semibold);
+  line-height: 1.4;
+}
+
+.ai-compaction-meta {
+  overflow: hidden;
+  color: var(--color-text-subtle);
+  font-size: 10.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-compaction-chevron {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--color-text-subtle);
+}
+
+.ai-compaction-body {
+  padding: 0 10px 10px 40px;
+  border-top: var(--border-width) dashed var(--color-border);
+}
+
+.ai-compaction-text,
+.ai-compaction-error {
+  margin: 8px 0 0;
+  color: var(--color-text);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ai-compaction-error {
+  color: var(--color-text-muted);
+}
+
+.ai-compaction-progress {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 4px;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.ai-compaction-progress .ai-tool-spinner {
+  flex: none;
+  color: var(--color-accent);
+}
+
+.ai-compaction-progress span:nth-child(2) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ai-compaction-progress button {
+  flex: none;
+  padding: 2px 8px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 7px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ai-compaction-progress button:hover {
+  background: var(--color-surface-muted);
+}
+
 @media (max-width: 420px) {
   .ai-message-body {
     padding-left: 0;
@@ -1173,7 +1584,10 @@
   .ai-suggestions button,
   .ai-code-copy,
   .ai-send-button,
-  .ai-composer-box {
+  .ai-composer-box,
+  .ai-composer-attach,
+  .ai-context-ring-fill,
+  .ai-tool-toggle {
     transition: none;
   }
   .ai-tool-spinner,

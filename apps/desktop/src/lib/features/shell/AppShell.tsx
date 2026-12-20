@@ -109,6 +109,8 @@ import type { CollabRoomConfig } from '../collab/collabSession';
 // Account-wide note-location presence: tells other devices of this account
 // which note this device's editor is showing (explorer presence markers).
 import { NotePresenceSession, type NotePresencePeer } from '../collab/notePresence';
+import { fetchAttachmentServerInfo } from '../sync/attachmentAccess';
+import { createAccountAssetResolver, type AttachmentServerInfo } from '../sync/attachmentUrl';
 // N63: rebuild the block tree (parent_block_id + sort) before spelling the
 // blocks as Markdown. The previous flat join emitted every top-level block
 // first and pushed all children to the end of the note.
@@ -117,8 +119,9 @@ import { classifyDoc, measureDoc, type DocSize, type LargeDocLevel } from '../ed
 // N71: settings page (account, devices, storage, editing, about) and the
 // persisted editor timings it controls.
 import SettingsPage from '../settings/SettingsPage';
+import { settingsApi } from '../settings/devicesApi';
 import LoginGate from '../onboarding/LoginGate';
-import { readLoginGateOffline, shouldShowLoginGate } from '../onboarding/loginGateState';
+import { clearLoginGateOffline, readLoginGateOffline, shouldShowLoginGate } from '../onboarding/loginGateState';
 import { SettingsStore } from '../../stores/settings';
 import { readStoredTheme, setTheme, type ThemePreference } from '../../design/theme';
 import {
@@ -146,6 +149,14 @@ import {
   type OutlineItem,
   type SyncDocUpdatePayload,
 } from './workspaceModel';
+
+/** True inside the Tauri desktop window (the first-launch gate is desktop-only). */
+function isTauriDesktop(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ !== undefined
+  );
+}
 
 function createWorkspace(shellId: string, publish: () => void) {
   const layout = new LayoutStore();
@@ -392,12 +403,17 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (generation !== initGeneration) return;
       await loadTempShares(info.db_path);
       if (generation !== initGeneration) return;
+      // Browser build: learn the server origin/token before any note mounts so
+      // images and attachment cards resolve against the server from frame one.
+      await refreshWebAttachmentAccess();
+      if (generation !== initGeneration) return;
       initState = 'ready';
       publish();
       // Pull synced preferences (or seed the file from local settings on a
       // vault that never saved them) before account/sync work starts.
       void syncPreferencesFromBackend();
       await accountSync.signedIn();
+      await refreshRailAccount();
       // Reconnect the live whole-vault channel when this account already
       // completed its first sync on this machine.
       void startVaultLiveForAccount();
@@ -436,6 +452,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   function closeLoginGate(): void {
     loginGateOpen = false;
     publish();
+    void refreshRailAccount();
   }
 
   function reportLoadError(message: string): void {
@@ -2095,6 +2112,9 @@ function createWorkspace(shellId: string, publish: () => void) {
   let vaultLiveStatus: VaultLiveStatusDto | null = null;
   /** Server address of the signed-in account (whole-vault share fallback). */
   let accountServerUrl = '';
+  /** Browser build only: server origin + token used to resolve `assets/` URLs. */
+  let webAttachmentAccess: AttachmentServerInfo | null = null;
+  let webAttachmentRefresh: Promise<void> | null = null;
   /** True once whole-vault sync is the account's active channel (first sync done). */
   let wholeVaultSyncReady = false;
   let collabIdentity: {
@@ -2108,6 +2128,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     accountRevision = 0;
   /** True while the first-launch login gate covers the workspace. */
   let loginGateOpen = false;
+  /** Signed-in account summary shown at the foot of the functional rail. */
+  let railAccount: { signedIn: boolean; email: string } = { signedIn: false, email: '' };
+  let railLoggingOut = false;
   let collaborators: Array<{ id: number; name: string; color: string }> = [];
   function samePeople(
     a: Array<{ id: number; name: string; color: string }>,
@@ -2133,7 +2156,10 @@ function createWorkspace(shellId: string, publish: () => void) {
     (identity, error) => {
       collabIdentity = identity;
       accountSyncError = error;
-      if (error === '登录已失效，请重新登录') accountRevision += 1;
+      if (error === '登录已失效，请重新登录') {
+        accountRevision += 1;
+        void refreshRailAccount();
+      }
       publish();
     },
     syncApi,
@@ -2146,6 +2172,41 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   async function refreshCollabIdentity(): Promise<void> {
     await accountSync.refresh();
+  }
+
+  /**
+   * Browser build: refresh the server coordinates for attachment URLs. On the
+   * desktop `fetchAttachmentServerInfo` returns null immediately (local
+   * `asset:` URLs are used), so this is a no-op there.
+   */
+  async function refreshWebAttachmentAccess(): Promise<void> {
+    if (webAttachmentRefresh) return webAttachmentRefresh;
+    const task = (async () => {
+      const next = await fetchAttachmentServerInfo();
+      const changed =
+        (next?.baseUrl ?? '') !== (webAttachmentAccess?.baseUrl ?? '') ||
+        (next?.token ?? '') !== (webAttachmentAccess?.token ?? '');
+      if (changed) {
+        webAttachmentAccess = next;
+        publish();
+      }
+    })().finally(() => {
+      if (webAttachmentRefresh === task) webAttachmentRefresh = null;
+    });
+    webAttachmentRefresh = task;
+    return task;
+  }
+
+  /**
+   * Stable resolver handed to the editor in the browser build. It reads the
+   * latest access info on every call (so a rotated token is picked up) and
+   * returns null until the info arrived — the bootstrap awaits it before the
+   * workspace becomes ready, so notes mount with a working resolver.
+   */
+  function resolveWebAssetUrl(href: string | null | undefined): string | null {
+    const access = webAttachmentAccess;
+    if (!access) return null;
+    return createAccountAssetResolver(access.baseUrl, access.token)(href);
   }
 
   /**
@@ -2228,9 +2289,24 @@ function createWorkspace(shellId: string, publish: () => void) {
     return (vaultLiveStatus?.server_url || accountServerUrl || collabIdentity?.server_url || '').trim();
   }
 
+  /** Read the local account snapshot for the rail footer row. */
+  async function refreshRailAccount(): Promise<void> {
+    try {
+      const info = await commands.accountInfo();
+      const signedIn = !!info?.signed_in;
+      const email = signedIn ? (info?.email ?? '').trim() : '';
+      if (signedIn === railAccount.signedIn && email === railAccount.email) return;
+      railAccount = { signedIn, email };
+      publish();
+    } catch {
+      /* no account info outside a Tauri webview */
+    }
+  }
+
   async function handleAccountChange(signedIn: boolean): Promise<void> {
     if (signedIn) {
       await accountSync.signedIn();
+      await refreshRailAccount();
       // The backend only connects once this account's first sync completed;
       // before that this is a no-op and the settings dialog drives the sync.
       void startVaultLiveForAccount();
@@ -2241,8 +2317,48 @@ function createWorkspace(shellId: string, publish: () => void) {
       wholeVaultSyncReady = false;
       accountServerUrl = '';
       collabIdentity = null;
+      webAttachmentAccess = null;
+      railAccount = { signedIn: false, email: '' };
       publish();
     }
+  }
+
+  /**
+   * Rail footer logout: same sign-out as "我的 → 退出登录" (stop sync + clear the
+   * local session), then re-open the full-screen login gate so the user can
+   * sign in again or explicitly continue offline. The offline choice at the
+   * gate is remembered and the rail row reads 离线使用 afterwards.
+   */
+  async function handleRailLogout(): Promise<void> {
+    if (railLoggingOut) return;
+    railLoggingOut = true;
+    try {
+      try {
+        await handleAccountChange(false);
+      } finally {
+        await settingsApi.logout();
+      }
+      railAccount = { signedIn: false, email: '' };
+      if (isTauriDesktop()) {
+        clearLoginGateOffline();
+        loginGateOpen = true;
+      }
+      publish();
+    } catch (error) {
+      showToast(`退出登录失败：${errorMessage(error)}`, 'error');
+    } finally {
+      railLoggingOut = false;
+    }
+  }
+
+  /** Offline rail entry: re-open the login gate (desktop) or account settings. */
+  function handleRailOpenAccount(): void {
+    if (isTauriDesktop()) {
+      loginGateOpen = true;
+      publish();
+      return;
+    }
+    void enterSettings('account');
   }
 
   /**
@@ -3294,12 +3410,14 @@ function createWorkspace(shellId: string, publish: () => void) {
     // "connect first" as the user connects/disconnects.
     void refreshShareAvailability();
     void refreshCollabIdentity();
+    void refreshWebAttachmentAccess();
     // Keep the collaboration token fresh across a long editing session: the
     // bridge renews the access token once it is inside its lead time, so this
     // only costs a file read most of the time. Checking well inside the leeway
     // is what keeps a live socket off an already-expired token.
     collabIdentityTimer = setInterval(() => {
       void refreshCollabIdentity();
+      void refreshWebAttachmentAccess();
     }, COLLAB_IDENTITY_CHECK_MS);
     void listen<SyncStatusDto>('sync:status', (event) => {
       handleSyncStatus(event.payload);
@@ -3556,6 +3674,9 @@ function createWorkspace(shellId: string, publish: () => void) {
       currentDoc !== null && openedDoc !== null && currentDoc === openedDoc ? openedMarkdown : undefined;
     const heading = TAB_LABELS[activeTab];
     const people = editorRef?.onlinePeople();
+    // Browser build: resolve Markdown `assets/<name>` references against the
+    // server attachment endpoint; the desktop keeps its local vault resolver.
+    const resolveAssetUrl = webAttachmentAccess ? resolveWebAssetUrl : undefined;
     const sourceMode =
       activeNote && currentDoc ? (
         SourceModeComponent ? (
@@ -3654,6 +3775,10 @@ function createWorkspace(shellId: string, publish: () => void) {
               ontoggle={handleRailToggle}
               railwidth={railWidth}
               dragging={railDragging}
+              accountsignedin={railAccount.signedIn}
+              accountname={railAccount.email}
+              onlogout={() => void handleRailLogout()}
+              onopenaccount={handleRailOpenAccount}
             />
             {railExpanded && (
               <Splitter
@@ -3791,6 +3916,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                     noteDir={noteDir}
                     attachmentSizes={attachmentSizes}
                     noteDirReady={noteDirReady}
+                    resolveAssetUrl={resolveAssetUrl}
                     editorSessionKey={editorSessionKey}
                     editorKey={editorKey}
                     sourceView={sourceView}

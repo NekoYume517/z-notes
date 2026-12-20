@@ -377,6 +377,33 @@ pub(crate) fn http_request(
     bearer: Option<&str>,
     json_body: Option<&serde_json::Value>,
 ) -> Result<HttpResponse, String> {
+    let body = json_body
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    http_request_raw(
+        endpoint,
+        method,
+        path,
+        bearer,
+        body.as_deref().map(|bytes| ("application/json", bytes)),
+        Some("application/json"),
+    )
+}
+
+/// Send one HTTP/1.1 request with an optional raw (non-JSON) body.
+///
+/// `body` is `(content_type, bytes)`; `accept` overrides the default
+/// `Accept: application/json` header. Attachment uploads send raw bytes with
+/// their MIME type and still read a JSON reply.
+pub(crate) fn http_request_raw(
+    endpoint: &ServerEndpoint,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<(&str, &[u8])>,
+    accept: Option<&str>,
+) -> Result<HttpResponse, String> {
     ensure_plain_transport(endpoint).map_err(|error| error.message)?;
     let address = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
@@ -392,28 +419,25 @@ pub(crate) fn http_request(
         .set_write_timeout(Some(HTTP_TIMEOUT))
         .map_err(|error| error.to_string())?;
 
-    let body = json_body
-        .map(serde_json::to_vec)
-        .transpose()
-        .map_err(|error| error.to_string())?;
+    let accept = accept.unwrap_or("application/json");
     let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: {accept}\r\n",
         endpoint.authority()
     );
     if let Some(token) = bearer {
         request.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
-    if let Some(body) = &body {
-        request.push_str("Content-Type: application/json\r\n");
-        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    if let Some((content_type, bytes)) = body {
+        request.push_str(&format!("Content-Type: {content_type}\r\n"));
+        request.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
     }
     request.push_str("\r\n");
     stream
         .write_all(request.as_bytes())
         .map_err(|error| format!("发送请求失败：{error}"))?;
-    if let Some(body) = body {
+    if let Some((_, bytes)) = body {
         stream
-            .write_all(&body)
+            .write_all(bytes)
             .map_err(|error| format!("发送请求失败：{error}"))?;
     }
 

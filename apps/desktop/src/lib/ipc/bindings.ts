@@ -347,6 +347,15 @@ export const commands = {
 	/** Aggregate attachment bytes/counts overall, by kind, and by top notes. */
 	attachmentUsage: (dbPath: string, options?: InvokeOptions) => typedError<AttachmentUsageDto, AppError_Serialize>(__TAURI_INVOKE("attachment_usage", { dbPath }, options)),
 	/**
+	 * Aggregate storage usage by display type and root-level folder.
+	 * 
+	 * The settings "存储" page renders the returned breakdown as a path card,
+	 * summary tiles and charts. Errors opening the database use the shared
+	 * `IO` / `INTERNAL` mapping; an empty vault returns zeroed totals and empty
+	 * folder rows rather than failing.
+	 */
+	storageUsage: (dbPath: string, options?: InvokeOptions) => typedError<StorageUsageDto, AppError_Serialize>(__TAURI_INVOKE("storage_usage", { dbPath }, options)),
+	/**
 	 * Save a note body, rejecting the write if the note changed since `expected_mtime`.
 	 * 
 	 * `expected_mtime` is the note's `updated_at` stamp from when it was opened
@@ -595,6 +604,11 @@ export const commands = {
 	 * usage and completion arrive on `ai:event`.
 	 */
 	aiChat: (request: AiChatRequestDto_Deserialize, options?: InvokeOptions) => typedError<AiChatStartedDto, AppError_Serialize>(__TAURI_INVOKE("ai_chat", { request }, options)),
+	/**
+	 * Summarise an old slice of the conversation with a single non-tool model
+	 * call (used by the AI panel's automatic context compaction).
+	 */
+	aiSummarize: (request: AiSummarizeRequestDto_Deserialize, options?: InvokeOptions) => typedError<AiSummarizeResultDto, AppError_Serialize>(__TAURI_INVOKE("ai_summarize", { request }, options)),
 	/** Ask a running chat turn to stop at the next safe point. */
 	aiCancel: (requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("ai_cancel", { requestId }, options),
 	/** Aggregated AI usage for the last `days` UTC days. */
@@ -763,10 +777,26 @@ export type AccountInfoDto_Serialize = {
 	platform: string,
 };
 
+/**  One image attached to a chat message (base64 data URL). */
+export type AiChatImageDto = {
+	data_url: string,
+};
+
 /**  One conversation turn from the frontend. */
-export type AiChatMessageDto = {
+export type AiChatMessageDto = AiChatMessageDto_Serialize | AiChatMessageDto_Deserialize;
+
+/**  One conversation turn from the frontend. */
+export type AiChatMessageDto_Deserialize = {
 	role: string,
 	content: string,
+	images?: AiChatImageDto[],
+};
+
+/**  One conversation turn from the frontend. */
+export type AiChatMessageDto_Serialize = {
+	role: string,
+	content: string,
+	images: AiChatImageDto[],
 };
 
 /**  Current-note context supplied by the editor. */
@@ -793,7 +823,7 @@ export type AiChatRequestDto = AiChatRequestDto_Serialize | AiChatRequestDto_Des
 export type AiChatRequestDto_Deserialize = {
 	request_id: string,
 	session_id: string,
-	messages: AiChatMessageDto[],
+	messages: AiChatMessageDto_Deserialize[],
 	note_context?: AiChatNoteContextDto_Deserialize | null,
 };
 
@@ -801,7 +831,7 @@ export type AiChatRequestDto_Deserialize = {
 export type AiChatRequestDto_Serialize = {
 	request_id: string,
 	session_id: string,
-	messages: AiChatMessageDto[],
+	messages: AiChatMessageDto_Serialize[],
 	note_context: AiChatNoteContextDto_Serialize | null,
 };
 
@@ -985,6 +1015,28 @@ export type AiModelsRequestDto_Serialize = {
 	provider: string | null,
 	base_url: string | null,
 	api_key: string | null,
+};
+
+/**  Request for a lightweight one-shot conversation summary (auto-compaction). */
+export type AiSummarizeRequestDto = AiSummarizeRequestDto_Serialize | AiSummarizeRequestDto_Deserialize;
+
+/**  Request for a lightweight one-shot conversation summary (auto-compaction). */
+export type AiSummarizeRequestDto_Deserialize = {
+	request_id: string,
+	text: string,
+	max_chars?: number | null,
+};
+
+/**  Request for a lightweight one-shot conversation summary (auto-compaction). */
+export type AiSummarizeRequestDto_Serialize = {
+	request_id: string,
+	text: string,
+	max_chars: number | null,
+};
+
+/**  Result of one conversation summary call. */
+export type AiSummarizeResultDto = {
+	summary: string,
 };
 
 /**  Result of one Rust note tool invocation (`ai_note_tool`). */
@@ -2460,6 +2512,67 @@ export type SetNoteTypeResultDto_Serialize = {
 	warnings: SwitchWarningDto[],
 	/**  The note after the switch, with its migrated blocks. */
 	note: NoteDto_Serialize,
+};
+
+/**
+ *  Detailed five-kind attachment breakdown (`image` / `pdf` / `audio` /
+ *  `video` / `file`); only kinds with at least one row are present.
+ */
+export type StorageAttachmentKindUsageDto = {
+	kind: string,
+	bytes: number | null,
+	count: number,
+};
+
+/**  Usage for one root-level folder (its subtree rolled up). */
+export type StorageFolderUsageDto = {
+	title: string,
+	bytes: number | null,
+	note_count: number,
+	attachment_count: number,
+	bytes_by_type: StorageTypeUsageDto[],
+};
+
+/**
+ *  Bytes and item count for one display bucket (`text` / `image` / `video` /
+ *  `file`).
+ */
+export type StorageTypeUsageDto = {
+	/**  `text` | `image` | `video` | `file`. */
+	kind: string,
+	/**  `f64` keeps specta from exporting a BigInt-style `u64`. */
+	bytes: number | null,
+	/**  Notes for `text`; attachment rows for the attachment buckets. */
+	count: number,
+};
+
+/**  Complete storage breakdown for one vault database. */
+export type StorageUsageDto = {
+	/**  Vault root directory, with Windows' verbatim `\\?\` prefix stripped. */
+	vault_path: string,
+	/**  `note_bytes + attachment_bytes`. */
+	total_bytes: number | null,
+	/**  Note text bytes (title + block content). */
+	note_bytes: number | null,
+	/**  Unique attachment payload bytes. */
+	attachment_bytes: number | null,
+	/**  On-disk size of the index database (main file + WAL, when present). */
+	db_bytes: number | null,
+	/**  Number of notes (including the recycle bin). */
+	note_count: number,
+	/**  Number of attachment references (rows). */
+	attachment_count: number,
+	/**  Number of distinct attachment payloads. */
+	attachment_file_count: number,
+	/**  Fixed four-bucket breakdown, in `text`, `image`, `video`, `file` order. */
+	by_type: StorageTypeUsageDto[],
+	/**
+	 *  Root-level folder roll-up, largest first; plus `回收站` / `其他` /
+	 *  `根目录笔记` buckets when they carry anything.
+	 */
+	by_folder: StorageFolderUsageDto[],
+	/**  Detailed attachment kind breakdown. */
+	attachment_kinds: StorageAttachmentKindUsageDto[],
 };
 
 /**  One warning a lossy switch returns, so the UI can explain what changed. */

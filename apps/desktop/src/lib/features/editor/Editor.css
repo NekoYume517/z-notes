@@ -761,6 +761,16 @@
     cursor: row-resize;
   }
 
+  /* While a primary-button drag is selecting text, the empty handle strips
+     must not take part in hit-testing: otherwise Chromium resolves the
+     selection endpoint against the overlay instead of the cell text under
+     the pointer and expands the selection to the table's start/end. Direct
+     presses on a handle do not set the body class, so resizing still works. */
+  body.znote-table-selecting .znote-surface .znote-col-handle,
+  body.znote-table-selecting .znote-surface .znote-row-handle {
+    pointer-events: none;
+  }
+
   .znote-surface .znote-col-handle::after,
   .znote-surface .znote-row-handle::after {
     content: "";

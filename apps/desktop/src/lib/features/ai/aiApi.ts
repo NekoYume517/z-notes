@@ -23,6 +23,8 @@ import type {
   AiConfigUpdateDto_Serialize,
   AiModelsDto_Serialize,
   AiModelsRequestDto_Serialize,
+  AiSummarizeRequestDto_Serialize,
+  AiSummarizeResultDto,
   AiUsageSummaryDto,
   PreferencesDto_Serialize,
   PreferencesUpdateDto_Serialize,
@@ -74,6 +76,10 @@ export interface AiApi {
     request: AiChatRequestDto_Serialize,
     onEvent: (event: AiEventPayload) => void,
   ): Promise<{ cancel: () => Promise<void> }>;
+  /** One-shot non-tool summary used by automatic context compaction. */
+  summarize(request: AiSummarizeRequestDto_Serialize): Promise<AiSummarizeResultDto>;
+  /** Best-effort cancellation of a running chat or summary request. */
+  cancel(requestId: string): Promise<void>;
   usageSummary(days: number): Promise<AiUsageSummaryDto>;
 }
 
@@ -243,6 +249,16 @@ export function createAiApi(
           }
         },
       };
+    },
+    async summarize(request) {
+      return unwrap(await bindings.aiSummarize(request));
+    },
+    async cancel(requestId) {
+      try {
+        await bindings.aiCancel(requestId);
+      } catch {
+        /* best effort: the turn may already have finished */
+      }
     },
     async usageSummary(days) {
       return unwrap(await bindings.aiUsageSummary(days));

@@ -59,7 +59,7 @@ describe('settings entry in the shell', () => {
 describe('first-launch login gate in the shell', () => {
   it('decides the gate through the shared rules and renders it over the workspace', () => {
     expect(SHELL).toContain("import LoginGate from '../onboarding/LoginGate'");
-    expect(SHELL).toContain("import { readLoginGateOffline, shouldShowLoginGate } from '../onboarding/loginGateState'");
+    expect(SHELL).toContain("import { clearLoginGateOffline, readLoginGateOffline, shouldShowLoginGate } from '../onboarding/loginGateState'");
     expect(SHELL).toContain('void checkLoginGate(generation);');
     expect(SHELL).toContain('if (readLoginGateOffline()) {');
     expect(SHELL).toContain('loginGateOpen = shouldShowLoginGate(info, readLoginGateOffline());');
@@ -73,5 +73,48 @@ describe('first-launch login gate in the shell', () => {
   it('wires the 我的 export/import rows to the existing transfer flows', () => {
     expect(SHELL).toContain("onexportlibrary={() => void handleExportScope({ kind: 'library' })}");
     expect(SHELL).toContain("onimportlibrary={() => void handleImportInto(defaultImportParent())}");
+  });
+
+  it('shows the signed-in account in the rail footer and re-opens the gate after logout', () => {
+    expect(SHELL).toContain("import { settingsApi } from '../settings/devicesApi'");
+    const nav = SHELL.split('<WorkspaceNav')[1].split('/>')[0];
+    expect(nav).toContain('accountsignedin={railAccount.signedIn}');
+    expect(nav).toContain('accountname={railAccount.email}');
+    expect(nav).toContain('onlogout={() => void handleRailLogout()}');
+    expect(nav).toContain('onopenaccount={handleRailOpenAccount}');
+
+    // The rail reads the local account snapshot (email when signed in).
+    const refresh = SHELL.split('async function refreshRailAccount()')[1].split('\n  }')[0];
+    expect(refresh).toContain('await commands.accountInfo()');
+    expect(refresh).toContain('signedIn = !!info?.signed_in');
+    expect(refresh).toContain('railAccount = { signedIn, email }');
+    expect(refresh).toContain('publish();');
+    expect(SHELL).toContain('await refreshRailAccount();');
+    expect(SHELL).toContain('void refreshRailAccount();');
+
+    // Logout runs the same sign-out as 我的 → 退出登录 and forces the gate
+    // open even when a server address is remembered (no shouldShowLoginGate).
+    const logout = SHELL.split('async function handleRailLogout()')[1].split('\n  }')[0];
+    expect(logout).toContain('await handleAccountChange(false)');
+    expect(logout).toContain('await settingsApi.logout()');
+    expect(logout).toContain("railAccount = { signedIn: false, email: '' }");
+    expect(logout).toContain('if (isTauriDesktop()) {');
+    expect(logout).toContain('clearLoginGateOffline();');
+    expect(logout).toContain('loginGateOpen = true;');
+    expect(logout).not.toContain('shouldShowLoginGate');
+    expect(logout).toContain('showToast(`退出登录失败：${errorMessage(error)}`, \'error\')');
+
+    // The offline rail entry re-opens the gate on desktop (account settings on web).
+    const open = SHELL.split('function handleRailOpenAccount()')[1].split('\n  }')[0];
+    expect(open).toContain('if (isTauriDesktop()) {');
+    expect(open).toContain('loginGateOpen = true;');
+    expect(open).toContain("void enterSettings('account')");
+
+    // Signing back in (gate or settings) refreshes the account row.
+    const change = SHELL.split('async function handleAccountChange(')[1].split('\n  }')[0];
+    expect(change).toContain('await refreshRailAccount()');
+    expect(change).toContain("railAccount = { signedIn: false, email: '' }");
+    expect(SHELL).toContain('function isTauriDesktop(): boolean');
+    expect(SHELL).toContain('__TAURI_INTERNALS__');
   });
 });

@@ -1,10 +1,13 @@
 import {
   memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
   type KeyboardEvent,
 } from 'react';
 import Glyph from '../../design/Glyph';
@@ -15,8 +18,10 @@ import {
   applyAiEvent,
   chatHistoryFor,
   formatTurnUsage,
+  MAX_HISTORY_IMAGES,
   newAiId,
   withUserTurn,
+  type AiCompactionMeta,
   type AiConversation,
   type AiMessage,
   type AiPart,
@@ -32,6 +37,25 @@ import {
   type ConversationStorage,
 } from './aiConversations';
 import { isNearBottom, prefersReducedMotion, scrollMessagesToBottom } from './aiScroll';
+import {
+  AI_IMAGE_ACCEPT,
+  AI_MAX_IMAGES,
+  clipboardImageFiles,
+  droppedFiles,
+  droppedImageFiles,
+  prepareImageFile,
+  type AiImage,
+} from './aiImages';
+import { contextUsageFor, type AiContextUsage } from './aiContextUsage';
+import {
+  AI_AUTO_COMPACT_RATIO,
+  AI_COMPACTION_MAX_CHARS,
+  applyCompaction,
+  buildCompactionTranscript,
+  compactionFailureNotice,
+  planCompaction,
+  shouldAutoCompact,
+} from './aiCompaction';
 import {
   AI_FALLBACK_VIEWPORT_HEIGHT,
   AI_MESSAGE_GAP,
@@ -80,6 +104,7 @@ const TOOL_ICONS: Record<string, IconName> = {
   update_note: 'replace',
   edit_note: 'replace',
   replace_in_note: 'replace',
+  view_note_image: 'image',
   run_javascript: 'codeblock',
 };
 
@@ -122,6 +147,18 @@ function previewArguments(args: unknown): string {
   }
 }
 
+/** Pretty-printed tool arguments for the expandable details panel (capped). */
+function detailArguments(args: unknown): string {
+  if (args == null) return '';
+  try {
+    const text = JSON.stringify(args, null, 2);
+    if (typeof text !== 'string') return '';
+    return text.length > 1600 ? `${text.slice(0, 1600)}…` : text;
+  } catch {
+    return '';
+  }
+}
+
 const AiToolCard = memo(function AiToolCard({
   tool,
   partKey,
@@ -129,7 +166,9 @@ const AiToolCard = memo(function AiToolCard({
   tool: AiToolPart;
   partKey?: string;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const statusText = tool.status === 'running' ? '执行中…' : tool.status === 'done' ? '完成' : '失败';
+  const detailArgs = expanded ? detailArguments(tool.arguments) : '';
   return (
     <div
       className={`ai-tool-card ${tool.status}`}
@@ -137,6 +176,7 @@ const AiToolCard = memo(function AiToolCard({
       data-tool={tool.name}
       data-status={tool.status}
       data-part-key={partKey}
+      data-expanded={expanded ? 'true' : undefined}
     >
       <span className="ai-tool-icon" aria-hidden="true">
         <Glyph name={TOOL_ICONS[tool.name] ?? 'callout'} size={15} />
@@ -152,10 +192,39 @@ const AiToolCard = memo(function AiToolCard({
             )}
             {statusText}
           </span>
+          <button
+            type="button"
+            className="ai-tool-toggle"
+            aria-expanded={expanded}
+            aria-label={expanded ? '收起工具详情' : '展开工具详情'}
+            title={expanded ? '收起参数与结果' : '展开参数与结果'}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            <Glyph name={expanded ? 'chevron-up' : 'chevron-down'} size={12} />
+          </button>
         </div>
         {tool.summary && <p className="ai-tool-summary">{tool.summary}</p>}
         {tool.status === 'running' && tool.arguments != null && (
           <code className="ai-tool-args">{previewArguments(tool.arguments)}</code>
+        )}
+        {expanded && (
+          <div className="ai-tool-details" data-testid="ai-tool-details">
+            <div className="ai-tool-detail-row">
+              <span className="ai-tool-detail-label">参数</span>
+              {detailArgs ? (
+                <pre className="ai-tool-detail-value">{detailArgs}</pre>
+              ) : (
+                <span className="ai-tool-detail-value empty">（无参数）</span>
+              )}
+            </div>
+            <div className="ai-tool-detail-row">
+              <span className="ai-tool-detail-label">结果</span>
+              <p className="ai-tool-detail-value">
+                {tool.summary
+                  || (tool.status === 'running' ? '执行中…' : tool.status === 'done' ? '已完成' : '执行失败')}
+              </p>
+            </div>
+          </div>
         )}
         {tool.mutated && tool.status === 'done' && (
           <span className="ai-tool-badge">
@@ -285,9 +354,47 @@ const AssistantMessageView = memo(function AssistantMessageView({
             style={{ height: Math.max(0, partWindow.topHeight - AI_PART_GAP) }}
           />
         )}
-        {renderedParts.map(({ key, part }) => (
-          <AiPartView key={key} part={part} streaming={streaming} partKey={key} />
-        ))}
+        {(() => {
+          const groups: Array<
+            | { kind: 'single'; key: string; part: AiPart }
+            | { kind: 'tools'; key: string; items: Array<{ key: string; part: AiToolPart }> }
+          > = [];
+          for (const entry of renderedParts) {
+            if (entry.part.kind === 'tool') {
+              const last = groups[groups.length - 1];
+              if (last && last.kind === 'tools') {
+                last.items.push({ key: entry.key, part: entry.part as AiToolPart });
+              } else {
+                groups.push({
+                  kind: 'tools',
+                  key: `tools-${entry.key}`,
+                  items: [{ key: entry.key, part: entry.part as AiToolPart }],
+                });
+              }
+            } else {
+              groups.push({ kind: 'single', key: entry.key, part: entry.part });
+            }
+          }
+          return groups.map((group) => {
+            if (group.kind === 'single') {
+              return <AiPartView key={group.key} part={group.part} streaming={streaming} partKey={group.key} />;
+            }
+            if (group.items.length === 1) {
+              const only = group.items[0];
+              return <AiPartView key={only.key} part={only.part} streaming={streaming} partKey={only.key} />;
+            }
+            return (
+              <div className="ai-tool-group" key={group.key} data-testid="ai-tool-group">
+                <div className="ai-tool-group-head">
+                  <span>工具调用 · {group.items.length} 步</span>
+                </div>
+                {group.items.map(({ key, part }) => (
+                  <AiPartView key={key} part={part} streaming={streaming} partKey={key} />
+                ))}
+              </div>
+            );
+          });
+        })()}
         {partWindow.bottomHeight > 0 && (
           <div
             className="ai-part-spacer"
@@ -317,11 +424,142 @@ const AssistantMessageView = memo(function AssistantMessageView({
   );
 });
 
-const UserMessageView = memo(function UserMessageView({ id, content }: { id: string; content: string }) {
+const UserMessageView = memo(function UserMessageView({
+  id,
+  content,
+  images,
+  onPreviewImage,
+}: {
+  id: string;
+  content: string;
+  images?: AiImage[];
+  onPreviewImage?: (image: AiImage) => void;
+}) {
   return (
     <div className="ai-message user" data-testid="ai-user-message" data-message-id={id}>
-      <p className="ai-user-bubble">{content}</p>
+      {images && images.length > 0 && (
+        <div className="ai-user-images" data-testid="ai-user-images">
+          {images.map((image, index) => (
+            <button
+              key={`${index}-${image.name ?? ''}-${image.dataUrl.slice(-12)}`}
+              type="button"
+              className="ai-user-image"
+              data-testid="ai-user-image"
+              title={image.name ? `${image.name}（点击查看大图）` : '点击查看大图'}
+              aria-label={image.name ? `查看图片 ${image.name}` : `查看图片 ${index + 1}`}
+              onClick={() => onPreviewImage?.(image)}
+            >
+              <img src={image.dataUrl} alt={image.name || `图片 ${index + 1}`} loading="lazy" />
+            </button>
+          ))}
+        </div>
+      )}
+      {content ? <p className="ai-user-bubble">{content}</p> : null}
     </div>
+  );
+});
+
+const CompactionCard = memo(function CompactionCard({
+  id,
+  compaction,
+}: {
+  id: string;
+  compaction: AiCompactionMeta;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const fallback = compaction.fallback === true;
+  const metaText = fallback
+    ? `摘要生成失败，已裁剪最早的 ${compaction.compactedMessages} 条消息`
+    : `${compaction.compactedMessages} 条旧消息已压缩为摘要`;
+  return (
+    <div
+      className={`ai-message compaction-message ai-compaction-card${fallback ? ' fallback' : ''}`}
+      data-testid="ai-compaction-card"
+      data-message-id={id}
+      data-fallback={fallback ? 'true' : undefined}
+      data-compacted-messages={compaction.compactedMessages}
+      data-kept-messages={compaction.keptMessages}
+    >
+      <button
+        type="button"
+        className="ai-compaction-head"
+        aria-expanded={expanded}
+        aria-label={expanded ? '收起上下文摘要' : '展开上下文摘要'}
+        onClick={() => setExpanded((value) => !value)}
+      >
+        <span className="ai-compaction-icon" aria-hidden="true">
+          <Glyph name="replace" size={13} />
+        </span>
+        <span className="ai-compaction-titles">
+          <span className="ai-compaction-title">上下文已自动压缩 · 已保留最近对话</span>
+          <span className="ai-compaction-meta">{metaText}</span>
+        </span>
+        <span className="ai-compaction-chevron" aria-hidden="true">
+          <Glyph name={expanded ? 'chevron-up' : 'chevron-down'} size={13} />
+        </span>
+      </button>
+      {expanded && (
+        <div className="ai-compaction-body" data-testid="ai-compaction-summary">
+          {fallback ? (
+            <p className="ai-compaction-error" role="status">
+              摘要生成失败，已仅裁剪最早的 {compaction.compactedMessages} 条消息以继续
+              {compaction.error ? `（${compaction.error}）` : ''}。
+            </p>
+          ) : (
+            <p className="ai-compaction-text">{compaction.summary}</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const CONTEXT_RING_RADIUS = 7;
+const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
+
+/** Small SVG ring showing context-window usage beside the composer actions. */
+const ContextUsageRing = memo(function ContextUsageRing({
+  usage,
+  supportsImages,
+}: {
+  usage: AiContextUsage;
+  supportsImages: boolean;
+}) {
+  const dash = usage.limit > 0 ? CONTEXT_RING_CIRCUMFERENCE * usage.fraction : 0;
+  const tooltip = supportsImages ? `${usage.label} · 支持图片` : usage.label;
+  return (
+    <span
+      className={`ai-context-ring ${usage.level}`}
+      data-testid="ai-context-ring"
+      data-level={usage.level}
+      role="img"
+      aria-label={usage.label}
+      title={tooltip}
+    >
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <circle
+          className="ai-context-ring-track"
+          cx="9"
+          cy="9"
+          r={CONTEXT_RING_RADIUS}
+          fill="none"
+          strokeWidth="2.2"
+        />
+        {usage.limit > 0 && (
+          <circle
+            className="ai-context-ring-fill"
+            cx="9"
+            cy="9"
+            r={CONTEXT_RING_RADIUS}
+            fill="none"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeDasharray={`${dash} ${CONTEXT_RING_CIRCUMFERENCE}`}
+            transform="rotate(-90 9 9)"
+          />
+        )}
+      </svg>
+    </span>
   );
 });
 
@@ -385,10 +623,22 @@ export default function AiPanel({
   const [convState, setConvState] = useState<AiConversationState>(() => loadConversations(storage));
   const convStateRef = useRef(convState);
   const [input, setInput] = useState('');
+  const [pendingImages, setPendingImages] = useState<AiImage[]>([]);
+  const [imageNotice, setImageNotice] = useState('');
+  const [dragActive, setDragActive] = useState(false);
+  const [previewImage, setPreviewImage] = useState<AiImage | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  const [compacting, setCompacting] = useState(false);
+  const compactingRef = useRef(false);
+  const [compactionNotice, setCompactionNotice] = useState('');
+  const compactionCancelRef = useRef<{ requestId: string; cancelled: boolean } | null>(null);
+  const compactionBlockedRef = useRef('');
+  const skipAfterTurnCompactRef = useRef(false);
   const [showList, setShowList] = useState(false);
   const [prefs, setPrefs] = useState<PreferencesDto_Serialize | null>(null);
+  const prefsRef = useRef<PreferencesDto_Serialize | null>(prefs);
+  prefsRef.current = prefs;
   const [unavailable, setUnavailable] = useState('');
   const [atBottom, setAtBottom] = useState(true);
   const [windowState, setWindowState] = useState<RenderedWindow | null>(null);
@@ -398,6 +648,10 @@ export default function AiPanel({
   const cancelRef = useRef<{ cancel: () => Promise<void> } | null>(null);
   const messagesRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingImagesRef = useRef<AiImage[]>([]);
+  pendingImagesRef.current = pendingImages;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
   const notesMutatedRef = useRef(onNotesMutated);
   notesMutatedRef.current = onNotesMutated;
   const storageRef = useRef(storage);
@@ -544,6 +798,107 @@ export default function AiPanel({
     convStateRef.current = next;
     setConvState(next);
     schedulePersist();
+  }
+
+  /** Replace one conversation (matched by id) and persist; safe while closed. */
+  function commitConversation(updated: AiConversation): void {
+    const latest = convStateRef.current;
+    const next = replaceConversation(latest, updated);
+    convStateRef.current = next;
+    if (openRef.current) {
+      setConvState(next);
+      schedulePersist();
+    } else {
+      dirtyRef.current = true;
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Automatic context compaction                                            */
+  /* ---------------------------------------------------------------------- */
+
+  function conversationSignature(conversation: AiConversation): string {
+    const last = conversation.messages[conversation.messages.length - 1];
+    return `${conversation.id}:${conversation.messages.length}:${last?.id ?? ''}:${last?.status ?? ''}`;
+  }
+
+  function cancelCompaction(): void {
+    const current = compactionCancelRef.current;
+    if (!current) return;
+    current.cancelled = true;
+    void api.cancel(current.requestId);
+  }
+
+  async function autoCompactConversation(
+    conversation: AiConversation,
+    reason: 'before-send' | 'after-turn',
+  ): Promise<{ conversation: AiConversation; compacted: boolean; cancelled: boolean }> {
+    const contextLength = prefsRef.current?.ai.context_length ?? null;
+    if (!shouldAutoCompact(conversation, contextLength)) {
+      return { conversation, compacted: false, cancelled: false };
+    }
+    if (compactingRef.current) return { conversation, compacted: false, cancelled: false };
+    const signature = conversationSignature(conversation);
+    if (compactionBlockedRef.current === signature) {
+      if (reason === 'before-send') {
+        setCompactionNotice('上下文压缩后仍超过 80%，本次不再重复压缩；建议新开对话或减少输入内容');
+      }
+      return { conversation, compacted: false, cancelled: false };
+    }
+    const plan = planCompaction(conversation.messages);
+    if (!plan) {
+      compactionBlockedRef.current = signature;
+      setCompactionNotice('上下文已超过 80%，但没有可压缩的早期对话（至少需要两轮对话）');
+      return { conversation, compacted: false, cancelled: false };
+    }
+    compactingRef.current = true;
+    setCompacting(true);
+    setCompactionNotice('');
+    const requestId = newAiId('sum');
+    const cancelState = { requestId, cancelled: false };
+    compactionCancelRef.current = cancelState;
+    try {
+      const transcript = buildCompactionTranscript(plan.oldMessages);
+      let summary = '';
+      let failure: string | null = null;
+      try {
+        const result = await api.summarize({
+          request_id: requestId,
+          text: transcript,
+          max_chars: AI_COMPACTION_MAX_CHARS,
+        });
+        summary = (result.summary ?? '').trim();
+        if (!summary) failure = '摘要服务返回了空内容';
+      } catch (error) {
+        if (!cancelState.cancelled) failure = describeAiError(error);
+      }
+      if (cancelState.cancelled) {
+        compactionBlockedRef.current = signature;
+        setCompactionNotice('已取消自动压缩');
+        return { conversation, compacted: false, cancelled: true };
+      }
+      const updated = failure === null
+        ? applyCompaction(conversation, plan, summary)
+        : applyCompaction(conversation, plan, '', { fallback: true, error: failure });
+      commitConversation(updated);
+      if (failure !== null) {
+        setCompactionNotice(compactionFailureNotice(plan.oldMessages.length));
+      }
+      const after = contextUsageFor(updated, contextLength);
+      if (after.limit > 0 && after.used >= after.limit * AI_AUTO_COMPACT_RATIO) {
+        compactionBlockedRef.current = conversationSignature(updated);
+        setCompactionNotice(
+          failure !== null
+            ? `摘要生成失败，已裁剪最早的 ${plan.oldMessages.length} 条消息，但上下文仍超过 80%；本次不再重复压缩`
+            : '上下文压缩后仍超过 80%，本次不再重复压缩；建议新开对话或减少输入内容',
+        );
+      }
+      return { conversation: updated, compacted: true, cancelled: false };
+    } finally {
+      if (compactionCancelRef.current === cancelState) compactionCancelRef.current = null;
+      compactingRef.current = false;
+      setCompacting(false);
+    }
   }
 
   /* ---------------------------------------------------------------------- */
@@ -868,24 +1223,139 @@ export default function AiPanel({
     [],
   );
 
+  useEffect(() => {
+    if (!previewImage) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setPreviewImage(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewImage]);
+
+  /* ---------------------------------------------------------------------- */
+  /* Images                                                                  */
+  /* ---------------------------------------------------------------------- */
+
+  function setPending(next: AiImage[]): void {
+    pendingImagesRef.current = next;
+    setPendingImages(next);
+  }
+
+  async function addImageFiles(files: File[]): Promise<void> {
+    if (files.length === 0) return;
+    setImageNotice('');
+    const errors: string[] = [];
+    for (const file of files) {
+      if (pendingImagesRef.current.length >= AI_MAX_IMAGES) {
+        errors.push(`最多只能添加 ${AI_MAX_IMAGES} 张图片`);
+        break;
+      }
+      const result = await prepareImageFile(file);
+      if (result.error) {
+        errors.push(result.error);
+        continue;
+      }
+      if (!result.image) continue;
+      if (pendingImagesRef.current.length >= AI_MAX_IMAGES) {
+        errors.push(`最多只能添加 ${AI_MAX_IMAGES} 张图片`);
+        break;
+      }
+      setPending([...pendingImagesRef.current, result.image]);
+    }
+    if (errors.length > 0) setImageNotice(errors.join('；'));
+  }
+
+  function removePendingImage(index: number): void {
+    setPending(pendingImagesRef.current.filter((_, i) => i !== index));
+    setImageNotice('');
+  }
+
+  function handlePaste(event: ReactClipboardEvent<HTMLElement>): void {
+    const files = clipboardImageFiles(event.clipboardData);
+    if (files.length === 0) return; // plain text paste continues as before
+    event.preventDefault();
+    void addImageFiles(files);
+  }
+
+  function hasDraggedFiles(event: ReactDragEvent<HTMLElement>): boolean {
+    const types = event.dataTransfer?.types;
+    if (!types) return false;
+    return Array.from(types).includes('Files');
+  }
+
+  function handleDragEnter(event: ReactDragEvent<HTMLElement>): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  }
+
+  function handleDragOver(event: ReactDragEvent<HTMLElement>): void {
+    if (!hasDraggedFiles(event) && !(event.dataTransfer?.files?.length ?? 0)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    setDragActive(true);
+  }
+
+  function handleDragLeave(event: ReactDragEvent<HTMLElement>): void {
+    if (!hasDraggedFiles(event) && !dragActive) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  }
+
+  function handleDrop(event: ReactDragEvent<HTMLElement>): void {
+    const transfer = event.dataTransfer;
+    if (!transfer) return;
+    const allFiles = droppedFiles(transfer);
+    const images = droppedImageFiles(transfer);
+    if (images.length === 0 && allFiles.length === 0) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    if (images.length > 0) {
+      void addImageFiles(images);
+    } else {
+      setImageNotice('只能拖入 PNG、JPEG、WebP、GIF 图片');
+    }
+  }
+
+  const handlePreviewImage = useCallback((image: AiImage) => setPreviewImage(image), []);
+
   /* ---------------------------------------------------------------------- */
   /* Actions                                                                 */
   /* ---------------------------------------------------------------------- */
 
   async function send(textOverride?: string): Promise<void> {
     const content = (textOverride ?? input).trim();
-    if (!content || sendingRef.current) return;
+    const images = pendingImagesRef.current;
+    if ((!content && images.length === 0) || sendingRef.current || compactingRef.current) return;
+    if (images.length > 0 && prefs && !prefs.ai.supports_images) {
+      setImageNotice('当前模型标记为不支持图片，请切换支持图片的模型或移除图片后再发送');
+      return;
+    }
     const current = convStateRef.current;
-    const base =
+    let base =
       current.conversations.find((item) => item.id === current.activeId) ?? current.conversations[0];
-    const history = chatHistoryFor(base.messages);
-    const { conversation: nextConversation, assistantId } = withUserTurn(base, content);
+    // Auto-compact before sending when the context is already ≥ 80%.
+    const compactResult = await autoCompactConversation(base, 'before-send');
+    if (compactResult.conversation.id === base.id) base = compactResult.conversation;
+    if (compactResult.compacted) {
+      const contextLength = prefsRef.current?.ai.context_length ?? null;
+      if (shouldAutoCompact(base, contextLength)) skipAfterTurnCompactRef.current = true;
+    }
+    const history = chatHistoryFor(base.messages, Math.max(0, MAX_HISTORY_IMAGES - images.length));
+    const { conversation: nextConversation, assistantId } = withUserTurn(base, content, Date.now(), images);
     followRef.current = true;
     atBottomRef.current = true;
     setAtBottom(true);
     pendingScrollRef.current = 'smooth';
-    commit(replaceConversation(current, nextConversation));
+    commit(replaceConversation(convStateRef.current, nextConversation));
     setInput('');
+    setPending([]);
+    setImageNotice('');
     sendingRef.current = true;
     setSending(true);
 
@@ -903,7 +1373,14 @@ export default function AiPanel({
     const request = {
       request_id: requestId,
       session_id: conversationId,
-      messages: [...history, { role: 'user' as const, content }],
+      messages: [
+        ...history.map((message) => ({
+          role: message.role,
+          content: message.content,
+          images: message.images ?? [],
+        })),
+        { role: 'user' as const, content, images: images.map((image) => ({ data_url: image.dataUrl })) },
+      ],
       note_context: activeNote
         ? { note_id: activeNote.id, title: activeNote.title, markdown }
         : null,
@@ -965,6 +1442,16 @@ export default function AiPanel({
         sendingRef.current = false;
         if (openRef.current) setSending(false);
         else dirtyRef.current = true;
+        if (event.kind === 'done') {
+          if (skipAfterTurnCompactRef.current) {
+            skipAfterTurnCompactRef.current = false;
+          } else {
+            const latestConversation = convStateRef.current.conversations.find(
+              (item) => item.id === conversationId,
+            );
+            if (latestConversation) void autoCompactConversation(latestConversation, 'after-turn');
+          }
+        }
       }
     };
 
@@ -989,6 +1476,10 @@ export default function AiPanel({
   }
 
   function stop(): void {
+    if (compactingRef.current) {
+      cancelCompaction();
+      return;
+    }
     const handle = cancelRef.current;
     if (handle) void handle.cancel();
   }
@@ -1006,21 +1497,21 @@ export default function AiPanel({
   }
 
   function newConversation(): void {
-    if (sendingRef.current) return;
+    if (sendingRef.current || compactingRef.current) return;
     resetViewportForSwitch();
     commit(addConversation(convStateRef.current));
     setShowList(false);
   }
 
   function selectConversation(id: string): void {
-    if (sendingRef.current) return;
+    if (sendingRef.current || compactingRef.current) return;
     resetViewportForSwitch();
     commit({ ...convStateRef.current, activeId: id });
     setShowList(false);
   }
 
   function deleteConversation(id: string): void {
-    if (sendingRef.current) return;
+    if (sendingRef.current || compactingRef.current) return;
     resetViewportForSwitch();
     commit(removeConversation(convStateRef.current, id));
   }
@@ -1089,9 +1580,21 @@ export default function AiPanel({
     cursorY += (heightsRef.current.get(message.id) ?? estimateMessageHeight(message)) + AI_MESSAGE_GAP;
   }
 
+  const visionUnsupported = !!prefs && !prefs.ai.supports_images;
+  const imagesBlocked = pendingImages.length > 0 && visionUnsupported;
+  const contextUsage = contextUsageFor(activeConversation, prefs?.ai.context_length ?? null);
+
   return (
     <AiRenderActiveContext.Provider value={open}>
-    <section className="ai-panel" aria-label="AI 助手">
+    <section
+      className={`ai-panel${dragActive ? ' dragging' : ''}`}
+      aria-label="AI 助手"
+      onPaste={handlePaste}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <header className="ai-panel-header">
         <div className="ai-panel-title">
           <span className="ai-panel-mark" aria-hidden="true">
@@ -1228,7 +1731,17 @@ export default function AiPanel({
                   )}
                   {renderedMessages.map(({ message, bandTop, bandBottom, bandPinned }) =>
                     message.role === 'user' ? (
-                      <UserMessageView key={message.id} id={message.id} content={message.content ?? ''} />
+                      message.compaction ? (
+                        <CompactionCard key={message.id} id={message.id} compaction={message.compaction} />
+                      ) : (
+                        <UserMessageView
+                          key={message.id}
+                          id={message.id}
+                          content={message.content ?? ''}
+                          images={message.images}
+                          onPreviewImage={handlePreviewImage}
+                        />
+                      )
                     ) : (
                       <AssistantMessageView
                         key={message.id}
@@ -1265,22 +1778,91 @@ export default function AiPanel({
 
           <footer className="ai-composer">
             <div className="ai-composer-box">
+              {compacting && (
+                <div className="ai-compaction-progress" role="status" data-testid="ai-compaction-progress">
+                  <span className="ai-tool-spinner" aria-hidden="true" />
+                  <span>上下文接近上限，正在自动压缩早期对话…</span>
+                  <button type="button" onClick={cancelCompaction}>
+                    取消压缩
+                  </button>
+                </div>
+              )}
+              {pendingImages.length > 0 && (
+                <div className="ai-composer-images" data-testid="ai-pending-images">
+                  {pendingImages.map((image, index) => (
+                    <div
+                      className="ai-pending-image"
+                      data-testid="ai-pending-image"
+                      key={`${index}-${image.name ?? ''}-${image.dataUrl.slice(-12)}`}
+                    >
+                      <img src={image.dataUrl} alt={image.name || `图片 ${index + 1}`} />
+                      <button
+                        type="button"
+                        className="ai-pending-image-remove"
+                        aria-label={`移除图片 ${index + 1}`}
+                        title="移除图片"
+                        onClick={() => removePendingImage(index)}
+                      >
+                        <Glyph name="close" size={11} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {imageNotice && (
+                <p className="ai-composer-notice" role="status" data-testid="ai-image-notice">
+                  {imageNotice}
+                </p>
+              )}
+              {compactionNotice && (
+                <p className="ai-composer-notice warning" role="status" data-testid="ai-compaction-notice">
+                  {compactionNotice}
+                </p>
+              )}
+              {imagesBlocked && (
+                <p className="ai-composer-notice warning" role="status" data-testid="ai-vision-notice">
+                  当前模型标记为不支持图片，请在 AI 设置中切换支持图片的模型，或移除图片后再发送。
+                </p>
+              )}
               <textarea
                 ref={textareaRef}
                 aria-label="向 AI 助手提问"
                 rows={1}
                 value={input}
-                placeholder="输入问题，Enter 发送，Shift+Enter 换行"
+                placeholder="输入问题，Enter 发送，Shift+Enter 换行（可粘贴或拖入图片）"
                 onChange={(event) => setInput(event.target.value)}
                 onKeyDown={handleKeyDown}
               />
               <div className="ai-composer-row">
-                <span className="ai-composer-model" data-testid="ai-model-chip">
-                  {prefs
-                    ? `${prefs.ai.model || '未选择模型'}${prefs.ai.supports_images ? ' · 支持图片' : ''}`
-                    : ''}
-                </span>
+                <ContextUsageRing
+                  usage={contextUsage}
+                  supportsImages={!!prefs?.ai.supports_images}
+                />
                 <div className="ai-composer-buttons">
+                  <button
+                    type="button"
+                    className="ai-composer-attach"
+                    aria-label="添加图片"
+                    title="添加图片（也可以粘贴或拖入图片）"
+                    disabled={sending || compacting}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Glyph name="image" size={15} />
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    className="ai-image-input"
+                    accept={AI_IMAGE_ACCEPT}
+                    multiple
+                    data-testid="ai-image-input"
+                    tabIndex={-1}
+                    onChange={(event) => {
+                      const files = event.target.files ? Array.from(event.target.files) : [];
+                      event.target.value = '';
+                      if (files.length > 0) void addImageFiles(files);
+                    }}
+                  />
                   {onOpenSettings && (
                     <button type="button" className="ai-composer-link" onClick={onOpenSettings}>
                       AI 设置
@@ -1294,8 +1876,21 @@ export default function AiPanel({
                     <button
                       type="button"
                       className="ai-send-button"
-                      disabled={!input.trim() || needsKey}
-                      title={needsKey ? '请先在设置中配置 API Key' : '发送'}
+                      disabled={
+                        (!input.trim() && pendingImages.length === 0)
+                        || needsKey
+                        || imagesBlocked
+                        || compacting
+                      }
+                      title={
+                        needsKey
+                          ? '请先在设置中配置 API Key'
+                          : imagesBlocked
+                            ? '当前模型标记为不支持图片，请切换模型或移除图片'
+                            : compacting
+                              ? '正在自动压缩上下文…'
+                              : '发送'
+                      }
                       onClick={() => void send()}
                     >
                       发送
@@ -1307,6 +1902,30 @@ export default function AiPanel({
             <p className="ai-composer-hint">AI 可能会出错，修改笔记前请核对结果；工具调用在本地执行。</p>
           </footer>
         </>
+      )}
+      {previewImage && (
+        <div
+          className="ai-image-lightbox"
+          role="dialog"
+          aria-label="查看图片"
+          data-testid="ai-image-lightbox"
+          onClick={() => setPreviewImage(null)}
+        >
+          <img
+            src={previewImage.dataUrl}
+            alt={previewImage.name || '图片预览'}
+            onClick={(event) => event.stopPropagation()}
+          />
+          <button
+            type="button"
+            className="ai-image-lightbox-close"
+            aria-label="关闭图片预览"
+            title="关闭"
+            onClick={() => setPreviewImage(null)}
+          >
+            <Glyph name="close" size={16} />
+          </button>
+        </div>
       )}
     </section>
     </AiRenderActiveContext.Provider>

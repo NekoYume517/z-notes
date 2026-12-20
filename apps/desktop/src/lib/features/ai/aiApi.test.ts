@@ -25,6 +25,7 @@ describe('createAiApi', () => {
       aiListModels: vi.fn(async () => ({ status: 'ok', data: { models: [], fetched: false, notice: '无' } })),
       aiUsageSummary: vi.fn(async () => ({ status: 'ok', data: { days: 7 } })),
       aiChat: vi.fn(),
+      aiSummarize: vi.fn(async () => ({ status: 'ok', data: { summary: '摘要' } })),
       aiCancel: vi.fn(async () => true),
     } as unknown as typeof import('../../ipc/bindings').commands;
     const api = createAiApi(bindings, fakeListen().listen);
@@ -36,6 +37,9 @@ describe('createAiApi', () => {
       provider: 'deepseek', base_url: '', model: '', context_length: null,
       supports_images: false, temperature: null, api_key: null,
     })).rejects.toThrow('配置有误（缺少模型）');
+    expect(await api.summarize({ request_id: 'sum-1', text: '旧对话', max_chars: 1200 })).toEqual({ summary: '摘要' });
+    await api.cancel('sum-1');
+    expect(bindings.aiCancel).toHaveBeenCalledWith('sum-1');
   });
 
   it('streams chat events for the matching request id and unsubscribes when done', async () => {
@@ -47,7 +51,7 @@ describe('createAiApi', () => {
     const api = createAiApi(bindings, listener.listen);
     const events: AiEventPayload[] = [];
     const handle = await api.chat(
-      { request_id: 'req-1', session_id: 's1', messages: [{ role: 'user', content: 'hi' }], note_context: null },
+      { request_id: 'req-1', session_id: 's1', messages: [{ role: 'user', content: 'hi', images: [] }], note_context: null },
       (event) => events.push(event),
     );
     expect(listener.listenMock).toHaveBeenCalledWith('ai:event', expect.any(Function));

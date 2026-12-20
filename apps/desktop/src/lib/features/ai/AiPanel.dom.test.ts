@@ -127,8 +127,9 @@ describe('AiPanel', () => {
       getNoteMarkdown: () => '# 周报\n\n本周内容',
     });
     await vi.waitFor(() => {
-      expect(target.querySelector('[data-testid="ai-model-chip"]')?.textContent).toContain('deepseek-chat');
+      expect(target.querySelector('[data-testid="ai-context-ring"]')?.getAttribute('aria-label')).toContain('上下文已用');
     });
+    expect(target.textContent).not.toContain('deepseek-chat');
     expect(target.querySelector('[data-testid="ai-note-context"]')?.textContent).toContain('周报');
     expect(target.textContent).toContain('有什么可以帮你');
     expect(target.querySelectorAll('.ai-suggestions button')).toHaveLength(3);
@@ -150,7 +151,7 @@ describe('AiPanel', () => {
 
     await vi.waitFor(() => expect(api.chat).toHaveBeenCalledTimes(1));
     const request = getRequest()!;
-    expect(request.messages).toEqual([{ role: 'user', content: '帮我在周报里加上明天的计划' }]);
+    expect(request.messages).toEqual([{ role: 'user', content: '帮我在周报里加上明天的计划', images: [] }]);
     expect(request.note_context).toEqual({ note_id: 7, title: '周报', markdown: '# 周报\n\n本周内容' });
     expect(request.session_id).toBeTruthy();
     expect(request.request_id).toBeTruthy();

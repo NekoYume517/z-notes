@@ -73,6 +73,7 @@ function bridgeBindings() {
     aiConfigUpdate: (input: unknown) => envelope(() => invoke('ai_config_update', { input })),
     aiListModels: (input: unknown) => envelope(() => invoke('ai_list_models', { input })),
     aiChat: (request: unknown) => envelope(() => invoke('ai_chat', { request })),
+    aiSummarize: (request: unknown) => envelope(() => invoke('ai_summarize', { request })),
     aiCancel: (requestId: string) => invoke<boolean>('ai_cancel', { requestId }),
     aiUsageSummary: (days: number) => envelope(() => invoke('ai_usage_summary', { days })),
   } as unknown as typeof import('../../../desktop/src/lib/ipc/bindings').commands;
@@ -319,8 +320,9 @@ describe('AI panel on the web build', () => {
       }),
     );
     await vi.waitFor(() =>
-      expect(target.querySelector('[data-testid="ai-model-chip"]')?.textContent).toContain('deepseek-chat'),
+      expect(target.querySelector('[data-testid="ai-context-ring"]')?.getAttribute('aria-label')).toContain('上下文已用'),
     );
+    expect(target.textContent).not.toContain('deepseek-chat');
     const textarea = target.querySelector('textarea') as HTMLTextAreaElement;
     expect(textarea).not.toBeNull();
     setTextareaValue(textarea, '帮我看一下周报');
@@ -330,7 +332,7 @@ describe('AI panel on the web build', () => {
       );
     });
     await vi.waitFor(() => expect(chatBody).not.toBeNull());
-    expect(chatBody.messages).toEqual([{ role: 'user', content: '帮我看一下周报' }]);
+    expect(chatBody.messages).toEqual([{ role: 'user', content: '帮我看一下周报', images: [] }]);
     expect(chatBody.note_context).toEqual({
       note_id: 7,
       title: '周报',

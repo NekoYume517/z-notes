@@ -26,9 +26,15 @@ import {
 } from './auth';
 import type { CommandError } from './rpc';
 
+export interface AiChatImage {
+  data_url: string;
+}
+
 export interface AiChatMessage {
   role: string;
   content: string;
+  /** Image attachments for multimodal turns (base64 data URLs). */
+  images?: AiChatImage[];
 }
 
 export interface AiChatNoteContext {

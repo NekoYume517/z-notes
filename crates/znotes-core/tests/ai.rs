@@ -162,7 +162,7 @@ fn chat_request_and_response_follow_the_openai_shape() {
         ..AiConfig::default()
     };
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
@@ -174,6 +174,7 @@ fn chat_request_and_response_follow_the_openai_shape() {
         "search_note",
         "get_note_outline",
         "read_note",
+        "view_note_image",
         "create_note",
         "update_note",
         "edit_note",
@@ -197,7 +198,7 @@ fn chat_request_and_response_follow_the_openai_shape() {
     assert_eq!(body["model"], "deepseek-chat");
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"]["include_usage"], true);
-    assert_eq!(body["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 12);
     assert_eq!(body["tool_choice"], "auto");
     assert!((body["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
     assert_eq!(body["messages"][0]["role"], "system");
@@ -211,6 +212,7 @@ fn chat_request_and_response_follow_the_openai_shape() {
     let assistant = ChatMessage {
         role: "assistant".into(),
         content: Some(String::new()),
+        images: Vec::new(),
         tool_calls: vec![ToolCall {
             id: "call_1".into(),
             name: "search_notes".into(),
@@ -1020,6 +1022,7 @@ fn agent_runner_executes_frontend_js_tool_and_reports_note_ids() {
             note_id: Some(3),
             created_note_id: None,
             note_ids: vec![3, 4],
+            images: Vec::new(),
         }
     };
     let mut events = Vec::new();
@@ -1513,4 +1516,363 @@ fn agent_loop_cancels_mid_tool_loop() {
         .iter()
         .any(|event| matches!(event, AgentEvent::ToolFinished { name, .. } if name == "list_folders")));
     assert!(!events.iter().any(|event| matches!(event, AgentEvent::Done { .. })));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Multimodal image input + view_note_image                                    */
+/* -------------------------------------------------------------------------- */
+
+const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\nznotes-ai-image-fixture";
+const TINY_PNG_DATA_URL: &str =
+    "data:image/png;base64,iVBORw0KGgp6bm90ZXMtYWktaW1hZ2UtZml4dHVyZQ==";
+
+#[test]
+fn chat_message_with_images_builds_openai_multimodal_content_parts() {
+    let message = ChatMessage::user_with_images(
+        "最后一行我插入了一张图片你能看到吗",
+        vec![TINY_PNG_DATA_URL.to_string()],
+    );
+    let wire = message.to_wire();
+    assert_eq!(wire["role"], "user");
+    let parts = wire["content"].as_array().expect("content is an array");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0], json!({ "type": "text", "text": "最后一行我插入了一张图片你能看到吗" }));
+    assert_eq!(
+        parts[1],
+        json!({ "type": "image_url", "image_url": { "url": TINY_PNG_DATA_URL } })
+    );
+
+    // Image-only messages omit the text part; plain messages stay strings.
+    let image_only = ChatMessage::user_with_images("", vec![TINY_PNG_DATA_URL.to_string()]);
+    let parts = image_only.to_wire()["content"].as_array().unwrap().clone();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["type"], "image_url");
+    assert_eq!(ChatMessage::user("hi").to_wire()["content"], "hi");
+
+    let config = AiConfig { api_key: "k".into(), ..AiConfig::default() };
+    let body = build_chat_body(&config, &[message], None, false);
+    assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], TINY_PNG_DATA_URL);
+}
+
+#[test]
+fn history_messages_preserve_user_images_and_allow_image_only_turns() {
+    let history = vec![
+        ChatMessage::user_with_images("看图", vec![TINY_PNG_DATA_URL.to_string()]),
+        ChatMessage::user_with_images("", vec![TINY_PNG_DATA_URL.to_string()]),
+        ChatMessage {
+            role: "assistant".into(),
+            content: Some("好的".into()),
+            images: vec![TINY_PNG_DATA_URL.to_string()],
+            ..ChatMessage::default()
+        },
+    ];
+    let kept = znotes_core::ai::history_messages(&history);
+    assert_eq!(kept.len(), 3);
+    assert_eq!(kept[0].images, vec![TINY_PNG_DATA_URL.to_string()]);
+    assert_eq!(kept[1].content.as_deref(), Some(""));
+    assert_eq!(kept[1].images.len(), 1);
+    assert!(kept[2].images.is_empty(), "assistant messages never carry images");
+}
+
+#[test]
+fn image_data_url_validation_accepts_supported_formats_and_rejects_bad_ones() {
+    use znotes_core::ai::validate_image_data_url;
+    assert!(validate_image_data_url(TINY_PNG_DATA_URL).is_ok());
+    assert!(validate_image_data_url("data:image/jpeg;base64,/9j/4AAQ").is_ok());
+    assert!(validate_image_data_url("data:image/webp;base64,UklGRg==").is_ok());
+    assert!(validate_image_data_url("data:image/gif;base64,R0lGODlh").is_ok());
+    assert!(validate_image_data_url("data:image/svg+xml;base64,PHN2Zz4=").unwrap_err().contains("只支持"));
+    assert!(validate_image_data_url("data:text/plain;base64,aGk=").unwrap_err().contains("只支持"));
+    assert!(validate_image_data_url("https://example.com/a.png").unwrap_err().contains("格式无效"));
+    assert!(validate_image_data_url("data:image/png;base64,").unwrap_err().contains("格式无效"));
+    assert!(validate_image_data_url("data:image/png;base64,@@@").unwrap_err().contains("格式无效"));
+    let huge = format!("data:image/png;base64,{}", "A".repeat(4_000_001));
+    assert!(validate_image_data_url(&huge).unwrap_err().contains("过大"));
+}
+
+#[test]
+fn agent_loop_injects_tool_images_as_multimodal_user_message() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let created = note::create_note(&conn, Some(folder.id), "九九乘法表", Some("第一行\n\n![结果](assets/table.png)")).unwrap();
+    let id = created.node.id;
+    let mut transport = MockTransport::new(vec![
+        Ok(tool_response(
+            "call_img",
+            "view_note_image",
+            &json!({"note_id": id, "href": "assets/table.png"}).to_string(),
+            (10, 2),
+        )),
+        Ok(final_response("我看到了图片：最后一行是一张九九乘法表。", (20, 5))),
+    ]);
+    let config = AiConfig {
+        provider: "custom".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        api_key: "sk-test".into(),
+        model: "gpt-4o".into(),
+        supports_images: true,
+        ..AiConfig::default()
+    };
+    let mut runner = |name: &str, arguments: &str| -> znotes_core::ai::ToolExecution {
+        if name == "view_note_image" {
+            znotes_core::ai::ToolExecution {
+                ok: true,
+                content: json!({"ok": true, "attached": true, "hint": "图片已附带"}).to_string(),
+                summary: "查看笔记《九九乘法表》图片：table.png".into(),
+                mutated: false,
+                note_id: Some(id),
+                created_note_id: None,
+                note_ids: vec![id],
+                images: vec![TINY_PNG_DATA_URL.to_string()],
+            }
+        } else {
+            execute_tool(&conn, name, arguments)
+        }
+    };
+    let mut events = Vec::new();
+    let outcome = znotes_core::ai::run_agent_with_runner(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("最后一行我插入了一个图片你能看到吗")],
+        &AgentOptions::default(),
+        &mut |event| events.push(event),
+        &|| false,
+        &mut runner,
+    )
+    .unwrap();
+    assert_eq!(outcome.steps, 2);
+    assert!(outcome.content.contains("我看到了图片"));
+    // The second provider request carries the tool result followed by a user
+    // message whose content array includes the image_url data URL.
+    let messages = transport.requests[1]["messages"].as_array().unwrap();
+    let tool_index = messages
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .expect("tool result message");
+    assert_eq!(messages[tool_index]["tool_call_id"], "call_img");
+    let image_message = &messages[tool_index + 1];
+    assert_eq!(image_message["role"], "user");
+    let content = image_message["content"].as_array().expect("multimodal content parts");
+    assert_eq!(content[0]["type"], "text");
+    assert!(content[0]["text"].as_str().unwrap().contains("view_note_image"));
+    assert_eq!(content[1]["type"], "image_url");
+    assert_eq!(content[1]["image_url"]["url"], TINY_PNG_DATA_URL);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolFinished { name, ok: true, .. } if name == "view_note_image"
+    )));
+}
+
+#[test]
+fn agent_loop_skips_tool_images_when_model_does_not_support_images() {
+    let (_dir, _db, conn) = temp_db();
+    let mut transport = MockTransport::new(vec![
+        Ok(tool_response("c1", "view_note_image", r#"{"note_id":1}"#, (5, 1))),
+        Ok(final_response("看不到图片", (6, 1))),
+    ]);
+    let config = AiConfig {
+        provider: "custom".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        api_key: "sk-test".into(),
+        model: "deepseek-chat".into(),
+        supports_images: false,
+        ..AiConfig::default()
+    };
+    let mut runner = |_name: &str, _args: &str| -> znotes_core::ai::ToolExecution {
+        znotes_core::ai::ToolExecution {
+            ok: true,
+            content: "{}".into(),
+            summary: "图片".into(),
+            mutated: false,
+            note_id: None,
+            created_note_id: None,
+            note_ids: Vec::new(),
+            images: vec![TINY_PNG_DATA_URL.to_string()],
+        }
+    };
+    let outcome = znotes_core::ai::run_agent_with_runner(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("看图")],
+        &AgentOptions::default(),
+        &mut |_| {},
+        &|| false,
+        &mut runner,
+    )
+    .unwrap();
+    assert_eq!(outcome.steps, 2);
+    let messages = transport.requests[1]["messages"].as_array().unwrap();
+    assert!(!messages.iter().any(|message| message["content"].is_array()));
+}
+
+#[test]
+fn agent_reports_friendly_error_when_model_rejects_images() {
+    let (_dir, _db, conn) = temp_db();
+    let mut transport = MockTransport::new(vec![Err(AiError::Http {
+        status: 400,
+        message: "unknown variant `image_url`, expected `text`".into(),
+    })]);
+    let config = AiConfig {
+        provider: "custom".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        api_key: "sk-test".into(),
+        model: "text-only".into(),
+        supports_images: true,
+        ..AiConfig::default()
+    };
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user_with_images("看图", vec![TINY_PNG_DATA_URL.to_string()])],
+        &AgentOptions::default(),
+        &mut |_| {},
+        &|| false,
+    )
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("当前模型不支持图片输入"), "{message}");
+    assert!(message.contains("image_url"), "{message}");
+}
+
+#[test]
+fn read_note_hints_images_and_view_note_image_reads_attachment_blob() {
+    use znotes_core::attachments::{import_attachment, note_directory};
+    use znotes_core::recovery::save_note_body;
+    let (dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let created = note::create_note(&conn, Some(folder.id), "九九乘法表", Some("第一行")).unwrap();
+    let id = created.node.id;
+    let note_dir = note_directory(&conn, id, "notes").unwrap();
+    let imported = import_attachment(&conn, dir.path(), id, &note_dir, "乘法表.png", TINY_PNG).unwrap();
+    let body = format!("# 九九乘法表\n\n最后一行：\n\n![乘法表]({}#znotes-w=300)\n", imported.href);
+    save_note_body(&conn, id, &body, None).unwrap();
+
+    // read_note returns the Markdown reference text plus an image hint, never
+    // auto-attaching image data.
+    let read = execute_tool(&conn, "read_note", &json!({"note_id": id}).to_string());
+    assert!(read.ok, "{}", read.content);
+    assert!(read.images.is_empty());
+    let payload = parsed(&read);
+    assert_eq!(payload["images"][0]["href"], imported.href.as_str());
+    assert!(payload["image_hint"].as_str().unwrap().contains("view_note_image"));
+    assert!(payload["content"].as_str().unwrap().contains("![乘法表]("));
+
+    // view_note_image by href returns a PNG data URL with the original bytes.
+    let view = execute_tool(
+        &conn,
+        "view_note_image",
+        &json!({"note_id": id, "href": imported.href}).to_string(),
+    );
+    assert!(view.ok, "{}", view.content);
+    assert_eq!(view.images.len(), 1);
+    let expected_url = format!("data:image/png;base64,{}", znotes_core::ai::base64_encode(TINY_PNG));
+    assert_eq!(view.images[0], expected_url);
+    let view_payload = parsed(&view);
+    assert_eq!(view_payload["attached"], true);
+    assert_eq!(view_payload["mime"], "image/png");
+    assert_eq!(view_payload["filename"], imported.filename.as_str());
+    assert_eq!(znotes_core::ai::tool_display_name("view_note_image"), "查看图片");
+
+    // By index (1-based) and by bare file name resolve to the same image.
+    let by_index = execute_tool(&conn, "view_note_image", &json!({"note_id": id, "index": 1}).to_string());
+    assert!(by_index.ok, "{}", by_index.content);
+    assert_eq!(by_index.images, view.images);
+    let by_name = execute_tool(
+        &conn,
+        "view_note_image",
+        &json!({"note_id": id, "href": imported.filename}).to_string(),
+    );
+    assert!(by_name.ok, "{}", by_name.content);
+    assert_eq!(by_name.images, view.images);
+
+    // Missing attachment, out-of-range index and empty notes are friendly failures.
+    let missing = execute_tool(
+        &conn,
+        "view_note_image",
+        &json!({"note_id": id, "href": "assets/not-there.png"}).to_string(),
+    );
+    assert!(!missing.ok);
+    assert!(parsed(&missing)["error"].as_str().unwrap().contains("未找到"));
+    assert!(missing.images.is_empty());
+    let out_of_range = execute_tool(&conn, "view_note_image", &json!({"note_id": id, "index": 9}).to_string());
+    assert!(!out_of_range.ok);
+    assert!(parsed(&out_of_range)["error"].as_str().unwrap().contains("超出范围"));
+
+    let plain = note::create_note(&conn, Some(folder.id), "纯文本", Some("没有图片")).unwrap();
+    let none = execute_tool(&conn, "view_note_image", &json!({"note_id": plain.node.id}).to_string());
+    assert!(!none.ok);
+    assert!(parsed(&none)["error"].as_str().unwrap().contains("没有图片"));
+    // Plain-text notes read back without any image metadata or attachment.
+    let plain_read = execute_tool(&conn, "read_note", &json!({"note_id": plain.node.id}).to_string());
+    assert!(plain_read.ok);
+    assert!(plain_read.images.is_empty());
+    assert!(parsed(&plain_read).get("images").is_none());
+
+    // Model marked as not supporting images: clear failure instead of a data URL.
+    let disabled = znotes_core::ai::execute_tool_with_options(
+        &conn,
+        "view_note_image",
+        &json!({"note_id": id}).to_string(),
+        false,
+    );
+    assert!(!disabled.ok);
+    assert!(disabled.images.is_empty());
+    assert!(parsed(&disabled)["error"].as_str().unwrap().contains("不支持图片"));
+}
+
+#[test]
+fn view_note_image_rejects_oversized_and_unsupported_attachments() {
+    let (dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let created = note::create_note(&conn, Some(folder.id), "大图", Some("正文")).unwrap();
+    let id = created.node.id;
+    let big = vec![1u8; 4 * 1024 * 1024 + 16];
+    znotes_core::db::insert_blob(&conn, "hash-big", Some("image/png"), big.len() as i64, &big).unwrap();
+    conn.execute(
+        "INSERT INTO attachments (uid, node_id, hash, blob_hash, mime, size, path) \
+         VALUES ('uid-big', ?1, 'hash-big', 'hash-big', 'image/png', ?2, '.znotes/cache/attachments/1/assets/big.png')",
+        rusqlite::params![id, big.len() as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO attachments (uid, node_id, hash, mime, size, path) \
+         VALUES ('uid-svg', ?1, 'hash-svg', 'image/svg+xml', 12, '.znotes/cache/attachments/1/assets/vec.svg')",
+        rusqlite::params![id],
+    )
+    .unwrap();
+    let body = "![大图](assets/big.png)\n\n![矢量](assets/vec.svg)\n";
+    znotes_core::recovery::save_note_body(&conn, id, body, None).unwrap();
+
+    let oversized = execute_tool(
+        &conn,
+        "view_note_image",
+        &json!({"note_id": id, "href": "assets/big.png"}).to_string(),
+    );
+    assert!(!oversized.ok);
+    assert!(parsed(&oversized)["error"].as_str().unwrap().contains("过大"));
+    assert!(oversized.images.is_empty());
+
+    let unsupported = execute_tool(
+        &conn,
+        "view_note_image",
+        &json!({"note_id": id, "href": "assets/vec.svg"}).to_string(),
+    );
+    assert!(!unsupported.ok);
+    assert!(parsed(&unsupported)["error"].as_str().unwrap().contains("不支持的图片格式"));
+    let _ = dir;
+}
+
+#[test]
+fn view_note_image_accepts_inline_data_url_images() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let body = format!("正文\n\n![内联]({TINY_PNG_DATA_URL})\n");
+    let created = note::create_note(&conn, Some(folder.id), "内联图", Some(&body)).unwrap();
+    let view = execute_tool(&conn, "view_note_image", &json!({"note_id": created.node.id}).to_string());
+    assert!(view.ok, "{}", view.content);
+    assert_eq!(view.images, vec![TINY_PNG_DATA_URL.to_string()]);
+    let _ = znotes_core::ai::extract_image_targets("![a](assets/a.png#znotes-w=200) ![b](<assets/b b.jpg> 't')");
 }

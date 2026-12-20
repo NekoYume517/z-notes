@@ -1,14 +1,13 @@
-import { showToast } from '../../components/toast';
 import { useEffect, useState, type ComponentProps } from 'react';
 import { readStoredTheme, setTheme, type ThemePreference } from '../../design/theme';
-import type { AttachmentUsageDto, AppInfoDto_Serialize } from '../../ipc/bindings';
+import type { AppInfoDto_Serialize } from '../../ipc/bindings';
 import { useStore } from '../../stores/externalStore';
 import {
   type SettingsStore, AUTOSAVE_DELAY_MIN_MS, AUTOSAVE_DELAY_MAX_MS, AUTOSAVE_DELAY_STEP_MS,
   SNAPSHOT_MIN_MS, SNAPSHOT_MAX_MS, SNAPSHOT_STEP_MS,
 } from '../../stores/settings';
-import { formatSize } from '../attachments/manager';
 import AccountSettings from './AccountSettings';
+import StorageSettingsSection from './StorageSettingsSection';
 import AiSettingsSection from '../ai/AiSettingsSection';
 import AiUsageSection from '../ai/AiUsageSection';
 import type { AiApi } from '../ai/aiApi';
@@ -46,23 +45,16 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
   const [section, select] = useState<string>(initialSection);
   const [localTheme, chooseTheme] = useState(readStoredTheme);
   const theme = controlledTheme ?? localTheme;
-  const [usage, setUsage] = useState<AttachmentUsageDto>();
   const [info, setInfo] = useState<AppInfoDto_Serialize>();
-  const [usageError, setUsageError] = useState('');
   const [infoError, setInfoError] = useState('');
   useEffect(() => select(initialSection), [initialSection]);
   useEffect(() => {
     let active = true;
-    setUsage(undefined);
-    setUsageError('');
-    if (dbPath) void api.attachmentUsage(dbPath).then(value => {
-      if (active) setUsage(value);
-    }).catch(reason => { if (active) setUsageError(describeSettingsError(reason)); });
     void api.appInfo().then(value => {
       if (active) setInfo(value);
     }).catch(reason => { if (active) setInfoError(describeSettingsError(reason)); });
     return () => { active = false; };
-  }, [api, dbPath]);
+  }, [api]);
 
   const sliders = [
     ['自动保存延迟', settings.autosaveDelayMs, AUTOSAVE_DELAY_MIN_MS, AUTOSAVE_DELAY_MAX_MS, AUTOSAVE_DELAY_STEP_MS,
@@ -122,17 +114,8 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
       {section === 'usage' && <AiUsageSection api={aiApi} />}
     </section>
     <AccountSettings {...accountProps} api={api} section={section} />
-    <section hidden={section !== 'storage'}>
-      <h2>存储</h2>
-      <div className="settings-row">笔记库位置<span>{vaultPath || '尚未打开笔记库'}</span></div>
-      <div className="settings-row">附件占用<span data-testid="attachment-usage">
-        {usageError || (usage ? formatSize(usage.total_bytes) + ' · ' + usage.total_count + ' 个附件' : dbPath ? '读取中…' : '暂无数据')}
-      </span></div>
-      <button disabled={!vaultPath} onClick={async () => {
-        if (!vaultPath) return;
-        try { await api.openVaultFolder(vaultPath); showToast('已交给系统打开。', 'success'); }
-        catch (reason) { showToast(describeSettingsError(reason), 'error'); }
-      }}>打开库文件夹</button>
+    <section hidden={section !== 'storage'} aria-label="存储">
+      {section === 'storage' && <StorageSettingsSection api={api} vaultPath={vaultPath} dbPath={dbPath} />}
     </section>
     <section hidden={section !== 'about'}>
       <h2>关于 Z-Notes</h2>

@@ -37,8 +37,10 @@ describe('usage model helpers', () => {
     expect(formatTokens(1234567)).toBe('1,234,567');
     expect(formatTokens(Number.NaN)).toBe('0');
     expect(formatCompactTokens(999)).toBe('999');
-    expect(formatCompactTokens(1200)).toBe('1.2k');
-    expect(formatCompactTokens(2000)).toBe('2k');
+    expect(formatCompactTokens(1000)).toBe('1K');
+    expect(formatCompactTokens(1200)).toBe('1.2K');
+    expect(formatCompactTokens(1500)).toBe('1.5K');
+    expect(formatCompactTokens(2000)).toBe('2K');
     expect(formatCompactTokens(3_400_000)).toBe('3.4M');
   });
 

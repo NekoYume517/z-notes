@@ -19,6 +19,14 @@ interface Props {
   railwidth?: number;
   /** True while the rail's edge splitter is dragging (disables width transition). */
   dragging?: boolean;
+  /** Email / display name of the signed-in account; null while signed out. */
+  accountname?: string | null;
+  /** Whether an account is signed in; false renders the 离线使用 entry. */
+  accountsignedin?: boolean;
+  /** Sign the account out from the footer row (opens the login gate again). */
+  onlogout?: () => void;
+  /** Open the login gate / account settings from the offline entry. */
+  onopenaccount?: () => void;
 }
 
 const TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; icon: IconName }> = [
@@ -54,16 +62,21 @@ export default function WorkspaceNav({
   ontoggle,
   railwidth,
   dragging = false,
+  accountname = null,
+  accountsignedin = false,
+  onlogout,
+  onopenaccount,
 }: Props) {
   const [tip, setTip] = useState<RailTip | null>(null);
 
   function showTip(
     event: ReactMouseEvent<HTMLButtonElement> | ReactFocusEvent<HTMLButtonElement>,
     label: string,
+    always = false,
   ): void {
     // Labels are already visible in the expanded strip; tooltips only serve
-    // the compact icon rail.
-    if (expanded) return;
+    // the compact icon rail (or an icon-only control such as logout).
+    if (expanded && !always) return;
     const rect = event.currentTarget.getBoundingClientRect();
     setTip({ label, left: rect.right + 10, top: rect.top + rect.height / 2 });
   }
@@ -78,6 +91,7 @@ export default function WorkspaceNav({
   }, [expanded]);
 
   const toggleLabel = expanded ? '收起文字' : '展开功能栏';
+  const accountLabel = accountsignedin ? (accountname ?? '').trim() || '已登录' : '离线使用';
 
   return (
     <nav
@@ -147,6 +161,45 @@ export default function WorkspaceNav({
           );
         })}
       </div>
+      {accountsignedin ? (
+        <div className="rail-account" data-account="signed-in">
+          <span className="rail-account-name">
+            <Glyph name="user" size={20} />
+            <span>{accountLabel}</span>
+          </span>
+          <button
+            type="button"
+            className="rail-account-logout"
+            data-action="logout"
+            aria-label="退出登录"
+            onClickCapture={() => setTip(null)}
+            onClick={onlogout}
+            onMouseEnter={(event) => showTip(event, '退出登录', true)}
+            onMouseLeave={hideTip}
+            onFocus={(event) => showTip(event, '退出登录', true)}
+            onBlur={hideTip}
+          >
+            <Glyph name="logout" size={20} />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="rail-account rail-account-offline"
+          data-account="offline"
+          data-action="account"
+          aria-label="离线使用"
+          onClickCapture={() => setTip(null)}
+          onClick={onopenaccount}
+          onMouseEnter={(event) => showTip(event, '离线使用')}
+          onMouseLeave={hideTip}
+          onFocus={(event) => showTip(event, '离线使用')}
+          onBlur={hideTip}
+        >
+          <Glyph name="user" size={20} />
+          <span className="rail-account-label">离线使用</span>
+        </button>
+      )}
       {tip !== null &&
         typeof document !== 'undefined' &&
         createPortal(

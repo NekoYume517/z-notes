@@ -1224,3 +1224,241 @@ async fn chat_cancel_stops_a_streaming_turn() {
     .await;
     assert_eq!(other["data"], false);
 }
+
+/* -------------------------------------------------------------------------- */
+/* Multimodal image input + view_note_image                                    */
+/* -------------------------------------------------------------------------- */
+
+const TINY_PNG_DATA_URL: &str =
+    "data:image/png;base64,iVBORw0KGgp6bm90ZXMtYWktaW1hZ2UtZml4dHVyZQ==";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_forwards_images_as_multimodal_content_parts() {
+    let (app, _state) = build();
+    let alice = register_account(&app).await;
+    let provider = MockProvider::start(vec![text_response(&["我看到图片了"], 30, 8)]);
+    put_snapshot(
+        &app,
+        &alice.access,
+        snapshot_with_provider(&provider.base_url(), "sk-test-key-1234"),
+    )
+    .await;
+
+    let request = json!({
+        "request_id": "req-img",
+        "session_id": "sess-img",
+        "messages": [{
+            "role": "user",
+            "content": "最后一行我插入了一个图片你能看到吗",
+            "images": [{ "data_url": TINY_PNG_DATA_URL }]
+        }],
+        "note_context": null
+    });
+    let (status, content_type, events) = post_chat(&app, Some(&alice.access), request).await;
+    assert_eq!(status, StatusCode::OK, "{events:?}");
+    assert!(content_type.starts_with("text/event-stream"), "{content_type}");
+    assert_eq!(events.last().unwrap()["kind"], "done");
+    assert_eq!(events.last().unwrap()["content"], "我看到图片了");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json_body();
+    let messages = body["messages"].as_array().unwrap();
+    let user = messages
+        .iter()
+        .find(|message| message["role"] == "user")
+        .expect("user message");
+    let parts = user["content"].as_array().expect("multimodal content parts");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "最后一行我插入了一个图片你能看到吗");
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[1]["image_url"]["url"], TINY_PNG_DATA_URL);
+
+    // Usage is still recorded for image turns.
+    let summary = rpc_call(&app, &alice.access, "ai_usage_summary", json!({ "days": 7 })).await;
+    assert_eq!(summary["data"]["totals"]["requests"], 1);
+    assert_eq!(summary["data"]["totals"]["total_tokens"], 38);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_rejects_invalid_and_excessive_images() {
+    let (app, _state) = build();
+    let alice = register_account(&app).await;
+    let provider = MockProvider::start(vec![]);
+    put_snapshot(
+        &app,
+        &alice.access,
+        snapshot_with_provider(&provider.base_url(), "sk-test-key-1234"),
+    )
+    .await;
+
+    // Unsupported MIME.
+    let bad = json!({
+        "request_id": "req-bad-img",
+        "session_id": "s1",
+        "messages": [{
+            "role": "user", "content": "看图",
+            "images": [{ "data_url": "data:image/svg+xml;base64,PHN2Zz4=" }]
+        }]
+    });
+    let (status, _ct, _events) = post_chat(&app, Some(&alice.access), bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Too many images in one message.
+    let too_many = json!({
+        "request_id": "req-many-img",
+        "session_id": "s1",
+        "messages": [{
+            "role": "user", "content": "看图",
+            "images": (0..5).map(|_| json!({ "data_url": TINY_PNG_DATA_URL })).collect::<Vec<_>>()
+        }]
+    });
+    let (status, _ct, _events) = post_chat(&app, Some(&alice.access), too_many).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Too many images across history.
+    let too_many_total = json!({
+        "request_id": "req-total-img",
+        "session_id": "s1",
+        "messages": (0..3).map(|_| json!({
+            "role": "user", "content": "",
+            "images": (0..3).map(|_| json!({ "data_url": TINY_PNG_DATA_URL })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>()
+    });
+    let (status, _ct, _events) = post_chat(&app, Some(&alice.access), too_many_total).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Oversized image data URL.
+    let huge = format!("data:image/png;base64,{}", "A".repeat(4_000_001));
+    let oversized = json!({
+        "request_id": "req-huge-img",
+        "session_id": "s1",
+        "messages": [{ "role": "user", "content": "看图", "images": [{ "data_url": huge }] }]
+    });
+    let (status, _ct, _events) = post_chat(&app, Some(&alice.access), oversized).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // No provider request was made for rejected inputs.
+    assert!(provider.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_view_note_image_inline_data_url_flows_back_to_the_model() {
+    let (app, _state) = build();
+    let alice = register_account(&app).await;
+    let provider = MockProvider::start(vec![
+        tool_response(
+            "call_img",
+            "view_note_image",
+            &json!({ "uid": "n-1", "index": 1 }),
+            25,
+            6,
+        ),
+        text_response(&["我看到了：图片里是一张九九乘法表。"], 50, 10),
+    ]);
+    let mut snapshot = snapshot_with_provider(&provider.base_url(), "sk-test-key-1234");
+    snapshot["notes"][0]["markdown"] = json!(format!(
+        "# 九九乘法表\n\n最后一行：\n\n![乘法表]({TINY_PNG_DATA_URL})\n"
+    ));
+        snapshot["preferences"]["ai"]["supports_images"] = json!(true);
+put_snapshot(&app, &alice.access, snapshot).await;
+
+    let (status, _ct, events) = post_chat(
+        &app,
+        Some(&alice.access),
+        chat_request("req-view", "sess-view", "最后一行图片里是什么？"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{events:?}");
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap_or("")).collect();
+    assert!(kinds.contains(&"tool_started"), "{kinds:?}");
+    assert!(kinds.contains(&"tool_finished"), "{kinds:?}");
+    assert_eq!(kinds.last().copied(), Some("done"), "{kinds:?}");
+    let finished = events.iter().find(|e| e["kind"] == "tool_finished").unwrap();
+    assert_eq!(finished["name"], "view_note_image");
+    assert_eq!(finished["ok"], true);
+    assert_eq!(finished["label"], "查看图片");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].json_body();
+    let messages = second["messages"].as_array().unwrap();
+    let tool_index = messages
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .expect("tool result");
+    let tool_payload: Value =
+        serde_json::from_str(messages[tool_index]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(tool_payload["attached"], true);
+    let image_message = &messages[tool_index + 1];
+    assert_eq!(image_message["role"], "user");
+    let parts = image_message["content"].as_array().expect("multimodal parts");
+    assert_eq!(parts[0]["type"], "text");
+    assert!(parts[0]["text"].as_str().unwrap().contains("view_note_image"));
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[1]["image_url"]["url"], TINY_PNG_DATA_URL);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_summarize_rpc_uses_non_tool_call_and_records_usage() {
+    let (app, _state) = build();
+    let alice = register_account(&app).await;
+    let provider = MockProvider::start(vec![MockResponse::json(
+        200,
+        json!({
+            "model": "mock-model",
+            "choices": [{ "message": { "role": "assistant", "content": "  早期摘要：讨论了九九乘法表。  " } }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140 }
+        }),
+    )]);
+    put_snapshot(
+        &app,
+        &alice.access,
+        snapshot_with_provider(&provider.base_url(), "sk-test-key-1234"),
+    )
+    .await;
+    let result = rpc_call(
+        &app,
+        &alice.access,
+        "ai_summarize",
+        json!({
+            "request": {
+                "request_id": "sum-1",
+                "text": "[用户] 旧问题\n\n[助手] 旧回答",
+                "max_chars": 600
+            }
+        }),
+    )
+    .await;
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["data"]["summary"], "早期摘要：讨论了九九乘法表。");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json_body();
+    assert!(body.get("stream").is_none());
+    assert!(body.get("tools").is_none());
+    assert!(body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("600 字"));
+    assert!(body["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("旧问题"));
+
+    let summary = rpc_call(&app, &alice.access, "ai_usage_summary", json!({ "days": 7 })).await;
+    assert_eq!(summary["data"]["totals"]["requests"], 1);
+    assert_eq!(summary["data"]["totals"]["total_tokens"], 140);
+
+    // Empty text is rejected without touching the provider.
+    let invalid = rpc_call(
+        &app,
+        &alice.access,
+        "ai_summarize",
+        json!({ "request": { "request_id": "sum-2", "text": "   " } }),
+    )
+    .await;
+    assert_eq!(invalid["status"], "error");
+    assert_eq!(provider.requests().len(), 1);
+}

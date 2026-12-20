@@ -173,6 +173,11 @@ fn import_bytes(
         bytes,
     )
     .map_err(map_attachment_error)?;
+    // A new attachment is not in the note body yet, but the live sync worker
+    // uploads local attachments to the account server as soon as it is awake;
+    // nudging it now means a pasted image is visible on the web/share side
+    // within a frame or two instead of waiting for the next reconcile pass.
+    super::vault_sync::notify_attachments_changed();
     Ok(imported.into())
 }
 

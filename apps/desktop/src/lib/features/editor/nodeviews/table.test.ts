@@ -224,6 +224,54 @@ describe('table node view resizing', () => {
     expect(state().doc.firstChild!.attrs.rowHeights).toEqual([44, 60]);
   });
 
+  it('disables handle hit-testing during a text-selection drag without breaking handle resizing', () => {
+    const { nodeView, state } = mountView(tableNode({ colWidths: [120, 200] }));
+    const tbody = appendRows(nodeView);
+    document.body.appendChild(nodeView.dom);
+    try {
+      const cell = tbody.querySelector('td') as HTMLElement;
+      const handle = nodeView.dom.querySelectorAll<HTMLElement>('.znote-col-handle')[0];
+
+      // Primary-button press on cell text starts a possible selection drag:
+      // the body class turns the empty handle strips' pointer-events off.
+      cell.dispatchEvent(pointer('pointerdown', { clientX: 50, clientY: 20 }));
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(true);
+      window.dispatchEvent(pointer('pointerup', { clientX: 50, clientY: 20 }));
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(false);
+
+      // Pointer cancel and window blur also clear the guard.
+      cell.dispatchEvent(pointer('pointerdown', { clientX: 50, clientY: 20 }));
+      window.dispatchEvent(pointer('pointercancel'));
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(false);
+      cell.dispatchEvent(pointer('pointerdown', { clientX: 50, clientY: 20 }));
+      window.dispatchEvent(new Event('blur'));
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(false);
+
+      // Non-primary buttons never start a selection drag.
+      cell.dispatchEvent(pointer('pointerdown', { button: 2, clientX: 50, clientY: 20 }));
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(false);
+
+      // Pressing the handle itself skips the guard, so resize still works.
+      handle.dispatchEvent(pointer('pointerdown', { clientX: 100, clientY: 10 }));
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(false);
+      expect(document.body.classList.contains('znote-table-resizing-col')).toBe(true);
+      window.dispatchEvent(pointer('pointermove', { clientX: 160, clientY: 10 }));
+      expect(nodeView.dom.querySelector('table')!.style.width).toBe('380px');
+      window.dispatchEvent(pointer('pointerup', { clientX: 160, clientY: 10 }));
+      expect(state().doc.firstChild!.attrs.colWidths).toEqual([180, 200]);
+      expect(document.body.classList.contains('znote-table-selecting')).toBe(false);
+    } finally {
+      nodeView.dom.remove();
+    }
+
+    // The CSS rule turns both handle kinds' pointer events off while selecting.
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../Editor.css'), 'utf8');
+    expect(css).toMatch(
+      /body\.znote-table-selecting\s+\.znote-surface\s+\.znote-col-handle,\s*body\.znote-table-selecting\s+\.znote-surface\s+\.znote-row-handle\s*\{[^}]*pointer-events:\s*none/,
+    );
+  });
+
   it('does not commit a click without a drag and refuses read-only views', () => {
     const { nodeView, state } = mountView(tableNode({ colWidths: [120, 200] }));
     const handle = nodeView.dom.querySelectorAll<HTMLElement>('.znote-col-handle')[0];

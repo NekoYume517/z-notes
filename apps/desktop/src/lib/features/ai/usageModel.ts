@@ -4,6 +4,7 @@
  */
 
 import type { AiUsageSummaryDto } from '../../ipc/bindings';
+import { formatTokenCount } from './aiContextUsage';
 
 /** Format an integer token count with thousands separators. */
 export function formatTokens(value: number): string {
@@ -17,12 +18,9 @@ export function formatTokens(value: number): string {
   return out;
 }
 
-/** Compact token label for chart axes (`0`, `1.2k`, `3.4M`). */
+/** Compact token label shared with the context ring (`0`, `1.2K`, `3.4M`). */
 export function formatCompactTokens(value: number): string {
-  const n = Math.max(0, Number.isFinite(value) ? value : 0);
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
-  return String(Math.round(n));
+  return formatTokenCount(value);
 }
 
 /** Whether the summary has any recorded requests. */

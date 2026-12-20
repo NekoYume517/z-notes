@@ -57,12 +57,15 @@ use preferences::{
     apply_ai_config_update, apply_models_overrides, preferences_dto, preferences_from_snapshot,
     preferences_to_value, AiConfigUpdate, AiModelsRequest, Preferences, PreferencesUpdate,
 };
-use protocol::ChatMessage;
+use protocol::{
+    build_chat_body, validate_image_data_url, ChatMessage, MAX_IMAGES_PER_MESSAGE,
+    MAX_IMAGES_PER_REQUEST,
+};
 use tools::ToolContext;
 use transport::ServerTransport;
 
-/// Largest accepted chat request body (messages + note context).
-pub const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Largest accepted chat request body (messages + note context + images).
+pub const MAX_CHAT_BODY_BYTES: usize = 36 * 1024 * 1024;
 /// Largest accepted conversation history length per turn.
 pub const MAX_CHAT_MESSAGES: usize = 200;
 /// Largest accepted characters in one chat message.
@@ -133,11 +136,58 @@ pub fn cancel_turn(user_id: &str, request_id: &str) -> bool {
 /* -------------------------------------------------------------------------- */
 
 #[derive(Debug, Default, Deserialize)]
+struct ChatImageDto {
+    #[serde(default)]
+    data_url: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct ChatMessageDto {
     #[serde(default)]
     role: String,
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    images: Vec<ChatImageDto>,
+}
+
+/// Validate every image attached to the request; returns a friendly error
+/// with the HTTP status to use.
+fn validate_chat_images(messages: &[ChatMessageDto]) -> Result<(), (StatusCode, &'static str, String)> {
+    let mut total = 0usize;
+    for message in messages {
+        if message.images.len() > MAX_IMAGES_PER_MESSAGE {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_args",
+                format!("单条消息最多只能包含 {MAX_IMAGES_PER_MESSAGE} 张图片"),
+            ));
+        }
+        total += message.images.len();
+        if total > MAX_IMAGES_PER_REQUEST {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_args",
+                format!("一次对话最多只能包含 {MAX_IMAGES_PER_REQUEST} 张图片，请新开对话后重试"),
+            ));
+        }
+        for image in &message.images {
+            if let Err(error) = validate_image_data_url(&image.data_url) {
+                let status = if error.contains("过大") {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                let code = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    "too_large"
+                } else {
+                    "invalid_args"
+                };
+                return Err((status, code, error));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -234,6 +284,9 @@ pub async fn chat_handler(
         return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "对话消息过长")
             .into_response();
     }
+    if let Err((status, code, message)) = validate_chat_images(&request.messages) {
+        return ApiError::new(status, code, message).into_response();
+    }
 
     let user_id = context.user_id.clone();
     let actor = actor_for_context(&state, &context);
@@ -257,6 +310,11 @@ pub async fn chat_handler(
         .map(|message| ChatMessage {
             role: message.role.clone(),
             content: Some(message.content.clone()),
+            images: message
+                .images
+                .iter()
+                .map(|image| image.data_url.trim().to_string())
+                .collect(),
             ..ChatMessage::default()
         })
         .collect();
@@ -329,7 +387,10 @@ fn run_turn_thread(
         user_id: user_id.clone(),
         actor,
     };
-    let mut runner = |name: &str, arguments: &str| tools::execute_tool(&ctx, name, arguments);
+    let allow_images = config.supports_images;
+    let mut runner = |name: &str, arguments: &str| {
+        tools::execute_tool_with_options(&ctx, name, arguments, allow_images)
+    };
     let emit_state = Arc::clone(&state);
     let emit_user_id = user_id.clone();
     let emit_request_id = request_id.clone();
@@ -566,6 +627,126 @@ pub(crate) fn rpc_ai_usage_summary(
         .map_err(|error: StoreError| RpcError::internal(error.to_string()))?;
     let summary = usage::summarize_usage(&records, days, now);
     serde_json::to_value(&summary).map_err(|error| RpcError::internal(error.to_string()))
+}
+
+/// Limits for the one-shot conversation summary used by auto-compaction.
+pub const MAX_SUMMARY_INPUT_CHARS: usize = 120_000;
+pub const DEFAULT_SUMMARY_MAX_CHARS: u32 = 1200;
+pub const MIN_SUMMARY_MAX_CHARS: u32 = 200;
+pub const MAX_SUMMARY_MAX_CHARS: u32 = 4000;
+
+fn summary_system_prompt(max_chars: u32) -> String {
+    format!(
+        "你是一个对话压缩助手。请把用户提供的旧对话记录压缩成一段简洁、信息完整的摘要，用于替代原对话继续后续交流。\n\
+要求：\n\
+1. 保留用户的目标、关键事实、已确认的结论与决定、未完成事项与待办、重要的笔记标题与 id、文件路径、数值、代码要点和工具调用结果。\n\
+2. 忽略寒暄与重复内容，不要编造原文没有的信息。\n\
+3. 按主题或时间顺序分点组织，尽量控制在 {max_chars} 字以内。\n\
+4. 只输出摘要正文，不要添加多余说明或 Markdown 代码围栏。"
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SummarizeRequestDto {
+    #[serde(default)]
+    request_id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    max_chars: Option<u32>,
+}
+
+/// `ai_summarize` — one-shot non-tool summary of an old conversation slice
+/// (used by the browser AI panel's automatic context compaction).
+pub(crate) async fn rpc_ai_summarize(
+    state: &Arc<AppState>,
+    user_id: &str,
+    args: &Value,
+) -> Result<Value, RpcError> {
+    let raw = args
+        .get("request")
+        .cloned()
+        .unwrap_or_else(|| input_value(args));
+    let input: SummarizeRequestDto = serde_json::from_value(raw)
+        .map_err(|error| RpcError::invalid(format!("无效的摘要请求：{error}")))?;
+    let request_id = input.request_id.trim().to_string();
+    if request_id.is_empty() || request_id.chars().count() > MAX_ID_CHARS {
+        return Err(RpcError::invalid("缺少或无效的请求标识"));
+    }
+    let text = input.text.trim().to_string();
+    if text.is_empty() {
+        return Err(RpcError::invalid("要压缩的对话内容为空"));
+    }
+    if text.chars().count() > MAX_SUMMARY_INPUT_CHARS {
+        return Err(RpcError::invalid("要压缩的对话内容过长"));
+    }
+    let max_chars = input
+        .max_chars
+        .unwrap_or(DEFAULT_SUMMARY_MAX_CHARS)
+        .clamp(MIN_SUMMARY_MAX_CHARS, MAX_SUMMARY_MAX_CHARS);
+    let cancel_flag = match register_turn(user_id, &request_id) {
+        Some(flag) => flag,
+        None => {
+            return Err(RpcError::invalid(
+                "同时进行的 AI 请求过多，请等待当前回复完成",
+            ))
+        }
+    };
+    let finish_flag = Arc::clone(&cancel_flag);
+    let config = load_ai_config(state.as_ref(), user_id);
+    let provider = config.provider.clone();
+    let usage_user = user_id.to_string();
+    let usage_session = request_id.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<(String, protocol::Usage, String), AiError> {
+        let mut transport = ServerTransport;
+        let messages = vec![
+            ChatMessage::system(summary_system_prompt(max_chars)),
+            ChatMessage::user(format!("请压缩以下旧对话记录：\n\n{text}")),
+        ];
+        let body = build_chat_body(&config, &messages, None, false);
+        let response = transport.chat(
+            &config,
+            &body,
+            &mut |_| {},
+            &mut |_| {},
+            &|| cancel_flag.load(Ordering::Relaxed),
+        )?;
+        let summary = response.content.trim().to_string();
+        if summary.is_empty() {
+            return Err(AiError::Protocol("摘要服务返回了空内容".to_string()));
+        }
+        let model = response
+            .model
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| config.model.clone());
+        Ok((summary, response.usage.normalized(), model))
+    })
+    .await
+    .unwrap_or_else(|error| Err(AiError::Transport(error.to_string())));
+    finish_turn(user_id, &request_id, &finish_flag);
+    match result {
+        Ok((summary, usage, model)) => {
+            if usage.total_tokens > 0 {
+                let _ = state.store.record_ai_usage(
+                    &usage_user,
+                    &AiUsageRecord {
+                        created_at_ms: usage::now_ms(),
+                        provider,
+                        model,
+                        request_kind: "summary".to_string(),
+                        session_id: Some(usage_session),
+                        prompt_tokens: usage.prompt_tokens,
+                        completion_tokens: usage.completion_tokens,
+                        total_tokens: usage.total_tokens,
+                    },
+                );
+            }
+            Ok(json!({ "summary": summary }))
+        }
+        Err(AiError::Cancelled) => Err(RpcError::invalid("已取消压缩")),
+        Err(error) => Err(RpcError::invalid(error.to_string())),
+    }
 }
 
 /// `ai_cancel` — ask a running turn of the calling account to stop.

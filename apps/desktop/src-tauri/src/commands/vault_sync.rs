@@ -2299,11 +2299,31 @@ struct VaultLiveRuntime {
     /// When the connection last entered the "connected" phase. The worker loop
     /// uses it to reset its reconnect backoff after a healthy session.
     connected_since: Option<Instant>,
+    /// Set when a local attachment import happened; the live session uploads
+    /// local attachments missing on the server on its next idle loop.
+    attachments_wanted: bool,
 }
 
 fn live_runtime() -> &'static Mutex<VaultLiveRuntime> {
     static RUNTIME: OnceLock<Mutex<VaultLiveRuntime>> = OnceLock::new();
     RUNTIME.get_or_init(|| Mutex::new(VaultLiveRuntime::default()))
+}
+
+/// Mark the live channel as needing an attachment upload pass.
+fn mark_attachments_wanted(rt: &mut VaultLiveRuntime) {
+    // Only a running worker can upload; a stopped/offline channel catches up
+    // on its next connection because the first idle pass uploads every
+    // attachment missing from the server manifest.
+    if rt.worker.is_some() {
+        rt.attachments_wanted = true;
+    }
+}
+
+/// Called after a local attachment import so a running live worker uploads it
+/// immediately (best-effort; no worker means the next sync start catches up).
+pub(crate) fn notify_attachments_changed() {
+    let mut rt = lock_live();
+    mark_attachments_wanted(&mut rt);
 }
 
 fn lock_live() -> MutexGuard<'static, VaultLiveRuntime> {
@@ -2904,6 +2924,9 @@ fn live_session(
     let mut note_error_retry_after: Option<Instant> = None;
     // When the in-flight `note-text` frame was sent (for the ack timeout).
     let mut in_flight_sent_at: Option<Instant> = None;
+    // Last attachment upload pass on this connection (first pass uploads all
+    // attachments the server does not have yet).
+    let mut last_attachment_sync: Option<Instant> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -3519,6 +3542,29 @@ fn live_session(
                     return true;
                 }
             }
+        }
+
+        // 2a-bis. Attachments: upload local files the server manifest does not
+        // have yet (first connection, after a paste/import, and periodically).
+        // Skipped while a note edit or snapshot push is in flight so the
+        // blocking HTTP pass never delays realtime typing.
+        let attachments_due = {
+            let rt = lock_live();
+            rt.attachments_wanted
+                || last_attachment_sync.map_or(true, |at| {
+                    at.elapsed()
+                        >= Duration::from_millis(super::attachment_sync::ATTACHMENT_SYNC_INTERVAL_MS)
+                })
+        };
+        if pending_save.is_none() && in_flight_note.is_none() && attachments_due {
+            {
+                let mut rt = lock_live();
+                rt.attachments_wanted = false;
+            }
+            last_attachment_sync = Some(Instant::now());
+            // Best-effort: a failed pass is retried on the next interval; the
+            // manifest hash check makes repeat passes cheap.
+            let _ = super::attachment_sync::upload_local_attachments(&endpoint, &bearer, db_path);
         }
 
         // 2b. Periodic whole-vault reconcile: when idle, ask the server for a
@@ -4379,6 +4425,7 @@ pub fn vault_sync_stop(app: AppHandle) -> Result<VaultLiveStatusDto, AppError> {
         rt.last_error = None;
         rt.push_wanted = false;
         rt.pending_note = None;
+        rt.attachments_wanted = false;
     }
     emit_live_status(&app);
     Ok(live_status_of(&lock_live()))
@@ -5479,6 +5526,22 @@ mod tests {
             snapshot_content_fingerprint(&snapshot),
             snapshot_content_fingerprint(&edited),
         );
+    }
+
+    #[test]
+    fn attachments_wanted_flag_requires_a_worker_and_is_taken_by_the_loop() {
+        let mut runtime = VaultLiveRuntime::default();
+        mark_attachments_wanted(&mut runtime);
+        assert!(!runtime.attachments_wanted);
+        runtime.worker = Some(LiveWorker {
+            stop: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+        });
+        mark_attachments_wanted(&mut runtime);
+        assert!(runtime.attachments_wanted);
+        // The live loop consumes the flag once per upload pass.
+        runtime.attachments_wanted = false;
+        assert!(!runtime.attachments_wanted);
     }
 
     #[test]
