@@ -207,7 +207,7 @@ pub(crate) fn title_from_markdown(text: &str) -> String {
 
 /// One command failure as the generated client expects it: the specta envelope
 /// `{ status: "error", error: { code, message, detail } }` with a stable code.
-struct RpcError {
+pub(crate) struct RpcError {
     code: &'static str,
     message: String,
     detail: Option<String>,
@@ -222,7 +222,7 @@ impl RpcError {
         }
     }
 
-    fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self {
             code: "INVALID_QUERY",
             message: message.into(),
@@ -230,7 +230,7 @@ impl RpcError {
         }
     }
 
-    fn not_found(message: impl Into<String>) -> Self {
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self {
             code: "NOT_FOUND",
             message: message.into(),
@@ -246,7 +246,7 @@ impl RpcError {
         }
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self {
             code: "INTERNAL",
             message: message.into(),
@@ -565,6 +565,17 @@ async fn dispatch(
         | "remove_whiteboard_edge"
         | "prune_whiteboard_orphans"
         | "hide_capture" => Ok(Value::Null),
+
+        /* ------------------------- AI assistant (server) --------------------- */
+        // Browser AI assistant (Phase 2): provider config / preferences live
+        // in the account snapshot, chat streams over `POST /api/ai/chat`, and
+        // usage rows are per account (schema migration 9).
+        "preferences_get" => crate::ai::rpc_preferences_get(state, user_id),
+        "preferences_update" => crate::ai::rpc_preferences_update(state, &actor, user_id, args),
+        "ai_config_update" => crate::ai::rpc_ai_config_update(state, &actor, user_id, args),
+        "ai_list_models" => crate::ai::rpc_ai_list_models(state, user_id, args).await,
+        "ai_usage_summary" => crate::ai::rpc_ai_usage_summary(state, user_id, args),
+        "ai_cancel" => crate::ai::rpc_ai_cancel(user_id, args),
 
         /* --------------------------- sync surface ---------------------------- */
         // The browser is connected whenever the sheet is served; the adapter

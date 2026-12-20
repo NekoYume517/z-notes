@@ -109,10 +109,16 @@
   line-height: 1.5;
 }
 
-.settings-page .ai-settings-section select,
-.settings-page .ai-usage-section select {
+.settings-page .ai-settings-section .ai-model-select {
   min-width: 0;
   width: 100%;
+  font-size: var(--text-md);
+}
+
+.settings-page .ai-settings-section .ai-model-select .znote-select-trigger {
+  width: 100%;
+  height: auto;
+  min-height: 0;
   padding: 9px 11px;
   border: var(--border-width) solid var(--color-border);
   border-radius: var(--radius-sm);
@@ -120,6 +126,13 @@
   color: var(--color-text);
   font-family: var(--font-sans);
   font-size: var(--text-md);
+  font-weight: var(--weight-normal);
+  line-height: var(--line-normal);
+}
+
+.settings-page .ai-settings-section .ai-model-select .znote-select-trigger:hover:not(:disabled) {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface-muted);
 }
 
 /* ---- Usage page ---- */

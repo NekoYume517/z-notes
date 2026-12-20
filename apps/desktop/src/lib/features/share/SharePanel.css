@@ -1,19 +1,655 @@
-.share-entry { position: relative; }
-.share-trigger,.share-panel :is(select,button,input[type=text]) { border: 1px solid var(--border); border-radius: 8px; padding: 7px 11px; background: var(--bg-card); color: var(--text); }
-.share-blocked { position: absolute; right: 0; width: min(240px,80vw); z-index: var(--z-overlay); padding: 12px; background: var(--bg-card); border-radius: 10px; box-shadow: var(--shadow-md); }
-.share-popover { margin: auto; padding: 0; border: 1px solid var(--border); border-radius: 16px; background: var(--bg-card); color: var(--text); box-shadow: var(--shadow-lg); width: min(460px,93vw); max-height: 85dvh; }
-.share-popover::backdrop { background: var(--scrim); }
-.share-panel { padding: 20px; display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; white-space: normal; overflow-wrap: anywhere; }
-.share-panel :is(div,header,fieldset) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
-.share-panel :is(h2,p,fieldset) { margin: 0; border: 0; padding: 0; }
-.share-panel h2 { font-size: 18px; flex: 1; }
-.share-panel fieldset { justify-content: start; gap: 18px; accent-color: var(--accent); }
-.share-panel legend { margin-bottom: 10px; }
-.share-panel small { display: block; color: var(--text-muted); font-size: 13px; }
-.share-panel article { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--border); }
-.share-panel .share-link { width: 100%; background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: 8px; }
-.share-panel button.issue-link { color: var(--on-accent); background: var(--accent); }
-.share-panel button:hover,.share-trigger:hover { box-shadow: 0 0 0 1px var(--border-strong); }
-.share-panel button.danger,
-.share-panel button.danger:is(:hover, :active) { color: var(--color-danger); border-color: var(--color-danger); }
-.share-panel button.danger:is(:hover, :active) { background: var(--color-danger-soft); }
+/* Share entry trigger + modal panel (signed-in link management and the
+   signed-out single-note temporary share). The surface follows the folder
+   picker popover: surface fill, 13px radius, hairline border, popover shadow
+   and quiet 8px-radius rows with an accent-soft hover/selected wash and a
+   right-hand check. */
+
+.share-entry {
+  position: relative;
+}
+
+.share-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.share-trigger:hover {
+  background: var(--color-accent-soft);
+  border-color: var(--color-border-strong);
+}
+
+.share-trigger[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.share-trigger[aria-disabled='true']:hover {
+  background: var(--color-surface);
+  border-color: var(--color-border);
+}
+
+.share-trigger:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.share-blocked {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: var(--z-overlay);
+  width: min(260px, 80vw);
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  box-shadow: var(--shadow-popover);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--line-normal);
+}
+
+.share-popover {
+  width: min(480px, calc(100vw - 24px));
+  max-width: none;
+  max-height: min(85dvh, 760px);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--shadow-popover);
+}
+
+.share-popover::backdrop {
+  background: var(--scrim);
+}
+
+.share-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: min(85dvh, 760px);
+  padding: 20px 22px 22px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--line-normal);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* ---- Header ---- */
+
+.share-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.share-panel-head h2 {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  color: var(--color-text);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+/* ---- Copy ---- */
+
+.share-panel small,
+.share-hint {
+  display: block;
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.share-intro {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg);
+}
+
+.share-fieldset-hint {
+  margin-top: -6px;
+}
+
+/* ---- Buttons: neutral surface, accent primary, red-text danger ---- */
+
+.share-panel button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.share-panel button:hover:not(:disabled) {
+  background: var(--color-accent-soft);
+  border-color: var(--color-border-strong);
+}
+
+.share-panel button:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.share-panel button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.share-panel button.issue-link,
+.share-panel button.primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-accent-contrast);
+  font-weight: var(--weight-semibold);
+}
+
+.share-panel button.issue-link:hover:not(:disabled),
+.share-panel button.primary:hover:not(:disabled) {
+  border-color: var(--color-accent-hover);
+  background: var(--color-accent-hover);
+  color: var(--color-accent-contrast);
+}
+
+.share-panel button.danger {
+  border-color: var(--color-border);
+  color: var(--color-danger);
+}
+
+.share-panel button.danger:hover:not(:disabled),
+.share-panel button.danger:active:not(:disabled) {
+  border-color: var(--color-danger);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.share-panel button.share-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  min-height: 0;
+  padding: 0;
+  border-color: transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 20px;
+  font-weight: var(--weight-normal);
+  line-height: 1;
+}
+
+.share-panel button.share-close:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+/* ---- Fields ---- */
+
+.share-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12.5px;
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
+}
+
+.share-panel .share-input,
+.share-panel .share-select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--control-height-md);
+  padding: 0 11px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-normal);
+  line-height: 1.3;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.share-panel .share-input {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.share-panel .share-input::placeholder {
+  color: var(--color-text-subtle);
+}
+
+.share-panel .share-input:hover:not(:disabled),
+.share-panel .share-select:hover:not(:disabled) {
+  border-color: var(--color-border-strong);
+}
+
+.share-panel .share-input:focus-visible,
+.share-panel .share-select:focus-visible,
+.share-panel .share-link:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+  border-color: var(--color-accent);
+}
+
+.share-panel .share-input:disabled,
+.share-panel .share-select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Permission choices: two quiet rows matching the folder picker — grey
+   hover/selected wash, accent text and a right-hand check. */
+.share-fieldset {
+  display: block;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.share-fieldset:disabled {
+  opacity: 0.6;
+}
+
+.share-fieldset legend {
+  margin: 0 0 6px;
+  padding: 0;
+  color: var(--color-text-muted);
+  font-size: 12.5px;
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
+}
+
+.share-permissions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.share-permission-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 36px;
+  padding: 0 12px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.share-permission-option:hover {
+  background: var(--color-accent-soft);
+}
+
+.share-permission-option:has(input:checked) {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.share-permission-option:has(input:checked)::after {
+  content: '✓';
+  margin-inline-start: auto;
+  color: var(--color-accent);
+  font-size: 13px;
+  font-weight: var(--weight-semibold);
+  line-height: 1;
+}
+
+.share-permission-option input[type='radio'] {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--color-accent);
+}
+
+.share-permission-option input[type='radio']:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.share-issue-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.share-issue-row .share-field {
+  flex: 1 1 140px;
+}
+
+.share-issue-row .issue-link {
+  flex: 0 0 auto;
+  min-width: 132px;
+  min-height: var(--control-height-md);
+}
+
+/* ---- Issued link card + actions ---- */
+
+.share-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg);
+}
+
+.share-result-label {
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  line-height: 1.45;
+}
+
+.share-panel .share-link {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 11px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.share-result-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.share-result-foot code {
+  padding: 2px var(--space-2);
+  border-radius: 6px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.share-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.share-actions .primary {
+  flex: 1 1 160px;
+}
+
+/* ---- Notices ---- */
+
+.share-alert {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.share-alert-error {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.share-alert-warning {
+  border: var(--border-width) solid var(--color-border);
+  background: var(--warning-soft);
+  color: var(--color-text);
+}
+
+.share-notice {
+  margin: 0;
+  padding: 12px 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+}
+
+.share-publish-blocked {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.share-publish-blocked > span {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.share-publish-blocked button {
+  flex: none;
+  min-height: 30px;
+  padding: 0 10px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 12px;
+}
+
+.share-status {
+  margin: 0;
+}
+
+/* ---- Existing links list ---- */
+
+.share-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: 2px;
+  padding-top: var(--space-4);
+  border-top: var(--border-width) solid var(--color-border);
+}
+
+.share-list-head strong {
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  line-height: 1.45;
+}
+
+.share-list-head button {
+  flex: none;
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.share-panel .share-empty {
+  margin: 0;
+  padding: 12px 14px;
+  border: var(--border-width) dashed var(--color-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.share-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+}
+
+.share-row-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.share-row-title {
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  line-height: 1.45;
+}
+
+.share-row[data-status='expired'] .share-row-title,
+.share-row[data-status='revoked'] .share-row-title {
+  color: var(--color-text-muted);
+}
+
+.share-panel .share-row-meta {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.share-row-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.share-panel .share-select-compact {
+  width: auto;
+  flex: 0 1 auto;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.share-row-actions button {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* ---- Narrow widths + reduced motion ---- */
+
+@media (max-width: 420px) {
+  .share-panel {
+    gap: var(--space-3);
+    padding: var(--space-4) var(--space-4) 18px;
+  }
+
+  .share-panel-head h2 {
+    font-size: 17px;
+  }
+}
+
+@media (max-width: 340px) {
+  .share-permissions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .share-issue-row .issue-link {
+    flex: 1 1 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .share-trigger,
+  .share-panel button,
+  .share-panel .share-input,
+  .share-panel .share-select,
+  .share-panel .share-link,
+  .share-permission-option {
+    transition: none;
+  }
+}

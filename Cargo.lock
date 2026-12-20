@@ -6984,7 +6984,9 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "http-body-util",
+ "regex",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6997,6 +6999,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "yrs",
  "znotes-sync",
 ]

@@ -143,6 +143,8 @@ describe('ShareEditorPage presence over the share socket', () => {
     const status = container!.querySelector('.share-editor-status')!;
     expect(status.textContent).toContain('小周 也在编辑');
     expect(status.getAttribute('data-online')).toBe('1');
+    expect(status.querySelector('.share-editor-connection')?.textContent).toBeTruthy();
+    expect(status.querySelector('.share-editor-online')?.textContent).toBe('小周 也在编辑');
 
     // A second peer joins through an incremental presence frame.
     socket.serverSend({
@@ -309,7 +311,31 @@ describe('ShareEditorPage presence over the share socket', () => {
     await flush();
     expect(container.querySelector('.share-editor-failure h1')?.textContent).toBe('分享链接无效');
     expect(container.querySelector('.share-editor-failure')?.textContent).toContain('已经失效');
+    expect(container.querySelector('.share-editor-failure-badge')?.textContent).toBe('!');
     expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('shows the styled loading state with a spinner while the share link resolves', async () => {
+    const fetchImpl = vi.fn(() => new Promise<Response>(() => undefined)) as unknown as typeof fetch;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() =>
+      root!.render(
+        createElement(ShareEditorPage, {
+          token: 'zs1.token',
+          origin: 'http://127.0.0.1:8787',
+          fetchImpl,
+          websocketImpl: FakeSocket as unknown as typeof WebSocket,
+        }),
+      ),
+    );
+    await flush();
+    const loading = container.querySelector('.share-editor-loading');
+    expect(loading?.getAttribute('role')).toBe('status');
+    expect(loading?.querySelector('.share-editor-spinner')).not.toBeNull();
+    expect(loading?.textContent).toContain('正在打开分享');
+    expect(container.querySelector('.share-editor-status')).toBeNull();
   });
 
   it('stops a live temporary share page when the server reports the link is gone', async () => {

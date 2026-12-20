@@ -34,7 +34,6 @@
   flex: none;
   height: 26px;
   max-width: 100%;
-  padding: 0 8px;
   border: var(--border-width) solid var(--color-border);
   border-radius: 8px;
   background: var(--color-surface);
@@ -43,12 +42,30 @@
   font-size: 12px;
   cursor: pointer;
   outline: none;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+.palette.search-panel .search-sort-select .znote-select-trigger {
+  height: 100%;
+  padding: 0 5px 0 8px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1;
 }
 .palette.search-panel .search-sort-select:hover {
   border-color: var(--color-border-strong);
   background: var(--color-surface-muted);
 }
-.palette.search-panel .search-sort-select:focus-visible {
+.palette.search-panel .search-sort-select .znote-select-trigger:hover:not(:disabled),
+.palette.search-panel .search-sort-select .znote-select-trigger[aria-expanded='true'] {
+  border-color: transparent;
+  background: transparent;
+}
+.palette.search-panel .search-sort-select .znote-select-trigger:focus-visible {
   outline: var(--focus-ring-width) solid var(--color-focus-ring);
   outline-offset: var(--focus-ring-offset);
 }
@@ -104,7 +121,8 @@
   overflow-wrap: anywhere;
 }
 @media (prefers-reduced-motion: reduce) {
-  .palette.search-panel .search-field-chip {
+  .palette.search-panel .search-field-chip,
+  .palette.search-panel .search-sort-select {
     transition: none;
   }
 }

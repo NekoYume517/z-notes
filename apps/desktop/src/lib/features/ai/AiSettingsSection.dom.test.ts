@@ -94,13 +94,13 @@ function setInput(input: HTMLInputElement, value: string): void {
   });
 }
 
-function setSelect(select: HTMLSelectElement, value: string): void {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
-  flushSync(() => {
-    if (setter) setter.call(select, value);
-    else select.value = value;
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-  });
+function chooseSelect(trigger: HTMLElement, value: string): void {
+  flushSync(() => trigger.click());
+  const list = document.body.querySelector<HTMLElement>('.znote-select-panel[role="listbox"]');
+  if (!list) throw new Error('select did not open');
+  const option = list.querySelector<HTMLElement>(`[role="option"][data-value="${value}"]`);
+  if (!option) throw new Error(`no select option ${value}`);
+  flushSync(() => option.click());
 }
 
 function buttonByText(target: HTMLElement, text: string): HTMLButtonElement {
@@ -159,8 +159,9 @@ describe('AiSettingsSection', () => {
     });
     await vi.waitFor(() => expect(target.querySelector('[data-testid="ai-model-select"]')).not.toBeNull());
 
-    const select = target.querySelector('[data-testid="ai-model-select"]') as HTMLSelectElement;
-    setSelect(select, 'gpt-4o');
+    const selectTrigger = target.querySelector<HTMLButtonElement>('[data-testid="ai-model-select"]')!;
+    expect(selectTrigger.getAttribute('aria-label')).toBe('选择模型');
+    chooseSelect(selectTrigger, 'gpt-4o');
     expect(inputByLabel(target, '模型').value).toBe('gpt-4o');
     expect(inputByLabel(target, '上下文长度').value).toBe('128000');
     const toggle = target.querySelector('button[role="switch"][aria-label="支持图片"]') as HTMLButtonElement;
@@ -201,7 +202,11 @@ describe('AiSettingsSection', () => {
     await vi.waitFor(() => {
       expect(target.querySelector('[data-testid="ai-models-notice"]')?.textContent).toContain('可手动填写模型名');
     });
-    expect(target.querySelectorAll('[data-testid="ai-model-select"] option')).toHaveLength(3);
+    const modelTrigger = target.querySelector<HTMLButtonElement>('[data-testid="ai-model-select"]')!;
+    flushSync(() => modelTrigger.click());
+    const modelOptions = document.body.querySelector<HTMLElement>('.znote-select-panel[role="listbox"]');
+    expect(modelOptions?.querySelectorAll('[role="option"]')).toHaveLength(3);
+    flushSync(() => modelTrigger.click());
     // Typing a known model id fills capabilities from the fetched list.
     setInput(inputByLabel(target, '模型'), 'deepseek-reasoner');
     expect(inputByLabel(target, '模型').value).toBe('deepseek-reasoner');

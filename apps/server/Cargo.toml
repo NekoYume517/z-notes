@@ -41,6 +41,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # replace) and serves the built web client as static files.
 yrs = "0.28"
 tower-http = { version = "0.6", features = ["fs"] }
+# AI assistant (Phase 2): server-side provider proxy with OpenAI-compatible
+# streaming over HTTPS (DeepSeek official default / custom base URLs) and
+# in-note grep (`search_note`) regex support.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+regex = "1"
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"

@@ -41,6 +41,7 @@ import * as offlineProjection from './offline';
 import { callCommand, isNetworkFailure, type CommandError } from './rpc';
 import { openNoteSocket, type NoteSocket, type SocketFactory } from './socket';
 import { createHistoryApi } from './history';
+import { createAiClient, type AiClient } from './ai';
 import { runWebNoteTool } from './aiNoteTools';
 import { createVaultSync, type VaultSync } from './vault';
 
@@ -65,6 +66,7 @@ let flushing = false;
 let flushTimer: ReturnType<typeof setInterval> | null = null;
 let sessionLost = false;
 let vault: VaultSync | null = null;
+let aiClient: AiClient | null = null;
 /** Mutating RPCs mark a short window where the vault socket's echo of our own
  * change is not announced as a remote `vault:changed` (the RPC response
  * already updated the UI's own state). */
@@ -88,6 +90,30 @@ function historyApiInstance() {
       }
     },
   });
+}
+
+function aiClientInstance(): AiClient {
+  if (aiClient) return aiClient;
+  aiClient = createAiClient({
+    fetchImpl: config().fetchImpl,
+    origin: config().origin,
+    getSession: loadSession,
+    setSession: (session) => {
+      if (session) saveSession(session);
+      else clearSession();
+    },
+    emit: (name, payload) => emit(name, payload),
+    cancelRemote: (requestId) =>
+      callCommand(sessionHost(), 'ai_cancel', { request_id: requestId }),
+    onSessionLost: () => {
+      sessionLost = true;
+      teardownSockets();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('znotes:session-lost'));
+      }
+    },
+  });
+  return aiClient;
 }
 
 function vaultSyncInstance(): VaultSync {
@@ -199,6 +225,8 @@ export function configureBridge(options: BridgeConfig = {}): void {
   // vault socket bound to the previous fetch/session.
   vault?.close();
   vault = null;
+  aiClient?.close();
+  aiClient = null;
   localMutationUntil = 0;
   const isTest =
     typeof import.meta !== 'undefined' &&
@@ -869,17 +897,32 @@ export async function invoke<T>(
       return (await historyApiInstance().rollback(noteUid, versionId)) as T;
     }
     case 'preferences_get':
+      return (await callCommand(sessionHost(), 'preferences_get', params)) as T;
     case 'preferences_update':
     case 'ai_config_update':
+      // The server stores preferences inside the account snapshot and
+      // broadcasts a snapshot update; suppress this tab's own echo (the UI
+      // already applied the returned DTO).
+      markLocalMutation();
+      return (await callCommand(sessionHost(), command, params)) as T;
     case 'ai_list_models':
-    case 'ai_chat':
     case 'ai_usage_summary':
-      return unsupported(
-        command,
-        'AI 助手暂不支持在浏览器端使用。请使用桌面端 Z-Notes（后续版本将支持通过同步服务器连接桌面端）。',
-      );
-    case 'ai_cancel':
-      return false as T;
+      return (await callCommand(sessionHost(), command, params)) as T;
+    case 'ai_chat': {
+      const request = (params.request && typeof params.request === 'object'
+        ? params.request
+        : params) as Parameters<AiClient['startChat']>[0];
+      return (await aiClientInstance().startChat(request)) as T;
+    }
+    case 'ai_cancel': {
+      const requestId =
+        typeof params.requestId === 'string'
+          ? params.requestId
+          : typeof params.request_id === 'string'
+            ? params.request_id
+            : '';
+      return (await aiClientInstance().cancelChat(requestId)) as T;
+    }
     case 'ai_fetch': {
       const url = typeof params.url === 'string' ? params.url.trim() : '';
       if (!/^https?:\/\//i.test(url)) {

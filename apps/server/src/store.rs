@@ -39,7 +39,7 @@ use thiserror::Error;
 use znotes_sync::collab::CommentRecord;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -472,7 +472,48 @@ const MIGRATIONS: &[(i64, &str)] = &[
     CREATE INDEX IF NOT EXISTS temp_shares_by_expiry ON temp_shares (expires_at);
     "#,
     ),
+    (
+        9,
+        r#"
+    -- Server-side AI usage accounting: one row per provider model request,
+    -- scoped to the account that made it (the browser AI proxy and its usage
+    -- settings page read only their own rows). Never synced to devices.
+    CREATE TABLE IF NOT EXISTS ai_usage (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id           TEXT NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+        created_at_ms     INTEGER NOT NULL,
+        provider          TEXT NOT NULL,
+        model             TEXT NOT NULL,
+        request_kind      TEXT NOT NULL DEFAULT 'chat',
+        session_id        TEXT,
+        prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens      INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS ai_usage_by_user_time
+        ON ai_usage (user_id, created_at_ms);
+    "#,
+    ),
 ];
+
+/// One recorded server-side AI model request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiUsageRecord {
+    /// Unix milliseconds when the request finished.
+    pub created_at_ms: i64,
+    /// Provider id (`deepseek` / `custom`).
+    pub provider: String,
+    /// Model id reported by the response (or the configured model).
+    pub model: String,
+    /// Request category (`chat`, `tool-loop`, …).
+    pub request_kind: String,
+    /// Conversation / turn identifier, for grouping.
+    pub session_id: Option<String>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
 
 /// SQLite-backed store. Cloneable handle over one shared connection.
 #[derive(Clone)]
@@ -802,6 +843,76 @@ impl Store {
             "SELECT node_uid, node_id FROM vault_node_ids WHERE user_id = ?1 ORDER BY node_id ASC",
         )?;
         let rows = stmt.query_map(params![user_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /* ------------------------------ AI usage ------------------------------ */
+
+    /// Record one completed provider model request for `user_id`.
+    pub fn record_ai_usage(
+        &self,
+        user_id: &str,
+        record: &AiUsageRecord,
+    ) -> Result<(), StoreError> {
+        let total = if record.total_tokens == 0 {
+            record.prompt_tokens.saturating_add(record.completion_tokens)
+        } else {
+            record.total_tokens
+        };
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO ai_usage \
+             (user_id, created_at_ms, provider, model, request_kind, session_id, prompt_tokens, completion_tokens, total_tokens) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                user_id,
+                record.created_at_ms,
+                record.provider,
+                record.model,
+                if record.request_kind.trim().is_empty() {
+                    "chat"
+                } else {
+                    record.request_kind.trim()
+                },
+                record.session_id,
+                record.prompt_tokens as i64,
+                record.completion_tokens as i64,
+                total as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every AI usage row of `user_id` at or after `since_ms`, oldest first.
+    /// Rows of other accounts are never returned.
+    pub fn ai_usage_since(
+        &self,
+        user_id: &str,
+        since_ms: i64,
+    ) -> Result<Vec<AiUsageRecord>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT created_at_ms, provider, model, request_kind, session_id, \
+                    prompt_tokens, completion_tokens, total_tokens \
+             FROM ai_usage WHERE user_id = ?1 AND created_at_ms >= ?2 \
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id, since_ms], |row| {
+            Ok(AiUsageRecord {
+                created_at_ms: row.get(0)?,
+                provider: row.get(1)?,
+                model: row.get(2)?,
+                request_kind: row.get(3)?,
+                session_id: row.get(4)?,
+                prompt_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+                completion_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+                total_tokens: row.get::<_, i64>(7)?.max(0) as u64,
+            })
+        })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -2339,6 +2450,46 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.migrate().unwrap(), SCHEMA_VERSION);
         store.ping().unwrap();
+    }
+
+    #[test]
+    fn ai_usage_rows_are_recorded_per_account_and_ordered() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        store
+            .create_user("u-alice", "alice@example.com", "hash", 0)
+            .unwrap();
+        store
+            .create_user("u-bob", "bob@example.com", "hash", 0)
+            .unwrap();
+        let record = |created_at_ms: i64, total: u64| AiUsageRecord {
+            created_at_ms,
+            provider: "deepseek".into(),
+            model: "deepseek-chat".into(),
+            request_kind: "chat".into(),
+            session_id: Some("sess".into()),
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            total_tokens: total,
+        };
+        store
+            .record_ai_usage("u-alice", &record(2_000, 12))
+            .unwrap();
+        store
+            .record_ai_usage("u-alice", &record(1_000, 0))
+            .unwrap();
+        store.record_ai_usage("u-bob", &record(1_500, 99)).unwrap();
+        let alice = store.ai_usage_since("u-alice", 1_000).unwrap();
+        assert_eq!(alice.len(), 2);
+        assert_eq!(alice[0].created_at_ms, 1_000);
+        // A zero total falls back to prompt + completion.
+        assert_eq!(alice[0].total_tokens, 12);
+        assert_eq!(alice[1].total_tokens, 12);
+        assert!(store.ai_usage_since("u-alice", 1_501).unwrap().len() == 1);
+        let bob = store.ai_usage_since("u-bob", 0).unwrap();
+        assert_eq!(bob.len(), 1);
+        assert_eq!(bob[0].total_tokens, 99);
+        assert!(store.ai_usage_since("u-nobody", 0).unwrap().is_empty());
     }
 
     #[test]

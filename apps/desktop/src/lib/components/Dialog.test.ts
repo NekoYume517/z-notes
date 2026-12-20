@@ -93,8 +93,8 @@ describe('Dialog value and keyboard contract', () => {
     expect(submitBody).toContain('compositionGraceActive()');
   });
 
-  it('leaves Enter on a select to the native popup / implicit submission', () => {
-    expect(source).toContain('event.target instanceof HTMLSelectElement');
+  it('leaves Enter on the select trigger button to the dropdown / implicit submission', () => {
+    expect(source).toContain('event.target instanceof HTMLButtonElement');
   });
 
   it('cancels only when both press and release happen on the layer', () => {
@@ -112,11 +112,16 @@ describe('Dialog value and keyboard contract', () => {
 });
 
 describe('Dialog field rendering', () => {
-  it('renders a select when options are provided, an input otherwise', () => {
+  it('renders the custom Select when options are provided, an input otherwise', () => {
     expect(source).toContain("config.control === 'select'");
-    expect(source).toContain('<select');
+    expect(source).toContain('<Select');
+    expect(source).toContain("import Select from './Select'");
+    expect(source).toContain('triggerClassName="dialog-field"');
+    expect(source).toContain('id={fieldId}');
+    expect(source).toContain('config.options?.map(option => ({ value: option.value, label: option.label }))');
     expect(source).toContain('<input');
     expect(source).toContain('value={values[0]}');
+    expect(source).not.toContain('<select');
   });
 
   it('renders extra fields under the primary control', () => {

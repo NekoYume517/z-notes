@@ -1,3 +1,4 @@
+import Select from '../../components/Select';
 import { showToast } from '../../components/toast';
 import {
   useEffect,
@@ -472,23 +473,19 @@ export default function MetadataPanel({
     }
     if (type === 'select') {
       return (
-        <select
+        <Select
           className="metadata-control"
           aria-label={`${attribute.name} 值`}
           value={draft}
-          onChange={(event) => {
-            const next = event.target.value;
+          options={[
+            { value: '', label: '未设置' },
+            ...options.map((option) => ({ value: option, label: option })),
+          ]}
+          onChange={(next) => {
             changeDraft(attribute.id, next);
             void saveValue(entry, next);
           }}
-        >
-          <option value="">未设置</option>
-          {options.map((option) => (
-            <option key={option} value={option}>
-              {option}
-            </option>
-          ))}
-        </select>
+        />
       );
     }
     if (type === 'multiselect') {
@@ -695,19 +692,19 @@ export default function MetadataPanel({
             )}
             {unassigned.length > 0 && (
               <div className="metadata-inline metadata-add-row">
-                <select
+                <Select
                   className="metadata-control"
                   aria-label="选择要添加的属性"
                   value={addSelection}
-                  onChange={(event) => setAddSelection(event.target.value)}
-                >
-                  <option value="">选择已有属性…</option>
-                  {unassigned.map((entry) => (
-                    <option key={entry.attribute.id} value={String(entry.attribute.id)}>
-                      {entry.attribute.name}（{attributeTypeLabel(entry.attribute.attr_type)}）
-                    </option>
-                  ))}
-                </select>
+                  options={[
+                    { value: '', label: '选择已有属性…' },
+                    ...unassigned.map((entry) => ({
+                      value: String(entry.attribute.id),
+                      label: `${entry.attribute.name}（${attributeTypeLabel(entry.attribute.attr_type)}）`,
+                    })),
+                  ]}
+                  onChange={setAddSelection}
+                />
                 <button
                   type="button"
                   className="metadata-button"
@@ -735,18 +732,16 @@ export default function MetadataPanel({
                   value={newName}
                   onChange={(event) => setNewName(event.target.value)}
                 />
-                <select
+                <Select
                   className="metadata-control"
                   aria-label="属性类型"
                   value={newType}
-                  onChange={(event) => setNewType(event.target.value as AttributeType)}
-                >
-                  {ATTRIBUTE_TYPES.map((type) => (
-                    <option key={type} value={type}>
-                      {ATTRIBUTE_TYPE_LABELS[type]}
-                    </option>
-                  ))}
-                </select>
+                  options={ATTRIBUTE_TYPES.map((type) => ({
+                    value: type,
+                    label: ATTRIBUTE_TYPE_LABELS[type],
+                  }))}
+                  onChange={(next) => setNewType(next as AttributeType)}
+                />
                 {usesOptions(newType) && (
                   <input
                     className="metadata-control"

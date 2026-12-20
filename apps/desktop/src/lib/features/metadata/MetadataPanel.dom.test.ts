@@ -160,12 +160,13 @@ function setInput(input: HTMLInputElement, value: string): void {
   });
 }
 
-function setSelect(select: HTMLSelectElement, value: string): void {
-  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
-  flushSync(() => {
-    setter?.call(select, value);
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-  });
+function chooseSelect(trigger: HTMLElement, value: string): void {
+  flushSync(() => trigger.click());
+  const list = document.body.querySelector<HTMLElement>('.znote-select-panel[role="listbox"]');
+  if (!list) throw new Error('select did not open');
+  const option = list.querySelector<HTMLElement>(`[role="option"][data-value="${value}"]`);
+  if (!option) throw new Error(`no select option ${value}`);
+  flushSync(() => option.click());
 }
 
 function blur(input: HTMLElement): void {
@@ -270,10 +271,10 @@ describe('MetadataPanel', () => {
     });
 
     // Add unassigned existing attributes (评分 number, 来源 url).
-    setSelect(byLabel<HTMLSelectElement>(h.target, '选择要添加的属性'), '3');
+    chooseSelect(byLabel<HTMLElement>(h.target, '选择要添加的属性'), '3');
     click(buttonByText(h.target, '添加属性'));
     expect(attrRow(h.target, '评分')).not.toBeNull();
-    setSelect(byLabel<HTMLSelectElement>(h.target, '选择要添加的属性'), '6');
+    chooseSelect(byLabel<HTMLElement>(h.target, '选择要添加的属性'), '6');
     click(buttonByText(h.target, '添加属性'));
     expect(attrRow(h.target, '来源')).not.toBeNull();
 
@@ -326,7 +327,7 @@ describe('MetadataPanel', () => {
     const api = fakeApi();
     const h = await mountPanel({ api });
 
-    setSelect(byLabel<HTMLSelectElement>(h.target, '选择要添加的属性'), '4');
+    chooseSelect(byLabel<HTMLElement>(h.target, '选择要添加的属性'), '4');
     click(buttonByText(h.target, '添加属性'));
     const checkbox = byLabel(h.target, '完成 值');
     click(checkbox);
@@ -337,7 +338,7 @@ describe('MetadataPanel', () => {
       expect(preview(h.target)).toContain('完成: "true"');
     });
 
-    setSelect(byLabel<HTMLSelectElement>(h.target, '状态 值'), 'done');
+    chooseSelect(byLabel<HTMLElement>(h.target, '状态 值'), 'done');
     await vi.waitFor(() => {
       expect(api.setAttributeValue).toHaveBeenCalledWith('/vault.db', 7, 2, 'done');
     });
@@ -353,10 +354,15 @@ describe('MetadataPanel', () => {
       expect(attrRow(h.target, '备注')).toBeNull();
     });
     expect(preview(h.target)).not.toContain('备注');
-    const addSelect = byLabel<HTMLSelectElement>(h.target, '选择要添加的属性');
+    const addSelect = byLabel<HTMLElement>(h.target, '选择要添加的属性');
+    flushSync(() => addSelect.click());
+    const addOptions = document.body.querySelector<HTMLElement>('.znote-select-panel[role="listbox"]');
     expect(
-      Array.from(addSelect.options).map((option) => option.textContent),
+      Array.from(addOptions?.querySelectorAll('[role="option"]') ?? []).map(
+        (option) => option.textContent,
+      ),
     ).toContain('备注（文本）');
+    flushSync(() => addSelect.click());
   });
 
   it('adds and removes tags', async () => {
@@ -395,7 +401,7 @@ describe('MetadataPanel', () => {
 
     click(buttonByText(h.target, '新建属性'));
     setInput(byLabel(h.target, '属性名称'), '标签2');
-    setSelect(byLabel<HTMLSelectElement>(h.target, '属性类型'), 'multiselect');
+    chooseSelect(byLabel<HTMLElement>(h.target, '属性类型'), 'multiselect');
     setInput(byLabel(h.target, '可选项'), 'A, B');
     click(buttonByText(h.target, '创建属性'));
 
@@ -428,7 +434,7 @@ describe('MetadataPanel', () => {
     const h = await mountPanel({ api });
     click(buttonByText(h.target, '新建属性'));
     setInput(byLabel(h.target, '属性名称'), '空选项');
-    setSelect(byLabel<HTMLSelectElement>(h.target, '属性类型'), 'select');
+    chooseSelect(byLabel<HTMLElement>(h.target, '属性类型'), 'select');
     click(buttonByText(h.target, '创建属性'));
     await vi.waitFor(() => {
       expect(h.target.querySelector('.metadata-new-attr [role="alert"]')?.textContent).toContain(

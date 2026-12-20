@@ -25,6 +25,7 @@
 // lint does not apply. Scoped here rather than editing the shared share module.
 #![allow(clippy::len_without_is_empty)]
 
+pub mod ai;
 pub mod archive;
 pub mod auth;
 pub mod collab;
@@ -652,6 +653,13 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(temp_share::get_temp_share)
                 .put(temp_share::update_temp_share)
                 .delete(temp_share::revoke_temp_share),
+        )
+        // Server-side AI assistant proxy (Phase 2): browser chat streams the
+        // desktop-compatible `ai:event` payloads as Server-Sent Events.
+        .route(
+            "/api/ai/chat",
+            post(ai::chat_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(ai::MAX_CHAT_BODY_BYTES)),
         )
         .route("/api/web/rpc/{command}", post(web::rpc))
         .route("/api/web/share", get(web::share_json))

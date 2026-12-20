@@ -1,0 +1,247 @@
+/* Shared custom select: token-styled trigger + portaled listbox. The popover
+   matches the editor folder picker (13px surface panel, compact 6px padding,
+   36px rows, selected row highlighted with a trailing check) so every dropdown
+   in the app shares one look in both light and dark themes. */
+
+.znote-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  vertical-align: middle;
+}
+
+.znote-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--control-height-md, 36px);
+  padding: 0 8px 0 11px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: var(--line-tight);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.znote-select-trigger:hover:not(:disabled) {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface-muted);
+}
+
+.znote-select-trigger[aria-expanded='true'] {
+  border-color: var(--color-border-strong);
+}
+
+.znote-select-trigger:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.znote-select-trigger:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.znote-select-trigger-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--color-text-muted);
+}
+
+.znote-select-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.znote-select-value.placeholder {
+  color: var(--color-text-subtle);
+}
+
+.znote-select-chevron {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--color-text-muted);
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+
+.znote-select-trigger[aria-expanded='true'] .znote-select-chevron {
+  transform: rotate(180deg);
+}
+
+.znote-select-chevron svg {
+  transform: translateY(1px);
+}
+
+.znote-select-panel {
+  position: fixed;
+  z-index: var(--z-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 13px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--line-normal);
+  outline: none;
+  scrollbar-width: thin;
+}
+
+.znote-select-panel.leaving {
+  pointer-events: none;
+}
+
+.znote-select-option {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--color-text);
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.znote-select-option:hover:not(.disabled) {
+  background: var(--color-surface-muted);
+}
+
+.znote-select-option.active:not(.disabled) {
+  background: var(--color-accent-soft);
+}
+
+.znote-select-option.selected {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: var(--weight-medium);
+}
+
+.znote-select-option.selected.active,
+.znote-select-option.selected:hover:not(.disabled) {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.znote-select-option.disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.znote-select-option-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--color-text-muted);
+}
+
+.znote-select-option.selected .znote-select-option-icon {
+  color: var(--color-accent);
+}
+
+.znote-select-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.znote-select-option-hint {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.znote-select-check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--color-accent);
+}
+
+.znote-select-empty {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .znote-select-panel {
+    animation: znote-select-in var(--duration-base) var(--ease-standard);
+  }
+
+  .znote-select-panel[data-placement='above'] {
+    animation-name: znote-select-in-above;
+  }
+
+  @keyframes znote-select-in {
+    from {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.97);
+    }
+  }
+
+  @keyframes znote-select-in-above {
+    from {
+      opacity: 0;
+      transform: translateY(4px) scale(0.97);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .znote-select-panel {
+    animation: none;
+  }
+
+  .znote-select-trigger,
+  .znote-select-chevron,
+  .znote-select-option {
+    transition: none;
+  }
+}

@@ -1,6 +1,6 @@
 /**
  * Pure helpers for the MCP settings section: port validation, token masking,
- * client configuration snippets and clipboard fallback.
+ * client configuration snippets (SSE transport) and clipboard fallback.
  */
 
 export const MCP_PORT_MIN = 1024;
@@ -36,50 +36,40 @@ export function mcpEndpointUrl(port: number): string {
   return `http://127.0.0.1:${port}/mcp`;
 }
 
-/** Copyable Claude Code CLI command for the HTTP transport. */
-export function buildClaudeCodeCommand(url: string, token: string): string {
-  return `claude mcp add --transport http znotes ${url} --header "Authorization: Bearer ${token}"`;
+/** SSE endpoint URL for a port on loopback. */
+export function mcpSseUrl(port: number): string {
+  return `http://127.0.0.1:${port}/sse`;
 }
 
-/** Claude Desktop / generic `mcpServers` JSON using the HTTP transport. */
-export function buildHttpClientConfig(url: string, token: string): string {
-  return JSON.stringify(
-    {
-      mcpServers: {
-        znotes: {
-          type: 'http',
-          url,
-          headers: { Authorization: `Bearer ${token}` },
-        },
-      },
-    },
-    null,
-    2,
-  );
-}
-
-/** Claude Desktop / generic `mcpServers` JSON using the `--mcp-stdio` bridge. */
-export function buildStdioClientConfig(executablePath: string): string {
-  return JSON.stringify(
-    {
-      mcpServers: {
-        znotes: {
-          command: executablePath || 'znotes-desktop.exe',
-          args: ['--mcp-stdio'],
-        },
-      },
-    },
-    null,
-    2,
-  );
-}
-
-/** Codex `config.toml` entry using the `--mcp-stdio` bridge. */
-export function buildCodexConfigToml(executablePath: string): string {
-  const escaped = (executablePath || 'znotes-desktop.exe')
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"');
-  return `[mcp_servers.znotes]\ncommand = "${escaped}"\nargs = ["--mcp-stdio"]`;
+/**
+ * `mcpServers` JSON using the SSE transport for external clients such as
+ * Claude Desktop / Studio or a generic `.mcp.json`.
+ *
+ * Matches the compact shape:
+ * {
+ *   "mcpServers": {
+ *     "znotes": {
+ *       "type": "sse",
+ *       "url": "http://127.0.0.1:3927/sse",
+ *       "headers": { "Authorization": "Bearer <token>" }
+ *     }
+ *   }
+ * }
+ */
+export function buildSseClientConfig(url: string, token: string): string {
+  const urlJson = JSON.stringify(url);
+  const authJson = JSON.stringify(`Bearer ${token.trim()}`);
+  return [
+    '{',
+    '  "mcpServers": {',
+    '    "znotes": {',
+    '      "type": "sse",',
+    `      "url": ${urlJson},`,
+    `      "headers": { "Authorization": ${authJson} }`,
+    '    }',
+    '  }',
+    '}',
+  ].join('\n');
 }
 
 /** Short status label for the settings page pill. */

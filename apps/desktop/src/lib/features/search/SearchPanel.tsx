@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import Select from '../../components/Select';
 import Glyph from '../../design/Glyph';
 import type { SearchHitDto, SearchTargetDto, TreeEntryDto } from '../../ipc/bindings';
 import { createSearchApi, type SearchApi } from './searchApi';
@@ -244,18 +245,17 @@ export default function SearchPanel({
       <div className="search-controls" role="group" aria-label="搜索选项">
         <label className="search-sort">
           <span className="search-control-label">排序</span>
-          <select
+          <Select
             className="search-sort-select"
             aria-label="排序方式"
+            listLabel="排序方式"
             value={sort}
-            onChange={(event) => setSort(event.currentTarget.value as SearchSortOptionValue)}
-          >
-            {SEARCH_SORT_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+            options={SEARCH_SORT_OPTIONS.map((option) => ({
+              value: option.value,
+              label: option.label,
+            }))}
+            onChange={(next) => setSort(next as SearchSortOptionValue)}
+          />
         </label>
         <div className="search-fields" role="group" aria-label="匹配模式">
           <span className="search-control-label">匹配</span>

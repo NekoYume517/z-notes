@@ -99,7 +99,13 @@ describe('SharePanel temporary share mode', () => {
     expect(el.querySelector<HTMLInputElement>('input[aria-label="分享服务器地址"]')?.value).toBe(
       'ws://127.0.0.1:8787',
     );
-    expect(el.querySelectorAll('select[aria-label="临时分享有效期"] option')).toHaveLength(3);
+    const ttlTrigger = el.querySelector<HTMLButtonElement>(
+      '[role="combobox"][aria-label="临时分享有效期"]',
+    );
+    expect(ttlTrigger).not.toBeNull();
+    flushSync(() => ttlTrigger!.click());
+    expect(document.querySelectorAll('.znote-select-panel [role="option"]')).toHaveLength(3);
+    flushSync(() => ttlTrigger!.click());
     // Pick "可编辑" and generate.
     const writeRadio = Array.from(el.querySelectorAll<HTMLInputElement>('input[type="radio"]')).find(
       (radio) => radio.parentElement?.textContent?.includes('可编辑'),
@@ -165,10 +171,31 @@ describe('SharePanel temporary share mode', () => {
   it('shows an expired mapping and lets the user clear the record', async () => {
     const { target: el, onForget } = renderTemp({ mapping: { ...mapping, expires_at: NOW - 1 } });
     expect(el.querySelector('[role="alert"]')?.textContent).toContain('临时分享已过期');
+    expect(el.querySelector('.share-alert.share-alert-warning')?.textContent).toContain('临时分享已过期');
     expect(el.querySelector<HTMLInputElement>('input[aria-label="临时分享链接"]')).toBeNull();
+    expect(el.querySelector('.share-actions button')?.textContent).toBe('清除记录');
     flushSync(() => buttonByText('清除记录').click());
     await vi.waitFor(() => expect(onForget).toHaveBeenCalledWith({ ...mapping, expires_at: NOW - 1 }));
     await vi.waitFor(() => expect(el.querySelector('button.issue-link')).not.toBeNull());
+  });
+
+  it('renders the styled temporary share form and issued-link card structure', async () => {
+    const { target: el } = renderTemp();
+    expect(el.querySelector('.share-panel-head h2')?.textContent).toBe('分享「测试笔记」');
+    expect(el.querySelectorAll('.share-intro small')).toHaveLength(2);
+    expect(el.querySelector('.share-field .share-input')?.getAttribute('aria-label')).toBe('分享服务器地址');
+    expect(el.querySelectorAll('.share-fieldset .share-permission-option')).toHaveLength(2);
+    expect(el.querySelector('.share-fieldset-hint')?.textContent).toContain('拿到链接的人');
+    expect(el.querySelector('.share-issue-row .share-select')?.getAttribute('aria-label')).toBe('临时分享有效期');
+    expect(el.querySelector('.share-issue-row button.issue-link')?.textContent).toBe('生成临时链接');
+
+    flushSync(() => buttonByText('生成临时链接').click());
+    await vi.waitFor(() => expect(el.querySelector('.share-result-card input.share-link')).not.toBeNull());
+    const card = el.querySelector('.share-result-card')!;
+    expect(card.querySelector('.share-result-label')?.textContent).toBe('临时分享链接');
+    expect(card.querySelectorAll('.share-hint')).toHaveLength(2);
+    expect(el.querySelector('.share-actions button.primary')?.textContent).toBe('复制链接');
+    expect(el.querySelector('.share-actions button.danger')?.textContent).toBe('撤销分享');
   });
 
   it('keeps the revoke error visible and does not drop the mapping', async () => {

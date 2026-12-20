@@ -8,6 +8,11 @@ import SettingsPage from '../settings/SettingsPage';
 import type { SettingsApi } from '../settings/devicesApi';
 import type { McpConfigUpdateInput } from './mcpApi';
 import McpSettingsSection from './McpSettingsSection';
+import { buildSseClientConfig } from './mcpModel';
+
+const TOKEN = 'znmcp_0123456789abcdef0123456789abcdef01234567';
+const STUDIO_LABEL = 'Claude Desktop / Studio 配置（SSE）';
+const MCP_JSON_LABEL = 'MCP JSON（.mcp.json，SSE）';
 
 function makeStatus(overrides: Partial<McpStatusDto_Serialize> = {}): McpStatusDto_Serialize {
   return {
@@ -18,7 +23,7 @@ function makeStatus(overrides: Partial<McpStatusDto_Serialize> = {}): McpStatusD
     actual_port: null,
     url: null,
     read_only: false,
-    token: 'znmcp_0123456789abcdef0123456789abcdef01234567',
+    token: TOKEN,
     token_hint: '••••••••4567',
     error: null,
     notice: null,
@@ -132,7 +137,7 @@ function typeInto(input: HTMLInputElement, value: string): void {
 }
 
 describe('McpSettingsSection', () => {
-  it('loads and shows the disabled-by-default status, masked token, tools and snippets', async () => {
+  it('loads the disabled-by-default status, masked token and two SSE configs without a tool list', async () => {
     const api = fakeApi();
     const target = mount(createElement(McpSettingsSection, { api }));
     await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-status"]')).not.toBeNull());
@@ -144,33 +149,41 @@ describe('McpSettingsSection', () => {
     const toggle = buttonByAria(target, '启用 MCP 通道');
     expect(toggle.getAttribute('role')).toBe('switch');
     expect(toggle.getAttribute('aria-checked')).toBe('false');
-    expect(toggle.textContent).toBe('已关闭');
+    expect(toggle.className).toContain('mcp-switch');
+    expect(toggle.querySelector('.mcp-switch-thumb')).not.toBeNull();
     expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe('••••••••4567');
     expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).not.toContain('znmcp_');
-    // The copyable snippets intentionally contain the full token for pasting.
-    expect(target.querySelector('[data-testid="mcp-snippet-claude-code"]')?.textContent).toContain(
-      'Bearer znmcp_0123456789abcdef',
-    );
-    const tools = target.querySelectorAll('[data-testid="mcp-tool-list"] li');
-    expect(tools.length).toBe(2);
-    expect(tools[0].textContent).toContain('read_note');
-    expect(tools[0].textContent).toContain('只读');
-    expect(tools[1].textContent).toContain('update_note');
-    expect(tools[1].textContent).toContain('可写');
-    const command = target.querySelector('[data-testid="mcp-snippet-claude-code"]')?.textContent ?? '';
-    expect(command).toContain('claude mcp add --transport http znotes http://127.0.0.1:3927/mcp');
-    expect(command).toContain('Bearer znmcp_0123456789abcdef');
-    const httpSnippet = JSON.parse(
-      target.querySelector('[data-testid="mcp-snippet-http-json"]')?.textContent ?? '{}',
-    );
-    expect(httpSnippet.mcpServers.znotes.url).toBe('http://127.0.0.1:3927/mcp');
-    const stdioSnippet = JSON.parse(
-      target.querySelector('[data-testid="mcp-snippet-stdio-json"]')?.textContent ?? '{}',
-    );
-    expect(stdioSnippet.mcpServers.znotes.args).toEqual(['--mcp-stdio']);
-    expect(target.querySelector('[data-testid="mcp-snippet-codex-toml"]')?.textContent).toContain(
-      '[mcp_servers.znotes]',
-    );
+
+    // Tool list is gone from the settings UI.
+    expect(target.querySelector('[data-testid="mcp-tool-list"]')).toBeNull();
+    expect(target.textContent).not.toContain('可用工具');
+    expect(target.textContent).not.toContain('read_note');
+
+    // Exactly two copyable SSE configurations.
+    const expected = buildSseClientConfig('http://127.0.0.1:3927/sse', TOKEN);
+    const studio = target.querySelector('[data-testid="mcp-snippet-studio"]')?.textContent ?? '';
+    const mcpJson = target.querySelector('[data-testid="mcp-snippet-mcp-json"]')?.textContent ?? '';
+    expect(studio).toBe(expected);
+    expect(mcpJson).toBe(expected);
+    expect(studio).toContain('"type": "sse"');
+    expect(studio).toContain('"url": "http://127.0.0.1:3927/sse"');
+    expect(studio).toContain(`"headers": { "Authorization": "Bearer ${TOKEN}" }`);
+    expect(studio).not.toContain('--mcp-stdio');
+    expect(studio).not.toContain('"command"');
+    expect(JSON.parse(studio)).toEqual({
+      mcpServers: {
+        znotes: {
+          type: 'sse',
+          url: 'http://127.0.0.1:3927/sse',
+          headers: { Authorization: `Bearer ${TOKEN}` },
+        },
+      },
+    });
+    expect(target.querySelectorAll('.mcp-config-card').length).toBe(2);
+    expect(target.textContent).toContain(STUDIO_LABEL);
+    expect(target.textContent).toContain(MCP_JSON_LABEL);
+    expect(buttonByAria(target, `复制${STUDIO_LABEL}`)).toBeTruthy();
+    expect(buttonByAria(target, `复制${MCP_JSON_LABEL}`)).toBeTruthy();
     // Test connection is disabled while the server is stopped.
     expect(buttonByText(target, '测试连接').disabled).toBe(true);
   });
@@ -251,7 +264,7 @@ describe('McpSettingsSection', () => {
     expect(input.value).toBe('4000');
   });
 
-  it('shows port-conflict fallback and backend errors', async () => {
+  it('shows port-conflict fallback and uses the actual port in the SSE config', async () => {
     const api = fakeApi({
       status: vi.fn(async () =>
         makeStatus({
@@ -267,8 +280,12 @@ describe('McpSettingsSection', () => {
     await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-notice"]')).not.toBeNull());
     expect(target.querySelector('[data-testid="mcp-notice"]')?.textContent).toContain('3928');
     expect(target.querySelector('[data-testid="mcp-actual-port"]')?.textContent).toContain('3928');
-    expect(target.querySelector('[data-testid="mcp-snippet-claude-code"]')?.textContent).toContain(
-      'http://127.0.0.1:3928/mcp',
+    const studio = JSON.parse(
+      target.querySelector('[data-testid="mcp-snippet-studio"]')?.textContent ?? '{}',
+    );
+    expect(studio.mcpServers.znotes.url).toBe('http://127.0.0.1:3928/sse');
+    expect(target.querySelector('.mcp-inline-code')?.textContent).toBe(
+      'http://127.0.0.1:3928/sse',
     );
   });
 
@@ -313,9 +330,7 @@ describe('McpSettingsSection', () => {
     await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-token"]')).not.toBeNull());
     expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe('••••••••4567');
     flushSync(() => buttonByAria(target, '显示令牌').click());
-    expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe(
-      'znmcp_0123456789abcdef0123456789abcdef01234567',
-    );
+    expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe(TOKEN);
     flushSync(() => buttonByAria(target, '隐藏令牌').click());
     expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe('••••••••4567');
 
@@ -330,7 +345,7 @@ describe('McpSettingsSection', () => {
     expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe('••••••••ffff');
   });
 
-  it('copies a client configuration snippet to the clipboard', async () => {
+  it('copies both SSE configurations to the clipboard', async () => {
     const writeText = vi.fn(async (_text: string) => undefined);
     Object.defineProperty(window.navigator, 'clipboard', {
       value: { writeText },
@@ -338,12 +353,43 @@ describe('McpSettingsSection', () => {
     });
     const api = fakeApi({ status: vi.fn(async () => RUNNING) });
     const target = mount(createElement(McpSettingsSection, { api }));
-    await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-snippet-claude-code"]')).not.toBeNull());
-    const copyButton = buttonByAria(target, '复制Claude Code（HTTP）');
-    flushSync(() => copyButton.click());
+    await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-snippet-studio"]')).not.toBeNull());
+    const expected = buildSseClientConfig('http://127.0.0.1:3927/sse', TOKEN);
+    const studioCopy = buttonByAria(target, `复制${STUDIO_LABEL}`);
+    flushSync(() => studioCopy.click());
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
-    expect(writeText.mock.calls[0][0]).toContain('claude mcp add --transport http znotes');
-    await vi.waitFor(() => expect(buttonByAria(target, '复制Claude Code（HTTP）').textContent).toBe('已复制'));
+    expect(writeText.mock.calls[0][0]).toBe(expected);
+    await vi.waitFor(() => expect(buttonByAria(target, `复制${STUDIO_LABEL}`).textContent?.trim()).toBe('已复制'));
+
+    const jsonCopy = buttonByAria(target, `复制${MCP_JSON_LABEL}`);
+    flushSync(() => jsonCopy.click());
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    expect(writeText.mock.calls[1][0]).toBe(expected);
+    await vi.waitFor(() => expect(buttonByAria(target, `复制${MCP_JSON_LABEL}`).textContent?.trim()).toBe('已复制'));
+  });
+
+  it('shows a copy error when the clipboard is unavailable', async () => {
+    Object.defineProperty(window.navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
+    const originalExec = document.execCommand;
+    Object.defineProperty(document, 'execCommand', { value: undefined, configurable: true });
+    try {
+      const api = fakeApi({ status: vi.fn(async () => RUNNING) });
+      const target = mount(createElement(McpSettingsSection, { api }));
+      await vi.waitFor(() =>
+        expect(target.querySelector('[data-testid="mcp-snippet-studio"]')).not.toBeNull(),
+      );
+      flushSync(() => buttonByAria(target, `复制${STUDIO_LABEL}`).click());
+      await vi.waitFor(() =>
+        expect(target.querySelector('[data-testid="mcp-action-error"]')?.textContent).toContain(
+          '复制失败',
+        ),
+      );
+    } finally {
+      Object.defineProperty(document, 'execCommand', { value: originalExec, configurable: true });
+    }
   });
 
   it('shows a load error with a retry action', async () => {

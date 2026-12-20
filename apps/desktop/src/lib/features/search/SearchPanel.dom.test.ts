@@ -393,16 +393,58 @@ describe('SearchPanel option bar (sort + match-mode chips)', () => {
     return h.search.mock.calls.map((args) => [...args]);
   }
 
+  function sortTrigger(h: Harness): HTMLButtonElement {
+    const trigger = h.target.querySelector<HTMLButtonElement>(
+      '.search-sort-select .znote-select-trigger',
+    )!;
+    if (!trigger) throw new Error('missing sort trigger');
+    return trigger;
+  }
+
+  function openSortList(h: Harness): HTMLElement {
+    flushSync(() => sortTrigger(h).click());
+    const list = document.body.querySelector<HTMLElement>('.znote-select-panel[role="listbox"]')!;
+    if (!list) throw new Error('missing sort listbox');
+    return list;
+  }
+
+  function chooseSort(h: Harness, value: string): void {
+    const trigger = sortTrigger(h);
+    if (trigger.getAttribute('aria-expanded') !== 'true') flushSync(() => trigger.click());
+    const option = document.body.querySelector<HTMLElement>(
+      `[role="option"][data-value="${value}"]`,
+    )!;
+    if (!option) throw new Error('missing sort option ' + value);
+    flushSync(() => option.click());
+  }
+
   it('starts on relevance with all four match modes selected and sends sort + fields with the query', async () => {
     const h = mount();
-    const select = h.target.querySelector<HTMLSelectElement>('select.search-sort-select')!;
-    expect(select.getAttribute('aria-label')).toBe('排序方式');
-    expect(select.value).toBe('relevance');
-    expect(Array.from(select.options).map((option) => [option.value, option.textContent])).toEqual([
+    const trigger = sortTrigger(h);
+    expect(trigger.getAttribute('aria-label')).toBe('排序方式');
+    expect(trigger.getAttribute('role')).toBe('combobox');
+    expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger.textContent).toContain('相关度');
+    expect(h.target.querySelector('.search-sort-select .znote-select-value')?.textContent).toBe(
+      '相关度',
+    );
+    const list = openSortList(h);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(trigger.getAttribute('aria-controls')).toBe(list.id);
+    expect(
+      Array.from(list.querySelectorAll<HTMLElement>('[role="option"]')).map((option) => [
+        option.dataset.value,
+        option.textContent,
+      ]),
+    ).toEqual([
       ['relevance', '相关度'],
       ['updated', '最近更新'],
       ['created', '最近创建'],
     ]);
+    // Close again so the rest of the test sees the resting state.
+    flushSync(() => trigger.click());
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
 
     const chips = Array.from(h.target.querySelectorAll<HTMLButtonElement>('.search-field-chip'));
     expect(chips.map((chip) => [chip.dataset.field, chip.textContent, chip.getAttribute('aria-pressed')])).toEqual([
@@ -433,13 +475,7 @@ describe('SearchPanel option bar (sort + match-mode chips)', () => {
     await searchFor(h, '你好');
     expect(searchCalls(h)).toHaveLength(1);
 
-    const select = h.target.querySelector<HTMLSelectElement>('select.search-sort-select')!;
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
-    flushSync(() => {
-      if (setter) setter.call(select, 'updated');
-      else select.value = 'updated';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    chooseSort(h, 'updated');
     await vi.waitFor(() => expect(searchCalls(h)).toHaveLength(2));
     expect(searchCalls(h)[1]).toEqual([
       '/vault.db',
@@ -448,12 +484,11 @@ describe('SearchPanel option bar (sort + match-mode chips)', () => {
       null,
       { sort: 'updated', fields: ['body', 'title', 'tag', 'attachment'] },
     ]);
+    expect(h.target.querySelector('.search-sort-select .znote-select-value')?.textContent).toBe(
+      '最近更新',
+    );
 
-    flushSync(() => {
-      if (setter) setter.call(select, 'created');
-      else select.value = 'created';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    chooseSort(h, 'created');
     await vi.waitFor(() => expect(searchCalls(h)).toHaveLength(3));
     expect((searchCalls(h)[2] as unknown[])[4]).toEqual({
       sort: 'created',
@@ -521,13 +556,7 @@ describe('SearchPanel option bar (sort + match-mode chips)', () => {
 
   it('does not query when options change with an empty query, and keeps options across re-queries', async () => {
     const h = mount();
-    const select = h.target.querySelector<HTMLSelectElement>('select.search-sort-select')!;
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
-    flushSync(() => {
-      if (setter) setter.call(select, 'updated');
-      else select.value = 'updated';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    chooseSort(h, 'updated');
     const chipTag = h.target.querySelector<HTMLButtonElement>('.search-field-chip[data-field="tag"]')!;
     flushSync(() => chipTag.click());
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -542,7 +571,9 @@ describe('SearchPanel option bar (sort + match-mode chips)', () => {
       null,
       { sort: 'updated', fields: ['body', 'title', 'attachment'] },
     ]);
-    expect(select.value).toBe('updated');
+    expect(h.target.querySelector('.search-sort-select .znote-select-value')?.textContent).toBe(
+      '最近更新',
+    );
     expect(chipTag.getAttribute('aria-pressed')).toBe('false');
   });
 });

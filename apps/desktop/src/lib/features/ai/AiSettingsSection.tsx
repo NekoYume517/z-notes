@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import Select from '../../components/Select';
 import type {
   AiConfigUpdateDto_Serialize,
   AiModelDto_Serialize,
@@ -313,25 +314,28 @@ export default function AiSettingsSection({ api = aiApi, revision = 0 }: AiSetti
         )}
         {models && models.models.length > 0 && (
           <>
-            <select
+            <Select
+              className="ai-model-select"
               aria-label="选择模型"
+              listLabel="选择模型"
               data-testid="ai-model-select"
               value={models.models.some((item) => item.id === form.model) ? form.model : ''}
-              onChange={(event) => {
-                const chosen = models.models.find((item) => item.id === event.target.value);
+              options={[
+                { value: '', label: '选择模型（自动填写上下文与图片支持）' },
+                ...models.models.map((item) => ({
+                  value: item.id,
+                  label:
+                    item.id +
+                    (item.owned_by ? ` · ${item.owned_by}` : '') +
+                    (item.context_length ? ` · ${item.context_length} tokens` : '') +
+                    (item.supports_images ? ' · 支持图片' : ''),
+                })),
+              ]}
+              onChange={(next) => {
+                const chosen = models.models.find((item) => item.id === next);
                 if (chosen) applyModelCapabilities(chosen);
               }}
-            >
-              <option value="">选择模型（自动填写上下文与图片支持）</option>
-              {models.models.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.id}
-                  {item.owned_by ? ` · ${item.owned_by}` : ''}
-                  {item.context_length ? ` · ${item.context_length} tokens` : ''}
-                  {item.supports_images ? ' · 支持图片' : ''}
-                </option>
-              ))}
-            </select>
+            />
             {selectedModelCapability && (
               <small data-testid="ai-model-capability">{selectedModelCapability}</small>
             )}

@@ -1,4 +1,5 @@
 import { showToast } from '../../components/toast';
+import Select from '../../components/Select';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createShareApi, describeShareError, type ShareApi, type ShareUpdate } from './shareApi';
 import {
@@ -47,8 +48,13 @@ interface Props {
 }
 
 const time = () => Math.floor(Date.now() / 1000);
-const options = SHARE_TTL_OPTIONS.map(({ label }, i) => <option key={i} value={i}>{label}</option>);
-const tempOptions = TEMP_SHARE_TTL_OPTIONS.map(({ label }, i) => <option key={i} value={i}>{label}</option>);
+const SHARE_TTL_CHOICES = SHARE_TTL_OPTIONS.map(({ label }, i) => ({ value: String(i), label }));
+const TEMP_SHARE_TTL_CHOICES = TEMP_SHARE_TTL_OPTIONS.map(({ label }, i) => ({ value: String(i), label }));
+const SHARE_PERMISSION_CHOICES = SHARE_PERMISSIONS.map((value) => ({ value, label: permissionLabel(value) }));
+const SHARE_MODIFY_TTL_CHOICES = [
+  { value: '', label: '修改有效期…' },
+  ...SHARE_TTL_CHOICES,
+];
 
 function TempSharePanel({
   noteId, mapping, getMarkdown, onCreate, onRevoke, onForget, defaultServerUrl, noteTitle, serverUrl, now, clipboard, onclose,
@@ -154,44 +160,67 @@ function TempSharePanel({
   }
 
   return <section className="share-panel share-panel-temp" data-mode="temp">
-    <header><h2>{noteTitle ? '分享「' + noteTitle + '」' : '分享这篇笔记'}</h2>
-      {onclose && <button aria-label="关闭分享" onClick={onclose}>×</button>}</header>
-    <small>未登录也可以分享：只把这一篇笔记临时上传到你的服务器，其他笔记不会上传。链接过期或撤销后，服务器会立即删除这篇临时内容。</small>
-    <small>目前只同步笔记正文，图片和附件不会随临时分享上传。</small>
+    <header className="share-panel-head">
+      <h2>{noteTitle ? '分享「' + noteTitle + '」' : '分享这篇笔记'}</h2>
+      {onclose && <button type="button" className="share-close" aria-label="关闭分享" onClick={onclose}>×</button>}
+    </header>
+    <div className="share-intro">
+      <small>未登录也可以分享：只把这一篇笔记临时上传到你的服务器，其他笔记不会上传。链接过期或撤销后，服务器会立即删除这篇临时内容。</small>
+      <small>目前只同步笔记正文，图片和附件不会随临时分享上传。</small>
+    </div>
     {active && !expired ? <>
-      <strong>临时分享链接</strong>
-      <input className="share-link" aria-label="临时分享链接" readOnly value={active.share_url} onFocus={e => e.target.select()} />
-      <small>{permissionLabel(active.permission)} · {tempShareRemaining(active.expires_at, clock)} · {active.server_url}</small>
-      <small>分享页上的修改会实时保存在服务器，并在本机在线时同步回这篇笔记。</small>
-      <div>
-        <button onClick={() => void copy(active.share_url)}>复制链接</button>
-        {confirming ? <>
-          <button className="danger" disabled={!!busy} onClick={() => void revoke(active)}>确认撤销</button>
-          <button onClick={() => setConfirming(false)}>取消</button>
-        </> : <button className="danger" disabled={!!busy} onClick={() => setConfirming(true)}>撤销分享</button>}
+      <div className="share-result-card">
+        <strong className="share-result-label">临时分享链接</strong>
+        <input className="share-link" aria-label="临时分享链接" readOnly value={active.share_url} onFocus={e => e.target.select()} />
+        <small className="share-hint">{permissionLabel(active.permission)} · {tempShareRemaining(active.expires_at, clock)} · {active.server_url}</small>
+        <small className="share-hint">分享页上的修改会实时保存在服务器，并在本机在线时同步回这篇笔记。</small>
       </div>
-      {busy && <small role="status">{busy}</small>}
+      <div className="share-actions">
+        <button type="button" className="primary" onClick={() => void copy(active.share_url)}>复制链接</button>
+        {confirming ? <>
+          <button type="button" className="danger" disabled={!!busy} onClick={() => void revoke(active)}>确认撤销</button>
+          <button type="button" onClick={() => setConfirming(false)}>取消</button>
+        </> : <button type="button" className="danger" disabled={!!busy} onClick={() => setConfirming(true)}>撤销分享</button>}
+      </div>
+      {busy && <small role="status" className="share-status">{busy}</small>}
     </> : active && expired ? <>
-      <p role="alert">临时分享已过期，服务器上的临时内容已删除。</p>
-      <button disabled={!!busy} onClick={() => void forget(active)}>清除记录</button>
+      <p role="alert" className="share-alert share-alert-warning">临时分享已过期，服务器上的临时内容已删除。</p>
+      <div className="share-actions">
+        <button type="button" disabled={!!busy} onClick={() => void forget(active)}>清除记录</button>
+      </div>
     </> : <>
-      <label>分享服务器
-        <input aria-label="分享服务器地址" value={serverInput} disabled={!!busy}
+      <label className="share-field">
+        <span>分享服务器</span>
+        <input className="share-input" aria-label="分享服务器地址" value={serverInput} disabled={!!busy}
           placeholder="ws://127.0.0.1:8787"
           onChange={e => setServerInput(e.target.value)} />
       </label>
-      <fieldset disabled={!!busy}>
+      <fieldset className="share-fieldset" disabled={!!busy}>
         <legend>链接权限</legend>
-        {SHARE_PERMISSIONS.map(value => <label key={value}>
-          <input type="radio" checked={permission === value} onChange={() => choose(value)} name="temp-share-permission" />
-          {permissionLabel(value)}</label>)}
+        <div className="share-permissions">
+          {SHARE_PERMISSIONS.map(value => <label key={value} className="share-permission-option">
+            <input type="radio" checked={permission === value} onChange={() => choose(value)} name="temp-share-permission" />
+            <span>{permissionLabel(value)}</span></label>)}
+        </div>
       </fieldset>
-      <small>{permissionHint(permission)}</small>
-      <div><label>有效期 <select aria-label="临时分享有效期" value={ttl} disabled={!!busy} onChange={e => setTtl(Number(e.target.value))}>{tempOptions}</select></label>
-        <button className="issue-link" disabled={!!busy} onClick={() => void generate()}>{busy || '生成临时链接'}</button></div>
-      {error && <p role="alert">{error}</p>}
+      <p className="share-hint share-fieldset-hint">{permissionHint(permission)}</p>
+      <div className="share-issue-row">
+        <label className="share-field"><span>有效期</span>
+          <Select
+            className="share-select-field"
+            triggerClassName="share-select"
+            aria-label="临时分享有效期"
+            listLabel="临时分享有效期"
+            value={String(ttl)}
+            disabled={!!busy}
+            options={TEMP_SHARE_TTL_CHOICES}
+            onChange={next => setTtl(Number(next))}
+          /></label>
+        <button type="button" className="issue-link" disabled={!!busy} onClick={() => void generate()}>{busy || '生成临时链接'}</button>
+      </div>
+      {error && <p role="alert" className="share-alert share-alert-error">{error}</p>}
     </>}
-    {error && active && !expired && <p role="alert">{error}</p>}
+    {error && active && !expired && <p role="alert" className="share-alert share-alert-error">{error}</p>}
   </section>;
 }
 
@@ -299,55 +328,98 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
 
   const link = created && buildSnapshotLink(serverUrl, created.token);
   return <section className="share-panel">
-    <header><h2>{noteTitle ? '分享「' + noteTitle + '」' : '分享这篇笔记'}</h2>
-      {onclose && <button aria-label="关闭分享" onClick={onclose}>×</button>}</header>
-    {!client ? <p role="status">{connection.error || '请先在设置中登录账号，再分享笔记。'}</p> : <>
-      <fieldset disabled={!!busy}>
+    <header className="share-panel-head">
+      <h2>{noteTitle ? '分享「' + noteTitle + '」' : '分享这篇笔记'}</h2>
+      {onclose && <button type="button" className="share-close" aria-label="关闭分享" onClick={onclose}>×</button>}
+    </header>
+    {!client ? <p role="status" className="share-notice">{connection.error || '请先在设置中登录账号，再分享笔记。'}</p> : <>
+      <fieldset className="share-fieldset" disabled={!!busy}>
         <legend>链接权限</legend>
-        {SHARE_PERMISSIONS.map(value => <label key={value}>
-          <input type="radio" checked={permission === value} onChange={() => choose(value)} name="share-permission" />
-          {permissionLabel(value)}</label>)}
+        <div className="share-permissions">
+          {SHARE_PERMISSIONS.map(value => <label key={value} className="share-permission-option">
+            <input type="radio" checked={permission === value} onChange={() => choose(value)} name="share-permission" />
+            <span>{permissionLabel(value)}</span></label>)}
+        </div>
       </fieldset>
-      <small>{permissionHint(permission)}</small>
-      <div><label>有效期 <select value={ttl} disabled={!!busy} onChange={e => setTtl(Number(e.target.value))}>{options}</select></label>
-        <button className="issue-link" disabled={!!busy} onClick={() => void generate()}>{busy || '生成链接'}</button></div>
-      {blocked && <div className="share-publish-blocked" role="alert">{blocked}<button onClick={() => void generate(true)}>重试</button></div>}
-      {error && <p role="alert">{error}</p>}
+      <p className="share-hint share-fieldset-hint">{permissionHint(permission)}</p>
+      <div className="share-issue-row">
+        <label className="share-field"><span>有效期</span>
+          <Select
+            className="share-select-field"
+            triggerClassName="share-select"
+            aria-label="分享有效期"
+            listLabel="分享有效期"
+            value={String(ttl)}
+            disabled={!!busy}
+            options={SHARE_TTL_CHOICES}
+            onChange={next => setTtl(Number(next))}
+          /></label>
+        <button type="button" className="issue-link" disabled={!!busy} onClick={() => void generate()}>{busy || '生成链接'}</button>
+      </div>
+      {blocked && <div className="share-publish-blocked" role="alert"><span>{blocked}</span><button type="button" onClick={() => void generate(true)}>重试</button></div>}
+      {error && <p role="alert" className="share-alert share-alert-error">{error}</p>}
       {created && link && <>
-        <strong>链接仅显示一次，请立即复制</strong>
-        <input className="share-link" aria-label="分享链接" readOnly value={link} onFocus={e => e.target.select()} />
-        <small>对方可以在 Z-Notes 或浏览器中打开链接。</small>
-        <div><code>{maskToken(created.token)}</code><button onClick={async () => {
-          try {
-            const board = clipboard ?? navigator.clipboard;
-            if (!board) return showToast('当前环境不支持剪贴板，请手动复制', 'warning');
-            await board.writeText(link);
-            showToast('链接已复制', 'success');
-          } catch (reason) { showToast('复制失败：' + describeShareError(reason), 'error'); }
-        }}>复制链接</button></div>
+        <div className="share-result-card">
+          <strong className="share-result-label">链接仅显示一次，请立即复制</strong>
+          <input className="share-link" aria-label="分享链接" readOnly value={link} onFocus={e => e.target.select()} />
+          <small className="share-hint">对方可以在 Z-Notes 或浏览器中打开链接。</small>
+          <div className="share-result-foot">
+            <code>{maskToken(created.token)}</code>
+            <button type="button" className="primary" onClick={async () => {
+              try {
+                const board = clipboard ?? navigator.clipboard;
+                if (!board) return showToast('当前环境不支持剪贴板，请手动复制', 'warning');
+                await board.writeText(link);
+                showToast('链接已复制', 'success');
+              } catch (reason) { showToast('复制失败：' + describeShareError(reason), 'error'); }
+            }}>复制链接</button>
+          </div>
+        </div>
       </>}
-      <header><strong>这篇笔记的链接</strong><button disabled={loading || !!busy} onClick={() => { setError(''); void refresh(); }}>刷新</button></header>
-      {loading ? <small>加载中…</small> : !rows.length && <small>还没有分享链接。</small>}
+      <header className="share-list-head">
+        <strong>这篇笔记的链接</strong>
+        <button type="button" disabled={loading || !!busy} onClick={() => { setError(''); void refresh(); }}>刷新</button>
+      </header>
+      {loading ? <small className="share-empty">加载中…</small> : !rows.length && <small className="share-empty">还没有分享链接。</small>}
       {rows.map(row => {
         const id = row.share_id;
         const status = shareStatus(row, clock);
-        return <article key={id}>
-          <strong>{statusLabel(status)} · {permissionLabel(row.permission)}</strong>
-          <small>{formatExpiry(row.expires_at, clock)} · 创建于 {formatCreatedAt(row.created_at)}</small>
-          {status === 'active' && <div>
-            <select aria-label="修改权限" value={row.permission} disabled={!!busy} onChange={e => {
-              const value = e.target.value;
-              if (value === 'read' || value === 'write') void update(id, { permission: value });
-            }}>{SHARE_PERMISSIONS.map(p => <option key={p} value={p}>{permissionLabel(p)}</option>)}</select>
-            <select aria-label="修改有效期" value="" disabled={!!busy} onChange={e => {
-              if (!e.target.value) return;
-              const seconds = SHARE_TTL_OPTIONS[Number(e.target.value)].seconds;
-              void update(id, seconds === null ? { neverExpires: true } : { expiresInSecs: seconds });
-            }}><option value="">修改有效期…</option>{options}</select>
+        return <article key={id} className="share-row" data-status={status}>
+          <div className="share-row-head">
+            <strong className="share-row-title">{statusLabel(status)} · {permissionLabel(row.permission)}</strong>
+            <small className="share-row-meta">{formatExpiry(row.expires_at, clock)} · 创建于 {formatCreatedAt(row.created_at)}</small>
+          </div>
+          {status === 'active' && <div className="share-row-actions">
+            <Select
+              className="share-select-field share-select-field-compact"
+              triggerClassName="share-select share-select-compact"
+              aria-label="修改权限"
+              listLabel="修改权限"
+              value={row.permission}
+              disabled={!!busy}
+              options={SHARE_PERMISSION_CHOICES}
+              onChange={next => {
+                if (next === 'read' || next === 'write') void update(id, { permission: next });
+              }}
+            />
+            <Select
+              className="share-select-field share-select-field-compact"
+              triggerClassName="share-select share-select-compact"
+              aria-label="修改有效期"
+              listLabel="修改有效期"
+              value=""
+              disabled={!!busy}
+              options={SHARE_MODIFY_TTL_CHOICES}
+              onChange={next => {
+                if (!next) return;
+                const seconds = SHARE_TTL_OPTIONS[Number(next)].seconds;
+                void update(id, seconds === null ? { neverExpires: true } : { expiresInSecs: seconds });
+              }}
+            />
             {pending === id ? <>
-              <button className="danger" disabled={!!busy} onClick={() => void update(id)}>确认撤销</button>
-              <button onClick={() => setPending('')}>取消</button>
-            </> : <button className="danger" disabled={!!busy} onClick={() => setPending(id)}>撤销</button>}
+              <button type="button" className="danger" disabled={!!busy} onClick={() => void update(id)}>确认撤销</button>
+              <button type="button" onClick={() => setPending('')}>取消</button>
+            </> : <button type="button" className="danger" disabled={!!busy} onClick={() => setPending(id)}>撤销</button>}
           </div>}
         </article>;
       })}
@@ -400,7 +472,7 @@ export function ShareButton({
   );
   if (!showTrigger) return panel || null;
   return <div className="share-entry">
-    <button className="share-trigger" aria-haspopup="dialog" aria-expanded={open && !disabled}
+    <button type="button" className="share-trigger" aria-haspopup="dialog" aria-expanded={open && !disabled}
       aria-disabled={!!disabled} title={disabled ? disabledReason : '分享这篇笔记'} onClick={() => changeOpen(!open)}>分享</button>
     {open && (disabled ? <div role="status" className="share-blocked">{disabledReason || '暂时无法分享'}</div> : panel)}
   </div>;

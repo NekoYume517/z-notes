@@ -652,9 +652,9 @@ export default function ShareEditorPage({
                 title={peers.map((peer) => peer.displayName).join('、') || undefined}
               >
                 <span className="share-editor-dot" aria-hidden="true" />
-                {shareConnectionLabel(connection)}
+                <span className="share-editor-connection">{shareConnectionLabel(connection)}</span>
                 <span className="share-editor-sep" aria-hidden="true">·</span>
-                {onlineLabel}
+                <span className="share-editor-online">{onlineLabel}</span>
               </span>
               <button type="button" className="share-editor-copy" onClick={() => void copyLink()}>
                 复制链接
@@ -666,18 +666,27 @@ export default function ShareEditorPage({
 
       {failure ? (
         <section className="share-editor-failure" role="alert">
+          <span className="share-editor-failure-badge" aria-hidden="true">!</span>
           <h1>{failure.title}</h1>
           <p>{failure.message}</p>
           <p className="share-editor-hint">{failure.hint}</p>
         </section>
       ) : !ready ? (
-        <p className="share-editor-loading" role="status">正在打开分享…</p>
+        <div className="share-editor-loading" role="status">
+          <span className="share-editor-spinner" aria-hidden="true" />
+          <span>正在打开分享…</span>
+        </div>
       ) : (
         <div className="share-editor-scroll editor-scroll">
           <div className="share-editor-column">
             <h1 className="share-editor-title">{heading}</h1>
             <div className="share-editor-body editor-body">
-              <Suspense fallback={<p className="share-editor-loading">正在打开编辑器…</p>}>
+              <Suspense fallback={
+                <div className="share-editor-loading" role="status">
+                  <span className="share-editor-spinner" aria-hidden="true" />
+                  <span>正在打开编辑器…</span>
+                </div>
+              }>
                 <ShareEditorSurface
                   ref={editorRef}
                   initialMarkdown={latestText.current}

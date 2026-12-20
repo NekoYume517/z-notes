@@ -85,7 +85,7 @@ function renderShare(Component: ElementType, overrides: Record<string, unknown>)
 
 async function mountPanel(overrides: Record<string, unknown> = {}) {
   const harness = renderShare(SharePanel, overrides);
-  await vi.waitFor(() => expect(harness.target.querySelector('select[aria-label="修改权限"]')).not.toBeNull());
+  await vi.waitFor(() => expect(harness.target.querySelector('[role="combobox"][aria-label="修改权限"]')).not.toBeNull());
   return harness;
 }
 
@@ -101,17 +101,21 @@ function buttonByText(target: HTMLElement, text: string): HTMLButtonElement {
   return found;
 }
 
-function selectByLabel(target: HTMLElement, label: string): HTMLSelectElement {
-  const found = target.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
+function selectByLabel(target: HTMLElement, label: string): HTMLButtonElement {
+  const found = target.querySelector<HTMLButtonElement>(
+    `[role="combobox"][aria-label="${label}"]`,
+  );
   if (!found) throw new Error(`no select labelled ${label}`);
   return found;
 }
 
-function choose(select: HTMLSelectElement, value: string): void {
-  flushSync(() => {
-    select.value = value;
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-  });
+function choose(trigger: HTMLButtonElement, value: string): void {
+  flushSync(() => trigger.click());
+  const list = document.querySelector<HTMLElement>('.znote-select-panel[role="listbox"]');
+  if (!list) throw new Error('select did not open');
+  const option = list.querySelector<HTMLElement>(`[role="option"][data-value="${value}"]`);
+  if (!option) throw new Error(`no option ${value}`);
+  flushSync(() => option.click());
 }
 
 describe('SharePanel', () => {
@@ -206,7 +210,39 @@ describe('SharePanel', () => {
       expect(target.textContent).not.toContain('管理员令牌无效');
     });
     // The select snaps back to the still-authoritative permission.
-    expect(selectByLabel(target, '修改权限').value).toBe('read');
+    expect(
+      selectByLabel(target, '修改权限').querySelector('.znote-select-value')?.textContent,
+    ).toBe('只读');
+  });
+
+  it('renders the polished modal structure: header + close, permission cards, link card and rows', async () => {
+    const onclose = vi.fn();
+    const { target } = await mountPanel({ onclose });
+
+    expect(target.querySelector('.share-panel-head h2')?.textContent).toBe('分享「测试笔记」');
+    const close = target.querySelector<HTMLButtonElement>('button.share-close');
+    expect(close?.getAttribute('aria-label')).toBe('关闭分享');
+    flushSync(() => close!.click());
+    expect(onclose).toHaveBeenCalledTimes(1);
+
+    expect(target.querySelectorAll('.share-permissions .share-permission-option')).toHaveLength(2);
+    expect(target.querySelectorAll('.share-permissions input[type="radio"]')).toHaveLength(2);
+    expect(target.querySelector('.share-issue-row button.issue-link')?.textContent).toBe('生成链接');
+    expect(target.querySelector('.share-list-head strong')?.textContent).toBe('这篇笔记的链接');
+
+    const row = target.querySelector('.share-row');
+    expect(row?.getAttribute('data-status')).toBe('active');
+    expect(row?.querySelector('.share-row-head .share-row-title')?.textContent).toContain('有效');
+    expect(row?.querySelector('.share-row-actions button.danger')?.textContent).toBe('撤销');
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => {
+      expect(target.querySelector('.share-result-card input.share-link')).not.toBeNull();
+    });
+    const card = target.querySelector('.share-result-card')!;
+    expect(card.querySelector('.share-result-label')?.textContent).toBe('链接仅显示一次，请立即复制');
+    expect(card.querySelector('.share-result-foot button.primary')?.textContent).toBe('复制链接');
+    expect(card.querySelector('.share-result-foot code')?.textContent).toBe(`zs1.${'a'.repeat(8)}…`);
   });
 });
 
@@ -339,7 +375,7 @@ describe('ShareButton (shell entry)', () => {
 
     flushSync(() => buttonByText(target, '分享').click());
     await vi.waitFor(() => {
-      expect(target.querySelector('select[aria-label="修改权限"]')).not.toBeNull();
+      expect(target.querySelector('[role="combobox"][aria-label="修改权限"]')).not.toBeNull();
     });
 
     choose(selectByLabel(target, '修改权限'), 'write');

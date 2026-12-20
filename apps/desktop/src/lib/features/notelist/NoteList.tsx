@@ -2,6 +2,7 @@ import { copyNoteLink, reportOperationError, reportStoreError, runNoteBatch } fr
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import ContextMenu from '../../components/ContextMenu';
 import InlineRename from '../../components/InlineRename';
+import Select from '../../components/Select';
 import { usePrompt } from '../../components/usePrompt';
 import { parseMoveTarget } from '../../components/promptDialog';
 import Glyph from '../../design/Glyph';
@@ -287,9 +288,18 @@ export default function NoteList({ store, onselect, onimport, onexport }: Props)
         <>{canLoadMore ? '已加载' : '共'} {listNotes.length} 条</>}</small>
     </div>
     <div className="controls">
-      <select aria-label="排序字段" value={store.sort} onChange={e => void load(store.setSort(e.target.value as NotesStore['sort'], store.desc))}>
-        <option value="updated">最近更新</option><option value="created">创建时间</option><option value="title">标题</option>
-      </select>
+      <Select
+        className="note-list-sort-select"
+        aria-label="排序字段"
+        listLabel="排序字段"
+        value={store.sort}
+        options={[
+          { value: 'updated', label: '最近更新' },
+          { value: 'created', label: '创建时间' },
+          { value: 'title', label: '标题' },
+        ]}
+        onChange={next => void load(store.setSort(next as NotesStore['sort'], store.desc))}
+      />
       <button aria-label="切换排序方向" onClick={() => void load(store.setSort(store.sort, !store.desc))}>{store.desc ? '↓ 降序' : '↑ 升序'}</button>
     </div>
     {selectionCount(selection) >= 2 && <div role="toolbar" aria-label="批量操作">

@@ -1,3 +1,7 @@
+/* Shared share-link page (browser `/share?token=…` and any future desktop
+   entry). Uses the same tokens as the workspace so light and dark themes match;
+   the top bar is the only chrome, the shared editor fills the rest. */
+
 .share-editor-page {
   display: flex;
   flex-direction: column;
@@ -5,14 +9,19 @@
   min-height: 0;
   background: var(--color-surface);
   color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  line-height: var(--line-normal);
 }
+
+/* ---- Top bar ---- */
 
 .share-editor-topbar {
   display: flex;
   flex: none;
   align-items: center;
   gap: var(--space-4);
-  min-height: 52px;
+  min-height: 56px;
   padding: 0 var(--space-5);
   border-bottom: var(--border-width) solid var(--color-border);
   background: var(--color-surface);
@@ -25,14 +34,15 @@
   gap: var(--space-2);
   color: var(--color-text);
   font-size: var(--text-md);
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: -0.01em;
 }
 
 .share-editor-mark {
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: var(--radius-sm);
   background: var(--color-accent);
   color: var(--color-accent-contrast);
@@ -53,21 +63,31 @@
 
 .share-editor-topbar-actions {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
+  min-width: 0;
 }
 
 .share-editor-status {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: min(48vw, 420px);
+  height: 30px;
+  padding: 0 11px;
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-muted);
   color: var(--color-text-muted);
   font-size: var(--text-sm);
+  line-height: 1;
   white-space: nowrap;
 }
 
 .share-editor-dot {
+  flex: none;
   width: 7px;
   height: 7px;
   border-radius: var(--radius-pill);
@@ -77,34 +97,64 @@
 .share-editor-status[data-connection='connecting'] .share-editor-dot,
 .share-editor-status[data-connection='reconnecting'] .share-editor-dot {
   background: var(--color-warning);
+  animation: share-editor-pulse 1.2s var(--ease-standard) infinite;
+}
+
+.share-editor-connection {
+  flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .share-editor-sep {
+  flex: none;
   color: var(--color-text-subtle);
 }
 
+.share-editor-online {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .share-editor-copy {
-  height: 30px;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
   padding: 0 var(--space-3);
   border: var(--border-width) solid var(--color-border);
   border-radius: var(--radius-sm);
   background: var(--color-surface);
   color: var(--color-text);
+  font-family: var(--font-sans);
   font-size: var(--text-sm);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
+  line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--duration-fast) var(--ease-standard);
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
 }
 
 .share-editor-copy:hover {
-  background: var(--color-surface-muted);
+  background: var(--color-accent-soft);
+  border-color: var(--color-border-strong);
+}
+
+.share-editor-copy:active {
+  background: var(--color-accent-soft);
 }
 
 .share-editor-copy:focus-visible {
   outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring);
-  outline-offset: 2px;
+  outline-offset: var(--focus-ring-offset, 2px);
 }
+
+/* ---- Document column ---- */
 
 .share-editor-scroll {
   --reading-width: 720px;
@@ -132,7 +182,7 @@
 .share-editor-title {
   flex: none;
   width: min(100%, var(--reading-width));
-  margin: var(--space-5) auto var(--space-3);
+  margin: var(--space-6) auto var(--space-3);
   overflow-wrap: anywhere;
   color: var(--color-text);
   font-family: var(--font-sans);
@@ -146,6 +196,7 @@
   display: flex;
   flex: 1 0 auto;
   min-height: 0;
+  min-width: 0;
   overflow: visible;
 }
 
@@ -165,40 +216,100 @@
   caret-color: transparent;
 }
 
+/* ---- Loading state ---- */
+
 .share-editor-loading {
-  margin: var(--space-6) auto;
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 0;
+  padding: var(--space-6) var(--space-4);
   color: var(--color-text-muted);
   font-size: var(--text-md);
 }
 
+.share-editor-spinner {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--color-border-strong);
+  border-top-color: var(--color-accent);
+  border-radius: var(--radius-pill);
+  animation: share-editor-spin 0.85s linear infinite;
+}
+
+/* ---- Failure / invalid / expired link card ---- */
+
 .share-editor-failure {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
   width: min(32rem, calc(100vw - 2rem));
-  margin: 12vh auto 0;
+  margin: clamp(32px, 10vh, 96px) auto 0;
   padding: var(--space-5);
   border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius-lg);
+  border-radius: 13px;
   background: var(--color-surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-popover);
+}
+
+.share-editor-failure-badge {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: var(--text-xl);
+  font-weight: 700;
+  line-height: 1;
 }
 
 .share-editor-failure h1 {
-  margin: 0 0 var(--space-2);
+  margin: 0;
+  color: var(--color-text);
   font-size: var(--text-xl);
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
 }
 
 .share-editor-failure p {
-  margin: 0 0 var(--space-2);
+  margin: 0;
   color: var(--color-text-muted);
   font-size: var(--text-md);
+  line-height: 1.65;
 }
 
-.share-editor-hint {
-  color: var(--color-text-subtle) !important;
+.share-editor-failure .share-editor-hint {
+  color: var(--color-text-subtle);
+  font-size: var(--text-sm);
 }
+
+@keyframes share-editor-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@keyframes share-editor-pulse {
+  50% {
+    opacity: 0.4;
+  }
+}
+
+/* ---- Narrow widths ---- */
 
 @media (max-width: 640px) {
   .share-editor-topbar {
     gap: var(--space-2);
+    min-height: 52px;
     padding: 0 var(--space-3);
   }
 
@@ -209,10 +320,47 @@
   .share-editor-topbar-actions {
     margin-inline-start: auto;
   }
+
+  .share-editor-status {
+    max-width: 52vw;
+    height: 28px;
+    padding: 0 9px;
+    font-size: var(--text-xs);
+  }
+
+  .share-editor-copy {
+    height: 30px;
+    padding: 0 10px;
+  }
+
+  .share-editor-title {
+    margin: var(--space-5) auto var(--space-3);
+    font-size: 24px;
+  }
+
+  .share-editor-failure {
+    margin-top: 32px;
+    padding: var(--space-4);
+  }
+}
+
+@media (max-width: 360px) {
+  .share-editor-name {
+    display: none;
+  }
+
+  .share-editor-status {
+    max-width: 56vw;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .share-editor-copy {
     transition: none;
+  }
+
+  .share-editor-spinner,
+  .share-editor-status .share-editor-dot {
+    animation: none;
   }
 }

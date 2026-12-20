@@ -3,13 +3,11 @@ import {
   MCP_DEFAULT_PORT,
   MCP_PORT_MAX,
   MCP_PORT_MIN,
-  buildClaudeCodeCommand,
-  buildCodexConfigToml,
-  buildHttpClientConfig,
-  buildStdioClientConfig,
+  buildSseClientConfig,
   copySnippetText,
   maskToken,
   mcpEndpointUrl,
+  mcpSseUrl,
   mcpStatusLabel,
   validatePortInput,
 } from './mcpModel';
@@ -46,41 +44,47 @@ describe('MCP model helpers', () => {
     expect(maskToken('znmcp_0123456789abcdef')).not.toContain('0123456789');
   });
 
-  it('builds loopback endpoint URLs and client snippets', () => {
+  it('builds loopback endpoint URLs', () => {
     expect(mcpEndpointUrl(3927)).toBe('http://127.0.0.1:3927/mcp');
+    expect(mcpSseUrl(3927)).toBe('http://127.0.0.1:3927/sse');
+  });
 
-    const command = buildClaudeCodeCommand('http://127.0.0.1:3927/mcp', 'znmcp_secret');
-    expect(command).toBe(
-      'claude mcp add --transport http znotes http://127.0.0.1:3927/mcp --header "Authorization: Bearer znmcp_secret"',
+  it('builds the exact SSE mcpServers JSON configuration', () => {
+    const url = mcpSseUrl(3927);
+    const text = buildSseClientConfig(url, 'znmcp_secret');
+    expect(text).toBe(
+      [
+        '{',
+        '  "mcpServers": {',
+        '    "znotes": {',
+        '      "type": "sse",',
+        '      "url": "http://127.0.0.1:3927/sse",',
+        '      "headers": { "Authorization": "Bearer znmcp_secret" }',
+        '    }',
+        '  }',
+        '}',
+      ].join('\n'),
     );
-
-    const httpConfig = JSON.parse(
-      buildHttpClientConfig('http://127.0.0.1:3927/mcp', 'znmcp_secret'),
-    );
-    expect(httpConfig).toEqual({
+    expect(JSON.parse(text)).toEqual({
       mcpServers: {
         znotes: {
-          type: 'http',
-          url: 'http://127.0.0.1:3927/mcp',
+          type: 'sse',
+          url: 'http://127.0.0.1:3927/sse',
           headers: { Authorization: 'Bearer znmcp_secret' },
         },
       },
     });
+    expect(text).not.toContain('command');
+    expect(text).not.toContain('--mcp-stdio');
+  });
 
-    const stdioConfig = JSON.parse(buildStdioClientConfig('C:\\Apps\\znotes-desktop.exe'));
-    expect(stdioConfig).toEqual({
-      mcpServers: {
-        znotes: { command: 'C:\\Apps\\znotes-desktop.exe', args: ['--mcp-stdio'] },
-      },
-    });
-    expect(JSON.parse(buildStdioClientConfig('')).mcpServers.znotes.command).toBe(
-      'znotes-desktop.exe',
-    );
-
-    const toml = buildCodexConfigToml('C:\\Apps\\znotes-desktop.exe');
-    expect(toml).toContain('[mcp_servers.znotes]');
-    expect(toml).toContain('command = "C:\\\\Apps\\\\znotes-desktop.exe"');
-    expect(toml).toContain('args = ["--mcp-stdio"]');
+  it('json-escapes the URL and token values in the SSE configuration', () => {
+    const token = 'znmcp_"quoted"\\slash';
+    const text = buildSseClientConfig('http://127.0.0.1:4000/sse', `  ${token}  `);
+    expect(() => JSON.parse(text)).not.toThrow();
+    const parsed = JSON.parse(text);
+    expect(parsed.mcpServers.znotes.url).toBe('http://127.0.0.1:4000/sse');
+    expect(parsed.mcpServers.znotes.headers.Authorization).toBe(`Bearer ${token}`);
   });
 
   it('labels the channel status', () => {

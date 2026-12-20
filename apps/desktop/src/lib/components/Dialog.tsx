@@ -1,6 +1,7 @@
 import { Fragment, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { isHexColor, isPromptValuesSubmittable, promptKeyAction, type ResolvedPromptConfig } from './promptDialog';
 import DialogTree from './DialogTree';
+import Select from './Select';
 import './Dialog.css';
 import './DialogTree.css';
 
@@ -106,7 +107,7 @@ export default function Dialog({ config, onconfirm, oncancel }: Props) {
         return;
       }
     }
-    if (event.target instanceof HTMLButtonElement || event.target instanceof HTMLSelectElement) return;
+    if (event.target instanceof HTMLButtonElement) return;
     event.preventDefault();
     submit();
   }
@@ -161,10 +162,15 @@ export default function Dialog({ config, onconfirm, oncancel }: Props) {
             <>
               {config.label && <label htmlFor={fieldId}>{config.label}</label>}
               {config.control === 'select' ? (
-                <select className="dialog-field" id={fieldId} value={values[0]}
-                  onChange={event => update(0, event.currentTarget.value)}>
-                  {config.options?.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
-                </select>
+                <Select
+                  className="dialog-select"
+                  triggerClassName="dialog-field"
+                  id={fieldId}
+                  value={values[0]}
+                  options={config.options?.map(option => ({ value: option.value, label: option.label })) ?? []}
+                  listLabel={config.label ?? undefined}
+                  onChange={next => update(0, next)}
+                />
               ) : (
                 <input className="dialog-field" type="text" id={fieldId} value={values[0]}
                   placeholder={config.placeholder ?? undefined} autoComplete="off" spellCheck={false}

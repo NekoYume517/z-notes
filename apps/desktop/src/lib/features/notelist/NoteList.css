@@ -30,7 +30,7 @@
 .note-list :is(.controls, [role=toolbar]) { padding: 0 12px 10px; font-size: 12px; gap: 6px; }
 .note-list .controls { margin-bottom: 4px; box-shadow: 0 1px 0 var(--color-border); }
 .note-list :is(small, time, .item span, .controls, .note-actions, .note-viewport p) { color: var(--text-muted); }
-.note-list .controls select, .note-list .controls button {
+.note-list .controls .znote-select, .note-list .controls > button {
   display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px;
   border: 1px solid var(--color-border); border-radius: 8px; background: var(--bg-card);
   color: var(--text-muted); font: inherit; font-size: 12px; font-weight: 500; line-height: 1;
@@ -38,13 +38,21 @@
   transition: background-color 140ms var(--ease-standard), color 140ms var(--ease-standard),
     border-color 140ms var(--ease-standard);
 }
-.note-list .controls select { padding-right: 4px; }
-.note-list .controls select option { background: var(--bg); color: var(--text); }
-.note-list .controls :is(button, select):hover {
+.note-list .controls .znote-select { padding: 0; }
+.note-list .controls .znote-select .znote-select-trigger {
+  height: 100%; padding: 0 6px 0 8px; border: 0; border-radius: inherit; background: transparent;
+  color: inherit; font: inherit; line-height: 1;
+}
+.note-list .controls .znote-select:hover, .note-list .controls > button:hover {
   background: var(--bg-card-hover); color: var(--text); border-color: var(--color-border-strong);
 }
+.note-list .controls .znote-select .znote-select-trigger:hover:not(:disabled),
+.note-list .controls .znote-select .znote-select-trigger[aria-expanded='true'] {
+  border-color: transparent; background: transparent;
+}
 .note-list .list-heading button:focus-visible,
-.note-list .controls :is(button, select):focus-visible,
+.note-list .controls .znote-select .znote-select-trigger:focus-visible,
+.note-list .controls > button:focus-visible,
 .note-list .note-actions:focus-visible,
 .note-list > button:focus-visible {
   outline: var(--focus-ring-width) solid var(--color-focus-ring);

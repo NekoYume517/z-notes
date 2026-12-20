@@ -1,12 +1,28 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   normalizeVaultSnapshot,
   snapshotFingerprint,
   vaultSnapshotDto,
 } from '../../../desktop/src/lib/features/sync/vaultSnapshotModel';
-import { invoke } from './bridge';
+import { clearSession, saveSession, type Session } from './auth';
+import { configureBridge, invoke } from './bridge';
+import { MemoryCache } from './cache';
 
-describe('browser AI degradation and preference preservation', () => {
+const SESSION: Session = {
+  access: 'za1.access',
+  refresh: 'zr1.refresh',
+  userId: 'user-1',
+  email: 'u@example.com',
+  deviceId: 'web-device',
+  serverUrl: 'http://127.0.0.1:8787',
+  issuedAt: Date.now(),
+};
+
+beforeEach(() => {
+  clearSession();
+});
+
+describe('browser AI preferences and commands', () => {
   it('preserves synced preferences through normalize/dto/fingerprint', () => {
     const raw = {
       version: 3,
@@ -32,13 +48,67 @@ describe('browser AI degradation and preference preservation', () => {
     expect(normalizeVaultSnapshot({ version: 1, folders: [], notes: [], preferences: 'bad' }).preferences).toBeUndefined();
   });
 
-  it('rejects AI commands in the browser build with a friendly message', async () => {
-    for (const command of ['ai_chat', 'ai_list_models', 'ai_usage_summary', 'preferences_get', 'ai_config_update']) {
-      await expect(invoke(command, {})).rejects.toMatchObject({
-        code: 'INVALID_QUERY',
-        message: expect.stringContaining('浏览器端'),
-      });
-    }
-    await expect(invoke('ai_cancel', {})).resolves.toBe(false);
+  it('forwards AI commands to the server instead of degrading', async () => {
+    saveSession({ ...SESSION });
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
+      calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+      const envelope = (data: unknown) =>
+        new Response(JSON.stringify({ status: 'ok', data }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      if (url.endsWith('/rpc/preferences_get')) {
+        return envelope({
+          theme: 'dark',
+          editor: { autosave_delay_ms: 500, snapshot_interval_ms: 5000, first_line_indent: false },
+          ai: {
+            provider: 'deepseek',
+            base_url: 'https://api.deepseek.com',
+            model: 'deepseek-chat',
+            context_length: 65536,
+            supports_images: false,
+            temperature: null,
+            api_key_set: true,
+            api_key_hint: '••••1234',
+            updated_at: '2026-12-20T00:00:00.000Z',
+          },
+          updated_at: '2026-12-20T00:00:00.000Z',
+        });
+      }
+      if (url.endsWith('/rpc/ai_list_models')) {
+        return envelope({ models: [{ id: 'deepseek-chat' }], fetched: true, notice: null });
+      }
+      if (url.endsWith('/rpc/ai_usage_summary')) {
+        return envelope({ days: 7, totals: { requests: 1, prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } });
+      }
+      return envelope({ theme: 'dark', updated_at: '2026-12-20T00:00:00.000Z' });
+    };
+    configureBridge({ fetchImpl, cache: new MemoryCache(), origin: SESSION.serverUrl });
+
+    const prefs = await invoke<any>('preferences_get', {});
+    expect(prefs.ai.api_key_hint).toBe('••••1234');
+    expect(prefs.ai.api_key).toBeUndefined();
+    const models = await invoke<any>('ai_list_models', { input: {} });
+    expect(models.fetched).toBe(true);
+    const usage = await invoke<any>('ai_usage_summary', { days: 7 });
+    expect(usage.totals.total_tokens).toBe(12);
+    const updated = await invoke<any>('ai_config_update', {
+      input: { provider: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-chat' },
+    });
+    expect(updated.theme).toBe('dark');
+    expect(await invoke('ai_cancel', { requestId: '' })).toBe(false);
+    await expect(
+      invoke('ai_chat', {
+        request: { request_id: '', session_id: '', messages: [], note_context: null },
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_QUERY' });
+
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://127.0.0.1:8787/api/web/rpc/preferences_get',
+      'http://127.0.0.1:8787/api/web/rpc/ai_list_models',
+      'http://127.0.0.1:8787/api/web/rpc/ai_usage_summary',
+      'http://127.0.0.1:8787/api/web/rpc/ai_config_update',
+    ]);
   });
 });
