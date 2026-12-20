@@ -677,6 +677,46 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 
 隔离全新笔记库、独立端口 28791、全新 debug server + 新 exe（8,434,176 字节，2026-12-20 13:11 构建）、1200×800、WebView2 CDP 真实登录：登录后「实时同步：已连接」、2 篇笔记 1 个文件夹；连续两轮把隔离服务器数据库里所有 access token 的 `expires_at` 改为 1 模拟 15 分钟到期——每轮后端自动刷新并重连，界面保持 / 恢复「实时同步：已连接」、无错误行，数据库 access token 总数 1→2→3、refresh token `used=1` 数 0→1→2；随后把隔离库 sessions/tokens 全部置 `revoked=1` 模拟真的失效——129ms 内显示「实时同步：连接出错」+ 红色「登录状态已失效，请重新登录」，5 秒内 token 总数不变（无空转重试）。验证后清理隔离环境并用新 exe 正常重启了用户桌面端（用户服务器 8787 仍运行，新进程已与 8787 建立连接）。
 
+## 1.50 「我的」页面与浏览器授权登录门（2026-12-20）
+
+本轮完成两件事：设置页签里的「账号与同步」改名为「我的」并重做页面内容（设置页仍是顶部横排分类）；为全新笔记库的新用户增加全屏登录门，采用类 OAuth Device Flow 的浏览器设备授权登录（桌面端不再显示客户端邮箱/密码表单）。同账号多设备仍是各自独立设备、同一账号共用一份整库快照与实时同步/在线光标；不新增跨账号共享或权限模型。
+
+### A. 「我的」页面重做（section key 仍为 `account`）
+
+- `SettingsPage.tsx` 的分类把「账号与同步」改名为「我的」（section key 仍是 `account`，设置页仍顶部横排分类）；命令面板条目改名「我的设置…」。
+- 已登录（`features/settings/AccountSettings.tsx` + 新 `AccountSettings.css`，全用 design tokens，浅/深色）：
+  - 个人资料卡：首字母圆形头像、邮箱、已登录设备/平台（如 `DESKTOP-ALICE · Z-Notes · Windows`）、同步服务器地址；
+  - 「数据与连接」卡片：同步方式（现有 `syncSummary` + 「同步设置…」打开 `VaultSyncDialog`）、实时同步（保留 `liveInfo` / 错误红色说明 / 自愈轮询）、离线使用（退出登录，笔记保留本机）、导出与导入数据包（「导出笔记库」/「导入到默认文件夹」，接 `AppShell` 既有 `onexportlibrary` / `onimportlibrary` 流程）。
+- 未登录：Z-Notes 品牌的「登录 Z-Notes」卡片，使用浏览器授权登录（不再有客户端邮箱密码表单）；保留旧版「高级连接」面板入口。
+- 公共逻辑抽到 `features/sync/useVaultSyncSession.ts`（首次同步判定 / 实时通道 / 登录门与设置页共用），`AppShell` 传入导出/导入 props。
+
+### B. 新用户登录门 + 浏览器设备授权登录（OAuth Device Flow 语义）
+
+- **服务端 `apps/server/src/device_auth.rs` + 路由（`lib.rs` 注册；`web.rs` 对 `/authorize` 做 SPA 回退）**：
+  - `POST /api/auth/device/start`（body `device_id`/`device_name`/`platform`）→ `device_code`、`user_code`（`XXXX-XXXX`）、`expires_in` 600、`interval` 2、`verification_path` `/authorize?code=...`；`device_code` 只存 SHA-256，内存 flow 表 TTL 600s，start 限流 60/分钟；
+  - `POST /api/auth/device/poll`：`pending` / `approved`（一次性消费 token 对后 `consumed`）/ `denied` 403「授权已取消」/ 过期或已用 410；
+  - `GET /api/auth/device/request?code=`（需 Bearer）：返回 `state`、`user_code`、`application`「Z-Notes 桌面客户端」、`device_name`、`platform`、`expires_in`；
+  - `POST /api/auth/device/approve`（需 Bearer，body `user_code` / `approve`）：`approve` 复用 `auth::issue_device_session`，按 start 的设备信息登记独立设备，创建与密码登录等价的 session 与 access + refresh token；非 `pending` 409；过期 410。`auth.rs` 抽出 `issue_device_session` / `client_ip_digest` 供登录与设备授权共用。
+- **桌面 Rust `commands/devices.rs` + `bindings.rs`**：新命令 `account_browser_login_start`（取/生成并保存 `profile.device_id`、POST start、校验同源 `/authorize` 地址、用 `opener` 打开系统浏览器）、`account_browser_login_poll`（内部持有 flow / `device_code`，POST poll；`approved` 时用 AuthStore / account profile 保存会话与设备信息并返回 `AccountInfoDto`；`denied` / `expired` 给中文提示）、`account_browser_login_cancel`、`open_browser_url`；`bindings.rs` 注册并重新生成 `bindings.ts`（+48 行）；`vault_sync.rs` 顺手修既有 clippy `map_or`→`is_some_and`。
+- **桌面前端 `features/onboarding/`**：
+  - `defaultServer.ts`：`DEFAULT_SERVER_URL` 由构建时 `VITE_DEFAULT_SERVER_URL` 配置，默认 `ws://127.0.0.1:8787`；地址规范化 `http→ws` / `https→wss`；校验同源 authorize URL。
+  - `loginGateState.ts`：localStorage `znotes.loginGate.offline`；仅 `signed_in=false && server_url 为空 && 未选离线` 时显示登录门。
+  - `AuthShell.tsx/.css`：Z-Notes 品牌双栏——左深色品牌面板含 Z 标记、`Z-NOTES · 本地优先的笔记工作区`、标语「笔记有序，思考有着落。」、功能行「记录笔记 / 整理知识 / 同步协作」；右登录面板，顶部右上角浅色/深色/跟随系统主题切换；响应式与减少动效；不使用参考图品牌。
+  - `BrowserLoginPanel.tsx/.css`：「在浏览器中登录」主按钮；「连接其他自建服务器」展开地址输入；「不连接服务器，离线使用」次按钮；点击后显示「在浏览器中确认以下授权码」+ 大号 `XXXX-XXXX` 授权码 +「重新打开浏览器」「取消」；每 2s 轮询；`approved` / `denied` / `expired` / 网络错误状态与提示。
+  - `LoginGate.tsx/.css`：`createPortal` 全屏覆盖（`.login-gate`，`role="dialog"`、`aria-label="登录 Z-Notes"`）；登录成功后走 `useVaultSyncSession` 首次同步——云端空自动上传本地、本地仅种子自动拉取云端、两边都有弹出 `VaultSyncDialog` 选择合并/覆盖；完成后进入工作区；失败可重试/进入工作区。
+  - `AppShell`：`bootstrapVault` 后 `checkLoginGate(generation)` 读取 `accountInfo` 决定显示登录门；登录门成功后 `onaccountchange(true)`（`accountSync.signedIn` + `startVaultLiveForAccount`）。
+- **网页端（`apps/web`）**：`AuthForm.tsx`、`Login.tsx/.css` 重写为同款 Z-Notes 品牌双栏（登录/注册）；新增 `Authorize.tsx/.css`（`/authorize?code=`：未登录→登录/注册→确认页显示授权码、应用「Z-Notes 桌面客户端」、设备、当前账号、确认登录/取消；已登录直接确认；成功文案「授权完成，可以返回 Z-Notes 桌面客户端继续。」）；`lib/deviceAuth.ts`（Bearer + 401 单飞刷新）；`App.tsx` `/authorize` 懒加载路由；`bridge.ts` 对桌面设备授权命令做网页端安全兜底。
+- **同账号多设备**：两台设备各自浏览器授权登录同一账号得到不同 `device_id`、同一 `user_id` 的独立会话，共用同一整库快照与 `/api/web/vault` 实时 `note-text` / presence 在线光标；服务端集成测试 `apps/server/tests/device_auth.rs` 6 例覆盖（含 presence / 跨账号隔离）。
+
+### 测试计数与交付
+
+- 服务端 `cargo test -p znotes-server` **154 项通过**（lib 72、device_auth 6、auth 13、vault 20、web 13 等），clippy 无告警；桌面 Rust `cargo test -p znotes-desktop --lib` **111 通过 / 2 ignored**，clippy 无告警；桌面前端全量 **235 个测试文件 / 3357 个用例**通过，`tsc --noEmit` 通过；网页端 **10 个文件 / 91 个用例**通过，首屏 JS **86.55 KB gzip**（`index-cnv-dHqF.js`，新页面/表单样式重新构建）。
+- exe：`D:\code\z-notes\target\release\znotes-desktop.exe` **8,483,328 字节（2026-12-20 14:04 构建）**；服务端重建 `target/debug/znotes-server.exe`（14:06）并重启用户 8787 服务器（healthz ok、`/authorize` 200、提供新网页 `index-cnv-dHqF.js`），桌面端已用新 exe 重启并连接 8787。
+
+### 真实应用验证摘要（详见 `docs/DESIGN.md` 验收记录）
+
+隔离全新库、隔离端口 28792、新 server 与新 exe、1200×800、CDP 真实点击：① 新库首次启动出现全屏登录门（`.login-gate`，`role=dialog`、`aria-label="登录 Z-Notes"`），文案「Z-NOTES · 本地优先的笔记工作区 / 笔记有序，思考有着落。/ 记录笔记 / 整理知识 / 同步协作」「你的笔记工作区 / 登录 Z-Notes」，按钮「在浏览器中登录」「连接其他自建服务器」「不连接服务器，离线使用」，DOM 中无任何 `input`（无客户端密码表单）。② 点「连接其他自建服务器」填 `ws://127.0.0.1:28792` → 点「在浏览器中登录」→ 系统浏览器打开 `/authorize?code=LWCB-U52C`；桌面显示「在浏览器中确认以下授权码 / LWCB-U52C / 重新打开浏览器 / 取消」。③ 无头 Edge 打开授权页：未登录显示 Z-Notes 双栏登录页与提示「登录后确认登录到 Z-Notes 桌面端。」；用测试账号登录后进入确认页显示授权码 `LWCB-U52C`、应用 `Z-Notes 桌面客户端`、设备 `DESKTOP-ALICE · Z-Notes · Windows`、当前账号 `gate-test@example.com`、确认登录/取消；点确认后页面显示「授权完成 / 授权完成，可以返回 Z-Notes 桌面客户端继续。」；桌面登录门自动关闭进入首页「我的笔记」，提示「已把本地笔记同步到服务器」。④ 设置 → 我的：页签为 外观/编辑/我的/设备/存储/关于；「我的」页展示首字母头像 G、gate-test@example.com、已登录 · DESKTOP-ALICE · Z-Notes · Windows、同步服务器 ws://127.0.0.1:28792、「同步设置…」；「数据与连接」含当前连接说明、同步方式（已同步 · 2 篇笔记、1 个文件夹）、实时同步：已连接、离线使用 + 退出登录、导出与导入数据包 + 导出/导入按钮；浅色截图核对卡片/头像/行布局贴近参考图但为 Z-Notes 品牌。⑤ 同账号多设备接口实测：第二会话（`dev-web-second` 密码登录）与第三设备（`dev-third` 经 `/api/auth/device/start→request→approve→poll`）得到同一 `user_id`、不同 `device_id`，均可访问同一 `/api/vault`（`exists true, version 1, folders 1, notes 2`），`/api/devices` 列出两台设备；服务端测试覆盖实时 `note-text` 与 presence 互通。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**
