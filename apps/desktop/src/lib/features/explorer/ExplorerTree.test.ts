@@ -27,6 +27,8 @@ const source = [
   'deleteConfirm.ts',
   'multiSelect.ts',
   'quickNew.ts',
+  'presenceMap.ts',
+  'ExplorerPresenceMarker.tsx',
   'ExplorerTree.css',
 ]
   .map((name) => readFileSync(resolve(here, name), 'utf8'))
@@ -550,5 +552,60 @@ describe('ExplorerTree breadcrumb sibling-folder menu contract', () => {
     expect(source).toMatch(
       /\.crumb-sibling-option\.selected \{[\s\S]*?background: var\(--color-accent-soft\);/,
     );
+  });
+});
+
+describe('Explorer presence marker contract', () => {
+  it('draws a 75%-opaque coloured frame and a 75%-opaque corner dot', () => {
+    expect(source).toMatch(
+      /\.row-presence \{[\s\S]*?--presence-color: var\(--color-accent\);[\s\S]*?position: absolute;[\s\S]*?pointer-events: none;/,
+    );
+    expect(source).toMatch(
+      /\.row-presence-frame \{[\s\S]*?border: 2px solid var\(--presence-color\);[\s\S]*?border-radius: 10px;[\s\S]*?opacity: 0\.75;[\s\S]*?pointer-events: none;/,
+    );
+    expect(source).toMatch(
+      /\.row-presence-dot \{[\s\S]*?top: -4px;[\s\S]*?width: 10px;[\s\S]*?height: 10px;[\s\S]*?border-radius: 50%;[\s\S]*?background: var\(--presence-color\);[\s\S]*?opacity: 0\.75;[\s\S]*?pointer-events: auto;/,
+    );
+    expect(source).toMatch(
+      /\.row-presence-dot:hover,\s*\.row-presence-dot:focus-visible,\s*\.row-presence\.open \.row-presence-dot \{\s*opacity: 1;/,
+    );
+  });
+
+  it('renders the portal card with the exact heading, tokens and motion rules', () => {
+    expect(source).toContain('正在查看这个笔记的人：');
+    expect(source).toContain('createPortal(');
+    expect(source).toContain('role="dialog"');
+    expect(source).toContain('aria-haspopup="dialog"');
+    expect(source).toContain('aria-expanded={open}');
+    expect(source).toMatch(
+      /\.row-presence-card \{[\s\S]*?position: fixed;[\s\S]*?z-index: var\(--z-overlay, 100\);[\s\S]*?background: var\(--color-surface\);[\s\S]*?box-shadow: var\(--shadow-popover\);[\s\S]*?animation: row-presence-card-in 180ms cubic-bezier\(0\.16, 1, 0\.3, 1\);/,
+    );
+    expect(source).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.row-presence-dot \{\s*transition: none;[\s\S]*?\.row-presence-card \{\s*animation: none;/,
+    );
+    // No hard-coded colours in the presence marker styles.
+    const presenceCss = source.slice(source.indexOf('/* Explorer presence markers:'));
+    expect(presenceCss).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+  });
+
+  it('keeps the dot from selecting, opening, renaming or dragging its row', () => {
+    expect(source).toContain("closest('.actions, .toggle, input, .row-presence')");
+    expect(source).toContain("closest('input')");
+    expect(source).toContain("closest('.row-presence')");
+    expect(source).toContain('onContextMenu={(event) => {');
+    expect(source).toContain('event.stopPropagation();');
+    expect(source).toContain('event.preventDefault();');
+    expect(source).toContain('draggable={false}');
+  });
+
+  it('glides markers from folder rows to revealed rows with the shared motion curve', () => {
+    expect(source).toContain('capturePresenceOrigins()');
+    expect(source).toContain("data-presence-marker={rowId}");
+    expect(source).toContain('pendingPresenceOrigins');
+    expect(source).toContain("transform: `translate(${dx}px, ${dy}px)`");
+    expect(source).toContain('duration: 220, easing: \'cubic-bezier(0.16, 1, 0.3, 1)\'');
+    // Capture happens before directory navigation and folder expansion.
+    expect(source).toMatch(/function enterDirectory\(id: number\): void \{\s*capturePresenceOrigins\(\);/);
+    expect(source).toMatch(/function toggle\(id: number\): void \{\s*const expanding = collapsed\.has\(id\);\s*if \(expanding\) capturePresenceOrigins\(\);/);
   });
 });

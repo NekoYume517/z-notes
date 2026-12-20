@@ -73,7 +73,7 @@ export function presenceSocketUrl(serverUrl: string, token: string): string {
 }
 
 /** Default transport over the browser `WebSocket` (text frames). */
-function websocketTransport(
+export function websocketTransport(
   url: string,
   _token: string,
   hooks: CollabRoomTransportHooks,

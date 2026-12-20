@@ -92,6 +92,9 @@ import type { PublishNoteResult } from '../share/shareModel';
 // name) and builds the room descriptor; the editor owns the socket and all
 // cursor rendering.
 import type { CollabRoomConfig } from '../collab/collabSession';
+// Account-wide note-location presence: tells other devices of this account
+// which note this device's editor is showing (explorer presence markers).
+import { NotePresenceSession, type NotePresencePeer } from '../collab/notePresence';
 // N63: rebuild the block tree (parent_block_id + sort) before spelling the
 // blocks as Markdown. The previous flat join emitted every top-level block
 // first and pushed all children to the end of the note.
@@ -2006,6 +2009,48 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   /**
+   * Account-wide note-location presence (`/api/web/vault`): reports which note
+   * this device's editor is showing and receives the notes other devices of
+   * the same account are viewing, for the explorer presence frames. One
+   * watcher connection lives for the whole signed-in session (independent of
+   * the open note and the active tab), re-created only when the account or
+   * access token changes; signed-out users have no watcher.
+   */
+  let notePresenceSession: NotePresenceSession | null = null;
+  let notePresenceKey = '';
+  let notePresencePeers: NotePresencePeer[] = [];
+  let notePresenceUnsubscribe: (() => void) | null = null;
+  function syncNotePresence(activeUid: string | null): void {
+    const identity = collabIdentity;
+    const serverUrl = (identity?.server_url ?? '').trim();
+    const token = identity?.token ?? '';
+    const key = serverUrl && token ? `${serverUrl}\u0001${token}` : '';
+    if (key !== notePresenceKey) {
+      const hadPeers = notePresencePeers.length > 0;
+      notePresenceUnsubscribe?.();
+      notePresenceUnsubscribe = null;
+      notePresenceSession?.dispose();
+      notePresenceSession = null;
+      notePresenceKey = key;
+      notePresencePeers = [];
+      if (key) {
+        const session = new NotePresenceSession({ serverUrl, token });
+        notePresenceSession = session;
+        notePresenceUnsubscribe = session.subscribe(() => {
+          if (notePresenceSession !== session) return;
+          notePresencePeers = session.getPeers();
+          publish();
+        });
+        session.setActiveNote(activeUid);
+        session.connect();
+      }
+      if (hadPeers) publish();
+      return;
+    }
+    if (notePresenceSession) notePresenceSession.setActiveNote(activeUid);
+  }
+
+  /**
    * Whether whole-vault sync owns this account on this vault. Once it does,
    * the legacy single-note `/sync` channel is short-circuited by the backend,
    * so share availability, ensure-published and retry must use the live vault
@@ -2806,6 +2851,12 @@ function createWorkspace(shellId: string, publish: () => void) {
         collabIdentityTimer = undefined;
       }
       collabIdentity = null;
+      notePresenceUnsubscribe?.();
+      notePresenceUnsubscribe = null;
+      notePresenceSession?.dispose();
+      notePresenceSession = null;
+      notePresenceKey = '';
+      notePresencePeers = [];
       // Leave the document's `/sync` session: the host would otherwise keep
       // receiving updates for a note this window no longer shows.
       if (watchedDocId !== null) {
@@ -2906,6 +2957,19 @@ function createWorkspace(shellId: string, publish: () => void) {
     const collabConfig: CollabRoomConfig | null = wholeVaultMode
       ? presenceRoomFor(collabIdentity, vaultLiveStatus, activeNote)
       : collabRoomFor(collabIdentity, shareSyncStatus, activeNote?.node.id ?? null);
+    // The note this device is currently viewing (the editor is visible on the
+    // active tab); reported to the account-wide note-location channel so other
+    // devices can frame the row in the explorer.
+    const presenceNoteUid =
+      editorVisible &&
+      activeNote &&
+      showedNoteId === activeNote.node.id &&
+      activeNote.node.node_type === 'note'
+        ? (activeNote.node.uid ?? '').trim() || null
+        : null;
+    useLayoutEffect(() => {
+      syncNotePresence(presenceNoteUid);
+    });
     const permanentSaveFailure =
       saveState.status === 'error' &&
       (lastSaveFailureKind ?? saveFailureKind(saveState.error)) === 'permanent';
@@ -3060,6 +3124,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                       <div className="browse-page" aria-label="资源浏览器">
                         <ExplorerTree
                           store={notes}
+                          presence={notePresencePeers}
                           onfolder={(id) => {
                             notes.selectNode(id);
                             publish();

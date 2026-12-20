@@ -5,6 +5,8 @@ import type { TreeEntryDto } from '../../ipc/bindings';
 import type { BrowseMode } from './browseMode';
 import type { DropZone } from './dnd';
 import type { TreeGuide } from './treeLogic';
+import type { RowPresence } from './presenceMap';
+import ExplorerPresenceMarker from './ExplorerPresenceMarker';
 import { formatNodeTime } from './nodeTime';
 
 interface Props {
@@ -35,6 +37,8 @@ interface Props {
   onDragEnd: () => void;
   /** True in file-manager multi-select mode: rows show checkboxes. */
   multiSelect?: boolean;
+  /** Other devices of the same account viewing this note (or notes inside a folder). */
+  presence?: RowPresence | null;
 }
 
 /** One row of the explorer tree or the file-manager listing. */
@@ -65,6 +69,7 @@ export default function ExplorerRow({
   onDragStart,
   onDragEnd,
   multiSelect = false,
+  presence = null,
 }: Props) {
   const { node, depth } = entry;
   const folder = node.node_type === 'folder';
@@ -100,6 +105,9 @@ export default function ExplorerRow({
         if ((e.target as HTMLElement).closest('input')) {
           return;
         }
+        if ((e.target as HTMLElement).closest('.row-presence')) {
+          return;
+        }
         context(e);
       }}
       onClick={(e) => {
@@ -127,7 +135,7 @@ export default function ExplorerRow({
           e.preventDefault();
           return;
         }
-        if ((e.target as HTMLElement).closest('.actions, .toggle, input')) {
+        if ((e.target as HTMLElement).closest('.actions, .toggle, input, .row-presence')) {
           return;
         }
         if (directory) {
@@ -153,6 +161,7 @@ export default function ExplorerRow({
         onDragEnd();
       }}
     >
+      {presence && <ExplorerPresenceMarker rowId={node.id} presence={presence} />}
       {showBadge && (
         <span className="drag-badge" aria-hidden="true">
           {dragBadge}

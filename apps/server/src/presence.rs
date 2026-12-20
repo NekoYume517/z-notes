@@ -29,6 +29,36 @@
 //! `collabModel.cursorColor` uses. Entries expire after
 //! [`znotes_sync::collab::PRESENCE_TTL_MS`] without a refresh and are announced
 //! with `presence-leave` when pruned.
+//!
+//! # Account-wide note-location presence (`/api/web/vault` only)
+//!
+//! Separate from the per-note cursor rooms, an account socket may report which
+//! note its editor is showing so the other devices of the same account can draw
+//! explorer presence markers. Only connections that sent a `note-location`
+//! message (watchers) receive these frames; the desktop Rust live worker and
+//! plain vault sockets are never watchers.
+//!
+//! Client → server:
+//! * `{"type":"note-location","note_uid":"<uid>"|null}` — report / refresh the
+//!   currently viewed note (`null` = no note open). Also acts as the heartbeat.
+//! * `{"type":"note-location-leave"}` — stop watching (optional; disconnect
+//!   does the same).
+//!
+//! Server → the watcher on its first report:
+//! * `{"type":"note-locations","self_client_id":<own u64>,"peers":[{client_id,note_uid,name,device,color,at_ms},…]}`
+//!   (other connections of the same account with a non-null note, sorted by
+//!   `client_id`; never includes the watcher itself).
+//!
+//! Server → every other watcher of the same account:
+//! * `{"type":"note-location","client_id":<u64>,"note_uid":"<uid>"|null,"name":"…","device":"…","color":"#rrggbb","at_ms":<unix ms>}`
+//!   (`note_uid: null` means that peer closed its note; clients drop it).
+//! * `{"type":"note-location-leave","client_id":<u64>}` on explicit leave,
+//!   disconnect or TTL expiry.
+//!
+//! Identity (`name` = account email, `device` = server-resolved device label,
+//! `color` from `cursor_color(client_id)`) is assigned server-side exactly like
+//! cursor presence. State is keyed by account, so accounts never see each
+//! other.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +75,8 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_SECTION_CHARS: usize = 120;
 /// Maximum stored length (in Unicode scalar values) of the device label.
 pub const MAX_DEVICE_CHARS: usize = 80;
+/// Maximum stored length (in Unicode scalar values) of a snapshot note uid.
+pub const MAX_NOTE_UID_CHARS: usize = 120;
 
 /// Room key for an account's snapshot note.
 pub fn account_room(user_id: &str, note_uid: &str) -> String {
@@ -72,6 +104,30 @@ pub struct PresenceBroadcast {
     pub room: String,
     pub origin: u64,
     pub payload: Value,
+}
+
+/// One note-location fan-out frame for an account's watcher connections.
+#[derive(Debug, Clone)]
+pub struct NoteLocationBroadcast {
+    pub user_id: String,
+    /// `client_id` that produced the change (0 for TTL expiry).
+    pub origin: u64,
+    pub payload: Value,
+}
+
+/// Stored note-location record for one watcher connection.
+#[derive(Debug, Clone)]
+struct LocationWatcher {
+    note_uid: Option<String>,
+    name: String,
+    device: String,
+    color: String,
+    at_ms: i64,
+}
+
+#[derive(Debug, Default)]
+struct LocationAccount {
+    watchers: HashMap<u64, LocationWatcher>,
 }
 
 /// Stored presence record for one connection.
@@ -125,15 +181,20 @@ struct Room {
 pub struct PresenceHub {
     rooms: Mutex<HashMap<String, Room>>,
     events: broadcast::Sender<PresenceBroadcast>,
+    locations: Mutex<HashMap<String, LocationAccount>>,
+    location_events: broadcast::Sender<NoteLocationBroadcast>,
     next_client: AtomicU64,
 }
 
 impl PresenceHub {
     pub fn new() -> Self {
         let (events, _) = broadcast::channel(512);
+        let (location_events, _) = broadcast::channel(512);
         Self {
             rooms: Mutex::new(HashMap::new()),
             events,
+            locations: Mutex::new(HashMap::new()),
+            location_events,
             next_client: AtomicU64::new(1),
         }
     }
@@ -331,6 +392,171 @@ impl PresenceHub {
     pub fn room_count(&self) -> usize {
         self.lock().len()
     }
+
+    /* ---- account-wide note-location presence --------------------------- */
+
+    fn lock_locations(&self) -> MutexGuard<'_, HashMap<String, LocationAccount>> {
+        self.locations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Subscribe to the note-location fan-out stream.
+    pub fn subscribe_locations(&self) -> broadcast::Receiver<NoteLocationBroadcast> {
+        self.location_events.subscribe()
+    }
+
+    fn emit_location(&self, user_id: &str, origin: u64, payload: Value) {
+        let _ = self.location_events.send(NoteLocationBroadcast {
+            user_id: user_id.to_string(),
+            origin,
+            payload,
+        });
+    }
+
+    fn location_peer_json(client_id: u64, watcher: &LocationWatcher) -> Value {
+        json!({
+            "client_id": client_id,
+            "note_uid": &watcher.note_uid,
+            "name": &watcher.name,
+            "device": &watcher.device,
+            "color": &watcher.color,
+            "at_ms": watcher.at_ms,
+        })
+    }
+
+    /// Drop watchers older than the presence TTL for one account, announcing
+    /// each departure. Origin 0 reaches every watcher.
+    fn prune_locations_account_locked(
+        &self,
+        user_id: &str,
+        account: &mut LocationAccount,
+        now_ms: i64,
+    ) {
+        let ttl = PRESENCE_TTL_MS as i64;
+        let mut expired: Vec<u64> = account
+            .watchers
+            .iter()
+            .filter(|(_, watcher)| now_ms.saturating_sub(watcher.at_ms) > ttl)
+            .map(|(id, _)| *id)
+            .collect();
+        expired.sort_unstable();
+        for id in expired {
+            account.watchers.remove(&id);
+            self.emit_location(
+                user_id,
+                0,
+                json!({
+                    "type": "note-location-leave",
+                    "client_id": id,
+                }),
+            );
+        }
+    }
+
+    /// Register or refresh a watcher's current note and return the
+    /// `note-locations` snapshot for it (other watchers of the same account
+    /// with a non-null note, excluding itself). The update is broadcast to the
+    /// account's other watchers with `origin = client_id`.
+    pub fn location_report(
+        &self,
+        user_id: &str,
+        client_id: u64,
+        note_uid: Option<String>,
+        name: String,
+        device: String,
+        now_ms: i64,
+    ) -> Value {
+        let mut locations = self.lock_locations();
+        let account = locations.entry(user_id.to_string()).or_default();
+        self.prune_locations_account_locked(user_id, account, now_ms);
+        let mut other_ids: Vec<u64> = account
+            .watchers
+            .iter()
+            .filter(|(id, watcher)| **id != client_id && watcher.note_uid.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        other_ids.sort_unstable();
+        let peers: Vec<Value> = other_ids
+            .iter()
+            .filter_map(|id| {
+                account
+                    .watchers
+                    .get(id)
+                    .map(|watcher| Self::location_peer_json(*id, watcher))
+            })
+            .collect();
+        let snapshot = json!({
+            "type": "note-locations",
+            "self_client_id": client_id,
+            "peers": peers,
+        });
+        let watcher = LocationWatcher {
+            note_uid,
+            name,
+            device: clean_text(&device, MAX_DEVICE_CHARS),
+            color: cursor_color(client_id),
+            at_ms: now_ms,
+        };
+        let payload = json!({
+            "type": "note-location",
+            "client_id": client_id,
+            "note_uid": &watcher.note_uid,
+            "name": &watcher.name,
+            "device": &watcher.device,
+            "color": &watcher.color,
+            "at_ms": watcher.at_ms,
+        });
+        account.watchers.insert(client_id, watcher);
+        drop(locations);
+        self.emit_location(user_id, client_id, payload);
+        snapshot
+    }
+
+    /// Remove one watcher and announce its departure to the account's other
+    /// watchers.
+    pub fn location_leave(&self, user_id: &str, client_id: u64) {
+        let mut locations = self.lock_locations();
+        let Some(account) = locations.get_mut(user_id) else {
+            return;
+        };
+        let removed = account.watchers.remove(&client_id).is_some();
+        let empty = account.watchers.is_empty();
+        if empty {
+            locations.remove(user_id);
+        }
+        drop(locations);
+        if removed {
+            self.emit_location(
+                user_id,
+                client_id,
+                json!({
+                    "type": "note-location-leave",
+                    "client_id": client_id,
+                }),
+            );
+        }
+    }
+
+    /// Drop stale watchers across all accounts, broadcasting a leave for each.
+    /// Returns how many were removed.
+    pub fn prune_locations(&self, now_ms: i64) -> usize {
+        let mut locations = self.lock_locations();
+        let user_ids: Vec<String> = locations.keys().cloned().collect();
+        let mut removed = 0usize;
+        for user_id in user_ids {
+            let Some(account) = locations.get_mut(&user_id) else {
+                continue;
+            };
+            let before = account.watchers.len();
+            self.prune_locations_account_locked(&user_id, account, now_ms);
+            removed += before - account.watchers.len();
+            if account.watchers.is_empty() {
+                locations.remove(&user_id);
+            }
+        }
+        removed
+    }
 }
 
 impl Default for PresenceHub {
@@ -350,7 +576,9 @@ pub fn spawn_sweeper(hub: Arc<PresenceHub>) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            hub.prune(now_ms());
+            let now = now_ms();
+            hub.prune(now);
+            hub.prune_locations(now);
         }
     });
 }
@@ -407,6 +635,80 @@ pub fn parse_presence(value: &Value) -> PresenceInput {
             MAX_SECTION_CHARS,
         ),
         name: value.get("name").and_then(Value::as_str).map(str::to_string),
+    }
+}
+
+/// Parse the `note_uid` of a client `note-location` frame. `null`, missing or
+/// blank means "no note open".
+pub fn parse_note_location(value: &Value) -> Option<String> {
+    value
+        .get("note_uid")
+        .and_then(Value::as_str)
+        .map(|raw| clean_text(raw, MAX_NOTE_UID_CHARS))
+        .filter(|uid| !uid.is_empty())
+}
+
+/// Per-connection note-location watcher state. Dropping the guard (socket
+/// closed, task cancelled, early return) leaves the watcher set and broadcasts
+/// `note-location-leave` to the account's other watchers.
+pub struct NoteLocationSession {
+    hub: Arc<PresenceHub>,
+    user_id: String,
+    client_id: u64,
+    active: bool,
+}
+
+impl NoteLocationSession {
+    pub fn new(hub: Arc<PresenceHub>, user_id: String, client_id: u64) -> Self {
+        Self {
+            hub,
+            user_id,
+            client_id,
+            active: false,
+        }
+    }
+
+    /// Whether this connection has joined the watcher set (and therefore
+    /// should receive note-location fan-out frames).
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Report the currently viewed note (`None` = no note open) and refresh
+    /// the TTL. Returns `(snapshot, first)`: the caller sends the snapshot
+    /// frame to the client only on its first report.
+    pub fn report(
+        &mut self,
+        note_uid: Option<String>,
+        name: String,
+        device: String,
+        now_ms: i64,
+    ) -> (Value, bool) {
+        let first = !self.active;
+        self.active = true;
+        let snapshot = self.hub.location_report(
+            &self.user_id,
+            self.client_id,
+            note_uid,
+            name,
+            device,
+            now_ms,
+        );
+        (snapshot, first)
+    }
+
+    /// Explicit `note-location-leave`: leave the watcher set and announce it.
+    pub fn leave(&mut self) {
+        if self.active {
+            self.active = false;
+            self.hub.location_leave(&self.user_id, self.client_id);
+        }
+    }
+}
+
+impl Drop for NoteLocationSession {
+    fn drop(&mut self) {
+        self.leave();
     }
 }
 
@@ -550,5 +852,71 @@ mod tests {
         let bad = parse_presence(&json!({ "cursor": { "anchor": "x" } }));
         assert_eq!(bad.cursor, None);
         assert_eq!(bad.note_uid, None);
+    }
+
+    #[test]
+    fn note_location_report_snapshot_leave_and_prune() {
+        let hub = PresenceHub::new();
+        let mut rx = hub.subscribe_locations();
+        // First watcher: empty snapshot of peers, its own update is broadcast.
+        let snap = hub.location_report("u1", 1, Some("n-a".into()), "a@example.com".into(), "浏览器".into(), 1_000);
+        assert_eq!(snap["type"], "note-locations");
+        assert_eq!(snap["self_client_id"], 1);
+        assert_eq!(snap["peers"], json!([]));
+        let own = rx.try_recv().unwrap();
+        assert_eq!(own.user_id, "u1");
+        assert_eq!(own.origin, 1);
+        assert_eq!(own.payload["type"], "note-location");
+        assert_eq!(own.payload["note_uid"], "n-a");
+        assert_eq!(own.payload["color"], cursor_color(1));
+
+        // Second watcher sees the first in its snapshot; a null note is
+        // excluded from snapshots.
+        let snap2 = hub.location_report("u1", 2, None, "b@example.com".into(), "浏览器".into(), 1_001);
+        let peers = snap2["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0]["client_id"], 1);
+        assert_eq!(peers[0]["note_uid"], "n-a");
+        // A null watcher is excluded from snapshots: only watcher 1 is listed.
+        let mut snap3 = hub.location_report("u1", 3, Some("n-c".into()), "c@example.com".into(), "浏览器".into(), 1_002);
+        assert_eq!(snap3["peers"].as_array().unwrap().len(), 1);
+        // Once watcher 2 opens a note both non-null peers appear.
+        let snap2b = hub.location_report("u1", 2, Some("n-b".into()), "b@example.com".into(), "浏览器".into(), 1_003);
+        assert_eq!(snap2b["peers"].as_array().unwrap().len(), 2);
+        // Other accounts are isolated.
+        let other = hub.location_report("u2", 4, Some("n-x".into()), "x@example.com".into(), "浏览器".into(), 1_004);
+        assert_eq!(other["peers"], json!([]));
+        snap3 = hub.location_report("u1", 3, Some("n-c".into()), "c@example.com".into(), "浏览器".into(), 1_005);
+        assert_eq!(snap3["peers"].as_array().unwrap().len(), 2);
+
+        // Leave announces only to the right account.
+        while rx.try_recv().is_ok() {}
+        hub.location_leave("u1", 2);
+        let leave = rx.try_recv().unwrap();
+        assert_eq!(leave.user_id, "u1");
+        assert_eq!(leave.origin, 2);
+        assert_eq!(leave.payload["type"], "note-location-leave");
+        assert_eq!(leave.payload["client_id"], 2);
+
+        // TTL expiry prunes and announces with origin 0 (two u1 watchers plus
+        // the u2 watcher).
+        let now = 1_005 + PRESENCE_TTL_MS as i64 + 1;
+        assert_eq!(hub.prune_locations(now), 3);
+        let frames: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| event.payload)
+            .collect();
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|frame| frame["type"] == "note-location-leave"));
+        // Account removed once empty.
+        assert_eq!(hub.prune_locations(now), 0);
+    }
+
+    #[test]
+    fn parse_note_location_trims_and_drops_blank() {
+        assert_eq!(parse_note_location(&json!({ "note_uid": "  n-1  " })).as_deref(), Some("n-1"));
+        assert_eq!(parse_note_location(&json!({ "note_uid": null })), None);
+        assert_eq!(parse_note_location(&json!({ "note_uid": "   " })), None);
+        assert_eq!(parse_note_location(&json!({})), None);
+        assert_eq!(parse_note_location(&json!({ "note_uid": 42 })), None);
     }
 }

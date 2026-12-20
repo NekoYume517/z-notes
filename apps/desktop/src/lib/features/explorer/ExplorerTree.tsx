@@ -29,6 +29,8 @@ import {
 } from './selection';
 import { handleTreeKeydown, type TreeKeyboardHost } from './treeKeyboard';
 import { childFolderCrumbs } from './folders';
+import { presenceByRow, type RowPresence } from './presenceMap';
+import type { NotePresencePeer } from '../collab/notePresence';
 import { guideColumns, visibleEntries } from './treeLogic';
 
 export { BROWSE_MODE_STORAGE_KEY } from './browseMode';
@@ -44,6 +46,8 @@ interface Props {
   onimport?: (parentId: number | null) => void | Promise<void>;
   /** Export a folder subtree / notes / the whole library. */
   onexport?: (scope: ExportScope) => void | Promise<void>;
+  /** Other devices of the same account viewing notes (account-wide presence). */
+  presence?: readonly NotePresencePeer[];
 }
 
 function createTree(refresh: () => void) {
@@ -78,12 +82,40 @@ function createTree(refresh: () => void) {
   let positions = new Map<string, number>();
   let currentStore: NotesStore | null = null;
   let currentOnMutate: (() => void) | undefined;
+  /** Presence marker per visible row from the last render (for move origins). */
+  let lastPresenceRows = new Map<number, RowPresence>();
+  /**
+   * Marker rectangles captured just before a folder is opened / expanded, so
+   * the post-render markers can glide from the folder row to their new rows.
+   */
+  let pendingPresenceOrigins: Map<number, { rect: DOMRect; clientIds: number[] }> | null =
+    null;
+  /** Running presence-marker flight animations, keyed by marker element. */
+  const presenceAnimations = new Map<HTMLElement, { cancel?: () => void }>();
+
+  function capturePresenceOrigins(): void {
+    if (!treeEl || lastPresenceRows.size === 0) return;
+    const origins = new Map<number, { rect: DOMRect; clientIds: number[] }>();
+    for (const marker of treeEl.querySelectorAll<HTMLElement>('[data-presence-marker]')) {
+      const rowId = Number(marker.dataset.presenceMarker);
+      if (!Number.isFinite(rowId)) continue;
+      const presence = lastPresenceRows.get(rowId);
+      if (!presence) continue;
+      origins.set(rowId, {
+        rect: marker.getBoundingClientRect(),
+        clientIds: presence.peers.map((peer) => peer.clientId),
+      });
+    }
+    if (origins.size > 0) pendingPresenceOrigins = origins;
+  }
 
   function hasChildren(id: number): boolean {
     return parentIds.has(id);
   }
 
   function toggle(id: number): void {
+    const expanding = collapsed.has(id);
+    if (expanding) capturePresenceOrigins();
     const next = new Set(collapsed);
     if (next.has(id)) {
       next.delete(id);
@@ -142,6 +174,56 @@ function createTree(refresh: () => void) {
   }
 
   function animateRows() {
+    // Presence markers that moved off an opened / expanded folder row glide to
+    // their new note or subfolder rows (one flight per new marker, matching the
+    // peer ids that used to sit on the folder). Plan the flights before any
+    // row FLIP / directory slide starts so the target rect is the resting
+    // layout position. Reduced motion jumps directly.
+    const origins = pendingPresenceOrigins;
+    pendingPresenceOrigins = null;
+    const presenceFlights: Array<{ marker: HTMLElement; dx: number; dy: number }> = [];
+    for (const [element, animation] of [...presenceAnimations]) {
+      if (!element.isConnected) {
+        animation.cancel?.();
+        presenceAnimations.delete(element);
+      }
+    }
+    if (
+      origins &&
+      origins.size > 0 &&
+      treeEl &&
+      !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      for (const marker of treeEl.querySelectorAll<HTMLElement>('[data-presence-marker]')) {
+        const rowId = Number(marker.dataset.presenceMarker);
+        if (!Number.isFinite(rowId) || origins.has(rowId)) continue;
+        const presence = lastPresenceRows.get(rowId);
+        if (!presence) continue;
+        const ids = new Set(presence.peers.map((peer) => peer.clientId));
+        let source: { rect: DOMRect } | null = null;
+        for (const [originId, origin] of origins) {
+          if (originId === rowId) continue;
+          if (origin.clientIds.some((id) => ids.has(id))) {
+            source = origin;
+            break;
+          }
+        }
+        if (!source) continue;
+        const target = marker.getBoundingClientRect();
+        const from = source.rect;
+        if (
+          !(from.width > 0 && from.height > 0) ||
+          !(target.width > 0 && target.height > 0) ||
+          typeof marker.animate !== 'function'
+        ) {
+          continue;
+        }
+        const dx = from.left + from.width / 2 - (target.left + target.width / 2);
+        const dy = from.top + from.height / 2 - (target.top + target.height / 2);
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+        presenceFlights.push({ marker, dx, dy });
+      }
+    }
     const next = new Map<string, number>();
     for (const row of treeEl?.querySelectorAll<HTMLElement>('[data-node]') ?? []) {
       const key = row.dataset.node!;
@@ -177,6 +259,21 @@ function createTree(refresh: () => void) {
         );
       }
     }
+    for (const { marker, dx, dy } of presenceFlights) {
+      presenceAnimations.get(marker)?.cancel?.();
+      try {
+        const animation = marker.animate(
+          [
+            { transform: `translate(${dx}px, ${dy}px)` },
+            { transform: 'translate(0px, 0px)' },
+          ],
+          { duration: 220, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+        ) as unknown as { cancel?: () => void };
+        presenceAnimations.set(marker, animation);
+      } catch {
+        // Animation unavailable: the marker simply appears in place.
+      }
+    }
     // Smoothly bring a freshly created row into view (after a directory switch
     // or ancestor expansion has rendered it). While the browse tab is hidden,
     // keep the request pending so it scrolls once the tab is shown again.
@@ -197,7 +294,7 @@ function createTree(refresh: () => void) {
   }
 
   function render(
-    { store, onfolder, oncreate, onselectnote, onmutate, onimport, onexport }: Props,
+    { store, onfolder, oncreate, onselectnote, onmutate, onimport, onexport, presence: presencePeers = [] }: Props,
     { askPrompt, askConfirmAt, dialog }: ReturnType<typeof usePrompt>,
   ) {
     currentStore = store;
@@ -248,6 +345,12 @@ function createTree(refresh: () => void) {
       visible = visibleEntries(store.tree, collapsed);
     }
     visibleIds = visible.map((entry) => entry.node.id);
+    const presenceRows = presenceByRow(store.tree, presencePeers, {
+      browseMode,
+      collapsed,
+      currentDir,
+    });
+    lastPresenceRows = presenceRows;
     if (editingId !== null && !visibleIds.includes(editingId)) {
       editingId = null;
     }
@@ -372,6 +475,7 @@ function createTree(refresh: () => void) {
     }
 
     function enterDirectory(id: number): void {
+      capturePresenceOrigins();
       dirHistory = [...dirHistory, currentDir];
       dirForward = [];
       currentDir = id;
@@ -385,6 +489,7 @@ function createTree(refresh: () => void) {
 
     function goBackDirectory(): void {
       if (dirHistory.length === 0) return;
+      capturePresenceOrigins();
       const previous = dirHistory[dirHistory.length - 1];
       dirHistory = dirHistory.slice(0, -1);
       dirForward = [...dirForward, currentDir];
@@ -398,6 +503,7 @@ function createTree(refresh: () => void) {
 
     function goForwardDirectory(): void {
       if (dirForward.length === 0) return;
+      capturePresenceOrigins();
       const next = dirForward[dirForward.length - 1];
       dirForward = dirForward.slice(0, -1);
       dirHistory = [...dirHistory, currentDir];
@@ -411,6 +517,7 @@ function createTree(refresh: () => void) {
 
     function goUpDirectory(): void {
       if (currentDir === null) return;
+      capturePresenceOrigins();
       const current = store.tree.find(({ node }) => node.id === currentDir)?.node;
       const parent = current?.parent_id ?? null;
       dirHistory = [...dirHistory, currentDir];
@@ -425,6 +532,7 @@ function createTree(refresh: () => void) {
 
     function navigateToDirectory(target: number | null): void {
       if (target === currentDir) return;
+      capturePresenceOrigins();
       dirHistory = [...dirHistory, currentDir];
       dirForward = [];
       currentDir = target;
@@ -903,6 +1011,7 @@ function createTree(refresh: () => void) {
                     onDragEnd();
                     refresh();
                   }}
+                  presence={presenceRows.get(node.id) ?? null}
                 />
               );
             })}
@@ -1006,6 +1115,9 @@ function createTree(refresh: () => void) {
     dispose: () => {
       stopMarquee?.();
       stopMarquee = null;
+      for (const animation of presenceAnimations.values()) animation.cancel?.();
+      presenceAnimations.clear();
+      pendingPresenceOrigins = null;
       drag.dispose();
     },
   };

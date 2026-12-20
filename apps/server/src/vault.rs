@@ -1336,6 +1336,12 @@ async fn run_vault_socket(
         Arc::clone(&state.presence),
         presence_client_id,
     );
+    let mut location_events = state.presence.subscribe_locations();
+    let mut note_location = crate::presence::NoteLocationSession::new(
+        Arc::clone(&state.presence),
+        user_id.clone(),
+        presence_client_id,
+    );
     let (socket_id, mut close_rx) = state
         .hub
         .register_account_session(&session_id, Some(token_expires_at));
@@ -1613,6 +1619,27 @@ async fn run_vault_socket(
                             Some("presence-leave") => {
                                 presence.leave();
                             }
+                            Some("note-location") => {
+                                // Account-wide "which note is this device
+                                // viewing" presence for the explorer markers.
+                                // Only watchers (connections that sent this
+                                // frame) receive the fan-out below.
+                                let note_uid = crate::presence::parse_note_location(&value);
+                                let (snapshot, first) = note_location.report(
+                                    note_uid,
+                                    presence_name.clone(),
+                                    presence_device.clone(),
+                                    crate::presence::now_ms(),
+                                );
+                                if first
+                                    && socket.send(socket_json(snapshot)).await.is_err()
+                                {
+                                    break 'outer;
+                                }
+                            }
+                            Some("note-location-leave") => {
+                                note_location.leave();
+                            }
                             Some("ping") => {
                                 let _ = socket.send(socket_json(json!({"type": "pong"}))).await;
                             }
@@ -1683,6 +1710,21 @@ async fn run_vault_socket(
                         if event.origin != presence_client_id
                             && presence.room() == Some(event.room.as_str())
                             && socket.send(presence_socket_json(event.payload)).await.is_err()
+                        {
+                            break 'outer;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break 'outer,
+                }
+            }
+            location_event = location_events.recv() => {
+                match location_event {
+                    Ok(event) => {
+                        if note_location.is_active()
+                            && event.user_id == user_id
+                            && event.origin != presence_client_id
+                            && socket.send(socket_json(event.payload)).await.is_err()
                         {
                             break 'outer;
                         }

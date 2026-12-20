@@ -463,6 +463,179 @@ async fn unmapped_document_presence_falls_back_to_a_doc_room_without_error() {
     assert_eq!(snapshot["peers"], json!([]));
 }
 
+async fn send_note_location(socket: &mut Socket, note_uid: Option<&str>) {
+    let message = json!({ "type": "note-location", "note_uid": note_uid });
+    socket
+        .send(ClientMessage::Text(message.to_string().into()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn vault_sockets_relay_note_locations_snapshot_updates_null_and_leave() {
+    let (app, _state) = build();
+    let account = register_and_login(&app).await;
+    let addr = serve(&app).await;
+    let mut alice = connect_vault(addr, &account.access).await;
+    let mut bob = connect_vault(addr, &account.access).await;
+    let mut lurker = connect_vault(addr, &account.access).await;
+
+    // Alice opens a note first: her snapshot has no peers yet.
+    send_note_location(&mut alice, Some("note-a")).await;
+    let alice_snapshot = wait_for_type(&mut alice, "note-locations").await;
+    assert_eq!(alice_snapshot["peers"], json!([]));
+    let alice_id = alice_snapshot["self_client_id"].as_u64().unwrap();
+    assert_ne!(alice_id, 0);
+
+    // Bob opens another note: his snapshot lists Alice with server identity.
+    send_note_location(&mut bob, Some("note-b")).await;
+    let bob_snapshot = wait_for_type(&mut bob, "note-locations").await;
+    let bob_id = bob_snapshot["self_client_id"].as_u64().unwrap();
+    assert_ne!(bob_id, alice_id);
+    let peers = bob_snapshot["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0]["client_id"], alice_id);
+    assert_eq!(peers[0]["note_uid"], "note-a");
+    assert_eq!(peers[0]["name"], account.email);
+    assert_eq!(peers[0]["color"], cursor_color(alice_id));
+    assert!(peers[0]["device"].as_str().unwrap().contains("测试设备"));
+    assert!(peers[0]["at_ms"].as_i64().unwrap() > 0);
+
+    // Alice receives Bob's update frame with the same server identity.
+    let bob_at_alice = wait_for_type(&mut alice, "note-location").await;
+    assert_eq!(bob_at_alice["client_id"], bob_id);
+    assert_eq!(bob_at_alice["note_uid"], "note-b");
+    assert_eq!(bob_at_alice["name"], account.email);
+    assert_eq!(bob_at_alice["color"], cursor_color(bob_id));
+    assert!(bob_at_alice["device"].as_str().unwrap().contains("测试设备"));
+
+    // Bob switches notes: Alice sees the update; Bob never sees his own echo.
+    send_note_location(&mut bob, Some("note-c")).await;
+    let moved = wait_for_type(&mut alice, "note-location").await;
+    assert_eq!(moved["client_id"], bob_id);
+    assert_eq!(moved["note_uid"], "note-c");
+    let echo = tokio::time::timeout(Duration::from_millis(250), bob.next()).await;
+    if let Ok(Some(Ok(ClientMessage::Text(text)))) = echo {
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert!(
+            value["type"] != "note-location" && value["type"] != "note-locations",
+            "a watcher must not receive its own note-location echo: {value}"
+        );
+    }
+
+    // Bob closes his note (null): Alice is told so she can drop the marker.
+    send_note_location(&mut bob, None).await;
+    let cleared = wait_for_type(&mut alice, "note-location").await;
+    assert_eq!(cleared["client_id"], bob_id);
+    assert!(cleared["note_uid"].is_null());
+
+    // A third watcher joining now only gets non-null peers (Alice alone).
+    let mut carol = connect_vault(addr, &account.access).await;
+    send_note_location(&mut carol, Some("note-d")).await;
+    let carol_snapshot = wait_for_type(&mut carol, "note-locations").await;
+    let carol_peers = carol_snapshot["peers"].as_array().unwrap();
+    assert_eq!(carol_peers.len(), 1);
+    assert_eq!(carol_peers[0]["client_id"], alice_id);
+    assert_eq!(carol_peers[0]["note_uid"], "note-a");
+
+    // Disconnecting announces a leave to the remaining watchers.
+    drop(bob);
+    let left = wait_for_type(&mut alice, "note-location-leave").await;
+    assert_eq!(left["client_id"], bob_id);
+
+    // A socket that never sent note-location is not a watcher and receives no
+    // note-location frames at all.
+    loop {
+        match tokio::time::timeout(Duration::from_millis(250), lurker.next()).await {
+            Ok(Some(Ok(ClientMessage::Text(text)))) => {
+                let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                assert!(
+                    value["type"] != "note-location"
+                        && value["type"] != "note-locations"
+                        && value["type"] != "note-location-leave",
+                    "non-watcher received a note-location frame: {value}"
+                );
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
+    let _ = &mut carol;
+}
+
+#[tokio::test]
+async fn note_locations_are_isolated_between_accounts() {
+    let (app, _state) = build();
+    let alice = register_and_login(&app).await;
+    let bob = register_and_login(&app).await;
+    let addr = serve(&app).await;
+    let mut a = connect_vault(addr, &alice.access).await;
+    let mut b = connect_vault(addr, &bob.access).await;
+    send_note_location(&mut a, Some("note-a")).await;
+    let _ = wait_for_type(&mut a, "note-locations").await;
+    send_note_location(&mut b, Some("note-b")).await;
+    let b_snapshot = wait_for_type(&mut b, "note-locations").await;
+    assert_eq!(b_snapshot["peers"], json!([]), "account B sees no account A watcher");
+    // Account A receives nothing because of B's actions.
+    let leaked = tokio::time::timeout(Duration::from_millis(300), a.next()).await;
+    if let Ok(Some(Ok(ClientMessage::Text(text)))) = leaked {
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert!(
+            value["type"] != "note-location"
+                && value["type"] != "note-locations"
+                && value["type"] != "note-location-leave",
+            "cross-account note-location leak: {value}"
+        );
+    }
+    let mut b2 = connect_vault(addr, &bob.access).await;
+    send_note_location(&mut b2, Some("note-c")).await;
+    let snapshot = wait_for_type(&mut b2, "note-locations").await;
+    let peers = snapshot["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0]["note_uid"], "note-b");
+}
+
+#[tokio::test]
+async fn stale_note_locations_are_pruned_and_announced() {
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+    let addr = serve(&app).await;
+    let mut bob = connect_vault(addr, &account.access).await;
+    send_note_location(&mut bob, Some("note-b")).await;
+    let bob_snapshot = wait_for_type(&mut bob, "note-locations").await;
+    let bob_id = bob_snapshot["self_client_id"].as_u64().unwrap();
+
+    // Inject a watcher whose last heartbeat is older than the TTL (simulates a
+    // device that vanished without closing its socket).
+    let stale_id = 424_242u64;
+    let stale_at = presence::now_ms() - PRESENCE_TTL_MS as i64 - 5_000;
+    state.presence.location_report(
+        &account.user_id,
+        stale_id,
+        Some("note-stale".into()),
+        "stale@example.com".into(),
+        "浏览器".into(),
+        stale_at,
+    );
+    let injected = wait_for_type(&mut bob, "note-location").await;
+    assert_eq!(injected["client_id"], stale_id);
+    assert_eq!(injected["note_uid"], "note-stale");
+
+    // Either the background sweeper or this explicit prune drops it and the
+    // departure reaches Bob; the next snapshot no longer lists it.
+    state.presence.prune_locations(presence::now_ms());
+    let left = wait_for_type(&mut bob, "note-location-leave").await;
+    assert_eq!(left["client_id"], stale_id);
+
+    let mut carol = connect_vault(addr, &account.access).await;
+    send_note_location(&mut carol, Some("note-c")).await;
+    let snapshot = wait_for_type(&mut carol, "note-locations").await;
+    let peers = snapshot["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0]["client_id"], bob_id);
+    let _ = &mut bob;
+}
+
 #[tokio::test]
 async fn presence_requires_valid_credentials() {
     let (app, _state) = build();
