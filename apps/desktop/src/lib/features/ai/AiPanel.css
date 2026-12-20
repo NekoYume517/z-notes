@@ -1,9 +1,5 @@
 /* Right-hand AI assistant column (lives next to the editor sheet). */
 
-.workspace-split:has(.ai-sheet) {
-  position: relative;
-}
-
 .ai-sheet {
   display: flex;
   flex: 0 0 clamp(320px, 26vw, 380px);
@@ -18,14 +14,6 @@
 
 .ai-sheet:not(.open) {
   display: none;
-}
-
-/* Without an open editor the content pane must take all space left of the AI
-   column: the hidden editor sheet must not keep its flex share (otherwise a
-   blank column appears between the full-width page and the AI panel). */
-.workspace-split:has(.ai-sheet.open):not(.editor-open) .workspace-content {
-  flex: 1 1 auto;
-  width: auto;
 }
 
 .ai-sheet-loading {
@@ -362,6 +350,8 @@
   display: grid;
   gap: 5px;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
 }
 
 .ai-message.user {

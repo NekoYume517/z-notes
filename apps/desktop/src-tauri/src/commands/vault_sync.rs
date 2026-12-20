@@ -2344,18 +2344,26 @@ fn set_live_phase(
     // One short lock scope: update the state and snapshot the status, then
     // emit outside the lock. `lock_live()` is a plain (non-reentrant)
     // `std::sync::Mutex`, so no caller may hold it while calling this.
-    let status = {
+    //
+    // Only emit when a UI-relevant field changed: `mark_live_connected` runs
+    // on every realtime `note-text` ack, and re-emitting identical status
+    // frames would wake the whole frontend on every peer keystroke.
+    let (status, changed) = {
         let mut rt = lock_live();
+        let changed =
+            rt.phase != phase || rt.connected != connected || rt.last_error != last_error;
         if phase == "connected" && !rt.connected {
             rt.connected_since = Some(Instant::now());
         }
         rt.phase = phase.to_string();
         rt.connected = connected;
         rt.last_error = last_error;
-        live_status_of(&rt)
+        (live_status_of(&rt), changed)
     };
-    if let Some(app) = app {
-        let _ = app.emit(VAULT_SYNC_STATUS_EVENT, status);
+    if changed {
+        if let Some(app) = app {
+            let _ = app.emit(VAULT_SYNC_STATUS_EVENT, status);
+        }
     }
 }
 

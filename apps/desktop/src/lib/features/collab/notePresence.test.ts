@@ -246,6 +246,23 @@ describe('NotePresenceSession incoming note locations', () => {
     expect(listener).not.toHaveBeenCalled();
   });
 
+  it('refreshes heartbeats without notifying subscribers when the roster is unchanged', () => {
+    let now = 10_000;
+    const h = make({ now: () => now });
+    h.last().receive(snapshot([peer({ client_id: 21, at_ms: 10_000 })], 90));
+    const listener = vi.fn();
+    h.session.subscribe(listener);
+    now = 20_000;
+    h.last().receive({ type: 'note-location', client_id: 21, note_uid: 'uid-a', name: 'bob@example.com', device: 'DESKTOP-X · Z-Notes · Windows', color: '#0091ff', at_ms: 20_000 });
+    h.last().receive(snapshot([peer({ client_id: 21, at_ms: 20_000 })], 90));
+    expect(listener).not.toHaveBeenCalled();
+    expect(h.session.getPeers()[0].atMs).toBe(20_000);
+    // A real roster change still notifies.
+    h.last().receive({ type: 'note-location', client_id: 21, note_uid: 'uid-b', name: 'bob@example.com', device: 'DESKTOP-X · Z-Notes · Windows', color: '#0091ff', at_ms: 21_000 });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(h.session.getPeers()[0].noteUid).toBe('uid-b');
+  });
+
   it('drops peers that stop heartbeating after the TTL', () => {
     vi.useFakeTimers();
     const h = make({ now: () => Date.now() });

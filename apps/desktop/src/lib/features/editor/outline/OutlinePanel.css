@@ -28,6 +28,10 @@
   gap: 2px;
   min-width: 0;
   border-radius: 9px;
+  /* Large documents can have hundreds of headings: skip layout/paint for rows
+     scrolled out of the details panel. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 30px;
 }
 
 .outline-toggle,

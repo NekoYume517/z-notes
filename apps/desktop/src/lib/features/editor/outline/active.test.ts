@@ -154,4 +154,43 @@ describe('createOutlineTracker', () => {
     tracker.destroy();
     expect(remove).toHaveBeenCalledWith('scroll', expect.any(Function));
   });
+
+  it('uses cached offsets on scroll without re-querying headings or geometry', () => {
+    const { container, setScroll, headings } = setup();
+    const headingsSpy = vi.fn(() => headings);
+    const rectSpy = vi.fn(() => rect(10));
+    headings[0].element.getBoundingClientRect = rectSpy;
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    const seen: Array<string | null> = [];
+    try {
+      const tracker = createOutlineTracker({
+        container,
+        headings: headingsSpy,
+        onActive: (id) => seen.push(id),
+      });
+      expect(seen).toEqual(['heading-0']);
+      expect(headingsSpy).toHaveBeenCalledTimes(1);
+      headingsSpy.mockClear();
+      rectSpy.mockClear();
+
+      setScroll(100);
+      container.dispatchEvent(new Event('scroll'));
+      while (frames.length > 0) frames.shift()!(0);
+      expect(headingsSpy).not.toHaveBeenCalled();
+      expect(rectSpy).not.toHaveBeenCalled();
+      expect(seen).toEqual(['heading-0', 'heading-10']);
+
+      // An explicit refresh (layout/content change) re-measures once.
+      tracker.refresh();
+      expect(headingsSpy).toHaveBeenCalledTimes(1);
+      expect(rectSpy).toHaveBeenCalledTimes(1);
+      tracker.destroy();
+    } finally {
+      raf.mockRestore();
+    }
+  });
 });

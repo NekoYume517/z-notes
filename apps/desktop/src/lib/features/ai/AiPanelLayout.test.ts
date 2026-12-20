@@ -7,6 +7,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const panelCss = readFileSync(resolve(here, 'AiPanel.css'), 'utf8');
 const workspaceCss = readFileSync(resolve(here, '../shell/styles/workspace.css'), 'utf8');
 const appShell = readFileSync(resolve(here, '../shell/AppShell.tsx'), 'utf8');
+const aiDock = readFileSync(resolve(here, 'AiDock.tsx'), 'utf8');
 
 function ruleBody(source: string, selector: string): string {
   const escaped = selector
@@ -27,11 +28,15 @@ describe('AI panel workspace layout', () => {
     expect(closed).toContain('overflow: hidden');
 
     const content = ruleBody(
-      panelCss,
-      '.workspace-split:has(.ai-sheet.open):not(.editor-open) .workspace-content',
+      workspaceCss,
+      '.workspace-split:not(.editor-open) .workspace-content',
     );
     expect(content).toContain('flex: 1 1 auto');
     expect(content).toContain('width: auto');
+    // No :has() ancestor selector over the huge editor subtree: it made style
+    // invalidation/layout scale with every ProseMirror node.
+    expect(panelCss).not.toContain(':has(');
+    expect(workspaceCss).not.toContain(':has(');
   });
 
   it('keeps editor-open layouts as content | splitter | editor | AI column without overlap', () => {
@@ -40,19 +45,26 @@ describe('AI panel workspace layout', () => {
     expect(sheet).toContain('min-width: 0');
     expect(sheet).toContain('max-width: 45%');
     expect(ruleBody(panelCss, '.ai-sheet:not(.open)')).toContain('display: none');
-    expect(ruleBody(panelCss, '.workspace-split:has(.ai-sheet)')).toContain('position: relative');
+    expect(ruleBody(workspaceCss, '.workspace-split')).toContain('position: relative');
 
     // The editor sheet keeps shrinking in the editor-open row.
     const editorSheet = ruleBody(workspaceCss, '.editor-sheet');
     expect(editorSheet).toContain('flex: 1 1 auto');
     expect(editorSheet).toContain('min-width: 0');
     // The AI column sits after the editor sheet in the workspace split.
-    const aiIndex = appShell.indexOf('className={\'ai-sheet\'');
+    const aiIndex = appShell.indexOf('<AiDock');
     const editorIndex = appShell.indexOf('className={\'editor-sheet\'');
     expect(editorIndex).toBeGreaterThan(-1);
     expect(aiIndex).toBeGreaterThan(editorIndex);
-    // The shell tells the panel when the column is opened.
-    expect(appShell).toContain('open={aiOpen}');
+    expect(aiDock).toContain("className={'ai-sheet' + (store.open ? ' open' : '')}");
+    expect(aiDock).toContain('memo(function AiDock');
+    const aiToggle = readFileSync(resolve(here, 'AiToggleButton.tsx'), 'utf8');
+    expect(aiToggle).toContain('memo(function AiToggleButton');
+    // The shell delegates the AI column to the store-driven dock: toggling
+    // it must not publish/re-render AppShell, the editor or the outline.
+    expect(appShell).toContain('store={aiPanel}');
+    expect(appShell).not.toContain('aiOpen');
+    expect(appShell).not.toContain('toggleAi');
   });
 
   it('overlays the AI column on narrow screens instead of squeezing the layout', () => {

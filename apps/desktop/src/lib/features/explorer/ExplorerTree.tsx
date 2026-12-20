@@ -1,4 +1,4 @@
-import { useState, useLayoutEffect, useReducer, type PointerEvent as ReactPointerEvent } from 'react';
+import { memo, useState, useLayoutEffect, useReducer, type PointerEvent as ReactPointerEvent } from 'react';
 import ContextMenu from '../../components/ContextMenu';
 import { usePrompt } from '../../components/usePrompt';
 import { useStore } from '../../stores/externalStore';
@@ -1122,7 +1122,7 @@ function createTree(refresh: () => void) {
     },
   };
 }
-export default function ExplorerTree(props: Props) {
+function ExplorerTree(props: Props) {
   useStore(props.store);
   const prompt = usePrompt();
   const [, refresh] = useReducer((n) => n + 1, 0);
@@ -1131,3 +1131,9 @@ export default function ExplorerTree(props: Props) {
   useLayoutEffect(() => tree.dispose, [tree]);
   return tree.render(props, prompt);
 }
+
+// Memoized so unrelated shell publishes (typing saves, presence roster,
+// AI panel toggles...) do not re-render a large explorer tree. Callers must
+// pass stable callbacks and a `presence` array that only changes when the
+// roster really changes.
+export default memo(ExplorerTree);

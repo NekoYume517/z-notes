@@ -126,6 +126,8 @@ import {
   samePreferencesPayload,
 } from '../settings/preferencesSync';
 import WorkspaceEditorPane, { VaultErrorPage } from './WorkspaceEditorPane';
+import { AiPanelStore } from '../ai/aiPanelStore';
+import AiDock from '../ai/AiDock';
 import ShellTopBar from './ShellTopBar';
 import ShellOverlays from './ShellOverlays';
 import {
@@ -145,6 +147,7 @@ import {
 
 function createWorkspace(shellId: string, publish: () => void) {
   const layout = new LayoutStore();
+  const aiPanel = new AiPanelStore();
   const navigation = new WorkspaceNavigation(layout);
   const notes = new NotesStore();
   const settings = new SettingsStore();
@@ -195,9 +198,6 @@ function createWorkspace(shellId: string, publish: () => void) {
   let TagsPanelComponent: typeof import('../tags/TagsPanel').default | null = null;
   let MetadataPanelComponent: typeof import('../metadata/MetadataPanel').default | null = null;
   let HistoryPanelComponent: typeof import('../history/HistoryPanel').default | null = null;
-  let AiPanelComponent: typeof import('../ai/AiPanel').default | null = null;
-  let aiOpen = false;
-  let aiLoaded = false;
   // Synced preferences (theme, editor timings, AI config) live in the vault
   // preferences file; the shell keeps localStorage in step with it.
   let preferencesRevision = 0;
@@ -318,7 +318,7 @@ function createWorkspace(shellId: string, publish: () => void) {
         await pushLocalPreferences(true);
         return;
       }
-      applyRemotePreferences(prefs, {
+      const changed = applyRemotePreferences(prefs, {
         settings,
         applyTheme: (next) => {
           setTheme(next);
@@ -327,9 +327,13 @@ function createWorkspace(shellId: string, publish: () => void) {
       });
       themePreference = readStoredTheme();
       lastSyncedPreferences = localPreferencesPayload(themePreference, settings);
-      preferencesRevision += 1;
       preferencesReady = true;
-      publish();
+      // Only re-render the workspace when something actually changed: a
+      // no-op sync check must not publish to the whole AppShell tree.
+      if (changed) {
+        preferencesRevision += 1;
+        publish();
+      }
     } catch {
       preferencesReady = true;
     }
@@ -535,35 +539,8 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
   }
 
-  /** N-AI: the assistant column is its own lazy chunk. */
-  function ensureAiPanel(): void {
-    if (AiPanelComponent) return;
-    aiLoaded = true;
-    void import('../ai/AiPanel')
-      .then((module) => {
-        AiPanelComponent = module.default;
-        publish();
-      })
-      .catch((error) => {
-        reportLoadError(`AI 助手加载失败：${errorMessage(error)}`);
-      });
-    publish();
-  }
-
-  function toggleAi(): void {
-    aiOpen = !aiOpen;
-    if (aiOpen && !AiPanelComponent) ensureAiPanel();
-    publish();
-  }
-
-  function closeAi(): void {
-    if (!aiOpen) return;
-    aiOpen = false;
-    publish();
-  }
-
   function openAiSettings(): void {
-    aiOpen = false;
+    aiPanel.close();
     settingsSection = 'ai';
     if (activeTab === 'settings') {
       visitedTabs.settings = true;
@@ -2135,7 +2112,23 @@ function createWorkspace(shellId: string, publish: () => void) {
   /** True while the first-launch login gate covers the workspace. */
   let loginGateOpen = false;
   let collaborators: Array<{ id: number; name: string; color: string }> = [];
+  function samePeople(
+    a: Array<{ id: number; name: string; color: string }>,
+    b: Array<{ id: number; name: string; color: string }>,
+  ): boolean {
+    if (a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index += 1) {
+      if (a[index].id !== b[index].id || a[index].name !== b[index].name || a[index].color !== b[index].color) {
+        return false;
+      }
+    }
+    return true;
+  }
   function onPresence(people: typeof collaborators) {
+    // Remote cursor/selection frames arrive many times per second; the avatar
+    // list only changes when the roster changes. Avoid a full AppShell
+    // publish (editor + outline + explorer) for every cursor movement.
+    if (samePeople(collaborators, people)) return;
     collaborators = people;
     publish();
   }
@@ -2170,6 +2163,23 @@ function createWorkspace(shellId: string, publish: () => void) {
   let notePresenceKey = '';
   let notePresencePeers: NotePresencePeer[] = [];
   let notePresenceUnsubscribe: (() => void) | null = null;
+  function sameNotePresencePeers(a: NotePresencePeer[], b: NotePresencePeer[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index += 1) {
+      const x = a[index];
+      const y = b[index];
+      if (
+        x.clientId !== y.clientId ||
+        x.noteUid !== y.noteUid ||
+        x.name !== y.name ||
+        x.color !== y.color ||
+        (x.device ?? '') !== (y.device ?? '')
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
   function syncNotePresence(activeUid: string | null): void {
     const identity = collabIdentity;
     const serverUrl = (identity?.server_url ?? '').trim();
@@ -2188,6 +2198,8 @@ function createWorkspace(shellId: string, publish: () => void) {
         notePresenceSession = session;
         notePresenceUnsubscribe = session.subscribe(() => {
           if (notePresenceSession !== session) return;
+          const next = session.getPeers();
+          if (sameNotePresencePeers(notePresencePeers, next)) return;
           notePresencePeers = session.getPeers();
           publish();
         });
@@ -2242,13 +2254,20 @@ function createWorkspace(shellId: string, publish: () => void) {
    * next call, which is why returning from the settings page also refreshes it.
    */
   function handleSyncStatus(next: SyncStatusDto): void {
+    const previous = shareSyncStatus;
     shareSyncStatus = next;
-    publish();
+    const statusChanged =
+      !previous || previous.phase !== next.phase || previous.server_url !== next.server_url;
+    const hadIdentity = collabIdentity !== null;
+    if (statusChanged) publish();
     if (!next.server_url || next.phase === 'offline' || next.phase === 'error') {
       syncSessionOnline = false;
       // Whole-vault mode keeps the presence identity alive (the legacy /sync
       // session is a no-op there); only the legacy room depends on it.
-      if (!wholeVaultSyncReady && !vaultLiveStatus?.connected) collabIdentity = null;
+      if (!wholeVaultSyncReady && !vaultLiveStatus?.connected) {
+        collabIdentity = null;
+        if (hadIdentity && !statusChanged) publish();
+      }
       return;
     }
     const cameOnline = !syncSessionOnline;
@@ -2392,6 +2411,12 @@ function createWorkspace(shellId: string, publish: () => void) {
       }
     }
     return autosave?.lastSavedContent ?? null;
+  }
+
+  /** Stable provider for the AI panel: current editor Markdown (or null). */
+  function currentNoteMarkdownForAi(): string | null {
+    const id = notes.activeNote?.node.id;
+    return id !== undefined ? currentNoteMarkdownForTemp(id) : null;
   }
 
   function tempShareSyncerInstance(): TempShareSyncer {
@@ -2634,6 +2659,29 @@ function createWorkspace(shellId: string, publish: () => void) {
    * editor) a pending local edit is left alone and the automatic merge-on-save
    * (`autoMerge`) converges it; with nothing pending the note reloads.
    */
+  let remoteDocBusy = false;
+  let remoteDocQueued: SyncDocUpdatePayload | null = null;
+  /**
+   * Serialise and coalesce remote document folds. A burst of `vault:changed` /
+   * `sync:doc-update` events for the same note collapses into one reload +
+   * Markdown parse + ProseMirror fold (large documents must not be reparsed
+   * once per peer keystroke).
+   */
+  function requestRemoteDocUpdate(payload: SyncDocUpdatePayload): void {
+    if (payload.note_id === null) return;
+    if (remoteDocBusy) {
+      remoteDocQueued = payload;
+      return;
+    }
+    remoteDocBusy = true;
+    void handleRemoteDocUpdate(payload).finally(() => {
+      remoteDocBusy = false;
+      const next = remoteDocQueued;
+      remoteDocQueued = null;
+      if (next) requestRemoteDocUpdate(next);
+    });
+  }
+
   async function handleRemoteDocUpdate(payload: SyncDocUpdatePayload): Promise<void> {
     if (payload.note_id === null || payload.note_id !== showedNoteId) return;
     const controllerBefore = autosave;
@@ -2687,6 +2735,18 @@ function createWorkspace(shellId: string, publish: () => void) {
       return;
     }
     if (canFold) {
+      // If the editor already shows exactly this body (e.g. an echo after our
+      // own save), just adopt the new revision instead of reparsing the whole
+      // Markdown and replacing the ProseMirror document.
+      const currentMarkdown = currentDoc
+        ? currentDoc === openedDoc
+          ? openedMarkdown
+          : editorHost?.editorDocToMarkdown(currentDoc).markdown
+        : null;
+      if (currentMarkdown === remoteMarkdown) {
+        autosave?.adoptRemote(remoteMarkdown, remoteVersion);
+        return;
+      }
       if (foldMarkdownIntoEditor(remoteMarkdown)) {
         autosave?.adoptRemote(remoteMarkdown, remoteVersion);
         return;
@@ -2709,14 +2769,60 @@ function createWorkspace(shellId: string, publish: () => void) {
    * is no longer present locally (deleted on another device) closes the
    * editor through `syncNote` once the tree refreshes.
    */
+  let vaultChangedBusy = false;
+  let vaultChangedQueued: VaultChangedPayload | null = null;
+  /** Serialise/coalesce structural vault changes so overlapping events do not
+   *  each refetch the tree and note list. */
+  function queueVaultChanged(payload: VaultChangedPayload): void {
+    if (vaultChangedBusy) {
+      const previous = vaultChangedQueued;
+      vaultChangedQueued = previous
+        ? {
+            ...payload,
+            note_uids: Array.from(new Set([...previous.note_uids, ...payload.note_uids])),
+            changed_note_ids: Array.from(
+              new Set([...(previous.changed_note_ids ?? []), ...(payload.changed_note_ids ?? [])]),
+            ),
+            removed_uids: Array.from(new Set([...previous.removed_uids, ...payload.removed_uids])),
+            reason: previous.reason === 'note-text' ? payload.reason : previous.reason,
+          }
+        : payload;
+      return;
+    }
+    vaultChangedBusy = true;
+    void handleVaultChanged(payload).finally(() => {
+      vaultChangedBusy = false;
+      const next = vaultChangedQueued;
+      vaultChangedQueued = null;
+      if (next) queueVaultChanged(next);
+    });
+  }
+
   async function handleVaultChanged(payload: VaultChangedPayload): Promise<void> {
-    if (payload.reason !== 'note-text') void syncPreferencesFromBackend();
+    const shown = showedNoteId;
+    const changedIds = Array.isArray(payload.changed_note_ids) ? payload.changed_note_ids : [];
+    const activeUid = notes.activeNote?.node.uid;
+    if (payload.reason === 'note-text') {
+      // Realtime note-text only changes one note body: the tree and note list
+      // are unchanged, so never refresh them (a peer typing would otherwise
+      // refetch the whole tree/list and re-render the shell per frame).
+      if (shown === null) return;
+      let touched = changedIds.includes(shown);
+      if (!touched && activeUid && payload.note_uids.includes(activeUid)) touched = true;
+      if (!touched && payload.note_uids.length > 0 && activeUid) {
+        const map = await vaultSyncApi.noteIds([activeUid]).catch(() => ({} as Record<string, number>));
+        touched = map[activeUid] === shown;
+      }
+      if (touched) {
+        requestRemoteDocUpdate({ doc_id: docIdForNote(shown), note_id: shown });
+      }
+      return;
+    }
+    void syncPreferencesFromBackend();
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
     publish();
-    const shown = showedNoteId;
     if (shown === null) return;
-    const changedIds = Array.isArray(payload.changed_note_ids) ? payload.changed_note_ids : [];
     const stillExists = notes.tree.some((entry) => entry.node.id === shown && entry.node.node_type === 'note');
     if (!stillExists) {
       // Deleted on another device: clear the open note (syncNote collapses the
@@ -2729,19 +2835,17 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Which local notes did this change affect? The backend sends the local
     // numeric ids directly; fall back to the uid map when only uids are known.
     let touched = changedIds.includes(shown);
-    if (!touched && payload.note_uids.length > 0) {
-      const activeUid = notes.activeNote?.node.uid;
-      if (activeUid) {
-        const map = await vaultSyncApi.noteIds([activeUid]).catch(() => ({} as Record<string, number>));
-        touched = map[activeUid] === shown;
-      }
+    if (!touched && activeUid && payload.note_uids.includes(activeUid)) touched = true;
+    if (!touched && payload.note_uids.length > 0 && activeUid) {
+      const map = await vaultSyncApi.noteIds([activeUid]).catch(() => ({} as Record<string, number>));
+      touched = map[activeUid] === shown;
     }
     if (!touched && payload.reason === 'pull' && changedIds.length === 0 && payload.note_uids.length === 0) {
       // Empty change list (defensive): a pull replaced everything.
       touched = true;
     }
     if (!touched) return;
-    await handleRemoteDocUpdate({ doc_id: docIdForNote(shown), note_id: shown });
+    requestRemoteDocUpdate({ doc_id: docIdForNote(shown), note_id: shown });
   }
 
   /**
@@ -2813,6 +2917,23 @@ function createWorkspace(shellId: string, publish: () => void) {
    * open note was touched, go through the remote-update path so unsaved local
    * edits are merged instead of clobbered, then nudge the sync channel.
    */
+  function explorerOnFolder(id: number): void {
+    notes.selectNode(id);
+    publish();
+  }
+  function explorerOnCreate(parent: number | null): void {
+    newNote(parent);
+  }
+  function explorerOnSelectNote(id: number): void {
+    void openNoteById(id);
+  }
+  function explorerOnImport(parentId: number | null): void {
+    void handleImportInto(parentId);
+  }
+  function explorerOnExport(scope: ExportScope): void {
+    void handleExportScope(scope);
+  }
+
   async function handleAiNotesMutated(noteIds: number[]): Promise<void> {
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
@@ -3164,7 +3285,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     // N83: refresh the open note when the sync supervisor applies a remote
     // update. A missing webview event bridge (plain browser dev) is ignored.
     void listen<SyncDocUpdatePayload>('sync:doc-update', (event) => {
-      void handleRemoteDocUpdate(event.payload);
+      requestRemoteDocUpdate(event.payload);
     })
       .then((stop) => {
         unlistenSyncDoc = stop;
@@ -3195,7 +3316,8 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Whole-vault sync: another device (or an applied merge) changed the
     // vault; refresh the tree, list and the open note.
     void listen<VaultChangedPayload>('vault:changed', (event) => {
-      void handleVaultChanged(event.payload);
+      if (event.payload.reason === 'note-text') void handleVaultChanged(event.payload);
+      else queueVaultChanged(event.payload);
     })
       .then((stop) => {
         unlistenVaultChanged = stop;
@@ -3204,6 +3326,7 @@ function createWorkspace(shellId: string, publish: () => void) {
         /* no event bridge outside a Tauri webview */
       });
     void listen<VaultLiveStatusDto>('vault:sync-status', (event) => {
+      const previous = vaultLiveStatus;
       vaultLiveStatus = event.payload;
       // A live channel that reported connecting/connected/syncing only runs
       // once the account finished its first sync here.
@@ -3211,7 +3334,16 @@ function createWorkspace(shellId: string, publish: () => void) {
       // Whole-vault mode uses the host identity for the presence-only room;
       // resolve it as soon as the live channel comes up.
       if (event.payload.connected && !collabIdentity) void refreshCollabIdentity();
-      publish();
+      // Acks update last_version/last_synced_at frequently; only publish when
+      // a UI-relevant field changed so note-text traffic does not re-render
+      // the whole shell.
+      const changed =
+        !previous ||
+        previous.phase !== event.payload.phase ||
+        previous.connected !== event.payload.connected ||
+        (previous.server_url ?? null) !== (event.payload.server_url ?? null) ||
+        (previous.last_error ?? null) !== (event.payload.last_error ?? null);
+      if (changed) publish();
     })
       .then((stop) => {
         unlistenVaultLive = stop;
@@ -3460,8 +3592,7 @@ function createWorkspace(shellId: string, publish: () => void) {
             publish();
           }}
           newNote={newNote}
-          aiOpen={aiOpen}
-          toggleAi={toggleAi}
+          aiStore={aiPanel}
         />
         <ShellOverlays
           transferBusy={transferBusy}
@@ -3552,14 +3683,11 @@ function createWorkspace(shellId: string, publish: () => void) {
                         <ExplorerTree
                           store={notes}
                           presence={notePresencePeers}
-                          onfolder={(id) => {
-                            notes.selectNode(id);
-                            publish();
-                          }}
-                          oncreate={(parent) => newNote(parent)}
-                          onselectnote={(id) => void openNoteById(id)}
-                          onimport={(parentId) => handleImportInto(parentId)}
-                          onexport={(scope) => handleExportScope(scope)}
+                          onfolder={explorerOnFolder}
+                          oncreate={explorerOnCreate}
+                          onselectnote={explorerOnSelectNote}
+                          onimport={explorerOnImport}
+                          onexport={explorerOnExport}
                         />
                       </div>
                     ) : (
@@ -3734,35 +3862,15 @@ function createWorkspace(shellId: string, publish: () => void) {
                     tempShareForget={(mapping) => forgetTempShareMapping(mapping.note_id)}
                   />
                 </aside>
-                {(aiLoaded || aiOpen) && (
-                  <aside
-                    className={'ai-sheet' + (aiOpen ? ' open' : '')}
-                    aria-label="AI 助手"
-                    aria-hidden={!aiOpen}
-                    inert={!aiOpen}
-                  >
-                    {AiPanelComponent ? (
-                      <AiPanelComponent
-                        activeNote={
-                          activeNote
-                            ? { id: activeNote.node.id, title: activeNote.node.title }
-                            : null
-                        }
-                        getNoteMarkdown={() => {
-                          const id = notes.activeNote?.node.id;
-                          return id !== undefined ? currentNoteMarkdownForTemp(id) : null;
-                        }}
-                        onClose={closeAi}
-                        onOpenSettings={openAiSettings}
-                        onNotesMutated={(ids) => void handleAiNotesMutated(ids)}
-                        revision={preferencesRevision}
-                        open={aiOpen}
-                      />
-                    ) : (
-                      <p className="ai-sheet-loading">正在加载 AI 助手…</p>
-                    )}
-                  </aside>
-                )}
+                <AiDock
+                  store={aiPanel}
+                  activeNoteId={activeNote ? activeNote.node.id : null}
+                  activeNoteTitle={activeNote ? activeNote.node.title : ''}
+                  getNoteMarkdown={currentNoteMarkdownForAi}
+                  onOpenSettings={openAiSettings}
+                  onNotesMutated={handleAiNotesMutated}
+                  revision={preferencesRevision}
+                />
               </div>
             </div>
           </div>

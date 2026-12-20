@@ -239,6 +239,7 @@
   background: var(--color-bg);
 }
 .workspace-split {
+  position: relative;
   display: flex;
   flex: 1 1 auto;
   min-width: 0;
@@ -331,6 +332,14 @@
   max-width: 0;
   border-left-width: 0;
   overflow: hidden;
+}
+/* Same universal rule for the content pane: when the editor is collapsed the
+   full-width page takes all space left of anything else in the row (e.g. the
+   AI assistant column) without an ancestor pseudo-class selector that would
+   have to walk the huge editor subtree on every style invalidation. */
+.workspace-split:not(.editor-open) .workspace-content {
+  flex: 1 1 auto;
+  width: auto;
 }
 .editor-close { flex: none; margin-left: 2px; }
 .browse-page {

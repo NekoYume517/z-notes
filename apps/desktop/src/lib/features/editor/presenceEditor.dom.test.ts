@@ -18,7 +18,7 @@ if (typeof rangeProto.getBoundingClientRect !== 'function') {
   rangeProto.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
 }
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import Editor, { PRESENCE_AFTER_TEXT_DELAY_MS } from './Editor';
 import { editorSchema } from './schema';
@@ -84,7 +84,10 @@ function remotePresence(
   };
 }
 
-function mountPresenceEditor(lines: string[] = ['hello world', '第二行']): Harness {
+function mountPresenceEditor(
+  lines: string[] = ['hello world', '第二行'],
+  onpresence?: (people: Array<{ id: number; name: string; color: string }>) => void,
+): Harness {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const sent: SentPresence[] = [];
@@ -114,7 +117,7 @@ function mountPresenceEditor(lines: string[] = ['hello world', '第二行']): Ha
   };
   const instance = mount(Editor as never, {
     target,
-    props: { initialDoc: paragraphs(...lines), collab } as never,
+    props: { initialDoc: paragraphs(...lines), collab, onpresence } as never,
   });
   flushSync();
   const harness: Harness = {
@@ -368,5 +371,25 @@ describe('editor lightweight presence room', () => {
     const before = h.target.querySelector('.ProseMirror')?.textContent;
     h.deliver({ type: 'sync', note_uid: 'n-1', update: [1, 2, 3] });
     expect(h.target.querySelector('.ProseMirror')?.textContent).toBe(before);
+  });
+
+  it('reports the presence roster to the host only when collaborators join or leave', () => {
+    const onpresence = vi.fn();
+    const h = mountPresenceEditor(['hello world'], onpresence);
+    onpresence.mockClear();
+    h.deliver(remotePresence(9, { anchor: 1, head: 1 }));
+    expect(onpresence).toHaveBeenCalledTimes(1);
+    expect(onpresence).toHaveBeenLastCalledWith([
+      expect.objectContaining({ id: 9, name: 'bob', color: '#0091ff' }),
+    ]);
+    // Cursor/selection-only updates from the same peer must not re-announce
+    // the roster (which would publish the whole shell).
+    h.deliver(remotePresence(9, { anchor: 4, head: 4 }));
+    h.deliver(remotePresence(9, { anchor: 2, head: 6 }));
+    expect(onpresence).toHaveBeenCalledTimes(1);
+    // A second peer changes the roster once.
+    h.deliver(remotePresence(10, { anchor: 1, head: 1 }, { name: 'carol', color: '#e5484d' }));
+    expect(onpresence).toHaveBeenCalledTimes(2);
+    expect(onpresence.mock.calls[1][0]).toHaveLength(2);
   });
 });

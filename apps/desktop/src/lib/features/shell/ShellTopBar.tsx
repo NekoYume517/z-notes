@@ -5,6 +5,8 @@ import AvatarStack from '../../components/AvatarStack';
 import type { NoteDto } from '../../ipc/bindings';
 import type { WorkspaceTab } from './WorkspaceNav';
 import type { WorkspaceNavigation } from './navigation';
+import type { AiPanelStore } from '../ai/aiPanelStore';
+import AiToggleButton from '../ai/AiToggleButton';
 
 export interface ShellTopBarProps {
   narrow: boolean;
@@ -21,9 +23,8 @@ export interface ShellTopBarProps {
   openCommands: () => void;
   toggleFocus: () => void;
   newNote: () => void;
-  /** Whether the right-hand AI assistant column is open. */
-  aiOpen: boolean;
-  toggleAi: () => void;
+  /** External store for the right-hand AI assistant column. */
+  aiStore: AiPanelStore;
 }
 
 export default function ShellTopBar({
@@ -41,8 +42,7 @@ export default function ShellTopBar({
   openCommands,
   toggleFocus,
   newNote,
-  aiOpen,
-  toggleAi,
+  aiStore,
 }: ShellTopBarProps) {
   return (
     <header className={'shell-toolbar' + (narrow ? ' narrow' : '')}>
@@ -102,15 +102,7 @@ export default function ShellTopBar({
             <Glyph name="focus" />
           </button>
         )}
-        <button
-          className="tool"
-          title={aiOpen ? '收起 AI 助手' : '打开 AI 助手'}
-          aria-label="AI 助手"
-          aria-pressed={aiOpen}
-          onClick={() => toggleAi()}
-        >
-          <Glyph name="ai" />
-        </button>
+        <AiToggleButton store={aiStore} />
         <button
           className="new-note-button"
           aria-label="新建笔记"

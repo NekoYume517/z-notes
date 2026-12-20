@@ -100,33 +100,74 @@ export interface OutlineTracker {
  */
 export function createOutlineTracker(options: OutlineTrackerOptions): OutlineTracker {
   let frame: number | null = null;
+  let refreshFrame: number | null = null;
   let destroyed = false;
+  /** Content-space heading offsets, measured only on refresh/layout changes. */
+  let offsets: HeadingOffset[] = [];
+  let lastActive: string | null | undefined;
 
+  /**
+   * Re-query the heading elements and measure their offsets from the top of
+   * the scrollable content. This is the only path that reads DOM geometry, so
+   * scrolling a document with hundreds of headings does not force a layout
+   * (or querySelectorAll) on every animation frame.
+   */
   function measure(): void {
     if (destroyed) return;
     const containerRect = options.container.getBoundingClientRect();
     const scrollTop = options.container.scrollTop;
-    const offsets: HeadingOffset[] = [];
+    const next: HeadingOffset[] = [];
     for (const heading of options.headings()) {
       const element = heading.element;
       if (!element) continue;
-      offsets.push({
+      next.push({
         id: heading.id,
         top: element.getBoundingClientRect().top - containerRect.top + scrollTop,
       });
     }
-    options.onActive(pickActiveHeading(offsets, scrollTop, options.activationOffset));
+    offsets = next;
+    const active = pickActiveHeading(offsets, scrollTop, options.activationOffset);
+    lastActive = active;
+    options.onActive(active);
+  }
+
+  /** Cheap scroll-time update: pure calculation over the cached offsets. */
+  function emitScroll(): void {
+    if (destroyed) return;
+    const active = pickActiveHeading(
+      offsets,
+      options.container.scrollTop,
+      options.activationOffset,
+    );
+    if (active === lastActive) return;
+    lastActive = active;
+    options.onActive(active);
   }
 
   function schedule(): void {
     if (destroyed || frame !== null) return;
     frame = requestAnimationFrame(() => {
       frame = null;
+      emitScroll();
+    });
+  }
+
+  function scheduleRefresh(): void {
+    if (destroyed || refreshFrame !== null) return;
+    refreshFrame = requestAnimationFrame(() => {
+      refreshFrame = null;
       measure();
     });
   }
 
   options.container.addEventListener('scroll', schedule, { passive: true });
+  // A width/height change (e.g. opening the AI column) can reflow headings;
+  // re-measure once after layout instead of on every scroll frame.
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => scheduleRefresh());
+    resizeObserver.observe(options.container);
+  }
   measure();
 
   return {
@@ -136,6 +177,10 @@ export function createOutlineTracker(options: OutlineTrackerOptions): OutlineTra
       options.container.removeEventListener('scroll', schedule);
       if (frame !== null) cancelAnimationFrame(frame);
       frame = null;
+      if (refreshFrame !== null) cancelAnimationFrame(refreshFrame);
+      refreshFrame = null;
+      resizeObserver?.disconnect();
+      resizeObserver = null;
     },
   };
 }

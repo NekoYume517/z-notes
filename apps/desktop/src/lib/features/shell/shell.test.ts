@@ -1081,7 +1081,8 @@ describe('Quick new tab, default folder and editor folder picker', () => {
 describe('AppShell left navigation', () => {
   it('keeps only functional tabs in the rail and the explorer inside Browse', () => {
     expect(APP_SHELL_SOURCE).toContain('<ExplorerTree');
-    expect(APP_SHELL_SOURCE).toContain('onselectnote={(id) => void openNoteById(id)}');
+    expect(APP_SHELL_SOURCE).toContain('onselectnote={explorerOnSelectNote}');
+    expect(APP_SHELL_SOURCE).toContain('void openNoteById(id);');
     expect(NAV_SOURCE).toContain("label: '首页'");
     expect(NAV_SOURCE).toContain("label: '浏览'");
     expect(NAV_SOURCE).toContain("label: '搜索'");
@@ -1985,8 +1986,10 @@ describe('AppShell import / export flows (native pickers)', () => {
   });
 
   it('wires the explorer context menu to the native-picker import and export handlers', () => {
-    expect(APP_SHELL_SOURCE).toContain('onimport={(parentId) => handleImportInto(parentId)}');
-    expect(APP_SHELL_SOURCE).toContain('onexport={(scope) => handleExportScope(scope)}');
+    expect(APP_SHELL_SOURCE).toContain('onimport={explorerOnImport}');
+    expect(APP_SHELL_SOURCE).toContain('onexport={explorerOnExport}');
+    expect(APP_SHELL_SOURCE).toContain('void handleImportInto(parentId);');
+    expect(APP_SHELL_SOURCE).toContain('void handleExportScope(scope);');
     expect(APP_SHELL_SOURCE).toContain("from '../export/transferFlow'");
     expect(APP_SHELL_SOURCE).toContain('function handleImportInto(parentId: number | null)');
     expect(APP_SHELL_SOURCE).toContain('function handleExportScope(scope: ExportScope)');

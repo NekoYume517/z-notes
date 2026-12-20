@@ -688,7 +688,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
    * "…" menu. Docked width is capped here so the toolbar can never grow past
    * its single-line row; floating width is intentionally unbounded.
    */
-  function dockedToolbarWidth(): number {
+  function measureDockedToolbarWidth(): number {
     const slot = toolbarSlotEl;
     if (slot) {
       if (slot.clientWidth > 0) return slot.clientWidth;
@@ -699,6 +699,20 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const bounds = toolbarHostBounds();
     if (bounds) return Math.max(0, bounds.right - bounds.left);
     return TOOLBAR_MAX_WIDTH;
+  }
+  /**
+   * Last measured header-slot width. Render reads must not call
+   * `clientWidth`/`getBoundingClientRect` on every pass: on a large document
+   * that forces a synchronous layout of the whole ProseMirror DOM (opening
+   * the AI column, shell re-renders, scroll publishes...). The ResizeObserver
+   * refreshes this cache whenever the editor or slot changes size.
+   */
+  let cachedDockedToolbarWidth: number | null = null;
+  function dockedToolbarWidth(): number {
+    return measureDockedToolbarWidth();
+  }
+  function renderDockedToolbarWidth(): number {
+    return cachedDockedToolbarWidth ?? measureDockedToolbarWidth();
   }
   function toolbarMaxWidthForResize(): number {
     // Docked: only up to the full available row width.
@@ -1136,7 +1150,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       position: toolbarPosition,
       width: toolbarWidth,
       hostBounds: toolbarHostBounds,
-      dockedWidth: dockedToolbarWidth,
+      dockedWidth: renderDockedToolbarWidth,
     });
   }
   let linkRequest: { config: ResolvedPromptConfig; resolve: (values: string[] | null) => void } | null = null;
@@ -2376,19 +2390,26 @@ function createEditorSession(props: Props, invalidate: () => void) {
     return collabSession ? presenceSummary(collabPresence) : '';
   }
 
+  let lastPresenceRoster = '';
   function applyCollabSnapshot(session: CollabRoomSession): void {
     const snapshot: CollabSnapshot = session.snapshot;
     collabPresence = snapshot.presence.slice();
     collabThreads = snapshot.threads.slice();
     collabStateValue = snapshot.state;
     collabTick += 1;
-    onpresence?.(
-      collabPresence.map((person) => ({
-        id: person.clientId,
-        name: person.displayName || '用户 ' + person.clientId,
-        color: person.color,
-      })),
-    );
+    // Only tell the shell when the collaborator roster actually changed:
+    // cursor/selection frames arrive continuously and must not re-render the
+    // whole AppShell tree.
+    const roster = collabPresence.map((person) => ({
+      id: person.clientId,
+      name: person.displayName || '用户 ' + person.clientId,
+      color: person.color,
+    }));
+    const rosterKey = roster.map((person) => `${person.id}\u0001${person.name}\u0001${person.color}`).join('\u0002');
+    if (rosterKey !== lastPresenceRoster) {
+      lastPresenceRoster = rosterKey;
+      onpresence?.(roster);
+    }
     publish();
   }
 
@@ -2512,6 +2533,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     collabStateValue = 'idle';
     collabTick += 1;
     if (view) view.setProps({ editable: () => true });
+    lastPresenceRoster = '';
     if (session) onpresence?.([]);
     // Leaving a read-only share restores the typing caret.
     syncTypeCaret();
@@ -2946,6 +2968,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     );
 
     view = editorView;
+    cachedDockedToolbarWidth = measureDockedToolbarWidth();
     refresh(startState);
     viewReady = true;
     blockHandleController = createBlockHandleController(editorView, {
@@ -2994,6 +3017,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     scheduleFloatingClamp();
     if (typeof ResizeObserver !== 'undefined' && rootEl) {
       toolbarObserver = new ResizeObserver(() => {
+        cachedDockedToolbarWidth = measureDockedToolbarWidth();
         clampFloatingToolbar();
         publish();
       });
@@ -3193,6 +3217,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const nextToolbarSlot = next.toolbarSlot ?? null;
     toolbarSlotEl = nextToolbarSlot;
     if (toolbarObserver && observedToolbarSlot !== nextToolbarSlot) {
+      cachedDockedToolbarWidth = null;
       observeToolbarTargets();
       publish();
     }
@@ -3239,7 +3264,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       toolbarWidth !== null && toolbarOrientation === 'horizontal'
         ? toolbarPosition
           ? toolbarWidth
-          : Math.min(toolbarWidth, dockedToolbarWidth())
+          : Math.min(toolbarWidth, renderDockedToolbarWidth())
         : null;
     // The format bar is rendered once and either portaled into the shell's
     // header slot (above the title) or, without a slot, kept inline above the

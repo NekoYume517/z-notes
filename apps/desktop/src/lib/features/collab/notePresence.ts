@@ -345,6 +345,24 @@ export class NotePresenceSession {
     return peer;
   }
 
+  private samePeerContent(a: readonly NotePresencePeer[], b: readonly NotePresencePeer[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index += 1) {
+      const x = a[index];
+      const y = b[index];
+      if (
+        x.clientId !== y.clientId ||
+        x.noteUid !== y.noteUid ||
+        x.name !== y.name ||
+        x.color !== y.color ||
+        (x.device ?? '') !== (y.device ?? '')
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private applySnapshot(frame: IncomingFrame): void {
     const own = safeClientId(frame.self_client_id);
     if (own !== null) this.selfIdValue = own;
@@ -357,8 +375,9 @@ export class NotePresenceSession {
       next.push(peer);
     }
     next.sort((a, b) => a.clientId - b.clientId);
+    const changed = !this.samePeerContent(this.peerList, next);
     this.peerList = next;
-    this.notify();
+    if (changed) this.notify();
   }
 
   private applyLocation(frame: IncomingFrame): void {
@@ -379,8 +398,11 @@ export class NotePresenceSession {
     const next = this.peerList.filter((peer) => peer.clientId !== id);
     next.push(incoming);
     next.sort((a, b) => a.clientId - b.clientId);
+    const changed = !this.samePeerContent(this.peerList, next);
+    // Heartbeats refresh atMs (for TTL pruning) without changing the roster;
+    // do not wake subscribers for those.
     this.peerList = next;
-    this.notify();
+    if (changed) this.notify();
   }
 
   private applyLeave(frame: IncomingFrame): void {
