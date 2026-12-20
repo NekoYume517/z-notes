@@ -77,7 +77,7 @@ import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/wind
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { commands } from '../../ipc/bindings';
 import type { FlushResult } from '../editor/autosave';
-import type { DraftSummaryDto, NodeDto, NoteDto, SearchHitDto, SearchTargetDto, SyncStatusDto } from '../../ipc/bindings';
+import type { DraftSummaryDto, NodeDto, NoteDto, PreferencesUpdateDto_Serialize, SearchHitDto, SearchTargetDto, SyncStatusDto } from '../../ipc/bindings';
 // Account and background sync stay active independently of settings.
 import { AccountSync } from '../sync/accountSync';
 import { syncApi } from '../sync/syncApi';
@@ -118,6 +118,13 @@ import SettingsPage from '../settings/SettingsPage';
 import LoginGate from '../onboarding/LoginGate';
 import { readLoginGateOffline, shouldShowLoginGate } from '../onboarding/loginGateState';
 import { SettingsStore } from '../../stores/settings';
+import { readStoredTheme, setTheme, type ThemePreference } from '../../design/theme';
+import {
+  applyRemotePreferences,
+  localPreferencesPayload,
+  preferencesNeedInitialPush,
+  samePreferencesPayload,
+} from '../settings/preferencesSync';
 import WorkspaceEditorPane, { VaultErrorPage } from './WorkspaceEditorPane';
 import ShellTopBar from './ShellTopBar';
 import ShellOverlays from './ShellOverlays';
@@ -188,6 +195,15 @@ function createWorkspace(shellId: string, publish: () => void) {
   let TagsPanelComponent: typeof import('../tags/TagsPanel').default | null = null;
   let MetadataPanelComponent: typeof import('../metadata/MetadataPanel').default | null = null;
   let HistoryPanelComponent: typeof import('../history/HistoryPanel').default | null = null;
+  let AiPanelComponent: typeof import('../ai/AiPanel').default | null = null;
+  let aiOpen = false;
+  let aiLoaded = false;
+  // Synced preferences (theme, editor timings, AI config) live in the vault
+  // preferences file; the shell keeps localStorage in step with it.
+  let preferencesRevision = 0;
+  let preferencesReady = false;
+  let lastSyncedPreferences: PreferencesUpdateDto_Serialize | null = null;
+  let themePreference: ThemePreference = readStoredTheme();
   let editorRef: EditorHandle | null = null;
   const bindEditor = (ref: EditorHandle | null) => {
     editorRef = ref;
@@ -261,6 +277,69 @@ function createWorkspace(shellId: string, publish: () => void) {
     publish();
   }
 
+  /* ---------------------------------------------------------------------- */
+  /* Synced preferences (theme / editor timings / AI config)                */
+  /* ---------------------------------------------------------------------- */
+
+  /** Push the local theme + editor timings into the vault preferences file. */
+  async function pushLocalPreferences(force = false): Promise<void> {
+    const payload = localPreferencesPayload(readStoredTheme(), settings);
+    if (!force && samePreferencesPayload(payload, lastSyncedPreferences)) return;
+    try {
+      const envelope = await commands.preferencesUpdate(payload);
+      if (envelope.status === 'ok') {
+        const data = envelope.data;
+        lastSyncedPreferences = {
+          theme: data.theme,
+          editor: {
+            autosave_delay_ms: data.editor.autosave_delay_ms,
+            snapshot_interval_ms: data.editor.snapshot_interval_ms,
+            first_line_indent: data.editor.first_line_indent,
+          },
+        };
+        preferencesRevision += 1;
+      }
+    } catch {
+      /* browser build or no vault open: local settings still apply */
+    }
+  }
+
+  /** Pull synced preferences from the vault file and apply them locally. */
+  async function syncPreferencesFromBackend(): Promise<void> {
+    try {
+      const envelope = await commands.preferencesGet();
+      if (envelope.status !== 'ok') {
+        preferencesReady = true;
+        return;
+      }
+      const prefs = envelope.data;
+      if (preferencesNeedInitialPush(prefs)) {
+        preferencesReady = true;
+        await pushLocalPreferences(true);
+        return;
+      }
+      applyRemotePreferences(prefs, {
+        settings,
+        applyTheme: (next) => {
+          setTheme(next);
+          themePreference = next;
+        },
+      });
+      themePreference = readStoredTheme();
+      lastSyncedPreferences = localPreferencesPayload(themePreference, settings);
+      preferencesRevision += 1;
+      preferencesReady = true;
+      publish();
+    } catch {
+      preferencesReady = true;
+    }
+  }
+
+  function syncPreferencesToBackend(): void {
+    if (!preferencesReady) return;
+    void pushLocalPreferences();
+  }
+
   /**
    * Tell the user that a save was skipped because the source view has not
    * produced its draft yet (N59). The placeholder document must never be
@@ -278,6 +357,9 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   async function bootstrapVault(path: string | null): Promise<void> {
     const generation = (initGeneration += 1);
+    // Preferences belong to the vault being opened: re-read them below.
+    preferencesReady = false;
+    lastSyncedPreferences = null;
     // A vault switch invalidates the tag cross-filter: its ids belong to the
     // previous index, so the badge and the narrowed list must not survive.
     tagFilterIds = null;
@@ -306,6 +388,9 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (generation !== initGeneration) return;
       initState = 'ready';
       publish();
+      // Pull synced preferences (or seed the file from local settings on a
+      // vault that never saved them) before account/sync work starts.
+      void syncPreferencesFromBackend();
       await accountSync.signedIn();
       // Reconnect the live whole-vault channel when this account already
       // completed its first sync on this machine.
@@ -448,6 +533,44 @@ function createWorkspace(shellId: string, publish: () => void) {
       reportLoadError(`历史版本面板加载失败：${errorMessage(error)}`);
     }
     publish();
+  }
+
+  /** N-AI: the assistant column is its own lazy chunk. */
+  function ensureAiPanel(): void {
+    if (AiPanelComponent) return;
+    aiLoaded = true;
+    void import('../ai/AiPanel')
+      .then((module) => {
+        AiPanelComponent = module.default;
+        publish();
+      })
+      .catch((error) => {
+        reportLoadError(`AI 助手加载失败：${errorMessage(error)}`);
+      });
+    publish();
+  }
+
+  function toggleAi(): void {
+    aiOpen = !aiOpen;
+    if (aiOpen && !AiPanelComponent) ensureAiPanel();
+    publish();
+  }
+
+  function closeAi(): void {
+    if (!aiOpen) return;
+    aiOpen = false;
+    publish();
+  }
+
+  function openAiSettings(): void {
+    aiOpen = false;
+    settingsSection = 'ai';
+    if (activeTab === 'settings') {
+      visitedTabs.settings = true;
+      publish();
+    } else {
+      switchTab('settings');
+    }
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1785,7 +1908,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     }
   }
 
-  let settingsSection: 'appearance' | 'account' = 'appearance';
+  let settingsSection: 'appearance' | 'ai' | 'account' = 'appearance';
   async function enterSettings(section: 'appearance' | 'account' = 'appearance'): Promise<void> {
     settingsSection = section;
     switchTab('settings');
@@ -2587,6 +2710,7 @@ function createWorkspace(shellId: string, publish: () => void) {
    * editor through `syncNote` once the tree refreshes.
    */
   async function handleVaultChanged(payload: VaultChangedPayload): Promise<void> {
+    if (payload.reason !== 'note-text') void syncPreferencesFromBackend();
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
     publish();
@@ -2665,6 +2789,7 @@ function createWorkspace(shellId: string, publish: () => void) {
    * callback so the settings flow stays correct even before event delivery.
    */
   async function handleVaultSyncChanged(_reason: string): Promise<void> {
+    void syncPreferencesFromBackend();
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
     publish();
@@ -2681,6 +2806,26 @@ function createWorkspace(shellId: string, publish: () => void) {
   /** A version was restored from the history panel: refresh the open note. */
   function handleHistoryRolledBack(): void {
     void handleVaultSyncChanged('rollback');
+  }
+
+  /**
+   * An AI tool created or modified notes. Refresh the tree/list; when the
+   * open note was touched, go through the remote-update path so unsaved local
+   * edits are merged instead of clobbered, then nudge the sync channel.
+   */
+  async function handleAiNotesMutated(noteIds: number[]): Promise<void> {
+    await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
+    notes.revision += 1;
+    publish();
+    const shown = showedNoteId;
+    if (shown !== null && noteIds.includes(shown)) {
+      await handleRemoteDocUpdate({ doc_id: docIdForNote(shown), note_id: shown });
+    }
+    if (wholeVaultSyncReady) {
+      void vaultSyncApi.pushLocal?.().catch(() => {
+        /* the live worker's periodic push still converges */
+      });
+    }
   }
 
   function closeTransferDialog(): void {
@@ -3075,6 +3220,11 @@ function createWorkspace(shellId: string, publish: () => void) {
         /* no event bridge outside a Tauri webview */
       });
     window.addEventListener('beforeunload', handleBeforeUnload);
+    const onAiConfigChanged = () => {
+      preferencesRevision += 1;
+      publish();
+    };
+    window.addEventListener('znotes:ai-config-changed', onAiConfigChanged);
     // N77: the real close guard. `beforeunload` cannot await the in-app dialog,
     // so intercept the Tauri window's close request instead.
     void registerCloseGuard();
@@ -3085,6 +3235,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       palette?.destroy();
       palette = null;
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('znotes:ai-config-changed', onAiConfigChanged);
       unlistenCloseRequested?.();
       unlistenCloseRequested = null;
       unlistenSyncDoc?.();
@@ -3147,6 +3298,11 @@ function createWorkspace(shellId: string, publish: () => void) {
     useLayoutEffect(syncNote, [activeNote, showedNoteId]);
     useLayoutEffect(syncRevision, [notes.revision]);
     useLayoutEffect(syncTiming, [settings.autosaveDelayMs, settings.snapshotIntervalMs]);
+    useLayoutEffect(syncPreferencesToBackend, [
+      settings.autosaveDelayMs,
+      settings.snapshotIntervalMs,
+      settings.firstLineIndent,
+    ]);
     const [detailVisible, setDetailVisible] = useState(!detailCollapsed);
     const [railExpanded, setRailExpanded] = useState<boolean>(() => readRailExpanded());
     function handleRailToggle(): void {
@@ -3304,6 +3460,8 @@ function createWorkspace(shellId: string, publish: () => void) {
             publish();
           }}
           newNote={newNote}
+          aiOpen={aiOpen}
+          toggleAi={toggleAi}
         />
         <ShellOverlays
           transferBusy={transferBusy}
@@ -3447,6 +3605,13 @@ function createWorkspace(shellId: string, publish: () => void) {
                         settings={settings}
                         vaultPath={vaultPath}
                         dbPath={dbPath}
+                        preferencesRevision={preferencesRevision}
+                        theme={themePreference}
+                        onthemechange={(next) => {
+                          themePreference = next;
+                          void pushLocalPreferences();
+                          publish();
+                        }}
                         syncServerUrl={shareAvailability.serverUrl || null}
                         liveStatus={vaultLiveStatus}
                         onvaultchanged={(reason) => void handleVaultSyncChanged(reason)}
@@ -3569,6 +3734,34 @@ function createWorkspace(shellId: string, publish: () => void) {
                     tempShareForget={(mapping) => forgetTempShareMapping(mapping.note_id)}
                   />
                 </aside>
+                {(aiLoaded || aiOpen) && (
+                  <aside
+                    className={'ai-sheet' + (aiOpen ? ' open' : '')}
+                    aria-label="AI 助手"
+                    aria-hidden={!aiOpen}
+                    inert={!aiOpen}
+                  >
+                    {AiPanelComponent ? (
+                      <AiPanelComponent
+                        activeNote={
+                          activeNote
+                            ? { id: activeNote.node.id, title: activeNote.node.title }
+                            : null
+                        }
+                        getNoteMarkdown={() => {
+                          const id = notes.activeNote?.node.id;
+                          return id !== undefined ? currentNoteMarkdownForTemp(id) : null;
+                        }}
+                        onClose={closeAi}
+                        onOpenSettings={openAiSettings}
+                        onNotesMutated={(ids) => void handleAiNotesMutated(ids)}
+                        revision={preferencesRevision}
+                      />
+                    ) : (
+                      <p className="ai-sheet-loading">正在加载 AI 助手…</p>
+                    )}
+                  </aside>
+                )}
               </div>
             </div>
           </div>

@@ -867,6 +867,18 @@ export async function invoke<T>(
           : '';
       return (await historyApiInstance().rollback(noteUid, versionId)) as T;
     }
+    case 'preferences_get':
+    case 'preferences_update':
+    case 'ai_config_update':
+    case 'ai_list_models':
+    case 'ai_chat':
+    case 'ai_usage_summary':
+      return unsupported(
+        command,
+        'AI 助手暂不支持在浏览器端使用。请使用桌面端 Z-Notes（后续版本将支持通过同步服务器连接桌面端）。',
+      );
+    case 'ai_cancel':
+      return false as T;
     case 'open_vault_folder':
       return unsupported(command, '浏览器无法打开本地文件夹；请在桌面端使用该功能。');
     case 'open_external': {

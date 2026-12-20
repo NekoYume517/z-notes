@@ -1,0 +1,42 @@
+//! AI assistant core: provider config, OpenAI-compatible protocol parsing,
+//! Rust-side note tools, the tool-calling agent loop, usage accounting and
+//! synced preferences.
+//!
+//! Everything here is pure (no HTTP client, no Tauri types) so the desktop
+//! command layer can inject an HTTPS transport and tests can script a mock.
+
+pub mod agent;
+pub mod config;
+pub mod preferences;
+pub mod protocol;
+pub mod tools;
+pub mod usage;
+
+pub use agent::{
+    build_system_prompt, context_length_for, estimate_tokens, history_messages, run_agent,
+    today_utc, AgentEvent, AgentOptions, AgentOutcome, AiError, ChatTransport, NoteContext,
+    RequestUsage,
+};
+pub use config::{
+    chat_completions_url, default_models_for_provider, infer_model_capabilities, models_url,
+    normalize_base_url, parse_error_body, parse_models_payload, AiConfig, ModelCapability,
+    ModelInfo, DEEPSEEK_BASE_URL, DEFAULT_MODEL, MAX_CONTEXT_LENGTH, PROVIDER_CUSTOM,
+    PROVIDER_DEEPSEEK,
+};
+pub use preferences::{
+    load_preferences, merge_preferences, now_iso_utc, preferences_path, save_preferences,
+    EditorPreferences, Preferences,
+};
+pub use protocol::{
+    build_chat_body, parse_chat_response, parse_sse_data, sse_data_from_line, sse_error_message,
+    ChatMessage, ChatResponse, SseAccumulator, SseDelta, SseEvent, ToolCall, ToolCallDelta,
+    Usage,
+};
+pub use tools::{
+    execute_tool, note_markdown, tool_definitions, tool_display_name, ToolExecution,
+    READ_NOTE_CHAR_LIMIT,
+};
+pub use usage::{
+    now_ms, record_usage, usage_summary, DailyUsage, ModelUsage, UsageRecord, UsageSummary,
+    UsageTotals,
+};

@@ -490,6 +490,24 @@ pub const SCHEMA_V9: &str = r#"
 UPDATE nodes SET type = 'note' WHERE type = 'page';
 "#;
 
+/// AI usage accounting (migration version 10): one row per model request so
+/// the settings "用量" page can chart requests and tokens by day and model.
+/// Purely local bookkeeping; never part of the vault snapshot or exports.
+pub const SCHEMA_V10: &str = r#"
+CREATE TABLE IF NOT EXISTS ai_usage (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at_ms     INTEGER NOT NULL,
+    provider          TEXT    NOT NULL DEFAULT '',
+    model             TEXT    NOT NULL DEFAULT '',
+    request_kind      TEXT    NOT NULL DEFAULT 'chat',
+    session_id        TEXT,
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage(created_at_ms);
+"#;
+
 /// A node in the page tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {

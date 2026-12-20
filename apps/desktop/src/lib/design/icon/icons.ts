@@ -320,6 +320,13 @@ export const ICONS = {
   'table-center-bottom': { paths: ['M4 4h16v16H4Z', 'M9 13h6M10 16.5h4'] },
   'table-right-bottom': { paths: ['M4 4h16v16H4Z', 'M11 13h6M12 16.5h5'] },
   close: { paths: ['M18 6L6 18M6 6l12 12'] },
+  // AI assistant: a four-point sparkle plus a small companion star.
+  ai: {
+    paths: [
+      'M11 3l2 5.2L18.2 10 13 12l-2 5.2L9 12 3.8 10 9 8.2Z',
+      'M19 14.5v4M17 16.5h4',
+    ],
+  },
 } as const satisfies Record<string, IconDefinition>;
 
 export type IconName = keyof typeof ICONS;

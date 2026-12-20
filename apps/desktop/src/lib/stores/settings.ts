@@ -175,6 +175,24 @@ export class SettingsStore extends ExternalStore {
     this.persist();
   }
 
+  /**
+   * Apply synced preferences (from the vault preferences file / account
+   * snapshot) without changing the shape of the local store. Values are
+   * clamped like a manual edit and persisted to localStorage.
+   */
+  applySynced(values: Partial<SettingsState>): void {
+    if (typeof values.autosaveDelayMs === 'number') {
+      this.autosaveDelayMs = clampAutosaveDelay(values.autosaveDelayMs);
+    }
+    if (typeof values.snapshotIntervalMs === 'number') {
+      this.snapshotIntervalMs = clampSnapshotInterval(values.snapshotIntervalMs);
+    }
+    if (typeof values.firstLineIndent === 'boolean') {
+      this.firstLineIndent = values.firstLineIndent;
+    }
+    this.persist();
+  }
+
   reset(): void {
     this.autosaveDelayMs = DEFAULT_SETTINGS.autosaveDelayMs;
     this.snapshotIntervalMs = DEFAULT_SETTINGS.snapshotIntervalMs;

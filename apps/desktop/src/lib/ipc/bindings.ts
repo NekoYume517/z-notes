@@ -575,6 +575,30 @@ export const commands = {
 	noteHistoryRead: (noteUid: string, versionId: string, options?: InvokeOptions) => typedError<NoteVersionDetailDto, AppError_Serialize>(__TAURI_INVOKE("note_history_read", { noteUid, versionId }, options)),
 	/** Restore a saved version as the note's current content. */
 	noteHistoryRollback: (noteUid: string, versionId: string, options?: InvokeOptions) => typedError<NoteHistoryRollbackDto, AppError_Serialize>(__TAURI_INVOKE("note_history_rollback", { noteUid, versionId }, options)),
+	/** Read the vault's synced preferences (masked AI config; no raw API key). */
+	preferencesGet: (options?: InvokeOptions) => typedError<PreferencesDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("preferences_get", undefined, options)),
+	/** Update theme / editor preferences and bump `updated_at`. */
+	preferencesUpdate: (input: PreferencesUpdateDto_Deserialize, options?: InvokeOptions) => typedError<PreferencesDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("preferences_update", { input }, options)),
+	/**
+	 * Update the AI provider config (keeps the stored key when `api_key` is
+	 * `None`; clears it when `Some("")`).
+	 */
+	aiConfigUpdate: (input: AiConfigUpdateDto_Deserialize, options?: InvokeOptions) => typedError<PreferencesDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("ai_config_update", { input }, options)),
+	/**
+	 * Fetch the provider's model list. Never fails for an HTTP/network problem:
+	 * returns `fetched: false` plus a friendly notice (and DeepSeek's built-in
+	 * model list) so the user can still pick or type a model manually.
+	 */
+	aiListModels: (input: AiModelsRequestDto_Deserialize, options?: InvokeOptions) => typedError<AiModelsDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("ai_list_models", { input }, options)),
+	/**
+	 * Start one assistant turn. Returns immediately; streamed text, tool cards,
+	 * usage and completion arrive on `ai:event`.
+	 */
+	aiChat: (request: AiChatRequestDto_Deserialize, options?: InvokeOptions) => typedError<AiChatStartedDto, AppError_Serialize>(__TAURI_INVOKE("ai_chat", { request }, options)),
+	/** Ask a running chat turn to stop at the next safe point. */
+	aiCancel: (requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("ai_cancel", { requestId }, options),
+	/** Aggregated AI usage for the last `days` UTC days. */
+	aiUsageSummary: (days: number, options?: InvokeOptions) => typedError<AiUsageSummaryDto, AppError_Serialize>(__TAURI_INVOKE("ai_usage_summary", { days }, options)),
 	/** List all temporary-share mappings stored for the vault behind `db_path`. */
 	tempShareList: (dbPath: string, options?: InvokeOptions) => typedError<TempShareMappingDto[], AppError_Serialize>(__TAURI_INVOKE("temp_share_list", { dbPath }, options)),
 	/** Insert or replace the mapping for one local note. */
@@ -714,6 +738,231 @@ export type AccountInfoDto_Serialize = {
 	device_name: string,
 	/**  This device's platform label (`windows`, `macos`, `linux`). */
 	platform: string,
+};
+
+/**  One conversation turn from the frontend. */
+export type AiChatMessageDto = {
+	role: string,
+	content: string,
+};
+
+/**  Current-note context supplied by the editor. */
+export type AiChatNoteContextDto = AiChatNoteContextDto_Serialize | AiChatNoteContextDto_Deserialize;
+
+/**  Current-note context supplied by the editor. */
+export type AiChatNoteContextDto_Deserialize = {
+	note_id?: number | null,
+	title?: string,
+	markdown?: string | null,
+};
+
+/**  Current-note context supplied by the editor. */
+export type AiChatNoteContextDto_Serialize = {
+	note_id: number | null,
+	title: string,
+	markdown: string | null,
+};
+
+/**  Start a chat turn. */
+export type AiChatRequestDto = AiChatRequestDto_Serialize | AiChatRequestDto_Deserialize;
+
+/**  Start a chat turn. */
+export type AiChatRequestDto_Deserialize = {
+	request_id: string,
+	session_id: string,
+	messages: AiChatMessageDto[],
+	note_context?: AiChatNoteContextDto_Deserialize | null,
+};
+
+/**  Start a chat turn. */
+export type AiChatRequestDto_Serialize = {
+	request_id: string,
+	session_id: string,
+	messages: AiChatMessageDto[],
+	note_context: AiChatNoteContextDto_Serialize | null,
+};
+
+/**  Returned immediately by `ai_chat`; progress arrives on `ai:event`. */
+export type AiChatStartedDto = {
+	request_id: string,
+};
+
+/**  Masked view of the AI provider config (never includes the raw API key). */
+export type AiConfigDto = AiConfigDto_Serialize | AiConfigDto_Deserialize;
+
+/**  Masked view of the AI provider config (never includes the raw API key). */
+export type AiConfigDto_Deserialize = {
+	provider: string,
+	base_url: string,
+	model: string,
+	context_length?: number | null,
+	supports_images: boolean,
+	temperature?: number | null,
+	/**  Whether an API key is stored for this vault. */
+	api_key_set: boolean,
+	/**  Masked hint such as `••••abcd` (`""` when no key is stored). */
+	api_key_hint: string,
+	updated_at: string,
+};
+
+/**  Masked view of the AI provider config (never includes the raw API key). */
+export type AiConfigDto_Serialize = {
+	provider: string,
+	base_url: string,
+	model: string,
+	context_length: number | null,
+	supports_images: boolean,
+	temperature: number | null,
+	/**  Whether an API key is stored for this vault. */
+	api_key_set: boolean,
+	/**  Masked hint such as `••••abcd` (`""` when no key is stored). */
+	api_key_hint: string,
+	updated_at: string,
+};
+
+/**
+ *  Full AI provider config update. `api_key: None` keeps the stored key;
+ *  `Some("")` clears it.
+ */
+export type AiConfigUpdateDto = AiConfigUpdateDto_Serialize | AiConfigUpdateDto_Deserialize;
+
+/**
+ *  Full AI provider config update. `api_key: None` keeps the stored key;
+ *  `Some("")` clears it.
+ */
+export type AiConfigUpdateDto_Deserialize = {
+	provider: string,
+	base_url: string,
+	model: string,
+	context_length?: number | null,
+	supports_images: boolean,
+	temperature?: number | null,
+	api_key?: string | null,
+};
+
+/**
+ *  Full AI provider config update. `api_key: None` keeps the stored key;
+ *  `Some("")` clears it.
+ */
+export type AiConfigUpdateDto_Serialize = {
+	provider: string,
+	base_url: string,
+	model: string,
+	context_length: number | null,
+	supports_images: boolean,
+	temperature: number | null,
+	api_key: string | null,
+};
+
+/**  One model in the list response. */
+export type AiModelDto = AiModelDto_Serialize | AiModelDto_Deserialize;
+
+/**  One model in the list response. */
+export type AiModelDto_Deserialize = {
+	id: string,
+	owned_by?: string | null,
+	context_length?: number | null,
+	supports_images: boolean,
+	/**  `server` | `inferred` | `unknown`. */
+	capability_source: string,
+};
+
+/**  One model in the list response. */
+export type AiModelDto_Serialize = {
+	id: string,
+	owned_by: string | null,
+	context_length: number | null,
+	supports_images: boolean,
+	/**  `server` | `inferred` | `unknown`. */
+	capability_source: string,
+};
+
+/**
+ *  Model list result. Fetch failures are reported as `fetched: false` with a
+ *  friendly `notice` (plus built-in DeepSeek models) instead of an error, so
+ *  the user can always type a model name manually.
+ */
+export type AiModelsDto = AiModelsDto_Serialize | AiModelsDto_Deserialize;
+
+/**
+ *  Model list result. Fetch failures are reported as `fetched: false` with a
+ *  friendly `notice` (plus built-in DeepSeek models) instead of an error, so
+ *  the user can always type a model name manually.
+ */
+export type AiModelsDto_Deserialize = {
+	models: AiModelDto_Deserialize[],
+	fetched: boolean,
+	notice?: string | null,
+};
+
+/**
+ *  Model list result. Fetch failures are reported as `fetched: false` with a
+ *  friendly `notice` (plus built-in DeepSeek models) instead of an error, so
+ *  the user can always type a model name manually.
+ */
+export type AiModelsDto_Serialize = {
+	models: AiModelDto_Serialize[],
+	fetched: boolean,
+	notice: string | null,
+};
+
+/**
+ *  Request for `ai_list_models`: optional unsaved overrides (the settings form
+ *  can fetch models before saving the config).
+ */
+export type AiModelsRequestDto = AiModelsRequestDto_Serialize | AiModelsRequestDto_Deserialize;
+
+/**
+ *  Request for `ai_list_models`: optional unsaved overrides (the settings form
+ *  can fetch models before saving the config).
+ */
+export type AiModelsRequestDto_Deserialize = {
+	provider?: string | null,
+	base_url?: string | null,
+	api_key?: string | null,
+};
+
+/**
+ *  Request for `ai_list_models`: optional unsaved overrides (the settings form
+ *  can fetch models before saving the config).
+ */
+export type AiModelsRequestDto_Serialize = {
+	provider: string | null,
+	base_url: string | null,
+	api_key: string | null,
+};
+
+export type AiUsageDailyDto = {
+	date: string,
+	requests: number | null,
+	prompt_tokens: number | null,
+	completion_tokens: number | null,
+	total_tokens: number | null,
+};
+
+export type AiUsageModelDto = {
+	provider: string,
+	model: string,
+	requests: number | null,
+	prompt_tokens: number | null,
+	completion_tokens: number | null,
+	total_tokens: number | null,
+};
+
+export type AiUsageSummaryDto = {
+	days: number,
+	start_date: string,
+	end_date: string,
+	totals: AiUsageTotalsDto,
+	daily: AiUsageDailyDto[],
+	by_model: AiUsageModelDto[],
+};
+
+export type AiUsageTotalsDto = {
+	requests: number | null,
+	prompt_tokens: number | null,
+	completion_tokens: number | null,
+	total_tokens: number | null,
 };
 
 /**
@@ -1288,6 +1537,13 @@ export type DuplicateGroupDto_Serialize = {
 	attachments: AttachmentEntryDto_Serialize[],
 };
 
+/**  Editor preferences carried in the synced preferences document. */
+export type EditorPreferencesDto = {
+	autosave_delay_ms: number,
+	snapshot_interval_ms: number,
+	first_line_indent: boolean,
+};
+
 /**
  *  Stable, machine-readable error categories shared with the frontend.
  * 
@@ -1758,6 +2014,40 @@ export type PingResponse = {
 	count: number,
 };
 
+/**  Synced preferences as the frontend sees them. */
+export type PreferencesDto = PreferencesDto_Serialize | PreferencesDto_Deserialize;
+
+/**  Synced preferences as the frontend sees them. */
+export type PreferencesDto_Deserialize = {
+	theme?: string | null,
+	editor: EditorPreferencesDto,
+	ai: AiConfigDto_Deserialize,
+	updated_at: string,
+};
+
+/**  Synced preferences as the frontend sees them. */
+export type PreferencesDto_Serialize = {
+	theme: string | null,
+	editor: EditorPreferencesDto,
+	ai: AiConfigDto_Serialize,
+	updated_at: string,
+};
+
+/**  Partial update for theme / editor preferences (`None` keeps the field). */
+export type PreferencesUpdateDto = PreferencesUpdateDto_Serialize | PreferencesUpdateDto_Deserialize;
+
+/**  Partial update for theme / editor preferences (`None` keeps the field). */
+export type PreferencesUpdateDto_Deserialize = {
+	theme?: string | null,
+	editor?: EditorPreferencesDto | null,
+};
+
+/**  Partial update for theme / editor preferences (`None` keeps the field). */
+export type PreferencesUpdateDto_Serialize = {
+	theme: string | null,
+	editor: EditorPreferencesDto | null,
+};
+
 /**  Answer to [`sync_ensure_note_published`]. */
 export type PublishNoteResult = {
 	/**  What happened. */
@@ -2189,10 +2479,66 @@ export type UntrackedFileDto = {
 	size: number,
 };
 
+/**
+ *  AI provider config inside a synced snapshot. Includes the API key so the
+ *  same account's devices share one configuration; the key never enters
+ *  Markdown exports or `note-<id>` documents.
+ */
+export type VaultAiConfigSnapshot = VaultAiConfigSnapshot_Serialize | VaultAiConfigSnapshot_Deserialize;
+
+/**
+ *  AI provider config inside a synced snapshot. Includes the API key so the
+ *  same account's devices share one configuration; the key never enters
+ *  Markdown exports or `note-<id>` documents.
+ */
+export type VaultAiConfigSnapshot_Deserialize = {
+	provider?: string,
+	base_url?: string,
+	api_key?: string,
+	model?: string,
+	context_length?: number | null,
+	supports_images?: boolean,
+	temperature?: number | null,
+	updated_at?: string,
+};
+
+/**
+ *  AI provider config inside a synced snapshot. Includes the API key so the
+ *  same account's devices share one configuration; the key never enters
+ *  Markdown exports or `note-<id>` documents.
+ */
+export type VaultAiConfigSnapshot_Serialize = {
+	provider: string,
+	base_url: string,
+	api_key: string,
+	model: string,
+	context_length: number | null,
+	supports_images: boolean,
+	temperature: number | null,
+	updated_at: string,
+};
+
 /**  Folder / note totals. */
 export type VaultCountsDto = {
 	folders: number,
 	notes: number,
+};
+
+/**  Editor preferences inside a synced snapshot. */
+export type VaultEditorPreferencesSnapshot = VaultEditorPreferencesSnapshot_Serialize | VaultEditorPreferencesSnapshot_Deserialize;
+
+/**  Editor preferences inside a synced snapshot. */
+export type VaultEditorPreferencesSnapshot_Deserialize = {
+	autosave_delay_ms?: number,
+	snapshot_interval_ms?: number,
+	first_line_indent?: boolean,
+};
+
+/**  Editor preferences inside a synced snapshot. */
+export type VaultEditorPreferencesSnapshot_Serialize = {
+	autosave_delay_ms: number,
+	snapshot_interval_ms: number,
+	first_line_indent: boolean,
 };
 
 /**  One folder in a vault snapshot (server wire shape). */
@@ -2337,6 +2683,34 @@ export type VaultNoteSnapshot_Serialize = {
 	attributes: { [key in string]: string },
 };
 
+/**
+ *  Synced preferences carried in the vault snapshot (`preferences` field).
+ *  Machine-level state (device id, window layout, MCP ports) is excluded.
+ */
+export type VaultPreferencesSnapshot = VaultPreferencesSnapshot_Serialize | VaultPreferencesSnapshot_Deserialize;
+
+/**
+ *  Synced preferences carried in the vault snapshot (`preferences` field).
+ *  Machine-level state (device id, window layout, MCP ports) is excluded.
+ */
+export type VaultPreferencesSnapshot_Deserialize = {
+	theme?: string | null,
+	editor?: VaultEditorPreferencesSnapshot_Deserialize,
+	ai?: VaultAiConfigSnapshot_Deserialize,
+	updated_at?: string,
+};
+
+/**
+ *  Synced preferences carried in the vault snapshot (`preferences` field).
+ *  Machine-level state (device id, window layout, MCP ports) is excluded.
+ */
+export type VaultPreferencesSnapshot_Serialize = {
+	theme: string | null,
+	editor: VaultEditorPreferencesSnapshot_Serialize,
+	ai: VaultAiConfigSnapshot_Serialize,
+	updated_at: string,
+};
+
 /**  A complete vault snapshot. */
 export type VaultSnapshotDto = VaultSnapshotDto_Serialize | VaultSnapshotDto_Deserialize;
 
@@ -2345,6 +2719,11 @@ export type VaultSnapshotDto_Deserialize = {
 	version?: number | null,
 	folders?: VaultFolderSnapshot_Deserialize[],
 	notes?: VaultNoteSnapshot_Deserialize[],
+	/**
+	 *  Synced preferences (theme, editor timings, AI provider config).
+	 *  Absent on legacy snapshots and on vaults that never saved preferences.
+	 */
+	preferences?: VaultPreferencesSnapshot_Deserialize | null,
 };
 
 /**  A complete vault snapshot. */
@@ -2352,6 +2731,11 @@ export type VaultSnapshotDto_Serialize = {
 	version: number | null,
 	folders: VaultFolderSnapshot_Serialize[],
 	notes: VaultNoteSnapshot_Serialize[],
+	/**
+	 *  Synced preferences (theme, editor timings, AI provider config).
+	 *  Absent on legacy snapshots and on vaults that never saved preferences.
+	 */
+	preferences?: VaultPreferencesSnapshot_Serialize,
 };
 
 /**  One changed (or unchanged) item in the merge preview. */

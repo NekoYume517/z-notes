@@ -100,6 +100,12 @@ pub struct VaultSnapshot {
     pub folders: Vec<VaultFolder>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub notes: Vec<VaultNote>,
+    /// Synced account preferences (theme, editor timings, AI provider config).
+    /// Opaque JSON to the server; merged by its `updated_at` stamp. Never
+    /// projected onto `note-<id>` documents or into Markdown. Absent on
+    /// legacy snapshots and omitted when empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<Value>,
 }
 
 /// Folder / note counts attached to API responses.
@@ -296,6 +302,13 @@ pub fn ensure_default_folder(snapshot: &mut VaultSnapshot, now: &str) -> String 
 /// Validate and repair a snapshot in place: unique UIDs, valid folder
 /// parents, notes inside a folder (orphans adopted by「默认」), defaults.
 pub fn normalize(snapshot: &mut VaultSnapshot, now: &str) {
+    // 0. Preferences must be a JSON object (anything else is dropped); the
+    //    document is otherwise opaque to the server.
+    if let Some(preferences) = &snapshot.preferences {
+        if !preferences.is_object() {
+            snapshot.preferences = None;
+        }
+    }
     // 1. Unique, non-empty UIDs. Generated UIDs are deterministic hashes of
     //    the node's position and content so repeating the normalisation does
     //    not churn identities.
@@ -399,6 +412,51 @@ pub fn normalize(snapshot: &mut VaultSnapshot, now: &str) {
 /* Merge                                                                      */
 /* -------------------------------------------------------------------------- */
 
+fn preferences_stamp(preferences: &Value) -> &str {
+    preferences
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// Merge two synced preference documents: the newer `updated_at` wins (ties
+/// keep the cloud copy, mirroring note merging). If the winning document has
+/// no AI API key but the other side does, the key is preserved so a device
+/// that never configured AI cannot erase the account's shared key.
+pub fn merge_preferences(cloud: Option<&Value>, local: Option<&Value>) -> Option<Value> {
+    match (cloud, local) {
+        (None, None) => None,
+        (Some(cloud), None) => Some(cloud.clone()),
+        (None, Some(local)) => Some(local.clone()),
+        (Some(cloud), Some(local)) => {
+            let local_wins = preferences_stamp(local) > preferences_stamp(cloud);
+            let (mut winner, loser) = if local_wins {
+                (local.clone(), cloud.clone())
+            } else {
+                (cloud.clone(), local.clone())
+            };
+            let winner_key = winner
+                .pointer("/ai/api_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let loser_key = loser
+                .pointer("/ai/api_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if winner_key.is_empty() && !loser_key.is_empty() {
+                if let Some(ai) = winner.get_mut("ai").and_then(Value::as_object_mut) {
+                    ai.insert("api_key".to_string(), Value::String(loser_key));
+                }
+            }
+            Some(winner)
+        }
+    }
+}
+
 /// Merge `local` into `cloud` by uid.
 ///
 /// * both sides have the same uid → the newer `updated_at` wins (identical
@@ -411,6 +469,7 @@ pub fn merge_snapshots(cloud: &VaultSnapshot, local: &VaultSnapshot, now: &str) 
         version: cloud.version,
         folders: cloud.folders.clone(),
         notes: cloud.notes.clone(),
+        preferences: merge_preferences(cloud.preferences.as_ref(), local.preferences.as_ref()),
     };
 
     for folder in &local.folders {
@@ -518,6 +577,7 @@ fn legacy_manifest_to_snapshot(
         version: 0,
         folders: Vec::new(),
         notes: Vec::new(),
+        preferences: None,
     };
     // Legacy folders use negative ids; map each to a uid carrying the same
     // magnitude so the legacy ids stay stable for existing references.
@@ -1121,6 +1181,12 @@ pub async fn put_snapshot(
     // the server (old cloud version + 1).
     let mut replacement = incoming;
     replacement.version = current.version;
+    // A client that has not saved preferences yet (older build / fresh
+    // device) omits the field entirely: never let it erase the account's
+    // synced preferences (including the shared AI API key).
+    if replacement.preferences.is_none() && current.preferences.is_some() {
+        replacement.preferences = current.preferences.clone();
+    }
     match save_locked_by(
         &state,
         &user_id,
@@ -1416,6 +1482,9 @@ async fn run_vault_socket(
                                                 let now = iso_now();
                                                 let mut replacement = local;
                                                 replacement.version = current_version;
+                                                if replacement.preferences.is_none() && cloud.preferences.is_some() {
+                                                    replacement.preferences = cloud.preferences.clone();
+                                                }
                                                 normalize(&mut replacement, &now);
                                                 apply_attribution(
                                                     &state,
@@ -1805,6 +1874,7 @@ mod tests {
                 ..Default::default()
             }],
             notes: vec![note("n-1", "2026-01-02T00:00:00.000Z", "cloud")],
+            preferences: None,
         };
         let local = VaultSnapshot {
             version: 1,
@@ -1821,6 +1891,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            preferences: None,
         };
         let merged = merge_snapshots(&cloud, &local, "2026-01-05T00:00:00.000Z");
         assert_eq!(merged.version, 3);
@@ -1861,6 +1932,7 @@ mod tests {
                 markdown: "旧".into(),
                 ..Default::default()
             }],
+            preferences: None,
         };
         crate::vault::save_locked(&state, "u1", &mut snapshot).unwrap();
 

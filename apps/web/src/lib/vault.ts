@@ -584,7 +584,9 @@ export function createVaultSync(host: VaultHost): VaultSync {
     const remoteChanged = changedNoteUids.filter(
       (uid) => !ownEcho.has(uid) && (reconciledSet.has(uid) || !isSelfEcho(uid, after)),
     );
-    if (remoteChanged.length === 0 && removedUids.length === 0) return;
+    const preferencesChanged =
+      JSON.stringify(before.preferences ?? null) !== JSON.stringify(after.preferences ?? null);
+    if (remoteChanged.length === 0 && removedUids.length === 0 && !preferencesChanged) return;
     const changedNoteIds = remoteChanged.length > 0 ? await resolveIds(remoteChanged) : {};
     const payload: VaultChangedPayload = {
       reason,

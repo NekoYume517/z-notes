@@ -6,6 +6,7 @@
 //! standard library and a few small, general-purpose crates (no async runtime
 //! and no Tauri types).
 
+pub mod ai;
 pub mod atomic;
 pub mod attachments;
 pub mod auth;

@@ -43,6 +43,12 @@ export interface VaultSnapshot {
   version: number;
   folders: VaultFolderSnapshot[];
   notes: VaultNoteSnapshot[];
+  /**
+   * Synced account preferences (theme, editor timings, AI provider config).
+   * Opaque to the browser transport: kept intact so a browser save never drops
+   * the desktop's preferences from the account snapshot.
+   */
+  preferences?: Record<string, unknown> | null;
 }
 
 export interface VaultChangedPayload {
@@ -83,6 +89,11 @@ export function normalizeVaultSnapshot(raw: unknown): VaultSnapshot {
   const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const folders = Array.isArray(record.folders) ? record.folders : [];
   const notes = Array.isArray(record.notes) ? record.notes : [];
+  const rawPreferences = record.preferences;
+  const preferences =
+    rawPreferences && typeof rawPreferences === 'object' && !Array.isArray(rawPreferences)
+      ? (rawPreferences as Record<string, unknown>)
+      : null;
   return {
     version: num(record.version),
     folders: folders.map((entry): VaultFolderSnapshot => {
@@ -114,6 +125,7 @@ export function normalizeVaultSnapshot(raw: unknown): VaultSnapshot {
         attributes: attrMap(note.attributes),
       };
     }),
+    ...(preferences ? { preferences } : {}),
   };
 }
 
@@ -141,11 +153,14 @@ export function vaultSnapshotDto(snapshot: VaultSnapshot) {
       tags: [...note.tags],
       attributes: { ...note.attributes },
     })),
+    ...(snapshot.preferences ? { preferences: snapshot.preferences } : {}),
   };
 }
 
 /** Stable content fingerprint of a snapshot (order-independent). */
-export function snapshotFingerprint(snapshot: Pick<VaultSnapshot, 'folders' | 'notes'>): string {
+export function snapshotFingerprint(
+  snapshot: Pick<VaultSnapshot, 'folders' | 'notes' | 'preferences'>,
+): string {
   const fnvHex = (value: string): string => {
     let low = 0x811c9dc5;
     let high = 0x01000193;
@@ -158,7 +173,7 @@ export function snapshotFingerprint(snapshot: Pick<VaultSnapshot, 'folders' | 'n
   };
   const folders = [...snapshot.folders].sort((a, b) => a.uid.localeCompare(b.uid));
   const notes = [...snapshot.notes].sort((a, b) => a.uid.localeCompare(b.uid));
-  return fnvHex(JSON.stringify({ folders, notes }));
+  return fnvHex(JSON.stringify({ folders, notes, preferences: snapshot.preferences ?? null }));
 }
 
 export function vaultCounts(snapshot: Pick<VaultSnapshot, 'folders' | 'notes'>): VaultCountsDto {

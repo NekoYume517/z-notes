@@ -1,6 +1,6 @@
 import { showToast } from '../../components/toast';
 import { useEffect, useState, type ComponentProps } from 'react';
-import { readStoredTheme, setTheme } from '../../design/theme';
+import { readStoredTheme, setTheme, type ThemePreference } from '../../design/theme';
 import type { AttachmentUsageDto, AppInfoDto_Serialize } from '../../ipc/bindings';
 import { useStore } from '../../stores/externalStore';
 import {
@@ -9,27 +9,39 @@ import {
 } from '../../stores/settings';
 import { formatSize } from '../attachments/manager';
 import AccountSettings from './AccountSettings';
+import AiSettingsSection from '../ai/AiSettingsSection';
+import AiUsageSection from '../ai/AiUsageSection';
+import type { AiApi } from '../ai/aiApi';
 import { settingsApi, describeSettingsError, type SettingsApi } from './devicesApi';
 import { formatBuildTime, formatDurationMs } from './settingsModel';
 import './SettingsPage.css';
 
 interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' | 'api'> {
-  initialSection?: 'appearance' | 'account';
+  initialSection?: 'appearance' | 'editing' | 'ai' | 'usage' | 'account' | 'devices' | 'storage' | 'about';
   settings: SettingsStore;
   api?: SettingsApi;
   vaultPath?: string;
   dbPath?: string | null;
   onclose?: () => void;
+  /** Injectable AI surface (settings provider config + usage page). */
+  aiApi?: AiApi;
+  /** Bumped when synced preferences changed so the AI form reloads. */
+  preferencesRevision?: number;
+  /** Controlled theme preference (synced across devices by the shell). */
+  theme?: ThemePreference;
+  onthemechange?: (theme: ThemePreference) => void;
 }
 
-const tabs = { appearance: '外观', editing: '编辑', account: '我的', devices: '设备', storage: '存储', about: '关于' };
+const tabs = { appearance: '外观', editing: '编辑', ai: 'AI', usage: '用量', account: '我的', devices: '设备', storage: '存储', about: '关于' };
 const themes = [['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']] as const;
 
 export default function SettingsPage({ initialSection = 'appearance', settings, api = settingsApi,
-  vaultPath, dbPath, onclose, ...accountProps }: Props) {
+  vaultPath, dbPath, onclose, aiApi, preferencesRevision, theme: controlledTheme,
+  onthemechange, ...accountProps }: Props) {
   useStore(settings);
   const [section, select] = useState<string>(initialSection);
-  const [theme, chooseTheme] = useState(readStoredTheme);
+  const [localTheme, chooseTheme] = useState(readStoredTheme);
+  const theme = controlledTheme ?? localTheme;
   const [usage, setUsage] = useState<AttachmentUsageDto>();
   const [info, setInfo] = useState<AppInfoDto_Serialize>();
   const [usageError, setUsageError] = useState('');
@@ -62,7 +74,11 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
     <section hidden={section !== 'appearance'}>
       <h2>外观</h2>
       <div className="theme-options">{themes.map(([value, label]) =>
-        <button key={value} aria-pressed={value === theme} onClick={() => { chooseTheme(value); setTheme(value); }}>
+        <button key={value} aria-pressed={value === theme} onClick={() => {
+          setTheme(value);
+          if (controlledTheme === undefined) chooseTheme(value);
+          onthemechange?.(value);
+        }}>
           <span data-mode={value} aria-hidden="true" />{label}
         </button>)}</div>
     </section>
@@ -91,6 +107,12 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
           <small>{hint}</small>
         </label>)}
       <small>修改立即生效，并保存在本机。</small>
+    </section>
+    <section hidden={section !== 'ai'} aria-label="AI 设置">
+      {section === 'ai' && <AiSettingsSection api={aiApi} revision={preferencesRevision} />}
+    </section>
+    <section hidden={section !== 'usage'} aria-label="用量">
+      {section === 'usage' && <AiUsageSection api={aiApi} />}
     </section>
     <AccountSettings {...accountProps} api={api} section={section} />
     <section hidden={section !== 'storage'}>

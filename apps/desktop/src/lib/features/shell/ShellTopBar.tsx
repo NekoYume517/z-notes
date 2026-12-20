@@ -21,6 +21,9 @@ export interface ShellTopBarProps {
   openCommands: () => void;
   toggleFocus: () => void;
   newNote: () => void;
+  /** Whether the right-hand AI assistant column is open. */
+  aiOpen: boolean;
+  toggleAi: () => void;
 }
 
 export default function ShellTopBar({
@@ -38,6 +41,8 @@ export default function ShellTopBar({
   openCommands,
   toggleFocus,
   newNote,
+  aiOpen,
+  toggleAi,
 }: ShellTopBarProps) {
   return (
     <header className={'shell-toolbar' + (narrow ? ' narrow' : '')}>
@@ -97,6 +102,15 @@ export default function ShellTopBar({
             <Glyph name="focus" />
           </button>
         )}
+        <button
+          className="tool"
+          title={aiOpen ? '收起 AI 助手' : '打开 AI 助手'}
+          aria-label="AI 助手"
+          aria-pressed={aiOpen}
+          onClick={() => toggleAi()}
+        >
+          <Glyph name="ai" />
+        </button>
         <button
           className="new-note-button"
           aria-label="新建笔记"

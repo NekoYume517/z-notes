@@ -58,6 +58,11 @@ yrs = "0.28"
 tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
+# AI assistant: HTTPS-capable blocking HTTP client for OpenAI-compatible
+# providers (DeepSeek official by default). Uses rustls + ring (pure Rust, no
+# OpenSSL / cmake) with bundled webpki roots.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # Windows foreground restore: `SetForegroundWindow` is rate-limited by the
 # system foreground lock, so `show_main_window` also attaches to the current

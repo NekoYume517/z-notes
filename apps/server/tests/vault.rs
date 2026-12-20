@@ -1813,3 +1813,106 @@ async fn rpc_write_note_same_body_under_stale_stamp_is_idempotent_but_other_body
     assert_eq!(again["status"], "ok", "{again}");
     assert_eq!(again["data"]["mtime"], saved_stamp);
 }
+
+#[tokio::test]
+async fn snapshot_preferences_round_trip_merge_and_stay_account_scoped() {
+    let (app, state) = build();
+    let alice = register_and_login(&app).await;
+    let bob = register_and_login(&app).await;
+
+    let mut snapshot = basis_snapshot(0);
+    snapshot["preferences"] = json!({
+        "theme": "dark",
+        "editor": { "autosave_delay_ms": 700, "snapshot_interval_ms": 8000, "first_line_indent": true },
+        "ai": {
+            "provider": "deepseek", "base_url": "https://api.deepseek.com",
+            "api_key": "sk-secret-key", "model": "deepseek-reasoner",
+            "context_length": 65536, "supports_images": false, "temperature": 0.4,
+            "updated_at": "2026-12-20T01:00:00.000Z"
+        },
+        "updated_at": "2026-12-20T01:00:00.000Z"
+    });
+    let (status, put) = json_request(&app, "PUT", "/api/vault/snapshot", snapshot.clone(), Some(&alice.access)).await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+    let (status, fetched) = get_request(&app, "/api/vault/snapshot", Some(&alice.access)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["preferences"], snapshot["preferences"]);
+    assert_eq!(fetched["notes"][0]["markdown"], "# 笔记一\n\n正文");
+    // The API key is never projected onto the note's `note-<id>` document
+    // (the share page / legacy sync channel only ever see note bodies).
+    let note_id = state
+        .store
+        .resolve_vault_node_id(&alice.user_id, "n-1", false)
+        .expect("note id mapping");
+    let projected = state
+        .doc_text_as(Some(&alice.user_id), &format!("note-{note_id}"))
+        .expect("projected note document");
+    assert_eq!(projected, "# 笔记一\n\n正文");
+    assert!(!projected.contains("sk-secret-key"));
+
+    // A client that omits the preferences field entirely never erases them.
+    let mut without_preferences = snapshot.clone();
+    without_preferences.as_object_mut().unwrap().remove("preferences");
+    let (status, _) = json_request(&app, "PUT", "/api/vault/snapshot", without_preferences, Some(&alice.access)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, preserved) = get_request(&app, "/api/vault/snapshot", Some(&alice.access)).await;
+    assert_eq!(preserved["preferences"], snapshot["preferences"]);
+
+    // Another account never sees Alice's preferences.
+    let (status, bobs) = get_request(&app, "/api/vault/snapshot", Some(&bob.access)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bobs["version"], 0);
+    assert!(bobs.get("preferences").is_none());
+
+    // Older local preferences lose to the newer cloud copy.
+    let older = json!({
+        "theme": "light",
+        "ai": { "api_key": "sk-other", "updated_at": "2026-12-19T00:00:00.000Z" },
+        "updated_at": "2026-12-19T00:00:00.000Z"
+    });
+    let (status, preview) = json_request(
+        &app,
+        "POST",
+        "/api/vault/merge",
+        json!({ "snapshot": { "version": 1, "folders": [], "notes": [], "preferences": older }, "preview": true }),
+        Some(&alice.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["preferences"]["theme"], "dark");
+    assert_eq!(preview["preferences"]["ai"]["api_key"], "sk-secret-key");
+
+    // Newer local preferences without a key win but keep the shared key.
+    let newer_no_key = json!({
+        "theme": "light",
+        "editor": { "autosave_delay_ms": 900, "snapshot_interval_ms": 9000, "first_line_indent": false },
+        "ai": {
+            "provider": "deepseek", "base_url": "https://api.deepseek.com",
+            "api_key": "", "model": "deepseek-chat",
+            "context_length": 65536, "supports_images": false, "temperature": null,
+            "updated_at": "2026-12-21T00:00:00.000Z"
+        },
+        "updated_at": "2026-12-21T00:00:00.000Z"
+    });
+    let (status, preview) = json_request(
+        &app,
+        "POST",
+        "/api/vault/merge",
+        json!({ "snapshot": { "version": 1, "folders": [], "notes": [], "preferences": newer_no_key }, "preview": true }),
+        Some(&alice.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["preferences"]["theme"], "light");
+    assert_eq!(preview["preferences"]["editor"]["autosave_delay_ms"], 900);
+    assert_eq!(preview["preferences"]["ai"]["model"], "deepseek-chat");
+    assert_eq!(preview["preferences"]["ai"]["api_key"], "sk-secret-key");
+
+    // Non-object preferences are dropped by normalisation; legacy snapshots
+    // without preferences still save and read back.
+    let legacy = json!({ "version": 0, "folders": [], "notes": [], "preferences": "bad" });
+    let (status, _) = json_request(&app, "PUT", "/api/vault/snapshot", legacy, Some(&alice.access)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_bad) = get_request(&app, "/api/vault/snapshot", Some(&alice.access)).await;
+    assert!(after_bad.get("preferences").is_none());
+}

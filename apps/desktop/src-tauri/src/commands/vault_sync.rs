@@ -147,8 +147,136 @@ fn default_note_type() -> String {
     "text".to_string()
 }
 
+/// Editor preferences inside a synced snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct VaultEditorPreferencesSnapshot {
+    #[serde(default = "default_autosave_delay_ms")]
+    pub autosave_delay_ms: u32,
+    #[serde(default = "default_snapshot_interval_ms")]
+    pub snapshot_interval_ms: u32,
+    #[serde(default)]
+    pub first_line_indent: bool,
+}
+
+fn default_autosave_delay_ms() -> u32 {
+    znotes_core::ai::EditorPreferences::default().autosave_delay_ms
+}
+
+fn default_snapshot_interval_ms() -> u32 {
+    znotes_core::ai::EditorPreferences::default().snapshot_interval_ms
+}
+
+impl Default for VaultEditorPreferencesSnapshot {
+    fn default() -> Self {
+        let defaults = znotes_core::ai::EditorPreferences::default();
+        Self {
+            autosave_delay_ms: defaults.autosave_delay_ms,
+            snapshot_interval_ms: defaults.snapshot_interval_ms,
+            first_line_indent: defaults.first_line_indent,
+        }
+    }
+}
+
+/// AI provider config inside a synced snapshot. Includes the API key so the
+/// same account's devices share one configuration; the key never enters
+/// Markdown exports or `note-<id>` documents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, Default)]
+pub struct VaultAiConfigSnapshot {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub context_length: Option<u32>,
+    #[serde(default)]
+    pub supports_images: bool,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Synced preferences carried in the vault snapshot (`preferences` field).
+/// Machine-level state (device id, window layout, MCP ports) is excluded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, Default)]
+pub struct VaultPreferencesSnapshot {
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub editor: VaultEditorPreferencesSnapshot,
+    #[serde(default)]
+    pub ai: VaultAiConfigSnapshot,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl From<&znotes_core::ai::Preferences> for VaultPreferencesSnapshot {
+    fn from(value: &znotes_core::ai::Preferences) -> Self {
+        let normalized = value.clone().normalized();
+        Self {
+            theme: normalized.theme,
+            editor: VaultEditorPreferencesSnapshot {
+                autosave_delay_ms: normalized.editor.autosave_delay_ms,
+                snapshot_interval_ms: normalized.editor.snapshot_interval_ms,
+                first_line_indent: normalized.editor.first_line_indent,
+            },
+            ai: VaultAiConfigSnapshot {
+                provider: normalized.ai.provider,
+                base_url: normalized.ai.base_url,
+                api_key: normalized.ai.api_key,
+                model: normalized.ai.model,
+                context_length: normalized.ai.context_length,
+                supports_images: normalized.ai.supports_images,
+                temperature: normalized.ai.temperature,
+                updated_at: normalized.ai.updated_at,
+            },
+            updated_at: normalized.updated_at,
+        }
+    }
+}
+
+impl From<&VaultPreferencesSnapshot> for znotes_core::ai::Preferences {
+    fn from(value: &VaultPreferencesSnapshot) -> Self {
+        let editor_defaults = znotes_core::ai::EditorPreferences::default();
+        let autosave = if value.editor.autosave_delay_ms == 0 {
+            editor_defaults.autosave_delay_ms
+        } else {
+            value.editor.autosave_delay_ms
+        };
+        let snapshot_ms = if value.editor.snapshot_interval_ms == 0 {
+            editor_defaults.snapshot_interval_ms
+        } else {
+            value.editor.snapshot_interval_ms
+        };
+        znotes_core::ai::Preferences {
+            theme: value.theme.clone(),
+            editor: znotes_core::ai::EditorPreferences {
+                autosave_delay_ms: autosave,
+                snapshot_interval_ms: snapshot_ms,
+                first_line_indent: value.editor.first_line_indent,
+            },
+            ai: znotes_core::ai::AiConfig {
+                provider: value.ai.provider.clone(),
+                base_url: value.ai.base_url.clone(),
+                api_key: value.ai.api_key.clone(),
+                model: value.ai.model.clone(),
+                context_length: value.ai.context_length,
+                supports_images: value.ai.supports_images,
+                temperature: value.ai.temperature,
+                updated_at: value.ai.updated_at.clone(),
+            },
+            updated_at: value.updated_at.clone(),
+        }
+        .normalized()
+    }
+}
+
 /// A complete vault snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, Default)]
 pub struct VaultSnapshotDto {
     #[specta(type = f64)]
     #[serde(default)]
@@ -157,6 +285,10 @@ pub struct VaultSnapshotDto {
     pub folders: Vec<VaultFolderSnapshot>,
     #[serde(default)]
     pub notes: Vec<VaultNoteSnapshot>,
+    /// Synced preferences (theme, editor timings, AI provider config).
+    /// Absent on legacy snapshots and on vaults that never saved preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<VaultPreferencesSnapshot>,
 }
 
 /// Folder / note totals.
@@ -271,7 +403,7 @@ pub struct VaultSyncChangeDto {
 }
 
 /// Three-way preview returned before a merge is applied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct VaultMergePreviewDto {
     pub local: VaultTreeDto,
     pub cloud: VaultTreeDto,
@@ -501,9 +633,13 @@ fn snapshot_fingerprint_with(snapshot: &VaultSnapshotDto, ignore_note_updated: b
             note.updated_at.clear();
         }
     }
+    let preferences = snapshot.preferences.as_ref().map(|prefs| {
+        znotes_core::ai::Preferences::from(prefs).normalized()
+    });
     let canonical = serde_json::json!({
         "folders": folders,
         "notes": notes,
+        "preferences": preferences,
     });
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     blake3::hash(&bytes).to_hex().to_string()
@@ -972,6 +1108,9 @@ pub(crate) fn normalize_snapshot(snapshot: &VaultSnapshotDto) -> (VaultSnapshotD
             version: snapshot.version,
             folders,
             notes,
+            preferences: snapshot.preferences.clone().map(|prefs| {
+                VaultPreferencesSnapshot::from(&znotes_core::ai::Preferences::from(&prefs))
+            }),
         },
         default_uid,
     )
@@ -980,6 +1119,20 @@ pub(crate) fn normalize_snapshot(snapshot: &VaultSnapshotDto) -> (VaultSnapshotD
 /* -------------------------------------------------------------------------- */
 /* Export: local database -> snapshot                                          */
 /* -------------------------------------------------------------------------- */
+
+/// Preferences to embed in a snapshot exported from `conn`, or `None` when
+/// the vault has no preferences file yet (legacy snapshots keep their shape).
+fn snapshot_preferences_for_conn(conn: &Connection) -> Option<VaultPreferencesSnapshot> {
+    let path = conn.path()?;
+    if path.is_empty() || path == ":memory:" {
+        return None;
+    }
+    let root = znotes_core::recovery::vault_root_for_db(path);
+    if !znotes_core::ai::preferences_path(&root).exists() {
+        return None;
+    }
+    Some(VaultPreferencesSnapshot::from(&super::ai::preferences_for_export(path)))
+}
 
 /// Build the local vault snapshot from an open database.
 pub(crate) fn export_snapshot_core(
@@ -1077,10 +1230,12 @@ pub(crate) fn export_snapshot_core(
             });
         }
     }
+    let preferences = snapshot_preferences_for_conn(conn);
     let raw = VaultSnapshotDto {
         version,
         folders,
         notes,
+        preferences,
     };
     let (normalized, _) = normalize_snapshot(&raw);
     Ok(normalized)
@@ -1428,6 +1583,12 @@ pub(crate) fn apply_snapshot_core(
         .flat_map(|note| note.tags.iter().cloned())
         .collect();
     register_tag_definitions(db_path, &all_tags);
+    // Preferences ride inside the snapshot; merge them into the local
+    // preferences file (newest updated_at wins, API key preserved).
+    if let Some(prefs) = normalized.preferences.as_ref() {
+        let incoming = znotes_core::ai::Preferences::from(prefs);
+        super::ai::apply_snapshot_preferences(db_path, Some(&incoming));
+    }
     drop(conn);
 
     // The old per-document sync pipeline must not replay replaced content.
@@ -1882,6 +2043,7 @@ impl CloudVaultInfo {
                     attributes: BTreeMap::new(),
                 })
                 .collect(),
+            preferences: None,
         };
         tree_of_snapshot(&snapshot)
     }
@@ -1907,6 +2069,8 @@ struct CloudMergeResponse {
     counts: Option<VaultCountsDto>,
     #[serde(default)]
     snapshot: Option<VaultSnapshotDto>,
+    #[serde(default)]
+    preferences: Option<VaultPreferencesSnapshot>,
 }
 
 impl CloudMergeResponse {
@@ -1916,12 +2080,14 @@ impl CloudMergeResponse {
                 version: if snapshot.version != 0 { snapshot.version } else { self.version },
                 folders: snapshot.folders,
                 notes: snapshot.notes,
+                preferences: snapshot.preferences,
             };
         }
         VaultSnapshotDto {
             version: self.version,
             folders: self.folders,
             notes: self.notes,
+            preferences: self.preferences,
         }
     }
 }
@@ -2093,6 +2259,7 @@ pub(crate) fn filter_merge_keep(
         version: merged.version,
         folders,
         notes,
+        preferences: merged.preferences.clone(),
     }
 }
 
@@ -2827,7 +2994,14 @@ fn live_session(
                             // the local vault differs from what was last synced.
                             let local_dirty = !record.initialized(&identity)
                                 || record.fingerprint.as_deref() != Some(local_fp.as_str());
-                            if !local_dirty {
+                            // A legacy cloud snapshot without preferences while
+                            // the local vault has them: converge through the
+                            // merge so the server learns the preferences
+                            // instead of re-applying the prefs-less snapshot
+                            // on every reconcile.
+                            let cloud_missing_prefs =
+                                cloud.preferences.is_none() && local.preferences.is_some();
+                            if !local_dirty && !cloud_missing_prefs {
                                 // Local has no unpushed edits: the remote snapshot wins.
                                 if let Ok(fp) =
                                     apply_remote_snapshot(app, db_path, version, &cloud, "remote")
@@ -4453,6 +4627,7 @@ mod tests {
                 tags: vec!["标签A".into()],
                 attributes: BTreeMap::from([("优先级".to_string(), "高".to_string())]),
             }],
+            preferences: None,
         };
         let report = apply_snapshot_core(&vault.db_text(), &snapshot).expect("apply");
         assert_eq!(report.notes, 1);
@@ -4533,6 +4708,7 @@ mod tests {
                 tags: vec![],
                 attributes: BTreeMap::new(),
             }],
+            preferences: None,
         };
         let (normalized, default_uid) = normalize_snapshot(&snapshot);
         assert_eq!(normalized.notes[0].parent_uid, default_uid);
@@ -4587,6 +4763,7 @@ mod tests {
                 note("n-both", "f", "v1", "2026-01-01T00:00:00.000Z"),
                 note("n-local", "f", "本地", "2026-01-01T00:00:00.000Z"),
             ],
+            preferences: None,
         };
         let cloud = VaultSnapshotDto {
             version: 2,
@@ -4595,6 +4772,7 @@ mod tests {
                 note("n-both", "f", "v2", "2026-01-03T00:00:00.000Z"),
                 note("n-cloud", "f", "云端", "2026-01-02T00:00:00.000Z"),
             ],
+            preferences: None,
         };
         let merged = VaultSnapshotDto {
             version: 3,
@@ -4604,6 +4782,7 @@ mod tests {
                 note("n-local", "f", "本地", "2026-01-01T00:00:00.000Z"),
                 note("n-cloud", "f", "云端", "2026-01-02T00:00:00.000Z"),
             ],
+            preferences: None,
         };
         let changes = diff_vault_snapshots(&local, &cloud, &merged);
         let by_uid = |uid: &str| changes.iter().find(|c| c.uid == uid).expect("change row");
@@ -4812,6 +4991,7 @@ mod tests {
                 VaultFolderSnapshot { uid: "b".into(), parent_uid: None, title: "B".into(), sort: 1, created_at: "x".into() },
             ],
             notes: vec![note("n1", "a", "1", "t"), note("n2", "b", "2", "t")],
+            preferences: None,
         };
         let mut b = a.clone();
         b.folders.reverse();
@@ -4848,6 +5028,7 @@ mod tests {
                     attributes: BTreeMap::new(),
                 },
             ],
+            preferences: None,
         };
         let input_fp = snapshot_fingerprint(&normalize_snapshot(&cloud).0);
         apply_snapshot_core(&vault.db_text(), &cloud).expect("apply");
@@ -4898,6 +5079,7 @@ mod tests {
                     attributes: BTreeMap::new(),
                 },
             ],
+            preferences: None,
         };
         let input_fp = snapshot_fingerprint(&normalize_snapshot(&cloud).0);
         apply_snapshot_core(&vault.db_text(), &cloud).expect("apply");
@@ -4935,11 +5117,13 @@ mod tests {
             version: 0,
             folders: vec![folder("f-default", None, "默认", 0), folder("f-client", Some("f-default"), "客户端文件夹", 1)],
             notes: vec![note("n-client", "f-client", "客户端独有", "2026-01-02T00:00:00.000Z"), note("n-both", "f-default", "两边有", "2026-01-03T00:00:00.000Z")],
+            preferences: None,
         };
         let cloud = VaultSnapshotDto {
             version: 10,
             folders: vec![folder("f-default", None, "默认", 0), folder("f-cloud-b", None, "仅云端文件夹B", 1)],
             notes: vec![note("n-cloud-b", "f-cloud-b", "仅云端笔记B", "2026-01-04T00:00:00.000Z"), note("n-both", "f-default", "两边有", "2026-01-03T00:00:00.000Z")],
+            preferences: None,
         };
         let merged = VaultSnapshotDto {
             version: 0,
@@ -4953,6 +5137,7 @@ mod tests {
                 note("n-cloud-b", "f-cloud-b", "仅云端笔记B", "2026-01-04T00:00:00.000Z"),
                 note("n-both", "f-default", "两边有", "2026-01-03T00:00:00.000Z"),
             ],
+            preferences: None,
         };
         (local, cloud, merged)
     }
@@ -4998,6 +5183,7 @@ mod tests {
                 folder("f-keep", Some("f-root")),
             ],
             notes: vec![note("n-a", "f-a"), note("n-a-child", "f-a-child"), note("n-keep", "f-keep")],
+            preferences: None,
         };
         // Only the top folder is reported as local-only; its nested folder and
         // both nested notes disappear with it.
@@ -5492,4 +5678,95 @@ mod tests {
         let seen = handle.join().expect("stub join");
         assert_eq!(seen.len(), 1);
     }
+    #[test]
+    fn preferences_sync_with_the_snapshot_and_never_enter_note_markdown() {
+        let vault = TempVault::new("prefs-sync");
+        let prefs = znotes_core::ai::Preferences {
+            theme: Some("dark".into()),
+            editor: znotes_core::ai::EditorPreferences {
+                autosave_delay_ms: 700,
+                snapshot_interval_ms: 8000,
+                first_line_indent: true,
+            },
+            ai: znotes_core::ai::AiConfig {
+                provider: "deepseek".into(),
+                base_url: "https://api.deepseek.com".into(),
+                api_key: "sk-secret-key-9999".into(),
+                model: "deepseek-reasoner".into(),
+                context_length: Some(65_536),
+                supports_images: false,
+                temperature: Some(0.4),
+                updated_at: "2026-12-20T01:00:00.000Z".into(),
+            },
+            updated_at: "2026-12-20T01:00:00.000Z".into(),
+        };
+        znotes_core::ai::save_preferences(&vault.root, &prefs).expect("save prefs");
+
+        // Export carries preferences (including the shared key) but no note
+        // body or exportable field contains the key.
+        let conn = vault.conn();
+        let snapshot = export_snapshot_core(&conn, 0).expect("export");
+        let exported = snapshot.preferences.as_ref().expect("preferences exported");
+        assert_eq!(exported.theme.as_deref(), Some("dark"));
+        assert_eq!(exported.editor.autosave_delay_ms, 700);
+        assert_eq!(exported.ai.model, "deepseek-reasoner");
+        assert_eq!(exported.ai.api_key, "sk-secret-key-9999");
+        for note in &snapshot.notes {
+            assert!(!note.markdown.contains("sk-secret-key-9999"));
+            assert!(!note.title.contains("sk-secret-key-9999"));
+            assert!(note.attributes.values().all(|v| !v.contains("sk-secret-key-9999")));
+        }
+        // JSON round trip (the server wire shape) keeps preferences optional.
+        let json = serde_json::to_value(&snapshot).expect("json");
+        assert_eq!(json["preferences"]["ai"]["api_key"], "sk-secret-key-9999");
+        let parsed: VaultSnapshotDto = serde_json::from_value(json).expect("parse");
+        assert_eq!(parsed.preferences, snapshot.preferences);
+        // Legacy snapshots without preferences still parse.
+        let legacy: VaultSnapshotDto =
+            serde_json::from_value(serde_json::json!({"version": 1, "folders": [], "notes": []}))
+                .expect("legacy parse");
+        assert!(legacy.preferences.is_none());
+
+        // Changing preferences changes the snapshot fingerprint (so the live
+        // worker pushes them), while an identical export is stable.
+        assert_eq!(snapshot_fingerprint(&snapshot), snapshot_fingerprint(&export_snapshot_core(&conn, 0).expect("re-export")));
+        let mut changed = prefs.clone();
+        changed.theme = Some("light".into());
+        changed.updated_at = "2026-12-20T02:00:00.000Z".into();
+        znotes_core::ai::save_preferences(&vault.root, &changed).expect("save changed");
+        let snapshot_changed = export_snapshot_core(&conn, 0).expect("export changed");
+        assert_ne!(snapshot_fingerprint(&snapshot), snapshot_fingerprint(&snapshot_changed));
+
+        // Applying a snapshot on another vault writes its preferences, and an
+        // older incoming document never overwrites a newer local one while a
+        // newer one without a key keeps the existing key.
+        let other = TempVault::new("prefs-apply");
+        let incoming = snapshot.clone();
+        apply_snapshot_core(&other.db_text(), &incoming).expect("apply");
+        let applied = znotes_core::ai::load_preferences(&other.root);
+        assert_eq!(applied.theme.as_deref(), Some("dark"));
+        assert!(applied.editor.first_line_indent);
+        assert_eq!(applied.ai.api_key, "sk-secret-key-9999");
+
+        let mut older = prefs.clone();
+        older.theme = Some("light".into());
+        older.updated_at = "2026-12-19T00:00:00.000Z".into();
+        let mut stale = snapshot.clone();
+        stale.preferences = Some(VaultPreferencesSnapshot::from(&older));
+        apply_snapshot_core(&other.db_text(), &stale).expect("apply stale");
+        let still_newer = znotes_core::ai::load_preferences(&other.root);
+        assert_eq!(still_newer.theme.as_deref(), Some("dark"));
+
+        let mut newer_without_key = changed.clone();
+        newer_without_key.ai.api_key = String::new();
+        newer_without_key.updated_at = "2026-12-21T00:00:00.000Z".into();
+        newer_without_key.ai.updated_at = "2026-12-21T00:00:00.000Z".into();
+        let mut newer_snapshot = snapshot.clone();
+        newer_snapshot.preferences = Some(VaultPreferencesSnapshot::from(&newer_without_key));
+        apply_snapshot_core(&other.db_text(), &newer_snapshot).expect("apply newer");
+        let merged = znotes_core::ai::load_preferences(&other.root);
+        assert_eq!(merged.theme.as_deref(), Some("light"));
+        assert_eq!(merged.ai.api_key, "sk-secret-key-9999", "an empty newer key must not erase the shared key");
+    }
+
 }

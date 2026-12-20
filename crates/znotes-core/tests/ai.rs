@@ -1,0 +1,826 @@
+//! Integration tests for the AI assistant core: provider config/model
+//! metadata, OpenAI protocol + SSE parsing, Rust-side note tools, the
+//! tool-calling agent loop (with a scripted mock transport), usage accounting
+//! and synced preferences.
+
+use std::collections::VecDeque;
+
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use tempfile::tempdir;
+use znotes_core::ai::agent::{AgentEvent, AgentOptions, AiError, ChatTransport, NoteContext};
+use znotes_core::ai::config::{
+    default_models_for_provider, infer_model_capabilities, normalize_base_url, parse_error_body,
+    parse_models_payload, AiConfig, ModelInfo,
+};
+use znotes_core::ai::preferences::{
+    load_preferences, merge_preferences, save_preferences, EditorPreferences, Preferences,
+};
+use znotes_core::ai::protocol::{
+    build_chat_body, parse_chat_response, parse_sse_data, sse_data_from_line, ChatMessage,
+    ChatResponse, SseAccumulator, SseEvent, ToolCall, Usage,
+};
+use znotes_core::ai::tools::{execute_tool, tool_definitions};
+use znotes_core::ai::usage::{record_usage, usage_summary, UsageRecord};
+use znotes_core::db;
+use znotes_core::note;
+use znotes_core::tree;
+
+fn temp_db() -> (tempfile::TempDir, std::path::PathBuf, Connection) {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join(".znotes").join("index.db");
+    let conn = db::open_db(&db_path).unwrap();
+    (dir, db_path, conn)
+}
+
+fn parsed(execution: &znotes_core::ai::ToolExecution) -> Value {
+    serde_json::from_str(&execution.content).unwrap()
+}
+
+/* -------------------------------------------------------------------------- */
+/* Model metadata + endpoints                                                  */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn model_capabilities_are_inferred_for_common_families() {
+    let deepseek = infer_model_capabilities("deepseek-chat");
+    assert_eq!(deepseek.context_length, Some(65_536));
+    assert!(!deepseek.supports_images);
+    assert_eq!(
+        infer_model_capabilities("deepseek-reasoner").context_length,
+        Some(65_536)
+    );
+
+    let gpt4o = infer_model_capabilities("gpt-4o-mini");
+    assert_eq!(gpt4o.context_length, Some(128_000));
+    assert!(gpt4o.supports_images);
+
+    let gpt41 = infer_model_capabilities("openai/gpt-4.1-mini");
+    assert_eq!(gpt41.context_length, Some(1_047_576));
+    assert!(gpt41.supports_images);
+
+    let claude = infer_model_capabilities("claude-sonnet-4-20250514");
+    assert_eq!(claude.context_length, Some(200_000));
+    assert!(claude.supports_images);
+
+    let gemini = infer_model_capabilities("gemini-2.5-flash");
+    assert_eq!(gemini.context_length, Some(1_000_000));
+    assert!(gemini.supports_images);
+
+    let qwen_vl = infer_model_capabilities("qwen2.5-vl-72b-instruct");
+    assert!(qwen_vl.supports_images);
+    assert_eq!(qwen_vl.context_length, Some(32_768));
+    let qwen_text = infer_model_capabilities("qwen-plus");
+    assert!(!qwen_text.supports_images);
+
+    let moonshot = infer_model_capabilities("moonshot-v1-32k");
+    assert_eq!(moonshot.context_length, Some(32_768));
+
+    let unknown = infer_model_capabilities("acme-private-model");
+    assert_eq!(unknown.context_length, None);
+    assert!(!unknown.supports_images);
+}
+
+#[test]
+fn models_payload_reads_server_capabilities_and_falls_back_to_inference() {
+    let payload = json!({
+        "object": "list",
+        "data": [
+            { "id": "deepseek-chat", "owned_by": "deepseek" },
+            { "id": "my-custom-vision", "owned_by": "acme", "context_length": 200000, "supports_images": true },
+            { "id": "gpt-4o", "owned_by": "openai" },
+            { "id": "gpt-4o", "owned_by": "duplicate" }
+        ]
+    });
+    let models = parse_models_payload(&payload);
+    assert_eq!(models.len(), 3);
+    let custom = models.iter().find(|m| m.id == "my-custom-vision").unwrap();
+    assert_eq!(custom.context_length, Some(200_000));
+    assert!(custom.supports_images);
+    assert_eq!(custom.capability_source, "server");
+    let deepseek = models.iter().find(|m| m.id == "deepseek-chat").unwrap();
+    assert_eq!(deepseek.capability_source, "inferred");
+    assert_eq!(deepseek.owned_by.as_deref(), Some("deepseek"));
+
+    // A bare array and `models` wrapper are accepted too.
+    assert_eq!(parse_models_payload(&json!(["a", "b"])).len(), 2);
+    assert_eq!(parse_models_payload(&json!({ "models": [{"id": "x"}] })).len(), 1);
+
+    // DeepSeek fallback list has both official models.
+    let fallback = default_models_for_provider("deepseek");
+    assert_eq!(fallback.len(), 2);
+    assert!(fallback.iter().any(|m| m.id == "deepseek-chat"));
+    assert!(fallback.iter().any(|m| m.id == "deepseek-reasoner"));
+    assert!(default_models_for_provider("custom").is_empty());
+}
+
+#[test]
+fn base_urls_are_normalised_and_endpoints_built() {
+    assert_eq!(
+        normalize_base_url("https://api.deepseek.com/"),
+        "https://api.deepseek.com"
+    );
+    assert_eq!(
+        normalize_base_url("https://api.example.com/v1/chat/completions"),
+        "https://api.example.com/v1"
+    );
+    assert_eq!(
+        normalize_base_url("api.example.com/v1/models"),
+        "https://api.example.com/v1"
+    );
+    assert_eq!(normalize_base_url("http://127.0.0.1:8080/v1"), "http://127.0.0.1:8080/v1");
+
+    let mut config = AiConfig::default();
+    assert_eq!(config.provider, "deepseek");
+    assert_eq!(config.base_url, "https://api.deepseek.com");
+    assert_eq!(config.model, "deepseek-chat");
+    assert_eq!(config.chat_completions_url(), "https://api.deepseek.com/chat/completions");
+    assert_eq!(config.models_url(), "https://api.deepseek.com/models");
+    config.api_key = "  sk-secret-1234  ".into();
+    config.normalize();
+    assert_eq!(config.api_key, "sk-secret-1234");
+    assert_eq!(config.api_key_hint(), "••••1234");
+    assert!(config.is_configured());
+    assert!(AiConfig::default().api_key_hint().is_empty());
+
+    // Unknown provider ids collapse to the DeepSeek preset.
+    let mut odd = AiConfig { provider: "Something".into(), ..AiConfig::default() };
+    odd.normalize();
+    assert_eq!(odd.provider, "deepseek");
+}
+
+/* -------------------------------------------------------------------------- */
+/* Protocol + SSE                                                              */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn chat_request_and_response_follow_the_openai_shape() {
+    let config = AiConfig {
+        model: "deepseek-chat".into(),
+        api_key: "k".into(),
+        temperature: Some(0.3),
+        ..AiConfig::default()
+    };
+    let tools = tool_definitions();
+    assert_eq!(tools.len(), 6);
+    let body = build_chat_body(
+        &config,
+        &[ChatMessage::system("sys"), ChatMessage::user("hi")],
+        Some(&tools),
+        true,
+    );
+    assert_eq!(body["model"], "deepseek-chat");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(body["tool_choice"], "auto");
+    assert!((body["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][1]["content"], "hi");
+
+    let without_tools = build_chat_body(&config, &[ChatMessage::user("hi")], None, false);
+    assert!(without_tools.get("tools").is_none());
+    assert!(without_tools.get("stream").is_none());
+
+    // Assistant tool-call messages use the nested function object.
+    let assistant = ChatMessage {
+        role: "assistant".into(),
+        content: Some(String::new()),
+        tool_calls: vec![ToolCall {
+            id: "call_1".into(),
+            name: "search_notes".into(),
+            arguments: r#"{"query":"a"}"#.into(),
+        }],
+        tool_call_id: None,
+        name: None,
+    };
+    let wire = assistant.to_wire();
+    assert_eq!(wire["tool_calls"][0]["type"], "function");
+    assert_eq!(wire["tool_calls"][0]["function"]["name"], "search_notes");
+
+    let response = parse_chat_response(&json!({
+        "model": "deepseek-chat",
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": "先查一下",
+                "reasoning_content": "思考",
+                "tool_calls": [{
+                    "id": "call_9",
+                    "type": "function",
+                    "function": { "name": "read_note", "arguments": "{\"note_id\":3}" }
+                }]
+            }
+        }],
+        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+    }))
+    .unwrap();
+    assert_eq!(response.content, "先查一下");
+    assert_eq!(response.reasoning, "思考");
+    assert_eq!(response.tool_calls[0].name, "read_note");
+    assert_eq!(response.tool_calls[0].parsed_arguments()["note_id"], 3);
+    assert_eq!(response.usage.total_tokens, 15);
+    assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(response.model.as_deref(), Some("deepseek-chat"));
+
+    // An error payload is surfaced as an error message.
+    let error = parse_chat_response(&json!({ "error": { "message": "bad key" } })).unwrap_err();
+    assert_eq!(error, "bad key");
+    assert_eq!(
+        parse_error_body(r#"{"error":{"message":"Insufficient Balance"}}"#),
+        "Insufficient Balance"
+    );
+}
+
+#[test]
+fn sse_stream_accumulates_content_reasoning_tool_calls_and_usage() {
+    assert_eq!(sse_data_from_line("data: {\"a\":1}"), Some("{\"a\":1}"));
+    assert_eq!(sse_data_from_line("data:[DONE]"), Some("[DONE]"));
+    assert_eq!(sse_data_from_line(": keep-alive"), None);
+    assert_eq!(sse_data_from_line("event: message"), None);
+    assert_eq!(parse_sse_data("[DONE]"), SseEvent::Done);
+    assert!(matches!(parse_sse_data("not json"), SseEvent::Ignore));
+
+    let lines = [
+        r#"{"model":"deepseek-chat","choices":[{"delta":{"role":"assistant","content":"你"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"好"}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning_content":"想"}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"search_notes","arguments":"{\"qu"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ery\":\"测试\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":21,"completion_tokens":7,"total_tokens":28}}"#,
+    ];
+    let mut accumulator = SseAccumulator::new();
+    let mut streamed_text = String::new();
+    for line in lines {
+        let raw = format!("data: {line}");
+        let data = sse_data_from_line(&raw).unwrap();
+        if let SseEvent::Delta(delta) = parse_sse_data(data) {
+            let (content, reasoning) = accumulator.apply(delta);
+            if let Some(text) = content {
+                streamed_text.push_str(&text);
+            }
+            let _ = reasoning;
+        }
+    }
+    let response = accumulator.finish();
+    assert_eq!(streamed_text, "你好");
+    assert_eq!(response.content, "你好");
+    assert_eq!(response.reasoning, "想");
+    assert_eq!(response.tool_calls.len(), 1);
+    assert_eq!(response.tool_calls[0].id, "call_a");
+    assert_eq!(response.tool_calls[0].name, "search_notes");
+    assert_eq!(response.tool_calls[0].arguments, r#"{"query":"测试"}"#);
+    assert_eq!(response.usage, Usage { prompt_tokens: 21, completion_tokens: 7, total_tokens: 28 });
+    assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(response.model.as_deref(), Some("deepseek-chat"));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Rust-side note tools                                                        */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn note_tools_read_search_create_and_update_through_the_vault() {
+    let (_dir, _db, conn) = temp_db();
+    let work = tree::create_node(&conn, None, "folder", "工作").unwrap();
+    let default = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+
+    // list_folders returns paths.
+    let folders = execute_tool(&conn, "list_folders", "{}");
+    assert!(folders.ok);
+    let payload = parsed(&folders);
+    assert!(payload["folders"].as_array().unwrap().iter().any(|f| f["path"] == "工作"));
+
+    // create_note without folder_id lands in 默认; with folder_id in 工作.
+    let created = execute_tool(&conn, "create_note", r#"{"title":"会议纪要","content":"第一行"}"#);
+    assert!(created.ok && created.mutated);
+    assert_eq!(created.created_note_id, Some(created.note_id.unwrap()));
+    let created_id = created.note_id.unwrap();
+    let stored = note::get_note(&conn, created_id).unwrap();
+    assert_eq!(stored.node.parent_id, Some(default.id));
+    assert_eq!(stored.node.title, "会议纪要");
+
+    let nested = execute_tool(
+        &conn,
+        "create_note",
+        &json!({"title":"项目计划","content":"里程碑","folder_id": work.id}).to_string(),
+    );
+    assert!(nested.ok);
+    assert_eq!(
+        note::get_note(&conn, nested.note_id.unwrap()).unwrap().node.parent_id,
+        Some(work.id)
+    );
+
+    // list_notes filters by folder and sorts by updated_at.
+    let listed = execute_tool(&conn, "list_notes", &json!({"folder_id": work.id}).to_string());
+    assert!(listed.ok);
+    let listed_payload = parsed(&listed);
+    assert_eq!(listed_payload["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_payload["notes"][0]["title"], "项目计划");
+    assert_eq!(listed_payload["notes"][0]["folder_path"], "工作");
+
+    // search_notes finds body text.
+    let found = execute_tool(&conn, "search_notes", r#"{"query":"里程碑"}"#);
+    assert!(found.ok);
+    let hits = parsed(&found)["hits"].as_array().unwrap().clone();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], nested.note_id.unwrap());
+
+    // read_note returns the full Markdown body.
+    let read = execute_tool(&conn, "read_note", &json!({"note_id": created_id}).to_string());
+    assert!(read.ok);
+    assert_eq!(parsed(&read)["markdown"], "第一行");
+
+    // update_note append keeps the old body, replace swaps it and renames.
+    let before = note::get_note(&conn, created_id).unwrap().node.updated_at;
+    let appended = execute_tool(
+        &conn,
+        "update_note",
+        &json!({"note_id": created_id, "mode": "append", "content": "第二行"}).to_string(),
+    );
+    assert!(appended.ok && appended.mutated);
+    let after_append = execute_tool(&conn, "read_note", &json!({"note_id": created_id}).to_string());
+    assert_eq!(parsed(&after_append)["markdown"], "第一行\n\n第二行");
+    let after = note::get_note(&conn, created_id).unwrap().node.updated_at;
+    assert!(after > before, "updated_at advances on AI edits");
+
+    let replaced = execute_tool(
+        &conn,
+        "update_note",
+        &json!({"note_id": created_id, "mode": "replace", "content": "全新正文", "title": "改名后的纪要"}).to_string(),
+    );
+    assert!(replaced.ok);
+    let reloaded = note::get_note(&conn, created_id).unwrap();
+    assert_eq!(reloaded.node.title, "改名后的纪要");
+    let read2 = execute_tool(&conn, "read_note", &json!({"note_id": created_id}).to_string());
+    assert_eq!(parsed(&read2)["markdown"], "全新正文");
+
+    // The search index sees the new body and drops the replaced one.
+    let old_search = execute_tool(&conn, "search_notes", r#"{"query":"第二行"}"#);
+    assert!(parsed(&old_search)["hits"].as_array().unwrap().is_empty());
+    let new_search = execute_tool(&conn, "search_notes", r#"{"query":"全新正文"}"#);
+    assert_eq!(parsed(&new_search)["hits"].as_array().unwrap().len(), 1);
+
+    // Failure paths return structured errors instead of panicking.
+    let missing = execute_tool(&conn, "read_note", r#"{"note_id":99999}"#);
+    assert!(!missing.ok);
+    assert_eq!(parsed(&missing)["ok"], false);
+    let bad_json = execute_tool(&conn, "read_note", "{not json");
+    assert!(!bad_json.ok);
+    let unknown = execute_tool(&conn, "delete_everything", "{}");
+    assert!(!unknown.ok);
+    let empty_title = execute_tool(&conn, "create_note", r#"{"title":"  "}"#);
+    assert!(!empty_title.ok);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Agent loop with a scripted mock transport                                   */
+/* -------------------------------------------------------------------------- */
+
+struct MockTransport {
+    responses: VecDeque<Result<ChatResponse, AiError>>,
+    requests: Vec<Value>,
+    models: Vec<ModelInfo>,
+}
+
+impl MockTransport {
+    fn new(responses: Vec<Result<ChatResponse, AiError>>) -> Self {
+        Self {
+            responses: responses.into(),
+            requests: Vec::new(),
+            models: Vec::new(),
+        }
+    }
+}
+
+impl ChatTransport for MockTransport {
+    fn chat(
+        &mut self,
+        _config: &AiConfig,
+        body: &Value,
+        on_text: &mut dyn FnMut(&str),
+        on_reasoning: &mut dyn FnMut(&str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ChatResponse, AiError> {
+        self.requests.push(body.clone());
+        let response = self
+            .responses
+            .pop_front()
+            .unwrap_or_else(|| Ok(ChatResponse::default()))?;
+        if response.tool_calls.is_empty() && !response.content.is_empty() {
+            // Simulate streaming deltas split in two.
+            let chars: Vec<char> = response.content.chars().collect();
+            let mid = chars.len() / 2;
+            let first: String = chars[..mid].iter().collect();
+            let second: String = chars[mid..].iter().collect();
+            if !first.is_empty() {
+                on_text(&first);
+            }
+            if !second.is_empty() {
+                on_text(&second);
+            }
+        }
+        if !response.reasoning.is_empty() {
+            on_reasoning(&response.reasoning);
+        }
+        Ok(response)
+    }
+
+    fn list_models(&mut self, _config: &AiConfig) -> Result<Value, AiError> {
+        Ok(json!({ "data": self.models.iter().map(|m| json!({"id": m.id})).collect::<Vec<_>>() }))
+    }
+}
+
+fn tool_response(call_id: &str, name: &str, arguments: &str, usage: (u64, u64)) -> ChatResponse {
+    ChatResponse {
+        content: String::new(),
+        reasoning: String::new(),
+        tool_calls: vec![ToolCall {
+            id: call_id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }],
+        usage: Usage {
+            prompt_tokens: usage.0,
+            completion_tokens: usage.1,
+            total_tokens: usage.0 + usage.1,
+        },
+        model: Some("deepseek-chat".into()),
+        finish_reason: Some("tool_calls".into()),
+    }
+}
+
+fn final_response(content: &str, usage: (u64, u64)) -> ChatResponse {
+    ChatResponse {
+        content: content.into(),
+        reasoning: String::new(),
+        tool_calls: Vec::new(),
+        usage: Usage {
+            prompt_tokens: usage.0,
+            completion_tokens: usage.1,
+            total_tokens: usage.0 + usage.1,
+        },
+        model: Some("deepseek-chat".into()),
+        finish_reason: Some("stop".into()),
+    }
+}
+
+#[test]
+fn agent_loop_executes_tools_in_rust_and_feeds_results_back() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let existing = note::create_note(&conn, Some(folder.id), "旧标题", Some("旧内容")).unwrap();
+
+    let mut transport = MockTransport::new(vec![
+        Ok(tool_response("call_1", "search_notes", r#"{"query":"旧内容"}"#, (10, 2))),
+        Ok(tool_response(
+            "call_2",
+            "update_note",
+            &json!({"note_id": existing.node.id, "mode": "append", "content": "AI 追加"}).to_string(),
+            (20, 3),
+        )),
+        Ok(final_response("已经帮你追加了内容。", (30, 6))),
+    ]);
+    let config = AiConfig {
+        api_key: "sk-test".into(),
+        ..AiConfig::default()
+    };
+    let options = AgentOptions {
+        max_steps: 6,
+        current_note: Some(NoteContext {
+            note_id: Some(existing.node.id),
+            title: "旧标题".into(),
+            markdown: Some("旧内容".into()),
+        }),
+    };
+    let mut events = Vec::new();
+    let outcome = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("帮我在旧标题末尾加上 AI 追加")],
+        &options,
+        &mut |event| events.push(event),
+        &|| false,
+    )
+    .unwrap();
+
+    assert_eq!(outcome.content, "已经帮你追加了内容。");
+    assert!(outcome.mutated);
+    assert_eq!(outcome.steps, 3);
+    assert_eq!(outcome.usages.len(), 3);
+    assert_eq!(outcome.usages[2].usage.total_tokens, 36);
+
+    // Three HTTP requests: system prompt + history, then tool messages fed back.
+    assert_eq!(transport.requests.len(), 3);
+    let first = &transport.requests[0];
+    assert!(first["messages"][0]["content"].as_str().unwrap().contains("旧标题"));
+    assert!(first["messages"][0]["content"].as_str().unwrap().contains("旧内容"));
+    assert_eq!(first["messages"][1]["role"], "user");
+    assert!(first["tools"].is_array());
+    let second = &transport.requests[1];
+    assert_eq!(second["messages"][2]["role"], "assistant");
+    assert_eq!(second["messages"][2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(second["messages"][3]["role"], "tool");
+    assert_eq!(second["messages"][3]["tool_call_id"], "call_1");
+    assert!(second["messages"][3]["content"].as_str().unwrap().contains("旧标题"));
+    let third = &transport.requests[2];
+    assert_eq!(third["messages"].as_array().unwrap().len(), 6);
+
+    // Events: usage, tool started/finished, streamed text, done.
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Usage { step: 0, .. })));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStarted { name, .. } if name == "search_notes")));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolFinished { name, ok: true, mutated: false, .. } if name == "search_notes")));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolFinished { name, mutated: true, .. } if name == "update_note")));
+    let streamed: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, "已经帮你追加了内容。");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { content } if content == "已经帮你追加了内容。")));
+
+    // The vault actually changed.
+    let body = znotes_core::ai::note_markdown(&conn, existing.node.id).unwrap();
+    assert_eq!(body, "旧内容\n\nAI 追加");
+}
+
+#[test]
+fn agent_retries_without_tools_when_the_model_rejects_function_calling() {
+    let (_dir, _db, conn) = temp_db();
+    let mut transport = MockTransport::new(vec![
+        Err(AiError::Http {
+            status: 400,
+            message: "tools are not supported by this model".into(),
+        }),
+        Ok(final_response("直接回答。", (4, 2))),
+    ]);
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+    let mut events = Vec::new();
+    let outcome = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("你好")],
+        &AgentOptions::default(),
+        &mut |event| events.push(event),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(outcome.content, "直接回答。");
+    assert_eq!(transport.requests.len(), 2);
+    assert!(transport.requests[0].get("tools").is_some());
+    assert!(transport.requests[1].get("tools").is_none());
+    assert!(transport.requests[1]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("不支持工具调用"));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { .. })));
+}
+
+#[test]
+fn agent_requires_configuration_and_respects_cancel_and_step_limit() {
+    let (_dir, _db, conn) = temp_db();
+    let mut transport = MockTransport::new(vec![]);
+    let missing_key = AiConfig::default();
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &missing_key,
+        &[ChatMessage::user("hi")],
+        &AgentOptions::default(),
+        &mut |_| {},
+        &|| false,
+    )
+    .unwrap_err();
+    assert!(matches!(error, AiError::Config(message) if message.contains("API Key")));
+
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("hi")],
+        &AgentOptions::default(),
+        &mut |_| {},
+        &|| true,
+    )
+    .unwrap_err();
+    assert_eq!(error, AiError::Cancelled);
+
+    // A model that keeps asking for tools hits the step limit.
+    let mut looping = MockTransport::new(vec![
+        Ok(tool_response("c1", "list_folders", "{}", (1, 1))),
+        Ok(tool_response("c2", "list_folders", "{}", (1, 1))),
+    ]);
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut looping,
+        &config,
+        &[ChatMessage::user("hi")],
+        &AgentOptions { max_steps: 2, current_note: None },
+        &mut |_| {},
+        &|| false,
+    )
+    .unwrap_err();
+    assert!(matches!(error, AiError::Protocol(message) if message.contains("2")));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Usage accounting                                                            */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn usage_is_recorded_and_aggregated_by_day_and_model() {
+    let (_dir, _db, conn) = temp_db();
+    // Two days: day 0 (two models) and day 2 (one model). Use a fixed "now".
+    let day_ms = 86_400_000i64;
+    let now = 1_760_000_000_000i64; // fixed instant
+    let today = now.div_euclid(day_ms);
+    let today_start = today * day_ms;
+    let records = [
+        UsageRecord {
+            created_at_ms: today_start + 1_000,
+            provider: "deepseek".into(),
+            model: "deepseek-chat".into(),
+            request_kind: "chat".into(),
+            session_id: Some("s1".into()),
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 120,
+        },
+        UsageRecord {
+            created_at_ms: today_start + 2_000,
+            provider: "deepseek".into(),
+            model: "deepseek-chat".into(),
+            request_kind: "chat".into(),
+            session_id: Some("s1".into()),
+            prompt_tokens: 50,
+            completion_tokens: 10,
+            total_tokens: 0, // filled from prompt + completion
+        },
+        UsageRecord {
+            created_at_ms: today_start - 2 * day_ms + 5_000,
+            provider: "custom".into(),
+            model: "gpt-4o".into(),
+            request_kind: "chat".into(),
+            session_id: None,
+            prompt_tokens: 200,
+            completion_tokens: 50,
+            total_tokens: 250,
+        },
+        // Outside a 7-day window but inside 30 days.
+        UsageRecord {
+            created_at_ms: today_start - 20 * day_ms,
+            provider: "deepseek".into(),
+            model: "deepseek-reasoner".into(),
+            request_kind: "chat".into(),
+            session_id: None,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+        },
+    ];
+    for record in &records {
+        record_usage(&conn, record).unwrap();
+    }
+
+    let week = usage_summary(&conn, 7, now).unwrap();
+    assert_eq!(week.days, 7);
+    assert_eq!(week.daily.len(), 7);
+    assert_eq!(week.totals.requests, 3);
+    assert_eq!(week.totals.prompt_tokens, 350);
+    assert_eq!(week.totals.completion_tokens, 80);
+    assert_eq!(week.totals.total_tokens, 430);
+    assert_eq!(week.daily[6].date, znotes_core::ai::usage::date_for_day(today));
+    assert_eq!(week.daily[6].requests, 2);
+    assert_eq!(week.daily[6].total_tokens, 180);
+    assert_eq!(week.daily[4].requests, 1);
+    assert_eq!(week.daily[4].total_tokens, 250);
+    assert_eq!(week.daily[0].requests, 0);
+    assert_eq!(week.by_model.len(), 2);
+    assert_eq!(week.by_model[0].model, "gpt-4o");
+    assert_eq!(week.by_model[0].total_tokens, 250);
+    assert_eq!(week.by_model[1].model, "deepseek-chat");
+    assert_eq!(week.by_model[1].requests, 2);
+    assert_eq!(week.by_model[1].total_tokens, 180);
+
+    let month = usage_summary(&conn, 30, now).unwrap();
+    assert_eq!(month.totals.requests, 4);
+    assert_eq!(month.totals.total_tokens, 445);
+    assert_eq!(month.by_model.len(), 3);
+
+    // Empty database yields a zero-filled range.
+    let (_dir2, _db2, empty) = temp_db();
+    let empty_summary = usage_summary(&empty, 7, now).unwrap();
+    assert_eq!(empty_summary.totals.requests, 0);
+    assert_eq!(empty_summary.daily.len(), 7);
+    assert!(empty_summary.by_model.is_empty());
+}
+
+/* -------------------------------------------------------------------------- */
+/* Preferences                                                                 */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn preferences_round_trip_through_the_vault_file_and_normalise() {
+    let dir = tempdir().unwrap();
+    let missing = load_preferences(dir.path());
+    assert_eq!(missing.editor, EditorPreferences::default());
+    assert_eq!(missing.ai.provider, "deepseek");
+    assert_eq!(missing.theme, None);
+
+    let mut prefs = Preferences {
+        theme: Some("dark".into()),
+        editor: EditorPreferences {
+            autosave_delay_ms: 50, // clamped to 200
+            snapshot_interval_ms: 999_999, // clamped to 60000
+            first_line_indent: true,
+        },
+        ai: AiConfig {
+            api_key: "sk-abc".into(),
+            model: "deepseek-reasoner".into(),
+            temperature: Some(9.0), // clamped to 2.0
+            ..AiConfig::default()
+        },
+        updated_at: "2026-12-20T00:00:00.000Z".into(),
+    };
+    prefs.normalize();
+    assert_eq!(prefs.editor.autosave_delay_ms, 200);
+    assert_eq!(prefs.editor.snapshot_interval_ms, 60_000);
+    assert_eq!(prefs.ai.temperature, Some(2.0));
+    save_preferences(dir.path(), &prefs).unwrap();
+    assert!(znotes_core::ai::preferences_path(dir.path()).exists());
+    let loaded = load_preferences(dir.path());
+    assert_eq!(loaded, prefs);
+    assert_eq!(loaded.ai.api_key, "sk-abc");
+
+    // Corrupt file falls back to defaults instead of failing.
+    std::fs::write(znotes_core::ai::preferences_path(dir.path()), b"{broken").unwrap();
+    assert_eq!(load_preferences(dir.path()).ai.provider, "deepseek");
+}
+
+#[test]
+fn preferences_merge_takes_the_newer_document_and_keeps_the_shared_api_key() {
+    let older = Preferences {
+        theme: Some("light".into()),
+        ai: AiConfig { api_key: "sk-old".into(), ..AiConfig::default() },
+        updated_at: "2026-12-19T00:00:00.000Z".into(),
+        ..Preferences::default()
+    };
+    let newer = Preferences {
+        theme: Some("dark".into()),
+        ai: AiConfig { api_key: String::new(), model: "deepseek-reasoner".into(), ..AiConfig::default() },
+        updated_at: "2026-12-20T00:00:00.000Z".into(),
+        ..Preferences::default()
+    };
+    // Newer local wins but does not erase the older cloud key.
+    let merged = merge_preferences(Some(&older), Some(&newer)).unwrap();
+    assert_eq!(merged.theme.as_deref(), Some("dark"));
+    assert_eq!(merged.ai.model, "deepseek-reasoner");
+    assert_eq!(merged.ai.api_key, "sk-old");
+    assert_eq!(merged.updated_at, "2026-12-20T00:00:00.000Z");
+
+    // Older local loses to newer cloud.
+    let merged = merge_preferences(Some(&newer), Some(&older)).unwrap();
+    assert_eq!(merged.theme.as_deref(), Some("dark"));
+    assert_eq!(merged.ai.model, "deepseek-reasoner");
+
+    // Equal stamps keep cloud (mirrors note merging).
+    let same_a = Preferences { theme: Some("light".into()), updated_at: "2026-12-20T00:00:00.000Z".into(), ..Preferences::default() };
+    let same_b = Preferences { theme: Some("system".into()), updated_at: "2026-12-20T00:00:00.000Z".into(), ..Preferences::default() };
+    let merged = merge_preferences(Some(&same_a), Some(&same_b)).unwrap();
+    assert_eq!(merged.theme.as_deref(), Some("light"));
+
+    assert!(merge_preferences(None, None).is_none());
+    assert_eq!(merge_preferences(None, Some(&older)).unwrap().theme.as_deref(), Some("light"));
+}
+
+#[test]
+fn agent_stops_after_a_response_when_cancelled_mid_turn() {
+    let (_dir, _db, conn) = temp_db();
+    let mut transport = MockTransport::new(vec![Ok(final_response("late", (1, 1)))]);
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+    let calls = std::cell::Cell::new(0);
+    let cancel = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 1
+    };
+    let mut events = Vec::new();
+    let error = znotes_core::ai::run_agent(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("hi")],
+        &AgentOptions::default(),
+        &mut |event| events.push(event),
+        &cancel,
+    )
+    .unwrap_err();
+    assert_eq!(error, AiError::Cancelled);
+    assert!(!events.iter().any(|event| matches!(event, AgentEvent::Done { .. })));
+}

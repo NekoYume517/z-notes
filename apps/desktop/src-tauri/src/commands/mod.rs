@@ -5,6 +5,7 @@
 //! and an optional `detail`. The frontend branches on `code` and never parses
 //! `message`.
 
+pub mod ai;
 pub mod attachments;
 pub mod capture;
 pub mod collab;

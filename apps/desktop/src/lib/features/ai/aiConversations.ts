@@ -1,0 +1,199 @@
+/**
+ * Local persistence for AI assistant conversations (one browser profile /
+ * desktop install). Guarded like the other localStorage stores: corrupt data
+ * falls back to a fresh conversation and storage failures never break the UI.
+ */
+
+import {
+  conversationTitle,
+  createConversation,
+  type AiConversation,
+  type AiMessage,
+  type AiPart,
+} from './aiChatModel';
+
+export const AI_CONVERSATIONS_KEY = 'znotes.ai.conversations.v1';
+export const MAX_CONVERSATIONS = 20;
+export const MAX_MESSAGES_PER_CONVERSATION = 80;
+
+export interface AiConversationState {
+  activeId: string;
+  conversations: AiConversation[];
+}
+
+export interface ConversationStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function defaultStorage(): ConversationStorage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function isPart(value: unknown): value is AiPart {
+  if (!value || typeof value !== 'object') return false;
+  const part = value as Record<string, unknown>;
+  if (part.kind === 'text') return typeof part.text === 'string';
+  if (part.kind === 'tool') {
+    return typeof part.callId === 'string' && typeof part.name === 'string';
+  }
+  return false;
+}
+
+function normalizeMessage(raw: unknown): AiMessage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  if (record.role !== 'user' && record.role !== 'assistant') return null;
+  const id = typeof record.id === 'string' && record.id ? record.id : `msg-restored-${Math.random().toString(36).slice(2, 8)}`;
+  const parts = Array.isArray(record.parts) ? record.parts.filter(isPart) : [];
+  if (record.role === 'assistant') {
+    // A conversation saved mid-stream cannot resume: mark it done/cancelled.
+    const rawStatus = record.status;
+    const status =
+      rawStatus === 'done' || rawStatus === 'error' || rawStatus === 'cancelled'
+        ? rawStatus
+        : 'done';
+    return {
+      id,
+      role: 'assistant',
+      parts: parts.map((part) =>
+        part.kind === 'tool' && part.status === 'running'
+          ? { ...part, status: 'done' as const, summary: part.summary || '已中断' }
+          : part,
+      ),
+      reasoning: typeof record.reasoning === 'string' ? record.reasoning : undefined,
+      status,
+      error: typeof record.error === 'string' ? record.error : undefined,
+      usage:
+        record.usage && typeof record.usage === 'object'
+          ? {
+              promptTokens: Number((record.usage as Record<string, unknown>).promptTokens) || 0,
+              completionTokens: Number((record.usage as Record<string, unknown>).completionTokens) || 0,
+              totalTokens: Number((record.usage as Record<string, unknown>).totalTokens) || 0,
+              model: typeof (record.usage as Record<string, unknown>).model === 'string'
+                ? String((record.usage as Record<string, unknown>).model)
+                : undefined,
+            }
+          : undefined,
+    };
+  }
+  return {
+    id,
+    role: 'user',
+    content: typeof record.content === 'string' ? record.content : '',
+    parts: [],
+  };
+}
+
+function normalizeConversation(raw: unknown): AiConversation | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.id !== 'string' || !record.id) return null;
+  const messages = Array.isArray(record.messages)
+    ? record.messages.map(normalizeMessage).filter((message): message is AiMessage => message !== null)
+    : [];
+  const trimmed = messages.slice(-MAX_MESSAGES_PER_CONVERSATION);
+  const createdAt = typeof record.createdAt === 'number' && Number.isFinite(record.createdAt) ? record.createdAt : Date.now();
+  const updatedAt = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : createdAt;
+  return {
+    id: record.id,
+    title: typeof record.title === 'string' && record.title.trim() ? record.title : conversationTitle(trimmed),
+    createdAt,
+    updatedAt,
+    messages: trimmed,
+  };
+}
+
+/** Load saved conversations; always returns at least one active conversation. */
+export function loadConversations(storage: ConversationStorage | null = defaultStorage()): AiConversationState {
+  let raw: string | null = null;
+  try {
+    raw = storage?.getItem(AI_CONVERSATIONS_KEY) ?? null;
+  } catch {
+    raw = null;
+  }
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        const record = parsed as Record<string, unknown>;
+        const list = Array.isArray(record.conversations)
+          ? record.conversations
+              .map(normalizeConversation)
+              .filter((item): item is AiConversation => item !== null)
+              .slice(0, MAX_CONVERSATIONS)
+          : [];
+        if (list.length > 0) {
+          const activeId =
+            typeof record.activeId === 'string' && list.some((item) => item.id === record.activeId)
+              ? record.activeId
+              : list[0].id;
+          return { activeId, conversations: list };
+        }
+      }
+    } catch {
+      /* corrupt payload: start fresh */
+    }
+  }
+  const fresh = createConversation();
+  return { activeId: fresh.id, conversations: [fresh] };
+}
+
+/** Persist conversations (best effort; silently ignores quota/private mode). */
+export function saveConversations(
+  state: AiConversationState,
+  storage: ConversationStorage | null = defaultStorage(),
+): void {
+  if (!storage) return;
+  try {
+    const conversations = [...state.conversations]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_CONVERSATIONS)
+      .map((conversation) => ({
+        ...conversation,
+        messages: conversation.messages.slice(-MAX_MESSAGES_PER_CONVERSATION),
+      }));
+    storage.setItem(AI_CONVERSATIONS_KEY, JSON.stringify({ activeId: state.activeId, conversations }));
+  } catch {
+    /* storage unavailable or full: the in-memory conversation still works */
+  }
+}
+
+/** Add a fresh conversation and make it active (old ones stay in the list). */
+export function addConversation(
+  state: AiConversationState,
+  now: number = Date.now(),
+): AiConversationState {
+  const fresh = createConversation(now);
+  return {
+    activeId: fresh.id,
+    conversations: [fresh, ...state.conversations].slice(0, MAX_CONVERSATIONS),
+  };
+}
+
+/** Remove a conversation; the active one is replaced when it was removed. */
+export function removeConversation(state: AiConversationState, id: string): AiConversationState {
+  const conversations = state.conversations.filter((conversation) => conversation.id !== id);
+  if (conversations.length === 0) {
+    const fresh = createConversation();
+    return { activeId: fresh.id, conversations: [fresh] };
+  }
+  const activeId = state.activeId === id ? conversations[0].id : state.activeId;
+  return { activeId, conversations };
+}
+
+/** Replace one conversation (matched by id) keeping the active selection. */
+export function replaceConversation(
+  state: AiConversationState,
+  conversation: AiConversation,
+): AiConversationState {
+  return {
+    ...state,
+    conversations: state.conversations.map((item) => (item.id === conversation.id ? conversation : item)),
+  };
+}
