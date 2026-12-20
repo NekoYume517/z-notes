@@ -48,7 +48,7 @@ use znotes_core::write_atomic;
 
 use super::devices::{
     self, endpoint_of, http_error, http_request, network_failure, parse_json, ready_account_for,
-    LocalAccount, HttpResponse,
+    ready_account_for_refreshed, LocalAccount, HttpResponse,
 };
 use super::{AppError, ErrorCode};
 use crate::state::{AppState, VaultPaths};
@@ -69,6 +69,10 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 /// Maximum reconnect backoff.
 const WS_MAX_BACKOFF_SECS: u64 = 15;
+/// How long a connection must have stayed up before the reconnect backoff
+/// starts over. A connection revoked right after opening keeps doubling the
+/// backoff, so a server that rejects every fresh token cannot be hammered.
+const LIVE_HEALTHY_CONNECTION_SECS: u64 = 5;
 /// How often the worker compares the local fingerprint with the synced one.
 const PUSH_POLL_INTERVAL_MS: u64 = 2000;
 /// How long a `save` may wait for `ack` / `conflict` before reconnecting.
@@ -2125,6 +2129,9 @@ struct VaultLiveRuntime {
     /// channel: `(note_uid, markdown)`. A newer edit for the same note simply
     /// replaces the older one (full-text frames are idempotent).
     pending_note: Option<(String, String)>,
+    /// When the connection last entered the "connected" phase. The worker loop
+    /// uses it to reset its reconnect backoff after a healthy session.
+    connected_since: Option<Instant>,
 }
 
 fn live_runtime() -> &'static Mutex<VaultLiveRuntime> {
@@ -2172,6 +2179,9 @@ fn set_live_phase(
     // `std::sync::Mutex`, so no caller may hold it while calling this.
     let status = {
         let mut rt = lock_live();
+        if phase == "connected" && !rt.connected {
+            rt.connected_since = Some(Instant::now());
+        }
         rt.phase = phase.to_string();
         rt.connected = connected;
         rt.last_error = last_error;
@@ -2427,7 +2437,22 @@ fn changed_uids(before: &VaultSnapshotDto, after: &VaultSnapshotDto) -> (Vec<Str
 /// Resolve a fresh bearer token for the live worker (rotating the refresh token
 /// when the access token is near expiry).
 fn live_bearer(vault: &VaultPaths, server_override: Option<&str>) -> Result<(String, String, String), AppError> {
-    let (account, endpoint, bearer) = ready_account_for(vault, server_override, "同步笔记")?;
+    live_bearer_with(vault, server_override, false)
+}
+
+/// [`live_bearer`] with an option to force a refresh-token rotation even when
+/// the cached access token has not reached its local expiry yet (used after the
+/// server rejected the token as expired — the server's view wins).
+fn live_bearer_with(
+    vault: &VaultPaths,
+    server_override: Option<&str>,
+    force_refresh: bool,
+) -> Result<(String, String, String), AppError> {
+    let (account, endpoint, bearer) = if force_refresh {
+        ready_account_for_refreshed(vault, server_override, "同步笔记")?
+    } else {
+        ready_account_for(vault, server_override, "同步笔记")?
+    };
     let user_id = account
         .tokens
         .as_ref()
@@ -2435,6 +2460,29 @@ fn live_bearer(vault: &VaultPaths, server_override: Option<&str>) -> Result<(Str
         .unwrap_or_default();
     let display = format!("{}://{}", endpoint.scheme.as_str(), endpoint.authority());
     Ok((bearer, user_id, display))
+}
+
+/// Whether the local account still holds a usable session after a `live_bearer`
+/// failure. Signed out means the refresh token was definitively rejected (the
+/// session was cleared), so retrying cannot recover and the worker must stop;
+/// still signed in means a transient failure (network / 5xx / rate limit) worth
+/// retrying with the loop's backoff.
+fn live_account_signed_in(vault: &VaultPaths) -> bool {
+    LocalAccount::load(vault).signed_in()
+}
+
+/// Take the verdict "the last connection stayed up long enough to count as
+/// healthy" and clear it for the next attempt. A healthy session lets the
+/// worker loop reset its reconnect backoff; a connection that was revoked or
+/// dropped right after opening keeps doubling it, so a server that rejects
+/// every fresh token cannot be hammered.
+fn take_live_connection_healthy() -> bool {
+    let mut rt = lock_live();
+    let healthy = rt.connected_since.map_or(false, |since| {
+        since.elapsed() >= Duration::from_secs(LIVE_HEALTHY_CONNECTION_SECS)
+    });
+    rt.connected_since = None;
+    healthy
 }
 
 fn ws_url(endpoint: &ServerEndpoint, bearer: &str) -> String {
@@ -2614,7 +2662,10 @@ fn live_session(
         Ok(value) => value,
         Err(error) => {
             set_live_phase(Some(app), "error", false, Some(error.message));
-            return true;
+            // A signed-out account means the refresh was definitively rejected
+            // (the session was cleared): stop and keep the error visible.
+            // Still signed in means a transient failure worth retrying.
+            return live_account_signed_in(vault);
         }
     };
     let Ok((endpoint, _)) = endpoint_of(&display) else {
@@ -3215,14 +3266,35 @@ fn live_session(
                         let code = message.get("code").and_then(|v| v.as_str()).unwrap_or("");
                         if code == "session_revoked" {
                             ws_close(rt, stream);
-                            set_live_phase(
-                                Some(app),
-                                "error",
-                                false,
-                                Some("登录状态已失效，请重新登录".to_string()),
-                            );
-                            // No reconnect loop until the user signs in again.
-                            return false;
+                            if let Some(flight) = in_flight_note.take() {
+                                restore_in_flight_note(Some(flight));
+                            }
+                            // The access token lapsed (or the session was
+                            // revoked). Mirror the web client: try one forced
+                            // refresh-token rotation; on success reconnect with
+                            // the fresh access token. Only a definitively
+                            // rejected refresh (which clears the local session)
+                            // stops the worker — a transient failure keeps
+                            // retrying with the loop's backoff.
+                            match live_bearer_with(vault, server_override, true) {
+                                Ok(_) => {
+                                    set_live_phase(Some(app), "connecting", false, None);
+                                    return true;
+                                }
+                                Err(error) => {
+                                    if !live_account_signed_in(vault) {
+                                        set_live_phase(
+                                            Some(app),
+                                            "error",
+                                            false,
+                                            Some("登录状态已失效，请重新登录".to_string()),
+                                        );
+                                        return false;
+                                    }
+                                    set_live_phase(Some(app), "error", false, Some(error.message));
+                                    return true;
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -3410,6 +3482,10 @@ fn live_worker_loop(
         }
     };
     let mut backoff_secs: u64 = 1;
+    {
+        let mut rt = lock_live();
+        rt.connected_since = None;
+    }
     while !stop.load(Ordering::Relaxed) {
         let reconnect = live_session(
             &app,
@@ -3425,10 +3501,21 @@ fn live_worker_loop(
         if !reconnect {
             break;
         }
+        // A connection that stayed up for a while resets the reconnect
+        // backoff; a connection revoked right after opening keeps doubling it.
+        if take_live_connection_healthy() {
+            backoff_secs = 1;
+        }
         sleep_interruptible(&stop, backoff_secs * 1000);
         backoff_secs = (backoff_secs * 2).min(WS_MAX_BACKOFF_SECS);
     }
-    set_live_phase(Some(&app), "offline", false, None);
+    // Only an explicit stop returns the channel to "offline". A fatal auth
+    // failure already set its own "error" phase with a message the user must
+    // still see; overwriting it with "offline" hid the reason and left the
+    // settings row silently disconnected.
+    if stop.load(Ordering::Relaxed) {
+        set_live_phase(Some(&app), "offline", false, None);
+    }
     done.store(true, Ordering::Relaxed);
 }
 
@@ -5278,5 +5365,131 @@ mod tests {
         // Never moves backwards.
         advance_live_record_version(&db, &identity, 9);
         assert_eq!(read_record(&db).last_version, Some(12));
+    }
+
+    fn vault_paths_for(vault: &TempVault) -> VaultPaths {
+        VaultPaths {
+            vault_path: vault.root.clone(),
+            db_path: vault.db_path.clone(),
+            notes_dir: "notes".to_string(),
+            capture_dir: "inbox".to_string(),
+        }
+    }
+
+    fn session(
+        access: &str,
+        refresh: &str,
+        access_expires: i64,
+        refresh_expires: i64,
+    ) -> znotes_core::auth::SessionTokens {
+        znotes_core::auth::SessionTokens {
+            user_id: "user-1".to_string(),
+            device_id: "device-a".to_string(),
+            access_token: access.to_string(),
+            refresh_token: refresh.to_string(),
+            access_expires_at: access_expires,
+            refresh_expires_at: refresh_expires,
+        }
+    }
+
+    fn store_session(vault: &TempVault, tokens: &znotes_core::auth::SessionTokens) {
+        let store = znotes_core::auth::AuthStore::at_path(
+            vault.root.join(".znotes").join(znotes_core::auth::AUTH_FILE),
+        );
+        store.save(tokens).expect("save session");
+    }
+
+    fn write_account_profile(vault: &TempVault, server_url: &str) {
+        let profile = devices::ProfileFile {
+            version: 1,
+            device_id: "device-a".to_string(),
+            server_url: Some(server_url.to_string()),
+            email: Some("alice@example.com".to_string()),
+        };
+        std::fs::write(
+            vault.root.join(".znotes").join("account.json"),
+            serde_json::to_vec(&profile).expect("profile json"),
+        )
+        .expect("write profile");
+    }
+
+    #[test]
+    fn live_auth_failure_is_fatal_only_when_the_local_session_is_gone() {
+        let vault = TempVault::new("live-auth-fatal");
+        let paths = vault_paths_for(&vault);
+        // No cached session at all: signed out → fatal (stop the worker).
+        assert!(!live_account_signed_in(&paths));
+        // A cached session with a live refresh token is transient (retry).
+        let now = now_unix();
+        store_session(&vault, &session("za1.access", "zr1.refresh", now + 600, now + 86_400));
+        assert!(live_account_signed_in(&paths));
+        // An expired refresh token is not a usable session: fatal.
+        store_session(&vault, &session("za1.access", "zr1.refresh", now - 10, now - 1));
+        assert!(!live_account_signed_in(&paths));
+    }
+
+    #[test]
+    fn forced_refresh_rotates_tokens_even_when_the_access_token_looks_valid() {
+        let vault = TempVault::new("forced-refresh");
+        let now = now_unix();
+        // Locally the access token still has 10 minutes left (clock skew vs a
+        // server that just answered `session_revoked`).
+        store_session(&vault, &session("za1.old-access", "zr1.old-refresh", now + 600, now + 86_400));
+        let paths = vault_paths_for(&vault);
+        let (port, handle) = spawn_stub(vec![(
+            200,
+            serde_json::json!({
+                "access_token": "za1.new-access",
+                "refresh_token": "zr1.new-refresh",
+                "expires_in": 900,
+                "user_id": "user-1",
+                "device_id": "device-a",
+            }),
+        )]);
+        let server = format!("ws://127.0.0.1:{port}");
+        write_account_profile(&vault, &server);
+
+        // The normal path trusts the cached token and makes no HTTP request.
+        let (_, _, cached) = ready_account_for(&paths, Some(&server), "同步笔记").expect("cached bearer");
+        assert_eq!(cached, "za1.old-access");
+
+        // The forced path (used after the server rejected the token) rotates
+        // the refresh token and returns the fresh access token.
+        let (_, _, fresh) = ready_account_for_refreshed(&paths, Some(&server), "同步笔记")
+            .expect("refreshed bearer");
+        assert_eq!(fresh, "za1.new-access");
+        assert!(live_account_signed_in(&paths));
+        let saved = znotes_core::auth::AuthStore::at_path(
+            vault.root.join(".znotes").join(znotes_core::auth::AUTH_FILE),
+        )
+        .load()
+        .expect("load auth")
+        .expect("session saved");
+        assert_eq!(saved.refresh_token, "zr1.new-refresh");
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("POST /api/auth/refresh HTTP/1.1"));
+    }
+
+    #[test]
+    fn forced_refresh_rejection_clears_the_session_and_marks_auth_fatal() {
+        let vault = TempVault::new("forced-refresh-rejected");
+        let now = now_unix();
+        store_session(&vault, &session("za1.old-access", "zr1.old-refresh", now + 600, now + 86_400));
+        let paths = vault_paths_for(&vault);
+        let (port, handle) =
+            spawn_stub(vec![(401, serde_json::json!({ "error": "invalid_credentials" }))]);
+        let server = format!("ws://127.0.0.1:{port}");
+        write_account_profile(&vault, &server);
+        let error = match ready_account_for_refreshed(&paths, Some(&server), "同步笔记") {
+            Ok(_) => panic!("a 401 refresh must fail"),
+            Err(error) => error,
+        };
+        assert!(devices::auth_rejected(&error));
+        // The definitively rejected refresh clears the cached session, so the
+        // live worker treats the failure as fatal instead of retrying forever.
+        assert!(!live_account_signed_in(&paths));
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 1);
     }
 }

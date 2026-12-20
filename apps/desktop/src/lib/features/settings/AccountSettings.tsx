@@ -54,6 +54,8 @@ export default function AccountSettings({
   const generation = useRef(0);
   /** True while the login flow is comparing/syncing, so the background status refresh does not race it. */
   const firstSyncActive = useRef(false);
+  /** Last time the poll asked the backend to restart a dead live worker (throttle). */
+  const liveKick = useRef(0);
   const deviceState = deviceListState({ account, devices, loading, error: deviceError });
 
   async function refresh(current: Account, id: number) {
@@ -215,7 +217,12 @@ export default function AccountSettings({
       ) {
         return previous;
       }
-      if (previous && previous.phase === next.phase && previous.connected === next.connected) {
+      if (
+        previous &&
+        previous.phase === next.phase &&
+        previous.connected === next.connected &&
+        previous.last_error === next.last_error
+      ) {
         return previous;
       }
       return next;
@@ -241,12 +248,31 @@ export default function AccountSettings({
     const poll = window.setInterval(() => {
       if (disposed) return;
       void vaultApi.liveStatus().then(status => {
-        if (!disposed) applyLive(status);
+        if (disposed) return;
+        applyLive(status);
+        // Self-heal a dead worker: a signed-in, already-synced account whose
+        // live channel sits at `offline` (the worker exited or never started)
+        // asks the backend to start it again, throttled so it cannot fight the
+        // login / first-sync flow.
+        const serverUrl = account?.server_url;
+        const synced = !!syncState && (syncState.initialized || syncState.already_synced);
+        if (
+          status?.phase === 'offline' &&
+          serverUrl &&
+          synced &&
+          !firstSyncActive.current &&
+          !busy &&
+          !dialogOpen &&
+          Date.now() - liveKick.current >= 10_000
+        ) {
+          liveKick.current = Date.now();
+          void startLive(serverUrl);
+        }
       }).catch(() => { /* no backend outside a Tauri webview */ });
     }, 1500);
     return () => { disposed = true; window.clearInterval(poll); stop?.(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [account?.signed_in, vaultApi]);
+  }, [account?.signed_in, account?.server_url, syncState, busy, dialogOpen, vaultApi]);
 
   async function changeSession(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
@@ -363,6 +389,9 @@ export default function AccountSettings({
             同步设置…
           </button>
         </div>
+        {live?.last_error && (
+          <small role="status" className="settings-live-error" data-testid="vault-live-error">{live.last_error}</small>
+        )}
         <button className="settings-danger" disabled={busy || firstSyncBusy !== ''} onClick={() => void changeSession()}>退出登录</button>
       </> : <>
         <small>尚未登录。登录后可同步笔记和管理设备。</small>

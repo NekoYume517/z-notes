@@ -154,6 +154,10 @@ function buttonByText(target: HTMLElement, text: string): HTMLButtonElement {
   return found;
 }
 
+function targetStart(vault: VaultSyncApi): ReturnType<typeof vi.fn> {
+  return (vault as unknown as { start: ReturnType<typeof vi.fn> }).start;
+}
+
 async function submitLogin(target: HTMLElement): Promise<void> {
   await vi.waitFor(() => expect(target.querySelector('input[type="email"]')).not.toBeNull());
   flushSync(() => {
@@ -317,6 +321,74 @@ describe('AccountSettings first-login vault sync', () => {
     // Whole-vault status row and the dialog button remain.
     expect(accountSection.querySelector('[data-testid="vault-live-status"]')?.textContent).toContain('实时同步：已连接');
     expect(accountSection.textContent).toContain('同步设置…');
+  });
+
+  it('shows the live channel last_error beneath the status row', async () => {
+    const settings = fakeSettingsApi(true);
+    const status = syncState({
+      initialized: true,
+      already_synced: true,
+      last_synced_at: 1_700_000_000,
+      cloud_exists: true,
+      cloud_version: 4,
+      local_is_pristine: false,
+      recommendation: 'choose',
+      live_phase: 'error',
+      live_connected: false,
+    });
+    const vault = fakeVaultApi({ status: vi.fn().mockResolvedValue(status) });
+    const { target } = mount(settings, vault, {
+      liveStatus: live({ phase: 'error', connected: false, last_error: '登录状态已失效，请重新登录' }),
+    });
+    await vi.waitFor(() =>
+      expect(target.querySelector('[data-testid="vault-live-status"]')?.textContent).toContain('实时同步：连接出错'),
+    );
+    const error = target.querySelector('[data-testid="vault-live-error"]');
+    expect(error?.textContent).toBe('登录状态已失效，请重新登录');
+    expect(error?.getAttribute('role')).toBe('status');
+    // Connected channels have no error line.
+    const healthy = mount(settings, vault, { liveStatus: live({ phase: 'connected', connected: true, last_error: null }) });
+    await vi.waitFor(() =>
+      expect(healthy.target.querySelector('[data-testid="vault-live-status"]')?.textContent).toContain('实时同步：已连接'),
+    );
+    expect(healthy.target.querySelector('[data-testid="vault-live-error"]')).toBeNull();
+  });
+
+  it('restarts a dead live worker when the channel stays offline, throttled', async () => {
+    const settings = fakeSettingsApi(true);
+    const status = syncState({
+      initialized: true,
+      already_synced: true,
+      last_synced_at: 1_700_000_000,
+      cloud_exists: true,
+      cloud_version: 4,
+      local_is_pristine: false,
+      recommendation: 'choose',
+      live_phase: 'offline',
+      live_connected: false,
+    });
+    const vault = fakeVaultApi({
+      status: vi.fn().mockResolvedValue(status),
+      liveStatus: vi.fn().mockResolvedValue(live({ phase: 'offline', connected: false, server_url: 'ws://127.0.0.1:8787' })),
+      start: vi.fn().mockResolvedValue(live({ phase: 'connecting', connected: false, server_url: 'ws://127.0.0.1:8787' })),
+    });
+    mount(settings, vault);
+    await vi.waitFor(() => expect(targetStart(vault)).toHaveBeenCalledWith('ws://127.0.0.1:8787'), { timeout: 4000 });
+    // The next poll must not kick again inside the throttle window.
+    await new Promise((resolve) => setTimeout(resolve, 1700));
+    expect(targetStart(vault)).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restart the live worker before the first sync completed', async () => {
+    const settings = fakeSettingsApi(true);
+    const vault = fakeVaultApi({
+      status: vi.fn().mockResolvedValue(syncState({ live_phase: 'offline', live_connected: false })),
+      liveStatus: vi.fn().mockResolvedValue(live({ phase: 'offline', connected: false })),
+    });
+    mount(settings, vault);
+    await vi.waitFor(() => expect(vault.status).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 1700));
+    expect(vault.start).not.toHaveBeenCalled();
   });
 
   it('keeps the legacy 高级连接 panel for the signed-out account', async () => {

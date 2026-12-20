@@ -556,6 +556,27 @@ pub(crate) fn refreshed_tokens(
     endpoint: &ServerEndpoint,
     now: i64,
 ) -> Result<znotes_core::auth::SessionTokens, AppError> {
+    refreshed_tokens_with(account, endpoint, now, false)
+}
+
+/// [`refreshed_tokens`] that always rotates the refresh token, even when the
+/// locally cached access token still looks valid. Used after the server has
+/// already rejected the access token: the server's view wins over the local
+/// expiry (clock skew must not hand the same rejected token back forever).
+pub(crate) fn refreshed_tokens_forced(
+    account: &mut LocalAccount,
+    endpoint: &ServerEndpoint,
+    now: i64,
+) -> Result<znotes_core::auth::SessionTokens, AppError> {
+    refreshed_tokens_with(account, endpoint, now, true)
+}
+
+fn refreshed_tokens_with(
+    account: &mut LocalAccount,
+    endpoint: &ServerEndpoint,
+    now: i64,
+    force: bool,
+) -> Result<znotes_core::auth::SessionTokens, AppError> {
     // Rotating a refresh token is single-use: the server revokes every device
     // session if the same refresh token is presented twice. Serialise the whole
     // "load, decide, rotate, persist" sequence with the collaboration path and
@@ -578,7 +599,7 @@ pub(crate) fn refreshed_tokens(
             "登录已过期，请重新登录",
         ));
     }
-    if !tokens.access_expired(now + REFRESH_LEEWAY_SECS) {
+    if !force && !tokens.access_expired(now + REFRESH_LEEWAY_SECS) {
         return Ok(tokens);
     }
     let response = http_request(
@@ -797,6 +818,25 @@ pub(crate) fn ready_account_for(
     server_override: Option<&str>,
     what: &str,
 ) -> Result<(LocalAccount, ServerEndpoint, String), AppError> {
+    ready_account_with(vault, server_override, what, false)
+}
+
+/// [`ready_account_for`] that forces a refresh-token rotation even when the
+/// cached access token has not reached its local expiry yet.
+pub(crate) fn ready_account_for_refreshed(
+    vault: &VaultPaths,
+    server_override: Option<&str>,
+    what: &str,
+) -> Result<(LocalAccount, ServerEndpoint, String), AppError> {
+    ready_account_with(vault, server_override, what, true)
+}
+
+fn ready_account_with(
+    vault: &VaultPaths,
+    server_override: Option<&str>,
+    what: &str,
+    force_refresh: bool,
+) -> Result<(LocalAccount, ServerEndpoint, String), AppError> {
     let mut account = LocalAccount::load(vault);
     if !account.signed_in() {
         return Err(AppError::new(
@@ -818,7 +858,11 @@ pub(crate) fn ready_account_for(
     let (endpoint, _) = endpoint_of(&server)?;
     ensure_plain_transport(&endpoint)?;
     let now = now_unix();
-    let tokens = refreshed_tokens(&mut account, &endpoint, now)?;
+    let tokens = if force_refresh {
+        refreshed_tokens_forced(&mut account, &endpoint, now)?
+    } else {
+        refreshed_tokens(&mut account, &endpoint, now)?
+    };
     Ok((account, endpoint, tokens.access_token))
 }
 

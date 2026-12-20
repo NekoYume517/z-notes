@@ -643,6 +643,40 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 - **真机验证**（隔离全新库，端口 28790，桌面 + 无头 Edge 登录 alice@example.com）：**7/7 通过**——已登录设置页不含「重试同步 / 无法连接服务器；改动会保存在本地 / 高级连接」，仍显示「实时同步」「同步设置」；桌面编辑器 `…` 菜单「分享…」不再禁用（title「分享这篇笔记」）；点开分享面板无 blocked 提示，点「生成链接」得到 `http://127.0.0.1:28790/share?token=zs1.…` 有效链接；网页登录端工作区「分享…」同样可用并打开分享面板；把生成的链接用无头 Edge 打开，分享页显示「已连接 · 只读查看」并正常渲染笔记正文（使用教程（随便改））。
 - **交付构建**：`D:\code\z-notes\target\release\znotes-desktop.exe` **8,432,640 字节（2026-12-20 03:51 构建）**；网页构建 03:47（`index-BDfdCf-m.js`）；debug server 03:05（未变）；用户 8787 服务器保持运行并已提供新网页文件，桌面端已用新 exe 重启。
 
+## 1.49 实时同步令牌到期自动续期与错误提示（2026-12-20）
+
+修复一个真实问题：桌面端挂过夜后设置页只显示沉默的「实时同步：未连接」，分享菜单被置灰提示「同步服务器当前离线，恢复连接后再分享。」。
+
+### 根因
+
+- 服务端 `/api/web/vault` 的 15 分钟访问令牌到期后（`apps/server/src/vault.rs` 的 `policy_check` 每 250ms 检查 `token_still_active`）会发送 `{"type":"error","code":"session_revoked"}` 并关闭连接——与真正被撤销 / 踢设备使用同一 code。网页端 `vault.ts` 的 `handleSessionRevoked` 已会先刷新令牌一次再重连；桌面端 Rust 实时通道 `apps/desktop/src-tauri/src/commands/vault_sync.rs` 的 `live_session` 收到 `session_revoked` 直接置 `error` 后返回 false，`live_worker_loop` 退出又把状态覆写为 `offline`，后台线程彻底停止，重启前不再恢复。
+
+### 桌面端 Rust（`apps/desktop/src-tauri/src/commands/vault_sync.rs`、`devices.rs`）
+
+- **`session_revoked` 处理**：收到时关闭连接，调用 `live_bearer_with(..., true)` 强制刷新令牌（即使本机缓存的访问令牌看似未过期，以服务器判定为准，避免时钟偏差）：
+  - 刷新成功 → 置 `connecting` 并自动重连；
+  - 刷新被服务器明确拒绝（本地会话已被清除、`live_account_signed_in` 为 false）→ 置 `error`「登录状态已失效，请重新登录」并停止后台线程；
+  - 网络 / 5xx 等临时失败 → 保留有意义的错误信息并按退避重试。
+- 连接开始获取令牌失败也采用同样的「已退出 = 致命停止 / 仍有登录 = 重试」判断。
+- **`live_worker_loop`** 只在主动停止（`stop` 标志）时把状态写成 `offline`；致命登录失效留下的 `error` + `last_error` 不再被覆盖。连接正常维持 ≥5 秒后重连退避重置为 1 秒（`LIVE_HEALTHY_CONNECTION_SECS = 5`），连续被拒不会高频空转。
+- **`devices.rs`**：`refreshed_tokens_forced` / `ready_account_for_refreshed` 强制刷新入口（与普通刷新共用同一个防并发轮换闸门 `lock_refresh_gate`，支持强制 `force: true`）。
+- **Rust 单测 +3**：`live_auth_failure_is_fatal_only_when_the_local_session_is_gone`、`forced_refresh_rotates_tokens_even_when_the_access_token_looks_valid`、`forced_refresh_rejection_clears_the_session_and_marks_auth_fatal`。
+
+### 设置页（`apps/desktop/src/lib/features/settings/AccountSettings.tsx` + `SettingsPage.css`）
+
+- 实时同步状态行下方在有 `live.last_error` 时显示红色说明（`.settings-live-error`、`data-testid="vault-live-error"`、`role="status"`），连接正常时不显示；`applyLive` 去重比较加入 `last_error` 变化。
+- 轮询（每 1.5 秒）发现已登录、已完成首次同步的账号停在 `offline` 时自动请求后端重起（10 秒节流；首次同步进行中 / 登录退出忙碌 / 弹窗打开时跳过），形成自愈兜底。
+- **设置页 DOM 用例 +3**：错误原因显示 / 正常隐藏、离线自愈节流只启动一次、未完成首次同步不触发。
+
+### 测试计数与交付
+
+- 前端全量 **231 个测试文件 / 3326 个用例**通过，`tsc --noEmit` 通过；桌面 Rust `cargo test -p znotes-desktop --lib` **106 通过（2 ignored）**；网页端首屏构建 85.63KB gzip（`index-D6ThN31m.js`，未变）；服务端 / 核心未改。
+- exe：`D:\code\z-notes\target\release\znotes-desktop.exe` **8,434,176 字节（2026-12-20 13:11 构建）**。
+
+### 真实应用验证摘要（详见 `docs/DESIGN.md` 验收记录）
+
+隔离全新笔记库、独立端口 28791、全新 debug server + 新 exe（8,434,176 字节，2026-12-20 13:11 构建）、1200×800、WebView2 CDP 真实登录：登录后「实时同步：已连接」、2 篇笔记 1 个文件夹；连续两轮把隔离服务器数据库里所有 access token 的 `expires_at` 改为 1 模拟 15 分钟到期——每轮后端自动刷新并重连，界面保持 / 恢复「实时同步：已连接」、无错误行，数据库 access token 总数 1→2→3、refresh token `used=1` 数 0→1→2；随后把隔离库 sessions/tokens 全部置 `revoked=1` 模拟真的失效——129ms 内显示「实时同步：连接出错」+ 红色「登录状态已失效，请重新登录」，5 秒内 token 总数不变（无空转重试）。验证后清理隔离环境并用新 exe 正常重启了用户桌面端（用户服务器 8787 仍运行，新进程已与 8787 建立连接）。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**
