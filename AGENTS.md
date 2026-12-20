@@ -747,6 +747,40 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 
 隔离全新库、隔离端口 28793、新 debug server 与 2026-12-20 14:26 构建的 exe（8,486,400 字节）、1200×800；桌面端 A 通过浏览器设备授权登录并打开「欢迎使用 Z-Notes」，网页端无头 Edge 登录同账号打开浏览页实测：① 树状模式（默认展开）：「欢迎使用 Z-Notes」行出现 `.row-presence` 框与小点，颜色 `#0091ff`，小点 computed opacity 0.75、框 opacity 0.75；悬停小点展开卡片 `role=dialog` 文本「正在查看这个笔记的人： | pres-test@example.com | DESKTOP-ALICE · Z-Notes · Windows」。② 折叠「默认」文件夹：标记聚合到「默认」文件夹行（`data-presence-aggregated=true`），标题 `aria-label` 为「正在查看这个笔记的人：pres-test@example.com（DESKTOP-ALICE · Z-Notes · Windows）」；再展开：捕获 WAAPI 动画 `row-presence` 220ms `cubic-bezier(0.16, 1, 0.3, 1)`，标记回到「欢迎使用 Z-Notes」笔记行。③ 切换到文件夹（文件管理）形式：根目录「默认」文件夹行聚合标记（aggregated=true）；点击进入「默认」后包裹层动画记录 `row-presence` 220ms 同曲线 `translate(0px, 46px) → translate(0px, 0px)`，标记平滑落到「欢迎使用 Z-Notes」笔记行（aggregated=false）；面包屑「主目录 / 默认」。
 
+## 1.52 未登录临时单篇分享（方案 1）（2026-12-20）
+
+未登录用户（或选择离线使用的本机）可以把当前这一篇笔记的正文临时分享成一条只分享这一篇的链接：在应用内创建、复制、撤销，对方打开链接即可查看或协同编辑；不进入任何账号的笔记库，不涉及整库同步。已登录账号的分享面板保持原样。
+
+### 服务端（`apps/server/src/temp_share.rs`、`store.rs` 迁移 8、`lib.rs`）
+
+- `POST /api/temp-shares`（无需账号，按 IP 30 次/小时限流）：请求 `{markdown, title, permission: 'read'|'write', expires_in_secs?}` → `{doc_id: 'temp-<hex>', share_id, token: 'zs1.…', owner_token: 'zt1.…', permission, title, created_at, expires_at}`（有效期默认 / 最大 7 天）。
+- `GET` / `PUT` / `DELETE /api/temp-shares/{doc_id}`（Bearer `owner_token`，服务端只存其 SHA-256）；`PUT` 带 `base_markdown` 不一致返回 409 conflict + 服务器当前正文。
+- 分享链接沿用 `/share?token=zs1.…`、`/api/web/share`、`/api/web/share/update`、`/api/web/sync`；临时文档不进任何账号快照 / `note-<id>` 投影、账号按 id 不可访问、管理员分享列表隐藏。
+- 迁移 8（schema 7→8）新表 `temp_shares`；每秒清理过期 + 访问时即时清理；撤销 / 过期立即删除临时文档、分享行、owner 记录、评论与内存副本并关闭在线会话；分享页对失效 / 过期链接显示「分享链接无效 / 已经失效」或「分享链接已过期」。
+
+### 桌面端 Rust 与共享前端
+
+- `commands/temp_share.rs` 新命令 `temp_share_list / save / remove / prune_expired`，映射存 `<vault>/.znotes/temp-shares.json`（撤销 / 过期清空即删文件）；`bindings` 重新生成。
+- `features/share/tempShare.ts`（HTTP 客户端 / 错误文案）、`tempShareSync.ts`（双向同步：本地编辑 250ms 防抖推送、2 秒轮询拉取 + `mergeNoteText` 三方合并、409 再合并重试、离线 / 失效处理、启动 / 打开笔记即时同步）。
+- `SharePanel.tsx` 未登录临时分享面板：服务器地址可改、权限「只读 / 可编辑」、有效期「1 小时 / 24 小时 / 7 天」、「生成临时链接 / 复制链接 / 撤销分享（确认）/ 过期清理」，并提示只同步正文、图片附件不会上传；已登录账号面板保持原样。
+- `sessionGuards.ts` `tempShareEntryAvailability`；`WorkspaceEditorPane.tsx` / `AppShell.tsx`（未登录 / 离线分享入口、创建 / 持久化 / 撤销、删除笔记时撤销）；网页分享页错误 / 过期文案更新。
+
+### 测试计数与交付
+
+- 服务端 `cargo test -p znotes-server` **167 项通过**（新增 `temp_share` 8 例），clippy 通过；桌面 Rust `cargo test -p znotes-desktop --lib` **114 通过（2 ignored）**；桌面前端全量 **242 个测试文件 / 3419 个用例**通过，`tsc --noEmit` 通过（新增 `tempShare.test.ts`、`tempShareSync.test.ts`、`tempSharePanel.dom.test.ts`，更新 `ShareEditorPage.dom.test.ts` / `shell.dom.test.ts`）；网页端 **10 文件 / 91 用例**通过，首屏 JS **86.56KB gzip**（`index-CyQCdjo9.js`）。
+- exe：`D:\code\z-notes\target\release\znotes-desktop.exe` **8,519,680 字节（2026-12-20 14:59 构建）**；debug server 重建 15:0x；用户开发库已备份 `znotes-v091-before-tempshare.sqlite` 后迁移到 schema 8，8787 服务器已重启。
+
+### 已知限制
+
+- 临时分享只同步正文，图片 / 附件不会上传。
+- 每篇笔记同时只有一个活动临时分享；撤销后链接立即失效。
+- 同步为 250ms 防抖推送 + 2 秒轮询 + 打开 / 启动即时同步，不是逐字符 WS 实时。
+- 重启后首次同步以本地当前内容为合并基线。
+
+### 真实应用验证摘要（详见 `docs/DESIGN.md` 验收记录）
+
+隔离全新库、隔离端口 28794、新 debug server 与新 exe、1200×800、CDP 真实点击：新用户登录门点「不连接服务器，离线使用」进入工作区；打开「欢迎使用 Z-Notes」→ `…` 菜单 →「分享…」出现未登录临时分享面板（标题「分享『欢迎使用 Z-Notes』」、说明只上传这一篇、分享服务器 / 只读·可编辑 / 有效期 1 小时·24 小时·7 天）；填 `ws://127.0.0.1:28794` 点「生成临时链接」得到链接 `http://127.0.0.1:28794/share?token=zs1.…`，面板显示「只读 · 1 天后过期 · http://127.0.0.1:28794」「复制链接 / 撤销分享」；请求 `/api/web/share?token=…` 返回 200，含 `doc_id temp-…`、permission read 与「欢迎使用 Z-Notes」正文；点「撤销分享」→「确认撤销」后 `/api/web/share` 返回 401 `invalid_token` 分享链接无效，隔离服务器 `temp_shares` 表 0 行，本地 `.znotes/temp-shares.json` 已删除。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**
