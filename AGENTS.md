@@ -781,6 +781,41 @@ $$`、单行 `$$…$$`、货币/转义/代码内不解析、callout/details 内�
 
 隔离全新库、隔离端口 28794、新 debug server 与新 exe、1200×800、CDP 真实点击：新用户登录门点「不连接服务器，离线使用」进入工作区；打开「欢迎使用 Z-Notes」→ `…` 菜单 →「分享…」出现未登录临时分享面板（标题「分享『欢迎使用 Z-Notes』」、说明只上传这一篇、分享服务器 / 只读·可编辑 / 有效期 1 小时·24 小时·7 天）；填 `ws://127.0.0.1:28794` 点「生成临时链接」得到链接 `http://127.0.0.1:28794/share?token=zs1.…`，面板显示「只读 · 1 天后过期 · http://127.0.0.1:28794」「复制链接 / 撤销分享」；请求 `/api/web/share?token=…` 返回 200，含 `doc_id temp-…`、permission read 与「欢迎使用 Z-Notes」正文；点「撤销分享」→「确认撤销」后 `/api/web/share` 返回 401 `invalid_token` 分享链接无效，隔离服务器 `temp_shares` 表 0 行，本地 `.znotes/temp-shares.json` 已删除。
 
+## 1.53 AI 助手 Phase 1（2026-12-20）
+
+新增右侧边栏「AI 助手」：能读取、检索、创建、修改本机笔记，流式显示正文与思考过程，工具在 Rust 层执行并复用现有索引与同步通路；设置新增「AI」与「用量」页签；主题/自动保存/AI 配置等偏好随账号同步。浏览器端本轮仅降级提示（Phase 2 做浏览器转发与对外 MCP 通道）。
+
+### 核心与桌面 Rust（`crates/znotes-core/src/ai/{mod,config,protocol,tools,agent,usage,preferences}.rs`、`commands/ai.rs`）
+
+- **工具**（Rust 层执行）：读取笔记、检索笔记、创建笔记、修改笔记、查看文件夹、查看笔记列表；复用搜索索引 / 链接重建 / 内联标签 / `updated_at` 维护。改当前打开的笔记走现有远端更新按行合并，不丢未保存编辑；完成后刷新树并触发整库同步。
+- **协议**：OpenAI 兼容 `POST {base}/chat/completions`，`stream: true` + `stream_options.include_usage`，解析 `delta.content` / `reasoning_content` / `tool_calls` / `usage` / `model`。
+- **Agent 循环**：Rust 完整 agent 循环最多 8 步；服务端/模型不支持工具时自动降级为普通对话。
+- **Tauri 命令**：`preferences_get/update`、`ai_config_update`、`ai_list_models`、`ai_chat`、`ai_cancel`、`ai_usage_summary` 与 `ai:event` 事件流（流式正文、思考过程、工具调用执行中 / 完成 / 失败与结果摘要）。
+- **依赖与迁移**：新增 `ureq` + `rustls/ring` 支持 HTTPS（DeepSeek 需要 HTTPS）；核心迁移 10 新表 `ai_usage`（本机记录，按 UTC 日聚合，不同步）。
+
+### 设置页（AI / 用量）与偏好同步
+
+- **AI 页签**：AI 服务商默认 DeepSeek 官方（`https://api.deepseek.com`，`deepseek-chat`）；支持自定义 OpenAI 兼容 API（Base URL / Key / 模型 / 上下文长度 / 图片支持 / 温度）。「获取模型」（`GET /models`）自动填上下文与图片支持（内置模型表推断，可手动改）；DeepSeek 获取失败时给内置推荐模型。未配置 Key 时给出引导。
+- **用量页签**：近 7 天 / 30 天切换、请求次数 / 输入 / 输出 / 总 token 卡片、每日纯 CSS 柱状图、按模型统计表格、空态 / 加载 / 错误重试。
+- **偏好随账号同步**：主题、自动保存延迟、崩溃快照间隔、段落首行缩进、AI 服务商配置（含 API Key）写入 `.znotes/preferences.json` 并进入整库快照的 `preferences` 字段；按 `updated_at` 新者胜，胜出方 Key 为空时保留另一方 Key，旧快照无 `preferences` 时不抹掉云端已有；机器级配置不同步；网页端保留偏好不丢失。
+- **API Key 边界**：不进笔记正文/标题/属性/搜索/`note-<id>` 投影/Markdown 导出；前端只显示掩码（`••••1234`）。明文保存在本地 `preferences.json` 与自托管服务器账号快照（账号隔离，无端到端加密）。
+
+### 右侧边栏「AI 助手」
+
+- 顶栏星标按钮开关，默认收起（窄屏为浮层）；多会话 / 新对话 / 历史会话 / 删除会话，本地持久化；流式正文与思考过程、工具调用卡片（执行中 / 完成 / 失败、结果摘要）、停止 / 新建、当前笔记上下文、模型标签、未配置 Key 引导；浏览器端显示降级提示。
+
+### 测试计数与交付
+
+- 核心 `cargo test -p znotes-core` 全通过（新增 `tests/ai.rs` 13）；桌面 Rust `cargo test -p znotes-desktop --lib` **119 通过 / 2 ignored**；服务端 `cargo test -p znotes-server` **168 项通过**（新增偏好同步/合并/隔离 1 项）；桌面前端全量 **250 个测试文件 / 3456 个用例**通过，`tsc --noEmit` 通过（新增 8 文件 / 37 用例）；网页端 **11 个文件 / 93 个用例**通过，首屏 JS **86.80KB gzip**（`index-DOVfI6IP.js`，AI 面板懒加载 5.17KB gzip）。
+- exe：`D:\code\z-notes\target\release\znotes-desktop.exe` **9,769,984 字节（2026-12-20 15:39 构建）**；用户本地库已备份 `index-before-ai.sqlite` 后迁移到 schema 10；8787 服务器 15:4x 重建重启，桌面端已重启。
+
+### 验证说明与已知限制
+
+- 本轮未进行真实 DeepSeek 网络调用（无用户 Key）；HTTPS 客户端（`ureq`）用本地 HTTP stub 测试流式解析、模型列表与错误解析。
+- API Key 明文保存在本地 `preferences.json` 与自托管服务器账号快照（账号隔离，无端到端加密）。
+- 偏好整份按 `updated_at` 覆盖；浏览器端本轮仅降级；用量按 UTC 日、仅本机；agent 最多 8 步；只传文本、尚未向视觉模型发图片；AI 改当前打开笔记时同行冲突本地未保存优先。
+- **Phase 2 待做**：浏览器端 AI 经服务器转发桌面本地能力；Z-Notes 对外 MCP 服务（给 Claude/Codex 等桌面 Agent 调用笔记工具，HTTP 本机端口 + 令牌，也可 stdio；设备级配置不同步）。
+
 ## 2. 本次修改：格式工具栏吸附单行与宽度上限
 
 需求：**吸附时工具栏始终是一行，且最大宽度只能占满可用槽位宽度；游离（拖出为浮层）时不限制宽度。**
