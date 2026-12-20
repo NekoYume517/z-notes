@@ -154,5 +154,29 @@ describe('AiPanel rendered replies and tool cards', () => {
     expect(done.dataset.status).toBe('done');
     expect(done.querySelector('.ai-tool-state.done')?.textContent).toContain('完成');
     expect(done.querySelector('.ai-tool-badge')?.textContent).toContain('已修改笔记');
+
+    // Targeted replacement tool shows the same refined card with an icon.
+    emit({ kind: 'tool_started', call_id: 'c3', name: 'replace_in_note', label: '替换笔记内容', arguments: { note_id: 3 } });
+    emit({
+      kind: 'tool_finished', call_id: 'c3', name: 'replace_in_note', ok: true,
+      summary: '替换笔记《长文》（1 处）', mutated: true, note_id: 3,
+    });
+    const replaceCard = target.querySelector('[data-tool="replace_in_note"]') as HTMLElement;
+    expect(replaceCard.dataset.status).toBe('done');
+    expect(replaceCard.textContent).toContain('替换笔记内容');
+    expect(replaceCard.textContent).toContain('替换笔记《长文》（1 处）');
+    expect(replaceCard.querySelector('.ai-tool-icon svg')).not.toBeNull();
+
+    // JavaScript execution tool card shows the 执行代码 label and its result.
+    emit({ kind: 'tool_started', call_id: 'c4', name: 'run_javascript', label: '执行代码', arguments: { code: 'return 1' } });
+    emit({
+      kind: 'tool_finished', call_id: 'c4', name: 'run_javascript', ok: true,
+      summary: '执行代码：返回 2', mutated: false, note_id: null, note_ids: [],
+    });
+    const jsCard = target.querySelector('[data-tool="run_javascript"]') as HTMLElement;
+    expect(jsCard.dataset.status).toBe('done');
+    expect(jsCard.textContent).toContain('执行代码');
+    expect(jsCard.textContent).toContain('返回 2');
+    expect(jsCard.querySelector('.ai-tool-icon svg')).not.toBeNull();
   });
 });

@@ -599,6 +599,17 @@ export const commands = {
 	aiCancel: (requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("ai_cancel", { requestId }, options),
 	/** Aggregated AI usage for the last `days` UTC days. */
 	aiUsageSummary: (days: number, options?: InvokeOptions) => typedError<AiUsageSummaryDto, AppError_Serialize>(__TAURI_INVOKE("ai_usage_summary", { days }, options)),
+	/**
+	 * Desktop HTTP(S) proxy for sandboxed `fetch` (bypasses WebView CORS).
+	 * 
+	 * Only `http://` / `https://` URLs are allowed; responses are capped at
+	 * [`MAX_SANDBOX_FETCH_BYTES`] and requests time out (1–30 s, default 15 s).
+	 */
+	aiFetch: (url: string, method: string | null, headers: { [key in string]: string } | null, body: string | null, timeoutMs: number | null, options?: InvokeOptions) => typedError<AiFetchResponseDto, AppError_Serialize>(__TAURI_INVOKE("ai_fetch", { url, method, headers, body, timeoutMs }, options)),
+	/** Execute one Rust note tool on behalf of sandboxed JavaScript (`notes.*`). */
+	aiNoteTool: (name: string, _arguments: string, options?: InvokeOptions) => typedError<AiToolResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("ai_note_tool", { name, arguments: _arguments }, options)),
+	/** Receive the sandbox execution result from the frontend. */
+	aiJsResult: (jsId: string, result: AiJsResultDto_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("ai_js_result", { jsId, result }, options),
 	/** List all temporary-share mappings stored for the vault behind `db_path`. */
 	tempShareList: (dbPath: string, options?: InvokeOptions) => typedError<TempShareMappingDto[], AppError_Serialize>(__TAURI_INVOKE("temp_share_list", { dbPath }, options)),
 	/** Insert or replace the mapping for one local note. */
@@ -854,6 +865,38 @@ export type AiConfigUpdateDto_Serialize = {
 	api_key: string | null,
 };
 
+/**  Response of the desktop HTTP proxy used by sandboxed `fetch`. */
+export type AiFetchResponseDto = {
+	status: number,
+	ok: boolean,
+	headers: { [key in string]: string },
+	body: string,
+	truncated: boolean,
+};
+
+/**  Result of the sandboxed JavaScript execution sent back by the frontend. */
+export type AiJsResultDto = AiJsResultDto_Serialize | AiJsResultDto_Deserialize;
+
+/**  Result of the sandboxed JavaScript execution sent back by the frontend. */
+export type AiJsResultDto_Deserialize = {
+	ok: boolean,
+	value?: string | null,
+	stdout?: string | null,
+	error?: string | null,
+	note_ids?: number[],
+	mutated?: boolean,
+};
+
+/**  Result of the sandboxed JavaScript execution sent back by the frontend. */
+export type AiJsResultDto_Serialize = {
+	ok: boolean,
+	value: string | null,
+	stdout: string | null,
+	error: string | null,
+	note_ids: number[],
+	mutated: boolean,
+};
+
 /**  One model in the list response. */
 export type AiModelDto = AiModelDto_Serialize | AiModelDto_Deserialize;
 
@@ -930,6 +973,33 @@ export type AiModelsRequestDto_Serialize = {
 	provider: string | null,
 	base_url: string | null,
 	api_key: string | null,
+};
+
+/**  Result of one Rust note tool invocation (`ai_note_tool`). */
+export type AiToolResultDto = AiToolResultDto_Serialize | AiToolResultDto_Deserialize;
+
+/**  Result of one Rust note tool invocation (`ai_note_tool`). */
+export type AiToolResultDto_Deserialize = {
+	ok: boolean,
+	/**  JSON string returned to the sandbox / model. */
+	content: string,
+	summary: string,
+	mutated: boolean,
+	note_id?: number | null,
+	created_note_id?: number | null,
+	note_ids: number[],
+};
+
+/**  Result of one Rust note tool invocation (`ai_note_tool`). */
+export type AiToolResultDto_Serialize = {
+	ok: boolean,
+	/**  JSON string returned to the sandbox / model. */
+	content: string,
+	summary: string,
+	mutated: boolean,
+	note_id: number | null,
+	created_note_id: number | null,
+	note_ids: number[],
 };
 
 export type AiUsageDailyDto = {

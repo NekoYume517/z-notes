@@ -80,6 +80,68 @@ describe('createAiApi', () => {
     expect(events[0].request_id).toBe('req-2');
   });
 
+  it('executes js_request sandbox calls and returns the result through aiJsResult', async () => {
+    const listener = fakeListen();
+    const bindings = {
+      aiChat: vi.fn(async () => ({ status: 'ok', data: { request_id: 'req-js' } })),
+      aiCancel: vi.fn(async () => true),
+      aiFetch: vi.fn(async () => ({
+        status: 'ok',
+        data: { status: 200, ok: true, headers: { 'content-type': 'application/json' }, body: '{"n":2}', truncated: false },
+      })),
+      aiNoteTool: vi.fn(async (name: string) => ({
+        status: 'ok',
+        data: {
+          ok: true,
+          content: JSON.stringify({ ok: true, replaced: 3 }),
+          summary: '替换笔记《长文》（3 处）',
+          mutated: true,
+          note_id: 5,
+          created_note_id: null,
+          note_ids: [5],
+          ...(name === 'list_folders' ? { mutated: false, note_id: null, note_ids: [] } : {}),
+        },
+      })),
+      aiJsResult: vi.fn(async () => true),
+    } as unknown as typeof import('../../ipc/bindings').commands;
+    const runner = vi.fn(async (code: string, host: import('./jsSandbox').JsHostApi) => {
+      expect(code).toContain('notes.replace');
+      const response = await host.fetch({ url: 'https://example.com', method: 'GET' });
+      const parsed = JSON.parse(response.body);
+      const tool = await host.noteTool('replace_in_note', { note_id: 5, old_text: 'a', new_text: 'b' });
+      return {
+        ok: true,
+        stdout: 'done\n',
+        value: String(parsed.n * 2),
+        mutated: tool.mutated,
+        note_ids: tool.note_ids ?? [],
+      };
+    });
+    const api = createAiApi(bindings, listener.listen, runner);
+    const events: AiEventPayload[] = [];
+    await api.chat(
+      { request_id: 'req-js', session_id: 's1', messages: [], note_context: null },
+      (event) => events.push(event),
+    );
+    listener.emit({
+      request_id: 'req-js', session_id: 's1', kind: 'js_request', js_id: 'js-1',
+      code: 'await notes.replace(5, "a", "b")', timeout_ms: 10000,
+    });
+    await vi.waitFor(() => expect(bindings.aiJsResult).toHaveBeenCalledTimes(1));
+    expect(events).toHaveLength(0);
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(bindings.aiFetch).toHaveBeenCalledWith('https://example.com', 'GET', null, null, 10000);
+    expect(bindings.aiNoteTool).toHaveBeenCalledWith('replace_in_note', JSON.stringify({ note_id: 5, old_text: 'a', new_text: 'b' }));
+    expect(bindings.aiJsResult).toHaveBeenCalledWith('js-1', {
+      ok: true,
+      value: '4',
+      stdout: 'done\n',
+      error: null,
+      note_ids: [5],
+      mutated: true,
+    });
+  });
+
   it('describes errors from strings, Error objects and AppError-like values', () => {
     expect(describeAiError(new Error('boom'))).toBe('boom');
     expect(describeAiError({ message: '失败', detail: '原因' })).toBe('失败（原因）');

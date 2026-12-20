@@ -11,6 +11,7 @@ import {
   shareConnectionLabel,
   shareGuestName,
   shareModeLabel,
+  sameSharePeerRoster,
   sharePresenceLabel,
   titleFromSharedMarkdown,
   type PresenceFrameWire,
@@ -250,11 +251,34 @@ export default function ShareEditorPage({
     let attempt = 0;
     let loadedDoc = '';
 
+    let pendingRemoteApply: string | null = null;
+    let remoteApplyFrame: number | null = null;
+    /** Coalesce rapid remote text frames into one Markdown parse + fold. */
+    const scheduleRemoteApply = (markdown: string): void => {
+      pendingRemoteApply = markdown;
+      if (remoteApplyFrame !== null) return;
+      const apply = () => {
+        remoteApplyFrame = null;
+        const next = pendingRemoteApply;
+        pendingRemoteApply = null;
+        if (next !== null) editorRef.current?.applyRemoteMarkdown(next);
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        remoteApplyFrame = requestAnimationFrame(apply);
+      } else {
+        apply();
+      }
+    };
     const clearSendTimer = () => {
       if (sendTimer.current !== null) {
         clearTimeout(sendTimer.current);
         sendTimer.current = null;
       }
+      if (remoteApplyFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(remoteApplyFrame);
+      }
+      remoteApplyFrame = null;
+      pendingRemoteApply = null;
       deferredPresence.current = null;
     };
 
@@ -393,7 +417,7 @@ export default function ShareEditorPage({
         localDirty.current = false;
         latestText.current = incoming;
         setTitle(titleFromSharedMarkdown(incoming));
-        editorRef.current?.applyRemoteMarkdown(incoming);
+        scheduleRemoteApply(incoming);
       }
     }
 
@@ -453,7 +477,12 @@ export default function ShareEditorPage({
               serverSelfIdRef.current = frame.client_id;
             }
             const selfId = serverSelfIdRef.current ?? selfClientId;
-            setPeers((prev) => applyPresenceFrame(prev, frame, selfId, Date.now()));
+            setPeers((prev) => {
+              const next = applyPresenceFrame(prev, frame, selfId, Date.now());
+              // Cursor-only presence frames keep the same roster: reuse the
+              // previous array so the page and editor do not re-render.
+              return sameSharePeerRoster(prev, next) ? prev : next;
+            });
           }
           return;
         }
@@ -581,8 +610,8 @@ export default function ShareEditorPage({
    * shows names before the editor chunk has loaded.
    */
   function onPresencePeople(people: Array<{ id: number; name: string; color: string }>): void {
-    setPeers((prev) =>
-      people.map((person) => {
+    setPeers((prev) => {
+      const next = people.map((person) => {
         const known = prev.find((peer) => peer.clientId === person.id);
         return (
           known ?? {
@@ -595,8 +624,9 @@ export default function ShareEditorPage({
             atMs: Date.now(),
           }
         );
-      }),
-    );
+      });
+      return sameSharePeerRoster(prev, next) ? prev : next;
+    });
   }
 
   const heading = title || '分享的笔记';

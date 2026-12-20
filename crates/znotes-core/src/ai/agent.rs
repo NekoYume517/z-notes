@@ -85,6 +85,9 @@ pub enum AgentEvent {
         mutated: bool,
         note_id: Option<i64>,
         created_note_id: Option<i64>,
+        /// Every note id touched by the call (JS batches can touch several).
+        #[serde(default)]
+        note_ids: Vec<i64>,
     },
     /// Token usage for one model request.
     Usage {
@@ -193,9 +196,11 @@ pub fn build_system_prompt(options: &AgentOptions) -> String {
 1. 使用与用户相同的语言回答（默认中文），简洁、准确。\n\
 2. 涉及笔记内容时必须先调用工具读取或检索，不要编造不存在的笔记或正文。\n\
 3. 需要定位笔记时先使用 list_folders / list_notes / search_notes，再按需 read_note。\n\
-4. 用户明确要求修改或创建笔记时，直接调用 update_note / create_note；若指令含糊，先确认再改。\n\
-5. 修改笔记后简要说明改了哪篇笔记（标题与 id）以及改了什么。\n\
-6. 工具返回的 JSON 是真实数据；失败时根据错误信息调整参数或向用户说明。\n",
+4. 修改长笔记的局部内容时优先使用 replace_in_note（按 old_text 精确替换，可指定 occurrence/all/heading/paragraph），不需要先读完整篇；read_note 返回 truncated=true 时不要用 update_note 的 replace 整篇覆盖，以免丢失未读内容。update_note 仅用于确知完整正文时。\n\
+5. 用户明确要求修改或创建笔记时，直接调用 replace_in_note / update_note / create_note；若指令含糊，先确认再改。\n\
+6. 修改笔记后简要说明改了哪篇笔记（标题与 id）以及改了什么。\n\
+7. 工具返回的 JSON 是真实数据；失败时根据错误信息调整参数或向用户说明。\n\
+8. 需要批量处理、解析网页/接口数据或一次完成多步搜索与替换时，可使用 run_javascript 在隔离沙箱中执行 JavaScript（支持 fetch 与 notes.*，超时 10 秒）；沙箱里的笔记修改会真实保存并进入历史，执行前确认符合用户意图，不要执行破坏性、删除性或泄露隐私的代码。\n",
     );
     prompt.push_str(&format!("当前日期：{}。\n", today_utc()));
     if let Some(note) = &options.current_note {
@@ -280,6 +285,33 @@ pub fn run_agent(
     options: &AgentOptions,
     emit: &mut dyn FnMut(AgentEvent),
     cancel: &dyn Fn() -> bool,
+) -> Result<AgentOutcome, AiError> {
+    let mut runner = |name: &str, arguments: &str| execute_tool(conn, name, arguments);
+    run_agent_with_runner(
+        conn,
+        transport,
+        config,
+        history,
+        options,
+        emit,
+        cancel,
+        &mut runner,
+    )
+}
+
+/// Like [`run_agent`], but tool execution is delegated to `runner` so the
+/// host can execute frontend-only tools (e.g. the JavaScript sandbox) while
+/// keeping the Rust note tools as the default.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent_with_runner(
+    _conn: &Connection,
+    transport: &mut dyn ChatTransport,
+    config: &AiConfig,
+    history: &[ChatMessage],
+    options: &AgentOptions,
+    emit: &mut dyn FnMut(AgentEvent),
+    cancel: &dyn Fn() -> bool,
+    runner: &mut dyn FnMut(&str, &str) -> ToolExecution,
 ) -> Result<AgentOutcome, AiError> {
     let config = config.clone().normalized();
     if config.api_key.trim().is_empty() && config.provider == super::config::PROVIDER_DEEPSEEK {
@@ -401,7 +433,7 @@ pub fn run_agent(
                     label: label.clone(),
                     arguments: parsed.clone(),
                 });
-                let execution: ToolExecution = execute_tool(conn, &call.name, &call.arguments);
+                let execution: ToolExecution = runner(&call.name, &call.arguments);
                 if execution.mutated {
                     outcome.mutated = true;
                 }
@@ -414,6 +446,7 @@ pub fn run_agent(
                     mutated: execution.mutated,
                     note_id: execution.note_id,
                     created_note_id: execution.created_note_id,
+                    note_ids: execution.note_ids.clone(),
                 });
                 messages.push(ChatMessage::tool(call.id.clone(), call.name.clone(), execution.content));
             }

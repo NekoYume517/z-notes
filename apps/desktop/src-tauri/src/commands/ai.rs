@@ -10,12 +10,13 @@
 //! Streaming events are emitted to the frontend on the `ai:event` Tauri event
 //! as `{ request_id, session_id, kind, ... }` objects.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::AtomicU64;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -33,7 +34,8 @@ use znotes_core::ai::protocol::{
     ChatResponse, SseAccumulator, SseEvent,
 };
 use znotes_core::ai::usage::{now_ms, record_usage, usage_summary, UsageRecord};
-use znotes_core::ai::run_agent;
+use znotes_core::ai::usage::now_ms as usage_now_ms;
+use znotes_core::ai::{execute_tool, run_agent_with_runner, ToolExecution};
 use znotes_core::db::open_db;
 
 use super::{AppError, ErrorCode};
@@ -265,6 +267,65 @@ pub struct AiUsageSummaryDto {
     pub by_model: Vec<AiUsageModelDto>,
 }
 
+/// Result of one Rust note tool invocation (`ai_note_tool`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AiToolResultDto {
+    pub ok: bool,
+    /// JSON string returned to the sandbox / model.
+    pub content: String,
+    pub summary: String,
+    pub mutated: bool,
+    pub note_id: Option<i32>,
+    pub created_note_id: Option<i32>,
+    pub note_ids: Vec<i32>,
+}
+
+impl From<ToolExecution> for AiToolResultDto {
+    fn from(value: ToolExecution) -> Self {
+        Self {
+            ok: value.ok,
+            content: value.content,
+            summary: value.summary,
+            mutated: value.mutated,
+            note_id: value.note_id.map(|id| id.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+            created_note_id: value
+                .created_note_id
+                .map(|id| id.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+            note_ids: value
+                .note_ids
+                .into_iter()
+                .map(|id| id.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+                .collect(),
+        }
+    }
+}
+
+/// Result of the sandboxed JavaScript execution sent back by the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
+pub struct AiJsResultDto {
+    pub ok: bool,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub stdout: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub note_ids: Vec<i32>,
+    #[serde(default)]
+    pub mutated: bool,
+}
+
+/// Response of the desktop HTTP proxy used by sandboxed `fetch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AiFetchResponseDto {
+    pub status: u32,
+    pub ok: bool,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    pub truncated: bool,
+}
+
 /* -------------------------------------------------------------------------- */
 /* Shared helpers                                                              */
 /* -------------------------------------------------------------------------- */
@@ -372,7 +433,7 @@ pub fn ai_config_update(
 /* HTTP transport (OpenAI-compatible over HTTPS)                               */
 /* -------------------------------------------------------------------------- */
 
-fn http_agent() -> ureq::Agent {
+fn http_agent_with_timeout(timeout: Duration) -> ureq::Agent {
     #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let tls = ureq::tls::TlsConfig::builder()
@@ -381,13 +442,17 @@ fn http_agent() -> ureq::Agent {
         .unversioned_rustls_crypto_provider(provider)
         .build();
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(180)))
-        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(timeout.min(Duration::from_secs(20))))
         .http_status_as_error(false)
         .tls_config(tls)
         .user_agent("Z-Notes/0.1 (AI assistant)")
         .build();
     ureq::Agent::new_with_config(config)
+}
+
+fn http_agent() -> ureq::Agent {
+    http_agent_with_timeout(Duration::from_secs(180))
 }
 
 fn map_transport_error(error: ureq::Error) -> AiError {
@@ -653,6 +718,302 @@ fn event_payload(request_id: &str, session_id: &str, event: &AgentEvent) -> serd
     value
 }
 
+/* -------------------------------------------------------------------------- */
+/* Frontend sandbox bridge (run_javascript / fetch proxy / JS note tools)      */
+/* -------------------------------------------------------------------------- */
+
+/// Maximum body size accepted from the sandbox HTTP proxy.
+pub const MAX_SANDBOX_FETCH_BYTES: usize = 512 * 1024;
+/// Maximum characters kept from a JS stdout / return value sent to the model.
+pub const MAX_JS_OUTPUT_CHARS: usize = 20_000;
+
+fn js_result_registry() -> &'static Mutex<HashMap<String, mpsc::Sender<AiJsResultDto>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, mpsc::Sender<AiJsResultDto>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_js_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    format!("js-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+fn truncate_chars(text: &str, limit: usize) -> (String, bool) {
+    if text.chars().count() <= limit {
+        return (text.to_string(), false);
+    }
+    (text.chars().take(limit).collect(), true)
+}
+
+fn javascript_failure(message: impl Into<String>, stdout: Option<String>, value: Option<String>) -> ToolExecution {
+    let message = message.into();
+    let value = value.unwrap_or_default();
+    let stdout = stdout.unwrap_or_default();
+    ToolExecution {
+        ok: false,
+        content: serde_json::json!({
+            "ok": false,
+            "error": message,
+            "stdout": truncate_chars(&stdout, MAX_JS_OUTPUT_CHARS).0,
+            "value": truncate_chars(&value, MAX_JS_OUTPUT_CHARS).0,
+        })
+        .to_string(),
+        summary: format!("执行代码失败：{}", truncate_chars(&message, 120).0),
+        mutated: false,
+        note_id: None,
+        created_note_id: None,
+        note_ids: Vec::new(),
+    }
+}
+
+fn summarize_js_value(value: &str) -> String {
+    let flat = value.replace(['\r', '\n'], " ");
+    truncate_chars(flat.trim(), 60).0
+}
+
+/// Run one `run_javascript` tool call by asking the frontend to execute the
+/// code inside its sandbox and waiting for the result (with cancel/timeout).
+fn run_javascript_via_frontend(
+    app: &AppHandle,
+    request_id: &str,
+    session_id: &str,
+    arguments: &str,
+    cancel: &Arc<AtomicBool>,
+) -> ToolExecution {
+    let args: serde_json::Value = if arguments.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str::<serde_json::Value>(arguments) {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => return javascript_failure("工具参数必须是 JSON 对象", None, None),
+            Err(error) => return javascript_failure(format!("工具参数不是合法 JSON：{error}"), None, None),
+        }
+    };
+    let Some(code) = args.get("code").and_then(|value| value.as_str()) else {
+        return javascript_failure("缺少 code", None, None);
+    };
+    let js_id = next_js_id();
+    let (tx, rx) = mpsc::channel::<AiJsResultDto>();
+    {
+        let mut registry = js_result_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry.insert(js_id.clone(), tx);
+    }
+    let payload = serde_json::json!({
+        "request_id": request_id,
+        "session_id": session_id,
+        "kind": "js_request",
+        "js_id": js_id,
+        "code": code,
+        "timeout_ms": 10_000,
+    });
+    let _ = app.emit(AI_EVENT, payload);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let result = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => break Ok(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break Err("已取消");
+                }
+                if Instant::now() >= deadline {
+                    break Err("沙箱响应超时（前端未响应或代码执行超时）");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Err("沙箱通道已断开"),
+        }
+    };
+    {
+        let mut registry = js_result_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry.remove(&js_id);
+    }
+    let result = match result {
+        Ok(result) => result,
+        Err(message) => return javascript_failure(message, None, None),
+    };
+    let ok = result.ok;
+    let mut note_ids: Vec<i64> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in result.note_ids {
+        let id = i64::from(id);
+        if seen.insert(id) {
+            note_ids.push(id);
+        }
+    }
+    let (value, value_truncated) = truncate_chars(result.value.as_deref().unwrap_or(""), MAX_JS_OUTPUT_CHARS);
+    let (stdout, stdout_truncated) = truncate_chars(result.stdout.as_deref().unwrap_or(""), MAX_JS_OUTPUT_CHARS);
+    let error = result.error.unwrap_or_default();
+    let mutated = result.mutated || !note_ids.is_empty();
+    if !ok {
+        let truncated = error.chars().count() > 4000;
+        let message = if truncated {
+            format!("{}…（已截断）", truncate_chars(&error, 4000).0)
+        } else {
+            error
+        };
+        return ToolExecution {
+            ok: false,
+            content: serde_json::json!({
+                "ok": false,
+                "error": message,
+                "stdout": stdout,
+                "value": value,
+                "truncated": value_truncated || stdout_truncated,
+                "note_ids": note_ids,
+            })
+            .to_string(),
+            summary: format!("执行代码失败：{}", truncate_chars(&message, 120).0),
+            mutated,
+            note_id: note_ids.first().copied(),
+            created_note_id: None,
+            note_ids,
+        };
+    }
+    let summary = if !value.is_empty() && value != "undefined" {
+        format!("执行代码：返回 {}", summarize_js_value(&value))
+    } else if !stdout.is_empty() {
+        format!("执行代码（输出 {} 行）", stdout.lines().count())
+    } else {
+        "执行代码（完成）".to_string()
+    };
+    ToolExecution {
+        ok: true,
+        content: serde_json::json!({
+            "ok": true,
+            "value": value,
+            "stdout": stdout,
+            "truncated": value_truncated || stdout_truncated,
+            "note_ids": note_ids,
+        })
+        .to_string(),
+        summary,
+        mutated,
+        note_id: note_ids.first().copied(),
+        created_note_id: None,
+        note_ids,
+    }
+}
+
+/// Receive the sandbox execution result from the frontend.
+#[tauri::command]
+pub fn ai_js_result(js_id: String, result: AiJsResultDto) -> bool {
+    let sender = {
+        let registry = js_result_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry.get(&js_id).cloned()
+    };
+    match sender {
+        Some(sender) => sender.send(result).is_ok(),
+        None => false,
+    }
+}
+
+/// Execute one Rust note tool on behalf of sandboxed JavaScript (`notes.*`).
+#[tauri::command]
+pub fn ai_note_tool(
+    state: State<'_, AppState>,
+    name: String,
+    arguments: String,
+) -> Result<AiToolResultDto, AppError> {
+    let vault = state
+        .vault()
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidQuery, "尚未打开笔记库"))?;
+    let db_path = vault.db_path.to_string_lossy().into_owned();
+    let conn = open_db(&db_path)
+        .map_err(|error| AppError::with_detail(ErrorCode::Internal, "无法打开笔记库数据库", error.to_string()))?;
+    Ok(AiToolResultDto::from(execute_tool(&conn, &name, &arguments)))
+}
+
+/// Desktop HTTP(S) proxy for sandboxed `fetch` (bypasses WebView CORS).
+///
+/// Only `http://` / `https://` URLs are allowed; responses are capped at
+/// [`MAX_SANDBOX_FETCH_BYTES`] and requests time out (1–30 s, default 15 s).
+#[tauri::command]
+pub async fn ai_fetch(
+    url: String,
+    method: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+    body: Option<String>,
+    timeout_ms: Option<u32>,
+) -> Result<AiFetchResponseDto, AppError> {
+    let url = url.trim().to_string();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(AppError::new(
+            ErrorCode::InvalidQuery,
+            "沙箱 fetch 只允许 http:// 或 https:// 地址",
+        ));
+    }
+    let method = method
+        .unwrap_or_else(|| "GET".to_string())
+        .trim()
+        .to_ascii_uppercase();
+    if method.is_empty()
+        || !method
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch == '-' || ch == '_')
+    {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "无效的 HTTP 方法"));
+    }
+    let timeout = Duration::from_millis(u64::from(timeout_ms.unwrap_or(15_000).clamp(1_000, 30_000)));
+    tauri::async_runtime::spawn_blocking(move || -> Result<AiFetchResponseDto, AppError> {
+        let agent = http_agent_with_timeout(timeout);
+        let mut builder = ureq::http::Request::builder()
+            .method(method.as_str())
+            .uri(url.as_str());
+        if let Some(header_map) = headers {
+            for (name, value) in header_map.into_iter().take(40) {
+                if name.trim().is_empty() {
+                    continue;
+                }
+                builder = builder.header(name.trim(), value);
+            }
+        }
+        let bytes = body.unwrap_or_default().into_bytes();
+        let request = builder
+            .body(bytes)
+            .map_err(|error| AppError::new(ErrorCode::InvalidQuery, format!("无法构造请求：{error}")))?;
+        let mut response = agent.run(request).map_err(|error| match error {
+            ureq::Error::Timeout(_) => AppError::new(ErrorCode::Io, "请求超时"),
+            ureq::Error::HostNotFound => AppError::new(ErrorCode::Io, "找不到服务器主机名"),
+            other => AppError::new(ErrorCode::Io, format!("无法连接目标地址：{other}")),
+        })?;
+        let status = u32::from(response.status().as_u16());
+        let mut out_headers = BTreeMap::new();
+        for (name, value) in response.headers().iter().take(60) {
+            if let Ok(text) = value.to_str() {
+                out_headers
+                    .entry(name.as_str().to_ascii_lowercase())
+                    .or_insert_with(|| text.to_string());
+            }
+        }
+        let reader = response.body_mut().as_reader();
+        let mut buf = Vec::new();
+        reader
+            .take(MAX_SANDBOX_FETCH_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|error| AppError::new(ErrorCode::Io, format!("读取响应失败：{error}")))?;
+        let truncated = buf.len() > MAX_SANDBOX_FETCH_BYTES;
+        if truncated {
+            buf.truncate(MAX_SANDBOX_FETCH_BYTES);
+        }
+        let text = String::from_utf8_lossy(&buf).to_string();
+        Ok(AiFetchResponseDto {
+            status,
+            ok: (200..300).contains(&status),
+            headers: out_headers,
+            body: text,
+            truncated,
+        })
+    })
+    .await
+    .map_err(|error| AppError::with_detail(ErrorCode::Internal, "请求失败", error.to_string()))?
+}
+
 /// Start one assistant turn. Returns immediately; streamed text, tool cards,
 /// usage and completion arrive on `ai:event`.
 #[tauri::command]
@@ -728,7 +1089,7 @@ pub fn ai_chat(
                         let _ = record_usage(
                             &conn,
                             &UsageRecord {
-                                created_at_ms: now_ms(),
+                                created_at_ms: usage_now_ms(),
                                 provider: provider.clone(),
                                 model: model.clone(),
                                 request_kind: "chat".to_string(),
@@ -741,7 +1102,20 @@ pub fn ai_chat(
                     }
                     emit_event(&event);
                 };
-                run_agent(
+                let mut runner = |name: &str, arguments: &str| -> ToolExecution {
+                    if name == "run_javascript" {
+                        run_javascript_via_frontend(
+                            &app,
+                            &thread_request_id,
+                            &thread_session_id,
+                            arguments,
+                            &cancel_flag,
+                        )
+                    } else {
+                        execute_tool(&conn, name, arguments)
+                    }
+                };
+                run_agent_with_runner(
                     &conn,
                     &mut transport,
                     &config,
@@ -749,6 +1123,7 @@ pub fn ai_chat(
                     &options,
                     &mut emit,
                     &|| cancel_flag.load(Ordering::Relaxed),
+                    &mut runner,
                 )
             };
             match outcome {

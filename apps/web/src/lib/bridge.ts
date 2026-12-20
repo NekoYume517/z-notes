@@ -41,6 +41,7 @@ import * as offlineProjection from './offline';
 import { callCommand, isNetworkFailure, type CommandError } from './rpc';
 import { openNoteSocket, type NoteSocket, type SocketFactory } from './socket';
 import { createHistoryApi } from './history';
+import { runWebNoteTool } from './aiNoteTools';
 import { createVaultSync, type VaultSync } from './vault';
 
 const VAULT = 'z-notes-web';
@@ -879,6 +880,70 @@ export async function invoke<T>(
       );
     case 'ai_cancel':
       return false as T;
+    case 'ai_fetch': {
+      const url = typeof params.url === 'string' ? params.url.trim() : '';
+      if (!/^https?:\/\//i.test(url)) {
+        throw { code: 'INVALID_QUERY', message: '沙箱 fetch 只允许 http:// 或 https:// 地址' } satisfies CommandError;
+      }
+      const method = typeof params.method === 'string' && params.method ? params.method.toUpperCase() : 'GET';
+      const headers =
+        params.headers && typeof params.headers === 'object'
+          ? (params.headers as Record<string, string>)
+          : undefined;
+      const body =
+        typeof params.body === 'string' && method !== 'GET' && method !== 'HEAD' ? params.body : undefined;
+      let response: Response;
+      try {
+        response = await config().fetchImpl(url, { method, headers, body });
+      } catch (error) {
+        throw {
+          code: 'NETWORK',
+          message:
+            '浏览器端网络请求失败（可能受 CORS 跨域限制），请确认目标允许跨域访问，或在桌面端使用该功能：' +
+            (error instanceof Error ? error.message : String(error)),
+        } satisfies CommandError;
+      }
+      const fullText = await response.text();
+      const limit = 512 * 1024;
+      const truncated = fullText.length > limit;
+      const text = truncated ? fullText.slice(0, limit) : fullText;
+      const outHeaders: Record<string, string> = {};
+      try {
+        response.headers.forEach((value, key) => {
+          outHeaders[key.toLowerCase()] = value;
+        });
+      } catch {
+        // Header iteration is best-effort.
+      }
+      return {
+        status: response.status,
+        ok: response.ok,
+        headers: outHeaders,
+        body: text,
+        truncated,
+      } as T;
+    }
+    case 'ai_note_tool': {
+      const name = typeof params.name === 'string' ? params.name : '';
+      let toolArgs: Record<string, unknown> = {};
+      if (typeof params.arguments === 'string' && params.arguments.trim()) {
+        try {
+          const parsed: unknown = JSON.parse(params.arguments);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            toolArgs = parsed as Record<string, unknown>;
+          }
+        } catch {
+          toolArgs = {};
+        }
+      }
+      return (await runWebNoteTool(name, toolArgs, {
+        call: (command, args) => callCommand(sessionHost(), command, args),
+        markMutation: () => markLocalMutation(),
+        notifySaved: () => vaultSyncInstance().notifyLocalSaved(),
+      })) as T;
+    }
+    case 'ai_js_result':
+      return true as T;
     case 'open_vault_folder':
       return unsupported(command, '浏览器无法打开本地文件夹；请在桌面端使用该功能。');
     case 'open_external': {

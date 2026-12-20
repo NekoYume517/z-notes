@@ -10,6 +10,14 @@
 
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { commands } from '../../ipc/bindings';
+import {
+  executeJavaScriptInSandbox,
+  type JsFetchArgs,
+  type JsFetchResponse,
+  type JsHostApi,
+  type JsNoteToolResponse,
+  type JsSandboxResult,
+} from './jsSandbox';
 import type {
   AiChatRequestDto_Serialize,
   AiConfigUpdateDto_Serialize,
@@ -26,7 +34,7 @@ type Envelope<T> = { status: 'ok'; data: T } | { status: 'error'; error: { code:
 export interface AiEventPayload {
   request_id: string;
   session_id: string;
-  kind: 'text_delta' | 'reasoning_delta' | 'tool_started' | 'tool_finished' | 'usage' | 'done' | 'cancelled' | 'error';
+  kind: 'text_delta' | 'reasoning_delta' | 'tool_started' | 'tool_finished' | 'usage' | 'done' | 'cancelled' | 'error' | 'js_request';
   text?: string;
   call_id?: string;
   name?: string;
@@ -44,6 +52,12 @@ export interface AiEventPayload {
   total_tokens?: number;
   content?: string;
   message?: string;
+  /** `js_request` payload (frontend sandbox execution request). */
+  js_id?: string;
+  code?: string;
+  timeout_ms?: number;
+  /** Every note id touched by a tool call (JS batches can touch several). */
+  note_ids?: number[];
 }
 
 /** The AI command surface the settings page, usage page and panel share. */
@@ -86,9 +100,16 @@ export const AI_BROWSER_UNAVAILABLE =
   'AI 助手暂不支持在浏览器端使用。请使用桌面端 Z-Notes（后续版本将支持通过同步服务器连接桌面端）。';
 
 /** Build an injectable API over explicit bindings and an event listener. */
+export type JsSandboxRunner = (
+  code: string,
+  host: JsHostApi,
+  options?: { timeoutMs?: number },
+) => Promise<JsSandboxResult>;
+
 export function createAiApi(
   bindings = commands,
   listenFn: typeof listen = listen,
+  jsRunner: JsSandboxRunner = executeJavaScriptInSandbox,
 ): AiApi {
   return {
     async getPreferences() {
@@ -117,10 +138,79 @@ export function createAiApi(
           /* listener already gone */
         }
       };
+      const runJsRequest = async (payload: AiEventPayload): Promise<void> => {
+        const jsId = payload.js_id;
+        if (!jsId) return;
+        const host: JsHostApi = {
+          async fetch(input: JsFetchArgs): Promise<JsFetchResponse> {
+            const envelope = await bindings.aiFetch(
+              input.url,
+              input.method ?? null,
+              input.headers ?? null,
+              input.body ?? null,
+              payload.timeout_ms ?? null,
+            );
+            const data = unwrap(envelope);
+            return {
+              status: Number(data.status) || 0,
+              ok: data.ok === true,
+              headers: data.headers ?? {},
+              body: data.body ?? '',
+              truncated: data.truncated === true,
+            };
+          },
+          async noteTool(name: string, args: Record<string, unknown>): Promise<JsNoteToolResponse> {
+            const envelope = await bindings.aiNoteTool(name, JSON.stringify(args ?? {}));
+            const data = unwrap(envelope);
+            return {
+              ok: data.ok === true,
+              content: data.content ?? '',
+              summary: data.summary ?? '',
+              mutated: data.mutated === true,
+              note_id: data.note_id ?? null,
+              created_note_id: data.created_note_id ?? null,
+              note_ids: data.note_ids ?? [],
+            };
+          },
+        };
+        let result: JsSandboxResult;
+        try {
+          result = await jsRunner(payload.code ?? '', host, {
+            timeoutMs: payload.timeout_ms ?? 10_000,
+          });
+        } catch (error) {
+          result = {
+            ok: false,
+            stdout: '',
+            value: '',
+            error: describeAiError(error),
+            mutated: false,
+            note_ids: [],
+          };
+        }
+        try {
+          if (typeof bindings.aiJsResult === 'function') {
+            await bindings.aiJsResult(jsId, {
+              ok: result.ok,
+              value: result.value ?? '',
+              stdout: result.stdout ?? '',
+              error: result.error ?? null,
+              note_ids: (result.note_ids ?? []).filter((id) => Number.isFinite(id)),
+              mutated: result.mutated === true,
+            });
+          }
+        } catch {
+          /* the Rust runner will time out and report the failure */
+        }
+      };
       try {
         unlisten = await listenFn<AiEventPayload>('ai:event', (event) => {
           const payload = event?.payload;
           if (!payload || payload.request_id !== request.request_id) return;
+          if (payload.kind === 'js_request') {
+            void runJsRequest(payload);
+            return;
+          }
           onEvent(payload);
           if (payload.kind === 'done' || payload.kind === 'error' || payload.kind === 'cancelled') {
             finish();

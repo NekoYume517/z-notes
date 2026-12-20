@@ -10,6 +10,7 @@ import ShareEditorPage from './ShareEditorPage';
 const editorProbe = vi.hoisted(() => ({
   rooms: [] as Array<CollabRoomConfig | null>,
   applied: [] as string[],
+  renders: 0,
 }));
 
 vi.mock('./ShareEditorSurface', () => {
@@ -22,6 +23,7 @@ vi.mock('./ShareEditorSurface', () => {
     },
     ref,
   ) {
+    editorProbe.renders += 1;
     editorProbe.rooms.push(props.presenceRoom ?? null);
     useImperativeHandle(ref, () => ({
       applyRemoteMarkdown: (markdown: string) => {
@@ -82,6 +84,7 @@ afterEach(() => {
   FakeSocket.instances = [];
   editorProbe.rooms = [];
   editorProbe.applied = [];
+  editorProbe.renders = 0;
   document.body.innerHTML = '';
 });
 
@@ -159,6 +162,44 @@ describe('ShareEditorPage presence over the share socket', () => {
     socket.serverSend({ type: 'presence-leave', note_uid: 'n-rot', client_id: 7 });
     await flush();
     expect(container!.querySelector('.share-editor-status')!.textContent).toContain('阿甲 也在编辑');
+  });
+
+  it('does not re-render the page or editor for cursor-only presence frames', async () => {
+    mountPage(baseShare);
+    await flush();
+    const socket = FakeSocket.instances[0];
+    socket.serverOpen();
+    await flush();
+    socket.serverSend({
+      type: 'presence-snapshot',
+      note_uid: 'n-rot',
+      client_id: 99,
+      peers: [{ client_id: 7, name: '小周', color: '#12a594', cursor: { anchor: 1, head: 1 }, section: '正文', at_ms: 1 }],
+    });
+    await flush();
+    const beforeRenders = editorProbe.renders;
+    const beforeDom = container!.innerHTML;
+    for (let i = 0; i < 5; i += 1) {
+      socket.serverSend({
+        type: 'presence',
+        note_uid: 'n-rot',
+        client_id: 7,
+        name: '小周',
+        color: '#12a594',
+        cursor: { anchor: 10 + i, head: 10 + i },
+        section: '正文',
+        at_ms: 10 + i,
+      });
+    }
+    await flush();
+    expect(editorProbe.renders).toBe(beforeRenders);
+    expect(container!.innerHTML).toBe(beforeDom);
+    expect(container!.querySelector('.share-editor-status')!.textContent).toContain('小周 也在编辑');
+    // A roster change (peer leaves) still updates the page.
+    socket.serverSend({ type: 'presence-leave', note_uid: 'n-rot', client_id: 7 });
+    await flush();
+    expect(editorProbe.renders).toBeGreaterThan(beforeRenders);
+    expect(container!.querySelector('.share-editor-status')!.textContent).not.toContain('小周');
   });
 
   it('passes a presence-only room to the editor and bridges its frames over the share socket', async () => {

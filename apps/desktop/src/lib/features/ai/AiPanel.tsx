@@ -54,6 +54,8 @@ const TOOL_ICONS: Record<string, IconName> = {
   read_note: 'file',
   create_note: 'file-add',
   update_note: 'replace',
+  replace_in_note: 'replace',
+  run_javascript: 'codeblock',
 };
 
 function previewArguments(args: unknown): string {

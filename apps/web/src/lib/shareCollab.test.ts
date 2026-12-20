@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   applyPresenceFrame,
+  sameSharePeerRoster,
   decideIncomingText,
   describePermissionChange,
   describeShareFailure,
@@ -200,6 +201,14 @@ describe('share presence peers', () => {
     expect(sharePresenceLabel([peer(7, '小周'), peer(8, '阿甲')])).toBe('小周、阿甲 正在编辑');
     expect(sharePresenceLabel([peer(7, '小周'), peer(8, '阿甲'), peer(9, '三')])).toBe('小周 等 3 人正在编辑');
     expect(sharePeerNames([peer(7, '小周'), peer(8, '阿甲'), peer(9, '三')])).toEqual(['小周', '阿甲']);
+  });
+
+  it('treats cursor-only presence updates as the same roster', () => {
+    const before = [peer(7, '小周', 1_000), peer(8, '阿甲', 1_000)];
+    const after = [peer(7, '小周', 5_000), peer(8, '阿甲', 5_000)];
+    expect(sameSharePeerRoster(before, after)).toBe(true);
+    expect(sameSharePeerRoster(before, [peer(7, '小周', 1_000)])).toBe(false);
+    expect(sameSharePeerRoster(before, [peer(7, '小周改', 1_000), peer(8, '阿甲', 1_000)])).toBe(false);
   });
 
   it('creates and remembers an anonymous guest name per session', () => {

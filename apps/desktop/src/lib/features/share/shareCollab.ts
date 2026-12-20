@@ -349,6 +349,26 @@ export function applyPresenceFrame(
   return [...peers];
 }
 
+/** Whether two peer lists have the same visible roster (ignores cursor/atMs). */
+export function sameSharePeerRoster(
+  a: readonly SharePeer[],
+  b: readonly SharePeer[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    const x = a[index];
+    const y = b[index];
+    if (
+      x.clientId !== y.clientId ||
+      (x.displayName ?? '') !== (y.displayName ?? '') ||
+      (x.color ?? '') !== (y.color ?? '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Drop peers whose last presence frame is older than the TTL. */
 export function pruneSharePeers(
   peers: readonly SharePeer[],

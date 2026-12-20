@@ -14,6 +14,7 @@ pub mod usage;
 
 pub use agent::{
     build_system_prompt, context_length_for, estimate_tokens, history_messages, run_agent,
+    run_agent_with_runner,
     today_utc, AgentEvent, AgentOptions, AgentOutcome, AiError, ChatTransport, NoteContext,
     RequestUsage,
 };

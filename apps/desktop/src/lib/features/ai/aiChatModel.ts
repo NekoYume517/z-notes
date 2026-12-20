@@ -244,8 +244,19 @@ export function applyAiEvent(
             });
           }
           if (event.mutated) {
-            const touched = createdNoteId ?? noteId;
-            if (typeof touched === 'number') mutatedNoteIds.push(touched);
+            const touched: number[] = [];
+            if (Array.isArray(event.note_ids)) {
+              for (const id of event.note_ids) {
+                if (typeof id === 'number' && Number.isFinite(id)) touched.push(id);
+              }
+            }
+            if (touched.length === 0) {
+              const fallback = createdNoteId ?? noteId;
+              if (typeof fallback === 'number') touched.push(fallback);
+            }
+            for (const id of touched) {
+              if (!mutatedNoteIds.includes(id)) mutatedNoteIds.push(id);
+            }
           }
           return { ...message, parts };
         }

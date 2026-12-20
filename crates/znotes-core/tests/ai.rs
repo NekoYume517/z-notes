@@ -162,7 +162,7 @@ fn chat_request_and_response_follow_the_openai_shape() {
         ..AiConfig::default()
     };
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 8);
     let body = build_chat_body(
         &config,
         &[ChatMessage::system("sys"), ChatMessage::user("hi")],
@@ -172,7 +172,7 @@ fn chat_request_and_response_follow_the_openai_shape() {
     assert_eq!(body["model"], "deepseek-chat");
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"]["include_usage"], true);
-    assert_eq!(body["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 8);
     assert_eq!(body["tool_choice"], "auto");
     assert!((body["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
     assert_eq!(body["messages"][0]["role"], "system");
@@ -823,4 +823,180 @@ fn agent_stops_after_a_response_when_cancelled_mid_turn() {
     .unwrap_err();
     assert_eq!(error, AiError::Cancelled);
     assert!(!events.iter().any(|event| matches!(event, AgentEvent::Done { .. })));
+}
+
+#[test]
+fn replace_in_note_replaces_large_notes_without_reading_the_whole_body() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let filler = "长段落内容用于超过读取截断上限。\n\n".repeat(5000);
+    let body = format!(
+        "# 大文档\n\n开头段落\n\n## 第一节\n\n重复文本 alpha\n\n中间\n\n重复文本 alpha\n\n## 第二节\n\n唯一标记 UNIQUE_TOKEN 在这里\n\n{filler}末尾唯一标记 TAIL_TOKEN"
+    );
+    assert!(body.chars().count() > znotes_core::ai::READ_NOTE_CHAR_LIMIT);
+    let created = note::create_note(&conn, Some(folder.id), "长文", Some(&body)).unwrap();
+    let id = created.node.id;
+
+    // read_note truncates and points the model at replace_in_note.
+    let read = execute_tool(&conn, "read_note", &json!({"note_id": id}).to_string());
+    assert!(read.ok);
+    let read_payload = parsed(&read);
+    assert_eq!(read_payload["truncated"], true);
+    assert!(read_payload["total_chars"].as_u64().unwrap() > 60_000);
+    assert!(read_payload["hint"].as_str().unwrap().contains("replace_in_note"));
+
+    // A unique replacement beyond the truncation boundary works without reading.
+    let before = note::get_note(&conn, id).unwrap().node.updated_at;
+    let replaced = execute_tool(
+        &conn,
+        "replace_in_note",
+        &json!({"note_id": id, "old_text": "TAIL_TOKEN", "new_text": "已替换标记 NEW_TOKEN"}).to_string(),
+    );
+    assert!(replaced.ok, "{}", replaced.content);
+    assert!(replaced.mutated);
+    assert_eq!(replaced.note_id, Some(id));
+    assert!(replaced.summary.contains("替换笔记《长文》"));
+    let payload = parsed(&replaced);
+    assert_eq!(payload["replaced"], 1);
+    assert_eq!(payload["occurrences"], 1);
+    assert!(payload["before"].as_str().unwrap().contains("TAIL_TOKEN"));
+    assert!(payload["after"].as_str().unwrap().contains("NEW_TOKEN"));
+    let after = note::get_note(&conn, id).unwrap().node.updated_at;
+    assert!(after > before);
+    let new_body = znotes_core::ai::note_markdown(&conn, id).unwrap();
+    assert!(new_body.ends_with("已替换标记 NEW_TOKEN"));
+    assert!(!new_body.contains("TAIL_TOKEN"));
+    // The search index sees the new text and no longer the replaced one.
+    let old_search = execute_tool(&conn, "search_notes", r#"{"query":"TAIL_TOKEN"}"#);
+    assert!(parsed(&old_search)["hits"].as_array().unwrap().is_empty());
+    let new_search = execute_tool(&conn, "search_notes", r#"{"query":"NEW_TOKEN"}"#);
+    assert_eq!(parsed(&new_search)["hits"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn replace_in_note_handles_ambiguity_occurrence_all_heading_and_paragraph_scopes() {
+    let (_dir, _db, conn) = temp_db();
+    let folder = znotes_core::default_folder::ensure_default_folder(&conn).unwrap();
+    let body = "## 第一节\n\n相同内容\n\n第一段 target\n\n## 第二节\n\n相同内容\n\n第二段 target\n\n第三段 target\n";
+    let created = note::create_note(&conn, Some(folder.id), "范围", Some(body)).unwrap();
+    let id = created.node.id;
+    let call = |args: Value| execute_tool(&conn, "replace_in_note", &args.to_string());
+    let text = || znotes_core::ai::note_markdown(&conn, id).unwrap();
+
+    // Ambiguous without occurrence/all: clear error with candidates.
+    let ambiguous = call(json!({"note_id": id, "old_text": "相同内容", "new_text": "改后"}));
+    assert!(!ambiguous.ok);
+    let error = parsed(&ambiguous);
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["occurrences"], 2);
+    assert_eq!(error["matches"].as_array().unwrap().len(), 2);
+    assert_eq!(error["matches"][0]["occurrence"], 1);
+    assert_eq!(error["matches"][0]["line"], 3);
+    assert!(error["matches"][0]["snippet"].as_str().unwrap().contains("相同内容"));
+    assert_eq!(error["matches"][1]["line"], 9);
+    assert!(ambiguous.summary.contains("替换笔记内容失败"));
+
+    // occurrence replaces only that occurrence.
+    let second = call(json!({"note_id": id, "old_text": "相同内容", "new_text": "改后", "occurrence": 2}));
+    assert!(second.ok, "{}", second.content);
+    assert_eq!(parsed(&second)["replaced"], 1);
+    let updated = text();
+    assert!(updated.contains("## 第一节\n\n相同内容"));
+    assert!(updated.contains("## 第二节\n\n改后"));
+
+    // Out-of-range occurrence reports the total.
+    let out_of_range = call(json!({"note_id": id, "old_text": "相同内容", "new_text": "x", "occurrence": 5}));
+    assert!(!out_of_range.ok);
+    assert_eq!(parsed(&out_of_range)["occurrences"], 1);
+    assert!(parsed(&out_of_range)["error"].as_str().unwrap().contains("超出范围"));
+
+    // heading scope only replaces inside that section.
+    let heading = call(json!({"note_id": id, "old_text": "target", "new_text": "已改", "heading": "第二节", "occurrence": 1}));
+    assert!(heading.ok, "{}", heading.content);
+    assert!(parsed(&heading)["scope"].as_str().unwrap().contains("第二节"));
+    let updated = text();
+    assert!(updated.contains("第一段 target"));
+    assert!(updated.contains("第二段 已改"));
+    assert!(updated.contains("第三段 target"));
+
+    // Unknown heading returns candidates.
+    let bad_heading = call(json!({"note_id": id, "old_text": "target", "new_text": "x", "heading": "不存在"}));
+    assert!(!bad_heading.ok);
+    let candidates = parsed(&bad_heading)["heading_candidates"].as_array().unwrap().clone();
+    assert!(candidates.iter().any(|value| value == "第一节"));
+    assert!(candidates.iter().any(|value| value == "第二节"));
+
+    // paragraph scope (1-based blank-line block) targets only that block.
+    let paragraph = call(json!({"note_id": id, "old_text": "target", "new_text": "段落改", "paragraph": 7, "all": true}));
+    assert!(paragraph.ok, "{}", paragraph.content);
+    assert_eq!(parsed(&paragraph)["replaced"], 1);
+    let updated = text();
+    assert!(updated.contains("第三段 段落改"));
+    assert!(updated.contains("第一段 target"));
+    assert!(updated.contains("第二段 已改"));
+    let bad_paragraph = call(json!({"note_id": id, "old_text": "x", "new_text": "y", "paragraph": 99}));
+    assert!(!bad_paragraph.ok);
+    assert_eq!(parsed(&bad_paragraph)["paragraph_count"], 7);
+
+    // all=true replaces every match in scope; empty new_text deletes.
+    let all = call(json!({"note_id": id, "old_text": "已改", "new_text": "", "all": true}));
+    assert!(all.ok, "{}", all.content);
+    assert_eq!(parsed(&all)["replaced"], 1);
+    assert!(!text().contains("已改"));
+
+    // Invalid arguments and missing text are structured failures.
+    assert!(!call(json!({"note_id": id, "old_text": "不存在", "new_text": "x"})).ok);
+    assert_eq!(parsed(&call(json!({"note_id": id, "old_text": "x", "new_text": "x"})))["ok"], false);
+    assert!(!call(json!({"note_id": id, "old_text": "", "new_text": "x"})).ok);
+    assert!(!call(json!({"note_id": id, "old_text": "a", "new_text": "b", "all": true, "occurrence": 1})).ok);
+    assert!(!call(json!({"note_id": id, "old_text": "a", "new_text": "b", "heading": "第一节", "paragraph": 1})).ok);
+    assert!(!call(json!({"note_id": 999999, "old_text": "a", "new_text": "b"})).ok);
+    assert_eq!(znotes_core::ai::tool_display_name("replace_in_note"), "替换笔记内容");
+}
+
+#[test]
+fn agent_runner_executes_frontend_js_tool_and_reports_note_ids() {
+    let (_dir, _db, conn) = temp_db();
+    let mut transport = MockTransport::new(vec![
+        Ok(tool_response("call_js", "run_javascript", r#"{"code":"return 1"}"#, (5, 1))),
+        Ok(final_response("done", (6, 2))),
+    ]);
+    let config = AiConfig { api_key: "sk-test".into(), ..AiConfig::default() };
+    let mut seen = Vec::new();
+    let mut runner = |name: &str, arguments: &str| -> znotes_core::ai::ToolExecution {
+        assert_eq!(name, "run_javascript");
+        seen.push(arguments.to_string());
+        znotes_core::ai::ToolExecution {
+            ok: true,
+            content: serde_json::json!({"ok": true, "value": "1"}).to_string(),
+            summary: "执行代码：返回 1".into(),
+            mutated: true,
+            note_id: Some(3),
+            created_note_id: None,
+            note_ids: vec![3, 4],
+        }
+    };
+    let mut events = Vec::new();
+    let outcome = znotes_core::ai::run_agent_with_runner(
+        &conn,
+        &mut transport,
+        &config,
+        &[ChatMessage::user("run")],
+        &AgentOptions::default(),
+        &mut |event| events.push(event),
+        &|| false,
+        &mut runner,
+    )
+    .unwrap();
+    assert_eq!(outcome.content, "done");
+    assert!(outcome.mutated);
+    assert_eq!(seen, vec![r#"{"code":"return 1"}"#.to_string()]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolFinished { name, mutated: true, note_ids, .. }
+            if name == "run_javascript" && note_ids == &vec![3, 4]
+    )));
+    let tool_message = &transport.requests[1]["messages"].as_array().unwrap()[3];
+    assert_eq!(tool_message["role"], "tool");
+    assert!(tool_message["content"].as_str().unwrap().contains("\"value\":\"1\""));
 }
