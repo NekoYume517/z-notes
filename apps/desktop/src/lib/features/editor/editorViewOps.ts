@@ -28,6 +28,77 @@ export function scrollToPosition(v: EditorView | null, pos: number): void {
   }
 }
 
+/**
+ * Returns the scrollable element whose scrollbar was hit by a pointer inside
+ * the editor, or null. Scrollbars live inside the contenteditable root, so a
+ * pointerdown on one would otherwise focus the editor, restore the caret and
+ * scroll the page back to it (making a tall table's horizontal scrollbar
+ * impossible to drag when the page is scrolled down).
+ */
+export function editorScrollbarHost(
+  editorDom: HTMLElement | null | undefined,
+  target: EventTarget | null,
+  clientX: number,
+  clientY: number,
+): HTMLElement | null {
+  if (!editorDom || !(target instanceof Element)) return null;
+  const win = editorDom.ownerDocument?.defaultView;
+  let el: Element | null = target;
+  while (el && el !== editorDom) {
+    if (el instanceof HTMLElement) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const style = win?.getComputedStyle(el) ?? null;
+        const overflowX = style?.overflowX ?? '';
+        const overflowY = style?.overflowY ?? '';
+        const canScrollX =
+          /(auto|scroll)/.test(overflowX) || el.classList.contains('znote-table-scroll');
+        const canScrollY = /(auto|scroll)/.test(overflowY);
+        if (canScrollX || canScrollY) {
+          const contentLeft = rect.left + el.clientLeft;
+          const contentTop = rect.top + el.clientTop;
+          const contentRight = contentLeft + el.clientWidth;
+          const contentBottom = contentTop + el.clientHeight;
+          const withinRect =
+            clientX >= rect.left &&
+            clientX <= rect.right &&
+            clientY >= rect.top &&
+            clientY <= rect.bottom;
+          if (withinRect) {
+            const inHorizontalBar =
+              canScrollX &&
+              clientY >= contentBottom &&
+              clientY <= rect.bottom &&
+              clientX >= rect.left &&
+              clientX <= rect.right;
+            const inVerticalBar =
+              canScrollY &&
+              clientX >= contentRight &&
+              clientX <= rect.right &&
+              clientY >= rect.top &&
+              clientY <= rect.bottom;
+            if (inHorizontalBar || inVerticalBar) return el;
+            // Overlay scrollbars do not shrink clientWidth/clientHeight; the
+            // scrollbar is still the only interactive strip at the edge when
+            // the pointer targets the scroll host itself.
+            const overflowsX = canScrollX && el.scrollWidth > el.clientWidth + 1;
+            const overflowsY = canScrollY && el.scrollHeight > el.clientHeight + 1;
+            if (
+              target === el &&
+              ((overflowsX && clientY >= rect.bottom - 20) ||
+                (overflowsY && clientX >= rect.right - 20))
+            ) {
+              return el;
+            }
+          }
+        }
+      }
+    }
+    el = el.parentElement;
+  }
+  return null;
+}
+
 /** Replace the selection (or the caret) with `text` linked to `href`. */
 export function insertLinkIntoView(v: EditorView | null, href: string, text: string): void {
   if (!v) return;

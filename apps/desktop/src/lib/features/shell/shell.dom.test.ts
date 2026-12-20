@@ -487,6 +487,13 @@ describe('AppShell collaboration wiring (N86)', () => {
     expect(APP_SHELL_SOURCE).toContain('wholeVaultMode');
     expect(APP_SHELL_SOURCE).toContain('presenceRoomFor(collabIdentity, vaultLiveStatus, activeNote)');
     expect(APP_SHELL_SOURCE).toContain('collabRoomFor(collabIdentity, shareSyncStatus, activeNote?.node.id ?? null)');
+    // A temporary single-note share joins its own presence room while the
+    // shared note is open in the desktop editor (the account room wins when
+    // both exist).
+    expect(APP_SHELL_SOURCE).toContain("import { tempSharePresenceRoom } from '../share/sharePresence'");
+    expect(APP_SHELL_SOURCE).toContain('accountCollabConfig ??');
+    expect(APP_SHELL_SOURCE).toContain('tempSharePresenceRoom(tempShareMappings, tempSharePresenceNoteId)');
+    expect(APP_SHELL_SOURCE).toContain('editorVisible && showedNoteId !== null && showedNoteId === activeNote?.node.id');
     // The presence identity is resolved as soon as the live vault channel is up.
     const listener = APP_SHELL_SOURCE.split("listen<VaultLiveStatusDto>('vault:sync-status'")[1].split('})\n      .then')[0];
     expect(listener).toContain('refreshCollabIdentity()');

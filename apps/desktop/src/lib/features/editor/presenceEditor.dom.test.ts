@@ -87,6 +87,7 @@ function remotePresence(
 function mountPresenceEditor(
   lines: string[] = ['hello world', '第二行'],
   onpresence?: (people: Array<{ id: number; name: string; color: string }>) => void,
+  options: { role?: 'read' | 'write' } = {},
 ): Harness {
   const target = document.createElement('div');
   document.body.appendChild(target);
@@ -98,7 +99,7 @@ function mountPresenceEditor(
     noteUid: 'n-1',
     serverUrl: 'ws://hub:8787',
     token: 'za1.tok',
-    role: 'write' as const,
+    role: options.role ?? ('write' as const),
     displayName: 'alice',
     clientId: 7,
     heartbeatMs: 0,
@@ -262,6 +263,57 @@ describe('editor lightweight presence room', () => {
     await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS + 80));
     expect(presenceFrames(h.sent).length).toBe(presenceBeforeClose);
     expect(h.sent.at(-1)).toEqual({ type: 'presence-leave' });
+  });
+
+  it('broadcasts a read-only reader position and still renders remote cursors', async () => {
+    const h = mountPresenceEditor(['hello world', '第二行'], undefined, { role: 'read' });
+    const surface = h.target.querySelector<HTMLElement>('.ProseMirror')!;
+    // A read-only share keeps the surface non-editable but still renders the
+    // owner's live cursor and selection.
+    expect(surface.getAttribute('contenteditable')).toBe('false');
+    h.deliver(
+      remotePresence(
+        31,
+        { anchor: 1, head: 6 },
+        { name: '分享者', device: 'Z-Notes 桌面端' },
+      ),
+    );
+    const peerEl = h.target.querySelector('.remote-peer[data-peer-id="31"]');
+    expect(peerEl).not.toBeNull();
+    expect(peerEl!.querySelector('.cursor[data-client-id="31"]')).not.toBeNull();
+    expect(peerEl!.querySelector('.remote-cursor-name')?.textContent).toBe('分享者');
+    expect(peerEl!.querySelector('.remote-cursor-detail')?.textContent).toContain('Z-Notes 桌面端');
+    expect(h.instance.onlinePeople?.()).toBe('分享者 也在编辑');
+
+    // Selecting text in the read-only body (native DOM selection, no editor
+    // transaction) is broadcast as a presence cursor.
+    const textNode = surface.querySelector('p')!.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 2);
+    range.setEnd(textNode, 7);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    expect(presenceFrames(h.sent).at(-1)!.cursor).toEqual({ anchor: 3, head: 8 });
+
+    // A collapsed click/selection broadcasts a collapsed reading cursor.
+    const collapsed = document.createRange();
+    collapsed.setStart(textNode, 4);
+    collapsed.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(collapsed);
+    document.dispatchEvent(new Event('selectionchange'));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    expect(presenceFrames(h.sent).at(-1)!.cursor).toEqual({ anchor: 5, head: 5 });
+
+    // Leaving removes the listeners: further selection changes send nothing.
+    const before = presenceFrames(h.sent).length;
+    h.destroy();
+    document.dispatchEvent(new Event('selectionchange'));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    expect(presenceFrames(h.sent).length).toBe(before);
   });
 
   it('renders a remote peer as a caret, selection rects and an online summary', async () => {

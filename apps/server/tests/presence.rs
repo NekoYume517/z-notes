@@ -463,6 +463,254 @@ async fn unmapped_document_presence_falls_back_to_a_doc_room_without_error() {
     assert_eq!(snapshot["peers"], json!([]));
 }
 
+async fn create_temp_share(app: &Router, permission: &str) -> (String, String, String) {
+    let (status, body) = json_request(
+        app,
+        "POST",
+        "/api/temp-shares",
+        json!({
+            "markdown": "# 临时笔记\n\n一起看这段",
+            "title": "临时笔记",
+            "permission": permission,
+            "expires_in_secs": 3600,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create temp share: {body}");
+    (
+        body["doc_id"].as_str().unwrap().to_string(),
+        body["token"].as_str().unwrap().to_string(),
+        body["owner_token"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn connect_sync_owner(
+    addr: std::net::SocketAddr,
+    doc: &str,
+    token: &str,
+    owner_token: &str,
+) -> Socket {
+    let url = format!(
+        "ws://{addr}/api/web/sync?doc={doc}&token={token}&owner_token={owner_token}"
+    );
+    let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut socket = socket;
+    let first = next_json(&mut socket).await;
+    assert_eq!(first["type"], "snapshot");
+    socket
+}
+
+#[tokio::test]
+async fn temp_share_presence_room_relays_readonly_guests_and_the_desktop_owner() {
+    let (app, _state) = build();
+    let (doc_id, share_token, owner_token) = create_temp_share(&app, "read").await;
+    let addr = serve(&app).await;
+    let mut guest_a = connect_sync(addr, &doc_id, &share_token).await;
+    let mut guest_b = connect_sync(addr, &doc_id, &share_token).await;
+
+    // A read-only guest may still send presence; it joins the link's room.
+    send_presence(&mut guest_a, &doc_id, 2, 2, "开头", Some("访客甲")).await;
+    let a_snapshot = wait_for_type(&mut guest_a, "presence-snapshot").await;
+    assert_eq!(a_snapshot["note_uid"], doc_id);
+    assert_eq!(a_snapshot["peers"], json!([]));
+    let a_client = a_snapshot["client_id"].as_u64().unwrap();
+
+    send_presence(&mut guest_b, &doc_id, 5, 9, "同一段", Some("访客乙")).await;
+    let b_snapshot = wait_for_type(&mut guest_b, "presence-snapshot").await;
+    assert_eq!(b_snapshot["note_uid"], doc_id);
+    let peers = b_snapshot["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "second guest sees the first: {b_snapshot}");
+    assert_eq!(peers[0]["client_id"], a_client);
+    assert_eq!(peers[0]["name"], "访客甲");
+    assert_eq!(peers[0]["device"], "浏览器");
+    assert_eq!(peers[0]["color"], cursor_color(a_client));
+    let b_client = b_snapshot["client_id"].as_u64().unwrap();
+
+    let a_sees_b = wait_for_type(&mut guest_a, "presence").await;
+    assert_eq!(a_sees_b["client_id"], b_client);
+    assert_eq!(a_sees_b["note_uid"], doc_id);
+    assert_eq!(a_sees_b["name"], "访客乙");
+    assert_eq!(a_sees_b["device"], "浏览器");
+    assert_eq!(a_sees_b["cursor"], json!({ "anchor": 5, "head": 9 }));
+
+    // The desktop owner joins the same room with the verified owner token:
+    // server-assigned name 「分享者」 and device 「Z-Notes 桌面端」.
+    let mut owner = connect_sync_owner(addr, &doc_id, &share_token, &owner_token).await;
+    send_presence(&mut owner, "ignored", 12, 12, "第二段", Some("伪造")).await;
+    let owner_snapshot = wait_for_type(&mut owner, "presence-snapshot").await;
+    assert_eq!(owner_snapshot["note_uid"], doc_id);
+    let owner_peers = owner_snapshot["peers"].as_array().unwrap();
+    assert_eq!(owner_peers.len(), 2, "owner sees both guests: {owner_snapshot}");
+    let owner_client = owner_snapshot["client_id"].as_u64().unwrap();
+
+    let owner_at_a = wait_for_type(&mut guest_a, "presence").await;
+    assert_eq!(owner_at_a["client_id"], owner_client);
+    assert_eq!(owner_at_a["name"], "分享者");
+    assert_eq!(owner_at_a["device"], "Z-Notes 桌面端");
+    assert_eq!(owner_at_a["color"], cursor_color(owner_client));
+    assert_eq!(owner_at_a["cursor"], json!({ "anchor": 12, "head": 12 }));
+    assert_eq!(owner_at_a["section"], "第二段");
+    let owner_at_b = wait_for_type(&mut guest_b, "presence").await;
+    assert_eq!(owner_at_b["name"], "分享者");
+    assert_eq!(owner_at_b["cursor"], json!({ "anchor": 12, "head": 12 }));
+
+    // A guest without a name falls back to 「访客」.
+    let mut anonymous = connect_sync(addr, &doc_id, &share_token).await;
+    send_presence(&mut anonymous, &doc_id, 1, 1, "", Some("   ")).await;
+    let anon_at_owner = wait_for_type(&mut owner, "presence").await;
+    assert_eq!(anon_at_owner["name"], "访客");
+    assert_eq!(anon_at_owner["device"], "浏览器");
+
+    // A guest leaving announces presence-leave to the owner.
+    drop(guest_a);
+    let left = wait_for_type(&mut owner, "presence-leave").await;
+    assert_eq!(left["client_id"], a_client);
+    assert_eq!(left["note_uid"], doc_id);
+}
+
+#[tokio::test]
+async fn temp_share_presence_rooms_are_isolated_and_tokens_are_checked() {
+    let (app, _state) = build();
+    let (doc_a, token_a, owner_a) = create_temp_share(&app, "read").await;
+    let (doc_b, token_b, _owner_b) = create_temp_share(&app, "read").await;
+    let addr = serve(&app).await;
+    let mut a = connect_sync(addr, &doc_a, &token_a).await;
+    let mut b = connect_sync(addr, &doc_b, &token_b).await;
+
+    send_presence(&mut a, &doc_a, 1, 1, "A", Some("访客A")).await;
+    let a_snapshot = wait_for_type(&mut a, "presence-snapshot").await;
+    assert_eq!(a_snapshot["note_uid"], doc_a);
+    // The other link never receives A's presence.
+    let leaked = tokio::time::timeout(Duration::from_millis(300), b.next()).await;
+    if let Ok(Some(Ok(ClientMessage::Text(text)))) = leaked {
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert!(
+            value["type"] != "presence" && value["type"] != "presence-snapshot",
+            "a different temporary link saw presence: {value}"
+        );
+    }
+    send_presence(&mut b, &doc_b, 3, 3, "B", Some("访客B")).await;
+    let b_snapshot = wait_for_type(&mut b, "presence-snapshot").await;
+    assert_eq!(b_snapshot["note_uid"], doc_b);
+    assert_eq!(b_snapshot["peers"], json!([]));
+
+    // A wrong owner token stays an ordinary guest (name/device not promoted).
+    let mut guest = connect_sync_owner(addr, &doc_a, &token_a, "zt1.not-the-owner").await;
+    send_presence(&mut guest, &doc_a, 2, 2, "", Some("访客丙")).await;
+    let guest_at_a = wait_for_type(&mut a, "presence").await;
+    assert_eq!(guest_at_a["name"], "访客丙");
+    assert_eq!(guest_at_a["device"], "浏览器");
+
+    // A token for another document, an invalid share token and an owner token
+    // on the wrong document are all rejected at upgrade.
+    let wrong_doc = format!("ws://{addr}/api/web/sync?doc={doc_b}&token={token_a}");
+    assert!(tokio_tungstenite::connect_async(wrong_doc).await.is_err());
+    let bad_token = format!("ws://{addr}/api/web/sync?doc={doc_a}&token=zs1.deadbeef.deadbeef");
+    assert!(tokio_tungstenite::connect_async(bad_token).await.is_err());
+    // The owner token of link A on link B does not promote B's socket either.
+    let cross_owner = format!(
+        "ws://{addr}/api/web/sync?doc={doc_b}&token={token_b}&owner_token={owner_a}"
+    );
+    let (mut cross, _) = tokio_tungstenite::connect_async(cross_owner).await.unwrap();
+    let first = next_json(&mut cross).await;
+    assert_eq!(first["type"], "snapshot");
+    send_presence(&mut cross, &doc_b, 7, 7, "", Some("访客丁")).await;
+    let cross_snapshot = wait_for_type(&mut cross, "presence-snapshot").await;
+    let cross_peers = cross_snapshot["peers"].as_array().unwrap();
+    assert_eq!(cross_peers.len(), 1, "link B's own guest is visible: {cross_snapshot}");
+    assert_eq!(cross_peers[0]["name"], "访客B");
+    let cross_at_b = wait_for_type(&mut b, "presence").await;
+    assert_eq!(cross_at_b["name"], "访客丁");
+    assert_eq!(cross_at_b["device"], "浏览器");
+}
+
+#[tokio::test]
+async fn revoking_a_temp_share_announces_presence_leave_and_closes_presence_sockets() {
+    let (app, _state) = build();
+    let (doc_id, share_token, owner_token) = create_temp_share(&app, "write").await;
+    let addr = serve(&app).await;
+    let mut guest_a = connect_sync(addr, &doc_id, &share_token).await;
+    let mut guest_b = connect_sync(addr, &doc_id, &share_token).await;
+
+    send_presence(&mut guest_a, &doc_id, 4, 4, "开头", Some("访客甲")).await;
+    let a_snapshot = wait_for_type(&mut guest_a, "presence-snapshot").await;
+    let a_client = a_snapshot["client_id"].as_u64().unwrap();
+    send_presence(&mut guest_b, &doc_id, 6, 6, "开头", Some("访客乙")).await;
+    let _b_snapshot = wait_for_type(&mut guest_b, "presence-snapshot").await;
+    let _a_sees_b = wait_for_type(&mut guest_a, "presence").await;
+
+    let (status, _) = send(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/temp-shares/{doc_id}"))
+            .header("authorization", format!("Bearer {owner_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Remaining guests are told every peer left immediately, then their socket
+    // is closed with an error frame by the liveness check.
+    let left = wait_for_type(&mut guest_b, "presence-leave").await;
+    assert_eq!(left["client_id"], a_client);
+    assert_eq!(left["note_uid"], doc_id);
+    let error = wait_for_type(&mut guest_b, "error").await;
+    assert_eq!(error["code"], "invalid_token");
+
+    // A fresh connection to the revoked link is rejected.
+    let retry = format!("ws://{addr}/api/web/sync?doc={doc_id}&token={share_token}");
+    assert!(tokio_tungstenite::connect_async(retry).await.is_err());
+}
+
+#[tokio::test]
+async fn presence_only_sync_socket_skips_document_frames_and_writes() {
+    let (app, state) = build();
+    let (doc_id, share_token, owner_token) = create_temp_share(&app, "write").await;
+    let addr = serve(&app).await;
+    let mut writer = connect_sync(addr, &doc_id, &share_token).await;
+    let url = format!(
+        "ws://{addr}/api/web/sync?doc={doc_id}&token={share_token}&owner_token={owner_token}&presence_only=1"
+    );
+    let (mut watcher, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+
+    // No initial text snapshot: the first frame after sending presence is the
+    // presence snapshot.
+    send_presence(&mut watcher, &doc_id, 1, 1, "开头", None).await;
+    let first = next_json(&mut watcher).await;
+    assert_eq!(first["type"], "presence-snapshot");
+    assert_eq!(first["note_uid"], doc_id);
+
+    // A text update from another guest is acknowledged for the writer but not
+    // fanned out to the presence-only socket.
+    writer
+        .send(ClientMessage::Text(
+            json!({ "type": "update", "text": "改过的正文" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let ack = wait_for_type(&mut writer, "ack").await;
+    assert_eq!(ack["text"], "改过的正文");
+    let leaked = tokio::time::timeout(Duration::from_millis(300), watcher.next()).await;
+    if let Ok(Some(Ok(ClientMessage::Text(text)))) = leaked {
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_ne!(value["type"], "update");
+        assert_ne!(value["type"], "snapshot");
+    }
+
+    // A text write sent over the presence-only socket is ignored.
+    watcher
+        .send(ClientMessage::Text(
+            json!({ "type": "update", "text": "不该写入" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let _ping = tokio::time::timeout(Duration::from_millis(150), watcher.next()).await;
+    assert_eq!(state.doc_text_as(None, &doc_id).unwrap_or_default(), "改过的正文");
+}
+
 async fn send_note_location(socket: &mut Socket, note_uid: Option<&str>) {
     let message = json!({ "type": "note-location", "note_uid": note_uid });
     socket

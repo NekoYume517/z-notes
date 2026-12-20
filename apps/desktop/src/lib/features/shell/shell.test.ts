@@ -205,6 +205,7 @@ describe('parse / serialize', () => {
     const parsed = JSON.parse(serializeLayout(layout()));
     expect(Object.keys(parsed).sort()).toEqual(
       [
+        'aiWidth',
         'editorCollapsed',
         'listCollapsed',
         'listWidth',
@@ -301,6 +302,7 @@ describe('LayoutStore', () => {
     expect(restored.snapshot()).toEqual({
       sidebarWidth: 300,
       listWidth: 400,
+      aiWidth: 360,
       sidebarCompactPreference: true,
       listCollapsed: false,
       editorCollapsed: false,
@@ -635,6 +637,7 @@ describe('editor pane collapse', () => {
     expect(restored.snapshot()).toEqual({
       sidebarWidth: 260,
       listWidth: 320,
+      aiWidth: 360,
       sidebarCompactPreference: true,
       listCollapsed: true,
       editorCollapsed: true,

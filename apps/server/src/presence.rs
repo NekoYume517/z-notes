@@ -301,6 +301,34 @@ impl PresenceHub {
         snapshot
     }
 
+    /// Remove an entire room (e.g. a revoked or expired temporary share) and
+    /// announce `presence-leave` for every peer that was in it. Origin 0
+    /// reaches every member (a client ignores its own id). Returns how many
+    /// peers were removed.
+    pub fn close_room(&self, room_key: &str) -> usize {
+        let mut rooms = self.lock();
+        let Some(room) = rooms.remove(room_key) else {
+            return 0;
+        };
+        let note_uid = room.note_uid;
+        let mut ids: Vec<u64> = room.peers.keys().copied().collect();
+        ids.sort_unstable();
+        let removed = ids.len();
+        drop(rooms);
+        for id in ids {
+            self.emit(
+                room_key,
+                0,
+                json!({
+                    "type": "presence-leave",
+                    "note_uid": note_uid,
+                    "client_id": id,
+                }),
+            );
+        }
+        removed
+    }
+
     /// Remove one connection from a room and announce its departure.
     pub fn leave(&self, room_key: &str, client_id: u64) {
         let mut rooms = self.lock();
@@ -832,6 +860,28 @@ mod tests {
         let snap = hub.snapshot(&room, "n1", 2, 1_002 + PRESENCE_TTL_MS as i64);
         assert_eq!(snap["peers"], json!([]));
         assert_eq!(hub.room_count(), 0);
+    }
+
+    #[test]
+    fn close_room_announces_every_peer_and_drops_the_room() {
+        let hub = PresenceHub::new();
+        let mut rx = hub.subscribe();
+        let room = doc_room("temp-abc");
+        hub.join(&room, "temp-abc", 1, "访客甲".into(), "浏览器".into(), cursor(1, 1), "".into(), 1_000);
+        hub.join(&room, "temp-abc", 2, "分享者".into(), "Z-Notes 桌面端".into(), None, "".into(), 1_001);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(hub.close_room(&room), 2);
+        let mut left: Vec<(u64, u64)> = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            assert_eq!(event.payload["type"], "presence-leave");
+            assert_eq!(event.origin, 0);
+            left.push((event.payload["client_id"].as_u64().unwrap(), event.origin));
+        }
+        left.sort_unstable();
+        assert_eq!(left, vec![(1, 0), (2, 0)]);
+        assert_eq!(hub.room_count(), 0);
+        // Closing an absent room is a no-op.
+        assert_eq!(hub.close_room(&room), 0);
     }
 
     #[test]

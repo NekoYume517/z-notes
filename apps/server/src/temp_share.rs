@@ -76,6 +76,11 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
+/// Whether `presented` is the owner token stored (hashed) on `record`.
+pub fn owner_token_matches(record: &TempShareRecord, presented: &str) -> bool {
+    constant_time_eq(&sha256_hex(presented), &record.owner_token_hash)
+}
+
 fn presented_owner_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(OWNER_TOKEN_HEADER)
@@ -108,6 +113,12 @@ pub fn purge_doc(state: &AppState, doc_id: &str, share_id: Option<&str>) {
         tracing::warn!(doc_id = %doc_id, error = %error, "failed to purge temporary share");
     }
     state.forget_doc(doc_id);
+    // Drop every online cursor of the link immediately: members receive
+    // `presence-leave` for each peer before their sockets are closed by the
+    // 250 ms liveness check.
+    state
+        .presence
+        .close_room(&crate::presence::doc_room(doc_id));
     if let Some(share_id) = share_id {
         state.hub.invalidate_share_liveness(&share_id);
         state.hub.close_share_sessions(&share_id);

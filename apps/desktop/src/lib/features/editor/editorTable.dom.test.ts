@@ -257,3 +257,56 @@ describe('table resizing in the mounted editor', () => {
     expect(() => latestRow.check()).not.toThrow();
   });
 });
+
+describe('table scrollbar pointer handling in the mounted editor', () => {
+  function mockTableScroller(h: Harness): HTMLElement {
+    const scroll = h.surface.querySelector<HTMLElement>('.znote-table-scroll')!;
+    scroll.getBoundingClientRect = () => new DOMRect(0, 0, 400, 200);
+    Object.defineProperty(scroll, 'clientWidth', { value: 400, configurable: true });
+    Object.defineProperty(scroll, 'clientHeight', { value: 180, configurable: true });
+    Object.defineProperty(scroll, 'scrollWidth', { value: 1600, configurable: true });
+    return scroll;
+  }
+
+  it('does not focus, select or hand a table horizontal scrollbar press to ProseMirror', () => {
+    const h = mountEditor(editorSchema.nodes.doc.create(null, [table()]));
+    const scroll = mockTableScroller(h);
+    const posAtCoords = vi.spyOn(EditorView.prototype, 'posAtCoords');
+    const focusSpy = vi.spyOn(h.surface, 'focus');
+    try {
+      const pointerDown = pointer('pointerdown', { clientX: 100, clientY: 195 });
+      flushSync(() => {
+        scroll.dispatchEvent(pointerDown);
+      });
+      expect(pointerDown.defaultPrevented).toBe(true);
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      const mouseDown = pointer('mousedown', { clientX: 100, clientY: 195 });
+      flushSync(() => {
+        scroll.dispatchEvent(mouseDown);
+      });
+      expect(mouseDown.defaultPrevented).toBe(true);
+      expect(posAtCoords).not.toHaveBeenCalled();
+    } finally {
+      posAtCoords.mockRestore();
+      focusSpy.mockRestore();
+    }
+  });
+
+  it('keeps normal cell clicks focusable and selectable', () => {
+    const h = mountEditor(editorSchema.nodes.doc.create(null, [table()]));
+    mockTableScroller(h);
+    const cell = h.surface.querySelector<HTMLElement>('table td')!;
+    const focusSpy = vi.spyOn(h.surface, 'focus');
+    try {
+      const down = pointer('pointerdown', { clientX: 50, clientY: 50 });
+      flushSync(() => {
+        cell.dispatchEvent(down);
+      });
+      expect(down.defaultPrevented).toBe(false);
+      expect(focusSpy).toHaveBeenCalled();
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
+});

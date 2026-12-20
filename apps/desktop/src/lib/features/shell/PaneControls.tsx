@@ -17,9 +17,14 @@ interface Props {
   label: string;
   resize: (value: number, commit: boolean) => void;
   onDragChange: (active: boolean) => void;
+  /**
+   * When the resized pane sits to the RIGHT of the divider (e.g. the docked AI
+   * column), dragging left grows it: pointer movement and arrow keys invert.
+   */
+  invert?: boolean;
 }
 
-export function Splitter({ value, min, max, label, resize, onDragChange }: Props) {
+export function Splitter({ value, min, max, label, resize, onDragChange, invert = false }: Props) {
   const drag = useRef<{ id: number; origin: number; last: number } | null>(null);
   useEffect(() => () => { if (drag.current) onDragChange(false); }, [onDragChange]);
 
@@ -36,21 +41,26 @@ export function Splitter({ value, min, max, label, resize, onDragChange }: Props
     onPointerDown={event => {
       if (event.button !== 0 || drag.current) return;
       event.currentTarget.setPointerCapture(event.pointerId);
-      drag.current = { id: event.pointerId, origin: event.clientX - value, last: value };
+      drag.current = {
+        id: event.pointerId,
+        origin: invert ? event.clientX + value : event.clientX - value,
+        last: value,
+      };
       onDragChange(true);
       event.preventDefault();
     }}
     onPointerMove={event => {
       if (drag.current?.id !== event.pointerId) return;
-      const width = Math.min(max, Math.max(min, Math.round(event.clientX - drag.current.origin)));
+      const raw = invert ? drag.current.origin - event.clientX : event.clientX - drag.current.origin;
+      const width = Math.min(max, Math.max(min, Math.round(raw)));
       drag.current.last = width;
       resize(width, false);
     }}
     onPointerUp={finish} onPointerCancel={finish} onLostPointerCapture={finish}
     onKeyDown={event => {
       const next = event.key === 'Home' ? min : event.key === 'End' ? max :
-        event.key === 'ArrowLeft' ? stepWidth(value, -1, min, max, 16) :
-        event.key === 'ArrowRight' ? stepWidth(value, 1, min, max, 16) : null;
+        event.key === 'ArrowLeft' ? stepWidth(value, invert ? 1 : -1, min, max, 16) :
+        event.key === 'ArrowRight' ? stepWidth(value, invert ? -1 : 1, min, max, 16) : null;
       if (next === null) return;
       event.preventDefault();
       resize(next, true);

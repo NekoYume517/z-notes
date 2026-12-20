@@ -45,7 +45,7 @@ function motionDuration() {
 }
 import { WorkspaceNavigation } from './navigation';
 import WorkspaceHome from './WorkspaceHome';
-import { LayoutStore, LIST_MIN_WIDTH, RAIL_MIN_WIDTH, SIDEBAR_MAX_WIDTH } from '../../stores/layout';
+import { AI_MAX_WIDTH, AI_MIN_WIDTH, LayoutStore, LIST_MIN_WIDTH, RAIL_MIN_WIDTH, SIDEBAR_MAX_WIDTH } from '../../stores/layout';
 import { NotesStore } from '../../stores/notes';
 import ExplorerTree from '../explorer/ExplorerTree';
 import { findDefaultFolder } from '../explorer/folders';
@@ -100,6 +100,7 @@ import {
   type TempShareMapping,
 } from '../share/tempShare';
 import { createTempShareSyncer, type TempShareSyncer } from '../share/tempShareSync';
+import { tempSharePresenceRoom } from '../share/sharePresence';
 // N86: the editor joins a collaboration room for the open note. The shell
 // resolves the host-supplied identity (server, access token, role, display
 // name) and builds the room descriptor; the editor owns the socket and all
@@ -541,7 +542,8 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   function openAiSettings(): void {
-    aiPanel.close();
+    // The docked AI column is persistent across tabs/pages: navigating to
+    // settings keeps it open instead of closing it.
     settingsSection = 'ai';
     if (activeTab === 'settings') {
       visitedTabs.settings = true;
@@ -3482,6 +3484,11 @@ function createWorkspace(shellId: string, publish: () => void) {
       Math.min(480, workspaceStageWidth - 6 - 360),
     );
     const contentWidth = Math.min(layout.listWidth, contentMaxWidth);
+    // Docked AI column max width: keep ~360px for the workspace stage.
+    const aiMaxWidth = Math.max(
+      AI_MIN_WIDTH,
+      Math.min(AI_MAX_WIDTH, workspaceStageWidth - 6 - 360),
+    );
     // Whole-vault mode: the legacy `/sync`/`/collab` channel is bypassed, so the
     // editor joins the presence-only room over the live vault socket (remote
     // cursors/selections). Uninitialised accounts keep the legacy collab room.
@@ -3506,9 +3513,20 @@ function createWorkspace(shellId: string, publish: () => void) {
             DEFAULT_SERVER_URL,
         );
     const shareMode: 'account' | 'temp' = shareAvailability.available ? 'account' : 'temp';
-    const collabConfig: CollabRoomConfig | null = wholeVaultMode
+    const accountCollabConfig: CollabRoomConfig | null = wholeVaultMode
       ? presenceRoomFor(collabIdentity, vaultLiveStatus, activeNote)
       : collabRoomFor(collabIdentity, shareSyncStatus, activeNote?.node.id ?? null);
+    // Anonymous temporary share: while the shared note is open in the desktop
+    // editor, join the share's presence room so the owner's editing cursor
+    // appears on every share page (read-only and editable) and visitors'
+    // cursors appear here. An account room takes precedence when present.
+    const tempSharePresenceNoteId =
+      editorVisible && showedNoteId !== null && showedNoteId === activeNote?.node.id
+        ? showedNoteId
+        : null;
+    const collabConfig: CollabRoomConfig | null =
+      accountCollabConfig ??
+      tempSharePresenceRoom(tempShareMappings, tempSharePresenceNoteId);
     // The note this device is currently viewing (the editor is visible on the
     // active tab); reported to the account-wide note-location channel so other
     // devices can frame the row in the explorer.
@@ -3857,17 +3875,19 @@ function createWorkspace(shellId: string, publish: () => void) {
                     tempShareForget={(mapping) => forgetTempShareMapping(mapping.note_id)}
                   />
                 </aside>
-                <AiDock
-                  store={aiPanel}
-                  activeNoteId={activeNote ? activeNote.node.id : null}
-                  activeNoteTitle={activeNote ? activeNote.node.title : ''}
-                  getNoteMarkdown={currentNoteMarkdownForAi}
-                  onOpenSettings={openAiSettings}
-                  onNotesMutated={handleAiNotesMutated}
-                  revision={preferencesRevision}
-                />
               </div>
             </div>
+            <AiDock
+              store={aiPanel}
+              layout={layout}
+              maxWidth={aiMaxWidth}
+              activeNoteId={activeNote ? activeNote.node.id : null}
+              activeNoteTitle={activeNote ? activeNote.node.title : ''}
+              getNoteMarkdown={currentNoteMarkdownForAi}
+              onOpenSettings={openAiSettings}
+              onNotesMutated={handleAiNotesMutated}
+              revision={preferencesRevision}
+            />
           </div>
         )}
         {loginGateOpen && (

@@ -288,6 +288,68 @@ describe('ShareEditorPage presence over the share socket', () => {
     expect(container!.querySelector('.share-editor-status')!.textContent).toContain('小周 也在编辑');
   });
 
+  it('relays read-only temporary-share presence on the temp document and shows the owner cursor', async () => {
+    const docId = 'temp-0123456789abcdef';
+    mountPage({ ...baseShare, doc_id: docId, permission: 'read', can_write: false });
+    await flush();
+    const socket = FakeSocket.instances[0];
+    expect(socket.url).toContain(`/api/web/sync?doc=${docId}&token=zs1.token`);
+    socket.serverOpen();
+    await flush();
+
+    const room = editorProbe.rooms[editorProbe.rooms.length - 1];
+    expect(room).toMatchObject({
+      docId,
+      noteUid: docId,
+      role: 'read',
+      presenceOnly: true,
+    });
+    const session = createPresenceSession(room!);
+    session.subscribe(() => {});
+    session.connect();
+    await flush();
+    const own = socket.frames().filter((frame) => frame.type === 'presence');
+    expect(own.length).toBeGreaterThanOrEqual(1);
+    expect(own[own.length - 1]).toMatchObject({ type: 'presence', note_uid: docId });
+
+    // The desktop owner's presence (same temp document room) reaches the
+    // read-only room with its cursor and device label.
+    socket.serverSend({
+      type: 'presence',
+      note_uid: docId,
+      client_id: 41,
+      name: '分享者',
+      color: '#0091ff',
+      device: 'Z-Notes 桌面端',
+      cursor: { anchor: 3, head: 9 },
+      section: '正文',
+      at_ms: Date.now(),
+    });
+    await flush();
+    const peers = session.snapshot.presence;
+    expect(peers).toHaveLength(1);
+    expect(peers[0]).toMatchObject({
+      clientId: 41,
+      displayName: '分享者',
+      device: 'Z-Notes 桌面端',
+      section: '正文',
+    });
+    expect(peers[0].cursor).not.toBeNull();
+    expect(container!.querySelector('.share-editor-status')!.textContent).toContain('分享者 也在编辑');
+
+    // The reader's own position goes out on the same share socket.
+    session.sendSelection(
+      { anchor: new Uint8Array([0, 0, 0, 2]), head: new Uint8Array([0, 0, 0, 2]) },
+      '开头',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    await flush();
+    const after = socket.frames().filter((frame) => frame.type === 'presence');
+    expect(after[after.length - 1].cursor).toEqual({ anchor: 2, head: 2 });
+    expect(after[after.length - 1].section).toBe('开头');
+    session.dispose();
+  });
+
   it('shows the link-invalid state when a purged or expired temporary link is opened', async () => {
     const fetchImpl = vi.fn(async () =>
       new Response(JSON.stringify({ error: 'invalid_token', message: '分享链接无效' }), {

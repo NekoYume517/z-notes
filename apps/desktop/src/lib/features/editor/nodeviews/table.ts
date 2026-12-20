@@ -236,6 +236,33 @@ export function createTableRowNodeView(node: PMNode): NodeView {
   };
 }
 
+type ColumnSlot =
+  | { kind: 'col'; col: number; width: number }
+  | { kind: 'gap'; width: number };
+
+function sameNumberList(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameColumnSlots(a: readonly ColumnSlot[], b: readonly ColumnSlot[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (left.kind !== right.kind) return false;
+    if (left.kind === 'gap' && right.kind === 'gap') {
+      if (left.width !== right.width) return false;
+    } else if (left.kind === 'col' && right.kind === 'col') {
+      if (left.col !== right.col || left.width !== right.width) return false;
+    }
+  }
+  return true;
+}
+
 export function createTableNodeView(
   node: PMNode,
   view: EditorView | null,
@@ -288,8 +315,10 @@ export function createTableNodeView(
   let currentRowEnd = Math.max(0, rowsCount - 1);
   let currentColStart = 0;
   let currentColEnd = Math.max(0, colsCount - 1);
-  let rowSpacerTop: HTMLTableRowElement | null = null;
-  let rowSpacerBottom: HTMLTableRowElement | null = null;
+  let currentVisibleRows: number[] = [];
+  let currentColumnSlots: ColumnSlot[] = [];
+  let protectedCols: Set<number> = new Set<number>();
+  const rowSpacerPool: HTMLTableRowElement[] = [];
   let suppressTableObserver = false;
   let windowFrame: number | null = null;
   let lastScrollLeft = -1;
@@ -358,7 +387,9 @@ export function createTableNodeView(
   }
 
   function getRows(): HTMLElement[] {
-    if (!rowsCache) rowsCache = rowElements(tbody);
+    if (!rowsCache || (rowsCache.length === 0 && tbody.childElementCount > 0)) {
+      rowsCache = rowElements(tbody);
+    }
     return rowsCache;
   }
 
@@ -398,70 +429,171 @@ export function createTableNodeView(
     return total;
   }
 
-  function ensureRowSpacers(): void {
-    if (typeof document === 'undefined') return;
-    const make = (): HTMLTableRowElement => {
-      const tr = document.createElement('tr');
-      tr.className = ROW_SPACER_CLASS;
-      tr.setAttribute('aria-hidden', 'true');
-      const td = document.createElement('td');
-      td.className = 'znote-table-spacer-cell';
-      tr.appendChild(td);
-      return tr;
-    };
-    if (!rowSpacerTop) rowSpacerTop = make();
-    if (!rowSpacerBottom) rowSpacerBottom = make();
+  function makeRowSpacer(): HTMLTableRowElement {
+    const tr = document.createElement('tr');
+    tr.className = ROW_SPACER_CLASS;
+    tr.setAttribute('aria-hidden', 'true');
+    const td = document.createElement('td');
+    td.className = 'znote-table-spacer-cell';
+    tr.appendChild(td);
+    return tr;
   }
 
   function removeRowSpacers(): void {
-    rowSpacerTop?.remove();
-    rowSpacerBottom?.remove();
-    rowSpacerTop = null;
-    rowSpacerBottom = null;
+    for (const tr of rowSpacerPool) {
+      if (tr.parentNode) tr.remove();
+    }
   }
 
-  function syncSpacerRows(columnSpan: number): void {
-    if (!rowSpacerTop || !rowSpacerBottom) return;
-    if (tbody.firstChild !== rowSpacerTop) tbody.insertBefore(rowSpacerTop, tbody.firstChild);
-    if (tbody.lastChild !== rowSpacerBottom) tbody.appendChild(rowSpacerBottom);
-    for (const tr of [rowSpacerTop, rowSpacerBottom]) {
+  function updateRowSpacerSpans(columnSpan: number): void {
+    for (const tr of rowSpacerPool) {
+      if (!tr.parentNode) continue;
       const td = tr.firstElementChild as HTMLTableCellElement | null;
       if (td && td.colSpan !== columnSpan) td.colSpan = columnSpan;
     }
   }
 
-  function setRowSpacerHeights(top: number, bottom: number): void {
-    if (!rowSpacerTop || !rowSpacerBottom) return;
-    const apply = (tr: HTMLTableRowElement, height: number): void => {
-      const value = `${Math.max(0, Math.round(height * 1000) / 1000)}px`;
+  /**
+   * Render visible rows plus spacer rows for every hidden run of rows. A
+   * protected row (the row holding the selection / caret) can sit outside the
+   * contiguous viewport window: gap spacers before/after it preserve the total
+   * scroll height and every row's vertical position.
+   */
+  function applyRowSpacers(
+    visible: readonly number[],
+    heights: readonly number[],
+    columnSpan: number,
+  ): void {
+    const rows = getRows();
+    if (visible.length === 0) {
+      removeRowSpacers();
+      return;
+    }
+    const gaps: Array<{ beforeRow: number | null; height: number }> = [];
+    const first = visible[0];
+    gaps.push({ beforeRow: first, height: sumHeights(heights, 0, first) });
+    let prev = first;
+    for (let i = 1; i < visible.length; i += 1) {
+      const rowIndex = visible[i];
+      if (rowIndex > prev + 1) {
+        gaps.push({
+          beforeRow: rowIndex,
+          height: sumHeights(heights, prev + 1, rowIndex),
+        });
+      }
+      prev = rowIndex;
+    }
+    gaps.push({ beforeRow: null, height: sumHeights(heights, prev + 1, rowsCount) });
+    for (let i = 0; i < gaps.length; i += 1) {
+      let tr = rowSpacerPool[i];
+      if (!tr) {
+        tr = makeRowSpacer();
+        rowSpacerPool[i] = tr;
+      }
+      const gap = gaps[i];
+      const value = `${Math.max(0, Math.round(gap.height * 1000) / 1000)}px`;
       if (tr.style.height !== value) tr.style.height = value;
-      const td = tr.firstElementChild as HTMLElement | null;
-      if (td && td.style.height !== value) td.style.height = value;
-    };
-    apply(rowSpacerTop, top);
-    apply(rowSpacerBottom, bottom);
+      const td = tr.firstElementChild as HTMLTableCellElement | null;
+      if (td) {
+        if (td.style.height !== value) td.style.height = value;
+        if (td.colSpan !== columnSpan) td.colSpan = columnSpan;
+      }
+      if (gap.beforeRow !== null) {
+        const anchor = rows[gap.beforeRow];
+        if (anchor && anchor.parentNode === tbody) {
+          if (tr.parentNode !== tbody || tr.nextSibling !== anchor) {
+            tbody.insertBefore(tr, anchor);
+          }
+        } else if (tr.parentNode !== tbody) {
+          tbody.appendChild(tr);
+        }
+      } else if (tbody.lastChild !== tr) {
+        tbody.appendChild(tr);
+      }
+    }
+    for (let i = gaps.length; i < rowSpacerPool.length; i += 1) {
+      const tr = rowSpacerPool[i];
+      if (tr.parentNode) tr.remove();
+    }
   }
 
-  function setRowDisplayed(index: number, displayed: boolean): void {
-    const row = getRows()[index];
-    if (!row) return;
-    if (displayed) row.classList.remove(ROW_OFF_CLASS);
-    else row.classList.add(ROW_OFF_CLASS);
+  function applyRowVisibility(visible: readonly number[]): void {
+    const rows = getRows();
+    const visibleSet = new Set(visible);
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (!row) continue;
+      if (visibleSet.has(i)) row.classList.remove(ROW_OFF_CLASS);
+      else row.classList.add(ROW_OFF_CLASS);
+    }
   }
 
-  function ensureCellSpacer(row: HTMLElement, side: 'left' | 'right'): HTMLElement {
-    const existing = row.querySelector<HTMLElement>(
-      `:scope > .${COL_SPACER_CLASS}[data-side="${side}"]`,
+  function visibleRowsFor(
+    count: number,
+    start: number,
+    end: number,
+    active: boolean,
+    protectedRows: ReadonlySet<number>,
+  ): number[] {
+    if (!active) {
+      const all = new Array<number>(count);
+      for (let i = 0; i < count; i += 1) all[i] = i;
+      return all;
+    }
+    const indices = new Set<number>();
+    const from = Math.max(0, start);
+    const to = Math.min(count - 1, end);
+    for (let i = from; i <= to; i += 1) indices.add(i);
+    for (const row of protectedRows) {
+      if (row >= 0 && row < count) indices.add(row);
+    }
+    return Array.from(indices).sort((a, b) => a - b);
+  }
+
+  function buildColumnSlots(
+    start: number,
+    end: number,
+    active: boolean,
+    protectedSet: ReadonlySet<number>,
+    widths: readonly number[],
+    count: number,
+  ): ColumnSlot[] {
+    const widthAt = (index: number): number => widths[index] ?? DEFAULT_COL_WIDTH;
+    if (!active) {
+      const slots: ColumnSlot[] = [];
+      for (let c = 0; c < count; c += 1) slots.push({ kind: 'col', col: c, width: widthAt(c) });
+      return slots;
+    }
+    const visible = new Set<number>();
+    for (let c = Math.max(0, start); c <= Math.min(count - 1, end); c += 1) visible.add(c);
+    for (const col of protectedSet) {
+      if (col >= 0 && col < count) visible.add(col);
+    }
+    const ordered = Array.from(visible).sort((a, b) => a - b);
+    const slots: ColumnSlot[] = [];
+    let prev = -1;
+    for (const col of ordered) {
+      let gap = 0;
+      for (let c = prev + 1; c < col; c += 1) gap += widthAt(c);
+      if (gap > 0) slots.push({ kind: 'gap', width: gap });
+      slots.push({ kind: 'col', col, width: widthAt(col) });
+      prev = col;
+    }
+    let tail = 0;
+    for (let c = prev + 1; c < count; c += 1) tail += widthAt(c);
+    if (tail > 0) slots.push({ kind: 'gap', width: tail });
+    return slots;
+  }
+
+  function rebuildColumnSlots(): void {
+    currentColumnSlots = buildColumnSlots(
+      currentColStart,
+      currentColEnd,
+      colWindowActive,
+      protectedCols,
+      layoutColWidths,
+      colsCount,
     );
-    if (existing) return existing;
-    const td = document.createElement('td');
-    td.className = COL_SPACER_CLASS;
-    td.dataset.side = side;
-    td.setAttribute('aria-hidden', 'true');
-    td.setAttribute('contenteditable', 'false');
-    if (side === 'left') row.insertBefore(td, row.firstChild);
-    else row.appendChild(td);
-    return td;
   }
 
   function removeCellSpacers(row: HTMLElement): void {
@@ -472,44 +604,51 @@ export function createTableNodeView(
     }
   }
 
-  function syncSpacerCell(row: HTMLElement, side: 'left' | 'right', width: number): void {
-    const existing = row.querySelector<HTMLElement>(
-      `:scope > .${COL_SPACER_CLASS}[data-side="${side}"]`,
-    );
-    if (width > 0) {
-      const spacer = existing ?? ensureCellSpacer(row, side);
-      const value = `${width}px`;
-      if (spacer.style.width !== value) spacer.style.width = value;
-    } else if (existing) {
-      existing.remove();
-    }
-  }
-
-  /** Apply current column window to one row. */
-  function applyColumnsToRow(row: HTMLElement, leftWidth: number, rightWidth: number): void {
+  /** Apply current column window / protected columns to one row. */
+  function applyColumnsToRow(row: HTMLElement): void {
     const cells = realCells(row);
+    removeCellSpacers(row);
     if (!colWindowActive) {
       for (const cell of cells) cell.classList.remove(COL_OFF_CLASS);
-      removeCellSpacers(row);
       return;
     }
-    for (let c = 0; c < cells.length; c += 1) {
-      const off = c < currentColStart || c > currentColEnd;
-      if (off) cells[c].classList.add(COL_OFF_CLASS);
-      else cells[c].classList.remove(COL_OFF_CLASS);
+    const visible = new Set<number>();
+    for (const slot of currentColumnSlots) {
+      if (slot.kind === 'col') visible.add(slot.col);
     }
-    syncSpacerCell(row, 'left', leftWidth);
-    syncSpacerCell(row, 'right', rightWidth);
+    for (let c = 0; c < cells.length; c += 1) {
+      if (visible.has(c)) cells[c].classList.remove(COL_OFF_CLASS);
+      else cells[c].classList.add(COL_OFF_CLASS);
+    }
+    for (let s = 0; s < currentColumnSlots.length; s += 1) {
+      const slot = currentColumnSlots[s];
+      if (slot.kind !== 'gap') continue;
+      const td = document.createElement('td');
+      td.className = COL_SPACER_CLASS;
+      td.dataset.gap = 'true';
+      td.setAttribute('aria-hidden', 'true');
+      td.setAttribute('contenteditable', 'false');
+      td.style.width = `${slot.width}px`;
+      let nextCol: number | null = null;
+      for (let n = s + 1; n < currentColumnSlots.length; n += 1) {
+        const candidate = currentColumnSlots[n];
+        if (candidate.kind === 'col') {
+          nextCol = candidate.col;
+          break;
+        }
+      }
+      const anchor = nextCol !== null ? cells[nextCol] : undefined;
+      if (anchor && anchor.parentNode === row) row.insertBefore(td, anchor);
+      else row.appendChild(td);
+    }
   }
 
   function layoutColumnSpan(): number {
     if (!colWindowActive) return Math.max(1, colsCount);
-    const left = sumColumnWidths(layoutColWidths, 0, currentColStart) > 0 ? 1 : 0;
-    const right = sumColumnWidths(layoutColWidths, currentColEnd + 1, colsCount) > 0 ? 1 : 0;
-    return Math.max(1, currentColEnd - currentColStart + 1 + left + right);
+    return Math.max(1, currentColumnSlots.length);
   }
 
-  function renderColgroup(leftWidth: number, rightWidth: number): void {
+  function renderColgroup(): void {
     while (colgroup.firstChild) colgroup.removeChild(colgroup.firstChild);
     if (!layoutSized) {
       table.style.tableLayout = '';
@@ -527,11 +666,10 @@ export function createTableNodeView(
         colgroup.appendChild(col);
       };
       if (colWindowActive) {
-        if (leftWidth > 0) addCol(leftWidth, null);
-        for (let c = currentColStart; c <= currentColEnd; c += 1) {
-          addCol(layoutColWidths[c] ?? DEFAULT_COL_WIDTH, c);
+        for (const slot of currentColumnSlots) {
+          if (slot.kind === 'gap') addCol(slot.width, null);
+          else addCol(slot.width, slot.col);
         }
-        if (rightWidth > 0) addCol(rightWidth, null);
       } else {
         for (let c = 0; c < colsCount; c += 1) {
           addCol(layoutColWidths[c] ?? DEFAULT_COL_WIDTH, c);
@@ -661,21 +799,38 @@ export function createTableNodeView(
     layoutColWidths = layout.widths;
     layoutColChars = layout.chars;
     wide = colsCount >= WIDE_TABLE_COLUMNS;
-    const leftWidth = colWindowActive ? sumColumnWidths(layoutColWidths, 0, currentColStart) : 0;
-    const rightWidth = colWindowActive
-      ? sumColumnWidths(layoutColWidths, currentColEnd + 1, colsCount)
-      : 0;
+    if (!wide && colWindowActive) {
+      colWindowActive = false;
+      currentColStart = 0;
+      currentColEnd = Math.max(0, colsCount - 1);
+    }
+    if (colsCount > 0) {
+      currentColStart = Math.max(0, Math.min(colsCount - 1, currentColStart));
+      currentColEnd = Math.max(currentColStart, Math.min(colsCount - 1, currentColEnd));
+    } else {
+      currentColStart = 0;
+      currentColEnd = 0;
+    }
+    rebuildColumnSlots();
     withStopped(() => {
-      renderColgroup(leftWidth, rightWidth);
-      if (colWindowActive) {
-        const rows = getRows();
-        const from = rowWindowActive ? currentRowStart : 0;
-        const to = rowWindowActive ? currentRowEnd : rows.length - 1;
-        for (let i = from; i <= to && i < rows.length; i += 1) {
-          if (!rows[i].classList.contains(ROW_OFF_CLASS)) {
-            applyColumnsToRow(rows[i], leftWidth, rightWidth);
-          }
-        }
+      renderColgroup();
+      const rows = getRows();
+      if (rows.length === 0) return;
+      if (rowWindowActive && (rowsCount < ROW_WINDOW_MIN_ROWS || rows.length !== rowsCount)) {
+        rowWindowActive = false;
+        currentRowStart = 0;
+        currentRowEnd = Math.max(0, rowsCount - 1);
+        currentVisibleRows = rows.map((_, index) => index);
+        removeRowSpacers();
+        applyRowVisibility(currentVisibleRows);
+      }
+      const indices =
+        rowWindowActive && currentVisibleRows.length > 0
+          ? currentVisibleRows
+          : rows.map((_, index) => index);
+      for (const index of indices) {
+        const row = rows[index];
+        if (row && !row.classList.contains(ROW_OFF_CLASS)) applyColumnsToRow(row);
       }
     });
   }
@@ -706,35 +861,92 @@ export function createTableNodeView(
   /* Viewport window                                                         */
   /* ---------------------------------------------------------------------- */
 
-  function revealPosition(doc: PMNode, pos: number): void {
-    if (destroyed || !getPos) return;
+  /** Map a document position inside this table to its row/column indices. */
+  function rowColForDocPos(doc: PMNode, pos: number): { row: number; col: number } | null {
+    if (!getPos) return null;
     const tablePos = getPos();
-    if (typeof tablePos !== 'number') return;
-    if (pos < tablePos || pos > tablePos + current.nodeSize) return;
-    let row = 0;
-    let col = 0;
+    if (typeof tablePos !== 'number') return null;
+    if (pos <= tablePos || pos >= tablePos + current.nodeSize) return null;
     try {
       const inside = Math.max(tablePos + 1, Math.min(pos, tablePos + current.nodeSize - 1));
       const $pos = doc.resolve(inside);
       for (let depth = 1; depth <= $pos.depth; depth += 1) {
         if ($pos.node(depth).type.name === 'table') {
-          row = $pos.index(depth);
-          col = $pos.depth > depth + 1 ? $pos.index(depth + 1) : 0;
-          break;
+          const row = $pos.index(depth);
+          const col = $pos.depth > depth + 1 ? $pos.index(depth + 1) : 0;
+          return {
+            row: Math.max(0, Math.min(rowsCount - 1, row)),
+            col: Math.max(0, Math.min(colsCount - 1, col)),
+          };
         }
       }
     } catch {
-      return;
+      // Stale document.
     }
-    row = Math.max(0, Math.min(rowsCount - 1, row));
-    col = Math.max(0, Math.min(colsCount - 1, col));
-    const rowNeedsReveal =
-      rowsCount >= ROW_WINDOW_MIN_ROWS && (!rowWindowActive || row < currentRowStart || row > currentRowEnd);
-    const colNeedsReveal =
-      wide &&
-      colsCount >= COLUMN_WINDOW_MIN_COLUMNS &&
-      (!colWindowActive || col < currentColStart || col > currentColEnd);
-    if (rowNeedsReveal || colNeedsReveal) {
+    return null;
+  }
+
+  /**
+   * Rows and columns that must stay rendered even when scrolled out of the
+   * viewport: the ProseMirror selection endpoints and the live DOM selection
+   * endpoints. Hiding them with `display: none` makes the browser drop the
+   * native selection (which resets the caret to the table start and scrolls
+   * the page back to it).
+   */
+  function collectProtectedCells(): { rows: Set<number>; cols: Set<number> } {
+    const rows = new Set<number>();
+    const cols = new Set<number>();
+    const add = (row: number, col: number): void => {
+      if (row >= 0 && row < rowsCount) rows.add(row);
+      if (col >= 0 && col < colsCount) cols.add(col);
+    };
+    if (view) {
+      try {
+        const state = view.state;
+        for (const pos of [state.selection.anchor, state.selection.head]) {
+          const hit = rowColForDocPos(state.doc, pos);
+          if (hit) add(hit.row, hit.col);
+        }
+      } catch {
+        // Detached view.
+      }
+    }
+    try {
+      const selection = tbody.ownerDocument.getSelection?.();
+      if (selection && selection.rangeCount > 0) {
+        const tableRows = getRows();
+        for (const node of [selection.anchorNode, selection.focusNode]) {
+          if (!node || !tbody.contains(node)) continue;
+          const element = node instanceof Element ? node : node.parentElement;
+          const tr = element?.closest('tr');
+          if (!tr || tr.parentNode !== tbody || tr.classList.contains(ROW_SPACER_CLASS)) continue;
+          const r = tableRows.indexOf(tr as HTMLElement);
+          if (r < 0) continue;
+          const cell = element?.closest('td, th');
+          if (cell && tr.contains(cell)) {
+            const c = realCells(tr as HTMLElement).indexOf(cell as HTMLElement);
+            add(r, c >= 0 ? c : 0);
+          } else {
+            add(r, 0);
+          }
+        }
+      }
+    } catch {
+      // No DOM selection (jsdom / detached).
+    }
+    return { rows, cols };
+  }
+
+  function revealPosition(doc: PMNode, pos: number): void {
+    if (destroyed || !getPos) return;
+    const hit = rowColForDocPos(doc, pos);
+    if (!hit) return;
+    const { row, col } = hit;
+    const rowRendered = !rowWindowActive || currentVisibleRows.includes(row);
+    const colRendered =
+      !colWindowActive ||
+      currentColumnSlots.some((slot) => slot.kind === 'col' && slot.col === col);
+    if (!rowRendered || !colRendered) {
       updateWindows({ row, col });
     }
     // Bring the focused column into the horizontal table viewport (find,
@@ -829,44 +1041,53 @@ export function createTableNodeView(
     const windowsRows = rowsCount >= ROW_WINDOW_MIN_ROWS;
     const windowsCols = wide && colsCount >= COLUMN_WINDOW_MIN_COLUMNS;
     if (!windowsRows && !windowsCols) return;
+    const protectedCells = collectProtectedCells();
     withStopped(() => {
       if (windowsCols) {
         colWindowActive = true;
         currentColStart = 0;
         currentColEnd = Math.min(colsCount - 1, INITIAL_WINDOW_COLUMNS - 1);
         columnsDirty = false;
+      } else {
+        colWindowActive = false;
+        currentColStart = 0;
+        currentColEnd = Math.max(0, colsCount - 1);
       }
       if (windowsRows) {
         rowWindowActive = true;
         currentRowStart = 0;
         currentRowEnd = Math.min(rowsCount - 1, INITIAL_WINDOW_ROWS - 1);
-        ensureRowSpacers();
-        for (let i = 0; i < rows.length; i += 1) {
-          if (i >= currentRowStart && i <= currentRowEnd) rows[i].classList.remove(ROW_OFF_CLASS);
-          else rows[i].classList.add(ROW_OFF_CLASS);
-        }
       } else {
+        rowWindowActive = false;
         currentRowStart = 0;
-        currentRowEnd = rowsCount - 1;
+        currentRowEnd = Math.max(0, rowsCount - 1);
       }
-      const leftWidth = colWindowActive ? sumColumnWidths(layoutColWidths, 0, currentColStart) : 0;
-      const rightWidth = colWindowActive
-        ? sumColumnWidths(layoutColWidths, currentColEnd + 1, colsCount)
-        : 0;
-      renderColgroup(leftWidth, rightWidth);
-      const span = layoutColumnSpan();
-      if (rowWindowActive) syncSpacerRows(span);
-      const from = rowWindowActive ? currentRowStart : 0;
-      const to = rowWindowActive ? currentRowEnd : rowsCount - 1;
-      for (let i = from; i <= to && i < rows.length; i += 1) {
-        applyColumnsToRow(rows[i], leftWidth, rightWidth);
-      }
+      protectedCols = protectedCells.cols;
+      currentVisibleRows = visibleRowsFor(
+        rowsCount,
+        currentRowStart,
+        currentRowEnd,
+        rowWindowActive,
+        protectedCells.rows,
+      );
+      currentColumnSlots = buildColumnSlots(
+        currentColStart,
+        currentColEnd,
+        colWindowActive,
+        protectedCells.cols,
+        layoutColWidths,
+        colsCount,
+      );
+      renderColgroup();
+      applyRowVisibility(currentVisibleRows);
       if (rowWindowActive) {
-        const heights = rowHeightList(rowsCount);
-        setRowSpacerHeights(
-          sumHeights(heights, 0, currentRowStart),
-          sumHeights(heights, currentRowEnd + 1, rowsCount),
-        );
+        applyRowSpacers(currentVisibleRows, rowHeightList(rowsCount), layoutColumnSpan());
+      } else {
+        removeRowSpacers();
+      }
+      for (const index of currentVisibleRows) {
+        const row = rows[index];
+        if (row) applyColumnsToRow(row);
       }
     });
     scheduleWindowUpdate();
@@ -908,6 +1129,14 @@ export function createTableNodeView(
       if (rowWindowActive || colWindowActive) return;
     }
 
+    const protectedCells = collectProtectedCells();
+    if (typeof force?.row === 'number') {
+      protectedCells.rows.add(Math.max(0, Math.min(rowsCount - 1, force.row)));
+    }
+    if (typeof force?.col === 'number') {
+      protectedCells.cols.add(Math.max(0, Math.min(colsCount - 1, force.col)));
+    }
+
     let rowRange = { start: 0, end: rowsCount - 1 };
     let colRange = { start: 0, end: colsCount - 1 };
     let anchorRowIndex = -1;
@@ -917,25 +1146,13 @@ export function createTableNodeView(
       const tableRect = table.getBoundingClientRect();
       const tableTop = tableRect.top - scrollerRect.top + scrollTop;
       const heights = rowHeightList(rowsCount);
-      if (typeof force?.row === 'number') {
-        const target = Math.max(0, Math.min(rowsCount - 1, force.row));
-        const perRow = Math.max(18, defaultRowHeight > 0 ? defaultRowHeight : DEFAULT_ROW_ESTIMATE);
-        const span = Math.max(12, Math.ceil((scrollerHeight + ROW_BUFFER_PX * 2) / perRow));
-        rowRange = {
-          start: Math.max(0, target - Math.min(span, 18)),
-          end: Math.min(rowsCount - 1, target + Math.min(span, 18)),
-        };
-      } else {
-        rowRange = visibleRowRange(
-          heights,
-          scrollTop - tableTop,
-          scrollTop + scrollerHeight - tableTop,
-        );
-      }
+      rowRange = visibleRowRange(
+        heights,
+        scrollTop - tableTop,
+        scrollTop + scrollerHeight - tableTop,
+      );
       if (rowWindowActive) {
-        const from = Math.max(currentRowStart, rowRange.start);
-        const to = Math.min(currentRowEnd, rowRange.end);
-        for (let i = from; i <= to; i += 1) {
+        for (const i of currentVisibleRows) {
           const row = rows[i];
           if (row && !row.classList.contains(ROW_OFF_CLASS)) {
             const rect = row.getBoundingClientRect();
@@ -950,11 +1167,6 @@ export function createTableNodeView(
     }
     if (canCols) {
       colRange = visibleColumnRange(layoutColWidths, scroll.scrollLeft, horizontalWidth);
-      if (typeof force?.col === 'number') {
-        const target = Math.max(0, Math.min(colsCount - 1, force.col));
-        if (target < colRange.start) colRange.start = target;
-        if (target > colRange.end) colRange.end = target;
-      }
     }
 
     const nextRowActive = canRows || (rowWindowActive && eligibleRows && !canRows);
@@ -987,32 +1199,41 @@ export function createTableNodeView(
         colRange = { start: currentColStart, end: currentColEnd };
       }
     }
+
     const prevRowActive = rowWindowActive;
-    const prevRowStart = currentRowStart;
-    const prevRowEnd = currentRowEnd;
     const prevColActive = colWindowActive;
-    const prevColStart = currentColStart;
-    const prevColEnd = currentColEnd;
+    const prevVisibleRows = currentVisibleRows;
+    const prevVisibleSet = new Set(prevVisibleRows);
+    const nextVisibleRows = visibleRowsFor(
+      rowsCount,
+      rowRange.start,
+      rowRange.end,
+      nextRowActive,
+      protectedCells.rows,
+    );
+    const nextVisibleSet = new Set(nextVisibleRows);
+    const nextColSlots = buildColumnSlots(
+      colRange.start,
+      colRange.end,
+      nextColActive,
+      protectedCells.cols,
+      layoutColWidths,
+      colsCount,
+    );
     const rowChanged =
       nextRowActive !== prevRowActive ||
-      (nextRowActive && (rowRange.start !== prevRowStart || rowRange.end !== prevRowEnd));
+      !sameNumberList(prevVisibleRows, nextVisibleRows) ||
+      (!prevRowActive && prevVisibleRows.length === 0);
     const colChanged =
       nextColActive !== prevColActive ||
-      (nextColActive && (colRange.start !== prevColStart || colRange.end !== prevColEnd));
+      columnsDirty ||
+      !sameColumnSlots(currentColumnSlots, nextColSlots);
 
     // Measure rows that are about to be hidden (only rows currently displayed
     // by an active window; the initial activation uses estimates instead).
-    const hideRanges: Array<{ from: number; to: number }> = [];
     if (rowChanged && prevRowActive && nextRowActive) {
-      if (rowRange.start > prevRowStart) {
-        hideRanges.push({ from: prevRowStart, to: Math.min(rowRange.start, prevRowEnd + 1) });
-      }
-      if (rowRange.end < prevRowEnd) {
-        hideRanges.push({ from: Math.max(rowRange.end + 1, prevRowStart), to: prevRowEnd + 1 });
-      }
-    }
-    for (const { from, to } of hideRanges) {
-      for (let i = from; i < to; i += 1) {
+      for (const i of prevVisibleRows) {
+        if (nextVisibleSet.has(i)) continue;
         const row = rows[i];
         if (!row || row.classList.contains(ROW_OFF_CLASS)) continue;
         const height = row.getBoundingClientRect().height;
@@ -1020,28 +1241,13 @@ export function createTableNodeView(
       }
     }
 
-    const newlyShown: number[] = [];
-    if (rowChanged && nextRowActive) {
-      if (!prevRowActive) {
-        for (let i = rowRange.start; i <= rowRange.end; i += 1) newlyShown.push(i);
-      } else {
-        const from = Math.min(rowRange.start, rowRange.end);
-        const to = Math.max(rowRange.start, rowRange.end);
-        if (rowRange.start < prevRowStart) {
-          for (let i = rowRange.start; i < prevRowStart && i <= to; i += 1) newlyShown.push(i);
-        }
-        if (rowRange.end > prevRowEnd) {
-          for (let i = Math.max(prevRowEnd + 1, from); i <= rowRange.end; i += 1) newlyShown.push(i);
-        }
-      }
-    }
+    const newlyShown = rowChanged
+      ? prevRowActive
+        ? nextVisibleRows.filter((index) => !prevVisibleSet.has(index))
+        : nextVisibleRows
+      : [];
 
-    const needDomWork =
-      rowChanged ||
-      colChanged ||
-      columnsDirty ||
-      (nextRowActive && !rowSpacerTop) ||
-      (prevRowActive && !nextRowActive);
+    const needDomWork = rowChanged || colChanged;
     if (needDomWork) {
       withStopped(() => {
         // Update state before DOM helpers read it.
@@ -1051,66 +1257,36 @@ export function createTableNodeView(
         currentRowEnd = nextRowActive ? rowRange.end : rowsCount - 1;
         currentColStart = nextColActive ? colRange.start : 0;
         currentColEnd = nextColActive ? colRange.end : colsCount - 1;
+        protectedCols = protectedCells.cols;
+        currentVisibleRows = nextVisibleRows;
+        currentColumnSlots = nextColSlots;
         columnsDirty = false;
 
-        if (nextRowActive && rowChanged) {
-          ensureRowSpacers();
-          if (!prevRowActive) {
-            for (let i = 0; i < rows.length; i += 1) {
-              setRowDisplayed(i, i >= currentRowStart && i <= currentRowEnd);
-            }
+        if (rowChanged) {
+          applyRowVisibility(currentVisibleRows);
+          if (nextRowActive) {
+            applyRowSpacers(currentVisibleRows, rowHeightList(rowsCount), layoutColumnSpan());
           } else {
-            for (let i = 0; i < rows.length; i += 1) {
-              if (i >= currentRowStart && i <= currentRowEnd) setRowDisplayed(i, true);
-            }
-            for (let i = 0; i < rows.length; i += 1) {
-              if (!(i >= currentRowStart && i <= currentRowEnd)) setRowDisplayed(i, false);
-            }
+            removeRowSpacers();
           }
-        } else if (!nextRowActive && prevRowActive) {
-          removeRowSpacers();
-          for (let i = 0; i < rows.length; i += 1) setRowDisplayed(i, true);
+        } else if (colChanged && nextRowActive) {
+          updateRowSpacerSpans(layoutColumnSpan());
         }
 
-        const leftWidth = nextColActive ? sumColumnWidths(layoutColWidths, 0, currentColStart) : 0;
-        const rightWidth = nextColActive
-          ? sumColumnWidths(layoutColWidths, currentColEnd + 1, colsCount)
-          : 0;
-        if (nextRowActive) syncSpacerRows(layoutColumnSpan());
-        if (colChanged || columnsDirty || (colWindowActive && nextColActive && leftWidth !== 0)) {
-          renderColgroup(leftWidth, rightWidth);
-        }
-        if (colChanged || columnsDirty) {
-          if (nextColActive) {
-            const from = nextRowActive ? currentRowStart : 0;
-            const to = nextRowActive ? currentRowEnd : rowsCount - 1;
-            for (let i = from; i <= to && i < rows.length; i += 1) {
-              if (!rows[i].classList.contains(ROW_OFF_CLASS)) {
-                applyColumnsToRow(rows[i], leftWidth, rightWidth);
-              }
-            }
-          } else {
-            // Column windowing off: clean every row (rows currently displayed
-            // or hidden), including any leftover spacer cells.
-            for (const row of rows) {
-              applyColumnsToRow(row, 0, 0);
-            }
+        if (colChanged) {
+          renderColgroup();
+          const targetRows = nextRowActive
+            ? currentVisibleRows
+            : rows.map((_, index) => index);
+          for (const index of targetRows) {
+            const row = rows[index];
+            if (row && !row.classList.contains(ROW_OFF_CLASS)) applyColumnsToRow(row);
           }
-        } else if (rowChanged && nextRowActive) {
-          if (nextColActive || prevColActive) {
-            for (const index of newlyShown) {
-              const row = rows[index];
-              if (row) applyColumnsToRow(row, leftWidth, rightWidth);
-            }
+        } else if (rowChanged && newlyShown.length > 0) {
+          for (const index of newlyShown) {
+            const row = rows[index];
+            if (row && !row.classList.contains(ROW_OFF_CLASS)) applyColumnsToRow(row);
           }
-        }
-
-        if (nextRowActive) {
-          const heights = rowHeightList(rowsCount);
-          setRowSpacerHeights(
-            sumHeights(heights, 0, currentRowStart),
-            sumHeights(heights, currentRowEnd + 1, rowsCount),
-          );
         }
       });
     }
@@ -1118,9 +1294,7 @@ export function createTableNodeView(
     if (nextRowActive) {
       let heightsChanged = false;
       const measured: number[] = [];
-      const from = currentRowStart;
-      const to = currentRowEnd;
-      for (let i = from; i <= to; i += 1) {
+      for (const i of currentVisibleRows) {
         const row = rows[i];
         if (!row || row.classList.contains(ROW_OFF_CLASS)) continue;
         const height = row.getBoundingClientRect().height;
@@ -1141,18 +1315,17 @@ export function createTableNodeView(
       if (heightsChanged || rowChanged) {
         if (heightsChanged) {
           withStopped(() => {
-            const heights = rowHeightList(rowsCount);
-            setRowSpacerHeights(
-              sumHeights(heights, 0, currentRowStart),
-              sumHeights(heights, currentRowEnd + 1, rowsCount),
-            );
+            applyRowSpacers(currentVisibleRows, rowHeightList(rowsCount), layoutColumnSpan());
           });
         }
         if (anchorRowIndex >= 0 && rootScroller && scrollerRect && !force) {
-          const rect = rows[anchorRowIndex]?.getBoundingClientRect();
-          if (rect) {
-            const delta = rect.top - scrollerRect.top - anchorTop;
-            if (Math.abs(delta) >= 0.5) rootScroller.scrollTop += delta;
+          const anchorRow = rows[anchorRowIndex];
+          if (anchorRow && !anchorRow.classList.contains(ROW_OFF_CLASS)) {
+            const rect = anchorRow.getBoundingClientRect();
+            if (rect.height > 0) {
+              const delta = rect.top - scrollerRect.top - anchorTop;
+              if (Math.abs(delta) >= 0.5) rootScroller.scrollTop += delta;
+            }
           }
         }
       }
@@ -1200,11 +1373,15 @@ export function createTableNodeView(
     // Read phase.
     if (colCount > 0) {
       let sampleRow: HTMLElement | null = null;
-      const startRow = rowWindowActive ? currentRowStart : 0;
-      const endRow = rowWindowActive ? currentRowEnd : rows.length - 1;
-      for (let i = startRow; i <= endRow && !sampleRow; i += 1) {
-        const row = rows[i];
-        if (row && !row.classList.contains(ROW_OFF_CLASS)) sampleRow = row;
+      const rowIndices = rowWindowActive
+        ? currentVisibleRows
+        : rows.map((_, index) => index);
+      for (const index of rowIndices) {
+        const row = rows[index];
+        if (row && !row.classList.contains(ROW_OFF_CLASS)) {
+          sampleRow = row;
+          break;
+        }
       }
       if (sampleRow) {
         const cells = realCells(sampleRow);
@@ -1227,9 +1404,10 @@ export function createTableNodeView(
       }
     }
     if (rowCount > 0) {
-      const startRow = rowWindowActive ? currentRowStart : 0;
-      const endRow = rowWindowActive ? Math.min(currentRowEnd, rows.length - 1) : rows.length - 1;
-      for (let r = startRow; r <= endRow; r += 1) {
+      const rowIndices = rowWindowActive
+        ? currentVisibleRows
+        : rows.map((_, index) => index);
+      for (const r of rowIndices) {
         const row = rows[r];
         if (!row || row.classList.contains(ROW_OFF_CLASS)) continue;
         const rect = row.getBoundingClientRect();

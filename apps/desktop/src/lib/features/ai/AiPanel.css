@@ -1,23 +1,17 @@
-/* Right-hand AI assistant column (lives next to the editor sheet). */
-
-/* Overlay side column: opening AI never squeezes the workspace/editor, so a
-   long ProseMirror document does not reflow/re-measure its whole layout. */
+/* Right-hand AI assistant column: a docked, normal flex column at the far
+   right of the workspace (the workspace stage shrinks beside it, and the shared
+   Splitter on its left edge resizes it; width is set inline from LayoutStore). */
 .ai-sheet {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  z-index: calc(var(--z-overlay) + 1);
   display: flex;
-  width: clamp(320px, 26vw, 380px);
-  max-width: min(45vw, 420px);
+  flex: 0 0 auto;
+  width: 360px;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   flex-direction: column;
   overflow: hidden;
   border-left: var(--border-width) solid var(--color-border);
   background: var(--color-surface);
-  box-shadow: var(--shadow-lg);
 }
 
 .ai-sheet:not(.open) {
@@ -32,9 +26,11 @@
 }
 
 @media (max-width: 900px) {
+  /* Width stays controlled by the layout store (clamped against the viewport
+     in AppShell/AiDock); keep the column shrinkable so narrow windows never
+     overflow horizontally. */
   .ai-sheet {
-    width: min(360px, 92vw);
-    max-width: 92vw;
+    max-width: calc(100vw - 96px);
   }
 }
 

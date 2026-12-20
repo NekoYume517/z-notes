@@ -1758,6 +1758,22 @@ pre{white-space:pre-wrap;background:#f6f6f4;padding:1rem;border-radius:8px}.erro
 pub struct SyncQuery {
     pub doc: Option<String>,
     pub token: Option<String>,
+    /// Optional temporary-share owner credential (`zt1.…`). Only a valid
+    /// owner token for a `temp-…` document promotes the socket's presence
+    /// identity to the share owner (name「分享者」, device「Z-Notes 桌面端」);
+    /// invalid or absent tokens leave it as an ordinary share guest.
+    pub owner_token: Option<String>,
+    /// `1` / `true`: the socket only carries presence frames (no initial text
+    /// snapshot, no document update fan-out, no permission frames, no text
+    /// writes). Used by the desktop owner's temporary-share presence room.
+    pub presence_only: Option<String>,
+}
+
+fn truthy_query_flag(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
 }
 
 /// Credential resolved for one browser sync socket.
@@ -1769,8 +1785,13 @@ struct SocketScope {
     permission: &'static str,
     share_id: Option<String>,
     /// Server-resolved device label for presence (account sockets only; share
-    /// guests present as「浏览器」).
+    /// guests present as「浏览器」, the temporary-share owner as
+    /// 「Z-Notes 桌面端」).
     device: String,
+    /// True when a temporary-share owner token was presented and verified.
+    temp_owner: bool,
+    /// True when the socket only relays presence (no document text frames).
+    presence_only: bool,
 }
 
 impl SocketScope {
@@ -1827,6 +1848,8 @@ fn resolve_socket_scope(state: &AppState, query: &SyncQuery) -> Result<SocketSco
             permission: "write",
             share_id: None,
             device,
+            temp_owner: false,
+            presence_only: truthy_query_flag(query.presence_only.as_deref()),
         })
     } else {
         let record = resolve_share(state, token).map_err(share_error)?;
@@ -1837,12 +1860,31 @@ fn resolve_socket_scope(state: &AppState, query: &SyncQuery) -> Result<SocketSco
             )
                 .into_response());
         }
+        let mut temp_owner = false;
+        let mut device = "浏览器".to_string();
+        if crate::temp_share::is_temp_doc_id(&record.doc_id) {
+            if let Some(presented) = query
+                .owner_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if let Ok(Some(temp)) = state.store.get_temp_share(&record.doc_id) {
+                    if crate::temp_share::owner_token_matches(&temp, presented) {
+                        temp_owner = true;
+                        device = "Z-Notes 桌面端".to_string();
+                    }
+                }
+            }
+        }
         Ok(SocketScope {
             doc_id: doc.to_string(),
             owner: None,
             permission: record.permission.as_str(),
             share_id: Some(record.share_id),
-            device: "浏览器".to_string(),
+            device,
+            temp_owner,
+            presence_only: truthy_query_flag(query.presence_only.as_deref()),
         })
     }
 }
@@ -1907,12 +1949,14 @@ fn account_name(state: &AppState, user_id: &str) -> String {
 
 async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketScope) {
     let (presence_room, presence_note_uid) = presence_target(&state, &scope);
-    // Account sockets always present under the account email; share guests use
-    // the sanitised name they send (default 「访客」).
+    // Account sockets always present under the account email; the verified
+    // temporary-share owner presents as 「分享者」; share guests use the
+    // sanitised name they send (default 「访客」).
     let account_presence_name = scope
         .owner
         .as_ref()
-        .map(|owner| account_name(&state, owner));
+        .map(|owner| account_name(&state, owner))
+        .or_else(|| scope.temp_owner.then(|| "分享者".to_string()));
     let mut presence_events = state.presence.subscribe();
     let presence_client_id = state.presence.next_client_id();
     let mut presence = crate::presence::PresenceSession::new(
@@ -1938,7 +1982,7 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
         "text": last,
         "permission": scope.permission,
     });
-    if socket.send(socket_json(snapshot)).await.is_err() {
+    if !scope.presence_only && socket.send(socket_json(snapshot)).await.is_err() {
         return;
     }
     let mut policy_check = tokio::time::interval(Duration::from_millis(250));
@@ -1955,6 +1999,9 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                         };
                         match value.get("type").and_then(Value::as_str) {
                             Some("update") => {
+                                if scope.presence_only {
+                                    continue;
+                                }
                                 let permission = match scope.live_permission(&state) {
                                     Ok(permission) => permission,
                                     Err(error) => {
@@ -2040,7 +2087,7 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
             }
             event = events.recv() => {
                 match event {
-                    Ok(DocChanged { doc_id }) if doc_id == scope.doc_id => {
+                    Ok(DocChanged { doc_id }) if !scope.presence_only && doc_id == scope.doc_id => {
                         if let Err(error) = scope.live_permission(&state) {
                             let _ = socket.send(socket_json(json!({"type":"error", "code":error.code(), "message":error.message()}))).await;
                             let _ = socket.send(Message::Close(None)).await;
@@ -2083,7 +2130,7 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                         let _ = socket.send(Message::Close(None)).await;
                         break;
                     }
-                    Ok(permission) if permission.as_str() != current_permission => {
+                    Ok(permission) if !scope.presence_only && permission.as_str() != current_permission => {
                         current_permission = permission.as_str().to_string();
                         let _ = socket.send(socket_json(json!({"type":"permission", "permission":permission.as_str()}))).await;
                     }

@@ -229,6 +229,7 @@ import { floatingBarForSelection, runContextMenuCommand, runFloatingCommand } fr
 import {
   blankClickBlock,
   createLocalSelectionOverlay,
+  editorScrollbarHost,
   insertLinkIntoView,
   insertPlainText as insertPlainTextIntoView,
   placeUrlHoverCard,
@@ -390,6 +391,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let collabPanelOpen = false;
   let focusedThreadId: string | null = null;
   let collabUnsub: (() => void) | null = null;
+  /** DOM listeners that broadcast a read-only reader's caret / selection. */
+  let readonlyPresenceCleanup: (() => void) | null = null;
   let viewReady = false;
   let activeRoomKey: string | null = null;
   /**
@@ -2564,8 +2567,83 @@ function createEditorSession(props: Props, invalidate: () => void) {
     }
   }
 
+  function stopReadonlyPresence(): void {
+    const cleanup = readonlyPresenceCleanup;
+    readonlyPresenceCleanup = null;
+    cleanup?.();
+  }
+
+  /**
+   * A read-only share visitor still has a reading position: the surface is
+   * non-editable (no ProseMirror transactions), so follow the browser's DOM
+   * selection inside the document and broadcast it as presence. Clicking places
+   * a collapsed caret; dragging or selecting text broadcasts the selection.
+   * Editors and the desktop owner then see the reader's cursor / highlight.
+   */
+  function trackReadonlyPresence(session: CollabRoomSession): void {
+    stopReadonlyPresence();
+    const v = view;
+    if (!v || typeof document === 'undefined') return;
+    const clampPos = (pos: number): number =>
+      Math.max(0, Math.min(v.state.doc.content.size, Math.trunc(pos)));
+    const domPos = (node: Node | null, offset: number): number | null => {
+      if (!node || !v.dom.contains(node)) return null;
+      try {
+        return clampPos(v.posAtDOM(node, offset));
+      } catch {
+        return null;
+      }
+    };
+    const announce = (anchor: number, head: number): void => {
+      if (collabSession !== session) return;
+      const a = clampPos(anchor);
+      const h = clampPos(head);
+      session.sendSelection(
+        encodeCursor({ anchor: a, head: h }),
+        sectionForPos(v.state.doc, h),
+      );
+    };
+    const fromDomSelection = (): { anchor: number; head: number } | null => {
+      const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+      if (!selection || selection.rangeCount === 0) return null;
+      const anchor = domPos(selection.anchorNode, selection.anchorOffset);
+      const focus = domPos(selection.focusNode, selection.focusOffset);
+      if (anchor === null || focus === null) return null;
+      return { anchor, head: focus };
+    };
+    const onSelectionChange = (): void => {
+      if (collabSession !== session) return;
+      const next = fromDomSelection();
+      if (next) announce(next.anchor, next.head);
+    };
+    const onMouseUp = (event: MouseEvent): void => {
+      if (collabSession !== session) return;
+      const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+      if (selection && selection.rangeCount > 0 && !selection.isCollapsed) {
+        const next = fromDomSelection();
+        if (next) {
+          announce(next.anchor, next.head);
+          return;
+        }
+      }
+      try {
+        const hit = v.posAtCoords({ left: event.clientX, top: event.clientY });
+        if (hit) announce(hit.pos, hit.pos);
+      } catch {
+        // No layout (jsdom / hidden editor): nothing to announce.
+      }
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    v.dom.addEventListener('mouseup', onMouseUp);
+    readonlyPresenceCleanup = () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      v.dom.removeEventListener('mouseup', onMouseUp);
+    };
+  }
+
   function stopCollaboration(): void {
     clearPresenceAfterText();
+    stopReadonlyPresence();
     collabUnsub?.();
     collabUnsub = null;
     const session = collabSession;
@@ -2610,6 +2688,9 @@ function createEditorSession(props: Props, invalidate: () => void) {
       view?.setProps({ editable: () => false });
       // Read-only shares keep the native caret (no overlay).
       syncTypeCaret();
+      // Presence rooms still broadcast the reader's position on the shared
+      // socket so editors and the note owner can see where they are reading.
+      if (session.presenceOnly) trackReadonlyPresence(session);
     }
   }
 
@@ -3037,8 +3118,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
           const prevSelection = v.state.selection;
           const next = v.state.apply(tr);
           // Reveal windowed table rows/columns for the new selection before
-          // ProseMirror syncs the DOM selection into them.
-          revealTableSelection(v, next.doc, next.selection);
+          // ProseMirror syncs the DOM selection into them. Only explicit
+          // selection changes / scroll requests reveal: ordinary document
+          // transactions (typing, remote sync) must not move the table's
+          // horizontal viewport while the user is scrolling it.
+          if (!next.selection.eq(prevSelection) || tr.scrolledIntoView) {
+            revealTableSelection(v, next.doc, next.selection);
+          }
           v.updateState(next);
           // Lazy-block decoration updates are internal DOM bookkeeping: they
           // must not trigger React renders, caret/find work or autosave.
@@ -3114,6 +3200,28 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // ProseMirror surface (code blocks already do the same on their code DOM).
     editorView.dom.spellcheck = false;
     editorView.dom.setAttribute('spellcheck', 'false');
+    // Scrollbars of scroll containers inside the contenteditable (wide table
+    // horizontal scrollbar, code/math block horizontal scrollbars) must not
+    // focus the editor: focusing syncs the DOM selection back to the stored
+    // caret and the browser scrolls the page to it, which makes a tall
+    // table's horizontal scrollbar jump back to the table's top-left corner.
+    // Preventing the default on pointerdown keeps native scrollbar dragging
+    // and the current selection / page scroll untouched.
+    const blockScrollbarPointer = (event: Event): void => {
+      const pointer = event as MouseEvent;
+      if (pointer.button !== 0) return;
+      if (
+        editorScrollbarHost(editorView.dom, pointer.target, pointer.clientX, pointer.clientY) ===
+        null
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    };
+    editorView.dom.addEventListener('pointerdown', blockScrollbarPointer, true);
+    editorView.dom.addEventListener('mousedown', blockScrollbarPointer, true);
     // Focus the editable surface on pointerdown before Chromium's native
     // contenteditable activation runs. On a long document the first native
     // click activation otherwise blocks for tens of seconds (measured ~47s in
@@ -3123,6 +3231,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
     const focusSurfaceOnPointerDown = (event: PointerEvent): void => {
       if (event.button !== 0 || !(event.target instanceof Node)) return;
       if (!editorView.dom.contains(event.target) || editorView.hasFocus()) return;
+      if (
+        editorScrollbarHost(editorView.dom, event.target, event.clientX, event.clientY) !== null
+      ) {
+        return;
+      }
       const target = event.target instanceof Element ? event.target : null;
       if (
         target &&
@@ -3396,6 +3509,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       deferredPointerSelection = false;
       scrollTargetEl?.removeEventListener('scroll', onSurfaceScroll);
       editorView?.dom.removeEventListener('pointerdown', focusSurfaceOnPointerDown, true);
+      editorView?.dom.removeEventListener('pointerdown', blockScrollbarPointer, true);
+      editorView?.dom.removeEventListener('mousedown', blockScrollbarPointer, true);
       editorView?.dom.removeEventListener('compositionstart', onCompositionStartCaret, true);
       editorView?.dom.removeEventListener('compositionend', onCompositionEndCaret, true);
       if (scrollCommitFrame !== null && typeof cancelAnimationFrame === 'function') {

@@ -12,6 +12,8 @@ export interface LayoutState {
   sidebarWidth: number;
   /** Width of the middle note-list column in CSS pixels. */
   listWidth: number;
+  /** Remembered width of the docked right-hand AI assistant column in CSS pixels. */
+  aiWidth: number;
   /**
    * User preference for the compact icon rail (≈64px) versus the expanded
    * sidebar (icon + text). Persisted under the `sidebarCompactPreference` key;
@@ -59,12 +61,18 @@ export const LIST_MIN_WIDTH = 176;
 export const LIST_MAX_WIDTH = 480;
 export const LIST_DEFAULT_WIDTH = 300;
 
+/** Docked AI assistant column width bounds and default. */
+export const AI_MIN_WIDTH = 280;
+export const AI_MAX_WIDTH = 560;
+export const AI_DEFAULT_WIDTH = 360;
+
 /** Arrow-key / single-step resize increment, on the 8pt grid. */
 export const WIDTH_STEP = 16;
 
 export const DEFAULT_LAYOUT: LayoutState = {
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
   listWidth: LIST_DEFAULT_WIDTH,
+  aiWidth: AI_DEFAULT_WIDTH,
   sidebarCompactPreference: false,
   listCollapsed: false,
   editorCollapsed: false,
@@ -89,6 +97,10 @@ export function clampSidebarWidth(width: number): number {
 
 export function clampListWidth(width: number): number {
   return clamp(width, LIST_MIN_WIDTH, LIST_MAX_WIDTH);
+}
+
+export function clampAiWidth(width: number): number {
+  return clamp(width, AI_MIN_WIDTH, AI_MAX_WIDTH);
 }
 
 /**
@@ -153,6 +165,7 @@ export function normalizeLayout(raw: unknown): LayoutState {
   return {
     sidebarWidth: clampSidebarWidth(coerceNumber(source.sidebarWidth, SIDEBAR_DEFAULT_WIDTH)),
     listWidth: clampListWidth(coerceNumber(source.listWidth, LIST_DEFAULT_WIDTH)),
+    aiWidth: clampAiWidth(coerceNumber(source.aiWidth, AI_DEFAULT_WIDTH)),
     sidebarCompactPreference,
     listCollapsed: coerceBoolean(source.listCollapsed, DEFAULT_LAYOUT.listCollapsed),
     editorCollapsed: coerceBoolean(source.editorCollapsed, DEFAULT_LAYOUT.editorCollapsed),
@@ -177,6 +190,7 @@ export function serializeLayout(state: LayoutState): string {
   return JSON.stringify({
     sidebarWidth: state.sidebarWidth,
     listWidth: state.listWidth,
+    aiWidth: state.aiWidth,
     sidebarCompactPreference: state.sidebarCompactPreference,
     listCollapsed: state.listCollapsed,
     editorCollapsed: state.editorCollapsed,
@@ -247,6 +261,7 @@ function defaultLayoutStorage(): LayoutStorage | null {
 export class LayoutStore extends ExternalStore {
   sidebarWidth = DEFAULT_LAYOUT.sidebarWidth;
   listWidth = DEFAULT_LAYOUT.listWidth;
+  aiWidth = DEFAULT_LAYOUT.aiWidth;
   sidebarCompactPreference = DEFAULT_LAYOUT.sidebarCompactPreference;
   listCollapsed = DEFAULT_LAYOUT.listCollapsed;
   editorCollapsed = DEFAULT_LAYOUT.editorCollapsed;
@@ -276,7 +291,7 @@ export class LayoutStore extends ExternalStore {
   constructor(storage: LayoutStorage | null = defaultLayoutStorage()) {
     super();
     this.observe([
-      'sidebarWidth', 'listWidth', 'sidebarCompactPreference', 'listCollapsed',
+      'sidebarWidth', 'listWidth', 'aiWidth', 'sidebarCompactPreference', 'listCollapsed',
       'editorCollapsed', 'selectedNoteId', 'viewportWidth', 'autoCompact', 'sidebarModeExplicit',
     ]);
     this.#storage = storage;
@@ -284,6 +299,7 @@ export class LayoutStore extends ExternalStore {
     const restored = parseLayout(raw);
     this.sidebarWidth = restored.sidebarWidth;
     this.listWidth = restored.listWidth;
+    this.aiWidth = restored.aiWidth;
     this.sidebarCompactPreference = restored.sidebarCompactPreference;
     this.listCollapsed = restored.listCollapsed;
     this.editorCollapsed = restored.editorCollapsed;
@@ -335,6 +351,7 @@ export class LayoutStore extends ExternalStore {
     return {
       sidebarWidth: this.sidebarWidth,
       listWidth: this.listWidth,
+      aiWidth: this.aiWidth,
       sidebarCompactPreference: this.sidebarCompactPreference,
       listCollapsed: this.listCollapsed,
       editorCollapsed: this.editorCollapsed,
@@ -363,6 +380,13 @@ export class LayoutStore extends ExternalStore {
 
   setListWidth(width: number, options: PersistOptions = {}): void {
     this.listWidth = clampListWidth(width);
+    if (options.persist !== false) {
+      this.persist();
+    }
+  }
+
+  setAiWidth(width: number, options: PersistOptions = {}): void {
+    this.aiWidth = clampAiWidth(width);
     if (options.persist !== false) {
       this.persist();
     }
@@ -435,6 +459,7 @@ export class LayoutStore extends ExternalStore {
   reset(): void {
     this.sidebarWidth = DEFAULT_LAYOUT.sidebarWidth;
     this.listWidth = DEFAULT_LAYOUT.listWidth;
+    this.aiWidth = DEFAULT_LAYOUT.aiWidth;
     this.sidebarCompactPreference = DEFAULT_LAYOUT.sidebarCompactPreference;
     this.listCollapsed = DEFAULT_LAYOUT.listCollapsed;
     this.editorCollapsed = DEFAULT_LAYOUT.editorCollapsed;
