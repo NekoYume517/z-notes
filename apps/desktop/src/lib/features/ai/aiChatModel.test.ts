@@ -16,6 +16,9 @@ import {
   replaceConversation,
   saveConversations,
   AI_CONVERSATIONS_KEY,
+  MAX_CONVERSATIONS,
+  MAX_MESSAGES_PER_CONVERSATION,
+  MAX_STORED_CHARS,
   type ConversationStorage,
 } from './aiConversations';
 
@@ -197,5 +200,65 @@ describe('ai conversation persistence', () => {
     const removedLast = removeConversation(removed, current.id);
     expect(removedLast.conversations).toHaveLength(1);
     expect(removedLast.conversations[0].id).not.toBe(current.id);
+  });
+
+  it('caps in-memory messages per conversation and keeps the established title', () => {
+    let current = createConversation(1000);
+    let firstTitle = '';
+    for (let i = 0; i < 45; i += 1) {
+      const turn = withUserTurn(current, `问题 ${i}`, 2000 + i);
+      if (i === 0) firstTitle = turn.conversation.title;
+      current = applyAiEvent(turn.conversation, turn.assistantId, event('r', 'done', { content: `回答 ${i}` })).conversation;
+    }
+    expect(current.messages.length).toBeLessThanOrEqual(MAX_MESSAGES_PER_CONVERSATION);
+    expect(current.messages[current.messages.length - 1].role).toBe('assistant');
+    expect(current.title).toBe(firstTitle);
+  });
+
+  it('bounds the serialized payload when conversations grow very large', () => {
+    const bigText = '长'.repeat(30_000);
+    const conversations = Array.from({ length: 3 }, (_, c) => ({
+      id: `conv_${c}`,
+      title: `会话 ${c}`,
+      createdAt: 1000 + c,
+      updatedAt: 1000 + c,
+      messages: Array.from({ length: 30 }, (_, m) => ({
+        id: `m_${c}_${m}`,
+        role: (m % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+        content: m % 2 === 0 ? bigText : undefined,
+        parts: m % 2 === 0 ? [] : [{ kind: 'text' as const, text: bigText }],
+        status: m % 2 === 0 ? undefined : ('done' as const),
+      })),
+    }));
+    const storage = memoryStorage();
+    saveConversations({ activeId: 'conv_0', conversations }, storage);
+    const stored = storage.data.get(AI_CONVERSATIONS_KEY) ?? '';
+    expect(stored.length).toBeLessThanOrEqual(MAX_STORED_CHARS);
+    const loaded = loadConversations(storage);
+    expect(loaded.activeId).toBe('conv_0');
+    expect(loaded.conversations.some((c) => c.id === 'conv_0')).toBe(true);
+    expect(loaded.conversations.length).toBeLessThanOrEqual(MAX_CONVERSATIONS);
+
+    // A single oversized active conversation is trimmed from the oldest messages.
+    const single = {
+      id: 'only',
+      title: '超大',
+      createdAt: 1,
+      updatedAt: 1,
+      messages: Array.from({ length: 80 }, (_, m) => ({
+        id: `s_${m}`,
+        role: (m % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+        content: m % 2 === 0 ? bigText : undefined,
+        parts: m % 2 === 0 ? [] : [{ kind: 'text' as const, text: bigText }],
+        status: m % 2 === 0 ? undefined : ('done' as const),
+      })),
+    };
+    const storage2 = memoryStorage();
+    saveConversations({ activeId: 'only', conversations: [single] }, storage2);
+    const stored2 = storage2.data.get(AI_CONVERSATIONS_KEY) ?? '';
+    expect(stored2.length).toBeLessThanOrEqual(MAX_STORED_CHARS);
+    const loaded2 = loadConversations(storage2);
+    expect(loaded2.conversations[0].messages.length).toBeGreaterThanOrEqual(2);
+    expect(loaded2.conversations[0].messages.length).toBeLessThan(80);
   });
 });

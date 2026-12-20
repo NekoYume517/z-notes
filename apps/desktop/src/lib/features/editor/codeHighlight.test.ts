@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { EditorState } from 'prosemirror-state';
 
 import {
+  HIGHLIGHT_CHUNK_CHARS,
+  PROGRESSIVE_CODE_THRESHOLD,
+  buildHighlightChunks,
   clearCodeHighlightCache,
   codeHighlightKey,
   codeHighlightPlugin,
@@ -200,5 +203,39 @@ describe('codeHighlightPlugin', () => {
     expect(highlighted.some((deco) => classesOf(deco).includes('hljs-keyword'))).toBe(true);
     // The refresh transaction is meta-only and stays out of undo history.
     expect(state.doc.eq(doc)).toBe(true);
+  });
+});
+
+describe('progressive highlighting for huge code blocks', () => {
+  it('splits code into contiguous line-aligned chunks', () => {
+    const code = Array.from({ length: 400 }, (_, i) => `const value_${i} = compute(${i});`).join('\n');
+    const chunks = buildHighlightChunks(code, 500);
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(chunks[0].start).toBe(0);
+    expect(chunks[chunks.length - 1].end).toBe(code.length);
+    for (let i = 0; i < chunks.length; i += 1) {
+      expect(chunks[i].end).toBeGreaterThan(chunks[i].start);
+      if (i > 0) expect(chunks[i].start).toBe(chunks[i - 1].end);
+      if (i < chunks.length - 1) expect(code[chunks[i].end - 1]).toBe('\n');
+      expect(chunks[i].end - chunks[i].start).toBeLessThanOrEqual(Math.max(500, 80));
+    }
+    expect(HIGHLIGHT_CHUNK_CHARS).toBeGreaterThan(0);
+  });
+
+  it('highlights only the first chunk synchronously for huge blocks', () => {
+    const lines = Array.from({ length: 1200 }, (_, i) => `const value_${i} = compute(${i}, "payload");`);
+    const code = lines.join('\n');
+    expect(code.length).toBeGreaterThan(PROGRESSIVE_CODE_THRESHOLD);
+    const doc = editorSchema.nodes.doc.create(null, [
+      editorSchema.nodes.code_block.create({ params: 'js', fence: '```' }, [editorSchema.text(code)]),
+    ]);
+    const state = EditorState.create({ schema: editorSchema, doc, plugins: [codeHighlightPlugin] });
+    const decos = codeHighlightKey.getState(state)!;
+    const found = decos.find(1, 1 + code.length);
+    expect(found.length).toBeGreaterThan(0);
+    // Full synchronous highlight would produce ~3 decorations per source line.
+    expect(found.length).toBeLessThan(lines.length * 2);
+    const lastConstant = code.lastIndexOf('const');
+    expect(decos.find(1 + lastConstant, 1 + lastConstant + 5)).toHaveLength(0);
   });
 });

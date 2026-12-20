@@ -7,6 +7,7 @@
 import {
   conversationTitle,
   createConversation,
+  MAX_MESSAGES_PER_CONVERSATION,
   type AiConversation,
   type AiMessage,
   type AiPart,
@@ -14,7 +15,9 @@ import {
 
 export const AI_CONVERSATIONS_KEY = 'znotes.ai.conversations.v1';
 export const MAX_CONVERSATIONS = 20;
-export const MAX_MESSAGES_PER_CONVERSATION = 80;
+export { MAX_MESSAGES_PER_CONVERSATION };
+/** Soft cap for the serialized conversation payload (localStorage safety). */
+export const MAX_STORED_CHARS = 2_000_000;
 
 export interface AiConversationState {
   activeId: string;
@@ -158,7 +161,37 @@ export function saveConversations(
         ...conversation,
         messages: conversation.messages.slice(-MAX_MESSAGES_PER_CONVERSATION),
       }));
-    storage.setItem(AI_CONVERSATIONS_KEY, JSON.stringify({ activeId: state.activeId, conversations }));
+    const serialize = () => JSON.stringify({ activeId: state.activeId, conversations });
+    let json = serialize();
+    // Keep the stored payload bounded: drop the oldest non-active
+    // conversations first, then the oldest messages, so a long session can
+    // never freeze the main thread on a huge JSON.stringify / quota error.
+    while (json.length > MAX_STORED_CHARS && conversations.length > 1) {
+      let dropIndex = -1;
+      for (let i = conversations.length - 1; i >= 0; i -= 1) {
+        if (conversations[i].id !== state.activeId) {
+          dropIndex = i;
+          break;
+        }
+      }
+      if (dropIndex < 0) break;
+      conversations.splice(dropIndex, 1);
+      json = serialize();
+    }
+    while (json.length > MAX_STORED_CHARS) {
+      let trimmedAny = false;
+      for (const conversation of conversations) {
+        if (conversation.messages.length > 2) {
+          const keep = Math.max(2, Math.floor(conversation.messages.length / 2));
+          conversation.messages = conversation.messages.slice(-keep);
+          trimmedAny = true;
+          json = serialize();
+          if (json.length <= MAX_STORED_CHARS) break;
+        }
+      }
+      if (!trimmedAny) break;
+    }
+    storage.setItem(AI_CONVERSATIONS_KEY, json);
   } catch {
     /* storage unavailable or full: the in-memory conversation still works */
   }

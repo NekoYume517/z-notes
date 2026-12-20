@@ -1,4 +1,12 @@
-import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
 import type { PreferencesDto_Serialize } from '../../ipc/bindings';
@@ -24,7 +32,21 @@ import {
   type ConversationStorage,
 } from './aiConversations';
 import { isNearBottom, prefersReducedMotion, scrollMessagesToBottom } from './aiScroll';
-import AiMarkdown from './AiMarkdown';
+import {
+  AI_FALLBACK_VIEWPORT_HEIGHT,
+  AI_MESSAGE_GAP,
+  AI_PART_GAP,
+  AI_PART_OVERSCAN,
+  AI_WINDOW_OVERSCAN,
+  computeVirtualWindow,
+  estimateMessageHeight,
+  estimatePartHeight,
+  partKeyFor,
+  shouldVirtualizeMessages,
+  shouldVirtualizeParts,
+  type VirtualWindow,
+} from './aiVirtual';
+import AiMarkdown, { AiRenderActiveContext } from './AiMarkdown';
 import './AiPanel.css';
 
 export interface AiPanelProps {
@@ -61,18 +83,52 @@ const TOOL_ICONS: Record<string, IconName> = {
   run_javascript: 'codeblock',
 };
 
+/** rAF coalescing helper that also works in jsdom (no rAF). */
+function scheduleFrame(callback: () => void): () => void {
+  if (typeof requestAnimationFrame === 'function') {
+    const id = requestAnimationFrame(() => callback());
+    return () => cancelAnimationFrame(id);
+  }
+  const id = setTimeout(callback, 16);
+  return () => clearTimeout(id);
+}
+
+/** Preview arguments without serialising megabytes of tool input. */
 function previewArguments(args: unknown): string {
   if (args == null) return '';
   try {
-    const text = typeof args === 'string' ? args : JSON.stringify(args);
-    const chars = Array.from(text);
-    return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : text;
+    let text: string;
+    if (typeof args === 'string') {
+      text = args;
+    } else if (typeof args === 'object' && !Array.isArray(args)) {
+      const capped: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(args as Record<string, unknown>)) {
+        if (typeof value === 'string' && value.length > 160) {
+          capped[key] = `${value.slice(0, 160)}…`;
+        } else {
+          capped[key] = value;
+        }
+      }
+      text = JSON.stringify(capped);
+    } else {
+      text = JSON.stringify(args);
+    }
+    if (typeof text !== 'string') return '';
+    // Only decode the first slice so huge inputs stay O(1).
+    const chars = Array.from(text.slice(0, 320));
+    return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : chars.join('');
   } catch {
     return '';
   }
 }
 
-const AiToolCard = memo(function AiToolCard({ tool }: { tool: AiToolPart }) {
+const AiToolCard = memo(function AiToolCard({
+  tool,
+  partKey,
+}: {
+  tool: AiToolPart;
+  partKey?: string;
+}) {
   const statusText = tool.status === 'running' ? '执行中…' : tool.status === 'done' ? '完成' : '失败';
   return (
     <div
@@ -80,6 +136,7 @@ const AiToolCard = memo(function AiToolCard({ tool }: { tool: AiToolPart }) {
       data-testid="ai-tool-card"
       data-tool={tool.name}
       data-status={tool.status}
+      data-part-key={partKey}
     >
       <span className="ai-tool-icon" aria-hidden="true">
         <Glyph name={TOOL_ICONS[tool.name] ?? 'callout'} size={15} />
@@ -114,25 +171,99 @@ const AiToolCard = memo(function AiToolCard({ tool }: { tool: AiToolPart }) {
 const AiPartView = memo(function AiPartView({
   part,
   streaming,
+  partKey,
 }: {
   part: AiPart;
   streaming: boolean;
+  partKey: string;
 }) {
   if (part.kind === 'text') {
     if (!part.text) return null;
-    return <AiMarkdown text={part.text} streaming={streaming} />;
+    return <AiMarkdown text={part.text} streaming={streaming} partKey={partKey} />;
   }
-  return <AiToolCard tool={part as AiToolPart} />;
+  return <AiToolCard tool={part as AiToolPart} partKey={partKey} />;
 });
 
-const AssistantMessageView = memo(function AssistantMessageView({ message }: { message: AiMessage }) {
+/** Visible band of the scroll viewport relative to one tall assistant message. */
+const AssistantMessageView = memo(function AssistantMessageView({
+  message,
+  bandTop,
+  bandBottom,
+  bandPinned,
+}: {
+  message: AiMessage;
+  /** Viewport band relative to the message top (only for long part lists). */
+  bandTop?: number;
+  bandBottom?: number;
+  bandPinned?: boolean;
+}) {
   const streaming = message.status === 'streaming';
   const empty = message.parts.length === 0 && !message.reasoning;
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const partHeightsRef = useRef(new Map<string, number>());
+  const parts = message.parts;
+  const virtualizeParts = shouldVirtualizeParts(parts.length);
+
+  const partWindow: VirtualWindow = useMemo(() => {
+    if (!virtualizeParts || bandTop === undefined || bandBottom === undefined) {
+      return { start: 0, end: parts.length, topHeight: 0, bottomHeight: 0 };
+    }
+    return computeVirtualWindow({
+      items: parts,
+      heightOf: (part, index) =>
+        partHeightsRef.current.get(partKeyFor(part, index)) ?? estimatePartHeight(part),
+      scrollTop: bandTop,
+      viewportHeight: bandBottom - bandTop,
+      gap: AI_PART_GAP,
+      overscan: AI_PART_OVERSCAN,
+      pinnedEnd: bandPinned === true,
+    });
+  }, [virtualizeParts, parts, bandTop, bandBottom, bandPinned]);
+
+  // Measure only the parts that are currently mounted; off-screen parts keep
+  // their estimates (or last measured height) for the spacer math.
+  const measureParts = () => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const nodes = body.querySelectorAll<HTMLElement>('[data-part-key]');
+    nodes.forEach((node) => {
+      const key = node.dataset.partKey;
+      if (!key) return;
+      const height = node.offsetHeight;
+      if (height > 0) partHeightsRef.current.set(key, height);
+    });
+  };
+
+  useLayoutEffect(() => {
+    measureParts();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [partWindow.start, partWindow.end, message.parts, message.status]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const body = bodyRef.current;
+    if (!body) return;
+    const observer = new ResizeObserver(() => measureParts());
+    observer.observe(body);
+    const nodes = body.querySelectorAll<HTMLElement>('[data-part-key]');
+    nodes.forEach((node) => observer.observe(node));
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [message.id, partWindow.start, partWindow.end]);
+
+  const renderedParts: Array<{ key: string; part: AiPart }> = [];
+  for (let index = partWindow.start; index < partWindow.end; index += 1) {
+    const part = parts[index];
+    if (!part) continue;
+    renderedParts.push({ key: partKeyFor(part, index), part });
+  }
+
   return (
     <div
       className={`ai-message assistant ${message.status ?? 'done'}`}
       data-testid="ai-assistant-message"
       data-status={message.status ?? 'done'}
+      data-message-id={message.id}
     >
       <div className="ai-message-head">
         <span className="ai-avatar" aria-hidden="true">
@@ -140,16 +271,30 @@ const AssistantMessageView = memo(function AssistantMessageView({ message }: { m
         </span>
         <span className="ai-message-role">AI 助手</span>
       </div>
-      <div className="ai-message-body">
+      <div className="ai-message-body" ref={bodyRef}>
         {message.reasoning && (
           <details className="ai-reasoning" open={streaming}>
             <summary>思考过程</summary>
             <p className="ai-reasoning-text">{message.reasoning}</p>
           </details>
         )}
-        {message.parts.map((part, index) => (
-          <AiPartView key={part.kind === 'tool' ? `${part.callId}-${index}` : index} part={part} streaming={streaming} />
+        {partWindow.topHeight > 0 && (
+          <div
+            className="ai-part-spacer"
+            aria-hidden="true"
+            style={{ height: Math.max(0, partWindow.topHeight - AI_PART_GAP) }}
+          />
+        )}
+        {renderedParts.map(({ key, part }) => (
+          <AiPartView key={key} part={part} streaming={streaming} partKey={key} />
         ))}
+        {partWindow.bottomHeight > 0 && (
+          <div
+            className="ai-part-spacer"
+            aria-hidden="true"
+            style={{ height: Math.max(0, partWindow.bottomHeight - AI_PART_GAP) }}
+          />
+        )}
         {streaming && empty && (
           <p className="ai-thinking" data-testid="ai-thinking">
             <span className="ai-thinking-dots" aria-hidden="true">
@@ -172,18 +317,59 @@ const AssistantMessageView = memo(function AssistantMessageView({ message }: { m
   );
 });
 
-const UserMessageView = memo(function UserMessageView({ content }: { content: string }) {
+const UserMessageView = memo(function UserMessageView({ id, content }: { id: string; content: string }) {
   return (
-    <div className="ai-message user" data-testid="ai-user-message">
+    <div className="ai-message user" data-testid="ai-user-message" data-message-id={id}>
       <p className="ai-user-bubble">{content}</p>
     </div>
   );
 });
 
+interface RenderedWindow extends VirtualWindow {
+  conversationId: string;
+}
+
+function sameWindow(a: RenderedWindow | null, b: RenderedWindow | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.conversationId === b.conversationId &&
+    a.start === b.start &&
+    a.end === b.end &&
+    a.topHeight === b.topHeight &&
+    a.bottomHeight === b.bottomHeight
+  );
+}
+
+interface PendingDeltas {
+  conversationId: string;
+  assistantId: string;
+  text: string;
+  reasoning: string;
+}
+
+const PERSIST_DEBOUNCE_MS = 300;
+/**
+ * Minimum spacing between streamed-delta commits. Markdown itself repaints at
+ * ~60 ms (and slower for huge replies), so committing the model more often
+ * than ~30 fps only burns React/scroll work without changing pixels.
+ */
+const DELTA_FLUSH_MIN_MS = 32;
+
 /**
  * Right-hand AI assistant column: conversation list, streaming Markdown
  * messages, tool call cards and an auto-growing composer. Rendered lazily by
  * the shell and kept mounted so conversations survive closing/reopening.
+ *
+ * Rendering is intentionally narrow:
+ * - streamed deltas are coalesced to one React commit per animation frame and
+ *   only the active assistant message re-renders;
+ * - Markdown is parsed per completed top-level chunk (the live tail is the
+ *   only part re-parsed while streaming);
+ * - long conversations and long tool-card turns mount only the messages/parts
+ *   near the viewport, with measured heights driving the spacer math;
+ * - while the column is closed no state updates, timers or scroll loops run —
+ *   streamed text accumulates in a ref and is flushed on reopen.
  */
 export default function AiPanel({
   api = aiApi,
@@ -200,82 +386,365 @@ export default function AiPanel({
   const convStateRef = useRef(convState);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [showList, setShowList] = useState(false);
   const [prefs, setPrefs] = useState<PreferencesDto_Serialize | null>(null);
   const [unavailable, setUnavailable] = useState('');
   const [atBottom, setAtBottom] = useState(true);
+  const [windowState, setWindowState] = useState<RenderedWindow | null>(null);
+  const [measureVersion, setMeasureVersion] = useState(0);
+  const [, setViewportVersion] = useState(0);
+
   const cancelRef = useRef<{ cancel: () => Promise<void> } | null>(null);
   const messagesRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const notesMutatedRef = useRef(onNotesMutated);
   notesMutatedRef.current = onNotesMutated;
+  const storageRef = useRef(storage);
+  storageRef.current = storage;
+  const openRef = useRef(open);
+  openRef.current = open;
 
   // Scroll-follow state: auto-follow pauses while the user reads history and
   // resumes at the bottom, on send, on conversation switch and on reopen.
   const followRef = useRef(true);
+  const atBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
-  const scrollIntentRef = useRef<'smooth' | 'auto' | null>('smooth');
+  // First mount jumps straight to the newest message; later reopens use the
+  // smooth scroll set by the open transition below.
+  const pendingScrollRef = useRef<'smooth' | 'auto' | null>(open ? 'auto' : null);
+
+  // Streaming delta coalescing (one commit per frame; none while closed).
+  const pendingRef = useRef<PendingDeltas | null>(null);
+  const flushCancelRef = useRef<(() => void) | null>(null);
+  const lastFlushAtRef = useRef(0);
+  const dirtyRef = useRef(false);
+
+  // Virtualization state.
+  const heightsRef = useRef(new Map<string, number>());
+  const renderedWindowRef = useRef<RenderedWindow | null>(null);
+  const viewportRef = useRef({ scrollTop: 0, clientHeight: 0 });
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
+  const layoutCheckCancelRef = useRef<(() => void) | null>(null);
+  const autoScrollCancelRef = useRef<(() => void) | null>(null);
+  const scrollEventCancelRef = useRef<(() => void) | null>(null);
+  const hasLongPartsRef = useRef(false);
+  const wasOpenRef = useRef(open);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeConversation: AiConversation =
     convState.conversations.find((item) => item.id === convState.activeId) ?? convState.conversations[0];
-  const lastConversationIdRef = useRef(activeConversation.id);
-  const wasOpenRef = useRef(open);
+
+  /* ---------------------------------------------------------------------- */
+  /* Persistence                                                             */
+  /* ---------------------------------------------------------------------- */
+
+  function cancelPersistTimer(): void {
+    if (persistTimerRef.current !== null) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+  }
+
+  function schedulePersist(): void {
+    if (!openRef.current) return;
+    cancelPersistTimer();
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      saveConversations(convStateRef.current, storageRef.current);
+    }, PERSIST_DEBOUNCE_MS);
+  }
+
+  function flushPersist(): void {
+    cancelPersistTimer();
+    saveConversations(convStateRef.current, storageRef.current);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Streaming event batching                                                */
+  /* ---------------------------------------------------------------------- */
+
+  function cancelScheduledFlush(): void {
+    if (flushCancelRef.current) {
+      flushCancelRef.current();
+      flushCancelRef.current = null;
+    }
+  }
+
+  function applyPendingTo(conversation: AiConversation, pending: PendingDeltas): AiConversation {
+    let next = conversation;
+    if (pending.reasoning) {
+      next = applyAiEvent(next, pending.assistantId, {
+        request_id: '',
+        session_id: pending.conversationId,
+        kind: 'reasoning_delta',
+        text: pending.reasoning,
+      }).conversation;
+    }
+    if (pending.text) {
+      next = applyAiEvent(next, pending.assistantId, {
+        request_id: '',
+        session_id: pending.conversationId,
+        kind: 'text_delta',
+        text: pending.text,
+      }).conversation;
+    }
+    return next;
+  }
+
+  /** Fold queued deltas into the model ref without touching React state. */
+  function foldPendingIntoRef(): boolean {
+    cancelScheduledFlush();
+    const pending = pendingRef.current;
+    pendingRef.current = null;
+    if (!pending) return false;
+    const latest = convStateRef.current;
+    const target = latest.conversations.find((item) => item.id === pending.conversationId);
+    if (!target) return false;
+    const updated = applyPendingTo(target, pending);
+    if (updated === target) return false;
+    convStateRef.current = replaceConversation(latest, updated);
+    return true;
+  }
+
+  function flushPending(): void {
+    const changed = foldPendingIntoRef();
+    if (!changed) return;
+    lastFlushAtRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (openRef.current) {
+      setConvState(convStateRef.current);
+      schedulePersist();
+    } else {
+      dirtyRef.current = true;
+    }
+  }
+
+  function scheduleFlush(): void {
+    if (!openRef.current || flushCancelRef.current) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const elapsed = now - lastFlushAtRef.current;
+    if (elapsed >= DELTA_FLUSH_MIN_MS) {
+      flushCancelRef.current = scheduleFrame(() => {
+        flushCancelRef.current = null;
+        flushPending();
+      });
+      return;
+    }
+    // Wait one more frame and re-check the minimum spacing.
+    flushCancelRef.current = scheduleFrame(() => {
+      flushCancelRef.current = null;
+      if (!openRef.current) return;
+      const current = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (current - lastFlushAtRef.current >= DELTA_FLUSH_MIN_MS) flushPending();
+      else scheduleFlush();
+    });
+  }
 
   function commit(next: AiConversationState): void {
     convStateRef.current = next;
     setConvState(next);
+    schedulePersist();
   }
 
-  function performScroll(intent: 'smooth' | 'auto'): void {
+  /* ---------------------------------------------------------------------- */
+  /* Windowing / height cache                                                */
+  /* ---------------------------------------------------------------------- */
+
+  function currentConversationFromRef(): AiConversation | null {
+    const state = convStateRef.current;
+    return state.conversations.find((item) => item.id === state.activeId) ?? state.conversations[0] ?? null;
+  }
+
+  function initialWindowFor(conversation: AiConversation): RenderedWindow {
+    const count = conversation.messages.length;
+    if (!shouldVirtualizeMessages(count)) {
+      return { conversationId: conversation.id, start: 0, end: count, topHeight: 0, bottomHeight: 0 };
+    }
+    const win = computeVirtualWindow({
+      items: conversation.messages,
+      heightOf: (message) => heightsRef.current.get(message.id) ?? estimateMessageHeight(message),
+      scrollTop: 0,
+      viewportHeight: viewportRef.current.clientHeight,
+      gap: AI_MESSAGE_GAP,
+      overscan: AI_WINDOW_OVERSCAN,
+      pinnedEnd: true,
+    });
+    return { conversationId: conversation.id, ...win };
+  }
+
+  function measureMountedMessages(): string[] {
+    const container = messagesRef.current;
+    if (!container) return [];
+    const nodes = container.querySelectorAll<HTMLElement>('.ai-message[data-message-id]');
+    const changed: string[] = [];
+    nodes.forEach((node) => {
+      const id = node.dataset.messageId;
+      if (!id) return;
+      const height = node.offsetHeight;
+      if (height > 0 && heightsRef.current.get(id) !== height) {
+        heightsRef.current.set(id, height);
+        changed.push(id);
+      }
+      resizeObserverRef.current?.observe(node);
+    });
+    return changed;
+  }
+
+  function maybeBumpForPartBands(changedIds: string[]): void {
+    if (changedIds.length === 0) return;
+    const conversation = currentConversationFromRef();
+    if (!conversation) return;
+    let maxLongIndex = -1;
+    for (let i = 0; i < conversation.messages.length; i += 1) {
+      const message = conversation.messages[i];
+      if (message.role === 'assistant' && shouldVirtualizeParts(message.parts.length)) maxLongIndex = i;
+    }
+    if (maxLongIndex < 0) return;
+    const indexById = new Map<string, number>();
+    conversation.messages.forEach((message, index) => indexById.set(message.id, index));
+    if (changedIds.some((id) => (indexById.get(id) ?? Number.POSITIVE_INFINITY) < maxLongIndex)) {
+      setMeasureVersion((value) => value + 1);
+    }
+  }
+
+  function syncWindowNow(): boolean {
+    const container = messagesRef.current;
+    const conversation = currentConversationFromRef();
+    if (!conversation) return false;
+    const count = conversation.messages.length;
+    if (!shouldVirtualizeMessages(count)) {
+      const all: RenderedWindow = {
+        conversationId: conversation.id,
+        start: 0,
+        end: count,
+        topHeight: 0,
+        bottomHeight: 0,
+      };
+      if (sameWindow(renderedWindowRef.current, all)) return false;
+      renderedWindowRef.current = all;
+      setWindowState(all);
+      return true;
+    }
+    const scrollTop = container ? container.scrollTop : viewportRef.current.scrollTop;
+    const clientHeight = container ? container.clientHeight : viewportRef.current.clientHeight;
+    viewportRef.current = { scrollTop, clientHeight };
+    const next = computeVirtualWindow({
+      items: conversation.messages,
+      heightOf: (message) => heightsRef.current.get(message.id) ?? estimateMessageHeight(message),
+      scrollTop,
+      viewportHeight: clientHeight,
+      gap: AI_MESSAGE_GAP,
+      overscan: AI_WINDOW_OVERSCAN,
+      pinnedEnd: followRef.current,
+    });
+    const nextFull: RenderedWindow = { conversationId: conversation.id, ...next };
+    if (sameWindow(renderedWindowRef.current, nextFull)) return false;
+    renderedWindowRef.current = nextFull;
+    setWindowState(nextFull);
+    return true;
+  }
+
+  function performAutoScrollNow(): void {
     const element = messagesRef.current;
     if (!element) return;
-    const behavior = prefersReducedMotion() ? 'auto' : intent;
+    const top = element.scrollHeight;
+    if (Math.abs(element.scrollTop - top) > 0.5) element.scrollTop = top;
+    lastScrollTopRef.current = element.scrollTop;
+    viewportRef.current = { scrollTop: element.scrollTop, clientHeight: element.clientHeight };
+  }
+
+  function performSmoothScrollNow(): void {
+    const element = messagesRef.current;
+    if (!element) return;
+    const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
     scrollMessagesToBottom(element, behavior);
     lastScrollTopRef.current = element.scrollTop;
   }
 
+  function scheduleAutoScroll(): void {
+    if (!openRef.current || !followRef.current || autoScrollCancelRef.current) return;
+    autoScrollCancelRef.current = scheduleFrame(() => {
+      autoScrollCancelRef.current = null;
+      if (!openRef.current || !followRef.current) return;
+      performAutoScrollNow();
+      const windowChanged = syncWindowNow();
+      if (windowChanged && followRef.current && pendingScrollRef.current === null) {
+        pendingScrollRef.current = 'auto';
+      }
+    });
+  }
+
+  function scheduleLayoutCheck(): void {
+    if (!openRef.current || layoutCheckCancelRef.current) return;
+    layoutCheckCancelRef.current = scheduleFrame(() => {
+      layoutCheckCancelRef.current = null;
+      if (!openRef.current) return;
+      const changed = measureMountedMessages();
+      maybeBumpForPartBands(changed);
+      const windowChanged = syncWindowNow();
+      if (followRef.current) {
+        if (!windowChanged) performAutoScrollNow();
+        else scheduleAutoScroll();
+      }
+    });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Scroll handling (rAF throttled)                                         */
+  /* ---------------------------------------------------------------------- */
+
   function handleMessagesScroll(): void {
-    const element = messagesRef.current;
-    if (!element) return;
-    const top = element.scrollTop;
-    if (isNearBottom(element)) {
-      followRef.current = true;
-      setAtBottom(true);
-    } else if (top < lastScrollTopRef.current - 1) {
-      // Only an upward scroll pauses following: programmatic smooth scrolls
-      // always move downward, so they never trip this branch.
-      followRef.current = false;
-      setAtBottom(false);
-    }
-    lastScrollTopRef.current = top;
+    if (scrollEventCancelRef.current) return;
+    scrollEventCancelRef.current = scheduleFrame(() => {
+      scrollEventCancelRef.current = null;
+      const element = messagesRef.current;
+      if (!element || !openRef.current) return;
+      const top = element.scrollTop;
+      if (isNearBottom(element)) {
+        if (!followRef.current) followRef.current = true;
+        if (!atBottomRef.current) {
+          atBottomRef.current = true;
+          setAtBottom(true);
+        }
+      } else if (top < lastScrollTopRef.current - 1) {
+        // Only an upward scroll pauses following: programmatic smooth scrolls
+        // always move downward, so they never trip this branch.
+        followRef.current = false;
+        if (atBottomRef.current) {
+          atBottomRef.current = false;
+          setAtBottom(false);
+        }
+      }
+      lastScrollTopRef.current = top;
+      viewportRef.current = { scrollTop: top, clientHeight: element.clientHeight };
+      const windowChanged = syncWindowNow();
+      if (!windowChanged && hasLongPartsRef.current && !followRef.current) {
+        setViewportVersion((value) => value + 1);
+      }
+    });
   }
 
   function handleMessagesWheel(event: { deltaY: number }): void {
     if (event.deltaY < 0) {
       followRef.current = false;
-      setAtBottom(false);
+      if (atBottomRef.current) {
+        atBottomRef.current = false;
+        setAtBottom(false);
+      }
     }
   }
 
   function jumpToBottom(): void {
     followRef.current = true;
+    atBottomRef.current = true;
     setAtBottom(true);
-    scrollIntentRef.current = 'smooth';
-    performScroll('smooth');
+    pendingScrollRef.current = null;
+    performSmoothScrollNow();
   }
 
-  // Debounced persistence: streaming updates arrive per token, so writing
-  // localStorage on every delta would be wasteful. Unmount flushes the latest.
-  useEffect(() => {
-    const timer = setTimeout(() => saveConversations(convStateRef.current, storage), 250);
-    return () => clearTimeout(timer);
-  }, [convState, storage]);
-  useEffect(
-    () => () => {
-      saveConversations(convStateRef.current, storage);
-    },
-    [storage],
-  );
+  /* ---------------------------------------------------------------------- */
+  /* Preferences                                                             */
+  /* ---------------------------------------------------------------------- */
 
   useEffect(() => {
     let active = true;
@@ -297,41 +766,85 @@ export default function AiPanel({
     };
   }, [api, revision]);
 
-  // Switching conversations (or creating/deleting one) pins to the bottom.
-  useEffect(() => {
-    if (lastConversationIdRef.current === activeConversation.id) return;
-    lastConversationIdRef.current = activeConversation.id;
-    followRef.current = true;
-    setAtBottom(true);
-    scrollIntentRef.current = 'smooth';
-    // A shorter conversation clamps scrollTop downward; never mistake that
-    // for the user scrolling up.
-    lastScrollTopRef.current = 0;
-  }, [activeConversation.id]);
+  /* ---------------------------------------------------------------------- */
+  /* Open / close: stop loops while hidden, flush on reopen                   */
+  /* ---------------------------------------------------------------------- */
 
-  // Follow new content while pinned; smooth for discrete changes (messages,
-  // tool cards, completion, conversation switch) and instant for token deltas
-  // so streaming never fights an in-progress smooth scroll.
-  useEffect(() => {
-    if (!followRef.current) {
-      scrollIntentRef.current = null;
+  useLayoutEffect(() => {
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      followRef.current = true;
+      atBottomRef.current = true;
+      setAtBottom(true);
+      pendingScrollRef.current = 'smooth';
+      lastScrollTopRef.current = 0;
+      viewportRef.current = { scrollTop: 0, clientHeight: 0 };
+      // Streamed text that arrived while hidden is folded into the model now.
+      if (pendingRef.current) flushPending();
+      if (dirtyRef.current || convStateRef.current !== convState) {
+        dirtyRef.current = false;
+        setConvState(convStateRef.current);
+      }
+      if (sending !== sendingRef.current) setSending(sendingRef.current);
+      schedulePersist();
+    } else if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      // Fold any queued deltas into the model without rendering, then stop
+      // every pending frame/timer so a closed panel does no work.
+      flushPending();
+      pendingScrollRef.current = null;
+      if (layoutCheckCancelRef.current) {
+        layoutCheckCancelRef.current();
+        layoutCheckCancelRef.current = null;
+      }
+      if (autoScrollCancelRef.current) {
+        autoScrollCancelRef.current();
+        autoScrollCancelRef.current = null;
+      }
+      if (scrollEventCancelRef.current) {
+        scrollEventCancelRef.current();
+        scrollEventCancelRef.current = null;
+      }
+      flushPersist();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open || convState !== convStateRef.current) return;
+    const changed = measureMountedMessages();
+    maybeBumpForPartBands(changed);
+    const windowChanged = syncWindowNow();
+    if (windowChanged) {
+      if (followRef.current && pendingScrollRef.current === null) pendingScrollRef.current = 'auto';
       return;
     }
-    const intent = scrollIntentRef.current ?? 'auto';
-    scrollIntentRef.current = null;
-    performScroll(intent);
-  }, [convState]);
-
-  // Reopening the column scrolls to the newest message.
-  useEffect(() => {
-    if (open && !wasOpenRef.current) {
-      followRef.current = true;
-      setAtBottom(true);
-      scrollIntentRef.current = 'smooth';
-      performScroll('smooth');
+    const intent = pendingScrollRef.current;
+    if (!intent) return;
+    if (!followRef.current) {
+      pendingScrollRef.current = null;
+      return;
     }
-    wasOpenRef.current = open;
-  }, [open]);
+    pendingScrollRef.current = null;
+    if (intent === 'smooth') performSmoothScrollNow();
+    else performAutoScrollNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convState, windowState, measureVersion, open, activeConversation.id]);
+
+  useEffect(() => {
+    const container = messagesRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => scheduleLayoutCheck());
+    resizeObserverRef.current = observer;
+    observer.observe(container);
+    // Observe messages that mounted before the observer existed (first mount).
+    container.querySelectorAll<HTMLElement>('.ai-message[data-message-id]').forEach((node) => observer.observe(node));
+    return () => {
+      observer.disconnect();
+      resizeObserverRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Auto-grow the composer between 52px and 160px.
   useEffect(() => {
@@ -342,19 +855,38 @@ export default function AiPanel({
     element.style.height = `${next}px`;
   }, [input]);
 
+  // Unmount: stop everything and persist the latest conversation once.
+  useEffect(
+    () => () => {
+      foldPendingIntoRef();
+      if (layoutCheckCancelRef.current) layoutCheckCancelRef.current();
+      if (autoScrollCancelRef.current) autoScrollCancelRef.current();
+      if (scrollEventCancelRef.current) scrollEventCancelRef.current();
+      flushPersist();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  /* ---------------------------------------------------------------------- */
+  /* Actions                                                                 */
+  /* ---------------------------------------------------------------------- */
+
   async function send(textOverride?: string): Promise<void> {
     const content = (textOverride ?? input).trim();
-    if (!content || sending) return;
+    if (!content || sendingRef.current) return;
     const current = convStateRef.current;
     const base =
       current.conversations.find((item) => item.id === current.activeId) ?? current.conversations[0];
     const history = chatHistoryFor(base.messages);
     const { conversation: nextConversation, assistantId } = withUserTurn(base, content);
     followRef.current = true;
+    atBottomRef.current = true;
     setAtBottom(true);
-    scrollIntentRef.current = 'smooth';
+    pendingScrollRef.current = 'smooth';
     commit(replaceConversation(current, nextConversation));
     setInput('');
+    sendingRef.current = true;
     setSending(true);
 
     const conversationId = base.id;
@@ -379,13 +911,47 @@ export default function AiPanel({
 
     const onEvent = (event: AiEventPayload) => {
       if (event.request_id && event.request_id !== requestId) return;
+      if (event.kind === 'text_delta' || event.kind === 'reasoning_delta') {
+        const text = event.text ?? '';
+        if (!text) return;
+        let pending = pendingRef.current;
+        if (!pending || pending.conversationId !== conversationId || pending.assistantId !== assistantId) {
+          if (pending) flushPending();
+          pending = { conversationId, assistantId, text: '', reasoning: '' };
+          pendingRef.current = pending;
+        }
+        if (event.kind === 'text_delta') pending.text += text;
+        else pending.reasoning += text;
+        if (openRef.current) {
+          pendingScrollRef.current = 'auto';
+          scheduleFlush();
+        }
+        return;
+      }
+
+      // Non-delta events are rare and must be visible immediately: fold any
+      // queued deltas into the same state update.
+      cancelScheduledFlush();
+      const pending = pendingRef.current;
+      pendingRef.current = null;
       const latest = convStateRef.current;
       const target = latest.conversations.find((item) => item.id === conversationId);
       if (target) {
-        scrollIntentRef.current =
-          event.kind === 'text_delta' || event.kind === 'reasoning_delta' ? 'auto' : 'smooth';
-        const result = applyAiEvent(target, assistantId, event);
-        commit(replaceConversation(latest, result.conversation));
+        if (openRef.current) pendingScrollRef.current = 'smooth';
+        let updated =
+          pending && pending.conversationId === conversationId && pending.assistantId === assistantId
+            ? applyPendingTo(target, pending)
+            : target;
+        const result = applyAiEvent(updated, assistantId, event);
+        if (result.conversation !== target) {
+          convStateRef.current = replaceConversation(latest, result.conversation);
+          if (openRef.current) {
+            setConvState(convStateRef.current);
+            schedulePersist();
+          } else {
+            dirtyRef.current = true;
+          }
+        }
         if (result.mutatedNoteIds.length > 0) {
           try {
             void notesMutatedRef.current?.(result.mutatedNoteIds);
@@ -396,7 +962,9 @@ export default function AiPanel({
       }
       if (event.kind === 'done' || event.kind === 'error' || event.kind === 'cancelled') {
         cancelRef.current = null;
-        setSending(false);
+        sendingRef.current = false;
+        if (openRef.current) setSending(false);
+        else dirtyRef.current = true;
       }
     };
 
@@ -425,32 +993,35 @@ export default function AiPanel({
     if (handle) void handle.cancel();
   }
 
-  function newConversation(): void {
-    if (sending) return;
+  function resetViewportForSwitch(): void {
     followRef.current = true;
+    atBottomRef.current = true;
     setAtBottom(true);
-    scrollIntentRef.current = 'smooth';
+    pendingScrollRef.current = 'smooth';
     lastScrollTopRef.current = 0;
+    viewportRef.current = { scrollTop: 0, clientHeight: viewportRef.current.clientHeight };
+    heightsRef.current = new Map();
+    renderedWindowRef.current = null;
+    setWindowState(null);
+  }
+
+  function newConversation(): void {
+    if (sendingRef.current) return;
+    resetViewportForSwitch();
     commit(addConversation(convStateRef.current));
     setShowList(false);
   }
 
   function selectConversation(id: string): void {
-    if (sending) return;
-    followRef.current = true;
-    setAtBottom(true);
-    scrollIntentRef.current = 'smooth';
-    lastScrollTopRef.current = 0;
+    if (sendingRef.current) return;
+    resetViewportForSwitch();
     commit({ ...convStateRef.current, activeId: id });
     setShowList(false);
   }
 
   function deleteConversation(id: string): void {
-    if (sending) return;
-    followRef.current = true;
-    setAtBottom(true);
-    scrollIntentRef.current = 'smooth';
-    lastScrollTopRef.current = 0;
+    if (sendingRef.current) return;
+    resetViewportForSwitch();
     commit(removeConversation(convStateRef.current, id));
   }
 
@@ -461,9 +1032,65 @@ export default function AiPanel({
     void send();
   }
 
+  /* ---------------------------------------------------------------------- */
+  /* Render                                                                  */
+  /* ---------------------------------------------------------------------- */
+
   const needsKey = !!prefs && prefs.ai.provider !== 'custom' && !prefs.ai.api_key_set;
+  const messages = activeConversation.messages;
+  const virtualizeMessages = shouldVirtualizeMessages(messages.length);
+  let effectiveWindow: RenderedWindow;
+  if (!virtualizeMessages) {
+    effectiveWindow = {
+      conversationId: activeConversation.id,
+      start: 0,
+      end: messages.length,
+      topHeight: 0,
+      bottomHeight: 0,
+    };
+  } else if (
+    windowState &&
+    windowState.conversationId === activeConversation.id &&
+    windowState.end <= messages.length &&
+    windowState.start <= windowState.end
+  ) {
+    effectiveWindow = windowState;
+  } else {
+    effectiveWindow = initialWindowFor(activeConversation);
+  }
+  renderedWindowRef.current = effectiveWindow;
+
+  const hasLongParts = messages.some(
+    (message) => message.role === 'assistant' && shouldVirtualizeParts(message.parts.length),
+  );
+  hasLongPartsRef.current = hasLongParts;
+
+  const viewportTop = viewportRef.current.scrollTop;
+  const viewportHeight = viewportRef.current.clientHeight || AI_FALLBACK_VIEWPORT_HEIGHT;
+  const renderedMessages: Array<{
+    message: AiMessage;
+    bandTop?: number;
+    bandBottom?: number;
+    bandPinned?: boolean;
+  }> = [];
+  let cursorY = effectiveWindow.topHeight;
+  for (let index = effectiveWindow.start; index < effectiveWindow.end; index += 1) {
+    const message = messages[index];
+    if (!message) continue;
+    let bandTop: number | undefined;
+    let bandBottom: number | undefined;
+    let bandPinned: boolean | undefined;
+    if (message.role === 'assistant' && shouldVirtualizeParts(message.parts.length)) {
+      bandTop = viewportTop - cursorY;
+      bandBottom = viewportTop + viewportHeight - cursorY;
+      bandPinned = followRef.current;
+    }
+    renderedMessages.push({ message, bandTop, bandBottom, bandPinned });
+    cursorY += (heightsRef.current.get(message.id) ?? estimateMessageHeight(message)) + AI_MESSAGE_GAP;
+  }
 
   return (
+    <AiRenderActiveContext.Provider value={open}>
     <section className="ai-panel" aria-label="AI 助手">
       <header className="ai-panel-header">
         <div className="ai-panel-title">
@@ -575,7 +1202,7 @@ export default function AiPanel({
               onScroll={handleMessagesScroll}
               onWheel={handleMessagesWheel}
             >
-              {activeConversation.messages.length === 0 ? (
+              {messages.length === 0 ? (
                 <div className="ai-empty">
                   <span className="ai-empty-mark" aria-hidden="true">
                     <Glyph name="ai" size={22} />
@@ -591,13 +1218,35 @@ export default function AiPanel({
                   </div>
                 </div>
               ) : (
-                activeConversation.messages.map((message) =>
-                  message.role === 'user' ? (
-                    <UserMessageView key={message.id} content={message.content ?? ''} />
-                  ) : (
-                    <AssistantMessageView key={message.id} message={message} />
-                  ),
-                )
+                <>
+                  {effectiveWindow.topHeight > 0 && (
+                    <div
+                      className="ai-message-spacer"
+                      aria-hidden="true"
+                      style={{ height: Math.max(0, effectiveWindow.topHeight - AI_MESSAGE_GAP) }}
+                    />
+                  )}
+                  {renderedMessages.map(({ message, bandTop, bandBottom, bandPinned }) =>
+                    message.role === 'user' ? (
+                      <UserMessageView key={message.id} id={message.id} content={message.content ?? ''} />
+                    ) : (
+                      <AssistantMessageView
+                        key={message.id}
+                        message={message}
+                        bandTop={bandTop}
+                        bandBottom={bandBottom}
+                        bandPinned={bandPinned}
+                      />
+                    ),
+                  )}
+                  {effectiveWindow.bottomHeight > 0 && (
+                    <div
+                      className="ai-message-spacer"
+                      aria-hidden="true"
+                      style={{ height: Math.max(0, effectiveWindow.bottomHeight - AI_MESSAGE_GAP) }}
+                    />
+                  )}
+                </>
               )}
             </div>
             {!atBottom && (
@@ -660,5 +1309,6 @@ export default function AiPanel({
         </>
       )}
     </section>
+    </AiRenderActiveContext.Provider>
   );
 }

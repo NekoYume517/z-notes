@@ -459,6 +459,8 @@ export function completionItemsFor(
   return [...starts, ...contains].slice(0, limit);
 }
 
+const MAX_COMPLETION_HIGHLIGHT_CHARS = 12_000;
+
 function tokenAtOffset(
   ranges: ReturnType<typeof highlightCodeRanges>,
   from: number,
@@ -512,7 +514,15 @@ export function completionTargetAt(state: EditorState): CompletionTarget | null 
   // variable name into an accidental suggestion accept); start at two chars.
   if (prefix.length < 2) return null;
   const fromOffset = offset - prefix.length;
-  if (tokenAtOffset(highlightCodeRanges(codeText, preset.id), fromOffset, offset)) return null;
+  // Lexing a 100k+ character code block with highlight.js on every keystroke
+  // costs 50–80 ms; huge blocks skip the comment/string suppression and keep
+  // typing responsive (the progressive highlighter still colours them).
+  if (
+    codeText.length <= MAX_COMPLETION_HIGHLIGHT_CHARS &&
+    tokenAtOffset(highlightCodeRanges(codeText, preset.id), fromOffset, offset)
+  ) {
+    return null;
+  }
   const contentStart = $from.start($from.depth);
   return {
     from: contentStart + fromOffset,

@@ -256,13 +256,12 @@ export function createTypeCaretController(
       return;
     }
     try {
+      // Re-add the class without forcing a synchronous style recalculation:
+      // `getComputedStyle(caretEl)` flushed style for the whole document and
+      // cost ~180 ms on long notes. The finite session timer below still
+      // removes the class after 10 s; toggling in the same task keeps the
+      // blink running without blocking the main thread.
       caretEl.classList.remove('is-blinking');
-      // Flush only the caret's computed style so re-adding the class restarts
-      // the finite CSS animation without forcing a full document layout.
-      const win = caretEl.ownerDocument?.defaultView;
-      if (win && typeof win.getComputedStyle === 'function') {
-        void win.getComputedStyle(caretEl).animationName;
-      }
       caretEl.classList.add('is-blinking');
     } catch {
       // Detached element: ignore.

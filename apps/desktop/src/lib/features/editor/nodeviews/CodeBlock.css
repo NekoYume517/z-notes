@@ -380,3 +380,22 @@
     transition: none;
   }
 }
+
+/* Huge code blocks use the CSS Custom Highlight API instead of thousands of
+   inline decoration spans; same syntax colour tokens as the span classes. */
+::highlight(znote-syn-keyword) { color: var(--code-syntax-keyword); }
+::highlight(znote-syn-string) { color: var(--code-syntax-string); }
+::highlight(znote-syn-number) { color: var(--code-syntax-number); }
+::highlight(znote-syn-comment) { color: var(--code-syntax-comment); }
+::highlight(znote-syn-function) { color: var(--code-syntax-function); }
+::highlight(znote-syn-type) { color: var(--code-syntax-type); }
+::highlight(znote-syn-attr) { color: var(--code-syntax-attr); }
+::highlight(znote-syn-variable) { color: var(--code-syntax-variable); }
+::highlight(znote-syn-tag) { color: var(--code-syntax-tag); }
+::highlight(znote-syn-builtin) { color: var(--code-syntax-builtin); }
+::highlight(znote-syn-meta) { color: var(--code-syntax-meta); }
+::highlight(znote-syn-operator) { color: var(--code-syntax-operator); }
+::highlight(znote-syn-punctuation) { color: var(--code-syntax-punctuation); }
+::highlight(znote-syn-regexp) { color: var(--code-syntax-regexp); }
+::highlight(znote-syn-deleted) { color: var(--code-syntax-deleted); }
+::highlight(znote-syn-added) { color: var(--code-syntax-added); }

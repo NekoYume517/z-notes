@@ -57,6 +57,9 @@ export interface AiConversation {
   messages: AiMessage[];
 }
 
+/** Messages kept per conversation in memory and on disk. */
+export const MAX_MESSAGES_PER_CONVERSATION = 80;
+
 let idCounter = 0;
 
 /** Unique-enough id for messages/conversations (no crypto dependency). */
@@ -103,13 +106,17 @@ export function withUserTurn(
     parts: [],
     status: 'streaming',
   };
-  const messages = [...conversation.messages, userMessage, assistantMessage];
+  const all = [...conversation.messages, userMessage, assistantMessage];
+  const trimmed = all.length > MAX_MESSAGES_PER_CONVERSATION
+    ? all.slice(-MAX_MESSAGES_PER_CONVERSATION)
+    : all;
   return {
     assistantId,
     conversation: {
       ...conversation,
-      messages,
-      title: conversationTitle(messages),
+      messages: trimmed,
+      // Keep the established title once old messages start being dropped.
+      title: trimmed.length === all.length ? conversationTitle(trimmed) : conversation.title || conversationTitle(trimmed),
       updatedAt: now,
     },
   };
@@ -146,14 +153,15 @@ function updateAssistant(
   update: (message: AiMessage) => AiMessage,
   now: number,
 ): AiConversation {
-  let changed = false;
-  const messages = conversation.messages.map((message) => {
-    if (message.id !== assistantId) return message;
-    const next = update(message);
-    changed = next !== message;
-    return next;
-  });
-  return changed ? { ...conversation, messages, updatedAt: now } : conversation;
+  const index = conversation.messages.findIndex((message) => message.id === assistantId);
+  if (index < 0) return conversation;
+  const current = conversation.messages[index];
+  const next = update(current);
+  if (next === current) return conversation;
+  // Copy only the message array slot that changed (hot path during streaming).
+  const messages = conversation.messages.slice();
+  messages[index] = next;
+  return { ...conversation, messages, updatedAt: now };
 }
 
 /**

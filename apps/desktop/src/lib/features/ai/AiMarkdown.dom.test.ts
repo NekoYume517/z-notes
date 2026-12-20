@@ -189,4 +189,81 @@ describe('AiMarkdown', () => {
     instance.unmount();
     target.remove();
   });
+
+  it('keeps completed Markdown chunks mounted while only the live tail streams', async () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = createRoot(target);
+    const render = (text: string, streaming: boolean) => {
+      flushSync(() => instance.render(createElement(AiMarkdown, { text, streaming })));
+    };
+    render('# 标题\n\n第一段。\n\n第二段开始', true);
+    await vi.waitFor(() => expect(target.querySelector('h1')?.textContent).toBe('标题'));
+    const heading = target.querySelector('h1')!;
+    const firstParagraph = target.querySelectorAll('p.ai-md-p')[0]!;
+    expect(firstParagraph.textContent).toBe('第一段。');
+
+    render('# 标题\n\n第一段。\n\n第二段开始，继续输出更多内容', true);
+    await vi.waitFor(() => expect(target.textContent).toContain('继续输出更多内容'));
+    // Completed blocks were memoized: their DOM nodes are reused untouched.
+    expect(target.querySelector('h1')).toBe(heading);
+    expect(target.querySelectorAll('p.ai-md-p')[0]).toBe(firstParagraph);
+    expect(firstParagraph.textContent).toBe('第一段。');
+    instance.unmount();
+    target.remove();
+  });
+
+  it('defers highlighting an unclosed streaming code fence until it closes', async () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = createRoot(target);
+    const render = (text: string, streaming: boolean) => {
+      flushSync(() => instance.render(createElement(AiMarkdown, { text, streaming })));
+    };
+    render('说明\n\n```js\nconst a = 1;\n', true);
+    await vi.waitFor(() => expect(target.querySelector('.ai-code-block')).not.toBeNull());
+    expect(target.querySelector('.ai-code-content .hljs-keyword')).toBeNull();
+
+    render('说明\n\n```js\nconst a = 1;\n```', false);
+    expect(target.querySelector('.ai-code-content .hljs-keyword')?.textContent).toBe('const');
+
+    // A closed fence highlights even while the surrounding reply streams.
+    render('```js\nconst b = 2;\n```\n\n继续', true);
+    expect(target.querySelectorAll('.ai-code-content .hljs-keyword')[0]?.textContent).toBe('const');
+    instance.unmount();
+    target.remove();
+  });
+
+  it('escapes code block source so markup in model output stays literal text', () => {
+    const target = mountMarkdown('```html\n<script>alert("x")</script> & <b>bold</b>\n```');
+    const block = target.querySelector('.ai-code-block')!;
+    expect(block.querySelector('script')).toBeNull();
+    expect(block.querySelector('b')).toBeNull();
+    expect(block.querySelector('.ai-code-content')?.textContent).toBe(
+      '<script>alert("x")</script> & <b>bold</b>',
+    );
+  });
+
+  it('renders very large code blocks as plain text without token spans', async () => {
+    const text = '```js\n' + 'const value = 1; // line\n'.repeat(2200) + '```';
+    const target = mountMarkdown(text, false);
+    const code = target.querySelector('.ai-code-content') as HTMLElement;
+    expect(code).not.toBeNull();
+    expect(code.textContent).toContain('const value = 1; // line');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(code.querySelectorAll('span').length).toBe(0);
+  });
+
+  it('highlights large code blocks asynchronously without blocking the first render', async () => {
+    const lines = Array.from({ length: 260 }, (_, i) => `const value${i} = ${i} * 2; // line ${i}`);
+    const text = '```js\n' + lines.join('\n') + '\n```';
+    const target = mountMarkdown(text, false);
+    const block = target.querySelector('.ai-code-block');
+    expect(block).not.toBeNull();
+    expect(block!.querySelector('.ai-code-content')?.textContent).toContain('const value0 = 0 * 2;');
+    await vi.waitFor(
+      () => expect(block!.querySelector('.ai-code-content .hljs-keyword')?.textContent).toBe('const'),
+      { timeout: 3000 },
+    );
+  });
 });

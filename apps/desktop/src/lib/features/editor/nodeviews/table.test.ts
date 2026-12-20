@@ -7,7 +7,7 @@ import { EditorState, type Transaction } from 'prosemirror-state';
 import type { EditorView, NodeView } from 'prosemirror-view';
 
 import { editorSchema } from '../schema';
-import { createTableNodeView } from './table';
+import { WIDE_TABLE_COLUMNS, createTableNodeView } from './table';
 
 function paragraph(text = ''): PMNode {
   return editorSchema.node('paragraph', null, text ? [editorSchema.text(text)] : []);
@@ -356,5 +356,42 @@ describe('table node view resizing', () => {
     move(wrap, 'pointerleave');
     expect(hot(colHandles)).toEqual([null, null]);
     expect(hot(rowHandles)).toEqual([null, null]);
+  });
+});
+
+describe('wide table layout', () => {
+  function wideTable(cols: number, cellText = 'v'): PMNode {
+    const header = editorSchema.nodes.table_row.create(
+      null,
+      Array.from({ length: cols }, (_, c) => cell(`C${c}`, true)),
+    );
+    const body = editorSchema.nodes.table_row.create(
+      null,
+      Array.from({ length: cols }, (_, c) => cell(`${cellText}${c}`, false)),
+    );
+    return editorSchema.node('table', {}, [header, body]);
+  }
+
+  it('uses fixed column layout with explicit widths for wide tables without stored widths', () => {
+    const node = wideTable(WIDE_TABLE_COLUMNS);
+    const { nodeView } = mountView(node);
+    const table = nodeView.dom.querySelector('table')!;
+    expect(nodeView.dom.dataset.wide).toBe('true');
+    expect(table.style.tableLayout).toBe('fixed');
+    expect(table.style.width).toBe(`${WIDE_TABLE_COLUMNS * 160}px`);
+    const cols = Array.from(nodeView.dom.querySelectorAll('col'));
+    expect(cols).toHaveLength(WIDE_TABLE_COLUMNS);
+    expect(cols[0].style.width).toBe('160px');
+  });
+
+  it('skips rebuilding colgroup and handles when only cell content changes', () => {
+    const node = wideTable(20, 'a');
+    const { nodeView } = mountView(node);
+    const firstCol = nodeView.dom.querySelector('col');
+    const firstHandle = nodeView.dom.querySelector('.znote-col-handle');
+    const next = wideTable(20, 'b');
+    expect(nodeView.update?.(next, [], undefined as never)).toBe(true);
+    expect(nodeView.dom.querySelector('col')).toBe(firstCol);
+    expect(nodeView.dom.querySelector('.znote-col-handle')).toBe(firstHandle);
   });
 });

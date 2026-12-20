@@ -13,7 +13,9 @@
  * immediately.
  */
 import {
+  createContext,
   memo,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -24,7 +26,19 @@ import {
 import MarkdownIt, { type Token } from 'markdown-it';
 import Glyph from '../../design/Glyph';
 import { languageFromParams, languageLabel } from '../editor/codeLanguages';
-import { highlightAiCode, type AiCodeRange } from './aiHighlight';
+import { highlightAiCode, peekAiHighlight, type AiCodeRange } from './aiHighlight';
+import { splitMarkdownChunks } from './aiMarkdownChunks';
+
+/** Code blocks larger than this highlight off the critical path. */
+export const AI_SYNC_HIGHLIGHT_LIMIT = 8000;
+/** Very large code blocks render as plain monospace text instead of thousands of token spans. */
+export const AI_HIGHLIGHT_MAX_CHARS = 40_000;
+
+/**
+ * Whether the AI panel is visible. While hidden, throttled streaming timers
+ * stop scheduling updates; reopening resumes from the latest text.
+ */
+export const AiRenderActiveContext = createContext(true);
 
 const markdown = new MarkdownIt({
   html: false,
@@ -236,25 +250,41 @@ function renderInlineFromBlock(tokens: Token[], start: number, end: number, keyP
 /* Code blocks                                                                 */
 /* -------------------------------------------------------------------------- */
 
-function renderHighlighted(code: string, ranges: readonly AiCodeRange[]): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  let cursor = 0;
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#x27;');
+}
+
+const SAFE_CLASS = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Build highlight.js HTML markup from escaped source text + ranges.
+ *
+ * Every piece of model output is HTML-escaped here and highlight.js class
+ * names are whitelisted, so writing the result via innerHTML cannot inject
+ * markup. It avoids creating thousands of React elements for large code
+ * blocks (~7k spans for an 800-line block).
+ */
+function renderHighlightedHtml(code: string, ranges: readonly AiCodeRange[]): string {
+  if (ranges.length === 0) return escapeHtml(code);
   const sorted = [...ranges].sort((a, b) => a.from - b.from || a.to - b.to);
+  let html = '';
+  let cursor = 0;
   for (let i = 0; i < sorted.length; i += 1) {
     const range = sorted[i];
     if (range.from < cursor) continue;
-    if (range.from > cursor) nodes.push(code.slice(cursor, range.from));
-    if (range.to > range.from) {
-      nodes.push(
-        <span key={`h-${range.from}-${range.to}-${i}`} className={range.classes.join(' ')}>
-          {code.slice(range.from, range.to)}
-        </span>,
-      );
-    }
+    if (range.from > cursor) html += escapeHtml(code.slice(cursor, range.from));
+    const classes = range.classes.filter((name) => SAFE_CLASS.test(name)).join(' ');
+    const text = escapeHtml(code.slice(range.from, range.to));
+    html += classes ? `<span class="${classes}">${text}</span>` : text;
     cursor = Math.max(cursor, range.to);
   }
-  if (cursor < code.length) nodes.push(code.slice(cursor));
-  return nodes;
+  if (cursor < code.length) html += escapeHtml(code.slice(cursor));
+  return html;
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -282,12 +312,64 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-function CodeBlock({ code, language }: { code: string; language: string }) {
+function CodeBlock({
+  code,
+  language,
+  deferHighlight = false,
+}: {
+  code: string;
+  language: string;
+  /** True while the code fence is still streaming (open): skip highlighting. */
+  deferHighlight?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clean = code.endsWith('\n') ? code.slice(0, -1) : code;
-  const ranges = useMemo(() => highlightAiCode(clean, language), [clean, language]);
-  const content = useMemo(() => renderHighlighted(clean, ranges), [clean, ranges]);
+  const cacheKey = `${language}\u0000${clean}`;
+  // `null` = not highlighted yet; `[]` = plain text / unknown language.
+  const cached = useMemo(() => peekAiHighlight(clean, language), [clean, language]);
+  const tooLarge = clean.length > AI_HIGHLIGHT_MAX_CHARS;
+  const syncRanges = useMemo<readonly AiCodeRange[] | null>(() => {
+    if (deferHighlight || tooLarge) return [];
+    if (cached !== null) return cached;
+    if (clean.length <= AI_SYNC_HIGHLIGHT_LIMIT) return highlightAiCode(clean, language);
+    return null;
+  }, [deferHighlight, tooLarge, cached, clean, language]);
+  const [asyncState, setAsyncState] = useState<{ key: string; ranges: readonly AiCodeRange[] } | null>(null);
+
+  // Large code blocks highlight in idle time so opening / completing a reply
+  // never blocks the main thread on highlight.js.
+  useEffect(() => {
+    if (deferHighlight || tooLarge || cached !== null || clean.length <= AI_SYNC_HIGHLIGHT_LIMIT) return;
+    if (asyncState?.key === cacheKey) return;
+    let cancelled = false;
+    let idleId: number | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const run = () => {
+      idleId = null;
+      timerId = null;
+      if (cancelled) return;
+      const ranges = highlightAiCode(clean, language);
+      if (!cancelled) setAsyncState({ key: cacheKey, ranges });
+    };
+    const idleWindow = window as unknown as {
+      requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      idleId = idleWindow.requestIdleCallback(run, { timeout: 300 });
+    } else {
+      timerId = setTimeout(run, 16);
+    }
+    return () => {
+      cancelled = true;
+      if (idleId !== null) idleWindow.cancelIdleCallback?.(idleId);
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [deferHighlight, tooLarge, cached, clean, language, cacheKey, asyncState]);
+
+  const ranges = syncRanges ?? (asyncState?.key === cacheKey ? asyncState.ranges : []);
+  const content = useMemo(() => renderHighlightedHtml(clean, ranges), [clean, ranges]);
   const label = language ? languageLabel(language) : '代码';
 
   useEffect(
@@ -324,7 +406,10 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
         </button>
       </div>
       <pre className="ai-code-pre">
-        <code className={'ai-code-content' + (language ? ` language-${language}` : '')}>{content}</code>
+        <code
+          className={'ai-code-content' + (language ? ` language-${language}` : '')}
+          dangerouslySetInnerHTML={{ __html: content }}
+        />
       </pre>
     </div>
   );
@@ -341,7 +426,13 @@ function parseAlign(token: Token): CSSProperties | undefined {
   return { textAlign: match[1].toLowerCase() as 'left' | 'center' | 'right' };
 }
 
-function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: string): ReactNode[] {
+function renderBlocks(
+  tokens: Token[],
+  start: number,
+  end: number,
+  keyPrefix: string,
+  live: boolean,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
   let i = start;
   while (i < end) {
@@ -376,7 +467,7 @@ function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: st
         const taskList = token.meta && token.meta.taskList === true;
         nodes.push(
           <ul key={key} className={taskList ? 'ai-md-list ai-md-task-list' : 'ai-md-list'}>
-            {renderBlocks(tokens, i + 1, close, key)}
+            {renderBlocks(tokens, i + 1, close, key, live)}
           </ul>,
         );
         i = close + 1;
@@ -388,7 +479,7 @@ function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: st
         const startNumber = Number.isFinite(startAttr) && startAttr > 0 ? startAttr : 1;
         nodes.push(
           <ol key={key} className="ai-md-list" start={startNumber}>
-            {renderBlocks(tokens, i + 1, close, key)}
+            {renderBlocks(tokens, i + 1, close, key, live)}
           </ol>,
         );
         i = close + 1;
@@ -410,11 +501,11 @@ function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: st
                 readOnly
                 aria-label={task === 'done' ? '已完成' : '未完成'}
               />
-              {renderBlocks(tokens, i + 1, close, key)}
+              {renderBlocks(tokens, i + 1, close, key, live)}
             </li>,
           );
         } else {
-          nodes.push(<li key={key}>{renderBlocks(tokens, i + 1, close, key)}</li>);
+          nodes.push(<li key={key}>{renderBlocks(tokens, i + 1, close, key, live)}</li>);
         }
         i = close + 1;
         break;
@@ -423,7 +514,7 @@ function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: st
         const close = findClose(tokens, i, 'blockquote_open', 'blockquote_close', end);
         nodes.push(
           <blockquote key={key} className="ai-md-quote">
-            {renderBlocks(tokens, i + 1, close, key)}
+            {renderBlocks(tokens, i + 1, close, key, live)}
           </blockquote>,
         );
         i = close + 1;
@@ -431,8 +522,14 @@ function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: st
       }
       case 'fence':
       case 'code_block': {
+        const deferHighlight = live && token.meta?.fenceClosed === false;
         nodes.push(
-          <CodeBlock key={key} code={token.content} language={languageFromParams(token.info)} />,
+          <CodeBlock
+            key={key}
+            code={token.content}
+            language={languageFromParams(token.info)}
+            deferHighlight={deferHighlight}
+          />,
         );
         i += 1;
         break;
@@ -441,7 +538,7 @@ function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: st
         const close = findClose(tokens, i, 'table_open', 'table_close', end);
         nodes.push(
           <div key={key} className="ai-md-table-wrap">
-            <table className="ai-md-table">{renderBlocks(tokens, i + 1, close, key)}</table>
+            <table className="ai-md-table">{renderBlocks(tokens, i + 1, close, key, live)}</table>
           </div>,
         );
         i = close + 1;
@@ -449,19 +546,19 @@ function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: st
       }
       case 'thead_open': {
         const close = findClose(tokens, i, 'thead_open', 'thead_close', end);
-        nodes.push(<thead key={key}>{renderBlocks(tokens, i + 1, close, key)}</thead>);
+        nodes.push(<thead key={key}>{renderBlocks(tokens, i + 1, close, key, live)}</thead>);
         i = close + 1;
         break;
       }
       case 'tbody_open': {
         const close = findClose(tokens, i, 'tbody_open', 'tbody_close', end);
-        nodes.push(<tbody key={key}>{renderBlocks(tokens, i + 1, close, key)}</tbody>);
+        nodes.push(<tbody key={key}>{renderBlocks(tokens, i + 1, close, key, live)}</tbody>);
         i = close + 1;
         break;
       }
       case 'tr_open': {
         const close = findClose(tokens, i, 'tr_open', 'tr_close', end);
-        nodes.push(<tr key={key}>{renderBlocks(tokens, i + 1, close, key)}</tr>);
+        nodes.push(<tr key={key}>{renderBlocks(tokens, i + 1, close, key, live)}</tr>);
         i = close + 1;
         break;
       }
@@ -512,11 +609,37 @@ function renderBlocks(tokens: Token[], start: number, end: number, keyPrefix: st
   return nodes;
 }
 
+/** Mark fence tokens whose closing fence is present in this chunk. */
+function markFenceClosures(tokens: Token[], chunk: string): void {
+  let lines: string[] | null = null;
+  for (const token of tokens) {
+    if (token.type !== 'fence') continue;
+    if (!lines) {
+      lines = chunk.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+    }
+    const startLine = token.map ? token.map[0] : -1;
+    const markup = token.markup || '```';
+    const char = markup[0];
+    const length = markup.length;
+    let closed = false;
+    if (startLine >= 0) {
+      for (let i = startLine + 1; i < lines.length; i += 1) {
+        const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[i]);
+        if (match && match[1][0] === char && match[1].length >= length) {
+          closed = true;
+          break;
+        }
+      }
+    }
+    token.meta = { ...(token.meta ?? {}), fenceClosed: closed };
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Throttled streaming text + component                                        */
 /* -------------------------------------------------------------------------- */
 
-function useThrottledText(text: string, streaming: boolean, intervalMs = 60): string {
+function useThrottledText(text: string, streaming: boolean, active: boolean, intervalMs = 60): string {
   const [shown, setShown] = useState(text);
   const shownRef = useRef(text);
   shownRef.current = shown;
@@ -533,13 +656,21 @@ function useThrottledText(text: string, streaming: boolean, intervalMs = 60): st
       if (shownRef.current !== text) setShown(text);
       return;
     }
+    if (!active) {
+      // Hidden panel: do not schedule any streaming timer.
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      return;
+    }
     if (shownRef.current === text || timerRef.current !== null) return;
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       const latest = latestRef.current;
       if (shownRef.current !== latest) setShown(latest);
     }, intervalMs);
-  }, [text, streaming, intervalMs]);
+  }, [text, streaming, active, intervalMs]);
 
   useEffect(
     () => () => {
@@ -555,18 +686,56 @@ export interface AiMarkdownProps {
   text: string;
   /** True while the reply is still streaming (enables throttled rendering). */
   streaming?: boolean;
+  /** Optional part identity used by the panel's part windowing. */
+  partKey?: string;
 }
 
-/** Rendered Markdown reply. Memoized so unrelated panel updates skip parsing. */
-const AiMarkdown = memo(function AiMarkdown({ text, streaming = false }: AiMarkdownProps) {
-  const displayText = useThrottledText(text, streaming);
+/** One independently parsed top-level Markdown chunk. */
+const MarkdownChunk = memo(function MarkdownChunk({
+  chunk,
+  live,
+}: {
+  chunk: string;
+  live: boolean;
+}) {
   const nodes = useMemo(() => {
-    const tokens = prepareTokens(markdown.parse(displayText, {}));
-    return renderBlocks(tokens, 0, tokens.length, 'md');
-  }, [displayText]);
+    const tokens = prepareTokens(markdown.parse(chunk, {}));
+    markFenceClosures(tokens, chunk);
+    return renderBlocks(tokens, 0, tokens.length, 'md', live);
+  }, [chunk, live]);
+  return <>{nodes}</>;
+});
+
+/** Rendered Markdown reply. Memoized so unrelated panel updates skip parsing. */
+const AiMarkdown = memo(function AiMarkdown({ text, streaming = false, partKey }: AiMarkdownProps) {
+  const active = useContext(AiRenderActiveContext);
+  // Very long live replies (big tables / walls of text) re-render less often
+  // so the live tail never dominates the frame budget.
+  const throttleMs = streaming
+    ? text.length > 40_000
+      ? 150
+      : text.length > 10_000
+        ? 100
+        : 60
+    : 60;
+  const displayText = useThrottledText(text, streaming, active, throttleMs);
+  // Completed top-level blocks are parsed once and memoized; only the live
+  // tail re-parses as tokens stream in.
+  const chunks = useMemo(() => splitMarkdownChunks(displayText), [displayText]);
+  const content = useMemo(
+    () =>
+      chunks.map((chunk, index) => (
+        <MarkdownChunk
+          key={index}
+          chunk={chunk}
+          live={streaming && index === chunks.length - 1}
+        />
+      )),
+    [chunks, streaming],
+  );
   return (
-    <div className="ai-md" data-testid="ai-markdown">
-      {nodes}
+    <div className="ai-md" data-testid="ai-markdown" data-part-key={partKey}>
+      {content}
     </div>
   );
 });

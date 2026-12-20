@@ -122,6 +122,11 @@ function scrollEvent(element: HTMLElement): void {
   element.dispatchEvent(new Event('scroll', { bubbles: true }));
 }
 
+/** Streamed deltas are coalesced (~30 fps) before committing. */
+function settleStream(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 90));
+}
+
 function setTextarea(textarea: HTMLTextAreaElement, value: string): void {
   const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
   flushSync(() => {
@@ -163,7 +168,7 @@ describe('AiPanel scrolling and composer', () => {
     metrics.scrollTo.mockClear();
     metrics.top = 800;
     emit({ kind: 'text_delta', text: '正在**输出**' });
-    expect(metrics.top).toBe(1200);
+    await vi.waitFor(() => expect(metrics.top).toBe(1200));
     expect(metrics.scrollTo).not.toHaveBeenCalled();
 
     emit({ kind: 'tool_started', call_id: 'c1', name: 'read_note', label: '读取笔记', arguments: { note_id: 1 } });
@@ -190,6 +195,7 @@ describe('AiPanel scrolling and composer', () => {
     await vi.waitFor(() => expect(target.querySelector('.ai-jump-bottom')).not.toBeNull());
     expect(buttonByLabel(target, '回到底部')).toBeTruthy();
     emit({ kind: 'text_delta', text: '更多内容' });
+    await settleStream();
     expect(metrics.top).toBe(100);
     expect(metrics.scrollTo).not.toHaveBeenCalled();
 
@@ -199,7 +205,7 @@ describe('AiPanel scrolling and composer', () => {
     await vi.waitFor(() => expect(target.querySelector('.ai-jump-bottom')).toBeNull());
     metrics.scrollTo.mockClear();
     emit({ kind: 'text_delta', text: '继续' });
-    expect(metrics.top).toBe(1200);
+    await vi.waitFor(() => expect(metrics.top).toBe(1200));
     expect(metrics.scrollTo).not.toHaveBeenCalled();
 
     // Returning to the bottom resumes following, then a new send pins again.
@@ -211,7 +217,7 @@ describe('AiPanel scrolling and composer', () => {
     scrollEvent(messages);
     await vi.waitFor(() => expect(target.querySelector('.ai-jump-bottom')).toBeNull());
     emit({ kind: 'text_delta', text: '恢复跟随' });
-    expect(metrics.top).toBe(1200);
+    await vi.waitFor(() => expect(metrics.top).toBe(1200));
     emit({ kind: 'done', content: '恢复跟随' });
 
     metrics.top = 100;
@@ -301,7 +307,7 @@ describe('AiPanel scrolling and composer', () => {
     expect(metrics.top).toBe(1200);
     metrics.top = 0;
     emit({ kind: 'text_delta', text: '内容' });
-    expect(metrics.top).toBe(1200);
+    await vi.waitFor(() => expect(metrics.top).toBe(1200));
     expect(metrics.scrollTo).not.toHaveBeenCalled();
   });
 

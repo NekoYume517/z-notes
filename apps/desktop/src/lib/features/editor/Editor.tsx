@@ -105,11 +105,13 @@ import {
 } from '../../components/promptDialog';
 import { createEmptyDoc, editorSchema } from './schema';
 import { clipboardText, createClipboardParser } from './clipboard';
-import { codeHighlightPlugin } from './codeHighlight';
+import { codeHighlightKey, codeHighlightPlugin } from './codeHighlight';
+import { revealTableSelection } from './nodeviews/table';
 import { lazyBlocksKey, lazyBlocksPlugin } from './lazyBlocks';
+import { longTextChunksPlugin } from './longTextChunks';
 import { codeEditingPlugin } from './codeEditingPlugin';
 import { detailsBehaviorPlugin } from './nodeviews/details';
-import { revealBlockAtPos } from './blockReveal';
+import { revealBlockAtPos, topLevelBlockElementAtPos } from './blockReveal';
 import { mathOpenPlugin } from './mathEditorOpen';
 import { attachmentIsolationPlugin, normalizeAttachmentDoc } from './attachmentLayout';
 import {
@@ -549,44 +551,6 @@ function createEditorSession(props: Props, invalidate: () => void) {
   let hugeNativeSkipped = false;
   /** Restore the full native DOM selection (used before unsupported input). */
   let restoreHugeNativeSelection: () => void = () => {};
-  let lazyResumeTimer: ReturnType<typeof setTimeout> | null = null;
-  let lazyPauseAnchor: { element: HTMLElement; top: number } | null = null;
-
-  function captureVisibleBlockAnchor(
-    root: HTMLElement | null,
-    scroller: HTMLElement | null,
-  ): { element: HTMLElement; top: number } | null {
-    if (!root || !scroller) return null;
-    try {
-      const scrollerRect = scroller.getBoundingClientRect();
-      if (!(scrollerRect.height > 0)) return null;
-      for (const element of Array.from(root.querySelectorAll<HTMLElement>('.znote-surface > *'))) {
-        const rect = element.getBoundingClientRect();
-        if (rect.height > 0 && rect.bottom > scrollerRect.top + 2 && rect.top < scrollerRect.bottom) {
-          return { element, top: rect.top - scrollerRect.top };
-        }
-      }
-    } catch {
-      // No layout.
-    }
-    return null;
-  }
-
-  function restoreLazyPauseAnchor(): void {
-    const anchor = lazyPauseAnchor;
-    lazyPauseAnchor = null;
-    const scroller = view?.dom.closest<HTMLElement>('.editor-scroll') ?? null;
-    if (!anchor || !scroller || !anchor.element.isConnected) return;
-    try {
-      const scrollerRect = scroller.getBoundingClientRect();
-      const delta = anchor.element.getBoundingClientRect().top - scrollerRect.top - anchor.top;
-      if (Math.abs(delta) >= 0.5 && scrollerRect.height > 0) {
-        scroller.scrollTop += delta;
-      }
-    } catch {
-      // Best effort.
-    }
-  }
   /**
    * Pending caret announcement after a local edit in the presence-only room.
    * Trailing debounce: every further edit restarts the timer, so only the
@@ -2917,6 +2881,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       plugins: [
         slashController.plugin,
         lazyBlocksPlugin,
+        longTextChunksPlugin,
         codeHighlightPlugin,
         codeEditingPlugin,
         detailsBehaviorPlugin,
@@ -3071,12 +3036,16 @@ function createEditorSession(props: Props, invalidate: () => void) {
               : null;
           const prevSelection = v.state.selection;
           const next = v.state.apply(tr);
+          // Reveal windowed table rows/columns for the new selection before
+          // ProseMirror syncs the DOM selection into them.
+          revealTableSelection(v, next.doc, next.selection);
           v.updateState(next);
           // Lazy-block decoration updates are internal DOM bookkeeping: they
           // must not trigger React renders, caret/find work or autosave.
           if (
             !tr.docChanged &&
-            tr.getMeta(lazyBlocksKey) !== undefined &&
+            (tr.getMeta(lazyBlocksKey) !== undefined ||
+              tr.getMeta(codeHighlightKey) !== undefined) &&
             next.selection.eq(prevSelection)
           ) {
             return;
@@ -3161,29 +3130,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
       ) {
         return;
       }
-      // Chromium's native contenteditable activation stalls on long notes when
-      // many top-level blocks are skipped by content-visibility: auto. Pause
-      // lazy rendering only for this focus transition, focus the surface, then
-      // restore lazy blocks once activation has settled (lazy rendering stays
-      // active while reading/editing afterwards).
-      const pauseHost = rootEl ?? editorView.dom.parentElement;
-      const scroller = editorView.dom.closest<HTMLElement>('.editor-scroll');
-      lazyPauseAnchor = captureVisibleBlockAnchor(pauseHost, scroller);
-      pauseHost?.classList.add('lazy-paused');
-      if (lazyResumeTimer !== null) clearTimeout(lazyResumeTimer);
-      lazyResumeTimer = setTimeout(() => {
-        lazyResumeTimer = null;
-        pauseHost?.classList.remove('lazy-paused');
-        restoreLazyPauseAnchor();
-      }, 400);
-      // Flush style/layout with all blocks rendered *before* the browser's
-      // native contenteditable activation runs; otherwise it can block for
-      // tens of seconds pathologically on skipped content-visibility blocks.
-      try {
-        void editorView.dom.offsetHeight;
-      } catch {
-        // No layout.
-      }
+      // Focus before the browser's native contenteditable activation runs
+      // (which otherwise stalls on long notes). The JS-managed lazy window
+      // keeps offscreen blocks skipped (`content-visibility: hidden`), so this
+      // only lays out the blocks already inside the viewport band.
       try {
         editorView.dom.focus({ preventScroll: true });
       } catch {
@@ -3191,6 +3141,32 @@ function createEditorSession(props: Props, invalidate: () => void) {
       }
     };
     editorView.dom.addEventListener('pointerdown', focusSurfaceOnPointerDown, true);
+    // The native caret is hidden by CSS; during IME composition the overlay
+    // caret is paused, so re-enable the native caret only on the block being
+    // composed (one block's style, never the whole document).
+    let compositionCaretBlock: HTMLElement | null = null;
+    const showCompositionCaret = (active: boolean): void => {
+      const current = compositionCaretBlock;
+      compositionCaretBlock = null;
+      try {
+        current?.classList.remove('znote-native-caret');
+      } catch {
+        // Detached.
+      }
+      if (!active) return;
+      const block = topLevelBlockElementAtPos(
+        editorView,
+        editorView.state.selection.head,
+      );
+      if (block) {
+        block.classList.add('znote-native-caret');
+        compositionCaretBlock = block;
+      }
+    };
+    const onCompositionStartCaret = (): void => showCompositionCaret(true);
+    const onCompositionEndCaret = (): void => showCompositionCaret(false);
+    editorView.dom.addEventListener('compositionstart', onCompositionStartCaret, true);
+    editorView.dom.addEventListener('compositionend', onCompositionEndCaret, true);
     // Very large selections (Ctrl+A or a drag spanning most of a long note)
     // would make Chromium render every `content-visibility: auto` block they
     // touch, undoing lazy rendering and forcing a multi-hundred-ms layout.
@@ -3261,7 +3237,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
         originalSync(true);
       };
     }
-    cachedDockedToolbarWidth = measureDockedToolbarWidth();
+    // Reuse the width measured during the initial render (before the editor
+    // DOM existed). Re-measuring here after mounting a long document forced a
+    // synchronous layout of the whole editor (~200 ms on 5k blocks); the
+    // ResizeObserver refreshes this cache after the first paint.
+    if (cachedDockedToolbarWidth === null) cachedDockedToolbarWidth = TOOLBAR_MAX_WIDTH;
     refresh(startState);
     viewReady = true;
     blockHandleController = createBlockHandleController(editorView, {
@@ -3294,7 +3274,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // Initial state: a standalone editor mounted into a focused surface
     // shows its caret right away.
     syncTypeCaret();
-    localSelectionOverlay.refresh();
+    if (!startState.selection.empty) localSelectionOverlay.refresh();
 
     if (toolbarOrientation === 'vertical' && !toolbarPosition) {
       const rect = toolbarWrapEl?.getBoundingClientRect();
@@ -3416,10 +3396,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       deferredPointerSelection = false;
       scrollTargetEl?.removeEventListener('scroll', onSurfaceScroll);
       editorView?.dom.removeEventListener('pointerdown', focusSurfaceOnPointerDown, true);
-      if (lazyResumeTimer !== null) clearTimeout(lazyResumeTimer);
-      lazyResumeTimer = null;
-      lazyPauseAnchor = null;
-      (rootEl ?? editorView?.dom.parentElement)?.classList.remove('lazy-paused');
+      editorView?.dom.removeEventListener('compositionstart', onCompositionStartCaret, true);
+      editorView?.dom.removeEventListener('compositionend', onCompositionEndCaret, true);
       if (scrollCommitFrame !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(scrollCommitFrame);
       }

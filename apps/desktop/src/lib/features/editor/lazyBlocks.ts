@@ -83,6 +83,21 @@ interface AppliedState {
   height: number;
 }
 
+/**
+ * Per-editor root caches shared across controller instances. Dynamic plugin
+ * imports (link/tag completion) call `state.reconfigure`, which makes
+ * ProseMirror recreate every plugin view — including this controller. Without
+ * shared caches the recreated controller reapplied lazy classes/styles to all
+ * blocks and forced a full layout, costing ~600 ms on a 5k-block note.
+ */
+interface RootState {
+  heights: WeakMap<PMNode, number>;
+  estimates: WeakMap<PMNode, number>;
+  applied: WeakMap<HTMLElement, AppliedState>;
+}
+
+const rootStates = new WeakMap<HTMLElement, RootState>();
+
 function weightedLength(text: string): number {
   let units = 0;
   for (const ch of text) {
@@ -155,10 +170,12 @@ class LazyBlocksController {
   private layoutDirty = true;
   private fullApply = true;
   private readonly pinned = new Map<number, number>();
-  private readonly shownNodes = new WeakSet<PMNode>();
-  private heights = new WeakMap<PMNode, number>();
-  private readonly estimates = new WeakMap<PMNode, number>();
-  private applied = new WeakMap<HTMLElement, AppliedState>();
+  private readonly shownNodes = new Set<PMNode>();
+  private heights: WeakMap<PMNode, number>;
+  private readonly estimates: WeakMap<PMNode, number>;
+  private applied: WeakMap<HTMLElement, AppliedState>;
+  private readonly rootState: RootState;
+  private measureShown = false;
   private frame: number | null = null;
   private destroyed = false;
   private lastWidth = 0;
@@ -173,12 +190,32 @@ class LazyBlocksController {
     this.rootEl = this.surface.closest<HTMLElement>('.znote-editor');
     this.scroller = this.surface.closest<HTMLElement>('.editor-scroll');
     this.canLazy = this.scroller !== null && typeof IntersectionObserver !== 'undefined';
+    let state = this.rootEl ? rootStates.get(this.rootEl) : undefined;
+    if (!state) {
+      state = {
+        heights: new WeakMap<PMNode, number>(),
+        estimates: new WeakMap<PMNode, number>(),
+        applied: new WeakMap<HTMLElement, AppliedState>(),
+      };
+      if (this.rootEl) rootStates.set(this.rootEl, state);
+    }
+    this.rootState = state;
+    this.heights = state.heights;
+    this.estimates = state.estimates;
+    this.applied = state.applied;
   }
 
   mount(): void {
     if (!this.canLazy || !this.scroller) return;
     if (this.rootEl) controllersByRoot.set(this.rootEl, this);
-    this.lastWidth = this.scroller.clientWidth;
+    // Do NOT read clientWidth here: that forces a synchronous layout of every
+    // block before any lazy window exists (~200 ms for 5k paragraphs).
+    this.lastWidth = 0;
+    // Apply the first viewport window BEFORE anything that can query fonts,
+    // sizes or observers: reading `document.fonts.ready` (a native getter)
+    // synchronously forced a full document layout (~250 ms per controller) if
+    // thousands of blocks were still un-windowed.
+    if (!this.restoreExistingWindow()) this.applyInitialPrefix();
     this.scroller.addEventListener('scroll', this.onScrollBound, { passive: true });
     window.addEventListener('resize', this.onResizeBound);
     if (typeof ResizeObserver !== 'undefined') {
@@ -189,13 +226,90 @@ class LazyBlocksController {
         // Best effort.
       }
     }
-    document.fonts?.addEventListener?.('loadingdone', this.onFontsBound);
-    if (document.fonts?.ready) {
-      void document.fonts.ready.then(() => {
-        if (!this.destroyed) this.handleFonts();
-      });
+    if (typeof document !== 'undefined' && document.fonts) {
+      document.fonts.addEventListener?.('loadingdone', this.onFontsBound);
+      if (document.fonts.status !== 'loaded') {
+        const ready = document.fonts.ready;
+        void ready.then(() => {
+          if (!this.destroyed) this.handleFonts();
+        });
+      }
     }
     this.scheduleUpdate();
+  }
+
+  /**
+   * Re-use the window already present in the DOM (controller recreated by a
+   * ProseMirror plugin reconfigure). Returns false for a fresh editor.
+   */
+  private restoreExistingWindow(): boolean {
+    if (!this.rootEl) return false;
+    this.ensureLayout();
+    const candidates: number[] = [];
+    let sawLazy = false;
+    for (let index = 0; index < this.entries.length; index += 1) {
+      const entry = this.entries[index];
+      const dom = this.domFor(entry);
+      if (!dom) continue;
+      if (dom.classList.contains(LAZY_BLOCK_CLASS)) sawLazy = true;
+      else candidates.push(index);
+    }
+    if (!sawLazy) return false;
+    for (const index of candidates) {
+      const entry = this.entries[index];
+      this.shownNodes.add(entry.node);
+      this.shownIndices.add(index);
+    }
+    if (!this.rootEl.classList.contains(CONTROLLED_CLASS)) {
+      this.rootEl.classList.add(CONTROLLED_CLASS);
+    }
+    this.fullApply = false;
+    return candidates.length > 0;
+  }
+
+  /**
+   * Apply a conservative initial window (top of the document) without reading
+   * any layout geometry. Only a prefix of blocks estimated to cover the
+   * viewport plus its buffer stays rendered; everything else is skipped before
+   * first paint. A later rAF refines the window with real measurements.
+   */
+  private applyInitialPrefix(): void {
+    if (!this.canLazy || !this.surface.isConnected) return;
+    this.ensureLayout();
+    if (this.entries.length === 0) return;
+    const viewport = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+    const target = viewport * 2.5 + MIN_BUFFER_PX;
+    let cumulative = 0;
+    let limit = 0;
+    for (const entry of this.entries) {
+      if (limit >= MAX_RENDERED_BLOCKS) break;
+      cumulative += (entry.real ?? entry.est) + BLOCK_GAP;
+      limit += 1;
+      if (cumulative >= target) break;
+    }
+    if (limit === 0) limit = 1;
+    for (let index = 0; index < limit; index += 1) {
+      const entry = this.entries[index];
+      this.shownNodes.add(entry.node);
+      this.shownIndices.add(index);
+    }
+    if (this.rootEl && !this.rootEl.classList.contains(CONTROLLED_CLASS)) {
+      this.rootEl.classList.add(CONTROLLED_CLASS);
+    }
+    this.withDomObserverStopped(() => {
+      for (const entry of this.entries) {
+        const dom = this.domFor(entry);
+        if (!dom) continue;
+        if (this.shownNodes.has(entry.node)) {
+          this.applyBlockState(dom, false, 0);
+        } else {
+          const height = entry.real ?? this.heights.get(entry.node) ?? entry.est;
+          this.applyBlockState(dom, true, height);
+        }
+      }
+    });
+    this.fullApply = false;
+    this.measureShown = true;
   }
 
   private scheduleUpdate(): void {
@@ -210,29 +324,38 @@ class LazyBlocksController {
     });
   }
 
+  private resetHeightCaches(): void {
+    this.heights = new WeakMap();
+    this.applied = new WeakMap();
+    this.rootState.heights = this.heights;
+    this.rootState.applied = this.applied;
+    this.layoutDoc = null;
+    this.layoutDirty = true;
+    this.fullApply = true;
+  }
+
   private handleResize(): void {
     if (this.destroyed || !this.scroller) return;
     const width = this.scroller.clientWidth;
-    if (width !== this.lastWidth) {
+    if (this.lastWidth === 0) {
+      // First real measurement after mount: the initial layout already used
+      // this width, so cached heights are still valid.
+      this.lastWidth = width;
+      this.scheduleUpdate();
+      return;
+    }
+    if (width > 0 && width !== this.lastWidth) {
       this.lastWidth = width;
       // Width changes (window resize; the AI column is an overlay and does not
       // reflow the editor) invalidate cached wrapped heights.
-      this.heights = new WeakMap();
-      this.applied = new WeakMap();
-      this.layoutDoc = null;
-      this.layoutDirty = true;
-      this.fullApply = true;
+      this.resetHeightCaches();
     }
     this.scheduleUpdate();
   }
 
   private handleFonts(): void {
     if (this.destroyed) return;
-    this.heights = new WeakMap();
-    this.applied = new WeakMap();
-    this.layoutDoc = null;
-    this.layoutDirty = true;
-    this.fullApply = true;
+    this.resetHeightCaches();
     this.scheduleUpdate();
   }
 
@@ -525,10 +648,12 @@ class LazyBlocksController {
 
     const changed = toShow.length > 0 || toHide.length > 0;
     const fullApply = this.fullApply;
-    if (!changed && !fullApply) {
+    const measureShown = this.measureShown;
+    if (!changed && !fullApply && !measureShown) {
       if (!this.rootEl.classList.contains(CONTROLLED_CLASS)) {
         this.rootEl.classList.add(CONTROLLED_CLASS);
       }
+      if (this.lastWidth === 0) this.lastWidth = viewportWidth;
       return;
     }
 
@@ -604,11 +729,23 @@ class LazyBlocksController {
       this.rootEl.classList.add(CONTROLLED_CLASS);
     }
 
-    if (changed) {
-      // Measure freshly shown blocks so their real heights are cached for the
-      // next time they leave the buffer.
+    if (changed || measureShown) {
+      // Measure freshly shown (or initially shown) blocks so their real
+      // heights are cached for the next time they leave the buffer.
       let heightChanged = false;
-      for (const entry of toShow) {
+      const measureList: Entry[] = [];
+      if (changed) measureList.push(...toShow);
+      if (measureShown) {
+        const seen = new Set(measureList);
+        for (const index of this.shownIndices) {
+          const entry = this.entries[index];
+          if (entry && !seen.has(entry)) {
+            seen.add(entry);
+            measureList.push(entry);
+          }
+        }
+      }
+      for (const entry of measureList) {
         const dom = this.domFor(entry);
         if (!dom) continue;
         const height = dom.getBoundingClientRect().height;
@@ -631,6 +768,8 @@ class LazyBlocksController {
       }
       if (anchor) this.restoreAnchor(scroller, anchor);
     }
+    this.measureShown = false;
+    if (this.lastWidth === 0) this.lastWidth = viewportWidth;
   }
 
   destroy(): void {
@@ -647,7 +786,10 @@ class LazyBlocksController {
     this.resizeObserver = null;
     if (this.rootEl) {
       controllersByRoot.delete(this.rootEl);
-      this.rootEl.classList.remove(CONTROLLED_CLASS);
+      // Keep `lazy-controlled` on the root: ProseMirror plugin reconfigures
+      // destroy and recreate this controller synchronously; toggling the root
+      // class off/on invalidated styles for every block and cost ~200 ms per
+      // dynamic plugin import. The class is harmless if the root is reused.
     }
   }
 }

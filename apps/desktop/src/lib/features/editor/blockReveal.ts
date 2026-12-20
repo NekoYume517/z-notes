@@ -10,6 +10,7 @@
  */
 import type { EditorView } from 'prosemirror-view';
 import { pinLazyEditorBlock } from './lazyBlocks';
+import { revealTablePosition } from './nodeviews/table';
 
 const REVEAL_CLASS = 'znote-block-revealed';
 const DEFAULT_HOLD_MS = 1200;
@@ -93,6 +94,13 @@ export function revealBlockAtPos(
   pos: number,
   holdMs: number = DEFAULT_HOLD_MS,
 ): HTMLElement | null {
+  if (view) {
+    try {
+      revealTablePosition(view, view.state.doc, pos);
+    } catch {
+      // Best effort: tables without layout stay fully rendered.
+    }
+  }
   const block = topLevelBlockElementAtPos(view, pos);
   if (block) revealBlockElement(block, holdMs);
   return block;

@@ -724,29 +724,66 @@ export function blankClickBlock(
   return null;
 }
 
-/** Top-level block rects (viewport coordinates) in document order. */
+/**
+ * Top-level block rects (viewport coordinates) in document order.
+ *
+ * Reads the already-rendered direct children of the editor DOM instead of
+ * walking every ProseMirror node view (`nodeDOM` → `descAt` is O(depth) per
+ * block and took ~50 ms for 5k blocks on every blank-area click). Blocks
+ * hidden by the lazy viewport window are skipped without forcing layout; the
+ * pointer is always inside the viewport band where blocks are rendered.
+ */
 export function topLevelBlockRects(v: EditorView): BlockRect[] {
   const out: BlockRect[] = [];
+  const dom = v.dom as HTMLElement | null;
+  const children = dom && dom.children ? dom.children : null;
+  if (!children) {
+    v.state.doc.forEach((node, offset) => {
+      void node;
+      let rect: DOMRect | null = null;
+      try {
+        const nodeDom = v.nodeDOM(offset) as HTMLElement | null;
+        rect =
+          nodeDom && typeof nodeDom.getBoundingClientRect === 'function'
+            ? nodeDom.getBoundingClientRect()
+            : null;
+      } catch {
+        rect = null;
+      }
+      out.push({
+        pos: offset,
+        left: rect?.left ?? 0,
+        top: rect?.top ?? 0,
+        right: rect?.right ?? 0,
+        bottom: rect?.bottom ?? 0,
+      });
+    });
+    return out;
+  }
+  let index = 0;
   v.state.doc.forEach((node, offset) => {
-    void node;
+    const child = children[index] as HTMLElement | undefined;
+    index += 1;
+    if (!child) return;
+    if (child.classList && child.classList.contains('znote-lazy-off')) return;
     let rect: DOMRect | null = null;
     try {
-      const dom = v.nodeDOM(offset) as HTMLElement | null;
       rect =
-        dom && typeof dom.getBoundingClientRect === 'function'
-          ? dom.getBoundingClientRect()
+        typeof child.getBoundingClientRect === 'function'
+          ? child.getBoundingClientRect()
           : null;
     } catch {
       rect = null;
     }
+    if (!rect || (rect.width === 0 && rect.height === 0)) return;
     out.push({
       pos: offset,
-      left: rect?.left ?? 0,
-      top: rect?.top ?? 0,
-      right: rect?.right ?? 0,
-      bottom: rect?.bottom ?? 0,
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
     });
-    return true;
+    void node;
   });
   return out;
 }

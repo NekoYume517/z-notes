@@ -448,7 +448,11 @@
 
 .znote-surface.ProseMirror {
     outline: none;
-    caret-color: var(--color-accent);
+    /* The native caret is hidden permanently so toggling the overlay on focus
+       never recomputes inherited caret-color across every block (a ~130 ms
+       style recalc on long notes). The `.znote-caret` overlay draws the caret;
+       IME composition temporarily re-enables the native caret on its block. */
+    caret-color: transparent;
     color: var(--color-text);
     font-family: var(--font-sans);
     font-size: var(--text-lg);
@@ -2099,6 +2103,11 @@ html[data-theme='dark'] .znote-local-selection {
   caret-color: transparent;
 }
 
+.znote-surface .znote-native-caret,
+.znote-surface .znote-native-caret * {
+  caret-color: var(--color-accent) !important;
+}
+
 .znote-caret {
   position: absolute;
   top: 0;
@@ -2355,3 +2364,37 @@ html[data-theme='dark'] .znote-local-selection {
     -webkit-user-select: none;
     user-select: none;
   }
+
+/* Table viewport windowing (large tables, see nodeviews/table.ts): offscreen
+   rows/cells are removed from layout with display:none; spacer rows and
+   spacer cells/columns preserve the original scroll height and column
+   offsets. They are invisible and never interactive. */
+.znote-surface .znote-table-wrap tr.znote-row-off {
+  display: none;
+}
+
+.znote-surface .znote-table-wrap td.znote-col-off,
+.znote-surface .znote-table-wrap th.znote-col-off {
+  display: none;
+}
+
+.znote-surface .znote-table-row-spacer {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.znote-surface .znote-table-row-spacer > td,
+.znote-surface .znote-table-col-spacer {
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.znote-surface .znote-col-handle[data-off='true'],
+.znote-surface .znote-row-handle[data-off='true'] {
+  display: none;
+}

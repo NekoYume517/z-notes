@@ -241,6 +241,13 @@ describe('lazy rendering contracts', () => {
     expect(editorCss).toMatch(/\.znote-surface > p:has\(> \.znote-image\)[^{]*\{[^}]*contain-intrinsic-size/s);
     const lazyBlocks = readFileSync(resolve(process.cwd(), 'src/lib/features/editor/lazyBlocks.ts'), 'utf8');
     expect(lazyBlocks).toContain('estimateBlockHeight');
+    // Initial window is applied before any layout/font query and controller
+    // state survives ProseMirror plugin reconfigures without reapplying all
+    // lazy classes (5k-block notes opened in ~4 long tasks before this).
+    expect(lazyBlocks).toContain('applyInitialPrefix');
+    expect(lazyBlocks).toContain('restoreExistingWindow');
+    expect(lazyBlocks).toContain('rootStates');
+    expect(lazyBlocks).not.toMatch(/this\.lastWidth = this\.scroller\.clientWidth/);
     expect(lazyBlocks).toContain('captureAnchor');
     expect(lazyBlocks).toContain('restoreAnchor');
     expect(lazyBlocks).toContain('MAX_RENDERED_BLOCKS');
@@ -256,7 +263,8 @@ describe('lazy rendering contracts', () => {
     expect(overlayRule).toMatch(/opacity:\s*0\.\d+/);
     const editor = readFileSync(resolve(process.cwd(), 'src/lib/features/editor/Editor.tsx'), 'utf8');
     expect(editor).toContain('scrollCommitFrame');
-    expect(editor).toContain('lazyResumeTimer');
+    expect(editor).toContain('focusSurfaceOnPointerDown');
+    expect(editor).not.toContain("classList.add('lazy-paused')");
     // Ctrl+A selects all through ProseMirror state rather than the native
     // select-all range across skipped content-visibility blocks; large /
     // many-block selections also keep the native range small.

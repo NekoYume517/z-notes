@@ -258,6 +258,18 @@
   padding: 14px 14px 18px;
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* Windowing owns scroll position; the browser's own anchoring would fight
+     spacer height changes while messages are measured. */
+  overflow-anchor: none;
+}
+
+/* Spacers stand in for windowed-out messages/parts. Their height is reduced
+   by one flex/grid gap so the visible rhythm stays exactly 16px / 8px. */
+.ai-message-spacer,
+.ai-part-spacer {
+  flex: none;
+  min-width: 0;
+  pointer-events: none;
 }
 
 .ai-jump-bottom {
@@ -354,8 +366,6 @@
   display: grid;
   gap: 5px;
   min-width: 0;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 72px;
 }
 
 .ai-message.user {
