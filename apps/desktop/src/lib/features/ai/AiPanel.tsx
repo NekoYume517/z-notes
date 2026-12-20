@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
 import type { PreferencesDto_Serialize } from '../../ipc/bindings';
@@ -72,16 +72,10 @@ function previewArguments(args: unknown): string {
   }
 }
 
-function renderPart(part: AiPart, index: number, streaming: boolean) {
-  if (part.kind === 'text') {
-    if (!part.text) return null;
-    return <AiMarkdown key={index} text={part.text} streaming={streaming} />;
-  }
-  const tool = part as AiToolPart;
+const AiToolCard = memo(function AiToolCard({ tool }: { tool: AiToolPart }) {
   const statusText = tool.status === 'running' ? '执行中…' : tool.status === 'done' ? '完成' : '失败';
   return (
     <div
-      key={`${tool.callId}-${index}`}
       className={`ai-tool-card ${tool.status}`}
       data-testid="ai-tool-card"
       data-tool={tool.name}
@@ -115,9 +109,23 @@ function renderPart(part: AiPart, index: number, streaming: boolean) {
       </div>
     </div>
   );
-}
+});
 
-function AssistantMessageView({ message }: { message: AiMessage }) {
+const AiPartView = memo(function AiPartView({
+  part,
+  streaming,
+}: {
+  part: AiPart;
+  streaming: boolean;
+}) {
+  if (part.kind === 'text') {
+    if (!part.text) return null;
+    return <AiMarkdown text={part.text} streaming={streaming} />;
+  }
+  return <AiToolCard tool={part as AiToolPart} />;
+});
+
+const AssistantMessageView = memo(function AssistantMessageView({ message }: { message: AiMessage }) {
   const streaming = message.status === 'streaming';
   const empty = message.parts.length === 0 && !message.reasoning;
   return (
@@ -139,7 +147,9 @@ function AssistantMessageView({ message }: { message: AiMessage }) {
             <p className="ai-reasoning-text">{message.reasoning}</p>
           </details>
         )}
-        {message.parts.map((part, index) => renderPart(part, index, streaming))}
+        {message.parts.map((part, index) => (
+          <AiPartView key={part.kind === 'tool' ? `${part.callId}-${index}` : index} part={part} streaming={streaming} />
+        ))}
         {streaming && empty && (
           <p className="ai-thinking" data-testid="ai-thinking">
             <span className="ai-thinking-dots" aria-hidden="true">
@@ -160,7 +170,15 @@ function AssistantMessageView({ message }: { message: AiMessage }) {
       </div>
     </div>
   );
-}
+});
+
+const UserMessageView = memo(function UserMessageView({ content }: { content: string }) {
+  return (
+    <div className="ai-message user" data-testid="ai-user-message">
+      <p className="ai-user-bubble">{content}</p>
+    </div>
+  );
+});
 
 /**
  * Right-hand AI assistant column: conversation list, streaming Markdown
@@ -575,9 +593,7 @@ export default function AiPanel({
               ) : (
                 activeConversation.messages.map((message) =>
                   message.role === 'user' ? (
-                    <div key={message.id} className="ai-message user" data-testid="ai-user-message">
-                      <p className="ai-user-bubble">{message.content}</p>
-                    </div>
+                    <UserMessageView key={message.id} content={message.content ?? ''} />
                   ) : (
                     <AssistantMessageView key={message.id} message={message} />
                   ),

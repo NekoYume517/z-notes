@@ -52,6 +52,37 @@ export const AiDock = memo(function AiDock({
     };
   }, [store, store.open, Panel]);
 
+  // Warm the heavy AiPanel chunk while idle so the first open is immediate.
+  useEffect(() => {
+    if (Panel || store.open) return;
+    let active = true;
+    const preload = () => {
+      void import('./AiPanel')
+        .then((module) => {
+          if (active) setPanel(() => module.default);
+        })
+        .catch(() => {
+          // Opening later retries and surfaces the error.
+        });
+    };
+    const idleWindow = window as unknown as {
+      requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      const id = idleWindow.requestIdleCallback(preload, { timeout: 2500 });
+      return () => {
+        active = false;
+        idleWindow.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = setTimeout(preload, 1800);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [Panel, store.open]);
+
   if (!store.visible) return null;
 
   return (

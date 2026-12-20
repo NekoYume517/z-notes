@@ -106,6 +106,7 @@ import {
 import { createEmptyDoc, editorSchema } from './schema';
 import { clipboardText, createClipboardParser } from './clipboard';
 import { codeHighlightPlugin } from './codeHighlight';
+import { lazyBlocksKey, lazyBlocksPlugin } from './lazyBlocks';
 import { codeEditingPlugin } from './codeEditingPlugin';
 import { detailsBehaviorPlugin } from './nodeviews/details';
 import { revealBlockAtPos } from './blockReveal';
@@ -549,6 +550,43 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Restore the full native DOM selection (used before unsupported input). */
   let restoreHugeNativeSelection: () => void = () => {};
   let lazyResumeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lazyPauseAnchor: { element: HTMLElement; top: number } | null = null;
+
+  function captureVisibleBlockAnchor(
+    root: HTMLElement | null,
+    scroller: HTMLElement | null,
+  ): { element: HTMLElement; top: number } | null {
+    if (!root || !scroller) return null;
+    try {
+      const scrollerRect = scroller.getBoundingClientRect();
+      if (!(scrollerRect.height > 0)) return null;
+      for (const element of Array.from(root.querySelectorAll<HTMLElement>('.znote-surface > *'))) {
+        const rect = element.getBoundingClientRect();
+        if (rect.height > 0 && rect.bottom > scrollerRect.top + 2 && rect.top < scrollerRect.bottom) {
+          return { element, top: rect.top - scrollerRect.top };
+        }
+      }
+    } catch {
+      // No layout.
+    }
+    return null;
+  }
+
+  function restoreLazyPauseAnchor(): void {
+    const anchor = lazyPauseAnchor;
+    lazyPauseAnchor = null;
+    const scroller = view?.dom.closest<HTMLElement>('.editor-scroll') ?? null;
+    if (!anchor || !scroller || !anchor.element.isConnected) return;
+    try {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const delta = anchor.element.getBoundingClientRect().top - scrollerRect.top - anchor.top;
+      if (Math.abs(delta) >= 0.5 && scrollerRect.height > 0) {
+        scroller.scrollTop += delta;
+      }
+    } catch {
+      // Best effort.
+    }
+  }
   /**
    * Pending caret announcement after a local edit in the presence-only room.
    * Trailing debounce: every further edit restarts the timer, so only the
@@ -2878,6 +2916,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       ),
       plugins: [
         slashController.plugin,
+        lazyBlocksPlugin,
         codeHighlightPlugin,
         codeEditingPlugin,
         detailsBehaviorPlugin,
@@ -3033,6 +3072,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
           const prevSelection = v.state.selection;
           const next = v.state.apply(tr);
           v.updateState(next);
+          // Lazy-block decoration updates are internal DOM bookkeeping: they
+          // must not trigger React renders, caret/find work or autosave.
+          if (
+            !tr.docChanged &&
+            tr.getMeta(lazyBlocksKey) !== undefined &&
+            next.selection.eq(prevSelection)
+          ) {
+            return;
+          }
           if (motionPrepared) playStructuralMotion(v, motionPrepared, next);
           if (tr.docChanged && !hoverSaveInFlight && hover !== null && hover.kind === 'url') {
             if (remoteApplyInFlight) {
@@ -3119,11 +3167,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
       // restore lazy blocks once activation has settled (lazy rendering stays
       // active while reading/editing afterwards).
       const pauseHost = rootEl ?? editorView.dom.parentElement;
+      const scroller = editorView.dom.closest<HTMLElement>('.editor-scroll');
+      lazyPauseAnchor = captureVisibleBlockAnchor(pauseHost, scroller);
       pauseHost?.classList.add('lazy-paused');
       if (lazyResumeTimer !== null) clearTimeout(lazyResumeTimer);
       lazyResumeTimer = setTimeout(() => {
         lazyResumeTimer = null;
         pauseHost?.classList.remove('lazy-paused');
+        restoreLazyPauseAnchor();
       }, 400);
       // Flush style/layout with all blocks rendered *before* the browser's
       // native contenteditable activation runs; otherwise it can block for
@@ -3161,7 +3212,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
       const originalSync = domSel.sync.bind(domSel);
       domSel.sync = (force?: boolean): void => {
         const selection = editorView.state.selection;
-        if (selection.to - selection.from > 10_000) {
+        // Large selections must not be materialised as a native DOM range:
+        // even ~1000 paragraphs is only a few thousand characters but spans
+        // hundreds of blocks; Chrome's native Selection update across them
+        // (especially with lazy-rendered blocks) stalls for tens of seconds.
+        if (selection instanceof AllSelection || selection.to - selection.from > 1_200) {
           try {
             const nativeSel = editorView.dom.ownerDocument.getSelection?.();
             let anchorInside = !!(
@@ -3363,6 +3418,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       editorView?.dom.removeEventListener('pointerdown', focusSurfaceOnPointerDown, true);
       if (lazyResumeTimer !== null) clearTimeout(lazyResumeTimer);
       lazyResumeTimer = null;
+      lazyPauseAnchor = null;
       (rootEl ?? editorView?.dom.parentElement)?.classList.remove('lazy-paused');
       if (scrollCommitFrame !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(scrollCommitFrame);

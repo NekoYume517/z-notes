@@ -39,11 +39,20 @@ describe('AI panel workspace layout', () => {
     expect(workspaceCss).not.toContain(':has(');
   });
 
-  it('keeps editor-open layouts as content | splitter | editor | AI column without overlap', () => {
+  it('keeps editor-open layouts as content | splitter | editor | AI overlay without reflow', () => {
     const sheet = ruleBody(panelCss, '.ai-sheet');
-    expect(sheet).toContain('flex: 0 0 clamp(320px, 26vw, 380px)');
+    // AI opens as an overlay side column so it never changes the editor width
+    // (no ProseMirror reflow on long notes).
+    expect(sheet).toContain('position: absolute');
+    expect(sheet).toContain('top: 0');
+    expect(sheet).toContain('right: 0');
+    expect(sheet).toContain('bottom: 0');
+    expect(sheet).toContain('z-index: calc(var(--z-overlay) + 1)');
+    expect(sheet).toContain('width: clamp(320px, 26vw, 380px)');
     expect(sheet).toContain('min-width: 0');
-    expect(sheet).toContain('max-width: 45%');
+    expect(sheet).toContain('max-width: min(45vw, 420px)');
+    expect(sheet).toContain('box-shadow: var(--shadow-lg)');
+    expect(sheet).not.toContain('flex: 0 0 clamp');
     expect(ruleBody(panelCss, '.ai-sheet:not(.open)')).toContain('display: none');
     expect(ruleBody(workspaceCss, '.workspace-split')).toContain('position: relative');
 
@@ -67,14 +76,11 @@ describe('AI panel workspace layout', () => {
     expect(appShell).not.toContain('toggleAi');
   });
 
-  it('overlays the AI column on narrow screens instead of squeezing the layout', () => {
+  it('caps the overlay AI column on narrow screens', () => {
     const match = /@media \(max-width: 900px\) \{([\s\S]*?)\n\}/.exec(panelCss);
     expect(match).not.toBeNull();
     const narrow = match![1];
     expect(narrow).toContain('.ai-sheet');
-    expect(narrow).toContain('position: absolute');
-    expect(narrow).toContain('inset: 0 0 0 auto');
-    expect(narrow).toContain('z-index: calc(var(--z-overlay) + 1)');
     expect(narrow).toContain('width: min(360px, 92vw)');
     expect(narrow).toContain('max-width: 92vw');
   });

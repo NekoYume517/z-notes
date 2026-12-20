@@ -487,15 +487,25 @@
 
 /* Programmatic navigation (find, outline, search hits, wiki anchors) forces
    the destination block to lay out before measuring/scrolling. */
-.znote-surface > .znote-block-revealed {
+/* JS-managed stable viewport window (see lazyBlocks.ts). Until the
+   controller takes over, the base content-visibility: auto rules above act
+   as a first-paint fallback. Once controlled, only blocks carrying the
+   decoration class are skipped; their intrinsic height comes from cached
+   real heights or deterministic estimates on the inline style. */
+.znote-editor.lazy-controlled .znote-surface > * {
     content-visibility: visible;
     contain-intrinsic-size: none;
   }
 
-/* Paused only during a native pointer focus transition on long documents. */
+.znote-editor.lazy-controlled .znote-surface > .znote-lazy-off {
+    content-visibility: hidden;
+    contain-intrinsic-size: 1px 96px;
+  }
+
+.znote-surface > .znote-block-revealed,
 .znote-editor.lazy-paused .znote-surface > * {
-    content-visibility: visible;
-    contain-intrinsic-size: none;
+    content-visibility: visible !important;
+    contain-intrinsic-size: none !important;
   }
 
 /* Display-only paragraph first-line indent (Settings → 编辑 → 段落首行缩进).
@@ -2105,11 +2115,10 @@ html[data-theme='dark'] .znote-local-selection {
   transform-origin: center;
 }
 
-/* Steady caret: no perpetual CSS blink animation. A compositor/paint
-   animation on the caret kept the renderer and GPU busy every frame while the
-   editor sat idle (~20% of a core measured), so the overlay now stays solid
-   (matching the reduced-motion appearance) and only animates during actual
-   typing flights driven by typeMotion. */
+/* Caret appearance: solid by default. typeMotion adds `.is-blinking` after
+   focus/typing/selection moves for a finite ~10 s blink session (10 × 1 s
+   iterations), then removes the class so the caret rests solid; there is no
+   perpetual animation while the editor is idle. Reduced motion never blinks. */
 .znote-caret.is-visible {
   visibility: visible;
   opacity: 1;
@@ -2117,6 +2126,21 @@ html[data-theme='dark'] .znote-local-selection {
 
 .znote-caret.is-visible.is-moving {
   opacity: 1;
+}
+
+.znote-caret.is-visible.is-blinking {
+  animation: znote-caret-blink 1s steps(1, end) 10;
+}
+
+@keyframes znote-caret-blink {
+  0%,
+  50% {
+    opacity: 1;
+  }
+  50.001%,
+  100% {
+    opacity: 0;
+  }
 }
 
 .znote-surface .znote-find-match {
@@ -2141,9 +2165,10 @@ html[data-theme='dark'] .znote-local-selection {
     transition: none;
   }
   /* Reduced motion keeps a steady caret: no blink animation, always solid. */
-  .znote-caret.is-visible {
+  .znote-caret.is-visible,
+  .znote-caret.is-visible.is-blinking {
     opacity: 1;
-    animation: none;
+    animation: none !important;
   }
 }
 

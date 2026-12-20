@@ -342,6 +342,9 @@
     overflow-y: auto;
     padding-inline: var(--writing-gutter);
     scrollbar-gutter: stable;
+    /* Lazy block window owns scroll anchoring (see lazyBlocks.ts) so the
+       browser's own anchoring does not double-adjust when blocks render. */
+    overflow-anchor: none;
   }
 
   /* Only a new editor session mounts this scroll host. Opacity keeps fixed

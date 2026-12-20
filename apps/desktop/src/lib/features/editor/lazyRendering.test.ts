@@ -223,16 +223,30 @@ describe('lazy rendering contracts', () => {
     'utf8',
   );
 
-  it('skips layout/paint of offscreen top-level blocks with content-visibility', () => {
+  it('uses the controlled lazy window and keeps the first-paint fallback', () => {
+    // First-paint fallback before the JS controller takes over.
     expect(editorCss).toMatch(/\.znote-surface > \*\s*\{[^}]*content-visibility:\s*auto/s);
-    expect(editorCss).toMatch(/contain-intrinsic-size:\s*auto\s+\d+px/);
+    // Controlled mode: only `.znote-lazy-off` blocks (decorated by lazyBlocks.ts
+    // with an inline intrinsic height) skip layout/paint.
     expect(editorCss).toMatch(
-      /\.znote-surface > \.znote-block-revealed\s*\{[^}]*content-visibility:\s*visible/s,
+      /\.znote-editor\.lazy-controlled \.znote-surface > \*\s*\{[^}]*content-visibility:\s*visible/s,
     );
     expect(editorCss).toMatch(
-      /\.znote-editor\.lazy-paused \.znote-surface > \*\s*\{[^}]*content-visibility:\s*visible/s,
+      /\.znote-editor\.lazy-controlled \.znote-surface > \.znote-lazy-off\s*\{[^}]*content-visibility:\s*hidden/s,
+    );
+    expect(editorCss).toMatch(/\.znote-surface > \.znote-block-revealed[^{]*\{[^}]*content-visibility:\s*visible/s);
+    expect(editorCss).toMatch(
+      /\.znote-editor\.lazy-paused \.znote-surface > \*[^{]*\{[^}]*content-visibility:\s*visible/s,
     );
     expect(editorCss).toMatch(/\.znote-surface > p:has\(> \.znote-image\)[^{]*\{[^}]*contain-intrinsic-size/s);
+    const lazyBlocks = readFileSync(resolve(process.cwd(), 'src/lib/features/editor/lazyBlocks.ts'), 'utf8');
+    expect(lazyBlocks).toContain('estimateBlockHeight');
+    expect(lazyBlocks).toContain('captureAnchor');
+    expect(lazyBlocks).toContain('restoreAnchor');
+    expect(lazyBlocks).toContain('MAX_RENDERED_BLOCKS');
+    expect(lazyBlocks).toContain('contain-intrinsic-size: 1px');
+    const editor = readFileSync(resolve(process.cwd(), 'src/lib/features/editor/Editor.tsx'), 'utf8');
+    expect(editor).toContain('lazyBlocksPlugin');
   });
 
   it('keeps the local selection overlay blend-free and coalesces scroll work', () => {
@@ -244,8 +258,16 @@ describe('lazy rendering contracts', () => {
     expect(editor).toContain('scrollCommitFrame');
     expect(editor).toContain('lazyResumeTimer');
     // Ctrl+A selects all through ProseMirror state rather than the native
-    // select-all range across skipped content-visibility blocks.
+    // select-all range across skipped content-visibility blocks; large /
+    // many-block selections also keep the native range small.
     expect(editor).toContain('new AllSelection(editorView.state.doc)');
+    expect(editor).toContain('selection.to - selection.from > 1_200');
+    expect(editor).toContain('selection instanceof AllSelection');
+    // Gutter hover resolves one block by coordinates instead of measuring
+    // every top-level block on each pointermove.
+    const blockHandle = readFileSync(resolve(process.cwd(), 'src/lib/features/editor/blockHandle.ts'), 'utf8');
+    expect(blockHandle).toContain('view.posAtCoords({');
+    expect(blockHandle).toContain('candidatesScrollTop');
     expect(editor).toContain('localSelectionOverlay?.scheduleRefresh(true)');
     expect(editor).toMatch(/requestAnimationFrame\(\(\) => \{\s*scrollCommitFrame = null;\s*commitSurfaceScroll\(\);/);
     const ops = readFileSync(resolve(process.cwd(), 'src/lib/features/editor/editorViewOps.ts'), 'utf8');

@@ -464,12 +464,61 @@ describe('typeMotion CSS contract', () => {
     expect(Number(z![1])).toBeGreaterThan(0);
     expect(Number(z![1])).toBeLessThan(20); // below .znote-collab
     expect(css).toContain('var(--color-accent)');
-    // No perpetual blink animation: it burned renderer/GPU time while idle.
+    // Finite blink session: only `.is-blinking` animates (10 iterations of
+    // 1 s, removed by JS after ~10 s) and the resting caret stays solid.
     expect(css).toMatch(/\.znote-caret\.is-visible\s*\{[^}]*opacity:\s*1/);
-    expect(css).not.toContain('animation: znote-caret-blink');
-    expect(css).not.toMatch(/@keyframes\s+znote-caret-blink/);
-    // Reduced motion keeps the same steady solid caret.
+    expect(css).toMatch(/\.znote-caret\.is-visible\.is-blinking\s*\{[^}]*animation:\s*znote-caret-blink\s+1s\s+steps\(1,\s*end\)\s+10/);
+    expect(css).toMatch(/@keyframes\s+znote-caret-blink/);
+    // Reduced motion keeps the same steady solid caret and disables blink.
     const reduce = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'));
-    expect(reduce).toMatch(/\.znote-caret\.is-visible\s*\{[^}]*opacity:\s*1/);
+    expect(reduce).toMatch(/\.znote-caret\.is-visible\.is-blinking\s*\{[^}]*opacity:\s*1[^}]*animation:\s*none/);
+  });
+});
+
+describe('typeMotion finite caret blink', () => {
+  it('blinks for ten seconds after showing, then rests solid', () => {
+    vi.useFakeTimers();
+    try {
+      const s = makeHarness({ selection: stateWithSelection(3).selection, animateUnavailable: true });
+      s.controller.sync();
+      expect(s.caret.classList.contains('is-visible')).toBe(true);
+      expect(s.caret.classList.contains('is-blinking')).toBe(true);
+      vi.advanceTimersByTime(9_999);
+      expect(s.caret.classList.contains('is-blinking')).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(s.caret.classList.contains('is-blinking')).toBe(false);
+      expect(s.caret.classList.contains('is-visible')).toBe(true);
+      s.cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('restarts the blink session on cursor moves and never blinks under reduced motion', () => {
+    vi.useFakeTimers();
+    try {
+      const s = makeHarness({ selection: stateWithSelection(3).selection, animateUnavailable: true });
+      s.controller.sync();
+      vi.advanceTimersByTime(6_000);
+      s.state.selection = stateWithSelection(8).selection;
+      s.controller.sync();
+      vi.advanceTimersByTime(6_000);
+      expect(s.caret.classList.contains('is-blinking')).toBe(true);
+      vi.advanceTimersByTime(4_000);
+      expect(s.caret.classList.contains('is-blinking')).toBe(false);
+      s.cleanup();
+
+      const reduced = makeHarness({
+        selection: stateWithSelection(3).selection,
+        animateUnavailable: true,
+        reduced: true,
+      });
+      reduced.controller.sync();
+      expect(reduced.caret.classList.contains('is-blinking')).toBe(false);
+      expect(reduced.caret.classList.contains('is-visible')).toBe(true);
+      reduced.cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

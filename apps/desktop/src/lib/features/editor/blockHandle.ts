@@ -345,6 +345,8 @@ export function createBlockHandleController(
     startY: number;
     dragging: boolean;
     anchor: DOMRect;
+    candidates?: DropCandidate[];
+    candidatesScrollTop?: number;
   } | null = null;
   let dropTarget: { block: TopBlock; before: boolean } | null = null;
 
@@ -477,14 +479,47 @@ export function createBlockHandleController(
   function updateGutterHover(x: number, y: number): boolean {
     if (options.isDisabled?.()) return false;
     if (drag?.dragging) return true;
-    const entries = topLevelEntries();
-    const band = entries.filter(
-      ({ rect }) =>
-        x >= rect.left - GUTTER_HANDLE_ZONE_LEFT && x <= rect.left + GUTTER_HANDLE_ZONE_RIGHT,
-    );
-    const entry = entryAtY(band, y, GUTTER_HANDLE_Y_SLOP);
-    if (!entry) return false;
-    showHover(entry.block, entry.rect);
+    // Resolve the block at pointer y through ProseMirror's coordinate lookup
+    // instead of measuring every top-level block on each pointermove (1000+
+    // paragraph notes made the old full scan O(n) per event). Fall back to the
+    // full scan only when layout/coordinate lookup is unavailable (tests or
+    // detached views).
+    let resolved: { block: TopBlock; rect: DOMRect } | null = null;
+    const surfaceRect =
+      typeof view.dom.getBoundingClientRect === 'function'
+        ? view.dom.getBoundingClientRect()
+        : null;
+    if (surfaceRect && surfaceRect.height > 0) {
+      let coords: { pos: number } | null = null;
+      try {
+        coords = view.posAtCoords({
+          left: surfaceRect.left + Math.min(16, Math.max(4, surfaceRect.width * 0.25)),
+          top: y,
+        });
+      } catch {
+        coords = null;
+      }
+      if (coords) {
+        const block = topBlockAt(view.state.doc, coords.pos);
+        const rect = block ? blockRect(view, block.pos) : null;
+        if (block && rect) {
+          const inBand =
+            x >= rect.left - GUTTER_HANDLE_ZONE_LEFT && x <= rect.left + GUTTER_HANDLE_ZONE_RIGHT;
+          const dy = y < rect.top ? rect.top - y : y > rect.bottom ? y - rect.bottom : 0;
+          if (inBand && dy <= GUTTER_HANDLE_Y_SLOP) resolved = { block, rect };
+        }
+      }
+    }
+    if (!resolved) {
+      const entries = topLevelEntries();
+      const band = entries.filter(
+        ({ rect }) =>
+          x >= rect.left - GUTTER_HANDLE_ZONE_LEFT && x <= rect.left + GUTTER_HANDLE_ZONE_RIGHT,
+      );
+      resolved = entryAtY(band, y, GUTTER_HANDLE_Y_SLOP);
+    }
+    if (!resolved) return false;
+    showHover(resolved.block, resolved.rect);
     return true;
   }
 
@@ -583,9 +618,23 @@ export function createBlockHandleController(
     return candidates;
   }
 
+  function currentScrollTop(): number {
+    const scroller = view.dom.closest<HTMLElement>('.editor-scroll');
+    if (scroller) return scroller.scrollTop || 0;
+    return typeof window.scrollY === 'number' ? window.scrollY : 0;
+  }
+
   function updateDropTarget(y: number): void {
     if (!drag) return;
-    const resolved = resolveDropTarget(dropCandidates(drag.block.pos), y);
+    // Measure all drop candidates once per drag; scrolling shifts their
+    // viewport rects uniformly, so subsequent moves only adjust by the scroll
+    // delta instead of re-reading every block rect.
+    if (!drag.candidates) {
+      drag.candidates = dropCandidates(drag.block.pos);
+      drag.candidatesScrollTop = currentScrollTop();
+    }
+    const delta = currentScrollTop() - (drag.candidatesScrollTop ?? 0);
+    const resolved = resolveDropTarget(drag.candidates, y + delta);
     if (!resolved || isNoopDrop(drag.block, resolved)) {
       dropTarget = null;
       emit({
@@ -595,13 +644,14 @@ export function createBlockHandleController(
       });
       return;
     }
+    const lineTop = resolved.lineTop - delta;
     dropTarget = { block: resolved.block, before: resolved.before };
     emit({
       ...EMPTY_SNAPSHOT,
       visible: false,
       dragging: true,
       blockPos: drag.block.pos,
-      dropTop: resolved.lineTop,
+      dropTop: lineTop,
       dropLeft: resolved.lineLeft,
       dropWidth: resolved.lineWidth,
     });

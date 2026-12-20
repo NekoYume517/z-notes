@@ -9,6 +9,7 @@
  * content-visibility viewport band anyway.
  */
 import type { EditorView } from 'prosemirror-view';
+import { pinLazyEditorBlock } from './lazyBlocks';
 
 const REVEAL_CLASS = 'znote-block-revealed';
 const DEFAULT_HOLD_MS = 1200;
@@ -20,6 +21,7 @@ export function revealBlockElement(
   holdMs: number = DEFAULT_HOLD_MS,
 ): void {
   if (!element || typeof element.classList === 'undefined') return;
+  pinLazyEditorBlock(element, holdMs);
   eventSafeAdd(element);
   const previous = timers.get(element);
   if (previous !== undefined) clearTimeout(previous);

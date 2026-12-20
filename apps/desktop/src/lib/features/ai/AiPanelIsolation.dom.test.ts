@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
@@ -109,5 +111,16 @@ describe('AI panel store isolation', () => {
     flushSync(() => toggle.click());
     expect(parentRenders).toBe(1);
     expect(target.querySelector('[data-testid="fake-ai-panel"]')?.getAttribute('data-open')).toBe('true');
+  });
+});
+
+describe('AiPanel streaming render isolation', () => {
+  it('memoizes messages and tool cards so token deltas only re-render the active part', () => {
+    const source = readFileSync(resolve(__dirname, 'AiPanel.tsx'), 'utf8');
+    expect(source).toContain('memo(function AiToolCard');
+    expect(source).toContain('memo(function AiPartView');
+    expect(source).toContain('memo(function AssistantMessageView');
+    expect(source).toContain('memo(function UserMessageView');
+    expect(source).not.toContain('function renderPart(');
   });
 });

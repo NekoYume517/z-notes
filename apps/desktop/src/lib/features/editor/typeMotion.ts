@@ -14,8 +14,10 @@
  *    the previous animation first and starts from the caret's *currently
  *    drawn* point (mid-flight progress is interpolated), so fast input keeps
  *    up with the text without flashing back to an old spot.
- *  - Blink pauses while moving (CSS animation is paused through the
- *    `is-moving` class) and resumes on landing.
+ *  - Blinking is a finite ~10 s session after focus/typing/selection moves:
+ *    the overlay gets `.is-blinking` (CSS animation, 10 iterations of 1 s)
+ *    and a timer removes it afterwards, leaving a steady solid caret so no
+ *    perpetual animation burns CPU while idle. Reduced motion never blinks.
  *  - First appearance fades in on the spot instead of flying across the page.
  *  - Non-empty selections, blur, IME composition, read-only sessions and
  *    find-bar overlap hide the overlay and restore the native caret.
@@ -41,6 +43,7 @@ export const TYPE_CARET_EASE = FIND_EASE;
 export const TYPE_CARET_DURATION_MIN = 120;
 export const TYPE_CARET_DURATION_MAX = 300;
 export const TYPE_CARET_FADE_IN_DURATION = 140;
+export const TYPE_CARET_BLINK_MS = 10_000;
 
 const EPSILON = 0.5;
 
@@ -179,6 +182,7 @@ export function createTypeCaretController(
   let flight: CaretFlight | null = null;
   let flightAnimation: AnimationLike | null = null;
   let flightTimer: ReturnType<typeof setTimeout> | undefined;
+  let blinkTimer: ReturnType<typeof setTimeout> | undefined;
   let listeners: Array<() => void> = [];
   let destroyed = false;
 
@@ -217,14 +221,66 @@ export function createTypeCaretController(
     try {
       caretEl.classList.toggle('is-visible', nextVisible);
       caretEl.classList.toggle('is-moving', nextVisible && moving);
+      if (!nextVisible) caretEl.classList.remove('is-blinking');
     } catch {
       // Detached element: ignore.
     }
   }
 
+  function clearBlink(caretEl?: HTMLElement | null): void {
+    if (blinkTimer !== undefined) {
+      clearTimeout(blinkTimer);
+      blinkTimer = undefined;
+    }
+    const target = caretEl ?? getCaretEl();
+    if (!target) return;
+    try {
+      target.classList.remove('is-blinking');
+    } catch {
+      // Detached element: ignore.
+    }
+  }
+
+  /** Start/restart the finite ~10 s blink session; ends in a steady solid caret. */
+  function restartBlink(caretEl: HTMLElement): void {
+    if (blinkTimer !== undefined) {
+      clearTimeout(blinkTimer);
+      blinkTimer = undefined;
+    }
+    if (prefersReduced()) {
+      try {
+        caretEl.classList.remove('is-blinking');
+      } catch {
+        // Detached element: ignore.
+      }
+      return;
+    }
+    try {
+      caretEl.classList.remove('is-blinking');
+      // Flush only the caret's computed style so re-adding the class restarts
+      // the finite CSS animation without forcing a full document layout.
+      const win = caretEl.ownerDocument?.defaultView;
+      if (win && typeof win.getComputedStyle === 'function') {
+        void win.getComputedStyle(caretEl).animationName;
+      }
+      caretEl.classList.add('is-blinking');
+    } catch {
+      // Detached element: ignore.
+    }
+    blinkTimer = setTimeout(() => {
+      blinkTimer = undefined;
+      try {
+        caretEl.classList.remove('is-blinking');
+      } catch {
+        // Detached element: ignore.
+      }
+    }, TYPE_CARET_BLINK_MS);
+  }
+
   function hide(): void {
     const caretEl = getCaretEl();
     cancelAnimation();
+    clearBlink(caretEl);
     lastPoint = null;
     lastHead = null;
     lastDoc = null;
@@ -246,6 +302,7 @@ export function createTypeCaretController(
     }
     const caretEl = getCaretEl();
     cancelAnimation();
+    clearBlink(caretEl);
     updateCaretClasses(caretEl, false, false);
     emitVisibility(false);
     suspended = true;
@@ -306,7 +363,7 @@ export function createTypeCaretController(
     }
   }
 
-  function sync(syncOptions: { animate?: boolean } = {}): void {
+  function sync(syncOptions: { animate?: boolean; blink?: boolean } = {}): void {
     if (destroyed) return;
     const view = getView();
     const caretEl = getCaretEl();
@@ -314,6 +371,8 @@ export function createTypeCaretController(
       hide();
       return;
     }
+    const previousHead = lastHead;
+    const previousDoc = lastDoc;
     const selection = view.state.selection;
     // Collapsed text caret only: a non-empty selection shows the native
     // highlight and never the overlay.
@@ -341,6 +400,8 @@ export function createTypeCaretController(
       hide();
       return;
     }
+    const selectionMoved = previousHead !== selection.head || previousDoc !== view.state.doc;
+    const blinkRequested = syncOptions.blink === true || selectionMoved;
     lastHead = selection.head;
     lastDoc = view.state.doc;
 
@@ -354,6 +415,7 @@ export function createTypeCaretController(
       place(caretEl, point);
       lastPoint = point;
       emitVisibility(true);
+      restartBlink(caretEl);
       if (reduced || !animateEnabled) {
         updateCaretClasses(caretEl, true, false);
         return;
@@ -388,9 +450,16 @@ export function createTypeCaretController(
     // flying across the page on first appearance.
     const wasFading = flight?.kind === 'fade';
 
-    // Already visible: same target → nothing to do.
-    if (flight && sameCaretPoint(flight.end, point)) return;
-    if (!flight && lastPoint && sameCaretPoint(lastPoint, point)) return;
+    // Already visible: same target → restart the finite blink session only
+    // when focus/typing/selection requested it, otherwise nothing to do.
+    if (flight && sameCaretPoint(flight.end, point)) {
+      if (blinkRequested) restartBlink(caretEl);
+      return;
+    }
+    if (!flight && lastPoint && sameCaretPoint(lastPoint, point)) {
+      if (blinkRequested) restartBlink(caretEl);
+      return;
+    }
 
     // Measure the currently drawn point BEFORE cancelling the old animation so
     // an interrupted flight continues from where the caret visually is.
@@ -398,6 +467,7 @@ export function createTypeCaretController(
     cancelAnimation();
     place(caretEl, point);
     lastPoint = point;
+    restartBlink(caretEl);
 
     if (!animateEnabled || reduced || !previous) {
       updateCaretClasses(caretEl, true, false);
@@ -496,18 +566,21 @@ export function createTypeCaretController(
     const onSync = (): void => {
       sync();
     };
+    const onSyncBlink = (): void => {
+      sync({ blink: true });
+    };
     const onHide = (): void => {
       suspend();
     };
     const onVisibility = (): void => {
       if (doc?.visibilityState === 'hidden') suspend();
-      else sync();
+      else sync({ blink: true });
     };
     const onResize = (): void => {
       sync({ animate: false });
     };
 
-    on(dom, 'focus', onSync);
+    on(dom, 'focus', onSyncBlink);
     on(dom, 'blur', () => {
       const docFocused =
         typeof document === 'undefined' ||
@@ -519,11 +592,11 @@ export function createTypeCaretController(
     on(dom, 'compositionstart', onSync);
     on(dom, 'compositionend', onSync);
     on(doc, 'selectionchange', onSync);
-    on(doc, 'mouseup', onSync);
-    on(doc, 'pointerup', onSync);
-    on(doc, 'keyup', onSync);
+    on(doc, 'mouseup', onSyncBlink);
+    on(doc, 'pointerup', onSyncBlink);
+    on(doc, 'keyup', onSyncBlink);
     on(doc, 'visibilitychange', onVisibility);
-    on(win, 'focus', onSync);
+    on(win, 'focus', onSyncBlink);
     on(win, 'blur', onHide);
     on(win, 'resize', onResize);
   }
@@ -531,6 +604,9 @@ export function createTypeCaretController(
   function destroy(): void {
     if (destroyed) return;
     cancelAnimation();
+    clearBlink();
+    if (blinkTimer !== undefined) clearTimeout(blinkTimer);
+    blinkTimer = undefined;
     const caretEl = getCaretEl();
     updateCaretClasses(caretEl, false, false);
     visible = false;

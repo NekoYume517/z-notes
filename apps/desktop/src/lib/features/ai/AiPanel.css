@@ -1,15 +1,23 @@
 /* Right-hand AI assistant column (lives next to the editor sheet). */
 
+/* Overlay side column: opening AI never squeezes the workspace/editor, so a
+   long ProseMirror document does not reflow/re-measure its whole layout. */
 .ai-sheet {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: calc(var(--z-overlay) + 1);
   display: flex;
-  flex: 0 0 clamp(320px, 26vw, 380px);
+  width: clamp(320px, 26vw, 380px);
+  max-width: min(45vw, 420px);
   min-width: 0;
-  max-width: 45%;
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
   border-left: var(--border-width) solid var(--color-border);
   background: var(--color-surface);
+  box-shadow: var(--shadow-lg);
 }
 
 .ai-sheet:not(.open) {
@@ -25,12 +33,8 @@
 
 @media (max-width: 900px) {
   .ai-sheet {
-    position: absolute;
-    inset: 0 0 0 auto;
-    z-index: calc(var(--z-overlay) + 1);
     width: min(360px, 92vw);
     max-width: 92vw;
-    box-shadow: var(--shadow-lg);
   }
 }
 
