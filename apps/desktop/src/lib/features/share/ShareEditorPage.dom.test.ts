@@ -245,6 +245,44 @@ describe('ShareEditorPage presence over the share socket', () => {
     expect(container!.querySelector('.share-editor-status')!.textContent).toContain('小周 也在编辑');
   });
 
+  it('shows the link-invalid state when a purged or expired temporary link is opened', async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(JSON.stringify({ error: 'invalid_token', message: '分享链接无效' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      }),
+    ) as unknown as typeof fetch;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() =>
+      root!.render(
+        createElement(ShareEditorPage, {
+          token: 'zs1.dead.token',
+          origin: 'http://127.0.0.1:8787',
+          fetchImpl,
+          websocketImpl: FakeSocket as unknown as typeof WebSocket,
+        }),
+      ),
+    );
+    await flush();
+    expect(container.querySelector('.share-editor-failure h1')?.textContent).toBe('分享链接无效');
+    expect(container.querySelector('.share-editor-failure')?.textContent).toContain('已经失效');
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('stops a live temporary share page when the server reports the link is gone', async () => {
+    mountPage({ ...baseShare, doc_id: 'temp-0123456789abcdef' });
+    await flush();
+    const socket = FakeSocket.instances[0];
+    socket.serverOpen();
+    await flush();
+    socket.serverSend({ type: 'error', code: 'invalid_token', message: '分享链接无效' });
+    await flush();
+    expect(container!.querySelector('.share-editor-failure h1')?.textContent).toBe('分享链接无效');
+    expect(socket.readyState).toBe(3);
+  });
+
   it('drops the presence room registry when a revoked link stops the page', async () => {
     mountPage(baseShare);
     await flush();

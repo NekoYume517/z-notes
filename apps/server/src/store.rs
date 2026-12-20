@@ -39,7 +39,7 @@ use thiserror::Error;
 use znotes_sync::collab::CommentRecord;
 
 /// Current schema version (highest applied migration).
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Errors surfaced by the persistence layer.
 #[derive(Debug, Error)]
@@ -145,6 +145,34 @@ pub struct NewShare {
     pub permission: Permission,
     pub expires_at: Option<i64>,
     pub created_at: i64,
+}
+
+/// One unauthenticated temporary single-document share. `Debug` redacts the
+/// owner token hash. The matching link lives in `shares` (same `doc_id`) and is
+/// deleted together with the temp row and the document on revoke / expiry.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TempShareRecord {
+    pub doc_id: String,
+    pub share_id: String,
+    pub owner_token_hash: String,
+    pub permission: Permission,
+    pub title: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for TempShareRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TempShareRecord")
+            .field("doc_id", &self.doc_id)
+            .field("share_id", &self.share_id)
+            .field("owner_token_hash", &"<redacted>")
+            .field("permission", &self.permission)
+            .field("title", &self.title)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Metadata for one stored encrypted vault snapshot. The envelope bytes are
@@ -423,6 +451,25 @@ const MIGRATIONS: &[(i64, &str)] = &[
 
     CREATE INDEX IF NOT EXISTS note_versions_by_note
         ON note_versions (user_id, note_uid, created_at DESC);
+    "#,
+    ),
+    (
+        8,
+        r#"
+    -- Unauthenticated temporary single-document shares. One row per temporary
+    -- document (`temp-<hex>`); the link share row lives in `shares` and the
+    -- document bytes in `documents`. Revoking or expiring deletes all three.
+    CREATE TABLE IF NOT EXISTS temp_shares (
+        doc_id           TEXT PRIMARY KEY,
+        share_id         TEXT NOT NULL,
+        owner_token_hash TEXT NOT NULL,
+        permission       TEXT NOT NULL CHECK (permission IN ('read', 'write')),
+        title            TEXT NOT NULL DEFAULT '',
+        created_at       INTEGER NOT NULL,
+        expires_at       INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS temp_shares_by_expiry ON temp_shares (expires_at);
     "#,
     ),
 ];
@@ -1455,7 +1502,8 @@ impl Store {
         let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT share_id, doc_id, token_hash, permission, expires_at, revoked, created_at
-             FROM shares ORDER BY created_at DESC, share_id ASC",
+             FROM shares WHERE doc_id NOT LIKE 'temp-%'
+             ORDER BY created_at DESC, share_id ASC",
         )?;
         let rows = statement.query_map([], row_to_share)?;
         let mut out = Vec::new();
@@ -1471,7 +1519,8 @@ impl Store {
         let mut statement = conn.prepare(
             "SELECT s.share_id, s.doc_id, s.token_hash, s.permission, s.expires_at, s.revoked, s.created_at
              FROM shares s JOIN documents d ON d.doc_id = s.doc_id
-             WHERE d.owner_id = ?1 ORDER BY s.created_at DESC, s.share_id ASC",
+             WHERE d.owner_id = ?1 AND s.doc_id NOT LIKE 'temp-%'
+             ORDER BY s.created_at DESC, s.share_id ASC",
         )?;
         let rows = statement.query_map(params![owner_id], row_to_share)?;
         let mut out = Vec::new();
@@ -1479,6 +1528,117 @@ impl Store {
             out.push(row??);
         }
         Ok(out)
+    }
+
+    // ---- temporary single-document shares --------------------------------
+
+    /// Insert the owner-side bookkeeping row for a temporary share.
+    pub fn insert_temp_share(&self, record: &TempShareRecord) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO temp_shares
+                 (doc_id, share_id, owner_token_hash, permission, title, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                record.doc_id,
+                record.share_id,
+                record.owner_token_hash,
+                record.permission.as_str(),
+                record.title,
+                record.created_at,
+                record.expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Look up a temporary share by its document id.
+    pub fn get_temp_share(&self, doc_id: &str) -> Result<Option<TempShareRecord>, StoreError> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT doc_id, share_id, owner_token_hash, permission, title, created_at, expires_at
+                 FROM temp_shares WHERE doc_id = ?1",
+                params![doc_id],
+                |row| {
+                    let permission: String = row.get(3)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        permission,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(doc_id, share_id, owner_token_hash, permission, title, created_at, expires_at)| {
+            Ok(TempShareRecord {
+                doc_id,
+                share_id,
+                owner_token_hash,
+                permission: Permission::parse(&permission).ok_or_else(|| {
+                    StoreError::Corrupt(format!("unknown temp share permission: {permission}"))
+                })?,
+                title,
+                created_at,
+                expires_at,
+            })
+        })
+        .transpose()
+    }
+
+    /// Temporary shares whose expiry is at or before `now`.
+    pub fn expired_temp_shares(&self, now: i64) -> Result<Vec<TempShareRecord>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT doc_id, share_id, owner_token_hash, permission, title, created_at, expires_at
+             FROM temp_shares WHERE expires_at <= ?1",
+        )?;
+        let rows = statement.query_map(params![now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (doc_id, share_id, owner_token_hash, permission, title, created_at, expires_at) = row?;
+            if let Some(permission) = Permission::parse(&permission) {
+                out.push(TempShareRecord {
+                    doc_id,
+                    share_id,
+                    owner_token_hash,
+                    permission,
+                    title,
+                    created_at,
+                    expires_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Physically remove a temporary share: its bookkeeping row, the link share
+    /// row, any comments and the document bytes. Returns whether anything was
+    /// removed.
+    pub fn purge_temp_share(&self, doc_id: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut removed = false;
+        removed |= tx.execute("DELETE FROM temp_shares WHERE doc_id = ?1", params![doc_id])? > 0;
+        removed |= tx.execute("DELETE FROM shares WHERE doc_id = ?1", params![doc_id])? > 0;
+        removed |= tx.execute("DELETE FROM comments WHERE doc_id = ?1", params![doc_id])? > 0;
+        removed |= tx.execute("DELETE FROM documents WHERE doc_id = ?1", params![doc_id])? > 0;
+        tx.commit()?;
+        Ok(removed)
     }
 
     // ---- accounts, devices, sessions and tokens --------------------------

@@ -67,7 +67,13 @@ describe('share page failure and status copy', () => {
 
   it('maps HTTP failures when the server sent no error code', () => {
     expect(describeShareHttpFailure(401, null).title).toBe('分享链接无效');
+    expect(describeShareHttpFailure(401, null).message).toContain('失效');
     expect(describeShareHttpFailure(410, null).title).toBe('分享链接已过期');
+    // A revoked or expired temporary link is deleted server-side, so opening
+    // it again surfaces the invalid-link state with an "already invalid" hint.
+    const purged = describeShareHttpFailure(401, { error: 'invalid_token', message: '分享链接无效' });
+    expect(purged.title).toBe('分享链接无效');
+    expect(purged.message).toContain('失效');
     expect(describeShareHttpFailure(403, { error: 'read_only' }).readOnly).toBe(true);
   });
 

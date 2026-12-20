@@ -21,6 +21,7 @@ import {
   collabRoomFor,
   presenceRoomFor,
   shareEntryAvailability,
+  tempShareEntryAvailability,
   vaultShareAvailability,
   type CloseChoice,
   CLOSE_PAUSED_ACTIONS,
@@ -87,6 +88,17 @@ import type { VaultLiveStatusDto } from '../../ipc/bindings';
 // server I/O; the shell only decides whether the entry is usable.
 import { docIdForNote } from '../share/shareModel';
 import type { PublishNoteResult } from '../share/shareModel';
+import { DEFAULT_SERVER_URL } from '../onboarding/defaultServer';
+import {
+  TempShareApiError,
+  createTempShareApi,
+  mappingFromCreated,
+  normalizeTempShareMapping,
+  toTempShareMappingDto,
+  type TempShareCreateInput,
+  type TempShareMapping,
+} from '../share/tempShare';
+import { createTempShareSyncer, type TempShareSyncer } from '../share/tempShareSync';
 // N86: the editor joins a collaboration room for the open note. The shell
 // resolves the host-supplied identity (server, access token, role, display
 // name) and builds the room descriptor; the editor owns the socket and all
@@ -289,6 +301,8 @@ function createWorkspace(shellId: string, publish: () => void) {
       vaultPath = info.vault_path;
       vaultPathInput = info.vault_path;
       await notes.setDbPath(info.db_path);
+      if (generation !== initGeneration) return;
+      await loadTempShares(info.db_path);
       if (generation !== initGeneration) return;
       initState = 'ready';
       publish();
@@ -1068,6 +1082,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     currentDoc = doc;
     publish();
     if (!same) autosave?.change();
+    if (!same && notes.activeNote) scheduleTempSharePush(notes.activeNote.node.id);
     if (!same && wholeVaultSyncReady && notes.activeNote && largeDocLevel !== 'huge' && editorHost) {
       try {
         queueRealtimeNote(notes.activeNote.node.uid, editorHost.editorDocToMarkdown(doc).markdown);
@@ -1117,6 +1132,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (!controller) return;
     if (draft === controller.lastSavedContent) return;
     controller.change();
+    if (notes.activeNote) scheduleTempSharePush(notes.activeNote.node.id);
   }
 
   function handleSourceModeChange(active: boolean): void {
@@ -1215,6 +1231,8 @@ function createWorkspace(shellId: string, publish: () => void) {
     // sign-out/sign-in that happened while the previous note was open.
     void refreshCollabIdentity();
     publish();
+    const tempMapping = tempShareMappings.find((item) => item.note_id === noteId);
+    if (tempMapping) void syncTempShareMapping(tempMapping).catch(() => undefined);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1965,6 +1983,15 @@ function createWorkspace(shellId: string, publish: () => void) {
   let transferBusy = '';
   let unlistenSyncDoc: UnlistenFn | null = null;
   let shareSyncStatus: Pick<SyncStatusDto, 'phase' | 'server_url'> | null = null;
+  /** Local notes with an active anonymous temporary single-note share. */
+  let tempShareMappings: TempShareMapping[] = [];
+  const tempShareApi = createTempShareApi();
+  let tempShareSyncer: TempShareSyncer | null = null;
+  let tempSharePollTimer: ReturnType<typeof setInterval> | undefined;
+  let tempSharePushTimer: ReturnType<typeof setTimeout> | undefined;
+  let tempSharePushNoteId: number | null = null;
+  const TEMP_SHARE_POLL_MS = 2000;
+  const TEMP_SHARE_PUSH_DEBOUNCE_MS = 250;
   let unlistenSyncStatus: UnlistenFn | null = null;
   let unlistenVaultChanged: UnlistenFn | null = null;
   let unlistenVaultLive: UnlistenFn | null = null;
@@ -2219,6 +2246,221 @@ function createWorkspace(shellId: string, publish: () => void) {
     } catch {
       /* the ensure call that follows reports the real state */
     }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Anonymous temporary single-note shares (signed-out / offline)          */
+  /* ---------------------------------------------------------------------- */
+
+  /** Current local body of `noteId` when it is the open note, else null. */
+  function currentNoteMarkdownForTemp(noteId: number): string | null {
+    if (showedNoteId !== noteId) return null;
+    if (sourceView) {
+      const draft = sourceModeRef?.currentMarkdown?.();
+      if (typeof draft === 'string') return draft;
+    }
+    if (hugePlaceholderDoc) return autosave?.lastSavedContent ?? null;
+    if (editorHost && currentDoc) {
+      if (currentDoc === openedDoc) return openedMarkdown;
+      try {
+        return editorHost.editorDocToMarkdown(currentDoc).markdown;
+      } catch {
+        /* fall through to the saved body */
+      }
+    }
+    return autosave?.lastSavedContent ?? null;
+  }
+
+  function tempShareSyncerInstance(): TempShareSyncer {
+    if (!tempShareSyncer) {
+      tempShareSyncer = createTempShareSyncer({
+        api: tempShareApi,
+        onRemoteMarkdown: (noteId, markdown) => applyTempShareRemote(noteId, markdown),
+        onMappingGone: async (noteId, reason) => {
+          await forgetTempShareMapping(noteId);
+          showToast(
+            reason === 'expired'
+              ? '临时分享已过期，服务器上的临时内容已删除'
+              : '临时分享已失效，请重新创建',
+            'warning',
+          );
+          publish();
+        },
+      });
+    }
+    return tempShareSyncer;
+  }
+
+  async function forgetTempShareMapping(noteId: number): Promise<void> {
+    tempShareMappings = tempShareMappings.filter((item) => item.note_id !== noteId);
+    tempShareSyncer?.forget(noteId);
+    const path = notes.dbPath;
+    if (path) {
+      try {
+        const result = await commands.tempShareRemove(path, noteId);
+        if (result.status === 'ok') {
+          tempShareMappings = result.data.map(normalizeTempShareMapping);
+        }
+      } catch {
+        /* keep the in-memory cleanup */
+      }
+    }
+    publish();
+  }
+
+  async function loadTempShares(dbPath: string): Promise<void> {
+    tempShareMappings = [];
+    tempShareSyncer?.reset();
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const listed = await commands.tempShareList(dbPath);
+      if (listed.status === 'error') return;
+      const normalized = listed.data.map(normalizeTempShareMapping);
+      const active = normalized.filter((item) => item.expires_at > now);
+      if (active.length !== normalized.length) {
+        const pruned = await commands.tempSharePruneExpired(dbPath, now);
+        tempShareMappings = pruned.status === 'ok' ? pruned.data.map(normalizeTempShareMapping) : active;
+      } else {
+        tempShareMappings = normalized;
+      }
+      if (tempShareMappings.length > 0) ensureTempSharePolling();
+    } catch {
+      /* no IPC bridge (plain browser dev) or unreadable metadata */
+    }
+    publish();
+  }
+
+  function ensureTempSharePolling(): void {
+    if (tempSharePollTimer !== undefined) return;
+    tempSharePollTimer = setInterval(() => {
+      void pollTempShares();
+    }, TEMP_SHARE_POLL_MS);
+  }
+
+  async function pollTempShares(): Promise<void> {
+    if (!notes.dbPath) return;
+    const now = Math.floor(Date.now() / 1000);
+    for (const mapping of [...tempShareMappings]) {
+      if (mapping.expires_at > 0 && mapping.expires_at <= now) {
+        await forgetTempShareMapping(mapping.note_id);
+        continue;
+      }
+      void syncTempShareMapping(mapping).catch(() => undefined);
+    }
+  }
+
+  async function syncTempShareMapping(mapping: TempShareMapping): Promise<void> {
+    if (!notes.dbPath) return;
+    let local = currentNoteMarkdownForTemp(mapping.note_id);
+    if (local === null) {
+      const note = await notes.readNote(mapping.note_id);
+      if (!note) return;
+      local = markdownFromBlocks(note.blocks);
+    }
+    await tempShareSyncerInstance().sync(mapping, local);
+  }
+
+  function scheduleTempSharePush(noteId: number): void {
+    if (!tempShareMappings.some((item) => item.note_id === noteId)) return;
+    tempSharePushNoteId = noteId;
+    if (tempSharePushTimer !== undefined) clearTimeout(tempSharePushTimer);
+    tempSharePushTimer = setTimeout(() => {
+      tempSharePushTimer = undefined;
+      const id = tempSharePushNoteId;
+      tempSharePushNoteId = null;
+      if (id === null) return;
+      const mapping = tempShareMappings.find((item) => item.note_id === id);
+      if (mapping) void syncTempShareMapping(mapping).catch(() => undefined);
+    }, TEMP_SHARE_PUSH_DEBOUNCE_MS);
+  }
+
+  /** Apply a merged server body to the local note (open editor or disk). */
+  async function applyTempShareRemote(noteId: number, markdown: string): Promise<void> {
+    const path = notes.dbPath;
+    if (!path) return;
+    if (showedNoteId === noteId && currentDoc && !sourceView && largeDocLevel !== 'huge') {
+      if (foldMarkdownIntoEditor(markdown)) {
+        autosave?.change();
+        publish();
+        return;
+      }
+    }
+    const note = await notes.readNote(noteId);
+    if (!note) return;
+    let envelope: Awaited<ReturnType<typeof commands.writeNote>>;
+    try {
+      envelope = await commands.writeNote(path, noteId, markdown, note.node.updated_at);
+    } catch {
+      return;
+    }
+    if (envelope.status === 'error') return;
+    if (showedNoteId === noteId) {
+      const reloaded = await notes.openNote(noteId);
+      if (reloaded) await loadNoteDocument(reloaded);
+    } else {
+      await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
+      notes.revision += 1;
+      publish();
+    }
+  }
+
+  /** Create + persist a temporary share for one note (signed-out flow). */
+  async function createTempShare(input: TempShareCreateInput): Promise<TempShareMapping> {
+    const issued = await tempShareApi.create({
+      serverUrl: input.serverUrl,
+      title: input.title,
+      markdown: input.markdown,
+      permission: input.permission,
+      expiresInSecs: input.expiresInSecs,
+    });
+    const mapping = mappingFromCreated({
+      noteId: input.noteId,
+      serverUrl: input.serverUrl,
+      title: input.title,
+      created: issued,
+    });
+    const path = notes.dbPath;
+    let saved = false;
+    if (path) {
+      try {
+        const result = await commands.tempShareSave(path, toTempShareMappingDto(mapping));
+        if (result.status === 'ok') {
+          tempShareMappings = result.data.map(normalizeTempShareMapping);
+          saved = true;
+        }
+      } catch {
+        /* fall back to the in-memory mapping */
+      }
+    }
+    if (!saved) {
+      tempShareMappings = [
+        ...tempShareMappings.filter((item) => item.note_id !== mapping.note_id),
+        mapping,
+      ];
+    }
+    const syncer = tempShareSyncerInstance();
+    syncer.seed(mapping.note_id, input.markdown);
+    ensureTempSharePolling();
+    publish();
+    void syncTempShareMapping(mapping).catch(() => undefined);
+    return mapping;
+  }
+
+  /** Revoke a temporary share: pull latest edits, delete on server, forget locally. */
+  async function revokeTempShare(mapping: TempShareMapping): Promise<void> {
+    try {
+      await syncTempShareMapping(mapping);
+    } catch {
+      /* best effort: a failed pull must not block revoking the share */
+    }
+    try {
+      await tempShareApi.revoke(mapping.server_url, mapping.doc_id, mapping.owner_token);
+    } catch (error) {
+      if (!(error instanceof TempShareApiError) || ![401, 404, 410].includes(error.status)) {
+        throw error;
+      }
+    }
+    await forgetTempShareMapping(mapping.note_id);
   }
 
   /**
@@ -2720,6 +2962,14 @@ function createWorkspace(shellId: string, publish: () => void) {
   function syncNote() {
     const activeNote = notes.activeNote;
     if (activeNote === null && showedNoteId !== null) {
+      const removedNoteId = showedNoteId;
+      const removedTemp = tempShareMappings.find((item) => item.note_id === removedNoteId);
+      if (removedTemp) {
+        void tempShareApi
+          .revoke(removedTemp.server_url, removedTemp.doc_id, removedTemp.owner_token)
+          .catch(() => undefined)
+          .then(() => forgetTempShareMapping(removedNoteId));
+      }
       clearNoteTextSend();
       navigation.focused = false;
       // Deleting the open note (or a folder containing it) clears notes.activeNote;
@@ -2846,6 +3096,14 @@ function createWorkspace(shellId: string, publish: () => void) {
       unlistenVaultLive?.();
       unlistenVaultLive = null;
       clearNoteTextSend();
+      if (tempSharePushTimer !== undefined) {
+        clearTimeout(tempSharePushTimer);
+        tempSharePushTimer = undefined;
+      }
+      if (tempSharePollTimer !== undefined) {
+        clearInterval(tempSharePollTimer);
+        tempSharePollTimer = undefined;
+      }
       if (collabIdentityTimer !== undefined) {
         clearInterval(collabIdentityTimer);
         collabIdentityTimer = undefined;
@@ -2954,6 +3212,17 @@ function createWorkspace(shellId: string, publish: () => void) {
     const shareAvailability = wholeVaultMode
       ? vaultShareAvailability(vaultLiveStatus, vaultShareServerUrl())
       : shareEntryAvailability(shareSyncStatus);
+    // Signed-out / offline fallback: anonymous temporary single-note share
+    // against the configured (or built-in default) server.
+    const shareEntry = shareAvailability.available
+      ? shareAvailability
+      : tempShareEntryAvailability(
+          shareAvailability.serverUrl ||
+            vaultShareServerUrl() ||
+            shareSyncStatus?.server_url ||
+            DEFAULT_SERVER_URL,
+        );
+    const shareMode: 'account' | 'temp' = shareAvailability.available ? 'account' : 'temp';
     const collabConfig: CollabRoomConfig | null = wholeVaultMode
       ? presenceRoomFor(collabIdentity, vaultLiveStatus, activeNote)
       : collabRoomFor(collabIdentity, shareSyncStatus, activeNote?.node.id ?? null);
@@ -3277,12 +3546,27 @@ function createWorkspace(shellId: string, publish: () => void) {
                     newNote={newNote}
                     onMoveToFolder={moveActiveNoteToFolder}
                     docSize={docSize}
-                    shareAvailability={shareAvailability}
+                    shareAvailability={shareEntry}
                     shareOpenNoteId={shareOpenNoteId}
                     setShareOpenNote={setShareOpenNote}
                     accessToken={collabIdentity?.token ?? ''}
                     publishNoteBeforeShare={publishNoteBeforeShare}
                     retryShareSync={retryShareSync}
+                    shareMode={shareMode}
+                    tempShareMapping={
+                      tempShareMappings.find((item) => item.note_id === activeNote?.node.id) ?? null
+                    }
+                    tempShareGetMarkdown={() => {
+                      const id = activeNote?.node.id;
+                      if (id === undefined) return '';
+                      const live = currentNoteMarkdownForTemp(id);
+                      if (live !== null) return live;
+                      const note = notes.activeNote;
+                      return note && note.node.id === id ? markdownFromBlocks(note.blocks) : '';
+                    }}
+                    tempShareCreate={createTempShare}
+                    tempShareRevoke={revokeTempShare}
+                    tempShareForget={(mapping) => forgetTempShareMapping(mapping.note_id)}
                   />
                 </aside>
               </div>

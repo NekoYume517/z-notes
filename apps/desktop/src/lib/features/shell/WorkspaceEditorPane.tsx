@@ -18,6 +18,7 @@ import EditorFolderPicker from './EditorFolderPicker';
 import ReadingWidthHandles from './ReadingWidthHandles';
 import { ShareButton } from '../share/SharePanel';
 import { docIdForNote, type PublishNoteResult } from '../share/shareModel';
+import type { TempShareCreateInput, TempShareMapping } from '../share/tempShare';
 import type { CollabRoomConfig } from '../collab/collabSession';
 import type { EditorHandle } from '../editor/host';
 import type { AttachmentSizeMap } from '../editor/attachment';
@@ -129,6 +130,13 @@ export interface WorkspaceEditorPaneProps {
   accessToken: string;
   publishNoteBeforeShare: (docId: string) => Promise<PublishNoteResult>;
   retryShareSync: () => Promise<void>;
+  /** `account` = signed-in share API; `temp` = anonymous single-note share. */
+  shareMode: 'account' | 'temp';
+  tempShareMapping: TempShareMapping | null;
+  tempShareGetMarkdown: () => string;
+  tempShareCreate: (input: TempShareCreateInput) => Promise<TempShareMapping>;
+  tempShareRevoke: (mapping: TempShareMapping) => Promise<void>;
+  tempShareForget: (mapping: TempShareMapping) => Promise<void> | void;
 }
 
 export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
@@ -209,6 +217,12 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     accessToken,
     publishNoteBeforeShare,
     retryShareSync,
+    shareMode,
+    tempShareMapping,
+    tempShareGetMarkdown,
+    tempShareCreate,
+    tempShareRevoke,
+    tempShareForget,
   } = props;
 
   const autosaveRef = useRef<Autosave | null>(autosave);
@@ -368,6 +382,15 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
       open={shareOpenNoteId === activeNote.node.id}
       onOpenChange={(next) => {
         setShareOpenNote(next ? activeNote.node.id : null);
+      }}
+      mode={shareMode}
+      tempShare={{
+        noteId: activeNote.node.id,
+        mapping: tempShareMapping,
+        getMarkdown: tempShareGetMarkdown,
+        onCreate: tempShareCreate,
+        onRevoke: tempShareRevoke,
+        onForget: tempShareForget,
       }}
     />
   );

@@ -1589,10 +1589,28 @@ pub async fn share_json(
         Err(error) => return share_error(error),
     };
     let text = state.doc_text_as(None, &record.doc_id).unwrap_or_default();
+    // Temporary shares carry the original note title (the local note's title
+    // is metadata, not necessarily the first line of its Markdown body).
+    let stored_title = if crate::temp_share::is_temp_doc_id(&record.doc_id) {
+        state
+            .store
+            .get_temp_share(&record.doc_id)
+            .ok()
+            .flatten()
+            .map(|row| row.title)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let title = if stored_title.trim().is_empty() {
+        title_from_markdown(&text)
+    } else {
+        stored_title
+    };
     Json(json!({
         "doc_id": record.doc_id,
         "permission": record.permission,
-        "title": title_from_markdown(&text),
+        "title": title,
         "text": text,
         "can_write": record.permission.can_write(),
     }))

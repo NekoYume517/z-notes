@@ -20,6 +20,7 @@ pub mod ping;
 pub mod search;
 pub mod sync;
 pub mod tags;
+pub mod temp_share;
 pub mod trash;
 pub mod tree;
 pub mod vault;

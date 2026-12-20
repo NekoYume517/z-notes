@@ -34,6 +34,7 @@ pub mod history;
 pub mod presence;
 pub mod share;
 pub mod store;
+pub mod temp_share;
 pub mod vault;
 pub mod web;
 pub mod ws;
@@ -204,6 +205,8 @@ pub struct AppState {
     pub max_message_bytes: usize,
     /// Per-IP guard for the auth endpoints.
     pub rate_limiter: auth::RateLimiter,
+    /// Per-IP guard for anonymous temporary single-note share creation.
+    pub temp_share_limiter: auth::RateLimiter,
     /// Whether `X-Forwarded-For` / `X-Real-IP` may be trusted for the client
     /// address. Off by default: a direct client can forge those headers, so the
     /// socket peer is authoritative unless the operator declares the server sits
@@ -256,6 +259,10 @@ impl AppState {
             rate_limiter: auth::RateLimiter::new(
                 auth::RATE_LIMIT_PER_WINDOW,
                 auth::RATE_LIMIT_WINDOW_SECS,
+            ),
+            temp_share_limiter: auth::RateLimiter::new(
+                temp_share::TEMP_CREATE_RATE_LIMIT,
+                temp_share::TEMP_CREATE_RATE_WINDOW_SECS,
             ),
             trust_forwarded_headers: false,
             doc_events,
@@ -345,6 +352,11 @@ impl AppState {
         let Some(user_id) = owner else {
             return Ok(());
         };
+        // Temporary single-note share documents are reachable only through
+        // their owner token or share link, never through an account session.
+        if crate::temp_share::is_temp_doc_id(doc_id) {
+            return Err(AppError::AccessDenied);
+        }
         match self.store.doc_owner(doc_id)? {
             Some(existing) if existing != user_id => Err(AppError::AccessDenied),
             _ => Ok(()),
@@ -534,6 +546,14 @@ impl AppState {
     pub fn doc_snapshot(&self, doc_id: &str) -> Result<Vec<u8>, AppError> {
         self.doc_snapshot_as(None, doc_id)
     }
+
+    /// Drop a document from the in-memory replica so a deleted row can never be
+    /// served from memory or resurrected by a later write. Used when a
+    /// temporary share is purged.
+    pub fn forget_doc(&self, doc_id: &str) {
+        self.lock_docs().remove(doc_id);
+        self.lock_loaded().remove(doc_id);
+    }
 }
 
 /// `GET /healthz`.
@@ -585,6 +605,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     collab::spawn_presence_sweeper(Arc::clone(&state.collab_hub));
     // Drop stale online cursors (TTL) and announce their leave.
     presence::spawn_sweeper(Arc::clone(&state.presence));
+    // Physically delete expired temporary single-note shares.
+    temp_share::spawn_sweeper(Arc::clone(&state));
     let upload_limit = axum::extract::DefaultBodyLimit::max(archive::MAX_UPLOAD_BYTES);
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -622,6 +644,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Browser client bridge (N70): one JSON command endpoint speaking the
         // generated IPC command names, anonymous share read/write and a textual
         // realtime socket. Static serving of the built client is attached below.
+        // Anonymous temporary single-document shares: no account needed; the
+        // one-time owner token authorises read/push/revoke of that one document.
+        .route("/api/temp-shares", post(temp_share::create_temp_share))
+        .route(
+            "/api/temp-shares/{doc_id}",
+            get(temp_share::get_temp_share)
+                .put(temp_share::update_temp_share)
+                .delete(temp_share::revoke_temp_share),
+        )
         .route("/api/web/rpc/{command}", post(web::rpc))
         .route("/api/web/share", get(web::share_json))
         .route("/api/web/share/update", post(web::share_update))

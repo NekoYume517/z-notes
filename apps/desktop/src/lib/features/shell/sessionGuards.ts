@@ -178,6 +178,28 @@ export function vaultShareAvailability(
   return { available: true, serverUrl: url, reason: '' };
 }
 
+/**
+ * Share-entry availability for the signed-out / offline temporary flow.
+ *
+ * When the signed-in account share path is unavailable (not signed in, or the
+ * live vault channel is offline), a user can still share exactly one note
+ * temporarily through the configured server. Any usable server address is
+ * enough; the panel itself lets the user adjust the address.
+ */
+export function tempShareEntryAvailability(
+  serverUrl: string | null | undefined,
+): ShareEntryAvailability {
+  const url = (serverUrl ?? '').trim();
+  if (!url) {
+    return {
+      available: false,
+      serverUrl: '',
+      reason: '请先填写分享服务器地址。',
+    };
+  }
+  return { available: true, serverUrl: url, reason: '' };
+}
+
 /** Explanation shown by the in-app close/switch dialog while paused. */
 export const CLOSE_PAUSED_PROMPT =
   '有未保存的更改处于冲突或保存失败状态，直接关闭会丢失最近的编辑。请选择如何处理：';

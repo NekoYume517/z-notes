@@ -679,6 +679,7 @@ pub async fn get_share(
     let store = Arc::clone(&state.store);
     let share = store
         .get_share(&share_id)?
+        .filter(|share| !crate::temp_share::is_temp_doc_id(&share.doc_id))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "share_not_found", "no such share"))?;
     require_owned_doc(&state, owner.as_deref(), &share.doc_id)?;
     Ok(Json(ShareView::from(share)))
@@ -691,6 +692,15 @@ pub async fn revoke_share(
     Path(share_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     authorize_managed_share(&state, &headers, &share_id)?;
+    if let Some(record) = state.store.get_share(&share_id)? {
+        if crate::temp_share::is_temp_doc_id(&record.doc_id) {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "share_not_found",
+                "no live share with that id",
+            ));
+        }
+    }
     let store = Arc::clone(&state.store);
     let id_for_task = share_id.clone();
     let revoked = tokio::task::spawn_blocking(move || store.revoke_share(&id_for_task))
@@ -744,6 +754,15 @@ pub async fn update_share(
     Json(body): Json<UpdateShareRequest>,
 ) -> Result<Json<ShareView>, ApiError> {
     authorize_managed_share(&state, &headers, &share_id)?;
+    if let Some(record) = state.store.get_share(&share_id)? {
+        if crate::temp_share::is_temp_doc_id(&record.doc_id) {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "share_not_found",
+                "no such share",
+            ));
+        }
+    }
     if body.never_expires && body.expires_in_secs.is_some() {
         return Err(ApiError::bad_request(
             "invalid_update",

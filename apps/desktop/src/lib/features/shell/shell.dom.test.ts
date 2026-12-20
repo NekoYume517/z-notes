@@ -273,6 +273,44 @@ describe('vaultShareAvailability (whole-vault sync mode)', () => {
   });
 });
 
+describe('AppShell temporary single-note share wiring', () => {
+  it('enables the share entry for signed-out/offline users via the default server', () => {
+    expect(APP_SHELL_SOURCE).toContain('tempShareEntryAvailability(');
+    expect(APP_SHELL_SOURCE).toContain('DEFAULT_SERVER_URL');
+    expect(APP_SHELL_SOURCE).toContain(
+      "const shareMode: 'account' | 'temp' = shareAvailability.available ? 'account' : 'temp'",
+    );
+    expect(APP_SHELL_SOURCE).toContain('shareMode={shareMode}');
+    expect(APP_SHELL_SOURCE).toContain('mode={shareMode}');
+    expect(APP_SHELL_SOURCE).toContain('tempShare={{');
+    expect(APP_SHELL_SOURCE).toContain('mapping: tempShareMapping');
+  });
+
+  it('creates, persists, syncs and revokes temporary shares for one note only', () => {
+    expect(APP_SHELL_SOURCE).toContain('createTempShareApi()');
+    expect(APP_SHELL_SOURCE).toContain('commands.tempShareSave(');
+    expect(APP_SHELL_SOURCE).toContain('commands.tempShareRemove(');
+    expect(APP_SHELL_SOURCE).toContain('commands.tempShareList(');
+    expect(APP_SHELL_SOURCE).toContain('commands.tempSharePruneExpired(');
+    expect(APP_SHELL_SOURCE).toContain('createTempShareSyncer({');
+    expect(APP_SHELL_SOURCE).toContain('onMappingGone');
+    expect(APP_SHELL_SOURCE).toContain('scheduleTempSharePush');
+    const create = APP_SHELL_SOURCE.split('async function createTempShare')[1].split(
+      'async function revokeTempShare',
+    )[0];
+    expect(create).toContain('markdown: input.markdown');
+    expect(create).toContain('title: input.title');
+    expect(create).not.toContain('vaultSnapshot');
+    expect(create).not.toContain('exportVaultSnapshot');
+    expect(create).not.toContain('notes.tree');
+    const revoke = APP_SHELL_SOURCE.split('async function revokeTempShare')[1].split(
+      'function foldMarkdownIntoEditor',
+    )[0];
+    expect(revoke).toContain('tempShareApi.revoke(');
+    expect(revoke).toContain('forgetTempShareMapping(');
+  });
+});
+
 describe('AppShell share entry wiring', () => {
   it('mounts the share entry in the editor toolbar via the "…" menu', () => {
     expect(APP_SHELL_SOURCE).toContain("import { ShareButton } from '../share/SharePanel'");
