@@ -123,31 +123,136 @@ export interface PdfRuntimeDeps {
   createContainer?: (
     bodyHtml: string,
     doc: Document,
+    cssText?: string,
   ) => { root: HTMLElement; dispose: () => void };
   createCanvas?: (doc: Document, width: number, height: number) => PdfCanvasLike;
   waitForImages?: (root: HTMLElement) => Promise<void>;
   document?: Document;
 }
 
-function restoreInlineStyles(root: ParentNode): void {
+const KATEX_FONT_FAMILIES = [
+  'KaTeX_Main',
+  'KaTeX_Math',
+  'KaTeX_AMS',
+  'KaTeX_Caligraphic',
+  'KaTeX_Fraktur',
+  'KaTeX_SansSerif',
+  'KaTeX_Script',
+  'KaTeX_Size1',
+  'KaTeX_Size2',
+  'KaTeX_Size3',
+  'KaTeX_Size4',
+  'KaTeX_Typewriter',
+];
+
+/**
+ * Re-apply inline `style="…"` declarations through CSSOM.
+ *
+ * Production Tauri CSP carries a style nonce, which makes Chromium ignore
+ * `'unsafe-inline'` for style attributes parsed by `innerHTML` (KaTeX's
+ * `.vlist` heights/tops, fraction offsets, struts and markdown alignment all
+ * live there). Reading the raw attribute and writing `style.cssText` bypasses
+ * that restriction. Exported for tests.
+ */
+export function restoreInlineStyles(root: ParentNode): void {
   if (typeof (root as Element).querySelectorAll !== 'function') return;
   root.querySelectorAll('[style]').forEach((element) => {
     const raw = element.getAttribute('style');
     if (!raw) return;
     const declared = (element as HTMLElement).style;
     if (!declared || typeof declared.cssText !== 'string') return;
-    declared.cssText = raw;
+    try {
+      declared.cssText = raw;
+    } catch {
+      /* Ignore malformed inline declarations. */
+    }
   });
+}
+
+function applyInlineStyle(source: Element, target: Element): void {
+  const targetStyle = (target as HTMLElement).style;
+  if (!targetStyle) return;
+  const sourceStyle = (source as HTMLElement).style;
+  const cssText =
+    (sourceStyle && typeof sourceStyle.cssText === 'string' ? sourceStyle.cssText : '') ||
+    source.getAttribute('style') ||
+    '';
+  if (!cssText) return;
+  try {
+    targetStyle.cssText = cssText;
+  } catch {
+    /* Ignore malformed inline declarations. */
+  }
+}
+
+/**
+ * Re-apply the source tree's CSSOM inline styles to html2canvas's cloned tree.
+ *
+ * html2canvas clones the document into an about:blank iframe (which inherits
+ * the app CSP); style attributes copied by `cloneNode` can be ignored there
+ * just like the original `innerHTML` parse, so restore them via CSSOM again.
+ * Exported for tests.
+ */
+export function restoreClonedInlineStyles(sourceRoot: Element, cloneRoot: Element): void {
+  applyInlineStyle(sourceRoot, cloneRoot);
+  const sourceChildren = Array.from(sourceRoot.children);
+  const cloneChildren = Array.from(cloneRoot.children);
+  if (sourceChildren.length === cloneChildren.length) {
+    for (let index = 0; index < sourceChildren.length; index += 1) {
+      restoreClonedInlineStyles(sourceChildren[index], cloneChildren[index]);
+    }
+    return;
+  }
+  const sourceAll = [sourceRoot, ...Array.from(sourceRoot.querySelectorAll('*'))];
+  const cloneAll = [cloneRoot, ...Array.from(cloneRoot.querySelectorAll('*'))];
+  const count = Math.min(sourceAll.length, cloneAll.length);
+  for (let index = 1; index < count; index += 1) {
+    applyInlineStyle(sourceAll[index], cloneAll[index]);
+  }
+}
+
+/**
+ * Install export CSS without relying on an inline `<style>` element (blocked
+ * by Tauri's style nonce CSP in production). Prefers a constructed stylesheet
+ * via `adoptedStyleSheets`; environments without support (jsdom) fall back to
+ * a regular style element. Exported for tests.
+ */
+export function installExportStylesheet(doc: Document, cssText: string): () => void {
+  if (!cssText) return () => {};
+  const view = doc.defaultView as (Window & { CSSStyleSheet?: typeof CSSStyleSheet }) | null;
+  const SheetCtor =
+    view?.CSSStyleSheet ?? (typeof CSSStyleSheet !== 'undefined' ? CSSStyleSheet : undefined);
+  try {
+    const proto = SheetCtor?.prototype as unknown as { replaceSync?: unknown } | undefined;
+    if (SheetCtor && typeof proto?.replaceSync === 'function' && 'adoptedStyleSheets' in doc) {
+      const sheet = new SheetCtor();
+      (sheet as unknown as { replaceSync(css: string): void }).replaceSync(cssText);
+      const current = doc.adoptedStyleSheets;
+      doc.adoptedStyleSheets = [...current, sheet];
+      return () => {
+        try {
+          doc.adoptedStyleSheets = doc.adoptedStyleSheets.filter((item) => item !== sheet);
+        } catch {
+          /* ignore */
+        }
+      };
+    }
+  } catch {
+    /* Fall back to a style element below. */
+  }
+  const style = doc.createElement('style');
+  style.setAttribute('data-znotes-export-pdf-style', 'true');
+  style.textContent = cssText;
+  doc.head.append(style);
+  return () => style.remove();
 }
 
 function defaultCreateContainer(
   bodyHtml: string,
   doc: Document,
+  cssText: string = EXPORT_BASE_CSS,
 ): { root: HTMLElement; dispose: () => void } {
-  const style = doc.createElement('style');
-  style.setAttribute('data-znotes-export-pdf-style', 'true');
-  style.textContent = EXPORT_BASE_CSS;
-  doc.head.append(style);
+  const disposeCss = installExportStylesheet(doc, cssText);
   const host = doc.createElement('div');
   host.setAttribute('data-znotes-export-pdf-host', 'true');
   host.style.position = 'absolute';
@@ -166,13 +271,17 @@ function defaultCreateContainer(
   article.style.setProperty('color-scheme', 'light');
   article.style.setProperty('background', '#ffffff');
   article.innerHTML = bodyHtml;
+  // CSP drops KaTeX/markdown inline styles parsed by innerHTML; restore them
+  // immediately via CSSOM so layout is correct before fonts/images are waited
+  // on and before html2canvas captures.
+  restoreInlineStyles(article);
   host.append(article);
   doc.body.append(host);
   return {
     root: article,
     dispose: () => {
       host.remove();
-      style.remove();
+      disposeCss();
     },
   };
 }
@@ -186,23 +295,9 @@ async function defaultWaitForImages(root: HTMLElement): Promise<void> {
       /* Font loading is best-effort. */
     }
     if (root.querySelector('.katex') && typeof doc.fonts.load === 'function') {
-      const families = [
-        'KaTeX_Main',
-        'KaTeX_Math',
-        'KaTeX_AMS',
-        'KaTeX_Caligraphic',
-        'KaTeX_Fraktur',
-        'KaTeX_SansSerif',
-        'KaTeX_Script',
-        'KaTeX_Size1',
-        'KaTeX_Size2',
-        'KaTeX_Size3',
-        'KaTeX_Size4',
-        'KaTeX_Typewriter',
-      ];
       try {
         await Promise.all(
-          families.map((family) =>
+          KATEX_FONT_FAMILIES.map((family) =>
             doc.fonts.load(`1em "${family}"`).catch(() => null),
           ),
         );
@@ -293,8 +388,10 @@ export async function renderPdfNote(
   if (!ownerDoc) throw new Error('当前环境不支持导出 PDF');
 
   const parts = await renderHtmlParts(input, deps, { forPdf: true });
+  const exportCss = EXPORT_BASE_CSS;
   const createContainer = runtime.createContainer ?? defaultCreateContainer;
-  const container = createContainer(parts.bodyHtml, ownerDoc);
+  const container = createContainer(parts.bodyHtml, ownerDoc, exportCss);
+  // Custom containers may not restore styles themselves; do it here too.
   restoreInlineStyles(container.root);
   let canvas: PdfCanvasLike;
   try {
@@ -314,6 +411,31 @@ export async function renderPdfNote(
       useCORS: true,
       logging: false,
       windowWidth: PDF_RENDER_WIDTH_PX,
+      onclone: async (clonedDocument: Document, clonedReference: HTMLElement) => {
+        try {
+          // html2canvas clones the DOM into an about:blank iframe that
+          // inherits the app CSP: re-apply inline styles and export CSS via
+          // CSSOM inside the clone, then wait for KaTeX fonts there.
+          restoreClonedInlineStyles(container.root, clonedReference);
+          restoreInlineStyles(clonedReference);
+          installExportStylesheet(clonedDocument, exportCss);
+          const fonts = clonedDocument.fonts;
+          if (fonts && typeof fonts.load === 'function') {
+            try {
+              await Promise.all(
+                KATEX_FONT_FAMILIES.map((family) =>
+                  fonts.load(`1em "${family}"`).catch(() => null),
+                ),
+              );
+              await fonts.ready;
+            } catch {
+              /* Fonts are best-effort. */
+            }
+          }
+        } catch {
+          /* Never abort capture because of clone styling. */
+        }
+      },
     });
   } finally {
     container.dispose();

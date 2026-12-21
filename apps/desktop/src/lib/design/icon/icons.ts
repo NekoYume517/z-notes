@@ -209,6 +209,7 @@ export const ICONS = {
   'arrow-down': { paths: ['M12 5v14', 'M6 13l6 6 6-6'] },
   tree: { paths: ['M5 3v18', 'M5 8h5', 'M5 16h5', 'M10 6h5v4h-5Z', 'M10 14h5v4h-5Z'] },
   check: { paths: ['M20 6L9 17l-5-5'] },
+  download: { paths: ['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3'] },
   copy: {
     paths: [
       'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2',

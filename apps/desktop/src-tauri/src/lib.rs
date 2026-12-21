@@ -218,6 +218,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // `--apply-update <target_exe> <new_exe>`: portable self-update helper.
+    // Must run before Tauri (and its single-instance guard): the helper is a
+    // copy of this executable launched from the updates folder to replace the
+    // running build once it has exited.
+    if let Some(code) = commands::update::run_update_helper_from_args() {
+        std::process::exit(code);
+    }
+
     // `--mcp-stdio` / `--mcp-proxy`: act as a stdio bridge to the running
     // desktop app's loopback MCP server. This must run before Tauri (and its
     // single-instance guard) so a client can spawn the same executable as a

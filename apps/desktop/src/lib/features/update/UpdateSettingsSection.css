@@ -1,0 +1,393 @@
+/* "启动与更新" settings section (light/dark, design tokens only). */
+
+.settings-page .update-settings-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.settings-page .update-settings-head {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-page .update-settings-head h2 {
+  margin: 0;
+  color: var(--color-text);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.settings-page .update-settings-subtitle {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+
+.settings-page .update-settings-card {
+  display: grid;
+  gap: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 14px;
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.settings-page .update-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: 16px 18px;
+  min-width: 0;
+}
+
+.settings-page .update-setting-row + .update-setting-row {
+  border-top: var(--border-width) solid var(--color-border);
+}
+
+.settings-page .update-setting-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.settings-page .update-setting-title {
+  color: var(--color-text);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
+}
+
+.settings-page .update-setting-copy small {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.settings-page .update-settings-card .update-switch {
+  flex: none;
+  min-height: 32px;
+  padding: 5px 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.settings-page .update-settings-card .update-switch[aria-checked='true'] {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.settings-page .update-settings-card .update-switch:hover {
+  border-color: var(--color-border-strong);
+}
+
+.settings-page .update-settings-card .update-switch:focus-visible,
+.settings-page .update-settings-section button:focus-visible {
+  outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring, var(--color-accent));
+  outline-offset: 2px;
+}
+
+.settings-page .update-interval-row {
+  align-items: flex-start;
+}
+
+.settings-page .update-interval-options {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 3px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.settings-page .update-interval-options[aria-disabled='true'] {
+  opacity: 0.55;
+}
+
+.settings-page .update-interval-button {
+  justify-self: auto;
+  min-height: 28px;
+  padding: 3px 10px;
+  border: var(--border-width) solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.settings-page .update-interval-button:hover:not(:disabled) {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.settings-page .update-interval-button[aria-pressed='true'] {
+  border-color: var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--shadow-xs, 0 1px 2px rgb(0 0 0 / 6%));
+}
+
+.settings-page .update-interval-button:disabled {
+  cursor: default;
+}
+
+.settings-page .update-settings-actions,
+.settings-page .update-available-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.settings-page .update-settings-section .update-primary-button,
+.settings-page .update-settings-section .update-secondary-button {
+  justify-self: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 0 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 9px;
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.settings-page .update-settings-section .update-primary-button {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-accent-contrast, var(--on-accent, #fff));
+}
+
+.settings-page .update-settings-section .update-primary-button:hover:not(:disabled) {
+  border-color: var(--color-accent-hover, var(--color-accent));
+  background: var(--color-accent-hover, var(--color-accent));
+  color: var(--color-accent-contrast, var(--on-accent, #fff));
+  filter: brightness(1.05);
+}
+
+.settings-page .update-settings-section .update-secondary-button {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.settings-page .update-settings-section .update-secondary-button:hover:not(:disabled) {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.settings-page .update-settings-section button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.settings-page .update-settings-status {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.settings-page .update-settings-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 10px 12px;
+  border: var(--border-width) solid var(--color-danger);
+  border-radius: 10px;
+  background: var(--color-danger-soft, color-mix(in srgb, var(--color-danger) 10%, transparent));
+  color: var(--color-danger);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.settings-page .update-settings-error-row button {
+  justify-self: auto;
+  min-height: 28px;
+  padding: 2px 10px;
+  border: var(--border-width) solid currentColor;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.settings-page .update-available-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: 16px 18px;
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: 14px;
+  background: var(--color-surface);
+  min-width: 0;
+}
+
+.settings-page .update-available-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.settings-page .update-available-head > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.settings-page .update-available-title {
+  color: var(--color-text);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  line-height: 1.35;
+}
+
+.settings-page .update-available-meta {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.settings-page .update-asset-chip {
+  flex: none;
+  max-width: 100%;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-page .update-notes-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.settings-page .update-progress {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-page .update-progress-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--color-surface-muted);
+  border: var(--border-width) solid var(--color-border);
+  overflow: hidden;
+}
+
+.settings-page .update-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-accent);
+  transition: width 140ms linear;
+}
+
+.settings-page .update-progress-text {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.settings-page .update-install-status {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.settings-page .update-install-status.update-install-done {
+  color: var(--color-success, var(--color-accent));
+}
+
+.settings-page .update-settings-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.settings-page .update-footer-dot {
+  opacity: 0.6;
+}
+
+.settings-page .update-latest {
+  color: var(--color-success, var(--color-text-muted));
+}
+
+.settings-page .update-desktop-only-note {
+  padding: 16px 18px;
+  gap: 4px;
+}
+
+.settings-page .update-desktop-only-note strong {
+  color: var(--color-text);
+  font-size: var(--text-md);
+}
+
+.settings-page .update-desktop-only-note p {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+@media (max-width: 560px) {
+  .settings-page .update-setting-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .settings-page .update-interval-options {
+    justify-content: flex-start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-page .update-settings-card .update-switch,
+  .settings-page .update-progress-fill {
+    transition: none;
+  }
+}

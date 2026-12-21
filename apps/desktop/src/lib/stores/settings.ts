@@ -34,6 +34,19 @@ export const SNAPSHOT_STEP_MS = 1000;
 /** localStorage key holding the two settings. */
 export const SETTINGS_STORAGE_KEY = 'znotes.settings';
 
+/** Selectable automatic update check cadences, in hours. */
+export const UPDATE_INTERVAL_OPTIONS = [1, 6, 12, 24] as const;
+/** Default update check cadence: every 12 hours. */
+export const DEFAULT_UPDATE_INTERVAL_HOURS = 12;
+
+/** Coerce a stored update interval to one of the offered cadences. */
+export function normalizeUpdateIntervalHours(value: unknown): number {
+  return typeof value === 'number' &&
+    (UPDATE_INTERVAL_OPTIONS as readonly number[]).includes(value)
+    ? value
+    : DEFAULT_UPDATE_INTERVAL_HOURS;
+}
+
 export interface SettingsState {
   /** Debounce before an autosave, in milliseconds. */
   autosaveDelayMs: number;
@@ -41,6 +54,10 @@ export interface SettingsState {
   snapshotIntervalMs: number;
   /** Display-only first-line indent for body paragraphs (never written to Markdown). */
   firstLineIndent: boolean;
+  /** Whether the desktop app checks GitHub for new releases automatically. */
+  autoUpdateCheck: boolean;
+  /** Hours between automatic update checks (1, 6, 12 or 24). */
+  updateIntervalHours: number;
 }
 
 export interface SettingsStorage {
@@ -52,6 +69,8 @@ export const DEFAULT_SETTINGS: SettingsState = {
   autosaveDelayMs: DEFAULT_AUTOSAVE_DELAY_MS,
   snapshotIntervalMs: DEFAULT_SNAPSHOT_INTERVAL_MS,
   firstLineIndent: false,
+  autoUpdateCheck: true,
+  updateIntervalHours: DEFAULT_UPDATE_INTERVAL_HOURS,
 };
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -82,6 +101,8 @@ export function normalizeSettings(input: unknown): SettingsState {
     autosaveDelayMs: clampAutosaveDelay(source.autosaveDelayMs),
     snapshotIntervalMs: clampSnapshotInterval(source.snapshotIntervalMs),
     firstLineIndent: source.firstLineIndent === true,
+    autoUpdateCheck: source.autoUpdateCheck !== false,
+    updateIntervalHours: normalizeUpdateIntervalHours(source.updateIntervalHours),
   };
 }
 
@@ -134,17 +155,27 @@ export class SettingsStore extends ExternalStore {
   autosaveDelayMs = DEFAULT_SETTINGS.autosaveDelayMs;
   snapshotIntervalMs = DEFAULT_SETTINGS.snapshotIntervalMs;
   firstLineIndent = DEFAULT_SETTINGS.firstLineIndent;
+  autoUpdateCheck = DEFAULT_SETTINGS.autoUpdateCheck;
+  updateIntervalHours = DEFAULT_SETTINGS.updateIntervalHours;
 
   #storage: SettingsStorage | null;
 
   constructor(storage: SettingsStorage | null = defaultSettingsStorage()) {
     super();
-    this.observe(['autosaveDelayMs', 'snapshotIntervalMs', 'firstLineIndent']);
+    this.observe([
+      'autosaveDelayMs',
+      'snapshotIntervalMs',
+      'firstLineIndent',
+      'autoUpdateCheck',
+      'updateIntervalHours',
+    ]);
     this.#storage = storage;
     const restored = readSettings(storage);
     this.autosaveDelayMs = restored.autosaveDelayMs;
     this.snapshotIntervalMs = restored.snapshotIntervalMs;
     this.firstLineIndent = restored.firstLineIndent;
+    this.autoUpdateCheck = restored.autoUpdateCheck;
+    this.updateIntervalHours = restored.updateIntervalHours;
   }
 
   /** Plain, non-reactive snapshot of the current values. */
@@ -153,6 +184,8 @@ export class SettingsStore extends ExternalStore {
       autosaveDelayMs: this.autosaveDelayMs,
       snapshotIntervalMs: this.snapshotIntervalMs,
       firstLineIndent: this.firstLineIndent,
+      autoUpdateCheck: this.autoUpdateCheck,
+      updateIntervalHours: this.updateIntervalHours,
     };
   }
 
@@ -172,6 +205,16 @@ export class SettingsStore extends ExternalStore {
 
   setFirstLineIndent(value: boolean): void {
     this.firstLineIndent = value === true;
+    this.persist();
+  }
+
+  setAutoUpdateCheck(value: boolean): void {
+    this.autoUpdateCheck = value === true;
+    this.persist();
+  }
+
+  setUpdateIntervalHours(value: number): void {
+    this.updateIntervalHours = normalizeUpdateIntervalHours(value);
     this.persist();
   }
 
@@ -197,6 +240,8 @@ export class SettingsStore extends ExternalStore {
     this.autosaveDelayMs = DEFAULT_SETTINGS.autosaveDelayMs;
     this.snapshotIntervalMs = DEFAULT_SETTINGS.snapshotIntervalMs;
     this.firstLineIndent = DEFAULT_SETTINGS.firstLineIndent;
+    this.autoUpdateCheck = DEFAULT_SETTINGS.autoUpdateCheck;
+    this.updateIntervalHours = DEFAULT_SETTINGS.updateIntervalHours;
     this.persist();
   }
 }

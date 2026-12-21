@@ -2281,3 +2281,32 @@ describe('Editor "导出为" menu and cross-platform export wiring', () => {
     expect(pane).toContain('onExportNote={onExportNote}');
   });
 });
+
+describe('desktop update scheduler wiring', () => {
+  it('creates one shared update store, renders the prompt and runs the scheduler only on desktop', () => {
+    expect(APP_SHELL_SOURCE).toContain("const UpdatePrompt = lazy(() => import('../update/UpdatePrompt'));");
+    expect(APP_SHELL_SOURCE).toContain('<Suspense fallback={null}>');
+    expect(APP_SHELL_SOURCE).toContain("import { UpdateStore } from '../update/updateService'");
+    expect(APP_SHELL_SOURCE).toContain(
+      "import { createUpdateScheduler, type UpdateScheduler } from '../update/updateScheduler'",
+    );
+    expect(APP_SHELL_SOURCE).toContain('const updateStore = new UpdateStore();');
+    expect(APP_SHELL_SOURCE).toContain('<UpdatePrompt store={updateStore} />');
+    expect(APP_SHELL_SOURCE).toContain('updateStore={updateStore}');
+    expect(APP_SHELL_SOURCE).toContain('desktop={isTauriDesktop()}');
+
+    const mount = APP_SHELL_SOURCE.split('function mount() {')[1].split('void bootstrapVault(null);')[0];
+    expect(mount).toContain('if (isTauriDesktop()) {');
+    expect(mount).toContain('updateScheduler = createUpdateScheduler({');
+    expect(mount).toContain('store: updateStore');
+    expect(mount).toContain('autoUpdateCheck: settings.autoUpdateCheck');
+    expect(mount).toContain('updateIntervalHours: settings.updateIntervalHours');
+    expect(mount).toContain('updateScheduler.start();');
+    expect(mount).toContain("document.addEventListener('visibilitychange', handleUpdateVisibility);");
+
+    expect(APP_SHELL_SOURCE).toContain("updateScheduler?.setActive(document.visibilityState !== 'hidden');");
+    expect(APP_SHELL_SOURCE).toContain('updateScheduler.stop();');
+    expect(APP_SHELL_SOURCE).toContain('updateScheduler = null;');
+    expect(APP_SHELL_SOURCE).toContain("document.removeEventListener('visibilitychange', handleUpdateVisibility);");
+  });
+});

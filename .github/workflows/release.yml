@@ -1,0 +1,75 @@
+name: Release
+
+# 推送 v* 标签（例如 v0.2.0）时自动构建 Windows 安装包与便携版 exe，并发布到
+# GitHub Releases。桌面端「检查更新」读取 /releases/latest，资产命名规则：
+#   * 含 setup 的 .exe（NSIS 安装包）或 .msi —— 优先，作为「安装包」安装；
+#   * 其它 .exe（便携版）—— 回退，自动替换当前 exe 并重启。
+# 发布前请同步提升 apps/desktop/src-tauri/Cargo.toml 与 tauri.conf.json 的版本号。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: release-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: true
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm --filter @znotes/desktop build
+
+      - name: Build NSIS installer
+        run: pnpm tauri build --bundles nsis
+
+      - name: Build portable executable
+        run: pnpm tauri build --no-bundle
+
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $tag = "${{ github.ref_name }}"
+          Get-ChildItem target/release/bundle/nsis/*.exe | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination release-assets
+          }
+          Copy-Item -LiteralPath target/release/znotes-desktop.exe `
+            -Destination "release-assets/Z-Notes_${tag}_x64-portable.exe"
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag release-assets/* --clobber
+          } else {
+            gh release create $tag release-assets/* --title "Z-Notes $tag" --generate-notes
+          }

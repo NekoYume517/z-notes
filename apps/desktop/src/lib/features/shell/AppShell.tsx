@@ -1,5 +1,7 @@
 import { showToast, type ToastTone } from '../../components/toast';
 import {
+  lazy,
+  Suspense,
   useId,
   useState,
   useLayoutEffect,
@@ -142,6 +144,8 @@ import { AiPanelStore } from '../ai/aiPanelStore';
 import AiDock from '../ai/AiDock';
 import ShellTopBar from './ShellTopBar';
 import ShellOverlays from './ShellOverlays';
+import { UpdateStore } from '../update/updateService';
+import { createUpdateScheduler, type UpdateScheduler } from '../update/updateScheduler';
 import {
   DETAIL_TABS,
   EMPTY_COUNT,
@@ -158,6 +162,10 @@ import {
   type SyncDocUpdatePayload,
 } from './workspaceModel';
 
+// The prompt (with the Markdown release-notes renderer) loads on demand so it
+// stays out of the first-paint bundle.
+const UpdatePrompt = lazy(() => import('../update/UpdatePrompt'));
+
 /** True inside the Tauri desktop window (the first-launch gate is desktop-only). */
 function isTauriDesktop(): boolean {
   return (
@@ -172,6 +180,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   const navigation = new WorkspaceNavigation(layout);
   const notes = new NotesStore();
   const settings = new SettingsStore();
+  const updateStore = new UpdateStore();
   const trashApi = createTrashApi(commands);
   const detailId = `${shellId}-detail`;
   // N97: reading-column width preference. Resolved once at startup; corrupt
@@ -2255,6 +2264,8 @@ function createWorkspace(shellId: string, publish: () => void) {
   let unlistenVaultChanged: UnlistenFn | null = null;
   let unlistenVaultLive: UnlistenFn | null = null;
   let unlistenVaultConflict: UnlistenFn | null = null;
+  /** Desktop-only GitHub release checker (startup + every 12h by default). */
+  let updateScheduler: UpdateScheduler | null = null;
   let vaultLiveStatus: VaultLiveStatusDto | null = null;
   /** Server address of the signed-in account (whole-vault share fallback). */
   let accountServerUrl = '';
@@ -3628,6 +3639,11 @@ function createWorkspace(shellId: string, publish: () => void) {
     };
     autosave?.setTiming(timing);
   }
+  function handleUpdateVisibility() {
+    if (typeof document === 'undefined') return;
+    updateScheduler?.setActive(document.visibilityState !== 'hidden');
+  }
+
   function mount() {
     window.addEventListener('keydown', handleKeydown);
     window.addEventListener('resize', handleViewportResize);
@@ -3744,6 +3760,19 @@ function createWorkspace(shellId: string, publish: () => void) {
     // N77: the real close guard. `beforeunload` cannot await the in-app dialog,
     // so intercept the Tauri window's close request instead.
     void registerCloseGuard();
+    // Desktop updater: check GitHub on startup when due and re-check once per
+    // interval (default 12h); pauses while the window is hidden.
+    if (isTauriDesktop()) {
+      updateScheduler = createUpdateScheduler({
+        store: updateStore,
+        getSettings: () => ({
+          autoUpdateCheck: settings.autoUpdateCheck,
+          updateIntervalHours: settings.updateIntervalHours,
+        }),
+      });
+      updateScheduler.start();
+      document.addEventListener('visibilitychange', handleUpdateVisibility);
+    }
     void bootstrapVault(null);
     return () => {
       window.removeEventListener('keydown', handleKeydown);
@@ -3754,6 +3783,11 @@ function createWorkspace(shellId: string, publish: () => void) {
       window.removeEventListener('blur', onRealtimeNoteBlur);
       document.removeEventListener('visibilitychange', onRealtimeNoteVisibility);
       window.removeEventListener('znotes:ai-config-changed', onAiConfigChanged);
+      if (updateScheduler) {
+        updateScheduler.stop();
+        updateScheduler = null;
+        document.removeEventListener('visibilitychange', handleUpdateVisibility);
+      }
       unlistenCloseRequested?.();
       unlistenCloseRequested = null;
       unlistenSyncDoc?.();
@@ -4027,6 +4061,9 @@ function createWorkspace(shellId: string, publish: () => void) {
           onDiscardRecoveryDraft={(draft) => void discardRecoveryDraft(draft)}
           onDismissRecovery={dismissRecoveryPrompt}
         />
+        <Suspense fallback={null}>
+          <UpdatePrompt store={updateStore} />
+        </Suspense>
         {initState === 'error' ? (
           <div className="workspace-main" data-tab="error">
             <VaultErrorPage
@@ -4148,6 +4185,8 @@ function createWorkspace(shellId: string, publish: () => void) {
                         dbPath={dbPath}
                         active={activeTab === 'settings'}
                         preferencesRevision={preferencesRevision}
+                        updateStore={updateStore}
+                        desktop={isTauriDesktop()}
                         theme={themePreference}
                         onthemechange={(next) => {
                           themePreference = next;

@@ -921,3 +921,17 @@ describe('AppShell format toolbar slot and created-at row', () => {
     expect(bodyRule).not.toContain('overflow: hidden');
   });
 });
+
+describe('desktop update prompt wiring', () => {
+  it('mounts the shared update prompt and passes the store into the settings page', () => {
+    expect(APP_SHELL_SOURCE).toContain('const updateStore = new UpdateStore();');
+    expect(APP_SHELL_SOURCE).toContain('<UpdatePrompt store={updateStore} />');
+    const settingsBranch = APP_SHELL_SOURCE.split('visitedTabs.settings && (')[1].split('</SettingsPage>')[0];
+    expect(settingsBranch).toContain('updateStore={updateStore}');
+    expect(settingsBranch).toContain('desktop={isTauriDesktop()}');
+    // The scheduler only starts inside a Tauri window; browser builds skip it.
+    const mount = APP_SHELL_SOURCE.split('function mount() {')[1].split('void bootstrapVault(null);')[0];
+    expect(mount).toContain('if (isTauriDesktop()) {');
+    expect(mount).toContain('updateScheduler = createUpdateScheduler({');
+  });
+});

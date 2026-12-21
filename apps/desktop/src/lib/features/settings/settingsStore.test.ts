@@ -52,6 +52,8 @@ describe('settings clamping', () => {
       autosaveDelayMs: 900,
       snapshotIntervalMs: DEFAULT_SNAPSHOT_INTERVAL_MS,
       firstLineIndent: false,
+      autoUpdateCheck: true,
+      updateIntervalHours: 12,
     });
     expect(normalizeSettings({ firstLineIndent: 'yes' })).toEqual(DEFAULT_SETTINGS);
     expect(normalizeSettings({ firstLineIndent: true })).toEqual({
@@ -79,6 +81,8 @@ describe('SettingsStore persistence', () => {
       autosaveDelayMs: 1500,
       snapshotIntervalMs: 12000,
       firstLineIndent: true,
+      autoUpdateCheck: true,
+      updateIntervalHours: 12,
     });
 
     const restarted = new SettingsStore(disk);
@@ -86,6 +90,8 @@ describe('SettingsStore persistence', () => {
       autosaveDelayMs: 1500,
       snapshotIntervalMs: 12000,
       firstLineIndent: true,
+      autoUpdateCheck: true,
+      updateIntervalHours: 12,
     });
   });
 

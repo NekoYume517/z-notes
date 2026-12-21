@@ -7,6 +7,7 @@ import type { AccountInfoDto_Serialize, DeviceDto_Serialize } from '../../ipc/bi
 import { SettingsStore } from '../../stores/settings';
 import SettingsPage from './SettingsPage';
 import type { SettingsApi } from './devicesApi';
+import { UpdateStore, type UpdateApi } from '../update/updateService';
 
 const ACCOUNT: AccountInfoDto_Serialize = {
   signed_in: true,
@@ -122,7 +123,12 @@ function buttonByText(target: HTMLElement, text: string): HTMLButtonElement {
   return found;
 }
 
-function mountPage(api: SettingsApi, store = new SettingsStore(null), onaccountchange?: (signedIn: boolean) => Promise<void>) {
+function mountPage(
+  api: SettingsApi,
+  store = new SettingsStore(null),
+  onaccountchange?: (signedIn: boolean) => Promise<void>,
+  extra: Record<string, unknown> = {},
+) {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const instance = createRoot(target);
@@ -130,6 +136,7 @@ function mountPage(api: SettingsApi, store = new SettingsStore(null), onaccountc
     settings: store, api, onaccountchange,
     browserPollIntervalMs: 5,
     vaultPath: 'D:/Notes', dbPath: 'D:/Notes/.znotes/index.db',
+    ...extra,
   })));
   mounted.push({
     target,
@@ -326,6 +333,64 @@ describe('SettingsPage', () => {
     expect(target.querySelector('[data-testid="storage-type-text"]')?.textContent).toContain('文本');
     expect(target.querySelector('[data-testid="storage-folder-row"]')?.textContent).toContain('默认');
     expect(target.textContent).toContain('0.1.0');
+  });
+
+  it('adds an 更新 tab with the updater section (browser fallback by default)', async () => {
+    const api = fakeApi();
+    const target = mountPage(api);
+    const navButton = Array.from(target.querySelectorAll('nav button')).find(
+      (button) => button.textContent?.trim() === '更新',
+    );
+    expect(navButton).toBeTruthy();
+    flushSync(() => (navButton as HTMLButtonElement).click());
+    await waitFor(() => expect(target.querySelector('[data-testid="update-settings"]')).not.toBeNull());
+    expect(target.textContent).toContain('自动更新仅在 Z-Notes 桌面端可用');
+    expect(target.querySelector('[data-testid="update-check-button"]')).toBeNull();
+  });
+
+  it('shows the desktop updater controls on the 更新 tab when running in Tauri', async () => {
+    const api = fakeApi();
+    const updateApi: UpdateApi = {
+      check: vi.fn(async () => ({
+        current_version: '0.1.0',
+        latest_version: '0.1.0',
+        has_update: false,
+        release_url: 'https://github.com/NekoYume517/z-notes/releases',
+        release_name: '',
+        notes: '',
+        published_at: null,
+        asset: null,
+        checked_at: 1_700_000_000,
+      })),
+      download: vi.fn(),
+      install: vi.fn(),
+      openRelease: vi.fn(),
+      listenProgress: vi.fn(async () => () => {}),
+    };
+    const updateStore = new UpdateStore({ api: updateApi, storage: null, now: () => 1_700_000_000_000 });
+    const target = mountPage(api, new SettingsStore(null), undefined, {
+      updateStore,
+      desktop: true,
+    });
+    const navButton = Array.from(target.querySelectorAll('nav button')).find(
+      (button) => button.textContent?.trim() === '更新',
+    );
+    flushSync(() => (navButton as HTMLButtonElement).click());
+    await waitFor(() => {
+      expect(target.querySelector('[data-testid="update-check-button"]')).not.toBeNull();
+    });
+    expect(target.textContent).toContain('启动与更新');
+    expect(target.textContent).toContain('自动检查更新');
+    expect(target.textContent).toContain('检查间隔');
+    const check = target.querySelector<HTMLButtonElement>('[data-testid="update-check-button"]');
+    expect(check).not.toBeNull();
+    flushSync(() => check!.click());
+    await waitFor(() => expect(updateApi.check).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(target.querySelector('[data-testid="update-latest"]')?.textContent).toContain(
+        '已是最新版本 v0.1.0',
+      );
+    });
   });
 
   it('opens the vault folder through the shared open-external path', async () => {

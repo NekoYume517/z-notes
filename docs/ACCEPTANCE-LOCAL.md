@@ -1107,3 +1107,10 @@ E2E completed
    - PDF：应用切换到深色模式后导出，PDF 为白底深色文字，公式与普通文字都清晰可见（不再出现白字/看不到公式）；矩阵/分数不被截断（常见公式）。
    - Markdown/纯文本：保持 `$...$`/`$$...$$` 源码。
 2. 自动化：`cd apps/desktop && npx vitest run`（294 文件 / 3859 用例）与 `npx tsc --noEmit`；`cd apps/web && npx vitest run`（23 文件 / 189 用例）与 `npm run build`（首屏 113.30 KB gzip）；生成 DOCX 用 Python `zipfile` 检查 `word/document.xml` 含 `<m:oMath>` 且 XML 可解析。
+
+### PDF 公式塌缩（CSP 内联样式）复验（2026-12-21 跟进）
+
+1. 用构建版桌面端（生产 CSP）打开含行内/块级公式（分式、根号、上下标、矩阵）的笔记，深色与浅色主题各导出一次 PDF。
+2. 在 PDF 中确认公式正常排版：分子/分母上下堆叠、分数线与根号横线完整、矩阵行列对齐，不再缩成小点或重叠；普通文字、标题、列表符号（圆点/数字）、表格边框也正常显示。
+3. 独立 HTML 与 Word 导出仍正常：HTML 含内联字体无外部字体引用；Word 公式为可编辑原生公式。
+4. 自动化：`cd apps/desktop && npx vitest run`（25 例导出测试与全量 294 文件 / 3862 用例）与 `npx tsc --noEmit`；`cd apps/web && npx vitest run`（23 文件 / 189 用例）与 `npm run build`（首屏 113.31 KB gzip）。

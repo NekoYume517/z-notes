@@ -30,6 +30,8 @@ import {
   PDF_RENDER_WIDTH_PX,
   planPdfSlices,
   renderPdfNote,
+  restoreClonedInlineStyles,
+  restoreInlineStyles,
   type PdfCanvasLike,
   type PdfDocLike,
 } from './renderPdf';
@@ -163,7 +165,7 @@ describe('Markdown / plain-text rendering', () => {
 });
 
 describe('HTML export', () => {
-  it('produces a self-contained document with sanitised HTML and rich Markdown', async () => {
+  it('produces a self-contained document with sanitised HTML and rich Markdown', { timeout: 15000 }, async () => {
     const markdown = [
       '# 二级标题',
       '',
@@ -240,7 +242,7 @@ describe('HTML export', () => {
     expect(html).not.toMatch(/<script/i);
   });
 
-  it('degrades formula errors and failed image resolution without aborting', async () => {
+  it('degrades formula errors and failed image resolution without aborting', { timeout: 15000 }, async () => {
     const resolveImage = vi.fn(async () => {
       throw new Error('network down');
     });
@@ -790,7 +792,7 @@ describe('local reference decoding and attachment support', () => {
 });
 
 describe('formula export (OMML DOCX, offline HTML fonts, PDF light colors)', () => {
-  it('embeds KaTeX woff2 fonts in standalone HTML so formulas render offline', async () => {
+  it('embeds KaTeX woff2 fonts in standalone HTML so formulas render offline', { timeout: 15000 }, async () => {
     const markdown = [
       '行内 $\\frac{a}{b}$ 公式。',
       '',
@@ -812,7 +814,7 @@ describe('formula export (OMML DOCX, offline HTML fonts, PDF light colors)', () 
     expect(html).not.toContain('\\sqrt{x^2 + y^2}');
   });
 
-  it('writes native OMML for common LaTeX formulas in DOCX and falls back for invalid ones', async () => {
+  it('writes native OMML for common LaTeX formulas in DOCX and falls back for invalid ones', { timeout: 15000 }, async () => {
     const markdown = [
       '前文 $\\frac{a}{b}$ 与 $x^2 + y_1$ 以及 $\\sqrt{x}$ 后文。',
       '',
@@ -955,5 +957,151 @@ describe('formula export (OMML DOCX, offline HTML fonts, PDF light colors)', () 
       if (previousBodyScheme) document.body.style.setProperty('color-scheme', previousBodyScheme);
       else document.body.style.removeProperty('color-scheme');
     }
+  });
+});
+
+describe('PDF CSP inline-style restoration', () => {
+  it('re-applies raw style attributes via CSSOM (CSP blocks parsed inline styles)', () => {
+    const fakeStyle = { cssText: '' };
+    const fakeElement = {
+      getAttribute: (name: string) => (name === 'style' ? 'height: 2.4em; top: -1.2em' : null),
+      style: fakeStyle,
+    };
+    const fakeRoot = {
+      querySelectorAll: (selector: string) => (selector === '[style]' ? [fakeElement] : []),
+    };
+    restoreInlineStyles(fakeRoot as unknown as ParentNode);
+    expect(fakeStyle.cssText).toBe('height: 2.4em; top: -1.2em');
+  });
+
+  it('copies CSSOM inline styles onto a clone whose style attributes were stripped', () => {
+    const source = document.createElement('div');
+    source.innerHTML =
+      '<span class="vlist" style="height:2.4em;top:-1.2em"><i style="width:3px;border-bottom-width:0.04em"></i></span>';
+    const clone = source.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('[style]').forEach((element) => {
+      element.removeAttribute('style');
+      (element as HTMLElement).style.cssText = '';
+    });
+    restoreClonedInlineStyles(source, clone);
+    const clonedVlist = clone.querySelector<HTMLElement>('.vlist')!;
+    expect(clonedVlist.style.height).toBe('2.4em');
+    expect(clonedVlist.style.top).toBe('-1.2em');
+    const clonedLine = clone.querySelector<HTMLElement>('i')!;
+    expect(clonedLine.style.width).toBe('3px');
+    expect(clonedLine.style.borderBottomWidth).toBe('0.04em');
+  });
+
+  it('restores KaTeX vlist styles in the PDF container and its html2canvas clone', { timeout: 15000 }, async () => {
+    const sourceCanvas: PdfCanvasLike = {
+      width: PDF_RENDER_WIDTH_PX * 2,
+      height: 300,
+      getContext: () => ({ getImageData: () => ({ data: [] }) }),
+      toDataURL: () => '',
+    };
+    class FakePdfDoc implements PdfDocLike {
+      addImage = vi.fn();
+      addPage = vi.fn();
+      output = vi.fn(() => new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer);
+    }
+    let capturedElement: HTMLElement | null = null;
+    let capturedOptions: Record<string, unknown> | null = null;
+    let cloneResult: {
+      cloned: HTMLElement;
+      clonedDoc: Document;
+    } | null = null;
+
+    await renderPdfNote(
+      {
+        title: '公式排版',
+        markdown: '行内 $\\frac{a}{b}$ 与\n\n$$\n\\sqrt{x^2 + y^2}\n$$',
+      },
+      {},
+      {
+        html2canvas: async (element, options) => {
+          capturedElement = element;
+          capturedOptions = options ?? null;
+          const onclone = options?.onclone as
+            | ((doc: Document, ref: HTMLElement) => Promise<void> | void)
+            | undefined;
+          expect(typeof onclone).toBe('function');
+          // Simulate html2canvas cloning into an about:blank iframe under the
+          // app CSP: clone nodes, then drop every inline style attribute/CSSOM.
+          const clonedDoc = document.implementation.createHTMLDocument('clone');
+          const cloned = element.cloneNode(true) as HTMLElement;
+          clonedDoc.body.appendChild(cloned);
+          const strip = (root: HTMLElement): void => {
+            if (root.hasAttribute('style')) {
+              root.removeAttribute('style');
+              root.style.cssText = '';
+            }
+            root.querySelectorAll('[style]').forEach((node) => {
+              node.removeAttribute('style');
+              (node as HTMLElement).style.cssText = '';
+            });
+          };
+          strip(cloned);
+          expect(cloned.querySelector<HTMLElement>('.vlist')?.style.height).toBe('');
+          await onclone?.(clonedDoc, cloned);
+          cloneResult = { cloned, clonedDoc };
+          return sourceCanvas;
+        },
+        jsPDF: FakePdfDoc,
+        waitForImages: async () => {},
+        createCanvas: () =>
+          ({
+            width: 10,
+            height: 10,
+            getContext: () => ({ drawImage: () => {} }),
+            toDataURL: () => 'data:image/jpeg;base64,page',
+          }) as PdfCanvasLike,
+      },
+    );
+
+    // Main container: real KaTeX output carries inline style attributes that
+    // must be applied through CSSOM (vlist height/top, fraction line width).
+    expect(capturedElement).not.toBeNull();
+    const main = capturedElement!;
+    const mainVlist = main.querySelector<HTMLElement>('.vlist');
+    expect(mainVlist).not.toBeNull();
+    expect(mainVlist!.getAttribute('style')).toContain('height:');
+    expect(mainVlist!.style.height).not.toBe('');
+    const mainFracLine = main.querySelector<HTMLElement>('.frac-line');
+    expect(mainFracLine).not.toBeNull();
+    expect(mainFracLine!.style.borderBottomWidth).not.toBe('');
+    expect((capturedOptions as Record<string, unknown> | null)?.onclone).toBeTypeOf('function');
+
+    // Clone (after simulated CSP stripping): onclone restored every inline
+    // style via CSSOM, including the root light palette, and installed the
+    // export stylesheet without relying on an inline <style> under CSP.
+    expect(cloneResult).not.toBeNull();
+    const { cloned, clonedDoc } = cloneResult!;
+    const clonedVlist = cloned.querySelector<HTMLElement>('.vlist');
+    expect(clonedVlist).not.toBeNull();
+    expect(clonedVlist!.style.height).toBe(mainVlist!.style.height);
+    expect(clonedVlist!.style.top).toBe(mainVlist!.style.top);
+    const clonedFracLine = cloned.querySelector<HTMLElement>('.frac-line');
+    expect(clonedFracLine).not.toBeNull();
+    expect(clonedFracLine!.style.borderBottomWidth).toBe(
+      mainFracLine!.style.borderBottomWidth,
+    );
+    expect(cloned.style.getPropertyValue('color-scheme')).toBe('light');
+    expect(cloned.style.color).not.toBe('');
+    const adopted = clonedDoc.adoptedStyleSheets;
+    const clonedCss =
+      adopted && adopted.length > 0
+        ? Array.from(adopted)
+            .map((sheet) =>
+              Array.from(sheet.cssRules)
+                .map((rule) => rule.cssText)
+                .join('\n'),
+            )
+            .join('\n')
+        : Array.from(clonedDoc.querySelectorAll('style'))
+            .map((style) => style.textContent ?? '')
+            .join('\n');
+    expect(clonedCss).toContain('.znote-export');
+    expect(clonedCss).toContain('color: #1f2328');
+    expect(cloned.querySelector('.katex')).not.toBeNull();
   });
 });

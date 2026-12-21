@@ -664,6 +664,15 @@ export const commands = {
 	 * protection is enabled; the default no-auth loopback server needs none).
 	 */
 	mcpServerTest: (options?: InvokeOptions) => typedError<McpTestResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_test", undefined, options)),
+	/** Check GitHub for a newer release of the desktop app. */
+	updateCheck: (options?: InvokeOptions) => typedError<UpdateInfoDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("update_check", undefined, options)),
+	/** Download a release asset into `<temp>/znotes-updates/<timestamp>/<name>`. */
+	updateDownload: (url: string, assetName: string, options?: InvokeOptions) => typedError<DownloadedUpdateDto, AppError_Serialize>(__TAURI_INVOKE("update_download", { url, assetName }, options)),
+	/**
+	 * Launch the downloaded installer, or replace the portable executable and
+	 * restart. Returns once the installer/script has been started.
+	 */
+	updateInstall: (path: string, kind: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("update_install", { path, kind }, options)),
 	/**
 	 * Open `path` (or the app-data default vault), initialise it if missing, and
 	 * make it the current vault.
@@ -1614,6 +1623,16 @@ export type DeviceListDto_Deserialize = {
 export type DeviceListDto_Serialize = {
 	/**  Devices, most recently active first (server order). */
 	devices: DeviceDto_Serialize[],
+};
+
+/**  Result of [`update_download`]. */
+export type DownloadedUpdateDto = {
+	/**  Absolute path of the downloaded file. */
+	path: string,
+	/**  Downloaded size in bytes. */
+	size: number | null,
+	/**  Sanitised file name. */
+	name: string,
 };
 
 /**  A crash snapshot of one note. */
@@ -2833,6 +2852,65 @@ export type UntrackedFileDto = {
 	path: string,
 	/**  Size in bytes (saturates at `i32::MAX`, far above any imported file). */
 	size: number,
+};
+
+/**  The release asset selected for this platform. */
+export type UpdateAssetDto = {
+	/**  Original asset file name from the release. */
+	name: string,
+	/**  Direct download URL. */
+	url: string,
+	/**  Asset size in bytes (0 when GitHub did not report one). */
+	size: number | null,
+	/**  `installer`, `portable` or `other`. */
+	kind: string,
+};
+
+/**  Result of [`update_check`]. */
+export type UpdateInfoDto = UpdateInfoDto_Serialize | UpdateInfoDto_Deserialize;
+
+/**  Result of [`update_check`]. */
+export type UpdateInfoDto_Deserialize = {
+	/**  Version of the running build (without a leading `v`). */
+	current_version: string,
+	/**  Latest release version (without a leading `v`). */
+	latest_version: string,
+	/**  True when the latest release is newer than the running build. */
+	has_update: boolean,
+	/**  Release page URL. */
+	release_url: string,
+	/**  Human release title. */
+	release_name: string,
+	/**  Release notes (Markdown body from GitHub). */
+	notes: string,
+	/**  Release publish timestamp (ISO-8601) when GitHub reported one. */
+	published_at?: string | null,
+	/**  Best matching downloadable asset, when the release has one. */
+	asset?: UpdateAssetDto | null,
+	/**  Unix seconds when this check ran. */
+	checked_at: number | null,
+};
+
+/**  Result of [`update_check`]. */
+export type UpdateInfoDto_Serialize = {
+	/**  Version of the running build (without a leading `v`). */
+	current_version: string,
+	/**  Latest release version (without a leading `v`). */
+	latest_version: string,
+	/**  True when the latest release is newer than the running build. */
+	has_update: boolean,
+	/**  Release page URL. */
+	release_url: string,
+	/**  Human release title. */
+	release_name: string,
+	/**  Release notes (Markdown body from GitHub). */
+	notes: string,
+	/**  Release publish timestamp (ISO-8601) when GitHub reported one. */
+	published_at: string | null,
+	/**  Best matching downloadable asset, when the release has one. */
+	asset: UpdateAssetDto | null,
+	/**  Unix seconds when this check ran. */
+	checked_at: number | null,
 };
 
 /**

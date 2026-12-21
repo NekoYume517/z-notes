@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentProps } from 'react';
+import { lazy, Suspense, useEffect, useState, type ComponentProps } from 'react';
 import { readStoredTheme, setTheme, type ThemePreference } from '../../design/theme';
 import type { AppInfoDto_Serialize } from '../../ipc/bindings';
 import { useStore } from '../../stores/externalStore';
@@ -13,12 +13,16 @@ import AiUsageSection from '../ai/AiUsageSection';
 import type { AiApi } from '../ai/aiApi';
 import McpSettingsSection from '../mcp/McpSettingsSection';
 import type { McpApi } from '../mcp/mcpApi';
+import type { UpdateStore } from '../update/updateService';
+
+// The update section (release notes Markdown renderer) loads only when the tab opens.
+const UpdateSettingsSection = lazy(() => import('../update/UpdateSettingsSection'));
 import { settingsApi, describeSettingsError, type SettingsApi } from './devicesApi';
 import { formatBuildTime, formatDurationMs } from './settingsModel';
 import './SettingsPage.css';
 
 interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' | 'api'> {
-  initialSection?: 'appearance' | 'editing' | 'ai' | 'mcp' | 'usage' | 'account' | 'devices' | 'storage' | 'about';
+  initialSection?: 'appearance' | 'editing' | 'ai' | 'mcp' | 'usage' | 'account' | 'devices' | 'storage' | 'update' | 'about';
   settings: SettingsStore;
   api?: SettingsApi;
   vaultPath?: string;
@@ -31,6 +35,10 @@ interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' |
   aiApi?: AiApi;
   /** Injectable MCP channel surface (settings section). */
   mcpApi?: McpApi;
+  /** Shared update state (prompt + settings page). */
+  updateStore?: UpdateStore;
+  /** Override desktop detection for the update section (defaults to Tauri). */
+  desktop?: boolean;
   /** Bumped when synced preferences changed so the AI form reloads. */
   preferencesRevision?: number;
   /** Controlled theme preference (synced across devices by the shell). */
@@ -38,12 +46,12 @@ interface Props extends Omit<ComponentProps<typeof AccountSettings>, 'section' |
   onthemechange?: (theme: ThemePreference) => void;
 }
 
-const tabs = { appearance: '外观', editing: '编辑', ai: 'AI', mcp: 'MCP', usage: '用量', account: '我的', devices: '设备', storage: '存储', about: '关于' };
+const tabs = { appearance: '外观', editing: '编辑', ai: 'AI', mcp: 'MCP', usage: '用量', account: '我的', devices: '设备', storage: '存储', update: '更新', about: '关于' };
 const themes = [['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']] as const;
 
 export default function SettingsPage({ initialSection = 'appearance', settings, api = settingsApi,
-  vaultPath, dbPath, active = true, onclose, aiApi, mcpApi, preferencesRevision, theme: controlledTheme,
-  onthemechange, ...accountProps }: Props) {
+  vaultPath, dbPath, active = true, onclose, aiApi, mcpApi, updateStore, desktop,
+  preferencesRevision, theme: controlledTheme, onthemechange, ...accountProps }: Props) {
   useStore(settings);
   const [section, select] = useState<string>(initialSection);
   const [localTheme, chooseTheme] = useState(readStoredTheme);
@@ -119,6 +127,18 @@ export default function SettingsPage({ initialSection = 'appearance', settings, 
     <AccountSettings {...accountProps} api={api} section={section} />
     <section hidden={section !== 'storage'} aria-label="存储">
       {section === 'storage' && <StorageSettingsSection api={api} vaultPath={vaultPath} dbPath={dbPath} active={active} />}
+    </section>
+    <section hidden={section !== 'update'} aria-label="更新">
+      {section === 'update' && (
+        <Suspense fallback={<p className="update-settings-loading">正在加载更新设置…</p>}>
+          <UpdateSettingsSection
+            settings={settings}
+            store={updateStore}
+            currentVersion={info?.version}
+            desktop={desktop}
+          />
+        </Suspense>
+      )}
     </section>
     <section hidden={section !== 'about'}>
       <h2>关于 Z-Notes</h2>

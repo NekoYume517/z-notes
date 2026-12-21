@@ -27,6 +27,7 @@ pub mod tags;
 pub mod temp_share;
 pub mod trash;
 pub mod tree;
+pub mod update;
 pub mod vault;
 pub mod vault_sync;
 pub mod views;

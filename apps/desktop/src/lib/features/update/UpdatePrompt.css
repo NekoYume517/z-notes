@@ -1,0 +1,216 @@
+/* "发现新版本" update prompt: shares the close-dialog surface tokens. */
+
+.update-prompt-layer {
+  z-index: var(--z-modal);
+}
+
+.update-prompt {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: min(540px, 100%);
+  max-height: min(680px, calc(100vh - 32px));
+  padding: var(--space-4);
+  overflow: hidden;
+}
+
+.update-prompt:focus {
+  outline: none;
+}
+
+.update-prompt-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.update-prompt-close:hover:not(:disabled) {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.update-prompt-close:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.update-prompt-close:focus-visible {
+  outline: var(--focus-ring-width, 2px) solid var(--color-focus-ring, var(--color-accent));
+  outline-offset: 2px;
+}
+
+.update-prompt-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding-right: 32px;
+}
+
+.update-prompt-badge {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.update-prompt-heading {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.update-prompt-title {
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  line-height: var(--line-tight);
+}
+
+.update-prompt-meta {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.update-prompt-asset {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.update-prompt-asset .update-asset-chip {
+  flex: none;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.update-prompt-asset-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-prompt-notes {
+  flex: 1 1 auto;
+  min-height: 60px;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.update-prompt .update-progress {
+  display: grid;
+  gap: 6px;
+}
+
+.update-prompt .update-progress-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--color-surface-muted);
+  border: var(--border-width) solid var(--color-border);
+  overflow: hidden;
+}
+
+.update-prompt .update-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-accent);
+  transition: width 140ms linear;
+}
+
+.update-prompt .update-progress-text {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.update-prompt .update-install-status {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.update-prompt .update-install-status.update-install-done {
+  color: var(--color-success, var(--color-accent));
+}
+
+.update-prompt-error {
+  padding: 8px 10px;
+  border: var(--border-width) solid var(--color-danger);
+  border-radius: 9px;
+  background: var(--color-danger-soft, color-mix(in srgb, var(--color-danger) 10%, transparent));
+  color: var(--color-danger);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.update-prompt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.update-prompt-actions .update-prompt-primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-accent-contrast, var(--on-accent, #fff));
+  font-weight: var(--weight-medium);
+}
+
+.update-prompt-actions .update-prompt-primary:hover:not(:disabled) {
+  border-color: var(--color-accent-hover, var(--color-accent));
+  background: var(--color-accent-hover, var(--color-accent));
+  color: var(--color-accent-contrast, var(--on-accent, #fff));
+  filter: brightness(1.05);
+}
+
+.update-prompt-actions .close-dialog-button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 480px) {
+  .update-prompt-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-prompt .update-progress-fill {
+    transition: none;
+  }
+}
