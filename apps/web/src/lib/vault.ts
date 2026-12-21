@@ -44,6 +44,11 @@ import {
   type VaultSnapshot,
 } from '../../../desktop/src/lib/features/sync/vaultSnapshotModel';
 import { mergeNoteText } from '../../../desktop/src/lib/features/sync/noteMerge';
+import {
+  applyTextPatch,
+  diffTextPatch,
+  parseTextPatch,
+} from '../../../desktop/src/lib/features/sync/textPatch';
 import type {
   ApplyReportDto,
   VaultCountsDto,
@@ -142,13 +147,27 @@ function displayServerUrl(origin: string): string {
 interface SocketJson {
   type?: string;
   version?: number;
+  patches?: unknown;
   snapshot?: unknown;
   note_uid?: string;
   markdown?: string;
+  patch?: unknown;
+  base_updated_at?: string;
   updated_at?: string;
+  req?: number;
   code?: string;
   message?: string;
   [key: string]: unknown;
+}
+
+/** One `note-text` frame this socket sent and is waiting to be acknowledged. */
+interface InFlightNote {
+  /** Client-chosen request id echoed on ack / conflict / error. */
+  req: number;
+  /** Full local body the frame represented (patch or fallback). */
+  markdown: string;
+  /** Server `updated_at` the frame was sent against. */
+  baseUpdatedAt: string;
 }
 
 interface NoteBase {
@@ -195,6 +214,19 @@ export function createVaultSync(host: VaultHost): VaultSync {
   const noteBases = new Map<string, NoteBase>();
   /** uid → a local text frame sent (or merged) and not yet acknowledged. */
   const pendingNotes = new Map<string, PendingNote>();
+  /**
+   * uid → the one `note-text` frame currently on the wire. A newer edit is
+   * coalesced in `pendingNotes` and goes out after the ack/conflict so frames
+   * never pile up against a stale base.
+   */
+  const inFlightNotes = new Map<string, InFlightNote>();
+  /** uid → send the next frame as full Markdown (after `invalid_patch`). */
+  const forceFullNotes = new Set<string>();
+  /** uids for which a lightweight `note-text-get` resync is outstanding. */
+  const stateRequested = new Set<string>();
+  let nextNoteReq = 0;
+  /** Set when the server's snapshot/update frame advertises `patches: true`. */
+  let serverSupportsPatch = false;
 
   function refreshNoteBases(snap: VaultSnapshot): void {
     for (const note of snap.notes) {
@@ -264,17 +296,101 @@ export function createVaultSync(host: VaultHost): VaultSync {
     }
   }
 
-  /** Send one note's local body over the socket, remembering it as pending. */
+  /** Persist one acknowledged body into the local cache (best effort). */
+  function persistAckedNote(uid: string, markdown: string, updatedAt: string): void {
+    if (!host.persistNote) return;
+    const persist = host.persistNote;
+    const knownId = uidToId.get(uid);
+    if (knownId !== undefined) {
+      try {
+        persist(uid, knownId, markdown, updatedAt);
+      } catch {
+        // Best effort.
+      }
+    } else {
+      void resolveIds([uid]).then((ids) => {
+        try {
+          persist(uid, ids[uid] ?? null, markdown, updatedAt);
+        } catch {
+          // Best effort.
+        }
+      });
+    }
+  }
+
+  /**
+   * Send one note's local body over the socket, remembering it as in flight.
+   *
+   * Only one frame per note is on the wire at a time: while one is pending a
+   * newer local body waits in `pendingNotes` and goes out (as a small patch
+   * against the acknowledged body) as soon as the ack/conflict arrives.
+   */
   function transmitNote(uid: string, markdown: string, baseUpdatedAt: string | undefined): boolean {
-    const frame: Record<string, unknown> = { type: 'note-text', note_uid: uid, markdown };
-    if (baseUpdatedAt && baseUpdatedAt !== '') frame.base_updated_at = baseUpdatedAt;
-    return sendFrame(frame);
+    if (inFlightNotes.has(uid)) return true;
+    const base = noteBases.get(uid);
+    const req = ++nextNoteReq;
+    const canPatch =
+      serverSupportsPatch &&
+      !forceFullNotes.has(uid) &&
+      !!base &&
+      base.updatedAt !== '' &&
+      baseUpdatedAt !== undefined &&
+      base.updatedAt === baseUpdatedAt;
+    let frame: Record<string, unknown>;
+    if (canPatch) {
+      const patch = diffTextPatch(base!.markdown, markdown);
+      if (patch) {
+        frame = {
+          type: 'note-text',
+          note_uid: uid,
+          patch,
+          base_updated_at: baseUpdatedAt,
+          req,
+        };
+      } else {
+        // Same body as the base: the server acknowledges without writing.
+        frame = { type: 'note-text', note_uid: uid, markdown, base_updated_at: baseUpdatedAt, req };
+      }
+    } else {
+      frame = { type: 'note-text', note_uid: uid, markdown, req };
+      if (baseUpdatedAt && baseUpdatedAt !== '') frame.base_updated_at = baseUpdatedAt;
+    }
+    forceFullNotes.delete(uid);
+    const sent = sendFrame(frame);
+    if (sent) {
+      inFlightNotes.set(uid, { req, markdown, baseUpdatedAt: baseUpdatedAt ?? '' });
+    }
+    return sent;
+  }
+
+  /** Ask the server for one note's authoritative body (lightweight resync). */
+  function requestNoteState(uid: string): void {
+    if (stateRequested.has(uid)) return;
+    stateRequested.add(uid);
+    sendFrame({ type: 'note-text-get', note_uid: uid });
   }
 
   async function handleRemoteNoteText(message: SocketJson): Promise<void> {
     const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
-    if (!uid || typeof message.markdown !== 'string') return;
-    const remoteMarkdown = message.markdown;
+    if (!uid) return;
+    let remoteMarkdown: string | null = null;
+    if (typeof message.markdown === 'string') {
+      remoteMarkdown = message.markdown;
+    } else if (message.patch !== undefined) {
+      // Compact patch: only apply against the exact server base it names;
+      // otherwise ask for this note's full body rather than guessing.
+      const patch = parseTextPatch(message.patch);
+      const base = noteBases.get(uid);
+      const frameBase = typeof message.base_updated_at === 'string' ? message.base_updated_at : '';
+      if (patch && base && base.updatedAt !== '' && frameBase === base.updatedAt) {
+        remoteMarkdown = applyTextPatch(base.markdown, patch);
+      }
+    }
+    if (remoteMarkdown === null) {
+      requestNoteState(uid);
+      return;
+    }
+    stateRequested.delete(uid);
     const remoteUpdatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
     const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
     const pending = pendingNotes.get(uid);
@@ -293,7 +409,9 @@ export function createVaultSync(host: VaultHost): VaultSync {
       if (snapshot) snapshot = { ...snapshot, version };
       // Both sides edited: always re-send the merged body against the remote
       // stamp so the server converges on the merge (an identical body is
-      // acknowledged without another write).
+      // acknowledged without another write). Any older in-flight frame was
+      // based on a stale base; its late reply is ignored via `req`.
+      inFlightNotes.delete(uid);
       pendingNotes.set(uid, { markdown: merged, mergedFromRemote: true });
       transmitNote(uid, merged, remoteUpdatedAt);
       await announceNoteChange(uid, merged, remoteUpdatedAt, version, 'note-text');
@@ -311,13 +429,38 @@ export function createVaultSync(host: VaultHost): VaultSync {
   async function handleNoteConflict(message: SocketJson): Promise<void> {
     const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
     if (!uid) return;
-    const remoteMarkdown = typeof message.markdown === 'string' ? message.markdown : '';
+    const req = typeof message.req === 'number' ? message.req : undefined;
+    const flight = inFlightNotes.get(uid);
+    // A conflict for an older frame whose reply was already superseded is
+    // stale: the newer base/resend handles convergence.
+    if (req !== undefined && (!flight || flight.req !== req)) return;
+    // The server may send a compact patch from our base body to its current
+    // body instead of the full Markdown.
+    let remoteMarkdown: string | null =
+      typeof message.markdown === 'string' ? message.markdown : null;
+    if (remoteMarkdown === null && message.patch !== undefined) {
+      const patch = parseTextPatch(message.patch);
+      const base = noteBases.get(uid);
+      const frameBase = typeof message.base_updated_at === 'string' ? message.base_updated_at : '';
+      if (patch && base && base.updatedAt !== '' && frameBase === base.updatedAt) {
+        remoteMarkdown = applyTextPatch(base.markdown, patch);
+      }
+    }
+    if (remoteMarkdown === null) {
+      // Cannot decode the conflict body: drop the frame, ask for this note's
+      // full state, and let the pending body merge when it arrives.
+      inFlightNotes.delete(uid);
+      requestNoteState(uid);
+      return;
+    }
+    inFlightNotes.delete(uid);
+    stateRequested.delete(uid);
     const remoteUpdatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
     const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
     const pending = pendingNotes.get(uid);
     const base = noteBases.get(uid);
     const local = snapshotNote(uid);
-    const localMarkdown = pending?.markdown ?? local?.markdown ?? '';
+    const localMarkdown = pending?.markdown ?? flight?.markdown ?? local?.markdown ?? '';
     const localUpdatedAt = local?.updated_at ?? base?.updatedAt ?? '';
     const merged = mergeNoteText(
       base?.markdown ?? null,
@@ -341,40 +484,59 @@ export function createVaultSync(host: VaultHost): VaultSync {
     if (!uid) return;
     const updatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
     const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
+    const req = typeof message.req === 'number' ? message.req : undefined;
+    const flight = inFlightNotes.get(uid);
+    if (req !== undefined && (!flight || flight.req !== req)) {
+      // Stale ack for a frame we already superseded: only keep the version.
+      if (version > (lastVersion ?? 0)) lastVersion = version;
+      return;
+    }
+    inFlightNotes.delete(uid);
+    stateRequested.delete(uid);
     const pending = pendingNotes.get(uid);
-    const markdown = pending?.markdown ?? noteBases.get(uid)?.markdown ?? snapshotNote(uid)?.markdown ?? '';
-    pendingNotes.delete(uid);
+    let markdown: string;
+    if (flight) {
+      markdown = flight.markdown;
+    } else {
+      // Legacy server without `req`: fall back to the pending body.
+      markdown = pending?.markdown ?? noteBases.get(uid)?.markdown ?? snapshotNote(uid)?.markdown ?? '';
+      pendingNotes.delete(uid);
+    }
     noteBases.set(uid, { updatedAt, markdown });
     patchSnapshotNote(uid, markdown, updatedAt);
     if (snapshot) snapshot = { ...snapshot, version };
     lastVersion = version;
     lastSyncedAt = Math.floor(now() / 1000);
-    if (host.persistNote) {
-      const persist = host.persistNote;
-      const knownId = uidToId.get(uid);
-      if (knownId !== undefined) {
-        try {
-          persist(uid, knownId, markdown, updatedAt);
-        } catch {
-          // Best effort.
-        }
-      } else {
-        void resolveIds([uid]).then((ids) => {
-          try {
-            persist(uid, ids[uid] ?? null, markdown, updatedAt);
-          } catch {
-            // Best effort.
-          }
-        });
-      }
+    persistAckedNote(uid, markdown, updatedAt);
+    // Text typed while this frame was in flight goes out now as a small patch
+    // against the acknowledged body.
+    if (pending && pending.markdown !== markdown) {
+      transmitNote(uid, pending.markdown, updatedAt);
+    } else if (pending) {
+      pendingNotes.delete(uid);
     }
     if (phase !== 'connected') setPhase('connected', true);
   }
 
   function handleNoteError(message: SocketJson): void {
     const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
-    if (uid) pendingNotes.delete(uid);
     const code = typeof message.code === 'string' ? message.code : '';
+    if (uid) {
+      const req = typeof message.req === 'number' ? message.req : undefined;
+      const flight = inFlightNotes.get(uid);
+      const current = req === undefined || !flight || flight.req === req;
+      if (current) {
+        inFlightNotes.delete(uid);
+        if (code === 'invalid_patch') {
+          // The server could not apply the patch: resend the body in full.
+          forceFullNotes.add(uid);
+          const pending = pendingNotes.get(uid);
+          if (pending) transmitNote(uid, pending.markdown, noteBases.get(uid)?.updatedAt);
+        } else {
+          pendingNotes.delete(uid);
+        }
+      }
+    }
     if (code === 'not_found' || code === 'too_large') {
       lastError = typeof message.message === 'string' && message.message ? message.message : '笔记同步失败';
     }
@@ -556,6 +718,10 @@ export function createVaultSync(host: VaultHost): VaultSync {
     const before = snapshot ?? emptySnapshot();
     let after = normalizeVaultSnapshot({ ...vaultSnapshotDto(incoming), version: incoming.version });
     const hadBaseline = baselineReady;
+    // A fresh full snapshot supersedes any frame still on the wire; its late
+    // ack/conflict is ignored via `req`, and reconciled edits are resent below.
+    inFlightNotes.clear();
+    stateRequested.clear();
     // A full snapshot can arrive from another device's bulk save while this
     // tab still has an unacknowledged per-note edit: keep both edits by
     // merging the pending local body into the snapshot copy and resending it.
@@ -720,6 +886,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
       case 'snapshot':
       case 'update': {
         if (!message.snapshot || typeof message.snapshot !== 'object') return;
+        if (message.patches === true) serverSupportsPatch = true;
         const incoming = normalizeVaultSnapshot({
           ...(message.snapshot as object),
           version: typeof message.version === 'number' ? message.version : 0,
@@ -749,6 +916,10 @@ export function createVaultSync(host: VaultHost): VaultSync {
         handleConflict(message);
         break;
       case 'note-text':
+        void handleRemoteNoteText(message);
+        break;
+      case 'note-text-state':
+        stateRequested.delete(typeof message.note_uid === 'string' ? message.note_uid : '');
         void handleRemoteNoteText(message);
         break;
       case 'note-conflict':
@@ -881,6 +1052,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
     const factory: SocketFactory =
       host.socketFactory ?? ((url) => new WebSocket(url) as unknown as SocketLike);
     let current: SocketLike;
+    serverSupportsPatch = false;
     try {
       current = factory(socketUrl(session));
     } catch (error) {
@@ -1178,7 +1350,9 @@ export function createVaultSync(host: VaultHost): VaultSync {
       const baseUpdatedAt = base?.updatedAt ?? local?.updated_at;
       pendingNotes.set(uid, { markdown, mergedFromRemote: false });
       patchSnapshotNote(uid, markdown, local?.updated_at ?? baseUpdatedAt ?? '');
-      transmitNote(uid, markdown, baseUpdatedAt);
+      // While a frame is in flight the newest body waits in `pendingNotes`
+      // and goes out as a compact patch after the ack/conflict.
+      if (!inFlightNotes.has(uid)) transmitNote(uid, markdown, baseUpdatedAt);
       return phaseStatus();
     },
 

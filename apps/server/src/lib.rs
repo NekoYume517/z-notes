@@ -48,7 +48,7 @@ pub mod vault;
 pub mod web;
 pub mod ws;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -196,10 +196,60 @@ pub struct NoteTextEvent {
     pub user_id: String,
     pub note_uid: String,
     pub markdown: String,
+    /// Compact patch from `base_updated_at`'s body to `markdown` (UTF-16
+    /// offsets). Sent instead of the full body to connections that announced
+    /// patch support; legacy connections still receive `markdown`.
+    pub patch: Option<znotes_sync::text_patch::TextPatch>,
+    /// Server revision of the body the patch applies to (the previous
+    /// `updated_at`).
+    pub base_updated_at: String,
     pub updated_at: String,
     pub version: i64,
     /// Socket that produced the edit; never receives its own echo.
     pub origin_socket_id: u64,
+}
+
+/// Bounded in-memory cache of recent text bodies keyed by an opaque string
+/// (for example `note\u{1f}<user>\u{1f}<uid>\u{1f}<updated_at>` or
+/// `doc\u{1f}<doc_id>\u{1f}<fingerprint>`).
+///
+/// Used only to answer a stale realtime edit with a compact patch (from the
+/// sender's base to the current body) instead of resending the whole text on a
+/// conflict. Purely an optimization: a miss falls back to the full body.
+#[derive(Default)]
+pub struct TextHistory {
+    order: VecDeque<String>,
+    entries: HashMap<String, String>,
+    bytes: usize,
+}
+
+const TEXT_HISTORY_MAX_ENTRIES: usize = 256;
+const TEXT_HISTORY_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+impl TextHistory {
+    pub fn remember(&mut self, key: String, text: &str) {
+        if text.len() > TEXT_HISTORY_MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.insert(key.clone(), text.to_string()) {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        } else {
+            self.order.push_back(key);
+        }
+        self.bytes += text.len();
+        while self.entries.len() > TEXT_HISTORY_MAX_ENTRIES || self.bytes > TEXT_HISTORY_MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    pub fn recall(&self, key: &str) -> Option<String> {
+        self.entries.get(key).cloned()
+    }
 }
 
 /// Shared server state.
@@ -238,6 +288,9 @@ pub struct AppState {
     /// Traffic / sync counters and system sampler state (shared with the
     /// store so every accepted snapshot write is counted).
     pub metrics: Arc<metrics::Metrics>,
+    /// Recent note/doc bodies for compact conflict replies (see
+    /// [`TextHistory`]).
+    pub text_history: Mutex<TextHistory>,
     /// Transactional mail sender (real SMTP by default; tests inject a
     /// recording sender via [`AppState::with_mailer`]).
     pub mailer: Arc<dyn mail::MailSender>,
@@ -287,6 +340,7 @@ impl AppState {
             presence: Arc::new(presence::PresenceHub::new()),
             device_auth: Arc::new(device_auth::DeviceAuthStore::new()),
             metrics,
+            text_history: Mutex::new(TextHistory::default()),
             mailer: Arc::new(mail::SmtpMailer),
             web_dir: Mutex::new(None),
         }
@@ -302,6 +356,50 @@ impl AppState {
     /// Shared mail sender handle.
     pub fn mailer(&self) -> Arc<dyn mail::MailSender> {
         Arc::clone(&self.mailer)
+    }
+
+    /// Remember one note body at its revision stamp for compact conflict
+    /// patches.
+    pub fn remember_note_body(&self, user_id: &str, note_uid: &str, updated_at: &str, markdown: &str) {
+        if updated_at.is_empty() || markdown.len() > TEXT_HISTORY_MAX_BYTES {
+            return;
+        }
+        let key = format!("note\u{1f}{user_id}\u{1f}{note_uid}\u{1f}{updated_at}");
+        self.text_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remember(key, markdown);
+    }
+
+    /// Recall a note body remembered at `updated_at`.
+    pub fn recall_note_body(&self, user_id: &str, note_uid: &str, updated_at: &str) -> Option<String> {
+        let key = format!("note\u{1f}{user_id}\u{1f}{note_uid}\u{1f}{updated_at}");
+        self.text_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recall(&key)
+    }
+
+    /// Remember a document's current text under its fingerprint.
+    pub fn remember_doc_text(&self, doc_id: &str, text: &str) {
+        let rev = znotes_sync::text_patch::text_fingerprint(text);
+        let key = format!("doc\u{1f}{doc_id}\u{1f}{rev}");
+        self.text_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remember(key, text);
+    }
+
+    /// Recall a document's text by fingerprint.
+    pub fn recall_doc_text(&self, doc_id: &str, rev: &str) -> Option<String> {
+        if rev.is_empty() {
+            return None;
+        }
+        let key = format!("doc\u{1f}{doc_id}\u{1f}{rev}");
+        self.text_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recall(&key)
     }
 
     /// Serve the built browser client from `dir` (see [`AppState::web_dir`]).
@@ -483,6 +581,7 @@ impl AppState {
             }
         };
         if changed {
+            self.remember_doc_text(doc_id, text);
             // Native `/sync` subscribers (the desktop client) get the same
             // incremental bytes they would receive from another desktop, so a
             // browser save reaches the desktop immediately.

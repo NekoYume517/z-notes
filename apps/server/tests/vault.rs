@@ -2042,3 +2042,201 @@ async fn snapshot_preferences_round_trip_merge_and_stay_account_scoped() {
     let (_, after_bad) = get_request(&app, "/api/vault/snapshot", Some(&alice.access)).await;
     assert!(after_bad.get("preferences").is_none());
 }
+
+/// Realtime `note-text` compact patches: a client with a known base sends only
+/// `{from, delete, insert}`, the server applies it to the snapshot body and
+/// fans out a compact patch (never the whole Markdown) to connections that
+/// announced patch support; legacy connections still get the full body.
+#[tokio::test]
+async fn vault_socket_note_text_patch_applies_fans_out_compact_and_resyncs() {
+    use znotes_sync::text_patch::{apply_text_patch, diff_text_patch, text_fingerprint, TextPatch};
+
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+    let note_uid = "n-patch-1";
+    let base_stamp = "2026-01-01T00:00:00.000Z";
+    let long_tail = "长段落内容，用来把正文撑大。".repeat(400);
+    let base = format!("# 标题\n\n旧正文😀\n\n{long_tail}");
+    let next = base.replace("旧正文", "新正文");
+    let (status, put) = json_request(
+        &app,
+        "PUT",
+        "/api/vault/snapshot",
+        json!({
+            "version": 0,
+            "folders": [{ "uid": "f-default", "parent_uid": null, "title": "默认", "sort": 0, "created_at": base_stamp }],
+            "notes": [{ "uid": note_uid, "parent_uid": "f-default", "title": "标题", "note_type": "text",
+                        "sort": 0, "created_at": base_stamp, "updated_at": base_stamp,
+                        "markdown": base }]
+        }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+
+    // A stays a legacy connection (no hello); B announces patch support.
+    let mut a = connect_vault_socket(addr, &account.access).await;
+    assert_eq!(next_json(&mut a).await["type"], "snapshot");
+    let mut b = connect_vault_socket(addr, &account.access).await;
+    assert_eq!(next_json(&mut b).await["type"], "snapshot");
+    b.send(ClientMessage::Text(
+        json!({ "type": "hello", "patch": true }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    // Ping/pong barrier: make sure B's hello was processed before A's frame
+    // fans out across the two connections.
+    b.send(ClientMessage::Text(json!({ "type": "ping" }).to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(next_json(&mut b).await["type"], "pong");
+
+    let patch = diff_text_patch(&base, &next).expect("diff");
+    assert_eq!(patch.insert, "新");
+    let frame = json!({
+        "type": "note-text",
+        "note_uid": note_uid,
+        "patch": patch,
+        "base_updated_at": base_stamp,
+    });
+    let frame_text_len = frame.to_string().len();
+    assert!(
+        frame_text_len * 10 < base.len(),
+        "patch frame ({frame_text_len} B) must be far smaller than the body ({} B)",
+        base.len()
+    );
+    a.send(ClientMessage::Text(frame.to_string().into())).await.unwrap();
+
+    let ack = next_json(&mut a).await;
+    assert_eq!(ack["type"], "note-ack", "{ack}");
+    assert_eq!(ack["note_uid"], note_uid);
+    assert_eq!(ack["version"], 2);
+    let new_stamp = ack["updated_at"].as_str().unwrap().to_string();
+    assert_ne!(new_stamp, base_stamp);
+
+    // B receives the compact patch, not the whole body.
+    let fan = next_json(&mut b).await;
+    assert_eq!(fan["type"], "note-text", "{fan}");
+    assert_eq!(fan["note_uid"], note_uid);
+    assert_eq!(fan["base_updated_at"], base_stamp);
+    assert_eq!(fan["updated_at"], new_stamp);
+    assert_eq!(fan["version"], 2);
+    assert!(fan.get("markdown").is_none(), "patch fan-out must omit full markdown: {fan}");
+    let fan_patch: TextPatch = serde_json::from_value(fan["patch"].clone()).unwrap();
+    assert_eq!(apply_text_patch(&base, &fan_patch).as_deref(), Some(next.as_str()));
+    assert!(fan.to_string().len() * 10 < next.len(), "fan-out frame is compact");
+
+    // Snapshot reflects the patched body.
+    let (_, snapshot) = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await;
+    assert_eq!(snapshot["version"], 2);
+    assert_eq!(snapshot["notes"][0]["markdown"], next);
+    assert_eq!(state.doc_text_as(Some(&account.user_id), "note-1").unwrap(), next);
+
+    // Stale base: conflict carrying the authoritative body, nothing written.
+    a.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "patch": { "from": 0, "delete": 0, "insert": "X" },
+            "base_updated_at": base_stamp,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let conflict = next_json(&mut a).await;
+    assert_eq!(conflict["type"], "note-conflict", "{conflict}");
+    assert_eq!(conflict["markdown"], next);
+    assert_eq!(conflict["updated_at"], new_stamp);
+    assert_eq!(conflict["version"], 2);
+
+    // B (patch-capable) with the stale base gets a compact conflict patch
+    // instead of the whole body.
+    b.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "patch": { "from": 0, "delete": 0, "insert": "X" },
+            "base_updated_at": base_stamp,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let b_conflict = next_json(&mut b).await;
+    assert_eq!(b_conflict["type"], "note-conflict", "{b_conflict}");
+    assert_eq!(b_conflict["updated_at"], new_stamp);
+    assert_eq!(b_conflict["version"], 2);
+    assert_eq!(b_conflict["base_updated_at"], base_stamp);
+    assert!(b_conflict.get("markdown").is_none(), "compact conflict must omit markdown: {b_conflict}");
+    let conflict_patch: TextPatch = serde_json::from_value(b_conflict["patch"].clone()).unwrap();
+    assert_eq!(apply_text_patch(&base, &conflict_patch).as_deref(), Some(next.as_str()));
+
+    // Patch without a base revision / out-of-range / splitting a surrogate
+    // pair: invalid_patch, never applied.
+    let emoji_utf16 = next[..next.find('😀').unwrap()].encode_utf16().count();
+    for bad in [
+        json!({ "type": "note-text", "note_uid": note_uid, "patch": { "from": 0, "delete": 0, "insert": "X" } }),
+        json!({ "type": "note-text", "note_uid": note_uid, "patch": { "from": 99999, "delete": 1, "insert": "X" }, "base_updated_at": new_stamp }),
+        json!({ "type": "note-text", "note_uid": note_uid, "patch": { "from": emoji_utf16 + 1, "delete": 0, "insert": "X" }, "base_updated_at": new_stamp }),
+        json!({ "type": "note-text", "note_uid": note_uid, "patch": "not-an-object", "base_updated_at": new_stamp }),
+    ] {
+        a.send(ClientMessage::Text(bad.to_string().into())).await.unwrap();
+        let reply = next_json(&mut a).await;
+        assert_eq!(reply["type"], "note-error", "{reply}");
+        assert_eq!(reply["code"], "invalid_patch", "{reply}");
+    }
+    let (_, unchanged) = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await;
+    assert_eq!(unchanged["notes"][0]["markdown"], next);
+
+    // Lightweight per-note resync used when a client's base does not match.
+    b.send(ClientMessage::Text(
+        json!({ "type": "note-text-get", "note_uid": note_uid }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let got = next_json(&mut b).await;
+    assert_eq!(got["type"], "note-text-state", "{got}");
+    assert_eq!(got["note_uid"], note_uid);
+    assert_eq!(got["markdown"], next);
+    assert_eq!(got["updated_at"], new_stamp);
+    assert_eq!(got["version"], 2);
+
+    // Legacy full-markdown frames from an old client still save, and the
+    // patch-capable peer B receives them as a compact patch.
+    let next2 = format!("{next}\n\n旧版客户端追加");
+    let legacy_patch = diff_text_patch(&next, &next2).unwrap();
+    let patch_before = legacy_patch.insert.len() + 64;
+    assert!(patch_before < next2.len());
+    a.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "markdown": next2,
+            "base_updated_at": new_stamp,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack2 = next_json(&mut a).await;
+    assert_eq!(ack2["type"], "note-ack", "{ack2}");
+    assert_eq!(ack2["version"], 3);
+    let fan2 = next_json(&mut b).await;
+    assert_eq!(fan2["type"], "note-text", "{fan2}");
+    assert_eq!(fan2["base_updated_at"], new_stamp);
+    assert!(fan2.get("markdown").is_none(), "{fan2}");
+    let fan2_patch: TextPatch = serde_json::from_value(fan2["patch"].clone()).unwrap();
+    assert_eq!(apply_text_patch(&next, &fan2_patch).as_deref(), Some(next2.as_str()));
+    assert_eq!(text_fingerprint(&next2).len(), 16);
+}

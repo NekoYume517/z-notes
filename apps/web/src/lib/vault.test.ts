@@ -12,6 +12,7 @@ import {
   diffVaultSnapshots,
   classifyVaultChanges,
 } from '../../../desktop/src/lib/features/sync/vaultSnapshotModel';
+import { applyTextPatch } from '../../../desktop/src/lib/features/sync/textPatch';
 
 const SESSION: Session = {
   access: 'za1.access',
@@ -491,7 +492,7 @@ describe('vault socket: realtime note-text protocol', () => {
     await invoke('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
     const socket = harness.sockets[0];
     socket.emit('open', {});
-    socket.emitText({ type: 'snapshot', version: 1, snapshot: snapshot(1, [note]) });
+    socket.emitText({ type: 'snapshot', version: 1, patches: true, snapshot: snapshot(1, [note]) });
     await tick();
     return socket;
   }
@@ -505,12 +506,173 @@ describe('vault socket: realtime note-text protocol', () => {
     });
     expect(status.phase).toBe('connected');
     const frame = socket.frames().find((entry) => entry.type === 'note-text');
-    expect(frame).toEqual({
+    // The base body is known, so only the compact splice travels.
+    expect(frame).toMatchObject({
+      type: 'note-text',
+      note_uid: 'n-1',
+      base_updated_at: T0,
+    });
+    expect(frame?.markdown).toBeUndefined();
+    expect(typeof frame?.req).toBe('number');
+    expect(applyTextPatch(NOTE_A.markdown, frame?.patch)).toBe('# 笔记一\n\n本地新正文');
+    await invoke('vault_sync_stop');
+  });
+
+  it('keeps sending full markdown when the server does not advertise patch support', async () => {
+    const harness = setup();
+    await invoke('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
+    const socket = harness.sockets[0];
+    socket.emit('open', {});
+    // An older server: snapshot without `patches: true`.
+    socket.emitText({ type: 'snapshot', version: 1, snapshot: snapshot(1, [NOTE_A]) });
+    await tick();
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: '# 笔记一\n\n本地新正文' });
+    const frame = socket.frames().find((entry) => entry.type === 'note-text');
+    expect(frame).toMatchObject({
       type: 'note-text',
       note_uid: 'n-1',
       markdown: '# 笔记一\n\n本地新正文',
       base_updated_at: T0,
     });
+    expect(frame?.patch).toBeUndefined();
+    await invoke('vault_sync_stop');
+  });
+
+  it('sends a full markdown frame when the base body is unknown', async () => {
+    const harness = setup();
+    const socket = await connectWithBaseline(harness);
+    // A brand-new uid has no base body: no patch can be computed.
+    await invoke('vault_sync_send_note', { noteUid: 'n-new', markdown: '全新正文' });
+    const frame = socket.frames().find((entry) => entry.type === 'note-text');
+    expect(frame).toMatchObject({ type: 'note-text', note_uid: 'n-new', markdown: '全新正文' });
+    expect(frame?.patch).toBeUndefined();
+    await invoke('vault_sync_stop');
+  });
+
+  it('coalesces edits while a frame is in flight and sends a patch after ack', async () => {
+    const harness = setup();
+    const base = { ...NOTE_A, markdown: '第一段\n\n第二段\n\n第三段' };
+    const socket = await connectWithBaseline(harness, base);
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: '第一段改\n\n第二段\n\n第三段' });
+    // Typed again before the first frame is acknowledged: no second frame yet.
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: '第一段改\n\n第二段改\n\n第三段' });
+    const beforeAck = socket.frames().filter((entry) => entry.type === 'note-text');
+    expect(beforeAck).toHaveLength(1);
+    const ackAt = '2026-01-03T00:00:00.000Z';
+    socket.emitText({
+      type: 'note-ack',
+      note_uid: 'n-1',
+      updated_at: ackAt,
+      version: 6,
+      req: beforeAck[0].req,
+    });
+    await tick();
+    const frames = socket.frames().filter((entry) => entry.type === 'note-text');
+    expect(frames).toHaveLength(2);
+    expect(frames[1]).toMatchObject({ note_uid: 'n-1', base_updated_at: ackAt });
+    expect(frames[1].markdown).toBeUndefined();
+    // The second patch is relative to the acknowledged body.
+    expect(applyTextPatch('第一段改\n\n第二段\n\n第三段', frames[1].patch)).toBe(
+      '第一段改\n\n第二段改\n\n第三段',
+    );
+    await invoke('vault_sync_stop');
+  });
+
+  it('applies a remote compact patch when the base matches', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const docUpdates: any[] = [];
+    const stops: UnlistenFn[] = [
+      await listen('vault:changed', (event) => vaultChanges.push(event.payload)),
+      await listen('sync:doc-update', (event) => docUpdates.push(event.payload)),
+    ];
+    const socket = await connectWithBaseline(harness);
+    const nextStamped = '2026-01-03T00:00:00.000Z';
+    socket.emitText({
+      type: 'note-text',
+      note_uid: 'n-1',
+      patch: { from: 9, delete: 0, insert: '远端' },
+      base_updated_at: T0,
+      updated_at: nextStamped,
+      version: 5,
+    });
+    await tick();
+    await tick();
+    await tick();
+    const expected = applyTextPatch(NOTE_A.markdown, { from: 9, delete: 0, insert: '远端' })!;
+    expect(vaultChanges).toEqual([
+      {
+        reason: 'note-text',
+        note_uids: ['n-1'],
+        changed_note_ids: [11],
+        removed_uids: [],
+        version: 5,
+        markdown: expected,
+        updated_at: nextStamped,
+      },
+    ]);
+    expect(docUpdates).toEqual([
+      { doc_id: 'note-11', note_id: 11, markdown: expected, updated_at: nextStamped },
+    ]);
+    await invoke('vault_sync_stop');
+    for (const stop of stops) stop();
+  });
+
+  it('requests the full body when a patch base does not match', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const stop = await listen('vault:changed', (event) => vaultChanges.push(event.payload));
+    const socket = await connectWithBaseline(harness);
+    socket.emitText({
+      type: 'note-text',
+      note_uid: 'n-1',
+      patch: { from: 0, delete: 1, insert: 'X' },
+      base_updated_at: '2026-01-01T00:00:00.000Z', // not our base
+      updated_at: '2026-01-03T00:00:00.000Z',
+      version: 5,
+    });
+    await tick();
+    // Never guess: the patch is dropped and the note's authoritative body asked.
+    expect(vaultChanges).toHaveLength(0);
+    expect(socket.frames()).toContainEqual({ type: 'note-text-get', note_uid: 'n-1' });
+    // The reply is a full-body frame handled like a regular remote edit.
+    socket.emitText({
+      type: 'note-text-state',
+      note_uid: 'n-1',
+      markdown: '权威正文',
+      updated_at: '2026-01-03T00:00:00.000Z',
+      version: 5,
+    });
+    await tick();
+    await tick();
+    expect(vaultChanges.at(-1)).toMatchObject({ markdown: '权威正文', version: 5 });
+    await invoke('vault_sync_stop');
+    stop();
+  });
+
+  it('falls back to a full frame after invalid_patch', async () => {
+    const harness = setup();
+    const socket = await connectWithBaseline(harness);
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: '# 笔记一\n\n本地新正文' });
+    const first = socket.frames().filter((entry) => entry.type === 'note-text')[0];
+    expect(first.patch).toBeDefined();
+    socket.emitText({
+      type: 'note-error',
+      note_uid: 'n-1',
+      code: 'invalid_patch',
+      message: '文本补丁无效',
+      req: first.req,
+    });
+    await tick();
+    const frames = socket.frames().filter((entry) => entry.type === 'note-text');
+    expect(frames).toHaveLength(2);
+    expect(frames[1]).toMatchObject({
+      type: 'note-text',
+      note_uid: 'n-1',
+      markdown: '# 笔记一\n\n本地新正文',
+      base_updated_at: T0,
+    });
+    expect(frames[1].patch).toBeUndefined();
     await invoke('vault_sync_stop');
   });
 
@@ -657,12 +819,13 @@ describe('vault socket: realtime note-text protocol', () => {
       .frames()
       .filter((entry) => entry.type === 'note-text')
       .pop();
-    expect(resend).toEqual({
+    expect(resend).toMatchObject({
       type: 'note-text',
       note_uid: 'n-1',
-      markdown: 'A\nb\nLOCAL\n',
       base_updated_at: remoteAt,
     });
+    expect(resend?.markdown).toBeUndefined();
+    expect(applyTextPatch('A\nb\nc\n', resend?.patch)).toBe('A\nb\nLOCAL\n');
     const merged = vaultChanges[vaultChanges.length - 1];
     expect(merged).toMatchObject({
       reason: 'note-text',
@@ -722,8 +885,47 @@ describe('vault socket: realtime note-text protocol', () => {
     await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: 'second' });
     const frames = socket.frames().filter((entry) => entry.type === 'note-text');
     expect(frames).toHaveLength(2);
-    expect(frames[1]).toMatchObject({ markdown: 'second', base_updated_at: ackAt });
+    expect(frames[1]).toMatchObject({ base_updated_at: ackAt });
+    expect(frames[1].markdown).toBeUndefined();
+    expect(applyTextPatch('first', frames[1].patch)).toBe('second');
     await invoke('vault_sync_stop');
+  });
+
+  it('applies a compact conflict patch and resends the merged body as a patch', async () => {
+    const harness = setup();
+    const base = { ...NOTE_A, markdown: 'one\ntwo\nthree\n' };
+    const vaultChanges: any[] = [];
+    const stop = await listen('vault:changed', (event) => vaultChanges.push(event.payload));
+    const socket = await connectWithBaseline(harness, base);
+
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: 'ONE\ntwo\nthree\n' });
+    const sent = socket.frames().filter((entry) => entry.type === 'note-text')[0];
+    expect(sent.patch).toBeDefined();
+    const conflictAt = '2026-01-04T00:00:00.000Z';
+    const serverMarkdown = 'one\ntwo\nTHREE\n';
+    socket.emitText({
+      type: 'note-conflict',
+      note_uid: 'n-1',
+      patch: { from: 8, delete: 5, insert: 'THREE' },
+      base_updated_at: T0,
+      updated_at: conflictAt,
+      version: 9,
+      req: sent.req,
+    });
+    for (let i = 0; i < 6; i += 1) await tick();
+
+    const resend = socket.frames().filter((entry) => entry.type === 'note-text').pop();
+    expect(resend).toMatchObject({ type: 'note-text', note_uid: 'n-1', base_updated_at: conflictAt });
+    expect(resend?.markdown).toBeUndefined();
+    expect(applyTextPatch(serverMarkdown, resend?.patch)).toBe('ONE\ntwo\nTHREE\n');
+    expect(vaultChanges.at(-1)).toMatchObject({
+      reason: 'note-text',
+      note_uids: ['n-1'],
+      version: 9,
+      markdown: 'ONE\ntwo\nTHREE\n',
+    });
+    await invoke('vault_sync_stop');
+    stop();
   });
 
   it('drops the pending edit on note-error without throwing', async () => {

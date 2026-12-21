@@ -203,7 +203,7 @@ describe('share sync presence transport', () => {
       { anchor: new Uint8Array([0, 0, 0, 3]), head: new Uint8Array([0, 0, 0, 8]) },
       '第一段',
     );
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 120));
     const frames = socket.frames().filter((frame) => frame.type === 'presence');
     expect(frames[frames.length - 1].cursor).toEqual({ anchor: 3, head: 8 });
     expect(frames[frames.length - 1].section).toBe('第一段');

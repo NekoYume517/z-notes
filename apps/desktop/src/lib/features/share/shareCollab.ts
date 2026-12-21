@@ -299,7 +299,7 @@ export function parseSharePeer(raw: unknown, nowMs: number): SharePeer | null {
     displayName: wireString(record.name ?? record.display_name, 64) || `访客 ${clientId}`,
     color: wireString(record.color, 32),
     cursor: wireCursor(record.cursor),
-    section: wireString(record.section, 120),
+    section: wireString(record.section, 64),
     atMs: Number.isFinite(atMs) && atMs > 0 ? atMs : nowMs,
   };
   if (device) peer.device = device;

@@ -526,9 +526,10 @@ pub async fn rollback_note(
 
     let now_iso = crate::vault::iso_now();
     let now_secs = now_unix();
-    let (markdown, updated_at, title) = {
+    let (old_markdown, old_updated_at, markdown, updated_at, title) = {
         let note = &mut snapshot.notes[index];
         let old_markdown = note.markdown.clone();
+        let old_updated_at = note.updated_at.clone();
         let old_attr = note.attribution.clone();
         note.markdown = version.markdown.clone();
         note.updated_at = next_stamp(&note.updated_at);
@@ -541,6 +542,8 @@ pub async fn rollback_note(
             &now_iso,
         );
         (
+            old_markdown,
+            old_updated_at,
             note.markdown.clone(),
             note.updated_at.clone(),
             note.title.clone(),
@@ -564,6 +567,8 @@ pub async fn rollback_note(
     ) {
         return ApiError::from(error).into_response();
     }
+    state.remember_note_body(user_id, &note_uid, &old_updated_at, &old_markdown);
+    state.remember_note_body(user_id, &note_uid, &updated_at, &markdown);
     // Broadcast to every open vault socket of the account. Socket ids start
     // at 0, so `u64::MAX` (never assigned to a real socket) marks "no
     // originating socket": every connection, including the caller's, receives
@@ -572,6 +577,8 @@ pub async fn rollback_note(
     let _ = state.note_events.send(NoteTextEvent {
         user_id: user_id.to_string(),
         note_uid: note_uid.clone(),
+        patch: znotes_sync::text_patch::diff_text_patch(&old_markdown, &markdown),
+        base_updated_at: old_updated_at,
         markdown: markdown.clone(),
         updated_at: updated_at.clone(),
         version: version_no,

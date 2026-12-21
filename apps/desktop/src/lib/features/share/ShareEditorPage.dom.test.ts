@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CollabRoomConfig } from '../collab/collabSession';
 import { createPresenceSession } from '../collab/presenceClient';
 import ShareEditorPage from './ShareEditorPage';
+import { applyTextPatch, diffTextPatch, textFingerprint } from '../sync/textPatch';
 
 /** Probe standing in for the lazy editor chunk (keeps the test light). */
 const editorProbe = vi.hoisted(() => ({
@@ -12,6 +13,7 @@ const editorProbe = vi.hoisted(() => ({
   applied: [] as string[],
   resolvers: [] as Array<((href: string | null | undefined) => string | null) | undefined>,
   renders: 0,
+  localChange: null as ((markdown: string) => void) | null,
 }));
 
 vi.mock('./ShareEditorSurface', () => {
@@ -28,6 +30,7 @@ vi.mock('./ShareEditorSurface', () => {
     editorProbe.renders += 1;
     editorProbe.rooms.push(props.presenceRoom ?? null);
     editorProbe.resolvers.push(props.resolveAssetUrl);
+    editorProbe.localChange = props.onLocalChange;
     useImperativeHandle(ref, () => ({
       applyRemoteMarkdown: (markdown: string) => {
         editorProbe.applied.push(markdown);
@@ -89,6 +92,7 @@ afterEach(() => {
   editorProbe.applied = [];
   editorProbe.resolvers = [];
   editorProbe.renders = 0;
+  editorProbe.localChange = null;
   document.body.innerHTML = '';
 });
 
@@ -272,7 +276,7 @@ describe('ShareEditorPage presence over the share socket', () => {
     const before = socket.frames().filter((frame) => frame.type === 'presence').length;
     // Presence sends are coalesced (50 ms gap), so wait past the window.
     session.sendSelection({ anchor: new Uint8Array([0, 0, 0, 1]), head: new Uint8Array([0, 0, 0, 4]) }, '第二段');
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     await flush();
     const after = socket.frames().filter((frame) => frame.type === 'presence');
     expect(after.length).toBeGreaterThan(before);
@@ -359,7 +363,7 @@ describe('ShareEditorPage presence over the share socket', () => {
       { anchor: new Uint8Array([0, 0, 0, 2]), head: new Uint8Array([0, 0, 0, 2]) },
       '开头',
     );
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     await flush();
     const after = socket.frames().filter((frame) => frame.type === 'presence');
     expect(after[after.length - 1].cursor).toEqual({ anchor: 2, head: 2 });
@@ -444,5 +448,187 @@ describe('ShareEditorPage presence over the share socket', () => {
     socket.serverSend({ type: 'presence', client_id: 5, name: 'x' });
     await flush();
     expect(container!.querySelector('.share-editor-status')).toBeNull();
+  });
+});
+
+describe('ShareEditorPage text sync patches', () => {
+  async function openShare(shared: Record<string, unknown> = baseShare) {
+    mountPage(shared);
+    await flush();
+    const socket = FakeSocket.instances[0];
+    socket.serverOpen();
+    await flush();
+    const text = String(shared.text ?? '');
+    socket.serverSend({
+      type: 'snapshot',
+      doc_id: shared.doc_id,
+      text,
+      rev: textFingerprint(text),
+      permission: shared.permission ?? 'write',
+    });
+    await flush();
+    return socket;
+  }
+
+  const waitSend = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    await flush();
+  };
+
+  /** Let the coalesced remote-apply animation frame run, then flush React. */
+  const waitFrame = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+  };
+
+  it('announces patch support and sends a compact patch after the debounce', async () => {
+    const socket = await openShare();
+    expect(socket.frames()[0]).toEqual({ type: 'hello', patch: true });
+    editorProbe.localChange!('# 共享笔记\n\n正文改了');
+    await waitSend();
+    const updates = socket.frames().filter((frame) => frame.type === 'update');
+    expect(updates).toHaveLength(1);
+    const update = updates[0];
+    expect(update.base_rev).toBe(textFingerprint(baseShare.text));
+    expect(typeof update.req).toBe('number');
+    expect(update.text).toBeUndefined();
+    expect(applyTextPatch(baseShare.text, update.patch)).toBe('# 共享笔记\n\n正文改了');
+  });
+
+  it('keeps one frame in flight and sends the next edit as a patch after ack', async () => {
+    const socket = await openShare();
+    editorProbe.localChange!('# 共享笔记\n\n正文A');
+    await waitSend();
+    const first = socket.frames().filter((frame) => frame.type === 'update');
+    expect(first).toHaveLength(1);
+    // Typed again before the ack: coalesced, no second frame on the wire.
+    editorProbe.localChange!('# 共享笔记\n\n正文AB');
+    await waitSend();
+    expect(socket.frames().filter((frame) => frame.type === 'update')).toHaveLength(1);
+    socket.serverSend({
+      type: 'ack',
+      doc_id: 'note-7',
+      rev: textFingerprint('# 共享笔记\n\n正文A'),
+      req: first[0].req,
+    });
+    await flush();
+    const updates = socket.frames().filter((frame) => frame.type === 'update');
+    expect(updates).toHaveLength(2);
+    expect(updates[1].base_rev).toBe(textFingerprint('# 共享笔记\n\n正文A'));
+    expect(updates[1].text).toBeUndefined();
+    expect(applyTextPatch('# 共享笔记\n\n正文A', updates[1].patch)).toBe('# 共享笔记\n\n正文AB');
+  });
+
+  it('applies a remote compact patch, ignores stale bases and resyncs with a snapshot', async () => {
+    const socket = await openShare();
+    const remote = '# 共享笔记\n\n远端修改';
+    socket.serverSend({
+      type: 'update',
+      doc_id: 'note-7',
+      patch: diffTextPatch(baseShare.text, remote),
+      base_rev: textFingerprint(baseShare.text),
+      rev: textFingerprint(remote),
+    });
+    await waitFrame();
+    expect(editorProbe.applied.at(-1)).toBe(remote);
+
+    // A patch against an unknown base is never applied; ask for a snapshot.
+    socket.serverSend({
+      type: 'update',
+      doc_id: 'note-7',
+      patch: { from: 0, delete: 1, insert: 'X' },
+      base_rev: 'deadbeefdeadbeef',
+      rev: 'cafebabecafebabe',
+    });
+    await waitFrame();
+    expect(editorProbe.applied.at(-1)).toBe(remote);
+    expect(socket.frames()).toContainEqual({ type: 'resync' });
+    const resynced = '# 共享笔记\n\n重同步正文';
+    socket.serverSend({
+      type: 'snapshot',
+      doc_id: 'note-7',
+      text: resynced,
+      rev: textFingerprint(resynced),
+      permission: 'write',
+    });
+    await waitFrame();
+    expect(editorProbe.applied.at(-1)).toBe(resynced);
+  });
+
+  it('rebases on a compact conflict patch computed from the in-flight base', async () => {
+    const socket = await openShare();
+    editorProbe.localChange!('# 共享笔记\n\n本地改');
+    await waitSend();
+    const first = socket.frames().filter((frame) => frame.type === 'update')[0];
+    const serverText = '# 共享笔记\n\n服务器正文';
+    socket.serverSend({
+      type: 'conflict',
+      doc_id: 'note-7',
+      patch: diffTextPatch(baseShare.text, serverText),
+      base_rev: textFingerprint(baseShare.text),
+      rev: textFingerprint(serverText),
+      req: first.req,
+    });
+    await waitFrame();
+    expect(editorProbe.applied.at(-1)).toBe(serverText);
+  });
+
+  it('falls back to full-text updates against an older server without rev', async () => {
+    mountPage(baseShare);
+    await flush();
+    const socket = FakeSocket.instances[0];
+    socket.serverOpen();
+    await flush();
+    // Old server snapshot: full text but no revision fingerprint.
+    socket.serverSend({
+      type: 'snapshot',
+      doc_id: 'note-7',
+      text: baseShare.text,
+      permission: 'write',
+    });
+    await flush();
+    editorProbe.localChange!('# 共享笔记\n\n旧服务端改');
+    await waitSend();
+    const updates = socket.frames().filter((frame) => frame.type === 'update');
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ type: 'update', text: '# 共享笔记\n\n旧服务端改' });
+    expect(updates[0].patch).toBeUndefined();
+  });
+
+  it('keeps a read-only guest observing patches without sending updates', async () => {
+    const socket = await openShare({
+      ...baseShare,
+      permission: 'read',
+      can_write: false,
+    });
+    expect(socket.frames()[0]).toEqual({ type: 'hello', patch: true });
+    const remote = '# 共享笔记\n\n只读端看到的新正文';
+    socket.serverSend({
+      type: 'update',
+      doc_id: 'note-7',
+      patch: diffTextPatch(baseShare.text, remote),
+      base_rev: textFingerprint(baseShare.text),
+      rev: textFingerprint(remote),
+    });
+    await waitFrame();
+    expect(editorProbe.applied.at(-1)).toBe(remote);
+    expect(socket.frames().filter((frame) => frame.type === 'update')).toHaveLength(0);
+  });
+
+  it('rebases on a conflict frame that matches the in-flight request', async () => {
+    const socket = await openShare();
+    editorProbe.localChange!('# 共享笔记\n\n本地改');
+    await waitSend();
+    const first = socket.frames().filter((frame) => frame.type === 'update')[0];
+    const serverText = '# 共享笔记\n\n服务器正文';
+    socket.serverSend({
+      type: 'conflict',
+      doc_id: 'note-7',
+      text: serverText,
+      rev: textFingerprint(serverText),
+      req: first.req,
+    });
+    await waitFrame();
+    expect(editorProbe.applied.at(-1)).toBe(serverText);
   });
 });

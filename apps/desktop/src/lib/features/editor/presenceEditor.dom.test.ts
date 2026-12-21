@@ -171,12 +171,12 @@ describe('editor lightweight presence room', () => {
   it('sends the local selection and typing as presence frames with wire-int cursors', async () => {
     const h = mountPresenceEditor();
     flushSync(() => h.instance.selectRange?.(1, 6));
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     const selected = presenceFrames(h.sent).at(-1)!;
     expect(selected.cursor).toEqual({ anchor: 1, head: 6 });
     expect(typeof selected.section).toBe('string');
 
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     h.instance.insertPlainText?.('X');
     // Typing delays the caret announcement until the text has had time to
     // reach peers (220ms trailing window).
@@ -220,7 +220,7 @@ describe('editor lightweight presence room', () => {
     await new Promise((resolve) => setTimeout(resolve, 80));
     const before = presenceFrames(h.sent).length;
     flushSync(() => h.instance.selectRange?.(3, 7));
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     const frames = presenceFrames(h.sent);
     expect(frames.length).toBeGreaterThan(before);
     expect(frames.at(-1)!.cursor).toEqual({ anchor: 3, head: 7 });
@@ -303,7 +303,7 @@ describe('editor lightweight presence room', () => {
     selection.removeAllRanges();
     selection.addRange(range);
     document.dispatchEvent(new Event('selectionchange'));
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     expect(presenceFrames(h.sent).at(-1)!.cursor).toEqual({ anchor: 3, head: 8 });
 
     // A collapsed click/selection broadcasts a collapsed reading cursor.
@@ -313,14 +313,14 @@ describe('editor lightweight presence room', () => {
     selection.removeAllRanges();
     selection.addRange(collapsed);
     document.dispatchEvent(new Event('selectionchange'));
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     expect(presenceFrames(h.sent).at(-1)!.cursor).toEqual({ anchor: 5, head: 5 });
 
     // Leaving removes the listeners: further selection changes send nothing.
     const before = presenceFrames(h.sent).length;
     h.destroy();
     document.dispatchEvent(new Event('selectionchange'));
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     expect(presenceFrames(h.sent).length).toBe(before);
   });
 
@@ -485,15 +485,15 @@ describe('editor lightweight presence room', () => {
     expect(h.instance.remoteCursorPos?.(21)).toBe(4);
     // The local caret sits at the end of the first line too (position 12).
     flushSync(() => h.instance.selectRange?.(12, 12));
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     const before = presenceFrames(h.sent).length;
 
     // A new line is folded in at the top: the peer's caret follows its text.
     flushSync(() => {
       h.instance.applyRemoteDocument?.(paragraphs('第零行', 'hello world', '第二行'));
     });
-    await new Promise((resolve) => setTimeout(resolve, 70));
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 130));
+    await new Promise((resolve) => setTimeout(resolve, 130));
     expect(h.target.querySelector('.ProseMirror')?.textContent).toContain('第零行');
     expect(h.instance.remoteCursorPos?.(21)).toBe(9);
     // The local caret was carried across and re-announced as presence.

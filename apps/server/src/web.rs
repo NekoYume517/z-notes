@@ -2042,6 +2042,36 @@ fn account_name(state: &AppState, user_id: &str) -> String {
         .unwrap_or_else(|| user_id.to_string())
 }
 
+/// Build a share-socket `conflict` reply. A patch-capable client whose base
+/// text fingerprint is still cached receives a compact patch from its base to
+/// the authoritative body; otherwise the frame carries the full `text`.
+fn share_conflict_frame(
+    state: &AppState,
+    doc_id: &str,
+    current: &str,
+    base_rev: &str,
+    req: Option<Value>,
+    supports_patch: bool,
+) -> Value {
+    let rev = znotes_sync::text_patch::text_fingerprint(current);
+    let mut frame = json!({ "type": "conflict", "doc_id": doc_id, "rev": rev });
+    if supports_patch && !base_rev.is_empty() {
+        if let Some(base_text) = state.recall_doc_text(doc_id, base_rev) {
+            if let Some(patch) = znotes_sync::text_patch::diff_text_patch(&base_text, current) {
+                frame["patch"] = json!(patch);
+                frame["base_rev"] = json!(base_rev);
+            }
+        }
+    }
+    if frame.get("patch").is_none() {
+        frame["text"] = json!(current);
+    }
+    if let Some(req) = req {
+        frame["req"] = req;
+    }
+    frame
+}
+
 async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketScope) {
     let (presence_room, presence_note_uid) = presence_target(&state, &scope);
     // Account sockets always present under the account email; the verified
@@ -2078,11 +2108,17 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
         "type": "snapshot",
         "doc_id": scope.doc_id,
         "text": last,
+        "rev": znotes_sync::text_patch::text_fingerprint(&last),
         "permission": scope.permission,
     });
+    state.remember_doc_text(&scope.doc_id, &last);
     if !scope.presence_only && socket.send(socket_json(snapshot)).await.is_err() {
         return;
     }
+    // A client that sends `{"type":"hello","patch":true}` receives compact
+    // patch `update` frames and patch-based acks; legacy connections keep
+    // getting full-text frames.
+    let mut supports_patch = false;
     let mut policy_check = tokio::time::interval(Duration::from_millis(250));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2096,6 +2132,32 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                             continue;
                         };
                         match value.get("type").and_then(Value::as_str) {
+                            Some("hello") => {
+                                supports_patch = value
+                                    .get("patch")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            }
+                            Some("resync") => {
+                                // A patch-capable client whose local base did
+                                // not match an update asks for the full body
+                                // again (no-op for presence-only sockets).
+                                if !scope.presence_only {
+                                    if let Ok(text) = state.doc_text_as(scope.owner.as_deref(), &scope.doc_id) {
+                                        let rev = znotes_sync::text_patch::text_fingerprint(&text);
+                                        last = text.clone();
+                                        let _ = socket
+                                            .send(socket_json(json!({
+                                                "type": "snapshot",
+                                                "doc_id": scope.doc_id,
+                                                "text": text,
+                                                "rev": rev,
+                                                "permission": scope.permission,
+                                            })))
+                                            .await;
+                                    }
+                                }
+                            }
                             Some("update") => {
                                 if scope.presence_only {
                                     continue;
@@ -2116,22 +2178,95 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                                     }))).await;
                                     continue;
                                 }
-                                let text = value.get("text").and_then(Value::as_str).unwrap_or("");
-                                if text.len() > state.max_message_bytes {
+                                let req = value.get("req").cloned();
+                                // Resolve the new body: legacy full `text`, or
+                                // a compact patch against the current server
+                                // text named by `base_rev`.
+                                let new_text = if let Some(text) = value.get("text").and_then(Value::as_str) {
+                                    Some(text.to_string())
+                                } else if let Some(patch_raw) = value.get("patch") {
+                                    let current = state
+                                        .doc_text_as(scope.owner.as_deref(), &scope.doc_id)
+                                        .unwrap_or_else(|_| last.clone());
+                                    let base_rev = value
+                                        .get("base_rev")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let parsed = serde_json::from_value::<
+                                        znotes_sync::text_patch::TextPatch,
+                                    >(patch_raw.clone())
+                                    .ok();
+                                    if base_rev.is_empty()
+                                        || base_rev
+                                            != znotes_sync::text_patch::text_fingerprint(&current)
+                                    {
+                                        // Stale base: hand back the authoritative
+                                        // body (or a compact patch from the cached
+                                        // base) so the client can rebase and resend.
+                                        let frame = share_conflict_frame(
+                                            &state,
+                                            &scope.doc_id,
+                                            &current,
+                                            base_rev,
+                                            req,
+                                            supports_patch,
+                                        );
+                                        let _ = socket.send(socket_json(frame)).await;
+                                        continue;
+                                    }
+                                    match parsed.and_then(|patch| {
+                                        znotes_sync::text_patch::apply_text_patch(&current, &patch)
+                                    }) {
+                                        Some(text) => Some(text),
+                                        None => {
+                                            let frame = share_conflict_frame(
+                                                &state,
+                                                &scope.doc_id,
+                                                &current,
+                                                base_rev,
+                                                req,
+                                                supports_patch,
+                                            );
+                                            let _ = socket.send(socket_json(frame)).await;
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let Some(new_text) = new_text else {
+                                    continue;
+                                };
+                                if new_text.len() > state.max_message_bytes {
                                     let _ = socket.send(socket_json(json!({
                                         "type": "error",
                                         "code": "too_large",
                                     }))).await;
                                     continue;
                                 }
-                                match state.set_doc_text_as(scope.owner.as_deref(), &scope.doc_id, text) {
+                                match state.set_doc_text_as(scope.owner.as_deref(), &scope.doc_id, &new_text) {
                                     Ok(_) => {
-                                        last = text.to_string();
-                                        let _ = socket.send(socket_json(json!({
-                                            "type": "ack",
-                                            "doc_id": scope.doc_id,
-                                            "text": last,
-                                        }))).await;
+                                        last = new_text;
+                                        state.remember_doc_text(&scope.doc_id, &last);
+                                        let rev = znotes_sync::text_patch::text_fingerprint(&last);
+                                        let mut frame = if supports_patch {
+                                            json!({
+                                                "type": "ack",
+                                                "doc_id": scope.doc_id,
+                                                "rev": rev,
+                                            })
+                                        } else {
+                                            json!({
+                                                "type": "ack",
+                                                "doc_id": scope.doc_id,
+                                                "text": last,
+                                                "rev": rev,
+                                            })
+                                        };
+                                        if let Some(req) = req {
+                                            frame["req"] = req;
+                                        }
+                                        let _ = socket.send(socket_json(frame)).await;
                                     }
                                     Err(error) => {
                                         let _ = socket.send(socket_json(json!({
@@ -2226,12 +2361,33 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                         }
                         if let Ok(text) = state.doc_text_as(None, &scope.doc_id) {
                             if text != last {
-                                last = text.clone();
-                                let _ = socket.send(socket_json(json!({
-                                    "type": "update",
-                                    "doc_id": scope.doc_id,
-                                    "text": text,
-                                }))).await;
+                                let rev = znotes_sync::text_patch::text_fingerprint(&text);
+                                let frame = if supports_patch {
+                                    match znotes_sync::text_patch::diff_text_patch(&last, &text) {
+                                        Some(patch) => json!({
+                                            "type": "update",
+                                            "doc_id": scope.doc_id,
+                                            "patch": patch,
+                                            "base_rev": znotes_sync::text_patch::text_fingerprint(&last),
+                                            "rev": rev,
+                                        }),
+                                        None => json!({
+                                            "type": "update",
+                                            "doc_id": scope.doc_id,
+                                            "text": text,
+                                            "rev": rev,
+                                        }),
+                                    }
+                                } else {
+                                    json!({
+                                        "type": "update",
+                                        "doc_id": scope.doc_id,
+                                        "text": text,
+                                        "rev": rev,
+                                    })
+                                };
+                                last = text;
+                                let _ = socket.send(socket_json(frame)).await;
                             }
                         }
                     }

@@ -79,7 +79,7 @@ export const CURSOR_COLORS: readonly string[] = [
 /** Maximum accepted display name length (mirrors Rust). */
 export const MAX_DISPLAY_NAME = 64;
 /** Maximum accepted section label length. */
-export const MAX_SECTION_LABEL = 120;
+export const MAX_SECTION_LABEL = 64;
 /** Maximum accepted device label length. */
 export const MAX_DEVICE_LABEL = 80;
 /** Maximum accepted comment body length. */

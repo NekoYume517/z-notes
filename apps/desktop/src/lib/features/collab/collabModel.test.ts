@@ -78,7 +78,7 @@ describe('presence helpers', () => {
       5_000,
     );
     expect(normalized.displayName).toHaveLength(64);
-    expect(normalized.section).toHaveLength(120);
+    expect(normalized.section).toHaveLength(64);
     expect(normalized.color).toBe(serverColor);
     expect(normalized.atMs).toBe(5_000);
   });

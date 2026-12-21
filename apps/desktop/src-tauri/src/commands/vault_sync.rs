@@ -45,6 +45,7 @@ use znotes_core::seed::{TUTORIAL_BODY, TUTORIAL_TITLE, WELCOME_BODY, WELCOME_TIT
 use znotes_core::tags::{self, TagRegistry, TAGS_ATTRIBUTE, INLINE_TAGS_ATTRIBUTE};
 use znotes_core::transport::ServerEndpoint;
 use znotes_core::write_atomic;
+use znotes_sync::text_patch::{apply_text_patch, diff_text_patch, TextPatch};
 
 use super::devices::{
     self, endpoint_of, http_error, http_request, network_failure, parse_json, ready_account_for,
@@ -2495,15 +2496,36 @@ fn queue_note_edit(rt: &mut VaultLiveRuntime, note_uid: &str, markdown: &str) {
     live_wake().notify_one();
 }
 
-/// Build the `note-text` frame; `base_updated_at` is omitted when the note has
-/// no known server revision yet (the server then accepts the body as-is).
-fn note_text_payload(note_uid: &str, markdown: &str, base_updated_at: Option<&str>) -> serde_json::Value {
+/// Build the `note-text` frame.
+///
+/// When both the server revision (`base_updated_at`) and the body that
+/// revision holds (`base_markdown`) are known, the frame carries only a compact
+/// single-replacement `patch` instead of the whole note. `base_updated_at` and
+/// the full `markdown` remain the fallback whenever the base is unknown or the
+/// two texts are identical.
+fn note_text_payload(
+    note_uid: &str,
+    markdown: &str,
+    base_updated_at: Option<&str>,
+    base_markdown: Option<&str>,
+) -> serde_json::Value {
+    let base = base_updated_at.filter(|base| !base.is_empty());
+    if let (Some(base), Some(base_text)) = (base, base_markdown) {
+        if let Some(patch) = diff_text_patch(base_text, markdown) {
+            return serde_json::json!({
+                "type": "note-text",
+                "note_uid": note_uid,
+                "patch": patch,
+                "base_updated_at": base,
+            });
+        }
+    }
     let mut payload = serde_json::json!({
         "type": "note-text",
         "note_uid": note_uid,
         "markdown": markdown,
     });
-    if let Some(base) = base_updated_at.filter(|base| !base.is_empty()) {
+    if let Some(base) = base {
         payload["base_updated_at"] = serde_json::Value::String(base.to_string());
     }
     payload
@@ -2982,6 +3004,10 @@ fn live_session(
             return true;
         }
     };
+    // Announce that this connection understands compact `note-text` patches.
+    // An older server simply ignores the unknown frame and keeps sending full
+    // Markdown (which this client still handles).
+    let _ = ws_send_json(rt, &mut stream, &serde_json::json!({ "type": "hello", "patch": true }));
     set_live_phase(Some(app), "connected", true, None);
 
     // Outstanding save: (fingerprint of the pushed snapshot, time pushed).
@@ -3012,6 +3038,11 @@ fn live_session(
     let mut in_flight_note: Option<(String, String)> = None;
     // The server revision the in-flight frame was sent against (`base_updated_at`).
     let mut in_flight_base: Option<String> = None;
+    // Note whose next frame must carry the full body (after `invalid_patch`).
+    let mut force_full_note: Option<String> = None;
+    // True once the server's snapshot/update frame advertised patch support
+    // (`"patches": true`); older servers keep receiving full Markdown frames.
+    let mut server_supports_patch = false;
     let mut last_reconcile = Instant::now();
     // The first snapshot/update frame fills the revision maps. Until it
     // arrives an edit has no `base_updated_at` to send (the server would take
@@ -3056,6 +3087,9 @@ fn live_session(
                 let kind = message.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match kind {
                     "snapshot" | "update" => {
+                        if message.get("patches").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            server_supports_patch = true;
+                        }
                         let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
                         let Some(raw_snapshot) = message.get("snapshot") else {
                             continue;
@@ -3293,11 +3327,61 @@ fn live_session(
                             }
                         }
                     }
-                    "note-text" => {
+                    "note-text" | "note-text-state" => {
                         let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
-                        let markdown = message.get("markdown").and_then(|v| v.as_str()).unwrap_or("");
                         let updated_at = message.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
                         let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        // Patch-capable servers send `patch` against
+                        // `base_updated_at`'s body (legacy servers / responses
+                        // to `note-text-get` send the full `markdown`).
+                        let markdown_owned: Option<String> =
+                            if let Some(markdown) = message.get("markdown").and_then(|v| v.as_str()) {
+                                Some(markdown.to_string())
+                            } else if let Some(patch_raw) = message.get("patch") {
+                                let frame_base = message
+                                    .get("base_updated_at")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let base_matches = !note_uid.is_empty()
+                                    && !frame_base.is_empty()
+                                    && note_server_updated
+                                        .get(note_uid)
+                                        .is_some_and(|current| current == frame_base);
+                                let applied = if base_matches {
+                                    serde_json::from_value::<TextPatch>(patch_raw.clone())
+                                        .ok()
+                                        .and_then(|patch| {
+                                            note_base_markdown
+                                                .get(note_uid)
+                                                .and_then(|base| apply_text_patch(base, &patch))
+                                        })
+                                } else {
+                                    None
+                                };
+                                match applied {
+                                    Some(text) => Some(text),
+                                    None => {
+                                        // Our base is missing or stale (missed
+                                        // frame / race). Never guess: ask for
+                                        // this one note's authoritative body.
+                                        let _ = ws_send_json(
+                                            rt,
+                                            &mut stream,
+                                            &serde_json::json!({
+                                                "type": "note-text-get",
+                                                "note_uid": note_uid,
+                                            }),
+                                        );
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                        let Some(markdown_owned) = markdown_owned else {
+                            continue;
+                        };
+                        let markdown = markdown_owned.as_str();
                         // Any remote `note-text` proves the snapshot revision
                         // maps are current, so queued edits may go out.
                         if !note_uid.is_empty() {
@@ -3478,9 +3562,54 @@ fn live_session(
                     }
                     "note-conflict" => {
                         let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
-                        let server_markdown = message.get("markdown").and_then(|v| v.as_str()).unwrap_or("");
                         let updated_at = message.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
                         let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        // Patch-capable servers may send a compact `patch`
+                        // from our base body to the current server body
+                        // instead of the full Markdown. Decode it against the
+                        // base we know; if that is impossible, ask for the
+                        // note's full state and keep the edit pending.
+                        let server_markdown_owned: Option<String> =
+                            if let Some(markdown) = message.get("markdown").and_then(|v| v.as_str()) {
+                                Some(markdown.to_string())
+                            } else if let Some(patch_raw) = message.get("patch") {
+                                let base_stamp = message
+                                    .get("base_updated_at")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let base_matches = !note_uid.is_empty()
+                                    && !base_stamp.is_empty()
+                                    && note_server_updated
+                                        .get(note_uid)
+                                        .is_some_and(|current| current == base_stamp);
+                                if base_matches {
+                                    serde_json::from_value::<TextPatch>(patch_raw.clone())
+                                        .ok()
+                                        .and_then(|patch| {
+                                            note_base_markdown.get(note_uid).and_then(|base| {
+                                                apply_text_patch(base, &patch)
+                                            })
+                                        })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                        let Some(server_markdown_owned) = server_markdown_owned else {
+                            if !note_uid.is_empty() {
+                                let _ = ws_send_json(
+                                    rt,
+                                    &mut stream,
+                                    &serde_json::json!({
+                                        "type": "note-text-get",
+                                        "note_uid": note_uid,
+                                    }),
+                                );
+                            }
+                            continue;
+                        };
+                        let server_markdown = server_markdown_owned.as_str();
                         if !note_uid.is_empty() {
                             let in_flight_markdown = match &in_flight_note {
                                 Some((uid, text)) if uid == note_uid => Some(text.clone()),
@@ -3586,13 +3715,24 @@ fn live_session(
                         let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
                         let code = message.get("code").and_then(|v| v.as_str()).unwrap_or("");
                         if !note_uid.is_empty() {
-                            if matches!(in_flight_note.as_ref(), Some((uid, _)) if uid == note_uid) {
+                            let rejected_flight = match &in_flight_note {
+                                Some((uid, text)) if uid == note_uid => Some((uid.clone(), text.clone())),
+                                _ => None,
+                            };
+                            if rejected_flight.is_some() {
                                 in_flight_note = None;
                                 in_flight_base = None;
                                 in_flight_sent_at = None;
                             }
                             match code {
                                 "not_found" | "too_large" => clear_pending_note_for(note_uid),
+                                "invalid_patch" => {
+                                    // The server could not apply our patch:
+                                    // resend the rejected body once as full
+                                    // Markdown (a newer pending edit wins).
+                                    force_full_note = Some(note_uid.to_string());
+                                    restore_in_flight_note(rejected_flight);
+                                }
                                 "write_failed" => {
                                     // The server could not persist this edit.
                                     // Keep it for the full-save fallback (the
@@ -3672,8 +3812,18 @@ fn live_session(
             let retry_allowed = note_error_retry_after.map_or(true, |after| Instant::now() >= after);
             if let Some((uid, markdown)) = if retry_allowed { take_pending_note() } else { None } {
                 let base = note_server_updated.get(&uid).cloned();
-                let payload = note_text_payload(&uid, &markdown, base.as_deref());
+                let force_full = force_full_note.as_deref() == Some(uid.as_str());
+                let base_markdown = if force_full || !server_supports_patch {
+                    None
+                } else {
+                    note_base_markdown.get(&uid).cloned()
+                };
+                let payload =
+                    note_text_payload(&uid, &markdown, base.as_deref(), base_markdown.as_deref());
                 if ws_send_json(rt, &mut stream, &payload) {
+                    if force_full {
+                        force_full_note = None;
+                    }
                     in_flight_note = Some((uid, markdown));
                     in_flight_base = base;
                     in_flight_sent_at = Some(Instant::now());
@@ -5819,15 +5969,42 @@ mod tests {
 
     #[test]
     fn note_text_payload_omits_empty_base_and_keeps_values() {
-        let with_base = note_text_payload("note-1", "body", Some("2026-01-01T00:00:00.000Z"));
+        let with_base = note_text_payload("note-1", "body", Some("2026-01-01T00:00:00.000Z"), None);
         assert_eq!(with_base["type"], "note-text");
         assert_eq!(with_base["note_uid"], "note-1");
         assert_eq!(with_base["markdown"], "body");
         assert_eq!(with_base["base_updated_at"], "2026-01-01T00:00:00.000Z");
-        let without_base = note_text_payload("note-1", "body", None);
+        assert!(with_base.get("patch").is_none());
+        let without_base = note_text_payload("note-1", "body", None, None);
         assert!(without_base.get("base_updated_at").is_none());
-        let empty_base = note_text_payload("note-1", "body", Some(""));
+        let empty_base = note_text_payload("note-1", "body", Some(""), None);
         assert!(empty_base.get("base_updated_at").is_none());
+    }
+
+    #[test]
+    fn note_text_payload_sends_a_compact_patch_when_the_base_body_is_known() {
+        let base = format!("第一段\n\n{}\n\n第三段", "正文内容".repeat(200));
+        let next = base.replacen("正文内容", "新正文内容", 1);
+        let payload = note_text_payload(
+            "note-1",
+            &next,
+            Some("2026-01-02T00:00:00.000Z"),
+            Some(&base),
+        );
+        assert_eq!(payload["type"], "note-text");
+        assert_eq!(payload["note_uid"], "note-1");
+        assert_eq!(payload["base_updated_at"], "2026-01-02T00:00:00.000Z");
+        // Only the splice travels; the whole note body is not in the frame.
+        assert!(payload.get("markdown").is_none(), "patch frame carries no markdown");
+        let patch: TextPatch = serde_json::from_value(payload["patch"].clone()).unwrap();
+        assert_eq!(apply_text_patch(&base, &patch).as_deref(), Some(next.as_str()));
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(serialized.len() < next.len(), "patch frame is smaller than the body");
+
+        // Identical text: no splice exists, so the full-body fallback is used.
+        let same = note_text_payload("note-1", &base, Some("stamp"), Some(&base));
+        assert_eq!(same["markdown"], base.as_str());
+        assert!(same.get("patch").is_none());
     }
 
     #[test]

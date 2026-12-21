@@ -1042,3 +1042,212 @@ async fn typed_note_in_folder_is_visible_on_first_read() {
     assert_eq!(tree[2]["depth"], 2);
     assert_eq!(tree[2]["node"]["id"], *id);
 }
+
+/// Share-page `/api/web/sync` compact patches: a patch-capable connection
+/// sends `{patch, base_rev, req}` and receives a text-free ack; other
+/// patch-capable connections receive a patch `update` (no full text); a stale
+/// base yields a `conflict` with the authoritative body; `resync` returns a
+/// fresh snapshot. Legacy full-text frames keep working.
+async fn next_non_ping(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Value {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .expect("socket timed out")
+            .expect("socket open")
+            .expect("frame");
+        let ClientMessage::Text(text) = frame else { continue };
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        if value["type"] == "ping" {
+            continue; // server heartbeat
+        }
+        return value;
+    }
+}
+
+#[tokio::test]
+async fn share_socket_compact_patch_updates_conflict_resync_and_legacy() {
+    use znotes_sync::text_patch::{apply_text_patch, diff_text_patch, text_fingerprint};
+
+    let (app, _state) = build();
+    let account = register_and_login(&app).await;
+    rpc_ok(
+        &app,
+        &account,
+        "create_note",
+        json!({ "dbPath": "vault", "parentId": null, "title": "补丁", "content": "初始正文" }),
+    )
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+    let url = format!(
+        "ws://{addr}/api/web/sync?doc=note-1&token={}",
+        account.access
+    );
+
+    let (mut alice, _) = tokio_tungstenite::connect_async(url.clone()).await.unwrap();
+    let alice_snapshot = next_non_ping(&mut alice).await;
+    assert_eq!(alice_snapshot["type"], "snapshot");
+    assert_eq!(alice_snapshot["text"], "初始正文");
+    let base_rev = alice_snapshot["rev"].as_str().unwrap().to_string();
+    assert_eq!(base_rev, text_fingerprint("初始正文"));
+
+    let (mut bob, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let _ = next_non_ping(&mut bob).await;
+    for socket in [&mut alice, &mut bob] {
+        socket
+            .send(ClientMessage::Text(
+                json!({ "type": "hello", "patch": true }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+    }
+    // Ping/pong barrier so both hellos are processed before the first update.
+    bob.send(ClientMessage::Text(json!({ "type": "ping" }).to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(next_non_ping(&mut bob).await["type"], "pong");
+
+    let patch = diff_text_patch("初始正文", "初始正文😀").unwrap();
+    alice
+        .send(ClientMessage::Text(
+            json!({
+                "type": "update",
+                "patch": patch,
+                "base_rev": base_rev,
+                "req": 7,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack = next_non_ping(&mut alice).await;
+    assert_eq!(ack["type"], "ack", "{ack}");
+    assert_eq!(ack["req"], 7);
+    assert!(ack.get("text").is_none(), "patch-capable ack omits the full text: {ack}");
+    let new_rev = ack["rev"].as_str().unwrap().to_string();
+    assert_eq!(new_rev, text_fingerprint("初始正文😀"));
+
+    let push = next_non_ping(&mut bob).await;
+    assert_eq!(push["type"], "update", "{push}");
+    assert_eq!(push["base_rev"], base_rev);
+    assert_eq!(push["rev"], new_rev);
+    assert!(push.get("text").is_none(), "patch broadcast omits full text: {push}");
+    let pushed_patch: znotes_sync::text_patch::TextPatch =
+        serde_json::from_value(push["patch"].clone()).unwrap();
+    assert_eq!(apply_text_patch("初始正文", &pushed_patch).as_deref(), Some("初始正文😀"));
+
+    // Stale base: conflict with the authoritative body and revision.
+    bob.send(ClientMessage::Text(
+        json!({
+            "type": "update",
+            "patch": { "from": 0, "delete": 0, "insert": "X" },
+            "base_rev": base_rev,
+            "req": 9,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let conflict = next_non_ping(&mut bob).await;
+    assert_eq!(conflict["type"], "conflict", "{conflict}");
+    assert_eq!(conflict["rev"], new_rev);
+    assert_eq!(conflict["req"], 9);
+    // Bob is patch-capable and its base text is cached: the conflict carries
+    // a compact patch from that base, not the whole body.
+    assert!(conflict.get("text").is_none(), "compact conflict must omit text: {conflict}");
+    assert_eq!(conflict["base_rev"], base_rev);
+    let conflict_patch: znotes_sync::text_patch::TextPatch =
+        serde_json::from_value(conflict["patch"].clone()).unwrap();
+    assert_eq!(
+        apply_text_patch("初始正文", &conflict_patch).as_deref(),
+        Some("初始正文😀")
+    );
+
+    // A stale base the server no longer remembers falls back to the full body.
+    bob.send(ClientMessage::Text(
+        json!({
+            "type": "update",
+            "patch": { "from": 0, "delete": 0, "insert": "Y" },
+            "base_rev": "0000000000000000",
+            "req": 10,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let full_conflict = next_non_ping(&mut bob).await;
+    assert_eq!(full_conflict["type"], "conflict", "{full_conflict}");
+    assert_eq!(full_conflict["text"], "初始正文😀");
+    assert_eq!(full_conflict["req"], 10);
+    assert!(full_conflict.get("patch").is_none(), "{full_conflict}");
+
+    // Resync returns a fresh snapshot naming the current revision.
+    bob.send(ClientMessage::Text(json!({ "type": "resync" }).to_string().into()))
+        .await
+        .unwrap();
+    let snapshot = next_non_ping(&mut bob).await;
+    assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["text"], "初始正文😀");
+    assert_eq!(snapshot["rev"], new_rev);
+
+    // A legacy full-text update from bob still saves; alice (patch-capable)
+    // gets a compact patch for it.
+    bob.send(ClientMessage::Text(
+        json!({ "type": "update", "text": "旧版全量正文" }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let bob_ack = next_non_ping(&mut bob).await;
+    assert_eq!(bob_ack["type"], "ack", "{bob_ack}");
+    // Bob announced patch support, so its ack is text-free and names the new
+    // revision by fingerprint.
+    assert!(bob_ack.get("text").is_none(), "{bob_ack}");
+    assert_eq!(bob_ack["rev"], text_fingerprint("旧版全量正文"));
+    let alice_push = next_non_ping(&mut alice).await;
+    assert_eq!(alice_push["type"], "update", "{alice_push}");
+    assert!(alice_push.get("text").is_none(), "{alice_push}");
+    assert_eq!(alice_push["base_rev"], new_rev);
+    let legacy_patch: znotes_sync::text_patch::TextPatch =
+        serde_json::from_value(alice_push["patch"].clone()).unwrap();
+    assert_eq!(
+        apply_text_patch("初始正文😀", &legacy_patch).as_deref(),
+        Some("旧版全量正文")
+    );
+
+    // A legacy connection (no hello) still gets full-text updates.
+    let (mut carol, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/web/sync?doc=note-1&token={}",
+        account.access
+    ))
+    .await
+    .unwrap();
+    let carol_snapshot = next_non_ping(&mut carol).await;
+    assert_eq!(carol_snapshot["text"], "旧版全量正文");
+    alice
+        .send(ClientMessage::Text(
+            json!({
+                "type": "update",
+                "text": "再次全量",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = next_non_ping(&mut alice).await;
+    let carol_push = next_non_ping(&mut carol).await;
+    assert_eq!(carol_push["type"], "update", "{carol_push}");
+    assert_eq!(carol_push["text"], "再次全量");
+}

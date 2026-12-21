@@ -49,7 +49,7 @@ import {
 /** How often a connected room re-announces its own presence. */
 export const PRESENCE_HEARTBEAT_MS_JSON = 8_000;
 /** Minimum gap between two outgoing presence frames (leading + trailing). */
-export const PRESENCE_SEND_GAP_MS = 50;
+export const PRESENCE_SEND_GAP_MS = 80;
 /** Reconnect backoff: 1 s, 3 s, 5 s, … capped at 10 s. */
 export const PRESENCE_RECONNECT_BASE_MS = 1_000;
 export const PRESENCE_RECONNECT_STEP_MS = 2_000;

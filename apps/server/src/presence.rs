@@ -72,7 +72,7 @@ use znotes_sync::collab::{cursor_color, PRESENCE_TTL_MS};
 /// Maximum stored length (in Unicode scalar values) of a guest display name.
 pub const MAX_NAME_CHARS: usize = 64;
 /// Maximum stored length (in Unicode scalar values) of the section label.
-pub const MAX_SECTION_CHARS: usize = 120;
+pub const MAX_SECTION_CHARS: usize = 64;
 /// Maximum stored length (in Unicode scalar values) of the device label.
 pub const MAX_DEVICE_CHARS: usize = 80;
 /// Maximum stored length (in Unicode scalar values) of a snapshot note uid.

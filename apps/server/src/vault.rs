@@ -787,18 +787,36 @@ pub(crate) fn save_note_text_locked(
 /// Outcome of handling one `note-text` message.
 enum NoteTextOutcome {
     /// `wrote` is false for the identical-body echo: acknowledge without
-    /// broadcasting.
+    /// broadcasting. The previous/new body and revision ride along so the
+    /// socket can fan out a compact patch instead of the whole note.
     Ack {
         version: i64,
         updated_at: String,
         wrote: bool,
+        old_markdown: String,
+        old_updated_at: String,
+        markdown: String,
     },
     Conflict { version: i64, updated_at: String, markdown: String },
     NotFound,
     TooLarge,
+    /// The patch was malformed, lacked a base revision, or did not apply to
+    /// the server body; the client should resend the full body.
+    BadPatch,
 }
 
-/// Apply one realtime `note-text` edit under the vault lock.
+/// The body of a `note-text` frame: either a full Markdown body (legacy
+/// clients and fallbacks) or a compact single-replacement patch against the
+/// server body at `base_updated_at`.
+enum NoteTextBody {
+    Full(String),
+    Patch(znotes_sync::text_patch::TextPatch),
+}
+
+/// Apply one realtime `note-text` full-body edit under the vault lock (test
+/// helper; the socket path uses [`apply_note_text_body`] for both full bodies
+/// and compact patches).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_note_text(
     state: &AppState,
@@ -809,8 +827,35 @@ fn apply_note_text(
     author: &str,
     device: &str,
 ) -> Result<NoteTextOutcome, String> {
-    if markdown.len() > state.max_message_bytes {
-        return Ok(NoteTextOutcome::TooLarge);
+    apply_note_text_body(
+        state,
+        user_id,
+        note_uid,
+        NoteTextBody::Full(markdown.to_string()),
+        base_updated_at,
+        author,
+        device,
+    )
+}
+
+/// Apply a realtime `note-text` frame (full body or patch) under the vault
+/// lock. Patches require `base_updated_at` to match the current server
+/// revision; a stale base conflicts (carrying the full server body so the
+/// sender can merge and resend) and an inapplicable patch reports `BadPatch`.
+#[allow(clippy::too_many_arguments)]
+fn apply_note_text_body(
+    state: &AppState,
+    user_id: &str,
+    note_uid: &str,
+    body: NoteTextBody,
+    base_updated_at: Option<&str>,
+    author: &str,
+    device: &str,
+) -> Result<NoteTextOutcome, String> {
+    if let NoteTextBody::Full(markdown) = &body {
+        if markdown.len() > state.max_message_bytes {
+            return Ok(NoteTextOutcome::TooLarge);
+        }
     }
     let _guard = lock();
     let (mut snapshot, _exists) = load_locked(state, user_id)?;
@@ -818,7 +863,8 @@ fn apply_note_text(
         return Ok(NoteTextOutcome::NotFound);
     };
     let current_updated_at = snapshot.notes[index].updated_at.clone();
-    if let Some(base) = base_updated_at.filter(|base| !base.is_empty()) {
+    let base = base_updated_at.filter(|base| !base.is_empty());
+    if let Some(base) = base {
         if base != current_updated_at {
             return Ok(NoteTextOutcome::Conflict {
                 version: snapshot.version,
@@ -828,14 +874,36 @@ fn apply_note_text(
         }
     }
     let old_markdown = snapshot.notes[index].markdown.clone();
+    let markdown = match body {
+        NoteTextBody::Full(markdown) => markdown,
+        NoteTextBody::Patch(patch) => {
+            // A patch without a base revision cannot be validated against a
+            // server body; ask the client to resend the full text instead.
+            if base.is_none() {
+                return Ok(NoteTextOutcome::BadPatch);
+            }
+            match znotes_sync::text_patch::apply_text_patch(&old_markdown, &patch) {
+                Some(patched) => patched,
+                None => return Ok(NoteTextOutcome::BadPatch),
+            }
+        }
+    };
+    if markdown.len() > state.max_message_bytes {
+        return Ok(NoteTextOutcome::TooLarge);
+    }
     if old_markdown == markdown {
         // Identical body: acknowledge without writing or broadcasting.
+        state.remember_note_body(user_id, note_uid, &current_updated_at, &old_markdown);
         return Ok(NoteTextOutcome::Ack {
             version: snapshot.version,
-            updated_at: current_updated_at,
+            updated_at: current_updated_at.clone(),
             wrote: false,
+            old_markdown,
+            old_updated_at: current_updated_at,
+            markdown,
         });
     }
+    state.remember_note_body(user_id, note_uid, &current_updated_at, &old_markdown);
     let now_iso = iso_now();
     let now_secs = now_unix();
     // Refresh block attribution and record a history version for the edit.
@@ -843,7 +911,7 @@ fn apply_note_text(
     snapshot.notes[index].attribution = crate::history::update_attribution(
         &old_markdown,
         &old_attr,
-        markdown,
+        &markdown,
         author,
         device,
         &now_iso,
@@ -853,7 +921,7 @@ fn apply_note_text(
         user_id,
         note_uid,
         &old_markdown,
-        markdown,
+        &markdown,
         author,
         device,
         now_secs,
@@ -862,16 +930,28 @@ fn apply_note_text(
     }
     // Only the body and its revision move; the title is user-owned (desktop
     // titles may be custom) and stays untouched here.
-    snapshot.notes[index].markdown = markdown.to_string();
+    snapshot.notes[index].markdown = markdown.clone();
     snapshot.notes[index].updated_at = next_stamp(&current_updated_at);
     let touches_attachments = old_markdown.contains("assets/") || markdown.contains("assets/");
     let version = save_note_text_locked(state, user_id, &mut snapshot, note_uid, touches_attachments)?;
     let updated_at = snapshot.notes[index].updated_at.clone();
+    state.remember_note_body(user_id, note_uid, &updated_at, &markdown);
     Ok(NoteTextOutcome::Ack {
         version,
         updated_at,
         wrote: true,
+        old_markdown,
+        old_updated_at: current_updated_at,
+        markdown,
     })
+}
+
+/// Remember every note body of a snapshot so a later stale edit can receive a
+/// compact conflict patch instead of the whole note.
+fn remember_snapshot_note_bodies(state: &AppState, user_id: &str, snapshot: &VaultSnapshot) {
+    for note in &snapshot.notes {
+        state.remember_note_body(user_id, &note.uid, &note.updated_at, &note.markdown);
+    }
 }
 
 /// Serialise and persist `snapshot` as the next version, project its notes
@@ -1411,6 +1491,10 @@ fn snapshot_frame(kind: &str, snapshot: &VaultSnapshot) -> Value {
         "type": kind,
         "version": snapshot.version,
         "snapshot": snapshot,
+        // Capability marker: this server understands compact `note-text`
+        // patches and `note-text-get`. Clients gate patch sending on it so an
+        // older server still receives full Markdown frames.
+        "patches": true,
     })
 }
 
@@ -1454,6 +1538,7 @@ async fn run_vault_socket(
         }
     };
     let mut last_version = current.version;
+    remember_snapshot_note_bodies(&state, &user_id, &current);
     if socket
         .send(socket_json(snapshot_frame("snapshot", &current)))
         .await
@@ -1466,6 +1551,9 @@ async fn run_vault_socket(
     let mut policy_check = tokio::time::interval(Duration::from_millis(250));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A client that sends `{"type":"hello","patch":true}` can apply compact
+    // `note-text` patches; legacy connections keep receiving full Markdown.
+    let mut supports_patch = false;
 
     'outer: loop {
         tokio::select! {
@@ -1485,6 +1573,37 @@ async fn run_vault_socket(
                             continue;
                         };
                         match value.get("type").and_then(Value::as_str) {
+                            Some("hello") => {
+                                supports_patch = value
+                                    .get("patch")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            }
+                            Some("note-text-get") => {
+                                // Lightweight resync for one note: used by a
+                                // patch-capable client whose local base did not
+                                // match an incoming patch. Far smaller than a
+                                // whole-vault `pull` snapshot.
+                                let note_uid = value
+                                    .get("note_uid")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if !note_uid.is_empty() {
+                                    if let Ok((snapshot, _exists)) = read_snapshot(&state, &user_id) {
+                                        if let Some(note) = snapshot.notes.iter().find(|note| note.uid == note_uid) {
+                                            let _ = socket
+                                                .send(socket_json(json!({
+                                                    "type": "note-text-state",
+                                                    "note_uid": note_uid,
+                                                    "markdown": note.markdown,
+                                                    "updated_at": note.updated_at,
+                                                    "version": snapshot.version,
+                                                })))
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
                             Some("save") => {
                                 let base_version = value
                                     .get("base_version")
@@ -1615,27 +1734,65 @@ async fn run_vault_socket(
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_string();
-                                let markdown = value
-                                    .get("markdown")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
                                 let base_updated_at = value
                                     .get("base_updated_at")
                                     .and_then(Value::as_str);
-                                let outcome = apply_note_text(
-                                    &state,
-                                    &user_id,
-                                    &note_uid,
-                                    markdown,
-                                    base_updated_at,
-                                    &presence_name,
-                                    &presence_device,
-                                );
-                                let mut fan_out: Option<(i64, String)> = None;
-                                let frame = match outcome {
-                                    Ok(NoteTextOutcome::Ack { version, updated_at, wrote }) => {
+                                // `req` is an optional client-chosen id echoed
+                                // back on ack/conflict/error so a single-in-flight
+                                // client can ignore stale replies.
+                                let req = value.get("req").cloned();
+                                let body = match value.get("patch") {
+                                    Some(patch_raw) => serde_json::from_value::<
+                                        znotes_sync::text_patch::TextPatch,
+                                    >(patch_raw.clone())
+                                    .ok()
+                                    .map(NoteTextBody::Patch),
+                                    None => Some(NoteTextBody::Full(
+                                        value
+                                            .get("markdown")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string(),
+                                    )),
+                                };
+                                let outcome = match body {
+                                    Some(body) => apply_note_text_body(
+                                        &state,
+                                        &user_id,
+                                        &note_uid,
+                                        body,
+                                        base_updated_at,
+                                        &presence_name,
+                                        &presence_device,
+                                    ),
+                                    // Malformed patch object: report the same
+                                    // invalid-patch reply as an inapplicable one.
+                                    None => Ok(NoteTextOutcome::BadPatch),
+                                };
+                                let mut fan_out: Option<crate::NoteTextEvent> = None;
+                                let mut frame = match outcome {
+                                    Ok(NoteTextOutcome::Ack {
+                                        version,
+                                        updated_at,
+                                        wrote,
+                                        old_markdown,
+                                        old_updated_at,
+                                        markdown,
+                                    }) => {
                                         if wrote {
-                                            fan_out = Some((version, updated_at.clone()));
+                                            fan_out = Some(crate::NoteTextEvent {
+                                                user_id: user_id.clone(),
+                                                note_uid: note_uid.clone(),
+                                                patch: znotes_sync::text_patch::diff_text_patch(
+                                                    &old_markdown,
+                                                    &markdown,
+                                                ),
+                                                base_updated_at: old_updated_at,
+                                                markdown,
+                                                updated_at: updated_at.clone(),
+                                                version,
+                                                origin_socket_id: socket_id,
+                                            });
                                         }
                                         json!({
                                             "type": "note-ack",
@@ -1648,12 +1805,49 @@ async fn run_vault_socket(
                                         version,
                                         updated_at,
                                         markdown: server_markdown,
-                                    }) => json!({
-                                        "type": "note-conflict",
+                                    }) => {
+                                        // A patch-capable client that sent a
+                                        // known base revision gets a compact
+                                        // patch from that base to the current
+                                        // server body; everyone else gets the
+                                        // full Markdown body.
+                                        let mut frame = json!({
+                                            "type": "note-conflict",
+                                            "note_uid": note_uid,
+                                            "updated_at": updated_at,
+                                            "version": version,
+                                        });
+                                        if supports_patch {
+                                            if let Some(base_stamp) =
+                                                base_updated_at.filter(|base| !base.is_empty())
+                                            {
+                                                if let Some(base_body) = state.recall_note_body(
+                                                    &user_id,
+                                                    &note_uid,
+                                                    base_stamp,
+                                                ) {
+                                                    if let Some(patch) =
+                                                        znotes_sync::text_patch::diff_text_patch(
+                                                            &base_body,
+                                                            &server_markdown,
+                                                        )
+                                                    {
+                                                        frame["patch"] = json!(patch);
+                                                        frame["base_updated_at"] = json!(base_stamp);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if frame.get("patch").is_none() {
+                                            frame["markdown"] = json!(server_markdown);
+                                        }
+                                        frame
+                                    }
+                                    Ok(NoteTextOutcome::BadPatch) => json!({
+                                        "type": "note-error",
                                         "note_uid": note_uid,
-                                        "markdown": server_markdown,
-                                        "updated_at": updated_at,
-                                        "version": version,
+                                        "code": "invalid_patch",
+                                        "message": "文本补丁无效，请重新发送完整内容",
                                     }),
                                     Ok(NoteTextOutcome::NotFound) => json!({
                                         "type": "note-error",
@@ -1674,18 +1868,16 @@ async fn run_vault_socket(
                                         "message": message,
                                     }),
                                 };
-                                if let Some((version, updated_at)) = fan_out {
-                                    // Small note-sized fan-out to this account's
-                                    // other vault sockets; the sender is skipped
-                                    // via `origin_socket_id`.
-                                    let _ = state.note_events.send(crate::NoteTextEvent {
-                                        user_id: user_id.clone(),
-                                        note_uid: note_uid.clone(),
-                                        markdown: markdown.to_string(),
-                                        updated_at,
-                                        version,
-                                        origin_socket_id: socket_id,
-                                    });
+                                if let Some(req) = req {
+                                    frame["req"] = req;
+                                }
+                                if let Some(event) = fan_out {
+                                    // Compact fan-out to this account's other
+                                    // vault sockets (a patch for clients that
+                                    // announced support, full Markdown for
+                                    // legacy ones); the sender is skipped via
+                                    // `origin_socket_id`.
+                                    let _ = state.note_events.send(event);
                                 }
                                 if socket.send(socket_json(frame)).await.is_err() {
                                     break 'outer;
@@ -1693,6 +1885,7 @@ async fn run_vault_socket(
                             }
                             Some("pull") => {
                                 if let Ok((snapshot, _)) = read_snapshot(&state, &user_id) {
+                                    remember_snapshot_note_bodies(&state, &user_id, &snapshot);
                                     last_version = snapshot.version;
                                     let _ = socket
                                         .send(socket_json(snapshot_frame("snapshot", &snapshot)))
@@ -1799,13 +1992,25 @@ async fn run_vault_socket(
             note_event = note_events.recv() => {
                 match note_event {
                     Ok(event) if event.user_id == user_id && event.origin_socket_id != socket_id => {
-                        let frame = json!({
-                            "type": "note-text",
-                            "note_uid": event.note_uid,
-                            "markdown": event.markdown,
-                            "updated_at": event.updated_at,
-                            "version": event.version,
-                        });
+                        // Patch-capable clients get the compact splice (no full
+                        // Markdown); legacy clients keep the full-body frame.
+                        let frame = match (supports_patch, &event.patch) {
+                            (true, Some(patch)) => json!({
+                                "type": "note-text",
+                                "note_uid": event.note_uid,
+                                "patch": patch,
+                                "base_updated_at": event.base_updated_at,
+                                "updated_at": event.updated_at,
+                                "version": event.version,
+                            }),
+                            _ => json!({
+                                "type": "note-text",
+                                "note_uid": event.note_uid,
+                                "markdown": event.markdown,
+                                "updated_at": event.updated_at,
+                                "version": event.version,
+                            }),
+                        };
                         if socket.send(socket_json(frame)).await.is_err() {
                             break 'outer;
                         }
@@ -1981,7 +2186,7 @@ mod tests {
         // Correct base updated_at: writes, bumps version, keeps the custom title.
         let outcome = apply_note_text(&state, "u1", "n-1", "新正文", Some("2026-01-01T00:00:00.000Z"), "u1@example.com", "浏览器").unwrap();
         let (version, updated_at) = match outcome {
-            NoteTextOutcome::Ack { version, updated_at, wrote } => {
+            NoteTextOutcome::Ack { version, updated_at, wrote, .. } => {
                 assert!(wrote);
                 (version, updated_at)
             }
@@ -1996,7 +2201,7 @@ mod tests {
 
         // Identical body: ack with the current revision, no write.
         match apply_note_text(&state, "u1", "n-1", "新正文", None, "u1@example.com", "浏览器").unwrap() {
-            NoteTextOutcome::Ack { version, updated_at: at, wrote } => {
+            NoteTextOutcome::Ack { version, updated_at: at, wrote, .. } => {
                 assert_eq!(version, 2);
                 assert_eq!(at, updated_at);
                 assert!(!wrote);

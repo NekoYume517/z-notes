@@ -3,7 +3,6 @@ import { ToastHost, showToast } from '../../components/ToastHost';
 import type { CollabRoomConfig, CollabRoomTransport, CollabRoomTransportHooks } from '../collab/collabSession';
 import {
   applyPresenceFrame,
-  decideIncomingText,
   describePermissionChange,
   describeShareFailure,
   describeShareHttpFailure,
@@ -21,6 +20,12 @@ import {
 } from './shareCollab';
 import type { ShareEditorApi } from './ShareEditorSurface';
 import { createShareAssetResolver } from '../sync/attachmentUrl';
+import {
+  applyTextPatch,
+  diffTextPatch,
+  parseTextPatch,
+  textFingerprint,
+} from '../sync/textPatch';
 import './ShareEditorPage.css';
 
 const ShareEditorSurface = lazy(() => import('./ShareEditorSurface'));
@@ -133,13 +138,26 @@ export default function ShareEditorPage({
   const editorRef = useRef<ShareEditorApi>(null);
   /** Newest text on this page (local edits or applied remote frames). */
   const latestText = useRef('');
+  /** Last text confirmed as the server document (patch base). */
+  const baseText = useRef('');
+  /** Fingerprint naming `baseText` on the wire (`null` until known). */
+  const baseRev = useRef<string | null>(null);
   /** The text of our latest update frame not yet acknowledged by the server. */
   const unackedSent = useRef<string | null>(null);
+  /** Request id of the in-flight update frame (echoed on ack/conflict). */
+  const unackedReq = useRef(0);
+  /** Base text/revision the in-flight frame was computed against. */
+  const unackedBaseText = useRef('');
+  const unackedBaseRev = useRef<string | null>(null);
+  /** Monotonic request id generator for update frames. */
+  const nextReq = useRef(1);
   /** True when the local document has edits not yet on the wire. */
   const localDirty = useRef(false);
   /** True while a local edit is waiting for the send debounce. */
   const typing = useRef(false);
   const sendTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Sender owned by the current socket effect (used by the debounce timer). */
+  const sendLatestRef = useRef<(() => void) | null>(null);
   /** A presence frame held back so a pending text update goes out first. */
   const deferredPresence = useRef<(() => void) | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
@@ -261,6 +279,12 @@ export default function ShareEditorPage({
 
     let pendingRemoteApply: string | null = null;
     let remoteApplyFrame: number | null = null;
+    /** True once the current socket delivered its `snapshot` (fresh base rev). */
+    let gotSnapshot = false;
+    /** True when the server's snapshot carried a `rev` (patch-capable). */
+    let serverSupportsPatch = false;
+    /** True while a lightweight snapshot resync is outstanding. */
+    let resyncPending = false;
     /** Coalesce rapid remote text frames into one Markdown parse + fold. */
     const scheduleRemoteApply = (markdown: string): void => {
       pendingRemoteApply = markdown;
@@ -297,7 +321,26 @@ export default function ShareEditorPage({
       pending?.();
     }
 
-    /** Send the newest local text now (no-op when nothing unconfirmed). */
+    /** Ask the server to resend the full document (after a base mismatch). */
+    function requestSnapshot(): void {
+      if (resyncPending) return;
+      resyncPending = true;
+      const ws = currentSocket;
+      if (!ws || ws.readyState !== 1) return;
+      try {
+        ws.send(JSON.stringify({ type: 'resync' }));
+      } catch {
+        resyncPending = false;
+      }
+    }
+
+    /**
+     * Send the newest local text now (no-op when nothing unconfirmed).
+     *
+     * Only one update frame is on the wire at a time; text typed meanwhile
+     * waits in `latestText`/`localDirty` and goes out as a compact patch
+     * against the acknowledged base after the ack/conflict.
+     */
     function sendLatest(): void {
       clearSendTimer();
       typing.current = false;
@@ -305,18 +348,39 @@ export default function ShareEditorPage({
         localDirty.current = false;
         return;
       }
+      if (unackedSent.current !== null) return; // wait for ack/conflict
+      if (!gotSnapshot) return; // wait for this socket's snapshot (fresh base)
       const text = latestText.current;
+      if (baseRev.current !== null && text === baseText.current) {
+        localDirty.current = false;
+        flushDeferredPresence();
+        return;
+      }
       if (!localDirty.current && unackedSent.current === text) return;
       if (!currentSocket || currentSocket.readyState !== 1) return;
+      const req = nextReq.current++;
+      const frame: Record<string, unknown> =
+        serverSupportsPatch && baseRev.current !== null
+          ? (() => {
+              const patch = diffTextPatch(baseText.current, text);
+              return patch
+                ? { type: 'update', patch, base_rev: baseRev.current, req }
+                : { type: 'update', text, req };
+            })()
+          : { type: 'update', text, req };
       try {
-        currentSocket.send(JSON.stringify({ type: 'update', text }));
+        currentSocket.send(JSON.stringify(frame));
         unackedSent.current = text;
+        unackedReq.current = req;
+        unackedBaseText.current = baseText.current;
+        unackedBaseRev.current = baseRev.current;
         localDirty.current = false;
       } catch {
         // The close handler reconnects; the dirty flag keeps the text pending.
       }
       flushDeferredPresence();
     }
+    sendLatestRef.current = sendLatest;
 
     function detachPresence(): void {
       const bridge = bridgeRef.current;
@@ -330,6 +394,7 @@ export default function ShareEditorPage({
       stopped.current = true;
       controller.abort();
       clearSendTimer();
+      sendLatestRef.current = null;
       if (retry !== null) clearTimeout(retry);
       retry = null;
       const current = currentSocket;
@@ -367,6 +432,7 @@ export default function ShareEditorPage({
         if (copy.readOnly) {
           canWriteRef.current = false;
           localDirty.current = false;
+          unackedSent.current = null;
           clearSendTimer();
           setCanWrite(false);
           showToast(copy.message, 'warning');
@@ -395,32 +461,114 @@ export default function ShareEditorPage({
         showToast(change.notice, change.canWrite ? 'success' : 'info');
         return;
       }
-      if ((type === 'snapshot' || type === 'update' || type === 'ack') && typeof update.text === 'string') {
-        const incoming = update.text;
-        const decision = decideIncomingText({
-          kind: type,
-          incoming,
-          current: latestText.current,
-          lastLocalSent: unackedSent.current,
-          typing: typing.current,
-        });
-        if (type === 'ack') {
-          if (unackedSent.current === incoming) {
-            // Our send is durable; anything typed meanwhile is still pending.
-            unackedSent.current = null;
-            if (localDirty.current && canWriteRef.current) sendLatest();
+      const req = typeof update.req === 'number' ? update.req : undefined;
+      if (type === 'ack') {
+        if (unackedSent.current === null) return;
+        if (req !== undefined && req !== unackedReq.current) return;
+        baseText.current = unackedSent.current;
+        if (typeof update.rev === 'string') baseRev.current = update.rev;
+        unackedSent.current = null;
+        // Anything typed while this frame was in flight goes out next as a
+        // compact patch against the acknowledged body.
+        if (localDirty.current && canWriteRef.current) sendLatest();
+        else flushDeferredPresence();
+        return;
+      }
+      if (type === 'conflict') {
+        // The server rejected our frame because its base was stale; it sends
+        // the authoritative body (or a compact patch from our base) back so
+        // we rebase and resend.
+        if (unackedSent.current === null) return;
+        if (req !== undefined && req !== unackedReq.current) return;
+        let serverText: string | null =
+          typeof update.text === 'string' ? update.text : null;
+        if (serverText === null && update.patch !== undefined) {
+          const patch = parseTextPatch(update.patch);
+          const frameBase = typeof update.base_rev === 'string' ? update.base_rev : '';
+          if (
+            patch &&
+            unackedBaseRev.current !== null &&
+            frameBase === unackedBaseRev.current
+          ) {
+            serverText = applyTextPatch(unackedBaseText.current, patch);
           }
+        }
+        if (serverText === null) {
+          // Cannot decode the conflict body: resync, keeping the local text
+          // to resend against the fresh snapshot.
+          unackedSent.current = null;
+          localDirty.current = true;
+          requestSnapshot();
           return;
         }
-        if (decision === 'ignore') {
-          if (type === 'snapshot' && canWriteRef.current && (localDirty.current || unackedSent.current !== null)) {
-            // Reconnected with unconfirmed local edits: resend them over the
-            // fresh connection instead of taking the server copy.
+        const serverRev =
+          typeof update.rev === 'string' ? update.rev : textFingerprint(serverText);
+        unackedSent.current = null;
+        baseText.current = serverText;
+        baseRev.current = serverRev;
+        if (typing.current) return; // local typing rebases on debounce
+        if (latestText.current === serverText) return;
+        localDirty.current = false;
+        latestText.current = serverText;
+        setTitle(titleFromSharedMarkdown(serverText));
+        scheduleRemoteApply(serverText);
+        return;
+      }
+      if (type === 'snapshot' || type === 'update') {
+        let incoming: string | null = null;
+        if (typeof update.text === 'string') {
+          incoming = update.text;
+        } else if (type === 'update' && update.patch !== undefined) {
+          const patch = parseTextPatch(update.patch);
+          const frameBase = typeof update.base_rev === 'string' ? update.base_rev : '';
+          if (
+            patch &&
+            baseRev.current !== null &&
+            frameBase === baseRev.current
+          ) {
+            incoming = applyTextPatch(baseText.current, patch);
+          }
+        }
+        if (incoming === null) {
+          // Missing/stale base: never guess at a patch; ask for the full doc.
+          if (type === 'update') requestSnapshot();
+          return;
+        }
+        const rev = typeof update.rev === 'string' ? update.rev : textFingerprint(incoming);
+        if (type === 'snapshot') {
+          gotSnapshot = true;
+          resyncPending = false;
+          serverSupportsPatch = typeof update.rev === 'string';
+          baseText.current = incoming;
+          baseRev.current = rev;
+          const hasLocal =
+            localDirty.current || unackedSent.current !== null || typing.current;
+          if (canWriteRef.current && hasLocal) {
+            // Reconnected (or resynced) with local edits: keep them and
+            // resend against the fresh snapshot instead of taking its copy.
+            unackedSent.current = null;
             localDirty.current = true;
             sendLatest();
+          } else if (latestText.current !== incoming) {
+            unackedSent.current = null;
+            localDirty.current = false;
+            latestText.current = incoming;
+            setTitle(titleFromSharedMarkdown(incoming));
+            scheduleRemoteApply(incoming);
           }
           return;
         }
+        // `update` (compact patch or legacy full text).
+        baseText.current = incoming;
+        baseRev.current = rev;
+        if (unackedSent.current !== null && incoming === unackedSent.current) {
+          // Our own update landed (echo before/after ack).
+          unackedSent.current = null;
+          if (localDirty.current && canWriteRef.current) sendLatest();
+          return;
+        }
+        if (typing.current) return; // local typing wins and rebases on debounce
+        if (incoming === latestText.current) return;
         unackedSent.current = null;
         localDirty.current = false;
         latestText.current = incoming;
@@ -447,9 +595,18 @@ export default function ShareEditorPage({
         if (currentSocket !== ws) return;
         attempt = 0;
         setConnection('connected');
-        // A change typed while disconnected (or left unacknowledged) goes out
-        // as soon as we are back.
-        if (canWriteRef.current && localDirty.current) sendLatest();
+        gotSnapshot = false;
+        resyncPending = false;
+        serverSupportsPatch = false;
+        // Announce compact-patch support; an older server ignores this frame
+        // and keeps sending full-text frames.
+        try {
+          ws.send(JSON.stringify({ type: 'hello', patch: true }));
+        } catch {
+          // The close handler reconnects.
+        }
+        // Local edits typed while disconnected go out once the server's
+        // snapshot arrives and names the fresh base revision.
         // Let the presence room announce itself (a new connection is a new
         // room membership).
         const bridge = bridgeRef.current;
@@ -529,7 +686,11 @@ export default function ShareEditorPage({
         const current = body as SharedNote;
         loadedDoc = current.doc_id;
         latestText.current = current.text;
+        baseText.current = current.text;
+        baseRev.current = null;
         unackedSent.current = null;
+        unackedReq.current = 0;
+        nextReq.current = 1;
         localDirty.current = false;
         typing.current = false;
         canWriteRef.current = Boolean(current.can_write);
@@ -566,21 +727,8 @@ export default function ShareEditorPage({
     sendTimer.current = setTimeout(() => {
       sendTimer.current = null;
       typing.current = false;
-      const ws = socketRef.current;
-      if (!ws || ws.readyState !== 1) return;
-      const text = latestText.current;
-      if (!localDirty.current && unackedSent.current === text) return;
-      try {
-        ws.send(JSON.stringify({ type: 'update', text }));
-        unackedSent.current = text;
-        localDirty.current = false;
-      } catch {
-        // The reconnect path resends the latest text on open.
-      }
-      // The cursor frame held during this debounce window follows the text.
-      const pending = deferredPresence.current;
-      deferredPresence.current = null;
-      pending?.();
+      // Send through the effect's sender (one in-flight frame per socket).
+      sendLatestRef.current?.();
     }, SEND_DEBOUNCE_MS);
   }
 
