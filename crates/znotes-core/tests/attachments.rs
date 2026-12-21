@@ -25,8 +25,9 @@ use tempfile::tempdir;
 
 use znotes_core::attachments::{
     attachment_cache_dir, attachment_usage, content_hash, import_attachment,
-    materialize_note_attachments, mime_for_file_name, normalize_note_attachments, note_directory,
-    note_directory_from_titles, read_attachment_bytes_for_path, relative_href, slugify_component,
+    import_attachment_named, materialize_note_attachments, mime_for_file_name,
+    normalize_note_attachments, note_directory, note_directory_from_titles,
+    read_attachment_bytes_for_path, relative_href, slugify_component, valid_stored_name,
     AttachmentError, AttachmentKind, NormalizedAttachments, MAX_ATTACHMENT_BYTES,
 };
 use znotes_core::db::{self, open_db};
@@ -1033,4 +1034,182 @@ fn prints_attachment_metadata_for_debugging() {
     assert_eq!(row.hash, content_hash(b"hello"));
     assert_eq!(row.path, imported.attachment.path);
     assert_eq!(row.blob_hash.as_deref(), Some(content_hash(b"hello").as_str()));
+}
+/* -------------------------------------------------------------------------- */
+/* Named import (attachments synced from the server)                          */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn import_named_keeps_exact_stored_name_cache_blob_and_row() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Synced", None).unwrap();
+    let bytes = sample_png();
+    let name = "2c421e2feecf95fa944741385015703d-a8fa54b1.jpg";
+
+    let imported = import_attachment_named(
+        &fx.conn,
+        &fx.vault,
+        note.node.id,
+        name,
+        Some("image/jpeg"),
+        &bytes,
+    )
+    .unwrap();
+
+    let hash = content_hash(&bytes);
+    let expected_rel = format!("{}/assets/{name}", attachment_cache_dir(note.node.id));
+    assert_eq!(imported.href, format!("assets/{name}"));
+    assert_eq!(imported.filename, name);
+    assert_eq!(imported.kind, AttachmentKind::Image);
+    assert!(!imported.deduplicated);
+    assert_eq!(imported.attachment.node_id, note.node.id);
+    assert_eq!(imported.attachment.path, expected_rel);
+    assert_eq!(imported.attachment.hash, hash);
+    assert_eq!(imported.attachment.blob_hash.as_deref(), Some(hash.as_str()));
+    assert_eq!(imported.attachment.size, bytes.len() as i64);
+    assert_eq!(imported.attachment.mime.as_deref(), Some("image/jpeg"));
+    assert_eq!(blob_data(&fx.conn, &hash).as_deref(), Some(bytes.as_slice()));
+    assert_eq!(fs::read(cache_file(&fx, note.node.id, name)).unwrap(), bytes);
+    assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
+
+    // No MIME from the server: fall back to the extension table.
+    let fallback = import_attachment_named(
+        &fx.conn,
+        &fx.vault,
+        note.node.id,
+        "another-00000000.png",
+        None,
+        b"other-bytes",
+    )
+    .unwrap();
+    assert_eq!(fallback.attachment.mime.as_deref(), Some("image/png"));
+    assert_eq!(fallback.kind, AttachmentKind::Image);
+}
+
+#[test]
+fn import_named_updates_the_existing_row_for_the_same_name() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Replace", None).unwrap();
+    let name = "server-abc123.pdf";
+    let first = import_attachment_named(
+        &fx.conn,
+        &fx.vault,
+        note.node.id,
+        name,
+        Some("application/pdf"),
+        b"first revision",
+    )
+    .unwrap();
+    let second = import_attachment_named(
+        &fx.conn,
+        &fx.vault,
+        note.node.id,
+        name,
+        Some("application/pdf"),
+        b"second revised bytes",
+    )
+    .unwrap();
+
+    assert!(second.deduplicated);
+    assert_eq!(second.attachment.id, first.attachment.id);
+    assert_eq!(second.attachment.hash, content_hash(b"second revised bytes"));
+    assert_eq!(second.attachment.size, b"second revised bytes".len() as i64);
+    assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 1);
+    assert_eq!(
+        fs::read(cache_file(&fx, note.node.id, name)).unwrap(),
+        b"second revised bytes"
+    );
+    assert_eq!(
+        blob_data(&fx.conn, &content_hash(b"second revised bytes")).as_deref(),
+        Some(&b"second revised bytes"[..])
+    );
+}
+
+#[test]
+fn import_named_rejects_unsafe_names_without_writing_files() {
+    let fx = fixture();
+    let note = note::create_note(&fx.conn, None, "Unsafe", None).unwrap();
+    for bad in [
+        "",
+        "../x.png",
+        "a/b.png",
+        r"a\b.png",
+        "..",
+        "x..png",
+        "bad\u{0001}.png",
+        "a:b.png",
+        "a|b.png",
+        " trailing.png",
+        "trailing.png ",
+    ] {
+        let err = import_attachment_named(&fx.conn, &fx.vault, note.node.id, bad, None, b"bytes")
+            .unwrap_err();
+        assert!(
+            matches!(err, AttachmentError::InvalidName(_)),
+            "expected InvalidName for {bad:?}, got {err:?}"
+        );
+    }
+    assert!(!valid_stored_name(""));
+    assert!(!valid_stored_name("../x.png"));
+    assert!(valid_stored_name("2c421e2feecf95fa944741385015703d-a8fa54b1.jpg"));
+    assert!(!fx.vault.join(attachment_cache_dir(note.node.id)).exists());
+    assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 0);
+    assert_eq!(count_blobs(&fx.conn), 0);
+}
+
+#[test]
+fn import_named_rejects_missing_and_deleted_notes() {
+    let fx = fixture();
+    let err = import_attachment_named(&fx.conn, &fx.vault, 999_999, "x.png", None, b"bytes")
+        .unwrap_err();
+    assert!(matches!(err, AttachmentError::NoteNotFound(999_999)));
+
+    let note = note::create_note(&fx.conn, None, "Deleted", None).unwrap();
+    tree::delete_node(&fx.conn, &fx.vault.join(".znotes").join("index.db"), note.node.id)
+        .unwrap();
+    let err = import_attachment_named(
+        &fx.conn,
+        &fx.vault,
+        note.node.id,
+        "x.png",
+        None,
+        b"bytes",
+    )
+    .unwrap_err();
+    assert!(matches!(err, AttachmentError::NoteNotFound(_)));
+    assert_eq!(count_attachment_rows(&fx.conn, note.node.id), 0);
+}
+
+#[test]
+fn import_named_writes_a_per_note_cache_copy_for_each_note() {
+    let fx = fixture();
+    let note_a = note::create_note(&fx.conn, None, "A", None).unwrap();
+    let note_b = note::create_note(&fx.conn, None, "B", None).unwrap();
+    let name = "shared-00000000.png";
+    let a = import_attachment_named(
+        &fx.conn,
+        &fx.vault,
+        note_a.node.id,
+        name,
+        Some("image/png"),
+        b"same bytes",
+    )
+    .unwrap();
+    let b = import_attachment_named(
+        &fx.conn,
+        &fx.vault,
+        note_b.node.id,
+        name,
+        Some("image/png"),
+        b"same bytes",
+    )
+    .unwrap();
+
+    assert_eq!(a.attachment.path, format!(".znotes/cache/attachments/{}/assets/{name}", note_a.node.id));
+    assert_eq!(b.attachment.path, format!(".znotes/cache/attachments/{}/assets/{name}", note_b.node.id));
+    assert!(cache_file(&fx, note_a.node.id, name).is_file());
+    assert!(cache_file(&fx, note_b.node.id, name).is_file());
+    assert_eq!(count_attachment_rows(&fx.conn, note_a.node.id), 1);
+    assert_eq!(count_attachment_rows(&fx.conn, note_b.node.id), 1);
+    assert_eq!(count_blobs(&fx.conn), 1);
 }

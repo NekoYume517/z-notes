@@ -2931,6 +2931,25 @@ function createWorkspace(shellId: string, publish: () => void) {
       }
       return;
     }
+    if (payload.reason === 'attachments') {
+      // Downloaded attachments do not change the Markdown: only refresh the
+      // open note's attachment metadata and ask media node views to retry.
+      if (shown === null) return;
+      let touched = changedIds.includes(shown);
+      if (!touched && activeUid && payload.note_uids.includes(activeUid)) touched = true;
+      if (!touched && payload.note_uids.length > 0 && activeUid) {
+        const map = await vaultSyncApi.noteIds([activeUid]).catch(() => ({} as Record<string, number>));
+        touched = map[activeUid] === shown;
+      }
+      if (!touched) return;
+      const path = notes.dbPath;
+      if (path) {
+        attachmentSizes = await loadNoteAttachmentSizes(path, shown);
+      }
+      publish();
+      editorRef?.refreshAttachments?.();
+      return;
+    }
     void syncPreferencesFromBackend();
     await Promise.all([notes.refreshTree(), notes.reloadNotes()]);
     notes.revision += 1;
@@ -3431,8 +3450,9 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Whole-vault sync: another device (or an applied merge) changed the
     // vault; refresh the tree, list and the open note.
     void listen<VaultChangedPayload>('vault:changed', (event) => {
-      if (event.payload.reason === 'note-text') void handleVaultChanged(event.payload);
-      else queueVaultChanged(event.payload);
+      if (event.payload.reason === 'note-text' || event.payload.reason === 'attachments') {
+        void handleVaultChanged(event.payload);
+      } else queueVaultChanged(event.payload);
     })
       .then((stop) => {
         unlistenVaultChanged = stop;

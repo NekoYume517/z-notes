@@ -26,7 +26,7 @@ const RUST_SYNC = readSource('src-tauri/src/commands/vault_sync.rs');
 describe('multi-device sync and presence performance contracts', () => {
   it('handles note-text events without refetching the tree/list or publishing the shell', () => {
     const handler = SHELL.split('async function handleVaultChanged')[1].split(
-      'void syncPreferencesFromBackend();',
+      "if (payload.reason === 'attachments')",
     )[0];
     expect(handler).toContain("if (payload.reason === 'note-text')");
     expect(handler).toContain('requestRemoteDocUpdate(');

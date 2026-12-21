@@ -1231,6 +1231,22 @@ describe('AppShell N43 rework contracts', () => {
     expect(APP_SHELL_SOURCE).toContain('attachmentSizes={attachmentSizes}');
   });
 
+  it('refreshes the open editor when synced attachment files arrive', () => {
+    const handler = APP_SHELL_SOURCE.split('async function handleVaultChanged')[1].split(
+      'void syncPreferencesFromBackend();',
+    )[0];
+    expect(handler).toContain("if (payload.reason === 'attachments')");
+    expect(handler).toContain('loadNoteAttachmentSizes(path, shown)');
+    expect(handler).toContain('editorRef?.refreshAttachments?.()');
+    const attachmentsBranch = handler.split("if (payload.reason === 'attachments')")[1];
+    expect(attachmentsBranch).not.toContain('refreshTree');
+    expect(attachmentsBranch).not.toContain('reloadNotes');
+    expect(attachmentsBranch).not.toContain('requestRemoteDocUpdate');
+    expect(APP_SHELL_SOURCE).toContain(
+      "event.payload.reason === 'note-text' || event.payload.reason === 'attachments'",
+    );
+  });
+
   it('remembers the last open note without auto-opening the editor on launch', () => {
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(noteId)');
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(null)');

@@ -13,6 +13,7 @@ import { DecorationSet, type EditorView } from 'prosemirror-view';
 
 import { editorSchema } from '../schema';
 import { createAssetResolver } from '../attachment';
+import { emitAttachmentsUpdated } from '../attachmentEvents';
 import { createAttachmentNodeView, type AttachmentNodeViewOptions } from './attachment';
 import { createImageNodeView } from './image';
 import { createNodeViews, nodeViews } from './index';
@@ -66,6 +67,31 @@ function drag(handle: Element, fromX: number, toX: number): void {
 }
 
 describe('attachment card kinds', () => {
+  it('retries media sources when synced attachments are updated', () => {
+    const pdfView = view(
+      attachment({ href: 'assets/paper.pdf', filename: 'paper.pdf', mime: 'application/pdf', size: 10 }),
+      { resolveAsset },
+    );
+    const embed = pdfView.dom.querySelector('embed')!;
+    const embedRemove = vi.spyOn(embed, 'removeAttribute');
+
+    const videoView = view(
+      attachment({ href: 'assets/clip.mp4', filename: 'clip.mp4', mime: 'video/mp4', size: 4096 }),
+      { resolveAsset },
+    );
+    const video = videoView.dom.querySelector('video')!;
+    const videoRemove = vi.spyOn(video, 'removeAttribute');
+
+    emitAttachmentsUpdated();
+
+    expect(embedRemove).toHaveBeenCalledWith('src');
+    expect(embed.getAttribute('src')).toBe('asset://localhost/C:/vault/assets/paper.pdf');
+    expect(videoRemove).toHaveBeenCalledWith('src');
+    expect(video.getAttribute('src')).toBe('asset://localhost/C:/vault/assets/clip.mp4');
+    pdfView.destroy?.();
+    videoView.destroy?.();
+  });
+
   it('renders a PDF preview plus an open action', () => {
     const node = attachment({
       href: 'assets/paper.pdf',

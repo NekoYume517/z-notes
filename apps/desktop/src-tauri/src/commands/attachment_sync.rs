@@ -160,9 +160,23 @@ pub(crate) fn collect_local_attachments(db_path: &str) -> Result<Vec<LocalAttach
     Ok(out)
 }
 
-/// Parse the server manifest reply (`{ "attachments": [{ "name", "hash" }] }`).
-pub(crate) fn parse_manifest_hashes(body: &[u8]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+/// One attachment entry from the server manifest
+/// (`{ "attachments": [{ "name", "hash", "mime", "size", "note_uid" }] }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteAttachmentMeta {
+    pub(crate) name: String,
+    pub(crate) hash: String,
+    pub(crate) mime: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) size: i64,
+    #[allow(dead_code)]
+    pub(crate) note_uid: Option<String>,
+}
+
+/// Parse the server manifest, skipping malformed rows (and duplicate names).
+pub(crate) fn parse_manifest(body: &[u8]) -> Vec<RemoteAttachmentMeta> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return out;
     };
@@ -170,13 +184,55 @@ pub(crate) fn parse_manifest_hashes(body: &[u8]) -> HashMap<String, String> {
         return out;
     };
     for row in rows {
-        let name = row.get("name").and_then(|v| v.as_str());
-        let hash = row.get("hash").and_then(|v| v.as_str());
-        if let (Some(name), Some(hash)) = (name, hash) {
-            out.insert(name.to_string(), hash.to_string());
+        let Some(name) = row
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Some(hash) = row
+            .get("hash")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(name.to_string()) {
+            continue;
         }
+        let mime = row
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let size = row.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+        let note_uid = row
+            .get("note_uid")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        out.push(RemoteAttachmentMeta {
+            name: name.to_string(),
+            hash: hash.to_string(),
+            mime,
+            size,
+            note_uid,
+        });
     }
     out
+}
+
+/// Parse the server manifest reply (`{ "attachments": [{ "name", "hash" }] }`).
+pub(crate) fn parse_manifest_hashes(body: &[u8]) -> HashMap<String, String> {
+    parse_manifest(body)
+        .into_iter()
+        .map(|meta| (meta.name, meta.hash))
+        .collect()
 }
 
 /// Attachments whose content hash is missing or different on the server.
@@ -192,36 +248,20 @@ pub(crate) fn pending_attachments<'a>(
         .collect()
 }
 
-/// Fetch the account manifest, then upload every local attachment the server
-/// does not already have with the same BLAKE3 hash.
-pub(crate) fn upload_local_attachments(
+/// Upload every pending local attachment against an already-fetched manifest.
+///
+/// Returns `(uploaded, skipped, failed, failed_names)`.
+fn upload_pending(
     endpoint: &ServerEndpoint,
     bearer: &str,
-    db_path: &str,
-) -> Result<AttachmentUploadReport, AppError> {
-    let local = collect_local_attachments(db_path)?;
-    if local.is_empty() {
-        return Ok(AttachmentUploadReport::default());
-    }
-    let response = devices::http_request(endpoint, "GET", ATTACHMENTS_PATH, Some(bearer), None)
-        .map_err(|error| devices::network_failure(endpoint, error))?;
-    match response.status {
-        200..=299 => {}
-        401 => {
-            return Err(AppError::with_detail(
-                ErrorCode::InvalidQuery,
-                "登录状态已失效，请重新登录",
-                "http_401",
-            ))
-        }
-        status => return Err(devices::http_error(status, &response.body)),
-    }
-    let remote_hashes = parse_manifest_hashes(&response.body);
-    let pending = pending_attachments(&local, &remote_hashes);
-    let mut report = AttachmentUploadReport {
-        skipped: local.len() - pending.len(),
-        ..AttachmentUploadReport::default()
-    };
+    local: &[LocalAttachment],
+    remote_hashes: &HashMap<String, String>,
+) -> Result<(usize, usize, usize, Vec<String>), AppError> {
+    let pending = pending_attachments(local, remote_hashes);
+    let skipped = local.len() - pending.len();
+    let mut uploaded = 0usize;
+    let mut failed = 0usize;
+    let mut failed_names: Vec<String> = Vec::new();
     for attachment in pending {
         let mut path = format!(
             "{ATTACHMENTS_PATH}/{}",
@@ -245,7 +285,7 @@ pub(crate) fn upload_local_attachments(
         )
         .map_err(|error| devices::network_failure(endpoint, error))?;
         match response.status {
-            200..=299 => report.uploaded += 1,
+            200..=299 => uploaded += 1,
             401 => {
                 return Err(AppError::with_detail(
                     ErrorCode::InvalidQuery,
@@ -254,8 +294,348 @@ pub(crate) fn upload_local_attachments(
                 ))
             }
             _ => {
+                failed += 1;
+                failed_names.push(attachment.name.clone());
+            }
+        }
+    }
+    Ok((uploaded, skipped, failed, failed_names))
+}
+
+/// Fetch the account manifest, then upload every local attachment the server
+/// does not already have with the same BLAKE3 hash.
+#[allow(dead_code)]
+pub(crate) fn upload_local_attachments(
+    endpoint: &ServerEndpoint,
+    bearer: &str,
+    db_path: &str,
+) -> Result<AttachmentUploadReport, AppError> {
+    let local = collect_local_attachments(db_path)?;
+    if local.is_empty() {
+        return Ok(AttachmentUploadReport::default());
+    }
+    let response = devices::http_request(endpoint, "GET", ATTACHMENTS_PATH, Some(bearer), None)
+        .map_err(|error| devices::network_failure(endpoint, error))?;
+    match response.status {
+        200..=299 => {}
+        401 => {
+            return Err(AppError::with_detail(
+                ErrorCode::InvalidQuery,
+                "登录状态已失效，请重新登录",
+                "http_401",
+            ))
+        }
+        status => return Err(devices::http_error(status, &response.body)),
+    }
+    let remote_hashes = parse_manifest_hashes(&response.body);
+    let (uploaded, skipped, failed, failed_names) =
+        upload_pending(endpoint, bearer, &local, &remote_hashes)?;
+    Ok(AttachmentUploadReport {
+        uploaded,
+        skipped,
+        failed,
+        failed_names,
+    })
+}
+
+/// Outcome of one two-way attachment sync pass (upload + download).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentSyncReport {
+    pub(crate) uploaded: usize,
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
+    pub(crate) failed_names: Vec<String>,
+    /// Server attachments downloaded and imported into local notes.
+    pub(crate) downloaded: usize,
+    /// Local numeric ids of notes that received a downloaded attachment.
+    pub(crate) downloaded_note_ids: Vec<i32>,
+    /// Snapshot uids of those notes.
+    pub(crate) downloaded_note_uids: Vec<String>,
+}
+
+const ASSET_PREFIX: &str = "assets/";
+
+/// Scan a block body for `assets/<name>` references that match a manifest
+/// name. The token after `assets/` accepts Unicode alphanumerics plus
+/// [`-_.`] (matching `slug_component` / `slugify_component`, so Chinese file
+/// names like `图片-1234abcd.png` are scanned) and drops trailing dots so
+/// punctuation after a link (`assets/a.png.`) still resolves.
+pub(crate) fn scan_asset_references(
+    content: &str,
+    manifest_names: &HashSet<&str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut search_from = 0usize;
+    while search_from < content.len() {
+        let Some(offset) = content[search_from..].find(ASSET_PREFIX) else {
+            break;
+        };
+        let start = search_from + offset;
+        let before_ok = content[..start]
+            .chars()
+            .next_back()
+            .map_or(true, |ch| !(ch.is_alphanumeric() || ch == '_' || ch == '-'));
+        let name_start = start + ASSET_PREFIX.len();
+        let rest = &content[name_start..];
+        let mut token_len = 0usize;
+        let mut next_char: Option<char> = None;
+        for ch in rest.chars() {
+            if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                token_len += ch.len_utf8();
+            } else {
+                next_char = Some(ch);
+                break;
+            }
+        }
+        let after_ok = next_char != Some('/');
+        let token = rest[..token_len].trim_end_matches('.');
+        if before_ok && after_ok && !token.is_empty() && manifest_names.contains(token) {
+            let owned = token.to_string();
+            if !out.contains(&owned) {
+                out.push(owned);
+            }
+        }
+        search_from = name_start;
+    }
+    out
+}
+
+/// Map each manifest attachment name referenced by a live local note to the
+/// `(note_id, note_uid)` pairs that reference it.
+fn local_attachment_references(
+    db_path: &str,
+    manifest: &[RemoteAttachmentMeta],
+) -> Result<HashMap<String, Vec<(i64, Option<String>)>>, AppError> {
+    let manifest_names: HashSet<&str> = manifest.iter().map(|meta| meta.name.as_str()).collect();
+    if manifest_names.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let conn = db::open_db(db_path).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法读取附件数据库", error.to_string())
+    })?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT n.id, n.uid, b.content \
+             FROM nodes n JOIN blocks b ON b.node_id = n.id \
+             WHERE n.deleted = 0 AND n.type = 'note' \
+             ORDER BY n.id, b.sort, b.id",
+        )
+        .map_err(|error| {
+            AppError::with_detail(ErrorCode::Io, "无法读取笔记正文", error.to_string())
+        })?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| {
+            AppError::with_detail(ErrorCode::Io, "无法读取笔记正文", error.to_string())
+        })?;
+    let mut out: HashMap<String, Vec<(i64, Option<String>)>> = HashMap::new();
+    for row in rows.flatten() {
+        let (note_id, uid, content) = row;
+        for name in scan_asset_references(&content, &manifest_names) {
+            let entry = out.entry(name).or_default();
+            if !entry.iter().any(|(id, _)| *id == note_id) {
+                let note_uid = if uid.trim().is_empty() {
+                    None
+                } else {
+                    Some(uid.clone())
+                };
+                entry.push((note_id, note_uid));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Existing `(node_id, stored_name)` attachment rows whose blob is present.
+fn local_existing_attachment_names(db_path: &str) -> Result<HashSet<(i64, String)>, AppError> {
+    let conn = db::open_db(db_path).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法读取附件数据库", error.to_string())
+    })?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.node_id, a.path FROM attachments a \
+             WHERE EXISTS ( \
+               SELECT 1 FROM blobs b \
+               WHERE b.hash = COALESCE(NULLIF(a.blob_hash, ''), a.hash) \
+             )",
+        )
+        .map_err(|error| {
+            AppError::with_detail(ErrorCode::Io, "无法读取附件列表", error.to_string())
+        })?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| {
+            AppError::with_detail(ErrorCode::Io, "无法读取附件列表", error.to_string())
+        })?;
+    let mut out: HashSet<(i64, String)> = HashSet::new();
+    for row in rows.flatten() {
+        let (node_id, path) = row;
+        let name = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !name.is_empty() {
+            out.insert((node_id, name));
+        }
+    }
+    Ok(out)
+}
+
+/// One two-way attachment sync pass: upload local attachments missing or
+/// changed on the server, then download server attachments referenced by live
+/// local notes but missing locally.
+///
+/// Downloads keep the server's exact stored file name so the Markdown
+/// `assets/<name>` references keep resolving. A downloaded payload must match
+/// the manifest's BLAKE3 hash before anything is written.
+pub(crate) fn sync_attachments(
+    endpoint: &ServerEndpoint,
+    bearer: &str,
+    db_path: &str,
+) -> Result<AttachmentSyncReport, AppError> {
+    if !Path::new(db_path).exists() {
+        return Ok(AttachmentSyncReport::default());
+    }
+    let local = collect_local_attachments(db_path)?;
+    let response = devices::http_request(endpoint, "GET", ATTACHMENTS_PATH, Some(bearer), None)
+        .map_err(|error| devices::network_failure(endpoint, error))?;
+    match response.status {
+        200..=299 => {}
+        401 => {
+            return Err(AppError::with_detail(
+                ErrorCode::InvalidQuery,
+                "登录状态已失效，请重新登录",
+                "http_401",
+            ))
+        }
+        status => return Err(devices::http_error(status, &response.body)),
+    }
+    let manifest = parse_manifest(&response.body);
+    let remote_hashes: HashMap<String, String> = manifest
+        .iter()
+        .map(|meta| (meta.name.clone(), meta.hash.clone()))
+        .collect();
+    let (uploaded, skipped, failed, failed_names) = if local.is_empty() {
+        (0, 0, 0, Vec::new())
+    } else {
+        upload_pending(endpoint, bearer, &local, &remote_hashes)?
+    };
+    let mut report = AttachmentSyncReport {
+        uploaded,
+        skipped,
+        failed,
+        failed_names,
+        downloaded: 0,
+        downloaded_note_ids: Vec::new(),
+        downloaded_note_uids: Vec::new(),
+    };
+
+    let references = local_attachment_references(db_path, &manifest)?;
+    if !references.is_empty() {
+        let existing = local_existing_attachment_names(db_path)?;
+        let manifest_by_name: HashMap<&str, &RemoteAttachmentMeta> = manifest
+            .iter()
+            .map(|meta| (meta.name.as_str(), meta))
+            .collect();
+        let vault_root = Path::new(db_path)
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let conn = db::open_db(db_path).map_err(|error| {
+            AppError::with_detail(ErrorCode::Io, "无法读取附件数据库", error.to_string())
+        })?;
+        let mut names: Vec<&String> = references.keys().collect();
+        names.sort();
+        for name in names {
+            let Some(meta) = manifest_by_name.get(name.as_str()) else {
+                continue;
+            };
+            let missing_refs: Vec<&(i64, Option<String>)> = references[name]
+                .iter()
+                .filter(|(note_id, _)| !existing.contains(&(*note_id, name.clone())))
+                .collect();
+            if missing_refs.is_empty() {
+                continue;
+            }
+            let path = format!(
+                "{ATTACHMENTS_PATH}/{}",
+                url_encode_component(name)
+            );
+            let response = devices::http_request_raw(
+                endpoint,
+                "GET",
+                &path,
+                Some(bearer),
+                None,
+                Some("*/*"),
+            )
+            .map_err(|error| devices::network_failure(endpoint, error))?;
+            match response.status {
+                200..=299 => {}
+                401 => {
+                    return Err(AppError::with_detail(
+                        ErrorCode::InvalidQuery,
+                        "登录状态已失效，请重新登录",
+                        "http_401",
+                    ))
+                }
+                _ => {
+                    report.failed += 1;
+                    report.failed_names.push(name.clone());
+                    continue;
+                }
+            }
+            let actual_hash = blake3::hash(&response.body).to_hex().to_string();
+            if actual_hash != meta.hash {
                 report.failed += 1;
-                report.failed_names.push(attachment.name.clone());
+                report.failed_names.push(name.clone());
+                continue;
+            }
+            let Some(root) = vault_root.as_deref() else {
+                report.failed += 1;
+                report.failed_names.push(name.clone());
+                continue;
+            };
+            let mut imported_any = false;
+            for (note_id, note_uid) in missing_refs {
+                match znotes_core::attachments::import_attachment_named(
+                    &conn,
+                    root,
+                    *note_id,
+                    name,
+                    meta.mime.as_deref(),
+                    &response.body,
+                ) {
+                    Ok(_) => {
+                        imported_any = true;
+                        let id32 = *note_id as i32;
+                        if !report.downloaded_note_ids.contains(&id32) {
+                            report.downloaded_note_ids.push(id32);
+                        }
+                        if let Some(uid) = note_uid.as_deref() {
+                            if !report.downloaded_note_uids.iter().any(|item| item == uid) {
+                                report.downloaded_note_uids.push(uid.to_string());
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        report.failed += 1;
+                        report.failed_names.push(name.clone());
+                    }
+                }
+            }
+            if imported_any {
+                report.downloaded += 1;
             }
         }
     }
@@ -625,5 +1005,301 @@ mod tests {
         assert_eq!(hashes.get("a.png").map(String::as_str), Some("h1"));
         assert_eq!(hashes.len(), 1);
         assert!(parse_manifest_hashes(b"not json").is_empty());
+    }
+
+    #[test]
+    fn manifest_parser_keeps_optional_metadata_and_scanner_matches_exact_names() {
+        let manifest = parse_manifest(
+            br#"{"attachments":[
+                {"name":"a-1.png","hash":"h1","mime":"image/png","size":12,"note_uid":"u1"},
+                {"name":"b.pdf","hash":"h2"}
+            ]}"#,
+        );
+        assert_eq!(manifest.len(), 2);
+        assert_eq!(manifest[0].mime.as_deref(), Some("image/png"));
+        assert_eq!(manifest[0].size, 12);
+        assert_eq!(manifest[0].note_uid.as_deref(), Some("u1"));
+        assert_eq!(manifest[1].mime, None);
+        assert_eq!(manifest[1].note_uid, None);
+
+        let names: HashSet<&str> = ["a-1.png", "b.pdf"].into_iter().collect();
+        assert_eq!(
+            scan_asset_references(
+                "![x](assets/a-1.png) and [f](assets/b.pdf#znotes-w=300) but assets/a-1.png2 and myassets/b.pdf",
+                &names,
+            ),
+            vec!["a-1.png".to_string(), "b.pdf".to_string()]
+        );
+        assert_eq!(
+            scan_asset_references("see assets/a-1.png. assets/b.pdf/extra", &names),
+            vec!["a-1.png".to_string()]
+        );
+
+        let unicode_name = "图片-1234abcd.png";
+        let unicode_names: HashSet<&str> = [unicode_name].into_iter().collect();
+        assert_eq!(
+            scan_asset_references(
+                &format!("![图](assets/{unicode_name}) 和 assets/{unicode_name}#znotes-w=300"),
+                &unicode_names,
+            ),
+            vec![unicode_name.to_string()]
+        );
+        assert!(scan_asset_references(
+            &format!("myassets/{unicode_name}"),
+            &unicode_names,
+        )
+        .is_empty());
+        assert!(scan_asset_references(
+            &format!("assets/{unicode_name}/extra"),
+            &unicode_names,
+        )
+        .is_empty());
+    }
+
+    fn add_note_with_body(vault: &TempVault, title: &str, body: &str) -> (i64, String) {
+        let conn = vault.conn();
+        let folder = znotes_core::tree::create_node(&conn, None, "folder", "默认")
+            .expect("folder");
+        let note =
+            znotes_core::note::create_note(&conn, Some(folder.id), title, Some(body)).expect("note");
+        (note.node.id, note.node.uid)
+    }
+
+    #[test]
+    fn sync_downloads_attachment_referenced_by_local_note_and_imports_exact_name() {
+        let vault = TempVault::new("download");
+        let name = "2c421e2feecf95fa944741385015703d-a8fa54b1.jpg";
+        let bytes = b"\xFF\xD8JPEG-SYNC".to_vec();
+        let hash = znotes_core::attachments::content_hash(&bytes);
+        let (note_id, uid) =
+            add_note_with_body(&vault, "同步笔记", &format!("![图](assets/{name})"));
+        let (port, handle) = spawn_stub(vec![
+            (
+                200,
+                json_body(serde_json::json!({
+                    "attachments": [{
+                        "name": name,
+                        "hash": hash,
+                        "mime": "image/jpeg",
+                        "size": bytes.len(),
+                        "note_uid": uid,
+                    }]
+                })),
+            ),
+            (200, bytes.clone()),
+        ]);
+        let endpoint = stub_endpoint(port);
+        let report = sync_attachments(&endpoint, "za1.access", &vault.db_text())
+            .expect("sync pass");
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(report.downloaded_note_ids, vec![note_id as i32]);
+        assert_eq!(report.downloaded_note_uids, vec![uid.clone()]);
+        assert_eq!(report.uploaded, 0);
+        assert_eq!(report.failed, 0);
+
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("GET /api/vault/attachments HTTP/1.1"));
+        assert!(seen[1]
+            .0
+            .starts_with(&format!("GET /api/vault/attachments/{name} HTTP/1.1")));
+        assert!(seen[1].0.contains("Authorization: Bearer za1.access"));
+
+        let conn = vault.conn();
+        let (path, blob_hash, mime, size): (String, Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT path, blob_hash, mime, size FROM attachments WHERE node_id = ?1",
+                [note_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("attachment row");
+        let expected_rel = format!(".znotes/cache/attachments/{note_id}/assets/{name}");
+        assert_eq!(path, expected_rel);
+        assert_eq!(blob_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(size, bytes.len() as i64);
+        let blob: Option<Vec<u8>> = conn
+            .query_row("SELECT data FROM blobs WHERE hash = ?1", [&hash], |row| {
+                row.get(0)
+            })
+            .ok();
+        assert_eq!(blob, Some(bytes.clone()));
+        assert_eq!(
+            std::fs::read(vault.root.join(&expected_rel)).expect("cache file"),
+            bytes
+        );
+    }
+
+    #[test]
+    fn sync_skips_server_attachment_already_present_locally() {
+        let vault = TempVault::new("already");
+        let (_uid, stored_name, stored_hash) =
+            add_note_with_attachment(&vault, "本地图", "pic.png", b"PNG-DATA");
+        {
+            let conn = vault.conn();
+            conn.execute(
+                "UPDATE blocks SET content = ?1",
+                [format!("![图](assets/{stored_name})")],
+            )
+            .expect("update body");
+        }
+        let (port, handle) = spawn_stub(vec![(
+            200,
+            json_body(serde_json::json!({
+                "attachments": [{ "name": stored_name, "hash": stored_hash }]
+            })),
+        )]);
+        let endpoint = stub_endpoint(port);
+        let report = sync_attachments(&endpoint, "za1.access", &vault.db_text())
+            .expect("sync pass");
+        assert_eq!(report.downloaded, 0);
+        assert_eq!(report.uploaded, 0);
+        assert_eq!(report.skipped, 1);
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("GET /api/vault/attachments HTTP/1.1"));
+    }
+
+    #[test]
+    fn sync_does_not_download_attachments_no_local_note_references() {
+        let vault = TempVault::new("orphan");
+        add_note_with_body(&vault, "笔记", "正文没有附件");
+        let name = "orphan-deadbeef.png";
+        let hash = znotes_core::attachments::content_hash(b"orphan");
+        let (port, handle) = spawn_stub(vec![(
+            200,
+            json_body(serde_json::json!({
+                "attachments": [{ "name": name, "hash": hash }]
+            })),
+        )]);
+        let endpoint = stub_endpoint(port);
+        let report = sync_attachments(&endpoint, "za1.access", &vault.db_text())
+            .expect("sync pass");
+        assert_eq!(report.downloaded, 0);
+        assert_eq!(report.failed, 0);
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 1);
+        let conn = vault.conn();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM attachments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn sync_rejects_hash_mismatch_and_continues_with_other_attachments() {
+        let vault = TempVault::new("mismatch");
+        let bad_name = "a-bad-11111111.png";
+        let good_name = "b-good-22222222.png";
+        let bad_hash = znotes_core::attachments::content_hash(b"expected-bad");
+        let good_bytes = b"good-bytes".to_vec();
+        let good_hash = znotes_core::attachments::content_hash(&good_bytes);
+        let (bad_note, _) =
+            add_note_with_body(&vault, "坏图", &format!("![x](assets/{bad_name})"));
+        let (good_note, good_uid) =
+            add_note_with_body(&vault, "好图", &format!("![x](assets/{good_name})"));
+        let (port, handle) = spawn_stub(vec![
+            (
+                200,
+                json_body(serde_json::json!({
+                    "attachments": [
+                        { "name": bad_name, "hash": bad_hash, "mime": "image/png" },
+                        { "name": good_name, "hash": good_hash, "mime": "image/png" }
+                    ]
+                })),
+            ),
+            (200, b"tampered".to_vec()),
+            (200, good_bytes),
+        ]);
+        let endpoint = stub_endpoint(port);
+        let report = sync_attachments(&endpoint, "za1.access", &vault.db_text())
+            .expect("sync pass");
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.failed_names, vec![bad_name.to_string()]);
+        assert_eq!(report.downloaded_note_ids, vec![good_note as i32]);
+        assert_eq!(report.downloaded_note_uids, vec![good_uid]);
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 3);
+        let conn = vault.conn();
+        let bad_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM attachments WHERE node_id = ?1",
+                [bad_note],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_rows, 0);
+        assert!(!vault
+            .root
+            .join(format!(".znotes/cache/attachments/{bad_note}/assets/{bad_name}"))
+            .exists());
+        let good_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM attachments WHERE node_id = ?1",
+                [good_note],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(good_rows, 1);
+    }
+
+    #[test]
+    fn sync_uploads_missing_and_downloads_referenced_in_one_pass() {
+        let vault = TempVault::new("both");
+        let (local_uid, local_name, local_hash) =
+            add_note_with_attachment(&vault, "本地", "pic.png", b"LOCAL-PNG");
+        let remote_name = "remote-33333333.jpg";
+        let remote_bytes = b"REMOTE-JPG".to_vec();
+        let remote_hash = znotes_core::attachments::content_hash(&remote_bytes);
+        let (remote_note, remote_uid) =
+            add_note_with_body(&vault, "远端", &format!("![r](assets/{remote_name})"));
+        let (port, handle) = spawn_stub(vec![
+            (
+                200,
+                json_body(serde_json::json!({
+                    "attachments": [
+                        { "name": remote_name, "hash": remote_hash, "mime": "image/jpeg" }
+                    ]
+                })),
+            ),
+            (200, json_body(serde_json::json!({ "ok": true }))),
+            (200, remote_bytes),
+        ]);
+        let endpoint = stub_endpoint(port);
+        let report = sync_attachments(&endpoint, "za1.access", &vault.db_text())
+            .expect("sync pass");
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.downloaded_note_ids, vec![remote_note as i32]);
+        assert_eq!(report.downloaded_note_uids, vec![remote_uid]);
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].0.starts_with("GET /api/vault/attachments HTTP/1.1"));
+        assert!(seen[1]
+            .0
+            .starts_with(&format!("PUT /api/vault/attachments/{local_name}")));
+        assert_eq!(seen[1].1, b"LOCAL-PNG");
+        assert!(seen[2]
+            .0
+            .starts_with(&format!("GET /api/vault/attachments/{remote_name} HTTP/1.1")));
+        let _ = (local_uid, local_hash);
+    }
+
+    #[test]
+    fn sync_reports_auth_failure_on_401() {
+        let vault = TempVault::new("unauth");
+        add_note_with_body(&vault, "x", "y");
+        let (port, handle) = spawn_stub(vec![(401, json_body(serde_json::json!({
+            "error": "unauthorized",
+            "message": "unauthorized"
+        })))]);
+        let endpoint = stub_endpoint(port);
+        let err = sync_attachments(&endpoint, "za1.access", &vault.db_text())
+            .expect_err("401 must fail");
+        assert_eq!(err.message, "登录状态已失效，请重新登录");
+        assert_eq!(err.detail.as_deref(), Some("http_401"));
+        let _ = handle.join().expect("stub join");
     }
 }

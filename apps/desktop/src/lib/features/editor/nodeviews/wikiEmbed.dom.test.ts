@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { editorSchema } from '../schema';
 import type { WikiEmbedResolution } from '../wikiEmbed';
+import { emitAttachmentsUpdated } from '../attachmentEvents';
 import { createWikiEmbedNodeView } from './wikiEmbed';
 
 function embedNode(raw: string) {
@@ -98,6 +99,21 @@ describe('wiki embed node view', () => {
     expect(view.dom.getAttribute('data-embed-kind')).toBe('image');
     img.click();
     expect(openUrl).toHaveBeenCalledWith('asset://vault/assets/photo-1a2b3c4d.png');
+    view.destroy?.();
+  });
+
+  it('retries an embedded image when synced attachments are updated', async () => {
+    const view = createWikiEmbedNodeView(embedNode('![[photo.png]]'), null, null, {
+      resolveEmbed: async () => attachmentResolution(),
+      resolveAsset: (href) => `asset://vault/${href}`,
+    });
+    document.body.appendChild(view.dom);
+    await settle();
+    const img = view.dom.querySelector<HTMLImageElement>('.znote-wiki-embed-image')!;
+    const removeSpy = vi.spyOn(img, 'removeAttribute');
+    emitAttachmentsUpdated();
+    expect(removeSpy).toHaveBeenCalledWith('src');
+    expect(img.getAttribute('src')).toBe('asset://vault/assets/photo-1a2b3c4d.png');
     view.destroy?.();
   });
 

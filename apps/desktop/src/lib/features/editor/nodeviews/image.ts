@@ -30,6 +30,7 @@ import type { Node as PMNode } from 'prosemirror-model';
 import type { EditorView, NodeView } from 'prosemirror-view';
 
 import { parseWidthRef, withWidthRef } from '../md/attachment-markdown';
+import { onAttachmentsUpdated } from '../attachmentEvents';
 import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
 import { observeNearViewport } from '../lazyVisibility';
 import {
@@ -266,6 +267,17 @@ export function createImageNodeView(
   });
 
   let destroyedNodeView = false;
+  // A synced attachment may have just arrived on disk: retry images that
+  // previously failed to load. Unrelated updates must not reset the error state.
+  const unsubscribeAttachments = onAttachmentsUpdated(() => {
+    if (destroyedNodeView || state !== 'error' || src === null) return;
+    fallbackAction?.remove();
+    fallbackAction = null;
+    actionUrl = null;
+    setState('ok');
+    img.removeAttribute('src');
+    syncImageSrc();
+  });
   const visibility = observeNearViewport(
     dom,
     () => {
@@ -306,6 +318,7 @@ export function createImageNodeView(
     },
     destroy(): void {
       destroyedNodeView = true;
+      unsubscribeAttachments();
       visibility.destroy();
       disposeResizer();
       fallbackAction?.remove();

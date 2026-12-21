@@ -245,6 +245,7 @@ import {
 } from './editorViewOps';
 import { createToolbarGroups, planEditorToolbar, toolbarAvailableLengthFor, type ToolbarGroup } from './toolbarConfig';
 import { placeCaretAt, runAttachmentFiles, runAttachmentPaths } from './editorAttachments';
+import { emitAttachmentsUpdated } from './attachmentEvents';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
 import { CollabSession, type CollabRoomConfig, type CollabSnapshot } from '../collab/collabSession';
@@ -2781,6 +2782,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
     insertPlainTextIntoView(view, text);
   }
 
+  /** Retry media node views after attachments were downloaded/imported. */
+  function refreshAttachments(): void {
+    emitAttachmentsUpdated();
+  }
+
   async function resolveEmbedTarget(raw: string): Promise<WikiEmbedResolution> {
     const missing: WikiEmbedResolution = {
       kind: 'missing',
@@ -4024,6 +4030,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       selectRange,
       insertPlainText,
       typeText,
+      refreshAttachments,
     },
   };
 }

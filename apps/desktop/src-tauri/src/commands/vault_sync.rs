@@ -2773,6 +2773,12 @@ fn apply_remote_snapshot(
             version,
         },
     );
+    // A remote snapshot may reference attachments we do not have locally yet:
+    // ask the live loop to run an attachment sync pass as soon as it is idle.
+    {
+        let mut runtime = lock_live();
+        mark_attachments_wanted(&mut runtime);
+    }
     Ok(fingerprint)
 }
 
@@ -3283,6 +3289,10 @@ fn live_session(
                                                     version,
                                                 },
                                             );
+                                            {
+                                                let mut runtime = lock_live();
+                                                mark_attachments_wanted(&mut runtime);
+                                            }
                                             if has_pending {
                                                 queue_note_resend_after_merge(
                                                     note_uid,
@@ -3393,6 +3403,10 @@ fn live_session(
                                                     version,
                                                 },
                                             );
+                                            {
+                                                let mut runtime = lock_live();
+                                                mark_attachments_wanted(&mut runtime);
+                                            }
                                             if merged != server_markdown {
                                                 // Resend the merged body with
                                                 // the conflict's revision as
@@ -3563,8 +3577,25 @@ fn live_session(
             }
             last_attachment_sync = Some(Instant::now());
             // Best-effort: a failed pass is retried on the next interval; the
-            // manifest hash check makes repeat passes cheap.
-            let _ = super::attachment_sync::upload_local_attachments(&endpoint, &bearer, db_path);
+            // manifest hash check makes repeat passes cheap. Besides uploading
+            // local files the server lacks, this downloads server attachments
+            // that live local notes reference (e.g. pasted in the browser).
+            match super::attachment_sync::sync_attachments(&endpoint, &bearer, db_path) {
+                Ok(report) if report.downloaded > 0 => {
+                    let version = read_record(db_path).last_version.unwrap_or(0);
+                    emit_vault_changed(
+                        app,
+                        VaultChangedPayload {
+                            reason: "attachments".to_string(),
+                            note_uids: report.downloaded_note_uids,
+                            changed_note_ids: report.downloaded_note_ids,
+                            removed_uids: Vec::new(),
+                            version,
+                        },
+                    );
+                }
+                _ => {}
+            }
         }
 
         // 2b. Periodic whole-vault reconcile: when idle, ask the server for a

@@ -12,6 +12,7 @@ import { DecorationSet, type EditorView } from 'prosemirror-view';
 
 import { editorSchema } from '../schema';
 import { createAssetResolver } from '../attachment';
+import { emitAttachmentsUpdated } from '../attachmentEvents';
 import { createImageNodeView, isHeicSrc, type ImageNodeViewOptions } from './image';
 
 const convertPath = (path: string): string => `asset://localhost/${path}`;
@@ -216,5 +217,36 @@ describe('image error fallback', () => {
     expect(nodeView.dom.getAttribute('data-image-error')).toBeNull();
     expect(nodeView.dom.querySelector<HTMLElement>('.znote-image-fallback')!.hidden).toBe(true);
     expect(img.getAttribute('src')).toBe('asset://localhost/C:/vault/assets/b.png');
+  });
+
+  it('retries a failed image when synced attachments are updated', () => {
+    const nodeView = view(image({ src: 'assets/synced.jpg', alt: 'synced.jpg' }), {
+      resolveAsset,
+    });
+    const img = nodeView.dom.querySelector('img')!;
+    img.dispatchEvent(new Event('error'));
+    expect(nodeView.dom.getAttribute('data-image-error')).toBe('true');
+    expect(nodeView.dom.querySelector<HTMLElement>('.znote-image-fallback')!.hidden).toBe(false);
+
+    const removeSpy = vi.spyOn(img, 'removeAttribute');
+    emitAttachmentsUpdated();
+
+    expect(removeSpy).toHaveBeenCalledWith('src');
+    expect(nodeView.dom.getAttribute('data-image-error')).toBeNull();
+    expect(nodeView.dom.querySelector<HTMLElement>('.znote-image-fallback')!.hidden).toBe(true);
+    expect(img.hidden).toBe(false);
+    expect(img.getAttribute('src')).toBe('asset://localhost/C:/vault/assets/synced.jpg');
+    nodeView.destroy?.();
+  });
+
+  it('stops listening for attachment updates after destroy', () => {
+    const nodeView = view(image({ src: 'assets/gone.jpg', alt: 'gone.jpg' }), { resolveAsset });
+    const img = nodeView.dom.querySelector('img')!;
+    img.dispatchEvent(new Event('error'));
+    nodeView.destroy?.();
+    const removeSpy = vi.spyOn(img, 'removeAttribute');
+    emitAttachmentsUpdated();
+    expect(removeSpy).not.toHaveBeenCalled();
+    expect(nodeView.dom.getAttribute('data-image-error')).toBe('true');
   });
 });

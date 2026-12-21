@@ -35,6 +35,7 @@ import type { EditorView, NodeView } from 'prosemirror-view';
 import { ICONS, type IconName } from '../../../design/icon/icons';
 import { basename, cardMeta, type AttachmentKind } from '../attachment';
 import { parseWidthRef, stripWidthRef, withWidthRef } from '../md/attachment-markdown';
+import { onAttachmentsUpdated } from '../attachmentEvents';
 import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
 import { observeNearViewport } from '../lazyVisibility';
 import {
@@ -262,6 +263,15 @@ export function createAttachmentNodeView(
     { rootMargin: '900px 0px' },
   );
 
+  // A synced attachment may have just arrived on disk: re-assign media sources
+  // so PDF/audio/video cards retry loading with the same URL.
+  const unsubscribeAttachments = onAttachmentsUpdated(() => {
+    if (destroyedNodeView || near === false || !mediaEl || !mediaKind || mediaUrl === null) return;
+    const target = mediaTarget(mediaKind, mediaEl);
+    target.removeAttribute('src');
+    syncMediaSource();
+  });
+
   /** Size the rendered player only; the stored href is untouched until commit. */
   const applyVideoWidth = (width: number | null): void => {
     const video = videoEl;
@@ -436,6 +446,7 @@ export function createAttachmentNodeView(
     },
     destroy(): void {
       destroyedNodeView = true;
+      unsubscribeAttachments();
       visibility.destroy();
       disposeResizer();
       videoEl = null;

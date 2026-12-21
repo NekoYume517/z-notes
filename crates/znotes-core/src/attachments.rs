@@ -668,6 +668,141 @@ fn ensure_cache_file(
     Ok(target)
 }
 
+/// Whether `name` is a safe single path component usable as a stored
+/// attachment file name (mirrors the server's `valid_attachment_name`).
+///
+/// Rejects empty names, over-long names, surrounding whitespace, `.`/`..`,
+/// any `..` substring, path separators, Windows-reserved characters and
+/// control characters so the value can never escape the cache directory.
+pub fn valid_stored_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 200 {
+        return false;
+    }
+    if name.trim() != name {
+        return false;
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        return false;
+    }
+    !name.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+    })
+}
+
+/// Import `bytes` under an exact stored file name (used when syncing an
+/// attachment downloaded from the server).
+///
+/// Unlike [`import_attachment`], the stored name is not re-generated from a
+/// slug + hash prefix: Markdown synced from another device references
+/// `assets/<stored_name>` verbatim, so the cache file and row must keep that
+/// exact name. The blob is still content-addressed by BLAKE3. When the note
+/// already has a row whose basename equals `stored_name`, that row is updated
+/// in place instead of inserting a duplicate.
+pub fn import_attachment_named(
+    conn: &Connection,
+    vault_root: impl AsRef<Path>,
+    note_id: i64,
+    stored_name: &str,
+    mime: Option<&str>,
+    bytes: &[u8],
+) -> Result<ImportedAttachment, AttachmentError> {
+    if !valid_stored_name(stored_name) {
+        return Err(AttachmentError::InvalidName(stored_name.to_string()));
+    }
+    let size = bytes.len() as u64;
+    if size > MAX_ATTACHMENT_BYTES {
+        return Err(AttachmentError::TooLarge {
+            size,
+            max: MAX_ATTACHMENT_BYTES,
+        });
+    }
+    db::get_node(conn, note_id)?
+        .filter(|node| !node.deleted)
+        .ok_or(AttachmentError::NoteNotFound(note_id))?;
+
+    let vault = Vault::open(vault_root.as_ref())?;
+    let hash = content_hash(bytes);
+    let resolved_mime: Option<String> = mime
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| mime_for_file_name(stored_name).map(str::to_string));
+
+    // The database is the source of truth: store the payload first.
+    db::insert_blob(conn, &hash, resolved_mime.as_deref(), size as i64, bytes)?;
+
+    // Materialize the cache copy at the exact stored name. Reuse an identical
+    // file; overwrite a stale/partial one atomically.
+    let assets_rel = attachment_cache_assets_dir(note_id);
+    let assets_abs = resolve_in_vault(&vault, &assets_rel)?;
+    fs::create_dir_all(&assets_abs)?;
+    let target = assets_abs.join(stored_name);
+    let existed = target.is_file()
+        && fs::read(&target)
+            .map(|existing| content_hash(&existing) == hash)
+            .unwrap_or(false);
+    if !existed {
+        write_atomic(&target, bytes)?;
+    }
+    let cache_rel = attachment_cache_path(note_id, stored_name);
+
+    // Keep an existing row for this exact stored name on the same note.
+    let existing_row = db::attachments_for_node(conn, note_id)?
+        .into_iter()
+        .find(|row| basename(&row.path) == stored_name);
+    if let Some(row) = existing_row {
+        conn.execute(
+            "UPDATE attachments SET hash = ?1, blob_hash = ?2, mime = ?3, size = ?4, path = ?5 \
+             WHERE id = ?6",
+            params![
+                &hash,
+                &hash,
+                resolved_mime.as_deref(),
+                size as i64,
+                &cache_rel,
+                row.id
+            ],
+        )?;
+        let updated = db::get_attachment(conn, row.id)?
+            .ok_or_else(|| AttachmentError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+        return Ok(ImportedAttachment {
+            href: format!("{ASSETS_DIR}/{stored_name}"),
+            filename: stored_name.to_string(),
+            kind: AttachmentKind::from_mime(updated.mime.as_deref()),
+            attachment: updated,
+            deduplicated: true,
+        });
+    }
+
+    match insert_attachment(
+        conn,
+        note_id,
+        &hash,
+        Some(&hash),
+        resolved_mime.as_deref(),
+        size,
+        &cache_rel,
+    ) {
+        Ok(row) => Ok(ImportedAttachment {
+            href: format!("{ASSETS_DIR}/{stored_name}"),
+            filename: stored_name.to_string(),
+            kind: AttachmentKind::from_mime(row.mime.as_deref()),
+            attachment: row,
+            deduplicated: false,
+        }),
+        Err(err) => {
+            if !existed {
+                let _ = fs::remove_file(&target);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Import `bytes` as an attachment of `note_id`.
 ///
 /// The payload is stored in `blobs` (de-duplicated by BLAKE3) and materialized

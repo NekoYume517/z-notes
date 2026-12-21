@@ -19,6 +19,7 @@ import type { EditorView, NodeView } from 'prosemirror-view';
 
 import { ICONS, type IconName } from '../../../design/icon/icons';
 import { cardMeta } from '../attachment';
+import { onAttachmentsUpdated } from '../attachmentEvents';
 import { resolveAssetSrc, type NodeViewAssetOptions } from './assets';
 import type { WikiEmbedResolution } from '../wikiEmbed';
 import { observeNearViewport } from '../lazyVisibility';
@@ -279,8 +280,19 @@ export function createWikiEmbedNodeView(
     if (typeof document === 'undefined' || document.visibilityState === 'visible') refresh();
   }
 
+  function onAttachmentsRefreshed(): void {
+    if (destroyed || !resolved || resolved.kind !== 'attachment' || !resolved.attachment) return;
+    const img = dom.querySelector<HTMLImageElement>('img.znote-wiki-embed-image');
+    if (!img) return;
+    const src = resolveAssetSrc(options.resolveAsset, resolved.attachment.href);
+    if (!src) return;
+    img.removeAttribute('src');
+    img.src = src;
+  }
+
   dom.addEventListener('click', onClick);
   dom.addEventListener('keydown', onKeyDown);
+  const unsubscribeAttachments = onAttachmentsUpdated(onAttachmentsRefreshed);
   if (typeof window !== 'undefined') {
     window.addEventListener('znotes:note-saved', onSaved);
     window.addEventListener('focus', onFocus);
@@ -326,6 +338,7 @@ export function createWikiEmbedNodeView(
     destroy(): void {
       destroyed = true;
       seq += 1;
+      unsubscribeAttachments();
       visibility.destroy();
       dom.removeEventListener('click', onClick);
       dom.removeEventListener('keydown', onKeyDown);
