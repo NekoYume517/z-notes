@@ -1314,7 +1314,13 @@
   .znote-link-hover {
     position: fixed;
     z-index: 40;
-    max-width: 300px;
+    box-sizing: border-box;
+    max-width: min(340px, calc(100vw - 16px));
+    max-height: min(360px, calc(100vh - 16px));
+    overflow-x: hidden;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     cursor: pointer;
   }
 
@@ -1560,8 +1566,13 @@
     border-radius: var(--radius-control);
   }
   .znote-large-doc-huge { border-left-color: var(--color-danger); }
-.znote-link-hover .hover-card {display:grid;gap:6px;padding:12px;max-width:320px;background:var(--color-surface);border:1px solid var(--color-border);border-radius:10px;box-shadow:var(--shadow-popover)}
-.znote-link-hover small {color:var(--color-text-muted);overflow-wrap:anywhere}
+.znote-link-hover .hover-card {display:grid;gap:6px;box-sizing:border-box;width:min(340px, calc(100vw - 16px));max-width:100%;min-width:0;padding:12px;background:var(--color-surface);border:1px solid var(--color-border);border-radius:10px;box-shadow:var(--shadow-popover);overflow-x:hidden;overflow-wrap:anywhere;word-break:break-word;white-space:normal}
+.znote-link-hover .hover-card * {box-sizing:border-box;min-width:0;max-width:100%;overflow-wrap:anywhere;word-break:break-word}
+.znote-link-hover .hover-card pre,
+.znote-link-hover .hover-card pre code {white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-width:100%}
+.znote-link-hover .hover-card img {max-width:100%;height:auto}
+.znote-link-hover .hover-card table {max-width:100%}
+.znote-link-hover small {color:var(--color-text-muted);overflow-wrap:anywhere;word-break:break-word}
 
 /* Wiki-link tokens (`[[Title]]`) stay plain editable text; the decoration
    plugin wraps them in spans that read as links. Unresolved targets get a

@@ -219,6 +219,7 @@ import EditorToolbar from './EditorToolbar';
 import {
   LargeDocBanner,
   LinkCompletionMenu,
+  MissingNoteHoverCard,
   NoteHoverCard,
   TagCompletionMenu,
   UrlHoverOverlay,
@@ -432,6 +433,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         block?: string | null;
         left: number;
         top: number;
+        anchorTop?: number | null;
       }
     | {
         kind: 'note-missing';
@@ -440,6 +442,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         block?: string | null;
         left: number;
         top: number;
+        anchorTop?: number | null;
       }
     | {
         kind: 'url';
@@ -2134,11 +2137,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!pointerStillOnLink(hit)) return;
     let left = lastPointer.x;
     let top = lastPointer.y + 16;
+    let anchorTop: number | null = null;
     try {
       const start = v.coordsAtPos(hit.from);
       const end = v.coordsAtPos(hit.to);
       left = Math.min(start.left, end.left);
       top = Math.max(start.bottom, end.bottom) + 6;
+      anchorTop = Math.min(start.top, end.top);
     } catch {
       // No layout (jsdom): fall back to the pointer position.
     }
@@ -2150,6 +2155,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
         block: hit.block,
         left,
         top,
+        anchorTop,
       };
       hoverEditing = false;
       hoverCardHovered = false;
@@ -2173,6 +2179,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       block: hit.block,
       left,
       top,
+      anchorTop,
     };
     hoverEditing = false;
     hoverCardHovered = false;
@@ -4243,6 +4250,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
           <NoteHoverCard
             left={hover.left}
             top={hover.top}
+            anchorTop={hover.anchorTop ?? null}
             onMouseEnter={keepHoverOpen}
             onMouseLeave={() => scheduleHoverClose()}
             onOpen={openHoverNote}
@@ -4251,17 +4259,14 @@ function createEditorSession(props: Props, invalidate: () => void) {
           </NoteHoverCard>
         )}
         {hover && hover.kind === 'note-missing' && (
-          <div
-            className="znote-link-hover znote-link-hover-missing"
-            style={{ left: hover.left, top: hover.top }}
+          <MissingNoteHoverCard
+            left={hover.left}
+            top={hover.top}
+            anchorTop={hover.anchorTop ?? null}
+            title={hover.title}
             onMouseEnter={keepHoverOpen}
             onMouseLeave={() => scheduleHoverClose()}
-          >
-            <div className="hover-card" role="tooltip">
-              <strong className="title">未找到笔记</strong>
-              <small>《{hover.title}》尚未创建</small>
-            </div>
-          </div>
+          />
         )}
         {hover && hover.kind === 'url' && (
           <UrlHoverOverlay

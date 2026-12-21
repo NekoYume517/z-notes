@@ -175,6 +175,14 @@
   overflow-wrap: anywhere;
 }
 
+.backlinks .hover-card {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
+  word-break: break-word;
+}
+
 .link-completer ul {
   position: absolute;
   inset: 100% 0 auto;

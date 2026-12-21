@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { linksApi, type LinksApi, type NotePreview } from './linksApi';
-import { loadPreview, previewExcerptLabel } from './preview';
+import { EMPTY_PREVIEW, loadPreview, previewMarkdownSource } from './preview';
+import HoverMarkdown from './HoverMarkdown';
 
 interface Props {
   dbPath: string;
@@ -24,9 +25,23 @@ export default function NoteHoverPreview({ dbPath, noteId, title, api = linksApi
   }, [api, dbPath, noteId, title]);
 
   if (preview === null) return null;
+  const source = preview ? previewMarkdownSource(preview) : '';
   return (
     <div className="hover-card" role="tooltip">
-      {preview ? <><strong className="title">{preview.title}</strong><small>{previewExcerptLabel(preview)}</small></> : '加载预览…'}
+      {preview ? (
+        <>
+          <strong className="title">{preview.title}</strong>
+          {source ? (
+            <div className="hover-excerpt">
+              <HoverMarkdown source={source} />
+            </div>
+          ) : (
+            <small>{EMPTY_PREVIEW}</small>
+          )}
+        </>
+      ) : (
+        '加载预览…'
+      )}
     </div>
   );
 }

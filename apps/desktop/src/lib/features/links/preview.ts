@@ -61,3 +61,26 @@ export function previewExcerptLabel(preview: NotePreview | null): string {
   const text = preview ? preview.excerpt.trim() : '';
   return text.length > 0 ? text : EMPTY_PREVIEW;
 }
+
+/**
+ * Strip editor-only noise from a raw Markdown excerpt before rendering it in
+ * the hover card: trailing block-id markers (` ^b-1655f904`, ` ^abc`) and
+ * attachment width hints (`#znotes-w=320`) are not body text.
+ */
+export function sanitizePreviewMarkdown(source: string | null | undefined): string {
+  return String(source ?? '')
+    .replace(/#znotes-w=\d+/g, '')
+    .replace(/(^|\s)\^[A-Za-z0-9][A-Za-z0-9_-]*(?=\s|$)/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * The Markdown source to render in the hover card. Returns an empty string
+ * when the preview is missing or the excerpt has no visible content, so the
+ * card can show {@link EMPTY_PREVIEW} instead of an empty block.
+ */
+export function previewMarkdownSource(preview: NotePreview | null): string {
+  if (!preview) return '';
+  return sanitizePreviewMarkdown(preview.excerpt);
+}
