@@ -134,7 +134,7 @@ export const commands = {
 	 */
 	listLinks: (dbPath: string, options?: InvokeOptions) => typedError<LinkEdgeDto[], AppError_Serialize>(__TAURI_INVOKE("list_links", { dbPath }, options)),
 	/** List notes whose resolved links point at `note_id`. */
-	listBacklinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<BacklinkDto[], AppError_Serialize>(__TAURI_INVOKE("list_backlinks", { dbPath, noteId }, options)),
+	listBacklinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<BacklinkDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_backlinks", { dbPath, noteId }, options)),
 	/** List outgoing links of `note_id` that do not resolve to a note yet. */
 	listUnresolvedLinks: (dbPath: string, noteId: number, options?: InvokeOptions) => typedError<UnresolvedLinkDto[], AppError_Serialize>(__TAURI_INVOKE("list_unresolved_links", { dbPath, noteId }, options)),
 	/** List every outgoing wiki link of `note_id` (resolved and unresolved). */
@@ -1437,11 +1437,42 @@ export type AttributeDto = {
 };
 
 /**  One note that links to the queried note. */
-export type BacklinkDto = {
+export type BacklinkDto = BacklinkDto_Serialize | BacklinkDto_Deserialize;
+
+/**  One note that links to the queried note. */
+export type BacklinkDto_Deserialize = {
 	note_id: number,
 	note_title: string,
 	/**  Raw `[[target]]` text used by the source link. */
 	target: string,
+	/**  Stable uid of the source block containing the link. */
+	block_uid: string,
+	/**  Short plain-text excerpt around the link. */
+	snippet: string,
+	/**  Nearest heading above the link in the source note. */
+	heading?: string | null,
+	/**  Heading level (1–6) when the link sits under a heading. */
+	heading_level?: number | null,
+	/**  Explicit `^block-id` marker of the link's paragraph, when present. */
+	block_id?: string | null,
+};
+
+/**  One note that links to the queried note. */
+export type BacklinkDto_Serialize = {
+	note_id: number,
+	note_title: string,
+	/**  Raw `[[target]]` text used by the source link. */
+	target: string,
+	/**  Stable uid of the source block containing the link. */
+	block_uid: string,
+	/**  Short plain-text excerpt around the link. */
+	snippet: string,
+	/**  Nearest heading above the link in the source note. */
+	heading: string | null,
+	/**  Heading level (1–6) when the link sits under a heading. */
+	heading_level: number | null,
+	/**  Explicit `^block-id` marker of the link's paragraph, when present. */
+	block_id: string | null,
 };
 
 /**  Which author last wrote one block of the note. */

@@ -1,11 +1,15 @@
 /**
- * Block reference / embed source builders for the block handle menu.
+ * Block reference / embed source builders for the block handle menu and the
+ * heading copy-link button.
  *
- * A heading block produces `[[Title#Heading]]` / `![[Title#Heading]]`; any
- * other block produces the note-level `[[Title]]` / `![[Title]]` (paragraph
- * anchors are not part of stored Markdown).
+ * A heading block produces `[[Title#Heading]]` / `![[Title#Heading]]`. Any
+ * other block produces a block anchor link `[[Title#^anchor]]`: the explicit
+ * `^id` marker when present, otherwise the stable hash anchor from
+ * `blockAnchor.ts` (the same function the editor uses to locate the block).
+ * `null` or empty blocks fall back to the note-level `[[Title]]`.
  */
 import type { Node as PMNode } from 'prosemirror-model';
+import { nodeBlockAnchor } from './blockAnchor';
 import { sanitizeLinkTitle } from '../explorer/linkTitle';
 
 /** Clean a note title or heading for use inside `[[…]]`. */
@@ -27,16 +31,31 @@ function noteTitleRef(noteTitle: string): string {
   return cleanRefText(noteTitle) || '未命名';
 }
 
-/** Markdown block link for the block: `[[Title#Heading]]` or `[[Title]]`. */
-export function buildBlockLink(noteTitle: string, node: PMNode | null | undefined): string {
+/**
+ * Markdown block link for the block: `[[Title#Heading]]` for headings,
+ * `[[Title#^anchor]]` for other blocks (explicit `anchor` or hashed text), or
+ * `[[Title]]` when the block is missing/empty.
+ */
+export function buildBlockLink(
+  noteTitle: string,
+  node: PMNode | null | undefined,
+  anchor?: string | null,
+): string {
   const title = noteTitleRef(noteTitle);
   const heading = blockHeadingRef(node);
-  return heading ? `[[${title}#${heading}]]` : `[[${title}]]`;
+  if (heading) return `[[${title}#${heading}]]`;
+  if (!node) return `[[${title}]]`;
+  const id = (anchor ?? '').trim().replace(/^\^/, '') || nodeBlockAnchor(node);
+  return id ? `[[${title}#^${id}]]` : `[[${title}]]`;
 }
 
-/** Markdown embed for the block: `![[Title#Heading]]` or `![[Title]]`. */
-export function buildBlockEmbed(noteTitle: string, node: PMNode | null | undefined): string {
-  return `!${buildBlockLink(noteTitle, node)}`;
+/** Markdown embed for the block: `![[Title#Heading]]`, `![[Title#^anchor]]` or `![[Title]]`. */
+export function buildBlockEmbed(
+  noteTitle: string,
+  node: PMNode | null | undefined,
+  anchor?: string | null,
+): string {
+  return `!${buildBlockLink(noteTitle, node, anchor)}`;
 }
 
 function legacyCopy(text: string): boolean {

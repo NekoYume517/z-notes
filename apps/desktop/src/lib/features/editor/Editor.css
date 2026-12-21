@@ -1715,6 +1715,48 @@ button.znote-url-text:focus-visible {
     line-height: var(--line-tight);
   }
 
+/* Heading copy-link button (H1–H6): one floating overlay button inside
+   .znote-editor, positioned over the hovered heading or the heading holding
+   the caret. It is never part of the document DOM, so large documents pay no
+   per-heading node cost. */
+.znote-heading-link {
+  position: absolute;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-subtle);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+.znote-heading-link:hover {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.znote-heading-link:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus-ring);
+  outline-offset: calc(-1 * var(--focus-ring-offset));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .znote-heading-link {
+    transition: none;
+  }
+}
+
 /* Block gutter handle + drop indicator + block menu. */
 .znote-block-handle {
   position: fixed;

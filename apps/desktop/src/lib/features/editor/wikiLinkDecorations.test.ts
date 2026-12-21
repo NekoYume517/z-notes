@@ -177,6 +177,23 @@ describe('wiki link decoration plugin', () => {
     ]);
   });
 
+  it('passes the block anchor from [[Title#^anchor]] to onOpen', async () => {
+    const opened: WikiLinkOpenTarget[] = [];
+    const view = viewFor(
+      '[[项目计划#^b-1a2b3c4d]]',
+      async () => 9,
+      (target) => opened.push(target),
+    );
+    await vi.waitFor(() => expect(view.dom.querySelector('.znote-wikilink-resolved')).not.toBeNull());
+    const span = view.dom.querySelector('.znote-wikilink');
+    expect(span?.getAttribute('data-wiki-block')).toBe('b-1a2b3c4d');
+    expect(span?.getAttribute('data-wiki-heading')).toBeNull();
+    expect(click(view, 1 + 4)).toBe(true);
+    expect(opened).toEqual([
+      { noteId: 9, title: '项目计划', heading: null, block: 'b-1a2b3c4d' },
+    ]);
+  });
+
   it('resolves newly typed links after the document changes', async () => {
     const resolveTitle = vi.fn(async (title: string) =>
       title === '旧目标' ? 1 : title === '新目标' ? 2 : null,

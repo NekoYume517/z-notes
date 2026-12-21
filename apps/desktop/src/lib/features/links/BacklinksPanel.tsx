@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react';
 import type { UnlinkedMentionDto } from '../../ipc/bindings';
 import {
+  backlinkEntries,
+  backlinkOpenTarget,
   countLabel,
-  groupBacklinks,
   groupOutlinks,
   outgoingLinkCount,
+  outlinkGroupOpenTarget,
   unresolvedTargets,
+  type BacklinkEntry,
+  type BacklinkOpenTarget,
   type GroupedOutlinks,
 } from './linkLogic';
 import { linksApi, type LinksApi } from './linksApi';
@@ -16,21 +20,25 @@ interface Props {
   dbPath: string;
   noteId?: number | null;
   api?: LinksApi;
-  onopen?: (id: number) => void;
+  onopen?: (id: number, target?: BacklinkOpenTarget) => void;
 }
 
 const EMPTY_OUTLINKS: GroupedOutlinks = { resolved: [], unresolved: [] };
 
+function openTargetForEntry(entry: BacklinkEntry): BacklinkOpenTarget {
+  return backlinkOpenTarget(entry);
+}
+
 export default function BacklinksPanel({ dbPath, noteId, api = linksApi, onopen }: Props) {
-  const [groups, setGroups] = useState<ReturnType<typeof groupBacklinks>>([]);
+  const [entries, setEntries] = useState<BacklinkEntry[]>([]);
   const [outlinks, setOutlinks] = useState<GroupedOutlinks>(EMPTY_OUTLINKS);
   const [missing, setMissing] = useState<string[]>([]);
   const [mentions, setMentions] = useState<UnlinkedMentionDto[]>([]);
   const [status, setStatus] = useState('');
-  const [hover, setHover] = useState<number | null>(null);
+  const [hover, setHover] = useState<string | null>(null);
 
   useEffect(() => {
-    setGroups([]);
+    setEntries([]);
     setOutlinks(EMPTY_OUTLINKS);
     setMissing([]);
     setMentions([]);
@@ -56,7 +64,7 @@ export default function BacklinksPanel({ dbPath, noteId, api = linksApi, onopen 
       .then(([rows, unresolvedRows, outRows, mentionRows]) => {
         if (cancelled) return;
         setStatus('');
-        setGroups(groupBacklinks(rows));
+        setEntries(backlinkEntries(rows));
         const grouped = groupOutlinks(outRows);
         const unresolved = unresolvedTargets(unresolvedRows);
         const extra = grouped.unresolved.filter((target) => !unresolved.includes(target));
@@ -74,10 +82,10 @@ export default function BacklinksPanel({ dbPath, noteId, api = linksApi, onopen 
 
   const outgoingTotal = outgoingLinkCount({ resolved: outlinks.resolved, unresolved: missing });
 
-  const hoverAttrs = (id: number) => ({
-    onMouseEnter: () => setHover(id),
+  const hoverAttrs = (key: string) => ({
+    onMouseEnter: () => setHover(key),
     onMouseLeave: () => setHover(null),
-    onFocus: () => setHover(id),
+    onFocus: () => setHover(key),
     onBlur: () => setHover(null),
   });
 
@@ -86,7 +94,7 @@ export default function BacklinksPanel({ dbPath, noteId, api = linksApi, onopen 
       <header>
         <span>反向链接</span>
         <small className="backlinks-counts">
-          入链 {countLabel(groups.length)} · 出链 {countLabel(outgoingTotal)}
+          入链 {countLabel(entries.length)} · 出链 {countLabel(outgoingTotal)}
         </small>
       </header>
       {status && <p role="status">{status}</p>}
@@ -94,26 +102,46 @@ export default function BacklinksPanel({ dbPath, noteId, api = linksApi, onopen 
         <>
           <section className="backlinks-section" aria-label="入链">
             <h3>
-              入链 <small>{countLabel(groups.length)}</small>
+              入链 <small>{countLabel(entries.length)}</small>
             </h3>
-            {groups.length === 0 ? (
+            {entries.length === 0 ? (
               <p className="backlinks-empty">还没有笔记链接到这里。</p>
             ) : (
-              groups.map((group) => (
-                <div key={group.noteId} className="backlinks-row">
-                  <button
-                    type="button"
-                    onClick={() => onopen?.(group.noteId)}
-                    {...hoverAttrs(group.noteId)}
-                  >
-                    {group.noteTitle}
-                    <small>{group.targets.join(', ')}</small>
-                  </button>
-                  {hover === group.noteId && (
-                    <NoteHoverPreview dbPath={dbPath} noteId={group.noteId} api={api} />
-                  )}
-                </div>
-              ))
+              entries.map((entry, index) => {
+                const key = `in:${index}`;
+                return (
+                  <div key={key} className="backlinks-row">
+                    <button
+                      type="button"
+                      onClick={() => onopen?.(entry.noteId, openTargetForEntry(entry))}
+                      {...hoverAttrs(key)}
+                    >
+                      <span className="backlinks-title-row">
+                        <span className="backlinks-note-title">{entry.noteTitle}</span>
+                        {entry.heading && (
+                          <span
+                            className="backlinks-heading-tag"
+                            data-level={entry.headingLevel ?? undefined}
+                            title={
+                              entry.headingLevel
+                                ? `标题 ${entry.headingLevel}`
+                                : '标题'
+                            }
+                          >
+                            #{entry.heading}
+                          </span>
+                        )}
+                      </span>
+                      <small className="backlinks-snippet">
+                        {entry.snippet || entry.target}
+                      </small>
+                    </button>
+                    {hover === key && (
+                      <NoteHoverPreview dbPath={dbPath} noteId={entry.noteId} api={api} />
+                    )}
+                  </div>
+                );
+              })
             )}
           </section>
 
@@ -124,21 +152,26 @@ export default function BacklinksPanel({ dbPath, noteId, api = linksApi, onopen 
             {outlinks.resolved.length === 0 ? (
               <p className="backlinks-empty">还没有引用其他笔记。</p>
             ) : (
-              outlinks.resolved.map((group) => (
-                <div key={group.noteId} className="backlinks-row">
-                  <button
-                    type="button"
-                    onClick={() => onopen?.(group.noteId)}
-                    {...hoverAttrs(group.noteId)}
-                  >
-                    {group.noteTitle}
-                    <small>{group.targets.join(', ')}</small>
-                  </button>
-                  {hover === group.noteId && (
-                    <NoteHoverPreview dbPath={dbPath} noteId={group.noteId} api={api} />
-                  )}
-                </div>
-              ))
+              outlinks.resolved.map((group) => {
+                const key = `out:${group.noteId}`;
+                return (
+                  <div key={key} className="backlinks-row">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onopen?.(group.noteId, outlinkGroupOpenTarget(group.targets))
+                      }
+                      {...hoverAttrs(key)}
+                    >
+                      {group.noteTitle}
+                      <small>{group.targets.join(', ')}</small>
+                    </button>
+                    {hover === key && (
+                      <NoteHoverPreview dbPath={dbPath} noteId={group.noteId} api={api} />
+                    )}
+                  </div>
+                );
+              })
             )}
           </section>
 
@@ -171,21 +204,24 @@ export default function BacklinksPanel({ dbPath, noteId, api = linksApi, onopen 
             {mentions.length === 0 ? (
               <p className="backlinks-empty">没有未链接的提及。</p>
             ) : (
-              mentions.map((mention) => (
-                <div key={mention.note_id} className="backlinks-row backlinks-mention">
-                  <button
-                    type="button"
-                    onClick={() => onopen?.(mention.note_id)}
-                    {...hoverAttrs(mention.note_id)}
-                  >
-                    <span className="backlinks-mention-title">{mention.note_title}</span>
-                    <small className="backlinks-mention-snippet">{mention.snippet}</small>
-                  </button>
-                  {hover === mention.note_id && (
-                    <NoteHoverPreview dbPath={dbPath} noteId={mention.note_id} api={api} />
-                  )}
-                </div>
-              ))
+              mentions.map((mention) => {
+                const key = `mention:${mention.note_id}`;
+                return (
+                  <div key={key} className="backlinks-row backlinks-mention">
+                    <button
+                      type="button"
+                      onClick={() => onopen?.(mention.note_id)}
+                      {...hoverAttrs(key)}
+                    >
+                      <span className="backlinks-mention-title">{mention.note_title}</span>
+                      <small className="backlinks-mention-snippet">{mention.snippet}</small>
+                    </button>
+                    {hover === key && (
+                      <NoteHoverPreview dbPath={dbPath} noteId={mention.note_id} api={api} />
+                    )}
+                  </div>
+                );
+              })
             )}
           </section>
         </>

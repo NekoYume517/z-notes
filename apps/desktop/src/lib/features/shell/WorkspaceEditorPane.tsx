@@ -34,6 +34,13 @@ import {
   flushPendingSave,
   focusLeftContainer,
 } from './saveFlush';
+import {
+  readNoteScroll,
+  restoreScrollStep,
+  saveNoteScroll,
+  SCROLL_RESTORE_MAX_FRAMES,
+  type EditorScrollControl,
+} from './editorScrollMemory';
 import type { DocSize } from '../editor/large-doc';
 import type { ExportFormat } from '../export/note/formats';
 import {
@@ -113,11 +120,15 @@ export interface WorkspaceEditorPaneProps {
   exportDisabled?: boolean;
   exportDisabledReason?: string;
   openNoteById: (noteId: number) => Promise<void>;
-  /** Open a `[[wiki link]]` target, honouring an optional `#heading` jump. */
+  /** Open a `[[wiki link]]` target, honouring an optional `#heading` / `#^block` / snippet jump. */
   openWikiLink?: (
     noteId: number,
-    target?: { heading?: string | null; block?: string | null },
+    target?: { heading?: string | null; block?: string | null; snippet?: string | null },
   ) => void;
+  /** True for this note session: skip restoring the remembered scroll position. */
+  skipScrollRestore?: boolean;
+  /** Imperative scroll-memory hooks shared with the shell (cancel restore / flush save). */
+  scrollControlRef?: { current: EditorScrollControl | null };
   toggleSourceView: () => Promise<void>;
   closeEditor: () => Promise<void>;
   commitReadingWidth: (width: number) => void;
@@ -214,6 +225,8 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     exportDisabledReason,
     openNoteById,
     openWikiLink,
+    skipScrollRestore,
+    scrollControlRef,
     toggleSourceView,
     closeEditor,
     commitReadingWidth,
@@ -256,6 +269,185 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
   // Window blur / hidden page save the pending edits even when focus is not
   // inside the editor surface (e.g. switching apps right after typing).
   useEffect(() => attachSaveFlushListeners(() => autosaveRef.current), []);
+
+  /* ---------------------------------------------------------------------- */
+  /* Per-note scroll memory                                                  */
+  /* ---------------------------------------------------------------------- */
+
+  const skipScrollRestoreRef = useRef(skipScrollRestore);
+  skipScrollRestoreRef.current = skipScrollRestore;
+  const restoreStartRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const noteId = activeNote?.node.id ?? null;
+    const el = scrollRef.current;
+    if (noteId === null || !currentDoc || !el) {
+      restoreStartRef.current = null;
+      if (scrollControlRef) scrollControlRef.current = null;
+      return;
+    }
+    let disposed = false;
+    let restoring = false;
+    let restoreAttempted = false;
+    let hasPosition = false;
+    let lastTop = el.scrollTop;
+    let saveTimer: ReturnType<typeof setTimeout> | null = null;
+    let restoreFrame: number | ReturnType<typeof setTimeout> | null = null;
+    let restoreCancelListeners: Array<() => void> = [];
+
+    const cancelFrame = (): void => {
+      if (restoreFrame === null) return;
+      if (typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(restoreFrame as number);
+      } else {
+        clearTimeout(restoreFrame as ReturnType<typeof setTimeout>);
+      }
+      restoreFrame = null;
+    };
+    const nextFrame = (fn: () => void): void => {
+      if (typeof requestAnimationFrame === 'function') restoreFrame = requestAnimationFrame(fn);
+      else restoreFrame = setTimeout(fn, 16);
+    };
+    const detachRestoreListeners = (): void => {
+      for (const off of restoreCancelListeners) off();
+      restoreCancelListeners = [];
+    };
+
+    const saveNow = (): void => {
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      if (!hasPosition || restoring) return;
+      saveNoteScroll(noteId, lastTop);
+    };
+    const scheduleSave = (): void => {
+      if (saveTimer !== null) return;
+      saveTimer = setTimeout(() => {
+        saveTimer = null;
+        if (!disposed && hasPosition && !restoring) saveNoteScroll(noteId, lastTop);
+      }, 120);
+    };
+
+    const onScroll = (): void => {
+      if (disposed) return;
+      const node = scrollRef.current ?? el;
+      lastTop = node.scrollTop;
+      if (restoring) return;
+      hasPosition = true;
+      scheduleSave();
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+
+    const finishRestore = (applied: boolean): void => {
+      if (!restoring) return;
+      restoring = false;
+      cancelFrame();
+      detachRestoreListeners();
+      if (applied) {
+        hasPosition = true;
+        lastTop = (scrollRef.current ?? el).scrollTop;
+      }
+    };
+    const cancelRestore = (): void => {
+      restoreAttempted = true;
+      if (!restoring) return;
+      const node = scrollRef.current ?? el;
+      finishRestore(false);
+      hasPosition = true;
+      lastTop = node.scrollTop;
+    };
+
+    const startRestoreIfNeeded = (): void => {
+      if (disposed || restoreAttempted) return;
+      restoreAttempted = true;
+      if (skipScrollRestoreRef.current) return;
+      const saved = readNoteScroll(noteId);
+      if (saved <= 0) return;
+      const node = scrollRef.current ?? el;
+      if (!node) return;
+      restoring = true;
+      const stopOnUser = (): void => cancelRestore();
+      const listen = (target: EventTarget, type: string, opts?: AddEventListenerOptions): void => {
+        target.addEventListener(type, stopOnUser, opts);
+        restoreCancelListeners.push(() => target.removeEventListener(type, stopOnUser, opts));
+      };
+      listen(window, 'wheel', { passive: true });
+      listen(window, 'touchstart', { passive: true });
+      listen(window, 'pointerdown', { passive: true, capture: true });
+      listen(window, 'keydown', { capture: true });
+
+      let frames = 0;
+      const step = (): void => {
+        restoreFrame = null;
+        if (disposed || !restoring) return;
+        const scroller = scrollRef.current ?? node;
+        const { top, done } = restoreScrollStep(saved, scroller.scrollHeight, scroller.clientHeight);
+        if (Math.abs(scroller.scrollTop - top) > 1) scroller.scrollTop = top;
+        frames += 1;
+        if (done && Math.abs(scroller.scrollTop - top) <= 1) {
+          finishRestore(true);
+          return;
+        }
+        if (frames >= SCROLL_RESTORE_MAX_FRAMES) {
+          if (Math.abs(scroller.scrollTop - top) > 1) scroller.scrollTop = top;
+          finishRestore(true);
+          return;
+        }
+        nextFrame(step);
+      };
+      step();
+    };
+    restoreStartRef.current = startRestoreIfNeeded;
+
+    const control: EditorScrollControl = {
+      cancelRestore,
+      flushSave: () => {
+        const node = scrollRef.current ?? el;
+        if (node && hasPosition && !restoring) lastTop = node.scrollTop;
+        saveNow();
+      },
+    };
+    if (scrollControlRef) scrollControlRef.current = control;
+
+    const onVisibility = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') saveNow();
+    };
+    window.addEventListener('pagehide', saveNow);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      disposed = true;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      if (!restoring && hasPosition) saveNoteScroll(noteId, lastTop);
+      restoring = false;
+      cancelFrame();
+      detachRestoreListeners();
+      el.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pagehide', saveNow);
+      document.removeEventListener('visibilitychange', onVisibility);
+      restoreStartRef.current = null;
+      if (scrollControlRef?.current === control) scrollControlRef.current = null;
+    };
+  }, [editorSessionKey, activeNote?.node.id, currentDoc !== null, scrollControlRef]);
+
+  // Start restoring once the editor surface for this session is mounted, so
+  // the scroller already has its real content height.
+  useEffect(() => {
+    if (!activeNote || !currentDoc || sourceView) return;
+    if (!noteDirReady || !EditorComponent) return;
+    restoreStartRef.current?.();
+  }, [
+    editorSessionKey,
+    activeNote?.node.id,
+    currentDoc !== null,
+    noteDirReady,
+    EditorComponent,
+    sourceView,
+  ]);
 
   const hasCurrentDoc = currentDoc !== null;
   const hasOutline = outlineItems.length > 0;
@@ -460,7 +652,9 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
                     <BacklinksPanelComponent
                       dbPath={dbPath}
                       noteId={activeNote.node.id}
-                      onopen={openNoteById}
+                      onopen={(id, target) =>
+                        openWikiLink ? openWikiLink(id, target) : void openNoteById(id)
+                      }
                     />
                   )
                 : detailTab === 'metadata'

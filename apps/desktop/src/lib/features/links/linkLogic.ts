@@ -191,6 +191,68 @@ export function groupBacklinks(rows: BacklinkDto[]): BacklinkGroup[] {
   return [...groups.values()];
 }
 
+/** Where Clicking an incoming/outgoing link should jump inside the note. */
+export interface BacklinkOpenTarget {
+  heading?: string | null;
+  block?: string | null;
+  snippet?: string | null;
+}
+
+/** One incoming-link occurrence with its location context. */
+export interface BacklinkEntry {
+  noteId: number;
+  noteTitle: string;
+  target: string;
+  blockUid: string;
+  snippet: string;
+  heading: string | null;
+  headingLevel: number | null;
+  blockId: string | null;
+}
+
+/** Flatten backend backlink rows (one per link position) into panel entries. */
+export function backlinkEntries(rows: readonly BacklinkDto[]): BacklinkEntry[] {
+  return rows.map((row) => ({
+    noteId: row.note_id,
+    noteTitle: row.note_title,
+    target: row.target,
+    blockUid: row.block_uid ?? '',
+    snippet: (row.snippet ?? '').trim(),
+    heading: (row.heading ?? '').trim() || null,
+    headingLevel: row.heading_level ?? null,
+    blockId: (row.block_id ?? '').trim() || null,
+  }));
+}
+
+/** Jump target for one incoming-link entry (heading → block → snippet). */
+export function backlinkOpenTarget(entry: BacklinkEntry): BacklinkOpenTarget {
+  const target: BacklinkOpenTarget = {};
+  if (entry.heading) target.heading = entry.heading;
+  if (entry.blockId) target.block = entry.blockId;
+  if (entry.snippet) target.snippet = entry.snippet;
+  return target;
+}
+
+/** Parse an outgoing link spelling into its heading/block jump target. */
+export function outlinkOpenTarget(target: string): BacklinkOpenTarget {
+  const parsed = parseWikiLinkInner(target);
+  const out: BacklinkOpenTarget = {};
+  const heading = parsed.heading?.trim();
+  const block = parsed.block?.trim();
+  if (heading) out.heading = heading;
+  if (block) out.block = block;
+  return out;
+}
+
+/** Pick the anchored spelling among a group's targets (first with heading/block). */
+export function outlinkGroupOpenTarget(targets: readonly string[]): BacklinkOpenTarget {
+  for (const target of targets) {
+    const parsed = outlinkOpenTarget(target);
+    if (parsed.heading || parsed.block) return parsed;
+  }
+  return {};
+}
+
 /** A compact count label for the panel header (`0`, `1`, `99+`). */
 export function countLabel(count: number): string {
   if (count <= 0) {

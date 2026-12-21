@@ -50,7 +50,7 @@ pub use attachments::{
     AttachmentKind, ImportedAttachment, NormalizedAttachments, MAX_ATTACHMENT_BYTES,
 };
 pub use heic::{convert_heic_to_jpeg, is_heic_file_name, jpeg_file_name};
-pub use index::backlinks::{Backlink, BacklinkReport, LinkCompletion, UnresolvedLink};
+pub use index::backlinks::{Backlink, BacklinkReport, LinkCompletion, LinkContext, UnresolvedLink};
 pub use md::{parse_document, Frontmatter, Heading, Link, ParsedDocument};
 pub use note::{Note, NoteCursor, NotePage, NoteQuery, NoteSort, NoteSummary};
 pub use recovery::{Draft, DraftSummary, RecoveryError, SaveOutcome};

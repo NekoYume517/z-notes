@@ -36,6 +36,7 @@ import {
 } from './sessionGuards';
 export * from './sessionGuards';
 import type { EditorHandle } from '../editor/host';
+import { clearNoteScroll, type EditorScrollControl } from './editorScrollMemory';
 import { alignEditorElementInView, revealContainingEditorBlock } from '../editor/blockReveal';
 import type { Node as PMNode } from 'prosemirror-model';
 
@@ -259,6 +260,15 @@ function createWorkspace(shellId: string, publish: () => void) {
   let editorSessionKey = 0,
     editorKey = 0,
     sourceView = false;
+  /** Session key whose remembered scroll position must NOT be restored (explicit jump / new note). */
+  let scrollRestoreSkipSessionKey: number | null = null;
+  /** Hook into the editor pane's scroll-memory controller (mount/unmount lifecycle). */
+  const editorScrollHolder: { current: EditorScrollControl | null } = {
+    current: null,
+  };
+  function cancelEditorScrollRestore(): void {
+    editorScrollHolder.current?.cancelRestore();
+  }
   let docSize: DocSize = { bytes: 0, lines: 0 };
   let largeDocLevel: LargeDocLevel = 'none',
     largeDocMarkdown = '',
@@ -1347,10 +1357,14 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   async function loadNoteDocument(
     note: NoteDto,
-    options: { recreateAutosave?: boolean; overrideMarkdown?: string } = {},
+    options: {
+      recreateAutosave?: boolean;
+      overrideMarkdown?: string;
+      skipScrollRestore?: boolean;
+    } = {},
   ): Promise<void> {
     clearNoteTextSend();
-    const { recreateAutosave = true, overrideMarkdown } = options;
+    const { recreateAutosave = true, overrideMarkdown, skipScrollRestore = false } = options;
     const generation = (documentGeneration += 1);
     const noteId = note.node.id;
     showedNoteId = noteId;
@@ -1363,6 +1377,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     // A fresh document also means a fresh source session; the keyed block
     // remounts SourceMode in rich mode instead of leaving a stale session.
     editorSessionKey += 1;
+    scrollRestoreSkipSessionKey = skipScrollRestore ? editorSessionKey : null;
     publish();
 
     const ready = await ensureEditorHost();
@@ -1606,12 +1621,16 @@ function createWorkspace(shellId: string, publish: () => void) {
     // sheet open so no edit is silently lost.
     if (!(await settleEditor())) return;
     flushRealtimeNote();
+    editorScrollHolder.current?.flushSave();
     markEditorClosed();
     navigation.focused = false;
     publish();
   }
 
-  async function openNoteById(noteId: number): Promise<void> {
+  async function openNoteById(
+    noteId: number,
+    options: { skipScrollRestore?: boolean } = {},
+  ): Promise<void> {
     if (showedNoteId === noteId && currentDoc) {
       markEditorOpen();
       notes.selectNode(noteId);
@@ -1629,6 +1648,8 @@ function createWorkspace(shellId: string, publish: () => void) {
       }
       return;
     }
+    // Persist the outgoing note's scroll position before the scroller remounts.
+    editorScrollHolder.current?.flushSave();
     // Send a debounced edit for the note being left while it is still current
     // (the lazy thunk reads `currentDoc` of the outgoing note).
     flushRealtimeNote();
@@ -1656,7 +1677,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Persist only after the note actually loaded, so a stale id never wins
     // over a valid previous selection on the next launch.
     layout.selectNote(noteId);
-    await loadNoteDocument(note);
+    await loadNoteDocument(note, { skipScrollRestore: options.skipScrollRestore });
   }
 
   async function openNoteFromPalette(noteId: number): Promise<void> {
@@ -1705,7 +1726,7 @@ function createWorkspace(shellId: string, publish: () => void) {
         : target
           ? Math.max(0, (hit.targets ?? []).findIndex((item) => item.snippet === target.snippet))
           : 0;
-    await openNoteById(hit.node_id);
+    await openNoteById(hit.node_id, { skipScrollRestore: true });
     if (hit.matched === 'body') {
       await locateSearchHit(target?.snippet ?? hit.snippet, index, target?.anchor ?? 0);
     }
@@ -1729,6 +1750,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     targetIndex = 0,
     anchorIndex = 0,
   ): Promise<void> {
+    cancelEditorScrollRestore();
     const { locateSnippetMatch, snippetNeedle, snippetNeedleAt } = await import('../search/searchLogic');
     // Anchor first: the target's own highlighted span. Fall back to the last
     // span for legacy snippets that carry no usable anchor index.
@@ -1856,7 +1878,7 @@ function createWorkspace(shellId: string, publish: () => void) {
         setNotice(notes.error ?? failureNotice, 'error');
         return;
       }
-      await openNoteById(note.node.id);
+      await openNoteById(note.node.id, { skipScrollRestore: true });
       focusEditorBodyWhenReady(note.node.id);
     } finally {
       creating = false;
@@ -1883,7 +1905,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       const reusable = await findReusableQuickNote(notes.tree, (id) => notes.readNote(id));
       if (reusable) {
         notes.reveal(reusable.node.id);
-        await openNoteById(reusable.node.id);
+        await openNoteById(reusable.node.id, { skipScrollRestore: true });
         focusEditorBodyWhenReady(reusable.node.id);
         return;
       }
@@ -1893,7 +1915,7 @@ function createWorkspace(shellId: string, publish: () => void) {
         setNotice(notes.error ?? '快速新建失败', 'error');
         return;
       }
-      await openNoteById(note.node.id);
+      await openNoteById(note.node.id, { skipScrollRestore: true });
       focusEditorBodyWhenReady(note.node.id);
     } finally {
       creating = false;
@@ -2094,6 +2116,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   function jumpToHeading(item: OutlineItem): void {
+    cancelEditorScrollRestore();
     editorRef?.scrollToPosition?.(item.pos);
   }
 
@@ -2106,6 +2129,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   function scrollToWikiHeading(noteId: number, heading: string): void {
     const needle = heading.replace(/\s+/g, ' ').trim().toLowerCase();
     if (!needle) return;
+    cancelEditorScrollRestore();
     // Wait until React has committed the target note's session (the title
     // input shows the new note) and the matching heading element is rendered;
     // scrolling the scroll container directly avoids racing the keyed editor
@@ -2141,16 +2165,114 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   /**
-   * Open a note behind a clicked `[[wiki link]]`; when the link carried a
-   * `#Heading` anchor, jump to that heading once the target note is loaded.
+   * Scroll to a block anchor in the note that just opened from a
+   * `[[Title#^anchor]]` link. Uses the same `findBlockByAnchor` function the
+   * editor used to compute the anchor when copying the block link; explicit
+   * `^id` markers and hashed anchors are both resolved from the document.
+   * Falls back to `onMissing` when the block is gone.
+   */
+  function scrollToWikiBlock(noteId: number, block: string, onMissing?: () => void): void {
+    const anchor = block.trim().replace(/^\^/, '');
+    if (!anchor) {
+      onMissing?.();
+      return;
+    }
+    cancelEditorScrollRestore();
+    const targetTitle = notes.tree.find((entry) => entry.node.id === noteId)?.node.title ?? '';
+    let attempts = 0;
+    const attempt = (): void => {
+      const titleInput = document.querySelector<HTMLInputElement>('.editor-title');
+      const titleReady = targetTitle.length === 0 || titleInput?.value === targetTitle;
+      if (showedNoteId === noteId && titleReady) {
+        const editorId = editorRef?.editorNoteId?.();
+        if (editorId === noteId || editorId === undefined || editorId === null) {
+          if (editorRef?.scrollToBlockAnchor?.(anchor)) return;
+        }
+      }
+      attempts += 1;
+      if (attempts > 120) {
+        onMissing?.();
+        return;
+      }
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(attempt);
+      else setTimeout(attempt, 16);
+    };
+    attempt();
+  }
+
+  /** Normalise a plain-text snippet for loose block matching in the DOM. */
+  function normalizeSnippetForMatch(text: string): string {
+    return text
+      .replace(/[\[\]]/g, '')
+      .replace(/…/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  /**
+   * Fallback for backlink entries without a heading or `^block-id`: scroll to
+   * the top-level block whose text contains the stored snippet.
+   */
+  function scrollToWikiSnippet(noteId: number, snippet: string): void {
+    const needle = normalizeSnippetForMatch(snippet);
+    if (needle.length < 2) return;
+    const probe = needle.slice(0, 32).trim();
+    if (probe.length < 2) return;
+    cancelEditorScrollRestore();
+    const targetTitle = notes.tree.find((entry) => entry.node.id === noteId)?.node.title ?? '';
+    let attempts = 0;
+    const attempt = (): void => {
+      const titleInput = document.querySelector<HTMLInputElement>('.editor-title');
+      const titleReady = targetTitle.length === 0 || titleInput?.value === targetTitle;
+      if (showedNoteId === noteId && titleReady) {
+        const surface = document.querySelector('.editor-sheet .znote-surface');
+        const scroller = document.querySelector<HTMLElement>('.editor-sheet .editor-scroll');
+        if (surface && scroller) {
+          const blocks = Array.from(surface.children) as HTMLElement[];
+          const match = blocks.find((el) =>
+            normalizeSnippetForMatch(el.textContent ?? '').includes(probe),
+          );
+          if (match) {
+            revealContainingEditorBlock(match, 3200);
+            void alignEditorElementInView(scroller, match, { desiredOffset: 8 });
+            return;
+          }
+        }
+      }
+      attempts += 1;
+      if (attempts > 120) return;
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(attempt);
+      else setTimeout(attempt, 16);
+    };
+    attempt();
+  }
+
+  /**
+   * Open a note behind a clicked `[[wiki link]]` or backlink entry; when the
+   * target carried a block anchor, heading or snippet, jump there once the
+   * note is loaded. An explicit jump skips the remembered scroll restore.
    */
   async function openWikiLinkTarget(
     noteId: number,
-    target?: { heading?: string | null; block?: string | null },
+    target?: { heading?: string | null; block?: string | null; snippet?: string | null },
   ): Promise<void> {
-    await openNoteById(noteId);
     const heading = target?.heading?.trim();
-    if (heading) scrollToWikiHeading(noteId, heading);
+    const block = target?.block?.trim();
+    const snippet = target?.snippet?.trim();
+    const hasJump = !!(heading || block || snippet);
+    cancelEditorScrollRestore();
+    await openNoteById(noteId, { skipScrollRestore: hasJump });
+    if (block) {
+      scrollToWikiBlock(noteId, block, () => {
+        if (heading) scrollToWikiHeading(noteId, heading);
+        else if (snippet) scrollToWikiSnippet(noteId, snippet);
+      });
+    } else if (heading) {
+      scrollToWikiHeading(noteId, heading);
+    } else if (snippet) {
+      scrollToWikiSnippet(noteId, snippet);
+    }
   }
 
   async function restoreFromTrash(node: NodeDto): Promise<void> {
@@ -3596,6 +3718,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     const activeNote = notes.activeNote;
     if (activeNote === null && showedNoteId !== null) {
       const removedNoteId = showedNoteId;
+      if (removedNoteId !== null) clearNoteScroll(removedNoteId);
       const removedTemp = tempShareMappings.find((item) => item.note_id === removedNoteId);
       if (removedTemp) {
         void tempShareApi
@@ -4281,6 +4404,8 @@ function createWorkspace(shellId: string, publish: () => void) {
                     onExportNote={(format) => void handleExportNote(format)}
                     openNoteById={openNoteById}
                     openWikiLink={(noteId, target) => void openWikiLinkTarget(noteId, target)}
+                    skipScrollRestore={scrollRestoreSkipSessionKey === editorSessionKey}
+                    scrollControlRef={editorScrollHolder}
                     toggleSourceView={toggleSourceView}
                     closeEditor={closeEditor}
                     commitReadingWidth={commitReadingWidth}

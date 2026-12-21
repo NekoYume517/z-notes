@@ -24,6 +24,20 @@ use serde::{Deserialize, Serialize};
 use crate::md::links::extract_links;
 use crate::tree::{TreeError, TreeResult};
 
+/// Context of one `[[…]]` occurrence inside a source block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkContext {
+    /// Short plain-text excerpt around the link (brackets removed, ~120 chars).
+    pub snippet: String,
+    /// Nearest ATX heading (H1–H6) before the link, if any.
+    pub heading: Option<String>,
+    /// Heading level 1–6 when `heading` is present.
+    pub heading_level: Option<u8>,
+    /// Explicit Obsidian-style `^block-id` marker at the end of the link's
+    /// paragraph, when present.
+    pub block_id: Option<String>,
+}
+
 /// One resolved incoming link: a note that links to the queried note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backlink {
@@ -33,6 +47,21 @@ pub struct Backlink {
     pub note_title: String,
     /// Raw target text as written inside `[[…]]`.
     pub target: String,
+    /// Stable uid of the source block containing the link.
+    #[serde(default)]
+    pub block_uid: String,
+    /// Short plain-text excerpt around the link.
+    #[serde(default)]
+    pub snippet: String,
+    /// Nearest heading above the link in the source note.
+    #[serde(default)]
+    pub heading: Option<String>,
+    /// Heading level (1–6) when `heading` is present.
+    #[serde(default)]
+    pub heading_level: Option<u8>,
+    /// Explicit `^block-id` marker of the link's paragraph, when present.
+    #[serde(default)]
+    pub block_id: Option<String>,
 }
 
 /// One outgoing link of a note whose target does not resolve to any note.
@@ -90,28 +119,378 @@ pub struct LinkCompletion {
 /// Default number of completion candidates returned when the caller passes 0.
 pub const DEFAULT_COMPLETION_LIMIT: u32 = 20;
 
+/// Parse an ATX heading line (`#`–`######`) into `(level, text)`.
+fn atx_heading(line: &str) -> Option<(u8, String)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !(rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')) {
+        return None;
+    }
+    let text = rest.trim().trim_end_matches('#').trim().to_string();
+    Some((hashes as u8, text))
+}
+
+/// ATX headings in `content` with their byte offsets, skipping fenced code.
+fn heading_events(content: &str) -> Vec<(usize, String, u8)> {
+    let mut events = Vec::new();
+    let mut in_fence = false;
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((level, text)) = atx_heading(line) {
+            if !text.is_empty() {
+                events.push((line_start, text, level));
+            }
+        }
+    }
+    events
+}
+
+/// Byte ranges covered by fenced code blocks (``` / ~~~), including fences.
+fn fenced_ranges(content: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut in_fence = false;
+    let mut fence_start = 0usize;
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if in_fence {
+                ranges.push((fence_start, offset));
+                in_fence = false;
+            } else {
+                fence_start = start;
+                in_fence = true;
+            }
+        }
+    }
+    if in_fence {
+        ranges.push((fence_start, content.len()));
+    }
+    ranges
+}
+
+/// Non-blank paragraph byte ranges (blank-line separated), preserving order.
+fn paragraph_ranges(content: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        if line.trim().is_empty() {
+            if let Some(s) = start.take() {
+                ranges.push((s, line_start));
+            }
+        } else if start.is_none() {
+            start = Some(line_start);
+        }
+    }
+    if let Some(s) = start {
+        ranges.push((s, content.len()));
+    }
+    ranges
+}
+
+/// Explicit Obsidian `^block-id` marker at the end of a paragraph.
+///
+/// Mirrors `embed::extract_block`: the marker must be the last
+/// whitespace-separated token, either alone (`^id`) or after whitespace
+/// (`text ^id`).
+fn explicit_block_id(paragraph: &str) -> Option<String> {
+    let trimmed = paragraph.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token_start = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(index, ch)| index + ch.len_utf8())
+        .unwrap_or(0);
+    let token = &trimmed[token_start..];
+    let id = token.strip_prefix('^')?;
+    if id.is_empty() || id.chars().any(|ch| ch.is_whitespace()) {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// Human display text for the inside of `[[inner]]`.
+fn link_display_from_inner(inner: &str) -> String {
+    let (left, alias) = match inner.find('|') {
+        Some(pos) => (&inner[..pos], Some(inner[pos + 1..].trim())),
+        None => (inner, None),
+    };
+    if let Some(alias) = alias {
+        if !alias.is_empty() {
+            return alias.to_string();
+        }
+    }
+    let target = left.split('#').next().unwrap_or(left).trim();
+    if target.is_empty() {
+        left.trim().to_string()
+    } else {
+        target.to_string()
+    }
+}
+
+/// Replace `[[inner]]` / `![[inner]]` spans with their plain display text.
+fn strip_wiki_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("[[") {
+        let open = cursor + rel;
+        out.push_str(&text[cursor..open]);
+        if out.ends_with('!') {
+            out.pop();
+        }
+        if let Some(close_rel) = text[open + 2..].find("]]") {
+            let close = open + 2 + close_rel;
+            out.push_str(&link_display_from_inner(&text[open + 2..close]));
+            cursor = close + 2;
+        } else {
+            out.push_str(&text[open..]);
+            cursor = text.len();
+            break;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// A ~120-char plain-text excerpt around the link span inside `paragraph`.
+fn snippet_around(paragraph: &str, rel_start: usize, rel_end: usize) -> String {
+    const MAX_CHARS: usize = 120;
+    let total = paragraph.chars().count();
+    let before_chars = paragraph[..rel_start.min(paragraph.len())].chars().count();
+    let link_chars = paragraph[rel_start.min(paragraph.len())..rel_end.min(paragraph.len())]
+        .chars()
+        .count();
+    let mut start_char = before_chars.saturating_sub(36);
+    let mut end_char = (start_char + MAX_CHARS).min(total);
+    if end_char < before_chars + link_chars {
+        end_char = (before_chars + link_chars + 24).min(total);
+        start_char = end_char.saturating_sub(MAX_CHARS);
+    }
+    let byte_at = |char_index: usize| {
+        paragraph
+            .char_indices()
+            .nth(char_index)
+            .map(|(index, _)| index)
+            .unwrap_or(paragraph.len())
+    };
+    let slice = &paragraph[byte_at(start_char)..byte_at(end_char)];
+    let collapsed = strip_wiki_markup(slice)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prefix = if start_char > 0 { "…" } else { "" };
+    let suffix = if end_char < total { "…" } else { "" };
+    format!("{prefix}{collapsed}{suffix}")
+}
+
+/// Build link contexts for one block of Markdown content.
+///
+/// `events` are the ATX heading events already extracted from `content`;
+/// `initial_heading` is the heading carried over from earlier blocks of the
+/// same note. One entry is returned per paragraph that links to `target`;
+/// repeated links in the same paragraph collapse into one entry.
+fn link_contexts_in_block(
+    content: &str,
+    target: &str,
+    events: &[(usize, String, u8)],
+    initial_heading: Option<&(String, u8)>,
+) -> Vec<LinkContext> {
+    let wanted = target.trim();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let paragraphs = paragraph_ranges(content);
+    let fences = fenced_ranges(content);
+    let links: Vec<_> = extract_links(content)
+        .into_iter()
+        .filter(|link| link.target.trim().eq_ignore_ascii_case(wanted))
+        .filter(|link| {
+            let start = link.start.min(content.len());
+            !fences
+                .iter()
+                .any(|(fence_start, fence_end)| start >= *fence_start && start < *fence_end)
+        })
+        .collect();
+    let mut out: Vec<LinkContext> = Vec::new();
+    let mut seen: HashSet<(usize, Option<String>, Option<u8>, Option<String>)> = HashSet::new();
+    for link in links {
+        let start = link.start.min(content.len());
+        let end = link.end.min(content.len());
+        let heading = events
+            .iter()
+            .rev()
+            .find(|(offset, _, _)| *offset <= start)
+            .map(|(_, text, level)| (text.clone(), *level))
+            .or_else(|| initial_heading.cloned());
+        let (heading_text, heading_level) = match heading {
+            Some((text, level)) => (Some(text), Some(level)),
+            None => (None, None),
+        };
+        let paragraph = paragraphs
+            .iter()
+            .find(|(para_start, para_end)| start >= *para_start && start < *para_end);
+        let (para_key, block_id, snippet) = match paragraph {
+            Some((para_start, para_end)) => {
+                let text = &content[*para_start..*para_end];
+                (
+                    *para_start,
+                    explicit_block_id(text),
+                    snippet_around(text, start - *para_start, end - *para_start),
+                )
+            }
+            None => (
+                usize::MAX,
+                None,
+                link_display_from_inner(&content[start..end]),
+            ),
+        };
+        let key = (para_key, heading_text.clone(), heading_level, block_id.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(LinkContext {
+            snippet,
+            heading: heading_text,
+            heading_level,
+            block_id,
+        });
+    }
+    out
+}
+
+/// Extract every link context for `target` in one Markdown block.
+///
+/// Headings come from ATX lines outside fenced code (`#`–`######`); the block
+/// id comes from an explicit `^id` marker at the end of the link's paragraph;
+/// snippets keep ~120 chars of plain text around the link.
+pub fn link_context(content: &str, target: &str) -> Vec<LinkContext> {
+    let events = heading_events(content);
+    link_contexts_in_block(content, target, &events, None)
+}
+
 /// List notes that link to `note_id` through a resolved `links` edge.
 ///
-/// Several links from the same source note to different targets appear as
-/// separate rows (each carries its own `target`); the frontend groups them by
-/// note. The queried note itself is excluded, as are soft-deleted sources.
+/// One row is returned per link position (paragraph/heading context) in the
+/// source note, so a note that mentions the target in several sections shows
+/// up once per section. Rows carry the source block uid, a plain-text snippet,
+/// the nearest heading (H1–H6) and any explicit `^block-id` marker. The queried
+/// note itself is excluded, as are soft-deleted sources.
 pub fn backlinks(conn: &Connection, note_id: i64) -> TreeResult<Vec<Backlink>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT n.id, n.title, l.target \
-         FROM links l \
-         JOIN blocks b ON b.id = l.src_block_id \
-         JOIN nodes n ON n.id = b.node_id \
-         WHERE l.dst_node_id = ?1 AND n.deleted = 0 AND n.id <> ?1 \
-         ORDER BY n.updated_at DESC, n.id, l.target",
+    let mut sources: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT n.id, n.title \
+             FROM links l \
+             JOIN blocks b ON b.id = l.src_block_id \
+             JOIN nodes n ON n.id = b.node_id \
+             WHERE l.dst_node_id = ?1 AND n.deleted = 0 AND n.id <> ?1 \
+             ORDER BY n.updated_at DESC, n.id",
+        )?;
+        let rows = stmt.query_map([note_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut block_stmt = conn.prepare(
+        "SELECT b.id, b.uid, b.content, l.target \
+         FROM blocks b \
+         LEFT JOIN links l ON l.src_block_id = b.id AND l.dst_node_id = ?2 \
+         WHERE b.node_id = ?1 \
+         ORDER BY b.sort, b.id, l.target",
     )?;
-    let rows = stmt.query_map([note_id], |row| {
-        Ok(Backlink {
-            note_id: row.get(0)?,
-            note_title: row.get(1)?,
-            target: row.get(2)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut out: Vec<Backlink> = Vec::new();
+    for (source_id, source_title) in sources.drain(..) {
+        let rows = block_stmt
+            .query_map(params![source_id, note_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut heading_state: Option<(String, u8)> = None;
+        let mut index = 0usize;
+        while index < rows.len() {
+            let (block_id_row, block_uid, content, _) = &rows[index];
+            let mut targets: Vec<String> = Vec::new();
+            let mut next = index;
+            while next < rows.len() && rows[next].0 == *block_id_row {
+                if let Some(target) = &rows[next].3 {
+                    if !targets.contains(target) {
+                        targets.push(target.clone());
+                    }
+                }
+                next += 1;
+            }
+            index = next;
+
+            let events = heading_events(content);
+            for target in &targets {
+                let contexts =
+                    link_contexts_in_block(content, target, &events, heading_state.as_ref());
+                if contexts.is_empty() {
+                    // Fallback when stored link rows and block text drifted
+                    // apart: still surface the link so it can be opened.
+                    let snippet = content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let snippet: String = snippet.chars().take(120).collect();
+                    out.push(Backlink {
+                        note_id: source_id,
+                        note_title: source_title.clone(),
+                        target: target.clone(),
+                        block_uid: block_uid.clone(),
+                        snippet,
+                        heading: heading_state.as_ref().map(|(text, _)| text.clone()),
+                        heading_level: heading_state.as_ref().map(|(_, level)| *level),
+                        block_id: explicit_block_id(content),
+                    });
+                    continue;
+                }
+                for context in contexts {
+                    out.push(Backlink {
+                        note_id: source_id,
+                        note_title: source_title.clone(),
+                        target: target.clone(),
+                        block_uid: block_uid.clone(),
+                        snippet: context.snippet,
+                        heading: context.heading,
+                        heading_level: context.heading_level,
+                        block_id: context.block_id,
+                    });
+                }
+            }
+            if let Some((_, text, level)) = events.last() {
+                heading_state = Some((text.clone(), *level));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// List every resolved note-to-note edge in the vault in one query.

@@ -28,6 +28,16 @@ pub struct BacklinkDto {
     pub note_title: String,
     /// Raw `[[target]]` text used by the source link.
     pub target: String,
+    /// Stable uid of the source block containing the link.
+    pub block_uid: String,
+    /// Short plain-text excerpt around the link.
+    pub snippet: String,
+    /// Nearest heading above the link in the source note.
+    pub heading: Option<String>,
+    /// Heading level (1–6) when the link sits under a heading.
+    pub heading_level: Option<u8>,
+    /// Explicit `^block-id` marker of the link's paragraph, when present.
+    pub block_id: Option<String>,
 }
 
 impl From<Backlink> for BacklinkDto {
@@ -36,6 +46,11 @@ impl From<Backlink> for BacklinkDto {
             note_id: link.note_id as i32,
             note_title: link.note_title,
             target: link.target,
+            block_uid: link.block_uid,
+            snippet: link.snippet,
+            heading: link.heading,
+            heading_level: link.heading_level,
+            block_id: link.block_id,
         }
     }
 }

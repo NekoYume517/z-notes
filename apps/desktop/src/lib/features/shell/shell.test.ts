@@ -1020,12 +1020,12 @@ describe('Quick new tab, default folder and editor folder picker', () => {
     // Repeated clicks reopen the newest blank quick note instead of piling up empties…
     expect(quick).toContain('findReusableQuickNote(notes.tree, (id) => notes.readNote(id))');
     expect(quick).toContain('notes.reveal(reusable.node.id);');
-    expect(quick).toContain('await openNoteById(reusable.node.id);');
+    expect(quick).toContain('await openNoteById(reusable.node.id, { skipScrollRestore: true });');
     expect(quick).toContain('focusEditorBodyWhenReady(reusable.node.id);');
     // …and only create when every quick note already has content.
     expect(quick).toContain('findDefaultFolder(notes.tree)?.id ?? null');
     expect(quick).toContain('notes.createNote(folderId, QUICK_NOTE_TITLE');
-    expect(quick).toContain('openNoteById(note.node.id)');
+    expect(quick).toContain('openNoteById(note.node.id, { skipScrollRestore: true })');
     expect(quick).toContain('focusEditorBodyWhenReady(note.node.id)');
     expect(quick).toContain('if (!(await settleEditor())) return;');
     expect(quick).toContain('if (!notes.dbPath || creating) return;');
@@ -1036,7 +1036,7 @@ describe('Quick new tab, default folder and editor folder picker', () => {
     expect(creator).toContain('findDefaultFolder(notes.tree)?.id ?? null');
     expect(creator).toContain("notes.createNote(folderId, '未命名笔记'");
     expect(creator).not.toContain('findReusableQuickNote');
-    expect(creator).toContain('openNoteById(note.node.id)');
+    expect(creator).toContain('openNoteById(note.node.id, { skipScrollRestore: true })');
     expect(creator).toContain('focusEditorBodyWhenReady(note.node.id)');
     expect(creator).toContain('if (!(await settleEditor())) return;');
     expect(creator).toContain('if (!notes.dbPath || creating) return;');
@@ -1123,7 +1123,8 @@ describe('AppShell note interactions (N43 wiring)', () => {
   });
 
   it('opens a row through the store and keeps selection in the store', () => {
-    expect(APP_SHELL_SOURCE).toContain('async function openNoteById(noteId: number)');
+    expect(APP_SHELL_SOURCE).toContain('async function openNoteById(');
+    expect(APP_SHELL_SOURCE).toContain('options: { skipScrollRestore?: boolean } = {}');
     expect(APP_SHELL_SOURCE).toContain('notes.selectNote(noteId)');
     expect(APP_SHELL_SOURCE).toContain('notes.selectNode(noteId)');
     expect(APP_SHELL_SOURCE).toContain('const note = await notes.openNote(noteId)');
@@ -1369,7 +1370,7 @@ describe('AppShell detail sidebar (N75)', () => {
     expect(APP_SHELL_SOURCE).toContain('<OutlinePanelComponent items={outlineItems}');
     expect(APP_SHELL_SOURCE).toContain('<BacklinksPanelComponent');
     expect(APP_SHELL_SOURCE).toContain('noteId={activeNote.node.id}');
-    expect(APP_SHELL_SOURCE).toContain('onopen={openNoteById}');
+    expect(APP_SHELL_SOURCE).toContain('openWikiLink ? openWikiLink(id, target) : void openNoteById(id)');
     expect(APP_SHELL_SOURCE).toContain('<TagsPanelComponent');
     expect(APP_SHELL_SOURCE).toContain('onfilter={handleTagFilter}');
     expect(APP_SHELL_SOURCE).toContain('<MetadataPanelComponent');
@@ -1457,7 +1458,7 @@ describe('AppShell link preview hand-off (N76)', () => {
       'openWikiLink={(noteId, target) => void openWikiLinkTarget(noteId, target)}',
     );
     expect(APP_SHELL_SOURCE).toContain('onopenlink={openWikiLink ?? openNoteById}');
-    expect(APP_SHELL_SOURCE).toContain('onopen={openNoteById}');
+    expect(APP_SHELL_SOURCE).toContain('openWikiLink ? openWikiLink(id, target) : void openNoteById(id)');
   });
 });
 
@@ -1523,7 +1524,7 @@ describe('AppShell full-text search entry (N23)', () => {
 
   it('opens a hit in the editor and tries to locate the matched target', () => {
     expect(APP_SHELL_SOURCE).toContain('function handleSearchOpen');
-    expect(APP_SHELL_SOURCE).toContain('await openNoteById(hit.node_id)');
+    expect(APP_SHELL_SOURCE).toContain('await openNoteById(hit.node_id, { skipScrollRestore: true })');
     expect(APP_SHELL_SOURCE).toContain("hit.matched === 'body'");
     expect(APP_SHELL_SOURCE).toContain('function locateSearchHit');
     // A clicked target (one of several matched blocks) picks its own snippet

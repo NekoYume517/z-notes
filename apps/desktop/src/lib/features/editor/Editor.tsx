@@ -171,6 +171,7 @@ import {
 } from './blockOps';
 import BlockHandleMenu, { type BlockMenuAction } from './BlockHandleMenu';
 import { buildBlockEmbed, buildBlockLink, copyTextToClipboard } from './blockRef';
+import { blockAnchorAt, findBlockByAnchor } from './blockAnchor';
 import { copySelectionToClipboard, pasteFromSystemClipboard } from './clipboardActions';
 import { insertMarkdownBlocks, markdownBlocksFromText } from './markdownPaste';
 import type { WikiEmbedResolution } from './wikiEmbed';
@@ -320,7 +321,7 @@ interface Props {
   /** Open the note behind a `[[wiki link]]` (click or hover card); wired by the shell. */
   onopenlink?: (
     noteId: number,
-    target?: { heading?: string | null; block?: string | null },
+    target?: { heading?: string | null; block?: string | null; snippet?: string | null },
   ) => void;
   /** Title of the open note (used when copying block links / embeds). */
   noteTitle?: string;
@@ -521,6 +522,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
     dropWidth: 0,
   };
   let blockMenu: { blockPos: number; anchor: DOMRect } | null = null;
+
+  /* Heading copy-link button (H1–H6): one floating overlay button positioned
+     over the hovered heading or the heading holding the caret. */
+  let headingHoverEl: HTMLElement | null = null;
+  let headingHoverTimer: ReturnType<typeof setTimeout> | undefined;
+  const HEADING_LINK_SIZE = 26;
+  const HEADING_LINK_LABEL = '复制标题链接';
 
   /* In-editor find / replace bar. */
   let find: {
@@ -1572,10 +1580,11 @@ function createEditorSession(props: Props, invalidate: () => void) {
       case 'copy-link':
       case 'copy-embed': {
         const block = topBlockAt(state.doc, blockPos);
+        const anchor = blockAnchorAt(state.doc, blockPos);
         const text =
           action.kind === 'copy-link'
-            ? buildBlockLink(currentNoteTitle, block?.node)
-            : buildBlockEmbed(currentNoteTitle, block?.node);
+            ? buildBlockLink(currentNoteTitle, block?.node, anchor)
+            : buildBlockEmbed(currentNoteTitle, block?.node, anchor);
         void copyTextToClipboard(text).then((ok) => {
           if (ok) {
             showToast(
@@ -2853,6 +2862,139 @@ function createEditorSession(props: Props, invalidate: () => void) {
     scrollToPositionInView(view, pos);
   }
 
+  /** Scroll to the top-level block identified by a `[[Note#^anchor]]` id. */
+  function scrollToBlockAnchor(anchor: string): boolean {
+    const v = view;
+    if (!v) return false;
+    const hit = findBlockByAnchor(v.state.doc, anchor);
+    if (!hit) return false;
+    scrollToPositionInView(v, hit.pos + 1);
+    return true;
+  }
+
+  function editorNoteId(): number | null {
+    return typeof currentNoteId === 'number' ? currentNoteId : null;
+  }
+
+  /** Heading copy-link button: copy `[[NoteTitle#Heading]]` to the clipboard. */
+  function copyHeadingLink(node: PMNode): void {
+    const text = buildBlockLink(currentNoteTitle, node);
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) showToast(`已复制标题链接：${text}`, 'success');
+      else showToast('复制失败，请检查剪贴板权限', 'error');
+    });
+  }
+
+  function cancelHeadingHoverHide(): void {
+    if (headingHoverTimer !== undefined) {
+      clearTimeout(headingHoverTimer);
+      headingHoverTimer = undefined;
+    }
+  }
+
+  function scheduleHeadingHoverHide(): void {
+    cancelHeadingHoverHide();
+    headingHoverTimer = setTimeout(() => {
+      headingHoverTimer = undefined;
+      if (headingHoverEl !== null) {
+        headingHoverEl = null;
+        publish();
+      }
+    }, 140);
+  }
+
+  /** Resolve the top-level heading node + position for a DOM heading element. */
+  function headingAtElement(
+    v: EditorView,
+    el: HTMLElement,
+  ): { pos: number; node: PMNode; el: HTMLElement } | null {
+    try {
+      const inside = v.posAtDOM(el, 0);
+      const $pos = v.state.doc.resolve(inside);
+      if ($pos.depth >= 1) {
+        const node = $pos.node(1);
+        const pos = $pos.before(1);
+        if (node.type.name === 'heading' && v.nodeDOM(pos) === el) {
+          return { pos, node, el };
+        }
+      }
+    } catch {
+      // Empty heading or detached DOM: fall through to the scan.
+    }
+    let found: { pos: number; node: PMNode; el: HTMLElement } | null = null;
+    v.state.doc.forEach((node, offset) => {
+      if (found) return;
+      if (node.type.name === 'heading' && v.nodeDOM(offset) === el) {
+        found = { pos: offset, node, el };
+      }
+    });
+    return found;
+  }
+
+  /** Top-level heading holding the current text selection, when the editor is focused. */
+  function headingAtSelection(
+    v: EditorView,
+  ): { pos: number; node: PMNode; el: HTMLElement } | null {
+    try {
+      if (!v.hasFocus()) return null;
+    } catch {
+      return null;
+    }
+    const $head = v.state.selection.$head;
+    for (let depth = $head.depth; depth >= 1; depth -= 1) {
+      const node = $head.node(depth);
+      if (node.type.name !== 'heading') continue;
+      const pos = $head.before(depth);
+      const dom = v.nodeDOM(pos);
+      if (dom instanceof HTMLElement && dom.parentElement === mountEl) {
+        return { pos, node, el: dom };
+      }
+    }
+    return null;
+  }
+
+  function activeHeadingLinkButton(): { pos: number; node: PMNode; el: HTMLElement } | null {
+    const v = view;
+    if (!v) return null;
+    if (headingHoverEl && headingHoverEl.isConnected && mountEl?.contains(headingHoverEl)) {
+      const hit = headingAtElement(v, headingHoverEl);
+      if (hit) return hit;
+    }
+    return headingAtSelection(v);
+  }
+
+  function headingLinkPosition(el: HTMLElement): { left: number; top: number } {
+    if (!rootEl) return { left: 0, top: 0 };
+    const rootRect = rootEl.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    if (!rect.width && !rect.height) return { left: 0, top: 0 };
+    const left = Math.max(0, rect.right - rootRect.left - HEADING_LINK_SIZE - 4);
+    const top = rect.top - rootRect.top + Math.max(0, (rect.height - HEADING_LINK_SIZE) / 2);
+    return { left, top };
+  }
+
+  /** Hover tracking: show the heading copy button while the pointer is over a heading. */
+  function onHeadingPointerMove(event: PointerEvent): void {
+    const target = event.target;
+    const candidate =
+      target instanceof Element ? target.closest<HTMLElement>('h1,h2,h3,h4,h5,h6') : null;
+    const headingEl = candidate && candidate.parentElement === mountEl ? candidate : null;
+    if (headingEl) {
+      cancelHeadingHoverHide();
+      if (headingHoverEl !== headingEl) {
+        headingHoverEl = headingEl;
+        publish();
+      }
+      return;
+    }
+    if (target instanceof Element && target.closest('.znote-heading-link') !== null) return;
+    scheduleHeadingHoverHide();
+  }
+
+  function onHeadingPointerLeave(): void {
+    scheduleHeadingHoverHide();
+  }
+
   function selectRange(from: number, to: number): void {
     selectRangeInView(view, from, to);
     localSelectionOverlay?.refresh();
@@ -3340,6 +3482,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
       }
     };
     editorView.dom.addEventListener('pointerdown', focusSurfaceOnPointerDown, true);
+    // Heading copy-link button: follow the hovered heading (or the heading
+    // holding the caret while focused).
+    mountEl?.addEventListener('pointermove', onHeadingPointerMove);
+    mountEl?.addEventListener('pointerleave', onHeadingPointerLeave);
+    const onEditorFocusChange = (): void => {
+      publish();
+    };
+    editorView.dom.addEventListener('focus', onEditorFocusChange);
+    editorView.dom.addEventListener('blur', onEditorFocusChange);
     // The native caret is hidden by CSS; during IME composition the overlay
     // caret is paused, so re-enable the native caret only on the block being
     // composed (one block's style, never the whole document).
@@ -3595,6 +3746,12 @@ function createEditorSession(props: Props, invalidate: () => void) {
       deferredPointerSelection = false;
       scrollTargetEl?.removeEventListener('scroll', onSurfaceScroll);
       editorView?.dom.removeEventListener('pointerdown', focusSurfaceOnPointerDown, true);
+      mountEl?.removeEventListener('pointermove', onHeadingPointerMove);
+      mountEl?.removeEventListener('pointerleave', onHeadingPointerLeave);
+      editorView?.dom.removeEventListener('focus', onEditorFocusChange);
+      editorView?.dom.removeEventListener('blur', onEditorFocusChange);
+      cancelHeadingHoverHide();
+      headingHoverEl = null;
       editorView?.dom.removeEventListener('pointerdown', blockScrollbarPointer, true);
       editorView?.dom.removeEventListener('mousedown', blockScrollbarPointer, true);
       editorView?.dom.removeEventListener('compositionstart', onCompositionStartCaret, true);
@@ -3725,6 +3882,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       collabStateValue === 'offline' || collabStateValue === 'connecting'
         ? '重连中…'
         : collabStateLabel(collabStateValue);
+    const headingLink = activeHeadingLinkButton();
+    const headingLinkPos = headingLink ? headingLinkPosition(headingLink.el) : null;
     const toolbarGroups = currentToolbarGroups();
     const toolbarRender = planEditorToolbar({
       groups: toolbarGroups,
@@ -3893,6 +4052,31 @@ function createEditorSession(props: Props, invalidate: () => void) {
             readonlyCaretEl = node ?? undefined;
           }}
         />
+        {headingLink && headingLinkPos && (
+          <button
+            type="button"
+            className="znote-heading-link"
+            data-heading-pos={headingLink.pos}
+            aria-label={HEADING_LINK_LABEL}
+            title={HEADING_LINK_LABEL}
+            style={{ left: `${headingLinkPos.left}px`, top: `${headingLinkPos.top}px` }}
+            onMouseEnter={cancelHeadingHoverHide}
+            onMouseLeave={scheduleHeadingHoverHide}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const v = view;
+              const node = v?.state.doc.nodeAt(headingLink.pos) ?? headingLink.node;
+              if (node && node.type.name === 'heading') copyHeadingLink(node);
+            }}
+          >
+            <Glyph name="link" size={15} />
+          </button>
+        )}
         {!readonly && blockHandleSnapshot.visible && blockMenu === null && !blockHandleSnapshot.dragging && (
           <button
             type="button"
@@ -4116,6 +4300,8 @@ function createEditorSession(props: Props, invalidate: () => void) {
       applyRemoteDocument,
       remoteCursorPos,
       scrollToPosition,
+      scrollToBlockAnchor,
+      editorNoteId,
       selectRange,
       insertPlainText,
       typeText,

@@ -5,6 +5,8 @@ import { describe, expect, it } from 'vitest';
 import type { BacklinkDto, LinkCompletionDto, OutlinkDto } from '../../ipc/bindings';
 import {
   applyCompletion,
+  backlinkEntries,
+  backlinkOpenTarget,
   countLabel,
   displayLinkText,
   excerpt,
@@ -13,6 +15,8 @@ import {
   groupBacklinks,
   groupOutlinks,
   outgoingLinkCount,
+  outlinkGroupOpenTarget,
+  outlinkOpenTarget,
   parseWikiLinkInner,
   rankCompletions,
   unresolvedSummary,
@@ -20,7 +24,16 @@ import {
 } from './linkLogic';
 
 function backlink(noteId: number, title: string, target: string): BacklinkDto {
-  return { note_id: noteId, note_title: title, target };
+  return {
+    note_id: noteId,
+    note_title: title,
+    target,
+    block_uid: 'b',
+    snippet: '',
+    heading: null,
+    heading_level: null,
+    block_id: null,
+  };
 }
 
 describe('findLinkTrigger', () => {
@@ -100,6 +113,58 @@ describe('backlink panel helpers', () => {
         { target: '乙', block_uid: 'b2' },
       ]),
     ).toBe('2 个未解析链接');
+  });
+});
+
+describe('backlink context helpers', () => {
+  it('maps backend rows to entries and prefers heading → block → snippet', () => {
+    const entries = backlinkEntries([
+      {
+        note_id: 1,
+        note_title: '来源',
+        target: '目标',
+        block_uid: 'u1',
+        snippet: ' 见 目标 了解 ',
+        heading: ' 小节 ',
+        heading_level: 2,
+        block_id: 'blk-1',
+      },
+      {
+        note_id: 1,
+        note_title: '来源',
+        target: '目标',
+        block_uid: 'u1',
+        snippet: '',
+        heading: '',
+        heading_level: null,
+        block_id: null,
+      },
+    ]);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toEqual({
+      noteId: 1,
+      noteTitle: '来源',
+      target: '目标',
+      blockUid: 'u1',
+      snippet: '见 目标 了解',
+      heading: '小节',
+      headingLevel: 2,
+      blockId: 'blk-1',
+    });
+    expect(backlinkOpenTarget(entries[0])).toEqual({
+      heading: '小节',
+      block: 'blk-1',
+      snippet: '见 目标 了解',
+    });
+    expect(backlinkOpenTarget(entries[1])).toEqual({});
+  });
+
+  it('parses outlink targets into heading or block jumps', () => {
+    expect(outlinkOpenTarget('目标#小节')).toEqual({ heading: '小节' });
+    expect(outlinkOpenTarget('目标#^blk-1')).toEqual({ block: 'blk-1' });
+    expect(outlinkOpenTarget('目标')).toEqual({});
+    expect(outlinkGroupOpenTarget(['目标', '目标#^blk-1'])).toEqual({ block: 'blk-1' });
+    expect(outlinkGroupOpenTarget(['目标', '另一个'])).toEqual({});
   });
 });
 

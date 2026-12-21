@@ -364,3 +364,99 @@ fn unlinked_mentions_is_empty_for_missing_or_untitled_notes() {
     note_with_body(&conn, "其他", "随便");
     assert!(backlinks::unlinked_mentions(&conn, blank).unwrap().is_empty());
 }
+
+#[test]
+fn link_context_tracks_headings_block_ids_and_ignores_fences() {
+    let body = "# 第一章\n\n介绍 [[目标]] 的一段。\n\n## 小节\n\n```\n# 不是标题\n[[目标]] 在代码里\n```\n\n末尾段落 [[目标]] ^blk-1\n\n```\n[[目标]] 不解析\n```\n";
+    let contexts = backlinks::link_context(body, "目标");
+    // Two real occurrences: one under 第一章, one in the tagged paragraph
+    // under 小节; fenced code links and headings are ignored.
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(contexts[0].heading.as_deref(), Some("第一章"));
+    assert_eq!(contexts[0].heading_level, Some(1));
+    assert!(contexts[0].snippet.contains("介绍 目标 的一段"));
+    assert!(contexts[0].block_id.is_none());
+
+    assert_eq!(contexts[1].heading.as_deref(), Some("小节"));
+    assert_eq!(contexts[1].heading_level, Some(2));
+    assert_eq!(contexts[1].block_id.as_deref(), Some("blk-1"));
+    assert!(contexts[1].snippet.contains("末尾段落 目标"));
+    // Brackets are stripped and the marker's heading is not "不是标题".
+    assert!(!contexts[1].snippet.contains("[["));
+}
+
+#[test]
+fn link_context_handles_aliases_no_heading_and_plain_paragraphs() {
+    let body = "先看 [[目标|别名]]，再看 [[目标#小节]]。\n\n另一段再提 [[目标]]。";
+    let contexts = backlinks::link_context(body, "目标");
+    // The same paragraph's two links collapse into one row; the second
+    // paragraph is kept as its own row.
+    assert_eq!(contexts.len(), 2);
+    assert!(contexts[0].heading.is_none());
+    assert!(contexts[0].heading_level.is_none());
+    assert!(contexts[0].snippet.contains("别名"));
+    assert!(contexts[1].snippet.contains("另一段再提 目标"));
+}
+
+#[test]
+fn backlinks_keep_one_row_per_section_with_heading_and_block_context() {
+    let (_dir, conn) = temp_db();
+    let target = note_with_body(&conn, "目标", "正文");
+    let body = "# 开头\n\n见 [[目标]] 了解背景。\n\n## 细节\n\n细节里又提到 [[目标]] ^detail\n";
+    let source = note_with_body(&conn, "长文来源", body);
+
+    let rows = backlinks::backlinks(&conn, target).unwrap();
+    assert_eq!(rows.len(), 2, "one row per section");
+    assert!(rows.iter().all(|row| row.note_id == source));
+    assert!(rows.iter().all(|row| !row.block_uid.is_empty()));
+    let first = rows
+        .iter()
+        .find(|row| row.heading.as_deref() == Some("开头"))
+        .expect("heading 开头");
+    assert_eq!(first.heading_level, Some(1));
+    assert!(first.snippet.contains("见 目标 了解背景"));
+    assert!(first.block_id.is_none());
+    let second = rows
+        .iter()
+        .find(|row| row.heading.as_deref() == Some("细节"))
+        .expect("heading 细节");
+    assert_eq!(second.heading_level, Some(2));
+    assert_eq!(second.block_id.as_deref(), Some("detail"));
+    assert!(second.snippet.contains("细节里又提到 目标"));
+    assert!(!second.snippet.contains("[["));
+
+    // HEADING 2 before HEADING 1 ordering follows link occurrence order.
+    let first_index = rows.iter().position(|r| r.heading.as_deref() == Some("开头")).unwrap();
+    let second_index = rows.iter().position(|r| r.heading.as_deref() == Some("细节")).unwrap();
+    assert!(first_index < second_index);
+}
+
+#[test]
+fn backlinks_carry_heading_across_separate_blocks() {
+    let (_dir, conn) = temp_db();
+    let target = note_with_body(&conn, "目标", "正文");
+    let source = note_with_body(&conn, "分块来源", "# 总标题");
+    // Second block (separate row) holds the link; the heading lives in the
+    // first block, so context must be carried across blocks.
+    conn.execute(
+        "INSERT INTO blocks (uid, node_id, type, sort, content) \
+         VALUES ('block-two', ?1, 'paragraph', 1, '后续段落 [[目标]]')",
+        [source],
+    )
+    .unwrap();
+    let block: i64 = conn
+        .query_row(
+            "SELECT id FROM blocks WHERE uid = 'block-two'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    backlinks::reindex_block(&conn, block, "后续段落 [[目标]]").unwrap();
+
+    let rows = backlinks::backlinks(&conn, target).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].heading.as_deref(), Some("总标题"));
+    assert_eq!(rows[0].heading_level, Some(1));
+    assert_eq!(rows[0].block_uid, "block-two");
+    assert!(rows[0].snippet.contains("后续段落 目标"));
+}
