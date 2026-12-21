@@ -67,6 +67,18 @@ impl VaultInfoDto {
     }
 }
 
+/// One note attachment's bytes encoded for self-contained exports (HTML/PDF/
+/// DOCX embed images as data URLs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NoteAttachmentDataDto {
+    /// Stored attachment file name (basename of the cache path).
+    pub filename: String,
+    /// MIME type from the attachment row, or inferred from the file name.
+    pub mime: String,
+    /// Base64-encoded authoritative bytes (from `blobs`, cache fallback).
+    pub base64: String,
+}
+
 /* -------------------------------------------------------------------------- */
 /* Error mapping                                                               */
 /* -------------------------------------------------------------------------- */
@@ -528,6 +540,119 @@ pub fn export_attachment(
     dest: String,
 ) -> Result<(), AppError> {
     export_attachment_to(state.inner(), &path, &dest)
+}
+
+/// Extract the stored attachment name from a canonical `assets/<name>` href,
+/// ignoring the editor-only `#znotes-w=<px>` width fragment.
+fn attachment_name_from_href(href: &str) -> Option<String> {
+    let mut raw = href.trim();
+    if let Some(index) = raw.rfind("#znotes-w=") {
+        let suffix = &raw[index + "#znotes-w=".len()..];
+        if !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()) {
+            raw = &raw[..index];
+        }
+    }
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("asset:")
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+    {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    if segments.len() != 2 || segments[0] != "assets" {
+        return None;
+    }
+    let name = segments[1];
+    if name == "." || name == ".." || name.contains("..") || name.chars().any(char::is_control) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Read one note attachment's authoritative bytes for export embedding.
+///
+/// `href` is the Markdown reference (`assets/<name>`, optionally with a
+/// `#znotes-w=` fragment). Bytes come from the `blobs` table first, falling
+/// back to legacy/on-disk attachment storage.
+#[tauri::command]
+pub fn read_note_attachment_data(
+    db_path: String,
+    note_id: i32,
+    href: String,
+) -> Result<NoteAttachmentDataDto, AppError> {
+    use base64::Engine as _;
+
+    let name = attachment_name_from_href(&href).ok_or_else(|| {
+        AppError::new(ErrorCode::InvalidQuery, "不支持的附件引用")
+    })?;
+    let conn = open_db(&db_path).map_err(map_open_error)?;
+    let rows = znotes_core::db::attachments_for_node(&conn, i64::from(note_id))
+        .map_err(super::tree::map_db_error)?;
+    let row = rows
+        .into_iter()
+        .find(|row| {
+            let stored = attachment_basename(&row.path);
+            stored == name || stored.eq_ignore_ascii_case(&name)
+        })
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, format!("附件不存在：{name}")))?;
+
+    let mut bytes: Option<Vec<u8>> = None;
+    if let Some(hash) = row.blob_hash.as_deref().filter(|hash| !hash.is_empty()) {
+        if znotes_core::db::blob_exists(&conn, hash).unwrap_or(false) {
+            bytes = znotes_core::db::blob_bytes(&conn, hash).unwrap_or(None);
+        }
+    }
+    if bytes.is_none() && !row.hash.is_empty()
+        && znotes_core::db::blob_exists(&conn, &row.hash).unwrap_or(false)
+    {
+        bytes = znotes_core::db::blob_bytes(&conn, &row.hash).unwrap_or(None);
+    }
+    let bytes = match bytes {
+        Some(found) => found,
+        None => {
+            let vault_root = Path::new(&db_path)
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            read_attachment_bytes_for_path(&conn, &vault_root, &row.path)
+                .map_err(map_attachment_read_error)?
+                .map(|resolved| resolved.bytes)
+                .ok_or_else(|| {
+                    AppError::new(ErrorCode::NotFound, format!("附件内容不存在：{name}"))
+                })?
+        }
+    };
+
+    let mime = row
+        .mime
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            znotes_core::attachments::mime_for_file_name(&name).map(str::to_string)
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    Ok(NoteAttachmentDataDto {
+        filename: name,
+        mime,
+        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
 }
 
 /// Whether `target` resolves to a path inside `root`.
@@ -1018,6 +1143,82 @@ mod tests {
         let error = export_attachment_to(&state, &cache_str, &cache_str)
             .expect_err("same path rejected");
         assert_eq!(error.code, ErrorCode::InvalidQuery);
+    }
+
+    #[test]
+    fn reads_note_attachment_data_for_export_embedding() {
+        use base64::Engine as _;
+
+        let tree = TempTree::new("export-embed");
+        let root = tree.dir("vault");
+        let vault = Vault::open_or_create(&root).expect("create vault");
+        let db_path = vault.db_path();
+        let conn = open_db(&db_path).expect("open db");
+        let folder =
+            znotes_core::tree::create_node(&conn, None, "folder", "默认").expect("folder");
+        let note = znotes_core::note::create_note(&conn, Some(folder.id), "Note", None)
+            .expect("note");
+        let other = znotes_core::note::create_note(&conn, Some(folder.id), "Other", None)
+            .expect("other note");
+        let bytes = b"\x89PNG\r\n\x1a\nfixture-image-bytes".to_vec();
+        let imported = znotes_core::attachments::import_attachment(
+            &conn,
+            &root,
+            note.node.id,
+            "notes",
+            "图表.png",
+            &bytes,
+        )
+        .expect("import");
+        std::fs::remove_file(root.join(&imported.attachment.path))
+            .expect("delete disposable cache");
+        let stored_name =
+            znotes_core::attachments::basename(&imported.attachment.path).to_string();
+        drop(conn);
+
+        let href = format!("{}#znotes-w=240", imported.href);
+        let dto = read_note_attachment_data(
+            db_path.to_string_lossy().into_owned(),
+            note.node.id as i32,
+            href,
+        )
+        .expect("read attachment data");
+        assert_eq!(dto.filename, stored_name);
+        assert_eq!(dto.mime, "image/png");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(dto.base64)
+            .expect("decode base64");
+        assert_eq!(decoded, bytes);
+
+        // External URLs are rejected; missing attachments and wrong notes 404.
+        let external = read_note_attachment_data(
+            db_path.to_string_lossy().into_owned(),
+            note.node.id as i32,
+            "https://example.com/a.png".to_string(),
+        )
+        .expect_err("external href");
+        assert_eq!(external.code, ErrorCode::InvalidQuery);
+        let traversal = read_note_attachment_data(
+            db_path.to_string_lossy().into_owned(),
+            note.node.id as i32,
+            "../assets/a.png".to_string(),
+        )
+        .expect_err("traversal href");
+        assert_eq!(traversal.code, ErrorCode::InvalidQuery);
+        let missing = read_note_attachment_data(
+            db_path.to_string_lossy().into_owned(),
+            note.node.id as i32,
+            "assets/missing.png".to_string(),
+        )
+        .expect_err("missing attachment");
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        let wrong_note = read_note_attachment_data(
+            db_path.to_string_lossy().into_owned(),
+            other.node.id as i32,
+            imported.href.clone(),
+        )
+        .expect_err("other note has no such attachment");
+        assert_eq!(wrong_note.code, ErrorCode::NotFound);
     }
 
     #[cfg(unix)]

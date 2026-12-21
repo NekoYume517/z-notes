@@ -10,6 +10,7 @@ import {
 import Glyph from '../../design/Glyph';
 import type { IconName } from '../../design/icon/icons';
 import { clampContextMenuPosition, contextMenuKeyAction } from '../editor/contextMenu';
+import { EXPORT_FORMATS, type ExportFormat } from '../export/note/formats';
 import '../editor/EditorContextMenu.css';
 import './EditorActionsMenu.css';
 
@@ -24,6 +25,10 @@ export interface EditorActionsMenuProps {
   onToggleDetail: () => void;
   onOpenShare: () => void;
   onToggleFullWidth: () => void;
+  /** Export the open note in the chosen format (menu item "导出为"). */
+  onExportNote?: (format: ExportFormat) => void;
+  exportDisabled?: boolean;
+  exportDisabledReason?: string;
 }
 
 interface ActionItem {
@@ -35,12 +40,16 @@ interface ActionItem {
   disabled?: boolean;
   title?: string;
   dividerBefore?: boolean;
+  hasSubmenu?: boolean;
   onSelect: () => void;
 }
 
 const FALLBACK_WIDTH = 200;
 const FALLBACK_HEIGHT = 190;
+const SUBMENU_FALLBACK_WIDTH = 200;
+const SUBMENU_FALLBACK_HEIGHT = 190;
 const GAP = 6;
+const SUBMENU_GAP = 4;
 
 function viewportSize(): { width: number; height: number } {
   if (typeof window === 'undefined') return { width: 1024, height: 768 };
@@ -50,12 +59,17 @@ function viewportSize(): { width: number; height: number } {
   };
 }
 
-function nextEnabled(items: ActionItem[], from: number, delta: number): number {
+function nextEnabled(
+  items: readonly unknown[],
+  from: number,
+  delta: number,
+): number {
   if (items.length === 0) return -1;
   let index = from;
   for (let step = 0; step < items.length; step += 1) {
     index = (index + delta + items.length) % items.length;
-    if (!items[index].disabled) return index;
+    const item = items[index] as { disabled?: boolean } | undefined;
+    if (!item?.disabled) return index;
   }
   return from;
 }
@@ -64,6 +78,7 @@ function nextEnabled(items: ActionItem[], from: number, delta: number): number {
  * The editor header's "…" overflow menu. It uses the exact same panel, row,
  * checked-state, elevation and reveal animation as the editor right-click
  * context menu, anchored under the trigger and clamped to the viewport.
+ * "导出为" opens a second-level format menu on hover, click or ArrowRight.
  */
 export default function EditorActionsMenu({
   sourceView,
@@ -76,14 +91,23 @@ export default function EditorActionsMenu({
   onToggleDetail,
   onOpenShare,
   onToggleFullWidth,
+  onExportNote,
+  exportDisabled = false,
+  exportDisabledReason = '',
 }: EditorActionsMenuProps) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState({ left: 0, top: 0 });
+  const [submenuOpen, setSubmenuOpen] = useState(false);
+  const [submenuActive, setSubmenuActive] = useState(0);
+  const [submenuPosition, setSubmenuPosition] = useState({ left: 0, top: 0 });
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const submenu = useRef<HTMLDivElement>(null);
+  const exportRow = useRef<HTMLButtonElement>(null);
   const menuId = useId();
+  const submenuId = useId();
 
   const items: ActionItem[] = [
     {
@@ -113,6 +137,15 @@ export default function EditorActionsMenu({
       onSelect: onOpenShare,
     },
     {
+      id: 'export',
+      label: '导出为',
+      icon: 'export',
+      disabled: exportDisabled || !onExportNote,
+      title: exportDisabled ? exportDisabledReason || '当前无法导出' : '导出为其他格式',
+      hasSubmenu: true,
+      onSelect: () => {},
+    },
+    {
       id: 'fullwidth',
       label: '全宽',
       icon: 'focus',
@@ -129,6 +162,7 @@ export default function EditorActionsMenu({
     function dismiss(event: PointerEvent) {
       if (event.target instanceof Node && !root.current?.contains(event.target)) {
         setOpen(false);
+        setSubmenuOpen(false);
       }
     }
     document.addEventListener('pointerdown', dismiss);
@@ -162,24 +196,101 @@ export default function EditorActionsMenu({
     return () => window.removeEventListener('resize', measure);
   }, [open]);
 
+  useLayoutEffect(() => {
+    if (!open || !submenuOpen) return;
+    const anchor = exportRow.current;
+    const element = submenu.current;
+    if (!anchor || !element) return;
+    function place() {
+      const rowRect = anchor!.getBoundingClientRect();
+      const menuRect = menu.current?.getBoundingClientRect();
+      const width = element!.offsetWidth || SUBMENU_FALLBACK_WIDTH;
+      const height = element!.offsetHeight || SUBMENU_FALLBACK_HEIGHT;
+      const viewport = viewportSize();
+      const menuRight = menuRect?.right ?? rowRect.right;
+      const menuLeft = menuRect?.left ?? rowRect.left;
+      let left = menuRight + SUBMENU_GAP;
+      if (left + width > viewport.width - 4) {
+        const flipped = menuLeft - width - SUBMENU_GAP;
+        left = flipped >= 4 ? flipped : viewport.width - width - 4;
+      }
+      setSubmenuPosition(
+        clampContextMenuPosition(
+          left,
+          rowRect.top,
+          width,
+          height,
+          viewport.width,
+          viewport.height,
+        ),
+      );
+    }
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [open, submenuOpen, position.left, position.top]);
+
   function close(refocus = false) {
     setOpen(false);
+    setSubmenuOpen(false);
     if (refocus) trigger.current?.focus();
+  }
+
+  function openSubmenu(index = 0) {
+    const exportItem = items.find((item) => item.id === 'export');
+    if (!exportItem || exportItem.disabled) return;
+    setSubmenuOpen(true);
+    setSubmenuActive(index);
+  }
+
+  function chooseFormat(index: number) {
+    const format = EXPORT_FORMATS[index];
+    if (!format) return;
+    close(true);
+    onExportNote?.(format.id);
   }
 
   function choose(item: ActionItem) {
     if (item.disabled) return;
+    if (item.hasSubmenu) {
+      openSubmenu(0);
+      return;
+    }
     close(true);
     item.onSelect();
   }
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
     const action = contextMenuKeyAction(event.key);
+    if (submenuOpen) {
+      if (action === 'up' || action === 'down') {
+        setSubmenuActive(
+          nextEnabled(EXPORT_FORMATS, submenuActive, action === 'down' ? 1 : -1),
+        );
+      } else if (action === 'activate') {
+        chooseFormat(submenuActive);
+      } else if (event.key === 'ArrowLeft' || event.key === 'Escape') {
+        setSubmenuOpen(false);
+      } else if (event.key === 'Tab') {
+        close(true);
+      } else {
+        return;
+      }
+      event.preventDefault();
+      return;
+    }
     if (action === 'up' || action === 'down') {
-      setActive(nextEnabled(items, active, action === 'down' ? 1 : -1));
+      const next = nextEnabled(items, active, action === 'down' ? 1 : -1);
+      setActive(next);
+      if (items[next] && !items[next].hasSubmenu) setSubmenuOpen(false);
+    } else if (action === 'right') {
+      const item = items[active];
+      if (!item?.hasSubmenu || item.disabled) return;
+      openSubmenu(0);
     } else if (action === 'activate') {
       const item = items[active];
-      if (item && !item.disabled) choose(item);
+      if (!item || item.disabled) return;
+      choose(item);
     } else if (action === 'close') {
       close(true);
     } else {
@@ -204,6 +315,7 @@ export default function EditorActionsMenu({
             close(true);
             return;
           }
+          setSubmenuOpen(false);
           setActive(nextEnabled(items, items.length - 1, 1));
           setOpen(true);
         }}
@@ -229,9 +341,13 @@ export default function EditorActionsMenu({
                   <div className="znote-context-menu-separator" role="separator" />
                 )}
                 <button
+                  ref={item.id === 'export' ? exportRow : undefined}
                   type="button"
                   role={item.checkable ? 'menuitemcheckbox' : 'menuitem'}
                   aria-checked={item.checkable ? item.checked : undefined}
+                  aria-haspopup={item.hasSubmenu ? 'menu' : undefined}
+                  aria-expanded={item.hasSubmenu ? submenuOpen : undefined}
+                  aria-controls={item.hasSubmenu && submenuOpen ? submenuId : undefined}
                   tabIndex={-1}
                   data-active={item.checked || undefined}
                   disabled={item.disabled}
@@ -239,16 +355,31 @@ export default function EditorActionsMenu({
                   className={
                     'znote-context-menu-item znote-context-menu-item-vertical' +
                     (index === active ? ' active' : '') +
-                    (item.checked ? ' checked' : '')
+                    (item.checked ? ' checked' : '') +
+                    (item.hasSubmenu ? ' has-submenu' : '')
                   }
                   onMouseDown={(event) => event.preventDefault()}
-                  onMouseEnter={() => setActive(index)}
+                  onMouseOver={(event) => {
+                    const related = event.relatedTarget as Node | null;
+                    if (related && event.currentTarget.contains(related)) return;
+                    setActive(index);
+                    if (item.hasSubmenu && !item.disabled) {
+                      openSubmenu(0);
+                    } else {
+                      setSubmenuOpen(false);
+                    }
+                  }}
                   onClick={() => choose(item)}
                 >
                   <span className="znote-context-menu-icon" aria-hidden="true">
                     <Glyph name={item.icon} size={16} />
                   </span>
                   <span className="znote-context-menu-label">{item.label}</span>
+                  {item.hasSubmenu && (
+                    <span className="znote-context-menu-submenu-arrow" aria-hidden="true">
+                      <Glyph name="chevron-right" size={14} />
+                    </span>
+                  )}
                   {item.checkable && item.checked && (
                     <span className="znote-context-menu-check" aria-hidden="true">
                       <Glyph name="check" size={14} />
@@ -256,6 +387,45 @@ export default function EditorActionsMenu({
                   )}
                 </button>
               </Fragment>
+            ))}
+          </div>
+        </div>
+      )}
+      {open && submenuOpen && (
+        <div
+          className="znote-context-menu editor-actions-submenu"
+          id={submenuId}
+          ref={submenu}
+          style={submenuPosition}
+          role="menu"
+          aria-label="导出格式"
+          tabIndex={-1}
+          onContextMenu={(event) => event.preventDefault()}
+          onMouseDown={(event) => event.preventDefault()}
+          onKeyDown={handleMenuKeyDown}
+        >
+          <div className="znote-context-menu-group znote-context-menu-group-list">
+            {EXPORT_FORMATS.map((format, index) => (
+              <button
+                key={format.id}
+                type="button"
+                role="menuitem"
+                tabIndex={-1}
+                data-export-format={format.id}
+                title={`导出为 ${format.label}`}
+                className={
+                  'znote-context-menu-item znote-context-menu-item-vertical' +
+                  (index === submenuActive ? ' active' : '')
+                }
+                onMouseDown={(event) => event.preventDefault()}
+                onMouseOver={() => setSubmenuActive(index)}
+                onClick={() => chooseFormat(index)}
+              >
+                <span className="znote-context-menu-icon" aria-hidden="true">
+                  <Glyph name="file" size={16} />
+                </span>
+                <span className="znote-context-menu-label">{format.label}</span>
+              </button>
             ))}
           </div>
         </div>

@@ -608,6 +608,42 @@ pub fn cancel_transfer() -> Result<bool, AppError> {
     Ok(true)
 }
 
+/// Write an exported note file (Markdown / HTML / DOCX / PDF / text) to the
+/// destination picked in the native save dialog.
+///
+/// The payload arrives base64-encoded so binary documents do not cross the
+/// JSON IPC boundary as numeric arrays. The destination may be anywhere the
+/// user chose; missing parent folders are created.
+#[tauri::command]
+pub fn write_export_file(dest: String, data_base64: String) -> Result<(), AppError> {
+    use base64::Engine as _;
+
+    let dest = dest.trim();
+    if dest.is_empty() {
+        return Err(AppError::new(ErrorCode::InvalidQuery, "导出路径为空"));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|error| {
+            AppError::with_detail(ErrorCode::InvalidQuery, "导出数据格式无效", error.to_string())
+        })?;
+    let path = Path::new(dest);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                AppError::with_detail(
+                    ErrorCode::Io,
+                    "无法创建导出目录",
+                    error.to_string(),
+                )
+            })?;
+        }
+    }
+    std::fs::write(path, bytes).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法写入导出文件", error.to_string())
+    })
+}
+
 /// Collects the export/import commands for the shared tauri-specta builder.
 pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
     tauri_specta::collect_commands![
@@ -619,12 +655,39 @@ pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
         export_node,
         export_nodes,
         export_note_file,
-        export_library_into
+        export_library_into,
+        write_export_file
     ]
 }
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+
+    #[test]
+    fn write_export_file_decodes_base64_and_creates_parent_folders() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dest = dir.path().join("nested").join("out").join("note.docx");
+        let payload = b"PK\x03\x04 fake docx bytes";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+        super::write_export_file(dest.to_string_lossy().into_owned(), encoded).expect("write");
+        assert_eq!(std::fs::read(&dest).expect("read"), payload);
+    }
+
+    #[test]
+    fn write_export_file_rejects_empty_dest_and_invalid_base64() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let empty = super::write_export_file("   ".to_string(), "YQ==".to_string())
+            .expect_err("empty dest");
+        assert_eq!(empty.code, super::ErrorCode::InvalidQuery);
+        let invalid = super::write_export_file(
+            dir.path().join("bad.pdf").to_string_lossy().into_owned(),
+            "not base64 !!!".to_string(),
+        )
+        .expect_err("invalid base64");
+        assert_eq!(invalid.code, super::ErrorCode::InvalidQuery);
+    }
+
     #[test]
     fn successful_imports_wake_the_live_attachment_upload() {
         // Markdown/Docmost imports can carry attachments written straight to

@@ -26,3 +26,22 @@
 .editor-actions-menu {
   z-index: var(--z-modal);
 }
+
+.editor-actions-submenu {
+  z-index: var(--z-modal);
+}
+
+.editor-actions-menu .znote-context-menu-submenu-arrow {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--color-text-muted);
+}
+
+.editor-actions-menu .znote-context-menu-item.active .znote-context-menu-submenu-arrow,
+.editor-actions-menu .znote-context-menu-item:not(:disabled):hover .znote-context-menu-submenu-arrow {
+  color: inherit;
+}

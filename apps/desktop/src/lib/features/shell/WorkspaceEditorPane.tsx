@@ -35,6 +35,7 @@ import {
   focusLeftContainer,
 } from './saveFlush';
 import type { DocSize } from '../editor/large-doc';
+import type { ExportFormat } from '../export/note/formats';
 import {
   ABANDON_SAVE_ACTIONS,
   PERMANENT_SAVE_PROMPT,
@@ -107,6 +108,10 @@ export interface WorkspaceEditorPaneProps {
   handleOpenUrl: (url: string) => Promise<void>;
   handleRevealUrl: (url: string, filename: string) => Promise<void>;
   handleExportAttachment: (url: string, filename: string) => Promise<void>;
+  /** Export the open note from the "…" menu ("导出为" submenu). */
+  onExportNote?: (format: ExportFormat) => void;
+  exportDisabled?: boolean;
+  exportDisabledReason?: string;
   openNoteById: (noteId: number) => Promise<void>;
   /** Open a `[[wiki link]]` target, honouring an optional `#heading` jump. */
   openWikiLink?: (
@@ -204,6 +209,9 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     handleOpenUrl,
     handleRevealUrl,
     handleExportAttachment,
+    onExportNote,
+    exportDisabled,
+    exportDisabledReason,
     openNoteById,
     openWikiLink,
     toggleSourceView,
@@ -528,6 +536,9 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
             onToggleDetail={toggleDetail}
             onOpenShare={() => setShareOpenNote(activeNote.node.id)}
             onToggleFullWidth={toggleReadingFullWidth}
+            onExportNote={onExportNote}
+            exportDisabled={exportDisabled}
+            exportDisabledReason={exportDisabledReason}
           />
           <button
             type="button"

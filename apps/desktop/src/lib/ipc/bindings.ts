@@ -292,6 +292,15 @@ export const commands = {
 	 */
 	exportLibraryInto: (dbPath: string, dest: string, options?: InvokeOptions) => typedError<ExportOutcomeDto, AppError_Serialize>(__TAURI_INVOKE("export_library_into", { dbPath, dest }, options)),
 	/**
+	 * Write an exported note file (Markdown / HTML / DOCX / PDF / text) to the
+	 * destination picked in the native save dialog.
+	 * 
+	 * The payload arrives base64-encoded so binary documents do not cross the
+	 * JSON IPC boundary as numeric arrays. The destination may be anywhere the
+	 * user chose; missing parent folders are created.
+	 */
+	writeExportFile: (dest: string, dataBase64: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("write_export_file", { dest, dataBase64 }, options)),
+	/**
 	 * Extract text from an attachment and index it for full-text search.
 	 * 
 	 * Returns a "not enabled" error when this build lacks the `ocr` feature, an
@@ -694,6 +703,14 @@ export const commands = {
 	 * dialog and may be anywhere the user has permission to write.
 	 */
 	exportAttachment: (path: string, dest: string, options?: InvokeOptions) => typedError<null, AppError_Serialize>(__TAURI_INVOKE("export_attachment", { path, dest }, options)),
+	/**
+	 * Read one note attachment's authoritative bytes for export embedding.
+	 * 
+	 * `href` is the Markdown reference (`assets/<name>`, optionally with a
+	 * `#znotes-w=` fragment). Bytes come from the `blobs` table first, falling
+	 * back to legacy/on-disk attachment storage.
+	 */
+	readNoteAttachmentData: (dbPath: string, noteId: number, href: string, options?: InvokeOptions) => typedError<NoteAttachmentDataDto, AppError_Serialize>(__TAURI_INVOKE("read_note_attachment_data", { dbPath, noteId, href }, options)),
 	/** List every recoverable item, newest deletion first. */
 	listTrash: (dbPath: string, options?: InvokeOptions) => typedError<TrashEntryDto_Serialize[], AppError_Serialize>(__TAURI_INVOKE("list_trash", { dbPath }, options)),
 	/** Soft-delete a node and its subtree into `.znotes/trash`. */
@@ -1945,6 +1962,19 @@ export type NodeDto_Serialize = {
 	created_at: string,
 	updated_at: string,
 	deleted: boolean,
+};
+
+/**
+ *  One note attachment's bytes encoded for self-contained exports (HTML/PDF/
+ *  DOCX embed images as data URLs).
+ */
+export type NoteAttachmentDataDto = {
+	/**  Stored attachment file name (basename of the cache path). */
+	filename: string,
+	/**  MIME type from the attachment row, or inferred from the file name. */
+	mime: string,
+	/**  Base64-encoded authoritative bytes (from `blobs`, cache fallback). */
+	base64: string,
 };
 
 /**  Bytes and row count one note owns. */

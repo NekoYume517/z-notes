@@ -2234,3 +2234,47 @@ describe('AppShell realtime note-text send', () => {
     expect(APP_SHELL_SOURCE).toContain("document.removeEventListener('visibilitychange', onRealtimeNoteVisibility)");
   });
 });
+
+describe('Editor "导出为" menu and cross-platform export wiring', () => {
+  it('adds an "导出为" submenu entry between share and full width', () => {
+    const menu = readShellSource('EditorActionsMenu.tsx');
+    const labels = menu;
+    expect(labels).toContain("id: 'export'");
+    expect(labels).toContain("label: '导出为'");
+    expect(labels).toContain("icon: 'export'");
+    expect(labels).toContain('hasSubmenu: true');
+    expect(labels.indexOf("id: 'share'")).toBeLessThan(labels.indexOf("id: 'export'"));
+    expect(labels.indexOf("id: 'export'")).toBeLessThan(labels.indexOf("id: 'fullwidth'"));
+    expect(menu).toContain("import { EXPORT_FORMATS, type ExportFormat } from '../export/note/formats'");
+    expect(menu).toContain('aria-label="导出格式"');
+    expect(menu).toContain('data-export-format={format.id}');
+    expect(menu).toContain('aria-haspopup={item.hasSubmenu ? \'menu\' : undefined}');
+    expect(menu).toContain('onExportNote?.(format.id)');
+    const css = readShellCss('EditorActionsMenu.css');
+    expect(css).toContain('.editor-actions-submenu');
+    expect(css).toContain('.znote-context-menu-submenu-arrow');
+  });
+
+  it('passes the export handler from AppShell to the editor menu', () => {
+    expect(APP_SHELL_SOURCE).toContain("import type { ExportFormat } from '../export/note/formats'");
+    expect(APP_SHELL_SOURCE).toContain('async function handleExportNote(format: ExportFormat)');
+    expect(APP_SHELL_SOURCE).toContain("await import('../export/note/noteExportRun')");
+    expect(APP_SHELL_SOURCE).toContain('commands.readNoteAttachmentData(dbPath, noteId, href)');
+    expect(APP_SHELL_SOURCE).toContain('createAccountAssetResolver(access.baseUrl, access.token)(href)');
+    expect(APP_SHELL_SOURCE).toContain('blobToDataUrl(blob)');
+    expect(APP_SHELL_SOURCE).toContain('exportNoteToFile(');
+    expect(APP_SHELL_SOURCE).toContain('已导出 ${result.formatName}：${result.filename}');
+    expect(APP_SHELL_SOURCE).toContain('导出失败：${errorMessage(error)}');
+    // Export reads the current (possibly unsaved) editor content.
+    const handler = APP_SHELL_SOURCE.split('async function handleExportNote')[1].split(
+      'function jumpToHeading',
+    )[0];
+    expect(handler).toContain('currentNoteMarkdownForTemp(noteId) ??');
+    expect(handler).toContain('note.node.title');
+    expect(APP_SHELL_SOURCE).toContain('onExportNote={(format) => void handleExportNote(format)}');
+    const pane = readShellSource('WorkspaceEditorPane.tsx');
+    expect(pane).toContain('onExportNote?: (format: ExportFormat) => void;');
+    expect(pane).toContain('exportDisabled?: boolean;');
+    expect(pane).toContain('onExportNote={onExportNote}');
+  });
+});

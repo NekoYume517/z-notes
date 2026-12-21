@@ -55,6 +55,7 @@ import { createTrashApi } from '../trash/trashApi';
 import { installCommandPalette, type PaletteController } from '../palette';
 import type { TransferKind } from '../export/transfer';
 import type { ImportPickKind } from '../export/ImportPickerDialog';
+import type { ExportFormat } from '../export/note/formats';
 import { blankImportParent, destinationTitle, runExport, runImport, type ExportScope } from '../export/transferFlow';
 import { openExternal, revealExternal } from './openExternal';
 import { exportAttachmentFile } from './attachmentExport';
@@ -1999,6 +2000,77 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (exported) setNotice(`已导出附件：${filename}`, 'success');
     } catch (error) {
       setNotice(`无法导出附件：${errorMessage(error)}`, 'error');
+    }
+  }
+
+  let noteExportBusy = false;
+
+  /**
+   * Export the open note (current, possibly unsaved editor content) from the
+   * "…" menu's "导出为" submenu. Formats are rendered lazily on the shared
+   * frontend; desktop uses a native save dialog + `write_export_file`, while
+   * the browser build downloads a Blob.
+   */
+  async function handleExportNote(format: ExportFormat): Promise<void> {
+    if (noteExportBusy) return;
+    const note = notes.activeNote;
+    if (!note) return;
+    const noteId = note.node.id;
+    const title = (note.node.title || '').trim() || '未命名';
+    const markdown = currentNoteMarkdownForTemp(noteId) ?? '';
+    noteExportBusy = true;
+    try {
+      const { exportNoteToFile, blobToDataUrl } = await import('../export/note/noteExportRun');
+      const result = await exportNoteToFile(
+        { format, title, markdown },
+        {
+          resolveImage: async (href) => {
+            if (isTauriDesktop()) {
+              const dbPath = notes.dbPath;
+              if (!dbPath) return null;
+              try {
+                const response = await commands.readNoteAttachmentData(dbPath, noteId, href);
+                if (response.status === 'error') return null;
+                const { base64, mime, filename } = response.data;
+                if (!base64) return null;
+                const resolvedMime = mime || 'application/octet-stream';
+                return {
+                  dataUrl: `data:${resolvedMime};base64,${base64}`,
+                  mime: resolvedMime,
+                  filename,
+                };
+              } catch {
+                return null;
+              }
+            }
+            let access = webAttachmentAccess;
+            if (!access) {
+              const next = await fetchAttachmentServerInfo();
+              if (next) {
+                webAttachmentAccess = next;
+                access = next;
+              }
+            }
+            if (!access) return null;
+            const url = createAccountAssetResolver(access.baseUrl, access.token)(href);
+            if (!url) return null;
+            try {
+              const response = await fetch(url);
+              if (!response.ok) return null;
+              const blob = await response.blob();
+              if (!blob.size) return null;
+              return { dataUrl: await blobToDataUrl(blob), mime: blob.type || undefined };
+            } catch {
+              return null;
+            }
+          },
+        },
+      );
+      if (result) setNotice(`已导出 ${result.formatName}：${result.filename}`, 'success');
+    } catch (error) {
+      setNotice(`导出失败：${errorMessage(error)}`, 'error');
+    } finally {
+      noteExportBusy = false;
     }
   }
 
@@ -4157,6 +4229,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                     handleOpenUrl={handleOpenUrl}
                     handleRevealUrl={handleRevealUrl}
                     handleExportAttachment={handleExportAttachment}
+                    onExportNote={(format) => void handleExportNote(format)}
                     openNoteById={openNoteById}
                     openWikiLink={(noteId, target) => void openWikiLinkTarget(noteId, target)}
                     toggleSourceView={toggleSourceView}
