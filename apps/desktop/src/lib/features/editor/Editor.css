@@ -707,6 +707,9 @@
     max-width: 100%;
     overflow-x: auto;
     overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+    overscroll-behavior-x: contain;
   }
 
 .znote-surface th, .znote-surface td {
@@ -747,7 +750,13 @@
     position: absolute;
     pointer-events: auto;
     opacity: 0;
-    touch-action: none;
+    /* Touch screens: a swipe that starts on a border strip keeps scrolling the
+       page or the table. Resizing on touch requires a long press (JS gates it
+       and then suppresses touchmove); mouse drags stay immediate. */
+    touch-action: pan-x pan-y;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
     transition: opacity var(--duration-fast) var(--ease-standard);
   }
 
@@ -813,6 +822,14 @@
   body.znote-table-resizing * {
     user-select: none !important;
     -webkit-user-select: none !important;
+  }
+
+  /* Once a touch long press has activated the resize, panning is disabled so
+     dragging a handle never scrolls the table or the page. */
+  body.znote-table-resizing .znote-surface .znote-table-scroll,
+  body.znote-table-resizing .znote-surface .znote-col-handle,
+  body.znote-table-resizing .znote-surface .znote-row-handle {
+    touch-action: none;
   }
 
   body.znote-table-resizing-col,

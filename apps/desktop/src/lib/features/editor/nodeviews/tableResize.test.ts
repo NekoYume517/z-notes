@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { MIN_COL_WIDTH, MIN_ROW_HEIGHT } from '../tableLayout';
 import {
   HANDLE_TOLERANCE,
+  TOUCH_LONG_PRESS_MS,
+  TOUCH_LONG_PRESS_TOLERANCE,
   applyColumnDrag,
   applyRowDrag,
   createTableResizeController,
@@ -156,5 +158,188 @@ describe('table resize drag controller', () => {
     expect(controller.start('column', 0, pointer('pointerdown'), [100])).toBe(true);
     expect(controller.start('row', 0, pointer('pointerdown'), [40])).toBe(false);
     controller.cancel();
+  });
+
+  it('keeps mouse drags immediate with an explicit mouse pointerType', () => {
+    const { controller, commits } = setup();
+    const down = pointer('pointerdown', { clientX: 100, clientY: 10 });
+    Object.defineProperty(down, 'pointerType', { value: 'mouse' });
+    expect(controller.start('column', 0, down, [120, 200])).toBe(true);
+    expect(controller.isDragging()).toBe(true);
+    expect(controller.isPending()).toBe(false);
+    expect(down.defaultPrevented).toBe(true);
+    window.dispatchEvent(pointer('pointermove', { clientX: 140, clientY: 10 }));
+    window.dispatchEvent(pointer('pointerup', { clientX: 140, clientY: 10 }));
+    expect(commits).toEqual([{ axis: 'column', index: 0, sizes: [160, 200] }]);
+  });
+
+  describe('touch long-press gating', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function touch(type: string, init: MouseEventInit & { pointerId?: number } = {}): MouseEvent {
+      const event = pointer(type, init);
+      Object.defineProperty(event, 'pointerType', { value: 'touch' });
+      Object.defineProperty(event, 'pointerId', { value: init.pointerId ?? 11 });
+      return event;
+    }
+
+    function touchMoveEvent(): Event {
+      return new Event('touchmove', { bubbles: true, cancelable: true });
+    }
+
+    it('does not resize on touch down; activates only after the long-press delay', () => {
+      vi.useFakeTimers();
+      const previews: TableResizeChange[] = [];
+      const commits: TableResizeChange[] = [];
+      const states: Array<string | null> = [];
+      const starts: Array<[string, number]> = [];
+      const tracked = createTableResizeController({
+        preview: (change) => previews.push(change),
+        commit: (change) => commits.push(change),
+        cancel: () => {},
+        onDragStateChange: (axis) => states.push(axis),
+        onDragStart: (axis, index) => starts.push([axis, index]),
+      });
+
+      const down = touch('pointerdown', { clientX: 100, clientY: 10 });
+      expect(tracked.start('column', 0, down, [120, 200])).toBe(true);
+      expect(tracked.isPending()).toBe(true);
+      expect(tracked.isDragging()).toBe(false);
+      expect(starts).toEqual([]);
+      expect(document.body.classList.contains('znote-table-resizing')).toBe(false);
+      // Pointerdown is not cancelled so a swipe can still pan the page/table.
+      expect(down.defaultPrevented).toBe(false);
+
+      vi.advanceTimersByTime(TOUCH_LONG_PRESS_MS - 1);
+      expect(tracked.isDragging()).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(tracked.isPending()).toBe(false);
+      expect(tracked.isDragging()).toBe(true);
+      expect(starts).toEqual([['column', 0]]);
+      expect(states).toEqual(['column']);
+      expect(document.body.classList.contains('znote-table-resizing-col')).toBe(true);
+
+      window.dispatchEvent(touch('pointermove', { clientX: 150, clientY: 10 }));
+      expect(previews.map((p) => p.sizes)).toEqual([[170, 200]]);
+      window.dispatchEvent(touch('pointerup', { clientX: 150, clientY: 10 }));
+      expect(commits).toEqual([{ axis: 'column', index: 0, sizes: [170, 200] }]);
+      expect(tracked.isDragging()).toBe(false);
+      tracked.dispose();
+    });
+
+    it('starts the drag from the finger position at activation (no jump after a small drift)', () => {
+      vi.useFakeTimers();
+      const { controller, commits } = setup();
+      controller.start('column', 0, touch('pointerdown', { clientX: 100, clientY: 10 }), [120, 200]);
+      window.dispatchEvent(touch('pointermove', { clientX: 104, clientY: 13 }));
+      vi.advanceTimersByTime(TOUCH_LONG_PRESS_MS);
+      window.dispatchEvent(touch('pointermove', { clientX: 154, clientY: 13 }));
+      window.dispatchEvent(touch('pointerup', { clientX: 154, clientY: 13 }));
+      expect(commits).toEqual([{ axis: 'column', index: 0, sizes: [170, 200] }]);
+    });
+
+    it('cancels the pending long press once the finger moves past the swipe tolerance', () => {
+      vi.useFakeTimers();
+      const { controller, previews, commits, states } = setup();
+      controller.start('column', 0, touch('pointerdown', { clientX: 100, clientY: 10 }), [120, 200]);
+      const swipe = touch('pointermove', {
+        clientX: 100 + TOUCH_LONG_PRESS_TOLERANCE + 1,
+        clientY: 10,
+      });
+      window.dispatchEvent(swipe);
+      // Swiping is never preventDefaulted: the browser scrolls.
+      expect(swipe.defaultPrevented).toBe(false);
+      expect(controller.isPending()).toBe(false);
+      expect(controller.isDragging()).toBe(false);
+      vi.advanceTimersByTime(2000);
+      expect(controller.isDragging()).toBe(false);
+      expect(previews).toEqual([]);
+      expect(commits).toEqual([]);
+      expect(states).toEqual([]);
+      expect(document.body.classList.contains('znote-table-resizing')).toBe(false);
+      window.dispatchEvent(touch('pointermove', { clientX: 220, clientY: 10 }));
+      expect(commits).toEqual([]);
+    });
+
+    it('cancels a pending press on early release, pointercancel or Escape without committing', () => {
+      vi.useFakeTimers();
+      const { controller, commits, states } = setup();
+
+      controller.start('column', 0, touch('pointerdown', { clientX: 100, clientY: 0 }), [120, 200]);
+      window.dispatchEvent(touch('pointerup', { clientX: 100, clientY: 0 }));
+      expect(controller.isPending()).toBe(false);
+      vi.advanceTimersByTime(1000);
+      expect(controller.isDragging()).toBe(false);
+
+      controller.start('column', 0, touch('pointerdown', { clientX: 100, clientY: 0 }), [120, 200]);
+      window.dispatchEvent(touch('pointercancel', { clientX: 100, clientY: 0 }));
+      vi.advanceTimersByTime(1000);
+      expect(controller.isDragging()).toBe(false);
+
+      controller.start('column', 0, touch('pointerdown', { clientX: 100, clientY: 0 }), [120, 200]);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      vi.advanceTimersByTime(1000);
+      expect(controller.isPending()).toBe(false);
+      expect(controller.isDragging()).toBe(false);
+      expect(commits).toEqual([]);
+      expect(states).toEqual([]);
+    });
+
+    it('suppresses touch scrolling and the context menu only once the long press activated', () => {
+      vi.useFakeTimers();
+      const { controller } = setup();
+      controller.start('column', 0, touch('pointerdown', { clientX: 100, clientY: 0 }), [120, 200]);
+
+      const earlyMove = touchMoveEvent();
+      window.dispatchEvent(earlyMove);
+      expect(earlyMove.defaultPrevented).toBe(false);
+      const earlyMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      window.dispatchEvent(earlyMenu);
+      expect(earlyMenu.defaultPrevented).toBe(true);
+
+      vi.advanceTimersByTime(TOUCH_LONG_PRESS_MS);
+      expect(controller.isDragging()).toBe(true);
+      const activeMove = touchMoveEvent();
+      window.dispatchEvent(activeMove);
+      expect(activeMove.defaultPrevented).toBe(true);
+      const activeMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      window.dispatchEvent(activeMenu);
+      expect(activeMenu.defaultPrevented).toBe(true);
+
+      window.dispatchEvent(touch('pointerup', { clientX: 100, clientY: 0 }));
+      // After the drag ends the listeners are gone: scrolling is unrestricted.
+      const afterMove = touchMoveEvent();
+      window.dispatchEvent(afterMove);
+      expect(afterMove.defaultPrevented).toBe(false);
+    });
+
+    it('supports row heights through the same touch long-press flow', () => {
+      vi.useFakeTimers();
+      const { controller, commits } = setup();
+      controller.start('row', 0, touch('pointerdown', { clientX: 0, clientY: 50 }), [44]);
+      vi.advanceTimersByTime(TOUCH_LONG_PRESS_MS);
+      window.dispatchEvent(touch('pointermove', { clientX: 0, clientY: 80 }));
+      window.dispatchEvent(touch('pointerup', { clientX: 0, clientY: 80 }));
+      expect(commits).toEqual([{ axis: 'row', index: 0, sizes: [74] }]);
+    });
+
+    it('cancel and dispose drop a pending press', () => {
+      vi.useFakeTimers();
+      const first = setup();
+      first.controller.start('column', 0, touch('pointerdown', { clientX: 0, clientY: 0 }), [100, 100]);
+      first.controller.cancel();
+      expect(first.controller.isPending()).toBe(false);
+      vi.advanceTimersByTime(1000);
+      expect(first.controller.isDragging()).toBe(false);
+
+      const second = setup();
+      second.controller.start('column', 0, touch('pointerdown', { clientX: 0, clientY: 0 }), [100, 100]);
+      second.controller.dispose();
+      vi.advanceTimersByTime(1000);
+      expect(second.controller.isDragging()).toBe(false);
+      expect(second.commits).toEqual([]);
+    });
   });
 });

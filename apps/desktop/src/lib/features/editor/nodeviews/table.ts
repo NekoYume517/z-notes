@@ -29,7 +29,6 @@ import {
   DEFAULT_ROW_HEIGHT,
   clampColumnWidth,
   clampRowHeight,
-  fitColumnWidths,
   hasDimensionValues,
   normalizeColWidths,
   normalizeRowHeights,
@@ -367,7 +366,6 @@ export function createTableNodeView(
   let wide = colsCount >= WIDE_TABLE_COLUMNS;
   let storedRowHeights: Array<number | null> | null = normalizeRowHeights(current.attrs.rowHeights);
   let layoutColWidths: number[] = [];
-  let layoutColChars: string[] | null = null;
   let layoutSized = false;
   let rowHeightsMeasured: Array<number | null> = [];
   let defaultRowHeight = 0;
@@ -744,23 +742,17 @@ export function createTableNodeView(
       return;
     }
     delete wrap.dataset.wide;
-    if (layoutColChars) {
-      for (let c = 0; c < colsCount; c += 1) {
-        const col = document.createElement('col');
-        col.style.width = layoutColChars[c] ?? '0%';
-        col.dataset.col = String(c);
-        colgroup.appendChild(col);
-      }
-    } else {
-      for (let c = 0; c < colsCount; c += 1) {
-        const col = document.createElement('col');
-        col.style.width = `${layoutColWidths[c] ?? DEFAULT_COL_WIDTH}px`;
-        col.dataset.col = String(c);
-        colgroup.appendChild(col);
-      }
+    for (let c = 0; c < colsCount; c += 1) {
+      const col = document.createElement('col');
+      col.style.width = `${layoutColWidths[c] ?? DEFAULT_COL_WIDTH}px`;
+      col.dataset.col = String(c);
+      colgroup.appendChild(col);
     }
     table.style.tableLayout = 'fixed';
-    table.style.width = layoutColChars ? '100%' : `${sumColumnWidths(layoutColWidths, 0, colsCount)}px`;
+    // Keep the stored pixel widths even when they exceed the reading column:
+    // the table overflows to the right and `.znote-table-scroll` scrolls
+    // horizontally instead of squeezing every column proportionally.
+    table.style.width = `${sumColumnWidths(layoutColWidths, 0, colsCount)}px`;
     wrap.dataset.sized = 'true';
   }
 
@@ -830,7 +822,6 @@ export function createTableNodeView(
 
   function computeColumnLayout(override: readonly number[] | null): {
     widths: number[];
-    chars: string[] | null;
     sized: boolean;
   } {
     const cols = colsCount;
@@ -838,29 +829,26 @@ export function createTableNodeView(
     if (override === null) {
       const normalized = normalizeColWidths(current.attrs.colWidths);
       if ((!hasDimensionValues(normalized) || cols === 0) && !wideTable) {
-        return { widths: [], chars: null, sized: false };
+        return { widths: [], sized: false };
       }
       const widths: number[] = [];
       for (let i = 0; i < cols; i += 1) {
         const stored = normalized?.[i];
         widths.push(typeof stored === 'number' ? clampColumnWidth(stored) : DEFAULT_COL_WIDTH);
       }
-      if (wideTable) return { widths, chars: null, sized: true };
-      return { widths, chars: fitColumnWidths(widths, scroll.clientWidth), sized: true };
+      return { widths, sized: true };
     }
     const widths: number[] = [];
     for (let i = 0; i < cols; i += 1) {
       widths.push(clampColumnWidth(override[i] ?? DEFAULT_COL_WIDTH));
     }
-    if (wideTable) return { widths, chars: null, sized: true };
-    return { widths, chars: fitColumnWidths(widths, scroll.clientWidth), sized: true };
+    return { widths, sized: true };
   }
 
   function applyColumnWidthsOverride(widths: readonly number[] | null): void {
     const layout = computeColumnLayout(widths);
     layoutSized = layout.sized;
     layoutColWidths = layout.widths;
-    layoutColChars = layout.chars;
     wide = colsCount >= WIDE_TABLE_COLUMNS;
     if (!wide && colWindowActive) {
       colWindowActive = false;
@@ -1646,6 +1634,9 @@ export function createTableNodeView(
     preview: previewChange,
     commit: commitChange,
     cancel: cancelChange,
+    onDragStart(axis, index) {
+      setHot(axis === 'column' ? index : null, axis === 'row' ? index : null);
+    },
     onDragStateChange(axis) {
       if (axis === null) {
         delete wrap.dataset.resizing;
@@ -1665,13 +1656,13 @@ export function createTableNodeView(
     if (!editable()) return;
     const widths = currentColumnWidths();
     if (index >= widths.length) return;
-    if (resizeController.start('column', index, event, widths)) setHot(index, null);
+    resizeController.start('column', index, event, widths);
   }
 
   function startRowDrag(event: PointerEventLike, index: number): void {
     if (!editable()) return;
     if (index >= rowsCount) return;
-    if (resizeController.start('row', index, event, [currentRowHeight(index)])) setHot(null, index);
+    resizeController.start('row', index, event, [currentRowHeight(index)]);
   }
 
   function onHandlePointerDown(event: Event): void {

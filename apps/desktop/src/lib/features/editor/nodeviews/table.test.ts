@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -299,7 +299,7 @@ describe('table node view resizing', () => {
     expect(nodeView.dom.querySelector('table')!.style.width).toBe('300px');
   });
 
-  it('fits stored column widths into a narrower container instead of overflowing', async () => {
+  it('keeps stored pixel widths and overflows a narrower container for horizontal scrolling', async () => {
     const node = tableNode({ colWidths: [400, 400] });
     const { nodeView } = mountView(node);
     const scroll = nodeView.dom.querySelector<HTMLElement>('.znote-table-scroll')!;
@@ -312,21 +312,92 @@ describe('table node view resizing', () => {
     await settle();
 
     const table = nodeView.dom.querySelector('table')!;
-    expect(table.style.width).toBe('100%');
-    const scaled = Array.from(nodeView.dom.querySelectorAll<HTMLTableColElement>('colgroup col'));
-    const scaledWidths = scaled.map((col) => col.style.width);
-    expect(scaledWidths.every((entry) => entry.endsWith('%'))).toBe(true);
-    expect(scaledWidths.map((entry) => Number.parseFloat(entry))).toEqual([50, 50]);
+    // Never squeezed proportionally to 100%: the table stays 800px wide and
+    // the scroll container pans horizontally instead.
+    expect(table.style.width).toBe('800px');
+    expect(table.style.tableLayout).toBe('fixed');
+    const cols = Array.from(nodeView.dom.querySelectorAll<HTMLTableColElement>('colgroup col'));
+    expect(cols.map((col) => col.style.width)).toEqual(['400px', '400px']);
 
-    // Widening the pane again restores the stored pixel widths.
+    // Widening the pane keeps the same pixel layout (no percent reflow).
     available = 1000;
     window.dispatchEvent(new Event('resize'));
     await settle();
     expect(table.style.width).toBe('800px');
     const restored = Array.from(nodeView.dom.querySelectorAll<HTMLTableColElement>('colgroup col'));
     expect(restored.map((col) => col.style.width)).toEqual(['400px', '400px']);
-    // The stored layout is display-only and never rewritten by fitting.
     expect(node.attrs.colWidths).toEqual([400, 400]);
+
+    // Dragging a column wider past the container keeps the pixel width too.
+    const handle = nodeView.dom.querySelectorAll<HTMLElement>('.znote-col-handle')[0];
+    available = 400;
+    drag(handle, () => {}, 400, 0, 520, 0);
+    expect(nodeView.dom.querySelector('table')!.style.width).toBe('920px');
+    const afterDrag = Array.from(nodeView.dom.querySelectorAll<HTMLTableColElement>('colgroup col'));
+    expect(afterDrag.map((col) => col.style.width)).toEqual(['520px', '400px']);
+  });
+
+  it('lets a touch swipe scroll instead of resizing and only resizes after a long press', async () => {
+    vi.useFakeTimers();
+    try {
+      const node = tableNode({ colWidths: [120, 200] });
+      const { nodeView, state } = mountView(node);
+      const handle = nodeView.dom.querySelectorAll<HTMLElement>('.znote-col-handle')[0];
+      const table = nodeView.dom.querySelector('table')!;
+      const touch = (type: string, init: MouseEventInit = {}) => {
+        const event = pointer(type, init);
+        Object.defineProperty(event, 'pointerType', { value: 'touch' });
+        Object.defineProperty(event, 'pointerId', { value: 7 });
+        return event;
+      };
+
+      // Touch press on the border strip: no resize yet, scrolling stays possible.
+      const down = touch('pointerdown', { clientX: 100, clientY: 10 });
+      handle.dispatchEvent(down);
+      expect(down.defaultPrevented).toBe(false);
+      expect(document.body.classList.contains('znote-table-resizing')).toBe(false);
+      expect(table.style.width).toBe('320px');
+
+      // Swiping past the tolerance cancels the pending long press.
+      window.dispatchEvent(touch('pointermove', { clientX: 100, clientY: 40 }));
+      vi.advanceTimersByTime(1000);
+      expect(document.body.classList.contains('znote-table-resizing')).toBe(false);
+      window.dispatchEvent(touch('pointerup', { clientX: 100, clientY: 40 }));
+      expect(state().doc.firstChild!.attrs.colWidths).toEqual([120, 200]);
+
+      // A second press held past the long-press delay activates the resize.
+      handle.dispatchEvent(touch('pointerdown', { clientX: 100, clientY: 10 }));
+      vi.advanceTimersByTime(500);
+      expect(document.body.classList.contains('znote-table-resizing-col')).toBe(true);
+      const move = touch('pointermove', { clientX: 150, clientY: 10 });
+      window.dispatchEvent(move);
+      expect(table.style.width).toBe('370px');
+      const cols = Array.from(nodeView.dom.querySelectorAll<HTMLTableColElement>('colgroup col'));
+      expect(cols.map((col) => col.style.width)).toEqual(['170px', '200px']);
+      window.dispatchEvent(touch('pointerup', { clientX: 150, clientY: 10 }));
+      expect(state().doc.firstChild!.attrs.colWidths).toEqual([170, 200]);
+      expect(document.body.classList.contains('znote-table-resizing-col')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lets the table scroll horizontally on touch and keeps handle strips pan-friendly in CSS', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../Editor.css'), 'utf8');
+    expect(css).toMatch(
+      /\.znote-surface\s+\.znote-table-scroll\s*\{[^}]*overflow-x:\s*auto[^}]*touch-action:\s*pan-x\s+pan-y/,
+    );
+    expect(css).toMatch(/\.znote-surface\s+\.znote-table-scroll\s*\{[^}]*-webkit-overflow-scrolling:\s*touch/);
+    expect(css).toMatch(
+      /\.znote-surface\s+\.znote-col-handle,\s*\.znote-surface\s+\.znote-row-handle\s*\{[^}]*touch-action:\s*pan-x\s+pan-y/,
+    );
+    expect(css).not.toMatch(
+      /\.znote-surface\s+\.znote-col-handle,\s*\.znote-surface\s+\.znote-row-handle\s*\{[^}]*touch-action:\s*none/,
+    );
+    expect(css).toMatch(
+      /body\.znote-table-resizing\s+\.znote-surface\s+\.znote-table-scroll[^{]*\{[^}]*touch-action:\s*none/,
+    );
   });
 
   it('uses slim 12px border strips so small cells stay editable', async () => {
