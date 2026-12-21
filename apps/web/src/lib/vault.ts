@@ -48,7 +48,23 @@ import {
   applyTextPatch,
   diffTextPatch,
   parseTextPatch,
+  textFingerprint,
 } from '../../../desktop/src/lib/features/sync/textPatch';
+import {
+  applyRemoteOps,
+  blockTexts,
+  diffBlocks,
+  findBlockIndex,
+  mergeBlockText,
+  parseBlockDoc,
+  renderBlockDoc,
+  updateTableCell,
+  cellHash,
+  parseTableBlock,
+  tableCell,
+  type BlockOp,
+  type BlockOpResult,
+} from '../../../desktop/src/lib/features/sync/blockSync';
 import type {
   ApplyReportDto,
   VaultCountsDto,
@@ -148,6 +164,10 @@ interface SocketJson {
   type?: string;
   version?: number;
   patches?: unknown;
+  blockSync?: unknown;
+  ops?: unknown;
+  results?: unknown;
+  blocks?: unknown;
   snapshot?: unknown;
   note_uid?: string;
   markdown?: string;
@@ -164,10 +184,12 @@ interface SocketJson {
 interface InFlightNote {
   /** Client-chosen request id echoed on ack / conflict / error. */
   req: number;
-  /** Full local body the frame represented (patch or fallback). */
+  /** Full local body the frame represented (patch, ops or fallback). */
   markdown: string;
   /** Server `updated_at` the frame was sent against. */
   baseUpdatedAt: string;
+  /** Block ops sent with this frame (when the frame is a block-ops frame). */
+  ops?: BlockOp[];
 }
 
 interface NoteBase {
@@ -227,10 +249,26 @@ export function createVaultSync(host: VaultHost): VaultSync {
   let nextNoteReq = 0;
   /** Set when the server's snapshot/update frame advertises `patches: true`. */
   let serverSupportsPatch = false;
+  /** Set when the server's snapshot/update frame advertises `blockSync: true`. */
+  let serverSupportsBlockSync = false;
+  /** uid → last server-confirmed block texts (server state, canonical gaps). */
+  const noteBaseBlocks = new Map<string, string[]>();
+  /** uids with an outstanding `note-blocks-get` request. */
+  const noteBlocksRequested = new Set<string>();
+
+  function setNoteBase(uid: string, updatedAt: string, markdown: string): void {
+    noteBases.set(uid, { updatedAt, markdown });
+    noteBaseBlocks.set(uid, blockTexts(parseBlockDoc(markdown)));
+  }
+
+  function renderBaselineMarkdown(blocks: string[], trailingNewline: boolean): string {
+    if (blocks.length === 0) return '';
+    return blocks.join('\n\n') + (trailingNewline ? '\n' : '');
+  }
 
   function refreshNoteBases(snap: VaultSnapshot): void {
     for (const note of snap.notes) {
-      noteBases.set(note.uid, { updatedAt: note.updated_at, markdown: note.markdown });
+      setNoteBase(note.uid, note.updated_at, note.markdown);
     }
   }
 
@@ -329,6 +367,32 @@ export function createVaultSync(host: VaultHost): VaultSync {
     if (inFlightNotes.has(uid)) return true;
     const base = noteBases.get(uid);
     const req = ++nextNoteReq;
+    if (serverSupportsBlockSync) {
+      const baseBlocks = noteBaseBlocks.get(uid);
+      if (baseBlocks) {
+        const localBlocks = blockTexts(parseBlockDoc(markdown));
+        const ops = diffBlocks(baseBlocks, localBlocks);
+        if (ops.length > 0) {
+          const sent = sendFrame({ type: 'note-text', note_uid: uid, ops, req });
+          if (sent) {
+            inFlightNotes.set(uid, {
+              req,
+              markdown,
+              baseUpdatedAt: baseUpdatedAt ?? '',
+              ops,
+            });
+          }
+          return sent;
+        }
+        if (markdown === (base?.markdown ?? '')) {
+          // No block changed (e.g. debounce fired after the edit was undone).
+          const pending = pendingNotes.get(uid);
+          if (pending && pending.markdown === markdown) pendingNotes.delete(uid);
+          return true;
+        }
+        // Gaps-only difference: fall through to the patch/full fallback.
+      }
+    }
     const canPatch =
       serverSupportsPatch &&
       !forceFullNotes.has(uid) &&
@@ -364,6 +428,11 @@ export function createVaultSync(host: VaultHost): VaultSync {
   }
 
   /** Ask the server for one note's authoritative body (lightweight resync). */
+  function blockTextFingerprint(text: string): string {
+    // Same hash the server uses for block/cell identities.
+    return textFingerprint(text);
+  }
+
   function requestNoteState(uid: string): void {
     if (stateRequested.has(uid)) return;
     stateRequested.add(uid);
@@ -404,7 +473,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
         local?.updated_at ?? base?.updatedAt ?? '',
         remoteUpdatedAt,
       );
-      noteBases.set(uid, { updatedAt: remoteUpdatedAt, markdown: remoteMarkdown });
+      setNoteBase(uid, remoteUpdatedAt, remoteMarkdown);
       patchSnapshotNote(uid, merged, remoteUpdatedAt);
       if (snapshot) snapshot = { ...snapshot, version };
       // Both sides edited: always re-send the merged body against the remote
@@ -417,7 +486,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
       await announceNoteChange(uid, merged, remoteUpdatedAt, version, 'note-text');
       return;
     }
-    noteBases.set(uid, { updatedAt: remoteUpdatedAt, markdown: remoteMarkdown });
+    setNoteBase(uid, remoteUpdatedAt, remoteMarkdown);
     if (snapshot) snapshot = { ...snapshot, version };
     // The remote body already equals our pending edit: it is confirmed.
     if (pending) pendingNotes.delete(uid);
@@ -469,7 +538,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
       localUpdatedAt,
       remoteUpdatedAt,
     );
-    noteBases.set(uid, { updatedAt: remoteUpdatedAt, markdown: remoteMarkdown });
+    setNoteBase(uid, remoteUpdatedAt, remoteMarkdown);
     patchSnapshotNote(uid, merged, remoteUpdatedAt);
     if (snapshot) snapshot = { ...snapshot, version };
     // Re-send the merged body against the server's stamp (an identical body is
@@ -502,7 +571,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
       markdown = pending?.markdown ?? noteBases.get(uid)?.markdown ?? snapshotNote(uid)?.markdown ?? '';
       pendingNotes.delete(uid);
     }
-    noteBases.set(uid, { updatedAt, markdown });
+    setNoteBase(uid, updatedAt, markdown);
     patchSnapshotNote(uid, markdown, updatedAt);
     if (snapshot) snapshot = { ...snapshot, version };
     lastVersion = version;
@@ -516,6 +585,395 @@ export function createVaultSync(host: VaultHost): VaultSync {
       pendingNotes.delete(uid);
     }
     if (phase !== 'connected') setPhase('connected', true);
+  }
+
+  function requestNoteBlocks(uid: string): void {
+    if (noteBlocksRequested.has(uid)) return;
+    noteBlocksRequested.add(uid);
+    sendFrame({ type: 'note-blocks-get', note_uid: uid });
+  }
+
+  function parseBlockOps(value: unknown): BlockOp[] | null {
+    if (!Array.isArray(value)) return null;
+    for (const raw of value) {
+      if (!raw || typeof raw !== 'object' || typeof (raw as { op?: unknown }).op !== 'string') {
+        return null;
+      }
+    }
+    return value as BlockOp[];
+  }
+
+  function parseBlockResults(value: unknown): BlockOpResult[] | null {
+    if (!Array.isArray(value)) return null;
+    return value as BlockOpResult[];
+  }
+
+  function localTableIndex(
+    blocks: string[],
+    baseHash: string,
+    hint: number | undefined,
+    row: number,
+    col: number,
+    baseCellHash: string,
+  ): number | null {
+    const exact = findBlockIndex(blocks, baseHash, hint);
+    if (exact !== null && parseTableBlock(blocks[exact])) return exact;
+    if (hint !== undefined && hint >= 0 && hint < blocks.length) {
+      const table = parseTableBlock(blocks[hint]);
+      const cell = table ? tableCell(table, row, col) : null;
+      if (cell !== null && cellHash(cell) === baseCellHash) return hint;
+    }
+    for (let i = 0; i < blocks.length; i += 1) {
+      const table = parseTableBlock(blocks[i]);
+      const cell = table ? tableCell(table, row, col) : null;
+      if (cell !== null && cellHash(cell) === baseCellHash) return i;
+    }
+    if (hint !== undefined && hint >= 0 && hint < blocks.length) {
+      const table = parseTableBlock(blocks[hint]);
+      if (table && tableCell(table, row, col) !== null) return hint;
+    }
+    return null;
+  }
+
+  /** Apply one acknowledged Ok op to the client's baseline block list. */
+  function applyAckOpToBaseline(baseline: string[], op: BlockOp, result: BlockOpResult): boolean {
+    if (result.status !== 'ok') return false;
+    if (op.op === 'update') {
+      const idx = findBlockIndex(baseline, op.base_hash, op.hint);
+      if (idx !== null) {
+        baseline[idx] = op.content;
+        return true;
+      }
+      if (result.index >= 0 && result.index < baseline.length) {
+        baseline[result.index] = op.content;
+        return true;
+      }
+      return false;
+    }
+    if (op.op === 'update_cell') {
+      const idx = localTableIndex(baseline, op.base_hash, op.hint, op.row, op.col, op.base_cell_hash);
+      const target = idx ?? (result.index >= 0 && result.index < baseline.length ? result.index : null);
+      if (target === null) return false;
+      const updated = updateTableCell(baseline[target], op.row, op.col, op.content);
+      if (updated === null) return false;
+      baseline[target] = updated;
+      return true;
+    }
+    if (op.op === 'insert') {
+      if (result.index >= 0 && result.index <= baseline.length) {
+        baseline.splice(result.index, 0, op.content);
+        return true;
+      }
+      baseline.push(op.content);
+      return true;
+    }
+    if (op.op === 'delete') {
+      const idx = findBlockIndex(baseline, op.base_hash, op.hint);
+      if (idx !== null) {
+        baseline.splice(idx, 1);
+        return true;
+      }
+      if (result.index >= 0 && result.index < baseline.length) {
+        baseline.splice(result.index, 1);
+        return true;
+      }
+      return false;
+    }
+    const idx = findBlockIndex(baseline, op.base_hash, op.hint);
+    if (idx === null) return false;
+    const [text] = baseline.splice(idx, 1);
+    const pos = result.index >= 0 && result.index <= baseline.length ? result.index : baseline.length;
+    baseline.splice(pos, 0, text);
+    return true;
+  }
+
+  async function handleNoteBlockAck(message: SocketJson): Promise<void> {
+    const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
+    if (!uid) return;
+    const req = typeof message.req === 'number' ? message.req : undefined;
+    const flight = inFlightNotes.get(uid);
+    const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
+    const updatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
+    if (req !== undefined && (!flight || flight.req !== req)) {
+      if (version > (lastVersion ?? 0)) lastVersion = version;
+      return;
+    }
+    inFlightNotes.delete(uid);
+    noteBlocksRequested.delete(uid);
+    const currentBaseline = noteBaseBlocks.get(uid);
+    if (!currentBaseline) {
+      requestNoteBlocks(uid);
+      return;
+    }
+    const baseline = [...currentBaseline];
+    const ops = flight?.ops ?? [];
+    const results = parseBlockResults(message.results) ?? [];
+    const baseMarkdown = noteBases.get(uid)?.markdown ?? '';
+    const pending = pendingNotes.get(uid);
+    const localMarkdown = pending?.markdown ?? flight?.markdown ?? baseMarkdown;
+    const localDoc = parseBlockDoc(localMarkdown);
+    let localChanged = false;
+    let conflicts = 0;
+    let needResync = false;
+    for (let i = 0; i < ops.length; i += 1) {
+      const op = ops[i];
+      const result = results[i];
+      if (!result) continue;
+      if (result.status === 'missing') {
+        needResync = true;
+        continue;
+      }
+      if (result.status === 'ok') {
+        if (!applyAckOpToBaseline(baseline, op, result)) needResync = true;
+        continue;
+      }
+      conflicts += 1;
+      if (op.op === 'update') {
+        const baseContent = baseline.find((b) => blockTextFingerprint(b) === op.base_hash) ?? null;
+        let bi = findBlockIndex(baseline, op.base_hash, op.hint);
+        if (bi === null && result.index >= 0 && result.index < baseline.length) bi = result.index;
+        if (bi !== null) baseline[bi] = result.content;
+        else needResync = true;
+        const localTexts = blockTexts(localDoc);
+        let li = findBlockIndex(localTexts, op.base_hash, op.hint);
+        if (li === null) {
+          if (op.hint !== undefined && op.hint >= 0 && op.hint < localDoc.nodes.length) li = op.hint;
+          else if (result.index >= 0 && result.index < localDoc.nodes.length) li = result.index;
+        }
+        if (li !== null && baseContent !== null) {
+          const localBlock = localDoc.nodes[li].text;
+          if (localBlock !== result.content) {
+            if (localBlock === baseContent) {
+              localDoc.nodes[li].text = result.content;
+              localChanged = true;
+            } else {
+              const merged = mergeBlockText(baseContent, localBlock, result.content);
+              if (merged.text !== localBlock) {
+                localDoc.nodes[li].text = merged.text;
+                localChanged = true;
+              }
+            }
+          }
+        } else if (li === null) {
+          needResync = true;
+        }
+      } else if (op.op === 'update_cell') {
+        const baseBlock = baseline.find((b) => blockTextFingerprint(b) === op.base_hash) ?? null;
+        const baseTable = baseBlock ? parseTableBlock(baseBlock) : null;
+        const baseCell = baseTable ? tableCell(baseTable, op.row, op.col) : null;
+        let bi = localTableIndex(baseline, op.base_hash, op.hint, op.row, op.col, op.base_cell_hash);
+        if (bi === null && result.index >= 0 && result.index < baseline.length) bi = result.index;
+        if (bi !== null && typeof result.content === 'string') baseline[bi] = result.content;
+        else needResync = true;
+        const localTexts = blockTexts(localDoc);
+        let li = localTableIndex(localTexts, op.base_hash, op.hint, op.row, op.col, op.base_cell_hash);
+        if (li === null && result.index >= 0 && result.index < localDoc.nodes.length) li = result.index;
+        if (li !== null) {
+          const block = localDoc.nodes[li].text;
+          const table = parseTableBlock(block);
+          const localCell = table ? tableCell(table, op.row, op.col) : null;
+          const remoteCell = typeof result.cell_content === 'string' ? result.cell_content : '';
+          if (table && localCell !== null) {
+            if (localCell.trim() !== remoteCell.trim()) {
+              if (baseCell === null || cellHash(localCell) === cellHash(baseCell)) {
+                const updated = updateTableCell(block, op.row, op.col, remoteCell);
+                if (updated !== null) {
+                  localDoc.nodes[li].text = updated;
+                  localChanged = true;
+                }
+              } else {
+                const merged = mergeBlockText(baseCell, localCell, remoteCell);
+                const updated = updateTableCell(block, op.row, op.col, merged.text);
+                if (updated !== null) {
+                  localDoc.nodes[li].text = updated;
+                  localChanged = true;
+                }
+              }
+            }
+          }
+        } else {
+          needResync = true;
+        }
+      } else if (op.op === 'delete') {
+        const bi = findBlockIndex(baseline, op.base_hash, op.hint);
+        if (bi !== null) baseline[bi] = result.content;
+        else if (result.index >= 0 && result.index <= baseline.length) {
+          baseline.splice(result.index, 0, result.content);
+        } else needResync = true;
+      } else if (op.op === 'move') {
+        const bi = findBlockIndex(baseline, op.base_hash, op.hint);
+        if (bi !== null) {
+          const [text] = baseline.splice(bi, 1);
+          const pos = result.index >= 0 && result.index <= baseline.length ? result.index : baseline.length;
+          baseline.splice(pos, 0, text);
+        } else needResync = true;
+      }
+    }
+    noteBaseBlocks.set(uid, baseline);
+    setNoteBase(
+      uid,
+      updatedAt || (noteBases.get(uid)?.updatedAt ?? ''),
+      renderBaselineMarkdown(baseline, baseMarkdown.endsWith('\n')),
+    );
+    if (snapshot) snapshot = { ...snapshot, version };
+    let latestLocal = localMarkdown;
+    if (localChanged) {
+      latestLocal = renderBlockDoc(localDoc);
+      pendingNotes.set(uid, { markdown: latestLocal, mergedFromRemote: true });
+      patchSnapshotNote(uid, latestLocal, updatedAt);
+      await announceNoteChange(uid, latestLocal, updatedAt, version, 'note-text');
+    }
+    if (conflicts > 0) {
+      try {
+        await sendEvent('vault:conflict', { note_uid: uid, count: conflicts });
+      } catch {
+        // Conflict notices are advisory.
+      }
+    }
+    lastVersion = version;
+    lastSyncedAt = Math.floor(now() / 1000);
+    persistAckedNote(uid, latestLocal, updatedAt);
+    const ackBlocks = Array.isArray(message.blocks)
+      ? (message.blocks as unknown[]).filter((h): h is string => typeof h === 'string')
+      : null;
+    const baselineHashes = baseline.map((b) => blockTextFingerprint(b));
+    if (
+      needResync ||
+      (ackBlocks !== null &&
+        (ackBlocks.length !== baselineHashes.length ||
+          ackBlocks.some((h, i) => h !== baselineHashes[i])))
+    ) {
+      requestNoteBlocks(uid);
+    } else if (pending || localChanged) {
+      const localBlocks = blockTexts(parseBlockDoc(latestLocal));
+      if (diffBlocks(baseline, localBlocks).length > 0) {
+        pendingNotes.set(uid, {
+          markdown: latestLocal,
+          mergedFromRemote: pending?.mergedFromRemote ?? false,
+        });
+        transmitNote(uid, latestLocal, updatedAt || noteBases.get(uid)?.updatedAt);
+      } else if (pending && pending.markdown === latestLocal) {
+        pendingNotes.delete(uid);
+      }
+    }
+    if (phase !== 'connected') setPhase('connected', true);
+  }
+
+  async function handleRemoteBlockOps(message: SocketJson): Promise<void> {
+    const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
+    if (!uid) return;
+    const ops = parseBlockOps(message.ops);
+    if (!ops) {
+      requestNoteBlocks(uid);
+      return;
+    }
+    const currentBaseline = noteBaseBlocks.get(uid);
+    if (!currentBaseline) {
+      requestNoteBlocks(uid);
+      return;
+    }
+    const updatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
+    const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
+    const baseMarkdown = noteBases.get(uid)?.markdown ?? snapshotNote(uid)?.markdown ?? '';
+    const pending = pendingNotes.get(uid);
+    const localMarkdown = pending?.markdown ?? baseMarkdown;
+    const localDoc = parseBlockDoc(localMarkdown);
+    const baseline = [...currentBaseline];
+    const outcome = applyRemoteOps(localDoc, baseline, ops);
+    noteBaseBlocks.set(uid, baseline);
+    setNoteBase(
+      uid,
+      updatedAt || (noteBases.get(uid)?.updatedAt ?? ''),
+      renderBaselineMarkdown(baseline, baseMarkdown.endsWith('\n')),
+    );
+    if (snapshot) snapshot = { ...snapshot, version };
+    lastVersion = version;
+    lastSyncedAt = Math.floor(now() / 1000);
+    if (outcome.needResync) requestNoteBlocks(uid);
+    if (outcome.conflicts > 0) {
+      try {
+        await sendEvent('vault:conflict', { note_uid: uid, count: outcome.conflicts });
+      } catch {
+        // Conflict notices are advisory.
+      }
+    }
+    let latestLocal = localMarkdown;
+    if (outcome.localChanged) {
+      latestLocal = renderBlockDoc(localDoc);
+      pendingNotes.set(uid, { markdown: latestLocal, mergedFromRemote: true });
+      patchSnapshotNote(uid, latestLocal, updatedAt);
+      await announceNoteChange(uid, latestLocal, updatedAt, version, 'note-text');
+    }
+    if (!inFlightNotes.has(uid) && !outcome.needResync) {
+      const localBlocks = blockTexts(parseBlockDoc(latestLocal));
+      if (diffBlocks(baseline, localBlocks).length > 0) {
+        pendingNotes.set(uid, { markdown: latestLocal, mergedFromRemote: true });
+        transmitNote(uid, latestLocal, updatedAt || noteBases.get(uid)?.updatedAt);
+      } else if (pending && pending.markdown === latestLocal) {
+        pendingNotes.delete(uid);
+      }
+    }
+  }
+
+  async function handleNoteBlocksState(message: SocketJson): Promise<void> {
+    const uid = typeof message.note_uid === 'string' ? message.note_uid : '';
+    if (!uid) return;
+    noteBlocksRequested.delete(uid);
+    const blocks = Array.isArray(message.blocks)
+      ? (message.blocks as Array<{ content?: unknown }>)
+          .map((entry) => (entry && typeof entry.content === 'string' ? entry.content : null))
+          .filter((entry): entry is string => entry !== null)
+      : [];
+    const updatedAt = typeof message.updated_at === 'string' ? message.updated_at : '';
+    const version = typeof message.version === 'number' ? message.version : lastVersion ?? 0;
+    const oldBaseline = noteBaseBlocks.get(uid);
+    const pending = pendingNotes.get(uid);
+    const baseMarkdown = noteBases.get(uid)?.markdown ?? snapshotNote(uid)?.markdown ?? '';
+    const localMarkdown = pending?.markdown ?? baseMarkdown;
+    const localDoc = parseBlockDoc(localMarkdown);
+    let localLatest = localMarkdown;
+    let localChanged = false;
+    let conflicts = 0;
+    if (oldBaseline) {
+      const working = [...oldBaseline];
+      const ops = diffBlocks(working, blocks);
+      const outcome = applyRemoteOps(localDoc, working, ops);
+      if (outcome.conflicts > 0) conflicts = outcome.conflicts;
+      if (outcome.localChanged) {
+        localLatest = renderBlockDoc(localDoc);
+        localChanged = true;
+      }
+    }
+    noteBaseBlocks.set(uid, blocks);
+    setNoteBase(
+      uid,
+      updatedAt || (noteBases.get(uid)?.updatedAt ?? ''),
+      renderBaselineMarkdown(blocks, baseMarkdown.endsWith('\n')),
+    );
+    if (snapshot) snapshot = { ...snapshot, version };
+    lastVersion = version;
+    lastSyncedAt = Math.floor(now() / 1000);
+    if (localChanged) {
+      pendingNotes.set(uid, { markdown: localLatest, mergedFromRemote: true });
+      patchSnapshotNote(uid, localLatest, updatedAt);
+      await announceNoteChange(uid, localLatest, updatedAt, version, 'note-text');
+    }
+    if (conflicts > 0) {
+      try {
+        await sendEvent('vault:conflict', { note_uid: uid, count: conflicts });
+      } catch {
+        // Conflict notices are advisory.
+      }
+    }
+    if (!inFlightNotes.has(uid)) {
+      const localBlocks = blockTexts(parseBlockDoc(localLatest));
+      if (diffBlocks(blocks, localBlocks).length > 0) {
+        pendingNotes.set(uid, { markdown: localLatest, mergedFromRemote: true });
+        transmitNote(uid, localLatest, updatedAt || noteBases.get(uid)?.updatedAt);
+      } else if (pending && pending.markdown === localLatest) {
+        pendingNotes.delete(uid);
+      }
+    }
   }
 
   function handleNoteError(message: SocketJson): void {
@@ -722,6 +1180,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
     // ack/conflict is ignored via `req`, and reconciled edits are resent below.
     inFlightNotes.clear();
     stateRequested.clear();
+    noteBlocksRequested.clear();
     // A full snapshot can arrive from another device's bulk save while this
     // tab still has an unacknowledged per-note edit: keep both edits by
     // merging the pending local body into the snapshot copy and resending it.
@@ -887,6 +1346,7 @@ export function createVaultSync(host: VaultHost): VaultSync {
       case 'update': {
         if (!message.snapshot || typeof message.snapshot !== 'object') return;
         if (message.patches === true) serverSupportsPatch = true;
+        if (message.blockSync === true) serverSupportsBlockSync = true;
         const incoming = normalizeVaultSnapshot({
           ...(message.snapshot as object),
           version: typeof message.version === 'number' ? message.version : 0,
@@ -917,6 +1377,15 @@ export function createVaultSync(host: VaultHost): VaultSync {
         break;
       case 'note-text':
         void handleRemoteNoteText(message);
+        break;
+      case 'note-block-ack':
+        void handleNoteBlockAck(message);
+        break;
+      case 'note-block-ops':
+        void handleRemoteBlockOps(message);
+        break;
+      case 'note-blocks-state':
+        void handleNoteBlocksState(message);
         break;
       case 'note-text-state':
         stateRequested.delete(typeof message.note_uid === 'string' ? message.note_uid : '');
@@ -1053,6 +1522,8 @@ export function createVaultSync(host: VaultHost): VaultSync {
       host.socketFactory ?? ((url) => new WebSocket(url) as unknown as SocketLike);
     let current: SocketLike;
     serverSupportsPatch = false;
+    serverSupportsBlockSync = false;
+    noteBlocksRequested.clear();
     try {
       current = factory(socketUrl(session));
     } catch (error) {

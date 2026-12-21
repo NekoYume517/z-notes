@@ -2172,6 +2172,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   let unlistenSyncStatus: UnlistenFn | null = null;
   let unlistenVaultChanged: UnlistenFn | null = null;
   let unlistenVaultLive: UnlistenFn | null = null;
+  let unlistenVaultConflict: UnlistenFn | null = null;
   let vaultLiveStatus: VaultLiveStatusDto | null = null;
   /** Server address of the signed-in account (whole-vault share fallback). */
   let accountServerUrl = '';
@@ -3601,6 +3602,21 @@ function createWorkspace(shellId: string, publish: () => void) {
       .catch(() => {
         /* no event bridge outside a Tauri webview */
       });
+    // Same-block concurrent edits were merged (local content kept on an
+    // unresolvable overlap). The document never rolls back; tell the user so
+    // they can review the merged paragraph.
+    void listen<{ note_uid?: string; count?: number }>('vault:conflict', (event) => {
+      const count = Number(event.payload?.count ?? 0);
+      if (count > 0) {
+        showToast('同一段落同时被修改，已合并并保留本地内容，请检查后继续编辑', 'warning');
+      }
+    })
+      .then((stop) => {
+        unlistenVaultConflict = stop;
+      })
+      .catch(() => {
+        /* no event bridge outside a Tauri webview */
+      });
     void listen<VaultLiveStatusDto>('vault:sync-status', (event) => {
       const previous = vaultLiveStatus;
       vaultLiveStatus = event.payload;
@@ -3666,6 +3682,8 @@ function createWorkspace(shellId: string, publish: () => void) {
       unlistenVaultChanged = null;
       unlistenVaultLive?.();
       unlistenVaultLive = null;
+      unlistenVaultConflict?.();
+      unlistenVaultConflict = null;
       flushRealtimeNote();
       cancelDocDerivedPublish();
       if (tempSharePushTimer !== undefined) {

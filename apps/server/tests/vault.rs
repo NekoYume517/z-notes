@@ -2240,3 +2240,215 @@ async fn vault_socket_note_text_patch_applies_fans_out_compact_and_resyncs() {
     assert_eq!(apply_text_patch(&next, &fan2_patch).as_deref(), Some(next2.as_str()));
     assert_eq!(text_fingerprint(&next2).len(), 16);
 }
+
+/// Block-level realtime sync over `/api/web/vault`: edits to different blocks
+/// or different table cells merge even when another client already advanced
+/// the note; same-block edits get a per-block conflict (never a whole-note
+/// rollback); legacy connections still receive full/patch `note-text` frames.
+#[tokio::test]
+async fn vault_socket_block_ops_merge_blocks_cells_conflict_and_legacy() {
+    use znotes_sync::block_sync::{BlockDoc, BlockOp, BlockOpResult};
+    use znotes_sync::text_patch::text_fingerprint;
+
+    let (app, _state) = build();
+    let account = register_and_login(&app).await;
+    let note_uid = "n-block-1";
+    let base_stamp = "2026-01-01T00:00:00.000Z";
+    let base = "块一\n\n块二\n\n块三\n\n块四\n\n| 列一 | 列二 |\n| --- | --- |\n| A | B |\n\n块五";
+    let (status, put) = json_request(
+        &app,
+        "PUT",
+        "/api/vault/snapshot",
+        json!({
+            "version": 0,
+            "folders": [{ "uid": "f-default", "parent_uid": null, "title": "默认", "sort": 0, "created_at": base_stamp }],
+            "notes": [{ "uid": note_uid, "parent_uid": "f-default", "title": "块同步", "note_type": "text",
+                        "sort": 0, "created_at": base_stamp, "updated_at": base_stamp, "markdown": base }]
+        }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+    let base_blocks = BlockDoc::parse(base).texts();
+    let hash = |i: usize| text_fingerprint(&base_blocks[i]);
+    assert_eq!(base_blocks.len(), 6);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+
+    let mut a = connect_vault_socket(addr, &account.access).await;
+    assert_eq!(next_json(&mut a).await["type"], "snapshot");
+    let mut b = connect_vault_socket(addr, &account.access).await;
+    assert_eq!(next_json(&mut b).await["type"], "snapshot");
+    let mut c = connect_vault_socket(addr, &account.access).await;
+    let c_snapshot = next_json(&mut c).await;
+    assert_eq!(c_snapshot["type"], "snapshot");
+    assert_eq!(c_snapshot["blockSync"], true);
+    for socket in [&mut a, &mut b] {
+        socket
+            .send(ClientMessage::Text(
+                json!({ "type": "hello", "patch": true, "blockSync": true })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(ClientMessage::Text(json!({ "type": "ping" }).to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(next_json(socket).await["type"], "pong");
+    }
+
+    // A edits block 1; B edits block 5 and a table cell from the same old
+    // baseline — both must apply (different blocks / different cell).
+    a.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "ops": [
+                { "op": "update", "base_hash": hash(0), "content": "块一改", "hint": 0 },
+            ],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let a_ack = next_json(&mut a).await;
+    assert_eq!(a_ack["type"], "note-block-ack", "{a_ack}");
+    assert_eq!(a_ack["version"], 2);
+    assert_eq!(a_ack["results"][0]["status"], "ok");
+    assert_eq!(a_ack["blocks"][0], text_fingerprint("块一改"));
+    // Legacy C receives a full note-text frame containing A's change.
+    let c_frame1 = next_json(&mut c).await;
+    assert_eq!(c_frame1["type"], "note-text", "{c_frame1}");
+    assert!(c_frame1["markdown"].as_str().unwrap().contains("块一改"));
+    // B receives A's block op broadcast.
+    let b_broadcast_a = next_json(&mut b).await;
+    assert_eq!(b_broadcast_a["type"], "note-block-ops", "{b_broadcast_a}");
+    assert_eq!(b_broadcast_a["ops"][0]["op"], "update");
+    assert_eq!(b_broadcast_a["ops"][0]["content"], "块一改");
+
+    b.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "ops": [
+                { "op": "update", "base_hash": hash(5), "content": "块五改", "hint": 5 },
+                { "op": "update_cell", "base_hash": hash(4), "row": 1, "col": 1,
+                  "base_cell_hash": znotes_sync::block_sync::cell_hash("B"), "content": "B改", "hint": 4 },
+            ],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let b_ack = next_json(&mut b).await;
+    assert_eq!(b_ack["type"], "note-block-ack", "{b_ack}");
+    assert_eq!(b_ack["version"], 3);
+    assert_eq!(b_ack["results"][0]["status"], "ok", "{b_ack}");
+    assert_eq!(b_ack["results"][1]["status"], "ok", "{b_ack}");
+    let a_broadcast_b = next_json(&mut a).await;
+    assert_eq!(a_broadcast_b["type"], "note-block-ops", "{a_broadcast_b}");
+    assert_eq!(a_broadcast_b["ops"].as_array().unwrap().len(), 2);
+    // Legacy C gets another full note-text frame with both B edits.
+    let c_frame2 = next_json(&mut c).await;
+    assert_eq!(c_frame2["type"], "note-text", "{c_frame2}");
+    let legacy_body = c_frame2["markdown"].as_str().unwrap();
+    assert!(legacy_body.contains("块五改") && legacy_body.contains("| A | B改 |"), "{legacy_body}");
+
+    let (_, snapshot) = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await;
+    let body = snapshot["notes"][0]["markdown"].as_str().unwrap().to_string();
+    assert!(body.contains("块一改") && body.contains("块五改") && body.contains("| A | B改 |"), "{body}");
+
+    // Same block from B against the stale base hash → per-block conflict with
+    // the current block content, whole note untouched.
+    a.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "ops": [{ "op": "update", "base_hash": hash(1), "content": "块二A", "hint": 1 }],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let conflict_setup = next_json(&mut a).await;
+    assert_eq!(conflict_setup["results"][0]["status"], "ok", "{conflict_setup}");
+    let _ = next_json(&mut c).await; // C legacy broadcast
+    let _ = next_json(&mut b).await; // B broadcast of A's block 2 edit
+    b.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "ops": [{ "op": "update", "base_hash": hash(1), "content": "块二B", "hint": 1 }],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let b_conflict = next_json(&mut b).await;
+    assert_eq!(b_conflict["type"], "note-block-ack", "{b_conflict}");
+    let result: BlockOpResult = serde_json::from_value(b_conflict["results"][0].clone()).unwrap();
+    match result {
+        BlockOpResult::Conflict { index, hash: current_hash, content, .. } => {
+            assert_eq!(index, 1);
+            assert_eq!(content, "块二A");
+            assert_eq!(current_hash, text_fingerprint("块二A"));
+        }
+        other => panic!("expected block conflict, got {other:?}"),
+    }
+    let (_, after_conflict) = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await;
+    let body_after = after_conflict["notes"][0]["markdown"].as_str().unwrap();
+    assert!(body_after.contains("块二A") && body_after.contains("块五改"), "{body_after}");
+
+    // B merges and resends against the conflict's new hash.
+    b.send(ClientMessage::Text(
+        json!({
+            "type": "note-text",
+            "note_uid": note_uid,
+            "ops": [{ "op": "update", "base_hash": text_fingerprint("块二A"), "content": "块二A+B", "hint": 1 }],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let merged_ack = next_json(&mut b).await;
+    assert_eq!(merged_ack["results"][0]["status"], "ok", "{merged_ack}");
+    let (_, final_snapshot) = get_request(&app, "/api/vault/snapshot", Some(&account.access)).await;
+    let final_body = final_snapshot["notes"][0]["markdown"].as_str().unwrap();
+    assert!(final_body.contains("块一改") && final_body.contains("块二A+B") && final_body.contains("块五改"), "{final_body}");
+
+    // Lightweight block-state resync returns the current blocks.
+    b.send(ClientMessage::Text(
+        json!({ "type": "note-blocks-get", "note_uid": note_uid }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let state = next_json(&mut b).await;
+    assert_eq!(state["type"], "note-blocks-state", "{state}");
+    let contents: Vec<String> = state["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["content"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(contents[0], "块一改");
+    assert_eq!(contents[1], "块二A+B");
+    assert!(contents[4].contains("| A | B改 |"));
+    // Block op JSON round-trips to the shared model type.
+    let _sample: BlockOp = serde_json::from_value(json!({
+        "op": "update_cell", "base_hash": "h", "row": 1, "col": 0,
+        "base_cell_hash": "c", "content": "x"
+    }))
+    .unwrap();
+}

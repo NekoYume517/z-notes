@@ -954,6 +954,151 @@ fn remember_snapshot_note_bodies(state: &AppState, user_id: &str, snapshot: &Vau
     }
 }
 
+/// Outcome of applying one `note-text` frame carrying block-level `ops`.
+struct NoteBlockOutcome {
+    version: i64,
+    updated_at: String,
+    results: Vec<znotes_sync::block_sync::BlockOpResult>,
+    blocks: Vec<String>,
+    wrote: bool,
+    old_markdown: String,
+    old_updated_at: String,
+    markdown: String,
+    applied_ops: Vec<znotes_sync::block_sync::BlockOp>,
+}
+
+/// Apply block-level ops to one note under the vault lock. Different blocks
+/// (and different cells of the same table) merge even when the global
+/// `updated_at` moved on; only ops whose own block/cell changed conflict and
+/// report their current value.
+fn apply_note_block_ops(
+    state: &AppState,
+    user_id: &str,
+    note_uid: &str,
+    ops: &[znotes_sync::block_sync::BlockOp],
+    author: &str,
+    device: &str,
+) -> Result<NoteBlockOutcome, String> {
+    let _guard = lock();
+    let (mut snapshot, _exists) = load_locked(state, user_id)?;
+    let Some(index) = snapshot.notes.iter().position(|note| note.uid == note_uid) else {
+        return Err("__not_found__".to_string());
+    };
+    let current_updated_at = snapshot.notes[index].updated_at.clone();
+    let old_markdown = snapshot.notes[index].markdown.clone();
+    let mut doc = znotes_sync::block_sync::BlockDoc::parse(&old_markdown);
+    let results = znotes_sync::block_sync::apply_block_ops(&mut doc, ops);
+    let new_markdown = doc.render();
+    let blocks = doc.hashes();
+    let wrote = results
+        .iter()
+        .any(|r| matches!(r, znotes_sync::block_sync::BlockOpResult::Ok { .. }))
+        && new_markdown != old_markdown;
+    if !wrote {
+        return Ok(NoteBlockOutcome {
+            version: snapshot.version,
+            updated_at: current_updated_at.clone(),
+            results,
+            blocks,
+            wrote: false,
+            old_markdown: old_markdown.clone(),
+            old_updated_at: current_updated_at,
+            markdown: old_markdown,
+            applied_ops: Vec::new(),
+        });
+    }
+    if new_markdown.len() > state.max_message_bytes {
+        return Err("__too_large__".to_string());
+    }
+    let now_iso = iso_now();
+    let now_secs = now_unix();
+    let old_attr = snapshot.notes[index].attribution.clone();
+    snapshot.notes[index].attribution = crate::history::update_attribution(
+        &old_markdown,
+        &old_attr,
+        &new_markdown,
+        author,
+        device,
+        &now_iso,
+    );
+    if let Err(error) = crate::history::record_version_if_changed(
+        state,
+        user_id,
+        note_uid,
+        &old_markdown,
+        &new_markdown,
+        author,
+        device,
+        now_secs,
+    ) {
+        tracing::warn!(error = %error, "recording note version failed");
+    }
+    state.remember_note_body(user_id, note_uid, &current_updated_at, &old_markdown);
+    snapshot.notes[index].markdown = new_markdown.clone();
+    snapshot.notes[index].updated_at = next_stamp(&current_updated_at);
+    let touches_attachments =
+        old_markdown.contains("assets/") || new_markdown.contains("assets/");
+    let version =
+        save_note_text_locked(state, user_id, &mut snapshot, note_uid, touches_attachments)?;
+    let updated_at = snapshot.notes[index].updated_at.clone();
+    state.remember_note_body(user_id, note_uid, &updated_at, &new_markdown);
+    use znotes_sync::block_sync::{BlockOp, BlockOpResult};
+    let applied_ops: Vec<BlockOp> = ops
+        .iter()
+        .zip(results.iter())
+        .filter_map(|(op, result)| match result {
+            BlockOpResult::Ok { index, .. } => {
+                let hint = Some(*index);
+                Some(match op {
+                    BlockOp::Update { base_hash, content, .. } => BlockOp::Update {
+                        base_hash: base_hash.clone(),
+                        content: content.clone(),
+                        hint,
+                    },
+                    BlockOp::UpdateCell { base_hash, row, col, base_cell_hash, content, .. } => {
+                        BlockOp::UpdateCell {
+                            base_hash: base_hash.clone(),
+                            row: *row,
+                            col: *col,
+                            base_cell_hash: base_cell_hash.clone(),
+                            content: content.clone(),
+                            hint,
+                        }
+                    }
+                    BlockOp::Insert { after_hash, before_hash, content, .. } => BlockOp::Insert {
+                        after_hash: after_hash.clone(),
+                        before_hash: before_hash.clone(),
+                        content: content.clone(),
+                        hint,
+                    },
+                    BlockOp::Delete { base_hash, .. } => BlockOp::Delete {
+                        base_hash: base_hash.clone(),
+                        hint,
+                    },
+                    BlockOp::Move { base_hash, after_hash, before_hash, .. } => BlockOp::Move {
+                        base_hash: base_hash.clone(),
+                        after_hash: after_hash.clone(),
+                        before_hash: before_hash.clone(),
+                        hint,
+                    },
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    Ok(NoteBlockOutcome {
+        version,
+        updated_at,
+        results,
+        blocks,
+        wrote: true,
+        old_markdown,
+        old_updated_at: current_updated_at,
+        markdown: new_markdown,
+        applied_ops,
+    })
+}
+
 /// Serialise and persist `snapshot` as the next version, project its notes
 /// onto their `note-<id>` documents and broadcast the change. Caller must hold
 /// [`lock`]. Returns the new version.
@@ -1101,6 +1246,64 @@ pub(crate) fn save_locked_by(
         now_secs,
     );
     save_locked(state, user_id, snapshot)
+}
+
+/// Atomically compare-and-set a `note-<id>` document's text and update the
+/// owning vault snapshot under the same vault lock.
+///
+/// Share sockets and RPC writes used to CAS the document and only later (via
+/// `after_doc_write`) fold the body into the snapshot and re-project it. Two
+/// concurrent writers could then project an older snapshot body back over a
+/// newer document, making collaborative edits appear to roll back. Holding the
+/// vault lock across the CAS and the snapshot update serialises that path.
+pub(crate) fn set_note_doc_text_atomic(
+    state: &AppState,
+    owner: Option<&str>,
+    doc_id: &str,
+    new_text: &str,
+    expected: Option<&str>,
+) -> Result<bool, crate::AppError> {
+    let Some(note_id) = doc_id
+        .strip_prefix("note-")
+        .and_then(|raw| raw.parse::<u64>().ok())
+    else {
+        return state.set_doc_text_if_current(owner, doc_id, new_text, expected);
+    };
+    let _guard = lock();
+    let changed = {
+        // Suppress `after_doc_write`'s own snapshot maintenance (it would try
+        // to take the vault lock again); we update the snapshot below while
+        // still holding it.
+        let _projecting = ProjectingGuard(PROJECTING_DOCS.with(|flag| flag.replace(true)));
+        state.set_doc_text_if_current(owner, doc_id, new_text, expected)?
+    };
+    if !changed {
+        return Ok(false);
+    }
+    let user_id = match owner {
+        Some(owner) => owner.to_string(),
+        None => state.store.doc_owner(doc_id).ok().flatten().unwrap_or_default(),
+    };
+    if user_id.is_empty() {
+        return Ok(true);
+    }
+    let Ok(Some(uid)) = state.store.vault_uid_for_id(&user_id, note_id as i64) else {
+        return Ok(true);
+    };
+    let Ok((mut snapshot, _exists)) = load_locked(state, &user_id) else {
+        return Ok(true);
+    };
+    let Some(note) = snapshot.notes.iter_mut().find(|note| note.uid == uid) else {
+        return Ok(true);
+    };
+    if note.markdown == new_text {
+        return Ok(true);
+    }
+    note.markdown = new_text.to_string();
+    note.title = crate::web::title_from_markdown(new_text);
+    note.updated_at = next_stamp(&note.updated_at);
+    let _ = save_locked_by(state, &user_id, &mut snapshot, None, None);
+    Ok(true)
 }
 
 /// Broadcast that an account's vault changed (no-op if nobody listens).
@@ -1491,10 +1694,12 @@ fn snapshot_frame(kind: &str, snapshot: &VaultSnapshot) -> Value {
         "type": kind,
         "version": snapshot.version,
         "snapshot": snapshot,
-        // Capability marker: this server understands compact `note-text`
-        // patches and `note-text-get`. Clients gate patch sending on it so an
-        // older server still receives full Markdown frames.
+        // Capability markers: this server understands compact `note-text`
+        // patches, `note-text-get` and block-level ops. Clients gate patch /
+        // block sending on them so an older server still receives full
+        // Markdown frames.
         "patches": true,
+        "blockSync": true,
     })
 }
 
@@ -1553,7 +1758,9 @@ async fn run_vault_socket(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // A client that sends `{"type":"hello","patch":true}` can apply compact
     // `note-text` patches; legacy connections keep receiving full Markdown.
+    // `blockSync: true` additionally enables block-level ops frames.
     let mut supports_patch = false;
+    let mut supports_block_sync = false;
 
     'outer: loop {
         tokio::select! {
@@ -1578,6 +1785,55 @@ async fn run_vault_socket(
                                     .get("patch")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false);
+                                supports_block_sync = value
+                                    .get("blockSync")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            }
+                            Some("note-blocks-get") => {
+                                let note_uid = value
+                                    .get("note_uid")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if !note_uid.is_empty() {
+                                    if let Ok((snapshot, _exists)) = read_snapshot(&state, &user_id) {
+                                        if let Some(note) =
+                                            snapshot.notes.iter().find(|note| note.uid == note_uid)
+                                        {
+                                            let doc = znotes_sync::block_sync::BlockDoc::parse(
+                                                &note.markdown,
+                                            );
+                                            let blocks: Vec<Value> = doc
+                                                .nodes
+                                                .iter()
+                                                .map(|node| {
+                                                    json!({
+                                                        "hash": znotes_sync::text_patch::text_fingerprint(&node.text),
+                                                        "content": node.text,
+                                                    })
+                                                })
+                                                .collect();
+                                            let _ = socket
+                                                .send(socket_json(json!({
+                                                    "type": "note-blocks-state",
+                                                    "note_uid": note_uid,
+                                                    "blocks": blocks,
+                                                    "updated_at": note.updated_at,
+                                                    "version": snapshot.version,
+                                                })))
+                                                .await;
+                                        } else {
+                                            let _ = socket
+                                                .send(socket_json(json!({
+                                                    "type": "note-error",
+                                                    "note_uid": note_uid,
+                                                    "code": "not_found",
+                                                    "message": "笔记不存在",
+                                                })))
+                                                .await;
+                                        }
+                                    }
+                                }
                             }
                             Some("note-text-get") => {
                                 // Lightweight resync for one note: used by a
@@ -1734,6 +1990,104 @@ async fn run_vault_socket(
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_string();
+                                // Block-level ops frame (blockSync clients).
+                                if value.get("ops").is_some() {
+                                    let req = value.get("req").cloned();
+                                    let parsed = serde_json::from_value::<
+                                        Vec<znotes_sync::block_sync::BlockOp>,
+                                    >(value.get("ops").cloned().unwrap_or(Value::Null));
+                                    let Ok(ops) = parsed else {
+                                        let mut frame = json!({
+                                            "type": "note-error",
+                                            "note_uid": note_uid,
+                                            "code": "invalid_ops",
+                                            "message": "块操作格式无效",
+                                        });
+                                        if let Some(req) = req {
+                                            frame["req"] = req;
+                                        }
+                                        let _ = socket.send(socket_json(frame)).await;
+                                        continue;
+                                    };
+                                    match apply_note_block_ops(
+                                        &state,
+                                        &user_id,
+                                        &note_uid,
+                                        &ops,
+                                        &presence_name,
+                                        &presence_device,
+                                    ) {
+                                        Ok(outcome) => {
+                                            let mut frame = json!({
+                                                "type": "note-block-ack",
+                                                "note_uid": note_uid,
+                                                "results": outcome.results,
+                                                "blocks": outcome.blocks,
+                                                "updated_at": outcome.updated_at,
+                                                "version": outcome.version,
+                                            });
+                                            if let Some(req) = req {
+                                                frame["req"] = req;
+                                            }
+                                            if outcome.wrote {
+                                                let _ = state.note_events.send(crate::NoteTextEvent {
+                                                    user_id: user_id.clone(),
+                                                    note_uid: note_uid.clone(),
+                                                    patch: znotes_sync::text_patch::diff_text_patch(
+                                                        &outcome.old_markdown,
+                                                        &outcome.markdown,
+                                                    ),
+                                                    base_updated_at: outcome.old_updated_at,
+                                                    block_ops: Some(outcome.applied_ops),
+                                                    markdown: outcome.markdown,
+                                                    updated_at: outcome.updated_at.clone(),
+                                                    version: outcome.version,
+                                                    origin_socket_id: socket_id,
+                                                });
+                                            }
+                                            if socket.send(socket_json(frame)).await.is_err() {
+                                                break 'outer;
+                                            }
+                                        }
+                                        Err(message) if message == "__not_found__" => {
+                                            let mut frame = json!({
+                                                "type": "note-error",
+                                                "note_uid": note_uid,
+                                                "code": "not_found",
+                                                "message": "笔记不存在",
+                                            });
+                                            if let Some(req) = req {
+                                                frame["req"] = req;
+                                            }
+                                            let _ = socket.send(socket_json(frame)).await;
+                                        }
+                                        Err(message) if message == "__too_large__" => {
+                                            let mut frame = json!({
+                                                "type": "note-error",
+                                                "note_uid": note_uid,
+                                                "code": "too_large",
+                                                "message": "笔记内容过大",
+                                            });
+                                            if let Some(req) = req {
+                                                frame["req"] = req;
+                                            }
+                                            let _ = socket.send(socket_json(frame)).await;
+                                        }
+                                        Err(message) => {
+                                            let mut frame = json!({
+                                                "type": "note-error",
+                                                "note_uid": note_uid,
+                                                "code": "write_failed",
+                                                "message": message,
+                                            });
+                                            if let Some(req) = req {
+                                                frame["req"] = req;
+                                            }
+                                            let _ = socket.send(socket_json(frame)).await;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let base_updated_at = value
                                     .get("base_updated_at")
                                     .and_then(Value::as_str);
@@ -1788,6 +2142,7 @@ async fn run_vault_socket(
                                                     &markdown,
                                                 ),
                                                 base_updated_at: old_updated_at,
+                                                block_ops: None,
                                                 markdown,
                                                 updated_at: updated_at.clone(),
                                                 version,
@@ -1992,24 +2347,35 @@ async fn run_vault_socket(
             note_event = note_events.recv() => {
                 match note_event {
                     Ok(event) if event.user_id == user_id && event.origin_socket_id != socket_id => {
-                        // Patch-capable clients get the compact splice (no full
-                        // Markdown); legacy clients keep the full-body frame.
-                        let frame = match (supports_patch, &event.patch) {
-                            (true, Some(patch)) => json!({
-                                "type": "note-text",
+                        // Block-sync clients get only the changed blocks/cells;
+                        // patch-capable clients get the compact splice; legacy
+                        // clients keep the full-body frame.
+                        let frame = if supports_block_sync && event.block_ops.is_some() {
+                            json!({
+                                "type": "note-block-ops",
                                 "note_uid": event.note_uid,
-                                "patch": patch,
-                                "base_updated_at": event.base_updated_at,
+                                "ops": event.block_ops.as_ref().unwrap(),
                                 "updated_at": event.updated_at,
                                 "version": event.version,
-                            }),
-                            _ => json!({
-                                "type": "note-text",
-                                "note_uid": event.note_uid,
-                                "markdown": event.markdown,
-                                "updated_at": event.updated_at,
-                                "version": event.version,
-                            }),
+                            })
+                        } else {
+                            match (supports_patch, &event.patch) {
+                                (true, Some(patch)) => json!({
+                                    "type": "note-text",
+                                    "note_uid": event.note_uid,
+                                    "patch": patch,
+                                    "base_updated_at": event.base_updated_at,
+                                    "updated_at": event.updated_at,
+                                    "version": event.version,
+                                }),
+                                _ => json!({
+                                    "type": "note-text",
+                                    "note_uid": event.note_uid,
+                                    "markdown": event.markdown,
+                                    "updated_at": event.updated_at,
+                                    "version": event.version,
+                                }),
+                            }
                         };
                         if socket.send(socket_json(frame)).await.is_err() {
                             break 'outer;

@@ -12,7 +12,8 @@ import {
   diffVaultSnapshots,
   classifyVaultChanges,
 } from '../../../desktop/src/lib/features/sync/vaultSnapshotModel';
-import { applyTextPatch } from '../../../desktop/src/lib/features/sync/textPatch';
+import { applyTextPatch, textFingerprint } from '../../../desktop/src/lib/features/sync/textPatch';
+import { cellHash } from '../../../desktop/src/lib/features/sync/blockSync';
 
 const SESSION: Session = {
   access: 'za1.access',
@@ -937,5 +938,169 @@ describe('vault socket: realtime note-text protocol', () => {
     const live = await invoke<any>('vault_sync_live_status');
     expect(live.last_error).toBe('笔记不存在');
     await invoke('vault_sync_stop');
+  });
+});
+
+describe('vault socket: block-level sync protocol', () => {
+  const T0 = '2026-01-02T00:00:00.000Z';
+
+  async function connectBlockSync(harness: Harness, markdown: string) {
+    await invoke('vault_sync_start', { serverUrl: 'http://127.0.0.1:8787' });
+    const socket = harness.sockets[0];
+    socket.emit('open', {});
+    socket.emitText({
+      type: 'snapshot',
+      version: 1,
+      patches: true,
+      blockSync: true,
+      snapshot: snapshot(1, [{ ...NOTE_A, markdown, updated_at: T0 }]),
+    });
+    await tick();
+    return socket;
+  }
+
+  it('sends block ops and merges a remote block op while a local edit is pending', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const stop = await listen('vault:changed', (event) => vaultChanges.push(event.payload));
+    const markdown = '第一段\n\n第二段\n\n第三段';
+    const socket = await connectBlockSync(harness, markdown);
+    const h = (text: string) => textFingerprint(text);
+
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: '第一段改\n\n第二段\n\n第三段' });
+    const first = socket.frames().find((entry) => entry.type === 'note-text');
+    expect(first).toMatchObject({
+      type: 'note-text',
+      note_uid: 'n-1',
+      ops: [{ op: 'update', base_hash: h('第一段'), content: '第一段改', hint: 0 }],
+    });
+    expect(first?.markdown).toBeUndefined();
+    expect(first?.patch).toBeUndefined();
+    expect(typeof first?.req).toBe('number');
+
+    // A peer changed another block while our frame is still in flight.
+    const remoteAt = '2026-01-03T00:00:00.000Z';
+    socket.emitText({
+      type: 'note-block-ops',
+      note_uid: 'n-1',
+      ops: [{ op: 'update', base_hash: h('第三段'), content: '第三段改', hint: 2 }],
+      updated_at: remoteAt,
+      version: 5,
+    });
+    for (let i = 0; i < 6; i += 1) await tick();
+    expect(vaultChanges.at(-1)).toMatchObject({
+      reason: 'note-text',
+      markdown: '第一段改\n\n第二段\n\n第三段改',
+    });
+
+    socket.emitText({
+      type: 'note-block-ack',
+      note_uid: 'n-1',
+      results: [{ status: 'ok', index: 0, hash: h('第一段改') }],
+      blocks: [h('第一段改'), h('第二段'), h('第三段改')],
+      updated_at: remoteAt,
+      version: 5,
+      req: first?.req,
+    });
+    for (let i = 0; i < 6; i += 1) await tick();
+    // Our baseline now includes the peer's block: no redundant resend.
+    expect(socket.frames().filter((entry) => entry.type === 'note-text')).toHaveLength(1);
+
+    // The next local edit is diffed against the merged baseline.
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: '第一段改\n\n第二段\n\n第三段改2' });
+    const second = socket.frames().filter((entry) => entry.type === 'note-text').at(-1);
+    expect(second).toMatchObject({
+      ops: [{ op: 'update', base_hash: h('第三段改'), content: '第三段改2', hint: 2 }],
+    });
+    await invoke('vault_sync_stop');
+    stop();
+  });
+
+  it('resolves a same-block conflict by merging and resending the merged block', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const stop = await listen('vault:changed', (event) => vaultChanges.push(event.payload));
+    const markdown = '行一\n行二\n行三';
+    const socket = await connectBlockSync(harness, markdown);
+    const h = (text: string) => textFingerprint(text);
+
+    await invoke('vault_sync_send_note', { noteUid: 'n-1', markdown: '行一本地\n行二\n行三' });
+    const first = socket.frames().find((entry) => entry.type === 'note-text');
+    const remoteMarkdown = '行一\n行二\n行三远端';
+    const conflictAt = '2026-01-04T00:00:00.000Z';
+    socket.emitText({
+      type: 'note-block-ack',
+      note_uid: 'n-1',
+      results: [{
+        status: 'conflict',
+        index: 0,
+        hash: h(remoteMarkdown),
+        content: remoteMarkdown,
+      }],
+      blocks: [h(remoteMarkdown)],
+      updated_at: conflictAt,
+      version: 6,
+      req: first?.req,
+    });
+    for (let i = 0; i < 8; i += 1) await tick();
+    const merged = '行一本地\n行二\n行三远端';
+    expect(vaultChanges.at(-1)).toMatchObject({ markdown: merged });
+    const followup = socket.frames().filter((entry) => entry.type === 'note-text').at(-1);
+    expect(followup).toMatchObject({
+      ops: [{ op: 'update', base_hash: h(remoteMarkdown), content: merged, hint: 0 }],
+    });
+    await invoke('vault_sync_stop');
+    stop();
+  });
+
+  it('merges table cell ops from different cells in the same table block', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const stop = await listen('vault:changed', (event) => vaultChanges.push(event.payload));
+    const table = '| A | B |\n| --- | --- |\n| 1 | 2 |';
+    const socket = await connectBlockSync(harness, table);
+    const h = (text: string) => textFingerprint(text);
+
+    await invoke('vault_sync_send_note', {
+      noteUid: 'n-1',
+      markdown: '| A | B2 |\n| --- | --- |\n| 1 | 2 |',
+    });
+    const first = socket.frames().find((entry) => entry.type === 'note-text');
+    expect(first?.ops).toEqual([{
+      op: 'update_cell',
+      base_hash: h(table),
+      row: 0,
+      col: 1,
+      base_cell_hash: cellHash('B'),
+      content: 'B2',
+      hint: 0,
+    }]);
+
+    // A peer edits another cell of the same table from the same old table.
+    const remoteAt = '2026-01-05T00:00:00.000Z';
+    socket.emitText({
+      type: 'note-block-ops',
+      note_uid: 'n-1',
+      ops: [{ op: 'update_cell', base_hash: h(table), row: 1, col: 0, base_cell_hash: cellHash('1'), content: '1x', hint: 0 }],
+      updated_at: remoteAt,
+      version: 7,
+    });
+    for (let i = 0; i < 6; i += 1) await tick();
+    const merged = vaultChanges.at(-1)?.markdown as string;
+    expect(merged).toContain('| A | B2 |');
+    expect(merged).toContain('| 1x | 2 |');
+
+    socket.emitText({
+      type: 'note-block-ack',
+      note_uid: 'n-1',
+      results: [{ status: 'ok', index: 0, hash: h('| A | B2 |\n| --- | --- |\n| 1 | 2 |') }],
+      blocks: [h(merged)],
+      updated_at: remoteAt,
+      version: 7,
+      req: first?.req,
+    });
+    for (let i = 0; i < 6; i += 1) await tick();
+    await invoke('vault_sync_stop');
+    stop();
   });
 });

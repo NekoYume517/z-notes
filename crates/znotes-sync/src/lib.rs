@@ -45,6 +45,8 @@ pub mod doc;
 pub mod protocol;
 /// Compact single-replacement text patches (UTF-16 offsets) for realtime sync.
 pub mod text_patch;
+/// Block-level realtime sync: splitting, table cells, ops and three-way merge.
+pub mod block_sync;
 /// Share-link policy model (N38), enabled with the `share` feature.
 #[cfg(feature = "share")]
 pub mod share;

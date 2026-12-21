@@ -26,6 +26,21 @@ import {
   parseTextPatch,
   textFingerprint,
 } from '../sync/textPatch';
+import {
+  applyRemoteOps,
+  blockTexts,
+  cellHash,
+  diffBlocks,
+  findBlockIndex,
+  mergeBlockText,
+  parseBlockDoc,
+  parseTableBlock,
+  renderBlockDoc,
+  tableCell,
+  updateTableCell,
+  type BlockOp,
+  type BlockOpResult,
+} from '../sync/blockSync';
 import './ShareEditorPage.css';
 
 const ShareEditorSurface = lazy(() => import('./ShareEditorSurface'));
@@ -285,6 +300,70 @@ export default function ShareEditorPage({
     let serverSupportsPatch = false;
     /** True while a lightweight snapshot resync is outstanding. */
     let resyncPending = false;
+    /** True when the server snapshot advertised `blockSync: true`. */
+    let serverSupportsBlockSync = false;
+    /** Server-confirmed block texts (the baseline our diffs are computed from). */
+    let baseBlocks: string[] = [];
+    /** Ops of the in-flight frame when it was a block-ops frame. */
+    let unackedOps: BlockOp[] | null = null;
+    /** True while a `blocks-resync` request is outstanding. */
+    let blocksResyncPending = false;
+
+    /** Canonical reconstruction of the server text from baseline blocks. */
+    function baselineTextFrom(blocks: string[]): string {
+      if (blocks.length === 0) return '';
+      const trailing = latestText.current.endsWith('\n') ? '\n' : '';
+      return blocks.join('\n\n') + trailing;
+    }
+
+    function requestBlocksResync(): void {
+      if (blocksResyncPending) return;
+      blocksResyncPending = true;
+      const ws = currentSocket;
+      if (!ws || ws.readyState !== 1) return;
+      try {
+        ws.send(JSON.stringify({ type: 'blocks-resync' }));
+      } catch {
+        blocksResyncPending = false;
+      }
+    }
+
+    function localTableIndex(
+      blocks: string[],
+      baseHash: string,
+      hint: number | undefined,
+      row: number,
+      col: number,
+      baseCellHash: string,
+    ): number | null {
+      const exact = findBlockIndex(blocks, baseHash, hint);
+      if (exact !== null && parseTableBlock(blocks[exact])) return exact;
+      if (hint !== undefined && hint >= 0 && hint < blocks.length) {
+        const table = parseTableBlock(blocks[hint]);
+        const cell = table ? tableCell(table, row, col) : null;
+        if (cell !== null && cellHash(cell) === baseCellHash) return hint;
+      }
+      for (let i = 0; i < blocks.length; i += 1) {
+        const table = parseTableBlock(blocks[i]);
+        const cell = table ? tableCell(table, row, col) : null;
+        if (cell !== null && cellHash(cell) === baseCellHash) return i;
+      }
+      if (hint !== undefined && hint >= 0 && hint < blocks.length) {
+        const table = parseTableBlock(blocks[hint]);
+        if (table && tableCell(table, row, col) !== null) return hint;
+      }
+      return null;
+    }
+
+    function parseOps(value: unknown): BlockOp[] | null {
+      if (!Array.isArray(value)) return null;
+      for (const raw of value) {
+        if (!raw || typeof raw !== 'object' || typeof (raw as { op?: unknown }).op !== 'string') {
+          return null;
+        }
+      }
+      return value as BlockOp[];
+    }
     /** Coalesce rapid remote text frames into one Markdown parse + fold. */
     const scheduleRemoteApply = (markdown: string): void => {
       pendingRemoteApply = markdown;
@@ -359,19 +438,42 @@ export default function ShareEditorPage({
       if (!localDirty.current && unackedSent.current === text) return;
       if (!currentSocket || currentSocket.readyState !== 1) return;
       const req = nextReq.current++;
-      const frame: Record<string, unknown> =
-        serverSupportsPatch && baseRev.current !== null
-          ? (() => {
-              const patch = diffTextPatch(baseText.current, text);
-              return patch
-                ? { type: 'update', patch, base_rev: baseRev.current, req }
-                : { type: 'update', text, req };
-            })()
-          : { type: 'update', text, req };
+      let frame: Record<string, unknown>;
+      let opsToSend: BlockOp[] | null = null;
+      if (serverSupportsBlockSync) {
+        const ops = diffBlocks(baseBlocks, blockTexts(parseBlockDoc(text)));
+        if (ops.length > 0) {
+          opsToSend = ops;
+          frame = { type: 'update', ops, req };
+        } else if (text === baseText.current) {
+          localDirty.current = false;
+          flushDeferredPresence();
+          return;
+        } else {
+          // Gaps-only difference: full-text fallback pinned to the known
+          // server revision (the server rejects a stale base instead of
+          // overwriting newer content).
+          frame =
+            baseRev.current !== null
+              ? { type: 'update', text, base_rev: baseRev.current, req }
+              : { type: 'update', text, req };
+        }
+      } else {
+        frame =
+          serverSupportsPatch && baseRev.current !== null
+            ? (() => {
+                const patch = diffTextPatch(baseText.current, text);
+                return patch
+                  ? { type: 'update', patch, base_rev: baseRev.current, req }
+                  : { type: 'update', text, req };
+              })()
+            : { type: 'update', text, req };
+      }
       try {
         currentSocket.send(JSON.stringify(frame));
         unackedSent.current = text;
         unackedReq.current = req;
+        unackedOps = opsToSend;
         unackedBaseText.current = baseText.current;
         unackedBaseRev.current = baseRev.current;
         localDirty.current = false;
@@ -424,6 +526,57 @@ export default function ShareEditorPage({
       }, delay);
     }
 
+    function applyAckOpToBaseline(baseline: string[], op: BlockOp, result: BlockOpResult): boolean {
+      if (result.status !== 'ok') return false;
+      if (op.op === 'update') {
+        const idx = findBlockIndex(baseline, op.base_hash, op.hint);
+        if (idx !== null) {
+          baseline[idx] = op.content;
+          return true;
+        }
+        if (result.index >= 0 && result.index < baseline.length) {
+          baseline[result.index] = op.content;
+          return true;
+        }
+        return false;
+      }
+      if (op.op === 'update_cell') {
+        const idx = localTableIndex(baseline, op.base_hash, op.hint, op.row, op.col, op.base_cell_hash);
+        const target = idx ?? (result.index >= 0 && result.index < baseline.length ? result.index : null);
+        if (target === null) return false;
+        const updated = updateTableCell(baseline[target], op.row, op.col, op.content);
+        if (updated === null) return false;
+        baseline[target] = updated;
+        return true;
+      }
+      if (op.op === 'insert') {
+        if (result.index >= 0 && result.index <= baseline.length) {
+          baseline.splice(result.index, 0, op.content);
+          return true;
+        }
+        baseline.push(op.content);
+        return true;
+      }
+      if (op.op === 'delete') {
+        const idx = findBlockIndex(baseline, op.base_hash, op.hint);
+        if (idx !== null) {
+          baseline.splice(idx, 1);
+          return true;
+        }
+        if (result.index >= 0 && result.index < baseline.length) {
+          baseline.splice(result.index, 1);
+          return true;
+        }
+        return false;
+      }
+      const idx = findBlockIndex(baseline, op.base_hash, op.hint);
+      if (idx === null) return false;
+      const [block] = baseline.splice(idx, 1);
+      const pos = result.index >= 0 && result.index <= baseline.length ? result.index : baseline.length;
+      baseline.splice(pos, 0, block);
+      return true;
+    }
+
     function applyTextFrame(type: string, update: Record<string, unknown>): void {
       if (type === 'error') {
         const code = typeof update.code === 'string' ? update.code : undefined;
@@ -465,6 +618,139 @@ export default function ShareEditorPage({
       if (type === 'ack') {
         if (unackedSent.current === null) return;
         if (req !== undefined && req !== unackedReq.current) return;
+        if (unackedOps !== null) {
+          // Block-ops acknowledgement: apply per-op results, merge same-block
+          // conflicts into the live document (never overwrite the whole doc).
+          const ops = unackedOps;
+          unackedOps = null;
+          const results = Array.isArray(update.results) ? (update.results as BlockOpResult[]) : [];
+          const baseline = [...baseBlocks];
+          const localDoc = parseBlockDoc(latestText.current);
+          let localChanged = false;
+          let conflicts = 0;
+          let needResync = false;
+          for (let i = 0; i < ops.length; i += 1) {
+            const op = ops[i];
+            const result = results[i];
+            if (!result) continue;
+            if (result.status === 'missing') {
+              needResync = true;
+              continue;
+            }
+            if (result.status === 'ok') {
+              if (!applyAckOpToBaseline(baseline, op, result)) needResync = true;
+              continue;
+            }
+            conflicts += 1;
+            if (op.op === 'update') {
+              const baseContent = baseline.find((b) => textFingerprint(b) === op.base_hash) ?? null;
+              let bi = findBlockIndex(baseline, op.base_hash, op.hint);
+              if (bi === null && result.index >= 0 && result.index < baseline.length) bi = result.index;
+              if (bi !== null) baseline[bi] = result.content;
+              else needResync = true;
+              const localTexts = blockTexts(localDoc);
+              let li = findBlockIndex(localTexts, op.base_hash, op.hint);
+              if (li === null) {
+                if (op.hint !== undefined && op.hint >= 0 && op.hint < localDoc.nodes.length) li = op.hint;
+                else if (result.index >= 0 && result.index < localDoc.nodes.length) li = result.index;
+              }
+              if (li !== null && baseContent !== null) {
+                const localBlock = localDoc.nodes[li].text;
+                if (localBlock !== result.content) {
+                  if (localBlock === baseContent) {
+                    localDoc.nodes[li].text = result.content;
+                    localChanged = true;
+                  } else {
+                    const merged = mergeBlockText(baseContent, localBlock, result.content);
+                    if (merged.text !== localBlock) {
+                      localDoc.nodes[li].text = merged.text;
+                      localChanged = true;
+                    }
+                  }
+                }
+              } else if (li === null) needResync = true;
+            } else if (op.op === 'update_cell') {
+              const baseBlock = baseline.find((b) => textFingerprint(b) === op.base_hash) ?? null;
+              const baseTable = baseBlock ? parseTableBlock(baseBlock) : null;
+              const baseCell = baseTable ? tableCell(baseTable, op.row, op.col) : null;
+              let bi = localTableIndex(baseline, op.base_hash, op.hint, op.row, op.col, op.base_cell_hash);
+              if (bi === null && result.index >= 0 && result.index < baseline.length) bi = result.index;
+              if (bi !== null && typeof result.content === 'string') baseline[bi] = result.content;
+              else needResync = true;
+              const localTexts = blockTexts(localDoc);
+              let li = localTableIndex(localTexts, op.base_hash, op.hint, op.row, op.col, op.base_cell_hash);
+              if (li === null && result.index >= 0 && result.index < localDoc.nodes.length) li = result.index;
+              if (li !== null) {
+                const block = localDoc.nodes[li].text;
+                const table = parseTableBlock(block);
+                const localCell = table ? tableCell(table, op.row, op.col) : null;
+                const remoteCell = typeof result.cell_content === 'string' ? result.cell_content : '';
+                if (table && localCell !== null && localCell.trim() !== remoteCell.trim()) {
+                  if (baseCell === null || cellHash(localCell) === cellHash(baseCell)) {
+                    const updated = updateTableCell(block, op.row, op.col, remoteCell);
+                    if (updated !== null) {
+                      localDoc.nodes[li].text = updated;
+                      localChanged = true;
+                    }
+                  } else {
+                    const merged = mergeBlockText(baseCell, localCell, remoteCell);
+                    const updated = updateTableCell(block, op.row, op.col, merged.text);
+                    if (updated !== null) {
+                      localDoc.nodes[li].text = updated;
+                      localChanged = true;
+                    }
+                  }
+                }
+              } else needResync = true;
+            } else if (op.op === 'delete') {
+              const bi = findBlockIndex(baseline, op.base_hash, op.hint);
+              if (bi !== null) baseline[bi] = result.content;
+              else if (result.index >= 0 && result.index <= baseline.length) baseline.splice(result.index, 0, result.content);
+              else needResync = true;
+            } else if (op.op === 'move') {
+              const bi = findBlockIndex(baseline, op.base_hash, op.hint);
+              if (bi !== null) {
+                const [block] = baseline.splice(bi, 1);
+                const pos = result.index >= 0 && result.index <= baseline.length ? result.index : baseline.length;
+                baseline.splice(pos, 0, block);
+              } else needResync = true;
+            }
+          }
+          baseBlocks = baseline;
+          if (typeof update.rev === 'string') baseRev.current = update.rev;
+          baseText.current = baselineTextFrom(baseline);
+          unackedSent.current = null;
+          if (conflicts > 0) {
+            showToast('同一段落发生并发修改，已合并并保留本地内容', 'warning');
+          }
+          if (localChanged) {
+            const mergedText = renderBlockDoc(localDoc);
+            latestText.current = mergedText;
+            setTitle(titleFromSharedMarkdown(mergedText));
+          }
+          const ackBlocks = Array.isArray(update.blocks)
+            ? (update.blocks as unknown[]).filter((h): h is string => typeof h === 'string')
+            : null;
+          const baselineHashes = baseline.map((b) => textFingerprint(b));
+          if (
+            needResync ||
+            (ackBlocks !== null &&
+              (ackBlocks.length !== baselineHashes.length ||
+                ackBlocks.some((h, i) => h !== baselineHashes[i])))
+          ) {
+            requestBlocksResync();
+          }
+          const nowLocal = latestText.current;
+          if (canWriteRef.current && diffBlocks(baseline, blockTexts(parseBlockDoc(nowLocal))).length > 0) {
+            localDirty.current = true;
+            sendLatest();
+          } else {
+            localDirty.current = false;
+            flushDeferredPresence();
+          }
+          if (localChanged) scheduleRemoteApply(latestText.current);
+          return;
+        }
         baseText.current = unackedSent.current;
         if (typeof update.rev === 'string') baseRev.current = update.rev;
         unackedSent.current = null;
@@ -514,6 +800,78 @@ export default function ShareEditorPage({
         scheduleRemoteApply(serverText);
         return;
       }
+      if (type === 'update' && update.ops !== undefined) {
+        const ops = parseOps(update.ops);
+        if (!ops) {
+          requestBlocksResync();
+          return;
+        }
+        const localDoc = parseBlockDoc(latestText.current);
+        const baseline = [...baseBlocks];
+        const outcome = applyRemoteOps(localDoc, baseline, ops);
+        baseBlocks = baseline;
+        if (typeof update.rev === 'string') baseRev.current = update.rev;
+        baseText.current = baselineTextFrom(baseline);
+        if (outcome.needResync) requestBlocksResync();
+        if (outcome.conflicts > 0) {
+          showToast('同一段落发生并发修改，已合并并保留本地内容', 'warning');
+        }
+        if (outcome.localChanged) {
+          const mergedText = renderBlockDoc(localDoc);
+          latestText.current = mergedText;
+          setTitle(titleFromSharedMarkdown(mergedText));
+        }
+        // Never drop remote block updates while typing: local typing stays in
+        // `latestText` and is sent as follow-up ops after the next ack/debounce.
+        if (
+          !unackedSent.current &&
+          canWriteRef.current &&
+          diffBlocks(baseBlocks, blockTexts(parseBlockDoc(latestText.current))).length > 0
+        ) {
+          localDirty.current = true;
+          sendLatest();
+        }
+        if (outcome.localChanged) scheduleRemoteApply(latestText.current);
+        return;
+      }
+      if (type === 'blocks-state') {
+        blocksResyncPending = false;
+        const blocks = Array.isArray(update.blocks)
+          ? (update.blocks as Array<{ content?: unknown }>)
+              .map((entry) => (entry && typeof entry.content === 'string' ? entry.content : null))
+              .filter((entry): entry is string => entry !== null)
+          : [];
+        const localDoc = parseBlockDoc(latestText.current);
+        let localChanged = false;
+        let conflicts = 0;
+        if (baseBlocks.length > 0 || blocks.length === 0) {
+          const working = [...baseBlocks];
+          const outcome = applyRemoteOps(localDoc, working, diffBlocks(working, blocks));
+          if (outcome.conflicts > 0) conflicts = outcome.conflicts;
+          if (outcome.localChanged) localChanged = true;
+        }
+        baseBlocks = blocks;
+        if (typeof update.rev === 'string') baseRev.current = update.rev;
+        baseText.current = baselineTextFrom(blocks);
+        if (conflicts > 0) {
+          showToast('同一段落发生并发修改，已合并并保留本地内容', 'warning');
+        }
+        if (localChanged) {
+          const mergedText = renderBlockDoc(localDoc);
+          latestText.current = mergedText;
+          setTitle(titleFromSharedMarkdown(mergedText));
+        }
+        if (
+          !unackedSent.current &&
+          canWriteRef.current &&
+          diffBlocks(baseBlocks, blockTexts(parseBlockDoc(latestText.current))).length > 0
+        ) {
+          localDirty.current = true;
+          sendLatest();
+        }
+        if (localChanged) scheduleRemoteApply(latestText.current);
+        return;
+      }
       if (type === 'snapshot' || type === 'update') {
         let incoming: string | null = null;
         if (typeof update.text === 'string') {
@@ -538,9 +896,13 @@ export default function ShareEditorPage({
         if (type === 'snapshot') {
           gotSnapshot = true;
           resyncPending = false;
+          blocksResyncPending = false;
           serverSupportsPatch = typeof update.rev === 'string';
+          serverSupportsBlockSync = update.blockSync === true;
           baseText.current = incoming;
           baseRev.current = rev;
+          baseBlocks = blockTexts(parseBlockDoc(incoming));
+          unackedOps = null;
           const hasLocal =
             localDirty.current || unackedSent.current !== null || typing.current;
           if (canWriteRef.current && hasLocal) {
@@ -561,6 +923,7 @@ export default function ShareEditorPage({
         // `update` (compact patch or legacy full text).
         baseText.current = incoming;
         baseRev.current = rev;
+        if (serverSupportsBlockSync) baseBlocks = blockTexts(parseBlockDoc(incoming));
         if (unackedSent.current !== null && incoming === unackedSent.current) {
           // Our own update landed (echo before/after ack).
           unackedSent.current = null;
@@ -597,11 +960,13 @@ export default function ShareEditorPage({
         setConnection('connected');
         gotSnapshot = false;
         resyncPending = false;
+        blocksResyncPending = false;
         serverSupportsPatch = false;
-        // Announce compact-patch support; an older server ignores this frame
-        // and keeps sending full-text frames.
+        serverSupportsBlockSync = false;
+        // Announce compact-patch and block-sync support; an older server
+        // ignores the unknown fields and keeps sending patch/full frames.
         try {
-          ws.send(JSON.stringify({ type: 'hello', patch: true }));
+          ws.send(JSON.stringify({ type: 'hello', patch: true, blockSync: true }));
         } catch {
           // The close handler reconnects.
         }

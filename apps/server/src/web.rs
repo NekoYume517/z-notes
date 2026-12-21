@@ -1098,7 +1098,7 @@ fn project_note_doc(state: &Arc<AppState>, user_id: &str, note_id: u64, content:
         Err(AppError::AccessDenied) => return,
         Err(_) => {}
     }
-    let _ = state.set_doc_text_as(Some(user_id), &doc_id, content);
+    let _ = crate::vault::set_note_doc_text_atomic(&state, Some(user_id), &doc_id, content, None);
 }
 
 fn update_note_title(
@@ -1751,7 +1751,7 @@ pub async fn share_update(
         )
             .into_response();
     }
-    match state.set_doc_text_if_current(None, &record.doc_id, &body.text, body.base_text.as_deref()) {
+    match crate::vault::set_note_doc_text_atomic(&state, None, &record.doc_id, &body.text, body.base_text.as_deref()) {
         Ok(_) => Json(json!({
             "ok": true,
             "doc_id": record.doc_id,
@@ -2109,6 +2109,7 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
         "doc_id": scope.doc_id,
         "text": last,
         "rev": znotes_sync::text_patch::text_fingerprint(&last),
+        "blockSync": true,
         "permission": scope.permission,
     });
     state.remember_doc_text(&scope.doc_id, &last);
@@ -2119,6 +2120,7 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
     // patch `update` frames and patch-based acks; legacy connections keep
     // getting full-text frames.
     let mut supports_patch = false;
+    let mut supports_block_sync = false;
     let mut policy_check = tokio::time::interval(Duration::from_millis(250));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2137,6 +2139,37 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                                     .get("patch")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false);
+                                supports_block_sync = value
+                                    .get("blockSync")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            }
+                            Some("blocks-resync") => {
+                                if !scope.presence_only {
+                                    if let Ok(text) = state.doc_text_as(scope.owner.as_deref(), &scope.doc_id) {
+                                        let doc = znotes_sync::block_sync::BlockDoc::parse(&text);
+                                        let blocks: Vec<Value> = doc
+                                            .nodes
+                                            .iter()
+                                            .map(|node| {
+                                                json!({
+                                                    "hash": znotes_sync::text_patch::text_fingerprint(&node.text),
+                                                    "content": node.text,
+                                                })
+                                            })
+                                            .collect();
+                                        let rev = znotes_sync::text_patch::text_fingerprint(&text);
+                                        last = text;
+                                        let _ = socket
+                                            .send(socket_json(json!({
+                                                "type": "blocks-state",
+                                                "doc_id": scope.doc_id,
+                                                "blocks": blocks,
+                                                "rev": rev,
+                                            })))
+                                            .await;
+                                    }
+                                }
                             }
                             Some("resync") => {
                                 // A patch-capable client whose local base did
@@ -2152,6 +2185,7 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                                                 "doc_id": scope.doc_id,
                                                 "text": text,
                                                 "rev": rev,
+                                                "blockSync": true,
                                                 "permission": scope.permission,
                                             })))
                                             .await;
@@ -2179,10 +2213,165 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                                     continue;
                                 }
                                 let req = value.get("req").cloned();
+                                // Block-level ops (blockSync clients).
+                                if value.get("ops").is_some() {
+                                    use znotes_sync::block_sync::{BlockDoc, BlockOp, BlockOpResult};
+                                    let parsed = serde_json::from_value::<Vec<BlockOp>>(
+                                        value.get("ops").cloned().unwrap_or(Value::Null),
+                                    );
+                                    let Ok(ops) = parsed else {
+                                        let mut frame = json!({
+                                            "type": "error",
+                                            "code": "invalid_ops",
+                                            "message": "块操作格式无效",
+                                        });
+                                        if let Some(req) = req {
+                                            frame["req"] = req;
+                                        }
+                                        let _ = socket.send(socket_json(frame)).await;
+                                        continue;
+                                    };
+                                    let mut outcome: Option<(Vec<BlockOpResult>, Vec<String>, String)> = None;
+                                    let mut attempts = 0usize;
+                                    // What this socket last knew about the doc; any
+                                    // other writer's changes since then are sent as
+                                    // missed ops before our ack so our baseline stays
+                                    // complete without a full resync.
+                                    let previous_last = last.clone();
+                                    loop {
+                                        attempts += 1;
+                                        let current = match state.doc_text_as(scope.owner.as_deref(), &scope.doc_id) {
+                                            Ok(text) => text,
+                                            Err(error) => {
+                                                let _ = socket.send(socket_json(json!({
+                                                    "type": "error",
+                                                    "code": "write_failed",
+                                                    "message": error.to_string(),
+                                                }))).await;
+                                                break;
+                                            }
+                                        };
+                                        let mut doc = BlockDoc::parse(&current);
+                                        let results = znotes_sync::block_sync::apply_block_ops(&mut doc, &ops);
+                                        let new_text = doc.render();
+                                        let blocks = doc.hashes();
+                                        let wrote = results.iter().any(|r| matches!(r, BlockOpResult::Ok { .. }))
+                                            && new_text != current;
+                                        if !wrote {
+                                            if supports_block_sync && previous_last != current {
+                                                let old_blocks = BlockDoc::parse(&previous_last).texts();
+                                                let new_blocks = BlockDoc::parse(&current).texts();
+                                                let missed = znotes_sync::block_sync::diff_blocks(&old_blocks, &new_blocks);
+                                                if !missed.is_empty() {
+                                                    let missed_rev = znotes_sync::text_patch::text_fingerprint(&current);
+                                                    let _ = socket.send(socket_json(json!({
+                                                        "type": "update",
+                                                        "doc_id": scope.doc_id,
+                                                        "ops": missed,
+                                                        "rev": missed_rev,
+                                                    }))).await;
+                                                }
+                                            }
+                                            outcome = Some((results, blocks, znotes_sync::text_patch::text_fingerprint(&current)));
+                                            break;
+                                        }
+                                        if new_text.len() > state.max_message_bytes {
+                                            let _ = socket.send(socket_json(json!({
+                                                "type": "error",
+                                                "code": "too_large",
+                                            }))).await;
+                                            break;
+                                        }
+                                        match crate::vault::set_note_doc_text_atomic(
+                                            &state,
+                                            scope.owner.as_deref(),
+                                            &scope.doc_id,
+                                            &new_text,
+                                            Some(&current),
+                                        ) {
+                                            Ok(_) => {
+                                                if supports_block_sync && previous_last != current {
+                                                    let old_blocks = BlockDoc::parse(&previous_last).texts();
+                                                    let new_blocks = BlockDoc::parse(&current).texts();
+                                                    let missed = znotes_sync::block_sync::diff_blocks(&old_blocks, &new_blocks);
+                                                    if !missed.is_empty() {
+                                                        let missed_rev = znotes_sync::text_patch::text_fingerprint(&current);
+                                                        let _ = socket.send(socket_json(json!({
+                                                            "type": "update",
+                                                            "doc_id": scope.doc_id,
+                                                            "ops": missed,
+                                                            "rev": missed_rev,
+                                                        }))).await;
+                                                    }
+                                                }
+                                                last = new_text;
+                                                state.remember_doc_text(&scope.doc_id, &last);
+                                                let rev = znotes_sync::text_patch::text_fingerprint(&last);
+                                                outcome = Some((results, blocks, rev));
+                                                break;
+                                            }
+                                            Err(AppError::Conflict) => {
+                                                if attempts >= 5 {
+                                                    let _ = socket.send(socket_json(json!({
+                                                        "type": "error",
+                                                        "code": "write_failed",
+                                                        "message": "文档并发更新，请重试",
+                                                    }))).await;
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            Err(error) => {
+                                                let _ = socket.send(socket_json(json!({
+                                                    "type": "error",
+                                                    "code": "write_failed",
+                                                    "message": error.to_string(),
+                                                }))).await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some((results, blocks, rev)) = outcome {
+                                        let mut frame = json!({
+                                            "type": "ack",
+                                            "doc_id": scope.doc_id,
+                                            "rev": rev,
+                                            "results": results,
+                                            "blocks": blocks,
+                                        });
+                                        if let Some(req) = req {
+                                            frame["req"] = req;
+                                        }
+                                        let _ = socket.send(socket_json(frame)).await;
+                                    }
+                                    continue;
+                                }
                                 // Resolve the new body: legacy full `text`, or
                                 // a compact patch against the current server
                                 // text named by `base_rev`.
                                 let new_text = if let Some(text) = value.get("text").and_then(Value::as_str) {
+                                    // Full-text frames from newer clients carry
+                                    // `base_rev`; reject a stale base instead of
+                                    // overwriting content other writers changed.
+                                    if let Some(base_rev) = value.get("base_rev").and_then(Value::as_str) {
+                                        let current = state
+                                            .doc_text_as(scope.owner.as_deref(), &scope.doc_id)
+                                            .unwrap_or_else(|_| last.clone());
+                                        if base_rev
+                                            != znotes_sync::text_patch::text_fingerprint(&current)
+                                        {
+                                            let frame = share_conflict_frame(
+                                                &state,
+                                                &scope.doc_id,
+                                                &current,
+                                                base_rev,
+                                                req,
+                                                supports_patch,
+                                            );
+                                            let _ = socket.send(socket_json(frame)).await;
+                                            continue;
+                                        }
+                                    }
                                     Some(text.to_string())
                                 } else if let Some(patch_raw) = value.get("patch") {
                                     let current = state
@@ -2244,7 +2433,13 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                                     }))).await;
                                     continue;
                                 }
-                                match state.set_doc_text_as(scope.owner.as_deref(), &scope.doc_id, &new_text) {
+                                match crate::vault::set_note_doc_text_atomic(
+                                    &state,
+                                    scope.owner.as_deref(),
+                                    &scope.doc_id,
+                                    &new_text,
+                                    None,
+                                ) {
                                     Ok(_) => {
                                         last = new_text;
                                         state.remember_doc_text(&scope.doc_id, &last);
@@ -2362,7 +2557,35 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                         if let Ok(text) = state.doc_text_as(None, &scope.doc_id) {
                             if text != last {
                                 let rev = znotes_sync::text_patch::text_fingerprint(&text);
-                                let frame = if supports_patch {
+                                let frame = if supports_block_sync {
+                                    let old_blocks = znotes_sync::block_sync::BlockDoc::parse(&last).texts();
+                                    let new_blocks = znotes_sync::block_sync::BlockDoc::parse(&text).texts();
+                                    let ops = znotes_sync::block_sync::diff_blocks(&old_blocks, &new_blocks);
+                                    if !ops.is_empty() {
+                                        json!({
+                                            "type": "update",
+                                            "doc_id": scope.doc_id,
+                                            "ops": ops,
+                                            "rev": rev,
+                                        })
+                                    } else {
+                                        match znotes_sync::text_patch::diff_text_patch(&last, &text) {
+                                            Some(patch) => json!({
+                                                "type": "update",
+                                                "doc_id": scope.doc_id,
+                                                "patch": patch,
+                                                "base_rev": znotes_sync::text_patch::text_fingerprint(&last),
+                                                "rev": rev,
+                                            }),
+                                            None => json!({
+                                                "type": "update",
+                                                "doc_id": scope.doc_id,
+                                                "text": text,
+                                                "rev": rev,
+                                            }),
+                                        }
+                                    }
+                                } else if supports_patch {
                                     match znotes_sync::text_patch::diff_text_patch(&last, &text) {
                                         Some(patch) => json!({
                                             "type": "update",

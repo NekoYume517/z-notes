@@ -45,7 +45,10 @@ use znotes_core::seed::{TUTORIAL_BODY, TUTORIAL_TITLE, WELCOME_BODY, WELCOME_TIT
 use znotes_core::tags::{self, TagRegistry, TAGS_ATTRIBUTE, INLINE_TAGS_ATTRIBUTE};
 use znotes_core::transport::ServerEndpoint;
 use znotes_core::write_atomic;
-use znotes_sync::text_patch::{apply_text_patch, diff_text_patch, TextPatch};
+use znotes_sync::block_sync::{
+    apply_ack_results, apply_remote_ops, diff_blocks, BlockDoc, BlockOp, BlockOpResult,
+};
+use znotes_sync::text_patch::{apply_text_patch, diff_text_patch, text_fingerprint, TextPatch};
 
 use super::devices::{
     self, endpoint_of, http_error, http_request, network_failure, parse_json, ready_account_for,
@@ -2970,6 +2973,58 @@ fn advance_live_record_version(db_path: &str, identity: &str, version: i64) {
     let _ = write_record(db_path, record);
 }
 
+/// Canonical text form of a baseline block list (used only for legacy
+/// patch/merge fallbacks once block sync is active).
+fn render_baseline_blocks(blocks: &[String], trailing_newline: bool) -> String {
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!("{}{}", blocks.join("\n\n"), if trailing_newline { "\n" } else { "" })
+    }
+}
+
+fn emit_vault_conflict(app: &AppHandle, note_uid: &str, count: usize) {
+    let _ = app.emit(
+        "vault:conflict",
+        serde_json::json!({ "note_uid": note_uid, "count": count }),
+    );
+}
+
+/// Write a block-sync remote/merged body into the local offline cache and
+/// announce it to the shell.
+fn apply_remote_block_markdown(
+    app: &AppHandle,
+    db_path: &str,
+    note_uid: &str,
+    markdown: &str,
+    updated_at: &str,
+    version: i64,
+) -> bool {
+    match apply_note_text_local_with(db_path, note_uid, markdown, updated_at, false) {
+        Ok(Some(written)) => {
+            emit_vault_changed(
+                app,
+                VaultChangedPayload {
+                    reason: "note-text".to_string(),
+                    note_uids: vec![note_uid.to_string()],
+                    changed_note_ids: vec![written.note_id as i32],
+                    removed_uids: Vec::new(),
+                    version,
+                    markdown: Some(markdown.to_string()),
+                    updated_at: Some(updated_at.to_string()),
+                },
+            );
+            {
+                let mut runtime = lock_live();
+                mark_attachments_wanted(&mut runtime);
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(_) => false,
+    }
+}
+
 /// One connection's lifetime. Returns whether the loop should reconnect.
 fn live_session(
     app: &AppHandle,
@@ -3007,7 +3062,11 @@ fn live_session(
     // Announce that this connection understands compact `note-text` patches.
     // An older server simply ignores the unknown frame and keeps sending full
     // Markdown (which this client still handles).
-    let _ = ws_send_json(rt, &mut stream, &serde_json::json!({ "type": "hello", "patch": true }));
+    let _ = ws_send_json(
+        rt,
+        &mut stream,
+        &serde_json::json!({ "type": "hello", "patch": true, "blockSync": true }),
+    );
     set_live_phase(Some(app), "connected", true, None);
 
     // Outstanding save: (fingerprint of the pushed snapshot, time pushed).
@@ -3043,6 +3102,12 @@ fn live_session(
     // True once the server's snapshot/update frame advertised patch support
     // (`"patches": true`); older servers keep receiving full Markdown frames.
     let mut server_supports_patch = false;
+    // True once the server advertised `"blockSync": true`.
+    let mut server_supports_block_sync = false;
+    // uid -> last server-confirmed block texts (baseline for block diffs).
+    let mut note_base_blocks: HashMap<String, Vec<String>> = HashMap::new();
+    // Block ops carried by the current in-flight frame (if it was ops).
+    let mut in_flight_ops: Option<Vec<BlockOp>> = None;
     let mut last_reconcile = Instant::now();
     // The first snapshot/update frame fills the revision maps. Until it
     // arrives an edit has no `base_updated_at` to send (the server would take
@@ -3090,6 +3155,9 @@ fn live_session(
                         if message.get("patches").and_then(|v| v.as_bool()).unwrap_or(false) {
                             server_supports_patch = true;
                         }
+                        if message.get("blockSync").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            server_supports_block_sync = true;
+                        }
                         let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
                         let Some(raw_snapshot) = message.get("snapshot") else {
                             continue;
@@ -3105,6 +3173,8 @@ fn live_session(
                         for note in &cloud.notes {
                             note_server_updated.insert(note.uid.clone(), note.updated_at.clone());
                             note_base_markdown.insert(note.uid.clone(), note.markdown.clone());
+                            note_base_blocks
+                                .insert(note.uid.clone(), BlockDoc::parse(&note.markdown).texts());
                         }
                         maps_ready = true;
                         if kind == "snapshot" {
@@ -3314,6 +3384,10 @@ fn live_session(
                             if matches_flight && is_current && !updated_at.is_empty() {
                                 note_server_updated.insert(note_uid.to_string(), updated_at.to_string());
                                 if let Some(markdown) = acked_markdown {
+                                    note_base_blocks.insert(
+                                        note_uid.to_string(),
+                                        BlockDoc::parse(&markdown).texts(),
+                                    );
                                     note_base_markdown.insert(note_uid.to_string(), markdown);
                                 }
                                 // The note body itself is already in the local
@@ -3415,6 +3489,10 @@ fn live_session(
                                         .insert(note_uid.to_string(), updated_at.to_string());
                                     note_base_markdown
                                         .insert(note_uid.to_string(), markdown.to_string());
+                                    note_base_blocks.insert(
+                                        note_uid.to_string(),
+                                        BlockDoc::parse(markdown).texts(),
+                                    );
                                     let local_updated_at = local_note_updated_at(db_path, note_uid)
                                         .unwrap_or_else(|| updated_at.to_string());
                                     // Only a clean local vault with a recorded
@@ -3632,6 +3710,10 @@ fn live_session(
                                     .insert(note_uid.to_string(), updated_at.to_string());
                                 note_base_markdown
                                     .insert(note_uid.to_string(), server_markdown.to_string());
+                                note_base_blocks.insert(
+                                    note_uid.to_string(),
+                                    BlockDoc::parse(server_markdown).texts(),
+                                );
                             }
                             if let Some(db_markdown) = local_note_markdown(db_path, note_uid) {
                                 if is_fresh {
@@ -3757,6 +3839,286 @@ fn live_session(
                             }
                         }
                     }
+                    "note-block-ack" => {
+                        let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
+                        let updated_at = message.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if !note_uid.is_empty()
+                            && matches!(&in_flight_note, Some((uid, _)) if uid == note_uid)
+                        {
+                            let flight_markdown = in_flight_note
+                                .as_ref()
+                                .map(|(_, m)| m.clone())
+                                .unwrap_or_default();
+                            let ops = in_flight_ops.take().unwrap_or_default();
+                            in_flight_note = None;
+                            in_flight_base = None;
+                            in_flight_sent_at = None;
+                            let results: Vec<BlockOpResult> = serde_json::from_value(
+                                message.get("results").cloned().unwrap_or(serde_json::Value::Null),
+                            )
+                            .unwrap_or_default();
+                            let ack_blocks: Vec<String> = serde_json::from_value(
+                                message.get("blocks").cloned().unwrap_or(serde_json::Value::Null),
+                            )
+                            .unwrap_or_default();
+                            let mut baseline = note_base_blocks.get(note_uid).cloned().unwrap_or_default();
+                            let pending = pending_note_for(note_uid);
+                            let db_markdown = local_note_markdown(db_path, note_uid).unwrap_or_default();
+                            let latest_local = pending
+                                .clone()
+                                .or_else(|| Some(flight_markdown.clone()))
+                                .unwrap_or_else(|| db_markdown.clone());
+                            let mut local_doc = BlockDoc::parse(&latest_local);
+                            let outcome = apply_ack_results(&mut local_doc, &mut baseline, &ops, &results);
+                            note_base_blocks.insert(note_uid.to_string(), baseline.clone());
+                            if !updated_at.is_empty() {
+                                note_server_updated.insert(note_uid.to_string(), updated_at.to_string());
+                            }
+                            note_base_markdown.insert(
+                                note_uid.to_string(),
+                                render_baseline_blocks(&baseline, latest_local.ends_with('\n')),
+                            );
+                            if outcome.conflicts > 0 {
+                                emit_vault_conflict(app, note_uid, outcome.conflicts);
+                            }
+                            let mut latest_after = latest_local;
+                            let mut wrote_local = false;
+                            if outcome.local_changed {
+                                latest_after = local_doc.render();
+                                wrote_local = apply_remote_block_markdown(
+                                    app, db_path, note_uid, &latest_after, updated_at, version,
+                                );
+                            }
+                            let baseline_hashes: Vec<String> =
+                                baseline.iter().map(|b| text_fingerprint(b)).collect();
+                            let need_resync = outcome.need_resync
+                                || (!ack_blocks.is_empty() && ack_blocks != baseline_hashes);
+                            if need_resync {
+                                let _ = ws_send_json(
+                                    rt,
+                                    &mut stream,
+                                    &serde_json::json!({
+                                        "type": "note-blocks-get",
+                                        "note_uid": note_uid,
+                                    }),
+                                );
+                            } else {
+                                let latest_blocks = BlockDoc::parse(&latest_after).texts();
+                                if !diff_blocks(&baseline, &latest_blocks).is_empty() {
+                                    let mut runtime = lock_live();
+                                    if runtime.worker.is_some() && runtime.connected {
+                                        runtime.pending_note = Some((note_uid.to_string(), latest_after));
+                                        live_wake().notify_one();
+                                    }
+                                } else {
+                                    clear_pending_note_for(note_uid);
+                                }
+                            }
+                            advance_live_record_version(db_path, &identity, version);
+                            let has_pending = pending_note_for(note_uid).is_some()
+                                || in_flight_note.as_ref().is_some_and(|(u, _)| u == note_uid);
+                            if !wrote_local && !has_pending && !need_resync {
+                                if let Ok(snapshot) =
+                                    open_conn(db_path).and_then(|conn| export_snapshot_core(&conn, 0))
+                                {
+                                    let fp = snapshot_fingerprint(&snapshot);
+                                    save_record_after_sync(
+                                        db_path, &identity, email.clone(), &user_id, version, &fp, "live",
+                                    );
+                                    known_fp = Some(fp);
+                                }
+                            }
+                            if pending_save.is_none() {
+                                mark_live_connected(Some(app), version);
+                            }
+                        }
+                    }
+                    "note-block-ops" => {
+                        let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
+                        let updated_at = message.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if !note_uid.is_empty() {
+                            maps_ready = true;
+                            let ops: Vec<BlockOp> = match serde_json::from_value(
+                                message.get("ops").cloned().unwrap_or(serde_json::Value::Null),
+                            ) {
+                                Ok(ops) => ops,
+                                Err(_) => {
+                                    let _ = ws_send_json(
+                                        rt,
+                                        &mut stream,
+                                        &serde_json::json!({
+                                            "type": "note-blocks-get",
+                                            "note_uid": note_uid,
+                                        }),
+                                    );
+                                    continue;
+                                }
+                            };
+                            let Some(db_markdown) = local_note_markdown(db_path, note_uid) else {
+                                continue;
+                            };
+                            let Some(mut baseline) = note_base_blocks.get(note_uid).cloned() else {
+                                let _ = ws_send_json(
+                                    rt,
+                                    &mut stream,
+                                    &serde_json::json!({
+                                        "type": "note-blocks-get",
+                                        "note_uid": note_uid,
+                                    }),
+                                );
+                                continue;
+                            };
+                            let pending = pending_note_for(note_uid);
+                            let flight_md = match &in_flight_note {
+                                Some((uid, m)) if uid == note_uid => Some(m.clone()),
+                                _ => None,
+                            };
+                            let local_markdown = pending
+                                .clone()
+                                .or(flight_md)
+                                .unwrap_or(db_markdown);
+                            let mut local_doc = BlockDoc::parse(&local_markdown);
+                            let outcome = apply_remote_ops(&mut local_doc, &mut baseline, &ops);
+                            note_base_blocks.insert(note_uid.to_string(), baseline.clone());
+                            if !updated_at.is_empty() {
+                                note_server_updated.insert(note_uid.to_string(), updated_at.to_string());
+                            }
+                            note_base_markdown.insert(
+                                note_uid.to_string(),
+                                render_baseline_blocks(&baseline, local_markdown.ends_with('\n')),
+                            );
+                            if outcome.need_resync {
+                                let _ = ws_send_json(
+                                    rt,
+                                    &mut stream,
+                                    &serde_json::json!({
+                                        "type": "note-blocks-get",
+                                        "note_uid": note_uid,
+                                    }),
+                                );
+                            }
+                            if outcome.conflicts > 0 {
+                                emit_vault_conflict(app, note_uid, outcome.conflicts);
+                            }
+                            let mut wrote_local = false;
+                            if outcome.local_changed {
+                                let merged = local_doc.render();
+                                wrote_local = apply_remote_block_markdown(
+                                    app, db_path, note_uid, &merged, updated_at, version,
+                                );
+                                let local_blocks = local_doc.texts();
+                                if !diff_blocks(&baseline, &local_blocks).is_empty() {
+                                    let mut runtime = lock_live();
+                                    if runtime.worker.is_some()
+                                        && runtime.connected
+                                        && runtime.pending_note.is_none()
+                                    {
+                                        runtime.pending_note = Some((note_uid.to_string(), merged));
+                                        live_wake().notify_one();
+                                    }
+                                }
+                            }
+                            let has_pending = pending_note_for(note_uid).is_some()
+                                || in_flight_note.as_ref().is_some_and(|(u, _)| u == note_uid);
+                            if !outcome.need_resync && !has_pending {
+                                if wrote_local {
+                                    if let Ok(snapshot) =
+                                        open_conn(db_path).and_then(|conn| export_snapshot_core(&conn, 0))
+                                    {
+                                        let fp = snapshot_fingerprint(&snapshot);
+                                        save_record_after_sync(
+                                            db_path, &identity, email.clone(), &user_id, version, &fp,
+                                            "remote",
+                                        );
+                                        known_fp = Some(fp);
+                                    }
+                                }
+                                record_live_version(version);
+                            }
+                        }
+                    }
+                    "note-blocks-state" => {
+                        let note_uid = message.get("note_uid").and_then(|v| v.as_str()).unwrap_or("");
+                        let updated_at = message.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                        let version = message.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if !note_uid.is_empty() {
+                            maps_ready = true;
+                            let server_blocks: Vec<String> = message
+                                .get("blocks")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|entry| {
+                                            entry.get("content").and_then(|c| c.as_str()).map(str::to_string)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let old_baseline = note_base_blocks.get(note_uid).cloned();
+                            let pending = pending_note_for(note_uid);
+                            let flight_md = match &in_flight_note {
+                                Some((uid, m)) if uid == note_uid => Some(m.clone()),
+                                _ => None,
+                            };
+                            let db_markdown = local_note_markdown(db_path, note_uid).unwrap_or_default();
+                            let local_markdown = pending.clone().or(flight_md).unwrap_or(db_markdown);
+                            let mut local_doc = BlockDoc::parse(&local_markdown);
+                            let mut local_changed = false;
+                            let mut conflicts = 0usize;
+                            if let Some(mut working) = old_baseline {
+                                let ops = diff_blocks(&working, &server_blocks);
+                                let outcome = apply_remote_ops(&mut local_doc, &mut working, &ops);
+                                conflicts = outcome.conflicts;
+                                local_changed = outcome.local_changed;
+                            }
+                            note_base_blocks.insert(note_uid.to_string(), server_blocks.clone());
+                            if !updated_at.is_empty() {
+                                note_server_updated.insert(note_uid.to_string(), updated_at.to_string());
+                            }
+                            note_base_markdown.insert(
+                                note_uid.to_string(),
+                                render_baseline_blocks(&server_blocks, local_markdown.ends_with('\n')),
+                            );
+                            if conflicts > 0 {
+                                emit_vault_conflict(app, note_uid, conflicts);
+                            }
+                            let mut latest_after = local_markdown;
+                            let mut wrote_local = false;
+                            if local_changed {
+                                latest_after = local_doc.render();
+                                wrote_local = apply_remote_block_markdown(
+                                    app, db_path, note_uid, &latest_after, updated_at, version,
+                                );
+                            }
+                            let local_blocks = BlockDoc::parse(&latest_after).texts();
+                            if !diff_blocks(&server_blocks, &local_blocks).is_empty() {
+                                let mut runtime = lock_live();
+                                if runtime.worker.is_some()
+                                    && runtime.connected
+                                    && runtime.pending_note.is_none()
+                                {
+                                    runtime.pending_note = Some((note_uid.to_string(), latest_after));
+                                    live_wake().notify_one();
+                                }
+                            } else if in_flight_note.as_ref().is_none_or(|(u, _)| u != note_uid) {
+                                clear_pending_note_for(note_uid);
+                            }
+                            if wrote_local {
+                                if let Ok(snapshot) =
+                                    open_conn(db_path).and_then(|conn| export_snapshot_core(&conn, 0))
+                                {
+                                    let fp = snapshot_fingerprint(&snapshot);
+                                    save_record_after_sync(
+                                        db_path, &identity, email.clone(), &user_id, version, &fp, "remote",
+                                    );
+                                    known_fp = Some(fp);
+                                }
+                            }
+                            record_live_version(version);
+                        }
+                    }
                     "pong" => {}
                     "error" => {
                         let code = message.get("code").and_then(|v| v.as_str()).unwrap_or("");
@@ -3812,6 +4174,65 @@ fn live_session(
             let retry_allowed = note_error_retry_after.map_or(true, |after| Instant::now() >= after);
             if let Some((uid, markdown)) = if retry_allowed { take_pending_note() } else { None } {
                 let base = note_server_updated.get(&uid).cloned();
+                // Block-level path: diff the server baseline blocks against the
+                // local body and send only changed blocks/cells.
+                if server_supports_block_sync {
+                    if let Some(base_blocks) = note_base_blocks.get(&uid).cloned() {
+                        let local_blocks = BlockDoc::parse(&markdown).texts();
+                        let ops = diff_blocks(&base_blocks, &local_blocks);
+                        if !ops.is_empty() {
+                            let payload = serde_json::json!({
+                                "type": "note-text",
+                                "note_uid": uid,
+                                "ops": ops,
+                            });
+                            if ws_send_json(rt, &mut stream, &payload) {
+                                in_flight_note = Some((uid, markdown));
+                                in_flight_base = base;
+                                in_flight_sent_at = Some(Instant::now());
+                                in_flight_ops = Some(ops);
+                                continue;
+                            }
+                            {
+                                let mut runtime = lock_live();
+                                if runtime.pending_note.is_none() {
+                                    runtime.pending_note = Some((uid, markdown));
+                                }
+                            }
+                            if let Some(flight) = in_flight_note.take() {
+                                restore_in_flight_note(Some(flight));
+                            }
+                            ws_close(rt, stream);
+                            return true;
+                        }
+                        let base_markdown = note_base_markdown.get(&uid).cloned();
+                        if markdown == base_markdown.unwrap_or_default() {
+                            // Edit was undone back to the server body.
+                            continue;
+                        }
+                        // Gaps-only difference: send the full body against the
+                        // current base revision.
+                        let payload = note_text_payload(&uid, &markdown, base.as_deref(), None);
+                        if ws_send_json(rt, &mut stream, &payload) {
+                            in_flight_note = Some((uid, markdown));
+                            in_flight_base = base;
+                            in_flight_sent_at = Some(Instant::now());
+                            in_flight_ops = None;
+                            continue;
+                        }
+                        {
+                            let mut runtime = lock_live();
+                            if runtime.pending_note.is_none() {
+                                runtime.pending_note = Some((uid, markdown));
+                            }
+                        }
+                        if let Some(flight) = in_flight_note.take() {
+                            restore_in_flight_note(Some(flight));
+                        }
+                        ws_close(rt, stream);
+                        return true;
+                    }
+                }
                 let force_full = force_full_note.as_deref() == Some(uid.as_str());
                 let base_markdown = if force_full || !server_supports_patch {
                     None
@@ -3827,6 +4248,7 @@ fn live_session(
                     in_flight_note = Some((uid, markdown));
                     in_flight_base = base;
                     in_flight_sent_at = Some(Instant::now());
+                    in_flight_ops = None;
                 } else {
                     // Put the edit back (unless an even newer one arrived
                     // meanwhile) and reconnect; the next connection resends.

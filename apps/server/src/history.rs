@@ -574,11 +574,14 @@ pub async fn rollback_note(
     // originating socket": every connection, including the caller's, receives
     // the restored body. The projected `note-<id>` document notifies
     // `/api/web/sync` (share pages) through `doc_events`.
+    let old_blocks = znotes_sync::block_sync::BlockDoc::parse(&old_markdown).texts();
+    let new_blocks = znotes_sync::block_sync::BlockDoc::parse(&markdown).texts();
     let _ = state.note_events.send(NoteTextEvent {
         user_id: user_id.to_string(),
         note_uid: note_uid.clone(),
         patch: znotes_sync::text_patch::diff_text_patch(&old_markdown, &markdown),
         base_updated_at: old_updated_at,
+        block_ops: Some(znotes_sync::block_sync::diff_blocks(&old_blocks, &new_blocks)),
         markdown: markdown.clone(),
         updated_at: updated_at.clone(),
         version: version_no,

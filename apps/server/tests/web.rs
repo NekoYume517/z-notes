@@ -1251,3 +1251,165 @@ async fn share_socket_compact_patch_updates_conflict_resync_and_legacy() {
     assert_eq!(carol_push["type"], "update", "{carol_push}");
     assert_eq!(carol_push["text"], "再次全量");
 }
+
+/// Share-page `/api/web/sync` block ops: concurrent edits on different blocks
+/// and different table cells both apply; same-block conflicts report the
+/// current block instead of rolling the document back; block resync and
+/// legacy full-text clients keep working.
+#[tokio::test]
+async fn share_socket_block_ops_merge_cells_and_legacy() {
+    use znotes_sync::block_sync::{BlockDoc, BlockOpResult, cell_hash};
+    use znotes_sync::text_patch::text_fingerprint;
+
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+    let base = "甲段\n\n乙段\n\n| C1 | C2 |\n| --- | --- |\n| 1 | 2 |";
+    rpc_ok(
+        &app,
+        &account,
+        "create_note",
+        json!({ "dbPath": "vault", "parentId": null, "title": "块共享", "content": base }),
+    )
+    .await;
+    let base_blocks = BlockDoc::parse(base).texts();
+    let hash = |i: usize| text_fingerprint(&base_blocks[i]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+    let url = format!("ws://{addr}/api/web/sync?doc=note-1&token={}", account.access);
+    let (mut alice, _) = tokio_tungstenite::connect_async(url.clone()).await.unwrap();
+    let alice_snapshot = next_non_ping(&mut alice).await;
+    assert_eq!(alice_snapshot["type"], "snapshot");
+    assert_eq!(alice_snapshot["blockSync"], true);
+    let (mut bob, _) = tokio_tungstenite::connect_async(url.clone()).await.unwrap();
+    let _ = next_non_ping(&mut bob).await;
+    let (mut carol, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let _ = next_non_ping(&mut carol).await;
+    for socket in [&mut alice, &mut bob] {
+        socket
+            .send(ClientMessage::Text(
+                json!({ "type": "hello", "patch": true, "blockSync": true }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(ClientMessage::Text(json!({ "type": "ping" }).to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(next_non_ping(socket).await["type"], "pong");
+    }
+
+    // Alice edits the first block; Bob edits the third block (from the same
+    // original base) and a table cell — all apply.
+    alice
+        .send(ClientMessage::Text(
+            json!({
+                "type": "update", "req": 1,
+                "ops": [{ "op": "update", "base_hash": hash(0), "content": "甲段改", "hint": 0 }],
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let a_ack = next_non_ping(&mut alice).await;
+    assert_eq!(a_ack["type"], "ack", "{a_ack}");
+    assert_eq!(a_ack["req"], 1);
+    assert_eq!(a_ack["results"][0]["status"], "ok");
+    assert_eq!(a_ack["blocks"][0], text_fingerprint("甲段改"));
+    // Bob receives Alice's op broadcast.
+    let b_push_a = next_non_ping(&mut bob).await;
+    assert_eq!(b_push_a["type"], "update", "{b_push_a}");
+    assert_eq!(b_push_a["ops"][0]["content"], "甲段改");
+    assert!(b_push_a.get("text").is_none(), "{b_push_a}");
+    // Carol (legacy) receives a full-text update.
+    let c_push_a = next_non_ping(&mut carol).await;
+    assert_eq!(c_push_a["type"], "update", "{c_push_a}");
+    assert!(c_push_a["text"].as_str().unwrap().contains("甲段改"));
+
+    bob.send(ClientMessage::Text(
+        json!({
+            "type": "update", "req": 2,
+            "ops": [
+                { "op": "update_cell", "base_hash": hash(2), "row": 1, "col": 0,
+                  "base_cell_hash": cell_hash("1"), "content": "1x", "hint": 2 },
+                { "op": "update_cell", "base_hash": hash(2), "row": 1, "col": 1,
+                  "base_cell_hash": cell_hash("2"), "content": "2y", "hint": 2 },
+            ],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let b_ack = next_non_ping(&mut bob).await;
+    assert_eq!(b_ack["type"], "ack", "{b_ack}");
+    assert_eq!(b_ack["results"][0]["status"], "ok", "{b_ack}");
+    assert_eq!(b_ack["results"][1]["status"], "ok", "{b_ack}");
+    let _ = next_non_ping(&mut alice).await; // broadcast to alice
+    let _ = next_non_ping(&mut carol).await; // legacy broadcast
+
+    // Second table edit from Alice against the ORIGINAL table block hash and
+    // cell hash still applies because only the other cell changed.
+    alice
+        .send(ClientMessage::Text(
+            json!({
+                "type": "update", "req": 3,
+                "ops": [{ "op": "update_cell", "base_hash": hash(2), "row": 0, "col": 0,
+                           "base_cell_hash": cell_hash("C1"), "content": "C1改", "hint": 2 }],
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let a_ack2 = next_non_ping(&mut alice).await;
+    assert_eq!(a_ack2["results"][0]["status"], "ok", "{a_ack2}");
+    let _ = next_non_ping(&mut bob).await;
+    let _ = next_non_ping(&mut carol).await;
+    let doc_text = state.doc_text_as(Some(&account.user_id), "note-1").unwrap();
+    assert!(doc_text.contains("甲段改") && doc_text.contains("| C1改 | C2 |") && doc_text.contains("| 1x | 2y |"), "{doc_text}");
+
+    // Same-block conflict: Bob edits the first block from the stale base.
+    bob.send(ClientMessage::Text(
+        json!({
+            "type": "update", "req": 4,
+            "ops": [{ "op": "update", "base_hash": hash(0), "content": "甲段Bob", "hint": 0 }],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let b_conflict = next_non_ping(&mut bob).await;
+    assert_eq!(b_conflict["type"], "ack", "{b_conflict}");
+    let result: BlockOpResult = serde_json::from_value(b_conflict["results"][0].clone()).unwrap();
+    match result {
+        BlockOpResult::Conflict { index, content, hash: current_hash, .. } => {
+            assert_eq!(index, 0);
+            assert_eq!(content, "甲段改");
+            assert_eq!(current_hash, text_fingerprint("甲段改"));
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    assert!(state.doc_text_as(Some(&account.user_id), "note-1").unwrap().contains("甲段改"));
+
+    // Block-state resync.
+    bob.send(ClientMessage::Text(json!({ "type": "blocks-resync" }).to_string().into()))
+        .await
+        .unwrap();
+    let blocks_state = next_non_ping(&mut bob).await;
+    assert_eq!(blocks_state["type"], "blocks-state", "{blocks_state}");
+    let contents: Vec<String> = blocks_state["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["content"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(contents[0], "甲段改");
+    assert!(contents[2].contains("| C1改 | C2 |") && contents[2].contains("| 1x | 2y |"));
+}

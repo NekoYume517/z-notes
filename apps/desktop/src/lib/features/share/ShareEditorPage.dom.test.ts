@@ -483,7 +483,7 @@ describe('ShareEditorPage text sync patches', () => {
 
   it('announces patch support and sends a compact patch after the debounce', async () => {
     const socket = await openShare();
-    expect(socket.frames()[0]).toEqual({ type: 'hello', patch: true });
+    expect(socket.frames()[0]).toEqual({ type: 'hello', patch: true, blockSync: true });
     editorProbe.localChange!('# 共享笔记\n\n正文改了');
     await waitSend();
     const updates = socket.frames().filter((frame) => frame.type === 'update');
@@ -647,7 +647,7 @@ describe('ShareEditorPage text sync patches', () => {
       permission: 'read',
       can_write: false,
     });
-    expect(socket.frames()[0]).toEqual({ type: 'hello', patch: true });
+    expect(socket.frames()[0]).toEqual({ type: 'hello', patch: true, blockSync: true });
     const remote = '# 共享笔记\n\n只读端看到的新正文';
     socket.serverSend({
       type: 'update',
@@ -676,5 +676,157 @@ describe('ShareEditorPage text sync patches', () => {
     });
     await waitFrame();
     expect(editorProbe.applied.at(-1)).toBe(serverText);
+  });
+});
+
+describe('ShareEditorPage block-level sync', () => {
+  const waitSend = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 380));
+    await flush();
+  };
+  const waitFrame = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+  };
+
+  async function openBlockShare(text: string, extra: Record<string, unknown> = {}) {
+    mountPage({ ...baseShare, text, ...extra });
+    await flush();
+    const socket = FakeSocket.instances[0];
+    socket.serverOpen();
+    await flush();
+    socket.serverSend({
+      type: 'snapshot',
+      doc_id: 'note-7',
+      text,
+      rev: textFingerprint(text),
+      blockSync: true,
+      permission: 'write',
+    });
+    await flush();
+    return socket;
+  }
+
+  it('sends block ops and keeps local typing when a remote block op arrives', async () => {
+    const text = '第一段\n\n第二段\n\n第三段';
+    const socket = await openBlockShare(text);
+    const h = (value: string) => textFingerprint(value);
+
+    editorProbe.localChange!('第一段本地\n\n第二段\n\n第三段');
+    await waitSend();
+    const first = socket.frames().filter((frame) => frame.type === 'update')[0];
+    expect(first).toMatchObject({
+      type: 'update',
+      ops: [{ op: 'update', base_hash: h('第一段'), content: '第一段本地', hint: 0 }],
+    });
+    expect(first.text).toBeUndefined();
+    expect(first.patch).toBeUndefined();
+    expect(typeof first.req).toBe('number');
+
+    // Typed again (debounce pending) while a remote block op arrives.
+    editorProbe.localChange!('第一段本地\n\n第二段本地\n\n第三段');
+    const remoteMerged = '第一段本地\n\n第二段\n\n第三段远端';
+    socket.serverSend({
+      type: 'update',
+      doc_id: 'note-7',
+      ops: [{ op: 'update', base_hash: h('第三段'), content: '第三段远端', hint: 2 }],
+      rev: h(remoteMerged),
+    });
+    await waitFrame();
+    expect(editorProbe.applied.at(-1)).toBe('第一段本地\n\n第二段本地\n\n第三段远端');
+
+    socket.serverSend({
+      type: 'ack',
+      doc_id: 'note-7',
+      req: first.req,
+      rev: h(remoteMerged),
+      results: [{ status: 'ok', index: 0, hash: h('第一段本地') }],
+      blocks: [h('第一段本地'), h('第二段'), h('第三段远端')],
+    });
+    await waitFrame();
+    await waitFrame();
+    const updates = socket.frames().filter((frame) => frame.type === 'update');
+    const last = updates.at(-1);
+    expect(last).toMatchObject({
+      ops: [{ op: 'update', base_hash: h('第二段'), content: '第二段本地', hint: 1 }],
+    });
+  });
+
+  it('merges a same-block conflict line-by-line and resends the merged block', async () => {
+    const text = '行一\n行二\n行三';
+    const socket = await openBlockShare(text);
+    const h = (value: string) => textFingerprint(value);
+    editorProbe.localChange!('行一本地\n行二\n行三');
+    await waitSend();
+    const first = socket.frames().filter((frame) => frame.type === 'update')[0];
+    const remote = '行一\n行二\n行三远端';
+    socket.serverSend({
+      type: 'ack',
+      doc_id: 'note-7',
+      req: first.req,
+      rev: h(remote),
+      results: [{ status: 'conflict', index: 0, hash: h(remote), content: remote }],
+      blocks: [h(remote)],
+    });
+    await waitFrame();
+    await waitFrame();
+    const merged = '行一本地\n行二\n行三远端';
+    expect(editorProbe.applied.at(-1)).toBe(merged);
+    const followup = socket.frames().filter((frame) => frame.type === 'update').at(-1);
+    expect(followup).toMatchObject({
+      ops: [{ op: 'update', base_hash: h(remote), content: merged, hint: 0 }],
+    });
+  });
+
+  it('keeps local content and warns on an unresolvable same-line conflict', async () => {
+    const text = '同一行';
+    const socket = await openBlockShare(text);
+    const h = (value: string) => textFingerprint(value);
+    editorProbe.localChange!('本地改');
+    await waitSend();
+    const first = socket.frames().filter((frame) => frame.type === 'update')[0];
+    socket.serverSend({
+      type: 'ack',
+      doc_id: 'note-7',
+      req: first.req,
+      rev: h('远端改'),
+      results: [{ status: 'conflict', index: 0, hash: h('远端改'), content: '远端改' }],
+      blocks: [h('远端改')],
+    });
+    await waitFrame();
+    await waitFrame();
+    // Never rolls the editor back to the remote text.
+    expect(editorProbe.applied).not.toContain('远端改');
+    expect(document.body.textContent).toContain('同一段落发生并发修改');
+    // The local content is re-sent on top of the server's current hash.
+    const followup = socket.frames().filter((frame) => frame.type === 'update').at(-1);
+    expect(followup).toMatchObject({
+      ops: [{ op: 'update', base_hash: h('远端改'), content: '本地改', hint: 0 }],
+    });
+  });
+
+  it('merges table cell edits on different cells of the same table', async () => {
+    const table = '| A | B |\n| --- | --- |\n| 1 | 2 |';
+    const socket = await openBlockShare(table);
+    const h = (value: string) => textFingerprint(value);
+    editorProbe.localChange!('| A | B2 |\n| --- | --- |\n| 1 | 2 |');
+    await waitSend();
+    socket.serverSend({
+      type: 'update',
+      doc_id: 'note-7',
+      ops: [{
+        op: 'update_cell',
+        base_hash: h(table),
+        row: 1,
+        col: 0,
+        base_cell_hash: h('1'),
+        content: '1x',
+        hint: 0,
+      }],
+      rev: h('| A2 | B |\n| --- | --- |\n| 1 | 2 |'),
+    });
+    await waitFrame();
+    expect(editorProbe.applied.at(-1)).toContain('| A | B2 |');
+    expect(editorProbe.applied.at(-1)).toContain('| 1x | 2 |');
   });
 });

@@ -203,6 +203,9 @@ pub struct NoteTextEvent {
     /// Server revision of the body the patch applies to (the previous
     /// `updated_at`).
     pub base_updated_at: String,
+    /// Normalized block ops for block-sync connections (only set when the
+    /// edit arrived as block ops or was converted from a rollback).
+    pub block_ops: Option<Vec<znotes_sync::block_sync::BlockOp>>,
     pub updated_at: String,
     pub version: i64,
     /// Socket that produced the edit; never receives its own echo.
