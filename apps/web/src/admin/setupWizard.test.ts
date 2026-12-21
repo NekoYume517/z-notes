@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import SetupWizard from './SetupWizard';
 import type { SetupApi, SetupCompleteInput } from '../lib/adminApi';
 import type { Session } from '../lib/auth';
@@ -209,5 +211,12 @@ describe('first-deployment setup wizard', () => {
       expect(document.body.textContent).toContain('初始化已完成，但自动登录失败：bad password'),
     );
     expect(onComplete).not.toHaveBeenCalled();
+  });
+  it('loads shared admin component styles before the wizard stylesheet', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/admin/SetupWizard.tsx'), 'utf8');
+    const adminIndex = source.indexOf("import './admin.css';");
+    const wizardIndex = source.indexOf("import './setup-wizard.css';");
+    expect(adminIndex).toBeGreaterThanOrEqual(0);
+    expect(wizardIndex).toBeGreaterThan(adminIndex);
   });
 });

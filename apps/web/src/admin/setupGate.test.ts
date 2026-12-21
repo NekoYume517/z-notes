@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import SetupGate from './SetupGate';
 import type { SetupApi } from '../lib/adminApi';
 import type { Session } from '../lib/auth';
@@ -133,5 +135,12 @@ describe('first-deployment setup gate', () => {
       expect(document.querySelector('[data-testid="workspace"]')).not.toBeNull(),
     );
     expect(status).toHaveBeenCalledTimes(2);
+  });
+  it('loads shared admin component styles for the gate buttons and spinner', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/admin/SetupGate.tsx'), 'utf8');
+    const adminIndex = source.indexOf("import './admin.css';");
+    const gateIndex = source.indexOf("import './setup-gate.css';");
+    expect(adminIndex).toBeGreaterThanOrEqual(0);
+    expect(gateIndex).toBeGreaterThan(adminIndex);
   });
 });

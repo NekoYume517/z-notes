@@ -19,6 +19,7 @@ import {
 import { REGISTRATION_MODE_LABELS } from './format';
 import { Button, Field, Segmented, TextInput, ThemeToggle, BrandMark } from './components';
 import { Icon, type AdminIconName } from './icons';
+import './admin.css';
 import './setup-wizard.css';
 
 export interface SetupWizardProps {

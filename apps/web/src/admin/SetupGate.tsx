@@ -13,6 +13,7 @@ import {
 } from '../lib/adminApi';
 import type { Session } from '../lib/auth';
 import { BrandMark, Button, Spinner } from './components';
+import './admin.css';
 import './setup-gate.css';
 
 const SetupWizard = lazy(() => import('./SetupWizard'));
