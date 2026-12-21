@@ -70,6 +70,7 @@ import {
   initialSaveState,
   isSavePending,
   pendingRecoveryDrafts,
+  saveStateUiKey,
   type Autosave,
   type AutosaveBackend,
   type SaveState,
@@ -261,6 +262,26 @@ function createWorkspace(shellId: string, publish: () => void) {
   const NOTE_TEXT_SEND_DEBOUNCE_MS = 10;
   let noteTextTimer: ReturnType<typeof setTimeout> | undefined;
   let noteTextQueued: { uid: string; markdown: string | (() => string) } | null = null;
+  // Typing no longer publishes the whole shell per keystroke. The outline and
+  // word-count panels are the only render values derived from `currentDoc`, so
+  // when the detail panel is open they refresh on a short trailing throttle
+  // instead of on every character; hidden details cost zero renders.
+  const DOC_DERIVED_PUBLISH_MS = 120;
+  let docDerivedTimer: ReturnType<typeof setTimeout> | undefined;
+  function scheduleDocDerivedPublish(): void {
+    if (detailCollapsed) return;
+    if (docDerivedTimer !== undefined) return;
+    docDerivedTimer = setTimeout(() => {
+      docDerivedTimer = undefined;
+      publish();
+    }, DOC_DERIVED_PUBLISH_MS);
+  }
+  function cancelDocDerivedPublish(): void {
+    if (docDerivedTimer !== undefined) {
+      clearTimeout(docDerivedTimer);
+      docDerivedTimer = undefined;
+    }
+  }
   let closeDialog: { reason: 'conflict' | 'error'; resolve: (choice: CloseChoice) => void } | null = null;
   let lastSaveFailureKind: SaveFailureKind | null = null;
   let abandonDialog = false;
@@ -669,8 +690,13 @@ function createWorkspace(shellId: string, publish: () => void) {
 
   function handleSaveState(next: SaveState): void {
     const wasSaved = saveState.status === 'saved';
+    const previousUiKey = saveStateUiKey(saveState);
     saveState = next;
-    publish();
+    // `change()` dispatches on every keystroke and only bumps `revision`; the
+    // save chip/banner read status + pending + error. Publishing the whole
+    // shell for each of those edits made every key stroke render AppShell
+    // twice (edit + autosave) without changing a single pixel.
+    if (saveStateUiKey(next) !== previousUiKey) publish();
     if (next.status === 'saved' && !wasSaved) {
       // Keep the list summary (updated-at ordering) in step with the save;
       // `mtime` is the note's `updated_at` stamp.
@@ -1207,9 +1233,18 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   function handleEditorChange(doc: PMNode): void {
-    const same = currentDoc?.eq(doc) ?? false;
+    // `onchange` only fires for local transactions that changed the document,
+    // and a changed ProseMirror document is always a new immutable node. A
+    // reference check replaces the O(document) structural equality scan that
+    // used to run on every keystroke.
+    const same = currentDoc === doc;
+    const wasEmpty = currentDoc === null;
     currentDoc = doc;
-    publish();
+    // Do not publish the whole shell per keystroke: the only render values
+    // derived from `currentDoc` are the outline/word-count panels (and the
+    // "a note is open" switch, which only changes on the first document).
+    if (wasEmpty && !same) publish();
+    else if (!same) scheduleDocDerivedPublish();
     if (!same) autosave?.change();
     if (!same && notes.activeNote) scheduleTempSharePush(notes.activeNote.node.id);
     if (!same && wholeVaultSyncReady && notes.activeNote && largeDocLevel !== 'huge' && editorHost) {
@@ -1252,7 +1287,9 @@ function createWorkspace(shellId: string, publish: () => void) {
    * successful write (or the load baseline).
    */
   function handleSourceDraftChange(doc: PMNode): void {
-    if (!currentDoc?.eq(doc)) currentDoc = doc;
+    // A fresh parse always yields a new immutable node; comparing by identity
+    // avoids an O(document) structural equality scan on every source edit.
+    if (currentDoc !== doc) currentDoc = doc;
     const draft = sourceModeRef?.currentMarkdown?.();
     if (typeof draft !== 'string') return;
     if (wholeVaultSyncReady && notes.activeNote && largeDocLevel !== 'huge') {
@@ -2199,6 +2236,12 @@ function createWorkspace(shellId: string, publish: () => void) {
       if (changed) {
         webAttachmentAccess = next;
         publish();
+        // The browser loads attachments with the session access token in the
+        // URL query. Once the token rotates (or the access info arrives for
+        // the first time), previously failed images/players keep the old URL
+        // until their node view re-resolves it. Let the shell commit first,
+        // then ask media node views to retry against the fresh resolver.
+        setTimeout(() => editorRef?.refreshAttachments?.(), 0);
       }
     })().finally(() => {
       if (webAttachmentRefresh === task) webAttachmentRefresh = null;
@@ -2652,7 +2695,6 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (showedNoteId === noteId && currentDoc && !sourceView && largeDocLevel !== 'huge') {
       if (foldMarkdownIntoEditor(markdown)) {
         autosave?.change();
-        publish();
         return;
       }
     }
@@ -2753,13 +2795,19 @@ function createWorkspace(shellId: string, publish: () => void) {
       return false;
     }
     try {
+      const previousDoc = currentDoc;
       const doc = editorHost.markdownToEditorDoc(markdown).doc;
       currentDoc = doc;
       // The folded-in document was parsed from this exact body (N73).
       openedDoc = doc;
       openedMarkdown = markdown;
       hugePlaceholderDoc = false;
-      publish();
+      // A remote fold should not re-render the whole shell (that re-renders
+      // the editor, explorer and settings on every collaborator keystroke).
+      // Only the doc-derived detail panels need a refresh; the editor updates
+      // its own ProseMirror state through `applyRemoteDocument` below.
+      if (previousDoc === null) publish();
+      else scheduleDocDerivedPublish();
       liveEditor.applyRemoteDocument(doc);
       return true;
     } catch {
@@ -3552,6 +3600,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       unlistenVaultLive?.();
       unlistenVaultLive = null;
       clearNoteTextSend();
+      cancelDocDerivedPublish();
       if (tempSharePushTimer !== undefined) {
         clearTimeout(tempSharePushTimer);
         tempSharePushTimer = undefined;

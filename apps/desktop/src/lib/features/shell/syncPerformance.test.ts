@@ -111,3 +111,61 @@ describe('multi-device sync and presence performance contracts', () => {
     expect(SHELL).toContain('function explorerOnSelectNote(id: number): void');
   });
 });
+
+describe('local typing and remote fold render budget', () => {
+  it('does not publish the whole shell for every keystroke', () => {
+    const change = SHELL.split('function handleEditorChange')[1].split(
+      'function handleSourceDocChange',
+    )[0];
+    // `onchange` only fires for changed documents, so identity replaces the
+    // O(document) equality scan and typing publishes only doc-derived panels.
+    expect(change).toContain('const same = currentDoc === doc;');
+    expect(change).not.toContain('.eq(doc)');
+    expect(change).not.toContain('currentDoc = doc;\n    publish();');
+    expect(change).toContain('scheduleDocDerivedPublish()');
+    expect(SHELL).toContain('const DOC_DERIVED_PUBLISH_MS = 120;');
+    expect(SHELL).toContain('function scheduleDocDerivedPublish(): void');
+    expect(SHELL).toContain('if (detailCollapsed) return;');
+    expect(SHELL).toContain('cancelDocDerivedPublish();');
+    // Source-mode mirroring avoids the same structural comparison per parse.
+    const source = SHELL.split('function handleSourceDraftChange')[1].split(
+      'function handleSourceModeChange',
+    )[0];
+    expect(source).toContain('if (currentDoc !== doc) currentDoc = doc;');
+    expect(source).not.toContain('.eq(doc)');
+  });
+
+  it('publishes save-state changes only when the visible UI changes', () => {
+    const save = SHELL.split('function handleSaveState')[1].split(
+      'function createAutosaveFor',
+    )[0];
+    expect(save).toContain('const previousUiKey = saveStateUiKey(saveState);');
+    expect(save).toContain('if (saveStateUiKey(next) !== previousUiKey) publish();');
+    expect(save).not.toContain('saveState = next;\n    publish();');
+    // The saved transition side effects must stay intact.
+    expect(save).toContain('notes.patchSavedNote(showedNoteId, next.version)');
+    expect(save).toContain("new CustomEvent('znotes:note-saved'");
+    expect(save).toContain('void vaultSyncApi.pushLocal()');
+  });
+
+  it('folds remote updates without publishing (or double-publishing) the shell', () => {
+    const fold = SHELL.split('function foldMarkdownIntoEditor')[1].split(
+      'let remoteDocBusy',
+    )[0];
+    expect(fold).toContain('const previousDoc = currentDoc;');
+    expect(fold).toContain('if (previousDoc === null) publish();');
+    expect(fold).toContain('else scheduleDocDerivedPublish();');
+    expect(fold).not.toContain('hugePlaceholderDoc = false;\n      publish();');
+    const temp = SHELL.split('async function applyTempShareRemote')[1].split(
+      '/** Create + persist a temporary share',
+    )[0];
+    expect(temp).toContain('if (foldMarkdownIntoEditor(markdown)) {');
+    expect(temp).not.toContain('autosave?.change();\n        publish();');
+  });
+
+  it('keeps the editor asset resolver live so token refreshes reach retries', () => {
+    expect(EDITOR).toContain('let currentResolveAssetUrl = resolveAssetUrl;');
+    expect(EDITOR).toContain('currentResolveAssetUrl = next.resolveAssetUrl;');
+    expect(EDITOR).toContain('currentResolveAssetUrl ? currentResolveAssetUrl(href) : localAssetResolver(href)');
+  });
+});

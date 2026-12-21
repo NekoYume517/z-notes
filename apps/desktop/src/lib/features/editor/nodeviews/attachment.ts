@@ -263,10 +263,14 @@ export function createAttachmentNodeView(
     { rootMargin: '900px 0px' },
   );
 
-  // A synced attachment may have just arrived on disk: re-assign media sources
-  // so PDF/audio/video cards retry loading with the same URL.
+  // A synced attachment may have just arrived on disk, or a browser session
+  // token may have rotated: re-resolve the stored href before re-assigning the
+  // media source so a failed player does not keep retrying a stale token URL.
   const unsubscribeAttachments = onAttachmentsUpdated(() => {
-    if (destroyedNodeView || near === false || !mediaEl || !mediaKind || mediaUrl === null) return;
+    if (destroyedNodeView || near === false || !mediaEl || !mediaKind) return;
+    const nextUrl = resolveAssetSrc(options.resolveAsset, String(current.attrs.href ?? ''));
+    if (nextUrl === null) return;
+    mediaUrl = nextUrl;
     const target = mediaTarget(mediaKind, mediaEl);
     target.removeAttribute('src');
     syncMediaSource();

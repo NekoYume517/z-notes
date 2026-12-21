@@ -267,6 +267,21 @@ export function saveIndicatorFor(state: SaveState): SaveIndicator {
   return { label: '已保存', state: 'saved' };
 }
 
+/**
+ * Identity of the parts of [`SaveState`] the editor chrome actually renders.
+ *
+ * `change()` bumps `revision` on every keystroke while the chip keeps reading
+ * "待保存"; comparing this key lets the shell skip a whole-tree React publish
+ * when nothing visible changed. The failure message is part of the signature
+ * because the error banner prints it.
+ */
+export function saveStateUiKey(state: SaveState): string {
+  const indicator = saveIndicatorFor(state);
+  return `${indicator.state}|${indicator.label}|${
+    state.status === 'error' ? (state.error ?? '') : ''
+  }`;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Conflict errors                                                             */
 /* -------------------------------------------------------------------------- */

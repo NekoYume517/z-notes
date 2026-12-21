@@ -92,6 +92,31 @@ describe('attachment card kinds', () => {
     videoView.destroy?.();
   });
 
+  it('re-resolves rotated browser tokens when retrying media sources', () => {
+    let token = 'old';
+    const resolveWithToken = (href: string | null | undefined): string | null =>
+      href ? `https://notes.test/${href}?token=${token}` : null;
+    const pdfView = view(
+      attachment({ href: 'assets/paper.pdf', filename: 'paper.pdf', mime: 'application/pdf', size: 10 }),
+      { resolveAsset: resolveWithToken },
+    );
+    const videoView = view(
+      attachment({ href: 'assets/clip.mp4', filename: 'clip.mp4', mime: 'video/mp4', size: 4096 }),
+      { resolveAsset: resolveWithToken },
+    );
+    const embed = pdfView.dom.querySelector('embed')!;
+    const video = videoView.dom.querySelector('video')!;
+    expect(embed.getAttribute('src')).toContain('token=old');
+
+    token = 'new';
+    emitAttachmentsUpdated();
+
+    expect(embed.getAttribute('src')).toBe('https://notes.test/assets/paper.pdf?token=new');
+    expect(video.getAttribute('src')).toBe('https://notes.test/assets/clip.mp4?token=new');
+    pdfView.destroy?.();
+    videoView.destroy?.();
+  });
+
   it('renders a PDF preview plus an open action', () => {
     const node = attachment({
       href: 'assets/paper.pdf',

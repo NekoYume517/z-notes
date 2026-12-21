@@ -1247,6 +1247,22 @@ describe('AppShell N43 rework contracts', () => {
     );
   });
 
+  it('retries failed browser media after a session token refresh', () => {
+    const refresh = APP_SHELL_SOURCE.split('async function refreshWebAttachmentAccess')[1].split(
+      'function resolveWebAssetUrl',
+    )[0];
+    const changedBranch = refresh.split('if (changed) {')[1]?.split('}\n    })()')[0] ?? '';
+    expect(changedBranch).toContain('webAttachmentAccess = next;');
+    expect(changedBranch).toContain('publish();');
+    expect(changedBranch).toContain('editorRef?.refreshAttachments?.()');
+    expect(changedBranch.indexOf('publish();')).toBeLessThan(
+      changedBranch.indexOf('editorRef?.refreshAttachments?.()'),
+    );
+    // The resolver reads the latest access info on every call.
+    expect(APP_SHELL_SOURCE).toContain('const access = webAttachmentAccess;');
+    expect(APP_SHELL_SOURCE).toContain('createAccountAssetResolver(access.baseUrl, access.token)');
+  });
+
   it('remembers the last open note without auto-opening the editor on launch', () => {
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(noteId)');
     expect(APP_SHELL_SOURCE).toContain('layout.selectNote(null)');

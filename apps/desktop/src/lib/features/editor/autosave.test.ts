@@ -25,6 +25,7 @@ import {
   pendingRecoveryDrafts,
   reduceSaveState,
   saveIndicatorFor,
+  saveStateUiKey,
   saveStatusLabel,
   type AutosaveBackend,
   type AutosaveOptions,
@@ -1162,5 +1163,41 @@ describe('adoptRemoteWhilePending', () => {
     disposed.autosave.adoptRemoteWhilePending('remote body', 'remote-9');
     expect(disposed.autosave.state.version).toBe('v0');
     expect(disposed.autosave.lastSavedContent).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* UI signature (skips redundant shell publishes while typing)                */
+/* -------------------------------------------------------------------------- */
+
+describe('saveStateUiKey', () => {
+  it('stays identical when only the revision counter bumps', () => {
+    const idle = initialSaveState('v1');
+    const pending = reduceSaveState(idle, { type: 'edit', revision: 1 });
+    const pendingAgain = reduceSaveState(pending, { type: 'edit', revision: 2 });
+    expect(isSavePending(pending)).toBe(true);
+    expect(saveStateUiKey(pending)).toBe(saveStateUiKey(pendingAgain));
+    expect(saveStateUiKey(idle)).not.toBe(saveStateUiKey(pending));
+  });
+
+  it('changes for every visible transition and failure message', () => {
+    const idle = initialSaveState('v1');
+    const pending = reduceSaveState(idle, { type: 'edit', revision: 1 });
+    const saving = reduceSaveState(pending, { type: 'save-started', revision: 1 });
+    const saved = reduceSaveState(saving, { type: 'save-succeeded', revision: 1, version: 'v2' });
+    const failed = reduceSaveState(pending, { type: 'save-failed', revision: 1, message: 'disk full' });
+    const failedOther = reduceSaveState(pending, { type: 'save-failed', revision: 1, message: 'denied' });
+    const conflicted = reduceSaveState(pending, {
+      type: 'save-conflicted',
+      revision: 1,
+      expectedVersion: 'v1',
+      remoteVersion: 'v2',
+      localContent: 'x',
+    });
+    // A freshly loaded clean note and a just-saved note both show "已保存".
+    expect(saveStateUiKey(idle)).toBe(saveStateUiKey(saved));
+    const visible = [pending, saving, saved, failed, conflicted].map(saveStateUiKey);
+    expect(new Set(visible).size).toBe(visible.length);
+    expect(saveStateUiKey(failed)).not.toBe(saveStateUiKey(failedOther));
   });
 });

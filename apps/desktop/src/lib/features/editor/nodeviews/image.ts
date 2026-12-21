@@ -267,16 +267,17 @@ export function createImageNodeView(
   });
 
   let destroyedNodeView = false;
-  // A synced attachment may have just arrived on disk: retry images that
-  // previously failed to load. Unrelated updates must not reset the error state.
+  // A synced attachment may have just arrived on disk, or a browser session
+  // token may have rotated: retry images that previously failed to load by
+  // re-resolving the stored href (the old resolved URL may carry a stale
+  // token). Unrelated healthy images are left untouched.
   const unsubscribeAttachments = onAttachmentsUpdated(() => {
-    if (destroyedNodeView || state !== 'error' || src === null) return;
-    fallbackAction?.remove();
-    fallbackAction = null;
-    actionUrl = null;
-    setState('ok');
+    if (destroyedNodeView) return;
+    if (state !== 'error' && state !== 'missing') return;
+    const nextSrc = resolveAssetSrc(options.resolveAsset, String(current.attrs.src ?? ''));
+    if (nextSrc === null) return;
     img.removeAttribute('src');
-    syncImageSrc();
+    render(current);
   });
   const visibility = observeNearViewport(
     dom,

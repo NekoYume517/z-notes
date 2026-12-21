@@ -249,4 +249,47 @@ describe('image error fallback', () => {
     expect(removeSpy).not.toHaveBeenCalled();
     expect(nodeView.dom.getAttribute('data-image-error')).toBe('true');
   });
+
+  it('re-resolves a rotated browser token when retrying a failed image', () => {
+    let token = 'token-old';
+    const resolveWithToken = (href: string | null | undefined): string | null => {
+      const name = String(href ?? '').replace(/^assets\//, '');
+      return name ? `https://notes.test/api/vault/attachments/${name}?token=${token}` : null;
+    };
+    const nodeView = view(image({ src: 'assets/photo.png', alt: 'photo.png' }), {
+      resolveAsset: resolveWithToken,
+    });
+    const img = nodeView.dom.querySelector('img')!;
+    expect(img.getAttribute('src')).toContain('token=token-old');
+    img.dispatchEvent(new Event('error'));
+    expect(nodeView.dom.getAttribute('data-image-error')).toBe('true');
+
+    token = 'token-new';
+    emitAttachmentsUpdated();
+
+    expect(nodeView.dom.getAttribute('data-image-error')).toBeNull();
+    expect(img.getAttribute('src')).toBe(
+      'https://notes.test/api/vault/attachments/photo.png?token=token-new',
+    );
+    nodeView.destroy?.();
+  });
+
+  it('retries a missing image once the resolver becomes available', () => {
+    let ready = false;
+    const resolveWhenReady = (href: string | null | undefined): string | null =>
+      ready && href ? `https://notes.test/${href}?token=t` : null;
+    const nodeView = view(image({ src: 'assets/photo.png', alt: 'photo.png' }), {
+      resolveAsset: resolveWhenReady,
+    });
+    expect(nodeView.dom.getAttribute('data-missing')).toBe('true');
+
+    ready = true;
+    emitAttachmentsUpdated();
+
+    expect(nodeView.dom.getAttribute('data-missing')).toBeNull();
+    expect(nodeView.dom.querySelector('img')!.getAttribute('src')).toBe(
+      'https://notes.test/assets/photo.png?token=t',
+    );
+    nodeView.destroy?.();
+  });
 });

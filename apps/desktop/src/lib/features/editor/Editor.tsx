@@ -1182,11 +1182,15 @@ function createEditorSession(props: Props, invalidate: () => void) {
     request?.resolve(values);
     publish();
   }
-  const assetResolver =
-    resolveAssetUrl ??
-    (dbPath
-      ? createAssetResolver(dbPath, noteDir)
-      : (href: string | null | undefined) => href?.trim() || null);
+  let currentResolveAssetUrl = resolveAssetUrl;
+  const localAssetResolver = dbPath
+    ? createAssetResolver(dbPath, noteDir)
+    : (href: string | null | undefined) => href?.trim() || null;
+  // Read the resolver from the latest props on every call: the browser shell
+  // only supplies it once the attachment server info arrives, and media node
+  // views re-resolve through this function when they retry.
+  const assetResolver = (href: string | null | undefined): string | null =>
+    currentResolveAssetUrl ? currentResolveAssetUrl(href) : localAssetResolver(href);
   function showNotice(next: ImportNotice | null): void {
     if (!next) return;
     showToast(next.message, next.severity === 'error' ? 'error' : 'success');
@@ -3620,6 +3624,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
   }
   function update(next: Props) {
     ({ onchange, onopenlink, openUrl, revealUrl, exportAttachment, onpresence, collab } = next);
+    currentResolveAssetUrl = next.resolveAssetUrl;
     currentNoteTitle = next.noteTitle ?? '';
     resolveWikiEmbedOverride = next.resolveWikiEmbed;
     currentAttachmentSizes = next.attachmentSizes ?? {};
