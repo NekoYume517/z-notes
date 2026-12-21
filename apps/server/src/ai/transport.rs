@@ -28,7 +28,7 @@ fn http_agent_with_timeout(timeout: Duration) -> ureq::Agent {
         .build();
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
-        .timeout_connect(Some(timeout.min(Duration::from_secs(20))))
+        .timeout_connect(Some(timeout.min(Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))))
         .http_status_as_error(false)
         .tls_config(tls)
         .user_agent("Z-Notes-Server/0.1 (AI assistant)")
@@ -36,12 +36,15 @@ fn http_agent_with_timeout(timeout: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
+/// Global timeout for AI model requests (chat completions, summaries, model list).
+pub const AI_REQUEST_TIMEOUT_SECS: u64 = 60;
+
 fn http_agent() -> ureq::Agent {
-    http_agent_with_timeout(Duration::from_secs(180))
+    http_agent_with_timeout(Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
 }
 
 fn models_agent() -> ureq::Agent {
-    http_agent_with_timeout(Duration::from_secs(30))
+    http_agent_with_timeout(Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
 }
 
 fn map_transport_error(error: ureq::Error) -> AiError {
