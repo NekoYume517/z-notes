@@ -6,8 +6,8 @@ import type { AttachmentUsageDto, StorageUsageDto } from '../../ipc/bindings';
 import StorageSettingsSection from './StorageSettingsSection';
 import type { SettingsApi } from './devicesApi';
 
-const CANONICAL_PATH = '\\\\?\\C:\\Users\\zzy\\AppData\\Roaming\\com.znotes.desktop\\vault';
-const DISPLAY_PATH = 'C:\\Users\\zzy\\AppData\\Roaming\\com.znotes.desktop\\vault';
+const CANONICAL_PATH = '\\\\?\\C:\\Users\\alice\\AppData\\Roaming\\com.znotes.desktop\\vault';
+const DISPLAY_PATH = 'C:\\Users\\alice\\AppData\\Roaming\\com.znotes.desktop\\vault';
 
 function sampleUsage(overrides: Partial<StorageUsageDto> = {}): StorageUsageDto {
   return {
@@ -112,7 +112,7 @@ function mount(api: SettingsApi, props: { vaultPath?: string; dbPath?: string | 
       createElement(StorageSettingsSection, {
         api,
         vaultPath: props.vaultPath === undefined ? CANONICAL_PATH : props.vaultPath,
-        dbPath: props.dbPath === undefined ? 'C:\\Users\\zzy\\vault\\.znotes\\index.db' : props.dbPath,
+        dbPath: props.dbPath === undefined ? 'C:\\Users\\alice\\vault\\.znotes\\index.db' : props.dbPath,
       }),
     ),
   );
@@ -145,7 +145,7 @@ describe('StorageSettingsSection', () => {
     await waitFor(() => {
       expect(target.querySelector('[data-testid="storage-summary"]')).not.toBeNull();
     });
-    expect(api.storageUsage).toHaveBeenCalledWith('C:\\Users\\zzy\\vault\\.znotes\\index.db');
+    expect(api.storageUsage).toHaveBeenCalledWith('C:\\Users\\alice\\vault\\.znotes\\index.db');
 
     const path = target.querySelector('[data-testid="storage-path"]');
     expect(path?.textContent).toBe(DISPLAY_PATH);
@@ -246,7 +246,7 @@ describe('StorageSettingsSection', () => {
     await waitFor(() => {
       expect(target.querySelector('[data-testid="storage-summary"]')).not.toBeNull();
     });
-    expect(api.attachmentUsage).toHaveBeenCalledWith('C:\\Users\\zzy\\vault\\.znotes\\index.db');
+    expect(api.attachmentUsage).toHaveBeenCalledWith('C:\\Users\\alice\\vault\\.znotes\\index.db');
     expect(target.querySelector('[data-testid="storage-summary-total"]')?.textContent).toContain('2.0 KB');
     expect(target.querySelector('[data-testid="storage-summary-attachments"]')?.textContent).toContain('2');
     expect(target.querySelector('[data-testid="storage-folder-empty"]')).not.toBeNull();

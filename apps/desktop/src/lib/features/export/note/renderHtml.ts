@@ -43,6 +43,7 @@ export function escapeHtml(value: unknown): string {
 /** Page-level styles used only by the standalone HTML file. */
 export const EXPORT_PAGE_CSS = `
 * { box-sizing: border-box; }
+html { color-scheme: light; }
 html, body { margin: 0; padding: 0; }
 body {
   background: #f3f4f6;
@@ -52,7 +53,7 @@ body {
 }
 @page { size: A4; margin: 16mm; }
 @media print {
-  body { background: #ffffff; }
+  body { background: #ffffff; color: #1f2328; }
   .znote-export {
     max-width: none;
     margin: 0;
@@ -66,6 +67,8 @@ body {
 /** Scoped `.znote-export` styles shared by HTML export and PDF capture. */
 export const EXPORT_BASE_CSS = `
 .znote-export {
+  color-scheme: light;
+  color: #1f2328;
   max-width: 860px;
   margin: 32px auto;
   padding: 48px 56px;
@@ -79,6 +82,7 @@ export const EXPORT_BASE_CSS = `
 }
 .znote-export .note-title {
   margin: 0 0 0.9em;
+  color: #1f2328;
   font-size: 2em;
   line-height: 1.3;
   font-weight: 700;
@@ -87,6 +91,7 @@ export const EXPORT_BASE_CSS = `
 .znote-export h1, .znote-export h2, .znote-export h3,
 .znote-export h4, .znote-export h5, .znote-export h6 {
   margin: 1.4em 0 0.6em;
+  color: #1f2328;
   line-height: 1.35;
   font-weight: 650;
 }
@@ -96,7 +101,7 @@ export const EXPORT_BASE_CSS = `
 .znote-export h4 { font-size: 1.08em; }
 .znote-export h5 { font-size: 1em; }
 .znote-export h6 { font-size: 0.92em; letter-spacing: 0.02em; color: #57606a; }
-.znote-export p { margin: 0 0 0.9em; }
+.znote-export p { margin: 0 0 0.9em; color: #1f2328; }
 .znote-export a { color: #2563eb; text-decoration: underline; text-underline-offset: 2px; }
 .znote-export strong { font-weight: 650; }
 .znote-export del, .znote-export s { color: #6b7280; }
@@ -106,8 +111,12 @@ export const EXPORT_BASE_CSS = `
   border-left: 3px solid #d0d7de;
   color: #57606a;
 }
-.znote-export ul, .znote-export ol { margin: 0 0 0.9em; padding-left: 1.6em; }
-.znote-export li { margin: 0.2em 0; }
+.znote-export ul, .znote-export ol { margin: 0 0 0.9em; padding-left: 1.6em; color: #1f2328; }
+.znote-export ul { list-style: disc; }
+.znote-export ol { list-style: decimal; }
+.znote-export ul ul { list-style: circle; }
+.znote-export ul ul ul { list-style: square; }
+.znote-export li { margin: 0.2em 0; color: #1f2328; }
 .znote-export li > p { margin: 0; }
 .znote-export li.task-item { list-style: none; }
 .znote-export .task-checkbox {
@@ -122,6 +131,7 @@ export const EXPORT_BASE_CSS = `
   font-size: 0.9em;
   padding: 0.15em 0.35em;
   border-radius: 4px;
+  color: #24292f;
   background: #f3f4f6;
 }
 .znote-export pre {
@@ -130,6 +140,7 @@ export const EXPORT_BASE_CSS = `
   border: 1px solid #e5e7eb;
   border-radius: 10px;
   background: #f6f8fa;
+  color: #24292f;
   overflow-x: auto;
   line-height: 1.55;
 }
@@ -148,14 +159,16 @@ export const EXPORT_BASE_CSS = `
 .znote-export th, .znote-export td {
   padding: 7px 10px;
   border: 1px solid #d0d7de;
+  color: #1f2328;
   text-align: left;
   vertical-align: top;
 }
 .znote-export th { background: #f6f8fa; font-weight: 600; }
 .znote-export hr { border: 0; border-top: 1px solid #d0d7de; margin: 1.5em 0; }
 .znote-export img { max-width: 100%; height: auto; border-radius: 6px; }
-.znote-export .math-block { margin: 0.9em 0; overflow-x: auto; text-align: center; }
-.znote-export .math-inline { white-space: nowrap; }
+.znote-export .math-block { margin: 0.9em 0; color: #1f2328; overflow-x: auto; text-align: center; }
+.znote-export .math-inline { color: inherit; white-space: nowrap; }
+.znote-export .katex { color: inherit; }
 .znote-export .math-eqno { color: #57606a; font-size: 0.9em; margin-left: 0.4em; }
 .znote-export .attachment-link {
   display: inline-flex;
@@ -400,7 +413,7 @@ export async function renderHtmlParts(
   };
 }
 
-export function wrapHtmlDocument(input: HtmlParts): string {
+export function wrapHtmlDocument(input: HtmlParts, katexCss: string = katexRawCss): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -410,7 +423,7 @@ export function wrapHtmlDocument(input: HtmlParts): string {
 <style>
 ${EXPORT_PAGE_CSS}
 ${EXPORT_BASE_CSS}
-${katexRawCss}
+${katexCss}
 </style>
 </head>
 <body>
@@ -426,6 +439,12 @@ export async function renderHtmlNote(
   input: NoteExportInput,
   deps: NoteExportRenderDeps = {},
 ): Promise<string> {
-  const parts = await renderHtmlParts(input, deps);
-  return wrapHtmlDocument(parts);
+  const [parts, fonts] = await Promise.all([
+    renderHtmlParts(input, deps),
+    import('./katexFonts').catch(() => null),
+  ]);
+  // Embed woff2 fonts as data URLs so the standalone HTML renders formulas
+  // offline with no relative `fonts/…` references.
+  const katexCss = fonts ? fonts.inlineKatexFontCss(katexRawCss) : katexRawCss;
+  return wrapHtmlDocument(parts, katexCss);
 }

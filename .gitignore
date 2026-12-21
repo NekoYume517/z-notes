@@ -18,6 +18,12 @@ apps/desktop/src-tauri/gen/
 .env.*
 !.env.example
 
+# local databases / vault state
+*.sqlite
+*.sqlite3
+*.sqlite-*
+.znotes/
+
 # local tooling (preview config)
 .claude/
 

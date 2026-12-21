@@ -154,10 +154,17 @@ function defaultCreateContainer(
   host.style.left = '-10000px';
   host.style.top = '0';
   host.style.width = `${PDF_RENDER_WIDTH_PX}px`;
-  host.style.background = '#ffffff';
+  host.style.setProperty('background', '#ffffff');
+  host.style.setProperty('color', '#1f2328');
+  host.style.setProperty('color-scheme', 'light');
   host.style.pointerEvents = 'none';
   const article = doc.createElement('article');
   article.className = 'znote-export znote-export-pdf';
+  // Keep exported content light-on-dark-theme independent: the app's dark
+  // theme may set light text / dark color-scheme on html/body.
+  article.style.setProperty('color', '#1f2328');
+  article.style.setProperty('color-scheme', 'light');
+  article.style.setProperty('background', '#ffffff');
   article.innerHTML = bodyHtml;
   host.append(article);
   doc.body.append(host);
@@ -177,6 +184,32 @@ async function defaultWaitForImages(root: HTMLElement): Promise<void> {
       await doc.fonts.ready;
     } catch {
       /* Font loading is best-effort. */
+    }
+    if (root.querySelector('.katex') && typeof doc.fonts.load === 'function') {
+      const families = [
+        'KaTeX_Main',
+        'KaTeX_Math',
+        'KaTeX_AMS',
+        'KaTeX_Caligraphic',
+        'KaTeX_Fraktur',
+        'KaTeX_SansSerif',
+        'KaTeX_Script',
+        'KaTeX_Size1',
+        'KaTeX_Size2',
+        'KaTeX_Size3',
+        'KaTeX_Size4',
+        'KaTeX_Typewriter',
+      ];
+      try {
+        await Promise.all(
+          families.map((family) =>
+            doc.fonts.load(`1em "${family}"`).catch(() => null),
+          ),
+        );
+        await doc.fonts.ready;
+      } catch {
+        /* Fall back to system fonts if the FontFaceSet rejects. */
+      }
     }
   }
   const images = Array.from(root.querySelectorAll('img'));

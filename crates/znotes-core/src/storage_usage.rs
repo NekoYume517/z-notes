@@ -414,6 +414,6 @@ mod tests {
             r"\\server\share\notes"
         );
         assert_eq!(normalize_display_path(r"D:\Notes"), r"D:\Notes");
-        assert_eq!(normalize_display_path("alice/notes"), "alice/notes");
+        assert_eq!(normalize_display_path("/home/alice/notes"), "/home/alice/notes");
     }
 }

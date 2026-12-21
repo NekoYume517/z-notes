@@ -13,7 +13,7 @@ import {
 
 function sample(overrides: Partial<StorageUsageDto> = {}): StorageUsageDto {
   return {
-    vault_path: '\\\\?\\C:\\Users\\zzy\\AppData\\Roaming\\com.znotes.desktop\\vault',
+    vault_path: '\\\\?\\C:\\Users\\alice\\AppData\\Roaming\\com.znotes.desktop\\vault',
     total_bytes: 1000,
     note_bytes: 200,
     attachment_bytes: 800,
@@ -52,7 +52,7 @@ function sample(overrides: Partial<StorageUsageDto> = {}): StorageUsageDto {
 
 describe('storageModel paths and formatting', () => {
   it('strips the Windows verbatim prefix for display', () => {
-    expect(normalizeVaultPath('\\\\?\\C:\\Users\\zzy\\vault')).toBe('C:\\Users\\zzy\\vault');
+    expect(normalizeVaultPath('\\\\?\\C:\\Users\\alice\\vault')).toBe('C:\\Users\\alice\\vault');
     expect(normalizeVaultPath('\\\\?\\UNC\\server\\share\\notes')).toBe('\\\\server\\share\\notes');
     expect(normalizeVaultPath('D:/Notes')).toBe('D:/Notes');
     expect(normalizeVaultPath('  ')).toBe('');
@@ -94,7 +94,7 @@ describe('storageModel paths and formatting', () => {
 describe('buildStorageModel', () => {
   it('fills the four fixed type buckets, normalizes the path and computes percents', () => {
     const model = buildStorageModel(sample());
-    expect(model.vaultPath).toBe('C:\\Users\\zzy\\AppData\\Roaming\\com.znotes.desktop\\vault');
+    expect(model.vaultPath).toBe('C:\\Users\\alice\\AppData\\Roaming\\com.znotes.desktop\\vault');
     expect(model.totalBytes).toBe(1000);
     expect(model.dbBytes).toBe(4096);
     expect(model.noteCount).toBe(3);

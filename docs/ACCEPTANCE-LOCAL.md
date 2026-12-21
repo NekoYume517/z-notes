@@ -1098,3 +1098,12 @@ E2E completed
 2. 分别导出 Word / HTML / PDF / 纯文本：Word 中图片正常显示（不再出现 `[图片：…]` 占位），PDF 附件显示为 `📎 附件：报告.pdf（application/pdf …）` 文本行，外部链接仍可点击；HTML 中图片为 data URL，PDF 为可下载的附件卡片，音频/视频为内嵌播放器，未解析附件保留原链接；PDF 导出中图片可见、附件显示为 `📎 附件：…` 说明行且不含本地 `assets/` 链接；纯文本包含 `[图片：…]` 与 `[附件] 报告.pdf（application/pdf）`；Markdown 仍保留原始 `assets/…` 引用、不写入 data URL。
 3. 另存文件名/内容中含空格、中文、`#znotes-w=` 的图片与附件重复导出，确认均能解析；故意引用一个不存在的 `assets/不存在.png` 或断开附件时导出不崩溃，保留原引用/占位文字。
 4. 自动化：`cd apps/desktop && npx vitest run`（294 文件 / 3856 用例）与 `npx tsc --noEmit`；`cd apps/web && npx vitest run`（23 文件 / 189 用例）与 `npm run build`（首屏 113.31 KB gzip）；`cargo test -p znotes-desktop --lib commands::vault::tests::reads_note_attachment_data_for_export_embedding` 与 `cargo check -p znotes-desktop`。
+
+### 公式原生导出与深色模式 PDF（2026-12-21 跟进）
+
+1. 准备含行内公式（`$\frac{a}{b}$`、`$x^2$`、`$\sqrt{x}$`）与块级公式（求和、积分、矩阵、分段、`\text{中文}`）及一个非法公式的笔记，依次导出：
+   - Word：在 Word/WPS 中打开，公式应可选中并显示为原生公式（非图片/源码），行内公式与前后文字同段、块级公式居中、编号公式保留编号；非法公式显示源码文本，文档可正常打开。
+   - HTML：断网用浏览器打开，公式排版正常（无缺失字体导致的错位），源码中不引用 `fonts/KaTeX_*`，包含内联 `data:font/woff2` 字体。
+   - PDF：应用切换到深色模式后导出，PDF 为白底深色文字，公式与普通文字都清晰可见（不再出现白字/看不到公式）；矩阵/分数不被截断（常见公式）。
+   - Markdown/纯文本：保持 `$...$`/`$$...$$` 源码。
+2. 自动化：`cd apps/desktop && npx vitest run`（294 文件 / 3859 用例）与 `npx tsc --noEmit`；`cd apps/web && npx vitest run`（23 文件 / 189 用例）与 `npm run build`（首屏 113.30 KB gzip）；生成 DOCX 用 Python `zipfile` 检查 `word/document.xml` 含 `<m:oMath>` 且 XML 可解析。

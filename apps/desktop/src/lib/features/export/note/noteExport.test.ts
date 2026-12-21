@@ -1,6 +1,14 @@
 import { inflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 
+// Vitest's CSS pipeline returns empty for `?raw` CSS imports; provide a
+// representative KaTeX @font-face sheet so the inline-font rewrite is tested.
+vi.mock('katex/dist/katex.min.css?raw', () => ({
+  default:
+    '@font-face{font-family:KaTeX_Main;font-style:normal;font-weight:400;src:url(fonts/KaTeX_Main-Regular.woff2) format("woff2"),url(fonts/KaTeX_Main-Regular.woff) format("woff"),url(fonts/KaTeX_Main-Regular.ttf) format("truetype")}' +
+    '@font-face{font-family:KaTeX_Math;font-style:italic;font-weight:400;src:url(fonts/KaTeX_Math-Italic.woff2) format("woff2"),url(fonts/KaTeX_Math-Italic.woff) format("woff"),url(fonts/KaTeX_Math-Italic.ttf) format("truetype")}',
+}));
+
 import {
   EXPORT_FORMATS,
   buildExportMarkdown,
@@ -10,6 +18,7 @@ import {
   sanitizeExportFilename,
 } from './formats';
 import { renderNoteExport } from './noteExport';
+import { EXPORT_BASE_CSS } from './renderHtml';
 import {
   decodeDataUrl,
   docxImageType,
@@ -777,5 +786,174 @@ describe('local reference decoding and attachment support', () => {
     expect(media.length).toBe(0);
     const documentXml = entries.get('word/document.xml')!.toString('utf8');
     expect(documentXml).toContain('[图片：矢量图]');
+  });
+});
+
+describe('formula export (OMML DOCX, offline HTML fonts, PDF light colors)', () => {
+  it('embeds KaTeX woff2 fonts in standalone HTML so formulas render offline', async () => {
+    const markdown = [
+      '行内 $\\frac{a}{b}$ 公式。',
+      '',
+      '$$',
+      '\\sqrt{x^2 + y^2}',
+      '$$',
+    ].join('\n');
+    const html = decode(
+      (await renderNoteExport('html', { title: '公式导出', markdown })).bytes,
+    );
+    expect(html).toContain('class="katex"');
+    expect(html).toContain('class="katex-display"');
+    expect(html).toContain('@font-face');
+    expect(html).toContain('data:font/woff2;base64,');
+    expect(html).toContain('KaTeX_Main');
+    expect(html).not.toMatch(/url\(fonts\//);
+    expect(html).not.toContain('fonts/KaTeX_');
+    expect(html).not.toContain('\\frac{a}{b}');
+    expect(html).not.toContain('\\sqrt{x^2 + y^2}');
+  });
+
+  it('writes native OMML for common LaTeX formulas in DOCX and falls back for invalid ones', async () => {
+    const markdown = [
+      '前文 $\\frac{a}{b}$ 与 $x^2 + y_1$ 以及 $\\sqrt{x}$ 后文。',
+      '',
+      '$$',
+      '\\sum_{i=1}^{n} i',
+      '$$',
+      '',
+      '$$',
+      '\\int_0^1 x dx',
+      '$$',
+      '',
+      '$$',
+      '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}',
+      '$$',
+      '',
+      '$$',
+      '\\begin{cases} x & x>0 \\\\ -x & x\\le 0 \\end{cases}',
+      '$$',
+      '',
+      '$\\left( \\text{中文} + \\alpha \\le \\beta \\right)$',
+      '',
+      '非法公式 $\\frac{1}{$ 应回退源码。',
+    ].join('\n');
+    const result = await renderNoteExport('docx', { title: '公式', markdown });
+    const entries = unzipEntries(result.bytes);
+    const xml = entries.get('word/document.xml')!.toString('utf8');
+    expect(xml).toContain('<m:oMath');
+    expect(xml).toContain('xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"');
+    expect(xml).toContain('<m:f>');
+    expect(xml).toContain('<m:sSup>');
+    expect(xml).toContain('<m:sSub>');
+    expect(xml).toContain('<m:rad>');
+    expect(xml).toContain('<m:nary');
+    expect(xml).toContain('∑');
+    expect(xml).toContain('∫');
+    expect(xml).toContain('<m:m>');
+    expect(xml).toContain('中文');
+    expect(xml).toContain('\\frac{1}{');
+    // Inline formula stays in order: text before → oMath → text after.
+    const before = xml.indexOf('前文');
+    const firstMath = xml.indexOf('<m:oMath');
+    const middle = xml.indexOf('与');
+    const after = xml.indexOf('后文');
+    expect(before).toBeGreaterThan(-1);
+    expect(firstMath).toBeGreaterThan(before);
+    expect(middle).toBeGreaterThan(firstMath);
+    expect(after).toBeGreaterThan(middle);
+    // No loose OMML text directly inside m:e (the converter's integral bug).
+    expect(xml).not.toMatch(/<\/m:r>dx<\/m:e>/);
+    expect(xml).toContain('<m:r><m:t xml:space="preserve">dx</m:t></m:r>');
+    const parsedXml = new DOMParser().parseFromString(xml, 'application/xml');
+    expect(parsedXml.querySelector('parsererror')).toBeNull();
+    expect(parsedXml.getElementsByTagName('m:oMath').length).toBe(8);
+
+    // Equation-numbered display math keeps the number as normal text.
+    const eq = await renderNoteExport('docx', { title: '编号', markdown: '$$x^2$$ (1)' });
+    const eqXml = unzipEntries(eq.bytes).get('word/document.xml')!.toString('utf8');
+    expect(eqXml).toContain('<m:sSup>');
+    expect(eqXml).toContain('(1)');
+  });
+
+  it('keeps PDF formula export light-on-dark-theme with KaTeX DOM in the container', async () => {
+    const root = document.documentElement;
+    const previousTheme = root.getAttribute('data-theme');
+    const previousRootScheme = root.style.getPropertyValue('color-scheme');
+    const previousBodyColor = document.body.style.color;
+    const previousBodyScheme = document.body.style.getPropertyValue('color-scheme');
+    root.setAttribute('data-theme', 'dark');
+    root.style.setProperty('color-scheme', 'dark');
+    document.body.style.color = '#ffffff';
+    document.body.style.setProperty('color-scheme', 'dark');
+    try {
+      let captured: HTMLElement | null = null;
+      let hostStyle = '';
+      const sourceCanvas: PdfCanvasLike = {
+        width: PDF_RENDER_WIDTH_PX * 2,
+        height: 300,
+        getContext: () => ({ getImageData: () => ({ data: [] }) }),
+        toDataURL: () => '',
+      };
+      class FakePdfDoc implements PdfDocLike {
+        addImage = vi.fn();
+        addPage = vi.fn();
+        output = vi.fn(() => new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer);
+      }
+      await renderPdfNote(
+        {
+          title: '深色公式',
+          markdown: '公式 $\\frac{a}{b}$ 与\n\n$$\n\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}\n$$',
+        },
+        {},
+        {
+          html2canvas: async (element) => {
+            captured = element;
+            hostStyle = element.parentElement?.getAttribute('style') ?? '';
+            return sourceCanvas;
+          },
+          jsPDF: FakePdfDoc,
+          waitForImages: async () => {},
+          createCanvas: () =>
+            ({
+              width: 10,
+              height: 10,
+              getContext: () => ({ drawImage: () => {} }),
+              toDataURL: () => 'data:image/jpeg;base64,page',
+            }) as PdfCanvasLike,
+        },
+      );
+      expect(captured).not.toBeNull();
+      const element = captured!;
+      // Shared CSS fixes the export palette regardless of the app theme.
+      expect(EXPORT_BASE_CSS).toContain('color: #1f2328');
+      expect(EXPORT_BASE_CSS).toContain('color-scheme: light');
+      // Host and content container both pin the light palette inline.
+      expect(hostStyle).toMatch(/color:\s*(#1f2328|rgb\(31,\s*35,\s*40\))/i);
+      expect(hostStyle).toContain('color-scheme: light');
+      expect(element.style.getPropertyValue('color-scheme')).toBe('light');
+      expect(element.getAttribute('style')).toMatch(/color:\s*(#1f2328|rgb\(31,\s*35,\s*40\))/i);
+      expect(element.getAttribute('style')).toContain('background:');
+      // KaTeX DOM is present (not source text) and resolved in the container.
+      expect(element.querySelector('.katex')).not.toBeNull();
+      expect(element.querySelector('.katex-display')).not.toBeNull();
+      expect(element.innerHTML).not.toContain('\\frac{a}{b}');
+      expect(element.innerHTML).not.toContain('\\begin{pmatrix}');
+      // jsdom resolves the injected .znote-export palette to dark text on white.
+      const computed = getComputedStyle(element);
+      expect(computed.color).toBe('rgb(31, 35, 40)');
+      expect(computed.backgroundColor).toBe('rgb(255, 255, 255)');
+      const titleElement = element.querySelector<HTMLElement>('.note-title');
+      expect(titleElement).not.toBeNull();
+      expect(getComputedStyle(titleElement!).color).toBe('rgb(31, 35, 40)');
+      expect(EXPORT_BASE_CSS).toMatch(/\.znote-export \.note-title\s*\{[^}]*color: #1f2328/);
+      expect(EXPORT_BASE_CSS).toMatch(/\.znote-export th, \.znote-export td\s*\{[^}]*color: #1f2328/);
+    } finally {
+      if (previousTheme === null) root.removeAttribute('data-theme');
+      else root.setAttribute('data-theme', previousTheme);
+      if (previousRootScheme) root.style.setProperty('color-scheme', previousRootScheme);
+      else root.style.removeProperty('color-scheme');
+      document.body.style.color = previousBodyColor;
+      if (previousBodyScheme) document.body.style.setProperty('color-scheme', previousBodyScheme);
+      else document.body.style.removeProperty('color-scheme');
+    }
   });
 });

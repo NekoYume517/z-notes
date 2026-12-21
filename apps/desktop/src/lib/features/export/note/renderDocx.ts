@@ -23,6 +23,7 @@ import {
   createExportMarkdownIt,
   getAttr,
   isMathToken,
+  mathDisplayMode,
   prepareExportTokens,
   type ExportAttachmentInfo,
 } from './markdown';
@@ -223,6 +224,66 @@ interface DocxImageMeta {
   docxImage?: { bytes: Uint8Array; type: DocxRasterType } | null;
 }
 
+interface DocxMathMeta {
+  ommlXml?: string | null;
+  mathSource?: string;
+}
+
+type KatexMathMlRenderer = {
+  renderToString(source: string, options?: Record<string, unknown>): string;
+};
+type Mml2OmmlFn = (mml: string, options?: { disableDecode?: boolean }) => string;
+
+/** Pull the `<math>…</math>` element out of KaTeX's MathML output (drop `<annotation>`). */
+export function extractKatexMathMl(rendered: string): string | null {
+  const start = rendered.indexOf('<math');
+  const end = rendered.lastIndexOf('</math>');
+  if (start < 0 || end <= start) return null;
+  return rendered
+    .slice(start, end + '</math>'.length)
+    .replace(/<annotation[\s\S]*?<\/annotation>/g, '');
+}
+
+/**
+ * mathml2omml occasionally emits loose text nodes directly under `m:e` (for
+ * example the `dx` tail of an integral). Wrap any text not already inside
+ * `m:t`/`w:t` in `<m:r><m:t xml:space="preserve">…</m:t></m:r>` so the OMML
+ * stays schema-friendly for Word.
+ */
+export function wrapLooseOmmlText(omml: string): string {
+  const tokenPattern = /<[^>]+>|[^<]+/g;
+  const out: string[] = [];
+  const stack: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = tokenPattern.exec(omml)) !== null) {
+    const chunk = match[0];
+    if (chunk.startsWith('<')) {
+      if (/^<\//.test(chunk)) {
+        const close = /^<\/([^\s>]+)/.exec(chunk);
+        if (close) {
+          const index = stack.lastIndexOf(close[1]);
+          if (index >= 0) stack.length = index;
+          else if (stack.length > 0) stack.pop();
+        }
+      } else if (!/^<\?/.test(chunk) && !/^<!/.test(chunk) && !/\/>$/.test(chunk)) {
+        const open = /^<([^\s/>]+)/.exec(chunk);
+        if (open) stack.push(open[1]);
+      }
+      out.push(chunk);
+    } else if (chunk.trim().length === 0) {
+      out.push(chunk);
+    } else {
+      const parent = stack[stack.length - 1] ?? '';
+      if (parent === 'm:t' || parent === 'w:t') {
+        out.push(chunk);
+      } else {
+        out.push(`<m:r><m:t xml:space="preserve">${chunk}</m:t></m:r>`);
+      }
+    }
+  }
+  return out.join('');
+}
+
 function findClose(tokens: Token[], openIndex: number): number {
   let depth = 0;
   for (let index = openIndex; index < tokens.length; index += 1) {
@@ -288,6 +349,7 @@ export async function renderDocxNote(
     HeadingLevel,
     ExternalHyperlink,
     ImageRun,
+    ImportedXmlComponent,
     Table,
     TableRow,
     TableCell,
@@ -302,6 +364,69 @@ export async function renderDocxNote(
   type DocxTable = InstanceType<typeof Table>;
   type DocxChild = DocxParagraph | DocxTable;
   type DocxInline = InstanceType<typeof TextRun> | InstanceType<typeof ExternalHyperlink> | InstanceType<typeof ImageRun>;
+
+  // Convert LaTeX formulas to native Office Math (OMML): KaTeX MathML →
+  // mathml2omml → ImportedXmlComponent. Invalid formulas or converter
+  // failures leave `ommlXml` null so the renderers fall back to source text.
+  const mathTokens: Token[] = [];
+  const visitMath = (list: Token[]): void => {
+    for (const token of list) {
+      if (isMathToken(token.type)) mathTokens.push(token);
+      if (token.children) visitMath(token.children);
+    }
+  };
+  visitMath(tokens);
+  if (mathTokens.length > 0) {
+    let katexRenderer: KatexMathMlRenderer | null = null;
+    let mml2omml: Mml2OmmlFn | null = null;
+    try {
+      const [katexModule, ommlModule] = await Promise.all([
+        import('katex'),
+        import('mathml2omml'),
+      ]);
+      const katexCandidate = ((katexModule as unknown as { default?: KatexMathMlRenderer }).default ??
+        katexModule) as unknown as KatexMathMlRenderer;
+      if (typeof katexCandidate?.renderToString === 'function') katexRenderer = katexCandidate;
+      const converter = (ommlModule as unknown as { mml2omml?: Mml2OmmlFn }).mml2omml;
+      if (typeof converter === 'function') mml2omml = converter;
+    } catch {
+      /* Fall back to LaTeX source text below. */
+    }
+    await Promise.all(
+      mathTokens.map(async (token) => {
+        const latex = (token.content ?? '').trim();
+        const baseMeta = (token.meta ?? {}) as Record<string, unknown>;
+        let ommlXml: string | null = null;
+        if (latex && katexRenderer && mml2omml) {
+          try {
+            const rendered = katexRenderer.renderToString(latex, {
+              output: 'mathml',
+              displayMode: mathDisplayMode(token.type),
+              throwOnError: false,
+              strict: 'ignore',
+            });
+            const mathml = extractKatexMathMl(rendered);
+            if (mathml) {
+              const converted = mml2omml(mathml);
+              if (
+                converted &&
+                converted.includes('<m:oMath') &&
+                converted.includes('</m:oMath>')
+              ) {
+                const sanitized = wrapLooseOmmlText(converted);
+                // Validate that docx's XML importer can parse the OMML.
+                ImportedXmlComponent.fromXmlString(sanitized);
+                ommlXml = sanitized;
+              }
+            }
+          } catch {
+            ommlXml = null;
+          }
+        }
+        token.meta = { ...baseMeta, ommlXml, mathSource: latex };
+      }),
+    );
+  }
 
   const MAX_IMAGE_WIDTH = 600;
   const QUOTE_BORDER = {
@@ -318,6 +443,52 @@ export async function renderDocxNote(
     const sizePart = size > 0 ? ` · ${formatFileSize(size)}` : '';
     const captionPart = info.caption ? ` · ${info.caption}` : '';
     return `📎 附件：${info.filename}（${attachmentMimeLabel(info.mime, info.filename)}${sizePart}${captionPart}）`;
+  }
+
+  function mathInline(token: Token): DocxInline {
+    const meta = (token.meta ?? {}) as DocxMathMeta;
+    if (meta.ommlXml) {
+      try {
+        return ImportedXmlComponent.fromXmlString(meta.ommlXml) as unknown as DocxInline;
+      } catch {
+        /* Fall back to the source text in a math font. */
+      }
+    }
+    return new TextRun({
+      text: (token.content ?? '').trim(),
+      font: MATH_FONT,
+      color: '374151',
+    });
+  }
+
+  function mathBlockParagraph(
+    token: Token,
+    quoteDepth: number,
+    extraLeft = 0,
+  ): DocxParagraph {
+    const meta = (token.meta ?? {}) as DocxMathMeta;
+    const runs: DocxInline[] = [];
+    if (meta.ommlXml) {
+      try {
+        runs.push(ImportedXmlComponent.fromXmlString(meta.ommlXml) as unknown as DocxInline);
+      } catch {
+        runs.push(
+          new TextRun({ text: (token.content ?? '').trim(), font: MATH_FONT, color: '374151' }),
+        );
+      }
+    } else {
+      runs.push(
+        new TextRun({ text: (token.content ?? '').trim(), font: MATH_FONT, color: '374151' }),
+      );
+    }
+    if (token.type === 'math_block_eqno' && token.info) {
+      runs.push(new TextRun({ text: `  (${token.info})`, color: '57606A' }));
+    }
+    return new Paragraph({
+      children: runs,
+      alignment: AlignmentType.CENTER,
+      ...quoteExtras(quoteDepth, extraLeft),
+    });
   }
 
   function imageInline(token: Token): DocxInline {
@@ -464,13 +635,7 @@ export async function renderDocxNote(
         }
         default:
           if (isMathToken(child.type)) {
-            out.push(
-              new TextRun({
-                text: child.content.trim(),
-                font: MATH_FONT,
-                color: '374151',
-              }),
-            );
+            out.push(mathInline(child));
           }
           break;
       }
@@ -662,15 +827,7 @@ export async function renderDocxNote(
           continue;
         }
         if (isMathToken(child.type)) {
-          elements.push(
-            new Paragraph({
-              children: [
-                new TextRun({ text: child.content.trim(), font: MATH_FONT, color: '374151' }),
-              ],
-              alignment: AlignmentType.CENTER,
-              ...quoteExtras(quoteDepth, left),
-            }),
-          );
+          elements.push(mathBlockParagraph(child, quoteDepth, left));
           probe += 1;
           continue;
         }
@@ -761,16 +918,9 @@ export async function renderDocxNote(
         continue;
       }
       if (isMathToken(token.type)) {
-        if (token.content.trim()) {
-          children.push(
-            new Paragraph({
-              children: [
-                new TextRun({ text: token.content.trim(), font: MATH_FONT, color: '374151' }),
-              ],
-              alignment: AlignmentType.CENTER,
-              ...quoteExtras(ctx.quoteDepth),
-            }),
-          );
+        const mathMeta = (token.meta ?? {}) as DocxMathMeta;
+        if (token.content.trim() || mathMeta.ommlXml) {
+          children.push(mathBlockParagraph(token, ctx.quoteDepth));
         }
         index += 1;
         continue;

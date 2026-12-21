@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$exe = 'C:\Users\alice\Desktop\project-graph.exe'
+$exe = Join-Path ([Environment]::GetFolderPath('Desktop')) 'project-graph.exe'
 if (-not (Test-Path $exe)) { Write-Error "exe not found: $exe"; exit 1 }
 
 $ext = 'HKCU:\Software\Classes\.prg'
