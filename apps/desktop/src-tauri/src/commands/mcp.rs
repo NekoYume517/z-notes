@@ -197,6 +197,11 @@ impl McpHost for TauriMcpHost {
         let _ = self
             .app
             .emit(crate::commands::vault_sync::VAULT_CHANGED_EVENT, payload);
+        // MCP tools (notably `upload_file`) write attachments straight through
+        // the core importer, bypassing the Tauri attachment commands that nudge
+        // the live worker. Wake it here so missing server attachments upload
+        // on the next pass instead of waiting for the periodic re-check.
+        super::vault_sync::notify_attachments_changed();
     }
 }
 
@@ -615,6 +620,25 @@ mod tests {
             capture_dir: "inbox".into(),
         });
         state
+    }
+
+    #[test]
+    fn host_notify_wakes_the_live_attachment_upload() {
+        // MCP tools (upload_file etc.) write attachments through the core
+        // importer; the host callback must nudge the live worker after the
+        // vault refresh event so the server-missing attachment uploads promptly.
+        let source = include_str!("mcp.rs");
+        let start = source.find("fn notify_changed").expect("notify_changed");
+        let end = source[start..]
+            .find("Lifecycle helpers")
+            .map(|offset| start + offset)
+            .expect("section marker");
+        let body = &source[start..end];
+        let emit_at = body.find("VAULT_CHANGED_EVENT").expect("vault:changed emit");
+        let notify_at = body
+            .find("super::vault_sync::notify_attachments_changed();")
+            .expect("attachment notify");
+        assert!(notify_at > emit_at, "notify runs after emitting vault:changed");
     }
 
     #[test]

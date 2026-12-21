@@ -547,6 +547,9 @@ async fn run_import(
             znotes_core::default_folder::adopt_root_notes(&conn)
                 .map_err(super::tree::map_tree_error)?;
         }
+        // Imported Markdown/Docmost notes can carry attachments; wake the live
+        // worker so any attachment missing on the server uploads right away.
+        super::vault_sync::notify_attachments_changed();
         Ok(outcome)
     })
     .await
@@ -588,6 +591,9 @@ async fn run_import_files(
             znotes_core::default_folder::adopt_root_notes(&conn)
                 .map_err(super::tree::map_tree_error)?;
         }
+        // Imported `.md` files may reference attachments written during the
+        // import; wake the live worker to upload any server-missing ones.
+        super::vault_sync::notify_attachments_changed();
         Ok(outcome)
     })
     .await
@@ -615,4 +621,28 @@ pub fn collect() -> tauri_specta::Commands<tauri::Wry> {
         export_note_file,
         export_library_into
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn successful_imports_wake_the_live_attachment_upload() {
+        // Markdown/Docmost imports can carry attachments written straight to
+        // the vault; each import command's success path must nudge the live
+        // worker so server-missing attachments upload without a long wait.
+        let source = include_str!("export.rs");
+        for marker in ["async fn run_import(", "async fn run_import_files("] {
+            let start = source.find(marker).expect(marker);
+            let rest = &source[start + marker.len()..];
+            let end = rest
+                .find("\nasync fn ")
+                .map(|offset| offset + 1)
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                body.contains("super::vault_sync::notify_attachments_changed();"),
+                "{marker} should notify the attachment sync worker"
+            );
+        }
+    }
 }

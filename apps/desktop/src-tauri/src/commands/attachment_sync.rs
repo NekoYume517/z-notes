@@ -27,7 +27,7 @@ use znotes_core::db;
 use znotes_core::transport::ServerEndpoint;
 
 /// How often the live worker re-checks for attachments missing on the server.
-pub(crate) const ATTACHMENT_SYNC_INTERVAL_MS: u64 = 15_000;
+pub(crate) const ATTACHMENT_SYNC_INTERVAL_MS: u64 = 5_000;
 /// Manifest path (GET) and upload path prefix (PUT `{prefix}/{name}`).
 pub(crate) const ATTACHMENTS_PATH: &str = "/api/vault/attachments";
 
@@ -798,6 +798,11 @@ mod tests {
 
     fn json_body(value: serde_json::Value) -> Vec<u8> {
         serde_json::to_vec(&value).expect("json")
+    }
+
+    #[test]
+    fn fallback_interval_is_five_seconds() {
+        assert_eq!(ATTACHMENT_SYNC_INTERVAL_MS, 5_000);
     }
 
     #[test]
