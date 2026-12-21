@@ -7,18 +7,41 @@
  *
  *  - task list items (`- [ ]` / `- [x]`): the marker is stripped from the text
  *    and a `task_checkbox` inline token is prepended;
- *  - images: local relative references are resolved through `resolveImage`
- *    and their `src` replaced with a self-contained data URL (resolution
- *    failures keep the original reference);
+ *  - images and local attachment links: markdown-it percent-encodes non-ASCII
+ *    destinations, so local references are decoded before calling
+ *    `resolveImage` (trying decoded → canonical `assets/<name>` → raw href),
+ *    and resolved payloads are attached as token meta;
  *  - the editor-only `#znotes-w=<px>` width fragment is exposed as token meta.
  */
 import type { MarkdownIt, Token } from 'markdown-it';
 
 import { parseWidthRef } from '../../editor/md/attachment-markdown';
-import type { ExportImage, ExportImageResolver } from './formats';
+import {
+  assetRefCandidates,
+  assetTailFromDecoded,
+  decodeLocalRef,
+  isLocalRef,
+  isMimeType,
+  localRefBasename,
+  mimeFromDataUrl,
+  mimeFromFilename,
+  type ExportImage,
+  type ExportImageResolver,
+} from './formats';
 
 export interface ExportTokenPrepareResult {
   tokens: Token[];
+}
+
+export interface ExportAttachmentInfo {
+  /** Resolved data URL payload, or null when the attachment could not be read. */
+  resolved: ExportImage | null;
+  filename: string;
+  mime: string;
+  /** Non-MIME title/caption (MIME titles are folded into `mime`). */
+  caption: string;
+  originalHref: string;
+  decodedHref: string;
 }
 
 /** Create a markdown-it instance wired with the workspace's math tokenizers. */
@@ -99,18 +122,28 @@ const TASK_PREFIX = /^\[([ xX])\][ \t]+/;
 
 /** A local reference worth resolving: relative path, no URL scheme or `//`. */
 export function isLocalImageRef(src: string): boolean {
-  const value = (src ?? '').trim();
-  if (!value) return false;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)) return false;
-  if (value.startsWith('//')) return false;
-  return true;
+  return isLocalRef(src);
+}
+
+function normalizeResolved(got: ExportImage | null | undefined, candidate: string): ExportImage | null {
+  if (!got || typeof got.dataUrl !== 'string') return null;
+  const dataUrl = got.dataUrl.trim();
+  if (!dataUrl.startsWith('data:')) return null;
+  const filename = (got.filename ?? '').trim() || localRefBasename(candidate) || undefined;
+  const mime =
+    (got.mime ?? '').trim().toLowerCase() ||
+    mimeFromDataUrl(dataUrl) ||
+    (filename ? mimeFromFilename(filename) : undefined);
+  return { dataUrl, filename, mime };
 }
 
 /**
- * Parse `markdown` and normalize task lists + images in place.
+ * Parse `markdown` and normalize task lists, images and local attachment
+ * links in place.
  *
- * Image resolution runs in parallel; each failure leaves the original `src`
- * untouched so the export still contains a readable (if unresolved) image.
+ * Resolution failures (null, throw, non-data URL) degrade to unresolved tokens
+ * so renderers can keep the original text/reference or print an attachment
+ * description without blocking the export.
  */
 export async function prepareExportTokens(
   md: MarkdownIt,
@@ -161,47 +194,126 @@ export async function prepareExportTokens(
     inline.children = children;
   }
 
-  // Images: collect local references, resolve them once, then rewrite `src`.
   const imageTokens: Token[] = [];
+  const linkTargets: Array<{ token: Token; label: string }> = [];
   const collect = (list: Token[]): void => {
-    for (const token of list) {
+    for (let index = 0; index < list.length; index += 1) {
+      const token = list[index];
       if (token.type === 'image') imageTokens.push(token);
+      if (token.type === 'link_open') {
+        let label = '';
+        let depth = 0;
+        for (let probe = index + 1; probe < list.length; probe += 1) {
+          const inner = list[probe];
+          if (inner.type === 'link_open') {
+            depth += 1;
+          } else if (inner.type === 'link_close') {
+            if (depth === 0) break;
+            depth -= 1;
+          } else if (inner.type === 'text' || inner.type === 'code_inline') {
+            label += inner.content;
+          } else if (inner.type === 'softbreak' || inner.type === 'hardbreak') {
+            label += ' ';
+          }
+        }
+        linkTargets.push({ token, label: label.trim() });
+      }
       if (token.children) collect(token.children);
     }
   };
   collect(tokens);
 
-  const pending = new Set<string>();
-  for (const token of imageTokens) {
-    const src = getAttr(token, 'src') ?? '';
-    if (!src || !resolveImage || !isLocalImageRef(src)) continue;
-    pending.add(src);
-  }
-  const resolved = new Map<string, ExportImage | null>();
-  await Promise.all(
-    Array.from(pending).map(async (src) => {
+  // One resolver call per distinct candidate list; resolved images and
+  // attachment links share the cache.
+  const cache = new Map<string, ExportImage | null>();
+  async function resolveRef(raw: string): Promise<ExportImage | null> {
+    if (!resolveImage) return null;
+    const candidates = assetRefCandidates(raw);
+    if (candidates.length === 0) return null;
+    const key = candidates.join('\u0001');
+    if (cache.has(key)) return cache.get(key) ?? null;
+    let found: ExportImage | null = null;
+    for (const candidate of candidates) {
       try {
-        const image = await resolveImage!(src);
-        resolved.set(src, image ?? null);
+        const got = await resolveImage(candidate);
+        const normalized = normalizeResolved(got, candidate);
+        if (normalized) {
+          found = normalized;
+          break;
+        }
       } catch {
-        resolved.set(src, null);
+        /* Try the next candidate spelling. */
       }
+    }
+    cache.set(key, found);
+    return found;
+  }
+
+  await Promise.all(
+    imageTokens.map(async (token) => {
+      const originalSrc = getAttr(token, 'src') ?? '';
+      const width = parseWidthRef(originalSrc);
+      const decodedSrc = decodeLocalRef(originalSrc);
+      let image: ExportImage | null = null;
+      if (originalSrc && isLocalRef(originalSrc)) {
+        image = await resolveRef(originalSrc);
+      }
+      token.meta = {
+        ...(token.meta ?? {}),
+        width,
+        originalSrc,
+        decodedSrc,
+        image,
+        resolved: !!image,
+      };
+      if (image?.dataUrl) setAttr(token, 'src', image.dataUrl);
     }),
   );
 
-  for (const token of imageTokens) {
-    const originalSrc = getAttr(token, 'src') ?? '';
-    const width = parseWidthRef(originalSrc);
-    const image = resolved.get(originalSrc) ?? null;
-    token.meta = {
-      ...(token.meta ?? {}),
-      width,
-      originalSrc,
-      image,
-      resolved: !!image,
-    };
-    if (image?.dataUrl) setAttr(token, 'src', image.dataUrl);
-  }
+  await Promise.all(
+    linkTargets.map(async ({ token, label }) => {
+      const originalHref = getAttr(token, 'href') ?? '';
+      const rawTitle = (getAttr(token, 'title') ?? '').trim();
+      if (!originalHref || !isLocalRef(originalHref)) return;
+      const decodedHref = decodeLocalRef(originalHref);
+      const assetRef = assetTailFromDecoded(decodedHref) !== null;
+      const mimeFromTitle = isMimeType(rawTitle) ? rawTitle.toLowerCase() : '';
+      if (!assetRef && !mimeFromTitle) return;
+      const resolved = await resolveRef(originalHref);
+      const resolvedFilename =
+        (resolved?.filename ?? '').trim() ||
+        localRefBasename(decodedHref) ||
+        localRefBasename(originalHref) ||
+        '附件';
+      // The editor writes attachment cards with the file name as the link
+      // label; prefer that friendly name when it looks like a file name.
+      const useLabel =
+        label.length > 0 &&
+        label.length <= 160 &&
+        !/[\\/]/.test(label) &&
+        /\.[A-Za-z0-9]{1,8}$/.test(label);
+      const filename = useLabel ? label : resolvedFilename;
+      const mime =
+        (resolved?.mime ?? '').trim().toLowerCase() ||
+        mimeFromTitle ||
+        mimeFromFilename(filename) ||
+        '';
+      const info: ExportAttachmentInfo = {
+        resolved,
+        filename,
+        mime,
+        caption: rawTitle && !mimeFromTitle ? rawTitle : '',
+        originalHref,
+        decodedHref,
+      };
+      token.meta = { ...(token.meta ?? {}), attachment: info };
+    }),
+  );
 
   return tokens;
+}
+
+export function attachmentInfoFromToken(token: Token): ExportAttachmentInfo | null {
+  const meta = token.meta as { attachment?: ExportAttachmentInfo } | null;
+  return meta?.attachment ?? null;
 }

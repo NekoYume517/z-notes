@@ -1,3 +1,4 @@
+import { inflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -453,5 +454,328 @@ describe('PDF export', () => {
       ),
     ).rejects.toThrow('无法渲染笔记内容');
     expect(document.querySelector('[data-znotes-export-pdf-host]')).toBeNull();
+  });
+});
+
+/** Minimal ZIP local-file reader used to inspect generated DOCX packages. */
+function unzipEntries(bytes: Uint8Array): Map<string, Buffer> {
+  const entries = new Map<string, Buffer>();
+  const buffer = Buffer.from(bytes);
+  let offset = 0;
+  while (offset + 30 <= buffer.length && buffer.readUInt32LE(offset) === 0x04034b50) {
+    const flags = buffer.readUInt16LE(offset + 6);
+    const method = buffer.readUInt16LE(offset + 8);
+    const compressedSize = buffer.readUInt32LE(offset + 18);
+    const nameLength = buffer.readUInt16LE(offset + 26);
+    const extraLength = buffer.readUInt16LE(offset + 28);
+    const nameStart = offset + 30;
+    const name = buffer.subarray(nameStart, nameStart + nameLength).toString('utf8');
+    const dataStart = nameStart + nameLength + extraLength;
+    if (flags & 0x08) break; // data-descriptor entries are not expected from Packer
+    const data = buffer.subarray(dataStart, dataStart + compressedSize);
+    if (method === 0) entries.set(name, Buffer.from(data));
+    else if (method === 8) entries.set(name, inflateRawSync(data));
+    offset = dataStart + compressedSize;
+  }
+  return entries;
+}
+
+function dataUrlFor(mime: string, text: string): string {
+  return `data:${mime};base64,${btoa(text)}`;
+}
+
+describe('local reference decoding and attachment support', () => {
+  it('decodes percent-encoded Chinese/space image paths before resolving and keeps Markdown refs raw', async () => {
+    const markdown = [
+      '![图 31](assets/墙体样条线轮廓-5d438219.png#znotes-w=240)',
+      '',
+      '![空格](<assets/图 1.png>)',
+      '',
+      '![带目录](<../old/assets/图 2.png>)',
+    ].join('\n');
+    const seen: string[] = [];
+    const resolveImage = vi.fn(async (href: string) => {
+      seen.push(href);
+      if (href.startsWith('assets/墙') || href === 'assets/图 1.png' || href === 'assets/图 2.png') {
+        return { dataUrl: pngDataUrl(), mime: 'image/png' };
+      }
+      return null;
+    });
+    const html = decode(
+      (await renderNoteExport('html', { title: '中文图片', markdown }, { resolveImage })).bytes,
+    );
+    expect(seen).toContain('assets/墙体样条线轮廓-5d438219.png#znotes-w=240');
+    expect(seen).toContain('assets/图 1.png');
+    expect(seen.some((value) => value.startsWith('assets/墙体'))).toBe(true);
+    expect(seen.every((value) => !/墙体.*%E5/.test(value))).toBe(true);
+    expect(seen).toContain('../old/assets/图 2.png');
+    expect(seen).toContain('assets/图 2.png');
+    expect(html).toContain(pngDataUrl());
+    expect(html).toContain('width="240"');
+    expect(html).not.toContain('assets/%E5');
+
+    const md = decode((await renderNoteExport('md', { title: '中文图片', markdown })).bytes);
+    expect(md).toContain('![图 31](assets/墙体样条线轮廓-5d438219.png#znotes-w=240)');
+    expect(md).toContain('![空格](<assets/图 1.png>)');
+    expect(md).not.toContain('data:image');
+  });
+
+  it('tries canonical/raw candidates and degrades to the original image when every candidate fails', async () => {
+    const encoded = 'assets/%E5%9B%BE%201.png';
+    const calls: string[] = [];
+    const resolveFallback = vi.fn(async (href: string) => {
+      calls.push(href);
+      if (href === encoded) return { dataUrl: pngDataUrl(), mime: 'image/png' };
+      return null;
+    });
+    const htmlFallback = decode(
+      (
+        await renderNoteExport(
+          'html',
+          { title: '回退', markdown: `![图 1](<assets/图 1.png>)` },
+          { resolveImage: resolveFallback },
+        )
+      ).bytes,
+    );
+    expect(calls).toEqual(['assets/图 1.png', encoded]);
+    expect(htmlFallback).toContain(pngDataUrl());
+
+    const resolveNone = vi.fn(async () => {
+      throw new Error('missing');
+    });
+    const htmlMissing = decode(
+      (
+        await renderNoteExport(
+          'html',
+          { title: '缺失', markdown: `![图 1](<assets/图 1.png>)` },
+          { resolveImage: resolveNone },
+        )
+      ).bytes,
+    );
+    expect(htmlMissing).toContain('src="assets/%E5%9B%BE%201.png"');
+    expect(htmlMissing).toContain('alt="图 1"');
+  });
+
+  it('renders PDF/audio/video attachments and preserves external/unresolved links in HTML', async () => {
+    const markdown = [
+      '[报告.pdf](assets/报告-1a2b3c4d.pdf "application/pdf")',
+      '',
+      '[录音.mp3](assets/录音-4d5e6f70.mp3 "audio/mpeg")',
+      '',
+      '[演示.mp4](assets/演示-778899aa.mp4 "video/mp4")',
+      '',
+      '[缺附件.pdf](assets/缺失-bbccddee.pdf "application/pdf")',
+      '',
+      '[外部](https://example.com/file.pdf)',
+    ].join('\n');
+    const pdfData = dataUrlFor('application/pdf', 'PDFDATA');
+    const audioData = dataUrlFor('audio/mpeg', 'AUDIO');
+    const videoData = dataUrlFor('video/mp4', 'VIDEO');
+    const seen: string[] = [];
+    const resolveImage = vi.fn(async (href: string) => {
+      seen.push(href);
+      if (href === 'assets/报告-1a2b3c4d.pdf') {
+        return { dataUrl: pdfData, mime: 'application/pdf', filename: '报告-1a2b3c4d.pdf' };
+      }
+      if (href === 'assets/录音-4d5e6f70.mp3') {
+        return { dataUrl: audioData, mime: 'audio/mpeg', filename: '录音-4d5e6f70.mp3' };
+      }
+      if (href === 'assets/演示-778899aa.mp4') {
+        return { dataUrl: videoData, mime: 'video/mp4', filename: '演示-778899aa.mp4' };
+      }
+      return null;
+    });
+    const html = decode(
+      (await renderNoteExport('html', { title: '附件', markdown }, { resolveImage })).bytes,
+    );
+    expect(seen).toContain('assets/报告-1a2b3c4d.pdf');
+    expect(seen).toContain('assets/录音-4d5e6f70.mp3');
+    expect(seen).toContain('assets/演示-778899aa.mp4');
+    expect(html).toContain('class="attachment-link"');
+    expect(html).toContain(`href="${pdfData}"`);
+    expect(html).toContain('download="报告.pdf"');
+    expect(html).toContain('class="attachment-meta">PDF');
+    expect(html).toContain(`<audio controls preload="metadata" src="${audioData}"></audio>`);
+    expect(html).toContain(
+      `<video controls preload="metadata" playsinline src="${videoData}"></video>`,
+    );
+    expect(html).toContain('class="attachment-meta">音频');
+    expect(html).toContain('class="attachment-meta">视频');
+    expect(html).toContain('📎');
+    // Unresolved local attachment keeps the original link text/href.
+    expect(html).toContain('href="assets/%E7%BC%BA%E5%A4%B1-bbccddee.pdf"');
+    expect(html).toContain('缺附件.pdf');
+    // External links still open in a new tab and are never sent to the resolver.
+    expect(html).toContain(
+      'href="https://example.com/file.pdf" target="_blank" rel="noopener noreferrer"',
+    );
+    expect(seen).not.toContain('https://example.com/file.pdf');
+  });
+
+  it('renders PDF attachment notes instead of local links and embeds decoded Chinese images', async () => {
+    let capturedHtml = '';
+    class FakePdfDoc implements PdfDocLike {
+      addImage = vi.fn();
+      addPage = vi.fn();
+      output = vi.fn(() => new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer);
+    }
+    const markdown = [
+      '![图 31](assets/墙体样条线轮廓-5d438219.png#znotes-w=240)',
+      '',
+      '[报告.pdf](assets/报告-1a2b3c4d.pdf "application/pdf")',
+      '',
+      '[录音.mp3](assets/录音-4d5e6f70.mp3 "audio/mpeg")',
+      '',
+      '[缺附件.pdf](assets/缺失-bbccddee.pdf "application/pdf")',
+    ].join('\n');
+    const png = pngDataUrl();
+    const resolveImage = vi.fn(async (href: string) => {
+      if (href.startsWith('assets/墙')) return { dataUrl: png, mime: 'image/png' };
+      if (href === 'assets/报告-1a2b3c4d.pdf') {
+        return {
+          dataUrl: dataUrlFor('application/pdf', 'PDFDATA'),
+          mime: 'application/pdf',
+          filename: '报告-1a2b3c4d.pdf',
+        };
+      }
+      if (href === 'assets/录音-4d5e6f70.mp3') {
+        return {
+          dataUrl: dataUrlFor('audio/mpeg', 'AUDIO'),
+          mime: 'audio/mpeg',
+          filename: '录音-4d5e6f70.mp3',
+        };
+      }
+      return null;
+    });
+    const sourceCanvas: PdfCanvasLike = {
+      width: PDF_RENDER_WIDTH_PX * 2,
+      height: 400,
+      getContext: () => ({ getImageData: () => ({ data: [] }) }),
+      toDataURL: () => '',
+    };
+    await renderPdfNote(
+      { title: 'PDF 附件', markdown },
+      { resolveImage },
+      {
+        html2canvas: async (element) => {
+          capturedHtml = element.innerHTML;
+          return sourceCanvas;
+        },
+        jsPDF: FakePdfDoc,
+        waitForImages: async () => {},
+        createCanvas: () =>
+          ({
+            width: 10,
+            height: 10,
+            getContext: () => ({ drawImage: () => {} }),
+            toDataURL: () => 'data:image/jpeg;base64,page',
+          }) as PdfCanvasLike,
+      },
+    );
+    expect(capturedHtml).toContain(`<img src="${png}"`);
+    expect(capturedHtml).toContain('class="attachment-note"');
+    expect(capturedHtml).toContain('附件：报告.pdf');
+    expect(capturedHtml).toContain('（PDF');
+    expect(capturedHtml).toContain('附件：录音.mp3');
+    expect(capturedHtml).toContain('（音频');
+    expect(capturedHtml).toContain('附件：缺附件.pdf');
+    expect(capturedHtml).not.toContain('href="data:application/pdf');
+    expect(capturedHtml).not.toContain('href="assets/');
+    expect(capturedHtml).not.toContain('<audio');
+  });
+
+  it('summarises attachments and image file names in plain text', async () => {
+    const markdown = [
+      '![图 31](assets/墙体样条线轮廓-5d438219.png#znotes-w=240)',
+      '',
+      '[报告.pdf](assets/报告-1a2b3c4d.pdf "application/pdf")',
+      '',
+      '[录音.mp3](assets/录音-4d5e6f70.mp3 "audio/mpeg")',
+      '',
+      '[缺附件.pdf](assets/缺失-bbccddee.pdf "application/pdf")',
+      '',
+      '[外部](https://example.com/file.pdf)',
+    ].join('\n');
+    const resolveImage = vi.fn(async (href: string) => {
+      if (href.startsWith('assets/墙')) return { dataUrl: pngDataUrl(), mime: 'image/png' };
+      if (href === 'assets/报告-1a2b3c4d.pdf') {
+        return {
+          dataUrl: dataUrlFor('application/pdf', 'PDFDATA'),
+          mime: 'application/pdf',
+          filename: '报告-1a2b3c4d.pdf',
+        };
+      }
+      return null;
+    });
+    const text = decode(
+      (await renderNoteExport('txt', { title: '文本附件', markdown }, { resolveImage })).bytes,
+    );
+    expect(text).toContain('[图片：图 31]');
+    expect(text).toContain('[附件] 报告.pdf（application/pdf）');
+    expect(text).toContain('[附件] 录音.mp3（audio/mpeg）');
+    expect(text).toContain('[附件] 缺附件.pdf（application/pdf）');
+    expect(text).toContain('外部 (https://example.com/file.pdf)');
+  });
+
+  it('embeds Chinese images and attachment lines in DOCX (zip media + document.xml)', async () => {
+    const markdown = [
+      '![图 31](assets/墙体样条线轮廓-5d438219.png#znotes-w=240)',
+      '',
+      '[报告.pdf](assets/报告-1a2b3c4d.pdf "application/pdf")',
+      '',
+      '[外部](https://example.com)',
+    ].join('\n');
+    const seen: string[] = [];
+    const resolveImage = vi.fn(async (href: string) => {
+      seen.push(href);
+      if (href.startsWith('assets/墙')) {
+        return { dataUrl: pngDataUrl(120, 60), mime: 'image/png', filename: '墙体样条线轮廓-5d438219.png' };
+      }
+      if (href === 'assets/报告-1a2b3c4d.pdf') {
+        return {
+          dataUrl: dataUrlFor('application/pdf', 'PDFDATA'),
+          mime: 'application/pdf',
+          filename: '报告-1a2b3c4d.pdf',
+        };
+      }
+      return null;
+    });
+    const result = await renderNoteExport(
+      'docx',
+      { title: 'DOCX 附件', markdown },
+      { resolveImage },
+    );
+    expect(seen[0]).toBe('assets/墙体样条线轮廓-5d438219.png#znotes-w=240');
+    const entries = unzipEntries(result.bytes);
+    expect(entries.has('word/document.xml')).toBe(true);
+    const media = Array.from(entries.keys()).filter((name) => name.startsWith('word/media/'));
+    expect(media.length).toBe(1);
+    expect(media[0]).toMatch(/\.png$/i);
+    const documentXml = entries.get('word/document.xml')!.toString('utf8');
+    expect(documentXml).toContain('📎 附件：报告.pdf（application/pdf');
+    expect(documentXml).toContain('<w:hyperlink');
+    expect(documentXml).toContain('图 31');
+    const rels = entries.get('word/_rels/document.xml.rels')!.toString('utf8');
+    expect(rels).toContain('https://example.com');
+  });
+
+  it('degrades unsupported DOCX image formats (WebP in jsdom) to a text placeholder', async () => {
+    const webpLike = 'data:image/webp;base64,' + btoa('RIFFxxxxWEBPfake');
+    const result = await renderNoteExport(
+      'docx',
+      { title: 'WebP', markdown: '![矢量图](assets/icon-1234abcd.webp)' },
+      {
+        resolveImage: async () => ({
+          dataUrl: webpLike,
+          mime: 'image/webp',
+          filename: 'icon-1234abcd.webp',
+        }),
+      },
+    );
+    const entries = unzipEntries(result.bytes);
+    const media = Array.from(entries.keys()).filter((name) => name.startsWith('word/media/'));
+    expect(media.length).toBe(0);
+    const documentXml = entries.get('word/document.xml')!.toString('utf8');
+    expect(documentXml).toContain('[图片：矢量图]');
   });
 });

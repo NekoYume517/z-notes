@@ -55,7 +55,12 @@ import { createTrashApi } from '../trash/trashApi';
 import { installCommandPalette, type PaletteController } from '../palette';
 import type { TransferKind } from '../export/transfer';
 import type { ImportPickKind } from '../export/ImportPickerDialog';
-import type { ExportFormat } from '../export/note/formats';
+import {
+  decodeLocalRef,
+  localRefBasename,
+  mimeFromFilename,
+  type ExportFormat,
+} from '../export/note/formats';
 import { blankImportParent, destinationTitle, runExport, runImport, type ExportScope } from '../export/transferFlow';
 import { openExternal, revealExternal } from './openExternal';
 import { exportAttachmentFile } from './attachmentExport';
@@ -2059,7 +2064,12 @@ function createWorkspace(shellId: string, publish: () => void) {
               if (!response.ok) return null;
               const blob = await response.blob();
               if (!blob.size) return null;
-              return { dataUrl: await blobToDataUrl(blob), mime: blob.type || undefined };
+              const filename = localRefBasename(decodeLocalRef(href)) || undefined;
+              return {
+                dataUrl: await blobToDataUrl(blob),
+                mime: blob.type || (filename ? mimeFromFilename(filename) : undefined),
+                filename,
+              };
             } catch {
               return null;
             }

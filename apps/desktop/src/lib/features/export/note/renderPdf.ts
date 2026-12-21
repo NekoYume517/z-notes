@@ -181,24 +181,29 @@ async function defaultWaitForImages(root: HTMLElement): Promise<void> {
   }
   const images = Array.from(root.querySelectorAll('img'));
   await Promise.all(
-    images.map(
-      (image) =>
-        new Promise<void>((resolve) => {
-          if (image.complete) {
-            resolve();
-            return;
-          }
-          let done = false;
-          const finish = (): void => {
-            if (done) return;
-            done = true;
-            resolve();
-          };
-          image.addEventListener('load', finish, { once: true });
-          image.addEventListener('error', finish, { once: true });
-          setTimeout(finish, 5000);
-        }),
-    ),
+    images.map(async (image) => {
+      const decodable = image as HTMLImageElement & { decode?: () => Promise<void> };
+      if (typeof decodable.decode === 'function') {
+        try {
+          await decodable.decode();
+          return;
+        } catch {
+          /* Fall back to the load/error event path below. */
+        }
+      }
+      if (image.complete) return;
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = (): void => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        image.addEventListener('load', finish, { once: true });
+        image.addEventListener('error', finish, { once: true });
+        setTimeout(finish, 5000);
+      });
+    }),
   );
 }
 
@@ -254,7 +259,7 @@ export async function renderPdfNote(
   const ownerDoc = runtime.document ?? (typeof document !== 'undefined' ? document : undefined);
   if (!ownerDoc) throw new Error('当前环境不支持导出 PDF');
 
-  const parts = await renderHtmlParts(input, deps);
+  const parts = await renderHtmlParts(input, deps, { forPdf: true });
   const createContainer = runtime.createContainer ?? defaultCreateContainer;
   const container = createContainer(parts.bodyHtml, ownerDoc);
   restoreInlineStyles(container.root);

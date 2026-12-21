@@ -1091,3 +1091,10 @@ E2E completed
 4. 含附件图片的笔记：导出的 HTML/PDF/DOCX 应内嵌图片（HTML 中 `src` 为 `data:image/...`，不含 token）；断开或缺失的图片保留原引用/占位文字，不阻塞导出。
 5. 浏览器端（登录账号）重复第 2–4 步：不弹原生对话框，浏览器直接下载建议文件名；导出内容包含当前编辑文字，内嵌图片来自服务器附件接口。浏览器首屏体积门禁保持 ≤150KB gzip。
 6. 自动化：`cd apps/desktop && npx vitest run`（294 文件 / 3849 用例）与 `npx tsc --noEmit`；`cd apps/web && npx vitest run`（23 文件 / 189 用例）与 `npm run build`（首屏 113.31 KB gzip）；`cargo test -p znotes-desktop --lib commands::export`（3 通过）、`commands::vault`（61 通过）、`cargo check -p znotes-desktop`。
+
+### 「导出为」附件支持与中文文件名复验（2026-12-21 跟进）
+
+1. 新建笔记，插入一张中文文件名图片（如 `墙体样条线轮廓.png`，带宽度调整更好）和一个 PDF 附件（如 `报告.pdf`），可选再插入音频/视频与一个外部链接；不保存直接导出。
+2. 分别导出 Word / HTML / PDF / 纯文本：Word 中图片正常显示（不再出现 `[图片：…]` 占位），PDF 附件显示为 `📎 附件：报告.pdf（application/pdf …）` 文本行，外部链接仍可点击；HTML 中图片为 data URL，PDF 为可下载的附件卡片，音频/视频为内嵌播放器，未解析附件保留原链接；PDF 导出中图片可见、附件显示为 `📎 附件：…` 说明行且不含本地 `assets/` 链接；纯文本包含 `[图片：…]` 与 `[附件] 报告.pdf（application/pdf）`；Markdown 仍保留原始 `assets/…` 引用、不写入 data URL。
+3. 另存文件名/内容中含空格、中文、`#znotes-w=` 的图片与附件重复导出，确认均能解析；故意引用一个不存在的 `assets/不存在.png` 或断开附件时导出不崩溃，保留原引用/占位文字。
+4. 自动化：`cd apps/desktop && npx vitest run`（294 文件 / 3856 用例）与 `npx tsc --noEmit`；`cd apps/web && npx vitest run`（23 文件 / 189 用例）与 `npm run build`（首屏 113.31 KB gzip）；`cargo test -p znotes-desktop --lib commands::vault::tests::reads_note_attachment_data_for_export_embedding` 与 `cargo check -p znotes-desktop`。

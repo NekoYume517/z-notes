@@ -9,13 +9,22 @@
  */
 import type { Token } from 'markdown-it';
 
-import type { ExportImage } from './formats';
-import type { NoteExportInput, NoteExportRenderDeps } from './formats';
 import {
+  MAX_EMBEDDED_ATTACHMENT_BYTES,
+  attachmentMimeLabel,
+  dataUrlByteSize,
+  formatFileSize,
+  type ExportImage,
+  type NoteExportInput,
+  type NoteExportRenderDeps,
+} from './formats';
+import {
+  attachmentInfoFromToken,
   createExportMarkdownIt,
   getAttr,
   isMathToken,
   prepareExportTokens,
+  type ExportAttachmentInfo,
 } from './markdown';
 
 const TEXT_FONT = {
@@ -153,6 +162,67 @@ export function docxImageType(bytes: Uint8Array, mime: string): DocxRasterType |
   return null;
 }
 
+/**
+ * Convert a browser-decodable image (WebP/SVG/AVIF/...) to PNG bytes through
+ * `Image` + canvas. Returns null in environments without a 2D canvas (jsdom,
+ * tests, headless SSR), so the caller can fall back to a text placeholder.
+ */
+async function rasterizeImageDataUrlToPng(dataUrl: string): Promise<Uint8Array | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+  // jsdom exposes `canvas` but has no 2D backend (and logs a not-implemented
+  // error when getContext is called), so skip conversion in test DOMs.
+  if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)) return null;
+  let canvas: HTMLCanvasElement;
+  try {
+    canvas = document.createElement('canvas');
+  } catch {
+    return null;
+  }
+  try {
+    if (!canvas.getContext || !canvas.getContext('2d')) return null;
+  } catch {
+    return null;
+  }
+  try {
+    const image = new Image();
+    image.decoding = 'async';
+    image.src = dataUrl;
+    const loaded = new Promise<void>((resolve, reject) => {
+      if (typeof image.decode === 'function') {
+        image.decode().then(resolve, reject);
+        return;
+      }
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error('image load failed'));
+    });
+    await Promise.race([
+      loaded,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('image load timeout')), 5000),
+      ),
+    ]);
+    const width = image.naturalWidth || image.width;
+    const height = image.naturalHeight || image.height;
+    if (!width || !height) return null;
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d');
+    if (!context) return null;
+    context.drawImage(image, 0, 0);
+    const pngUrl = canvas.toDataURL('image/png');
+    const decoded = decodeDataUrl(pngUrl);
+    return decoded && decoded.mime === 'image/png' ? decoded.bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+interface DocxImageMeta {
+  image?: ExportImage | null;
+  width?: number | null;
+  docxImage?: { bytes: Uint8Array; type: DocxRasterType } | null;
+}
+
 function findClose(tokens: Token[], openIndex: number): number {
   let depth = 0;
   for (let index = openIndex; index < tokens.length; index += 1) {
@@ -175,6 +245,41 @@ export async function renderDocxNote(
   const docx = await import('docx');
   const md = await createExportMarkdownIt();
   const tokens = await prepareExportTokens(md, input.markdown, deps.resolveImage);
+
+  // Pre-decode images: pass PNG/JPG/GIF/BMP through, rasterise WebP/SVG/AVIF
+  // via canvas to PNG when available, otherwise leave the placeholder path.
+  const imageJobs: Array<Promise<void>> = [];
+  const visitImages = (list: Token[]): void => {
+    for (const token of list) {
+      if (token.type === 'image') {
+        imageJobs.push(
+          (async () => {
+            const meta = (token.meta ?? {}) as DocxImageMeta;
+            const image = meta.image;
+            if (!image?.dataUrl) return;
+            if (dataUrlByteSize(image.dataUrl) > MAX_EMBEDDED_ATTACHMENT_BYTES) return;
+            const decoded = decodeDataUrl(image.dataUrl);
+            if (!decoded) return;
+            const directType = docxImageType(decoded.bytes, image.mime || decoded.mime);
+            if (directType) {
+              meta.docxImage = { bytes: decoded.bytes, type: directType };
+              token.meta = meta as unknown as Record<string, unknown>;
+              return;
+            }
+            const pngBytes = await rasterizeImageDataUrlToPng(image.dataUrl);
+            if (pngBytes) {
+              meta.docxImage = { bytes: pngBytes, type: 'png' };
+              token.meta = meta as unknown as Record<string, unknown>;
+            }
+          })(),
+        );
+      }
+      if (token.children) visitImages(token.children);
+    }
+  };
+  visitImages(tokens);
+  await Promise.all(imageJobs);
+
   const {
     Document,
     Packer,
@@ -208,23 +313,28 @@ export async function renderDocxNote(
     color: 'D0D7DE',
   };
 
+  function attachmentDocxLine(info: ExportAttachmentInfo): string {
+    const size = info.resolved?.dataUrl ? dataUrlByteSize(info.resolved.dataUrl) : 0;
+    const sizePart = size > 0 ? ` · ${formatFileSize(size)}` : '';
+    const captionPart = info.caption ? ` · ${info.caption}` : '';
+    return `📎 附件：${info.filename}（${attachmentMimeLabel(info.mime, info.filename)}${sizePart}${captionPart}）`;
+  }
+
   function imageInline(token: Token): DocxInline {
-    const meta = token.meta as { image?: ExportImage | null; width?: number | null } | null;
+    const meta = (token.meta ?? {}) as DocxImageMeta;
     const alt = (token.content ?? '').trim();
+    const image = meta.image;
+    const altLabel = alt || image?.filename || '';
     const placeholder = () =>
       new TextRun({
-        text: alt ? `[图片：${alt}]` : '[图片]',
+        text: altLabel ? `[图片：${altLabel}]` : '[图片]',
         italics: true,
         color: '6B7280',
       });
-    const image = meta?.image;
-    if (!image?.dataUrl) return placeholder();
-    const decoded = decodeDataUrl(image.dataUrl);
-    if (!decoded) return placeholder();
-    const type = docxImageType(decoded.bytes, image.mime || decoded.mime);
-    if (!type) return placeholder();
-    const dims = imageDimensions(decoded.bytes);
-    let width = meta?.width && meta.width > 0 ? meta.width : dims ? dims.width : 480;
+    const prepared = meta.docxImage;
+    if (!prepared) return placeholder();
+    const dims = imageDimensions(prepared.bytes);
+    let width = meta.width && meta.width > 0 ? meta.width : dims ? dims.width : 480;
     const ratio = dims && dims.width > 0 ? dims.height / dims.width : 0.75;
     if (width > MAX_IMAGE_WIDTH) width = MAX_IMAGE_WIDTH;
     width = Math.max(16, Math.round(width));
@@ -234,12 +344,12 @@ export async function renderDocxNote(
       width = Math.max(16, Math.round(height / ratio));
     }
     return new ImageRun({
-      type,
-      data: decoded.bytes,
+      type: prepared.type,
+      data: prepared.bytes,
       transformation: { width, height },
       altText: {
-        name: alt || image.filename || 'image',
-        description: alt || image.filename || 'image',
+        name: alt || image?.filename || 'image',
+        description: alt || image?.filename || 'image',
         title: alt || undefined,
       },
     });
@@ -253,10 +363,13 @@ export async function renderDocxNote(
     const out: DocxInline[] = [];
     if (!inline?.children) return out;
     const marks = { bold: 0, italics: 0, strike: 0 };
-    const links: Array<{ href: string; external: boolean; startIndex: number }> = [];
+    type LinkFrame =
+      | { kind: 'link'; href: string; external: boolean; startIndex: number }
+      | { kind: 'attachment'; info: ExportAttachmentInfo; startIndex: number };
+    const links: LinkFrame[] = [];
 
     const makeText = (text: string, extra: Record<string, unknown> = {}): InstanceType<typeof TextRun> => {
-      const inExternalLink = links.some((link) => link.external);
+      const inExternalLink = links.some((link) => link.kind === 'link' && link.external);
       const bold = forceBold || marks.bold > 0;
       return new TextRun({
         text,
@@ -313,8 +426,14 @@ export async function renderDocxNote(
           out.push(imageInline(child));
           break;
         case 'link_open': {
+          const attachment = attachmentInfoFromToken(child);
+          if (attachment) {
+            links.push({ kind: 'attachment', info: attachment, startIndex: out.length });
+            break;
+          }
           const href = getAttr(child, 'href') ?? '';
           links.push({
+            kind: 'link',
             href,
             external: /^(?:https?:|mailto:)/i.test(href.trim()),
             startIndex: out.length,
@@ -325,7 +444,9 @@ export async function renderDocxNote(
           const link = links.pop();
           if (!link) break;
           const inner = out.splice(link.startIndex);
-          if (link.external) {
+          if (link.kind === 'attachment') {
+            out.push(new TextRun({ text: attachmentDocxLine(link.info), color: '374151' }));
+          } else if (link.external) {
             const textOnly = inner.every((item) => item instanceof TextRun);
             if (textOnly) {
               const children = inner.length > 0

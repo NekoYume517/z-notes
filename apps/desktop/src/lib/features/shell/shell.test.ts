@@ -2256,7 +2256,10 @@ describe('Editor "导出为" menu and cross-platform export wiring', () => {
   });
 
   it('passes the export handler from AppShell to the editor menu', () => {
-    expect(APP_SHELL_SOURCE).toContain("import type { ExportFormat } from '../export/note/formats'");
+    expect(APP_SHELL_SOURCE).toContain("from '../export/note/formats'");
+    expect(APP_SHELL_SOURCE).toContain('decodeLocalRef');
+    expect(APP_SHELL_SOURCE).toContain('localRefBasename');
+    expect(APP_SHELL_SOURCE).toContain('mimeFromFilename');
     expect(APP_SHELL_SOURCE).toContain('async function handleExportNote(format: ExportFormat)');
     expect(APP_SHELL_SOURCE).toContain("await import('../export/note/noteExportRun')");
     expect(APP_SHELL_SOURCE).toContain('commands.readNoteAttachmentData(dbPath, noteId, href)');

@@ -12,16 +12,23 @@ import katexRawCss from 'katex/dist/katex.min.css?raw';
 import type { Token } from 'markdown-it';
 
 import {
+  MAX_EMBEDDED_ATTACHMENT_BYTES,
+  attachmentKind,
+  attachmentTypeLabel,
+  dataUrlByteSize,
+  formatFileSize,
   normalizeNoteTitle,
   type NoteExportInput,
   type NoteExportRenderDeps,
 } from './formats';
 import {
+  attachmentInfoFromToken,
   createExportMarkdownIt,
   getAttr,
   mathDisplayMode,
   prepareExportTokens,
   setAttr,
+  type ExportAttachmentInfo,
 } from './markdown';
 
 export function escapeHtml(value: unknown): string {
@@ -150,6 +157,26 @@ export const EXPORT_BASE_CSS = `
 .znote-export .math-block { margin: 0.9em 0; overflow-x: auto; text-align: center; }
 .znote-export .math-inline { white-space: nowrap; }
 .znote-export .math-eqno { color: #57606a; font-size: 0.9em; margin-left: 0.4em; }
+.znote-export .attachment-link {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35em;
+  padding: 0.35em 0.75em;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  background: #f6f8fa;
+  color: #1f2328;
+  text-decoration: none;
+}
+.znote-export .attachment-icon { flex: none; }
+.znote-export .attachment-meta { color: #57606a; font-size: 0.85em; }
+.znote-export .attachment-note { color: #374151; }
+.znote-export .attachment-media { display: inline-flex; flex-direction: column; gap: 0.35em; max-width: 100%; }
+.znote-export .attachment-media audio,
+.znote-export .attachment-media video { max-width: 100%; }
+.znote-export .attachment-media video { border-radius: 8px; }
+.znote-export .attachment-caption { display: inline-flex; align-items: center; gap: 0.35em; color: #374151; font-size: 0.92em; }
 .znote-export .hljs-keyword, .znote-export .hljs-doctag, .znote-export .hljs-literal,
 .znote-export .hljs-template-tag, .znote-export .hljs-template-variable { color: #cf222e; }
 .znote-export .hljs-string, .znote-export .hljs-char { color: #116329; }
@@ -194,6 +221,34 @@ type HighlightLike = {
   highlight(code: string, options: { language: string; ignoreIllegals?: boolean }): { value: string };
 };
 
+export interface HtmlPartsOptions {
+  /**
+   * PDF capture: non-image attachments are rendered as plain attachment notes
+   * (no download links to local `assets/` paths or huge media elements).
+   */
+  forPdf?: boolean;
+}
+
+interface LinkStackEntry {
+  kind: 'default' | 'anchor' | 'media' | 'note';
+  meta?: string;
+}
+
+function linkStack(env: unknown): LinkStackEntry[] {
+  const holder = (env ?? {}) as { __znoteExportLinkStack?: LinkStackEntry[] };
+  if (!holder.__znoteExportLinkStack) holder.__znoteExportLinkStack = [];
+  return holder.__znoteExportLinkStack;
+}
+
+function attachmentMeta(info: ExportAttachmentInfo): { label: string; size: number; sizeText: string } {
+  const size = info.resolved?.dataUrl ? dataUrlByteSize(info.resolved.dataUrl) : 0;
+  return {
+    label: attachmentTypeLabel(info.mime, info.filename),
+    size,
+    sizeText: size > 0 ? formatFileSize(size) : '',
+  };
+}
+
 /**
  * Render the note body to an HTML fragment plus its CSS-free structure.
  * Shared by the standalone HTML exporter and the PDF canvas capture.
@@ -201,7 +256,9 @@ type HighlightLike = {
 export async function renderHtmlParts(
   input: NoteExportInput,
   deps: NoteExportRenderDeps = {},
+  options: HtmlPartsOptions = {},
 ): Promise<HtmlParts> {
+  const forPdf = options.forPdf === true;
   const md = await createExportMarkdownIt();
   const [katexModule, hljsModule] = await Promise.all([
     import('katex').catch(() => null),
@@ -274,17 +331,69 @@ export async function renderHtmlParts(
     return `<img ${attrs.join(' ')} loading="lazy">`;
   };
 
-  md.renderer.rules.link_open = (list, index, options) => {
-    const href = getAttr(list[index], 'href') ?? '';
-    if (/^https?:\/\//i.test(href)) {
-      setAttr(list[index], 'target', '_blank');
-      setAttr(list[index], 'rel', 'noopener noreferrer');
+  md.renderer.rules.link_open = (list, index, renderOptions, env) => {
+    const token = list[index];
+    const href = getAttr(token, 'href') ?? '';
+    const stack = linkStack(env);
+    const info = attachmentInfoFromToken(token);
+    if (info) {
+      const { label, size, sizeText } = attachmentMeta(info);
+      const meta = `${label}${sizeText ? ` · ${sizeText}` : ''}`;
+      const resolved = info.resolved;
+      const tooLarge = size > MAX_EMBEDDED_ATTACHMENT_BYTES;
+      const kind = attachmentKind(info.mime, info.filename);
+      if (forPdf) {
+        stack.push({ kind: 'note', meta });
+        return '<span class="attachment-note"><span class="attachment-icon" aria-hidden="true">📎</span> 附件：';
+      }
+      if (resolved?.dataUrl && !tooLarge && (kind === 'audio' || kind === 'video')) {
+        stack.push({ kind: 'media', meta });
+        const tag = kind === 'audio' ? 'audio' : 'video';
+        const mediaAttrs =
+          kind === 'video'
+            ? ' controls preload="metadata" playsinline'
+            : ' controls preload="metadata"';
+        return `<span class="attachment-media"><${tag}${mediaAttrs} src="${escapeHtml(resolved.dataUrl)}"></${tag}><span class="attachment-caption"><span class="attachment-icon" aria-hidden="true">📎</span>`;
+      }
+      if (resolved?.dataUrl && !tooLarge) {
+        stack.push({ kind: 'anchor', meta });
+        return `<a class="attachment-link" href="${escapeHtml(resolved.dataUrl)}" download="${escapeHtml(info.filename)}" title="${escapeHtml(info.filename)}"><span class="attachment-icon" aria-hidden="true">📎</span>`;
+      }
+      if (resolved?.dataUrl && tooLarge) {
+        stack.push({ kind: 'note', meta: `${meta}，文件过大未内嵌` });
+        return '<span class="attachment-note"><span class="attachment-icon" aria-hidden="true">📎</span> ';
+      }
+      // Unresolved local attachment: fall back to the original link.
+      stack.push({ kind: 'default' });
+      return md.renderer.renderToken(list, index, renderOptions);
     }
-    return md.renderer.renderToken(list, index, options);
+    if (/^https?:\/\//i.test(href)) {
+      setAttr(token, 'target', '_blank');
+      setAttr(token, 'rel', 'noopener noreferrer');
+    }
+    stack.push({ kind: 'default' });
+    return md.renderer.renderToken(list, index, renderOptions);
+  };
+
+  md.renderer.rules.link_close = (list, index, renderOptions, env) => {
+    const stack = linkStack(env);
+    const entry = stack.pop();
+    if (!entry || entry.kind === 'default') {
+      return md.renderer.renderToken(list, index, renderOptions);
+    }
+    const meta = escapeHtml(entry.meta ?? '');
+    if (entry.kind === 'anchor') {
+      return `<span class="attachment-meta">${meta}</span></a>`;
+    }
+    if (entry.kind === 'media') {
+      return `<span class="attachment-meta">${meta}</span></span></span>`;
+    }
+    return ` <span class="attachment-meta">（${meta}）</span></span>`;
   };
 
   const title = normalizeNoteTitle(input.title);
-  const body = md.renderer.render(tokens, md.options, {});
+  const env: Record<string, unknown> = {};
+  const body = md.renderer.render(tokens, md.options, env);
   return {
     title,
     bodyHtml: `<h1 class="note-title">${escapeHtml(title)}</h1>\n${body}`,

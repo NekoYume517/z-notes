@@ -542,6 +542,29 @@ pub fn export_attachment(
     export_attachment_to(state.inner(), &path, &dest)
 }
 
+/// Minimal percent-decoder for href path components (handles UTF-8 names
+/// encoded by markdown-it). Returns `None` on malformed escapes.
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = (bytes[index + 1] as char).to_digit(16)?;
+            let low = (bytes[index + 2] as char).to_digit(16)?;
+            out.push(((high << 4) | low) as u8);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Extract the stored attachment name from a canonical `assets/<name>` href,
 /// ignoring the editor-only `#znotes-w=<px>` width fragment.
 fn attachment_name_from_href(href: &str) -> Option<String> {
@@ -581,6 +604,19 @@ fn attachment_name_from_href(href: &str) -> Option<String> {
     let name = segments[1];
     if name == "." || name == ".." || name.contains("..") || name.chars().any(char::is_control) {
         return None;
+    }
+    // Fallback for percent-encoded hrefs (e.g. from raw Markdown tokens).
+    if name.contains('%') {
+        if let Some(decoded) = percent_decode(name) {
+            if !decoded.is_empty()
+                && decoded != "."
+                && decoded != ".."
+                && !decoded.contains("..")
+                && !decoded.chars().any(char::is_control)
+            {
+                return Some(decoded);
+            }
+        }
     }
     Some(name.to_string())
 }
@@ -1186,9 +1222,24 @@ mod tests {
         assert_eq!(dto.filename, stored_name);
         assert_eq!(dto.mime, "image/png");
         let decoded = base64::engine::general_purpose::STANDARD
-            .decode(dto.base64)
+            .decode(dto.base64.as_str())
             .expect("decode base64");
         assert_eq!(decoded, bytes);
+
+        // Percent-encoded hrefs (as produced by markdown-it for non-ASCII
+        // names) resolve through the Rust fallback as well.
+        let encoded_name: String = stored_name
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect();
+        let encoded_dto = read_note_attachment_data(
+            db_path.to_string_lossy().into_owned(),
+            note.node.id as i32,
+            format!("assets/{encoded_name}#znotes-w=240"),
+        )
+        .expect("read percent-encoded attachment data");
+        assert_eq!(encoded_dto.filename, stored_name);
+        assert_eq!(encoded_dto.base64, dto.base64);
 
         // External URLs are rejected; missing attachments and wrong notes 404.
         let external = read_note_attachment_data(

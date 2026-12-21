@@ -7,13 +7,20 @@
  */
 import type { Token } from 'markdown-it';
 
-import { normalizeNoteTitle, type NoteExportInput, type NoteExportRenderDeps } from './formats';
 import {
+  localRefBasename,
+  normalizeNoteTitle,
+  type NoteExportInput,
+  type NoteExportRenderDeps,
+} from './formats';
+import {
+  attachmentInfoFromToken,
   createExportMarkdownIt,
   getAttr,
   isMathToken,
   mathDisplayMode,
   prepareExportTokens,
+  type ExportAttachmentInfo,
 } from './markdown';
 
 function findClose(tokens: Token[], openIndex: number): number {
@@ -48,7 +55,11 @@ function inlineText(token: Token | undefined): string {
   if (!token) return '';
   if (token.type !== 'inline') return token.content ?? '';
   const parts: string[] = [];
-  const links: Array<{ href: string; start: number }> = [];
+  const links: Array<{
+    href: string;
+    start: number;
+    attachment?: ExportAttachmentInfo;
+  }> = [];
   for (const child of token.children ?? []) {
     switch (child.type) {
       case 'text':
@@ -65,8 +76,14 @@ function inlineText(token: Token | undefined): string {
         break;
       case 'image': {
         const alt = (child.content ?? '').trim();
-        const meta = child.meta as { image?: { filename?: string } | null } | null;
-        const name = alt || meta?.image?.filename || '';
+        const meta = child.meta as
+          | { image?: { filename?: string } | null; decodedSrc?: string; originalSrc?: string }
+          | null;
+        const name =
+          alt ||
+          meta?.image?.filename ||
+          localRefBasename(meta?.decodedSrc ?? meta?.originalSrc ?? '') ||
+          '';
         parts.push(name ? `[图片：${name}]` : '[图片]');
         break;
       }
@@ -75,19 +92,29 @@ function inlineText(token: Token | undefined): string {
         break;
       case 'link_open': {
         const href = getAttr(child, 'href') ?? '';
-        links.push({ href, start: parts.length });
+        links.push({
+          href,
+          start: parts.length,
+          attachment: attachmentInfoFromToken(child) ?? undefined,
+        });
         break;
       }
       case 'link_close': {
         const link = links.pop();
         if (link && link.href) {
           const inner = parts.slice(link.start).join('').trim();
-          if (!inner) {
+          if (link.attachment) {
+            const info = link.attachment;
+            const mimeOrPath = info.mime || info.decodedHref || link.href;
+            parts.splice(
+              link.start,
+              parts.length - link.start,
+              `[附件] ${info.filename}（${mimeOrPath}）`,
+            );
+          } else if (!inner) {
             parts.splice(link.start, parts.length - link.start, link.href);
           } else if (isExternalUrl(link.href) && inner !== link.href) {
             parts.push(` (${link.href})`);
-          } else if (!isExternalUrl(link.href) && link.href.startsWith('assets/')) {
-            // File attachment card: keep the stored file name readable.
           }
         }
         break;
