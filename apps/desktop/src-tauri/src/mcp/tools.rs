@@ -22,6 +22,7 @@ use znotes_core::note;
 use znotes_core::recovery::{self, RecoveryError};
 use znotes_core::search::SearchOptions;
 use znotes_core::tags as core_tags;
+use znotes_core::trash;
 use znotes_core::tree;
 
 /// Maximum characters of numbered content returned by one `read_note` call.
@@ -30,20 +31,34 @@ pub const READ_NOTE_CHAR_LIMIT: usize = 60_000;
 pub const READ_NOTE_DEFAULT_LINES: usize = 200;
 /// Maximum number of lines returned by one `read_note` call.
 pub const READ_NOTE_MAX_LINES: usize = 2000;
+/// Maximum number of characters allowed in a folder title created via MCP.
+pub const MAX_FOLDER_TITLE_CHARS: usize = 200;
 
 /// Tools that mutate the vault (rejected in read-only mode).
-pub const MUTATING_TOOLS: [&str; 7] = [
+pub const MUTATING_TOOLS: [&str; 19] = [
     "create_note",
+    "create_folder",
+    "rename_folder",
+    "move_folder",
+    "delete_folder",
     "update_note",
     "rename_note",
     "move_note",
+    "trash_note",
+    "restore_note",
+    "batch_move",
+    "batch_delete",
     "add_tag",
     "remove_tag",
+    "batch_add_tags",
+    "batch_remove_tags",
+    "rename_tag",
+    "merge_tag",
     "upload_file",
 ];
 
 /// Every tool name this server exposes.
-pub const TOOL_NAMES: [&str; 15] = [
+pub const TOOL_NAMES: [&str; 28] = [
     "list_folders",
     "get_tree",
     "list_notes",
@@ -52,12 +67,25 @@ pub const TOOL_NAMES: [&str; 15] = [
     "get_note_outline",
     "export_attachment",
     "list_tags",
+    "list_trash",
     "create_note",
+    "create_folder",
+    "rename_folder",
+    "move_folder",
+    "delete_folder",
     "update_note",
     "rename_note",
     "move_note",
+    "trash_note",
+    "restore_note",
+    "batch_move",
+    "batch_delete",
     "add_tag",
     "remove_tag",
+    "batch_add_tags",
+    "batch_remove_tags",
+    "rename_tag",
+    "merge_tag",
     "upload_file",
 ];
 
@@ -107,6 +135,20 @@ impl ToolOutcome {
         self.mutated = true;
         self.note_ids = vec![note_id];
         self.note_uids = vec![uid];
+        self
+    }
+
+    /// Mark a mutation that touched several nodes (notes, folders or both).
+    fn mutated_nodes(mut self, ids: Vec<i64>, uids: Vec<String>) -> Self {
+        self.mutated = true;
+        self.note_ids = ids;
+        self.note_uids = uids;
+        self
+    }
+
+    /// Record node uids that left the active tree (trashed).
+    fn with_removed_uids(mut self, removed: Vec<String>) -> Self {
+        self.removed_uids = removed;
         self
     }
 
@@ -287,6 +329,18 @@ pub fn tool_definitions() -> Vec<Value> {
             true,
         ),
         tool_def(
+            "list_trash",
+            "列出回收站中的条目（新的在前）：条目 uid、原节点 id、标题、类型（note/folder）、原父级 id、原路径、删除时间、包含节点数与块数。恢复条目请用 restore_note 传入条目 uid。只读工具，只读模式下也可用。",
+            schema(
+                object(vec![
+                    ("node_type", json!({ "type": "string", "enum": ["note", "folder"], "description": "只列出该类型的条目（可选）" })),
+                    ("limit", json!({ "type": "integer", "description": "返回数量，默认 100，最大 500" })),
+                ]),
+                &[],
+            ),
+            true,
+        ),
+        tool_def(
             "create_note",
             "在指定文件夹中新建笔记（未指定文件夹时放入「默认」文件夹）。content 为 Markdown 正文，可为空。返回新笔记的 id、uid、标题与所在文件夹。",
             schema(
@@ -301,13 +355,87 @@ pub fn tool_definitions() -> Vec<Value> {
             false,
         ),
         tool_def(
+            "create_folder",
+            "新建文件夹。不指定父级时创建为根目录下的顶级文件夹；可用 parent_id、parent_uid 或 parent_path 指定父文件夹（必须是一个文件夹，不能是笔记，且父文件夹需存在）。允许同名文件夹。返回新文件夹的 id、uid、标题、完整路径与父级。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("title", json!({ "type": "string", "description": "新文件夹名称（不能为空，最多 200 个字符）" })),
+                    ("parent_id", json!({ "type": "integer", "description": "父文件夹 id（可选；不传则创建在根目录）" })),
+                    ("parent_uid", json!({ "type": "string", "description": "父文件夹 uid（可选，与 parent_id、parent_path 三选一）" })),
+                    ("parent_path", json!({ "type": "string", "description": "父文件夹路径，如「默认」或「默认 / 项目」（可选；「主目录」/「根目录」表示根目录）" })),
+                ]),
+                &["title"],
+            ),
+            false,
+        ),
+        tool_def(
+            "rename_folder",
+            "重命名文件夹（只改标题，不改变位置与内部笔记）。用 folder_id、folder_uid 或 folder_path 定位文件夹（不能是根目录或笔记）。返回更新后的文件夹信息。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("folder_id", json!({ "type": "integer", "description": "要重命名的文件夹 id（与 folder_uid、folder_path 三选一）" })),
+                    ("folder_uid", json!({ "type": "string", "description": "要重命名的文件夹 uid（与 folder_id、folder_path 三选一）" })),
+                    ("folder_path", json!({ "type": "string", "description": "要重命名的文件夹路径，如「默认」或「默认 / 项目」（与 folder_id、folder_uid 三选一）" })),
+                    ("title", json!({ "type": "string", "description": "新的文件夹名称（不能为空，最多 200 个字符）" })),
+                ]),
+                &["title"],
+            ),
+            false,
+        ),
+        tool_def(
+            "move_folder",
+            "移动文件夹（连同其中的全部子文件夹与笔记）到另一个文件夹下。用 folder_id、folder_uid 或 folder_path 定位要移动的文件夹；用 target_folder_id、target_folder_uid 或 target_folder_path（也接受 parent_id、parent_uid、parent_path）指定目标父文件夹，不传目标或传「主目录」/「根目录」表示移到根目录。不能移动到自身或自己的子文件夹中，目标必须是存在的文件夹。返回移动后的文件夹信息。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("folder_id", json!({ "type": "integer", "description": "要移动的文件夹 id（与 folder_uid、folder_path 三选一）" })),
+                    ("folder_uid", json!({ "type": "string", "description": "要移动的文件夹 uid（与 folder_id、folder_path 三选一）" })),
+                    ("folder_path", json!({ "type": "string", "description": "要移动的文件夹路径，如「项目 / 子目录」（与 folder_id、folder_uid 三选一）" })),
+                    ("target_folder_id", json!({ "type": "integer", "description": "目标父文件夹 id（可选，不传则移到根目录）" })),
+                    ("target_folder_uid", json!({ "type": "string", "description": "目标父文件夹 uid（可选）" })),
+                    ("target_folder_path", json!({ "type": "string", "description": "目标父文件夹路径，如「默认 / 项目」（可选；「主目录」/「根目录」表示移到根目录）" })),
+                    ("parent_id", json!({ "type": "integer", "description": "target_folder_id 的别名（可选）" })),
+                    ("parent_uid", json!({ "type": "string", "description": "target_folder_uid 的别名（可选）" })),
+                    ("parent_path", json!({ "type": "string", "description": "target_folder_path 的别名（可选）" })),
+                ]),
+                &[],
+            ),
+            false,
+        ),
+        tool_def(
+            "delete_folder",
+            "把文件夹及其全部子文件夹与笔记移入回收站（只软删除，不永久删除，30 天内可恢复）。用 folder_id、folder_uid 或 folder_path 定位文件夹。返回回收站条目 uid、包含的节点数、块数与受影响节点 uid。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("folder_id", json!({ "type": "integer", "description": "要删除的文件夹 id（与 folder_uid、folder_path 三选一）" })),
+                    ("folder_uid", json!({ "type": "string", "description": "要删除的文件夹 uid（与 folder_id、folder_path 三选一）" })),
+                    ("folder_path", json!({ "type": "string", "description": "要删除的文件夹路径，如「默认 / 项目」（与 folder_id、folder_uid 三选一）" })),
+                ]),
+                &[],
+            ),
+            false,
+        ),
+        tool_def(
             "update_note",
-            "修改已有笔记。两种方式二选一：① 局部替换：提供 old_string 与 new_string（精确匹配，含空白与换行），默认要求全文唯一匹配，多处匹配会报错并给出行号候选，可设置 replace_all=true 全部替换；② 整篇修改：mode=replace 替换正文、append 追加到末尾、prepend 插到开头，并配合 content。可同时提供 title 重命名，以及 expected_updated_at 做乐观并发校验。",
+            "修改已有笔记。三种方式互斥，任选其一：① 局部替换：提供 old_string 与 new_string（精确匹配，含空白与换行），默认要求全文唯一匹配，多处匹配会报错并给出行号候选，可设置 replace_all=true 全部替换；② 多处原子替换：提供 patches 数组（每项 { old_string, new_string, replace_all? }），按顺序依次在前一步结果上查找，全部成功才写入，任一失败整批不写并返回第几个补丁失败及原因；③ 整篇修改：mode=replace 替换正文、append 追加到末尾、prepend 插到开头，并配合 content。可同时提供 title 重命名，以及 expected_updated_at 做乐观并发校验（整次调用只校验/更新一次）。",
             schema(
                 note_ref_props(vec![
                     ("old_string", json!({ "type": "string", "description": "要查找的原始文本（精确匹配，含空白与换行）" })),
                     ("new_string", json!({ "type": "string", "description": "替换后的新文本（空字符串表示删除）" })),
                     ("replace_all", json!({ "type": "boolean", "description": "是否替换全部匹配，默认 false（仅唯一匹配时替换）" })),
+                    ("patches", json!({
+                        "type": "array",
+                        "description": "多处原子替换列表（与 old_string/new_string、mode/content 互斥）；按顺序依次应用，全部成功才写入",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": { "type": "string", "description": "要查找的原始文本（精确匹配，含空白与换行）" },
+                                "new_string": { "type": "string", "description": "替换后的新文本（空字符串表示删除）" },
+                                "replace_all": { "type": "boolean", "description": "是否替换全部匹配，默认 false" }
+                            },
+                            "required": ["old_string", "new_string"],
+                            "additionalProperties": false
+                        }
+                    })),
                     ("mode", json!({ "type": "string", "enum": ["replace", "append", "prepend"], "description": "整篇修改方式：replace 替换、append 追加、prepend 前置（与 content 搭配）" })),
                     ("content", json!({ "type": "string", "description": "mode 对应的正文内容" })),
                     ("title", json!({ "type": "string", "description": "同时修改笔记标题（可选）" })),
@@ -342,6 +470,63 @@ pub fn tool_definitions() -> Vec<Value> {
             false,
         ),
         tool_def(
+            "trash_note",
+            "把一篇笔记移入回收站（只软删除，不永久删除，30 天内可用 restore_note 恢复）。用 note_id、uid 或 title 定位笔记。返回回收站条目 uid、原路径与删除时间。只读模式下不可用。",
+            schema(note_ref_props(vec![]), &[]),
+            false,
+        ),
+        tool_def(
+            "restore_note",
+            "从回收站恢复一个条目（笔记或文件夹，文件夹会连同子节点一起恢复）到原来的位置。uid 为 list_trash 或删除工具返回的回收站条目 uid。返回恢复后的节点信息。只读模式下不可用。",
+            schema(
+                object(vec![(
+                    "uid",
+                    json!({ "type": "string", "description": "回收站条目 uid（list_trash 返回的 uid 字段）" }),
+                )]),
+                &["uid"],
+            ),
+            false,
+        ),
+        tool_def(
+            "batch_move",
+            "批量把多篇笔记/文件夹移动到同一个目标文件夹。原子操作：全部成功才写入，任意一项失败（节点不存在、目标不是文件夹、把文件夹移入自身或子文件夹等）整批回滚、不做任何移动。用 items（数组，元素可为节点 id、uid 字符串，或 {id}/{uid} 对象）、node_ids/note_ids（id 数组）或 uids（uid 数组）指定节点；目标文件夹用 folder_id、folder_uid 或 folder_path（必填）。返回成功移动的节点明细。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("items", json!({
+                        "type": "array",
+                        "description": "要移动的节点列表：元素可以是节点 id（整数）、uid（字符串），或 {\"id\": 1} / {\"uid\": \"...\"} 对象",
+                        "items": {}
+                    })),
+                    ("node_ids", json!({ "type": "array", "items": { "type": "integer" }, "description": "要移动的节点 id 列表（可选，与 items/uids 可混用）" })),
+                    ("note_ids", json!({ "type": "array", "items": { "type": "integer" }, "description": "node_ids 的别名（可选）" })),
+                    ("uids", json!({ "type": "array", "items": { "type": "string" }, "description": "要移动的节点 uid 列表（可选）" })),
+                    ("folder_id", json!({ "type": "integer", "description": "目标文件夹 id" })),
+                    ("folder_uid", json!({ "type": "string", "description": "目标文件夹 uid（可选，与 folder_id、folder_path 三选一）" })),
+                    ("folder_path", json!({ "type": "string", "description": "目标文件夹路径，如「默认 / 项目」（可选）" })),
+                ]),
+                &[],
+            ),
+            false,
+        ),
+        tool_def(
+            "batch_delete",
+            "批量把多篇笔记/文件夹移入回收站（只软删除，不永久删除）。被选中文件夹内部的子项会自动跳过（随文件夹一起移入回收站）。用 items、node_ids/note_ids 或 uids 指定节点。逐个移入回收站并返回每项结果（deleted 与 failed）；全部成功时 ok=true，有失败项时 ok=false 并给出原因。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("items", json!({
+                        "type": "array",
+                        "description": "要删除的节点列表：元素可以是节点 id（整数）、uid（字符串），或 {\"id\": 1} / {\"uid\": \"...\"} 对象",
+                        "items": {}
+                    })),
+                    ("node_ids", json!({ "type": "array", "items": { "type": "integer" }, "description": "要删除的节点 id 列表（可选）" })),
+                    ("note_ids", json!({ "type": "array", "items": { "type": "integer" }, "description": "node_ids 的别名（可选）" })),
+                    ("uids", json!({ "type": "array", "items": { "type": "string" }, "description": "要删除的节点 uid 列表（可选）" })),
+                ]),
+                &[],
+            ),
+            false,
+        ),
+        tool_def(
             "add_tag",
             "给笔记添加标签（标签不存在时自动创建），返回笔记当前的标签列表。",
             schema(
@@ -362,6 +547,68 @@ pub fn tool_definitions() -> Vec<Value> {
                     json!({ "type": "string", "description": "要移除的标签路径" }),
                 )]),
                 &["tag"],
+            ),
+            false,
+        ),
+        tool_def(
+            "batch_add_tags",
+            "给多篇笔记批量添加多个标签（不存在的标签会自动创建）。原子操作：全部成功才写入，任意一篇失败整批回滚。用 note_ids/note_id/items 或 uids 指定笔记，用 tags 指定标签数组。返回每篇笔记的最终标签列表。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("items", json!({
+                        "type": "array",
+                        "description": "要加标签的笔记列表：元素可以是笔记 id（整数）、uid（字符串），或 {\"id\": 1} / {\"uid\": \"...\"} 对象",
+                        "items": {}
+                    })),
+                    ("note_ids", json!({ "type": "array", "items": { "type": "integer" }, "description": "要加标签的笔记 id 列表（可选）" })),
+                    ("uids", json!({ "type": "array", "items": { "type": "string" }, "description": "要加标签的笔记 uid 列表（可选）" })),
+                    ("tags", json!({ "type": "array", "items": { "type": "string" }, "description": "要添加的标签路径数组，如 [\"工作/项目\", \"待整理\"]" })),
+                    ("tag", json!({ "type": "string", "description": "单个标签路径（可选，与 tags 二选一）" })),
+                ]),
+                &[],
+            ),
+            false,
+        ),
+        tool_def(
+            "batch_remove_tags",
+            "从多篇笔记批量移除多个标签。原子操作：全部成功才写入。用 note_ids/items 或 uids 指定笔记，用 tags 指定要移除的标签数组。返回每篇笔记的最终标签列表。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("items", json!({
+                        "type": "array",
+                        "description": "要移除标签的笔记列表：元素可以是笔记 id（整数）、uid（字符串），或 {\"id\": 1} / {\"uid\": \"...\"} 对象",
+                        "items": {}
+                    })),
+                    ("note_ids", json!({ "type": "array", "items": { "type": "integer" }, "description": "笔记 id 列表（可选）" })),
+                    ("uids", json!({ "type": "array", "items": { "type": "string" }, "description": "笔记 uid 列表（可选）" })),
+                    ("tags", json!({ "type": "array", "items": { "type": "string" }, "description": "要移除的标签路径数组" })),
+                    ("tag", json!({ "type": "string", "description": "单个标签路径（可选，与 tags 二选一）" })),
+                ]),
+                &[],
+            ),
+            false,
+        ),
+        tool_def(
+            "rename_tag",
+            "把标签（连同其子标签）从旧路径重命名为新路径，并更新所有笔记上的标签引用、保留标签颜色与层级。支持嵌套路径（如「工作/项目」）；空路径、非法路径、标签不存在或与已有标签冲突时报错。返回重命名映射与受影响笔记。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("old_path", json!({ "type": "string", "description": "旧的标签路径，如「工作/项目」" })),
+                    ("new_path", json!({ "type": "string", "description": "新的标签路径，如「项目/进行中」" })),
+                ]),
+                &["old_path", "new_path"],
+            ),
+            false,
+        ),
+        tool_def(
+            "merge_tag",
+            "把一个或多个来源标签（连同其子标签）合并到目标标签：所有带来源标签的笔记去重后获得目标标签并移除来源标签，来源标签定义从标签树中删除，目标标签不存在时自动创建（沿用来源标签颜色）。返回受影响笔记数。只读模式下不可用。",
+            schema(
+                object(vec![
+                    ("sources", json!({ "type": "array", "items": { "type": "string" }, "description": "要合并掉的来源标签路径数组，如 [\"旧项目\", \"归档/旧项目\"]" })),
+                    ("target", json!({ "type": "string", "description": "合并到的目标标签路径，如「项目」" })),
+                ]),
+                &["sources", "target"],
             ),
             false,
         ),
@@ -599,15 +846,21 @@ fn folder_path_for(paths: &HashMap<i64, String>, folder_id: Option<i64>) -> Stri
         .unwrap_or_default()
 }
 
-fn find_folder_by_path(conn: &Connection, raw: &str) -> Result<Node, String> {
+/// Strip a leading `/` and root prefixes (`主目录 / `, `根目录 / `) from a
+/// folder path. The result is empty or `主目录` / `根目录` for the root.
+fn clean_folder_path(raw: &str) -> &str {
     let trimmed = raw.trim().trim_start_matches('/');
-    let cleaned = trimmed
+    trimmed
         .strip_prefix("主目录 / ")
         .or_else(|| trimmed.strip_prefix("根目录 / "))
         .or_else(|| trimmed.strip_prefix("主目录/"))
         .or_else(|| trimmed.strip_prefix("根目录/"))
         .unwrap_or(trimmed)
-        .trim();
+        .trim()
+}
+
+fn find_folder_by_path(conn: &Connection, raw: &str) -> Result<Node, String> {
+    let cleaned = clean_folder_path(raw);
     if cleaned.is_empty() || cleaned == "主目录" || cleaned == "根目录" {
         return Err("根目录不能放置笔记，请选择文件夹".to_string());
     }
@@ -657,6 +910,363 @@ fn target_folder(conn: &Connection, args: &Value) -> Result<Option<Node>, String
         return find_folder_by_path(conn, &path).map(Some);
     }
     Ok(None)
+}
+
+/// Resolve a folder by its stable uid. Deleted nodes and notes are rejected
+/// with distinct, readable messages.
+fn find_folder_by_uid(conn: &Connection, uid: &str) -> Result<Node, String> {
+    let row: Option<(i64, String, i64)> = conn
+        .query_row(
+            "SELECT id, type, deleted FROM nodes WHERE uid = ?1",
+            [uid],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?)),
+        )
+        .ok();
+    match row {
+        Some((id, node_type, 0)) if node_type == "folder" => {
+            tree::get_node(conn, id).map_err(|error| error.to_string())
+        }
+        Some((_, node_type, 0)) if node_type != "folder" => {
+            Err(format!("节点 {uid} 不是文件夹"))
+        }
+        _ => Err(format!("未找到 uid 为 {uid} 的文件夹")),
+    }
+}
+
+/// Resolve the optional parent folder for `create_folder` from `parent_id`,
+/// `parent_uid` or `parent_path`. `Ok(None)` means the root (top-level folder).
+fn resolve_parent_folder(conn: &Connection, args: &Value) -> Result<Option<Node>, String> {
+    if present(args, "parent_id") {
+        let Some(id) = arg_i64(args, "parent_id") else {
+            return Err("parent_id 必须是整数".to_string());
+        };
+        return require_folder_node(conn, id).map(Some);
+    }
+    if present(args, "parent_uid") {
+        let uid = arg_str(args, "parent_uid")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if uid.is_empty() {
+            return Err("parent_uid 不能为空".to_string());
+        }
+        return find_folder_by_uid(conn, &uid).map(Some);
+    }
+    if present(args, "parent_path") {
+        let Some(raw) = arg_str(args, "parent_path") else {
+            return Err("parent_path 必须是字符串".to_string());
+        };
+        let trimmed = raw.trim().trim_start_matches('/');
+        if trimmed.is_empty() {
+            return Err("parent_path 不能为空".to_string());
+        }
+        let cleaned = clean_folder_path(&raw);
+        if cleaned.is_empty() || cleaned == "主目录" || cleaned == "根目录" {
+            return Ok(None);
+        }
+        return find_folder_by_path(conn, &raw).map(Some);
+    }
+    Ok(None)
+}
+
+/// Resolve a folder selected by `id_key`, `uid_key` or `path_key` (first
+/// present wins). Root paths are rejected because the caller needs a concrete
+/// folder.
+fn resolve_folder_selector(
+    conn: &Connection,
+    args: &Value,
+    id_key: &str,
+    uid_key: &str,
+    path_key: &str,
+) -> Result<Option<Node>, String> {
+    if present(args, id_key) {
+        let Some(id) = arg_i64(args, id_key) else {
+            return Err(format!("{id_key} 必须是整数"));
+        };
+        return require_folder_node(conn, id).map(Some);
+    }
+    if present(args, uid_key) {
+        let uid = arg_str(args, uid_key)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if uid.is_empty() {
+            return Err(format!("{uid_key} 不能为空"));
+        }
+        return find_folder_by_uid(conn, &uid).map(Some);
+    }
+    if present(args, path_key) {
+        let Some(raw) = arg_str(args, path_key) else {
+            return Err(format!("{path_key} 必须是字符串"));
+        };
+        if raw.trim().is_empty() {
+            return Err(format!("{path_key} 不能为空"));
+        }
+        let cleaned = clean_folder_path(&raw);
+        if cleaned.is_empty() || cleaned == "主目录" || cleaned == "根目录" {
+            return Err(format!("{path_key} 指向根目录，请指定一个具体的文件夹"));
+        }
+        return find_folder_by_path(conn, &raw).map(Some);
+    }
+    Ok(None)
+}
+
+/// Resolve a folder from `folder_id` / `folder_uid` / `folder_path`.
+fn resolve_folder_arg(conn: &Connection, args: &Value) -> Result<Option<Node>, String> {
+    resolve_folder_selector(conn, args, "folder_id", "folder_uid", "folder_path")
+}
+
+/// Resolve the destination parent of `move_folder`: `target_folder_*` or its
+/// `parent_*` alias. No target (or an explicit root path) means the root.
+fn resolve_move_folder_target(conn: &Connection, args: &Value) -> Result<Option<Node>, String> {
+    for (id_key, uid_key, path_key) in [
+        ("target_folder_id", "target_folder_uid", "target_folder_path"),
+        ("parent_id", "parent_uid", "parent_path"),
+    ] {
+        let id_present = present(args, id_key);
+        let uid_present = present(args, uid_key);
+        let path_present = present(args, path_key);
+        if !(id_present || uid_present || path_present) {
+            continue;
+        }
+        if path_present && !id_present && !uid_present {
+            let Some(raw) = arg_str(args, path_key) else {
+                return Err(format!("{path_key} 必须是字符串"));
+            };
+            if raw.trim().is_empty() {
+                return Err(format!("{path_key} 不能为空"));
+            }
+            let cleaned = clean_folder_path(&raw);
+            if cleaned.is_empty() || cleaned == "主目录" || cleaned == "根目录" {
+                return Ok(None);
+            }
+        }
+        return resolve_folder_selector(conn, args, id_key, uid_key, path_key);
+    }
+    Ok(None)
+}
+
+/// Human-readable mapping for `tree::move_node` errors on folders.
+fn folder_move_error(error: impl std::fmt::Display) -> String {
+    let raw = error.to_string();
+    if raw.contains("into itself") {
+        "不能把文件夹移动到它自身".to_string()
+    } else if raw.contains("own descendants") {
+        "不能把文件夹移动到它自己的子文件夹中".to_string()
+    } else if raw.contains("parent must be a folder") {
+        "目标不是文件夹".to_string()
+    } else {
+        raw
+    }
+}
+
+/// Folder payload shared by create / rename / move responses.
+fn folder_payload(conn: &Connection, folder: &Node) -> Result<Value, String> {
+    let (_, paths) = folder_paths(conn)?;
+    let path = folder_path_for(&paths, Some(folder.id));
+    let parent_path = folder_path_for(&paths, folder.parent_id);
+    Ok(json!({
+        "ok": true,
+        "id": folder.id,
+        "uid": folder.uid,
+        "title": folder.title,
+        "parent_id": folder.parent_id,
+        "path": path,
+        "folder": {
+            "id": folder.id,
+            "uid": folder.uid,
+            "title": folder.title,
+            "path": path,
+            "parent_id": folder.parent_id,
+            "parent_path": parent_path,
+            "node_type": folder.node_type,
+            "sort": folder.sort,
+            "created_at": folder.created_at,
+            "updated_at": folder.updated_at,
+        },
+    }))
+}
+
+/// All active nodes in the subtree rooted at `root_id` (including the root),
+/// ordered by id, as `(id, uid, node_type)`.
+fn subtree_nodes(conn: &Connection, root_id: i64) -> Result<Vec<(i64, String, String)>, String> {
+    let mut statement = conn
+        .prepare(
+            "WITH RECURSIVE sub(id) AS ( \
+                 SELECT ?1 \
+                 UNION ALL \
+                 SELECT n.id FROM nodes n JOIN sub ON n.parent_id = sub.id WHERE n.deleted = 0 \
+             ) \
+             SELECT n.id, n.uid, n.type FROM nodes n JOIN sub ON n.id = sub.id \
+             WHERE n.deleted = 0 ORDER BY n.id",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([root_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+/// Resolve a node by uid (active rows only).
+fn find_node_by_uid(conn: &Connection, uid: &str) -> Result<Node, String> {
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id, deleted FROM nodes WHERE uid = ?1",
+            [uid],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
+        )
+        .ok();
+    match row {
+        Some((_, deleted)) if deleted != 0 => {
+            Err(format!("节点 {uid} 已在回收站或不存在"))
+        }
+        Some((id, _)) => tree::get_node(conn, id).map_err(|error| error.to_string()),
+        None => Err(format!("未找到 uid 为 {uid} 的节点")),
+    }
+}
+
+fn resolve_node_by_id(conn: &Connection, id: i64) -> Result<Node, String> {
+    match tree::get_node(conn, id) {
+        Ok(node) => Ok(node),
+        Err(_) => Err(format!("未找到节点 id {id}（可能已删除或不存在）")),
+    }
+}
+
+/// Collect nodes addressed by `items` (ids, uids or `{id}`/`{uid}` objects),
+/// `node_ids` / `note_ids` and `uids`, deduplicated by id in input order.
+fn resolve_batch_nodes(
+    conn: &Connection,
+    args: &Value,
+    allowed_types: &[&str],
+    type_label: &str,
+) -> Result<Vec<Node>, String> {
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut seen: Vec<i64> = Vec::new();
+    let mut push = |node: Node| {
+        if !seen.contains(&node.id) {
+            seen.push(node.id);
+            nodes.push(node);
+        }
+    };
+
+    if present(args, "items") {
+        let Some(items) = args.get("items").and_then(Value::as_array) else {
+            return Err("items 必须是数组".to_string());
+        };
+        for (index, item) in items.iter().enumerate() {
+            let position = index + 1;
+            let node = if let Some(id) = item.as_i64() {
+                resolve_node_by_id(conn, id)?
+            } else if let Some(uid) = item.as_str() {
+                if uid.trim().is_empty() {
+                    return Err(format!("items 第 {position} 项不能为空"));
+                }
+                find_node_by_uid(conn, uid.trim())?
+            } else if let Some(object) = item.as_object() {
+                if let Some(id) = object.get("id").and_then(Value::as_i64) {
+                    resolve_node_by_id(conn, id)?
+                } else if let Some(uid) = object
+                    .get("uid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|uid| !uid.is_empty())
+                {
+                    find_node_by_uid(conn, uid)?
+                } else {
+                    return Err(format!(
+                        "items 第 {position} 项格式不正确：请使用整数 id、uid 字符串，或 {{\"id\": …}} / {{\"uid\": …}} 对象"
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "items 第 {position} 项格式不正确：请使用整数 id、uid 字符串，或 {{\"id\": …}} / {{\"uid\": …}} 对象"
+                ));
+            };
+            push(node);
+        }
+    }
+
+    for key in ["node_ids", "note_ids"] {
+        if present(args, key) {
+            let Some(list) = args.get(key).and_then(Value::as_array) else {
+                return Err(format!("{key} 必须是整数数组"));
+            };
+            for (index, item) in list.iter().enumerate() {
+                let Some(id) = item.as_i64() else {
+                    return Err(format!("{key} 第 {} 项必须是整数 id", index + 1));
+                };
+                push(resolve_node_by_id(conn, id)?);
+            }
+        }
+    }
+
+    if present(args, "uids") {
+        let Some(list) = args.get("uids").and_then(Value::as_array) else {
+            return Err("uids 必须是字符串数组".to_string());
+        };
+        for (index, item) in list.iter().enumerate() {
+            let Some(uid) = item.as_str().map(str::trim).filter(|uid| !uid.is_empty()) else {
+                return Err(format!("uids 第 {} 项必须是非空字符串", index + 1));
+            };
+            push(find_node_by_uid(conn, uid)?);
+        }
+    }
+
+    if nodes.is_empty() {
+        return Err(format!(
+            "缺少要操作的节点：请提供 items、node_ids 或 uids（{type_label}）"
+        ));
+    }
+    for node in &nodes {
+        if !allowed_types.contains(&node.node_type.as_str()) {
+            return Err(format!(
+                "节点 {}「{}」不是{type_label}（类型为 {}）",
+                node.id, node.title, node.node_type
+            ));
+        }
+    }
+    Ok(nodes)
+}
+
+/// Parse a list of tag paths from `tags` (array) or `tag` (single string) and
+/// normalize every entry.
+fn parse_tag_paths(args: &Value) -> Result<Vec<String>, String> {
+    let mut raw_paths: Vec<String> = Vec::new();
+    if present(args, "tags") {
+        let Some(list) = args.get("tags").and_then(Value::as_array) else {
+            return Err("tags 必须是字符串数组".to_string());
+        };
+        for (index, item) in list.iter().enumerate() {
+            let Some(raw) = item.as_str() else {
+                return Err(format!("tags 第 {} 项必须是字符串", index + 1));
+            };
+            raw_paths.push(raw.to_string());
+        }
+    } else if present(args, "tag") {
+        let Some(raw) = arg_str(args, "tag") else {
+            return Err("tag 必须是字符串".to_string());
+        };
+        raw_paths.push(raw);
+    }
+    if raw_paths.is_empty() {
+        return Err("缺少标签：请提供 tags（标签路径数组）".to_string());
+    }
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in raw_paths {
+        let tag = core_tags::normalize_tag(&raw)
+            .map_err(|error| format!("标签「{raw}」无效：{error}"))?;
+        if !normalized.contains(&tag) {
+            normalized.push(tag);
+        }
+    }
+    Ok(normalized)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1056,6 +1666,68 @@ fn tool_list_tags(conn: &Connection, db_path: &str) -> ToolOutcome {
     }
 }
 
+fn trash_entry_json(entry: &trash::TrashEntry) -> Value {
+    json!({
+        "uid": entry.uid,
+        "node_id": entry.node_id,
+        "title": entry.title,
+        "node_type": entry.node_type,
+        "original_parent_id": entry.original_parent_id,
+        "original_sort": entry.original_sort,
+        "original_path": entry.original_path,
+        "deleted_at": entry.deleted_at,
+        "node_count": entry.node_count,
+        "block_count": entry.block_count,
+    })
+}
+
+fn trash_error_message(error: trash::TrashError) -> String {
+    match error {
+        trash::TrashError::NotFound(what) => format!("回收站中没有找到该条目（{what}）"),
+        other => format!("回收站操作失败：{other}"),
+    }
+}
+
+fn tool_list_trash(db_path: &str, args: &Value) -> ToolOutcome {
+    let node_type = arg_str(args, "node_type")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    if let Some(kind) = &node_type {
+        if kind != "note" && kind != "folder" {
+            return ToolOutcome::failure(
+                format!("不支持的 node_type「{kind}」（可用 note、folder）"),
+                json!({}),
+            );
+        }
+    }
+    let limit = arg_i64(args, "limit").unwrap_or(100).clamp(1, 500) as usize;
+    match trash::list_trash(db_path) {
+        Ok(entries) => {
+            let total = entries.len();
+            let filtered: Vec<Value> = entries
+                .iter()
+                .filter(|entry| {
+                    node_type
+                        .as_deref()
+                        .map(|kind| entry.node_type == kind)
+                        .unwrap_or(true)
+                })
+                .take(limit)
+                .map(trash_entry_json)
+                .collect();
+            let count = filtered.len();
+            ToolOutcome::ok(json!({
+                "ok": true,
+                "entries": filtered,
+                "count": count,
+                "total": total,
+                "truncated": total > count,
+            }))
+        }
+        Err(error) => ToolOutcome::failure(trash_error_message(error), json!({})),
+    }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Mutation tools                                                              */
 /* -------------------------------------------------------------------------- */
@@ -1093,6 +1765,154 @@ fn tool_create_note(conn: &Connection, args: &Value) -> ToolOutcome {
             ToolOutcome::ok(payload).mutated(created.node.id, created.node.uid)
         }
         Err(error) => ToolOutcome::failure(error.to_string(), json!({})),
+    }
+}
+
+fn tool_create_folder(conn: &Connection, args: &Value) -> ToolOutcome {
+    let title = arg_str(args, "title").unwrap_or_default().trim().to_string();
+    if title.is_empty() {
+        return ToolOutcome::failure("文件夹名称 title 不能为空", json!({}));
+    }
+    if title.chars().count() > MAX_FOLDER_TITLE_CHARS {
+        return ToolOutcome::failure(
+            format!("文件夹名称 title 过长（最多 {MAX_FOLDER_TITLE_CHARS} 个字符）"),
+            json!({}),
+        );
+    }
+    let parent = match resolve_parent_folder(conn, args) {
+        Ok(parent) => parent,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let parent_id = parent.as_ref().map(|node| node.id);
+    match tree::create_node(conn, parent_id, "folder", &title) {
+        Ok(created) => {
+            let (_, paths) = match folder_paths(conn) {
+                Ok(value) => value,
+                Err(error) => return ToolOutcome::failure(error, json!({})),
+            };
+            let path = folder_path_for(&paths, Some(created.id));
+            let parent_path = folder_path_for(&paths, created.parent_id);
+            let payload = json!({
+                "ok": true,
+                "id": created.id,
+                "uid": created.uid,
+                "title": created.title,
+                "parent_id": created.parent_id,
+                "path": path,
+                "folder": {
+                    "id": created.id,
+                    "uid": created.uid,
+                    "title": created.title,
+                    "path": path,
+                    "parent_id": created.parent_id,
+                    "parent_path": parent_path,
+                    "node_type": created.node_type,
+                    "sort": created.sort,
+                    "created_at": created.created_at,
+                    "updated_at": created.updated_at,
+                },
+            });
+            ToolOutcome::ok(payload).mutated(created.id, created.uid)
+        }
+        Err(error) => ToolOutcome::failure(error.to_string(), json!({})),
+    }
+}
+
+fn tool_rename_folder(conn: &Connection, args: &Value) -> ToolOutcome {
+    let folder = match resolve_folder_arg(conn, args) {
+        Ok(Some(folder)) => folder,
+        Ok(None) => {
+            return ToolOutcome::failure(
+                "缺少文件夹标识：请提供 folder_id、folder_uid 或 folder_path 之一",
+                json!({}),
+            )
+        }
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let title = arg_str(args, "title").unwrap_or_default().trim().to_string();
+    if title.is_empty() {
+        return ToolOutcome::failure("文件夹名称 title 不能为空", json!({}));
+    }
+    if title.chars().count() > MAX_FOLDER_TITLE_CHARS {
+        return ToolOutcome::failure(
+            format!("文件夹名称 title 过长（最多 {MAX_FOLDER_TITLE_CHARS} 个字符）"),
+            json!({}),
+        );
+    }
+    match tree::rename_node(conn, folder.id, &title) {
+        Ok(updated) => match folder_payload(conn, &updated) {
+            Ok(payload) => ToolOutcome::ok(payload).mutated(updated.id, updated.uid),
+            Err(error) => ToolOutcome::failure(error, json!({})),
+        },
+        Err(error) => ToolOutcome::failure(format!("重命名文件夹失败：{error}"), json!({})),
+    }
+}
+
+fn tool_move_folder(conn: &Connection, args: &Value) -> ToolOutcome {
+    let folder = match resolve_folder_arg(conn, args) {
+        Ok(Some(folder)) => folder,
+        Ok(None) => {
+            return ToolOutcome::failure(
+                "缺少要移动的文件夹：请提供 folder_id、folder_uid 或 folder_path 之一",
+                json!({}),
+            )
+        }
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let target = match resolve_move_folder_target(conn, args) {
+        Ok(target) => target,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let target_id = target.as_ref().map(|node| node.id);
+    match tree::move_node(conn, folder.id, target_id) {
+        Ok(moved) => match folder_payload(conn, &moved) {
+            Ok(payload) => ToolOutcome::ok(payload).mutated(moved.id, moved.uid),
+            Err(error) => ToolOutcome::failure(error, json!({})),
+        },
+        Err(error) => ToolOutcome::failure(folder_move_error(error), json!({})),
+    }
+}
+
+fn tool_delete_folder(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let folder = match resolve_folder_arg(conn, args) {
+        Ok(Some(folder)) => folder,
+        Ok(None) => {
+            return ToolOutcome::failure(
+                "缺少要删除的文件夹：请提供 folder_id、folder_uid 或 folder_path 之一",
+                json!({}),
+            )
+        }
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let subtree = match subtree_nodes(conn, folder.id) {
+        Ok(nodes) => nodes,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    match trash::trash_node(conn, db_path, folder.id) {
+        Ok(entry) => {
+            let ids: Vec<i64> = subtree.iter().map(|(id, _, _)| *id).collect();
+            let uids: Vec<String> = subtree.iter().map(|(_, uid, _)| uid.clone()).collect();
+            let payload = json!({
+                "ok": true,
+                "id": folder.id,
+                "uid": entry.uid,
+                "folder_uid": entry.uid,
+                "title": entry.title,
+                "node_type": entry.node_type,
+                "original_parent_id": entry.original_parent_id,
+                "original_path": entry.original_path,
+                "deleted_at": entry.deleted_at,
+                "node_count": entry.node_count,
+                "block_count": entry.block_count,
+                "trashed_ids": ids,
+                "trashed_uids": uids,
+                "entry": trash_entry_json(&entry),
+            });
+            ToolOutcome::ok(payload)
+                .mutated_nodes(ids, uids.clone())
+                .with_removed_uids(uids)
+        }
+        Err(error) => ToolOutcome::failure(trash_error_message(error), json!({})),
     }
 }
 
@@ -1206,9 +2026,127 @@ fn tool_update_note(conn: &Connection, args: &Value) -> ToolOutcome {
         None => None,
     };
 
+    let has_patches = present(args, "patches");
+    if has_patches
+        && (present(args, "old_string")
+            || present(args, "new_string")
+            || present(args, "mode")
+            || present(args, "content"))
+    {
+        return ToolOutcome::failure(
+            "patches 不能与 old_string/new_string 或 mode/content 同时使用",
+            json!({}),
+        );
+    }
+
     let mut replaced_info: Option<(usize, usize)> = None;
+    let mut patch_info: Option<Vec<Value>> = None;
     let action: &str;
-    let new_markdown = if present(args, "old_string") {
+    let new_markdown = if has_patches {
+        let Some(patches) = args.get("patches").and_then(Value::as_array) else {
+            return ToolOutcome::failure("patches 必须是数组", json!({}));
+        };
+        if patches.is_empty() {
+            return ToolOutcome::failure("patches 不能为空数组", json!({}));
+        }
+        let mut working = markdown.clone();
+        let mut summaries: Vec<Value> = Vec::with_capacity(patches.len());
+        for (index, patch) in patches.iter().enumerate() {
+            let number = index + 1;
+            let Some(object) = patch.as_object() else {
+                return ToolOutcome::failure(
+                    format!("第 {number} 个补丁必须是对象"),
+                    json!({ "patch_index": number, "failed_patch": number }),
+                );
+            };
+            let Some(old) = object.get("old_string").and_then(Value::as_str) else {
+                return ToolOutcome::failure(
+                    format!("第 {number} 个补丁缺少字符串 old_string"),
+                    json!({ "patch_index": number, "failed_patch": number }),
+                );
+            };
+            let Some(new) = object.get("new_string").and_then(Value::as_str) else {
+                return ToolOutcome::failure(
+                    format!("第 {number} 个补丁缺少字符串 new_string（空字符串表示删除）"),
+                    json!({ "patch_index": number, "failed_patch": number }),
+                );
+            };
+            if old.is_empty() {
+                return ToolOutcome::failure(
+                    format!("第 {number} 个补丁的 old_string 不能为空"),
+                    json!({ "patch_index": number, "failed_patch": number }),
+                );
+            }
+            if old == new {
+                return ToolOutcome::failure(
+                    format!("第 {number} 个补丁的 old_string 与 new_string 相同，无需修改"),
+                    json!({ "patch_index": number, "failed_patch": number }),
+                );
+            }
+            let replace_all = object
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let offsets: Vec<usize> = working
+                .match_indices(old)
+                .map(|(offset, _)| offset)
+                .collect();
+            if offsets.is_empty() {
+                let candidates = not_found_candidates(&working, old);
+                return ToolOutcome::failure(
+                    format!(
+                        "第 {number} 个补丁失败：未找到要替换的文本 old_string；请先 read_note 确认原文（精确匹配，包含空白与换行）"
+                    ),
+                    json!({
+                        "patch_index": number,
+                        "failed_patch": number,
+                        "occurrences": 0,
+                        "candidates": candidates,
+                    }),
+                );
+            }
+            if offsets.len() > 1 && !replace_all {
+                let candidates = match_candidates(&working, old, &offsets);
+                return ToolOutcome::failure(
+                    format!(
+                        "第 {number} 个补丁失败：old_string 找到 {} 处匹配，请提供更长的上下文，或设置 replace_all=true 全部替换",
+                        offsets.len()
+                    ),
+                    json!({
+                        "patch_index": number,
+                        "failed_patch": number,
+                        "occurrences": offsets.len(),
+                        "candidates": candidates,
+                        "hint": "设置 replace_all=true 可替换全部匹配",
+                    }),
+                );
+            }
+            let selected: &[usize] = if replace_all {
+                &offsets
+            } else {
+                &offsets[..1]
+            };
+            let mut out = String::with_capacity(working.len() + selected.len() * new.len());
+            let mut last = 0usize;
+            for offset in selected {
+                out.push_str(&working[last..*offset]);
+                out.push_str(new);
+                last = offset + old.len();
+            }
+            out.push_str(&working[last..]);
+            summaries.push(json!({
+                "index": number,
+                "replaced": selected.len(),
+                "occurrences": offsets.len(),
+                "old_string": old,
+                "new_string": new,
+            }));
+            working = out;
+        }
+        patch_info = Some(summaries);
+        action = "patch";
+        working
+    } else if present(args, "old_string") {
         let Some(old) = arg_str(args, "old_string") else {
             return ToolOutcome::failure("old_string 必须是字符串", json!({}));
         };
@@ -1304,7 +2242,7 @@ fn tool_update_note(conn: &Connection, args: &Value) -> ToolOutcome {
         }
     } else {
         return ToolOutcome::failure(
-            "需要提供 old_string 与 new_string 进行局部替换，或提供 mode 与 content 修改正文",
+            "需要提供 old_string 与 new_string 进行局部替换、patches 数组进行多处替换，或提供 mode 与 content 修改正文",
             json!({}),
         );
     };
@@ -1343,6 +2281,10 @@ fn tool_update_note(conn: &Connection, args: &Value) -> ToolOutcome {
     if let Some((replaced, occurrences)) = replaced_info {
         payload["replaced"] = json!(replaced);
         payload["occurrences"] = json!(occurrences);
+    }
+    if let Some(summaries) = patch_info {
+        payload["applied"] = json!(summaries.len());
+        payload["patches"] = json!(summaries);
     }
     ToolOutcome::ok(payload).mutated(updated.id, updated.uid)
 }
@@ -1471,6 +2413,707 @@ fn tool_remove_tag(conn: &Connection, args: &Value) -> ToolOutcome {
         }))
         .mutated(node.id, node.uid),
         Err(error) => ToolOutcome::failure(error.to_string(), json!({})),
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Trash tools                                                                 */
+/* -------------------------------------------------------------------------- */
+
+fn tool_trash_note(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let node = match resolve_note(conn, args) {
+        Ok(node) => node,
+        Err(error) => return resolve_failure(error),
+    };
+    match trash::trash_node(conn, db_path, node.id) {
+        Ok(entry) => {
+            let payload = json!({
+                "ok": true,
+                "note_id": node.id,
+                "id": node.id,
+                "uid": entry.uid,
+                "title": entry.title,
+                "node_type": entry.node_type,
+                "original_parent_id": entry.original_parent_id,
+                "original_path": entry.original_path,
+                "deleted_at": entry.deleted_at,
+                "node_count": entry.node_count,
+                "block_count": entry.block_count,
+                "entry": trash_entry_json(&entry),
+            });
+            ToolOutcome::ok(payload)
+                .mutated(node.id, entry.uid.clone())
+                .with_removed_uids(vec![entry.uid])
+        }
+        Err(error) => ToolOutcome::failure(trash_error_message(error), json!({})),
+    }
+}
+
+fn tool_restore_note(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let uid = arg_str(args, "uid")
+        .or_else(|| arg_str(args, "entry_uid"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if uid.is_empty() {
+        return ToolOutcome::failure("缺少回收站条目 uid（可用 list_trash 查看）", json!({}));
+    }
+    match trash::restore_node(conn, db_path, &uid) {
+        Ok(node) => {
+            let (_, paths) = match folder_paths(conn) {
+                Ok(value) => value,
+                Err(error) => return ToolOutcome::failure(error, json!({})),
+            };
+            let folder_path = folder_path_for(&paths, node.parent_id);
+            let path = if node.node_type == "folder" {
+                folder_path_for(&paths, Some(node.id))
+            } else if folder_path.is_empty() {
+                node.title.clone()
+            } else {
+                format!("{folder_path} / {}", node.title)
+            };
+            let payload = json!({
+                "ok": true,
+                "id": node.id,
+                "uid": node.uid,
+                "title": node.title,
+                "node_type": node.node_type,
+                "parent_id": node.parent_id,
+                "folder_path": folder_path,
+                "path": path,
+                "restored": true,
+            });
+            ToolOutcome::ok(payload).mutated(node.id, node.uid)
+        }
+        Err(error) => ToolOutcome::failure(trash_error_message(error), json!({})),
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Batch tools                                                                 */
+/* -------------------------------------------------------------------------- */
+
+fn tool_batch_move(conn: &Connection, args: &Value) -> ToolOutcome {
+    let target = match resolve_folder_arg(conn, args) {
+        Ok(Some(folder)) => folder,
+        Ok(None) => {
+            return ToolOutcome::failure(
+                "缺少目标文件夹：请提供 folder_id、folder_uid 或 folder_path",
+                json!({}),
+            )
+        }
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let nodes = match resolve_batch_nodes(conn, args, &["note", "folder"], "笔记或文件夹") {
+        Ok(nodes) => nodes,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let (_, paths) = match folder_paths(conn) {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let target_path = folder_path_for(&paths, Some(target.id));
+    let tx = match conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(error) => return ToolOutcome::failure(format!("无法开始事务：{error}"), json!({})),
+    };
+    let mut moved_ids: Vec<i64> = Vec::new();
+    let mut moved_uids: Vec<String> = Vec::new();
+    let mut moved: Vec<Value> = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        match tree::move_node(&tx, node.id, Some(target.id)) {
+            Ok(updated) => {
+                moved_ids.push(updated.id);
+                moved_uids.push(updated.uid.clone());
+                moved.push(json!({
+                    "id": updated.id,
+                    "uid": updated.uid,
+                    "title": updated.title,
+                    "node_type": updated.node_type,
+                    "folder_id": updated.parent_id,
+                    "folder_path": target_path,
+                }));
+            }
+            Err(error) => {
+                drop(tx);
+                return ToolOutcome::failure(
+                    format!(
+                        "第 {} 项移动失败：{}；整批已回滚，未做任何修改",
+                        index + 1,
+                        folder_move_error(error)
+                    ),
+                    json!({
+                        "failed_item": index + 1,
+                        "rolled_back": true,
+                    }),
+                );
+            }
+        }
+    }
+    if let Err(error) = tx.commit() {
+        return ToolOutcome::failure(format!("提交移动失败：{error}"), json!({}));
+    }
+    let count = moved.len();
+    ToolOutcome::ok(json!({
+        "ok": true,
+        "moved": moved,
+        "count": count,
+        "folder_id": target.id,
+        "folder_path": target_path,
+        "atomic": true,
+    }))
+    .mutated_nodes(moved_ids, moved_uids)
+}
+
+fn active_parent_map(conn: &Connection) -> Result<HashMap<i64, Option<i64>>, String> {
+    let mut statement = conn
+        .prepare("SELECT id, parent_id FROM nodes WHERE deleted = 0")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<HashMap<i64, Option<i64>>>>())
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+fn has_selected_ancestor(
+    parents: &HashMap<i64, Option<i64>>,
+    node_id: i64,
+    selected: &[i64],
+) -> bool {
+    let mut current = parents.get(&node_id).copied().flatten();
+    let mut guard = 0;
+    while let Some(id) = current {
+        if selected.contains(&id) {
+            return true;
+        }
+        guard += 1;
+        if guard > 512 {
+            break;
+        }
+        current = parents.get(&id).copied().flatten();
+    }
+    false
+}
+
+fn tool_batch_delete(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let nodes = match resolve_batch_nodes(conn, args, &["note", "folder"], "笔记或文件夹") {
+        Ok(nodes) => nodes,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let selected_ids: Vec<i64> = nodes.iter().map(|node| node.id).collect();
+    let parents = match active_parent_map(conn) {
+        Ok(parents) => parents,
+        Err(error) => return ToolOutcome::failure(error, json!({})),
+    };
+    let mut roots: Vec<Node> = Vec::new();
+    let mut covered: Vec<Value> = Vec::new();
+    for node in nodes {
+        if has_selected_ancestor(&parents, node.id, &selected_ids) {
+            covered.push(json!({
+                "id": node.id,
+                "uid": node.uid,
+                "title": node.title,
+                "reason": "包含在选中的文件夹内，会随文件夹一起移入回收站",
+            }));
+        } else {
+            roots.push(node);
+        }
+    }
+    let mut deleted: Vec<Value> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    let mut mutated_ids: Vec<i64> = Vec::new();
+    let mut mutated_uids: Vec<String> = Vec::new();
+    let mut removed_uids: Vec<String> = Vec::new();
+    for node in &roots {
+        let subtree = subtree_nodes(conn, node.id).unwrap_or_default();
+        match trash::trash_node(conn, db_path, node.id) {
+            Ok(entry) => {
+                for (id, uid, _) in &subtree {
+                    if !mutated_ids.contains(id) {
+                        mutated_ids.push(*id);
+                    }
+                    if !mutated_uids.contains(uid) {
+                        mutated_uids.push(uid.clone());
+                    }
+                    if !removed_uids.contains(uid) {
+                        removed_uids.push(uid.clone());
+                    }
+                }
+                deleted.push(json!({
+                    "id": node.id,
+                    "uid": entry.uid,
+                    "title": entry.title,
+                    "node_type": entry.node_type,
+                    "deleted_at": entry.deleted_at,
+                    "original_path": entry.original_path,
+                    "node_count": entry.node_count,
+                    "block_count": entry.block_count,
+                }));
+            }
+            Err(error) => failed.push(json!({
+                "id": node.id,
+                "uid": node.uid,
+                "title": node.title,
+                "error": trash_error_message(error),
+            })),
+        }
+    }
+    let all_ok = failed.is_empty();
+    let deleted_count = deleted.len();
+    let failed_summary: Vec<String> = failed
+        .iter()
+        .map(|item| {
+            format!(
+                "{}（{}）",
+                item["title"].as_str().unwrap_or("未命名"),
+                item["error"].as_str().unwrap_or("未知错误")
+            )
+        })
+        .collect();
+    let mut payload = json!({
+        "ok": all_ok,
+        "deleted": deleted,
+        "count": deleted_count,
+        "failed": failed,
+        "skipped": covered,
+    });
+    if !all_ok {
+        payload["error"] = json!(format!(
+            "有 {} 项未能移入回收站：{}",
+            failed_summary.len(),
+            failed_summary.join("、")
+        ));
+    }
+    let mut outcome = ToolOutcome::ok(payload).mutated_nodes(mutated_ids, mutated_uids);
+    outcome.mutated = outcome.mutated && (!outcome.note_ids.is_empty() || !outcome.note_uids.is_empty());
+    if !all_ok {
+        outcome.ok = false;
+    }
+    outcome.with_removed_uids(removed_uids)
+}
+
+fn tool_batch_add_tags(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let result = (|| -> Result<ToolOutcome, String> {
+        let nodes = resolve_batch_nodes(conn, args, &["note"], "笔记")?;
+        let tags = parse_tag_paths(args)?;
+        let registry_path = core_tags::tags_path_for_db(db_path);
+        let mut registry = core_tags::TagRegistry::load(&registry_path)
+            .map_err(|error| format!("读取标签定义失败：{error}"))?;
+        let mut registry_changed = false;
+        for tag in &tags {
+            if !registry.contains(tag) {
+                registry
+                    .create(tag, None)
+                    .map_err(|error| format!("创建标签「{tag}」失败：{error}"))?;
+                registry_changed = true;
+            }
+        }
+        if registry_changed {
+            registry
+                .save(&registry_path)
+                .map_err(|error| format!("保存标签定义失败：{error}"))?;
+        }
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|error| format!("无法开始事务：{error}"))?;
+        let mut results: Vec<Value> = Vec::with_capacity(nodes.len());
+        for (index, node) in nodes.iter().enumerate() {
+            let mut final_tags: Vec<String> = Vec::new();
+            for tag in &tags {
+                final_tags = core_tags::assign_tag(&tx, node.id, tag).map_err(|error| {
+                    format!(
+                        "第 {} 篇笔记「{}」添加标签失败：{error}；整批已回滚，未做任何修改",
+                        index + 1,
+                        node.title
+                    )
+                })?;
+            }
+            results.push(json!({
+                "note_id": node.id,
+                "uid": node.uid,
+                "title": node.title,
+                "tags": final_tags,
+            }));
+        }
+        tx.commit()
+            .map_err(|error| format!("提交标签修改失败：{error}；整批已回滚"))?;
+        let count = results.len();
+        let ids: Vec<i64> = nodes.iter().map(|node| node.id).collect();
+        let uids: Vec<String> = nodes.iter().map(|node| node.uid.clone()).collect();
+        Ok(ToolOutcome::ok(json!({
+            "ok": true,
+            "tags": tags,
+            "results": results,
+            "count": count,
+            "atomic": true,
+        }))
+        .mutated_nodes(ids, uids))
+    })();
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => ToolOutcome::failure(error, json!({})),
+    }
+}
+
+fn tool_batch_remove_tags(conn: &Connection, args: &Value) -> ToolOutcome {
+    let result = (|| -> Result<ToolOutcome, String> {
+        let nodes = resolve_batch_nodes(conn, args, &["note"], "笔记")?;
+        let tags = parse_tag_paths(args)?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|error| format!("无法开始事务：{error}"))?;
+        let mut results: Vec<Value> = Vec::with_capacity(nodes.len());
+        for (index, node) in nodes.iter().enumerate() {
+            for tag in &tags {
+                core_tags::unassign_tag(&tx, node.id, tag).map_err(|error| {
+                    format!(
+                        "第 {} 篇笔记「{}」移除标签失败：{error}；整批已回滚，未做任何修改",
+                        index + 1,
+                        node.title
+                    )
+                })?;
+            }
+            let final_tags = core_tags::note_tags(&tx, node.id)
+                .map_err(|error| format!("读取笔记标签失败：{error}"))?;
+            results.push(json!({
+                "note_id": node.id,
+                "uid": node.uid,
+                "title": node.title,
+                "tags": final_tags,
+            }));
+        }
+        tx.commit()
+            .map_err(|error| format!("提交标签修改失败：{error}；整批已回滚"))?;
+        let count = results.len();
+        let ids: Vec<i64> = nodes.iter().map(|node| node.id).collect();
+        let uids: Vec<String> = nodes.iter().map(|node| node.uid.clone()).collect();
+        Ok(ToolOutcome::ok(json!({
+            "ok": true,
+            "tags": tags,
+            "results": results,
+            "count": count,
+            "atomic": true,
+        }))
+        .mutated_nodes(ids, uids))
+    })();
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => ToolOutcome::failure(error, json!({})),
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tag management tools                                                        */
+/* -------------------------------------------------------------------------- */
+
+fn notes_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<(i64, String, String)>, String> {
+    let mut notes = Vec::new();
+    for id in ids {
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT uid, title FROM nodes WHERE id = ?1 AND deleted = 0",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        if let Some((uid, title)) = row {
+            notes.push((*id, uid, title));
+        }
+    }
+    Ok(notes)
+}
+
+fn tool_rename_tag(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let result = (|| -> Result<ToolOutcome, String> {
+        let raw_old = arg_str(args, "old_path")
+            .or_else(|| arg_str(args, "old_tag"))
+            .unwrap_or_default();
+        let raw_new = arg_str(args, "new_path")
+            .or_else(|| arg_str(args, "new_tag"))
+            .unwrap_or_default();
+        if raw_old.trim().is_empty() {
+            return Err("缺少旧标签路径 old_path".to_string());
+        }
+        if raw_new.trim().is_empty() {
+            return Err("缺少新标签路径 new_path".to_string());
+        }
+        let old_path = core_tags::normalize_tag(&raw_old)
+            .map_err(|error| format!("旧标签路径无效：{error}"))?;
+        let new_path = core_tags::normalize_tag(&raw_new)
+            .map_err(|error| format!("新标签路径无效：{error}"))?;
+        let registry_path = core_tags::tags_path_for_db(db_path);
+        let mut registry = core_tags::TagRegistry::load(&registry_path)
+            .map_err(|error| format!("读取标签定义失败：{error}"))?;
+        let old_defined = registry.contains(&old_path);
+        let old_descendants: Vec<String> = registry
+            .paths()
+            .into_iter()
+            .filter(|path| core_tags::tag_matches(&old_path, path))
+            .collect();
+        if !old_defined && old_descendants.is_empty() {
+            return Err(format!("未找到标签「{old_path}」"));
+        }
+        if old_path == new_path {
+            return Ok(ToolOutcome::ok(json!({
+                "ok": true,
+                "old_path": old_path,
+                "new_path": new_path,
+                "renamed": [],
+                "notes_affected": 0,
+                "notes": [],
+            })));
+        }
+        let affected_ids = core_tags::cross_filter(conn, std::slice::from_ref(&old_path), None)
+            .map_err(|error| format!("读取标签引用失败：{error}"))?;
+        let mapping = if old_defined {
+            registry
+                .rename(&old_path, &new_path)
+                .map_err(|error| {
+                    let text = error.to_string();
+                    if text.contains("would collide") {
+                        format!("重命名标签失败：新路径与已有标签冲突（{text}）")
+                    } else {
+                        format!("重命名标签失败：{text}")
+                    }
+                })?
+        } else {
+            // The old path is an implicit parent (only descendants are
+            // defined, e.g. `工作` when `工作/项目` exists): rename each
+            // defined descendant under the new prefix.
+            let outside: Vec<String> = registry
+                .paths()
+                .into_iter()
+                .filter(|path| !core_tags::tag_matches(&old_path, path))
+                .collect();
+            let mut planned: Vec<(String, String)> = Vec::new();
+            for path in &old_descendants {
+                let suffix = &path[old_path.len()..];
+                let renamed = format!("{new_path}{suffix}");
+                if outside.contains(&renamed) {
+                    return Err(format!(
+                        "重命名标签失败：新路径与已有标签冲突（{renamed}）"
+                    ));
+                }
+                planned.push((path.clone(), renamed));
+            }
+            let mut mapping: Vec<(String, String)> = Vec::new();
+            for (from, to) in &planned {
+                if !registry.contains(from) {
+                    continue;
+                }
+                let renamed = registry.rename(from, to).map_err(|error| {
+                    let text = error.to_string();
+                    if text.contains("would collide") {
+                        format!("重命名标签失败：新路径与已有标签冲突（{text}）")
+                    } else {
+                        format!("重命名标签失败：{text}")
+                    }
+                })?;
+                mapping.extend(renamed);
+            }
+            mapping
+        };
+        registry
+            .save(&registry_path)
+            .map_err(|error| format!("保存标签定义失败：{error}"))?;
+        core_tags::rename_assignments(conn, &mapping)
+            .map_err(|error| format!("更新笔记标签引用失败：{error}"))?;
+        let affected = notes_by_ids(conn, &affected_ids)?;
+        let notes: Vec<Value> = affected
+            .iter()
+            .map(|(id, uid, title)| json!({ "note_id": id, "uid": uid, "title": title }))
+            .collect();
+        let renamed: Vec<Value> = mapping
+            .iter()
+            .map(|(old, new)| json!({ "from": old, "to": new }))
+            .collect();
+        let ids: Vec<i64> = affected.iter().map(|(id, _, _)| *id).collect();
+        let uids: Vec<String> = affected.iter().map(|(_, uid, _)| uid.clone()).collect();
+        Ok(ToolOutcome::ok(json!({
+            "ok": true,
+            "old_path": old_path,
+            "new_path": new_path,
+            "renamed": renamed,
+            "notes_affected": affected.len(),
+            "notes": notes,
+        }))
+        .mutated_nodes(ids, uids))
+    })();
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => ToolOutcome::failure(error, json!({})),
+    }
+}
+
+fn tool_merge_tag(conn: &Connection, db_path: &str, args: &Value) -> ToolOutcome {
+    let result = (|| -> Result<ToolOutcome, String> {
+        let raw_target = arg_str(args, "target")
+            .or_else(|| arg_str(args, "target_tag"))
+            .unwrap_or_default();
+        if raw_target.trim().is_empty() {
+            return Err("缺少目标标签路径 target".to_string());
+        }
+        let target = core_tags::normalize_tag(&raw_target)
+            .map_err(|error| format!("目标标签路径无效：{error}"))?;
+        let mut raw_sources: Vec<String> = Vec::new();
+        if present(args, "sources") || present(args, "source_tags") {
+            let key = if present(args, "sources") { "sources" } else { "source_tags" };
+            let Some(list) = args.get(key).and_then(Value::as_array) else {
+                return Err(format!("{key} 必须是字符串数组"));
+            };
+            for (index, item) in list.iter().enumerate() {
+                let Some(raw) = item.as_str() else {
+                    return Err(format!("{key} 第 {} 项必须是字符串", index + 1));
+                };
+                raw_sources.push(raw.to_string());
+            }
+        } else if present(args, "source") {
+            let Some(raw) = arg_str(args, "source") else {
+                return Err("source 必须是字符串".to_string());
+            };
+            raw_sources.push(raw);
+        }
+        if raw_sources.is_empty() {
+            return Err("缺少来源标签：请提供 sources（标签路径数组）".to_string());
+        }
+        let mut sources: Vec<String> = Vec::new();
+        for raw in raw_sources {
+            let normalized = core_tags::normalize_tag(&raw)
+                .map_err(|error| format!("来源标签「{raw}」无效：{error}"))?;
+            if normalized == target {
+                continue;
+            }
+            if !sources.contains(&normalized) {
+                sources.push(normalized);
+            }
+        }
+        if sources.is_empty() {
+            return Err("来源标签与目标标签相同，没有可合并的标签".to_string());
+        }
+        let registry_path = core_tags::tags_path_for_db(db_path);
+        let mut registry = core_tags::TagRegistry::load(&registry_path)
+            .map_err(|error| format!("读取标签定义失败：{error}"))?;
+        // Every source must exist in the tag tree or be assigned to some note.
+        for source in &sources {
+            let defined = registry
+                .paths()
+                .iter()
+                .any(|path| core_tags::tag_matches(source, path));
+            if !defined {
+                let assigned =
+                    core_tags::cross_filter(conn, std::slice::from_ref(source), None)
+                        .map_err(|error| format!("读取标签引用失败：{error}"))?;
+                if assigned.is_empty() {
+                    return Err(format!("未找到标签「{source}」"));
+                }
+            }
+        }
+        let mut registry_changed = false;
+        if !registry.contains(&target) {
+            let color = sources
+                .iter()
+                .find_map(|source| registry.color_of(source).map(str::to_string));
+            registry
+                .create(&target, color)
+                .map_err(|error| format!("创建目标标签失败：{error}"))?;
+            registry_changed = true;
+        }
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|error| format!("无法开始事务：{error}"))?;
+        let mut affected_ids: Vec<i64> = Vec::new();
+        let mut merged: Vec<Value> = Vec::new();
+        for source in &sources {
+            let ids = core_tags::cross_filter(&tx, std::slice::from_ref(source), None)
+                .map_err(|error| format!("读取标签引用失败：{error}"))?;
+            let mut count = 0usize;
+            for id in ids {
+                let current = core_tags::note_tags(&tx, id)
+                    .map_err(|error| format!("读取笔记标签失败：{error}"))?;
+                let old_tags: Vec<String> = current
+                    .iter()
+                    .filter(|tag| core_tags::tag_matches(source, tag))
+                    .cloned()
+                    .collect();
+                if old_tags.is_empty() {
+                    continue;
+                }
+                if !current.iter().any(|tag| tag == &target) {
+                    core_tags::assign_tag(&tx, id, &target)
+                        .map_err(|error| format!("添加目标标签失败：{error}"))?;
+                }
+                for old_tag in &old_tags {
+                    if old_tag != &target {
+                        core_tags::unassign_tag(&tx, id, old_tag)
+                            .map_err(|error| format!("移除来源标签失败：{error}"))?;
+                    }
+                }
+                if !affected_ids.contains(&id) {
+                    affected_ids.push(id);
+                }
+                count += 1;
+            }
+            merged.push(json!({ "source": source, "notes": count }));
+        }
+        tx.commit()
+            .map_err(|error| format!("提交标签合并失败：{error}"))?;
+        let mut removed_definitions: Vec<String> = Vec::new();
+        for source in &sources {
+            if registry.contains(source) {
+                let removed = registry
+                    .delete(source)
+                    .map_err(|error| format!("删除来源标签定义失败：{error}"))?;
+                removed_definitions.extend(removed);
+                registry_changed = true;
+            } else {
+                let descendants: Vec<String> = registry
+                    .paths()
+                    .into_iter()
+                    .filter(|path| core_tags::tag_matches(source, path))
+                    .collect();
+                for path in descendants {
+                    if registry.contains(&path) {
+                        if let Ok(removed) = registry.delete(&path) {
+                            removed_definitions.extend(removed);
+                            registry_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if registry_changed {
+            registry
+                .save(&registry_path)
+                .map_err(|error| format!("笔记已合并，但保存标签定义失败：{error}"))?;
+        }
+        let affected = notes_by_ids(conn, &affected_ids)?;
+        let notes: Vec<Value> = affected
+            .iter()
+            .map(|(id, uid, title)| json!({ "note_id": id, "uid": uid, "title": title }))
+            .collect();
+        let ids: Vec<i64> = affected.iter().map(|(id, _, _)| *id).collect();
+        let uids: Vec<String> = affected.iter().map(|(_, uid, _)| uid.clone()).collect();
+        let mut outcome = ToolOutcome::ok(json!({
+            "ok": true,
+            "target": target,
+            "sources": sources,
+            "merged": merged,
+            "removed_definitions": removed_definitions,
+            "notes_affected": affected.len(),
+            "notes": notes,
+        }))
+        .mutated_nodes(ids, uids);
+        if registry_changed && outcome.note_ids.is_empty() && outcome.note_uids.is_empty() {
+            outcome.mutated = true;
+        }
+        Ok(outcome)
+    })();
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => ToolOutcome::failure(error, json!({})),
     }
 }
 
@@ -2637,7 +4280,7 @@ pub fn execute(db_path: &str, read_only: bool, name: &str, args: &Value) -> Tool
     if read_only && is_mutating_tool(name) {
         return ToolCall::Outcome(ToolOutcome::failure_with_code(
             "read_only",
-            "MCP 通道当前为只读模式，不能创建或修改笔记、标签（可在 Z-Notes 设置 → MCP 通道改为可读写）",
+            "MCP 通道当前为只读模式，不能创建、修改或删除笔记、文件夹、标签（可在 Z-Notes 设置 → MCP 通道改为可读写）",
             json!({}),
         ));
     }
@@ -2659,12 +4302,25 @@ pub fn execute(db_path: &str, read_only: bool, name: &str, args: &Value) -> Tool
         "get_note_outline" => tool_get_note_outline(&conn, args),
         "export_attachment" => tool_export_attachment(&conn, db_path, args),
         "list_tags" => tool_list_tags(&conn, db_path),
+        "list_trash" => tool_list_trash(db_path, args),
         "create_note" => tool_create_note(&conn, args),
+        "create_folder" => tool_create_folder(&conn, args),
+        "rename_folder" => tool_rename_folder(&conn, args),
+        "move_folder" => tool_move_folder(&conn, args),
+        "delete_folder" => tool_delete_folder(&conn, db_path, args),
         "update_note" => tool_update_note(&conn, args),
         "rename_note" => tool_rename_note(&conn, args),
         "move_note" => tool_move_note(&conn, args),
+        "trash_note" => tool_trash_note(&conn, db_path, args),
+        "restore_note" => tool_restore_note(&conn, db_path, args),
+        "batch_move" => tool_batch_move(&conn, args),
+        "batch_delete" => tool_batch_delete(&conn, db_path, args),
         "add_tag" => tool_add_tag(&conn, db_path, args),
         "remove_tag" => tool_remove_tag(&conn, args),
+        "batch_add_tags" => tool_batch_add_tags(&conn, db_path, args),
+        "batch_remove_tags" => tool_batch_remove_tags(&conn, args),
+        "rename_tag" => tool_rename_tag(&conn, db_path, args),
+        "merge_tag" => tool_merge_tag(&conn, db_path, args),
         "upload_file" => tool_upload_file(&conn, db_path, args),
         _ => return ToolCall::UnknownTool,
     };
@@ -2736,6 +4392,28 @@ mod tests {
         for expected in TOOL_NAMES {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
+        assert!(is_known_tool("create_folder"));
+        assert!(is_mutating_tool("create_folder"));
+        assert!(is_known_tool("list_trash"));
+        assert!(!is_mutating_tool("list_trash"));
+        for name in [
+            "rename_folder",
+            "move_folder",
+            "delete_folder",
+            "trash_note",
+            "restore_note",
+            "batch_move",
+            "batch_delete",
+            "batch_add_tags",
+            "batch_remove_tags",
+            "rename_tag",
+            "merge_tag",
+        ] {
+            assert!(is_known_tool(name), "{name}");
+            assert!(is_mutating_tool(name), "{name}");
+        }
+        assert_eq!(TOOL_NAMES.len(), 28);
+        assert_eq!(MUTATING_TOOLS.len(), 19);
         for definition in &definitions {
             assert!(definition.get("description").and_then(Value::as_str).is_some());
             assert_eq!(
@@ -2753,6 +4431,7 @@ mod tests {
         assert_eq!(previews.len(), TOOL_NAMES.len());
         assert!(previews.iter().any(|preview| preview.name == "read_note" && preview.read_only));
         assert!(previews.iter().any(|preview| preview.name == "update_note" && !preview.read_only));
+        assert!(previews.iter().any(|preview| preview.name == "create_folder" && !preview.read_only));
     }
 
     #[test]
@@ -2998,17 +4677,17 @@ mod tests {
         assert!(renamed.ok);
         assert_eq!(renamed.payload["title"], "已重命名");
 
-        // Create a subfolder through the core tree API (no create_folder tool).
-        let conn = open_db(&vault.db_path).unwrap();
-        let sub = tree::create_node(&conn, None, "folder", "项目").unwrap();
-        drop(conn);
+        // Create a subfolder through the create_folder tool.
+        let created_folder = vault.call("create_folder", json!({ "title": "项目" }));
+        assert!(created_folder.ok, "{:?}", created_folder.payload);
+        let sub_id = created_folder.payload["folder"]["id"].as_i64().unwrap();
 
         let moved = vault.call(
             "move_note",
             json!({ "note_id": note_id, "folder_path": "项目" }),
         );
         assert!(moved.ok, "{:?}", moved.payload);
-        assert_eq!(moved.payload["folder_id"].as_i64(), Some(sub.id));
+        assert_eq!(moved.payload["folder_id"].as_i64(), Some(sub_id));
         assert_eq!(moved.payload["folder_path"], "项目");
 
         let missing_target = vault.call("move_note", json!({ "note_id": note_id }));
@@ -3029,6 +4708,837 @@ mod tests {
         let by_uid = vault.call("rename_note", json!({ "uid": uid, "title": "再次改名" }));
         assert!(by_uid.ok, "{:?}", by_uid.payload);
         assert_eq!(by_uid.payload["title"], "再次改名");
+    }
+
+    #[test]
+    fn create_folder_creates_root_and_nested_folders() {
+        let vault = TestVault::new("create-folder");
+
+        // Root-level folder (no parent).
+        let root = vault.call("create_folder", json!({ "title": "  项目  " }));
+        assert!(root.ok, "{:?}", root.payload);
+        assert!(root.mutated);
+        assert_eq!(root.payload["title"], "项目");
+        assert_eq!(root.payload["folder"]["title"], "项目");
+        assert_eq!(root.payload["folder"]["node_type"], "folder");
+        assert_eq!(root.payload["folder"]["parent_id"], Value::Null);
+        assert_eq!(root.payload["folder"]["path"], "项目");
+        assert_eq!(root.payload["folder"]["parent_path"], "");
+        assert_eq!(root.note_ids, vec![root.payload["folder"]["id"].as_i64().unwrap()]);
+        assert_eq!(root.note_uids.len(), 1);
+        let root_id = root.payload["folder"]["id"].as_i64().unwrap();
+        let root_uid = root.payload["folder"]["uid"].as_str().unwrap().to_string();
+
+        // Nested folder by parent_id.
+        let child = vault.call(
+            "create_folder",
+            json!({ "title": "子目录", "parent_id": root_id }),
+        );
+        assert!(child.ok, "{:?}", child.payload);
+        assert!(child.mutated);
+        assert_eq!(child.payload["folder"]["parent_id"].as_i64(), Some(root_id));
+        assert_eq!(child.payload["folder"]["path"], "项目 / 子目录");
+        assert_eq!(child.payload["folder"]["parent_path"], "项目");
+        let child_id = child.payload["folder"]["id"].as_i64().unwrap();
+
+        // Nested folder by parent_uid.
+        let by_uid = vault.call(
+            "create_folder",
+            json!({ "title": "按 UID", "parent_uid": root_uid }),
+        );
+        assert!(by_uid.ok, "{:?}", by_uid.payload);
+        assert_eq!(by_uid.payload["folder"]["parent_id"].as_i64(), Some(root_id));
+        assert_eq!(by_uid.payload["folder"]["path"], "项目 / 按 UID");
+
+        // Nested folder by parent_path (with spaces around the slash).
+        let by_path = vault.call(
+            "create_folder",
+            json!({ "title": "按路径", "parent_path": "项目 / 子目录" }),
+        );
+        assert!(by_path.ok, "{:?}", by_path.payload);
+        assert_eq!(by_path.payload["folder"]["parent_id"].as_i64(), Some(child_id));
+        assert_eq!(by_path.payload["folder"]["path"], "项目 / 子目录 / 按路径");
+
+        // Explicit root via parent_path.
+        let explicit_root = vault.call(
+            "create_folder",
+            json!({ "title": "顶级二", "parent_path": "主目录" }),
+        );
+        assert!(explicit_root.ok, "{:?}", explicit_root.payload);
+        assert_eq!(explicit_root.payload["folder"]["parent_id"], Value::Null);
+
+        // Duplicate names are allowed, matching the UI/core behavior.
+        let duplicate = vault.call("create_folder", json!({ "title": "项目" }));
+        assert!(duplicate.ok, "{:?}", duplicate.payload);
+
+        // Visible in list_folders and get_tree.
+        let folders = vault.call("list_folders", json!({}));
+        assert!(folders.ok);
+        let listed = folders.payload["folders"].as_array().unwrap();
+        assert!(listed.iter().any(|folder| folder["uid"] == root_uid.as_str()
+            && folder["path"] == "项目"
+            && folder["parent_id"].is_null()));
+        assert!(listed.iter().any(|folder| folder["id"].as_i64() == Some(child_id)
+            && folder["path"] == "项目 / 子目录"));
+        let tree = vault.call("get_tree", json!({}));
+        let nodes = tree.payload["nodes"].as_array().unwrap();
+        assert!(nodes.iter().any(|node| node["uid"] == root_uid.as_str()
+            && node["node_type"] == "folder"));
+        assert!(nodes.iter().any(|node| node["id"].as_i64() == Some(child_id)
+            && node["parent_id"].as_i64() == Some(root_id)
+            && node["depth"] == 1
+            && node["folder_path"] == "项目"));
+
+        // A note cannot be a parent folder.
+        let note = vault.call("create_note", json!({ "title": "笔记", "content": "正文" }));
+        let note_id = note.payload["id"].as_i64().unwrap();
+        let note_uid = note.payload["uid"].as_str().unwrap().to_string();
+        let note_parent = vault.call(
+            "create_folder",
+            json!({ "title": "不行", "parent_id": note_id }),
+        );
+        assert!(!note_parent.ok);
+        assert!(note_parent.payload["error"].as_str().unwrap().contains("不是文件夹"));
+        assert!(!note_parent.mutated);
+        let note_parent_uid = vault.call(
+            "create_folder",
+            json!({ "title": "不行", "parent_uid": note_uid }),
+        );
+        assert!(!note_parent_uid.ok);
+        assert!(note_parent_uid.payload["error"].as_str().unwrap().contains("不是文件夹"));
+
+        // Missing parents are rejected.
+        let missing_id = vault.call(
+            "create_folder",
+            json!({ "title": "不行", "parent_id": 99999 }),
+        );
+        assert!(!missing_id.ok);
+        assert!(missing_id.payload["error"].as_str().unwrap().contains("未找到文件夹"));
+        let missing_uid = vault.call(
+            "create_folder",
+            json!({ "title": "不行", "parent_uid": "no-such-uid" }),
+        );
+        assert!(!missing_uid.ok);
+        assert!(missing_uid.payload["error"].as_str().unwrap().contains("未找到"));
+        let missing_path = vault.call(
+            "create_folder",
+            json!({ "title": "不行", "parent_path": "不存在 / 目录" }),
+        );
+        assert!(!missing_path.ok);
+        assert!(missing_path.payload["error"].as_str().unwrap().contains("未找到文件夹"));
+
+        // Empty and oversized titles are rejected.
+        let empty = vault.call("create_folder", json!({ "title": "   " }));
+        assert!(!empty.ok);
+        assert!(empty.payload["error"].as_str().unwrap().contains("不能为空"));
+        let too_long = vault.call(
+            "create_folder",
+            json!({ "title": "长".repeat(MAX_FOLDER_TITLE_CHARS + 1) }),
+        );
+        assert!(!too_long.ok);
+        assert!(too_long.payload["error"].as_str().unwrap().contains("过长"));
+        let at_limit = vault.call(
+            "create_folder",
+            json!({ "title": "长".repeat(MAX_FOLDER_TITLE_CHARS) }),
+        );
+        assert!(at_limit.ok, "{:?}", at_limit.payload);
+
+        // Read-only mode rejects create_folder and does not write.
+        let before = vault.call("list_folders", json!({})).payload["count"].as_u64().unwrap();
+        let rejected = vault.call_readonly("create_folder", json!({ "title": "只读目录" }));
+        assert!(!rejected.ok);
+        assert_eq!(rejected.payload["code"], "read_only");
+        assert!(!rejected.mutated);
+        let after = vault.call("list_folders", json!({})).payload["count"].as_u64().unwrap();
+        assert_eq!(before, after);
+        assert!(!vault.call("list_folders", json!({})).payload["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|folder| folder["title"] == "只读目录"));
+    }
+
+    #[test]
+    fn folders_can_be_renamed_moved_and_deleted_with_subtree() {
+        let vault = TestVault::new("folder-ops");
+        let a = vault.call("create_folder", json!({ "title": "A" }));
+        let a_id = a.payload["id"].as_i64().unwrap();
+        let a_uid = a.payload["uid"].as_str().unwrap().to_string();
+        let b = vault.call("create_folder", json!({ "title": "B" }));
+        let b_id = b.payload["id"].as_i64().unwrap();
+        let child = vault.call(
+            "create_folder",
+            json!({ "title": "child", "parent_id": a_id }),
+        );
+        let child_id = child.payload["id"].as_i64().unwrap();
+        let child_uid = child.payload["uid"].as_str().unwrap().to_string();
+        let note = vault.call(
+            "create_note",
+            json!({ "title": "内含笔记", "content": "正文", "folder_id": child_id }),
+        );
+        let note_id = note.payload["id"].as_i64().unwrap();
+
+        // Rename by id, uid and path.
+        let renamed = vault.call("rename_folder", json!({ "folder_id": a_id, "title": "A2" }));
+        assert!(renamed.ok, "{:?}", renamed.payload);
+        assert!(renamed.mutated);
+        assert_eq!(renamed.payload["title"], "A2");
+        assert_eq!(renamed.payload["folder"]["path"], "A2");
+        assert_eq!(renamed.payload["folder"]["parent_id"], Value::Null);
+        assert_eq!(renamed.note_ids, vec![a_id]);
+        let renamed_uid = vault.call("rename_folder", json!({ "folder_uid": a_uid, "title": "A3" }));
+        assert!(renamed_uid.ok, "{:?}", renamed_uid.payload);
+        assert_eq!(renamed_uid.payload["folder"]["path"], "A3");
+        let renamed_path = vault.call("rename_folder", json!({ "folder_path": "A3", "title": "A4" }));
+        assert!(renamed_path.ok, "{:?}", renamed_path.payload);
+        assert_eq!(renamed_path.payload["folder"]["path"], "A4");
+
+        let note_target = vault.call("rename_folder", json!({ "folder_id": note_id, "title": "x" }));
+        assert!(!note_target.ok);
+        assert!(note_target.payload["error"].as_str().unwrap().contains("不是文件夹"));
+        let empty_title = vault.call("rename_folder", json!({ "folder_id": a_id, "title": "  " }));
+        assert!(!empty_title.ok);
+        let missing_ref = vault.call("rename_folder", json!({ "title": "x" }));
+        assert!(!missing_ref.ok);
+        let root_ref = vault.call("rename_folder", json!({ "folder_path": "主目录", "title": "x" }));
+        assert!(!root_ref.ok);
+
+        // Move child under B, back under A4 by uid, to root, then by parent_path.
+        let moved = vault.call(
+            "move_folder",
+            json!({ "folder_id": child_id, "target_folder_id": b_id }),
+        );
+        assert!(moved.ok, "{:?}", moved.payload);
+        assert!(moved.mutated);
+        assert_eq!(moved.payload["folder"]["parent_id"].as_i64(), Some(b_id));
+        assert_eq!(moved.payload["folder"]["path"], "B / child");
+        assert_eq!(moved.payload["folder"]["parent_path"], "B");
+
+        let moved_back = vault.call(
+            "move_folder",
+            json!({ "folder_uid": child_uid, "target_folder_uid": a_uid }),
+        );
+        assert!(moved_back.ok, "{:?}", moved_back.payload);
+        assert_eq!(moved_back.payload["folder"]["path"], "A4 / child");
+
+        let to_root = vault.call("move_folder", json!({ "folder_id": child_id }));
+        assert!(to_root.ok, "{:?}", to_root.payload);
+        assert_eq!(to_root.payload["folder"]["parent_id"], Value::Null);
+        assert_eq!(to_root.payload["folder"]["path"], "child");
+
+        let by_parent_path = vault.call(
+            "move_folder",
+            json!({ "folder_id": child_id, "parent_path": "A4" }),
+        );
+        assert!(by_parent_path.ok, "{:?}", by_parent_path.payload);
+        assert_eq!(by_parent_path.payload["folder"]["path"], "A4 / child");
+
+        let into_self = vault.call(
+            "move_folder",
+            json!({ "folder_id": a_id, "target_folder_id": a_id }),
+        );
+        assert!(!into_self.ok);
+        assert!(into_self.payload["error"].as_str().unwrap().contains("自身"));
+        let into_descendant = vault.call(
+            "move_folder",
+            json!({ "folder_id": a_id, "target_folder_id": child_id }),
+        );
+        assert!(!into_descendant.ok);
+        assert!(into_descendant.payload["error"].as_str().unwrap().contains("子文件夹"));
+        let note_dest = vault.call(
+            "move_folder",
+            json!({ "folder_id": child_id, "target_folder_id": note_id }),
+        );
+        assert!(!note_dest.ok);
+        assert!(note_dest.payload["error"].as_str().unwrap().contains("不是文件夹"));
+        let missing_dest = vault.call(
+            "move_folder",
+            json!({ "folder_id": child_id, "target_folder_id": 99999 }),
+        );
+        assert!(!missing_dest.ok);
+        assert!(missing_dest.payload["error"].as_str().unwrap().contains("未找到文件夹"));
+        let missing_path = vault.call(
+            "move_folder",
+            json!({ "folder_id": child_id, "target_folder_path": "不存在" }),
+        );
+        assert!(!missing_path.ok);
+        let missing_source = vault.call("move_folder", json!({}));
+        assert!(!missing_source.ok);
+
+        // Delete the folder and its subtree into the trash (soft delete).
+        let deleted = vault.call("delete_folder", json!({ "folder_path": "A4" }));
+        assert!(deleted.ok, "{:?}", deleted.payload);
+        assert!(deleted.mutated);
+        assert_eq!(deleted.payload["uid"], a_uid.as_str());
+        assert_eq!(deleted.payload["node_count"], 3);
+        assert_eq!(deleted.payload["block_count"], 1);
+        assert_eq!(deleted.payload["trashed_uids"].as_array().unwrap().len(), 3);
+        assert_eq!(deleted.note_ids.len(), 3);
+        assert_eq!(deleted.note_uids.len(), 3);
+        assert_eq!(deleted.removed_uids.len(), 3);
+        assert!(deleted.note_uids.contains(&a_uid));
+
+        let tree = vault.call("get_tree", json!({}));
+        let nodes = tree.payload["nodes"].as_array().unwrap();
+        assert!(!nodes.iter().any(|node| node["id"].as_i64() == Some(a_id)
+            || node["id"].as_i64() == Some(child_id)
+            || node["id"].as_i64() == Some(note_id)));
+
+        let trash = vault.call("list_trash", json!({ "node_type": "folder" }));
+        assert!(trash.ok);
+        assert_eq!(trash.payload["count"], 1);
+        assert_eq!(trash.payload["entries"][0]["uid"], a_uid.as_str());
+        assert_eq!(trash.payload["entries"][0]["title"], "A4");
+        assert_eq!(trash.payload["entries"][0]["node_type"], "folder");
+        assert_eq!(trash.payload["entries"][0]["node_count"], 3);
+        assert!(trash.payload["entries"][0]["deleted_at"].as_str().is_some());
+
+        let restored = vault.call("restore_note", json!({ "uid": a_uid }));
+        assert!(restored.ok, "{:?}", restored.payload);
+        assert!(restored.mutated);
+        assert_eq!(restored.payload["id"].as_i64(), Some(a_id));
+        assert_eq!(restored.payload["node_type"], "folder");
+        assert_eq!(restored.payload["path"], "A4");
+        let tree = vault.call("get_tree", json!({}));
+        let nodes = tree.payload["nodes"].as_array().unwrap();
+        assert!(nodes.iter().any(|node| node["id"].as_i64() == Some(note_id)
+            && node["folder_path"] == "A4 / child"));
+        assert_eq!(vault.call("list_trash", json!({})).payload["count"], 0);
+
+        let deleted_note_as_folder = vault.call("delete_folder", json!({ "folder_id": note_id }));
+        assert!(!deleted_note_as_folder.ok);
+        assert!(deleted_note_as_folder.payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("不是文件夹"));
+    }
+
+    #[test]
+    fn trash_note_and_restore_note_round_trip() {
+        let vault = TestVault::new("trash-note");
+        let created = vault.call("create_note", json!({ "title": "要删除", "content": "内容" }));
+        let note_id = created.payload["id"].as_i64().unwrap();
+        let uid = created.payload["uid"].as_str().unwrap().to_string();
+
+        let trashed = vault.call("trash_note", json!({ "note_id": note_id }));
+        assert!(trashed.ok, "{:?}", trashed.payload);
+        assert!(trashed.mutated);
+        assert_eq!(trashed.payload["uid"], uid.as_str());
+        assert_eq!(trashed.payload["note_id"].as_i64(), Some(note_id));
+        assert_eq!(trashed.payload["original_path"], "默认 / 要删除");
+        assert!(trashed.payload["deleted_at"].as_str().is_some());
+        assert_eq!(trashed.removed_uids, vec![uid.clone()]);
+
+        let tree = vault.call("get_tree", json!({}));
+        assert!(!tree.payload["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"].as_i64() == Some(note_id)));
+
+        let notes = vault.call("list_trash", json!({ "node_type": "note" }));
+        assert!(notes.ok);
+        assert_eq!(notes.payload["count"], 1);
+        assert_eq!(notes.payload["entries"][0]["uid"], uid.as_str());
+        assert_eq!(notes.payload["entries"][0]["node_id"].as_i64(), Some(note_id));
+        assert_eq!(notes.payload["entries"][0]["title"], "要删除");
+        assert_eq!(notes.payload["entries"][0]["original_path"], "默认 / 要删除");
+        assert!(notes.payload["entries"][0]["original_parent_id"].as_i64().is_some());
+        let folders = vault.call("list_trash", json!({ "node_type": "folder" }));
+        assert_eq!(folders.payload["count"], 0);
+        let bad_type = vault.call("list_trash", json!({ "node_type": "weird" }));
+        assert!(!bad_type.ok);
+        let readonly_list = vault.call_readonly("list_trash", json!({}));
+        assert!(readonly_list.ok);
+        assert_eq!(readonly_list.payload["count"], 1);
+
+        let again = vault.call("trash_note", json!({ "note_id": note_id }));
+        assert!(!again.ok);
+        let missing_ref = vault.call("trash_note", json!({}));
+        assert!(!missing_ref.ok);
+
+        let restored = vault.call("restore_note", json!({ "uid": uid }));
+        assert!(restored.ok, "{:?}", restored.payload);
+        assert!(restored.mutated);
+        assert_eq!(restored.payload["id"].as_i64(), Some(note_id));
+        assert_eq!(restored.payload["uid"], uid.as_str());
+        assert_eq!(restored.payload["node_type"], "note");
+        assert_eq!(restored.payload["folder_path"], "默认");
+        assert_eq!(restored.payload["path"], "默认 / 要删除");
+        assert_eq!(restored.payload["restored"], true);
+        let read = vault.call("read_note", json!({ "note_id": note_id }));
+        assert!(read.ok);
+        assert_eq!(read.payload["markdown"], "内容");
+        assert_eq!(vault.call("list_trash", json!({})).payload["count"], 0);
+
+        let missing_uid = vault.call("restore_note", json!({ "uid": "no-such-entry" }));
+        assert!(!missing_uid.ok);
+        assert!(missing_uid.payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("回收站中没有"));
+        let empty_uid = vault.call("restore_note", json!({}));
+        assert!(!empty_uid.ok);
+    }
+
+    #[test]
+    fn batch_move_is_atomic_and_moves_notes_and_folders() {
+        let vault = TestVault::new("batch-move");
+        let target = vault.call("create_folder", json!({ "title": "目标" }));
+        let target_id = target.payload["id"].as_i64().unwrap();
+        let target_uid = target.payload["uid"].as_str().unwrap().to_string();
+        let n1 = vault.call("create_note", json!({ "title": "一", "content": "a" }));
+        let n1_id = n1.payload["id"].as_i64().unwrap();
+        let n1_uid = n1.payload["uid"].as_str().unwrap().to_string();
+        let n2 = vault.call("create_note", json!({ "title": "二", "content": "b" }));
+        let n2_id = n2.payload["id"].as_i64().unwrap();
+        let sub = vault.call("create_folder", json!({ "title": "子" }));
+        let sub_id = sub.payload["id"].as_i64().unwrap();
+        let child = vault.call(
+            "create_folder",
+            json!({ "title": "孙", "parent_id": sub_id }),
+        );
+        let child_id = child.payload["id"].as_i64().unwrap();
+
+        // Mixed items deduplicate the same note (id + uid) -> one move.
+        let moved = vault.call(
+            "batch_move",
+            json!({ "items": [n1_id, n1_uid], "folder_uid": target_uid }),
+        );
+        assert!(moved.ok, "{:?}", moved.payload);
+        assert!(moved.mutated);
+        assert_eq!(moved.payload["count"], 1);
+        assert_eq!(moved.payload["atomic"], true);
+        assert_eq!(moved.payload["folder_id"].as_i64(), Some(target_id));
+        assert_eq!(moved.payload["folder_path"], "目标");
+        assert_eq!(moved.payload["moved"][0]["id"].as_i64(), Some(n1_id));
+        assert_eq!(moved.payload["moved"][0]["folder_path"], "目标");
+        assert_eq!(moved.note_ids, vec![n1_id]);
+
+        // Moving a folder into its own descendant fails and rolls back the
+        // earlier move in the same batch.
+        let rolled = vault.call(
+            "batch_move",
+            json!({ "items": [n1_id, sub_id], "folder_id": child_id }),
+        );
+        assert!(!rolled.ok);
+        assert_eq!(rolled.payload["rolled_back"], true);
+        assert_eq!(rolled.payload["failed_item"], 2);
+        assert!(rolled.payload["error"].as_str().unwrap().contains("子文件夹"));
+        let in_target = vault.call("list_notes", json!({ "folder_id": target_id }));
+        assert_eq!(in_target.payload["count"], 1);
+        assert_eq!(in_target.payload["notes"][0]["id"].as_i64(), Some(n1_id));
+        let in_child = vault.call("list_notes", json!({ "folder_id": child_id }));
+        assert_eq!(in_child.payload["count"], 0);
+        let tree = vault.call("get_tree", json!({}));
+        assert!(tree.payload["nodes"].as_array().unwrap().iter().any(|node| {
+            node["id"].as_i64() == Some(sub_id) && node["parent_id"].is_null()
+        }));
+
+        // Validation errors.
+        let missing_target = vault.call("batch_move", json!({ "node_ids": [n2_id] }));
+        assert!(!missing_target.ok);
+        assert!(missing_target.payload["error"].as_str().unwrap().contains("缺少目标文件夹"));
+        let empty_items = vault.call("batch_move", json!({ "folder_id": target_id }));
+        assert!(!empty_items.ok);
+        let unknown_id = vault.call(
+            "batch_move",
+            json!({ "items": [99999], "folder_id": target_id }),
+        );
+        assert!(!unknown_id.ok);
+        let note_dest = vault.call(
+            "batch_move",
+            json!({ "node_ids": [n2_id], "folder_id": n2_id }),
+        );
+        assert!(!note_dest.ok);
+        assert!(note_dest.payload["error"].as_str().unwrap().contains("不是文件夹"));
+        let bad_items = vault.call(
+            "batch_move",
+            json!({ "items": [true], "folder_id": target_id }),
+        );
+        assert!(!bad_items.ok);
+
+        // Move a folder and a note together.
+        let together = vault.call(
+            "batch_move",
+            json!({ "items": [sub_id, n2_id], "folder_path": "目标" }),
+        );
+        assert!(together.ok, "{:?}", together.payload);
+        assert_eq!(together.payload["count"], 2);
+        assert_eq!(together.note_ids.len(), 2);
+        let tree = vault.call("get_tree", json!({}));
+        let nodes = tree.payload["nodes"].as_array().unwrap();
+        assert!(nodes.iter().any(|node| node["id"].as_i64() == Some(sub_id)
+            && node["parent_id"].as_i64() == Some(target_id)));
+        assert!(nodes.iter().any(|node| node["id"].as_i64() == Some(child_id)
+            && node["folder_path"] == "目标 / 子"));
+        assert!(nodes.iter().any(|node| node["id"].as_i64() == Some(n2_id)
+            && node["folder_path"] == "目标"));
+    }
+
+    #[test]
+    fn batch_tag_tools_and_tag_rename_merge_work() {
+        let vault = TestVault::new("tags-batch");
+        let n1 = vault.call("create_note", json!({ "title": "甲", "content": "1" }));
+        let n1_id = n1.payload["id"].as_i64().unwrap();
+        let n2 = vault.call("create_note", json!({ "title": "乙", "content": "2" }));
+        let n2_id = n2.payload["id"].as_i64().unwrap();
+        let n3 = vault.call("create_note", json!({ "title": "丙", "content": "3" }));
+        let n3_id = n3.payload["id"].as_i64().unwrap();
+        let n3_uid = n3.payload["uid"].as_str().unwrap().to_string();
+        let folder = vault.call("create_folder", json!({ "title": "目录" }));
+        let folder_id = folder.payload["id"].as_i64().unwrap();
+
+        let added = vault.call(
+            "batch_add_tags",
+            json!({ "note_ids": [n1_id, n2_id], "tags": ["工作/项目", "待整理"] }),
+        );
+        assert!(added.ok, "{:?}", added.payload);
+        assert!(added.mutated);
+        assert_eq!(added.payload["count"], 2);
+        assert_eq!(added.payload["atomic"], true);
+        assert_eq!(added.payload["results"][0]["note_id"].as_i64(), Some(n1_id));
+        let tags: Vec<&str> = added.payload["results"][0]["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(tags.contains(&"工作/项目") && tags.contains(&"待整理"));
+        assert_eq!(added.note_ids, vec![n1_id, n2_id]);
+
+        // Non-note targets and invalid tag paths are rejected before writing.
+        let folder_target = vault.call(
+            "batch_add_tags",
+            json!({ "node_ids": [folder_id], "tags": ["不应出现"] }),
+        );
+        assert!(!folder_target.ok);
+        assert!(folder_target.payload["error"].as_str().unwrap().contains("不是笔记"));
+        let invalid_tag = vault.call(
+            "batch_add_tags",
+            json!({ "note_ids": [n1_id], "tags": ["a//b"] }),
+        );
+        assert!(!invalid_tag.ok);
+        let no_tags = vault.call("batch_add_tags", json!({ "note_ids": [n1_id] }));
+        assert!(!no_tags.ok);
+        let no_nodes = vault.call("batch_add_tags", json!({ "tags": ["x"] }));
+        assert!(!no_nodes.ok);
+
+        // Single tag via items (uid string).
+        let by_uid = vault.call(
+            "batch_add_tags",
+            json!({ "items": [n3_uid], "tag": "待整理" }),
+        );
+        assert!(by_uid.ok, "{:?}", by_uid.payload);
+        assert_eq!(by_uid.payload["count"], 1);
+        assert_eq!(by_uid.payload["results"][0]["tags"][0], "待整理");
+
+        let removed = vault.call(
+            "batch_remove_tags",
+            json!({ "note_ids": [n1_id, n2_id], "tags": ["待整理"] }),
+        );
+        assert!(removed.ok, "{:?}", removed.payload);
+        assert!(removed.mutated);
+        assert_eq!(removed.payload["count"], 2);
+        let remaining: Vec<&str> = removed.payload["results"][0]["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(remaining, vec!["工作/项目"]);
+        let conn = open_db(&vault.db_path).unwrap();
+        assert_eq!(core_tags::note_tags(&conn, n3_id).unwrap(), vec!["待整理"]);
+        drop(conn);
+
+        // Nested rename: descendants are renamed and note references follow.
+        let nested = vault.call(
+            "batch_add_tags",
+            json!({ "note_ids": [n3_id], "tags": ["工作/项目/子"] }),
+        );
+        assert!(nested.ok, "{:?}", nested.payload);
+        let renamed = vault.call(
+            "rename_tag",
+            json!({ "old_path": "工作", "new_path": "事业" }),
+        );
+        assert!(renamed.ok, "{:?}", renamed.payload);
+        assert!(renamed.mutated);
+        assert_eq!(renamed.payload["old_path"], "工作");
+        assert_eq!(renamed.payload["new_path"], "事业");
+        assert_eq!(renamed.payload["renamed"].as_array().unwrap().len(), 2);
+        assert_eq!(renamed.payload["notes_affected"], 3);
+        assert_eq!(renamed.note_ids.len(), 3);
+        let conn = open_db(&vault.db_path).unwrap();
+        assert_eq!(
+            core_tags::note_tags(&conn, n1_id).unwrap(),
+            vec!["事业/项目"]
+        );
+        assert_eq!(
+            core_tags::note_tags(&conn, n3_id).unwrap(),
+            vec!["待整理", "事业/项目/子"]
+        );
+        drop(conn);
+        let tags_after = vault.call("list_tags", json!({}));
+        let paths: Vec<&str> = tags_after.payload["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tag| tag["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"事业/项目"));
+        assert!(paths.contains(&"事业/项目/子"));
+        assert!(!paths.contains(&"工作/项目"));
+
+        let rename_missing = vault.call(
+            "rename_tag",
+            json!({ "old_path": "不存在", "new_path": "新名" }),
+        );
+        assert!(!rename_missing.ok);
+        assert!(rename_missing.payload["error"].as_str().unwrap().contains("未找到标签"));
+        let rename_empty = vault.call(
+            "rename_tag",
+            json!({ "old_path": "事业", "new_path": "  " }),
+        );
+        assert!(!rename_empty.ok);
+        let rename_same = vault.call(
+            "rename_tag",
+            json!({ "old_path": "事业/项目", "new_path": "事业/项目" }),
+        );
+        assert!(rename_same.ok);
+        assert!(!rename_same.mutated);
+        assert!(vault
+            .call("batch_add_tags", json!({ "note_ids": [n3_id], "tags": ["冲突"] }))
+            .ok);
+        let collision = vault.call(
+            "rename_tag",
+            json!({ "old_path": "冲突", "new_path": "待整理" }),
+        );
+        assert!(!collision.ok);
+        assert!(collision.payload["error"].as_str().unwrap().contains("冲突"));
+
+        // Merge several sources into a new target (with dedupe and cleanup).
+        assert!(vault
+            .call("batch_add_tags", json!({ "note_ids": [n1_id, n2_id], "tags": ["旧A"] }))
+            .ok);
+        assert!(vault
+            .call("batch_add_tags", json!({ "note_ids": [n2_id, n3_id], "tags": ["旧B", "旧A"] }))
+            .ok);
+        // Give one source a colour; the new target inherits it.
+        let tags_path = core_tags::tags_path_for_db(vault.db());
+        let mut registry = core_tags::TagRegistry::load(&tags_path).unwrap();
+        registry
+            .set_color("旧B", Some("#ff0000".to_string()))
+            .unwrap();
+        registry.save(&tags_path).unwrap();
+        let merged = vault.call(
+            "merge_tag",
+            json!({ "sources": ["旧A", "旧B"], "target": "汇总" }),
+        );
+        assert!(merged.ok, "{:?}", merged.payload);
+        assert!(merged.mutated);
+        assert_eq!(merged.payload["target"], "汇总");
+        assert_eq!(merged.payload["notes_affected"], 3);
+        assert_eq!(merged.payload["merged"][0]["source"], "旧A");
+        assert_eq!(merged.payload["merged"][0]["notes"], 3);
+        assert_eq!(merged.payload["merged"][1]["source"], "旧B");
+        assert_eq!(merged.payload["merged"][1]["notes"], 2);
+        let conn = open_db(&vault.db_path).unwrap();
+        let n1_tags = core_tags::note_tags(&conn, n1_id).unwrap();
+        assert!(n1_tags.contains(&"汇总".to_string()));
+        assert!(!n1_tags.iter().any(|tag| tag.starts_with("旧")));
+        let n2_tags = core_tags::note_tags(&conn, n2_id).unwrap();
+        assert_eq!(n2_tags.iter().filter(|tag| *tag == "汇总").count(), 1);
+        assert!(!n2_tags.iter().any(|tag| tag.starts_with("旧")));
+        let n3_tags = core_tags::note_tags(&conn, n3_id).unwrap();
+        assert!(n3_tags.contains(&"汇总".to_string()));
+        assert!(!n3_tags.iter().any(|tag| tag.starts_with("旧")));
+        drop(conn);
+        let registry = core_tags::TagRegistry::load(&tags_path).unwrap();
+        assert!(registry.contains("汇总"));
+        assert_eq!(registry.color_of("汇总"), Some("#ff0000"));
+        assert!(!registry.contains("旧A"));
+        assert!(!registry.contains("旧B"));
+        assert!(!registry.contains("旧A/子"));
+
+        let same = vault.call(
+            "merge_tag",
+            json!({ "sources": ["汇总"], "target": "汇总" }),
+        );
+        assert!(!same.ok);
+        let unknown = vault.call(
+            "merge_tag",
+            json!({ "sources": ["没有这个标签"], "target": "汇总" }),
+        );
+        assert!(!unknown.ok);
+        assert!(unknown.payload["error"].as_str().unwrap().contains("未找到标签"));
+        let no_sources = vault.call("merge_tag", json!({ "target": "汇总" }));
+        assert!(!no_sources.ok);
+    }
+
+    #[test]
+    fn update_note_patches_apply_atomically_with_shared_version() {
+        let vault = TestVault::new("patches");
+        let created = vault.call(
+            "create_note",
+            json!({ "title": "补丁", "content": "第一行 foo\n\n第二行 bar\n\n第三行" }),
+        );
+        let note_id = created.payload["id"].as_i64().unwrap();
+        let version = created.payload["updated_at"].as_str().unwrap().to_string();
+
+        let applied = vault.call(
+            "update_note",
+            json!({
+                "note_id": note_id,
+                "expected_updated_at": version,
+                "title": "补丁（改）",
+                "patches": [
+                    { "old_string": "第一行 foo", "new_string": "第一行 baz" },
+                    { "old_string": "第二行 bar", "new_string": "第二行 qux" },
+                    { "old_string": "第三行", "new_string": "第三行（新）" }
+                ]
+            }),
+        );
+        assert!(applied.ok, "{:?}", applied.payload);
+        assert!(applied.mutated);
+        assert_eq!(applied.payload["action"], "patch");
+        assert_eq!(applied.payload["applied"], 3);
+        let summaries = applied.payload["patches"].as_array().unwrap();
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0]["index"], 1);
+        assert_eq!(summaries[0]["replaced"], 1);
+        assert_eq!(summaries[0]["occurrences"], 1);
+        assert_eq!(summaries[2]["index"], 3);
+        assert_eq!(applied.payload["title"], "补丁（改）");
+        let read = vault.call("read_note", json!({ "note_id": note_id }));
+        let markdown = read.payload["markdown"].as_str().unwrap();
+        assert!(markdown.contains("第一行 baz"));
+        assert!(markdown.contains("第二行 qux"));
+        assert!(markdown.contains("第三行（新）"));
+        assert_ne!(read.payload["updated_at"], version);
+        assert_eq!(read.payload["title"], "补丁（改）");
+
+        // Patches chain: the next patch searches the previous patch's result.
+        let chained = vault.call(
+            "update_note",
+            json!({
+                "note_id": note_id,
+                "patches": [
+                    { "old_string": "第一行 baz", "new_string": "链 A" },
+                    { "old_string": "链 A", "new_string": "链 B" }
+                ]
+            }),
+        );
+        assert!(chained.ok, "{:?}", chained.payload);
+        assert_eq!(chained.payload["applied"], 2);
+        let after_chain = vault.call("read_note", json!({ "note_id": note_id }));
+        let chained_md = after_chain.payload["markdown"].as_str().unwrap();
+        assert!(chained_md.contains("链 B"));
+        assert!(!chained_md.contains("链 A"));
+
+        // Failure in the middle patch: nothing is written, title untouched.
+        let before_md = chained_md.to_string();
+        let before_updated = after_chain.payload["updated_at"].as_str().unwrap().to_string();
+        let failed = vault.call(
+            "update_note",
+            json!({
+                "note_id": note_id,
+                "title": "不应改名",
+                "patches": [
+                    { "old_string": "链 B", "new_string": "链 C" },
+                    { "old_string": "不存在的文本", "new_string": "x" },
+                    { "old_string": "链 C", "new_string": "链 D" }
+                ]
+            }),
+        );
+        assert!(!failed.ok);
+        assert!(!failed.mutated);
+        assert_eq!(failed.payload["patch_index"], 2);
+        assert_eq!(failed.payload["failed_patch"], 2);
+        assert_eq!(failed.payload["occurrences"], 0);
+        assert!(failed.payload["candidates"].is_array());
+        assert!(failed.payload["error"].as_str().unwrap().contains("第 2 个补丁"));
+        let after_failure = vault.call("read_note", json!({ "note_id": note_id }));
+        assert_eq!(after_failure.payload["markdown"], before_md.as_str());
+        assert_eq!(after_failure.payload["updated_at"], before_updated.as_str());
+        assert_eq!(after_failure.payload["title"], "补丁（改）");
+
+        // Ambiguous patch reports the patch index and line candidates.
+        let ambiguous = vault.call(
+            "update_note",
+            json!({
+                "note_id": note_id,
+                "patches": [
+                    { "old_string": "第二行 qux", "new_string": "第二行 v" },
+                    { "old_string": "行", "new_string": "x" }
+                ]
+            }),
+        );
+        assert!(!ambiguous.ok);
+        assert_eq!(ambiguous.payload["patch_index"], 2);
+        assert!(ambiguous.payload["occurrences"].as_u64().unwrap() > 1);
+        assert!(ambiguous.payload["candidates"].as_array().unwrap().len() > 1);
+        let after_ambiguous = vault.call("read_note", json!({ "note_id": note_id }));
+        assert!(after_ambiguous.payload["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("第二行 qux"));
+
+        // replace_all works from inside a patch item.
+        let replaced_all = vault.call(
+            "update_note",
+            json!({
+                "note_id": note_id,
+                "patches": [
+                    { "old_string": "行", "new_string": "列", "replace_all": true }
+                ]
+            }),
+        );
+        assert!(replaced_all.ok, "{:?}", replaced_all.payload);
+        assert_eq!(replaced_all.payload["patches"][0]["replaced"], 2);
+        let after_all = vault.call("read_note", json!({ "note_id": note_id }));
+        assert!(after_all.payload["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("第二列"));
+
+        // patches is mutually exclusive with the other modes and non-empty.
+        let mixed = vault.call(
+            "update_note",
+            json!({
+                "note_id": note_id,
+                "old_string": "a",
+                "new_string": "b",
+                "patches": [{ "old_string": "a", "new_string": "b" }]
+            }),
+        );
+        assert!(!mixed.ok);
+        assert!(mixed.payload["error"].as_str().unwrap().contains("不能与"));
+        let empty_patches = vault.call("update_note", json!({ "note_id": note_id, "patches": [] }));
+        assert!(!empty_patches.ok);
+        let bad_patch = vault.call(
+            "update_note",
+            json!({ "note_id": note_id, "patches": [{ "old_string": "x" }] }),
+        );
+        assert!(!bad_patch.ok);
+        let same_patch = vault.call(
+            "update_note",
+            json!({ "note_id": note_id, "patches": [{ "old_string": "x", "new_string": "x" }] }),
+        );
+        assert!(!same_patch.ok);
+
+        // Stale expected_updated_at rejects the whole batch.
+        let stale = vault.call(
+            "update_note",
+            json!({
+                "note_id": note_id,
+                "expected_updated_at": version,
+                "patches": [{ "old_string": "第一列", "new_string": "X" }]
+            }),
+        );
+        assert!(!stale.ok);
+        assert_eq!(stale.payload["code"], "conflict");
+        let final_read = vault.call("read_note", json!({ "note_id": note_id }));
+        assert!(final_read.payload["markdown"].as_str().unwrap().contains("第二列"));
     }
 
     #[test]
@@ -3067,11 +5577,23 @@ mod tests {
 
         for (name, args) in [
             ("create_note", json!({ "title": "新笔记" })),
+            ("create_folder", json!({ "title": "新文件夹" })),
+            ("rename_folder", json!({ "folder_path": "默认", "title": "改名" })),
+            ("move_folder", json!({ "folder_path": "默认" })),
+            ("delete_folder", json!({ "folder_path": "默认" })),
             ("update_note", json!({ "note_id": note_id, "mode": "replace", "content": "改" })),
             ("rename_note", json!({ "note_id": note_id, "title": "改名" })),
             ("move_note", json!({ "note_id": note_id, "folder_path": "默认" })),
+            ("trash_note", json!({ "note_id": note_id })),
+            ("restore_note", json!({ "uid": "missing" })),
+            ("batch_move", json!({ "node_ids": [note_id], "folder_path": "默认" })),
+            ("batch_delete", json!({ "node_ids": [note_id] })),
             ("add_tag", json!({ "note_id": note_id, "tag": "x" })),
             ("remove_tag", json!({ "note_id": note_id, "tag": "x" })),
+            ("batch_add_tags", json!({ "node_ids": [note_id], "tags": ["x"] })),
+            ("batch_remove_tags", json!({ "node_ids": [note_id], "tags": ["x"] })),
+            ("rename_tag", json!({ "old_path": "x", "new_path": "y" })),
+            ("merge_tag", json!({ "sources": ["x"], "target": "y" })),
             ("upload_file", json!({ "note_id": note_id, "source_path": "x" })),
         ] {
             let outcome = vault.call_readonly(name, args);
@@ -3084,6 +5606,7 @@ mod tests {
         assert_eq!(read.payload["markdown"], "原文");
         assert!(vault.call_readonly("list_folders", json!({})).ok);
         assert!(vault.call_readonly("search_notes", json!({ "query": "原文" })).ok);
+        assert!(vault.call_readonly("list_trash", json!({})).ok);
     }
 
     const TINY_PNG: [u8; 24] = [
