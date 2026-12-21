@@ -141,6 +141,7 @@ import {
 } from './findReplace';
 import {
   createFindMotionController,
+  measureCaretPoint,
   type FindMotionController,
 } from './findMotion';
 import {
@@ -547,6 +548,10 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /** Smooth typing caret overlay (`.znote-caret`); positioned by `typeMotion`. */
   let typeCaretEl: HTMLElement | undefined;
   let typeMotion: TypeCaretController | null = null;
+  /** Local reading caret (`.znote-readonly-caret`) for a read-only share visitor. */
+  let readonlyCaretEl: HTMLElement | undefined;
+  /** Re-measures the read-only caret after a remote fold-in while tracking. */
+  let readonlyCaretRefresh: (() => void) | null = null;
   /** Tight local-selection highlight overlay (`.znote-local-selection`). */
   let localSelectionEl: HTMLElement | undefined;
   let localSelectionOverlay: LocalSelectionOverlay | null = null;
@@ -2592,6 +2597,39 @@ function createEditorSession(props: Props, invalidate: () => void) {
     if (!v || typeof document === 'undefined') return;
     const clampPos = (pos: number): number =>
       Math.max(0, Math.min(v.state.doc.content.size, Math.trunc(pos)));
+    let lastHead: number | null = null;
+    const hideCaret = (): void => {
+      const el = readonlyCaretEl;
+      if (!el) return;
+      try {
+        el.classList.remove('is-visible');
+      } catch {
+        // Detached element: ignore.
+      }
+    };
+    // The non-editable surface draws no native caret at all, so the visitor
+    // needs this overlay to see where they clicked or moved their reading
+    // position. Geometry is relative to `.znote-editor`; no layout (jsdom)
+    // simply keeps it hidden.
+    const showCaret = (pos: number): void => {
+      const el = readonlyCaretEl;
+      if (!el) return;
+      const clamped = clampPos(pos);
+      lastHead = clamped;
+      const point = measureCaretPoint(v, clamped, rootEl);
+      if (!point) {
+        hideCaret();
+        return;
+      }
+      try {
+        el.style.left = `${point.left}px`;
+        el.style.top = `${point.top}px`;
+        el.style.height = `${point.height}px`;
+        el.classList.add('is-visible');
+      } catch {
+        // Detached element: ignore.
+      }
+    };
     const domPos = (node: Node | null, offset: number): number | null => {
       if (!node || !v.dom.contains(node)) return null;
       try {
@@ -2604,6 +2642,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       if (collabSession !== session) return;
       const a = clampPos(anchor);
       const h = clampPos(head);
+      showCaret(h);
       session.sendSelection(
         encodeCursor({ anchor: a, head: h }),
         sectionForPos(v.state.doc, h),
@@ -2621,6 +2660,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       if (collabSession !== session) return;
       const next = fromDomSelection();
       if (next) announce(next.anchor, next.head);
+      else hideCaret();
     };
     const onMouseUp = (event: MouseEvent): void => {
       if (collabSession !== session) return;
@@ -2639,11 +2679,35 @@ function createEditorSession(props: Props, invalidate: () => void) {
         // No layout (jsdom / hidden editor): nothing to announce.
       }
     };
+    const onWindowBlur = (): void => {
+      hideCaret();
+    };
+    const onWindowFocus = (): void => {
+      if (collabSession !== session) return;
+      const next = fromDomSelection();
+      if (next) showCaret(next.head);
+    };
     document.addEventListener('selectionchange', onSelectionChange);
     v.dom.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('focus', onWindowFocus);
+    readonlyCaretRefresh = () => {
+      if (collabSession !== session) return;
+      const next = fromDomSelection();
+      if (next) {
+        showCaret(next.head);
+        return;
+      }
+      if (lastHead !== null && lastHead <= v.state.doc.content.size) showCaret(lastHead);
+      else hideCaret();
+    };
     readonlyPresenceCleanup = () => {
+      readonlyCaretRefresh = null;
       document.removeEventListener('selectionchange', onSelectionChange);
       v.dom.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('focus', onWindowFocus);
+      hideCaret();
     };
   }
 
@@ -2760,6 +2824,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     // The caret may have moved onto a mapped position: follow it once the
     // fold-in has landed.
     syncTypeCaret();
+    readonlyCaretRefresh?.();
     if (moved && collabSession) {
       // Keep peers in step with the caret we just moved to.
       const selection = v.state.selection;
@@ -3559,6 +3624,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
       typeMotion?.destroy();
       typeMotion = null;
       typeCaretEl = undefined;
+      readonlyCaretEl = undefined;
       localSelectionOverlay?.destroy();
       localSelectionOverlay = null;
       localSelectionEl = undefined;
@@ -3818,6 +3884,13 @@ function createEditorSession(props: Props, invalidate: () => void) {
           aria-hidden="true"
           ref={(node) => {
             typeCaretEl = node ?? undefined;
+          }}
+        />
+        <div
+          className="znote-readonly-caret"
+          aria-hidden="true"
+          ref={(node) => {
+            readonlyCaretEl = node ?? undefined;
           }}
         />
         {!readonly && blockHandleSnapshot.visible && blockMenu === null && !blockHandleSnapshot.dragging && (

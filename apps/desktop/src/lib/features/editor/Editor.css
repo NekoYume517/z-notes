@@ -2151,6 +2151,29 @@ html[data-theme='dark'] .znote-local-selection {
   animation: znote-caret-blink 1s steps(1, end) 10;
 }
 
+/* Local reading caret for a read-only share visitor: the surface is
+   non-editable, so the browser draws no native caret there. Positioned inline
+   in `.znote-editor` coordinates by `trackReadonlyPresence`; stays steady (no
+   motion) so it reads like a native caret. */
+.znote-readonly-caret {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 5;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-accent) 14%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.znote-readonly-caret.is-visible {
+  visibility: visible;
+  opacity: 1;
+}
+
 @keyframes znote-caret-blink {
   0%,
   50% {

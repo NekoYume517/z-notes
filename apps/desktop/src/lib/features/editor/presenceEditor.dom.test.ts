@@ -19,6 +19,7 @@ if (typeof rangeProto.getBoundingClientRect !== 'function') {
 }
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EditorView } from 'prosemirror-view';
 
 import Editor, { PRESENCE_AFTER_TEXT_DELAY_MS } from './Editor';
 import { editorSchema } from './schema';
@@ -53,7 +54,14 @@ interface Harness {
 const mounted: Harness[] = [];
 afterEach(() => {
   while (mounted.length > 0) mounted.pop()?.destroy();
+  coordsSpy?.mockRestore();
+  coordsSpy = null;
+  posAtCoordsSpy?.mockRestore();
+  posAtCoordsSpy = null;
 });
+
+let coordsSpy: { mockRestore: () => void } | null = null;
+let posAtCoordsSpy: { mockRestore: () => void } | null = null;
 
 function paragraphs(...lines: string[]) {
   return editorSchema.node(
@@ -316,8 +324,91 @@ describe('editor lightweight presence room', () => {
     expect(presenceFrames(h.sent).length).toBe(before);
   });
 
-  it('renders a remote peer as a caret, selection rects and an online summary', async () => {
-    const h = mountPresenceEditor();
+  it('draws a local reading caret for a read-only visitor without making the surface editable', async () => {
+    const h = mountPresenceEditor(['hello world', '第二行'], undefined, { role: 'read' });
+    const root = h.target.querySelector<HTMLElement>('.znote-editor')!;
+    const rootRect = new DOMRect(10, 20, 600, 400);
+    root.getBoundingClientRect = () => rootRect;
+    coordsSpy = vi
+      .spyOn(EditorView.prototype, 'coordsAtPos')
+      .mockImplementation((pos: number) =>
+        ({ left: 40 + pos, right: 40 + pos, top: 60, bottom: 84 }) as never,
+      );
+    const surface = h.target.querySelector<HTMLElement>('.ProseMirror')!;
+    expect(surface.getAttribute('contenteditable')).toBe('false');
+    const caret = h.target.querySelector<HTMLElement>('.znote-readonly-caret');
+    expect(caret).not.toBeNull();
+    expect(caret!.classList.contains('is-visible')).toBe(false);
+
+    let textNode = surface.querySelector('p')!.firstChild!;
+    const select = (start: number, end: number): void => {
+      const range = document.createRange();
+      range.setStart(textNode, start);
+      range.setEnd(textNode, end);
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+    };
+
+    // A collapsed click shows the caret at the clicked position (root-relative).
+    select(4, 4);
+    expect(caret!.classList.contains('is-visible')).toBe(true);
+    expect(caret!.style.left).toBe('35px');
+    expect(caret!.style.top).toBe('40px');
+    expect(caret!.style.height).toBe('24px');
+
+    // A dragged selection puts the caret at the focus end while the native
+    // selection highlight stays in charge of the highlighted text.
+    select(2, 7);
+    expect(caret!.classList.contains('is-visible')).toBe(true);
+    expect(caret!.style.left).toBe('38px');
+
+    // The surface stays non-editable and the document is untouched.
+    expect(surface.getAttribute('contenteditable')).toBe('false');
+    expect(surface.textContent).toContain('hello world');
+    expect(surface.textContent).toContain('第二行');
+
+    // A remote fold-in keeps the reading caret measured against the new layout.
+    flushSync(() => {
+      h.instance.applyRemoteDocument?.(paragraphs('第零行', 'hello world', '第二行'));
+    });
+    expect(caret!.classList.contains('is-visible')).toBe(true);
+    textNode = surface.querySelectorAll('p')[1].firstChild!;
+
+    // Window blur hides the caret; selection outside the editor hides it too.
+    window.dispatchEvent(new Event('blur'));
+    expect(caret!.classList.contains('is-visible')).toBe(false);
+    select(4, 4);
+    expect(caret!.classList.contains('is-visible')).toBe(true);
+    const outside = document.createElement('p');
+    outside.textContent = 'outside';
+    document.body.appendChild(outside);
+    const outsideRange = document.createRange();
+    outsideRange.setStart(outside.firstChild!, 1);
+    outsideRange.collapse(true);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(outsideRange);
+    document.dispatchEvent(new Event('selectionchange'));
+    expect(caret!.classList.contains('is-visible')).toBe(false);
+    outside.remove();
+  });
+
+  it('does not paint the read-only caret for a writable editor', () => {
+    const h = mountPresenceEditor(['hello world'], undefined, { role: 'write' });
+    const surface = h.target.querySelector<HTMLElement>('.ProseMirror')!;
+    const caret = h.target.querySelector<HTMLElement>('.znote-readonly-caret')!;
+    const textNode = surface.querySelector('p')!.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 3);
+    range.collapse(true);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    expect(caret.classList.contains('is-visible')).toBe(false);
+  });
+
+  it('renders a remote peer as a caret, selection rects and an online summary', async () => {    const h = mountPresenceEditor();
     // Remote selection from position 1 to 6 on the first line.
     h.deliver(remotePresence(21, { anchor: 1, head: 6 }, { name: 'bob' }));
     const peerEl = h.target.querySelector<HTMLElement>('.remote-peer[data-peer-id="21"]');
