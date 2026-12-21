@@ -399,3 +399,104 @@ describe('ShareButton (shell entry)', () => {
     expect(buttonByText(target, '分享').getAttribute('aria-disabled')).toBe('true');
   });
 });
+
+/* --------------------------------------------------------------------------
+ * Whole-vault mode: the server assigns its own `note-<id>` document ids
+ * ---------------------------------------------------------------------- */
+
+describe('SharePanel (whole-vault server doc id)', () => {
+  const SERVER_DOC = 'note-122';
+  const serverRow: ShareSummary = {
+    ...existing,
+    share_id: 'f'.repeat(32),
+    doc_id: SERVER_DOC,
+  };
+  const otherRow: ShareSummary = {
+    ...existing,
+    share_id: 'e'.repeat(32),
+    doc_id: 'note-999',
+  };
+
+  it('filters rows by the resolved server doc id and creates with the published doc id', async () => {
+    api.list.mockResolvedValue([otherRow, serverRow]);
+    const resolveDocId = vi.fn(async (id: string) => (id === DOC_ID ? SERVER_DOC : null));
+    const ensurePublished = vi.fn(async () => ({
+      outcome: 'already_published' as const,
+      doc_id: 'note-123',
+      message: '',
+    }));
+    const { target } = await mountPanel({ resolveDocId, ensurePublished });
+
+    await vi.waitFor(() => expect(resolveDocId).toHaveBeenCalledWith(DOC_ID));
+    await vi.waitFor(() => {
+      expect(target.querySelectorAll('.share-row')).toHaveLength(1);
+    });
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
+    expect(ensurePublished).toHaveBeenCalledWith(SERVER_DOC);
+    expect(api.create).toHaveBeenCalledWith({
+      docId: 'note-123',
+      permission: 'read',
+      expiresInSecs: 86_400,
+    });
+  });
+
+  it('uses the doc id returned by ensurePublished when creating the share', async () => {
+    const ensurePublished = vi.fn(async () => ({
+      outcome: 'pushed' as const,
+      doc_id: 'note-55',
+      message: '',
+    }));
+    const { target } = await mountPanel({ ensurePublished });
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
+    expect(ensurePublished).toHaveBeenCalledWith(DOC_ID);
+    expect(api.create).toHaveBeenCalledWith({
+      docId: 'note-55',
+      permission: 'read',
+      expiresInSecs: 86_400,
+    });
+  });
+
+  it('falls back to the original doc id when resolving fails or returns null', async () => {
+    const resolveDocId = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    const ensurePublished = vi.fn(async (id: string) => ({
+      outcome: 'already_published' as const,
+      doc_id: id,
+      message: '',
+    }));
+    const { target } = await mountPanel({ resolveDocId, ensurePublished });
+
+    await vi.waitFor(() => expect(resolveDocId).toHaveBeenCalledWith(DOC_ID));
+    await vi.waitFor(() => expect(target.querySelectorAll('.share-row')).toHaveLength(1));
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
+    expect(ensurePublished).toHaveBeenCalledWith(DOC_ID);
+    expect(api.create).toHaveBeenCalledWith({
+      docId: DOC_ID,
+      permission: 'read',
+      expiresInSecs: 86_400,
+    });
+  });
+
+  it('falls back to the original doc id when the resolver returns null', async () => {
+    const resolveDocId = vi.fn(async () => null);
+    const { target } = await mountPanel({ resolveDocId });
+
+    await vi.waitFor(() => expect(resolveDocId).toHaveBeenCalledWith(DOC_ID));
+    await vi.waitFor(() => expect(target.querySelectorAll('.share-row')).toHaveLength(1));
+
+    flushSync(() => buttonByText(target, '生成链接').click());
+    await vi.waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
+    expect(api.create).toHaveBeenCalledWith({
+      docId: DOC_ID,
+      permission: 'read',
+      expiresInSecs: 86_400,
+    });
+  });
+});

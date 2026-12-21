@@ -2159,6 +2159,11 @@ function createWorkspace(shellId: string, publish: () => void) {
   let vaultLiveStatus: VaultLiveStatusDto | null = null;
   /** Server address of the signed-in account (whole-vault share fallback). */
   let accountServerUrl = '';
+  /**
+   * Whole-vault sharing: server `note-<id>` doc ids already resolved to their
+   * note uid (the server assigns its own ids, which can differ from local ids).
+   */
+  const shareServerDocUids = new Map<string, string>();
   /** Browser build only: server origin + token used to resolve `assets/` URLs. */
   let webAttachmentAccess: AttachmentServerInfo | null = null;
   let webAttachmentRefresh: Promise<void> | null = null;
@@ -2342,6 +2347,36 @@ function createWorkspace(shellId: string, publish: () => void) {
     return (vaultLiveStatus?.server_url || accountServerUrl || collabIdentity?.server_url || '').trim();
   }
 
+  /** Find the note uid behind a local or server `note-<id>` doc id. */
+  function shareNoteUidForDocId(docId: string): string | null {
+    const cached = shareServerDocUids.get(docId);
+    if (cached) return cached;
+    const match = /^note-(\d+)$/.exec(docId);
+    const numeric = match ? Number(match[1]) : NaN;
+    if (Number.isSafeInteger(numeric)) {
+      const entry = notes.tree.find((item) => item.node.id === numeric && item.node.node_type === 'note');
+      if (entry?.node.uid) return entry.node.uid;
+    }
+    return notes.activeNote?.node.uid ?? null;
+  }
+
+  /**
+   * Whole-vault mode: map a local `note-<id>` doc id to the server's
+   * `note-<serverId>` document id through the note's stable uid.
+   */
+  async function resolveNoteDocIdForShare(docId: string): Promise<string | null> {
+    if (!wholeVaultModeActive()) return docId;
+    const uid = shareNoteUidForDocId(docId);
+    if (!uid) return null;
+    try {
+      const resolved = await vaultSyncApi.noteDocId(uid);
+      if (resolved) shareServerDocUids.set(resolved, uid);
+      return resolved;
+    } catch {
+      return null;
+    }
+  }
+
   /** Read the local account snapshot for the rail footer row. */
   async function refreshRailAccount(): Promise<void> {
     try {
@@ -2520,9 +2555,12 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Whole-vault mode: the note already lives in the server snapshot and is
     // projected onto its `note-<id>` document, so there is nothing to push
     // through the legacy (short-circuited) single-document `/sync` channel.
-    // The share entry is disabled while the live channel is offline.
+    // The server assigns its own note id (`vault_node_ids`), which may differ
+    // from the local SQLite id: resolve the real `note-<serverId>` document id
+    // from the note's stable uid so the share API finds the document.
     if (wholeVaultModeActive()) {
-      return { outcome: 'already_published', doc_id: docId, message: '' };
+      const resolved = await resolveNoteDocIdForShare(docId);
+      return { outcome: 'already_published', doc_id: resolved || docId, message: '' };
     }
     const match = /^note-(\d+)$/.exec(docId);
     const noteId = match ? Number(match[1]) : NaN;
@@ -4092,6 +4130,7 @@ function createWorkspace(shellId: string, publish: () => void) {
                     accessToken={collabIdentity?.token ?? ''}
                     publishNoteBeforeShare={publishNoteBeforeShare}
                     retryShareSync={retryShareSync}
+                    resolveDocId={wholeVaultModeActive() ? resolveNoteDocIdForShare : undefined}
                     shareMode={shareMode}
                     tempShareMapping={
                       tempShareMappings.find((item) => item.note_id === activeNote?.node.id) ?? null

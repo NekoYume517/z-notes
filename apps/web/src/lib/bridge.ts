@@ -1034,6 +1034,14 @@ export async function invoke<T>(
       return vaultSyncInstance().liveStatus() as T;
     case 'vault_sync_record':
       return (await vaultSyncInstance().record()) as T;
+    case 'vault_sync_note_doc_id': {
+      const noteUid = typeof params.noteUid === 'string'
+        ? params.noteUid
+        : typeof params.note_uid === 'string'
+          ? params.note_uid
+          : '';
+      return (await vaultSyncInstance().noteDocId(noteUid)) as T;
+    }
     case 'vault_note_ids':
       return {
         ids: await vaultSyncInstance().noteIds(

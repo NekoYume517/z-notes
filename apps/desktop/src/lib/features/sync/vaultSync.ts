@@ -91,6 +91,15 @@ export interface VaultSyncApi {
   applySnapshot(snapshot: VaultSnapshotDto): Promise<ApplyReportDto>;
   /** Map note uids to current local numeric ids. */
   noteIds(uids: string[]): Promise<Record<string, number>>;
+  /**
+   * Resolve the server-side document id (`note-<id>`) for a note uid. The
+   * server assigns its own ids, which may differ from local SQLite ids.
+   */
+  noteDocId(noteUid: string): Promise<string | null>;
+}
+
+function noteDocIdFrom(value: number | null): string | null {
+  return typeof value === 'number' ? `note-${Math.trunc(value)}` : null;
 }
 
 /** The real backend, shared by the settings page and the shell. */
@@ -110,6 +119,7 @@ export const vaultSyncApi: VaultSyncApi = {
   exportSnapshot: async () => unwrap(await commands.exportVaultSnapshot()),
   applySnapshot: async (snapshot) => unwrap(await commands.appliedVaultSnapshot(snapshot)),
   noteIds: async (uids) => unwrap(await commands.vaultNoteIds(uids)).ids,
+  noteDocId: async (noteUid) => noteDocIdFrom(unwrap(await commands.vaultSyncNoteDocId(noteUid))),
 };
 
 /** Build an injectable API over explicit bindings (used by tests). */
@@ -130,5 +140,6 @@ export function createVaultSyncApi(bindings = commands): VaultSyncApi {
     exportSnapshot: async () => unwrap(await bindings.exportVaultSnapshot()),
     applySnapshot: async (snapshot) => unwrap(await bindings.appliedVaultSnapshot(snapshot)),
     noteIds: async (uids) => unwrap(await bindings.vaultNoteIds(uids)).ids,
+    noteDocId: async (noteUid) => noteDocIdFrom(unwrap(await bindings.vaultSyncNoteDocId(noteUid))),
   };
 }

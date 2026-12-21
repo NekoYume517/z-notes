@@ -41,6 +41,11 @@ interface Props {
   clipboard?: Pick<Clipboard, 'writeText'>;
   ensurePublished?: (id: string) => Promise<PublishNoteResult>;
   retrySync?: () => Promise<unknown>;
+  /**
+   * Whole-vault mode: map the local `note-<id>` document id to the server's
+   * `note-<serverId>` document id (the server assigns its own note ids).
+   */
+  resolveDocId?: (docId: string) => Promise<string | null>;
   onclose?: () => void;
   /** `account` = signed-in share API; `temp` = anonymous single-note share. */
   mode?: 'account' | 'temp';
@@ -225,8 +230,9 @@ function TempSharePanel({
 }
 
 export default function SharePanel({ docId, noteTitle, api, serverUrl = '', accessToken, now = time,
-  clipboard, ensurePublished, retrySync, onclose, mode, tempShare }: Props) {
+  clipboard, ensurePublished, retrySync, resolveDocId, onclose, mode, tempShare }: Props) {
   const [shares, setShares] = useState<ShareSummary[]>([]);
+  const [effectiveDocId, setEffectiveDocId] = useState(docId);
   const [created, setCreated] = useState<IssuedShare>();
   const [permission, choose] = useState<SharePermission>('read');
   const [ttl, setTtl] = useState(1);
@@ -244,7 +250,31 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
     } catch (reason) { return { error: describeShareError(reason) }; }
   }, [api, serverUrl, accessToken]);
   const client = connection.client;
-  const rows = shares.filter(row => row.doc_id === docId);
+  const rows = shares.filter(row => row.doc_id === effectiveDocId);
+  const resolveRef = useRef(resolveDocId);
+  resolveRef.current = resolveDocId;
+  const hasResolver = typeof resolveDocId === 'function';
+
+  useEffect(() => {
+    setEffectiveDocId(docId);
+  }, [docId]);
+
+  useEffect(() => {
+    if (tempMode || !hasResolver) return;
+    let cancelled = false;
+    const resolver = resolveRef.current;
+    if (!resolver) return;
+    void Promise.resolve()
+      .then(() => resolver(docId))
+      .then((resolved) => {
+        if (cancelled || !resolved) return;
+        setEffectiveDocId(resolved);
+      })
+      .catch(() => {
+        /* keep the original doc id when the server id cannot be resolved */
+      });
+    return () => { cancelled = true; };
+  }, [docId, hasResolver, tempMode]);
 
   async function refresh() {
     if (!client) return;
@@ -265,7 +295,7 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
     void refresh();
     const timer = window.setInterval(() => setClock(now()), 30000);
     return () => { ++sequence.current; window.clearInterval(timer); };
-  }, [client, docId, now, tempMode]);
+  }, [client, docId, effectiveDocId, now, tempMode]);
 
   async function generate(retry = false) {
     if (!client || busy) return;
@@ -273,22 +303,25 @@ export default function SharePanel({ docId, noteTitle, api, serverUrl = '', acce
     setBlocked('');
     try {
       buildSnapshotLink(serverUrl, 'zs1.00000000000000000000000000000000.placeholder');
+      let targetDocId = effectiveDocId || docId;
       if (ensurePublished) {
         setBusy('同步中…');
         if (retry && retrySync) await retrySync().catch(() => undefined);
         try {
-          const result = await ensurePublished(docId);
+          const result = await ensurePublished(targetDocId);
           if (!result || result.outcome === 'not_synced') {
             setBlocked(result?.message?.trim() || NOTE_NOT_SYNCED_MESSAGE);
             return;
           }
+          if (result.doc_id) targetDocId = result.doc_id;
         } catch (reason) {
           setBlocked(describeShareError(reason) || NOTE_NOT_SYNCED_MESSAGE);
           return;
         }
       }
+      if (targetDocId !== effectiveDocId) setEffectiveDocId(targetDocId);
       setBusy('生成中…');
-      const issued = await client.create({ docId, permission, expiresInSecs: SHARE_TTL_OPTIONS[ttl].seconds });
+      const issued = await client.create({ docId: targetDocId, permission, expiresInSecs: SHARE_TTL_OPTIONS[ttl].seconds });
       setCreated(issued);
       setClock(now());
       await refresh();

@@ -124,6 +124,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::vault_sync::vault_sync_stop,
             crate::commands::vault_sync::vault_sync_push_local,
             crate::commands::vault_sync::vault_sync_send_note,
+            crate::commands::vault_sync::vault_sync_note_doc_id,
             crate::commands::vault_sync::vault_sync_live_status,
             crate::commands::vault_sync::vault_sync_record,
             crate::commands::vault_sync::vault_note_ids,

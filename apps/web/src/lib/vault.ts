@@ -102,6 +102,8 @@ export interface VaultSync {
   liveStatus(): VaultLiveStatusDto;
   record(): Promise<VaultSyncStateDto>;
   noteIds(uids: string[]): Promise<Record<string, number>>;
+  /** Server-assigned `note-<id>` document id for a note uid. */
+  noteDocId(noteUid: string): Promise<string | null>;
   fingerprint(): Promise<string>;
   exportSnapshot(): Promise<VaultSnapshotDto>;
   applySnapshot(snapshot: VaultSnapshotDto): Promise<ApplyReportDto>;
@@ -1209,6 +1211,12 @@ export function createVaultSync(host: VaultHost): VaultSync {
 
     async noteIds(uids: string[]): Promise<Record<string, number>> {
       return resolveIds(uids);
+    },
+
+    async noteDocId(noteUid: string): Promise<string | null> {
+      const ids = await resolveIds([noteUid]);
+      const id = ids[noteUid];
+      return typeof id === 'number' ? `note-${id}` : null;
     },
 
     async fingerprint(): Promise<string> {

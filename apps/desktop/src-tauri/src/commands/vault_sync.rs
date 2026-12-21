@@ -4700,6 +4700,97 @@ pub fn vault_sync_record(state: State<'_, AppState>) -> Result<VaultSyncStateDto
     })
 }
 
+/// Extract the server's numeric note id from a `list_tree` RPC response body.
+///
+/// In whole-vault mode the server projects every note onto a `note-<id>`
+/// document whose id is assigned by the server (`vault_node_ids`) and may
+/// differ from the local SQLite id. Accepts the RPC envelope
+/// (`{ "status": "ok", "data": [...] }`), a bare array or nested `children`,
+/// and returns the id of the note node whose `uid` matches.
+pub fn parse_server_note_doc_id(body: &[u8], uid: &str) -> Option<i32> {
+    let uid = uid.trim();
+    if uid.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    fn find(value: &serde_json::Value, uid: &str) -> Option<i32> {
+        match value {
+            serde_json::Value::Object(map) => {
+                let node_type = map.get("node_type").and_then(|item| item.as_str());
+                if map.get("uid").and_then(|item| item.as_str()) == Some(uid)
+                    && matches!(node_type, None | Some("note"))
+                {
+                    if let Some(id) = map
+                        .get("id")
+                        .and_then(|item| item.as_i64())
+                        .and_then(|id| i32::try_from(id).ok())
+                    {
+                        return Some(id);
+                    }
+                }
+                for child in map.values() {
+                    if let Some(found) = find(child, uid) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(found) = find(item, uid) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    find(&value, uid)
+}
+
+/// Resolve the server-side numeric id of one note (its `note-<id>` document)
+/// for sharing in whole-vault mode.
+///
+/// Returns `Ok(None)` when the vault is not signed in or the note is not on
+/// the server yet, so the caller can fall back to its local id.
+#[tauri::command]
+pub async fn vault_sync_note_doc_id(
+    state: State<'_, AppState>,
+    note_uid: String,
+) -> Result<Option<i32>, AppError> {
+    let note_uid = note_uid.trim().to_string();
+    if note_uid.is_empty() {
+        return Ok(None);
+    }
+    let vault = vault_paths_of(state.inner())?;
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<Option<i32>, AppError> {
+        let (_account, endpoint, bearer) = match ready_account_for(&vault, None, "读取笔记文档") {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        let response = match api_request(
+            &endpoint,
+            "POST",
+            "/api/web/rpc/list_tree",
+            &bearer,
+            Some(&serde_json::json!({})),
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                devices::clear_session_if_rejected(&vault, &error);
+                return Err(error);
+            }
+        };
+        Ok(parse_server_note_doc_id(&response.body, &note_uid))
+    })
+    .await
+    .map_err(|error| {
+        AppError::with_detail(ErrorCode::Internal, "读取笔记文档失败", error.to_string())
+    })?;
+    result
+}
+
 /// Maps stable note uids to the local integer ids the explorer/editor use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct NoteUidMapDto {
@@ -6239,6 +6330,84 @@ mod tests {
         let merged = znotes_core::ai::load_preferences(&other.root);
         assert_eq!(merged.theme.as_deref(), Some("light"));
         assert_eq!(merged.ai.api_key, "sk-secret-key-9999", "an empty newer key must not erase the shared key");
+    }
+
+    #[test]
+    fn parse_server_note_doc_id_reads_flat_and_nested_trees() {
+        let uid = "ecf0ac88598330356a9fd646af88c656";
+        // RPC envelope with the server's flat depth-first array.
+        let flat = serde_json::json!({
+            "status": "ok",
+            "data": [
+                { "depth": 0, "node": { "id": 0, "uid": "web-root", "node_type": "folder", "title": "全部笔记" } },
+                { "depth": 1, "node": { "id": 100, "uid": "folder-a", "node_type": "folder", "title": "默认" } },
+                { "depth": 2, "node": { "id": 122, "uid": uid, "node_type": "note", "title": "三维建模实训周课程报告" } }
+            ]
+        });
+        assert_eq!(
+            parse_server_note_doc_id(flat.to_string().as_bytes(), uid),
+            Some(122)
+        );
+        // Bare array without the envelope.
+        assert_eq!(
+            parse_server_note_doc_id(
+                serde_json::json!([{ "node": { "id": 7, "uid": uid, "node_type": "note" } }])
+                    .to_string()
+                    .as_bytes(),
+                uid
+            ),
+            Some(7)
+        );
+        // Nested children/items trees.
+        let nested = serde_json::json!({
+            "data": [{
+                "node": {
+                    "id": 100, "uid": "folder-a", "node_type": "folder",
+                    "children": [
+                        { "node": { "id": 55, "uid": uid, "node_type": "note" } }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            parse_server_note_doc_id(nested.to_string().as_bytes(), uid),
+            Some(55)
+        );
+        let items = serde_json::json!({
+            "items": [{ "node": { "id": 9, "uid": uid, "node_type": "note" } }]
+        });
+        assert_eq!(
+            parse_server_note_doc_id(items.to_string().as_bytes(), uid),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn parse_server_note_doc_id_returns_none_for_misses_and_bad_input() {
+        let uid = "ecf0ac88598330356a9fd646af88c656";
+        let other = serde_json::json!({
+            "status": "ok",
+            "data": [{ "depth": 1, "node": { "id": 122, "uid": "another-uid", "node_type": "note" } }]
+        });
+        assert_eq!(
+            parse_server_note_doc_id(other.to_string().as_bytes(), uid),
+            None
+        );
+        // A folder sharing the uid is not a note document.
+        let folder = serde_json::json!({
+            "data": [{ "node": { "id": 4, "uid": uid, "node_type": "folder" } }]
+        });
+        assert_eq!(
+            parse_server_note_doc_id(folder.to_string().as_bytes(), uid),
+            None
+        );
+        assert_eq!(parse_server_note_doc_id(b"not json", uid), None);
+        assert_eq!(parse_server_note_doc_id(b"{}", uid), None);
+        let matched = serde_json::json!([{ "node": { "id": 1, "uid": uid, "node_type": "note" } }]);
+        assert_eq!(
+            parse_server_note_doc_id(matched.to_string().as_bytes(), "  "),
+            None
+        );
     }
 
     #[test]

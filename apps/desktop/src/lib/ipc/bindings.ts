@@ -567,6 +567,14 @@ export const commands = {
 	 * save/merge converges it.
 	 */
 	vaultSyncSendNote: (noteUid: string, markdown: string, options?: InvokeOptions) => typedError<VaultLiveStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("vault_sync_send_note", { noteUid, markdown }, options)),
+	/**
+	 * Resolve the server-side numeric id of one note (its `note-<id>` document)
+	 * for sharing in whole-vault mode.
+	 * 
+	 * Returns `Ok(None)` when the vault is not signed in or the note is not on
+	 * the server yet, so the caller can fall back to its local id.
+	 */
+	vaultSyncNoteDocId: (noteUid: string, options?: InvokeOptions) => typedError<number | null, AppError_Serialize>(__TAURI_INVOKE("vault_sync_note_doc_id", { noteUid }, options)),
 	/** Current live channel state (for the settings page). */
 	vaultSyncLiveStatus: (options?: InvokeOptions) => __TAURI_INVOKE<VaultLiveStatusDto_Serialize>("vault_sync_live_status", undefined, options),
 	/** Read the local sync bookkeeping for the current vault and account. */

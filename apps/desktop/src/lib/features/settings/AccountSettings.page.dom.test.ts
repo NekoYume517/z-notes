@@ -117,6 +117,7 @@ function fakeVaultApi(): VaultSyncApi & Record<string, ReturnType<typeof vi.fn>>
     exportSnapshot: vi.fn(),
     applySnapshot: vi.fn(),
     noteIds: vi.fn().mockResolvedValue({}),
+    noteDocId: vi.fn().mockResolvedValue(null),
   };
   return api as unknown as VaultSyncApi & Record<string, ReturnType<typeof vi.fn>>;
 }

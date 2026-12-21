@@ -132,6 +132,11 @@ export interface WorkspaceEditorPaneProps {
   accessToken: string;
   publishNoteBeforeShare: (docId: string) => Promise<PublishNoteResult>;
   retryShareSync: () => Promise<void>;
+  /**
+   * Whole-vault mode: map a local `note-<id>` doc id to the server-assigned
+   * `note-<serverId>` doc id used by the share API.
+   */
+  resolveDocId?: (docId: string) => Promise<string | null>;
   /** `account` = signed-in share API; `temp` = anonymous single-note share. */
   shareMode: 'account' | 'temp';
   tempShareMapping: TempShareMapping | null;
@@ -220,6 +225,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
     accessToken,
     publishNoteBeforeShare,
     retryShareSync,
+    resolveDocId,
     shareMode,
     tempShareMapping,
     tempShareGetMarkdown,
@@ -379,6 +385,7 @@ export default function WorkspaceEditorPane(props: WorkspaceEditorPaneProps) {
       accessToken={accessToken}
       ensurePublished={publishNoteBeforeShare}
       retrySync={retryShareSync}
+      resolveDocId={resolveDocId}
       disabled={!shareAvailability.available}
       disabledReason={shareAvailability.reason}
       showTrigger={false}

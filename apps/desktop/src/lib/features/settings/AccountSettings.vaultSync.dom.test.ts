@@ -115,6 +115,7 @@ function fakeVaultApi(overrides: Partial<VaultSyncApi> = {}): VaultSyncApi & Rec
     exportSnapshot: vi.fn(),
     applySnapshot: vi.fn(),
     noteIds: vi.fn().mockResolvedValue({}),
+    noteDocId: vi.fn().mockResolvedValue(null),
     ...overrides,
   };
   return api as unknown as VaultSyncApi & Record<string, ReturnType<typeof vi.fn>>;

@@ -360,6 +360,20 @@ describe('AppShell share entry wiring', () => {
     expect(retry.indexOf('wholeVaultModeActive()')).toBeLessThan(retry.indexOf('syncApi.now()'));
   });
 
+  it('resolves the server note document id for sharing in whole-vault mode', () => {
+    const publish = APP_SHELL_SOURCE.split('async function publishNoteBeforeShare')[1].split(
+      'async function retryShareSync',
+    )[0];
+    expect(publish).toContain('await resolveNoteDocIdForShare(docId)');
+    expect(publish).toContain('doc_id: resolved || docId');
+    expect(APP_SHELL_SOURCE).toContain('vaultSyncApi.noteDocId(uid)');
+    expect(APP_SHELL_SOURCE).toContain('shareNoteUidForDocId(docId)');
+    expect(APP_SHELL_SOURCE).toContain('resolveDocId={wholeVaultModeActive() ? resolveNoteDocIdForShare : undefined}');
+    // The editor pane forwards the resolver to the share panel.
+    expect(APP_SHELL_SOURCE).toContain('resolveDocId={resolveDocId}');
+    expect(APP_SHELL_SOURCE).toContain('resolveDocId?: (docId: string) => Promise<string | null>');
+  });
+
   it('refreshes the host identity when the share panel opens so its token is present', () => {
     const setter = APP_SHELL_SOURCE.split('function setShareOpenNote')[1].split(
       'function handleTitleFocus',
