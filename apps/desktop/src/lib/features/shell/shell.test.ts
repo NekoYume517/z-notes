@@ -20,7 +20,7 @@ import {
   saveFailureKind,
   saveFailureMessage,
 } from './AppShell';
-import { homeToBrowseHandoff, tabSwitchDirection } from './workspaceModel';
+import { homeToBrowseHandoff, remoteDocFastPayload, tabSwitchDirection } from './workspaceModel';
 
 import {
   DEFAULT_LAYOUT,
@@ -2101,9 +2101,51 @@ describe('AppShell collaborator merge (no conflict banner)', () => {
   });
 });
 
+describe('AppShell remote document fast path', () => {
+  it('extracts the body and revision only when both are present', () => {
+    expect(
+      remoteDocFastPayload({ markdown: '正文', updated_at: '2026-01-02T00:00:00.000Z' }),
+    ).toEqual({ markdown: '正文', updatedAt: '2026-01-02T00:00:00.000Z' });
+    expect(remoteDocFastPayload({ markdown: '正文' })).toBeNull();
+    expect(remoteDocFastPayload({ markdown: '正文', updated_at: '' })).toBeNull();
+    expect(remoteDocFastPayload({ updated_at: '2026-01-02T00:00:00.000Z' })).toBeNull();
+    expect(remoteDocFastPayload({ markdown: undefined, updated_at: undefined })).toBeNull();
+  });
+
+  it('folds realtime note-text payloads without calling openNote/get_note', () => {
+    const remote = APP_SHELL_SOURCE.split('async function handleRemoteDocUpdate')[1].split(
+      '/* ---------------------------------------------------------------------- */\n  /* Whole-vault sync',
+    )[0];
+    expect(remote).toContain('const fast = remoteDocFastPayload(payload);');
+    expect(remote).toContain('notes.applyRemoteMeta?.(payload.note_id, remoteVersion);');
+    // The fast branch must not reload the note; openNote only lives in the
+    // fallback branches (missing body / cannot fold).
+    const fastBranch = remote.split('if (fast) {')[1].split('} else {')[0];
+    expect(fastBranch).not.toContain('openNote');
+    expect(fastBranch).not.toContain('markdownFromBlocks');
+    expect(remote).toContain('reloaded = await notes.openNote(payload.note_id);');
+    // Pending local edits still merge line-by-line and resend.
+    expect(remote).toContain('mergeNoteText(');
+    expect(remote).toContain('queueRealtimeNote(uid, merged)');
+    expect(remote).toContain('if (!canFold || !controller || !editorHost) return;');
+  });
+
+  it('passes the realtime body from vault:changed into the remote doc update', () => {
+    const handler = APP_SHELL_SOURCE.split('async function handleVaultChanged')[1].split(
+      "if (payload.reason === 'attachments')",
+    )[0];
+    expect(handler).toContain(
+      "...(typeof payload.markdown === 'string' ? { markdown: payload.markdown } : {})",
+    );
+    expect(handler).toContain(
+      "...(typeof payload.updated_at === 'string' ? { updated_at: payload.updated_at } : {})",
+    );
+  });
+});
+
 describe('AppShell realtime note-text send', () => {
   it('debounces sendNote from rich and source edits when whole-vault sync is ready', () => {
-    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 40');
+    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 20');
     expect(APP_SHELL_SOURCE).toContain('let noteTextTimer: ReturnType<typeof setTimeout> | undefined;');
     expect(APP_SHELL_SOURCE).toContain('function queueRealtimeNote(noteUid: string, markdown: string): void');
     expect(APP_SHELL_SOURCE).toContain('function clearNoteTextSend(): void');

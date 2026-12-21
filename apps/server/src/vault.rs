@@ -754,6 +754,7 @@ pub(crate) fn save_note_text_locked(
     user_id: &str,
     snapshot: &mut VaultSnapshot,
     changed_uid: &str,
+    reconcile_attachments: bool,
 ) -> Result<i64, String> {
     let next = snapshot.version.saturating_add(1).max(1);
     snapshot.version = next;
@@ -767,13 +768,20 @@ pub(crate) fn save_note_text_locked(
         let _guard = ProjectingGuard(PROJECTING_DOCS.with(|flag| flag.replace(true)));
         project_note_doc_locked(state, user_id, note);
     }
-    if let Err(error) = crate::attachment_gc::reconcile_after_snapshot_write(
-        state,
-        user_id,
-        snapshot,
-        crate::store::now_unix(),
-    ) {
-        tracing::warn!(error = %error, "reconciling attachment references failed");
+    // Realtime keystrokes happen dozens of times per second. An edit that does
+    // not touch `assets/` references in either the old or the new body cannot
+    // change which attachments are referenced, so the full-snapshot scan is
+    // skipped; reference changes still reconcile on every full save, attachment
+    // upload and the hourly retention sweep.
+    if reconcile_attachments {
+        if let Err(error) = crate::attachment_gc::reconcile_after_snapshot_write(
+            state,
+            user_id,
+            snapshot,
+            crate::store::now_unix(),
+        ) {
+            tracing::warn!(error = %error, "reconciling attachment references failed");
+        }
     }
     Ok(stored_version)
 }
@@ -858,7 +866,8 @@ fn apply_note_text(
     // titles may be custom) and stays untouched here.
     snapshot.notes[index].markdown = markdown.to_string();
     snapshot.notes[index].updated_at = next_stamp(&current_updated_at);
-    let version = save_note_text_locked(state, user_id, &mut snapshot, note_uid)?;
+    let touches_attachments = old_markdown.contains("assets/") || markdown.contains("assets/");
+    let version = save_note_text_locked(state, user_id, &mut snapshot, note_uid, touches_attachments)?;
     let updated_at = snapshot.notes[index].updated_at.clone();
     Ok(NoteTextOutcome::Ack {
         version,

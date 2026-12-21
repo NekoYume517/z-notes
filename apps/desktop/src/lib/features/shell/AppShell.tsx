@@ -143,6 +143,7 @@ import {
   tabSwitchDirection,
   homeToBrowseHandoff,
   readDetailPreference,
+  remoteDocFastPayload,
   writeDetailPreference,
   type DetailTab,
   type EditorHostModule,
@@ -255,7 +256,7 @@ function createWorkspace(shellId: string, publish: () => void) {
   // Realtime note-text channel: a short debounce batches keystrokes so the
   // latest body of the open note travels over the live WebSocket within a
   // frame or two (autosave + `pushLocal` stay as the accuracy fallback).
-  const NOTE_TEXT_SEND_DEBOUNCE_MS = 40;
+  const NOTE_TEXT_SEND_DEBOUNCE_MS = 20;
   let noteTextTimer: ReturnType<typeof setTimeout> | undefined;
   let noteTextQueued: { uid: string; markdown: string } | null = null;
   let closeDialog: { reason: 'conflict' | 'error'; resolve: (choice: CloseChoice) => void } | null = null;
@@ -2798,12 +2799,28 @@ function createWorkspace(shellId: string, publish: () => void) {
   async function handleRemoteDocUpdate(payload: SyncDocUpdatePayload): Promise<void> {
     if (payload.note_id === null || payload.note_id !== showedNoteId) return;
     const controllerBefore = autosave;
-    const reloaded = await notes.openNote(payload.note_id);
-    if (!reloaded) return;
-    // The user switched/closed the note while the remote body was being read.
-    if (showedNoteId !== payload.note_id || autosave !== controllerBefore) return;
-    const remoteMarkdown = markdownFromBlocks(reloaded.blocks);
-    const remoteVersion = reloaded.node.updated_at;
+    // Realtime note-text frames carry the new body and its server revision
+    // directly: fold them without a `get_note` round trip (web RPC + IndexedDB
+    // write, or desktop SQLite read + attachment materialization). Structural
+    // updates without a body keep the reload path.
+    const fast = remoteDocFastPayload(payload);
+    let reloaded: NoteDto | null = null;
+    let remoteMarkdown: string;
+    let remoteVersion: string;
+    if (fast) {
+      remoteMarkdown = fast.markdown;
+      remoteVersion = fast.updatedAt;
+      // Keep the open note's revision stamp current so the next save compares
+      // against the server revision instead of the stale pre-edit stamp.
+      notes.applyRemoteMeta?.(payload.note_id, remoteVersion);
+    } else {
+      reloaded = await notes.openNote(payload.note_id);
+      if (!reloaded) return;
+      // The user switched/closed the note while the remote body was being read.
+      if (showedNoteId !== payload.note_id || autosave !== controllerBefore) return;
+      remoteMarkdown = markdownFromBlocks(reloaded.blocks);
+      remoteVersion = reloaded.node.updated_at;
+    }
     const controller = autosave;
     const pending =
       !!controller && (isSavePending(controller.state) || controller.state.status === 'saving');
@@ -2843,7 +2860,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       } else {
         controller.adoptRemoteWhilePending(remoteMarkdown, remoteVersion);
       }
-      const uid = notes.activeNote?.node.uid ?? reloaded.node.uid;
+      const uid = notes.activeNote?.node.uid ?? reloaded?.node.uid ?? null;
       if (uid) queueRealtimeNote(uid, merged);
       return;
     }
@@ -2864,6 +2881,13 @@ function createWorkspace(shellId: string, publish: () => void) {
         autosave?.adoptRemote(remoteMarkdown, remoteVersion);
         return;
       }
+    }
+    // Cannot fold in place (source mode, huge document, no editor, or parse
+    // failure): reload the note from the backend as the slow path did.
+    if (!reloaded) {
+      reloaded = await notes.openNote(payload.note_id);
+      if (!reloaded) return;
+      if (showedNoteId !== payload.note_id || autosave !== controllerBefore) return;
     }
     await loadNoteDocument(reloaded);
   }
@@ -2927,7 +2951,12 @@ function createWorkspace(shellId: string, publish: () => void) {
         touched = map[activeUid] === shown;
       }
       if (touched) {
-        requestRemoteDocUpdate({ doc_id: docIdForNote(shown), note_id: shown });
+        requestRemoteDocUpdate({
+          doc_id: docIdForNote(shown),
+          note_id: shown,
+          ...(typeof payload.markdown === 'string' ? { markdown: payload.markdown } : {}),
+          ...(typeof payload.updated_at === 'string' ? { updated_at: payload.updated_at } : {}),
+        });
       }
       return;
     }

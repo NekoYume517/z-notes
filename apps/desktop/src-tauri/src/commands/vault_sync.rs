@@ -445,6 +445,14 @@ pub struct VaultChangedPayload {
     /// Node uids that no longer exist locally (deleted on another device).
     pub removed_uids: Vec<String>,
     pub version: i64,
+    /// Realtime `note-text` edits carry the new body and its server revision
+    /// stamp so the shell can fold the change in place without asking the
+    /// backend for the note again (`get_note` + attachment materialization).
+    /// Older listeners ignore the extra fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1658,11 +1666,27 @@ fn local_note_markdown(db_path: &str, note_uid: &str) -> Option<String> {
 /// the block's wiki links are re-indexed. Returns the local note id and the
 /// post-write whole-vault fingerprint, or `None` when the uid does not exist
 /// locally (unknown notes are ignored).
+#[cfg(test)]
 pub(crate) fn apply_note_text_local(
     db_path: &str,
     note_uid: &str,
     markdown: &str,
     updated_at: &str,
+) -> Result<Option<NoteTextLocalWrite>, AppError> {
+    apply_note_text_local_with(db_path, note_uid, markdown, updated_at, true)
+}
+
+/// Write a note's server-provided Markdown into the local vault cache,
+/// optionally skipping the whole-vault fingerprint export. The live loop can
+/// derive the post-write fingerprint from the snapshot it exported before the
+/// write (or does not need one when the local vault was not clean), so the
+/// common remote-keystroke path does not re-export every note from SQLite.
+fn apply_note_text_local_with(
+    db_path: &str,
+    note_uid: &str,
+    markdown: &str,
+    updated_at: &str,
+    compute_fingerprint: bool,
 ) -> Result<Option<NoteTextLocalWrite>, AppError> {
     let mut conn = open_conn(db_path)?;
     let Some(note_id) = local_note_id_for_uid(&conn, note_uid) else {
@@ -1691,9 +1715,13 @@ pub(crate) fn apply_note_text_local(
             let _ = znotes_core::index::backlinks::reindex_block(&conn, block.id, &block.content);
         }
     }
-    let fingerprint = export_snapshot_core(&conn, 0)
-        .map(|snapshot| snapshot_fingerprint(&snapshot))
-        .unwrap_or_default();
+    let fingerprint = if compute_fingerprint {
+        export_snapshot_core(&conn, 0)
+            .map(|snapshot| snapshot_fingerprint(&snapshot))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok(Some(NoteTextLocalWrite { note_id, fingerprint }))
 }
 
@@ -2309,6 +2337,18 @@ fn live_runtime() -> &'static Mutex<VaultLiveRuntime> {
     RUNTIME.get_or_init(|| Mutex::new(VaultLiveRuntime::default()))
 }
 
+/// Wakes the live WebSocket thread out of its idle poll as soon as an edit is
+/// queued from the UI thread (or a stop/push/attachment request arrives).
+///
+/// Without this the worker could sit in `ws_poll_text` for up to
+/// [`LIVE_POLL_IDLE_MS`] before it notices `pending_note`, adding that wait to
+/// every first keystroke after a pause. A stored permit also covers a wake
+/// signalled while the worker is busy elsewhere in the loop.
+fn live_wake() -> &'static tokio::sync::Notify {
+    static WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
 /// Mark the live channel as needing an attachment upload pass.
 fn mark_attachments_wanted(rt: &mut VaultLiveRuntime) {
     // Only a running worker can upload; a stopped/offline channel catches up
@@ -2324,6 +2364,7 @@ fn mark_attachments_wanted(rt: &mut VaultLiveRuntime) {
 pub(crate) fn notify_attachments_changed() {
     let mut rt = lock_live();
     mark_attachments_wanted(&mut rt);
+    live_wake().notify_one();
 }
 
 fn lock_live() -> MutexGuard<'static, VaultLiveRuntime> {
@@ -2426,6 +2467,11 @@ fn queue_note_edit(rt: &mut VaultLiveRuntime, note_uid: &str, markdown: &str) {
         return;
     }
     rt.pending_note = Some((note_uid.to_string(), markdown.to_string()));
+    // Wake the worker out of `ws_poll_text` right away so the frame leaves
+    // within milliseconds instead of waiting for the next idle poll timeout.
+    // `notify_one` is non-blocking and stores a permit if the worker is not
+    // waiting yet.
+    live_wake().notify_one();
 }
 
 /// Build the `note-text` frame; `base_updated_at` is omitted when the note has
@@ -2547,6 +2593,7 @@ fn stop_live_worker() {
     };
     if let Some(worker) = worker {
         worker.stop.store(true, Ordering::Relaxed);
+        live_wake().notify_one();
     }
 }
 
@@ -2566,6 +2613,7 @@ fn stop_live_worker_and_wait(timeout: Duration) -> bool {
         return true;
     };
     worker.stop.store(true, Ordering::Relaxed);
+    live_wake().notify_one();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if worker.done.load(Ordering::Relaxed) {
@@ -2723,26 +2771,45 @@ fn ws_send_json(rt: &tokio::runtime::Runtime, stream: &mut VaultSocket, value: &
 }
 
 /// Wait up to `millis` for one text frame; returns `Some(text)` on a text /
-/// binary frame, handles ping/pong internally, and `None` on timeout.
+/// binary frame, handles ping/pong internally, and `None` on timeout **or**
+/// when [`live_wake`] fires. Both `None` cases mean the same thing to the
+/// caller: run the outbound section and loop again.
 /// `Err(())` means the socket closed or failed.
-fn ws_poll_text(rt: &tokio::runtime::Runtime, stream: &mut VaultSocket, millis: u64) -> Result<Option<String>, ()> {
-    loop {
-        let next = rt.block_on(async {
-            tokio::time::timeout(Duration::from_millis(millis), stream.next()).await
-        });
-        match next {
-            Err(_) => return Ok(None),
-            Ok(Some(Ok(Message::Text(text)))) => return Ok(Some(text.to_string())),
-            Ok(Some(Ok(Message::Binary(data)))) => {
-                return Ok(Some(String::from_utf8_lossy(&data).into_owned()));
+fn ws_poll_text(
+    rt: &tokio::runtime::Runtime,
+    stream: &mut VaultSocket,
+    millis: u64,
+    wake: &tokio::sync::Notify,
+) -> Result<Option<String>, ()> {
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(millis);
+        loop {
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            tokio::select! {
+                // A local edit was queued from another thread (or the worker
+                // was asked to stop/push): hand control back so the loop sends
+                // it immediately instead of waiting out the poll timeout.
+                _ = &mut notified => return Ok(None),
+                next = tokio::time::timeout_at(deadline, stream.next()) => {
+                    match next {
+                        Err(_) => return Ok(None),
+                        Ok(Some(Ok(Message::Text(text)))) => return Ok(Some(text.to_string())),
+                        Ok(Some(Ok(Message::Binary(data)))) => {
+                            return Ok(Some(String::from_utf8_lossy(&data).into_owned()));
+                        }
+                        Ok(Some(Ok(Message::Ping(payload)))) => {
+                            let _ = stream.send(Message::Pong(payload)).await;
+                        }
+                        Ok(Some(Ok(Message::Pong(_)))) | Ok(Some(Ok(Message::Frame(_)))) => {}
+                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                            return Err(());
+                        }
+                    }
+                }
             }
-            Ok(Some(Ok(Message::Ping(payload)))) => {
-                let _ = rt.block_on(async { stream.send(Message::Pong(payload)).await });
-            }
-            Ok(Some(Ok(Message::Pong(_)))) | Ok(Some(Ok(Message::Frame(_)))) => {}
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return Err(()),
         }
-    }
+    })
 }
 
 fn ws_close(rt: &tokio::runtime::Runtime, mut stream: VaultSocket) {
@@ -2779,6 +2846,8 @@ fn apply_remote_snapshot(
             changed_note_ids,
             removed_uids,
             version,
+            markdown: None,
+            updated_at: None,
         },
     );
     // A remote snapshot may reference attachments we do not have locally yet:
@@ -2950,7 +3019,7 @@ fn live_session(
             || lock_live().pending_note.is_some();
         let poll_ms = if has_note_work { LIVE_POLL_ACTIVE_MS } else { LIVE_POLL_IDLE_MS };
         // 1. Incoming frames.
-        match ws_poll_text(rt, &mut stream, poll_ms) {
+        match ws_poll_text(rt, &mut stream, poll_ms, live_wake()) {
             Err(()) => {
                 if let Some(flight) = in_flight_note.take() {
                     restore_in_flight_note(Some(flight));
@@ -3243,10 +3312,25 @@ fn live_session(
                                         .insert(note_uid.to_string(), markdown.to_string());
                                     let local_updated_at = local_note_updated_at(db_path, note_uid)
                                         .unwrap_or_else(|| updated_at.to_string());
-                                    let before_fp = open_conn(db_path)
-                                        .and_then(|conn| export_snapshot_core(&conn, 0))
-                                        .ok()
-                                        .map(|snapshot| snapshot_fingerprint(&snapshot));
+                                    // Only a clean local vault with a recorded
+                                    // fingerprint needs the pre-write export;
+                                    // the post-write fingerprint is derived from
+                                    // that same snapshot, so a remote keystroke
+                                    // needs at most one full-vault export (and
+                                    // none while a local merge is in flight).
+                                    let record_before = read_record(db_path);
+                                    let before_snapshot = if has_pending
+                                        || record_before.fingerprint.is_none()
+                                    {
+                                        None
+                                    } else {
+                                        open_conn(db_path)
+                                            .and_then(|conn| export_snapshot_core(&conn, 0))
+                                            .ok()
+                                    };
+                                    let before_fp = before_snapshot.as_ref().map(snapshot_fingerprint);
+                                    let local_was_clean =
+                                        before_fp.is_some() && record_before.fingerprint == before_fp;
                                     let (final_markdown, resend) = if has_pending
                                         && local_markdown != markdown
                                     {
@@ -3268,6 +3352,25 @@ fn live_session(
                                         // the server body): the server wins.
                                         (markdown.to_string(), None)
                                     };
+                                    // Writing one note's paragraph body only
+                                    // changes that note's markdown/updated_at,
+                                    // so the post-write fingerprint equals the
+                                    // pre-write snapshot with that one note
+                                    // patched (no second full export needed).
+                                    let after_fp = if local_was_clean {
+                                        before_snapshot.as_ref().map(|snapshot| {
+                                            let mut patched = snapshot.clone();
+                                            if let Some(note) =
+                                                patched.notes.iter_mut().find(|note| note.uid == note_uid)
+                                            {
+                                                note.markdown = final_markdown.clone();
+                                                note.updated_at = updated_at.to_string();
+                                            }
+                                            snapshot_fingerprint(&patched)
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     // The in-flight frame (if it was for this
                                     // note) is superseded by the merged resend
                                     // or by the adopted server body.
@@ -3276,11 +3379,12 @@ fn live_session(
                                         in_flight_base = None;
                                         in_flight_sent_at = None;
                                     }
-                                    match apply_note_text_local(
+                                    match apply_note_text_local_with(
                                         db_path,
                                         note_uid,
                                         &final_markdown,
                                         updated_at,
+                                        false,
                                     ) {
                                         Ok(Some(written)) => {
                                             emit_vault_changed(
@@ -3291,6 +3395,8 @@ fn live_session(
                                                     changed_note_ids: vec![written.note_id as i32],
                                                     removed_uids: Vec::new(),
                                                     version,
+                                                    markdown: Some(final_markdown.clone()),
+                                                    updated_at: Some(updated_at.to_string()),
                                                 },
                                             );
                                             {
@@ -3308,25 +3414,28 @@ fn live_session(
                                                 advance_live_record_version(db_path, &identity, version);
                                             } else {
                                                 record_live_version(version);
-                                                let record = read_record(db_path);
-                                                if before_fp.is_some()
-                                                    && record.fingerprint == before_fp
-                                                {
+                                                if local_was_clean {
                                                     // Local was clean before:
                                                     // move the record to the
                                                     // new post-write fingerprint
                                                     // so the 2s fingerprint poll
                                                     // does not push it back.
+                                                    let new_fp = after_fp.unwrap_or_else(|| {
+                                                        open_conn(db_path)
+                                                            .and_then(|conn| export_snapshot_core(&conn, 0))
+                                                            .map(|snapshot| snapshot_fingerprint(&snapshot))
+                                                            .unwrap_or_default()
+                                                    });
                                                     save_record_after_sync(
                                                         db_path,
                                                         &identity,
                                                         email.clone(),
                                                         &user_id,
                                                         version,
-                                                        &written.fingerprint,
+                                                        &new_fp,
                                                         "remote",
                                                     );
-                                                    known_fp = Some(written.fingerprint);
+                                                    known_fp = Some(new_fp);
                                                 } else {
                                                     advance_live_record_version(db_path, &identity, version);
                                                 }
@@ -3390,11 +3499,12 @@ fn live_session(
                                         &local_updated_at,
                                         updated_at,
                                     );
-                                    match apply_note_text_local(
+                                    match apply_note_text_local_with(
                                         db_path,
                                         note_uid,
                                         &merged,
                                         updated_at,
+                                        false,
                                     ) {
                                         Ok(Some(written)) => {
                                             emit_vault_changed(
@@ -3405,6 +3515,8 @@ fn live_session(
                                                     changed_note_ids: vec![written.note_id as i32],
                                                     removed_uids: Vec::new(),
                                                     version,
+                                                    markdown: Some(merged.clone()),
+                                                    updated_at: Some(updated_at.to_string()),
                                                 },
                                             );
                                             {
@@ -3595,6 +3707,8 @@ fn live_session(
                             changed_note_ids: report.downloaded_note_ids,
                             removed_uids: Vec::new(),
                             version,
+                            markdown: None,
+                            updated_at: None,
                         },
                     );
                 }
@@ -4028,6 +4142,8 @@ pub async fn vault_sync_pull(
                 changed_note_ids,
                 removed_uids,
                 version,
+                markdown: None,
+                updated_at: None,
             },
         );
         Ok(VaultSyncResultDto {
@@ -4169,6 +4285,8 @@ pub async fn vault_sync_merge_apply(
                 changed_note_ids,
                 removed_uids,
                 version,
+                markdown: None,
+                updated_at: None,
             },
         );
         Ok(VaultSyncResultDto {
@@ -4275,6 +4393,8 @@ pub async fn vault_sync_merge_keep(
                 changed_note_ids,
                 removed_uids,
                 version,
+                markdown: None,
+                updated_at: None,
             },
         );
         Ok(VaultSyncResultDto {
@@ -4476,6 +4596,7 @@ pub fn vault_sync_push_local(app: AppHandle) -> Result<VaultLiveStatusDto, AppEr
         let mut rt = lock_live();
         if rt.worker.is_some() {
             rt.push_wanted = true;
+            live_wake().notify_one();
         }
         live_status_of(&rt)
     };
@@ -5541,6 +5662,53 @@ mod tests {
     }
 
     #[test]
+    fn patched_snapshot_fingerprint_matches_post_write_export() {
+        let vault = TempVault::new("note-text-patched-fp");
+        let db = vault.db_text();
+        let conn = vault.conn();
+        let folder = znotes_core::default_folder::find_default_folder(&conn)
+            .expect("default lookup")
+            .expect("default folder");
+        let created = znotes_core::note::create_note(&conn, Some(folder.id), "原标题", Some("旧正文"))
+            .expect("create note");
+        let note_uid = created.node.uid.clone();
+        let before = export_snapshot_core(&conn, 0).expect("export before");
+        drop(conn);
+        let new_markdown = "新正文\n\n第二段";
+        let new_stamp = "2026-03-04T05:06:07.000Z";
+
+        // Skipping the fingerprint export leaves it empty.
+        let written = apply_note_text_local_with(&db, &note_uid, new_markdown, new_stamp, false)
+            .expect("apply local")
+            .expect("note exists");
+        assert!(written.fingerprint.is_empty());
+
+        // Patching the pre-write snapshot with the new body/stamp matches a
+        // real post-write export byte for byte (what the live loop relies on
+        // to avoid a second full-vault export per remote keystroke).
+        let mut patched = before.clone();
+        let note = patched
+            .notes
+            .iter_mut()
+            .find(|note| note.uid == note_uid)
+            .expect("note in snapshot");
+        note.markdown = new_markdown.to_string();
+        note.updated_at = new_stamp.to_string();
+        let after = export_snapshot_core(&vault.conn(), 0).expect("export after");
+        assert_ne!(snapshot_fingerprint(&before), snapshot_fingerprint(&after));
+        assert_eq!(snapshot_fingerprint(&patched), snapshot_fingerprint(&after));
+
+        // The default entry point still computes the fingerprint.
+        let written_full = apply_note_text_local(&db, &note_uid, "另一版", new_stamp)
+            .expect("apply local")
+            .expect("note exists");
+        assert_eq!(
+            written_full.fingerprint,
+            snapshot_fingerprint(&export_snapshot_core(&vault.conn(), 0).expect("export final")),
+        );
+    }
+
+    #[test]
     fn content_fingerprint_ignores_note_updated_at_but_full_fingerprint_does_not() {
         let vault = TempVault::new("content-fp");
         let conn = vault.conn();
@@ -5601,6 +5769,80 @@ mod tests {
         assert_eq!(runtime.pending_note, Some(("note-a".to_string(), "body 2".to_string())));
         queue_note_edit(&mut runtime, "note-b", "other");
         assert_eq!(runtime.pending_note, Some(("note-b".to_string(), "other".to_string())));
+    }
+
+    #[test]
+    fn queue_note_edit_wakes_the_live_poll_immediately() {
+        // The worker blocks in `ws_poll_text` waiting for socket frames up to
+        // `LIVE_POLL_IDLE_MS`; queueing an edit from the UI thread must wake it
+        // right away so the frame leaves without waiting for that timeout.
+        let mut runtime = VaultLiveRuntime::default();
+        runtime.worker = Some(LiveWorker {
+            stop: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+        });
+        runtime.connected = true;
+        runtime.phase = "connected".to_string();
+        let waiter = std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), live_wake().notified()).await
+            })
+            .is_ok()
+        });
+        // Give the waiter a moment to park on `notified()` before waking it.
+        std::thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        queue_note_edit(&mut runtime, "note-wake", "body");
+        assert!(waiter.join().expect("waiter thread"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            runtime.pending_note,
+            Some(("note-wake".to_string(), "body".to_string())),
+        );
+        // An offline worker neither queues nor wakes.
+        let mut offline = VaultLiveRuntime::default();
+        offline.worker = Some(LiveWorker {
+            stop: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+        });
+        queue_note_edit(&mut offline, "note-wake", "body");
+        assert!(offline.pending_note.is_none());
+    }
+
+    #[test]
+    fn vault_changed_payload_carries_optional_note_text_fields() {
+        let payload = VaultChangedPayload {
+            reason: "note-text".to_string(),
+            note_uids: vec!["n-1".to_string()],
+            changed_note_ids: vec![7],
+            removed_uids: Vec::new(),
+            version: 3,
+            markdown: Some("新的正文".to_string()),
+            updated_at: Some("2026-03-04T05:06:07.000Z".to_string()),
+        };
+        let value = serde_json::to_value(&payload).expect("serialize");
+        assert_eq!(value["markdown"], "新的正文");
+        assert_eq!(value["updated_at"], "2026-03-04T05:06:07.000Z");
+
+        // Legacy payloads without the fields still deserialize (defaults None)
+        // and do not serialize empty optional keys.
+        let legacy: VaultChangedPayload = serde_json::from_value(serde_json::json!({
+            "reason": "remote",
+            "note_uids": ["n-1"],
+            "changed_note_ids": [7],
+            "removed_uids": [],
+            "version": 4,
+        }))
+        .expect("legacy payload");
+        assert_eq!(legacy.markdown, None);
+        assert_eq!(legacy.updated_at, None);
+        let encoded = serde_json::to_value(&legacy).expect("serialize legacy");
+        assert!(encoded.get("markdown").is_none());
+        assert!(encoded.get("updated_at").is_none());
     }
 
     #[test]

@@ -541,11 +541,94 @@ describe('vault socket: realtime note-text protocol', () => {
     await tick();
     await tick();
     expect(vaultChanges).toEqual([
-      { reason: 'note-text', note_uids: ['n-1'], changed_note_ids: [11], removed_uids: [], version: 5 },
+      {
+        reason: 'note-text',
+        note_uids: ['n-1'],
+        changed_note_ids: [11],
+        removed_uids: [],
+        version: 5,
+        markdown: '远端实时改过的正文',
+        updated_at: nextStamped,
+      },
     ]);
-    expect(docUpdates).toEqual([{ doc_id: 'note-11', note_id: 11 }]);
+    expect(docUpdates).toEqual([
+      { doc_id: 'note-11', note_id: 11, markdown: '远端实时改过的正文', updated_at: nextStamped },
+    ]);
     const live = await invoke<any>('vault_sync_live_status');
     expect(live.last_version).toBe(5);
+    await invoke('vault_sync_stop');
+    for (const stop of stops) stop();
+  });
+
+  it('reuses the cached uid mapping and carries the body on every note-text event', async () => {
+    const harness = setup();
+    const vaultChanges: any[] = [];
+    const docUpdates: any[] = [];
+    const stops: UnlistenFn[] = [
+      await listen('vault:changed', (event) => vaultChanges.push(event.payload)),
+      await listen('sync:doc-update', (event) => docUpdates.push(event.payload)),
+    ];
+    const socket = await connectWithBaseline(harness);
+    const treeCallsBefore = harness.requests.filter((request) =>
+      request.url.endsWith('/api/web/rpc/list_tree'),
+    ).length;
+
+    socket.emitText({
+      type: 'note-text',
+      note_uid: 'n-1',
+      markdown: '第一版正文',
+      updated_at: '2026-01-05T00:00:00.000Z',
+      version: 6,
+    });
+    for (let i = 0; i < 3; i += 1) await tick();
+    socket.emitText({
+      type: 'note-text',
+      note_uid: 'n-1',
+      markdown: '第二版正文',
+      updated_at: '2026-01-05T00:00:01.000Z',
+      version: 7,
+    });
+    for (let i = 0; i < 3; i += 1) await tick();
+
+    // The uid is mapped once and cached: at most one list_tree lookup total.
+    const treeCallsAfter = harness.requests.filter((request) =>
+      request.url.endsWith('/api/web/rpc/list_tree'),
+    ).length;
+    expect(treeCallsAfter - treeCallsBefore).toBeLessThanOrEqual(1);
+    expect(vaultChanges).toEqual([
+      {
+        reason: 'note-text',
+        note_uids: ['n-1'],
+        changed_note_ids: [11],
+        removed_uids: [],
+        version: 6,
+        markdown: '第一版正文',
+        updated_at: '2026-01-05T00:00:00.000Z',
+      },
+      {
+        reason: 'note-text',
+        note_uids: ['n-1'],
+        changed_note_ids: [11],
+        removed_uids: [],
+        version: 7,
+        markdown: '第二版正文',
+        updated_at: '2026-01-05T00:00:01.000Z',
+      },
+    ]);
+    expect(docUpdates).toEqual([
+      {
+        doc_id: 'note-11',
+        note_id: 11,
+        markdown: '第一版正文',
+        updated_at: '2026-01-05T00:00:00.000Z',
+      },
+      {
+        doc_id: 'note-11',
+        note_id: 11,
+        markdown: '第二版正文',
+        updated_at: '2026-01-05T00:00:01.000Z',
+      },
+    ]);
     await invoke('vault_sync_stop');
     for (const stop of stops) stop();
   });
@@ -587,6 +670,10 @@ describe('vault socket: realtime note-text protocol', () => {
       changed_note_ids: [11],
       version: 6,
     });
+    // The announced body is the merge result (what the local snapshot holds),
+    // with the remote revision stamp.
+    expect(merged.markdown).toBe('A\nb\nLOCAL\n');
+    expect(merged.updated_at).toBe(remoteAt);
     await invoke('vault_sync_stop');
     stop();
   });

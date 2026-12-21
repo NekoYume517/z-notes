@@ -32,6 +32,12 @@ export interface VaultChangedPayload {
   /** Node uids that no longer exist locally. */
   removed_uids: string[];
   version: number;
+  /**
+   * Realtime `note-text` updates carry the new body and its revision stamp so
+   * the shell can fold the open note without a `get_note` round trip.
+   */
+  markdown?: string;
+  updated_at?: string;
 }
 
 /** Backend error text: `message` plus the optional `detail` when useful. */

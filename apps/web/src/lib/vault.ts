@@ -224,8 +224,13 @@ export function createVaultSync(host: VaultHost): VaultSync {
     version: number,
     reason: string,
   ): Promise<void> {
-    const ids = await resolveIds([uid]);
-    const id = ids[uid];
+    // Already-mapped uids emit immediately (no RPC/microtask round trip on the
+    // per-keystroke realtime path); only a first-seen uid asks `list_tree`.
+    let id = uidToId.get(uid);
+    if (id === undefined) {
+      const ids = await resolveIds([uid]);
+      id = ids[uid];
+    }
     if (host.persistNote) {
       try {
         host.persistNote(uid, id ?? null, markdown, updatedAt);
@@ -235,16 +240,25 @@ export function createVaultSync(host: VaultHost): VaultSync {
     }
     if (typeof version === 'number' && Number.isFinite(version)) lastVersion = version;
     lastSyncedAt = Math.floor(now() / 1000);
+    // The body and revision ride along so the shell can fold the change into
+    // the open editor without a `get_note` RPC + IndexedDB write per frame.
     const payload: VaultChangedPayload = {
       reason,
       note_uids: [uid],
       changed_note_ids: id !== undefined ? [id] : [],
       removed_uids: [],
       version: lastVersion ?? 0,
+      markdown,
+      updated_at: updatedAt,
     };
     await sendEvent('vault:changed', payload);
     if (id !== undefined) {
-      await sendEvent('sync:doc-update', { doc_id: 'note-' + id, note_id: id });
+      await sendEvent('sync:doc-update', {
+        doc_id: 'note-' + id,
+        note_id: id,
+        markdown,
+        updated_at: updatedAt,
+      });
     }
   }
 
@@ -335,13 +349,22 @@ export function createVaultSync(host: VaultHost): VaultSync {
     lastSyncedAt = Math.floor(now() / 1000);
     if (host.persistNote) {
       const persist = host.persistNote;
-      void resolveIds([uid]).then((ids) => {
+      const knownId = uidToId.get(uid);
+      if (knownId !== undefined) {
         try {
-          persist(uid, ids[uid] ?? null, markdown, updatedAt);
+          persist(uid, knownId, markdown, updatedAt);
         } catch {
           // Best effort.
         }
-      });
+      } else {
+        void resolveIds([uid]).then((ids) => {
+          try {
+            persist(uid, ids[uid] ?? null, markdown, updatedAt);
+          } catch {
+            // Best effort.
+          }
+        });
+      }
     }
     if (phase !== 'connected') setPhase('connected', true);
   }

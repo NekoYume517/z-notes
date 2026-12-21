@@ -315,6 +315,25 @@ export class NotesStore extends ExternalStore {
     }
   }
 
+  /**
+   * Update the open note's revision stamp after a realtime remote edit without
+   * refetching the note from the backend (and without touching the tree/list
+   * so a peer's keystroke does not re-render the explorer).
+   */
+  applyRemoteMeta(id: number, updatedAt: string): void {
+    if (!updatedAt) return;
+    if (
+      this.activeNote &&
+      this.activeNote.node.id === id &&
+      this.activeNote.node.updated_at !== updatedAt
+    ) {
+      this.activeNote = {
+        ...this.activeNote,
+        node: { ...this.activeNote.node, updated_at: updatedAt },
+      };
+    }
+  }
+
   /** Create a node (folder or page) and select it. */
   async createNode(
     parentId: number | null,

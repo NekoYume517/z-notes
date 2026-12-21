@@ -739,7 +739,9 @@ async function getNote(args: Record<string, unknown>): Promise<unknown> {
   try {
     const dto = (await callCommand(sessionHost(), 'get_note', args)) as any;
     const note = cacheNoteFromDto(dto);
-    await rememberNote(note);
+    // Keep the offline cache warm without delaying the caller: the body is
+    // already in hand and an IndexedDB write must not stall the editor.
+    void rememberNote(note);
     ensureSocket(note.id);
     return dto;
   } catch (error) {

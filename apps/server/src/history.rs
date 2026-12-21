@@ -538,7 +538,9 @@ pub async fn rollback_note(
         )
     };
 
-    let version_no = match save_note_text_locked(&state, user_id, &mut snapshot, &note_uid) {
+    // Rollback can add or remove `assets/` references, so reconcile like a
+    // full snapshot write (it is rare).
+    let version_no = match save_note_text_locked(&state, user_id, &mut snapshot, &note_uid, true) {
         Ok(version_no) => version_no,
         Err(error) => return ApiError::internal(error).into_response(),
     };

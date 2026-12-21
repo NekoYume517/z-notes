@@ -360,6 +360,30 @@ describe('NotesStore mutations', () => {
     expect(store.revision).toBe(before);
   });
 
+  it('applyRemoteMeta updates the open note stamp without refetching', async () => {
+    const { api, calls } = makeApi();
+    const store = new NotesStore(api);
+    await store.setDbPath('db');
+    await store.openNote(2);
+    calls.length = 0;
+    const before = store.revision;
+    const opened = store.activeNote;
+
+    store.applyRemoteMeta(2, '2026-05-06T07:08:09.000Z');
+
+    expect(calls).toEqual([]);
+    expect(store.activeNote?.node.id).toBe(2);
+    expect(store.activeNote?.node.updated_at).toBe('2026-05-06T07:08:09.000Z');
+    expect(store.activeNote).not.toBe(opened);
+    expect(store.revision).toBe(before);
+    // Another note's stamp is untouched.
+    store.applyRemoteMeta(3, '2030-01-01T00:00:00.000Z');
+    expect(store.activeNote?.node.updated_at).toBe('2026-05-06T07:08:09.000Z');
+    // Empty stamps are ignored.
+    store.applyRemoteMeta(2, '');
+    expect(store.activeNote?.node.updated_at).toBe('2026-05-06T07:08:09.000Z');
+  });
+
   it('clears selection when the selected note is deleted', async () => {
     const { api } = makeApi();
     const store = new NotesStore(api);

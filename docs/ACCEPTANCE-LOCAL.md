@@ -1062,3 +1062,13 @@ E2E completed
 4. 检查本地笔记库目录：`.znotes/cache/attachments/<笔记数字 id>/assets/` 下出现与服务端存储名完全一致的图片文件（如 `图片-<hash8>.png`）；关闭再打开该笔记或重启桌面端后图片仍正常显示。
 5. 离线 / 未登录验证：断开网络（或退出登录）后打开一篇引用了远程附件的笔记，图片保持错误卡片且不崩溃、不修改正文；恢复网络/登录并完成同步后，图片自动恢复显示。
 6. 自动化：`cargo test -p znotes-core --test attachments`（36 通过 / 1 忽略）、`cargo test -p znotes-desktop --lib commands::attachment_sync`（13 通过）、`cargo check -p znotes-desktop`；`cd apps/desktop && npx vitest run` 全量 287 文件 / 3744 用例通过、`npx tsc --noEmit`。
+
+## 实时正文同步延迟（2026-12-21）
+
+仅使用隔离测试服务器与隔离测试笔记库；桌面端与浏览器端登录同一账号，同时打开同一篇笔记（建议公网/跨网络环境）。
+
+1. 在桌面端段末连续输入一句话（每字间隔约 25–40ms），观察浏览器端：最新文字应在约 100–200ms 内出现（与在线光标同一量级），不再明显落后一整句；两端最终正文一致、无冲突横幅。
+2. 反向操作：在浏览器端连续输入一句话，桌面端同样在约 100–200ms 内出现最新文字，编辑器不闪烁、光标/选区保持正常。
+3. 两端几乎同时修改不同段落：合并后两端正文都包含两处修改、无冲突横幅，随后自动保存为「已保存」。
+4. 打开带附件（`assets/`）的笔记并删除/重新插入图片引用：全量保存或等待自动同步后附件引用状态仍正常（未被误删）；普通文字输入不受影响。
+5. 自动化：`cargo test -p znotes-desktop --lib`（208 通过 / 2 忽略）、`cargo test -p znotes-server`（全部通过）；`cd apps/desktop && npx vitest run`（287 文件 / 3748 用例，既有设置页并发偶发用例单跑通过）与 `npx tsc --noEmit`；`cd apps/web && npx vitest run`（23 文件 / 172 用例）与 `npx tsc --noEmit`（仅既有 `authorize.test.ts` 类型错误）。

@@ -100,4 +100,32 @@ export const EMPTY_COUNT: WordCount = {
 export interface SyncDocUpdatePayload {
   doc_id: string;
   note_id: number | null;
+  /**
+   * Realtime `note-text` updates carry the new body and its server revision
+   * stamp so the shell can fold the change in place without fetching the note
+   * again. Older/structural updates omit both and take the reload path.
+   */
+  markdown?: string;
+  updated_at?: string;
+}
+
+/** Body + revision extracted from a fast remote update payload. */
+export interface RemoteDocFastPayload {
+  markdown: string;
+  updatedAt: string;
+}
+
+/**
+ * Read the optional fast-path body carried by a realtime `note-text` update.
+ *
+ * Returns null when either the body or the non-empty revision stamp is missing
+ * (structural updates, older senders), so the caller reloads the note from the
+ * backend instead.
+ */
+export function remoteDocFastPayload(
+  payload: Pick<SyncDocUpdatePayload, 'markdown' | 'updated_at'>,
+): RemoteDocFastPayload | null {
+  if (typeof payload.markdown !== 'string') return null;
+  if (typeof payload.updated_at !== 'string' || payload.updated_at === '') return null;
+  return { markdown: payload.markdown, updatedAt: payload.updated_at };
 }

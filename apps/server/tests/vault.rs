@@ -1623,6 +1623,132 @@ async fn vault_socket_note_text_saves_acks_fans_out_and_projects_to_share_socket
     assert!(missing["message"].as_str().is_some());
 }
 
+/// Realtime `note-text` skips the full-snapshot attachment scan for edits that
+/// never mention `assets/`, but still reconciles reference state when a body
+/// gains or loses an `assets/<name>` reference.
+#[tokio::test]
+async fn vault_socket_note_text_reconciles_attachment_references_when_assets_change() {
+    let (app, state) = build();
+    let account = register_and_login(&app).await;
+
+    // Upload one attachment row for this account.
+    let upload = Request::builder()
+        .method("PUT")
+        .uri("/api/vault/attachments/pic-note-text.png?note_uid=n-ref")
+        .header("x-forwarded-for", next_ip())
+        .header(header::AUTHORIZATION, format!("Bearer {}", account.access))
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(b"\x89PNG\r\n\x1a\nattachment-bytes".to_vec()))
+        .unwrap();
+    let (status, body) = send(&app, upload).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let note_uid = "n-ref";
+    let base = "2026-01-01T00:00:00.000Z";
+    let (status, put) = json_request(
+        &app,
+        "PUT",
+        "/api/vault/snapshot",
+        json!({
+            "version": 0,
+            "folders": [{ "uid": "f-default", "parent_uid": null, "title": "默认", "sort": 0, "created_at": base }],
+            "notes": [{ "uid": note_uid, "parent_uid": "f-default", "title": "带图", "note_type": "text",
+                        "sort": 0, "created_at": base, "updated_at": base,
+                        "markdown": "![pic](assets/pic-note-text.png)" }]
+        }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+    let refs = state
+        .store
+        .list_vault_attachment_refs_for_user(&account.user_id)
+        .unwrap();
+    assert_eq!(refs.len(), 1);
+    assert!(refs[0].referenced, "full snapshot save marks the reference");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+    let mut socket = connect_vault_socket(addr, &account.access).await;
+    let first = next_json(&mut socket).await;
+    assert_eq!(first["type"], "snapshot");
+    let mut base_updated_at = base.to_string();
+
+    // Remove the attachment reference through `note-text`: the edit mentions
+    // `assets/` in its old body, so the reconcile pass still runs and the row
+    // becomes unreferenced (the 30-day clock starts).
+    socket
+        .send(ClientMessage::Text(
+            json!({
+                "type": "note-text",
+                "note_uid": note_uid,
+                "markdown": "图片被删除了",
+                "base_updated_at": base_updated_at,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack = next_json(&mut socket).await;
+    assert_eq!(ack["type"], "note-ack", "{ack}");
+    base_updated_at = ack["updated_at"].as_str().unwrap().to_string();
+    let refs = state
+        .store
+        .list_vault_attachment_refs_for_user(&account.user_id)
+        .unwrap();
+    assert!(!refs[0].referenced, "removing the assets/ reference starts the grace window");
+
+    // A plain edit (no `assets/` on either side) leaves the state untouched.
+    socket
+        .send(ClientMessage::Text(
+            json!({
+                "type": "note-text",
+                "note_uid": note_uid,
+                "markdown": "普通正文",
+                "base_updated_at": base_updated_at,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack = next_json(&mut socket).await;
+    assert_eq!(ack["type"], "note-ack", "{ack}");
+    base_updated_at = ack["updated_at"].as_str().unwrap().to_string();
+    let refs = state
+        .store
+        .list_vault_attachment_refs_for_user(&account.user_id)
+        .unwrap();
+    assert!(!refs[0].referenced);
+
+    // Re-adding the reference through `note-text` marks it referenced again.
+    socket
+        .send(ClientMessage::Text(
+            json!({
+                "type": "note-text",
+                "note_uid": note_uid,
+                "markdown": "![pic](assets/pic-note-text.png)",
+                "base_updated_at": base_updated_at,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack = next_json(&mut socket).await;
+    assert_eq!(ack["type"], "note-ack", "{ack}");
+    let refs = state
+        .store
+        .list_vault_attachment_refs_for_user(&account.user_id)
+        .unwrap();
+    assert!(refs[0].referenced, "re-adding the assets/ reference cancels deletion");
+}
+
 #[tokio::test]
 async fn vault_socket_note_text_requires_a_valid_token() {
     let (app, _state) = build();

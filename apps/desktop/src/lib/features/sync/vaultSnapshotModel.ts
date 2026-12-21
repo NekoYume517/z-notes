@@ -57,6 +57,9 @@ export interface VaultChangedPayload {
   changed_note_ids: number[];
   removed_uids: string[];
   version: number;
+  /** Realtime `note-text` body (optional fast path for the open editor). */
+  markdown?: string;
+  updated_at?: string;
 }
 
 export const DEFAULT_FOLDER_TITLE = '默认';
