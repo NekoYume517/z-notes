@@ -183,17 +183,78 @@ export async function loginWithPassword(
   return session;
 }
 
+export type RegistrationMode = 'open' | 'invite' | 'email_code';
+
+const REGISTRATION_MODES: readonly string[] = ['open', 'invite', 'email_code'];
+
+/**
+ * Ask the server which registration mode is active so the form can show the
+ * matching fields. Any failure falls back to `open` (the login page must keep
+ * working even if this probe fails).
+ */
+export async function fetchRegistrationMode(
+  serverUrl: string = originOf(),
+  fetchImpl?: FetchLike,
+): Promise<RegistrationMode> {
+  try {
+    const doFetch = fetchImpl ?? (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
+    if (!doFetch) return 'open';
+    const response = await doFetch(`${serverUrl}/api/setup/status`, { method: 'GET' });
+    if (!response.ok) return 'open';
+    const body = await readJson(response);
+    const mode =
+      body && typeof body === 'object'
+        ? (body as Record<string, unknown>).registration_mode
+        : undefined;
+    return typeof mode === 'string' && REGISTRATION_MODES.includes(mode)
+      ? (mode as RegistrationMode)
+      : 'open';
+  } catch {
+    return 'open';
+  }
+}
+
+export interface RegisterOptions {
+  fetchImpl?: FetchLike;
+  serverUrl?: string;
+  inviteCode?: string;
+  emailCode?: string;
+}
+
 export async function registerAccount(
   email: string,
   password: string,
+  options: RegisterOptions = {},
+): Promise<void> {
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const serverUrl = options.serverUrl ?? originOf();
+  const payload: Record<string, string> = { email, password };
+  const inviteCode = options.inviteCode?.trim();
+  if (inviteCode) payload.invite_code = inviteCode;
+  const emailCode = options.emailCode?.trim();
+  if (emailCode) payload.email_code = emailCode;
+  const response = await fetchImpl(`${serverUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const error = errorFrom(response, await readJson(response));
+    throw Object.assign(new Error(error.message), error);
+  }
+}
+
+/** Request a 6-digit registration verification code by email. */
+export async function requestEmailCode(
+  email: string,
   options: { fetchImpl?: FetchLike; serverUrl?: string } = {},
 ): Promise<void> {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const serverUrl = options.serverUrl ?? originOf();
-  const response = await fetchImpl(`${serverUrl}/api/auth/register`, {
+  const response = await fetchImpl(`${serverUrl}/api/auth/email-code`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ email }),
   });
   if (!response.ok) {
     const error = errorFrom(response, await readJson(response));

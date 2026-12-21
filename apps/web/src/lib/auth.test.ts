@@ -3,9 +3,12 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   SESSION_REFRESH_AGE_MS,
   clearSession,
+  fetchRegistrationMode,
   loadSession,
   refreshSession,
   refreshSessionSingleFlight,
+  registerAccount,
+  requestEmailCode,
   saveSession,
   sessionNeedsRefresh,
   type FetchLike,
@@ -174,5 +177,85 @@ describe('single-flight refresh', () => {
     const next = await refreshSessionSingleFlight(original, flaky);
     expect(next.access).toBe('za1.new');
     expect(calls).toBe(2);
+  });
+});
+
+describe('registration mode and registration payloads', () => {
+  it('reads registration_mode from /api/setup/status and falls back to open', async () => {
+    const seen: string[] = [];
+    const status = (body: unknown, ok = true): FetchLike => async input => {
+      seen.push(input);
+      return jsonResponse(body, ok ? 200 : 500);
+    };
+    await expect(
+      fetchRegistrationMode('http://127.0.0.1:8787', status({ registration_mode: 'invite' })),
+    ).resolves.toBe('invite');
+    await expect(
+      fetchRegistrationMode('http://127.0.0.1:8787', status({ registration_mode: 'email_code' })),
+    ).resolves.toBe('email_code');
+    await expect(
+      fetchRegistrationMode('http://127.0.0.1:8787', status({ registration_mode: 'weird' })),
+    ).resolves.toBe('open');
+    await expect(
+      fetchRegistrationMode('http://127.0.0.1:8787', status({ error: 'x' }, false)),
+    ).resolves.toBe('open');
+    const offline: FetchLike = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    await expect(fetchRegistrationMode('http://127.0.0.1:8787', offline)).resolves.toBe('open');
+    expect(seen[0]).toBe('http://127.0.0.1:8787/api/setup/status');
+  });
+
+  it('sends invite_code / email_code only when provided', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl: FetchLike = async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return jsonResponse({ status: 'ok' });
+    };
+    await registerAccount('a@example.com', 'password123', {
+      serverUrl: 'http://127.0.0.1:8787',
+      fetchImpl,
+    });
+    await registerAccount('a@example.com', 'password123', {
+      serverUrl: 'http://127.0.0.1:8787',
+      fetchImpl,
+      inviteCode: '  INVITE-1 ',
+    });
+    await registerAccount('a@example.com', 'password123', {
+      serverUrl: 'http://127.0.0.1:8787',
+      fetchImpl,
+      emailCode: ' 123456 ',
+    });
+    expect(bodies[0]).toEqual({ email: 'a@example.com', password: 'password123' });
+    expect(bodies[1]).toEqual({
+      email: 'a@example.com',
+      password: 'password123',
+      invite_code: 'INVITE-1',
+    });
+    expect(bodies[2]).toEqual({
+      email: 'a@example.com',
+      password: 'password123',
+      email_code: '123456',
+    });
+  });
+
+  it('surfaces server errors when requesting an email verification code', async () => {
+    const urls: string[] = [];
+    await requestEmailCode('a@example.com', {
+      serverUrl: 'http://127.0.0.1:8787',
+      fetchImpl: async (input, init) => {
+        urls.push(input);
+        expect(JSON.parse(String(init?.body))).toEqual({ email: 'a@example.com' });
+        return jsonResponse({ status: 'ok' });
+      },
+    });
+    expect(urls).toEqual(['http://127.0.0.1:8787/api/auth/email-code']);
+    await expect(
+      requestEmailCode('a@example.com', {
+        serverUrl: 'http://127.0.0.1:8787',
+        fetchImpl: async () =>
+          jsonResponse({ error: 'smtp_not_configured', message: '未配置 SMTP' }, 400),
+      }),
+    ).rejects.toMatchObject({ code: 'smtp_not_configured', message: '未配置 SMTP' });
   });
 });
