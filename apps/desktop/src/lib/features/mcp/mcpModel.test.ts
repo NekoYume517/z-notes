@@ -3,11 +3,10 @@ import {
   MCP_DEFAULT_PORT,
   MCP_PORT_MAX,
   MCP_PORT_MIN,
-  buildSseClientConfig,
+  buildStreamableHttpClientConfig,
   copySnippetText,
   maskToken,
   mcpEndpointUrl,
-  mcpSseUrl,
   mcpStatusLabel,
   validatePortInput,
 } from './mcpModel';
@@ -44,21 +43,21 @@ describe('MCP model helpers', () => {
     expect(maskToken('znmcp_0123456789abcdef')).not.toContain('0123456789');
   });
 
-  it('builds loopback endpoint URLs', () => {
+  it('builds the loopback Streamable HTTP endpoint URL', () => {
     expect(mcpEndpointUrl(3927)).toBe('http://127.0.0.1:3927/mcp');
-    expect(mcpSseUrl(3927)).toBe('http://127.0.0.1:3927/sse');
+    expect(mcpEndpointUrl(4000)).toBe('http://127.0.0.1:4000/mcp');
   });
 
-  it('builds the exact SSE mcpServers JSON configuration', () => {
-    const url = mcpSseUrl(3927);
-    const text = buildSseClientConfig(url, 'znmcp_secret');
+  it('builds the exact Streamable HTTP mcpServers JSON configuration', () => {
+    const url = mcpEndpointUrl(3927);
+    const text = buildStreamableHttpClientConfig(url, 'znmcp_secret');
     expect(text).toBe(
       [
         '{',
         '  "mcpServers": {',
         '    "znotes": {',
-        '      "type": "sse",',
-        '      "url": "http://127.0.0.1:3927/sse",',
+        '      "type": "http",',
+        '      "url": "http://127.0.0.1:3927/mcp",',
         '      "headers": { "Authorization": "Bearer znmcp_secret" }',
         '    }',
         '  }',
@@ -68,22 +67,25 @@ describe('MCP model helpers', () => {
     expect(JSON.parse(text)).toEqual({
       mcpServers: {
         znotes: {
-          type: 'sse',
-          url: 'http://127.0.0.1:3927/sse',
+          type: 'http',
+          url: 'http://127.0.0.1:3927/mcp',
           headers: { Authorization: 'Bearer znmcp_secret' },
         },
       },
     });
+    expect(text).not.toContain('sse');
+    expect(text).not.toContain('/sse');
     expect(text).not.toContain('command');
     expect(text).not.toContain('--mcp-stdio');
   });
 
-  it('json-escapes the URL and token values in the SSE configuration', () => {
+  it('json-escapes the URL and token values in the Streamable HTTP configuration', () => {
     const token = 'znmcp_"quoted"\\slash';
-    const text = buildSseClientConfig('http://127.0.0.1:4000/sse', `  ${token}  `);
+    const text = buildStreamableHttpClientConfig('http://127.0.0.1:4000/mcp', `  ${token}  `);
     expect(() => JSON.parse(text)).not.toThrow();
     const parsed = JSON.parse(text);
-    expect(parsed.mcpServers.znotes.url).toBe('http://127.0.0.1:4000/sse');
+    expect(parsed.mcpServers.znotes.type).toBe('http');
+    expect(parsed.mcpServers.znotes.url).toBe('http://127.0.0.1:4000/mcp');
     expect(parsed.mcpServers.znotes.headers.Authorization).toBe(`Bearer ${token}`);
   });
 

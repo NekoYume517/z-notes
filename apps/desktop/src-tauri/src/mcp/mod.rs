@@ -10,9 +10,9 @@
 //!   (list/search/read/outline/create/update/rename/move/tags).
 //! * [`protocol`] — stateless JSON-RPC 2.0 handling (`initialize`,
 //!   `tools/list`, `tools/call`, `ping`, notifications).
-//! * [`server`] — loopback HTTP transport: Streamable HTTP `POST /mcp` plus
-//!   the legacy HTTP+SSE transport (`GET /sse`, `POST /messages`) with CORS
-//!   for browser clients, token auth, Host/Origin checks and size/time limits.
+//! * [`server`] — loopback Streamable HTTP transport (`POST /mcp`) with CORS
+//!   (including `OPTIONS /mcp` preflight) for browser clients, bearer token
+//!   auth, loopback Host checks and size/time limits.
 //! * [`stdio`] — `--mcp-stdio` bridge that proxies stdio JSON-RPC to the
 //!   running app's loopback server for clients that only speak stdio.
 //! * [`http_client`] — tiny blocking loopback client shared by the bridge and

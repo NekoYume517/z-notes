@@ -1,6 +1,7 @@
 /**
  * Pure helpers for the MCP settings section: port validation, token masking,
- * client configuration snippets (SSE transport) and clipboard fallback.
+ * client configuration snippets (Streamable HTTP transport) and clipboard
+ * fallback.
  */
 
 export const MCP_PORT_MIN = 1024;
@@ -31,39 +32,34 @@ export function maskToken(token: string): string {
   return `••••••••${trimmed.slice(-4)}`;
 }
 
-/** Default MCP endpoint URL for a port on loopback. */
+/** Default MCP Streamable HTTP endpoint URL for a port on loopback. */
 export function mcpEndpointUrl(port: number): string {
   return `http://127.0.0.1:${port}/mcp`;
 }
 
-/** SSE endpoint URL for a port on loopback. */
-export function mcpSseUrl(port: number): string {
-  return `http://127.0.0.1:${port}/sse`;
-}
-
 /**
- * `mcpServers` JSON using the SSE transport for external clients such as
- * Claude Desktop / Studio or a generic `.mcp.json`.
+ * `mcpServers` JSON using the Streamable HTTP transport for external clients
+ * such as Claude Desktop / Studio or a generic `.mcp.json`.
  *
  * Matches the compact shape:
  * {
  *   "mcpServers": {
  *     "znotes": {
- *       "type": "sse",
- *       "url": "http://127.0.0.1:3927/sse",
+ *       "type": "http",
+ *       "url": "http://127.0.0.1:3927/mcp",
  *       "headers": { "Authorization": "Bearer <token>" }
  *     }
  *   }
  * }
  */
-export function buildSseClientConfig(url: string, token: string): string {
+export function buildStreamableHttpClientConfig(url: string, token: string): string {
   const urlJson = JSON.stringify(url);
   const authJson = JSON.stringify(`Bearer ${token.trim()}`);
   return [
     '{',
     '  "mcpServers": {',
     '    "znotes": {',
-    '      "type": "sse",',
+    '      "type": "http",',
     `      "url": ${urlJson},`,
     `      "headers": { "Authorization": ${authJson} }`,
     '    }',

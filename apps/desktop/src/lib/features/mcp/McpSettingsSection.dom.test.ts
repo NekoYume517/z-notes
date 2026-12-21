@@ -8,11 +8,11 @@ import SettingsPage from '../settings/SettingsPage';
 import type { SettingsApi } from '../settings/devicesApi';
 import type { McpConfigUpdateInput } from './mcpApi';
 import McpSettingsSection from './McpSettingsSection';
-import { buildSseClientConfig } from './mcpModel';
+import { buildStreamableHttpClientConfig } from './mcpModel';
 
 const TOKEN = 'znmcp_0123456789abcdef0123456789abcdef01234567';
-const STUDIO_LABEL = 'Claude Desktop / Studio 配置（SSE）';
-const MCP_JSON_LABEL = 'MCP JSON（.mcp.json，SSE）';
+const STUDIO_LABEL = 'Claude Desktop / Studio 配置（Streamable HTTP）';
+const MCP_JSON_LABEL = 'MCP JSON（.mcp.json，Streamable HTTP）';
 
 function makeStatus(overrides: Partial<McpStatusDto_Serialize> = {}): McpStatusDto_Serialize {
   return {
@@ -137,7 +137,7 @@ function typeInto(input: HTMLInputElement, value: string): void {
 }
 
 describe('McpSettingsSection', () => {
-  it('loads the disabled-by-default status, masked token and two SSE configs without a tool list', async () => {
+  it('loads the disabled-by-default status, masked token and two Streamable HTTP configs without a tool list', async () => {
     const api = fakeApi();
     const target = mount(createElement(McpSettingsSection, { api }));
     await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-status"]')).not.toBeNull());
@@ -159,22 +159,24 @@ describe('McpSettingsSection', () => {
     expect(target.textContent).not.toContain('可用工具');
     expect(target.textContent).not.toContain('read_note');
 
-    // Exactly two copyable SSE configurations.
-    const expected = buildSseClientConfig('http://127.0.0.1:3927/sse', TOKEN);
+    // Exactly two copyable Streamable HTTP configurations.
+    const expected = buildStreamableHttpClientConfig('http://127.0.0.1:3927/mcp', TOKEN);
     const studio = target.querySelector('[data-testid="mcp-snippet-studio"]')?.textContent ?? '';
     const mcpJson = target.querySelector('[data-testid="mcp-snippet-mcp-json"]')?.textContent ?? '';
     expect(studio).toBe(expected);
     expect(mcpJson).toBe(expected);
-    expect(studio).toContain('"type": "sse"');
-    expect(studio).toContain('"url": "http://127.0.0.1:3927/sse"');
+    expect(studio).toContain('"type": "http"');
+    expect(studio).toContain('"url": "http://127.0.0.1:3927/mcp"');
     expect(studio).toContain(`"headers": { "Authorization": "Bearer ${TOKEN}" }`);
+    expect(studio).not.toContain('sse');
+    expect(studio).not.toContain('/sse');
     expect(studio).not.toContain('--mcp-stdio');
     expect(studio).not.toContain('"command"');
     expect(JSON.parse(studio)).toEqual({
       mcpServers: {
         znotes: {
-          type: 'sse',
-          url: 'http://127.0.0.1:3927/sse',
+          type: 'http',
+          url: 'http://127.0.0.1:3927/mcp',
           headers: { Authorization: `Bearer ${TOKEN}` },
         },
       },
@@ -182,6 +184,9 @@ describe('McpSettingsSection', () => {
     expect(target.querySelectorAll('.mcp-config-card').length).toBe(2);
     expect(target.textContent).toContain(STUDIO_LABEL);
     expect(target.textContent).toContain(MCP_JSON_LABEL);
+    expect(target.textContent).not.toContain('SSE');
+    expect(target.textContent).not.toContain('SSE 端点');
+    expect(target.textContent).toContain('Streamable HTTP 端点');
     expect(buttonByAria(target, `复制${STUDIO_LABEL}`)).toBeTruthy();
     expect(buttonByAria(target, `复制${MCP_JSON_LABEL}`)).toBeTruthy();
     // Test connection is disabled while the server is stopped.
@@ -264,7 +269,7 @@ describe('McpSettingsSection', () => {
     expect(input.value).toBe('4000');
   });
 
-  it('shows port-conflict fallback and uses the actual port in the SSE config', async () => {
+  it('shows port-conflict fallback and uses the actual port in the Streamable HTTP config', async () => {
     const api = fakeApi({
       status: vi.fn(async () =>
         makeStatus({
@@ -283,9 +288,10 @@ describe('McpSettingsSection', () => {
     const studio = JSON.parse(
       target.querySelector('[data-testid="mcp-snippet-studio"]')?.textContent ?? '{}',
     );
-    expect(studio.mcpServers.znotes.url).toBe('http://127.0.0.1:3928/sse');
+    expect(studio.mcpServers.znotes.type).toBe('http');
+    expect(studio.mcpServers.znotes.url).toBe('http://127.0.0.1:3928/mcp');
     expect(target.querySelector('.mcp-inline-code')?.textContent).toBe(
-      'http://127.0.0.1:3928/sse',
+      'http://127.0.0.1:3928/mcp',
     );
   });
 
@@ -345,7 +351,7 @@ describe('McpSettingsSection', () => {
     expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe('••••••••ffff');
   });
 
-  it('copies both SSE configurations to the clipboard', async () => {
+  it('copies both Streamable HTTP configurations to the clipboard', async () => {
     const writeText = vi.fn(async (_text: string) => undefined);
     Object.defineProperty(window.navigator, 'clipboard', {
       value: { writeText },
@@ -354,7 +360,7 @@ describe('McpSettingsSection', () => {
     const api = fakeApi({ status: vi.fn(async () => RUNNING) });
     const target = mount(createElement(McpSettingsSection, { api }));
     await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-snippet-studio"]')).not.toBeNull());
-    const expected = buildSseClientConfig('http://127.0.0.1:3927/sse', TOKEN);
+    const expected = buildStreamableHttpClientConfig('http://127.0.0.1:3927/mcp', TOKEN);
     const studioCopy = buttonByAria(target, `复制${STUDIO_LABEL}`);
     flushSync(() => studioCopy.click());
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));

@@ -2,10 +2,10 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { McpStatusDto_Serialize, McpTestResultDto_Serialize } from '../../ipc/bindings';
 import { describeMcpError, mcpApi, type McpApi } from './mcpApi';
 import {
-  buildSseClientConfig,
+  buildStreamableHttpClientConfig,
   copySnippetText,
   maskToken,
-  mcpSseUrl,
+  mcpEndpointUrl,
   mcpStatusLabel,
   validatePortInput,
 } from './mcpModel';
@@ -100,8 +100,9 @@ const AlertIcon = () => (
  *
  * Shows the loopback endpoint status, a custom enable switch, access mode,
  * port (with validation and port-conflict fallback notice), masked token with
- * reveal / regenerate, a live test-connection probe, and two copyable SSE
- * client configuration snippets (Claude Desktop / Studio and generic MCP JSON).
+ * reveal / regenerate, a live test-connection probe, and two copyable
+ * Streamable HTTP client configuration snippets (Claude Desktop / Studio and
+ * generic MCP JSON).
  */
 export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionProps) {
   const [status, setStatus] = useState<McpStatusDto_Serialize | null>(null);
@@ -252,8 +253,9 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
     <header className="mcp-header">
       <h2>MCP 通道</h2>
       <p className="mcp-subtitle">
-        让 Claude Desktop、Studio 等外部桌面代理通过本机 SSE 端点直接查询和编辑笔记库。服务只监听本机
-        127.0.0.1，并使用访问令牌保护；默认关闭，开启后每次启动 Z-Notes 会自动运行。
+        让 Claude Desktop、Studio 等外部桌面代理与浏览器端 MCP 客户端通过本机 Streamable HTTP
+        端点直接查询和编辑笔记库。服务只监听本机 127.0.0.1，并使用访问令牌保护；默认关闭，开启后每次启动
+        Z-Notes 会自动运行。
       </p>
     </header>
   );
@@ -289,20 +291,20 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
 
   if (!status) return null;
 
-  const ssePort = status.actual_port ?? status.port;
-  const sseUrl = mcpSseUrl(ssePort);
-  const snippetText = buildSseClientConfig(sseUrl, status.token);
+  const endpointPort = status.actual_port ?? status.port;
+  const endpointUrl = mcpEndpointUrl(endpointPort);
+  const snippetText = buildStreamableHttpClientConfig(endpointUrl, status.token);
   const tokenDisplay = showToken ? status.token : status.token_hint || maskToken(status.token);
   const snippets: Snippet[] = [
     {
       key: 'studio',
-      label: 'Claude Desktop / Studio 配置（SSE）',
+      label: 'Claude Desktop / Studio 配置（Streamable HTTP）',
       description: '粘贴到 Claude Desktop 或 Studio 等桌面客户端的 MCP 配置中。',
       text: snippetText,
     },
     {
       key: 'mcp-json',
-      label: 'MCP JSON（.mcp.json，SSE）',
+      label: 'MCP JSON（.mcp.json，Streamable HTTP）',
       description: '粘贴到项目根目录的 .mcp.json，或任何支持 mcpServers 的通用 MCP 客户端。',
       text: snippetText,
     },
@@ -527,8 +529,8 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
         <div className="mcp-card-head">
           <h3>接入外部客户端</h3>
           <p>
-            复制下面的 SSE 配置到对应客户端的 MCP 配置中。两种写法结构一致，都通过本机 SSE
-            端点连接正在运行的 Z-Notes，沿用同一份配置与令牌；请保持 Z-Notes
+            复制下面的 Streamable HTTP 配置到对应客户端的 MCP 配置中。两种写法结构一致，都通过本机
+            Streamable HTTP 端点连接正在运行的 Z-Notes，沿用同一份配置与令牌；请保持 Z-Notes
             运行并已启用 MCP 通道，配置中包含访问令牌，请勿分享给他人。
           </p>
         </div>
@@ -557,7 +559,7 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
           ))}
         </div>
         <p className="mcp-help">
-          SSE 端点：<code className="mcp-inline-code">{sseUrl}</code>
+          Streamable HTTP 端点：<code className="mcp-inline-code">{endpointUrl}</code>
           ，仅在 Z-Notes 运行且已启用 MCP 通道时可连接。
         </p>
       </div>
