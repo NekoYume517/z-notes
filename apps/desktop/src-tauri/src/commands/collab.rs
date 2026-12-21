@@ -26,25 +26,20 @@
 //! the 15-minute access lifetime; resolving it per note-open keeps the room
 //! alive without putting the refresh token in the webview.
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Emitter, State};
 
 use znotes_core::auth::{AuthStore, SessionTokens, AUTH_FILE};
-use znotes_core::transport::{parse_server_url, Scheme};
 
 use super::sync::{self, SyncDocUpdateDto, SYNC_DOC_EVENT};
 use super::{AppError, ErrorCode};
 use crate::state::AppState;
 
-/// How long one token-refresh request may take.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Renew the access token this many seconds before its deadline, so a socket
 /// opened right after the call is not using a token that lapses mid-session.
 ///
@@ -147,131 +142,6 @@ fn display_name_for(profile: &ProfileFile) -> String {
         .unwrap_or_else(|| "本机".to_string())
 }
 
-/* -------------------------------------------------------------------------- */
-/* Minimal refresh client                                                      */
-/* -------------------------------------------------------------------------- */
-
-/// `(host, port)` for the server's plain-HTTP side, normalising the WebSocket
-/// spelling the app stores.
-fn http_target(server_url: &str) -> Result<(String, u16), String> {
-    let trimmed = server_url.trim();
-    if trimmed.is_empty() {
-        return Err("未设置同步服务器地址".to_string());
-    }
-    let normalised = if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else {
-        trimmed.to_string()
-    };
-    let endpoint = parse_server_url(&normalised).map_err(|error| error.to_string())?;
-    if endpoint.scheme == Scheme::Wss {
-        // The desktop build has no TLS stack; the sync UI says so explicitly
-        // instead of silently failing to renew.
-        return Err("当前版本不支持通过加密连接刷新登录令牌".to_string());
-    }
-    Ok((endpoint.host, endpoint.port))
-}
-
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
-}
-
-fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
-    let split = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| "服务器响应格式不正确".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..split]);
-    let body = &raw[split + 4..];
-    let mut lines = head.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| "服务器响应格式不正确".to_string())?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| "服务器响应缺少状态码".to_string())?;
-    let chunked = lines.any(|line| {
-        line.split_once(':')
-            .map(|(name, value)| {
-                name.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && value.trim().to_ascii_lowercase().contains("chunked")
-            })
-            .unwrap_or(false)
-    });
-    let body = if chunked {
-        decode_chunked(body)?
-    } else {
-        body.to_vec()
-    };
-    Ok(HttpResponse { status, body })
-}
-
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = data
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or_else(|| "分块响应格式不正确".to_string())?;
-        let line = String::from_utf8_lossy(&data[..line_end]);
-        let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
-            .map_err(|_| "分块响应格式不正确".to_string())?;
-        data = &data[line_end + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size {
-            return Err("分块响应不完整".to_string());
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    Ok(out)
-}
-
-fn post_json(host: &str, port: u16, path: &str, body: &[u8]) -> Result<HttpResponse, String> {
-    let address = (host, port)
-        .to_socket_addrs()
-        .map_err(|error| format!("无法解析服务器地址：{error}"))?
-        .next()
-        .ok_or_else(|| "无法解析服务器地址".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&address, HTTP_TIMEOUT)
-        .map_err(|error| format!("无法连接服务器：{error}"))?;
-    stream
-        .set_read_timeout(Some(HTTP_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(HTTP_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\
-         Accept: application/json\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|error| format!("发送请求失败：{error}"))?;
-    stream
-        .write_all(body)
-        .map_err(|error| format!("发送请求失败：{error}"))?;
-
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|error| format!("读取服务器响应失败：{error}"))?;
-    parse_http_response(&raw)
-}
-
 #[derive(Deserialize)]
 struct ServerTokens {
     access_token: String,
@@ -291,12 +161,18 @@ fn refresh_tokens(
     tokens: &SessionTokens,
     now: i64,
 ) -> Result<SessionTokens, String> {
-    let (host, port) = http_target(server_url)?;
-    let body = serde_json::to_vec(&serde_json::json!({
+    // Share the account HTTP client so both `ws://` and `wss://` servers work.
+    let (endpoint, _) = super::devices::endpoint_of(server_url).map_err(|error| error.message)?;
+    let body = serde_json::json!({
         "refresh_token": tokens.refresh_token,
-    }))
-    .map_err(|error| error.to_string())?;
-    let response = post_json(&host, port, "/api/auth/refresh", &body)?;
+    });
+    let response = super::devices::http_request(
+        &endpoint,
+        "POST",
+        "/api/auth/refresh",
+        None,
+        Some(&body),
+    )?;
     if response.status != 200 {
         return Err(format!("刷新登录令牌失败（HTTP {}）", response.status));
     }
@@ -513,6 +389,7 @@ pub fn collab_apply_update(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use super::*;
 
     struct TempMeta(PathBuf);

@@ -79,7 +79,7 @@ use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, Emitter, State};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_tls_with_config, MaybeTlsStream, WebSocketStream};
 use yrs::{GetString, Text, Transact};
 use znotes_core::sync_state::{
     SyncEvent, SyncOutbox, SyncPhase, SyncState, SyncStoreError, SyncTransport,
@@ -610,9 +610,14 @@ impl SocketTransport {
             return Ok(());
         }
         let url = self.doc_url(doc_id);
+        let connector = super::devices::websocket_connector()?;
         let runtime = &self.runtime;
         let upgraded = runtime.block_on(async {
-            tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url.as_str())).await
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                connect_async_tls_with_config(url.as_str(), None, false, Some(connector)),
+            )
+            .await
         });
         let mut stream = match upgraded {
             Ok(Ok((stream, _response))) => stream,

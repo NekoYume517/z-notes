@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Emitter, State};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_tls_with_config, MaybeTlsStream, WebSocketStream};
 
 use znotes_core::db;
 use znotes_core::db::block::blocks_for_node;
@@ -2692,8 +2692,16 @@ fn ws_url(endpoint: &ServerEndpoint, bearer: &str) -> String {
 type VaultSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn ws_connect(rt: &tokio::runtime::Runtime, url: &str) -> Result<VaultSocket, String> {
+    // Always pass an explicit rustls connector: `ws://` ignores it and stays
+    // plain TCP, while `wss://` performs the TLS handshake with the shared
+    // ring + webpki-roots client config.
+    let connector = devices::websocket_connector()?;
     let upgraded = rt.block_on(async {
-        tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(url)).await
+        tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            connect_async_tls_with_config(url, None, false, Some(connector)),
+        )
+        .await
     });
     match upgraded {
         Ok(Ok((stream, _response))) => Ok(stream),
@@ -2873,10 +2881,6 @@ fn live_session(
         set_live_phase(Some(app), "error", false, Some("服务器地址格式不正确".to_string()));
         return true;
     };
-    if let Err(error) = devices::ensure_plain_transport(&endpoint) {
-        set_live_phase(Some(app), "error", false, Some(error.message));
-        return true;
-    }
     let identity = VaultSyncRecord::identity_key(&display, &user_id);
     let email = LocalAccount::load(vault).email();
 
@@ -5869,6 +5873,16 @@ mod tests {
         let merged = znotes_core::ai::load_preferences(&other.root);
         assert_eq!(merged.theme.as_deref(), Some("light"));
         assert_eq!(merged.ai.api_key, "sk-secret-key-9999", "an empty newer key must not erase the shared key");
+    }
+
+    #[test]
+    fn wss_endpoints_build_encrypted_live_urls() {
+        let (endpoint, display) = endpoint_of("https://notes.example.com").expect("endpoint");
+        assert_eq!(display, "wss://notes.example.com:443");
+        assert_eq!(
+            ws_url(&endpoint, "za1.token"),
+            "wss://notes.example.com:443/api/web/vault?token=za1.token"
+        );
     }
 
 }

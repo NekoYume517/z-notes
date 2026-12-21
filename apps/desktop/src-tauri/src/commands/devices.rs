@@ -27,11 +27,11 @@
 //!
 //! # Transport
 //!
-//! The desktop crate deliberately has no general-purpose HTTP client, so this
-//! module speaks HTTP/1.1 over a plain `TcpStream` (the sync server accepts a
-//! `ws://` address, which maps to `http://`). TLS (`wss://` / `https://`) is
-//! not available in this build and is reported as an explicit, user-readable
-//! state instead of an empty list. Every response is bounded by the same
+//! The desktop crate has no general-purpose HTTP client, so this module speaks
+//! HTTP/1.1 directly: `ws://` uses a plain `TcpStream`, while `wss://` wraps
+//! the socket in rustls (`ring` provider + bundled Mozilla webpki roots, with
+//! certificate and hostname verification). Both schemes then share the same
+//! request writer and response parser. Every request is bounded by the same
 //! read/write timeouts, and the startup/refresh paths never log token values.
 //!
 //! # Secrets
@@ -45,9 +45,11 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, State};
@@ -360,16 +362,6 @@ pub(crate) fn endpoint_of(raw: &str) -> Result<(ServerEndpoint, String), AppErro
     Ok((endpoint, display))
 }
 
-pub(crate) fn ensure_plain_transport(endpoint: &ServerEndpoint) -> Result<(), AppError> {
-    if endpoint.scheme == Scheme::Wss {
-        return Err(AppError::new(
-            ErrorCode::Io,
-            "当前版本暂不支持通过加密连接（wss://）管理账号与设备，请使用 ws:// 地址",
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn http_request(
     endpoint: &ServerEndpoint,
     method: &str,
@@ -404,20 +396,156 @@ pub(crate) fn http_request_raw(
     body: Option<(&str, &[u8])>,
     accept: Option<&str>,
 ) -> Result<HttpResponse, String> {
-    ensure_plain_transport(endpoint).map_err(|error| error.message)?;
-    let address = (endpoint.host.as_str(), endpoint.port)
+    http_request_raw_with_tls(endpoint, method, path, bearer, body, accept, None)
+}
+
+/// Build a rustls client configuration around a caller-supplied root store.
+///
+/// The provider is explicit (`ring`) so no process-wide rustls default has to
+/// be installed and no config construction can panic.
+pub(crate) fn tls_config_with_roots(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("初始化加密连接配置失败：{error}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Shared rustls client config: `ring` provider plus the bundled Mozilla
+/// webpki root store (same trust anchors the AI HTTPS client uses).
+pub(crate) fn webpki_tls_config() -> Result<Arc<ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            if roots.is_empty() {
+                return Err("无法加载服务器证书根列表".to_string());
+            }
+            tls_config_with_roots(roots)
+        })
+        .clone()
+}
+
+/// The TLS connector used by the desktop WebSocket clients (`wss://`).
+pub(crate) fn websocket_connector() -> Result<tokio_tungstenite::Connector, String> {
+    Ok(tokio_tungstenite::Connector::Rustls(webpki_tls_config()?))
+}
+
+enum HttpStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HttpStream::Plain(stream) => stream.read(buf),
+            HttpStream::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            HttpStream::Plain(stream) => stream.write(buf),
+            HttpStream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            HttpStream::Plain(stream) => stream.flush(),
+            HttpStream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn tls_error_message(error: &std::io::Error) -> String {
+    // Certificate verification and protocol failures arrive as an io::Error
+    // wrapping a rustls::Error; surface a user-readable Chinese summary while
+    // keeping the underlying reason for diagnostics.
+    if let Some(inner) = error.get_ref() {
+        if let Some(tls) = inner.downcast_ref::<rustls::Error>() {
+            return format!("加密连接握手失败（证书校验或协议协商未通过）：{tls}");
+        }
+    }
+    format!("加密连接握手失败：{error}")
+}
+
+fn connect_http_stream(
+    endpoint: &ServerEndpoint,
+    tls_config: Option<Arc<ClientConfig>>,
+) -> Result<HttpStream, String> {
+    let addresses: Vec<_> = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|error| format!("无法解析服务器地址：{error}"))?
-        .next()
-        .ok_or_else(|| "无法解析服务器地址".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&address, HTTP_TIMEOUT)
-        .map_err(|error| format!("无法连接服务器：{error}"))?;
+        .collect();
+    if addresses.is_empty() {
+        return Err("无法解析服务器地址".to_string());
+    }
+    // A host such as `localhost` may resolve to both IPv6 and IPv4; try each
+    // address in turn before giving up.
+    let mut connected = None;
+    let mut last_error = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, HTTP_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let stream = connected.ok_or_else(|| {
+        format!(
+            "无法连接服务器：{}",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "没有可用地址".to_string())
+        )
+    })?;
     stream
         .set_read_timeout(Some(HTTP_TIMEOUT))
         .map_err(|error| error.to_string())?;
     stream
         .set_write_timeout(Some(HTTP_TIMEOUT))
         .map_err(|error| error.to_string())?;
+    match endpoint.scheme {
+        Scheme::Ws => Ok(HttpStream::Plain(stream)),
+        Scheme::Wss => {
+            let config = match tls_config {
+                Some(config) => config,
+                None => webpki_tls_config()?,
+            };
+            let server_name = ServerName::try_from(endpoint.host.clone()).map_err(|_| {
+                format!("服务器主机名无法用于加密连接：{}", endpoint.host)
+            })?;
+            let connection = ClientConnection::new(config, server_name)
+                .map_err(|error| format!("初始化加密连接失败：{error}"))?;
+            let mut tls = StreamOwned::new(connection, stream);
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(|error| tls_error_message(&error))?;
+            Ok(HttpStream::Tls(Box::new(tls)))
+        }
+    }
+}
+
+fn http_request_raw_with_tls(
+    endpoint: &ServerEndpoint,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<(&str, &[u8])>,
+    accept: Option<&str>,
+    tls_config: Option<Arc<ClientConfig>>,
+) -> Result<HttpResponse, String> {
+    let mut stream = connect_http_stream(endpoint, tls_config)?;
 
     let accept = accept.unwrap_or("application/json");
     let mut request = format!(
@@ -442,9 +570,18 @@ pub(crate) fn http_request_raw(
     }
 
     let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|error| format!("读取服务器响应失败：{error}"))?;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => raw.extend_from_slice(&chunk[..read]),
+            // Many HTTP servers close the socket after `Connection: close`
+            // without sending TLS close_notify; rustls reports that as
+            // UnexpectedEof. Treat it as the end of the response.
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(format!("读取服务器响应失败：{error}")),
+        }
+    }
     parse_http_response(&raw)
 }
 
@@ -751,7 +888,6 @@ pub async fn account_login(
         return Err(AppError::new(ErrorCode::InvalidQuery, "请填写密码"));
     }
     let (endpoint, display) = endpoint_of(&server_url)?;
-    ensure_plain_transport(&endpoint)?;
 
     let mut account = LocalAccount::load(&vault);
     if account.profile.device_id.is_empty() {
@@ -858,16 +994,23 @@ pub async fn account_logout(state: State<'_, AppState>) -> Result<AccountInfoDto
 /// Convert the normalized server address (`ws://`/`wss://`) to the browser
 /// origin (`http://`/`https://`).
 fn browser_base_url(display_server_url: &str) -> Result<String, AppError> {
-    if let Some(rest) = display_server_url.strip_prefix("ws://") {
-        Ok(format!("http://{rest}"))
-    } else if let Some(rest) = display_server_url.strip_prefix("wss://") {
-        Ok(format!("https://{rest}"))
-    } else {
-        Err(AppError::new(
-            ErrorCode::InvalidQuery,
-            "服务器地址格式不正确（需以 ws:// 或 wss:// 开头）",
-        ))
-    }
+    let (scheme, rest, default_port) =
+        if let Some(rest) = display_server_url.strip_prefix("ws://") {
+            ("http", rest, ":80")
+        } else if let Some(rest) = display_server_url.strip_prefix("wss://") {
+            ("https", rest, ":443")
+        } else {
+            return Err(AppError::new(
+                ErrorCode::InvalidQuery,
+                "服务器地址格式不正确（需以 ws:// 或 wss:// 开头）",
+            ));
+        };
+    // `endpoint_of` always spells the port out in its canonical display form;
+    // browser URLs drop the default port so `wss://notes.example.com` becomes
+    // `https://notes.example.com/authorize?code=…`.
+    let authority = rest.trim_end_matches('/');
+    let authority = authority.strip_suffix(default_port).unwrap_or(authority);
+    Ok(format!("{scheme}://{authority}"))
 }
 
 /// Accept only a same-origin relative `/authorize` path from the server; a
@@ -999,7 +1142,6 @@ where
         ));
     }
     let (endpoint, display) = endpoint_of(server_url)?;
-    ensure_plain_transport(&endpoint)?;
     let body = serde_json::json!({
         "device_id": device_id,
         "device_name": device_name,
@@ -1048,7 +1190,6 @@ where
     F: FnMut(&ServerEndpoint, &str, Option<&serde_json::Value>) -> Result<HttpResponse, String>,
 {
     let (endpoint, _display) = endpoint_of(&pending.server_url)?;
-    ensure_plain_transport(&endpoint)?;
     let body = serde_json::json!({ "device_code": pending.device_code });
     let response = post(&endpoint, "/api/auth/device/poll", Some(&body))
         .map_err(|error| network_failure(&endpoint, error))?;
@@ -1495,7 +1636,6 @@ fn ready_account_with(
             )
         })?;
     let (endpoint, _) = endpoint_of(&server)?;
-    ensure_plain_transport(&endpoint)?;
     let now = now_unix();
     let tokens = if force_refresh {
         refreshed_tokens_forced(&mut account, &endpoint, now)?
@@ -2063,4 +2203,211 @@ mod tests {
             assert!(validate_browser_url(bad).is_err(), "{bad} must be rejected");
         }
     }
+
+    #[test]
+    fn https_endpoints_normalise_and_build_https_authorize_urls() {
+        let (endpoint, display) = endpoint_of("https://notes.example.com").expect("valid");
+        assert_eq!(endpoint.scheme, Scheme::Wss);
+        assert_eq!(endpoint.host, "notes.example.com");
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(display, "wss://notes.example.com:443");
+        assert_eq!(
+            authorize_url_for(&display, "/authorize?code=ABCD1234").expect("authorize url"),
+            "https://notes.example.com/authorize?code=ABCD1234"
+        );
+    }
+
+    #[test]
+    fn tls_config_builds_with_ring_provider_and_webpki_roots() {
+        let config = webpki_tls_config().expect("webpki TLS config");
+        assert!(Arc::strong_count(&config) >= 1);
+        assert!(websocket_connector().is_ok());
+    }
+
+    fn test_server_accept(listener: std::net::TcpListener) -> std::thread::JoinHandle<()> {
+        let cert = rustls::pki_types::CertificateDer::from(TEST_CERT_DER.to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()),
+        );
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("server cert");
+        std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("accept");
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let connection = rustls::ServerConnection::new(Arc::new(config)).expect("conn");
+            let mut tls = StreamOwned::new(connection, sock);
+            let mut buf = [0u8; 4096];
+            let Ok(n) = tls.read(&mut buf) else {
+                return;
+            };
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.starts_with("GET /api/device/check HTTP/1.1\r\n"), "{request}");
+            assert!(request.contains("Host: localhost:"));
+            let body = br#"{"ok":true}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = tls.write_all(head.as_bytes());
+            let _ = tls.write_all(body);
+            let _ = tls.flush();
+        })
+    }
+
+    #[test]
+    fn https_round_trip_verifies_certificate_and_reuses_http_parser() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = test_server_accept(listener);
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(TEST_CERT_DER.to_vec()))
+            .expect("trust test cert");
+        let config = tls_config_with_roots(roots).expect("client config");
+        let endpoint = ServerEndpoint {
+            scheme: Scheme::Wss,
+            host: "localhost".to_string(),
+            port,
+        };
+        let response = http_request_raw_with_tls(
+            &endpoint,
+            "GET",
+            "/api/device/check",
+            None,
+            None,
+            None,
+            Some(config),
+        )
+        .expect("https round trip");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, br#"{"ok":true}"#.to_vec());
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn https_rejects_untrusted_certificate_with_readable_error() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = test_server_accept(listener);
+        let endpoint = ServerEndpoint {
+            scheme: Scheme::Wss,
+            host: "localhost".to_string(),
+            port,
+        };
+        let error = http_request_raw(&endpoint, "GET", "/api/device/check", None, None, None)
+            .expect_err("self-signed certificate must be rejected by the webpki roots");
+        assert!(
+            error.contains("加密连接握手失败"),
+            "unexpected error message: {error}"
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn plain_http_round_trip_still_works() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).expect("read");
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.starts_with("GET /api/device/check HTTP/1.1\r\n"), "{request}");
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .expect("write");
+        });
+        let endpoint = ServerEndpoint {
+            scheme: Scheme::Ws,
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        let response = http_request_raw(&endpoint, "GET", "/api/device/check", None, None, None)
+            .expect("plain round trip");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"{}".to_vec());
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn wss_websocket_connects_with_the_shared_rustls_connector() {
+        use futures_util::{SinkExt, StreamExt};
+
+        let cert = rustls::pki_types::CertificateDer::from(TEST_CERT_DER.to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()),
+        );
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("server cert");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("accept");
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let connection = rustls::ServerConnection::new(Arc::new(server_config)).expect("conn");
+            let tls = StreamOwned::new(connection, sock);
+            let mut ws = tokio_tungstenite::tungstenite::accept(tls).expect("ws accept");
+            let message = ws.read().expect("read ping");
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                assert_eq!(text.as_str(), "ping");
+                ws.send(tokio_tungstenite::tungstenite::Message::Text("pong".into()))
+                    .expect("send pong");
+            }
+            let _ = ws.close(None);
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(TEST_CERT_DER.to_vec()))
+            .expect("trust test cert");
+        let connector = tokio_tungstenite::Connector::Rustls(
+            tls_config_with_roots(roots).expect("client config"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let url = format!("wss://localhost:{port}/ws");
+        let (mut ws, _response) = runtime
+            .block_on(async {
+                tokio_tungstenite::connect_async_tls_with_config(
+                    url,
+                    None,
+                    false,
+                    Some(connector),
+                )
+                .await
+            })
+            .expect("wss connect");
+        runtime
+            .block_on(async { ws.send(tokio_tungstenite::tungstenite::Message::Text("ping".into())).await })
+            .expect("send ping");
+        let reply = runtime
+            .block_on(async { ws.next().await })
+            .expect("reply frame")
+            .expect("ok frame");
+        match reply {
+            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                assert_eq!(text.as_str(), "pong");
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        server.join().expect("server thread");
+    }
+
+    const TEST_CERT_DER: &[u8] = &[48, 130, 1, 192, 48, 130, 1, 101, 160, 3, 2, 1, 2, 2, 20, 75, 225, 232, 143, 147, 103, 59, 112, 5, 127, 91, 188, 25, 107, 83, 130, 151, 99, 109, 27, 48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2, 48, 20, 49, 18, 48, 16, 6, 3, 85, 4, 3, 12, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 48, 32, 23, 13, 50, 54, 49, 50, 50, 49, 48, 49, 50, 51, 51, 48, 90, 24, 15, 50, 49, 50, 54, 49, 49, 50, 55, 48, 49, 50, 51, 51, 48, 90, 48, 20, 49, 18, 48, 16, 6, 3, 85, 4, 3, 12, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 48, 89, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 3, 66, 0, 4, 186, 249, 217, 224, 26, 172, 74, 75, 64, 90, 33, 72, 68, 122, 66, 57, 138, 120, 12, 101, 29, 29, 26, 221, 225, 87, 194, 16, 178, 235, 140, 173, 65, 243, 75, 128, 166, 234, 102, 73, 233, 46, 82, 171, 151, 161, 63, 139, 187, 138, 243, 71, 208, 139, 58, 185, 168, 114, 137, 98, 233, 112, 160, 159, 163, 129, 146, 48, 129, 143, 48, 29, 6, 3, 85, 29, 14, 4, 22, 4, 20, 98, 247, 6, 23, 140, 6, 250, 89, 226, 192, 64, 204, 27, 93, 70, 162, 127, 21, 153, 164, 48, 31, 6, 3, 85, 29, 35, 4, 24, 48, 22, 128, 20, 98, 247, 6, 23, 140, 6, 250, 89, 226, 192, 64, 204, 27, 93, 70, 162, 127, 21, 153, 164, 48, 26, 6, 3, 85, 29, 17, 4, 19, 48, 17, 130, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 135, 4, 127, 0, 0, 1, 48, 12, 6, 3, 85, 29, 19, 1, 1, 255, 4, 2, 48, 0, 48, 14, 6, 3, 85, 29, 15, 1, 1, 255, 4, 4, 3, 2, 7, 128, 48, 19, 6, 3, 85, 29, 37, 4, 12, 48, 10, 6, 8, 43, 6, 1, 5, 5, 7, 3, 1, 48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2, 3, 73, 0, 48, 70, 2, 33, 0, 250, 151, 109, 66, 154, 36, 223, 3, 58, 0, 22, 200, 2, 211, 119, 164, 29, 113, 47, 217, 88, 186, 39, 164, 132, 205, 72, 58, 217, 222, 41, 154, 2, 33, 0, 223, 203, 20, 238, 78, 69, 239, 40, 4, 118, 101, 93, 244, 63, 95, 206, 85, 254, 104, 135, 119, 186, 155, 27, 19, 115, 129, 221, 206, 233, 78, 224];
+    const TEST_KEY_DER: &[u8] = &[48, 129, 135, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 4, 109, 48, 107, 2, 1, 1, 4, 32, 138, 53, 88, 66, 205, 145, 104, 220, 139, 243, 244, 134, 148, 77, 50, 185, 186, 146, 79, 139, 246, 119, 248, 20, 206, 64, 173, 12, 194, 134, 242, 96, 161, 68, 3, 66, 0, 4, 186, 249, 217, 224, 26, 172, 74, 75, 64, 90, 33, 72, 68, 122, 66, 57, 138, 120, 12, 101, 29, 29, 26, 221, 225, 87, 194, 16, 178, 235, 140, 173, 65, 243, 75, 128, 166, 234, 102, 73, 233, 46, 82, 171, 151, 161, 63, 139, 187, 138, 243, 71, 208, 139, 58, 185, 168, 114, 137, 98, 233, 112, 160, 159];
+
 }
