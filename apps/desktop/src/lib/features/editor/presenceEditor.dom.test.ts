@@ -179,7 +179,7 @@ describe('editor lightweight presence room', () => {
     await new Promise((resolve) => setTimeout(resolve, 130));
     h.instance.insertPlainText?.('X');
     // Typing delays the caret announcement until the text has had time to
-    // reach peers (220ms trailing window).
+    // reach peers (330ms trailing window, just past the 300ms text debounce).
     await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS + 80));
     const typed = presenceFrames(h.sent).at(-1)!;
     expect(typed.type).toBe('presence');
@@ -212,7 +212,7 @@ describe('editor lightweight presence room', () => {
     const after = presenceFrames(h.sent);
     expect(after.length).toBeGreaterThan(before);
     expect(after.at(-1)!.cursor).toEqual({ anchor: 4, head: 4 });
-    expect(PRESENCE_AFTER_TEXT_DELAY_MS).toBe(100);
+    expect(PRESENCE_AFTER_TEXT_DELAY_MS).toBe(330);
   });
 
   it('sends a pure caret move (no document change) immediately', async () => {

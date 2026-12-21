@@ -52,7 +52,7 @@ export interface ShareEditorPageProps {
   websocketImpl?: typeof WebSocket;
 }
 
-const SEND_DEBOUNCE_MS = 60;
+const SEND_DEBOUNCE_MS = 300;
 const PRESENCE_TYPES = new Set(['presence', 'presence-snapshot', 'presence-leave']);
 
 function wsOriginFor(httpOrigin: string): string {
@@ -714,8 +714,48 @@ export default function ShareEditorPage({
     }
 
     void load();
-    return stopAll;
+    return () => {
+      // Leaving the page: push text still waiting on the debounce while the
+      // socket is still open, then tear the session down.
+      flushPendingShareSend();
+      stopAll();
+    };
   }, [token, origin, socketOrigin, fetchImpl, websocketImpl, selfClientId]);
+
+  /** Send text still waiting on the debounce (page hidden / unload / unmount). */
+  function flushPendingShareSend(): void {
+    if (!canWriteRef.current) return;
+    const pending = sendTimer.current !== null || typing.current;
+    if (sendTimer.current !== null) {
+      clearTimeout(sendTimer.current);
+      sendTimer.current = null;
+    }
+    if (!pending) return;
+    typing.current = false;
+    // Send through the effect's sender (one in-flight frame per socket); if
+    // the socket is down, `localDirty` keeps the text for the reconnect.
+    sendLatestRef.current?.();
+  }
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        flushPendingShareSend();
+      }
+    };
+    const onPageHide = () => flushPendingShareSend();
+    const onBeforeUnload = () => flushPendingShareSend();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+    // Refs only: the flush reads the live timer/sender refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   function onLocalChange(markdown: string): void {
     if (!canWriteRef.current) return;

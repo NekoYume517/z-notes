@@ -18,14 +18,14 @@ export const BLOCK_HANDLE_LEFT_OFFSET = 42;
  * How long a local edit waits before its caret is announced in the
  * lightweight online room (`presenceOnly`).
  *
- * In whole-vault sync the text itself travels over the vault socket (short
- * client debounce, server fan-out and the peer fold-in land in roughly
- * 80-120ms), while presence is sent immediately. Sending the new caret right
- * away made peers see the cursor jump before the typed text arrived. Holding
- * the caret for a short trailing window lets the text land first; pure caret
- * moves (arrows, clicks, drags) still go out immediately.
+ * In whole-vault sync the text itself travels over the vault socket with a
+ * 300ms trailing debounce on the client, while presence is sent immediately.
+ * Sending the new caret right away made peers see the cursor jump before the
+ * typed text arrived. Holding the caret for a slightly longer trailing window
+ * than the text debounce lets the text land first; pure caret moves (arrows,
+ * clicks, drags) still go out immediately.
  */
-export const PRESENCE_AFTER_TEXT_DELAY_MS = 100;
+export const PRESENCE_AFTER_TEXT_DELAY_MS = 330;
 
 /** The parts of an `<input type="file">` this module reads. */
 export interface FilePicker {

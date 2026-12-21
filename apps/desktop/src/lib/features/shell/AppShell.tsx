@@ -254,12 +254,12 @@ function createWorkspace(shellId: string, publish: () => void) {
   let documentGeneration = 0,
     autosave: Autosave | null = null,
     saveState: SaveState = initialSaveState();
-  // Realtime note-text channel: a short debounce batches keystrokes so the
-  // latest body of the open note travels over the live WebSocket within a
-  // frame or two (autosave + `pushLocal` stay as the accuracy fallback).
+  // Realtime note-text channel: a trailing 300ms debounce batches keystrokes
+  // so the latest body of the open note travels over the live WebSocket once
+  // typing pauses (autosave + `pushLocal` stay as the accuracy fallback).
   // The Markdown body is serialized lazily when the timer fires (not on every
   // keystroke) so a fast typist pays for one serialization per sent frame.
-  const NOTE_TEXT_SEND_DEBOUNCE_MS = 10;
+  const NOTE_TEXT_SEND_DEBOUNCE_MS = 300;
   let noteTextTimer: ReturnType<typeof setTimeout> | undefined;
   let noteTextQueued: { uid: string; markdown: string | (() => string) } | null = null;
   // Typing no longer publishes the whole shell per keystroke. The outline and
@@ -1093,6 +1093,7 @@ function createWorkspace(shellId: string, publish: () => void) {
    */
   async function flushBeforeClose(): Promise<FlushResult> {
     flushSourceDraftBeforeExit();
+    flushRealtimeNote();
     const controller = autosave;
     if (!controller) return { saved: true };
     return controller.flush();
@@ -1202,6 +1203,28 @@ function createWorkspace(shellId: string, publish: () => void) {
   }
 
   /**
+   * Send the queued realtime note edit immediately (page hidden, window
+   * blurred, note switch/close, source-mode switch, unload). Clears the
+   * pending timer first so the same edit is never sent twice.
+   */
+  function flushRealtimeNote(): void {
+    if (noteTextTimer !== undefined) clearTimeout(noteTextTimer);
+    noteTextTimer = undefined;
+    const queued = noteTextQueued;
+    noteTextQueued = null;
+    if (!queued) return;
+    let body: string;
+    try {
+      body = typeof queued.markdown === 'function' ? queued.markdown() : queued.markdown;
+    } catch {
+      return;
+    }
+    void vaultSyncApi.sendNote?.(queued.uid, body).catch(() => {
+      /* autosave + the periodic reconcile still converge the vault */
+    });
+  }
+
+  /**
    * Queue the latest body of `noteUid` for the realtime `note-text` channel.
    *
    * Only active once whole-vault sync owns the account, for a real open note,
@@ -1217,18 +1240,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (noteTextTimer !== undefined) clearTimeout(noteTextTimer);
     noteTextTimer = setTimeout(() => {
       noteTextTimer = undefined;
-      const queued = noteTextQueued;
-      noteTextQueued = null;
-      if (!queued) return;
-      let body: string;
-      try {
-        body = typeof queued.markdown === 'function' ? queued.markdown() : queued.markdown;
-      } catch {
-        return;
-      }
-      void vaultSyncApi.sendNote?.(queued.uid, body).catch(() => {
-        /* autosave + the periodic reconcile still converge the vault */
-      });
+      flushRealtimeNote();
     }, NOTE_TEXT_SEND_DEBOUNCE_MS);
   }
 
@@ -1307,9 +1319,10 @@ function createWorkspace(shellId: string, publish: () => void) {
     // mode so the toolbar button reflects it (and never unmounts the view
     // while unsaved source text is inside the session).
     sourceView = active;
-    // Entering/leaving source mode replaces the editable surface; a queued
-    // realtime hint from the previous surface must not fire after the switch.
-    clearNoteTextSend();
+    // Entering/leaving source mode replaces the editable surface: send any
+    // edit still waiting on the debounce now, while its source is current,
+    // instead of letting it fire after the switch.
+    flushRealtimeNote();
     publish();
   }
 
@@ -1577,7 +1590,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     // Flush the draft before sliding out; a paused/conflicting save keeps the
     // sheet open so no edit is silently lost.
     if (!(await settleEditor())) return;
-    clearNoteTextSend();
+    flushRealtimeNote();
     markEditorClosed();
     navigation.focused = false;
     publish();
@@ -1601,6 +1614,9 @@ function createWorkspace(shellId: string, publish: () => void) {
       }
       return;
     }
+    // Send a debounced edit for the note being left while it is still current
+    // (the lazy thunk reads `currentDoc` of the outgoing note).
+    flushRealtimeNote();
 
     currentDoc = null;
     showedNoteId = null;
@@ -3457,6 +3473,7 @@ function createWorkspace(shellId: string, publish: () => void) {
     // source draft is captured while it is still authoritative, so a
     // formatting-only edit is not lost to the exit re-serialization.
     flushSourceDraftBeforeExit();
+    flushRealtimeNote();
     // A paused note must not be dropped silently. `beforeunload` cannot host an
     // async in-app dialog, so ask the browser to confirm (the packaged app
     // already shows the in-app dialog through `onCloseRequested`; this branch
@@ -3611,6 +3628,16 @@ function createWorkspace(shellId: string, publish: () => void) {
         /* no event bridge outside a Tauri webview */
       });
     window.addEventListener('beforeunload', handleBeforeUnload);
+    // Leaving the page (hidden tab, lost window focus) should not wait out the
+    // realtime note debounce: send the pending body now.
+    const onRealtimeNoteBlur = () => flushRealtimeNote();
+    const onRealtimeNoteVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        flushRealtimeNote();
+      }
+    };
+    window.addEventListener('blur', onRealtimeNoteBlur);
+    document.addEventListener('visibilitychange', onRealtimeNoteVisibility);
     const onAiConfigChanged = () => {
       preferencesRevision += 1;
       publish();
@@ -3626,6 +3653,8 @@ function createWorkspace(shellId: string, publish: () => void) {
       palette?.destroy();
       palette = null;
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('blur', onRealtimeNoteBlur);
+      document.removeEventListener('visibilitychange', onRealtimeNoteVisibility);
       window.removeEventListener('znotes:ai-config-changed', onAiConfigChanged);
       unlistenCloseRequested?.();
       unlistenCloseRequested = null;
@@ -3637,7 +3666,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       unlistenVaultChanged = null;
       unlistenVaultLive?.();
       unlistenVaultLive = null;
-      clearNoteTextSend();
+      flushRealtimeNote();
       cancelDocDerivedPublish();
       if (tempSharePushTimer !== undefined) {
         clearTimeout(tempSharePushTimer);
@@ -3671,6 +3700,7 @@ function createWorkspace(shellId: string, publish: () => void) {
       // `dispose()` would make the in-flight `flush()` a no-op and drop the
       // final edit.
       flushSourceDraftBeforeExit();
+      flushRealtimeNote();
       const controller = autosave;
       autosave = null;
       if (controller) {

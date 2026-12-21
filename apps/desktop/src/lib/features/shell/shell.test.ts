@@ -2161,12 +2161,13 @@ describe('AppShell remote document fast path', () => {
 
 describe('AppShell realtime note-text send', () => {
   it('debounces sendNote from rich and source edits when whole-vault sync is ready', () => {
-    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 10');
+    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 300');
     expect(APP_SHELL_SOURCE).toContain('let noteTextTimer: ReturnType<typeof setTimeout> | undefined;');
     expect(APP_SHELL_SOURCE).toContain(
       'function queueRealtimeNote(noteUid: string, markdown: string | (() => string)): void',
     );
     expect(APP_SHELL_SOURCE).toContain('function clearNoteTextSend(): void');
+    expect(APP_SHELL_SOURCE).toContain('function flushRealtimeNote(): void');
     expect(APP_SHELL_SOURCE).toContain("typeof queued.markdown === 'function' ? queued.markdown() : queued.markdown");
     expect(APP_SHELL_SOURCE).toContain('vaultSyncApi.sendNote?.(queued.uid, body)');
     expect(APP_SHELL_SOURCE).toContain('}, NOTE_TEXT_SEND_DEBOUNCE_MS);');
@@ -2196,7 +2197,7 @@ describe('AppShell realtime note-text send', () => {
     expect(source).toContain('controller.change()');
   });
 
-  it('clears the queued realtime send on note switch, close, delete and unmount', () => {
+  it('flushes pending realtime sends on close, switch, source mode and unload, and drops them on delete', () => {
     const load = APP_SHELL_SOURCE.split('async function loadNoteDocument')[1].split(
       'clearNoteTextSend();',
     );
@@ -2204,16 +2205,32 @@ describe('AppShell realtime note-text send', () => {
     const close = APP_SHELL_SOURCE.split('async function closeEditor')[1].split(
       'async function openNoteById',
     )[0];
-    expect(close).toContain('clearNoteTextSend();');
+    expect(close).toContain('flushRealtimeNote();');
+    const open = APP_SHELL_SOURCE.split('async function openNoteById')[1].split(
+      'currentDoc = null;',
+    )[0];
+    expect(open).toContain('flushRealtimeNote();');
     const sync = APP_SHELL_SOURCE.split('function syncNote()')[1].split('let seenRevision')[0];
     expect(sync).toContain('clearNoteTextSend();');
     const unmount = APP_SHELL_SOURCE.split('unlistenVaultLive = null;')[1].split(
       'if (collabIdentityTimer !== undefined)',
     )[0];
-    expect(unmount).toContain('clearNoteTextSend();');
+    expect(unmount).toContain('flushRealtimeNote();');
     const sourceMode = APP_SHELL_SOURCE.split('function handleSourceModeChange')[1].split(
       '/* Note opening',
     )[0];
-    expect(sourceMode).toContain('clearNoteTextSend();');
+    expect(sourceMode).toContain('flushRealtimeNote();');
+    const beforeUnload = APP_SHELL_SOURCE.split('function handleBeforeUnload')[1].split(
+      'async function',
+    )[0];
+    expect(beforeUnload).toContain('flushRealtimeNote();');
+    const closeGuard = APP_SHELL_SOURCE.split('async function flushBeforeClose')[1].split(
+      'async function hideMainWindowToTray',
+    )[0];
+    expect(closeGuard).toContain('flushRealtimeNote();');
+    expect(APP_SHELL_SOURCE).toContain("window.addEventListener('blur', onRealtimeNoteBlur)");
+    expect(APP_SHELL_SOURCE).toContain("document.addEventListener('visibilitychange', onRealtimeNoteVisibility)");
+    expect(APP_SHELL_SOURCE).toContain("window.removeEventListener('blur', onRealtimeNoteBlur)");
+    expect(APP_SHELL_SOURCE).toContain("document.removeEventListener('visibilitychange', onRealtimeNoteVisibility)");
   });
 });

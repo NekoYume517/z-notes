@@ -471,7 +471,7 @@ describe('ShareEditorPage text sync patches', () => {
   }
 
   const waitSend = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 90));
+    await new Promise((resolve) => setTimeout(resolve, 380));
     await flush();
   };
 
@@ -493,6 +493,52 @@ describe('ShareEditorPage text sync patches', () => {
     expect(typeof update.req).toBe('number');
     expect(update.text).toBeUndefined();
     expect(applyTextPatch(baseShare.text, update.patch)).toBe('# 共享笔记\n\n正文改了');
+  });
+
+  it('debounces rapid edits into one trailing frame 300ms after the last keystroke', async () => {
+    const socket = await openShare();
+    editorProbe.localChange!('# 共享笔记\n\n正文1');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    editorProbe.localChange!('# 共享笔记\n\n正文12');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    // Still inside the trailing window of the second edit: nothing sent yet.
+    expect(socket.frames().filter((frame) => frame.type === 'update')).toHaveLength(0);
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    await flush();
+    const updates = socket.frames().filter((frame) => frame.type === 'update');
+    expect(updates).toHaveLength(1);
+    expect(applyTextPatch(baseShare.text, updates[0].patch)).toBe('# 共享笔记\n\n正文12');
+  });
+
+  it('flushes a pending edit immediately when the page becomes hidden', async () => {
+    const socket = await openShare();
+    editorProbe.localChange!('# 共享笔记\n\n隐藏前');
+    expect(socket.frames().filter((frame) => frame.type === 'update')).toHaveLength(0);
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+    } finally {
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
+      else delete (document as unknown as Record<string, unknown>).visibilityState;
+    }
+    await flush();
+    const updates = socket.frames().filter((frame) => frame.type === 'update');
+    expect(updates).toHaveLength(1);
+    expect(applyTextPatch(baseShare.text, updates[0].patch)).toBe('# 共享笔记\n\n隐藏前');
+  });
+
+  it('flushes a pending edit on unmount before closing the socket', async () => {
+    const socket = await openShare();
+    editorProbe.localChange!('# 共享笔记\n\n卸载前');
+    flushSync(() => root?.unmount());
+    root = null;
+    const updates = socket.frames().filter((frame) => frame.type === 'update');
+    expect(updates).toHaveLength(1);
+    expect(applyTextPatch(baseShare.text, updates[0].patch)).toBe('# 共享笔记\n\n卸载前');
   });
 
   it('keeps one frame in flight and sends the next edit as a patch after ack', async () => {
