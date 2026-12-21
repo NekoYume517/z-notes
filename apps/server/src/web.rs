@@ -2058,6 +2058,9 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
         Arc::clone(&state.presence),
         presence_client_id,
     );
+    // Whether this connection is currently registered as a presence peer in
+    // the room (false while a read-only share guest only observes).
+    let mut presence_joined_as_peer = false;
     let permission = match scope.live_permission(&state) {
         Ok(permission) => permission,
         Err(error) => {
@@ -2140,34 +2143,67 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                                 }
                             }
                             Some("presence") => {
-                                let input = crate::presence::parse_presence(&value);
-                                let name = match &account_presence_name {
-                                    Some(email) => email.clone(),
-                                    None => crate::presence::sanitize_name(
-                                        input.name.as_deref().unwrap_or(""),
-                                        "访客",
-                                    ),
+                                let permission = match scope.live_permission(&state) {
+                                    Ok(permission) => permission,
+                                    Err(_) => continue,
                                 };
-                                let entered = presence.enter_room(presence_room.clone());
-                                let snapshot = state.presence.join(
-                                    &presence_room,
-                                    &presence_note_uid,
-                                    presence_client_id,
-                                    name,
-                                    scope.device.clone(),
-                                    input.cursor,
-                                    input.section,
-                                    crate::presence::now_ms(),
-                                );
-                                presence.mark_joined();
-                                if entered
-                                    && socket.send(socket_json(snapshot)).await.is_err()
-                                {
-                                    break;
+                                // Read-only share guests only observe: they
+                                // subscribe to the room so they receive editors'
+                                // cursors, but never join as a peer so editors
+                                // (and other guests) do not see their cursor.
+                                let readonly_guest = scope.share_id.is_some()
+                                    && !scope.temp_owner
+                                    && !permission.can_write();
+                                if readonly_guest {
+                                    if presence_joined_as_peer {
+                                        state.presence.leave(&presence_room, presence_client_id);
+                                        presence_joined_as_peer = false;
+                                    }
+                                    let entered = presence.enter_room(presence_room.clone());
+                                    presence.mark_joined();
+                                    if entered {
+                                        let snapshot = state.presence.snapshot(
+                                            &presence_room,
+                                            &presence_note_uid,
+                                            presence_client_id,
+                                            crate::presence::now_ms(),
+                                        );
+                                        if socket.send(socket_json(snapshot)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let input = crate::presence::parse_presence(&value);
+                                    let name = match &account_presence_name {
+                                        Some(email) => email.clone(),
+                                        None => crate::presence::sanitize_name(
+                                            input.name.as_deref().unwrap_or(""),
+                                            "访客",
+                                        ),
+                                    };
+                                    let entered = presence.enter_room(presence_room.clone());
+                                    let snapshot = state.presence.join(
+                                        &presence_room,
+                                        &presence_note_uid,
+                                        presence_client_id,
+                                        name,
+                                        scope.device.clone(),
+                                        input.cursor,
+                                        input.section,
+                                        crate::presence::now_ms(),
+                                    );
+                                    presence.mark_joined();
+                                    presence_joined_as_peer = true;
+                                    if entered
+                                        && socket.send(socket_json(snapshot)).await.is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                             Some("presence-leave") => {
                                 presence.leave();
+                                presence_joined_as_peer = false;
                             }
                             Some("ping") => {
                                 let _ = socket.send(socket_json(json!({ "type": "pong" }))).await;
@@ -2225,11 +2261,25 @@ async fn run_socket(mut socket: WebSocket, state: Arc<AppState>, scope: SocketSc
                         let _ = socket.send(Message::Close(None)).await;
                         break;
                     }
-                    Ok(permission) if !scope.presence_only && permission.as_str() != current_permission => {
-                        current_permission = permission.as_str().to_string();
-                        let _ = socket.send(socket_json(json!({"type":"permission", "permission":permission.as_str()}))).await;
+                    Ok(permission) => {
+                        // A write share guest downgraded to read stops being a
+                        // peer so editors drop its cursor; later presence
+                        // frames keep it in observer mode.
+                        if scope.share_id.is_some()
+                            && !scope.temp_owner
+                            && !permission.can_write()
+                            && presence_joined_as_peer
+                        {
+                            state.presence.leave(&presence_room, presence_client_id);
+                            presence_joined_as_peer = false;
+                        }
+                        if !scope.presence_only
+                            && permission.as_str() != current_permission
+                        {
+                            current_permission = permission.as_str().to_string();
+                            let _ = socket.send(socket_json(json!({"type":"permission", "permission":permission.as_str()}))).await;
+                        }
                     }
-                    Ok(_) => {}
                 }
             }
             _ = heartbeat.tick() => {

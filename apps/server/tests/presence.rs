@@ -179,6 +179,32 @@ async fn collect_frames(socket: &mut Socket, want: usize) -> Vec<Value> {
     frames
 }
 
+/// Assert that no presence frame (`presence` / `presence-snapshot` /
+/// `presence-leave`) arrives on the socket within `ms` milliseconds.
+async fn expect_no_presence(socket: &mut Socket, ms: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        match tokio::time::timeout(deadline - now, socket.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(ClientMessage::Text(text)))) => {
+                let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                if matches!(
+                    value["type"].as_str(),
+                    Some("presence" | "presence-snapshot" | "presence-leave")
+                ) {
+                    panic!("unexpected presence frame: {value}");
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(_) => return,
+        }
+    }
+}
+
 async fn connect_vault(addr: std::net::SocketAddr, token: &str) -> Socket {
     let url = format!("ws://{addr}/api/web/vault?token={token}");
     let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
@@ -361,12 +387,13 @@ async fn expired_presence_is_dropped_from_snapshots_and_announced() {
 }
 
 #[tokio::test]
-async fn share_guest_and_vault_account_share_the_presence_room() {
-    let (app, _state) = build();
+async fn read_only_share_guest_observes_presence_without_joining_as_a_peer() {
+    let (app, state) = build();
     let account = register_and_login(&app).await;
 
     // Upload a snapshot with one note (uid n-1 → mapped to note-1) and create
-    // a read-only share for note-1 (read-only guests may still see cursors).
+    // a read-only share for note-1. Read-only guests still see editors'
+    // cursors, but never appear in anyone else's presence list.
     let (status, _) = json_request(
         &app,
         "PUT",
@@ -400,51 +427,143 @@ async fn share_guest_and_vault_account_share_the_presence_room() {
     send_presence(&mut desktop, "n-1", 3, 3, "一起看这段", None).await;
     let own_snapshot = wait_for_type(&mut desktop, "presence-snapshot").await;
     assert_eq!(own_snapshot["peers"], json!([]));
+    let desktop_client = own_snapshot["client_id"].as_u64().unwrap();
 
-    // A share guest connects to the legacy note socket for note-1 and sends
-    // presence with a guest name: the room resolves to the snapshot note.
+    // A read-only share guest connects to the legacy note socket for note-1
+    // and sends presence: the room resolves to the snapshot note and the
+    // guest's snapshot lists the editor.
     let mut guest = connect_sync(addr, "note-1", &share_token).await;
     send_presence(&mut guest, "ignored", 8, 12, "同一段", Some("访客甲")).await;
     let guest_snapshot = wait_for_type(&mut guest, "presence-snapshot").await;
-    assert_eq!(guest_snapshot["note_uid"], "n-1", "guest joins the account note room");
+    assert_eq!(guest_snapshot["note_uid"], "n-1", "guest observes the account note room");
     let peers = guest_snapshot["peers"].as_array().unwrap();
     assert_eq!(peers.len(), 1, "guest sees the desktop peer: {guest_snapshot}");
-    let desktop_client = peers[0]["client_id"].as_u64().unwrap();
+    assert_eq!(peers[0]["client_id"], desktop_client);
     assert_eq!(peers[0]["name"], account.email);
     assert_eq!(peers[0]["color"], cursor_color(desktop_client));
     assert!(peers[0]["device"].as_str().unwrap().contains("测试设备"));
+    let guest_client = guest_snapshot["client_id"].as_u64().unwrap();
+    assert_ne!(guest_client, desktop_client);
 
-    // The desktop receives the guest's presence with the guest's name.
+    // Subsequent movement from the editor still reaches the guest.
+    send_presence(&mut desktop, "n-1", 5, 7, "下一段", None).await;
+    let moved_at_guest = wait_for_type(&mut guest, "presence").await;
+    assert_eq!(moved_at_guest["client_id"], desktop_client);
+    assert_eq!(moved_at_guest["cursor"], json!({ "anchor": 5, "head": 7 }));
+    assert_eq!(moved_at_guest["section"], "下一段");
+
+    // The editor never sees the read-only guest's cursor.
+    expect_no_presence(&mut desktop, 250).await;
+
+    // A second (anonymous) read-only guest also observes without joining;
+    // read-only guests do not see each other either.
+    let mut anonymous = connect_sync(addr, "note-1", &share_token).await;
+    send_presence(&mut anonymous, "n-1", 0, 0, "", Some("   ")).await;
+    let anon_snapshot = wait_for_type(&mut anonymous, "presence-snapshot").await;
+    let anon_peers = anon_snapshot["peers"].as_array().unwrap();
+    assert_eq!(anon_peers.len(), 1, "anonymous observer sees only the editor: {anon_snapshot}");
+    assert_eq!(anon_peers[0]["client_id"], desktop_client);
+    expect_no_presence(&mut guest, 250).await;
+    let room = account_room(&account.user_id, "n-1");
+    let hub_snapshot = state.presence.snapshot(&room, "n-1", 0, presence::now_ms());
+    assert_eq!(
+        hub_snapshot["peers"].as_array().unwrap().len(),
+        1,
+        "the room only holds the editor: {hub_snapshot}"
+    );
+
+    // A read-only guest disconnecting does not announce a leave to the editor.
+    drop(guest);
+    expect_no_presence(&mut desktop, 250).await;
+    let _ = &mut anonymous;
+
+    // An account sync socket (`/api/web/sync` with an access token) for the
+    // mapped document still joins the room as a peer under the account email.
+    let mut web_sync = connect_sync(addr, "note-1", &account.access).await;
+    send_presence(&mut web_sync, "n-1", 4, 4, "", None).await;
+    let sync_at_desktop = wait_for_type(&mut desktop, "presence").await;
+    assert_eq!(sync_at_desktop["name"], account.email);
+}
+
+#[tokio::test]
+async fn write_share_guest_is_visible_until_the_link_is_downgraded_to_read() {
+    let (app, _state) = build();
+    let account = register_and_login(&app).await;
+    let (status, _) = json_request(
+        &app,
+        "PUT",
+        "/api/vault/snapshot",
+        json!({
+            "version": 0,
+            "folders": [{ "uid": "f-default", "parent_uid": null, "title": "默认", "sort": 0, "created_at": "2026-01-01T00:00:00.000Z" }],
+            "notes": [{ "uid": "n-1", "parent_uid": "f-default", "title": "协同笔记", "note_type": "text",
+                        "sort": 0, "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z",
+                        "markdown": "# 协同笔记\n\n一起看这段" }]
+        }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, share) = json_request(
+        &app,
+        "POST",
+        "/api/shares",
+        json!({ "doc_id": "note-1", "permission": "write", "expires_in_secs": null }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{share}");
+    let share_token = share["token"].as_str().unwrap().to_string();
+    let share_id = share["share_id"].as_str().unwrap().to_string();
+
+    let addr = serve(&app).await;
+    let mut desktop = connect_vault(addr, &account.access).await;
+    send_presence(&mut desktop, "n-1", 1, 1, "开头", None).await;
+    let own_snapshot = wait_for_type(&mut desktop, "presence-snapshot").await;
+    let desktop_client = own_snapshot["client_id"].as_u64().unwrap();
+
+    // A write-permission share guest joins the room and is visible in both
+    // directions.
+    let mut guest = connect_sync(addr, "note-1", &share_token).await;
+    send_presence(&mut guest, "n-1", 8, 12, "同一段", Some("访客甲")).await;
+    let guest_snapshot = wait_for_type(&mut guest, "presence-snapshot").await;
+    let peers = guest_snapshot["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "write guest sees the editor: {guest_snapshot}");
+    assert_eq!(peers[0]["client_id"], desktop_client);
     let guest_at_desktop = wait_for_type(&mut desktop, "presence").await;
     let guest_client = guest_at_desktop["client_id"].as_u64().unwrap();
     assert_eq!(guest_at_desktop["note_uid"], "n-1");
     assert_eq!(guest_at_desktop["name"], "访客甲");
-    assert_eq!(guest_at_desktop["device"], "浏览器", "share guests present as 浏览器");
+    assert_eq!(guest_at_desktop["device"], "浏览器");
     assert_eq!(guest_at_desktop["color"], cursor_color(guest_client));
     assert_eq!(guest_at_desktop["cursor"], json!({ "anchor": 8, "head": 12 }));
     assert_eq!(guest_at_desktop["section"], "同一段");
 
-    // A guest without a name falls back to 「访客」, and blank names too.
-    let mut anonymous = connect_sync(addr, "note-1", &share_token).await;
-    send_presence(&mut anonymous, "n-1", 0, 0, "", Some("   ")).await;
-    let anon_at_desktop = wait_for_type(&mut desktop, "presence").await;
-    assert_eq!(anon_at_desktop["name"], "访客");
-    assert_eq!(anon_at_desktop["device"], "浏览器");
-
-    // Guest disconnect announces leave to the desktop.
-    drop(guest);
+    // Downgrade the link to read-only: the guest leaves the room so the editor
+    // drops its cursor, while the guest keeps observing the editor.
+    let (status, _) = json_request(
+        &app,
+        "PATCH",
+        &format!("/api/shares/{share_id}"),
+        json!({ "permission": "read" }),
+        Some(&account.access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let left = wait_for_type(&mut desktop, "presence-leave").await;
     assert_eq!(left["client_id"], guest_client);
     assert_eq!(left["note_uid"], "n-1");
-    let _ = &mut anonymous;
+    let permission_frame = wait_for_type(&mut guest, "permission").await;
+    assert_eq!(permission_frame["permission"], "read");
 
-    // An account sync socket (`/api/web/sync` with an access token) for the
-    // mapped document joins the same room under the account email.
-    let mut web_sync = connect_sync(addr, "note-1", &account.access).await;
-    send_presence(&mut web_sync, "n-1", 4, 4, "", None).await;
-    let sync_at_desktop = wait_for_type(&mut desktop, "presence").await;
-    assert_ne!(sync_at_desktop["name"], "访客");
-    assert_eq!(sync_at_desktop["name"], account.email);
+    expect_no_presence(&mut desktop, 250).await;
+    send_presence(&mut guest, "n-1", 9, 9, "同一段", Some("访客甲")).await;
+    expect_no_presence(&mut desktop, 250).await;
+    send_presence(&mut desktop, "n-1", 2, 2, "移动", None).await;
+    let moved_at_guest = wait_for_type(&mut guest, "presence").await;
+    assert_eq!(moved_at_guest["client_id"], desktop_client);
+    assert_eq!(moved_at_guest["cursor"], json!({ "anchor": 2, "head": 2 }));
+    assert_eq!(moved_at_guest["section"], "移动");
 }
 
 #[tokio::test]
@@ -502,78 +621,71 @@ async fn connect_sync_owner(
 }
 
 #[tokio::test]
-async fn temp_share_presence_room_relays_readonly_guests_and_the_desktop_owner() {
+async fn temp_share_readonly_guests_observe_the_desktop_owner_without_joining() {
     let (app, _state) = build();
     let (doc_id, share_token, owner_token) = create_temp_share(&app, "read").await;
     let addr = serve(&app).await;
-    let mut guest_a = connect_sync(addr, &doc_id, &share_token).await;
-    let mut guest_b = connect_sync(addr, &doc_id, &share_token).await;
 
-    // A read-only guest may still send presence; it joins the link's room.
-    send_presence(&mut guest_a, &doc_id, 2, 2, "开头", Some("访客甲")).await;
-    let a_snapshot = wait_for_type(&mut guest_a, "presence-snapshot").await;
-    assert_eq!(a_snapshot["note_uid"], doc_id);
-    assert_eq!(a_snapshot["peers"], json!([]));
-    let a_client = a_snapshot["client_id"].as_u64().unwrap();
-
-    send_presence(&mut guest_b, &doc_id, 5, 9, "同一段", Some("访客乙")).await;
-    let b_snapshot = wait_for_type(&mut guest_b, "presence-snapshot").await;
-    assert_eq!(b_snapshot["note_uid"], doc_id);
-    let peers = b_snapshot["peers"].as_array().unwrap();
-    assert_eq!(peers.len(), 1, "second guest sees the first: {b_snapshot}");
-    assert_eq!(peers[0]["client_id"], a_client);
-    assert_eq!(peers[0]["name"], "访客甲");
-    assert_eq!(peers[0]["device"], "浏览器");
-    assert_eq!(peers[0]["color"], cursor_color(a_client));
-    let b_client = b_snapshot["client_id"].as_u64().unwrap();
-
-    let a_sees_b = wait_for_type(&mut guest_a, "presence").await;
-    assert_eq!(a_sees_b["client_id"], b_client);
-    assert_eq!(a_sees_b["note_uid"], doc_id);
-    assert_eq!(a_sees_b["name"], "访客乙");
-    assert_eq!(a_sees_b["device"], "浏览器");
-    assert_eq!(a_sees_b["cursor"], json!({ "anchor": 5, "head": 9 }));
-
-    // The desktop owner joins the same room with the verified owner token:
-    // server-assigned name 「分享者」 and device 「Z-Notes 桌面端」.
+    // The desktop owner joins the temporary link's room as a peer even though
+    // the link is read-only.
     let mut owner = connect_sync_owner(addr, &doc_id, &share_token, &owner_token).await;
     send_presence(&mut owner, "ignored", 12, 12, "第二段", Some("伪造")).await;
     let owner_snapshot = wait_for_type(&mut owner, "presence-snapshot").await;
     assert_eq!(owner_snapshot["note_uid"], doc_id);
-    let owner_peers = owner_snapshot["peers"].as_array().unwrap();
-    assert_eq!(owner_peers.len(), 2, "owner sees both guests: {owner_snapshot}");
+    assert_eq!(owner_snapshot["peers"], json!([]));
     let owner_client = owner_snapshot["client_id"].as_u64().unwrap();
 
-    let owner_at_a = wait_for_type(&mut guest_a, "presence").await;
-    assert_eq!(owner_at_a["client_id"], owner_client);
-    assert_eq!(owner_at_a["name"], "分享者");
-    assert_eq!(owner_at_a["device"], "Z-Notes 桌面端");
-    assert_eq!(owner_at_a["color"], cursor_color(owner_client));
-    assert_eq!(owner_at_a["cursor"], json!({ "anchor": 12, "head": 12 }));
-    assert_eq!(owner_at_a["section"], "第二段");
-    let owner_at_b = wait_for_type(&mut guest_b, "presence").await;
-    assert_eq!(owner_at_b["name"], "分享者");
-    assert_eq!(owner_at_b["cursor"], json!({ "anchor": 12, "head": 12 }));
+    // A read-only guest may still send presence: it observes the room, so its
+    // snapshot lists the owner with the server-assigned name and device.
+    let mut guest_a = connect_sync(addr, &doc_id, &share_token).await;
+    send_presence(&mut guest_a, &doc_id, 2, 2, "开头", Some("访客甲")).await;
+    let a_snapshot = wait_for_type(&mut guest_a, "presence-snapshot").await;
+    assert_eq!(a_snapshot["note_uid"], doc_id);
+    let peers = a_snapshot["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "read-only guest sees the owner: {a_snapshot}");
+    assert_eq!(peers[0]["client_id"], owner_client);
+    assert_eq!(peers[0]["name"], "分享者");
+    assert_eq!(peers[0]["device"], "Z-Notes 桌面端");
+    assert_eq!(peers[0]["color"], cursor_color(owner_client));
+    assert_eq!(peers[0]["cursor"], json!({ "anchor": 12, "head": 12 }));
+    assert_eq!(peers[0]["section"], "第二段");
 
-    // A guest without a name falls back to 「访客」.
+    // The owner's later movement reaches the read-only guest...
+    send_presence(&mut owner, &doc_id, 14, 14, "第三段", None).await;
+    let moved_at_a = wait_for_type(&mut guest_a, "presence").await;
+    assert_eq!(moved_at_a["client_id"], owner_client);
+    assert_eq!(moved_at_a["name"], "分享者");
+    assert_eq!(moved_at_a["cursor"], json!({ "anchor": 14, "head": 14 }));
+    assert_eq!(moved_at_a["section"], "第三段");
+
+    // ...but the owner never sees any read-only guest, and guests never see
+    // each other.
+    let mut guest_b = connect_sync(addr, &doc_id, &share_token).await;
+    send_presence(&mut guest_b, &doc_id, 5, 9, "同一段", Some("访客乙")).await;
+    let b_snapshot = wait_for_type(&mut guest_b, "presence-snapshot").await;
+    let b_peers = b_snapshot["peers"].as_array().unwrap();
+    assert_eq!(b_peers.len(), 1, "second read-only guest sees only the owner: {b_snapshot}");
+    assert_eq!(b_peers[0]["client_id"], owner_client);
+    expect_no_presence(&mut owner, 250).await;
+    expect_no_presence(&mut guest_a, 250).await;
+
+    // An anonymous read-only guest is not visible either and does not
+    // announce a leave when it disconnects.
     let mut anonymous = connect_sync(addr, &doc_id, &share_token).await;
     send_presence(&mut anonymous, &doc_id, 1, 1, "", Some("   ")).await;
-    let anon_at_owner = wait_for_type(&mut owner, "presence").await;
-    assert_eq!(anon_at_owner["name"], "访客");
-    assert_eq!(anon_at_owner["device"], "浏览器");
-
-    // A guest leaving announces presence-leave to the owner.
+    let anon_snapshot = wait_for_type(&mut anonymous, "presence-snapshot").await;
+    assert_eq!(anon_snapshot["peers"].as_array().unwrap().len(), 1);
+    expect_no_presence(&mut owner, 250).await;
     drop(guest_a);
-    let left = wait_for_type(&mut owner, "presence-leave").await;
-    assert_eq!(left["client_id"], a_client);
-    assert_eq!(left["note_uid"], doc_id);
+    expect_no_presence(&mut owner, 250).await;
+    let _ = (&mut guest_b, &mut anonymous);
 }
 
 #[tokio::test]
 async fn temp_share_presence_rooms_are_isolated_and_tokens_are_checked() {
     let (app, _state) = build();
-    let (doc_a, token_a, owner_a) = create_temp_share(&app, "read").await;
-    let (doc_b, token_b, _owner_b) = create_temp_share(&app, "read").await;
+    let (doc_a, token_a, owner_a) = create_temp_share(&app, "write").await;
+    let (doc_b, token_b, _owner_b) = create_temp_share(&app, "write").await;
     let addr = serve(&app).await;
     let mut a = connect_sync(addr, &doc_a, &token_a).await;
     let mut b = connect_sync(addr, &doc_b, &token_b).await;
