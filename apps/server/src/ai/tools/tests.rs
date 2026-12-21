@@ -432,51 +432,209 @@ fn replace_in_note_supports_occurrence_paragraph_and_heading_scopes() {
     assert!(payload(&missing_heading)["heading_candidates"].is_array());
 }
 
-#[test]
-fn read_note_hints_images_and_view_note_image_reports_server_limitation() {
-    let (ctx, _id) = setup();
+fn put_attachment(
+    ctx: &ToolContext,
+    user_id: &str,
+    name: &str,
+    mime: Option<&str>,
+    data: &[u8],
+) {
+    let hash = blake3::hash(data).to_hex().to_string();
+    ctx.state
+        .store
+        .put_vault_attachment(&crate::store::NewVaultAttachment {
+            user_id,
+            name,
+            hash: &hash,
+            mime,
+            size: data.len() as i64,
+            note_uid: Some("n-1"),
+            data,
+        })
+        .unwrap();
+}
+
+fn replace_note_body(ctx: &ToolContext, old: &str, new: &str) {
     let replaced = call(
-        &ctx,
+        ctx,
         "edit_note",
-        json!({
-            "uid": "n-1",
-            "old_string": "# 标题\n\n第一段 alpha\n\n- 项目 alpha\n- 项目 beta\n",
-            "new_string": "# 九九乘法表\n\n最后一行：\n\n![乘法表](assets/table.png)\n"
-        }),
+        json!({ "uid": "n-1", "old_string": old, "new_string": new }),
     );
     assert!(replaced.ok, "{}", replaced.content);
+}
+
+#[test]
+fn read_note_hints_images_and_view_note_image_reads_server_attachments() {
+    let (ctx, id) = setup();
+    replace_note_body(
+        &ctx,
+        "# 标题\n\n第一段 alpha\n\n- 项目 alpha\n- 项目 beta\n",
+        "# 九九乘法表\n\n最后一行：\n\n![乘法表](assets/table-1234abcd.png)\n",
+    );
     let read = call(&ctx, "read_note", json!({ "uid": "n-1" }));
     assert!(read.ok, "{}", read.content);
     assert!(read.images.is_empty());
     let read_body = payload(&read);
-    assert_eq!(read_body["images"][0]["href"], "assets/table.png");
-    assert!(read_body["image_hint"].as_str().unwrap().contains("view_note_image"));
-    assert!(read_body["content"].as_str().unwrap().contains("![乘法表](assets/table.png)"));
-
-    let view = call(&ctx, "view_note_image", json!({ "uid": "n-1", "href": "assets/table.png" }));
-    assert!(!view.ok);
-    assert!(view.images.is_empty());
-    let view_body = payload(&view);
-    assert_eq!(view_body["attached"], false);
-    assert!(view_body["error"].as_str().unwrap().contains("浏览器/服务端模式"));
-    assert_eq!(view.summary, "查看图片失败：当前为浏览器/服务端模式，无法读取本机笔记库的附件图片（附件保存在你的桌面端 Z-Notes 中）；只能看到 Markdown 图片引用，请在桌面端查看图片内容或如实告知用户。");
+    assert_eq!(read_body["images"][0]["href"], "assets/table-1234abcd.png");
+    let hint = read_body["image_hint"].as_str().unwrap();
+    assert!(hint.contains("view_note_image"));
+    assert!(hint.contains("服务器"));
+    assert!(read_body["content"]
+        .as_str()
+        .unwrap()
+        .contains("![乘法表](assets/table-1234abcd.png)"));
     assert_eq!(tool_display_name("view_note_image"), "查看图片");
 
-    // Inline data URL images work even on the server.
-    let inline = format!("data:image/png;base64,iVBORw0KGgo=");
-    let replaced = call(
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-body";
+    put_attachment(&ctx, "u1", "table-1234abcd.png", Some("image/png"), png_bytes);
+
+    // Success: attachment bytes become a data URL for the next user message.
+    let view = call(
         &ctx,
-        "edit_note",
-        json!({
-            "uid": "n-1",
-            "old_string": "![乘法表](assets/table.png)",
-            "new_string": format!("![内联]({inline})")
-        }),
+        "view_note_image",
+        json!({ "uid": "n-1", "href": "assets/table-1234abcd.png" }),
     );
-    assert!(replaced.ok, "{}", replaced.content);
+    assert!(view.ok, "{}", view.content);
+    assert_eq!(view.summary, "查看笔记《笔记一》图片：table-1234abcd.png");
+    assert_eq!(view.note_id, Some(id));
+    assert_eq!(view.images.len(), 1);
+    assert!(view.images[0].starts_with("data:image/png;base64,"));
+    let view_body = payload(&view);
+    assert_eq!(view_body["ok"], true);
+    assert_eq!(view_body["attached"], true);
+    assert_eq!(view_body["mime"], "image/png");
+    assert_eq!(view_body["size"], png_bytes.len());
+    assert_eq!(view_body["filename"], "table-1234abcd.png");
+    assert_eq!(view_body["href"], "assets/table-1234abcd.png");
+    assert_eq!(view_body["image_count"], 1);
+    assert!(view_body["hint"].as_str().unwrap().contains("图片附件"));
+
+    // Bare filename and index selection also resolve the same attachment.
+    let by_name = call(
+        &ctx,
+        "view_note_image",
+        json!({ "uid": "n-1", "href": "table-1234abcd.png" }),
+    );
+    assert!(by_name.ok, "{}", by_name.content);
+    assert_eq!(by_name.images, view.images);
+    let by_index = call(&ctx, "view_note_image", json!({ "uid": "n-1", "index": 1 }));
+    assert!(by_index.ok, "{}", by_index.content);
+    assert_eq!(by_index.images, view.images);
+
+    // MIME falls back to the file extension when the record has none.
+    put_attachment(&ctx, "u1", "photo.jpg", None, b"\xff\xd8\xffjpeg");
+    replace_note_body(
+        &ctx,
+        "![乘法表](assets/table-1234abcd.png)",
+        "![照片](assets/photo.jpg)",
+    );
+    let jpeg = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
+    assert!(jpeg.ok, "{}", jpeg.content);
+    let jpeg_body = payload(&jpeg);
+    assert_eq!(jpeg_body["mime"], "image/jpeg");
+    assert!(jpeg.images[0].starts_with("data:image/jpeg;base64,"));
+
+    // include_images=false refuses to attach image content.
+    let no_images = execute_tool_with_options(
+        &ctx,
+        "view_note_image",
+        &json!({ "uid": "n-1" }).to_string(),
+        false,
+    );
+    assert!(!no_images.ok);
+    assert!(no_images.images.is_empty());
+    assert!(payload(&no_images)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("supports_images=false"));
+    assert!(no_images.summary.contains("supports_images=false"));
+
+    // Missing attachment -> clear Chinese reason, note id still reported.
+    replace_note_body(
+        &ctx,
+        "![照片](assets/photo.jpg)",
+        "![缺失](assets/missing.png)",
+    );
+    let missing = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
+    assert!(!missing.ok);
+    assert!(missing.images.is_empty());
+    assert_eq!(missing.note_id, Some(id));
+    let missing_body = payload(&missing);
+    assert_eq!(missing_body["attached"], false);
+    let missing_reason = missing_body["reason"].as_str().unwrap();
+    assert!(missing_reason.contains("未找到图片对应的笔记附件"));
+    assert!(missing_reason.contains("missing.png"));
+    assert!(missing_reason.contains("尚未同步到服务器"));
+
+    // Another account's attachment is not readable.
+    ctx.state
+        .store
+        .create_user("u2", "u2@example.com", "hash", 0)
+        .unwrap();
+    put_attachment(&ctx, "u2", "missing.png", Some("image/png"), png_bytes);
+    let foreign = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
+    assert!(!foreign.ok);
+    assert!(payload(&foreign)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("未找到图片对应的笔记附件"));
+
+    // Non-image attachment -> unsupported format.
+    put_attachment(&ctx, "u1", "doc.pdf", Some("application/pdf"), b"%PDF-1.4");
+    replace_note_body(
+        &ctx,
+        "![缺失](assets/missing.png)",
+        "![文档](assets/doc.pdf)",
+    );
+    let pdf = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
+    assert!(!pdf.ok);
+    let pdf_reason = payload(&pdf)["reason"].as_str().unwrap().to_string();
+    assert!(pdf_reason.contains("不支持的图片格式"));
+
+    // Oversized image (> 4 MB) -> too-large reason.
+    let big = vec![0u8; 4 * 1024 * 1024 + 1];
+    put_attachment(&ctx, "u1", "big.png", Some("image/png"), &big);
+    replace_note_body(&ctx, "![文档](assets/doc.pdf)", "![大图](assets/big.png)");
+    let oversized = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
+    assert!(!oversized.ok);
+    assert!(oversized.images.is_empty());
+    let oversized_reason = payload(&oversized)["reason"].as_str().unwrap().to_string();
+    assert!(oversized_reason.contains("图片过大"));
+    assert!(oversized_reason.contains("4 MB"));
+
+    // Empty attachment bytes -> clear error.
+    put_attachment(&ctx, "u1", "empty.png", Some("image/png"), b"");
+    replace_note_body(&ctx, "![大图](assets/big.png)", "![空图](assets/empty.png)");
+    let empty = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
+    assert!(!empty.ok);
+    assert!(payload(&empty)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("图片内容为空"));
+
+    // Remote URLs are not fetched.
+    replace_note_body(
+        &ctx,
+        "![空图](assets/empty.png)",
+        "![远程](https://example.com/a.png)",
+    );
+    let remote = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
+    assert!(!remote.ok);
+    assert!(payload(&remote)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("远程图片未读取"));
+
+    // Inline data URL images work even on the server.
+    let inline = "data:image/png;base64,iVBORw0KGgo=";
+    replace_note_body(
+        &ctx,
+        "![远程](https://example.com/a.png)",
+        &format!("![内联]({inline})"),
+    );
     let view = call(&ctx, "view_note_image", json!({ "uid": "n-1" }));
     assert!(view.ok, "{}", view.content);
-    assert_eq!(view.images, vec![inline]);
+    assert_eq!(view.images, vec![inline.to_string()]);
 
     // No image references -> friendly failure.
     let plain = call(

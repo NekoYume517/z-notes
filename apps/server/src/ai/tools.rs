@@ -171,7 +171,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "view_note_image",
-            "查看笔记中的一张图片内容。参数：note_id 或 uid；图片用 href（Markdown 图片引用里的地址或文件名，如 assets/xxx.jpg）或 index（在笔记中出现的顺序，从 1 开始）指定。read_note 只返回 Markdown 图片引用文本，不包含图片画面；用户询问图片内容时调用本工具。注意：浏览器/服务端模式无法读取桌面端本机笔记库里的附件图片，会返回明确提示。",
+            "查看笔记中的一张图片内容。参数：note_id 或 uid；图片用 href（Markdown 图片引用里的地址或文件名，如 assets/xxx.jpg）或 index（在笔记中出现的顺序，从 1 开始）指定。read_note 只返回 Markdown 图片引用文本，不包含图片画面；用户询问图片内容时调用本工具。可读取已上传/同步到服务器的笔记附件图片（PNG、JPEG、WebP、GIF，单张上限 4 MB）；若返回未找到附件，说明该附件可能尚未同步到服务器，请如实告知用户或建议到桌面端 Z-Notes 确认。",
             json!({
                 "type": "object",
                 "properties": {
@@ -1219,6 +1219,138 @@ fn valid_inline_image_data_url(data_url: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '\r' | '\n'))
 }
 
+/// Largest image attachment (in raw bytes) attached to one tool result.
+const NOTE_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum length (chars) of one image data URL accepted by the multimodal
+/// message validator (`validate_image_data_url`).
+const NOTE_IMAGE_MAX_DATA_URL_CHARS: usize = 4_000_000;
+
+/// Standard base64 encoder (with padding), matching `znotes_core::ai::images`.
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Map a MIME type (or, when unrecognized/missing, the file extension) to one
+/// of the image formats the multimodal providers accept.
+fn normalized_image_mime(mime: Option<&str>, file_name: &str) -> Option<&'static str> {
+    let raw = mime.unwrap_or("").trim().to_ascii_lowercase();
+    let by_mime = match raw.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        _ => None,
+    };
+    if by_mime.is_some() {
+        return by_mime;
+    }
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn is_remote_image_url(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
+}
+
+/// Remove the importer's `-<8..32 hex>` content-hash suffix before the
+/// extension (mirrors the desktop attachment matcher).
+fn strip_content_suffix(name: &str) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    if let Some(pos) = stem.rfind('-') {
+        let suffix = &stem[pos + 1..];
+        if (8..=32).contains(&suffix.len()) && suffix.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return format!("{}{}", &stem[..pos], ext);
+        }
+    }
+    name.to_string()
+}
+
+/// Find one of the account's server-side attachments for a Markdown image
+/// target: exact basename first, then a case-insensitive basename or
+/// content-hash-suffix match against the account's attachment list.
+fn find_vault_attachment_name(ctx: &ToolContext, target: &str) -> Option<String> {
+    let wanted = target_file_name(target).trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let store = &ctx.state.store;
+    match store.get_vault_attachment(&ctx.user_id, wanted) {
+        Ok(Some(_)) => return Some(wanted.to_string()),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(error = %error, "reading vault attachment failed");
+            return None;
+        }
+    }
+    let rows = store.list_vault_attachments(&ctx.user_id).ok()?;
+    let wanted_lower = wanted.to_ascii_lowercase();
+    let wanted_stripped = strip_content_suffix(&wanted_lower);
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.name.eq_ignore_ascii_case(wanted))
+    {
+        return Some(row.name.clone());
+    }
+    rows.iter()
+        .find(|row| {
+            let base = target_file_name(&row.name).to_ascii_lowercase();
+            strip_content_suffix(&base) == wanted_stripped
+        })
+        .map(|row| row.name.clone())
+}
+
+fn build_image_data_url(mime: &str, bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("图片内容为空".to_string());
+    }
+    if bytes.len() > NOTE_IMAGE_MAX_BYTES {
+        return Err(format!(
+            "图片过大（{:.1} MB，单张上限 {} MB）",
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            NOTE_IMAGE_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let url = format!("data:{mime};base64,{}", base64_encode(bytes));
+    if url.len() > NOTE_IMAGE_MAX_DATA_URL_CHARS {
+        return Err("图片过大（上限 4 MB）".to_string());
+    }
+    Ok(url)
+}
+
 fn image_ref_list(targets: &[String]) -> Vec<Value> {
     targets
         .iter()
@@ -1330,22 +1462,97 @@ fn tool_view_note_image(
         execution.images.push(target);
         return execution;
     }
-    let reason = "当前为浏览器/服务端模式，无法读取本机笔记库的附件图片（附件保存在你的桌面端 Z-Notes 中）；只能看到 Markdown 图片引用，请在桌面端查看图片内容或如实告知用户。";
-    let mut execution = failure_with_details(
-        name,
-        reason,
-        json!({
-            "id": resolved.id,
-            "title": title,
-            "href": target,
-            "filename": target_file_name(&target),
-            "attached": false,
-            "image_count": targets.len(),
-            "images": image_ref_list(&targets),
-            "reason": reason,
-        }),
+    let fail_image = |filename: &str, reason: &str| {
+        let mut execution = failure_with_details(
+            name,
+            reason,
+            json!({
+                "id": resolved.id,
+                "title": title,
+                "href": target,
+                "filename": filename,
+                "attached": false,
+                "image_count": targets.len(),
+                "images": image_ref_list(&targets),
+                "reason": reason,
+            }),
+        );
+        execution.note_id = Some(resolved.id);
+        execution
+    };
+    if is_remote_image_url(&target) {
+        return fail_image(
+            target_file_name(&target),
+            "远程图片未读取（仅支持笔记附件中的本地图片）",
+        );
+    }
+    if !include_images {
+        return fail_image(
+            target_file_name(&target),
+            "当前模型标记为不支持图片（supports_images=false），未附带图片内容",
+        );
+    }
+    let Some(attachment_name) = find_vault_attachment_name(ctx, &target) else {
+        return fail_image(
+            target_file_name(&target),
+            &format!(
+                "未找到图片对应的笔记附件：{}（可能尚未同步到服务器）",
+                target_file_name(&target)
+            ),
+        );
+    };
+    let record = match ctx
+        .state
+        .store
+        .get_vault_attachment(&ctx.user_id, &attachment_name)
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return fail_image(
+                &attachment_name,
+                &format!("未找到图片对应的笔记附件：{attachment_name}（可能尚未同步到服务器）"),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "reading vault attachment bytes failed");
+            return fail_image(
+                &attachment_name,
+                &format!("读取图片附件失败：{error}"),
+            );
+        }
+    };
+    let Some(mime) = normalized_image_mime(record.mime.as_deref(), &record.name) else {
+        return fail_image(
+            &record.name,
+            "不支持的图片格式（仅支持 PNG、JPEG、WebP、GIF）",
+        );
+    };
+    let data_url = match build_image_data_url(mime, &record.data) {
+        Ok(url) if valid_inline_image_data_url(&url) => url,
+        Ok(_) => return fail_image(&record.name, "图片过大（上限 4 MB）"),
+        Err(reason) => return fail_image(&record.name, &reason),
+    };
+    let payload = json!({
+        "ok": true,
+        "id": resolved.id,
+        "title": title,
+        "href": target,
+        "filename": record.name,
+        "mime": mime,
+        "size": record.data.len(),
+        "attached": true,
+        "image_count": targets.len(),
+        "images": image_ref_list(&targets),
+        "hint": "图片内容已作为下一条用户消息的图片附件提供给你；请直接查看图片内容并回答，不要声称看不到图片。",
+    });
+    let mut execution = success(
+        payload,
+        format!("查看笔记《{display}》图片：{}", record.name),
+        false,
+        Some(resolved.id),
+        None,
     );
-    execution.note_id = Some(resolved.id);
+    execution.images.push(data_url);
     execution
 }
 
@@ -1460,7 +1667,7 @@ fn tool_read_note(ctx: &ToolContext, snapshot: &VaultSnapshot, args: &Value) -> 
     if !image_targets.is_empty() {
         payload["images"] = json!(image_ref_list(&image_targets));
         payload["image_hint"] = json!(format!(
-            "读取范围内有 {} 个图片引用（见 images）。read_note 只返回 Markdown 图片引用文本，不包含图片画面；需要查看图片内容时请调用 view_note_image（note_id 或 uid + href 或 index，index 从 1 开始）。注意：浏览器/服务端模式无法读取桌面端本机附件图片。",
+            "读取范围内有 {} 个图片引用（见 images）。read_note 只返回 Markdown 图片引用文本，不包含图片画面；需要查看图片内容时请调用 view_note_image（note_id 或 uid + href 或 index，index 从 1 开始），它会读取已上传/同步到服务器的附件图片；若提示未找到附件，说明该附件可能尚未同步到服务器。",
             image_targets.len()
         ));
     }
