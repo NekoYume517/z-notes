@@ -19,7 +19,9 @@
 //! a local import (via `vault_sync::notify_attachments_changed`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
 
 use super::devices;
 use super::{AppError, ErrorCode};
@@ -355,15 +357,13 @@ pub(crate) struct AttachmentSyncReport {
 
 const ASSET_PREFIX: &str = "assets/";
 
-/// Scan a block body for `assets/<name>` references that match a manifest
-/// name. The token after `assets/` accepts Unicode alphanumerics plus
-/// [`-_.`] (matching `slug_component` / `slugify_component`, so Chinese file
-/// names like `图片-1234abcd.png` are scanned) and drops trailing dots so
-/// punctuation after a link (`assets/a.png.`) still resolves.
-pub(crate) fn scan_asset_references(
-    content: &str,
-    manifest_names: &HashSet<&str>,
-) -> Vec<String> {
+/// Scan a block body for every `assets/<name>` reference token. The token
+/// after `assets/` accepts Unicode alphanumerics plus [`-_.`] (matching
+/// `slug_component` / `slugify_component`, so Chinese file names like
+/// `图片-1234abcd.png` are scanned) and drops trailing dots so punctuation
+/// after a link (`assets/a.png.`) still resolves. Deduplicated, in order of
+/// first appearance.
+pub(crate) fn extract_asset_references(content: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut search_from = 0usize;
     while search_from < content.len() {
@@ -389,7 +389,7 @@ pub(crate) fn scan_asset_references(
         }
         let after_ok = next_char != Some('/');
         let token = rest[..token_len].trim_end_matches('.');
-        if before_ok && after_ok && !token.is_empty() && manifest_names.contains(token) {
+        if before_ok && after_ok && !token.is_empty() {
             let owned = token.to_string();
             if !out.contains(&owned) {
                 out.push(owned);
@@ -398,6 +398,250 @@ pub(crate) fn scan_asset_references(
         search_from = name_start;
     }
     out
+}
+
+/// Scan a block body for `assets/<name>` references that match a manifest
+/// name (token and boundary rules live in [`extract_asset_references`]).
+pub(crate) fn scan_asset_references(
+    content: &str,
+    manifest_names: &HashSet<&str>,
+) -> Vec<String> {
+    extract_asset_references(content)
+        .into_iter()
+        .filter(|name| manifest_names.contains(name.as_str()))
+        .collect()
+}
+
+/// Outcome of one local attachment-row repair pass.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentRepairReport {
+    /// Attachment rows restored (blob + row + cache file) from local bytes.
+    pub(crate) repaired: usize,
+    /// Referenced attachments whose row and blob were already healthy.
+    pub(crate) skipped: usize,
+    /// Referenced attachments whose bytes could not be found/imported.
+    pub(crate) missing: usize,
+    pub(crate) missing_names: Vec<String>,
+}
+
+/// Every `<vault>/.znotes/cache/attachments/<id>` directory, ordered by note
+/// id (old note-id residue is scanned after the current note's own cache).
+fn cached_attachment_note_dirs(vault_root: &Path) -> Vec<(i64, PathBuf)> {
+    let cache_root = vault_root
+        .join(".znotes")
+        .join("cache")
+        .join("attachments");
+    let mut dirs: Vec<(i64, PathBuf)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&cache_root) else {
+        return dirs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let label = entry.file_name().to_string_lossy().into_owned();
+        dirs.push((label.parse::<i64>().unwrap_or(i64::MIN), path));
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    dirs
+}
+
+fn read_candidate_file(path: &Path) -> Option<Vec<u8>> {
+    if path.is_file() {
+        std::fs::read(path).ok()
+    } else {
+        None
+    }
+}
+
+/// Locate the bytes of `name` somewhere inside the vault: the note's own
+/// cache directory first, then any other note's cache (a stale note id left
+/// over from an older database), then the vault-root `assets/` directory and
+/// the note's legacy importer/exporter directories. Never leaves the vault.
+fn find_local_attachment_bytes(
+    vault_root: &Path,
+    vault: Option<&znotes_core::vault::Vault>,
+    conn: &Connection,
+    note_id: i64,
+    name: &str,
+    cache_dirs: &[(i64, PathBuf)],
+) -> Option<Vec<u8>> {
+    let current = vault_root
+        .join(".znotes")
+        .join("cache")
+        .join("attachments")
+        .join(note_id.to_string())
+        .join("assets")
+        .join(name);
+    if let Some(bytes) = read_candidate_file(&current) {
+        return Some(bytes);
+    }
+    for (other_id, dir) in cache_dirs {
+        if *other_id == note_id {
+            continue;
+        }
+        if let Some(bytes) = read_candidate_file(&dir.join("assets").join(name)) {
+            return Some(bytes);
+        }
+    }
+    let vault = vault?;
+    if let Ok(path) = vault.resolve(format!("assets/{name}")) {
+        if let Some(bytes) = read_candidate_file(&path) {
+            return Some(bytes);
+        }
+    }
+    if let Ok(config) = vault.load_config() {
+        if let Ok((importer_dir, exporter_dir)) =
+            znotes_core::attachments::note_directory_variants(conn, note_id, &config.notes_dir)
+        {
+            for dir in [importer_dir, exporter_dir] {
+                if dir.is_empty() {
+                    continue;
+                }
+                if let Ok(path) = vault.resolve(format!("{dir}/assets/{name}")) {
+                    if let Some(bytes) = read_candidate_file(&path) {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn attachment_row_has_blob(conn: &Connection, row: &znotes_core::db::Attachment) -> bool {
+    let hash = row
+        .blob_hash
+        .clone()
+        .filter(|hash| !hash.is_empty())
+        .unwrap_or_else(|| row.hash.clone());
+    !hash.is_empty() && db::blob_exists(conn, &hash).unwrap_or(false)
+}
+
+/// Restore missing `attachments` rows (and their blob + cache copy) for live
+/// notes whose bodies still reference `assets/<name>`.
+///
+/// Earlier builds dropped every attachment row of a note whenever a vault
+/// snapshot was applied, leaving the shared `blobs` and the disposable cache
+/// files behind. This pass scans live note blocks for `assets/<name>`
+/// references and, when the note's row or blob is missing, imports the bytes
+/// found in the cache (the note's own directory or another note's leftover
+/// directory) or a legacy file under the exact stored name. Healthy rows are
+/// left untouched, missing bytes are counted and skipped, and a single
+/// failure never aborts the pass. Only local DB/cache files are touched.
+pub(crate) fn repair_local_attachments(db_path: &str) -> Result<AttachmentRepairReport, AppError> {
+    if !Path::new(db_path).exists() {
+        return Ok(AttachmentRepairReport::default());
+    }
+    let conn = db::open_db(db_path).map_err(|error| {
+        AppError::with_detail(ErrorCode::Io, "无法读取附件数据库", error.to_string())
+    })?;
+    let vault_root = znotes_core::recovery::vault_root_for_db(db_path);
+
+    // Collect referenced `(note_id, name)` pairs from live note blocks.
+    let mut refs: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT n.id, b.content \
+                 FROM nodes n JOIN blocks b ON b.node_id = n.id \
+                 WHERE n.deleted = 0 AND n.type = 'note' \
+                 ORDER BY n.id, b.sort, b.id",
+            )
+            .map_err(|error| {
+                AppError::with_detail(ErrorCode::Io, "无法读取笔记正文", error.to_string())
+            })?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| {
+                AppError::with_detail(ErrorCode::Io, "无法读取笔记正文", error.to_string())
+            })?;
+        let mut seen: HashSet<(i64, String)> = HashSet::new();
+        for row in rows.flatten() {
+            let (note_id, content) = row;
+            for name in extract_asset_references(&content) {
+                if !znotes_core::attachments::valid_stored_name(&name) {
+                    continue;
+                }
+                if seen.insert((note_id, name.clone())) {
+                    refs.push((note_id, name));
+                }
+            }
+        }
+    }
+    let mut report = AttachmentRepairReport::default();
+    if refs.is_empty() {
+        return Ok(report);
+    }
+
+    let vault = znotes_core::vault::Vault::open(&vault_root).ok();
+    let cache_dirs = cached_attachment_note_dirs(&vault_root);
+    let mut rows_by_note: HashMap<i64, Vec<znotes_core::db::Attachment>> = HashMap::new();
+    for (note_id, name) in refs {
+        if !rows_by_note.contains_key(&note_id) {
+            let rows = db::attachments_for_node(&conn, note_id).map_err(|error| {
+                AppError::with_detail(ErrorCode::Io, "无法读取附件列表", error.to_string())
+            })?;
+            rows_by_note.insert(note_id, rows);
+        }
+        let existing_row = rows_by_note[&note_id]
+            .iter()
+            .find(|row| znotes_core::attachments::basename(&row.path) == name)
+            .cloned();
+        if existing_row
+            .as_ref()
+            .is_some_and(|row| attachment_row_has_blob(&conn, row))
+        {
+            report.skipped += 1;
+            continue;
+        }
+        let Some(bytes) = find_local_attachment_bytes(
+            &vault_root,
+            vault.as_ref(),
+            &conn,
+            note_id,
+            &name,
+            &cache_dirs,
+        ) else {
+            report.missing += 1;
+            if !report.missing_names.contains(&name) {
+                report.missing_names.push(name);
+            }
+            continue;
+        };
+        let mime = znotes_core::attachments::mime_for_file_name(&name);
+        match znotes_core::attachments::import_attachment_named(
+            &conn,
+            &vault_root,
+            note_id,
+            &name,
+            mime,
+            &bytes,
+        ) {
+            Ok(imported) => {
+                report.repaired += 1;
+                if let Some(rows) = rows_by_note.get_mut(&note_id) {
+                    if let Some(pos) = rows
+                        .iter()
+                        .position(|row| row.id == imported.attachment.id)
+                    {
+                        rows[pos] = imported.attachment;
+                    } else {
+                        rows.push(imported.attachment);
+                    }
+                }
+            }
+            Err(_) => {
+                report.missing += 1;
+                if !report.missing_names.contains(&name) {
+                    report.missing_names.push(name);
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Map each manifest attachment name referenced by a live local note to the
@@ -505,6 +749,11 @@ pub(crate) fn sync_attachments(
 ) -> Result<AttachmentSyncReport, AppError> {
     if !Path::new(db_path).exists() {
         return Ok(AttachmentSyncReport::default());
+    }
+    // Restore attachment rows a previous snapshot apply dropped (bytes and
+    // blobs are still local) before collecting what needs to upload.
+    if let Err(error) = repair_local_attachments(db_path) {
+        eprintln!("attachment repair failed: {}", error.message);
     }
     let local = collect_local_attachments(db_path)?;
     let response = devices::http_request(endpoint, "GET", ATTACHMENTS_PATH, Some(bearer), None)
@@ -1059,6 +1308,15 @@ mod tests {
             &unicode_names,
         )
         .is_empty());
+
+        // The manifest-free extractor returns every referenced token once.
+        assert_eq!(
+            extract_asset_references(&format!(
+                "![a](assets/a-1.png) and ![b](assets/{unicode_name}#znotes-w=300) again assets/a-1.png"
+            )),
+            vec!["a-1.png".to_string(), unicode_name.to_string()]
+        );
+        assert!(extract_asset_references("myassets/a-1.png and assets/b.pdf/extra").is_empty());
     }
 
     fn add_note_with_body(vault: &TempVault, title: &str, body: &str) -> (i64, String) {
@@ -1290,6 +1548,152 @@ mod tests {
             .0
             .starts_with(&format!("GET /api/vault/attachments/{remote_name} HTTP/1.1")));
         let _ = (local_uid, local_hash);
+    }
+
+    #[test]
+    fn repair_restores_missing_rows_from_stale_cache_and_legacy_files() {
+        let vault = TempVault::new("repair");
+        let name = "墙体样条线轮廓-5d438219.png";
+        let bytes = b"PNG-WALL".to_vec();
+        let hash = znotes_core::attachments::content_hash(&bytes);
+        let (note_id, _uid) =
+            add_note_with_body(&vault, "带图", &format!("![图](assets/{name})"));
+        // Simulate an older database: bytes only in another note's cache dir
+        // (the note id changed after a snapshot apply) and no row / blob.
+        let stale_dir = vault.root.join(".znotes/cache/attachments/132/assets");
+        std::fs::create_dir_all(&stale_dir).expect("stale cache dir");
+        std::fs::write(stale_dir.join(name), &bytes).expect("stale cache file");
+
+        let report = repair_local_attachments(&vault.db_text()).expect("repair");
+        assert_eq!(report.repaired, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.missing, 0);
+
+        let conn = vault.conn();
+        let rows = db::attachments_for_node(&conn, note_id).expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(znotes_core::attachments::basename(&rows[0].path), name);
+        assert_eq!(rows[0].blob_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(rows[0].mime.as_deref(), Some("image/png"));
+        assert_eq!(rows[0].size, bytes.len() as i64);
+        let cache = vault
+            .root
+            .join(format!(".znotes/cache/attachments/{note_id}/assets/{name}"));
+        assert_eq!(std::fs::read(cache).expect("cache file"), bytes);
+        assert!(db::blob_exists(&conn, &hash).unwrap());
+
+        // A second pass skips the healthy row and never duplicates it.
+        let again = repair_local_attachments(&vault.db_text()).expect("second repair");
+        assert_eq!(
+            again,
+            AttachmentRepairReport {
+                repaired: 0,
+                skipped: 1,
+                missing: 0,
+                missing_names: Vec::new(),
+            }
+        );
+        assert_eq!(db::attachments_for_node(&conn, note_id).expect("rows").len(), 1);
+
+        // Row present but its blob is gone (legacy row, blobs table empty):
+        // the blob, cache file and row are restored in place, not duplicated.
+        conn.execute(
+            "UPDATE attachments SET blob_hash = NULL, hash = 'legacy'",
+            [],
+        )
+        .expect("mark legacy");
+        conn.execute("DELETE FROM blobs", []).expect("drop blobs");
+        assert!(!db::blob_exists(&conn, &hash).unwrap());
+        let restored = repair_local_attachments(&vault.db_text()).expect("restore blob");
+        assert_eq!(restored.repaired, 1);
+        assert_eq!(restored.skipped, 0);
+        assert!(db::blob_exists(&conn, &hash).unwrap());
+        assert_eq!(db::attachments_for_node(&conn, note_id).expect("rows").len(), 1);
+
+        // Missing database file → empty report, no error.
+        let absent = repair_local_attachments("Z:/definitely/missing/index.db")
+            .expect("missing db");
+        assert_eq!(absent, AttachmentRepairReport::default());
+    }
+
+    #[test]
+    fn repair_reports_missing_bytes_and_falls_back_to_vault_root_assets() {
+        let vault = TempVault::new("repair-missing");
+        let missing_name = "missing-00000000.png";
+        let (note_id, _uid) =
+            add_note_with_body(&vault, "缺图", &format!("![图](assets/{missing_name})"));
+        let report = repair_local_attachments(&vault.db_text()).expect("repair missing");
+        assert_eq!(report.repaired, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.missing, 1);
+        assert_eq!(report.missing_names, vec![missing_name.to_string()]);
+        assert!(db::attachments_for_node(&vault.conn(), note_id)
+            .unwrap()
+            .is_empty());
+
+        // A file under the vault-root assets/ directory is picked up too.
+        let root_name = "root-11111111.png";
+        let bytes = b"ROOT-PNG".to_vec();
+        let (root_note, _uid) =
+            add_note_with_body(&vault, "根图", &format!("![图](assets/{root_name})"));
+        let assets = vault.root.join("assets");
+        std::fs::create_dir_all(&assets).expect("assets dir");
+        std::fs::write(assets.join(root_name), &bytes).expect("root asset");
+        let report = repair_local_attachments(&vault.db_text()).expect("repair root");
+        assert_eq!(report.repaired, 1);
+        assert_eq!(report.missing, 1);
+        assert_eq!(report.missing_names, vec![missing_name.to_string()]);
+        let rows = db::attachments_for_node(&vault.conn(), root_note).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            znotes_core::attachments::basename(&rows[0].path),
+            root_name
+        );
+        let cache = vault
+            .root
+            .join(format!(".znotes/cache/attachments/{root_note}/assets/{root_name}"));
+        assert_eq!(std::fs::read(cache).expect("cache file"), bytes);
+    }
+
+    #[test]
+    fn sync_repairs_dropped_attachment_rows_and_uploads_them() {
+        let vault = TempVault::new("repair-upload");
+        let name = "墙体样条线轮廓-5d438219.png";
+        let bytes = b"PNG-REPAIR".to_vec();
+        let hash = znotes_core::attachments::content_hash(&bytes);
+        let (note_id, uid) =
+            add_note_with_body(&vault, "恢复", &format!("![图](assets/{name})"));
+        // Bytes survive in another note's cache dir; row/blob are gone.
+        let stale_dir = vault.root.join(".znotes/cache/attachments/132/assets");
+        std::fs::create_dir_all(&stale_dir).expect("stale cache dir");
+        std::fs::write(stale_dir.join(name), &bytes).expect("stale cache file");
+
+        let (port, handle) = spawn_stub(vec![
+            (200, json_body(serde_json::json!({ "attachments": [] }))),
+            (
+                200,
+                json_body(serde_json::json!({ "ok": true, "deduplicated": false })),
+            ),
+        ]);
+        let endpoint = stub_endpoint(port);
+        let report = sync_attachments(&endpoint, "za1.access", &vault.db_text())
+            .expect("sync pass");
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.failed, 0);
+        let seen = handle.join().expect("stub join");
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("GET /api/vault/attachments HTTP/1.1"));
+        assert!(seen[1].0.starts_with(&format!(
+            "PUT /api/vault/attachments/{}",
+            url_encode_component(name)
+        )));
+        assert!(seen[1].0.contains(&format!("note_uid={uid}")));
+        assert_eq!(seen[1].1, bytes);
+
+        let rows = db::attachments_for_node(&vault.conn(), note_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(znotes_core::attachments::basename(&rows[0].path), name);
+        assert_eq!(rows[0].blob_hash.as_deref(), Some(hash.as_str()));
     }
 
     #[test]

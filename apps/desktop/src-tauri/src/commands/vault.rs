@@ -156,6 +156,18 @@ pub fn open_vault(
         eprintln!("default folder migration failed for `{}`: {error}", db_path.display());
     }
     drop(conn);
+    // Earlier builds dropped attachment rows when a vault snapshot was applied
+    // (blobs and cache files survived). Restore any missing rows from local
+    // bytes now so images/attachments render and upload again. Failures are
+    // logged and never block opening the vault.
+    let repair_db = db_path.to_string_lossy().into_owned();
+    if let Err(error) = super::attachment_sync::repair_local_attachments(&repair_db) {
+        eprintln!(
+            "attachment row repair failed for `{}`: {}",
+            db_path.display(),
+            error.message
+        );
+    }
 
     let config = vault.load_config().map_err(map_vault_error)?;
     let paths = VaultPaths {

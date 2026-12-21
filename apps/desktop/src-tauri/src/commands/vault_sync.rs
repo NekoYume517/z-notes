@@ -1499,6 +1499,11 @@ pub(crate) fn apply_snapshot_core(
         };
         uid_to_id.insert(note.uid.clone(), id);
         incoming_uids.insert(note.uid.clone());
+        // Attachment rows are keyed by note, not by block: remember them so
+        // rows whose stored file is still referenced by the synced body can be
+        // kept (the cache files and `blobs` rows stay local either way).
+        let previous_attachments = db::attachments_for_node(&tx, id)
+            .map_err(|error| map_db_err("读取附件引用失败", error))?;
         // Replace the note's blocks with one paragraph holding the whole body.
         tx.execute("DELETE FROM blocks WHERE node_id = ?1", [id])
             .map_err(|error| map_db_err("替换笔记正文失败", error))?;
@@ -1508,10 +1513,26 @@ pub(crate) fn apply_snapshot_core(
             params![db::new_uid(), id, note.markdown],
         )
         .map_err(|error| map_db_err("写入笔记正文失败", error))?;
-        // Attachment references describe the replaced content: drop them (the
-        // shared blob rows are kept).
-        tx.execute("DELETE FROM attachments WHERE node_id = ?1", [id])
-            .map_err(|error| map_db_err("清理附件引用失败", error))?;
+        // Keep attachment rows still referenced by the new body; drop rows for
+        // files the note no longer references (the shared blob rows are kept).
+        // New notes have no previous rows, so nothing is inserted here — the
+        // server-to-desktop download pass fills them in.
+        let referenced: HashSet<String> =
+            super::attachment_sync::extract_asset_references(&note.markdown)
+                .into_iter()
+                .collect();
+        for row in previous_attachments {
+            let name = row
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !referenced.contains(name) {
+                tx.execute("DELETE FROM attachments WHERE id = ?1", [row.id])
+                    .map_err(|error| map_db_err("清理附件引用失败", error))?;
+            }
+        }
         // Custom attribute values are replaced wholesale for this note.
         tx.execute("DELETE FROM node_attr_values WHERE node_id = ?1", [id])
             .map_err(|error| map_db_err("清理属性值失败", error))?;
@@ -4893,6 +4914,109 @@ mod tests {
         assert_ne!(notes[0].node.uid, dropped.uid);
         let note = znotes_core::note::get_note(&conn, notes[0].node.id).expect("get note");
         assert_eq!(note.blocks[0].content, "云端改过");
+    }
+
+    #[test]
+    fn apply_keeps_referenced_attachment_rows_and_drops_unreferenced_ones() {
+        let vault = TempVault::new("apply-attachments");
+        let conn = vault.conn();
+        let folder = znotes_core::tree::list_tree(&conn)
+            .expect("tree")
+            .into_iter()
+            .find(|entry| entry.node.node_type == "folder")
+            .expect("default folder")
+            .node;
+        let note = znotes_core::note::create_note(&conn, Some(folder.id), "带图", Some("占位"))
+            .expect("note");
+        let note_id = note.node.id;
+        let note_uid = note.node.uid.clone();
+        let imported = znotes_core::attachments::import_attachment(
+            &conn,
+            &vault.root,
+            note_id,
+            "默认",
+            "pic.png",
+            b"PNG-APPLY",
+        )
+        .expect("import attachment");
+        let stored_name = imported.filename.clone();
+        let body = format!("![图](assets/{stored_name})");
+        conn.execute(
+            "UPDATE blocks SET content = ?1 WHERE node_id = ?2",
+            params![&body, note_id],
+        )
+        .expect("body");
+        let snapshot = export_snapshot_core(&conn, 0).expect("export");
+        drop(conn);
+
+        // Applying a snapshot whose body still references the attachment keeps
+        // the row, blob and cache file.
+        apply_snapshot_core(&vault.db_text(), &snapshot).expect("apply referenced");
+        {
+            let conn = vault.conn();
+            let rows = db::attachments_for_node(&conn, note_id).expect("rows");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                znotes_core::attachments::basename(&rows[0].path),
+                stored_name
+            );
+            assert_eq!(
+                rows[0].blob_hash.as_deref(),
+                Some(imported.attachment.hash.as_str())
+            );
+            assert!(db::blob_exists(&conn, &imported.attachment.hash).unwrap());
+            let cache = vault
+                .root
+                .join(format!(".znotes/cache/attachments/{note_id}/assets/{stored_name}"));
+            assert_eq!(std::fs::read(cache).expect("cache file"), b"PNG-APPLY");
+        }
+
+        // A snapshot that no longer references the file drops only the row;
+        // the shared blob stays.
+        let mut stripped = snapshot.clone();
+        let target = stripped
+            .notes
+            .iter_mut()
+            .find(|note| note.uid == note_uid)
+            .expect("note");
+        target.markdown = "正文不再引用附件".into();
+        apply_snapshot_core(&vault.db_text(), &stripped).expect("apply stripped");
+        {
+            let conn = vault.conn();
+            assert!(db::attachments_for_node(&conn, note_id)
+                .expect("rows")
+                .is_empty());
+            assert!(db::blob_exists(&conn, &imported.attachment.hash).unwrap());
+        }
+
+        // A brand-new note referencing an attachment name (no local row yet)
+        // applies cleanly; the download pass fills the row later.
+        let mut with_new = stripped.clone();
+        with_new.notes.push(VaultNoteSnapshot {
+            uid: "note-new-att".into(),
+            parent_uid: folder.uid.clone(),
+            title: "新笔记".into(),
+            note_type: "text".into(),
+            icon: None,
+            sort: 0,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+            markdown: format!("![图](assets/{stored_name})"),
+            tags: vec![],
+            attributes: BTreeMap::new(),
+        });
+        apply_snapshot_core(&vault.db_text(), &with_new).expect("apply new note");
+        let conn = vault.conn();
+        let entries = znotes_core::tree::list_tree(&conn).expect("tree");
+        let new_id = entries
+            .iter()
+            .find(|entry| entry.node.uid == "note-new-att")
+            .expect("new note")
+            .node
+            .id;
+        assert!(db::attachments_for_node(&conn, new_id)
+            .expect("rows")
+            .is_empty());
     }
 
     #[test]
