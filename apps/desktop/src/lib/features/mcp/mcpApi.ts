@@ -17,6 +17,7 @@ export interface McpConfigUpdateInput {
   enabled?: boolean;
   port?: number;
   read_only?: boolean;
+  require_auth?: boolean;
 }
 
 /** The MCP command surface the settings section uses. */
@@ -61,6 +62,7 @@ export function createMcpApi(bindings = commands): McpApi {
           enabled: input.enabled ?? null,
           port: input.port ?? null,
           read_only: input.read_only ?? null,
+          require_auth: input.require_auth ?? null,
         }),
       ),
     start: async () => unwrap(await bindings.mcpServerStart()),

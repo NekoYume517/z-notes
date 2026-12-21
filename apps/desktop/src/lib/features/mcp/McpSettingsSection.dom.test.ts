@@ -23,6 +23,7 @@ function makeStatus(overrides: Partial<McpStatusDto_Serialize> = {}): McpStatusD
     actual_port: null,
     url: null,
     read_only: false,
+    require_auth: false,
     token: TOKEN,
     token_hint: '••••••••4567',
     error: null,
@@ -82,11 +83,13 @@ function fakeApi(overrides: Partial<MockedMcp> = {}): MockedMcp {
       const enabled = input.enabled ?? base.enabled;
       const port = input.port ?? base.port;
       const read_only = input.read_only ?? base.read_only;
+      const require_auth = input.require_auth ?? base.require_auth;
       return {
         ...base,
         enabled,
         port,
         read_only,
+        require_auth,
         running: enabled,
         actual_port: enabled ? port : null,
         url: enabled ? `http://127.0.0.1:${port}/mcp` : null,
@@ -159,7 +162,8 @@ describe('McpSettingsSection', () => {
     expect(target.textContent).not.toContain('可用工具');
     expect(target.textContent).not.toContain('read_note');
 
-    // Exactly two copyable Streamable HTTP configurations.
+    // Exactly two copyable Streamable HTTP configurations; loopback needs no
+    // auth by default so neither snippet carries an Authorization header.
     const expected = buildStreamableHttpClientConfig('http://127.0.0.1:3927/mcp', TOKEN);
     const studio = target.querySelector('[data-testid="mcp-snippet-studio"]')?.textContent ?? '';
     const mcpJson = target.querySelector('[data-testid="mcp-snippet-mcp-json"]')?.textContent ?? '';
@@ -167,7 +171,9 @@ describe('McpSettingsSection', () => {
     expect(mcpJson).toBe(expected);
     expect(studio).toContain('"type": "http"');
     expect(studio).toContain('"url": "http://127.0.0.1:3927/mcp"');
-    expect(studio).toContain(`"headers": { "Authorization": "Bearer ${TOKEN}" }`);
+    expect(studio).not.toContain('Authorization');
+    expect(studio).not.toContain('headers');
+    expect(studio).not.toContain(TOKEN);
     expect(studio).not.toContain('sse');
     expect(studio).not.toContain('/sse');
     expect(studio).not.toContain('--mcp-stdio');
@@ -177,7 +183,6 @@ describe('McpSettingsSection', () => {
         znotes: {
           type: 'http',
           url: 'http://127.0.0.1:3927/mcp',
-          headers: { Authorization: `Bearer ${TOKEN}` },
         },
       },
     });
@@ -372,6 +377,72 @@ describe('McpSettingsSection', () => {
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
     expect(writeText.mock.calls[1][0]).toBe(expected);
     await vi.waitFor(() => expect(buttonByAria(target, `复制${MCP_JSON_LABEL}`).textContent?.trim()).toBe('已复制'));
+  });
+
+
+  it('defaults token protection off and toggles require_auth through updateConfig', async () => {
+    const api = fakeApi({ status: vi.fn(async () => RUNNING) });
+    const target = mount(createElement(McpSettingsSection, { api }));
+    await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-status"]')).not.toBeNull());
+    const authSwitch = target.querySelector<HTMLButtonElement>(
+      '[data-testid="mcp-require-auth-switch"]',
+    )!;
+    expect(authSwitch.getAttribute('role')).toBe('switch');
+    expect(authSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(authSwitch.getAttribute('aria-label')).toBe('需要访问令牌');
+    expect(target.textContent).toContain('默认仅本机回环访问，不需要鉴权');
+
+    flushSync(() => authSwitch.click());
+    await vi.waitFor(() => expect(api.updateConfig).toHaveBeenCalledWith({ require_auth: true }));
+    await vi.waitFor(() =>
+      expect(target.querySelector('[data-testid="mcp-action-notice"]')?.textContent).toBe(
+        '已开启访问令牌保护',
+      ),
+    );
+    expect(authSwitch.getAttribute('aria-checked')).toBe('true');
+    const withAuth =
+      target.querySelector('[data-testid="mcp-snippet-studio"]')?.textContent ?? '';
+    expect(withAuth).toContain(`"headers": { "Authorization": "Bearer ${TOKEN}" }`);
+    expect(JSON.parse(withAuth).mcpServers.znotes.headers).toEqual({
+      Authorization: `Bearer ${TOKEN}`,
+    });
+
+    flushSync(() => authSwitch.click());
+    await vi.waitFor(() => expect(api.updateConfig).toHaveBeenLastCalledWith({ require_auth: false }));
+    await vi.waitFor(() =>
+      expect(target.querySelector('[data-testid="mcp-action-notice"]')?.textContent).toBe(
+        '已关闭访问令牌保护',
+      ),
+    );
+    expect(authSwitch.getAttribute('aria-checked')).toBe('false');
+    const withoutAuth =
+      target.querySelector('[data-testid="mcp-snippet-studio"]')?.textContent ?? '';
+    expect(withoutAuth).not.toContain('Authorization');
+  });
+
+  it('copies the full token even while it is masked', async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(window.navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const api = fakeApi({ status: vi.fn(async () => RUNNING) });
+    const target = mount(createElement(McpSettingsSection, { api }));
+    await vi.waitFor(() => expect(target.querySelector('[data-testid="mcp-token"]')).not.toBeNull());
+    // Token stays masked on screen.
+    expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe('••••••••4567');
+    const copyButton = buttonByAria(target, '复制令牌');
+    expect(copyButton.getAttribute('data-testid')).toBe('mcp-copy-token');
+    flushSync(() => copyButton.click());
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(writeText.mock.calls[0][0]).toBe(TOKEN);
+    expect(writeText.mock.calls[0][0]).not.toContain('•');
+    await vi.waitFor(() =>
+      expect(target.querySelector('[data-testid="mcp-copy-token"]')?.textContent?.trim()).toBe(
+        '已复制',
+      ),
+    );
+    expect(target.querySelector('[data-testid="mcp-token"]')?.textContent).toBe('••••••••4567');
   });
 
   it('shows a copy error when the clipboard is unavailable', async () => {

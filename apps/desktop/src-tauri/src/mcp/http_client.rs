@@ -21,6 +21,9 @@ pub struct HttpResponse {
 }
 
 /// POST one JSON-RPC payload to `http://127.0.0.1:<port>/mcp`.
+///
+/// An empty `token` omits the `Authorization` header entirely, which is what
+/// the default loopback (no-auth) server expects.
 pub fn post_json(
     port: u16,
     token: &str,
@@ -30,6 +33,11 @@ pub fn post_json(
     if token.contains(['\r', '\n']) {
         return Err("访问令牌包含非法字符".to_string());
     }
+    let authorization = if token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {token}\r\n")
+    };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&address, timeout)
         .map_err(|error| format!("无法连接本机 MCP 服务 127.0.0.1:{port}：{error}"))?;
@@ -38,8 +46,7 @@ pub fn post_json(
     let request = format!(
         "POST /mcp HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
-         Authorization: Bearer {token}\r\n\
-         Content-Type: application/json\r\n\
+         {authorization}Content-Type: application/json\r\n\
          Accept: application/json, text/event-stream\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",

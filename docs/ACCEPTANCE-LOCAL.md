@@ -1025,9 +1025,9 @@ E2E completed
 
 ### 2. 本机 MCP 服务
 
-1. 打开 设置 → MCP：默认关闭；开启后显示状态、端口、令牌与只读/可读写模式切换；配置片段可见两个 Streamable HTTP 配置（Claude Desktop / Studio 与 `.mcp.json`，`type: "http"`、`/mcp` 地址、Bearer 头）。
+1. 打开 设置 → MCP：默认关闭；开启后显示状态、端口、令牌、只读/可读写模式切换与「需要访问令牌」开关（默认关闭）；配置片段默认不含 `headers`（本地回环免鉴权），开启「需要访问令牌」后两个 Streamable HTTP 配置（Claude Desktop / Studio 与 `.mcp.json`）自动带上 `"headers": { "Authorization": "Bearer <token>" }`；访问令牌卡片可显示/隐藏，也可一键复制完整令牌（不复制掩码），复制后按钮短暂显示「已复制」。
 2. 用配置片段把某个桌面 Agent 或浏览器端 MCP 客户端连到本机 MCP 服务（如 Claude Desktop、Studio 或 `.mcp.json`）：能列出 13 个工具（查看文件夹、目录树、笔记列表、搜索、分段读、大纲、标签、新建、更新、重命名、移动、加/移标签）；让它执行一次搜索和读取，再新建一篇笔记或修改一篇笔记：桌面端笔记树与内容立即刷新，并经整库同步到其它设备/网页。
-3. 检查安全：服务只监听 `127.0.0.1` 且只提供 Streamable HTTP `/mcp`（`/sse` 与 `/messages` 已移除、返回 404）；不带或带错误 Bearer 令牌的请求被拒绝；浏览器跨域请求可通过 `OPTIONS /mcp` 预检并携带 Bearer 令牌调用，非本机 `Host` 被拒绝；把端口占用的情况下服务自动换到下一个端口；配置文件在 `<vault>/.znotes/mcp.json`，不随账号同步。
+3. 检查安全：服务只监听 `127.0.0.1` 且只提供 Streamable HTTP `/mcp`（`/sse` 与 `/messages` 已移除、返回 404）；默认免鉴权时，不带 `Authorization` 头或带旧/错误 Bearer 令牌的请求都能正常返回 200；在设置页开启「需要访问令牌」后，不带或带错误令牌的请求返回 401（带 `WWW-Authenticate` 与 CORS 头），带正确令牌返回 200；浏览器跨域请求可通过 `OPTIONS /mcp` 预检调用，非本机 `Host` 被拒绝；把端口占用的情况下服务自动换到下一个端口；配置文件在 `<vault>/.znotes/mcp.json`，不随账号同步。
 4. 切换为只读模式后再调用写工具：写操作被拒绝、笔记不变；关闭服务后连接被断开。
 5. `znotes-desktop.exe --mcp-stdio` 冒烟：用 stdio 方式启动代理能连到运行中的本机 MCP 服务（不做完整桌面窗口端到端）。
 

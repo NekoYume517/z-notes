@@ -10,6 +10,7 @@ function fakeStatus() {
     actual_port: 3927,
     url: 'http://127.0.0.1:3927/mcp',
     read_only: false,
+    require_auth: false,
     token: 'znmcp_token',
     token_hint: '••••••••oken',
     error: null,
@@ -40,12 +41,21 @@ describe('createMcpApi', () => {
       enabled: true,
       port: null,
       read_only: null,
+      require_auth: null,
     });
     await expect(api.updateConfig({ port: 4000, read_only: true })).resolves.toEqual(status);
     expect(bindings.mcpServerUpdateConfig).toHaveBeenLastCalledWith({
       enabled: null,
       port: 4000,
       read_only: true,
+      require_auth: null,
+    });
+    await expect(api.updateConfig({ require_auth: true })).resolves.toEqual(status);
+    expect(bindings.mcpServerUpdateConfig).toHaveBeenLastCalledWith({
+      enabled: null,
+      port: null,
+      read_only: null,
+      require_auth: true,
     });
     await expect(api.regenerateToken()).resolves.toEqual(status);
     await expect(api.testConnection()).resolves.toMatchObject({ ok: true, tool_count: 13 });

@@ -48,9 +48,40 @@ describe('MCP model helpers', () => {
     expect(mcpEndpointUrl(4000)).toBe('http://127.0.0.1:4000/mcp');
   });
 
-  it('builds the exact Streamable HTTP mcpServers JSON configuration', () => {
+  it('omits the Authorization header by default (loopback needs no auth)', () => {
     const url = mcpEndpointUrl(3927);
-    const text = buildStreamableHttpClientConfig(url, 'znmcp_secret');
+    const expected = [
+      '{',
+      '  "mcpServers": {',
+      '    "znotes": {',
+      '      "type": "http",',
+      '      "url": "http://127.0.0.1:3927/mcp"',
+      '    }',
+      '  }',
+      '}',
+    ].join('\n');
+    expect(buildStreamableHttpClientConfig(url, 'znmcp_secret')).toBe(expected);
+    expect(buildStreamableHttpClientConfig(url, 'znmcp_secret', false)).toBe(expected);
+    const parsed = JSON.parse(expected);
+    expect(parsed).toEqual({
+      mcpServers: {
+        znotes: {
+          type: 'http',
+          url: 'http://127.0.0.1:3927/mcp',
+        },
+      },
+    });
+    expect(parsed.mcpServers.znotes.headers).toBeUndefined();
+    expect(expected).not.toContain('Authorization');
+    expect(expected).not.toContain('sse');
+    expect(expected).not.toContain('/sse');
+    expect(expected).not.toContain('command');
+    expect(expected).not.toContain('--mcp-stdio');
+  });
+
+  it('includes the Bearer header only when token protection is enabled', () => {
+    const url = mcpEndpointUrl(3927);
+    const text = buildStreamableHttpClientConfig(url, 'znmcp_secret', true);
     expect(text).toBe(
       [
         '{',
@@ -73,15 +104,11 @@ describe('MCP model helpers', () => {
         },
       },
     });
-    expect(text).not.toContain('sse');
-    expect(text).not.toContain('/sse');
-    expect(text).not.toContain('command');
-    expect(text).not.toContain('--mcp-stdio');
   });
 
   it('json-escapes the URL and token values in the Streamable HTTP configuration', () => {
     const token = 'znmcp_"quoted"\\slash';
-    const text = buildStreamableHttpClientConfig('http://127.0.0.1:4000/mcp', `  ${token}  `);
+    const text = buildStreamableHttpClientConfig('http://127.0.0.1:4000/mcp', `  ${token}  `, true);
     expect(() => JSON.parse(text)).not.toThrow();
     const parsed = JSON.parse(text);
     expect(parsed.mcpServers.znotes.type).toBe('http');

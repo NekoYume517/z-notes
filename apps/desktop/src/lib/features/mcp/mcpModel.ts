@@ -41,31 +41,41 @@ export function mcpEndpointUrl(port: number): string {
  * `mcpServers` JSON using the Streamable HTTP transport for external clients
  * such as Claude Desktop / Studio or a generic `.mcp.json`.
  *
- * Matches the compact shape:
+ * The loopback endpoint needs no auth by default (`requireAuth` false/omitted),
+ * so the snippet has no `headers` block:
  * {
  *   "mcpServers": {
  *     "znotes": {
  *       "type": "http",
- *       "url": "http://127.0.0.1:3927/mcp",
- *       "headers": { "Authorization": "Bearer <token>" }
+ *       "url": "http://127.0.0.1:3927/mcp"
  *     }
  *   }
  * }
+ *
+ * When token protection is enabled (`requireAuth` true) the snippet adds:
+ * `"headers": { "Authorization": "Bearer <token>" }`.
  */
-export function buildStreamableHttpClientConfig(url: string, token: string): string {
+export function buildStreamableHttpClientConfig(
+  url: string,
+  token: string,
+  requireAuth = false,
+): string {
   const urlJson = JSON.stringify(url);
-  const authJson = JSON.stringify(`Bearer ${token.trim()}`);
-  return [
+  const lines = [
     '{',
     '  "mcpServers": {',
     '    "znotes": {',
     '      "type": "http",',
-    `      "url": ${urlJson},`,
-    `      "headers": { "Authorization": ${authJson} }`,
-    '    }',
-    '  }',
-    '}',
-  ].join('\n');
+  ];
+  if (requireAuth) {
+    const authJson = JSON.stringify(`Bearer ${token.trim()}`);
+    lines.push(`      "url": ${urlJson},`);
+    lines.push(`      "headers": { "Authorization": ${authJson} }`);
+  } else {
+    lines.push(`      "url": ${urlJson}`);
+  }
+  lines.push('    }', '  }', '}');
+  return lines.join('\n');
 }
 
 /** Short status label for the settings page pill. */

@@ -133,7 +133,7 @@ pub fn resolve_target_from_env() -> Result<BridgeTarget, String> {
             config_path.display()
         ));
     };
-    if config.token.trim().is_empty() {
+    if config.require_auth && config.token.trim().is_empty() {
         return Err("Z-Notes MCP 配置缺少访问令牌，请在「设置 → MCP 通道」中重新生成。".to_string());
     }
     if !config.enabled {
@@ -368,7 +368,9 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let token = TOKEN.to_string();
         tokio::spawn(async move {
-            server::serve(listener, port, token, host, shutdown_rx).await;
+            // The stdio bridge sends the bearer token; keep the test server
+            // protected so a wrong token still reports HTTP 401.
+            server::serve(listener, port, token, true, host, shutdown_rx).await;
         });
         (port, shutdown_tx)
     }

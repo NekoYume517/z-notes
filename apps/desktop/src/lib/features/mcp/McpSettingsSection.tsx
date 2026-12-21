@@ -99,8 +99,9 @@ const AlertIcon = () => (
  * Settings → MCP: opt-in local MCP channel for external desktop agents.
  *
  * Shows the loopback endpoint status, a custom enable switch, access mode,
- * port (with validation and port-conflict fallback notice), masked token with
- * reveal / regenerate, a live test-connection probe, and two copyable
+ * optional token protection (off by default on loopback), port (with
+ * validation and port-conflict fallback notice), masked token with
+ * reveal / copy / regenerate, a live test-connection probe, and two copyable
  * Streamable HTTP client configuration snippets (Claude Desktop / Studio and
  * generic MCP JSON).
  */
@@ -212,6 +213,17 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
     );
   }
 
+  function toggleRequireAuth(): void {
+    if (!status) return;
+    const nextRequireAuth = !status.require_auth;
+    void runAction(
+      'auth',
+      () => api.updateConfig({ require_auth: nextRequireAuth }),
+      undefined,
+      nextRequireAuth ? '已开启访问令牌保护' : '已关闭访问令牌保护',
+    );
+  }
+
   function regenerateToken(): void {
     void runAction(
       'token',
@@ -254,7 +266,7 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
       <h2>MCP 通道</h2>
       <p className="mcp-subtitle">
         让 Claude Desktop、Studio 等外部桌面代理与浏览器端 MCP 客户端通过本机 Streamable HTTP
-        端点直接查询和编辑笔记库。服务只监听本机 127.0.0.1，并使用访问令牌保护；默认关闭，开启后每次启动
+        端点直接查询和编辑笔记库。服务只监听本机 127.0.0.1，默认仅本机回环访问、不需要鉴权，可开启访问令牌保护；默认关闭，开启后每次启动
         Z-Notes 会自动运行。
       </p>
     </header>
@@ -293,7 +305,11 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
 
   const endpointPort = status.actual_port ?? status.port;
   const endpointUrl = mcpEndpointUrl(endpointPort);
-  const snippetText = buildStreamableHttpClientConfig(endpointUrl, status.token);
+  const snippetText = buildStreamableHttpClientConfig(
+    endpointUrl,
+    status.token,
+    status.require_auth,
+  );
   const tokenDisplay = showToken ? status.token : status.token_hint || maskToken(status.token);
   const snippets: Snippet[] = [
     {
@@ -453,6 +469,27 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
 
           <div className="mcp-setting-row">
             <div className="mcp-setting-text">
+              <strong>需要访问令牌</strong>
+              <span>默认仅本机回环访问，不需要鉴权；开启后客户端必须携带访问令牌。</span>
+            </div>
+            <div className="mcp-setting-control">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={status.require_auth}
+                aria-label="需要访问令牌"
+                className="mcp-switch"
+                data-testid="mcp-require-auth-switch"
+                disabled={controlsDisabled}
+                onClick={toggleRequireAuth}
+              >
+                <span className="mcp-switch-thumb" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <div className="mcp-setting-row">
+            <div className="mcp-setting-text">
               <strong>监听端口（仅本机 127.0.0.1）</strong>
               <span>默认 3927，可填 1024–65535；端口被占用时会自动顺延到下一个可用端口。</span>
             </div>
@@ -498,7 +535,10 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
       <div className="mcp-card" role="group" aria-label="访问令牌">
         <div className="mcp-card-head">
           <h3>访问令牌</h3>
-          <p>令牌只保存在本机笔记库的 .znotes/mcp.json，不会同步、导出或写入笔记。</p>
+          <p>
+            本地回环默认免鉴权；令牌仅在开启令牌保护或需要 bearer 头时使用。令牌只保存在本机笔记库的
+            .znotes/mcp.json，不会同步、导出或写入笔记。
+          </p>
         </div>
         <div className="mcp-token-row">
           <code className="mcp-token-value" data-testid="mcp-token">
@@ -512,6 +552,17 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
             onClick={() => setShowToken((visible) => !visible)}
           >
             {showToken ? <EyeOffIcon /> : <EyeIcon />}
+          </button>
+          <button
+            type="button"
+            className={`mcp-btn mcp-copy-btn${copied === 'token' ? ' copied' : ''}`}
+            aria-label="复制令牌"
+            data-testid="mcp-copy-token"
+            disabled={!status.token}
+            onClick={() => void copy('token', status.token)}
+          >
+            {copied === 'token' ? <CheckIcon /> : <CopyIcon />}
+            {copied === 'token' ? '已复制' : '复制'}
           </button>
           <button
             type="button"
@@ -530,8 +581,11 @@ export default function McpSettingsSection({ api = mcpApi }: McpSettingsSectionP
           <h3>接入外部客户端</h3>
           <p>
             复制下面的 Streamable HTTP 配置到对应客户端的 MCP 配置中。两种写法结构一致，都通过本机
-            Streamable HTTP 端点连接正在运行的 Z-Notes，沿用同一份配置与令牌；请保持 Z-Notes
-            运行并已启用 MCP 通道，配置中包含访问令牌，请勿分享给他人。
+            Streamable HTTP 端点连接正在运行的 Z-Notes，沿用同一份配置；请保持 Z-Notes
+            运行并已启用 MCP 通道，
+            {status.require_auth
+              ? '已开启访问令牌保护，配置中包含访问令牌，请勿分享给他人。'
+              : '当前仅本机回环访问、不需要鉴权，配置中不含访问令牌；如需令牌保护可在上方开启。'}
           </p>
         </div>
         <div className="mcp-config-list">

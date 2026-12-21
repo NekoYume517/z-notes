@@ -55,6 +55,10 @@ pub struct McpStatusDto {
     pub url: Option<String>,
     /// When true, mutating tools are rejected.
     pub read_only: bool,
+    /// When true, clients must send `Authorization: Bearer <token>`. Defaults
+    /// to false: loopback-only access needs no auth and any Authorization
+    /// header is ignored.
+    pub require_auth: bool,
     /// Full bearer token (local settings page only; needed for config snippets).
     pub token: String,
     /// Masked token hint such as `••••••••abcd`.
@@ -78,6 +82,8 @@ pub struct McpConfigUpdateDto {
     pub port: Option<u32>,
     #[serde(default)]
     pub read_only: Option<bool>,
+    #[serde(default)]
+    pub require_auth: Option<bool>,
 }
 
 /// Result of the settings page "test connection" probe.
@@ -218,10 +224,13 @@ fn start_with_config(
         read_only: config.read_only,
     });
     let token = config.token.clone();
+    let require_auth = config.require_auth;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     tauri::async_runtime::spawn(async move {
         match tokio::net::TcpListener::from_std(std_listener) {
-            Ok(listener) => server::serve(listener, actual_port, token, host, shutdown_rx).await,
+            Ok(listener) => {
+                server::serve(listener, actual_port, token, require_auth, host, shutdown_rx).await
+            }
             Err(error) => eprintln!("znotes-mcp: failed to convert the loopback listener: {error}"),
         }
     });
@@ -314,6 +323,7 @@ pub(crate) fn status_for(state: &AppState) -> McpStatusDto {
         actual_port: actual_port.map(u32::from),
         url: actual_port.map(|port| format!("http://127.0.0.1:{port}/mcp")),
         read_only: config.read_only,
+        require_auth: config.require_auth,
         token_hint: config.token_hint(),
         token: config.token.clone(),
         error: runtime.error.clone(),
@@ -346,6 +356,9 @@ fn apply_config_update(
     }
     if let Some(read_only) = update.read_only {
         config.read_only = read_only;
+    }
+    if let Some(require_auth) = update.require_auth {
+        config.require_auth = require_auth;
     }
     Ok(())
 }
@@ -541,16 +554,22 @@ pub fn mcp_server_regenerate_token(
     regenerate_token_inner(&app, state.inner())
 }
 
-/// Probe the running server with the configured token.
+/// Probe the running server (sends the configured token only when token
+/// protection is enabled; the default no-auth loopback server needs none).
 #[tauri::command]
 pub async fn mcp_server_test(
     state: State<'_, AppState>,
 ) -> Result<McpTestResultDto, AppError> {
     let info = {
         let runtime = state.mcp();
-        runtime
-            .running_port
-            .map(|port| (port, runtime.config.token.clone()))
+        runtime.running_port.map(|port| {
+            let token = if runtime.config.require_auth {
+                runtime.config.token.clone()
+            } else {
+                String::new()
+            };
+            (port, token)
+        })
     };
     let Some((port, token)) = info else {
         return Ok(McpTestResultDto {
@@ -610,6 +629,7 @@ mod tests {
         assert_eq!(status.actual_port, None);
         assert_eq!(status.url, None);
         assert!(!status.read_only);
+        assert!(!status.require_auth, "loopback needs no auth by default");
         assert!(status.token.starts_with("znmcp_"));
         assert_eq!(status.token_hint, config::token_hint(&status.token));
         assert!(!status.token_hint.contains(&status.token[..10]));
@@ -648,6 +668,7 @@ mod tests {
         assert!(!status.running);
         assert!(!status.enabled);
         assert_eq!(status.port, 3927);
+        assert!(!status.require_auth);
         assert!(status.token.is_empty());
         assert_eq!(status.tools.len(), tools::TOOL_NAMES.len());
     }
@@ -682,12 +703,14 @@ mod tests {
                 enabled: Some(true),
                 port: Some(4123),
                 read_only: Some(true),
+                require_auth: Some(true),
             },
         )
         .unwrap();
         assert!(config.enabled);
         assert_eq!(config.port, 4123);
         assert!(config.read_only);
+        assert!(config.require_auth);
 
         apply_config_update(
             &mut config,
@@ -699,6 +722,31 @@ mod tests {
         .unwrap();
         assert_eq!(config.port, 4123, "omitted fields keep their value");
         assert!(!config.read_only);
+        assert!(config.require_auth, "omitted require_auth keeps its value");
+
+        apply_config_update(
+            &mut config,
+            &McpConfigUpdateDto {
+                require_auth: Some(false),
+                ..McpConfigUpdateDto::default()
+            },
+        )
+        .unwrap();
+        assert!(!config.require_auth);
+    }
+
+    #[test]
+    fn status_reflects_saved_require_auth_flag() {
+        let (root, db_path) = temp_vault("require-auth-status");
+        let state = state_with_vault(&root, &db_path);
+        let mut config = config::load_or_init_config(&root);
+        assert!(!config.require_auth, "fresh config defaults to no auth");
+        config.require_auth = true;
+        config::save_config(&root, &config).unwrap();
+        let status = status_for(&state);
+        assert!(status.require_auth);
+        assert_eq!(status.token, config.token, "token is preserved");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -746,7 +794,7 @@ mod tests {
         let token = "znmcp_live_probe_token".to_string();
         let serve_token = token.clone();
         tokio::spawn(async move {
-            server::serve(listener, port, serve_token, host, shutdown_rx).await;
+            server::serve(listener, port, serve_token, true, host, shutdown_rx).await;
         });
         let output = tokio::task::spawn_blocking(move || {
             (run_test_probe(port, &token), run_test_probe(port, "wrong-token"))
@@ -759,6 +807,38 @@ mod tests {
         assert!(output.0.latency_ms.is_some());
         assert!(!output.1.ok);
         assert!(output.1.message.contains("401"));
+        let _ = shutdown_tx.send(());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_probe_without_token_succeeds_against_a_no_auth_server() {
+        let (root, db_path) = temp_vault("live-no-auth");
+        let host = Arc::new(TestProbeHost {
+            db_path: db_path.to_string_lossy().into_owned(),
+        });
+        let (std_listener, port) = server::bind_loopback(0).unwrap();
+        let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            server::serve(
+                listener,
+                port,
+                "znmcp_unused_token".to_string(),
+                false,
+                host,
+                shutdown_rx,
+            )
+            .await;
+        });
+        let output = tokio::task::spawn_blocking(move || {
+            (run_test_probe(port, ""), run_test_probe(port, "stale-token"))
+        })
+        .await
+        .unwrap();
+        assert!(output.0.ok, "{:?}", output.0);
+        assert_eq!(output.0.tool_count, Some(tools::TOOL_NAMES.len() as u32));
+        assert!(output.1.ok, "stale Authorization is ignored without require_auth: {:?}", output.1);
         let _ = shutdown_tx.send(());
         let _ = std::fs::remove_dir_all(&root);
     }

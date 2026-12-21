@@ -2,15 +2,21 @@
 //!
 //! The config lives in `<vault>/.znotes/mcp.json`. It is deliberately separate
 //! from the note database, Markdown files and the synced preferences snapshot:
-//! the port, token and read-only switch belong to this machine and must never
-//! be exported, synced or written into notes.
+//! the port, token, auth switch and read-only switch belong to this machine and
+//! must never be exported, synced or written into notes.
+//!
+//! The endpoint only listens on loopback (`127.0.0.1`), so the bearer token is
+//! optional by default (`require_auth: false`): requests without an
+//! `Authorization` header (or with a stale one) are served normally. Users who
+//! want token protection can turn on `require_auth`.
 //!
 //! ```json
 //! {
 //!   "enabled": false,
 //!   "port": 3927,
 //!   "token": "znmcp_…",
-//!   "read_only": false
+//!   "read_only": false,
+//!   "require_auth": false
 //! }
 //! ```
 
@@ -54,12 +60,17 @@ pub struct McpConfig {
     /// Preferred loopback port.
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Bearer token required on every request.
+    /// Bearer token used when `require_auth` is enabled (or sent voluntarily).
     #[serde(default)]
     pub token: String,
     /// When true, mutating tools are rejected.
     #[serde(default)]
     pub read_only: bool,
+    /// When true, every `/mcp` request must carry `Authorization: Bearer <token>`.
+    /// Defaults to false: loopback-only access needs no auth out of the box, and
+    /// an `Authorization` header (even a stale/wrong one) is ignored.
+    #[serde(default)]
+    pub require_auth: bool,
 }
 
 impl Default for McpConfig {
@@ -69,6 +80,7 @@ impl Default for McpConfig {
             port: DEFAULT_MCP_PORT,
             token: String::new(),
             read_only: false,
+            require_auth: false,
         }
     }
 }
@@ -257,6 +269,7 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.port, 3927);
         assert!(!config.read_only);
+        assert!(!config.require_auth);
         assert!(config.token.is_empty());
     }
 
@@ -284,8 +297,11 @@ mod tests {
             port: 4123,
             token: "znmcp_custom".into(),
             read_only: true,
+            require_auth: true,
         };
         save_config(&vault, &config).unwrap();
+        let saved = std::fs::read_to_string(mcp_config_path(&vault)).unwrap();
+        assert!(saved.contains("\"require_auth\": true"), "{saved}");
         assert_eq!(load_or_init_config(&vault), config);
         assert_eq!(load_config_readonly(&vault), Some(config));
 
@@ -298,6 +314,37 @@ mod tests {
         let loaded = load_or_init_config(&vault);
         assert_eq!(loaded.port, DEFAULT_MCP_PORT);
         assert!(!loaded.token.is_empty());
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn legacy_config_without_require_auth_loads_as_no_auth() {
+        let vault = temp_vault("legacy");
+        let path = mcp_config_path(&vault);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Old mcp.json written before the require_auth field existed.
+        let legacy = r#"{
+  "enabled": true,
+  "port": 4123,
+  "token": "znmcp_legacy_token",
+  "read_only": false
+}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let loaded = load_or_init_config(&vault);
+        assert_eq!(loaded.token, "znmcp_legacy_token");
+        assert_eq!(loaded.port, 4123);
+        assert!(loaded.enabled);
+        assert!(!loaded.require_auth, "missing field defaults to no auth");
+        let readonly = load_config_readonly(&vault).unwrap();
+        assert!(!readonly.require_auth);
+        assert_eq!(readonly.token, "znmcp_legacy_token");
+        // Saving writes the new field without dropping the existing token.
+        let mut updated = loaded.clone();
+        updated.require_auth = true;
+        save_config(&vault, &updated).unwrap();
+        let reloaded = load_or_init_config(&vault);
+        assert!(reloaded.require_auth);
+        assert_eq!(reloaded.token, "znmcp_legacy_token");
         let _ = std::fs::remove_dir_all(&vault);
     }
 

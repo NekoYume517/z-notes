@@ -642,7 +642,10 @@ export const commands = {
 	mcpServerStop: (options?: InvokeOptions) => typedError<McpStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_stop", undefined, options)),
 	/** Generate a new bearer token (the old token stops working immediately). */
 	mcpServerRegenerateToken: (options?: InvokeOptions) => typedError<McpStatusDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_regenerate_token", undefined, options)),
-	/** Probe the running server with the configured token. */
+	/**
+	 * Probe the running server (sends the configured token only when token
+	 * protection is enabled; the default no-auth loopback server needs none).
+	 */
 	mcpServerTest: (options?: InvokeOptions) => typedError<McpTestResultDto_Serialize, AppError_Serialize>(__TAURI_INVOKE("mcp_server_test", undefined, options)),
 	/**
 	 * Open `path` (or the app-data default vault), initialise it if missing, and
@@ -1793,6 +1796,7 @@ export type McpConfigUpdateDto_Deserialize = {
 	enabled?: boolean | null,
 	port?: number | null,
 	read_only?: boolean | null,
+	require_auth?: boolean | null,
 };
 
 /**  Partial config update; omitted fields keep their stored value. */
@@ -1800,6 +1804,7 @@ export type McpConfigUpdateDto_Serialize = {
 	enabled: boolean | null,
 	port: number | null,
 	read_only: boolean | null,
+	require_auth: boolean | null,
 };
 
 /**  Current MCP channel state plus the device-local config. */
@@ -1821,6 +1826,12 @@ export type McpStatusDto_Deserialize = {
 	url?: string | null,
 	/**  When true, mutating tools are rejected. */
 	read_only: boolean,
+	/**
+	 *  When true, clients must send `Authorization: Bearer <token>`. Defaults
+	 *  to false: loopback-only access needs no auth and any Authorization
+	 *  header is ignored.
+	 */
+	require_auth: boolean,
 	/**  Full bearer token (local settings page only; needed for config snippets). */
 	token: string,
 	/**  Masked token hint such as `••••••••abcd`. */
@@ -1851,6 +1862,12 @@ export type McpStatusDto_Serialize = {
 	url: string | null,
 	/**  When true, mutating tools are rejected. */
 	read_only: boolean,
+	/**
+	 *  When true, clients must send `Authorization: Bearer <token>`. Defaults
+	 *  to false: loopback-only access needs no auth and any Authorization
+	 *  header is ignored.
+	 */
+	require_auth: boolean,
 	/**  Full bearer token (local settings page only; needed for config snippets). */
 	token: string,
 	/**  Masked token hint such as `••••••••abcd`. */

@@ -7,17 +7,21 @@
 //! endpoint, and any other path (including the retired `/sse` and `/messages`
 //! endpoints) answers `404 Not Found`.
 //!
-//! The server binds `127.0.0.1` only, requires the bearer token on every
-//! `/mcp` call (`Authorization: Bearer <token>`, compared in constant time and
-//! never logged), rejects non-loopback `Host` headers (DNS rebinding
-//! protection), and caps request headers/body size plus timeouts.
+//! The server binds `127.0.0.1` only, rejects non-loopback `Host` headers
+//! (DNS rebinding protection), and caps request headers/body size plus
+//! timeouts.
+//!
+//! Authentication is opt-in (`require_auth`): by default loopback calls need no
+//! token and any `Authorization` header (missing, stale or wrong) is ignored.
+//! When `require_auth` is enabled every `/mcp` call must send
+//! `Authorization: Bearer <token>` (compared in constant time and never
+//! logged); missing or wrong tokens answer 401 with `WWW-Authenticate`.
 //!
 //! Browser-based MCP clients can call `/mcp` cross-origin: `OPTIONS /mcp`
 //! answers the CORS preflight (including Chromium Private Network Access) and
-//! every `/mcp` response carries CORS headers reflecting the `Origin`. The
-//! token is still required on each call via the `Authorization` header;
-//! no cookies or ambient credentials are involved, and the loopback `Host`
-//! check still blocks DNS rebinding.
+//! every `/mcp` response carries CORS headers reflecting the `Origin`. No
+//! cookies or ambient credentials are involved, and the loopback `Host` check
+//! still blocks DNS rebinding.
 //!
 //! Every mutating tool call is forwarded to the [`McpHost`] so the desktop UI
 //! can refresh its tree, list and open note immediately.
@@ -97,6 +101,7 @@ pub async fn serve<H: McpHost>(
     listener: TcpListener,
     port: u16,
     token: String,
+    require_auth: bool,
     host: Arc<H>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
@@ -117,7 +122,8 @@ pub async fn serve<H: McpHost>(
                         let host = host.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = handle_connection(stream, port, &token, host).await;
+                            let _ = handle_connection(stream, port, &token, require_auth, host)
+                                .await;
                         });
                     }
                     Err(error) => {
@@ -521,6 +527,7 @@ async fn handle_connection<H: McpHost>(
     mut stream: TcpStream,
     port: u16,
     token: &str,
+    require_auth: bool,
     host: Arc<H>,
 ) -> std::io::Result<()> {
     let request = match tokio::time::timeout(
@@ -575,7 +582,8 @@ async fn handle_connection<H: McpHost>(
     }
 
     // CORS preflight for the browser-facing Streamable HTTP endpoint (no token
-    // needed on preflight; the actual request still requires it).
+    // needed on preflight; the actual request requires it only when
+    // `require_auth` is enabled).
     if request.method == "OPTIONS" {
         let requested_headers = request
             .headers
@@ -593,7 +601,13 @@ async fn handle_connection<H: McpHost>(
         return write_response_owned(&mut stream, 204, "", &preflight, b"").await;
     }
 
-    let response = handle_mcp_request(&mut stream, &request, token, host.as_ref());
+    let response = handle_mcp_request(
+        &mut stream,
+        &request,
+        token,
+        require_auth,
+        host.as_ref(),
+    );
     match tokio::time::timeout(Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS), response).await {
         Ok(result) => result,
         Err(_) => Ok(()),
@@ -604,16 +618,22 @@ async fn handle_mcp_request<H: McpHost>(
     stream: &mut TcpStream,
     request: &HttpRequest,
     token: &str,
+    require_auth: bool,
     host: &H,
 ) -> std::io::Result<()> {
     let cors = CorsHeaders::for_request(request.headers.get("origin").map(String::as_str));
-    let authorized = config::verify_bearer(
-        request.headers.get("authorization").map(String::as_str),
-        token,
-    );
-    if !authorized {
-        return write_json_owned(stream, 401, &unauthorized_json(), &cors.unauthorized()).await;
+    if require_auth {
+        let authorized = config::verify_bearer(
+            request.headers.get("authorization").map(String::as_str),
+            token,
+        );
+        if !authorized {
+            return write_json_owned(stream, 401, &unauthorized_json(), &cors.unauthorized()).await;
+        }
     }
+    // When `require_auth` is false the loopback endpoint is open: any
+    // `Authorization` header (missing, stale or wrong) is ignored so existing
+    // client configs keep working without editing their headers.
 
     if request.method != "POST" {
         let mut headers = cors.actual();
@@ -724,12 +744,19 @@ mod tests {
     const TEST_TOKEN: &str = "znmcp_test_token_0123456789";
 
     async fn spawn_test_server(host: Arc<TestHost>) -> (u16, oneshot::Sender<()>) {
+        spawn_test_server_with_auth(host, false).await
+    }
+
+    async fn spawn_test_server_with_auth(
+        host: Arc<TestHost>,
+        require_auth: bool,
+    ) -> (u16, oneshot::Sender<()>) {
         let (std_listener, port) = bind_loopback(0).expect("bind ephemeral port");
         let listener = TcpListener::from_std(std_listener).expect("tokio listener");
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let token = TEST_TOKEN.to_string();
         tokio::spawn(async move {
-            serve(listener, port, token, host, shutdown_rx).await;
+            serve(listener, port, token, require_auth, host, shutdown_rx).await;
         });
         (port, shutdown_tx)
     }
@@ -809,7 +836,7 @@ mod tests {
             read_only: false,
             events: Mutex::new(Vec::new()),
         });
-        let (port, shutdown) = spawn_test_server(host).await;
+        let (port, shutdown) = spawn_test_server_with_auth(host, true).await;
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
 
         let (status, _, _) = parse_response(&send_raw(port, &post_request(port, None, ping)).await);
@@ -1216,7 +1243,7 @@ mod tests {
     async fn mcp_cross_origin_requests_work_and_errors_carry_cors() {
         let vault = TestVault::new("mcp-cors");
         let host = browser_host_with_vault(&vault, false);
-        let (port, shutdown) = spawn_test_server(host).await;
+        let (port, shutdown) = spawn_test_server_with_auth(host, true).await;
         let origin = "https://example.test";
         let ping = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
 
@@ -1304,6 +1331,93 @@ mod tests {
         );
         let (status, _, _) = parse_response(&send_raw(port, raw.as_bytes()).await);
         assert_eq!(status, 403);
+
+        let _ = shutdown.send(());
+    }
+    #[tokio::test]
+    async fn server_without_require_auth_ignores_authorization_header() {
+        let vault = TestVault::new("no-auth");
+        let host = browser_host_with_vault(&vault, false);
+        let (port, shutdown) = spawn_test_server(host).await;
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // No Authorization header at all: served normally.
+        let (status, _, body) =
+            parse_response(&send_raw(port, &post_request(port, None, ping)).await);
+        assert_eq!(status, 200, "{body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["result"], json!({}));
+
+        // A stale or wrong bearer token is ignored, not rejected.
+        let (status, _, body) =
+            parse_response(&send_raw(port, &post_request(port, Some("stale-token"), ping)).await);
+        assert_eq!(status, 200, "{body}");
+        let (status, _, body) = parse_response(
+            &send_raw(port, &post_request(port, Some(TEST_TOKEN), ping)).await,
+        );
+        assert_eq!(status, 200, "{body}");
+
+        // Cross-origin requests without a token also succeed (CORS still set).
+        let origin = "https://example.test";
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+            ping.len()
+        );
+        let (status, head, body) = parse_response(&send_raw(port, raw.as_bytes()).await);
+        assert_eq!(status, 200, "{body}");
+        assert!(head
+            .to_ascii_lowercase()
+            .contains(&format!("access-control-allow-origin: {origin}")));
+        assert!(!head.to_ascii_lowercase().contains("www-authenticate"));
+
+        // Loopback Host check still applies without auth.
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: evil.example:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+            ping.len()
+        );
+        let (status, _, _) = parse_response(&send_raw(port, raw.as_bytes()).await);
+        assert_eq!(status, 403);
+
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn server_with_require_auth_answers_401_with_cors_and_challenge() {
+        let vault = TestVault::new("auth-401");
+        let host = browser_host_with_vault(&vault, false);
+        let (port, shutdown) = spawn_test_server_with_auth(host, true).await;
+        let origin = "https://example.test";
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // Missing token: 401 JSON-RPC error with WWW-Authenticate and CORS.
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+            ping.len()
+        );
+        let (status, head, body) = parse_response(&send_raw(port, raw.as_bytes()).await);
+        assert_eq!(status, 401);
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("www-authenticate: bearer"), "{head}");
+        assert!(
+            lower.contains(&format!("access-control-allow-origin: {origin}")),
+            "{head}"
+        );
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["error"]["code"], -32001);
+
+        // Wrong token: 401 as well.
+        let (status, head, _) =
+            parse_response(&send_raw(port, &post_request(port, Some("wrong"), ping)).await);
+        assert_eq!(status, 401);
+        assert!(head.to_ascii_lowercase().contains("www-authenticate: bearer"));
+
+        // Correct token: 200.
+        let (status, _, body) = parse_response(
+            &send_raw(port, &post_request(port, Some(TEST_TOKEN), ping)).await,
+        );
+        assert_eq!(status, 200, "{body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["result"], json!({}));
 
         let _ = shutdown.send(());
     }
