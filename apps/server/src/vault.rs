@@ -685,7 +685,7 @@ thread_local! {
     static PROJECTING_DOCS: Cell<bool> = const { Cell::new(false) };
 }
 
-fn is_projecting_docs() -> bool {
+pub(crate) fn is_projecting_docs() -> bool {
     PROJECTING_DOCS.with(Cell::get)
 }
 
@@ -711,28 +711,26 @@ fn project_note_doc_locked(state: &AppState, user_id: &str, note: &VaultNote) {
         return;
     };
     let doc_id = format!("note-{note_id}");
-    // Never touch a document owned by another account.
-    match state.store.doc_owner(&doc_id) {
+    // Never touch a document owned by another account. One owner lookup is
+    // enough: `set_doc_text_as` already reads the current text and skips the
+    // CRDT edit when it already matches the snapshot body.
+    let owner = match state.store.doc_owner(&doc_id) {
         Ok(Some(owner)) if owner != user_id => return,
         Err(_) => return,
-        _ => {}
-    }
-    let existing = match state.doc_text_as(Some(user_id), &doc_id) {
-        Ok(text) => text,
-        Err(_) => return,
+        Ok(other) => other,
     };
-    if existing == note.markdown {
-        // Same body: avoid a redundant CRDT edit, but still claim an unowned
-        // document (an empty note never wrote bytes) so share creation's
-        // ownership check can pass.
-        if matches!(state.store.doc_owner(&doc_id), Ok(None)) {
+    match state.set_doc_text_as(Some(user_id), &doc_id, &note.markdown) {
+        Ok(true) => {}
+        Ok(false) if owner.is_none() => {
+            // Same body on an unowned document (an empty note never wrote
+            // bytes): still claim ownership so share creation's ownership
+            // check can pass.
             if let Ok(bytes) = state.doc_snapshot_as(Some(user_id), &doc_id) {
                 let _ = state.store.save_doc_owned(Some(user_id), &doc_id, &bytes);
             }
         }
-        return;
+        _ => {}
     }
-    let _ = state.set_doc_text_as(Some(user_id), &doc_id, &note.markdown);
 }
 
 /// Project every snapshot note's Markdown onto its `note-<id>` document.

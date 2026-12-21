@@ -240,6 +240,20 @@ pub struct NoteVersionRecord {
     pub created_at: i64,
 }
 
+/// Metadata of a note's newest version (without its body) plus how many
+/// versions the note currently has. Used by the realtime edit path so a
+/// keystroke does not load full version bodies just to decide whether the
+/// latest version can be merged in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteVersionMeta {
+    pub id: String,
+    pub author: String,
+    pub device: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub count: usize,
+}
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (
         1,
@@ -1356,6 +1370,44 @@ impl Store {
                 row_to_note_version,
             )
             .optional()?)
+    }
+
+    /// Newest version metadata of one note and the note's total version
+    /// count, in one query (no `markdown` body is read or allocated).
+    pub fn latest_note_version_meta(
+        &self,
+        user_id: &str,
+        note_uid: &str,
+    ) -> Result<Option<NoteVersionMeta>, StoreError> {
+        let conn = self.conn();
+        let row: Option<(String, String, String, i64, i64)> = conn
+            .query_row(
+                "SELECT id, author, device, created_at,
+                        (SELECT COUNT(*) FROM note_versions
+                         WHERE user_id = ?1 AND note_uid = ?2)
+                 FROM note_versions
+                 WHERE user_id = ?1 AND note_uid = ?2
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![user_id, note_uid],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(id, author, device, created_at, count)| NoteVersionMeta {
+            id,
+            author,
+            device,
+            created_at,
+            count: usize::try_from(count.max(0)).unwrap_or(0),
+        }))
     }
 
     /// Versions of one note, newest first, up to `limit` rows.

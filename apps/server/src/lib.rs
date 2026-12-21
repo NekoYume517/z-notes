@@ -512,6 +512,14 @@ impl AppState {
         let _ = self.doc_events.send(DocChanged {
             doc_id: doc_id.to_string(),
         });
+        // Snapshot-originated projection: the snapshot save path already
+        // updated the note body and runs attachment reconciliation itself when
+        // the edit touched `assets/`. Re-entering the vault (reloading and
+        // reparsing the whole snapshot for every keystroke frame) would make
+        // each realtime edit O(vault size).
+        if crate::vault::is_projecting_docs() {
+            return;
+        }
         if let Some(note_id) = doc_id
             .strip_prefix("note-")
             .and_then(|raw| raw.parse::<u64>().ok())

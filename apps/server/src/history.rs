@@ -260,33 +260,42 @@ pub fn record_version_if_changed(
     if old_markdown == new_markdown {
         return Ok(());
     }
-    let recent = state.store.list_note_versions(user_id, note_uid, 2)?;
-    if recent.len() >= 2 {
-        let latest = &recent[0];
-        let elapsed = now_secs.saturating_sub(latest.created_at);
-        if latest.author == author
-            && latest.device == device
+    // One metadata-only query: loading the two newest bodies just to compare
+    // author/device/time would copy the whole note on every realtime frame.
+    let latest = state.store.latest_note_version_meta(user_id, note_uid)?;
+    let existing = latest.as_ref().map(|meta| meta.count).unwrap_or(0);
+    if let Some(meta) = &latest {
+        let elapsed = now_secs.saturating_sub(meta.created_at);
+        if meta.count >= 2
+            && meta.author == author
+            && meta.device == device
             && elapsed <= VERSION_MERGE_WINDOW_SECS
         {
             state.store.update_note_version(
                 user_id,
                 note_uid,
-                &latest.id,
+                &meta.id,
                 new_markdown,
                 now_secs,
             )?;
-            state
-                .store
-                .prune_note_versions(user_id, note_uid, MAX_NOTE_VERSIONS)?;
+            // Updating the newest row does not change the row count; only a
+            // legacy over-limit note needs a prune here.
+            if meta.count > MAX_NOTE_VERSIONS {
+                state
+                    .store
+                    .prune_note_versions(user_id, note_uid, MAX_NOTE_VERSIONS)?;
+            }
             return Ok(());
         }
     }
     state
         .store
         .insert_note_version(user_id, note_uid, new_markdown, author, device, now_secs)?;
-    state
-        .store
-        .prune_note_versions(user_id, note_uid, MAX_NOTE_VERSIONS)?;
+    if existing >= MAX_NOTE_VERSIONS {
+        state
+            .store
+            .prune_note_versions(user_id, note_uid, MAX_NOTE_VERSIONS)?;
+    }
     Ok(())
 }
 

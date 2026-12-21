@@ -193,18 +193,18 @@ describe('editor lightweight presence room', () => {
     flushSync(() => h.instance.insertPlainText?.('Z'));
     // Well inside the window: no frame carrying the new caret yet (only the
     // old position is still the last one sent).
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await new Promise((resolve) => setTimeout(resolve, 40));
     const mid = presenceFrames(h.sent);
     expect(mid.length).toBe(before);
     expect(mid.at(-1)!.cursor).toEqual({ anchor: 3, head: 3 });
 
     // After the trailing window the new caret (position 4 in "helZlo world")
-    // is announced.
-    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS));
+    // is announced (the room's own send coalescing adds up to ~50ms).
+    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS + 80));
     const after = presenceFrames(h.sent);
     expect(after.length).toBeGreaterThan(before);
     expect(after.at(-1)!.cursor).toEqual({ anchor: 4, head: 4 });
-    expect(PRESENCE_AFTER_TEXT_DELAY_MS).toBe(220);
+    expect(PRESENCE_AFTER_TEXT_DELAY_MS).toBe(100);
   });
 
   it('sends a pure caret move (no document change) immediately', async () => {
@@ -230,10 +230,10 @@ describe('editor lightweight presence room', () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     h.instance.insertPlainText?.('c');
     // Still inside the window: nothing new has gone out.
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 40));
     expect(presenceFrames(h.sent).length).toBe(before);
     // Once the final timer fires exactly one frame carries the latest caret.
-    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS + 60));
+    await new Promise((resolve) => setTimeout(resolve, PRESENCE_AFTER_TEXT_DELAY_MS + 80));
     const frames = presenceFrames(h.sent).slice(before);
     expect(frames).toHaveLength(1);
     expect(frames[0].cursor).toEqual({ anchor: 4, head: 4 });

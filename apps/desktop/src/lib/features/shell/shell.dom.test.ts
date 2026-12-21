@@ -578,7 +578,11 @@ describe('Editor collaboration wiring (N86 / N87)', () => {
 
   it('folds a remote document in place and keeps peer carets anchored to its text', () => {
     expect(EDITOR_SOURCE).toContain('function applyRemoteDocument');
-    expect(EDITOR_SOURCE).toContain('docRemapper(before, doc)');
+    expect(EDITOR_SOURCE).toContain('remoteDocumentDiff(before, nextDoc)');
+    expect(EDITOR_SOURCE).toContain('docRemapper(before, nextDoc)');
+    // Only the differing range is replaced; unchanged blocks keep their DOM.
+    expect(EDITOR_SOURCE).toContain('v.state.tr.replace(diff.from, diff.to, diff.slice)');
+    expect(EDITOR_SOURCE).not.toContain('replaceWith(0, before.content.size, doc.content)');
     expect(EDITOR_SOURCE).toContain('collabBridge.applyRemoteUpdate');
     expect(EDITOR_SOURCE).toContain('applyLocalMapping(map)');
   });

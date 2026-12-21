@@ -256,9 +256,11 @@ function createWorkspace(shellId: string, publish: () => void) {
   // Realtime note-text channel: a short debounce batches keystrokes so the
   // latest body of the open note travels over the live WebSocket within a
   // frame or two (autosave + `pushLocal` stay as the accuracy fallback).
-  const NOTE_TEXT_SEND_DEBOUNCE_MS = 20;
+  // The Markdown body is serialized lazily when the timer fires (not on every
+  // keystroke) so a fast typist pays for one serialization per sent frame.
+  const NOTE_TEXT_SEND_DEBOUNCE_MS = 10;
   let noteTextTimer: ReturnType<typeof setTimeout> | undefined;
-  let noteTextQueued: { uid: string; markdown: string } | null = null;
+  let noteTextQueued: { uid: string; markdown: string | (() => string) } | null = null;
   let closeDialog: { reason: 'conflict' | 'error'; resolve: (choice: CloseChoice) => void } | null = null;
   let lastSaveFailureKind: SaveFailureKind | null = null;
   let abandonDialog = false;
@@ -1181,7 +1183,7 @@ function createWorkspace(shellId: string, publish: () => void) {
    * >5 MB placeholder document. Fire-and-forget: a failed send is covered by
    * autosave's `pushLocal` and the periodic whole-vault reconcile.
    */
-  function queueRealtimeNote(noteUid: string, markdown: string): void {
+  function queueRealtimeNote(noteUid: string, markdown: string | (() => string)): void {
     if (!wholeVaultSyncReady) return;
     if (!noteUid) return;
     if (collabIdentity?.role === 'read') return;
@@ -1192,7 +1194,13 @@ function createWorkspace(shellId: string, publish: () => void) {
       const queued = noteTextQueued;
       noteTextQueued = null;
       if (!queued) return;
-      void vaultSyncApi.sendNote?.(queued.uid, queued.markdown).catch(() => {
+      let body: string;
+      try {
+        body = typeof queued.markdown === 'function' ? queued.markdown() : queued.markdown;
+      } catch {
+        return;
+      }
+      void vaultSyncApi.sendNote?.(queued.uid, body).catch(() => {
         /* autosave + the periodic reconcile still converge the vault */
       });
     }, NOTE_TEXT_SEND_DEBOUNCE_MS);
@@ -1205,11 +1213,12 @@ function createWorkspace(shellId: string, publish: () => void) {
     if (!same) autosave?.change();
     if (!same && notes.activeNote) scheduleTempSharePush(notes.activeNote.node.id);
     if (!same && wholeVaultSyncReady && notes.activeNote && largeDocLevel !== 'huge' && editorHost) {
-      try {
-        queueRealtimeNote(notes.activeNote.node.uid, editorHost.editorDocToMarkdown(doc).markdown);
-      } catch {
-        /* serialization for the realtime hint is best-effort */
-      }
+      // Serialize when the debounce timer fires: repeated keystrokes inside
+      // the window only keep the latest document, and the callback reads the
+      // freshest `currentDoc` rather than the keystroke's snapshot.
+      queueRealtimeNote(notes.activeNote.node.uid, () =>
+        editorHost ? editorHost.editorDocToMarkdown(currentDoc ?? doc).markdown : '',
+      );
     }
   }
 

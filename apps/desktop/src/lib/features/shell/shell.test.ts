@@ -2145,11 +2145,14 @@ describe('AppShell remote document fast path', () => {
 
 describe('AppShell realtime note-text send', () => {
   it('debounces sendNote from rich and source edits when whole-vault sync is ready', () => {
-    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 20');
+    expect(APP_SHELL_SOURCE).toContain('const NOTE_TEXT_SEND_DEBOUNCE_MS = 10');
     expect(APP_SHELL_SOURCE).toContain('let noteTextTimer: ReturnType<typeof setTimeout> | undefined;');
-    expect(APP_SHELL_SOURCE).toContain('function queueRealtimeNote(noteUid: string, markdown: string): void');
+    expect(APP_SHELL_SOURCE).toContain(
+      'function queueRealtimeNote(noteUid: string, markdown: string | (() => string)): void',
+    );
     expect(APP_SHELL_SOURCE).toContain('function clearNoteTextSend(): void');
-    expect(APP_SHELL_SOURCE).toContain('vaultSyncApi.sendNote?.(queued.uid, queued.markdown)');
+    expect(APP_SHELL_SOURCE).toContain("typeof queued.markdown === 'function' ? queued.markdown() : queued.markdown");
+    expect(APP_SHELL_SOURCE).toContain('vaultSyncApi.sendNote?.(queued.uid, body)');
     expect(APP_SHELL_SOURCE).toContain('}, NOTE_TEXT_SEND_DEBOUNCE_MS);');
     const queue = APP_SHELL_SOURCE.split('function queueRealtimeNote')[1].split('function handleEditorChange')[0];
     expect(queue).toContain('if (!wholeVaultSyncReady) return;');
@@ -2161,8 +2164,9 @@ describe('AppShell realtime note-text send', () => {
       'function handleSourceDocChange',
     )[0];
     expect(rich).toContain("wholeVaultSyncReady && notes.activeNote && largeDocLevel !== 'huge'");
-    expect(rich).toContain('editorHost.editorDocToMarkdown(doc).markdown');
+    expect(rich).toContain('editorHost.editorDocToMarkdown(currentDoc ?? doc).markdown');
     expect(rich).toContain('queueRealtimeNote(notes.activeNote.node.uid');
+    expect(rich).not.toContain('editorDocToMarkdown(doc).markdown);');
     // The accuracy fallback path stays unchanged.
     expect(rich).toContain('if (!same) autosave?.change();');
     expect(APP_SHELL_SOURCE).toContain('void vaultSyncApi.pushLocal().catch(() => {');

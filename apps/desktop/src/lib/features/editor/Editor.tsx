@@ -18,14 +18,14 @@ export const BLOCK_HANDLE_LEFT_OFFSET = 42;
  * How long a local edit waits before its caret is announced in the
  * lightweight online room (`presenceOnly`).
  *
- * In whole-vault sync the text itself travels over the vault socket (debounced
- * ~70ms in the Rust publisher and applied on peers ~150ms later), while
- * presence is sent immediately. Sending the new caret right away made peers
- * see the cursor jump before the typed text arrived. Holding the caret for a
- * short trailing window lets the text land first; pure caret moves (arrows,
- * clicks, drags) still go out immediately.
+ * In whole-vault sync the text itself travels over the vault socket (short
+ * client debounce, server fan-out and the peer fold-in land in roughly
+ * 80-120ms), while presence is sent immediately. Sending the new caret right
+ * away made peers see the cursor jump before the typed text arrived. Holding
+ * the caret for a short trailing window lets the text land first; pure caret
+ * moves (arrows, clicks, drags) still go out immediately.
  */
-export const PRESENCE_AFTER_TEXT_DELAY_MS = 220;
+export const PRESENCE_AFTER_TEXT_DELAY_MS = 100;
 
 /** The parts of an `<input type="file">` this module reads. */
 export interface FilePicker {
@@ -246,6 +246,7 @@ import {
 import { createToolbarGroups, planEditorToolbar, toolbarAvailableLengthFor, type ToolbarGroup } from './toolbarConfig';
 import { placeCaretAt, runAttachmentFiles, runAttachmentPaths } from './editorAttachments';
 import { emitAttachmentsUpdated } from './attachmentEvents';
+import { remoteDocumentDiff } from './remoteDocDiff';
 import RemoteCursors from '../collab/RemoteCursors';
 import CommentThreads from '../collab/CommentThreads';
 import { CollabSession, type CollabRoomConfig, type CollabSnapshot } from '../collab/collabSession';
@@ -2698,22 +2699,32 @@ function createEditorSession(props: Props, invalidate: () => void) {
   /**
    * Fold a document the shell re-read after a remote change into the live view.
    *
-   * The whole content is replaced in one transaction (so the editor keeps its
-   * state, history and the collaboration session), the local caret is carried
-   * across by mapping its text, and every cached peer caret is remapped the same
-   * way — that is what makes a peer's cursor "follow" the text instead of
-   * drifting when somebody else edits.
+   * Only the differing range is replaced in one transaction: unchanged top
+   * level blocks (and their NodeViews/DOM, images, code blocks, tables) stay
+   * in place, so a peer's keystroke in one paragraph does not rebuild the
+   * whole note. The editor keeps its state, history and collaboration session;
+   * the local caret is carried across by mapping its text, and every cached
+   * peer caret is remapped the same way — that is what makes a peer's cursor
+   * "follow" the text instead of drifting when somebody else edits.
    */
   function applyRemoteDocument(doc: PMNode): void {
     const v = view;
-    if (!v || v.state.doc.eq(doc)) return;
+    if (!v) return;
+    // Mirror the mount-time invariant so the incoming document already ends
+    // with the same placeholder paragraph as the live state: the diff then
+    // leaves the trailing blank line untouched and no second append
+    // transaction is needed after the fold-in.
+    const nextDoc = ensureTrailingEmptyParagraph(doc);
+    if (v.state.doc.eq(nextDoc)) return;
+    const before = v.state.doc;
+    const diff = remoteDocumentDiff(before, nextDoc);
+    if (!diff) return;
     // A pending local caret announcement describes the pre-merge document;
     // the fold-in re-announces the mapped caret itself below.
     clearPresenceAfterText();
-    const before = v.state.doc;
-    const map = docRemapper(before, doc);
+    const map = docRemapper(before, nextDoc);
     const previous = v.state.selection;
-    const tr = v.state.tr.replaceWith(0, before.content.size, doc.content);
+    const tr = v.state.tr.replace(diff.from, diff.to, diff.slice);
     // A peer's document fold-in is not a local user edit and must never be
     // undone locally into an older local state.
     tr.setMeta('addToHistory', false);
@@ -2731,7 +2742,7 @@ function createEditorSession(props: Props, invalidate: () => void) {
     }
     remoteHoverTarget =
       hover && hover.kind === 'url'
-        ? resolveRemoteHoverTarget(hover, hoverEditing, v.state, doc, map)
+        ? resolveRemoteHoverTarget(hover, hoverEditing, v.state, nextDoc, map)
         : undefined;
     remoteApplyInFlight = true;
     try {
