@@ -2009,6 +2009,36 @@ fn probe_server(endpoint: &ServerEndpoint) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A throwaway directory under the OS temp dir that removes itself on
+    /// drop, so a failing or panicking test cannot leave junk behind.
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(path: PathBuf) -> Self {
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl std::ops::Deref for TempDirGuard {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
     fn server_url_validation_reuses_the_core_parser() {
         let ws = parse_server_url("ws://localhost:8080/sync?doc=x").unwrap();
@@ -2115,15 +2145,15 @@ mod tests {
     /* N94 — publishing a note before it is shared                        */
     /* ------------------------------------------------------------------ */
 
-    fn temp_sync_dir(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
+    fn temp_sync_dir(tag: &str) -> TempDirGuard {
+        TempDirGuard::new(std::env::temp_dir().join(format!(
             "znotes-n94-{tag}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or(0)
-        ))
+        )))
     }
 
     #[test]
@@ -2154,7 +2184,7 @@ mod tests {
             .expect("apply the pushed update to an empty server replica");
         assert_eq!(server.text("note-7").expect("server text"), "第一行\n第二行");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     #[test]
@@ -2175,7 +2205,7 @@ mod tests {
         assert!(!pending);
         assert!(outbox.queue().is_empty(), "no extra outbox entry");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     #[test]
@@ -2200,7 +2230,7 @@ mod tests {
         assert!(pending, "the existing op is reported as pending");
         assert_eq!(outbox.queue().len(), 1, "the pending op is untouched");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     #[test]
@@ -2354,14 +2384,14 @@ mod tests {
         // through the same pipeline a `/sync` update does — the local registry
         // (so a later local flush cannot lose it) and the note's SQLite body
         // (which is what the editor re-reads).
-        let dir = std::env::temp_dir().join(format!(
+        let dir = TempDirGuard::new(std::env::temp_dir().join(format!(
             "znotes-n86-collab-apply-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or(0)
-        ));
+        )));
         let db_path = dir.join(".znotes").join("index.db");
         let note_id = {
             let conn = znotes_core::db::open_db(&db_path).expect("open the index database");
@@ -2371,7 +2401,7 @@ mod tests {
                 .id
         };
         let vault = crate::state::VaultPaths {
-            vault_path: dir.clone(),
+            vault_path: dir.path().to_path_buf(),
             db_path: db_path.clone(),
             notes_dir: "notes".to_string(),
             capture_dir: "inbox".to_string(),
@@ -2408,7 +2438,7 @@ mod tests {
         // the merged text is exactly the peer's update.
         assert_eq!(body, "第二行\n");
         drop(conn);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     #[test]
@@ -2669,14 +2699,14 @@ mod tests {
         );
 
         // A fresh vault with one note: the observer opens it and never saves.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = TempDirGuard::new(std::env::temp_dir().join(format!(
             "znotes-n86-observer-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or(0)
-        ));
+        )));
         let db_path = dir.join(".znotes").join("index.db");
         let note_id = {
             let conn = znotes_core::db::open_db(&db_path).expect("open the index database");
@@ -2706,7 +2736,7 @@ mod tests {
                 .id
         };
         let vault = crate::state::VaultPaths {
-            vault_path: dir.clone(),
+            vault_path: dir.path().to_path_buf(),
             db_path: db_path.clone(),
             notes_dir: "notes".to_string(),
             capture_dir: "inbox".to_string(),
@@ -2818,14 +2848,14 @@ mod tests {
 
         drop(writer);
         drop(observer);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     /* ------------------------------------------------------------------ */
     /* Whole-vault sync bypasses the legacy single-document pipeline        */
     /* ------------------------------------------------------------------ */
 
-    fn temp_vault_for_bypass(tag: &str) -> (PathBuf, crate::state::AppState) {
+    fn temp_vault_for_bypass(tag: &str) -> (TempDirGuard, crate::state::AppState) {
         let dir = temp_sync_dir(tag);
         let meta = dir.join(".znotes");
         std::fs::create_dir_all(meta.join("sync")).expect("create .znotes/sync");
@@ -2851,7 +2881,7 @@ mod tests {
         .expect("write profile");
         let state = crate::state::AppState::default();
         state.set_vault(crate::state::VaultPaths {
-            vault_path: dir.clone(),
+            vault_path: dir.path().to_path_buf(),
             db_path,
             notes_dir: "notes".to_string(),
             capture_dir: "inbox".to_string(),
@@ -2895,7 +2925,7 @@ mod tests {
         )
         .expect("rewrite record");
         assert!(!super::super::vault_sync::vault_sync_initialized(&state));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     #[test]
@@ -2911,7 +2941,7 @@ mod tests {
         let _ = enqueue_local_op(&state, "note-2", vec![9, 9, 9]).expect("enqueue after init");
         let after = std::fs::read(&outbox_path).expect("read outbox");
         assert_eq!(before, after, "queued ops must not change once whole-vault sync is active");
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     #[test]
@@ -2940,6 +2970,6 @@ mod tests {
             "whole-vault record must survive"
         );
         assert!(dir.join(".znotes").join("account.json").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 }
