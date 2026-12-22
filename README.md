@@ -4,6 +4,18 @@
 
 **本地优先、支持实时协作与同步的开源笔记工作区。**
 
+[![Release](https://img.shields.io/github/v/release/NekoYume517/z-notes?label=release&style=flat-square&color=8b5cf6)](https://github.com/NekoYume517/z-notes/releases)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-3b82f6?style=flat-square)](LICENSE)
+[![GitHub Stars](https://img.shields.io/github/stars/NekoYume517/z-notes?style=flat-square&color=f59e0b)](https://github.com/NekoYume517/z-notes/stargazers)
+[![GitHub Issues](https://img.shields.io/github/issues/NekoYume517/z-notes?style=flat-square&color=10b981)](https://github.com/NekoYume517/z-notes/issues)
+
+[![Platform: Windows · macOS · Linux](https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-64748b?style=flat-square)](https://github.com/NekoYume517/z-notes)
+[![Desktop + Web + Server](https://img.shields.io/badge/workspace-Desktop%20%2B%20Web%20%2B%20Server-475569?style=flat-square)](https://github.com/NekoYume517/z-notes)
+[![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8D8?style=flat-square&logo=tauri&logoColor=white)](https://github.com/NekoYume517/z-notes)
+[![React 19](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=0b1220)](https://github.com/NekoYume517/z-notes)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://github.com/NekoYume517/z-notes)
+[![Rust](https://img.shields.io/badge/Rust-1.77%2B-000000?style=flat-square&logo=rust&logoColor=white)](https://github.com/NekoYume517/z-notes)
+
 Z-Notes 以本机 SQLite 笔记库为唯一事实来源，桌面端基于 Tauri 2 + Rust + React 19，浏览器端复用同一套前端界面，并配套一个可自托管的 Rust 同步服务端。离线时可完整使用，登录后可把整个笔记库（文件夹、笔记、标签、自定义属性与偏好）同步到自己的服务器，在多设备之间实时协作；数据可随时完整导出为 Markdown + 附件，不锁定格式。
 
 ---

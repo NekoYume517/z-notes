@@ -19,6 +19,10 @@ jobs:
   release:
     name: release-windows
     runs-on: windows-latest
+    env:
+      # 写入登录门与客户端构建的默认同步服务器地址（Vite 在构建时内联）。
+      # 可用仓库 Variables 的 VITE_DEFAULT_SERVER_URL 覆盖。
+      VITE_DEFAULT_SERVER_URL: ${{ vars.VITE_DEFAULT_SERVER_URL || 'https://notes.bansonic.top' }}
     steps:
       - uses: actions/checkout@v4
 
